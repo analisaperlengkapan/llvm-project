@@ -20,12 +20,13 @@ pub mod verify;
 pub use constant::{ConstExpr, ConstId, ConstKind, Constant};
 pub use function::{Block, BlockId, FuncId, Function, Local, LocalId, Param};
 pub use inst::{
-    AtomicOrdering, AtomicRmwOp, Attribute, BinOp, CastOp, FastMath, FcmpPred, GepIndex, IcmpPred,
-    InstId, InstKind, Instruction, IntFlags, LandingPadClause, SyncScope, TailKind, UnOp,
+    AtomicOrdering, AtomicRmwOp, Attribute, BinOp, CallData, CastOp, CmpXchgData, FastMath,
+    FcmpPred, GepIndex, IcmpPred, InsertValueData, InstId, InstKind, Instruction, IntFlags,
+    LandingPadClause, SyncScope, TailKind, UnOp,
 };
 pub use linkage::{Linkage, Visibility};
-pub use module::{Global, GlobalId, GlobalKind, Module, ThreadLocal};
-pub use parser::{ParseError, parse_module};
+pub use module::{Comdat, ComdatSelection, Global, GlobalId, GlobalKind, Module, ThreadLocal};
+pub use parser::{ParseError, lex_count, parse_module};
 pub use print::print_module;
 pub use ty::{FloatKind, Type, TypeId, TypeTable};
 pub use value::{Operand, OperandKind};

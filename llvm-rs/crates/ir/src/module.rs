@@ -48,6 +48,93 @@ pub struct Global {
     pub dso_local: bool,
     pub align: Option<u64>,
     pub section: Option<String>,
+    pub comdat: Option<Symbol>,
+}
+
+/// COMDAT selection kind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ComdatSelection {
+    #[default]
+    Any,
+    ExactMatch,
+    Largest,
+    NoDeduplicate,
+    SameSize,
+}
+
+impl ComdatSelection {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Any => "any",
+            Self::ExactMatch => "exactmatch",
+            Self::Largest => "largest",
+            Self::NoDeduplicate => "nodeduplicate",
+            Self::SameSize => "samesize",
+        }
+    }
+
+    pub const fn bitcode_code(self) -> u64 {
+        match self {
+            Self::Any => 1,
+            Self::ExactMatch => 2,
+            Self::Largest => 3,
+            Self::NoDeduplicate => 4,
+            Self::SameSize => 5,
+        }
+    }
+
+    pub const fn from_bitcode(code: u64) -> Option<Self> {
+        Some(match code {
+            1 => Self::Any,
+            2 => Self::ExactMatch,
+            3 => Self::Largest,
+            4 => Self::NoDeduplicate,
+            5 => Self::SameSize,
+            _ => return None,
+        })
+    }
+}
+
+/// One `$name = comdat <kind>` declaration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Comdat {
+    pub name: Symbol,
+    pub selection: ComdatSelection,
+}
+
+/// Key for the scalar constant cache.
+///
+/// Aggregates, strings, constant expressions, inline asm, and unresolved
+/// block addresses are left
+/// un-uniqued; their payloads are large enough that a second copy in the key
+/// would cost more than the duplicate they replace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ConstantKey {
+    Int(TypeId, u128),
+    Float(TypeId, u64),
+    Null(TypeId),
+    Undef(TypeId),
+    Poison(TypeId),
+    Zero(TypeId),
+    Global(TypeId, GlobalId),
+    Function(TypeId, FuncId),
+}
+
+impl ConstantKey {
+    fn new(constant: &Constant) -> Option<Self> {
+        let ty = constant.ty;
+        Some(match constant.kind {
+            ConstKind::Int(value) => Self::Int(ty, value),
+            ConstKind::Float(bits) => Self::Float(ty, bits),
+            ConstKind::Null => Self::Null(ty),
+            ConstKind::Undef => Self::Undef(ty),
+            ConstKind::Poison => Self::Poison(ty),
+            ConstKind::ZeroInitializer => Self::Zero(ty),
+            ConstKind::Global(id) => Self::Global(ty, id),
+            ConstKind::Function(id) => Self::Function(ty, id),
+            _ => return None,
+        })
+    }
 }
 
 /// Thread-local storage model for a global.
@@ -107,11 +194,14 @@ pub struct Module {
     pub constants: ConstantPool,
     pub globals: Arena<Global>,
     pub functions: Arena<Function>,
+    pub comdats: Vec<Comdat>,
     pub interner: Interner,
+    constant_keys: FastHashMap<ConstantKey, ConstId>,
     pub named_types: Vec<TypeId>,
     pub attr_groups: Vec<(u32, String)>,
     global_names: FastHashMap<Symbol, GlobalId>,
     function_names: FastHashMap<Symbol, FuncId>,
+    comdat_names: FastHashMap<Symbol, u32>,
     global_order: FastHashMap<GlobalId, u32>,
     function_order: FastHashMap<FuncId, u32>,
     next_order: u32,
@@ -135,6 +225,60 @@ impl Module {
     /// Resolves a name.
     pub fn name(&self, symbol: Symbol) -> &str {
         self.interner.resolve(symbol)
+    }
+
+    /// Adds a COMDAT declaration and returns its one-based bitcode ID.
+    pub fn add_comdat(&mut self, name: Symbol, selection: ComdatSelection) -> Option<u32> {
+        if self.comdat_names.contains_key(&name) {
+            return None;
+        }
+        let id = u32::try_from(self.comdats.len()).ok()? + 1;
+        self.comdats.push(Comdat { name, selection });
+        self.comdat_names.insert(name, id);
+        Some(id)
+    }
+
+    /// Looks up a COMDAT by name.
+    pub fn comdat_named(&self, name: Symbol) -> Option<&Comdat> {
+        self.comdat_names
+            .get(&name)
+            .and_then(|id| self.comdats.get(*id as usize - 1))
+    }
+
+    /// Returns the one-based bitcode ID for a COMDAT name.
+    pub fn comdat_id(&self, name: Symbol) -> Option<u32> {
+        self.comdat_names.get(&name).copied()
+    }
+
+    /// Returns a COMDAT by one-based bitcode ID.
+    pub fn comdat_at(&self, id: u32) -> Option<&Comdat> {
+        self.comdats.get(id.checked_sub(1)? as usize)
+    }
+
+    /// Returns the indices of COMDATs referenced by globals or functions in
+    /// module order.
+    pub fn used_comdats(&self) -> Vec<u32> {
+        let mut seen = HashSet::new();
+        let mut used = Vec::new();
+        for id in self.ordered_globals() {
+            if let Some(name) = self.globals[id].comdat {
+                if let Some(comdat_id) = self.comdat_id(name) {
+                    if seen.insert(comdat_id) {
+                        used.push(comdat_id);
+                    }
+                }
+            }
+        }
+        for id in self.ordered_functions() {
+            if let Some(name) = self.functions[id].comdat {
+                if let Some(comdat_id) = self.comdat_id(name) {
+                    if seen.insert(comdat_id) {
+                        used.push(comdat_id);
+                    }
+                }
+            }
+        }
+        used
     }
 
     /// Adds a global variable.
@@ -170,6 +314,7 @@ impl Module {
             dso_local: false,
             align: None,
             section: None,
+            comdat: None,
         });
         self.global_names.insert(name, id);
         id
@@ -532,9 +677,26 @@ impl Module {
         ids
     }
 
-    /// Adds a constant to the module pool.
+    /// Adds a constant to the module pool, reusing an identical scalar.
     pub fn add_constant(&mut self, constant: Constant) -> ConstId {
-        self.constants.alloc(constant)
+        let Some(key) = ConstantKey::new(&constant) else {
+            return self.constants.alloc(constant);
+        };
+        if let Some(&id) = self.constant_keys.get(&key) {
+            return id;
+        }
+        let id = self.constants.alloc(constant);
+        self.constant_keys.insert(key, id);
+        id
+    }
+
+    /// Reserves a constant slot without uniquing it.
+    ///
+    /// Bitcode reader uses this for function-local constants: they can refer to
+    /// later entries, so each record needs its own stable handle before the
+    /// values are known.
+    pub fn add_constant_slot(&mut self, ty: TypeId) -> ConstId {
+        self.constants.alloc(Constant::new(ty, ConstKind::Null))
     }
 
     /// Creates an integer constant.
@@ -714,6 +876,7 @@ mod tests {
             dso_local: false,
             align: None,
             section: None,
+            comdat: None,
         };
         let global_id = module.add_global(global);
         module.mark_unnamed_global(global_id);
@@ -737,6 +900,7 @@ mod tests {
             dso_local: false,
             align: None,
             section: None,
+            comdat: None,
         };
         module.add_global(named);
         assert!(!module.unnamed_function_slots.is_empty());
@@ -786,15 +950,15 @@ fn for_each_operand_mut(kind: &mut InstKind, mut visit: impl FnMut(&mut Operand)
             visit(ptr);
             visit(value);
         }
-        InstKind::CmpXchg { ptr, cmp, new, .. } => {
-            visit(ptr);
-            visit(cmp);
-            visit(new);
+        InstKind::CmpXchg { data } => {
+            visit(&mut data.ptr);
+            visit(&mut data.cmp);
+            visit(&mut data.new);
         }
         InstKind::Gep { ptr, .. } => visit(ptr),
-        InstKind::Call { callee, args, .. } => {
-            visit(callee);
-            for arg in args {
+        InstKind::Call { data, .. } => {
+            visit(&mut data.callee);
+            for arg in &mut data.args {
                 visit(arg);
             }
         }
@@ -821,11 +985,9 @@ fn for_each_operand_mut(kind: &mut InstKind, mut visit: impl FnMut(&mut Operand)
         InstKind::CondBr { cond, .. } => visit(cond),
         InstKind::Switch { value, .. } => visit(value),
         InstKind::ExtractValue { aggregate, .. } => visit(aggregate),
-        InstKind::InsertValue {
-            aggregate, value, ..
-        } => {
-            visit(aggregate);
-            visit(value);
+        InstKind::InsertValue { data } => {
+            visit(&mut data.aggregate);
+            visit(&mut data.value);
         }
         InstKind::ExtractElement { vector, index } => {
             visit(vector);
@@ -852,9 +1014,9 @@ fn for_each_operand_mut(kind: &mut InstKind, mut visit: impl FnMut(&mut Operand)
         InstKind::Freeze { value } => visit(value),
         InstKind::VaArg { list, .. } => visit(list),
         InstKind::IndirectBr { address, .. } => visit(address),
-        InstKind::CallBr { callee, args, .. } | InstKind::Invoke { callee, args, .. } => {
-            visit(callee);
-            for arg in args {
+        InstKind::CallBr { data, .. } | InstKind::Invoke { data, .. } => {
+            visit(&mut data.callee);
+            for arg in &mut data.args {
                 visit(arg);
             }
         }

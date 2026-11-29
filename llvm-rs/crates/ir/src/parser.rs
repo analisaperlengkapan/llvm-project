@@ -14,11 +14,12 @@ use llvm_rust_support::{Error, FastHashMap, Result, Span, Symbol};
 use crate::constant::{ConstExpr, ConstId, ConstKind, Constant};
 use crate::function::{BlockId, Function, LocalId};
 use crate::inst::{
-    AtomicOrdering, AtomicRmwOp, Attribute, BinOp, CastOp, FastMath, FcmpPred, GepIndex, IcmpPred,
-    InstKind, Instruction, IntFlags, LandingPadClause, SyncScope, TailKind,
+    AtomicOrdering, AtomicRmwOp, Attribute, BinOp, CallData, CastOp, CmpXchgData, FastMath,
+    FcmpPred, GepIndex, IcmpPred, InsertValueData, InstKind, Instruction, IntFlags,
+    LandingPadClause, SyncScope, TailKind,
 };
 use crate::linkage::{Linkage, Visibility};
-use crate::module::{Global, GlobalKind, Module, ThreadLocal};
+use crate::module::{ComdatSelection, Global, GlobalKind, Module, ThreadLocal};
 use crate::names::quote_bytes;
 use crate::ty::{FloatKind, INVALID_TYPE, Type, TypeId};
 use crate::value::{Operand, OperandKind};
@@ -27,6 +28,15 @@ use crate::value::{Operand, OperandKind};
 pub type ParseError = Error;
 
 /// Parses one textual IR module.
+pub fn lex_count(source: &str) -> core::result::Result<usize, ParseError> {
+    let mut lexer = Lexer::new(source);
+    let mut count = 0;
+    while lexer.next_token()?.is_some() {
+        count += 1;
+    }
+    Ok(count)
+}
+
 pub fn parse_module(source: &str) -> core::result::Result<Module, ParseError> {
     let mut parser = Parser::new(Lexer::new(source));
     parser.ensure(2);
@@ -44,6 +54,7 @@ pub fn parse_module(source: &str) -> core::result::Result<Module, ParseError> {
 enum TokenKind<'a> {
     Local(Cow<'a, str>),
     Global(Cow<'a, str>),
+    Comdat(Cow<'a, str>),
     Meta(Cow<'a, str>),
     AttrGroup(u32),
     Ident(Cow<'a, str>),
@@ -122,6 +133,11 @@ impl<'a> Lexer<'a> {
                     let name = self.read_sigil_name(start)?;
                     return Ok(Some(self.token(TokenKind::Meta(name), start)));
                 }
+                b'$' => {
+                    self.pos += 1;
+                    let name = self.read_sigil_name(start)?;
+                    return Ok(Some(self.token(TokenKind::Comdat(name), start)));
+                }
                 b'#' => {
                     self.pos += 1;
                     let digits = self.read_while(|b| b.is_ascii_digit());
@@ -155,7 +171,7 @@ impl<'a> Lexer<'a> {
                     return Ok(Some(self.read_number(start)?));
                 }
                 b'0'..=b'9' => return Ok(Some(self.read_number(start)?)),
-                b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' | b'.' | b'-' => {
+                b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'.' | b'-' => {
                     let ident = Cow::Borrowed(self.read_while(is_ident_char));
                     return Ok(Some(self.token(TokenKind::Ident(ident), start)));
                 }
@@ -530,6 +546,7 @@ fn token_text(kind: &TokenKind<'_>) -> String {
     match kind {
         TokenKind::Local(name) => format!("%{name}"),
         TokenKind::Global(name) => format!("@{name}"),
+        TokenKind::Comdat(name) => format!("${name}"),
         TokenKind::Meta(name) => format!("!{name}"),
         TokenKind::AttrGroup(value) => format!("#{value}"),
         TokenKind::Ident(text) => text.to_string(),
@@ -738,6 +755,7 @@ impl<'a> Parser<'a> {
                 },
                 TokenKind::Local(_) => self.parse_type_definition()?,
                 TokenKind::Global(_) => self.parse_global()?,
+                TokenKind::Comdat(_) => self.parse_comdat()?,
                 TokenKind::Meta(_) | TokenKind::Punct('!') => self.skip_line(),
                 TokenKind::Eol => self.advance(),
                 other => {
@@ -745,6 +763,33 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+    }
+
+    fn parse_comdat(&mut self) -> Result<()> {
+        let (name, span) = self.expect_comdat()?;
+        self.expect_punct('=')?;
+        self.expect_ident_is("comdat")?;
+        let selection = match self.expect_ident()?.as_str() {
+            "any" => ComdatSelection::Any,
+            "exactmatch" => ComdatSelection::ExactMatch,
+            "largest" => ComdatSelection::Largest,
+            "nodeduplicate" => ComdatSelection::NoDeduplicate,
+            "samesize" => ComdatSelection::SameSize,
+            other => {
+                return Err(Error::parse_at(
+                    format!("unknown comdat selection kind `{other}`"),
+                    span,
+                ));
+            }
+        };
+        let symbol = self.module.intern(&name);
+        if self.module.add_comdat(symbol, selection).is_none() {
+            return Err(Error::parse_at(
+                format!("redefinition of comdat `${name}`"),
+                span,
+            ));
+        }
+        self.expect_eol()
     }
 
     fn parse_type_definition(&mut self) -> Result<()> {
@@ -827,6 +872,7 @@ impl<'a> Parser<'a> {
         let mut is_const = false;
         let mut kind = GlobalKind::Variable;
         let mut saw_kind = false;
+        let mut comdat = None;
         loop {
             let text = match self.peek_kind() {
                 TokenKind::Ident(text) => text.clone(),
@@ -950,9 +996,15 @@ impl<'a> Parser<'a> {
                 "align" => align = Some(self.expect_int()? as u64),
                 "section" => section = Some(self.expect_string()?),
                 "comdat" => {
+                    if kind.is_alias() {
+                        return Err(self.error("alias and ifunc may not be in a comdat"));
+                    }
                     if self.eat_punct('(') {
-                        let _ = self.expect_global()?;
+                        let (name, _) = self.expect_comdat()?;
                         self.expect_punct(')')?;
+                        comdat = Some(self.module.intern(&name));
+                    } else {
+                        comdat = Some(symbol);
                     }
                 }
                 "!dbg" | "!annotation" | "!associated" => {
@@ -982,6 +1034,7 @@ impl<'a> Parser<'a> {
             dso_local,
             align,
             section,
+            comdat,
         };
         let id = self.module.global_or_insert(symbol);
         self.module.define_global(id, global);
@@ -1207,13 +1260,14 @@ impl<'a> Parser<'a> {
                                 self.advance();
                             }
                             "comdat" => {
-                                let mut text = String::from("comdat");
+                                self.advance();
                                 if self.eat_punct('(') {
-                                    let (name, _, _) = self.expect_global()?;
+                                    let (name, _) = self.expect_comdat()?;
                                     self.expect_punct(')')?;
-                                    text.push_str(&format!("(@{name})"));
+                                    function.comdat = Some(self.module.intern(&name));
+                                } else {
+                                    function.comdat = Some(function.name);
                                 }
-                                attrs.push(Attribute(text));
                             }
                             other => {
                                 return Err(
@@ -2277,15 +2331,17 @@ impl<'a> Parser<'a> {
                 });
                 Ok((
                     InstKind::CmpXchg {
-                        ptr,
-                        cmp,
-                        new,
-                        align,
-                        volatile,
-                        success,
-                        failure,
-                        syncscope,
-                        weak,
+                        data: Box::new(CmpXchgData {
+                            ptr,
+                            cmp,
+                            new,
+                            align,
+                            volatile,
+                            success,
+                            failure,
+                            syncscope,
+                            weak,
+                        }),
                     },
                     Some(result_ty),
                 ))
@@ -2479,9 +2535,11 @@ impl<'a> Parser<'a> {
                 }
                 Ok((
                     InstKind::InsertValue {
-                        aggregate,
-                        value,
-                        indices,
+                        data: Box::new(InsertValueData {
+                            aggregate,
+                            value,
+                            indices,
+                        }),
                     },
                     Some(aggregate_ty),
                 ))
@@ -2781,14 +2839,16 @@ impl<'a> Parser<'a> {
         Ok((
             InstKind::Call {
                 tail,
-                ret_ty: call.ret_ty,
-                fn_ty: call.fn_ty,
-                callee: call.callee,
-                args: call.args,
-                arg_attrs: call.arg_attrs,
-                fastmath: call.fastmath,
-                ret_attrs: call.ret_attrs.into(),
-                attrs: call.attrs.into(),
+                data: Box::new(CallData {
+                    ret_ty: call.ret_ty,
+                    fn_ty: call.fn_ty,
+                    callee: call.callee,
+                    args: call.args,
+                    arg_attrs: call.arg_attrs,
+                    fastmath: call.fastmath,
+                    ret_attrs: call.ret_attrs.into(),
+                    attrs: call.attrs.into(),
+                }),
             },
             result_ty,
         ))
@@ -2818,14 +2878,16 @@ impl<'a> Parser<'a> {
         };
         Ok((
             InstKind::CallBr {
-                ret_ty: call.ret_ty,
-                fn_ty: call.fn_ty,
-                callee: call.callee,
-                args: call.args,
-                arg_attrs: call.arg_attrs,
-                fastmath: call.fastmath,
-                ret_attrs: call.ret_attrs.into(),
-                attrs: call.attrs.into(),
+                data: Box::new(CallData {
+                    ret_ty: call.ret_ty,
+                    fn_ty: call.fn_ty,
+                    callee: call.callee,
+                    args: call.args,
+                    arg_attrs: call.arg_attrs,
+                    fastmath: call.fastmath,
+                    ret_attrs: call.ret_attrs.into(),
+                    attrs: call.attrs.into(),
+                }),
                 default_dest,
                 indirect_dests,
             },
@@ -2848,14 +2910,16 @@ impl<'a> Parser<'a> {
         };
         Ok((
             InstKind::Invoke {
-                ret_ty: call.ret_ty,
-                fn_ty: call.fn_ty,
-                callee: call.callee,
-                args: call.args,
-                arg_attrs: call.arg_attrs,
-                fastmath: call.fastmath,
-                ret_attrs: call.ret_attrs.into(),
-                attrs: call.attrs.into(),
+                data: Box::new(CallData {
+                    ret_ty: call.ret_ty,
+                    fn_ty: call.fn_ty,
+                    callee: call.callee,
+                    args: call.args,
+                    arg_attrs: call.arg_attrs,
+                    fastmath: call.fastmath,
+                    ret_attrs: call.ret_attrs.into(),
+                    attrs: call.attrs.into(),
+                }),
                 normal_dest,
                 unwind_dest,
             },
@@ -3328,6 +3392,17 @@ impl<'a> Parser<'a> {
             TokenKind::Global(name) => Ok((name, token.span, token.quoted)),
             other => Err(Error::parse_at(
                 format!("expected a global name, found {other:?}"),
+                token.span,
+            )),
+        }
+    }
+
+    fn expect_comdat(&mut self) -> Result<(Cow<'a, str>, Span)> {
+        let token = self.take();
+        match token.kind {
+            TokenKind::Comdat(name) => Ok((name, token.span)),
+            other => Err(Error::parse_at(
+                format!("expected a comdat name, found {other:?}"),
                 token.span,
             )),
         }

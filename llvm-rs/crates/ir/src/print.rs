@@ -6,12 +6,13 @@ use std::sync::Arc;
 use crate::constant::{ConstExpr, ConstId, ConstKind, Constant};
 use crate::function::{BlockId, FuncId, Function};
 use crate::inst::{
-    Attribute, FastMath, InstKind, Instruction, IntFlags, LandingPadClause, TailKind,
+    Attribute, CallData, CmpXchgData, FastMath, InsertValueData, InstKind, Instruction, IntFlags,
+    LandingPadClause, TailKind,
 };
 use crate::linkage::{Linkage, Visibility};
 use crate::module::{Global, GlobalId, GlobalKind, Module};
 use crate::names::{quote_name, write_name, write_quoted_bytes};
-use crate::ty::{FloatKind, Type, TypeId};
+use crate::ty::{FloatKind, Type, TypeId, write_type};
 use crate::value::{Operand, OperandKind};
 
 /// Prints a module in canonical textual form.
@@ -70,6 +71,19 @@ pub fn print_module(module: &Module) -> String {
         out.push('\n');
     }
 
+    for comdat_id in module.used_comdats() {
+        let Some(comdat) = module.comdat_at(comdat_id) else {
+            continue;
+        };
+        let _ = writeln!(
+            out,
+            "${} = comdat {}",
+            quote_name(module.name(comdat.name)),
+            comdat.selection.as_str()
+        );
+        out.push('\n');
+    }
+
     let globals = module.ordered_globals();
     for id in &globals {
         print_global(module, *id, &module.globals[*id], &mut out);
@@ -118,7 +132,7 @@ fn struct_body(module: &Module, fields: &[TypeId], packed: bool) -> String {
         if index > 0 {
             out.push_str(", ");
         }
-        let _ = write!(out, "{}", module.display_type(*field));
+        write_type(&mut out, &module.types, *field);
     }
     out.push_str(if packed { " }>" } else { " }" });
     out
@@ -137,7 +151,7 @@ fn write_declared_name(out: &mut String, name: &str) {
 fn write_global_name(out: &mut String, module: &Module, id: GlobalId) {
     if module.is_unnamed_global(id) {
         if let Some(slot) = module.unnamed_global_slot(id) {
-            let _ = write!(out, "{slot}");
+            write_i128(out, i128::from(slot));
         } else {
             out.push_str(module.name(module.globals[id].name));
         }
@@ -149,7 +163,7 @@ fn write_global_name(out: &mut String, module: &Module, id: GlobalId) {
 fn write_function_name(out: &mut String, module: &Module, id: FuncId) {
     if module.is_unnamed_function(id) {
         if let Some(slot) = module.unnamed_function_slot(id) {
-            let _ = write!(out, "{slot}");
+            write_i128(out, i128::from(slot));
         } else {
             out.push_str(module.name(module.functions[id].name));
         }
@@ -163,16 +177,19 @@ fn print_global(module: &Module, id: GlobalId, global: &Global, out: &mut String
     write_global_name(out, module, id);
     out.push_str(" = ");
     if global.linkage != Linkage::External {
-        let _ = write!(out, "{} ", global.linkage.as_str());
+        out.push_str(global.linkage.as_str());
+        out.push(' ');
     }
     if global.visibility != Visibility::Default {
-        let _ = write!(out, "{} ", global.visibility.as_str());
+        out.push_str(global.visibility.as_str());
+        out.push(' ');
     }
     if global.dso_local && !global.visibility.implies_dso_local() {
         out.push_str("dso_local ");
     }
     if global.tls_model.is_thread_local() {
-        let _ = write!(out, "{} ", global.tls_model.as_str());
+        out.push_str(global.tls_model.as_str());
+        out.push(' ');
     }
     if global.local_unnamed_addr {
         out.push_str("local_unnamed_addr ");
@@ -185,12 +202,13 @@ fn print_global(module: &Module, id: GlobalId, global: &Global, out: &mut String
         } else {
             "alias "
         });
-        let _ = write!(out, "{}", module.display_type(global.ty));
+        write_type(out, &module.types, global.ty);
         if let Some(init) = global.init {
             let aliasee = module.constant(init);
             out.push_str(", ");
             if !matches!(aliasee.kind, ConstKind::Expr(_)) {
-                let _ = write!(out, "{} ", module.display_type(aliasee.ty));
+                write_type(out, &module.types, aliasee.ty);
+                out.push(' ');
             }
             write_constant(module, init, out);
         }
@@ -205,17 +223,26 @@ fn print_global(module: &Module, id: GlobalId, global: &Global, out: &mut String
     } else {
         "global "
     });
-    let _ = write!(out, "{}", module.display_type(global.ty));
+    write_type(out, &module.types, global.ty);
     if let Some(init) = global.init {
         out.push(' ');
         write_constant(module, init, out);
     }
-    if let Some(align) = global.align {
-        let _ = write!(out, ", align {align}");
-    }
     if let Some(section) = &global.section {
         out.push_str(", section ");
         write_quoted_bytes(out, section.as_bytes());
+    }
+    if let Some(comdat) = global.comdat {
+        out.push_str(", comdat");
+        if module.name(comdat) != module.name(global.name) {
+            out.push_str("($");
+            out.push_str(&quote_name(module.name(comdat)));
+            out.push(')');
+        }
+    }
+    if let Some(align) = global.align {
+        out.push_str(", align ");
+        write_i128(out, i128::from(align));
     }
     out.push('\n');
 }
@@ -230,27 +257,32 @@ fn print_function(module: &Module, id: FuncId, function: &Function, out: &mut St
         "define "
     });
     if function.linkage != Linkage::External {
-        let _ = write!(out, "{} ", function.linkage.as_str());
+        out.push_str(function.linkage.as_str());
+        out.push(' ');
     }
     if function.visibility != Visibility::Default {
-        let _ = write!(out, "{} ", function.visibility.as_str());
+        out.push_str(function.visibility.as_str());
+        out.push(' ');
     }
     if function.dso_local && !function.visibility.implies_dso_local() {
         out.push_str("dso_local ");
     }
     for attr in function.ret_attrs.iter() {
-        let _ = write!(out, "{attr} ");
+        out.push_str(&attr.0);
+        out.push(' ');
     }
-    let _ = write!(out, "{} @", module.display_type(ret));
+    write_type(out, &module.types, ret);
+    out.push_str(" @");
     write_function_name(out, module, id);
     out.push('(');
     for (index, param) in function.params.iter().enumerate() {
         if index > 0 {
             out.push_str(", ");
         }
-        let _ = write!(out, "{}", module.display_type(param.ty));
+        write_type(out, &module.types, param.ty);
         for attr in param.attrs.iter() {
-            let _ = write!(out, " {attr}");
+            out.push(' ');
+            out.push_str(&attr.0);
         }
         if let Some(name) = param.name {
             out.push_str(" %");
@@ -269,11 +301,21 @@ fn print_function(module: &Module, id: FuncId, function: &Function, out: &mut St
     } else if function.unnamed_addr {
         out.push_str(" unnamed_addr");
     }
+    if let Some(comdat) = function.comdat {
+        out.push_str(" comdat");
+        if module.name(comdat) != module.name(function.name) {
+            out.push_str("($");
+            out.push_str(&quote_name(module.name(comdat)));
+            out.push(')');
+        }
+    }
     if let Some(align) = function.align {
-        let _ = write!(out, " align {align}");
+        out.push_str(" align ");
+        write_i128(out, i128::from(align));
     }
     for attr in function.attrs.iter() {
-        let _ = write!(out, " {attr}");
+        out.push(' ');
+        out.push_str(&attr.0);
     }
     if let Some(personality) = function.personality {
         out.push_str(" personality ");
@@ -322,7 +364,7 @@ fn write_instruction(
             lhs,
             rhs,
         } => {
-            let _ = write!(out, "{}", op.as_str());
+            out.push_str(op.as_str());
             write_int_flags(*flags, out);
             write_fastmath(*fastmath, out);
             out.push(' ');
@@ -337,7 +379,9 @@ fn write_instruction(
             write_operand(module, function, *value, out);
         }
         InstKind::ICmp { pred, lhs, rhs } => {
-            let _ = write!(out, "icmp {} ", pred.as_str());
+            out.push_str("icmp ");
+            out.push_str(pred.as_str());
+            out.push(' ');
             write_operand(module, function, *lhs, out);
             out.push_str(", ");
             write_value(module, function, *rhs, out);
@@ -350,7 +394,9 @@ fn write_instruction(
         } => {
             out.push_str("fcmp");
             write_fastmath(*flags, out);
-            let _ = write!(out, " {} ", pred.as_str());
+            out.push(' ');
+            out.push_str(pred.as_str());
+            out.push(' ');
             write_operand(module, function, *lhs, out);
             out.push_str(", ");
             write_value(module, function, *rhs, out);
@@ -360,13 +406,15 @@ fn write_instruction(
             count,
             align,
         } => {
-            let _ = write!(out, "alloca {}", module.display_type(*elem_ty));
+            out.push_str("alloca ");
+            write_type(out, &module.types, *elem_ty);
             if let Some(count) = count {
                 out.push_str(", ");
                 write_operand(module, function, *count, out);
             }
             if let Some(align) = align {
-                let _ = write!(out, ", align {align}");
+                out.push_str(", align ");
+                write_i128(out, i128::from(*align));
             }
         }
         InstKind::Load {
@@ -384,7 +432,8 @@ fn write_instruction(
             if *volatile {
                 out.push_str("volatile ");
             }
-            let _ = write!(out, "{}, ", module.display_type(*ty));
+            write_type(out, &module.types, *ty);
+            out.push_str(", ");
             write_operand(module, function, *ptr, out);
             if ordering.is_atomic() {
                 out.push(' ');
@@ -394,7 +443,8 @@ fn write_instruction(
                 out.push_str(ordering.as_str());
             }
             if let Some(align) = align {
-                let _ = write!(out, ", align {align}");
+                out.push_str(", align ");
+                write_i128(out, i128::from(*align));
             }
         }
         InstKind::Store {
@@ -423,7 +473,8 @@ fn write_instruction(
                 out.push_str(ordering.as_str());
             }
             if let Some(align) = align {
-                let _ = write!(out, ", align {align}");
+                out.push_str(", align ");
+                write_i128(out, i128::from(*align));
             }
         }
         InstKind::AtomicRmw {
@@ -450,20 +501,22 @@ fn write_instruction(
             }
             out.push_str(ordering.as_str());
             if let Some(align) = align {
-                let _ = write!(out, ", align {align}");
+                out.push_str(", align ");
+                write_i128(out, i128::from(*align));
             }
         }
-        InstKind::CmpXchg {
-            ptr,
-            cmp,
-            new,
-            align,
-            volatile,
-            success,
-            failure,
-            syncscope,
-            weak,
-        } => {
+        InstKind::CmpXchg { data } => {
+            let CmpXchgData {
+                ptr,
+                cmp,
+                new,
+                align,
+                volatile,
+                success,
+                failure,
+                syncscope,
+                weak,
+            } = &**data;
             out.push_str("cmpxchg ");
             if *weak {
                 out.push_str("weak ");
@@ -484,7 +537,8 @@ fn write_instruction(
             out.push(' ');
             out.push_str(failure.as_str());
             if let Some(align) = align {
-                let _ = write!(out, ", align {align}");
+                out.push_str(", align ");
+                write_i128(out, i128::from(*align));
             }
         }
         InstKind::Gep {
@@ -497,39 +551,45 @@ fn write_instruction(
             if *inbounds {
                 out.push_str("inbounds ");
             }
-            let _ = write!(out, "{}, ", module.display_type(*source_ty));
+            write_type(out, &module.types, *source_ty);
+            out.push_str(", ");
             write_operand(module, function, *ptr, out);
             for index in indices {
                 out.push_str(", ");
                 write_operand(module, function, index.value, out);
             }
         }
-        InstKind::Call {
-            tail,
-            ret_ty,
-            fn_ty,
-            callee,
-            args,
-            arg_attrs,
-            fastmath,
-            ret_attrs,
-            attrs,
-        } => write_call(
-            module, function, *tail, "call", *ret_ty, *fn_ty, *callee, args, arg_attrs, *fastmath,
-            ret_attrs, attrs, out,
-        ),
+        InstKind::Call { tail, data } => {
+            let CallData {
+                ret_ty,
+                fn_ty,
+                callee,
+                args,
+                arg_attrs,
+                fastmath,
+                ret_attrs,
+                attrs,
+            } = &**data;
+            write_call(
+                module, function, *tail, "call", *ret_ty, *fn_ty, *callee, args, arg_attrs,
+                *fastmath, ret_attrs, attrs, out,
+            );
+        }
         InstKind::CallBr {
-            ret_ty,
-            fn_ty,
-            callee,
-            args,
-            arg_attrs,
-            fastmath,
-            ret_attrs,
-            attrs,
+            data,
             default_dest,
             indirect_dests,
         } => {
+            let CallData {
+                ret_ty,
+                fn_ty,
+                callee,
+                args,
+                arg_attrs,
+                fastmath,
+                ret_attrs,
+                attrs,
+            } = &**data;
             write_call(
                 module,
                 function,
@@ -570,17 +630,20 @@ fn write_instruction(
             out.push(']');
         }
         InstKind::Invoke {
-            ret_ty,
-            fn_ty,
-            callee,
-            args,
-            arg_attrs,
-            fastmath,
-            ret_attrs,
-            attrs,
+            data,
             normal_dest,
             unwind_dest,
         } => {
+            let CallData {
+                ret_ty,
+                fn_ty,
+                callee,
+                args,
+                arg_attrs,
+                fastmath,
+                ret_attrs,
+                attrs,
+            } = &**data;
             write_call(
                 module,
                 function,
@@ -618,7 +681,8 @@ fn write_instruction(
             cleanup,
             clauses,
         } => {
-            let _ = write!(out, "landingpad {}", module.display_type(*ty));
+            out.push_str("landingpad ");
+            write_type(out, &module.types, *ty);
             if *cleanup {
                 out.push_str(" cleanup");
             }
@@ -694,7 +758,8 @@ fn write_instruction(
         InstKind::Phi { incoming } => {
             out.push_str("phi ");
             if let Some((first, _)) = incoming.first() {
-                let _ = write!(out, "{} ", module.display_type(first.ty));
+                write_type(out, &module.types, first.ty);
+                out.push(' ');
             }
             for (index, (value, block)) in incoming.iter().enumerate() {
                 if index > 0 {
@@ -729,9 +794,11 @@ fn write_instruction(
             write_operand(module, function, *on_false, out);
         }
         InstKind::Cast { op, value, to } => {
-            let _ = write!(out, "{} ", op.as_str());
+            out.push_str(op.as_str());
+            out.push(' ');
             write_operand(module, function, *value, out);
-            let _ = write!(out, " to {}", module.display_type(*to));
+            out.push_str(" to ");
+            write_type(out, &module.types, *to);
         }
         InstKind::Ret { value } => {
             out.push_str("ret ");
@@ -800,7 +867,8 @@ fn write_instruction(
                     out.push(' ');
                 }
                 let constant = module.constant(*case);
-                let _ = write!(out, "{} ", module.display_type(constant.ty));
+                write_type(out, &module.types, constant.ty);
+                out.push(' ');
                 write_constant(module, *case, out);
                 let label = function
                     .blocks
@@ -820,20 +888,23 @@ fn write_instruction(
             out.push_str("extractvalue ");
             write_operand(module, function, *aggregate, out);
             for index in indices {
-                let _ = write!(out, ", {index}");
+                out.push_str(", ");
+                write_i128(out, i128::from(*index));
             }
         }
-        InstKind::InsertValue {
-            aggregate,
-            value,
-            indices,
-        } => {
+        InstKind::InsertValue { data } => {
+            let InsertValueData {
+                aggregate,
+                value,
+                indices,
+            } = &**data;
             out.push_str("insertvalue ");
             write_operand(module, function, *aggregate, out);
             out.push_str(", ");
             write_operand(module, function, *value, out);
             for index in indices {
-                let _ = write!(out, ", {index}");
+                out.push_str(", ");
+                write_i128(out, i128::from(*index));
             }
         }
         InstKind::ExtractElement { vector, index } => {
@@ -884,7 +955,7 @@ fn write_instruction(
             out.push_str("va_arg ");
             write_operand(module, function, *list, out);
             out.push_str(", ");
-            let _ = write!(out, "{}", module.display_type(*ty));
+            write_type(out, &module.types, *ty);
         }
         InstKind::IndirectBr {
             address,
@@ -933,33 +1004,39 @@ fn write_call(
     write_fastmath(fastmath, out);
     out.push(' ');
     for attr in attrs.iter().filter(|attr| is_calling_convention(attr)) {
-        let _ = write!(out, "{attr} ");
+        out.push_str(&attr.0);
+        out.push(' ');
     }
     for attr in ret_attrs {
-        let _ = write!(out, "{attr} ");
+        out.push_str(&attr.0);
+        out.push(' ');
     }
     let ty = match module.types.get(fn_ty) {
         Type::Function { varargs: true, .. } => fn_ty,
         _ => ret_ty,
     };
-    let _ = write!(out, "{} ", module.display_type(ty));
+    write_type(out, &module.types, ty);
+    out.push(' ');
     write_callee(module, function, callee, out);
     out.push('(');
     for (index, arg) in args.iter().enumerate() {
         if index > 0 {
             out.push_str(", ");
         }
-        let _ = write!(out, "{} ", module.display_type(arg.ty));
+        write_type(out, &module.types, arg.ty);
+        out.push(' ');
         if let Some(attrs) = arg_attrs.get(index) {
             for attr in attrs.iter() {
-                let _ = write!(out, "{attr} ");
+                out.push_str(&attr.0);
+                out.push(' ');
             }
         }
         write_value(module, function, *arg, out);
     }
     out.push(')');
     for attr in attrs.iter().filter(|attr| !is_calling_convention(attr)) {
-        let _ = write!(out, " {attr}");
+        out.push(' ');
+        out.push_str(&attr.0);
     }
 }
 
@@ -1032,7 +1109,8 @@ fn write_pad_args(module: &Module, function: &Function, args: &[Operand], out: &
 }
 
 fn write_operand(module: &Module, function: &Function, operand: Operand, out: &mut String) {
-    let _ = write!(out, "{} ", module.display_type(operand.ty));
+    write_type(out, &module.types, operand.ty);
+    out.push(' ');
     write_value(module, function, operand, out);
 }
 
@@ -1153,7 +1231,8 @@ fn write_constant(module: &Module, id: ConstId, out: &mut String) {
                     out.push_str(", ");
                 }
                 let elem_constant = module.constant(*elem);
-                let _ = write!(out, "{} ", module.display_type(elem_constant.ty));
+                write_type(out, &module.types, elem_constant.ty);
+                out.push(' ');
                 write_constant(module, *elem, out);
             }
             if padded && !elems.is_empty() {
@@ -1177,11 +1256,13 @@ fn write_const_expr(module: &Module, result_ty: TypeId, expr: &ConstExpr, out: &
                 out.push_str("inbounds ");
             }
             out.push('(');
-            let _ = write!(out, "{}, ", module.display_type(*source_ty));
+            write_type(out, &module.types, *source_ty);
+            out.push_str(", ");
             write_const_operand(module, *ptr, out);
             for index in indices {
                 out.push_str(", ");
-                let _ = write!(out, "{} ", module.display_type(index.ty));
+                write_type(out, &module.types, index.ty);
+                out.push(' ');
                 write_const_value(module, index.value, out);
             }
             out.push(')');
@@ -1190,13 +1271,16 @@ fn write_const_expr(module: &Module, result_ty: TypeId, expr: &ConstExpr, out: &
             out.push_str(op.as_str());
             out.push_str(" (");
             write_const_operand(module, *value, out);
-            let _ = write!(out, " to {})", module.display_type(result_ty));
+            out.push_str(" to ");
+            write_type(out, &module.types, result_ty);
+            out.push(')');
         }
     }
 }
 
 fn write_const_operand(module: &Module, operand: Operand, out: &mut String) {
-    let _ = write!(out, "{} ", module.display_type(operand.ty));
+    write_type(out, &module.types, operand.ty);
+    out.push(' ');
     write_const_value(module, operand, out);
 }
 

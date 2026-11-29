@@ -4,7 +4,9 @@ use llvm_rust_support::Error;
 
 use crate::constant::{ConstExpr, ConstKind};
 use crate::function::{Function, LocalId};
-use crate::inst::{InstKind, Instruction, LandingPadClause};
+use crate::inst::{
+    CallData, CmpXchgData, InsertValueData, InstKind, Instruction, LandingPadClause,
+};
 use crate::linkage::Linkage;
 use crate::module::{Global, GlobalKind, Module};
 use crate::ty::Type;
@@ -61,7 +63,22 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
             )));
             continue;
         }
+        if let Some(comdat) = global.comdat {
+            if module.comdat_named(comdat).is_none() {
+                errors.push(Error::verify(format!(
+                    "global @{} uses undefined comdat `${}`",
+                    module.name(global.name),
+                    module.name(comdat)
+                )));
+            }
+        }
         if global.kind.is_alias() {
+            if global.comdat.is_some() {
+                errors.push(Error::verify(format!(
+                    "alias @{} may not be in a comdat",
+                    module.name(global.name)
+                )));
+            }
             let valid_linkage = if global.kind == GlobalKind::IFunc {
                 matches!(
                     global.linkage,
@@ -134,7 +151,19 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
                         module.name(global.name)
                     )));
                 }
+                if global.comdat.is_some() {
+                    errors.push(Error::verify(format!(
+                        "declaration @{} may not be in a comdat",
+                        module.name(global.name)
+                    )));
+                }
             }
+        }
+        if global.linkage == Linkage::Common && global.comdat.is_some() {
+            errors.push(Error::verify(format!(
+                "'common' global @{} may not be in a comdat",
+                module.name(global.name)
+            )));
         }
     }
 
@@ -171,7 +200,22 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
                 }
             }
         }
+        if let Some(comdat) = function.comdat {
+            if module.comdat_named(comdat).is_none() {
+                errors.push(Error::verify(format!(
+                    "function @{} uses undefined comdat `${}`",
+                    module.name(function.name),
+                    module.name(comdat)
+                )));
+            }
+        }
         if function.is_declaration {
+            if function.comdat.is_some() {
+                errors.push(Error::verify(format!(
+                    "declaration @{} may not be in a comdat",
+                    module.name(function.name)
+                )));
+            }
             continue;
         }
         if function.entry.is_none() {
@@ -366,15 +410,16 @@ fn verify_instruction(
                 None => errors.push(Error::verify("atomicrmw requires a result")),
             }
         }
-        InstKind::CmpXchg {
-            ptr,
-            cmp,
-            new,
-            align,
-            success,
-            failure,
-            ..
-        } => {
+        InstKind::CmpXchg { data } => {
+            let CmpXchgData {
+                ptr,
+                cmp,
+                new,
+                align,
+                success,
+                failure,
+                ..
+            } = &**data;
             check_operand(module, function, *ptr, errors, "cmpxchg pointer");
             check_operand(module, function, *cmp, errors, "cmpxchg compare value");
             check_operand(module, function, *new, errors, "cmpxchg new value");
@@ -417,7 +462,8 @@ fn verify_instruction(
                 check_operand(module, function, index.value, errors, "getelementptr index");
             }
         }
-        InstKind::Call { callee, args, .. } => {
+        InstKind::Call { data, .. } => {
+            let CallData { callee, args, .. } = &**data;
             check_operand(module, function, *callee, errors, "call callee");
             for arg in args {
                 check_operand(module, function, *arg, errors, "call argument");
@@ -438,12 +484,11 @@ fn verify_instruction(
             }
         }
         InstKind::CallBr {
-            callee,
-            args,
+            data,
             default_dest,
             indirect_dests,
-            ..
         } => {
+            let CallData { callee, args, .. } = &**data;
             check_operand(module, function, *callee, errors, "callbr callee");
             for arg in args {
                 check_operand(module, function, *arg, errors, "callbr argument");
@@ -511,12 +556,11 @@ fn verify_instruction(
             }
         }
         InstKind::Invoke {
-            callee,
-            args,
+            data,
             normal_dest,
             unwind_dest,
-            ..
         } => {
+            let CallData { callee, args, .. } = &**data;
             check_operand(module, function, *callee, errors, "invoke callee");
             for arg in args {
                 check_operand(module, function, *arg, errors, "invoke argument");
@@ -732,11 +776,12 @@ fn verify_instruction(
                 )),
             }
         }
-        InstKind::InsertValue {
-            aggregate,
-            value,
-            indices,
-        } => {
+        InstKind::InsertValue { data } => {
+            let InsertValueData {
+                aggregate,
+                value,
+                indices,
+            } = &**data;
             check_operand(
                 module,
                 function,

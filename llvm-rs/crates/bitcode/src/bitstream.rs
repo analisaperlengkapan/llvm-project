@@ -209,6 +209,29 @@ impl<'a> BitReader<'a> {
         self.bit >= self.bytes.len() * 8
     }
 
+    pub fn position(&self) -> usize {
+        self.bit
+    }
+
+    pub fn seek(&mut self, bit: usize) -> Result<()> {
+        if bit > self.bytes.len() * 8 {
+            return Err(Error::bitcode("unexpected end of bitstream"));
+        }
+        self.bit = bit;
+        Ok(())
+    }
+
+    pub fn skip_words(&mut self, words: u32) -> Result<()> {
+        let bits = (words as usize)
+            .checked_mul(32)
+            .ok_or_else(|| Error::bitcode("bitcode block is too large"))?;
+        let end = self
+            .bit
+            .checked_add(bits)
+            .ok_or_else(|| Error::bitcode("bitcode block is too large"))?;
+        self.seek(end)
+    }
+
     pub fn read_bits(&mut self, bits: u32) -> Result<u64> {
         if bits > 32 {
             return Err(Error::bitcode("invalid bit width"));
@@ -442,6 +465,203 @@ pub struct Bitstream {
     pub blocks: Vec<Block>,
 }
 
+const MODULE_BLOCK_ID: u32 = 8;
+const STRTAB_BLOCK_ID: u32 = 23;
+const STRTAB_BLOB_CODE: u64 = 1;
+const MODULE_TRIPLE_CODE: u64 = 2;
+
+/// Streaming access to a module block.
+///
+/// The bitcode reader needs the string table and target triple before it can
+/// decode the module, but both appear outside the module block in stream
+/// order. `open` scans the top-level blocks once, keeps only the small
+/// prelude, and records the module position. `for_each_item` then replays the
+/// module block one item at a time so the full block tree never has to stay
+/// resident.
+pub struct ModuleStream<'a> {
+    reader: BitReader<'a>,
+    blockinfo: FastHashMap<u32, Arc<Vec<Abbrev>>>,
+    module_start: usize,
+    module_abbrevs: Vec<Abbrev>,
+    strtab: Vec<u8>,
+    target_triple: Option<Vec<u8>>,
+}
+
+impl<'a> ModuleStream<'a> {
+    pub fn open(bytes: &'a [u8]) -> Result<Self> {
+        let mut reader = BitReader::new(bytes)?;
+        let mut blockinfo = FastHashMap::default();
+        let mut module_start = None;
+        let mut module_abbrevs = Vec::new();
+        let mut strtab_start = None;
+        let mut target_triple = None;
+        while !reader.at_end() {
+            let start = reader.position();
+            let abbrev = reader.read_bits(2)?;
+            match abbrev {
+                1 => {
+                    let header = read_block_header(&mut reader)?;
+                    match header.id {
+                        MODULE_BLOCK_ID if module_start.is_none() => {
+                            module_start = Some(start);
+                            module_abbrevs = scan_module_prelude(
+                                &mut reader,
+                                &mut blockinfo,
+                                &header,
+                                &mut target_triple,
+                            )?;
+                        }
+                        STRTAB_BLOCK_ID => {
+                            if strtab_start.is_none() {
+                                strtab_start = Some(start);
+                            }
+                            skip_block(&mut reader, header.size)?;
+                        }
+                        _ => skip_block(&mut reader, header.size)?,
+                    }
+                }
+                0 => reader.align32(),
+                3 => {
+                    let _ = read_unabbreviated(&mut reader)?;
+                }
+                _ => return Err(Error::bitcode("unexpected top-level bitstream record")),
+            }
+        }
+        let module_start =
+            module_start.ok_or_else(|| Error::bitcode("bitcode has no module block"))?;
+        let mut strtab = Vec::new();
+        if let Some(start) = strtab_start {
+            reader.seek(start)?;
+            if reader.read_bits(2)? != 1 {
+                return Err(Error::bitcode("invalid string table block"));
+            }
+            let header = read_block_header(&mut reader)?;
+            let block = parse_block_body(&mut reader, &mut blockinfo, header)?;
+            if let Some(record) = block
+                .records()
+                .find(|record| record.code == STRTAB_BLOB_CODE)
+            {
+                if let Some(blob) = &record.blob {
+                    strtab = blob.clone();
+                }
+            }
+        }
+        Ok(Self {
+            reader,
+            blockinfo,
+            module_start,
+            module_abbrevs,
+            strtab,
+            target_triple,
+        })
+    }
+
+    pub fn strtab(&self) -> &[u8] {
+        &self.strtab
+    }
+
+    pub fn target_triple(&self) -> Option<&[u8]> {
+        self.target_triple.as_deref()
+    }
+
+    pub fn for_each_item(&mut self, visit: &mut dyn FnMut(Item) -> Result<()>) -> Result<()> {
+        self.reader.seek(self.module_start)?;
+        if self.reader.read_bits(2)? != 1 {
+            return Err(Error::bitcode("invalid module block"));
+        }
+        let header = read_block_header(&mut self.reader)?;
+        if header.id != MODULE_BLOCK_ID {
+            return Err(Error::bitcode("bitcode has no module block"));
+        }
+        let abbrevs = self.module_abbrevs.clone();
+        loop {
+            let abbrev = self.reader.read_bits(header.code_len)?;
+            match abbrev {
+                0 => {
+                    self.reader.align32();
+                    break;
+                }
+                1 => {
+                    let child = read_block_header(&mut self.reader)?;
+                    if child.id == 0 {
+                        // The prelude scan already applied BLOCKINFO. Parsing
+                        // it twice would duplicate every abbreviation.
+                        skip_block(&mut self.reader, child.size)?;
+                    } else {
+                        let block = parse_block_body(&mut self.reader, &mut self.blockinfo, child)?;
+                        visit(Item::Block(block))?;
+                    }
+                }
+                2 => {
+                    let _ = read_abbrev(&mut self.reader)?;
+                }
+                3 => visit(Item::Record(read_unabbreviated(&mut self.reader)?))?,
+                other => {
+                    let index = (other as usize)
+                        .checked_sub(FIRST_APPLICATION_ABBREV as usize)
+                        .ok_or_else(|| Error::bitcode("invalid abbreviation id"))?;
+                    let abbrev = abbrevs
+                        .get(index)
+                        .ok_or_else(|| Error::bitcode("unknown abbreviation"))?;
+                    visit(Item::Record(read_abbreviated(&mut self.reader, abbrev)?))?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn scan_module_prelude(
+    reader: &mut BitReader<'_>,
+    blockinfo: &mut FastHashMap<u32, Arc<Vec<Abbrev>>>,
+    header: &BlockHeader,
+    target_triple: &mut Option<Vec<u8>>,
+) -> Result<Vec<Abbrev>> {
+    let mut abbrevs = blockinfo.get(&header.id).cloned().unwrap_or_default();
+    loop {
+        let abbrev = reader.read_bits(header.code_len)?;
+        match abbrev {
+            0 => {
+                reader.align32();
+                break;
+            }
+            1 => {
+                let child = read_block_header(reader)?;
+                if child.id == 0 {
+                    let _ = parse_block_body(reader, blockinfo, child)?;
+                } else {
+                    skip_block(reader, child.size)?;
+                }
+            }
+            2 => {
+                let abbrev = read_abbrev(reader)?;
+                Arc::make_mut(&mut abbrevs).push(abbrev);
+            }
+            3 => {
+                let record = read_unabbreviated(reader)?;
+                capture_triple(&record, target_triple);
+            }
+            other => {
+                let index = (other as usize)
+                    .checked_sub(FIRST_APPLICATION_ABBREV as usize)
+                    .ok_or_else(|| Error::bitcode("invalid abbreviation id"))?;
+                let abbrev = abbrevs
+                    .get(index)
+                    .ok_or_else(|| Error::bitcode("unknown abbreviation"))?;
+                let record = read_abbreviated(reader, abbrev)?;
+                capture_triple(&record, target_triple);
+            }
+        }
+    }
+    Ok(Arc::try_unwrap(abbrevs).unwrap_or_else(|abbrevs| (*abbrevs).clone()))
+}
+
+fn capture_triple(record: &Record, target_triple: &mut Option<Vec<u8>>) {
+    if record.code == MODULE_TRIPLE_CODE && target_triple.is_none() {
+        *target_triple = Some(record.operands.iter().map(|byte| *byte as u8).collect());
+    }
+}
+
 impl Bitstream {
     pub fn parse(bytes: &[u8]) -> Result<Self> {
         let mut reader = BitReader::new(bytes)?;
@@ -451,7 +671,7 @@ impl Bitstream {
             let abbrev = reader.read_bits(2)?;
             match abbrev {
                 1 => {
-                    let block = parse_block(&mut reader, &mut blockinfo, false)?;
+                    let block = parse_block(&mut reader, &mut blockinfo)?;
                     blocks.push(block);
                 }
                 0 => reader.align32(),
@@ -465,16 +685,41 @@ impl Bitstream {
     }
 }
 
-fn parse_block(
-    reader: &mut BitReader<'_>,
-    blockinfo: &mut FastHashMap<u32, Arc<Vec<Abbrev>>>,
-    _is_blockinfo: bool,
-) -> Result<Block> {
+struct BlockHeader {
+    id: u32,
+    code_len: u32,
+    size: u32,
+}
+
+fn read_block_header(reader: &mut BitReader<'_>) -> Result<BlockHeader> {
     let id = reader.read_vbr(BLOCK_ID_WIDTH)? as u32;
-    let is_blockinfo = id == 0;
     let code_len = reader.read_vbr(CODE_LEN_WIDTH)? as u32;
     reader.align32();
     let size = reader.read_u32()?;
+    Ok(BlockHeader { id, code_len, size })
+}
+
+fn skip_block(reader: &mut BitReader<'_>, size: u32) -> Result<()> {
+    reader.skip_words(size)
+}
+
+fn parse_block(
+    reader: &mut BitReader<'_>,
+    blockinfo: &mut FastHashMap<u32, Arc<Vec<Abbrev>>>,
+) -> Result<Block> {
+    let header = read_block_header(reader)?;
+    parse_block_body(reader, blockinfo, header)
+}
+
+fn parse_block_body(
+    reader: &mut BitReader<'_>,
+    blockinfo: &mut FastHashMap<u32, Arc<Vec<Abbrev>>>,
+    header: BlockHeader,
+) -> Result<Block> {
+    let id = header.id;
+    let is_blockinfo = id == 0;
+    let code_len = header.code_len;
+    let size = header.size;
     let mut abbrevs = if is_blockinfo {
         Arc::new(Vec::new())
     } else {
@@ -490,7 +735,7 @@ fn parse_block(
                 break;
             }
             1 => {
-                let child = parse_block(reader, blockinfo, false)?;
+                let child = parse_block(reader, blockinfo)?;
                 items.push(Item::Block(child));
             }
             2 => {

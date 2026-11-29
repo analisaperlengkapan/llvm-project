@@ -56,6 +56,7 @@ fn run() -> Result<()> {
         }
         return Err(Error::verify("module failed verification"));
     }
+    drop(source);
     let bytes = write_bitcode_with_options(
         &mut module,
         WriteOptions {

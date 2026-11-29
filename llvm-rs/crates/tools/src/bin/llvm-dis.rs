@@ -53,6 +53,7 @@ fn run() -> Result<()> {
             llvm19_compat: llvm19,
         },
     )?;
+    drop(bytes);
     let text = print_module(&module);
     match output.as_deref() {
         Some("-") | None => io::stdout().write_all(text.as_bytes())?,

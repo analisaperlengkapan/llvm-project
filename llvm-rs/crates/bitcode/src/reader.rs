@@ -5,10 +5,11 @@ use std::sync::Arc;
 
 use llvm_rust_ir::ty::INVALID_TYPE;
 use llvm_rust_ir::{
-    AtomicOrdering, AtomicRmwOp, Attribute, BinOp, BlockId, CastOp, ConstExpr, ConstId, ConstKind,
-    Constant, FastMath, FcmpPred, FuncId, Function, GepIndex, Global, GlobalId, GlobalKind,
-    IcmpPred, InstId, InstKind, IntFlags, LandingPadClause, Linkage, Module, Operand, OperandKind,
-    SyncScope, TailKind, ThreadLocal, Type, TypeId, Visibility,
+    AtomicOrdering, AtomicRmwOp, Attribute, BinOp, BlockId, CallData, CastOp, CmpXchgData,
+    ComdatSelection, ConstExpr, ConstId, ConstKind, Constant, FastMath, FcmpPred, FuncId, Function,
+    GepIndex, Global, GlobalId, GlobalKind, IcmpPred, InsertValueData, InstId, InstKind, IntFlags,
+    LandingPadClause, Linkage, Module, Operand, OperandKind, SyncScope, TailKind, ThreadLocal,
+    Type, TypeId, Visibility,
 };
 use llvm_rust_support::{Error, FastHashMap, Result, Symbol};
 
@@ -16,8 +17,9 @@ use crate::attrs::{
     PARAMATTR_CODE_ENTRY, PARAMATTR_GRP_CODE_ENTRY, decode_attribute_group, deduplicate_attributes,
     merge_attributes,
 };
-use crate::bitstream::{Bitstream, Block, Item, Record};
+use crate::bitstream::{Block, Item, ModuleStream, Record};
 
+#[cfg(test)]
 const MODULE_BLOCK: u32 = 8;
 const PARAMATTR_BLOCK: u32 = 9;
 const PARAMATTR_GROUP_BLOCK: u32 = 10;
@@ -25,12 +27,12 @@ const CONSTANTS_BLOCK: u32 = 11;
 const FUNCTION_BLOCK: u32 = 12;
 const VALUE_SYMTAB_BLOCK: u32 = 14;
 const TYPE_BLOCK: u32 = 17;
-const STRTAB_BLOCK: u32 = 23;
 
 const MODULE_VERSION: u64 = 1;
 const MODULE_TRIPLE: u64 = 2;
 const MODULE_DATALAYOUT: u64 = 3;
 const MODULE_SECTIONNAME: u64 = 5;
+const MODULE_COMDAT: u64 = 12;
 const MODULE_GLOBALVAR: u64 = 7;
 const MODULE_FUNCTION: u64 = 8;
 const MODULE_ALIAS: u64 = 14;
@@ -119,7 +121,6 @@ const FUNC_INST_INSERTVAL: u64 = 27;
 
 const VST_ENTRY: u64 = 1;
 const VST_BBENTRY: u64 = 2;
-const STRTAB_BLOB: u64 = 1;
 
 #[derive(Clone, Copy, Debug)]
 enum ValueRef {
@@ -158,22 +159,11 @@ pub fn read_bitcode(bytes: &[u8]) -> Result<Module> {
 
 /// Reads a bitcode file with explicit options.
 pub fn read_bitcode_with_options(bytes: &[u8], options: ReadOptions) -> Result<Module> {
-    let stream = Bitstream::parse(bytes)?;
-    let strtab = stream
-        .blocks
-        .iter()
-        .find(|block| block.id == STRTAB_BLOCK)
-        .and_then(|block| block.records().find(|record| record.code == STRTAB_BLOB))
-        .and_then(|record| record.blob.clone())
-        .unwrap_or_default();
-    let module_block = stream
-        .blocks
-        .iter()
-        .find(|block| block.id == MODULE_BLOCK)
-        .ok_or_else(|| Error::bitcode("bitcode has no module block"))?;
+    let mut stream = ModuleStream::open(bytes)?;
+    let target_triple = stream.target_triple().map(<[u8]>::to_vec);
     let mut reader = Reader {
         module: Module::new(),
-        strtab,
+        strtab: stream.strtab().to_vec(),
         sections: Vec::new(),
         types: Vec::new(),
         values: Vec::new(),
@@ -188,7 +178,13 @@ pub fn read_bitcode_with_options(bytes: &[u8], options: ReadOptions) -> Result<M
         next_unnamed: 0,
         llvm19_compat: options.llvm19_compat,
     };
-    reader.read_module(module_block)?;
+    if let Some(triple) = target_triple {
+        reader.module.target_triple = Some(
+            String::from_utf8(triple)
+                .map_err(|_| Error::bitcode("target triple is not valid UTF-8"))?,
+        );
+    }
+    stream.for_each_item(&mut |item| reader.read_module_item(item))?;
     reader.resolve_personalities()?;
     reader.resolve_globals()?;
     reader.resolve_block_addresses()?;
@@ -215,7 +211,8 @@ struct Reader {
 }
 
 impl Reader {
-    fn read_module(&mut self, block: &Block) -> Result<()> {
+    #[cfg(test)]
+    fn read_module(&mut self, block: Block) -> Result<()> {
         // Attribute groups can appear before the triple record. Scan it first
         // so AArch64 memory-target upgrades are decoded correctly.
         if self.module.target_triple.is_none() {
@@ -231,49 +228,55 @@ impl Reader {
                 }
             }
         }
-        for item in &block.items {
-            match item {
-                Item::Record(record) => match record.code {
-                    MODULE_VERSION => {}
-                    MODULE_TRIPLE => {
-                        self.module.target_triple =
-                            Some(bytes_to_utf8(&record.operands).ok_or_else(|| {
-                                Error::bitcode("target triple is not valid UTF-8")
-                            })?);
-                    }
-                    MODULE_DATALAYOUT => {
-                        self.module.data_layout = Some(
-                            bytes_to_utf8(&record.operands)
-                                .ok_or_else(|| Error::bitcode("data layout is not valid UTF-8"))?,
-                        );
-                    }
-                    MODULE_SOURCE_FILENAME => {
-                        self.module.source_filename =
-                            Some(bytes_to_utf8(&record.operands).ok_or_else(|| {
-                                Error::bitcode("source filename is not valid UTF-8")
-                            })?);
-                    }
-                    MODULE_SECTIONNAME => {
-                        let name = bytes_to_utf8(&record.operands)
-                            .ok_or_else(|| Error::bitcode("section name is not valid UTF-8"))?;
-                        self.sections.push(name);
-                    }
-                    MODULE_GLOBALVAR => self.read_global(record)?,
-                    MODULE_FUNCTION => self.read_function(record)?,
-                    MODULE_ALIAS | MODULE_IFUNC => self.read_alias(record)?,
-                    _ => {}
-                },
-                Item::Block(child) => match child.id {
-                    PARAMATTR_GROUP_BLOCK => self.read_attr_groups(child)?,
-                    PARAMATTR_BLOCK => self.read_attr_lists(child)?,
-                    TYPE_BLOCK => self.read_types(child)?,
-                    CONSTANTS_BLOCK => {
-                        self.read_constants(child, true)?;
-                    }
-                    FUNCTION_BLOCK => self.read_body(child)?,
-                    _ => {}
-                },
-            }
+        for item in block.items {
+            self.read_module_item(item)?;
+        }
+        Ok(())
+    }
+
+    fn read_module_item(&mut self, item: Item) -> Result<()> {
+        match &item {
+            Item::Record(record) => match record.code {
+                MODULE_VERSION => {}
+                MODULE_TRIPLE => {
+                    self.module.target_triple = Some(
+                        bytes_to_utf8(&record.operands)
+                            .ok_or_else(|| Error::bitcode("target triple is not valid UTF-8"))?,
+                    );
+                }
+                MODULE_DATALAYOUT => {
+                    self.module.data_layout = Some(
+                        bytes_to_utf8(&record.operands)
+                            .ok_or_else(|| Error::bitcode("data layout is not valid UTF-8"))?,
+                    );
+                }
+                MODULE_SOURCE_FILENAME => {
+                    self.module.source_filename = Some(
+                        bytes_to_utf8(&record.operands)
+                            .ok_or_else(|| Error::bitcode("source filename is not valid UTF-8"))?,
+                    );
+                }
+                MODULE_SECTIONNAME => {
+                    let name = bytes_to_utf8(&record.operands)
+                        .ok_or_else(|| Error::bitcode("section name is not valid UTF-8"))?;
+                    self.sections.push(name);
+                }
+                MODULE_COMDAT => self.read_comdat(record)?,
+                MODULE_GLOBALVAR => self.read_global(record)?,
+                MODULE_FUNCTION => self.read_function(record)?,
+                MODULE_ALIAS | MODULE_IFUNC => self.read_alias(record)?,
+                _ => {}
+            },
+            Item::Block(child) => match child.id {
+                PARAMATTR_GROUP_BLOCK => self.read_attr_groups(child)?,
+                PARAMATTR_BLOCK => self.read_attr_lists(child)?,
+                TYPE_BLOCK => self.read_types(child)?,
+                CONSTANTS_BLOCK => {
+                    self.read_constants(child, true)?;
+                }
+                FUNCTION_BLOCK => self.read_body(child)?,
+                _ => {}
+            },
         }
         Ok(())
     }
@@ -477,6 +480,35 @@ impl Reader {
             .ok_or_else(|| Error::bitcode(format!("unknown type index {index}")))
     }
 
+    fn read_comdat(&mut self, record: &Record) -> Result<()> {
+        let name = self.name_from(
+            record.operands.first().copied().unwrap_or(0),
+            record.operands.get(1).copied().unwrap_or(0),
+        )?;
+        let selection = record
+            .operands
+            .get(2)
+            .copied()
+            .and_then(ComdatSelection::from_bitcode)
+            .ok_or_else(|| Error::bitcode("invalid comdat selection kind"))?;
+        let symbol = self.module.intern(&name);
+        self.module
+            .add_comdat(symbol, selection)
+            .ok_or_else(|| Error::bitcode("duplicate comdat record"))?;
+        Ok(())
+    }
+
+    fn comdat_ref(&self, id: u64) -> Result<Option<Symbol>> {
+        if id == 0 {
+            return Ok(None);
+        }
+        let id = u32::try_from(id).map_err(|_| Error::bitcode("comdat ID is out of range"))?;
+        self.module
+            .comdat_at(id)
+            .map(|comdat| Some(comdat.name))
+            .ok_or_else(|| Error::bitcode("invalid comdat ID"))
+    }
+
     fn read_global(&mut self, record: &Record) -> Result<()> {
         let name = self.name_from(
             record.operands.first().copied().unwrap_or(0),
@@ -502,6 +534,7 @@ impl Reader {
         let unnamed_addr = unnamed_code == 1;
         let local_unnamed_addr = unnamed_code == 2;
         let dso_local = record.operands.get(15).copied().unwrap_or(0) != 0;
+        let comdat = self.comdat_ref(record.operands.get(13).copied().unwrap_or(0))?;
         let symbol = self.module.intern(&name);
         let id = self.module.global_or_insert(symbol);
         self.module.define_global(
@@ -520,6 +553,7 @@ impl Reader {
                 dso_local,
                 align,
                 section,
+                comdat,
             },
         );
         if unnamed {
@@ -591,6 +625,7 @@ impl Reader {
                 dso_local,
                 align: None,
                 section: None,
+                comdat: None,
             },
         );
         if unnamed {
@@ -617,6 +652,7 @@ impl Reader {
         let unnamed_addr = unnamed_code == 1;
         let local_unnamed_addr = unnamed_code == 2;
         let dso_local = record.operands.get(17).copied().unwrap_or(0) != 0;
+        let comdat = self.comdat_ref(record.operands.get(14).copied().unwrap_or(0))?;
         let symbol = self.module.intern(&name);
         let mut function = Function::new(symbol, ty);
         function.is_declaration = is_declaration;
@@ -626,6 +662,7 @@ impl Reader {
         function.unnamed_addr = unnamed_addr;
         function.local_unnamed_addr = local_unnamed_addr;
         function.dso_local = dso_local;
+        function.comdat = comdat;
         if let Type::Function { params, .. } = self.module.types.get(ty) {
             for &param in params {
                 function.add_param(None, param, Vec::new());
@@ -703,10 +740,7 @@ impl Reader {
         }
         let ids: Vec<ConstId> = records
             .iter()
-            .map(|(_, ty, _)| {
-                self.module
-                    .add_constant(Constant::new(*ty, ConstKind::Null))
-            })
+            .map(|(_, ty, _)| self.module.add_constant_slot(*ty))
             .collect();
         for (index, (code, ty, record)) in records.iter().enumerate() {
             let (kind, pending) =
@@ -1731,15 +1765,17 @@ impl Reader {
                 });
                 Ok((
                     InstKind::CmpXchg {
-                        ptr,
-                        cmp,
-                        new,
-                        align,
-                        volatile,
-                        success,
-                        failure,
-                        syncscope,
-                        weak,
+                        data: Box::new(CmpXchgData {
+                            ptr,
+                            cmp,
+                            new,
+                            align,
+                            volatile,
+                            success,
+                            failure,
+                            syncscope,
+                            weak,
+                        }),
                     },
                     Some(result_ty),
                 ))
@@ -1846,14 +1882,16 @@ impl Reader {
                 Ok((
                     InstKind::Call {
                         tail,
-                        ret_ty,
-                        fn_ty,
-                        callee,
-                        args,
-                        arg_attrs,
-                        fastmath: fmf,
-                        ret_attrs,
-                        attrs: call_attrs,
+                        data: Box::new(CallData {
+                            ret_ty,
+                            fn_ty,
+                            callee,
+                            args,
+                            arg_attrs,
+                            fastmath: fmf,
+                            ret_attrs,
+                            attrs: call_attrs,
+                        }),
                     },
                     result,
                 ))
@@ -1955,14 +1993,16 @@ impl Reader {
                 };
                 Ok((
                     InstKind::CallBr {
-                        ret_ty,
-                        fn_ty,
-                        callee,
-                        args,
-                        arg_attrs,
-                        fastmath: FastMath::default(),
-                        ret_attrs,
-                        attrs: call_attrs,
+                        data: Box::new(CallData {
+                            ret_ty,
+                            fn_ty,
+                            callee,
+                            args,
+                            arg_attrs,
+                            fastmath: FastMath::default(),
+                            ret_attrs,
+                            attrs: call_attrs,
+                        }),
                         default_dest,
                         indirect_dests,
                     },
@@ -2057,14 +2097,16 @@ impl Reader {
                 };
                 Ok((
                     InstKind::Invoke {
-                        ret_ty,
-                        fn_ty,
-                        callee,
-                        args,
-                        arg_attrs,
-                        fastmath: FastMath::default(),
-                        ret_attrs,
-                        attrs: call_attrs,
+                        data: Box::new(CallData {
+                            ret_ty,
+                            fn_ty,
+                            callee,
+                            args,
+                            arg_attrs,
+                            fastmath: FastMath::default(),
+                            ret_attrs,
+                            attrs: call_attrs,
+                        }),
                         normal_dest,
                         unwind_dest,
                     },
@@ -2342,9 +2384,11 @@ impl Reader {
                 }
                 Ok((
                     InstKind::InsertValue {
-                        aggregate,
-                        value,
-                        indices,
+                        data: Box::new(InsertValueData {
+                            aggregate,
+                            value,
+                            indices,
+                        }),
                     },
                     Some(aggregate.ty),
                 ))
@@ -2771,6 +2815,41 @@ mod tests {
     }
 
     #[test]
+    fn function_local_constants_reserve_distinct_slots() {
+        let mut reader = test_reader(Vec::new());
+        let i64_ty = reader.module.types.int(64);
+        reader.types.push(i64_ty);
+        let block = Block {
+            id: CONSTANTS_BLOCK,
+            code_len: 0,
+            items: vec![
+                Item::Record(Record {
+                    code: CST_SETTYPE,
+                    operands: vec![0].into(),
+                    blob: None,
+                }),
+                Item::Record(Record {
+                    code: CST_INTEGER,
+                    operands: vec![2].into(),
+                    blob: None,
+                }),
+                Item::Record(Record {
+                    code: CST_INTEGER,
+                    operands: vec![4].into(),
+                    blob: None,
+                }),
+            ],
+        };
+        let ids = reader
+            .read_function_constants(&block, 0)
+            .expect("read local constants");
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1]);
+        assert_eq!(reader.module.constant(ids[0]).kind, ConstKind::Int(1));
+        assert_eq!(reader.module.constant(ids[1]).kind, ConstKind::Int(2));
+    }
+
+    #[test]
     fn reads_triple_before_decoding_aarch64_memory_groups() {
         let group = Block {
             id: PARAMATTR_GROUP_BLOCK,
@@ -2795,7 +2874,7 @@ mod tests {
             items: vec![Item::Block(group), Item::Record(triple)],
         };
         let mut reader = test_reader(Vec::new());
-        reader.read_module(&block).expect("read module");
+        reader.read_module(block).expect("read module");
         assert_eq!(
             reader.attr_groups[&1].1.as_ref(),
             &[attr("memory(inaccessiblemem: read)")]

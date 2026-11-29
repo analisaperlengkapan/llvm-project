@@ -1,11 +1,11 @@
 //! LLVM bitcode writer for the Track B IR subset.
 
 use llvm_rust_ir::{
-    Attribute, BinOp, BlockId, CastOp, ConstExpr, ConstId, ConstKind, FastMath, FcmpPred, FuncId,
-    Function, GlobalId, GlobalKind, IcmpPred, InstId, InstKind, IntFlags, Linkage, Module, Operand,
-    OperandKind, TailKind, Type, TypeId, Visibility,
+    Attribute, BinOp, BlockId, CallData, CastOp, CmpXchgData, ConstExpr, ConstId, ConstKind,
+    FastMath, FcmpPred, FuncId, Function, GlobalId, GlobalKind, IcmpPred, InsertValueData, InstId,
+    InstKind, IntFlags, Linkage, Module, Operand, OperandKind, TailKind, Type, TypeId, Visibility,
 };
-use llvm_rust_support::{Error, FastHashMap, Result};
+use llvm_rust_support::{Error, FastHashMap, Result, Symbol};
 
 use crate::attrs::{
     PARAMATTR_CODE_ENTRY, PARAMATTR_GRP_CODE_ENTRY, encode_attribute, expand_attributes,
@@ -30,6 +30,7 @@ const MODULE_VERSION: u32 = 1;
 const MODULE_TRIPLE: u32 = 2;
 const MODULE_DATALAYOUT: u32 = 3;
 const MODULE_SECTIONNAME: u32 = 5;
+const MODULE_COMDAT: u32 = 12;
 const MODULE_GLOBALVAR: u32 = 7;
 const MODULE_FUNCTION: u32 = 8;
 const MODULE_ALIAS: u32 = 14;
@@ -231,6 +232,7 @@ struct Writer<'a> {
     token_none: Option<ConstId>,
     sections: Vec<String>,
     section_ids: FastHashMap<String, u32>,
+    comdat_ids: Vec<u64>,
     function_attr_lists: FastHashMap<FuncId, u32>,
     function_aligns: FastHashMap<FuncId, u64>,
     call_attr_lists: FastHashMap<(FuncId, InstId), u32>,
@@ -254,6 +256,11 @@ impl<'a> Writer<'a> {
         let function_ids: Vec<FuncId> = module.ordered_functions().into_iter().collect();
         let alias_ids: Vec<GlobalId> = module.ordered_aliases().into_iter().collect();
         let ifunc_ids: Vec<GlobalId> = module.ordered_ifuncs().into_iter().collect();
+        let used_comdats = module.used_comdats();
+        let mut comdat_ids = vec![0u64; module.comdats.len()];
+        for (index, id) in used_comdats.iter().enumerate() {
+            comdat_ids[*id as usize - 1] = index as u64 + 1;
+        }
         let mut globals = vec![u32::MAX; module.globals.len()];
         for (index, id) in global_ids.iter().enumerate() {
             globals[id.index()] = index as u32;
@@ -307,6 +314,11 @@ impl<'a> Writer<'a> {
         });
         let mut strtab = Vec::new();
         let mut str_offsets = FastHashMap::default();
+        for id in &used_comdats {
+            if let Some(comdat) = module.comdat_at(*id) {
+                intern_string(&mut strtab, &mut str_offsets, module.name(comdat.name));
+            }
+        }
         for id in module.ordered_globals() {
             let global = &module.globals[id];
             if !module.is_unnamed_global(id) {
@@ -354,6 +366,7 @@ impl<'a> Writer<'a> {
             token_none,
             sections,
             section_ids,
+            comdat_ids,
             function_attr_lists: FastHashMap::default(),
             function_aligns: FastHashMap::default(),
             call_attr_lists: FastHashMap::default(),
@@ -391,6 +404,7 @@ impl<'a> Writer<'a> {
             self.stream.emit_record(MODULE_SOURCE_FILENAME, &operands);
         }
         self.write_sections();
+        self.write_comdats();
         self.write_globals()?;
         self.write_functions()?;
         self.write_aliases()?;
@@ -414,6 +428,32 @@ impl<'a> Writer<'a> {
             let operands: Vec<u64> = section.bytes().map(|b| b as u64).collect();
             self.stream.emit_record(MODULE_SECTIONNAME, &operands);
         }
+    }
+
+    fn write_comdats(&mut self) {
+        let used = self.module.used_comdats();
+        for id in used {
+            let Some(comdat) = self.module.comdat_at(id) else {
+                continue;
+            };
+            let name = self.module.name(comdat.name).to_string();
+            let selection = comdat.selection;
+            let offset = self.add_string(&name) as u64;
+            self.stream.emit_record(
+                MODULE_COMDAT,
+                &[offset, name.len() as u64, selection.bitcode_code()],
+            );
+        }
+    }
+
+    fn comdat_bitcode_id(&self, comdat: Option<Symbol>) -> u64 {
+        let Some(name) = comdat else {
+            return 0;
+        };
+        let Some(id) = self.module.comdat_id(name) else {
+            return 0;
+        };
+        self.comdat_ids.get(id as usize - 1).copied().unwrap_or(0)
     }
 
     fn write_types(&mut self) -> Result<()> {
@@ -699,24 +739,9 @@ impl<'a> Writer<'a> {
 
         for (inst_id, inst) in function.insts.iter() {
             let (ret_attrs, attrs, arg_attrs) = match &inst.kind {
-                InstKind::Call {
-                    ret_attrs,
-                    attrs,
-                    arg_attrs,
-                    ..
-                }
-                | InstKind::CallBr {
-                    ret_attrs,
-                    attrs,
-                    arg_attrs,
-                    ..
-                }
-                | InstKind::Invoke {
-                    ret_attrs,
-                    attrs,
-                    arg_attrs,
-                    ..
-                } => (ret_attrs, attrs, arg_attrs),
+                InstKind::Call { data, .. }
+                | InstKind::CallBr { data, .. }
+                | InstKind::Invoke { data, .. } => (&data.ret_attrs, &data.attrs, &data.arg_attrs),
                 _ => continue,
             };
             let mut entries = Vec::new();
@@ -780,7 +805,7 @@ impl<'a> Writer<'a> {
                 unnamed_addr_code(global.unnamed_addr, global.local_unnamed_addr),
                 0,
                 0,
-                0,
+                self.comdat_bitcode_id(global.comdat),
                 0,
                 global.dso_local as u64,
                 0,
@@ -888,7 +913,7 @@ impl<'a> Writer<'a> {
             unnamed_addr_code(function.unnamed_addr, function.local_unnamed_addr),
             0,
             0,
-            0,
+            self.comdat_bitcode_id(function.comdat),
             0,
             personality,
             function.dso_local as u64,
@@ -1315,17 +1340,18 @@ impl<'a> Writer<'a> {
                 operands.push(encode_align(*align) as u64);
                 self.stream.emit_record(FUNC_INST_ATOMICRMW, &operands);
             }
-            InstKind::CmpXchg {
-                ptr,
-                cmp,
-                new,
-                align,
-                volatile,
-                success,
-                failure,
-                syncscope,
-                weak,
-            } => {
+            InstKind::CmpXchg { data } => {
+                let CmpXchgData {
+                    ptr,
+                    cmp,
+                    new,
+                    align,
+                    volatile,
+                    success,
+                    failure,
+                    syncscope,
+                    weak,
+                } = &**data;
                 if align.is_none()
                     || !success.is_cmpxchg_success_valid()
                     || !failure.is_cmpxchg_failure_valid()
@@ -1359,15 +1385,14 @@ impl<'a> Writer<'a> {
                 }
                 self.stream.emit_record(FUNC_INST_GEP, &operands);
             }
-            InstKind::Call {
-                tail,
-                fn_ty,
-                callee,
-                args,
-                arg_attrs: _,
-                fastmath,
-                ..
-            } => {
+            InstKind::Call { tail, data } => {
+                let CallData {
+                    fn_ty,
+                    callee,
+                    args,
+                    fastmath,
+                    ..
+                } = &**data;
                 let attr_list = self
                     .call_attr_lists
                     .get(&(function_id, arena_id))
@@ -1409,13 +1434,16 @@ impl<'a> Writer<'a> {
                 self.stream.emit_record(FUNC_INST_CALL, &operands);
             }
             InstKind::CallBr {
-                fn_ty,
-                callee,
-                args,
+                data,
                 default_dest,
                 indirect_dests,
-                ..
             } => {
+                let CallData {
+                    fn_ty,
+                    callee,
+                    args,
+                    ..
+                } = &**data;
                 let attr_list = self
                     .call_attr_lists
                     .get(&(function_id, arena_id))
@@ -1448,13 +1476,16 @@ impl<'a> Writer<'a> {
                 self.stream.emit_record(FUNC_INST_CALLBR, &operands);
             }
             InstKind::Invoke {
-                fn_ty,
-                callee,
-                args,
+                data,
                 normal_dest,
                 unwind_dest,
-                ..
             } => {
+                let CallData {
+                    fn_ty,
+                    callee,
+                    args,
+                    ..
+                } = &**data;
                 let attr_list = self
                     .call_attr_lists
                     .get(&(function_id, arena_id))
@@ -1646,11 +1677,12 @@ impl<'a> Writer<'a> {
                 operands.extend(indices.iter().map(|index| u64::from(*index)));
                 self.stream.emit_record(FUNC_INST_EXTRACTVAL, &operands);
             }
-            InstKind::InsertValue {
-                aggregate,
-                value,
-                indices,
-            } => {
+            InstKind::InsertValue { data } => {
+                let InsertValueData {
+                    aggregate,
+                    value,
+                    indices,
+                } = &**data;
                 let mut operands = Operands::new();
                 self.push_value_and_type(&mut operands, aggregate, inst_id)?;
                 self.push_value_and_type(&mut operands, value, inst_id)?;

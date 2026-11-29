@@ -685,3 +685,54 @@ entry:
         "{text}"
     );
 }
+
+#[test]
+fn comdat_records_survive_roundtrip() {
+    use llvm_rust_ir::ComdatSelection;
+
+    let source = r#"
+$any = comdat any
+$exact = comdat exactmatch
+$largest = comdat largest
+$nodedup = comdat nodeduplicate
+$samesize = comdat samesize
+$"quoted name" = comdat any
+
+@any = global i32 0, comdat
+@exact = global i32 1, comdat($exact)
+@largest = global i32 2, comdat($largest)
+@nodedup = global i32 3, comdat($nodedup)
+@samesize = global i32 4, comdat($samesize)
+@"quoted global" = global i32 5, comdat($"quoted name")
+
+define void @any() comdat {
+  ret void
+}
+"#;
+    let mut module = parse_module(source).expect("parse comdat module");
+    let expected = [
+        ("any", ComdatSelection::Any),
+        ("exact", ComdatSelection::ExactMatch),
+        ("largest", ComdatSelection::Largest),
+        ("nodedup", ComdatSelection::NoDeduplicate),
+        ("samesize", ComdatSelection::SameSize),
+        ("quoted name", ComdatSelection::Any),
+    ];
+    assert_eq!(module.comdats.len(), expected.len());
+
+    let bytes = write_bitcode(&mut module).expect("write bitcode");
+    let read = read_bitcode(&bytes).expect("read bitcode");
+    assert_eq!(read.comdats.len(), expected.len());
+    for (id, (name, selection)) in expected.iter().enumerate() {
+        let comdat = read
+            .comdat_at(id as u32 + 1)
+            .expect("comdat survives roundtrip");
+        assert_eq!(read.name(comdat.name), *name);
+        assert_eq!(comdat.selection, *selection);
+    }
+
+    let printed = print_module(&read);
+    assert!(printed.contains("$largest = comdat largest"));
+    assert!(printed.contains("@\"quoted global\" = global i32 5, comdat($\"quoted name\")"));
+    assert!(printed.contains("define void @any() comdat {"));
+}

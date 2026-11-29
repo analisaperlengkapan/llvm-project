@@ -669,6 +669,45 @@ pub enum LandingPadClause {
     Filter,
 }
 
+/// Shared payload for `call`, `callbr`, and `invoke`.
+///
+/// The three instructions share most fields, but `call` is much more common.
+/// Boxing this payload keeps `InstKind` small enough that the per-instruction
+/// arena stays cache-friendly and does not double in capacity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CallData {
+    pub ret_ty: TypeId,
+    pub fn_ty: TypeId,
+    pub callee: Operand,
+    pub args: Vec<Operand>,
+    pub arg_attrs: Vec<Arc<Vec<Attribute>>>,
+    pub fastmath: FastMath,
+    pub ret_attrs: Arc<Vec<Attribute>>,
+    pub attrs: Arc<Vec<Attribute>>,
+}
+
+/// Payload for a `cmpxchg` instruction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CmpXchgData {
+    pub ptr: Operand,
+    pub cmp: Operand,
+    pub new: Operand,
+    pub align: Option<u64>,
+    pub volatile: bool,
+    pub success: AtomicOrdering,
+    pub failure: AtomicOrdering,
+    pub syncscope: SyncScope,
+    pub weak: bool,
+}
+
+/// Payload for an `insertvalue` instruction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InsertValueData {
+    pub aggregate: Operand,
+    pub value: Operand,
+    pub indices: Vec<u32>,
+}
+
 /// Instruction payload.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InstKind {
@@ -725,15 +764,7 @@ pub enum InstKind {
         syncscope: SyncScope,
     },
     CmpXchg {
-        ptr: Operand,
-        cmp: Operand,
-        new: Operand,
-        align: Option<u64>,
-        volatile: bool,
-        success: AtomicOrdering,
-        failure: AtomicOrdering,
-        syncscope: SyncScope,
-        weak: bool,
+        data: Box<CmpXchgData>,
     },
     Gep {
         inbounds: bool,
@@ -743,36 +774,15 @@ pub enum InstKind {
     },
     Call {
         tail: TailKind,
-        ret_ty: TypeId,
-        fn_ty: TypeId,
-        callee: Operand,
-        args: Vec<Operand>,
-        arg_attrs: Vec<Arc<Vec<Attribute>>>,
-        fastmath: FastMath,
-        ret_attrs: Arc<Vec<Attribute>>,
-        attrs: Arc<Vec<Attribute>>,
+        data: Box<CallData>,
     },
     CallBr {
-        ret_ty: TypeId,
-        fn_ty: TypeId,
-        callee: Operand,
-        args: Vec<Operand>,
-        arg_attrs: Vec<Arc<Vec<Attribute>>>,
-        fastmath: FastMath,
-        ret_attrs: Arc<Vec<Attribute>>,
-        attrs: Arc<Vec<Attribute>>,
+        data: Box<CallData>,
         default_dest: BlockId,
         indirect_dests: Vec<BlockId>,
     },
     Invoke {
-        ret_ty: TypeId,
-        fn_ty: TypeId,
-        callee: Operand,
-        args: Vec<Operand>,
-        arg_attrs: Vec<Arc<Vec<Attribute>>>,
-        fastmath: FastMath,
-        ret_attrs: Arc<Vec<Attribute>>,
-        attrs: Arc<Vec<Attribute>>,
+        data: Box<CallData>,
         normal_dest: BlockId,
         unwind_dest: BlockId,
     },
@@ -840,9 +850,7 @@ pub enum InstKind {
         indices: Vec<u32>,
     },
     InsertValue {
-        aggregate: Operand,
-        value: Operand,
-        indices: Vec<u32>,
+        data: Box<InsertValueData>,
     },
     ExtractElement {
         vector: Operand,
@@ -894,5 +902,17 @@ impl InstKind {
                 | Self::CleanupRet { .. }
                 | Self::Unreachable
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{InstKind, Instruction};
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn instruction_layout_stays_compact() {
+        assert!(core::mem::size_of::<InstKind>() <= 48);
+        assert!(core::mem::size_of::<Instruction>() <= 64);
     }
 }

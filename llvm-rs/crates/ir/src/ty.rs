@@ -473,6 +473,103 @@ fn float_index(kind: FloatKind) -> usize {
     }
 }
 
+/// Writes a type directly into `out`, bypassing `core::fmt`.
+///
+/// Printing is on the hot path for `llvm-dis`; the `Display` implementation
+/// stays for diagnostics, but the printer uses this to avoid format machinery
+/// for the common scalar cases.
+pub fn write_type(out: &mut String, table: &TypeTable, id: TypeId) {
+    match table.get(id) {
+        Type::Void => out.push_str("void"),
+        Type::Label => out.push_str("label"),
+        Type::Token => out.push_str("token"),
+        Type::Metadata => out.push_str("metadata"),
+        Type::Opaque => out.push_str("opaque"),
+        Type::Int(bits) => {
+            out.push('i');
+            write_u64(out, u64::from(*bits));
+        }
+        Type::Float(kind) => out.push_str(kind.as_str()),
+        Type::Pointer => out.push_str("ptr"),
+        Type::Array { elem, len } => {
+            out.push('[');
+            write_u64(out, *len);
+            out.push_str(" x ");
+            write_type(out, table, *elem);
+            out.push(']');
+        }
+        Type::Vector {
+            elem,
+            len,
+            scalable,
+        } => {
+            out.push('<');
+            if *scalable {
+                out.push_str("vscale x ");
+            }
+            write_u64(out, u64::from(*len));
+            out.push_str(" x ");
+            write_type(out, table, *elem);
+            out.push('>');
+        }
+        Type::Struct {
+            name: Some(name), ..
+        } => {
+            out.push('%');
+            let _ = write_name(out, name);
+        }
+        Type::Struct {
+            fields,
+            packed,
+            name: None,
+        } => {
+            out.push_str(if *packed { "<{ " } else { "{ " });
+            for (index, field) in fields.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                write_type(out, table, *field);
+            }
+            out.push_str(if *packed { " }>" } else { " }" });
+        }
+        Type::Function {
+            ret,
+            params,
+            varargs,
+        } => {
+            write_type(out, table, *ret);
+            out.push_str(" (");
+            for (index, param) in params.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                write_type(out, table, *param);
+            }
+            if *varargs {
+                if !params.is_empty() {
+                    out.push_str(", ");
+                }
+                out.push_str("...");
+            }
+            out.push(')');
+        }
+    }
+}
+
+fn write_u64(out: &mut String, mut value: u64) {
+    let mut buffer = [0u8; 20];
+    let mut cursor = buffer.len();
+    loop {
+        cursor -= 1;
+        buffer[cursor] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    out.push_str(core::str::from_utf8(&buffer[cursor..]).expect("decimal digits"));
+}
+
 /// Display helper for a [`TypeId`].
 pub struct TypeDisplay<'a> {
     table: &'a TypeTable,

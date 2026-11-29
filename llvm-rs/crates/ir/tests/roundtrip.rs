@@ -341,7 +341,7 @@ define i32 @f(i32 %x) align 16 {
     assert!(printed.contains("%opaque = type opaque"));
     assert!(
         printed
-            .contains("@tls = thread_local(localexec) global i32 0, align 4, section \".tdata\"")
+            .contains("@tls = thread_local(localexec) global i32 0, section \".tdata\", align 4")
     );
     assert!(printed.contains("@wide = global i128 170141183460469231731687303715884105727"));
     assert!(printed.contains("@neg = global i128 -1"));
@@ -1047,5 +1047,115 @@ fn verifier_checks_alias_linkage_and_interposition() {
         errors
             .iter()
             .any(|error| error.to_string().contains("invalid linkage"))
+    );
+}
+
+#[test]
+fn comdat_selection_kinds_and_references() {
+    let source = r#"
+$any = comdat any
+$exact = comdat exactmatch
+$largest = comdat largest
+$nodedup = comdat nodeduplicate
+$samesize = comdat samesize
+$"quoted name" = comdat any
+
+@any = global i32 0, comdat
+@exact = global i32 1, comdat($exact)
+@largest = global i32 2, section ".data.largest", comdat($largest), align 8
+@nodedup = global i32 3, comdat($nodedup)
+@samesize = global i32 4, comdat($samesize)
+@"quoted global" = global i32 5, comdat($"quoted name")
+
+define void @any() comdat {
+  ret void
+}
+
+define void @largest() comdat($largest) align 16 {
+  ret void
+}
+"#;
+    let printed = roundtrip(source);
+    for expected in [
+        "$any = comdat any",
+        "$exact = comdat exactmatch",
+        "$largest = comdat largest",
+        "$nodedup = comdat nodeduplicate",
+        "$samesize = comdat samesize",
+        "$\"quoted name\" = comdat any",
+        "@any = global i32 0, comdat",
+        "@exact = global i32 1, comdat",
+        "@largest = global i32 2, section \".data.largest\", comdat, align 8",
+        "@\"quoted global\" = global i32 5, comdat($\"quoted name\")",
+        "define void @any() comdat {",
+        "define void @largest() comdat align 16 {",
+    ] {
+        assert!(
+            printed.contains(expected),
+            "missing `{expected}` in:\n{printed}"
+        );
+    }
+}
+
+#[test]
+fn verifier_rejects_invalid_comdat_uses() {
+    let undefined = r#"
+@g = global i32 0, comdat($missing)
+"#;
+    let module = parse_module(undefined).expect("parse undefined comdat");
+    let errors = verify_module(&module).expect_err("undefined comdat must fail");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.to_string().contains("undefined comdat"))
+    );
+
+    let declaration = r#"
+@d = external global i32, comdat
+"#;
+    let module = parse_module(declaration).expect("parse comdat declaration");
+    let errors = verify_module(&module).expect_err("declaration in comdat must fail");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.to_string().contains("may not be in a comdat"))
+    );
+
+    let function_declaration = r#"
+$d = comdat any
+
+declare void @d() comdat
+"#;
+    let module = parse_module(function_declaration).expect("parse comdat function declaration");
+    let errors = verify_module(&module).expect_err("function declaration in comdat must fail");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.to_string().contains("may not be in a comdat"))
+    );
+
+    let common = r#"
+$c = comdat any
+
+@c = common global i32 0, comdat
+"#;
+    let module = parse_module(common).expect("parse common comdat global");
+    let errors = verify_module(&module).expect_err("common global in comdat must fail");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.to_string().contains("'common' global"))
+    );
+
+    let duplicate = "$d = comdat any\n$d = comdat exactmatch\n";
+    assert!(
+        parse_module(duplicate).is_err(),
+        "duplicate comdat must fail"
+    );
+
+    let alias = "$c = comdat any\n@g = global i32 0\n@a = alias i32, ptr @g, comdat\n";
+    assert!(
+        parse_module(alias).is_err(),
+        "alias comdat must fail to parse"
     );
 }
