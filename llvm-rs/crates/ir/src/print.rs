@@ -184,7 +184,10 @@ fn print_global(module: &Module, id: GlobalId, global: &Global, out: &mut String
         out.push_str(global.visibility.as_str());
         out.push(' ');
     }
-    if global.dso_local && !global.visibility.implies_dso_local() {
+    if global.dso_local
+        && !global.visibility.implies_dso_local()
+        && !matches!(global.linkage, Linkage::Private | Linkage::Internal)
+    {
         out.push_str("dso_local ");
     }
     if global.tls_model.is_thread_local() {
@@ -264,7 +267,10 @@ fn print_function(module: &Module, id: FuncId, function: &Function, out: &mut St
         out.push_str(function.visibility.as_str());
         out.push(' ');
     }
-    if function.dso_local && !function.visibility.implies_dso_local() {
+    if function.dso_local
+        && !function.visibility.implies_dso_local()
+        && !matches!(function.linkage, Linkage::Private | Linkage::Internal)
+    {
         out.push_str("dso_local ");
     }
     for attr in function.ret_attrs.iter() {
@@ -326,10 +332,21 @@ fn print_function(module: &Module, id: FuncId, function: &Function, out: &mut St
         return;
     }
     out.push_str(" {\n");
-    for (block_id, block) in function.blocks_in_order() {
-        let label = block.name.map(|name| module.name(name)).unwrap_or("0");
-        let _ = write_name(out, label);
-        out.push_str(":\n");
+    for (index, (block_id, block)) in function.blocks_in_order().enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        match block.name {
+            Some(name) if index > 0 || module.name(name) != "0" => {
+                let _ = write_name(out, module.name(name));
+                out.push_str(":\n");
+            }
+            Some(_) => {}
+            None if index > 0 => {
+                let _ = writeln!(out, "{index}:");
+            }
+            None => {}
+        }
         for &inst_id in &block.insts {
             out.push_str("  ");
             let inst = &function.insts[inst_id];
@@ -1332,10 +1349,19 @@ fn write_float(module: &Module, ty: TypeId, bits: u64, out: &mut String) {
             let _ = write!(out, "0xR{:04X}", bits & 0xffff);
         }
         FloatKind::Float => {
-            let _ = write!(out, "0x{:016X}", f32_bits_to_f64_bits(bits as u32));
+            let bits = bits as u32;
+            if let Some(text) = decimal_float_text(f64::from(f32::from_bits(bits)), Some(bits)) {
+                out.push_str(&text);
+            } else {
+                let _ = write!(out, "0x{:016X}", f32_bits_to_f64_bits(bits));
+            }
         }
         FloatKind::Double => {
-            let _ = write!(out, "0x{:016X}", bits);
+            if let Some(text) = decimal_float_text(f64::from_bits(bits), None) {
+                out.push_str(&text);
+            } else {
+                let _ = write!(out, "0x{:X}", bits);
+            }
         }
         FloatKind::X86Fp80 => {
             let _ = write!(out, "0xK{:020X}", bits);
@@ -1347,6 +1373,37 @@ fn write_float(module: &Module, ty: TypeId, bits: u64, out: &mut String) {
             let _ = write!(out, "0xM{:032X}", bits);
         }
     }
+}
+
+fn decimal_float_text(value: f64, f32_bits: Option<u32>) -> Option<String> {
+    if !value.is_finite() {
+        return None;
+    }
+    let text = format!("{value:.6e}");
+    let parsed: f64 = text.parse().ok()?;
+    let round_trips = match f32_bits {
+        Some(bits) => (parsed as f32).to_bits() == bits,
+        None => parsed.to_bits() == value.to_bits(),
+    };
+    if !round_trips {
+        return None;
+    }
+    let (mantissa, exponent) = text.split_once('e')?;
+    let (sign, digits) = match exponent.strip_prefix('-') {
+        Some(digits) => ('-', digits),
+        None => ('+', exponent.strip_prefix('+').unwrap_or(exponent)),
+    };
+    let digits = digits.trim_start_matches('0');
+    let digits = if digits.is_empty() { "0" } else { digits };
+    let mut out = String::with_capacity(text.len() + 1);
+    out.push_str(mantissa);
+    out.push('e');
+    out.push(sign);
+    if digits.len() < 2 {
+        out.push('0');
+    }
+    out.push_str(digits);
+    Some(out)
 }
 
 fn f32_bits_to_f64_bits(bits: u32) -> u64 {

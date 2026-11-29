@@ -240,6 +240,17 @@ fn verify_function(
     ret: crate::ty::TypeId,
     errors: &mut Vec<VerifyError>,
 ) {
+    for (index, local) in function.locals.iter().enumerate() {
+        if !local.is_param && local.def.is_none() {
+            let name = local
+                .name
+                .map(|name| module.name(name).to_string())
+                .unwrap_or_else(|| index.to_string());
+            errors.push(Error::verify(format!(
+                "use of undefined local value %{name}"
+            )));
+        }
+    }
     if !function.is_declaration
         && function.personality.is_none()
         && function.insts.iter().any(|(_, inst)| {

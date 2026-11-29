@@ -2108,9 +2108,9 @@ impl<'a> Parser<'a> {
                 }
             }
             let ty = self.parse_type()?;
-            let lhs = self.parse_value(function, ty)?;
+            let lhs = self.parse_value_forward(function, ty)?;
             self.expect_punct(',')?;
-            let rhs = self.parse_value(function, ty)?;
+            let rhs = self.parse_value_forward(function, ty)?;
             return Ok((
                 InstKind::Binary {
                     op,
@@ -2127,7 +2127,7 @@ impl<'a> Parser<'a> {
                 self.advance();
                 let flags = self.parse_fastmath()?;
                 let ty = self.parse_type()?;
-                let value = self.parse_value(function, ty)?;
+                let value = self.parse_value_forward(function, ty)?;
                 Ok((InstKind::FNeg { flags, value }, Some(ty)))
             }
             "icmp" => {
@@ -2136,9 +2136,9 @@ impl<'a> Parser<'a> {
                 let pred = IcmpPred::parse(&pred_text)
                     .ok_or_else(|| self.error(format!("unknown icmp predicate `{pred_text}`")))?;
                 let ty = self.parse_type()?;
-                let lhs = self.parse_value(function, ty)?;
+                let lhs = self.parse_value_forward(function, ty)?;
                 self.expect_punct(',')?;
-                let rhs = self.parse_value(function, ty)?;
+                let rhs = self.parse_value_forward(function, ty)?;
                 let result_ty = self.comparison_result_type(ty);
                 Ok((InstKind::ICmp { pred, lhs, rhs }, Some(result_ty)))
             }
@@ -2149,9 +2149,9 @@ impl<'a> Parser<'a> {
                 let pred = FcmpPred::parse(&pred_text)
                     .ok_or_else(|| self.error(format!("unknown fcmp predicate `{pred_text}`")))?;
                 let ty = self.parse_type()?;
-                let lhs = self.parse_value(function, ty)?;
+                let lhs = self.parse_value_forward(function, ty)?;
                 self.expect_punct(',')?;
-                let rhs = self.parse_value(function, ty)?;
+                let rhs = self.parse_value_forward(function, ty)?;
                 let result_ty = self.comparison_result_type(ty);
                 Ok((
                     InstKind::FCmp {
@@ -2173,7 +2173,7 @@ impl<'a> Parser<'a> {
                         align = Some(self.expect_int()? as u64);
                     } else {
                         let count_ty = self.parse_type()?;
-                        count = Some(self.parse_value(function, count_ty)?);
+                        count = Some(self.parse_value_forward(function, count_ty)?);
                         if self.eat_punct(',') {
                             self.expect_ident_is("align")?;
                             align = Some(self.expect_int()? as u64);
@@ -2197,7 +2197,7 @@ impl<'a> Parser<'a> {
                 let ty = self.parse_type()?;
                 self.expect_punct(',')?;
                 let ptr_ty = self.parse_type()?;
-                let ptr = self.parse_value(function, ptr_ty)?;
+                let ptr = self.parse_value_forward(function, ptr_ty)?;
                 let (syncscope, ordering) = if atomic {
                     let syncscope = self.parse_syncscope()?;
                     let ordering = self.parse_atomic_ordering()?;
@@ -2229,10 +2229,10 @@ impl<'a> Parser<'a> {
                 let atomic = self.eat_ident("atomic");
                 let volatile = self.eat_ident("volatile");
                 let ty = self.parse_type()?;
-                let value = self.parse_value(function, ty)?;
+                let value = self.parse_value_forward(function, ty)?;
                 self.expect_punct(',')?;
                 let ptr_ty = self.parse_type()?;
-                let ptr = self.parse_value(function, ptr_ty)?;
+                let ptr = self.parse_value_forward(function, ptr_ty)?;
                 let (syncscope, ordering) = if atomic {
                     let syncscope = self.parse_syncscope()?;
                     let ordering = self.parse_atomic_ordering()?;
@@ -2267,10 +2267,10 @@ impl<'a> Parser<'a> {
                     self.error(format!("unknown atomicrmw operation `{op_text}`"))
                 })?;
                 let ptr_ty = self.parse_type()?;
-                let ptr = self.parse_value(function, ptr_ty)?;
+                let ptr = self.parse_value_forward(function, ptr_ty)?;
                 self.expect_punct(',')?;
                 let ty = self.parse_type()?;
-                let value = self.parse_value(function, ty)?;
+                let value = self.parse_value_forward(function, ty)?;
                 let syncscope = self.parse_syncscope()?;
                 let ordering = self.parse_atomic_ordering()?;
                 if !ordering.is_rmw_valid() {
@@ -2298,10 +2298,10 @@ impl<'a> Parser<'a> {
                 let weak = self.eat_ident("weak");
                 let volatile = self.eat_ident("volatile");
                 let ptr_ty = self.parse_type()?;
-                let ptr = self.parse_value(function, ptr_ty)?;
+                let ptr = self.parse_value_forward(function, ptr_ty)?;
                 self.expect_punct(',')?;
                 let ty = self.parse_type()?;
-                let cmp = self.parse_value(function, ty)?;
+                let cmp = self.parse_value_forward(function, ty)?;
                 self.expect_punct(',')?;
                 let new_ty = self.parse_type()?;
                 if new_ty != ty {
@@ -2309,7 +2309,7 @@ impl<'a> Parser<'a> {
                         self.error("cmpxchg compare and new values must have the same type")
                     );
                 }
-                let new = self.parse_value(function, new_ty)?;
+                let new = self.parse_value_forward(function, new_ty)?;
                 let syncscope = self.parse_syncscope()?;
                 let success = self.parse_atomic_ordering()?;
                 let failure = self.parse_atomic_ordering()?;
@@ -2352,11 +2352,11 @@ impl<'a> Parser<'a> {
                 let source_ty = self.parse_type()?;
                 self.expect_punct(',')?;
                 let ptr_ty = self.parse_type()?;
-                let ptr = self.parse_value(function, ptr_ty)?;
+                let ptr = self.parse_value_forward(function, ptr_ty)?;
                 let mut indices = Vec::new();
                 while self.eat_punct(',') {
                     let idx_ty = self.parse_type()?;
-                    let value = self.parse_value(function, idx_ty)?;
+                    let value = self.parse_value_forward(function, idx_ty)?;
                     indices.push(GepIndex { ty: idx_ty, value });
                 }
                 let result_ty = self.module.types.pointer();
@@ -2377,7 +2377,7 @@ impl<'a> Parser<'a> {
             "resume" => {
                 self.advance();
                 let ty = self.parse_type()?;
-                let value = self.parse_value(function, ty)?;
+                let value = self.parse_value_forward(function, ty)?;
                 Ok((InstKind::Resume { value }, None))
             }
             "catchswitch" => self.parse_catchswitch(function),
@@ -2415,13 +2415,13 @@ impl<'a> Parser<'a> {
                 self.advance();
                 let fastmath = self.parse_fastmath()?;
                 let cond_ty = self.parse_type()?;
-                let cond = self.parse_value(function, cond_ty)?;
+                let cond = self.parse_value_forward(function, cond_ty)?;
                 self.expect_punct(',')?;
                 let ty = self.parse_type()?;
-                let on_true = self.parse_value(function, ty)?;
+                let on_true = self.parse_value_forward(function, ty)?;
                 self.expect_punct(',')?;
                 let ty2 = self.parse_type()?;
-                let on_false = self.parse_value(function, ty2)?;
+                let on_false = self.parse_value_forward(function, ty2)?;
                 Ok((
                     InstKind::Select {
                         cond,
@@ -2438,7 +2438,7 @@ impl<'a> Parser<'a> {
                     None
                 } else {
                     let ty = self.parse_type()?;
-                    Some(self.parse_value(function, ty)?)
+                    Some(self.parse_value_forward(function, ty)?)
                 };
                 Ok((InstKind::Ret { value }, None))
             }
@@ -2449,7 +2449,7 @@ impl<'a> Parser<'a> {
                     Ok((InstKind::Br { dest }, None))
                 } else {
                     let ty = self.parse_type()?;
-                    let cond = self.parse_value(function, ty)?;
+                    let cond = self.parse_value_forward(function, ty)?;
                     self.expect_punct(',')?;
                     let then_block = self.parse_block_ref(function)?;
                     self.expect_punct(',')?;
@@ -2467,7 +2467,7 @@ impl<'a> Parser<'a> {
             "switch" => {
                 self.advance();
                 let ty = self.parse_type()?;
-                let value = self.parse_value(function, ty)?;
+                let value = self.parse_value_forward(function, ty)?;
                 self.expect_punct(',')?;
                 let default = self.parse_block_ref(function)?;
                 self.expect_punct('[')?;
@@ -2607,7 +2607,7 @@ impl<'a> Parser<'a> {
                     self.require_operand_type(second, second_ty, "shufflevector second vector")?;
                 self.expect_punct(',')?;
                 let mask_ty = self.parse_type()?;
-                let mask = self.parse_value(function, mask_ty)?;
+                let mask = self.parse_value_forward(function, mask_ty)?;
                 let mask_ty = self.require_operand_type(mask, mask_ty, "shufflevector mask")?;
                 if !matches!(mask.kind, OperandKind::Const(_)) {
                     return Err(self.error("shufflevector mask must be a constant"));
@@ -2670,7 +2670,7 @@ impl<'a> Parser<'a> {
             "va_arg" => {
                 self.advance();
                 let list_ty = self.parse_type()?;
-                let list = self.parse_value(function, list_ty)?;
+                let list = self.parse_value_forward(function, list_ty)?;
                 if !matches!(self.module.types.get(list_ty), Type::Pointer) {
                     return Err(self.error("va_arg list is not a pointer"));
                 }
@@ -2681,7 +2681,7 @@ impl<'a> Parser<'a> {
             "indirectbr" => {
                 self.advance();
                 let address_ty = self.parse_type()?;
-                let address = self.parse_value(function, address_ty)?;
+                let address = self.parse_value_forward(function, address_ty)?;
                 if !matches!(self.module.types.get(address_ty), Type::Pointer) {
                     return Err(self.error("indirectbr address is not a pointer"));
                 }
@@ -2713,7 +2713,7 @@ impl<'a> Parser<'a> {
                 if let Some(op) = CastOp::parse(other) {
                     self.advance();
                     let ty = self.parse_type()?;
-                    let value = self.parse_value(function, ty)?;
+                    let value = self.parse_value_forward(function, ty)?;
                     self.expect_ident_is("to")?;
                     let to = self.parse_type()?;
                     Ok((InstKind::Cast { op, value, to }, Some(to)))
@@ -3668,6 +3668,26 @@ declare void @f() #0
             printed.contains("@above_b = global bfloat 0xR3F81"),
             "{printed}"
         );
+    }
+
+    #[test]
+    fn accepts_self_and_forward_local_references() {
+        let source = r#"
+define void @self() {
+entry:
+  %x = add i32 %x, 1
+  ret void
+}
+
+define void @forward() {
+entry:
+  %p = getelementptr i32, ptr null, i32 %n
+  %n = load i32, ptr %p
+  ret void
+}
+"#;
+        let module = parse_module(source).expect("parse");
+        assert!(verify_module(&module).is_ok());
     }
 
     #[test]

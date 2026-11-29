@@ -304,8 +304,8 @@ entry:
 "#;
     let printed = roundtrip(source);
     assert!(printed.contains("fmul fast double %a, %b"));
-    assert!(printed.contains("fcmp oeq double %n, 0x0000000000000000"));
-    assert!(printed.contains("select i1 %c, double 0x3FF0000000000000, double %n"));
+    assert!(printed.contains("fcmp oeq double %n, 0.000000e+00"));
+    assert!(printed.contains("select i1 %c, double 1.000000e+00, double %n"));
 }
 
 #[test]
@@ -317,7 +317,7 @@ fn advanced_ir_features() {
 @tls = thread_local(localexec) global i32 0, section ".tdata", align 4
 @wide = global i128 170141183460469231731687303715884105727
 @neg = global i128 -1
-@one = global float 0x3FF0000000000000
+@one = global float 1.000000e+00
 @op = external global %opaque
 
 declare void @sink(ptr byval(%node) align 8, i32 signext)
@@ -345,7 +345,7 @@ define i32 @f(i32 %x) align 16 {
     );
     assert!(printed.contains("@wide = global i128 170141183460469231731687303715884105727"));
     assert!(printed.contains("@neg = global i128 -1"));
-    assert!(printed.contains("@one = global float 0x3FF0000000000000"));
+    assert!(printed.contains("@one = global float 1.000000e+00"));
     assert!(printed.contains("declare void @sink(ptr byval(%node) align 8, i32 signext)"));
     assert!(printed.contains("define i32 @f(i32 %x) align 16"));
     assert!(printed.contains("%3 = phi i32 [ %1, %0 ], [ %3, %2 ]"));
@@ -522,9 +522,7 @@ entry:
     assert!(printed.contains(
         "%b = atomicrmw volatile xchg ptr %p, i32 %v syncscope(\"singlethread\") acquire, align 4"
     ));
-    assert!(
-        printed.contains("%c = atomicrmw fadd ptr %p, float 0x3FF0000000000000 release, align 4")
-    );
+    assert!(printed.contains("%c = atomicrmw fadd ptr %p, float 1.000000e+00 release, align 4"));
     assert!(printed.contains("%r = cmpxchg ptr %p, i32 %c, i32 %n seq_cst seq_cst, align 4"));
     assert!(
         printed.contains(
@@ -638,8 +636,13 @@ entry:
   ret i32 %x
 }
 "#;
-    let error = parse_module(source).expect_err("parse should fail");
-    assert!(error.message.contains("undefined local"));
+    let module = parse_module(source).expect("parse should accept a forward reference");
+    let errors = verify_module(&module).expect_err("verifier should reject the undefined local");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.message.contains("undefined local value"))
+    );
 }
 
 #[test]

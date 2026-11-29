@@ -209,6 +209,10 @@ impl<'a> BitReader<'a> {
         self.bit >= self.bytes.len() * 8
     }
 
+    pub fn remaining_bits(&self) -> usize {
+        (self.bytes.len() * 8).saturating_sub(self.bit)
+    }
+
     pub fn position(&self) -> usize {
         self.bit
     }
@@ -777,6 +781,11 @@ fn parse_block_body(
 fn read_unabbreviated(reader: &mut BitReader<'_>) -> Result<Record> {
     let code = reader.read_vbr(6)?;
     let count = reader.read_vbr(6)? as usize;
+    if count > reader.remaining_bits() {
+        return Err(Error::bitcode(
+            "record operand count exceeds the input size",
+        ));
+    }
     let mut operands = Operands::with_capacity(count);
     for _ in 0..count {
         operands.push(reader.read_vbr(6)?);
@@ -790,6 +799,11 @@ fn read_unabbreviated(reader: &mut BitReader<'_>) -> Result<Record> {
 
 fn read_abbrev(reader: &mut BitReader<'_>) -> Result<Abbrev> {
     let count = reader.read_vbr(5)? as usize;
+    if count > reader.remaining_bits() {
+        return Err(Error::bitcode(
+            "abbreviation field count exceeds the input size",
+        ));
+    }
     let mut flat = Vec::with_capacity(count);
     for _ in 0..count {
         let literal = reader.read_bits(1)? != 0;
@@ -841,6 +855,9 @@ fn read_abbreviated(reader: &mut BitReader<'_>, abbrev: &Abbrev) -> Result<Recor
             AbbrevOp::Literal(value) => operands.push(*value),
             AbbrevOp::Array(element) => {
                 let count = reader.read_vbr(6)? as usize;
+                if count > reader.remaining_bits() {
+                    return Err(Error::bitcode("array operand count exceeds the input size"));
+                }
                 for _ in 0..count {
                     operands.push(decode_field(reader, element)?);
                 }
@@ -886,5 +903,34 @@ mod tests {
         let bit = reader.bit;
         assert_eq!(reader.read_bits(0).expect("zero width"), 0);
         assert_eq!(reader.bit, bit);
+    }
+
+    #[test]
+    fn rejects_unabbreviated_operand_count_larger_than_input() {
+        let mut writer = BitWriter::new();
+        writer.write_code(UNABBREV_RECORD);
+        writer.write_vbr(1, 6);
+        writer.write_vbr(1_000_000, 6);
+        let bytes = writer.finish();
+        let mut reader = BitReader::new(&bytes).expect("bitcode header");
+        assert_eq!(
+            reader.read_bits(2).expect("record kind"),
+            UNABBREV_RECORD as u64
+        );
+        assert!(read_unabbreviated(&mut reader).is_err());
+    }
+
+    #[test]
+    fn rejects_abbreviation_field_count_larger_than_input() {
+        let mut writer = BitWriter::new();
+        writer.write_code(DEFINE_ABBREV);
+        writer.write_vbr(1_000_000, 5);
+        let bytes = writer.finish();
+        let mut reader = BitReader::new(&bytes).expect("bitcode header");
+        assert_eq!(
+            reader.read_bits(2).expect("record kind"),
+            DEFINE_ABBREV as u64
+        );
+        assert!(read_abbrev(&mut reader).is_err());
     }
 }

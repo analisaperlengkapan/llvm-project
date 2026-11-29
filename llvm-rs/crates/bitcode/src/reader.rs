@@ -139,6 +139,7 @@ struct FuncState {
     id: FuncId,
     base: u32,
     next_value: u32,
+    value_limit: u32,
     locals: Vec<LocalRef>,
     blocks: Vec<BlockId>,
     current_block: usize,
@@ -1118,10 +1119,25 @@ impl Reader {
         self.next_body += 1;
         let base = self.values.len() as u32;
         let param_count = self.module.functions[id].params.len() as u32;
+        let mut value_limit = base
+            .checked_add(param_count)
+            .and_then(|value| value.checked_add(1))
+            .ok_or_else(|| Error::bitcode("too many function values"))?;
+        for item in &block.items {
+            value_limit = value_limit
+                .checked_add(1)
+                .ok_or_else(|| Error::bitcode("too many function values"))?;
+            if let Item::Block(child) = item {
+                value_limit = value_limit
+                    .checked_add(child.items.len() as u32)
+                    .ok_or_else(|| Error::bitcode("too many function values"))?;
+            }
+        }
         let mut state = FuncState {
             id,
             base,
             next_value: base + param_count,
+            value_limit,
             locals: (0..param_count).map(LocalRef::Local).collect(),
             blocks: Vec::new(),
             current_block: 0,
@@ -1289,6 +1305,11 @@ impl Reader {
                 }
             });
         }
+        if value < state.base || value >= state.value_limit {
+            return Err(Error::bitcode(format!(
+                "local value {value} is outside the function value range"
+            )));
+        }
         let index = (value - state.base) as usize;
         if index >= state.locals.len() {
             let function = &mut self.module.functions[state.id];
@@ -1379,7 +1400,10 @@ impl Reader {
         let value = inst_id.wrapping_sub(relative as u32);
         let mut operand = self.resolve_value(state, value)?;
         let mut next = index + 1;
-        if relative as u32 > inst_id {
+        // The writer emits an explicit type for self and forward references.
+        // A self reference encodes as relative zero; a forward reference
+        // wraps to a value larger than the current instruction id.
+        if relative as u32 == 0 || relative as u32 > inst_id {
             let type_index = *record
                 .operands
                 .get(next)
@@ -2968,12 +2992,37 @@ mod tests {
     }
 
     #[test]
+    fn rejects_out_of_range_local_value() {
+        let mut reader = test_reader(Vec::new());
+        let mut state = FuncState {
+            id: FuncId::from_raw(0),
+            base: 10,
+            next_value: 10,
+            value_limit: 11,
+            locals: Vec::new(),
+            blocks: Vec::new(),
+            current_block: 0,
+            deferred_phis: Vec::new(),
+        };
+        let error = reader
+            .resolve_value(&mut state, 0)
+            .expect_err("value below the function base must fail");
+        assert!(error.message.contains("outside the function value range"));
+
+        let error = reader
+            .resolve_value(&mut state, 100)
+            .expect_err("value above the function limit must fail");
+        assert!(error.message.contains("outside the function value range"));
+    }
+
+    #[test]
     fn malformed_va_arg_record_returns_error() {
         let mut reader = test_reader(Vec::new());
         let mut state = FuncState {
             id: FuncId::from_raw(0),
             base: 0,
             next_value: 1,
+            value_limit: 2,
             locals: Vec::new(),
             blocks: Vec::new(),
             current_block: 0,
@@ -2997,6 +3046,7 @@ mod tests {
             id: FuncId::from_raw(0),
             base: 0,
             next_value: 1,
+            value_limit: 2,
             locals: Vec::new(),
             blocks: Vec::new(),
             current_block: 0,
