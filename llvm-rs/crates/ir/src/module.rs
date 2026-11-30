@@ -1634,7 +1634,7 @@ impl Module {
             .unwrap_or((1, 8))
     }
 
-    fn type_bit_width(&self, ty: TypeId) -> Option<u64> {
+    pub(crate) fn type_bit_width(&self, ty: TypeId) -> Option<u64> {
         match self.types.get(ty) {
             Type::Int(bits) => Some(u64::from(*bits)),
             Type::Float(kind) => Some(u64::from(kind.bits())),

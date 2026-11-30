@@ -579,7 +579,7 @@ entry:
     assert!(errors.iter().any(|error| {
         error
             .message
-            .contains("atomicrmw operand size must be a power of two")
+            .contains("atomicrmw operand size must be a power-of-two byte-sized value")
     }));
 
     let cmpxchg_i24 = r#"
@@ -594,7 +594,7 @@ entry:
     assert!(errors.iter().any(|error| {
         error
             .message
-            .contains("cmpxchg operand size must be a power of two")
+            .contains("cmpxchg operand size must be a power-of-two byte-sized value")
     }));
 
     let bad_align = r#"
@@ -606,6 +606,56 @@ entry:
 "#;
     let error = parse_module(bad_align).expect_err("align 3 must fail");
     assert!(error.to_string().contains("power of two"), "{error}");
+}
+
+#[test]
+fn rejects_sub_byte_atomic_sizes_and_recursive_operands() {
+    for ty in ["i1", "i15"] {
+        let source = format!(
+            "define void @bad(ptr %p, {ty} %v) {{\nentry:\n  %a = atomicrmw xchg ptr %p, {ty} %v seq_cst, align 8\n  ret void\n}}\n"
+        );
+        let module = parse_module(&source).expect("parse narrow atomicrmw");
+        let errors = verify_module(&module).expect_err("narrow atomicrmw must fail");
+        assert!(errors.iter().any(|error| {
+            error
+                .message
+                .contains("atomicrmw operand size must be a power-of-two byte-sized value")
+        }));
+    }
+
+    let recursive = r#"
+define void @bad(ptr %p, %T %v) {
+entry:
+  %a = atomicrmw xchg ptr %p, %T %v seq_cst, align 8
+  ret void
+}
+
+%T = type { %T }
+"#;
+    let module = parse_module(recursive).expect("parse recursive atomicrmw");
+    let errors = verify_module(&module).expect_err("recursive atomicrmw must fail");
+    assert!(errors.iter().any(|error| {
+        error
+            .message
+            .contains("atomicrmw operand type is not supported")
+    }));
+
+    let recursive_cmpxchg = r#"
+define { %T, i1 } @bad(ptr %p, %T %c, %T %n) {
+entry:
+  %r = cmpxchg ptr %p, %T %c, %T %n seq_cst seq_cst, align 8
+  ret { %T, i1 } %r
+}
+
+%T = type { %T }
+"#;
+    let module = parse_module(recursive_cmpxchg).expect("parse recursive cmpxchg");
+    let errors = verify_module(&module).expect_err("recursive cmpxchg must fail");
+    assert!(errors.iter().any(|error| {
+        error
+            .message
+            .contains("cmpxchg operand must have integer or pointer type")
+    }));
 }
 
 #[test]

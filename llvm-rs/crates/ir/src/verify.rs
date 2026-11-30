@@ -435,10 +435,9 @@ fn verify_instruction(
                 errors.push(Error::verify(
                     "atomicrmw operand type is not supported by the operation",
                 ));
-            }
-            if !atomic_operand_size_ok(module, value.ty) {
+            } else if !atomic_operand_size_ok(module, value.ty) {
                 errors.push(Error::verify(
-                    "atomicrmw operand size must be a power of two",
+                    "atomicrmw operand size must be a power-of-two byte-sized value",
                 ));
             }
             match result_ty {
@@ -480,9 +479,10 @@ fn verify_instruction(
                 errors.push(Error::verify(
                     "cmpxchg operand must have integer or pointer type",
                 ));
-            }
-            if !atomic_operand_size_ok(module, cmp.ty) {
-                errors.push(Error::verify("cmpxchg operand size must be a power of two"));
+            } else if !atomic_operand_size_ok(module, cmp.ty) {
+                errors.push(Error::verify(
+                    "cmpxchg operand size must be a power-of-two byte-sized value",
+                ));
             }
             let result_ok =
                 result_ty.is_some_and(|result_ty| match module.types.struct_body(result_ty) {
@@ -1429,8 +1429,9 @@ fn scalar_and_scalable(module: &Module, ty: TypeId) -> (TypeId, bool) {
 }
 
 fn atomic_operand_size_ok(module: &Module, ty: TypeId) -> bool {
-    let size = module.type_store_size(ty);
-    size != 0 && size.is_power_of_two()
+    module
+        .type_bit_width(ty)
+        .is_some_and(|bits| bits >= 8 && bits.is_power_of_two())
 }
 
 fn atomic_memory_type_ok(module: &Module, ty: TypeId) -> bool {
