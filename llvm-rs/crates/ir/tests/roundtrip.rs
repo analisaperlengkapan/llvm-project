@@ -597,6 +597,19 @@ entry:
             .contains("cmpxchg operand size must be a power-of-two byte-sized value")
     }));
 
+    for ty in ["i1", "i15"] {
+        let source = format!(
+            "define {{ {ty}, i1 }} @bad(ptr %p, {ty} %c, {ty} %n) {{\nentry:\n  %r = cmpxchg ptr %p, {ty} %c, {ty} %n seq_cst seq_cst, align 8\n  ret {{ {ty}, i1 }} %r\n}}\n"
+        );
+        let module = parse_module(&source).expect("parse narrow cmpxchg");
+        let errors = verify_module(&module).expect_err("narrow cmpxchg must fail");
+        assert!(errors.iter().any(|error| {
+            error
+                .message
+                .contains("cmpxchg operand size must be a power-of-two byte-sized value")
+        }));
+    }
+
     let bad_align = r#"
 define i32 @bad(ptr %p, i32 %v) {
 entry:
