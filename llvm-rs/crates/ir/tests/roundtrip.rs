@@ -1641,3 +1641,29 @@ entry:\n\
     assert!(text.contains("named.barrier"), "{text}");
     assert!(text.contains("align 8"), "{text}");
 }
+
+#[test]
+fn ve_vector_loads_use_element_alignment() {
+    let float_source = "target datalayout = \"e-i32:64-ve\"\n\
+define <1 x float> @f(ptr %p) {\n\
+entry:\n\
+  %v = load <1 x float>, ptr %p\n\
+  ret <1 x float> %v\n\
+}\n";
+    let module = parse_module(float_source).expect("parse float vector load");
+    let text = print_module(&module);
+    assert!(text.contains("load <1 x float>, ptr %p, align 4"), "{text}");
+
+    let pointer_source = "target datalayout = \"e-p:64:64-p1:32:32-ve\"\n\
+define <1 x ptr addrspace(1)> @f(ptr %p) {\n\
+entry:\n\
+  %v = load <1 x ptr addrspace(1)>, ptr %p\n\
+  ret <1 x ptr addrspace(1)> %v\n\
+}\n";
+    let module = parse_module(pointer_source).expect("parse pointer vector load");
+    let text = print_module(&module);
+    assert!(
+        text.contains("load <1 x ptr addrspace(1)>, ptr %p, align 4"),
+        "{text}"
+    );
+}

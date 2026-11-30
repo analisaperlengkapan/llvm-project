@@ -1254,6 +1254,10 @@ mod tests {
         assert_eq!(module.abi_alignment(barrier), 4);
         assert_eq!(module.preferred_alignment(barrier), 4);
 
+        module.data_layout = Some("e-i32:64-v128:32-ve".to_string());
+        assert_eq!(module.abi_alignment(barrier), 4);
+        assert_eq!(module.preferred_alignment(barrier), 4);
+
         let i32_ty = module.types.int(32);
         let vector = module.types.intern(Type::Vector {
             elem: i32_ty,
@@ -1264,6 +1268,26 @@ mod tests {
         assert_eq!(module.abi_alignment(vector), 8);
         module.data_layout = Some("e-i32:64".to_string());
         assert_eq!(module.abi_alignment(vector), 16);
+
+        let float_ty = module.types.float(FloatKind::Float);
+        let float_vector = module.types.intern(Type::Vector {
+            elem: float_ty,
+            len: 1,
+            scalable: false,
+        });
+        module.data_layout = Some("e-i32:64-ve".to_string());
+        assert_eq!(module.abi_alignment(float_vector), 4);
+        assert_eq!(module.preferred_alignment(float_vector), 4);
+
+        let ptr_ty = module.types.pointer_in(1);
+        let ptr_vector = module.types.intern(Type::Vector {
+            elem: ptr_ty,
+            len: 1,
+            scalable: false,
+        });
+        module.data_layout = Some("e-p:64:64-p1:32:32-ve".to_string());
+        assert_eq!(module.abi_alignment(ptr_vector), 4);
+        assert_eq!(module.preferred_alignment(ptr_vector), 4);
     }
 
     #[test]
@@ -1703,8 +1727,7 @@ impl Module {
             Type::Pointer(addrspace) => self.pointer_alignment(*addrspace, preferred),
             Type::Vector { elem, .. } => {
                 let bits = self.type_bit_width(ty).unwrap_or(0);
-                let elem_bits = u32::try_from(self.type_bit_width(*elem).unwrap_or(0)).unwrap_or(0);
-                self.vector_alignment(bits, elem_bits, preferred)
+                self.vector_alignment(bits, preferred, || self.alignment_for(*elem, preferred))
             }
             Type::Target { name, types, ints } => match self.target_layout(name, types, ints) {
                 TargetLayout::Pointer(addrspace) => self.pointer_alignment(addrspace, preferred),
@@ -1714,7 +1737,9 @@ impl Module {
                 }
                 TargetLayout::FixedVector { elem_bits, len }
                 | TargetLayout::ScalableVector { elem_bits, len } => {
-                    self.vector_alignment(u64::from(elem_bits) * len, elem_bits, preferred)
+                    self.vector_alignment(u64::from(elem_bits) * len, preferred, || {
+                        self.integer_alignment(elem_bits, preferred)
+                    })
                 }
                 TargetLayout::Void => 1,
             },
@@ -1817,7 +1842,10 @@ impl Module {
             .saturating_mul(len)
     }
 
-    fn vector_alignment(&self, bits: u64, elem_bits: u32, preferred: bool) -> u64 {
+    fn vector_alignment<F>(&self, bits: u64, preferred: bool, element_alignment: F) -> u64
+    where
+        F: FnOnce() -> u64,
+    {
         if let Some((abi, pref)) = self.layout_spec(&format!("v{bits}")) {
             return if preferred { pref.unwrap_or(abi) } else { abi };
         }
@@ -1826,7 +1854,7 @@ impl Module {
             .as_deref()
             .is_some_and(|layout| layout.split('-').any(|part| part == "ve"))
         {
-            return self.integer_alignment(elem_bits, preferred);
+            return element_alignment();
         }
         ((bits + 7) / 8).next_power_of_two().max(1)
     }
