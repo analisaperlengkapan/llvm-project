@@ -83,7 +83,8 @@ The M1 spike is implemented and differential-tested against LLVM 19.1.7.
   `nounwind`, `noreturn`, `willreturn`, `nofree`, `nosync`, `norecurse`,
   `cold`, `hot`, `optnone`, `alwaysinline`, `noinline`, `inlinehint`, and the
   rest of the legacy enum table); integer attributes (`align`, `alignstack`,
-  `dereferenceable`, `dereferenceable_or_null`); type attributes (`byval`,
+  `allocsize`, `vscale_range`, `dereferenceable`, `dereferenceable_or_null`);
+  type attributes (`byval`,
   `byref`, `sret`, `inalloca`, `preallocated`, `elementtype`); string
   attributes such as `"frame-pointer"="all"` with raw non-UTF-8 bytes; and
   `memory(none|read|write)` plus the legacy
@@ -118,7 +119,10 @@ The M1 spike is implemented and differential-tested against LLVM 19.1.7.
   attributes emit an explicit target clause when the default access kind
   would otherwise imply different target effects, so Rust disassembly can
   be reassembled without changing the target contract. Parameter and return
-  `readnone`/`readonly`/`writeonly` remain distinct flags.
+  `readnone`/`readonly`/`writeonly` remain distinct flags. `allocsize` and
+  `vscale_range` are parsed as canonical two-integer attributes and encoded
+  in LLVM 19's packed 32-bit pair form; arguments that do not fit in 32 bits
+  are rejected instead of truncated.
 - `constants`: `getelementptr` and cast constant expressions, including
   `inbounds` GEPs, pointer-to-integer and integer-to-pointer casts, nested
   expressions, and forward global references. The bitcode reader and writer
@@ -135,11 +139,10 @@ triple, data layout, and symbol names must be valid UTF-8 in bitcode and are
 rejected otherwise instead of being lossily rewritten.
 
 This slice deliberately does not cover the metadata block (metadata strings
-parse and print in text, but do not round-trip through bitcode),
-`allocsize`/`stackalign`/`vscale_range`-style integer attributes, comdats,
-debug info, other constant expressions (GEPs, casts, and `blockaddress` are
-supported), scalable vector shuffles, sync
-scopes beyond system and single-thread, or
+parse and print in text, but do not round-trip through bitcode), other
+integer attributes such as `allockind`, debug info, other constant
+expressions (GEPs, casts, and `blockaddress` are supported), scalable vector
+shuffles, sync scopes beyond system and single-thread, or
 `fp128`/`x86_fp80`/`ppc_fp128` constants (wide float records are rejected).
 MC, object, X86, and codegen are still out of scope.
 
@@ -202,7 +205,7 @@ functions, or `--wineh` for 1000 functions using
 
 ## M1 results
 
-Differential harness: all 42 generic corpus inputs in `tests/corpus/` (41 text
+Differential harness: all 43 generic corpus inputs in `tests/corpus/` (42 text
 modules plus the checked-in bitcode fixture) match the selected C++ oracle in
 both directions after normalizing `source_filename`, `ModuleID`, and
 target-memory spelling. The
@@ -214,9 +217,9 @@ oracle when `LLVM_V2_BIN` is set, covering version-2 target memory and the
 AArch64 downgrade path. The corpus covers TLS models,
 sections, opaque types, `i128` constants, hexadecimal floats and
 subnormal/signaling-NaN cases, float and double `CST_DATA` arrays, function
-and multiple-group alignment, type attributes with quoted names, raw
-non-UTF-8 attribute strings, parameter memory attributes, argument-indexed
-call-site attributes,
+and multiple-group alignment, type attributes with quoted names, packed
+`allocsize`/`vscale_range` pairs, raw non-UTF-8 attribute strings, parameter
+memory attributes, argument-indexed call-site attributes,
 `local_unnamed_addr`, forward references in constants and instructions,
 UTF-8 section names, aliases with weak/hidden visibility and
 constant-expression aliasees, ifuncs with DSO locality, mixed alias/ifunc
@@ -300,6 +303,14 @@ disassembly against 28.6 ms and 25.7 ms for C++, with peak RSS 14.9 MiB versus
 54.5 MiB and 53.6 MiB (11 runs, 3 warmups). The mixed corpus stayed at 73.4 ms
 C++ / 33.3 ms Rust assembly and 59.3 ms / 34.2 ms disassembly, so the new
 records did not regress the existing path.
+
+The `allocsize`/`vscale_range` slice adds a 180,959-byte corpus with 1000
+three-parameter functions and one attributed call each. Rust measured 9.8 ms
+assembly and 6.3 ms disassembly against 25.1 ms and 22.2 ms for C++, with peak
+RSS 15.1 MiB versus 53.8 MiB and 52.9 MiB (7 runs, 2 warmups). That is about
+2.6x and 3.5x faster with 3.6x lower peak RSS. The mixed corpus measured
+73.9/32.1 ms assembly and 60.2/23.9 ms disassembly on the same machine, so the
+new attribute path did not regress the existing corpus.
 
 The Windows-funclet slice adds a 543,977-byte corpus with 1000 functions that
 mix `invoke`, `catchswitch`, two `catchpad`/`catchret` handlers, and a

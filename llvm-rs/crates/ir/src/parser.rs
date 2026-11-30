@@ -775,6 +775,8 @@ fn is_attr_keyword(text: &str) -> bool {
             | "nonnull"
             | "align"
             | "alignstack"
+            | "allocsize"
+            | "vscale_range"
             | "dereferenceable"
             | "dereferenceable_or_null"
             | "byval"
@@ -1601,6 +1603,17 @@ impl<'a> Parser<'a> {
     fn parse_attribute(&mut self) -> Result<Attribute> {
         let name = self.expect_ident()?;
         let mut text = name.clone();
+        if matches!(name.as_str(), "allocsize" | "vscale_range") && self.at_punct('(') {
+            self.expect_punct('(')?;
+            let first = self.expect_int()?;
+            self.expect_punct(',')?;
+            let second = self.expect_int()?;
+            self.expect_punct(')')?;
+            if first > u128::from(u32::MAX) || second > u128::from(u32::MAX) {
+                return Err(self.error(format!("{name} arguments must fit in 32 bits")));
+            }
+            return Ok(Attribute(format!("{name}({first},{second})")));
+        }
         if is_type_attribute(&name) && self.at_punct('(') {
             self.expect_punct('(')?;
             let ty = self.parse_type()?;

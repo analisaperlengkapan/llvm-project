@@ -164,6 +164,10 @@ fn int_attribute_code(text: &str) -> Option<u64> {
         || text.starts_with("alignstack=")
     {
         Some(25)
+    } else if text.starts_with("allocsize(") {
+        Some(51)
+    } else if text.starts_with("vscale_range(") {
+        Some(74)
     } else if text.starts_with("dereferenceable(") {
         Some(41)
     } else if text.starts_with("dereferenceable_or_null(") {
@@ -262,6 +266,12 @@ pub(crate) fn encode_attribute(attr: &Attribute) -> Result<Vec<u64>> {
     {
         return Ok(vec![1, 25, parse_u64(value.trim(), "alignstack")?]);
     }
+    if let Some((first, second)) = parse_u32_pair(text, "allocsize") {
+        return Ok(vec![1, 51, (u64::from(first) << 32) | u64::from(second)]);
+    }
+    if let Some((first, second)) = parse_u32_pair(text, "vscale_range") {
+        return Ok(vec![1, 74, (u64::from(first) << 32) | u64::from(second)]);
+    }
     if let Some(value) = text
         .strip_prefix("dereferenceable(")
         .and_then(|value| value.strip_suffix(')'))
@@ -301,6 +311,15 @@ pub(crate) fn encode_attribute(attr: &Attribute) -> Result<Vec<u64>> {
     Err(Error::bitcode(format!(
         "unsupported attribute in bitcode writer: `{text}`"
     )))
+}
+
+fn parse_u32_pair(text: &str, name: &str) -> Option<(u32, u32)> {
+    let inner = text
+        .strip_prefix(name)?
+        .strip_prefix('(')?
+        .strip_suffix(')')?;
+    let (first, second) = inner.split_once(',')?;
+    Some((first.trim().parse().ok()?, second.trim().parse().ok()?))
 }
 
 fn parse_fpclass(text: &str) -> Result<u64> {
@@ -1041,6 +1060,8 @@ fn decode_int_attribute(code: u64, value: u64) -> Result<Attribute> {
     Ok(Attribute(match code {
         1 => format!("align {value}"),
         25 => format!("alignstack({value})"),
+        51 => format!("allocsize({},{})", value >> 32, value & 0xffff_ffff),
+        74 => format!("vscale_range({},{})", value >> 32, value & 0xffff_ffff),
         33 => {
             if value == 1 {
                 "uwtable(sync)".to_string()
@@ -1355,6 +1376,23 @@ mod tests {
         ] {
             let effects = parse_memory_attribute(text).expect(text);
             assert_eq!(effects.text(), text);
+        }
+    }
+
+    #[test]
+    fn integer_pair_attributes_round_trip() {
+        for (text, code, packed) in [
+            ("allocsize(0,1)", 51, 1),
+            ("allocsize(1,2)", 51, (1u64 << 32) | 2),
+            ("vscale_range(1,16)", 74, (1u64 << 32) | 16),
+            ("vscale_range(2,32)", 74, (2u64 << 32) | 32),
+        ] {
+            let attr = Attribute(text.to_string());
+            assert_eq!(encode_attribute(&attr).unwrap(), vec![1, code, packed]);
+            assert_eq!(
+                decode_int_attribute(code, packed).unwrap(),
+                Attribute(text.to_string())
+            );
         }
     }
 

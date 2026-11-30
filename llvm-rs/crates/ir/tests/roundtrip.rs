@@ -702,6 +702,23 @@ entry:
 }
 
 #[test]
+fn integer_pair_attributes_canonicalize() {
+    let source = r#"
+declare ptr @alloc(i64, i64) allocsize(1, 2) vscale_range(2, 32)
+"#;
+    let module = parse_module(source).expect("parse allocsize and vscale_range");
+    let printed = print_module(&module);
+    assert!(printed.contains("allocsize(1,2)"), "{printed}");
+    assert!(printed.contains("vscale_range(2,32)"), "{printed}");
+
+    let too_wide = r#"
+declare ptr @alloc(i64, i64) allocsize(4294967296, 0)
+"#;
+    let error = parse_module(too_wide).expect_err("allocsize must fit in 32 bits");
+    assert!(error.to_string().contains("32 bits"), "{error}");
+}
+
+#[test]
 fn varargs_and_attribute_groups() {
     let source = r#"
 declare i32 @printf(ptr, ...)

@@ -59,13 +59,18 @@ def main():
         action="store_true",
         help="generate scalar loads and stores without explicit alignment",
     )
+    mode.add_argument(
+        "--intattrs",
+        action="store_true",
+        help="generate functions with allocsize and vscale_range attributes",
+    )
     args = parser.parse_args()
 
     with tempfile.TemporaryDirectory() as tmp:
         source = os.path.join(tmp, "corpus.ll")
         cpp_bc = os.path.join(tmp, "cpp.bc")
         rust_bc = os.path.join(tmp, "rust.bc")
-        if not (args.eh or args.wineh or args.constants or args.scalars):
+        if not (args.eh or args.wineh or args.constants or args.scalars or args.intattrs):
             with open(source, "w", encoding="utf-8") as out:
                 out.write("declare void @use(ptr align 8, i32 noundef)\n")
                 out.write("@slot = global i32 0\n")
@@ -125,6 +130,22 @@ def main():
                     out.write(f"  %b = add i32 %a, {index}\n")
                     out.write("  store i32 %b, ptr %p\n")
                     out.write("  ret i32 %b\n}\n\n")
+
+        if args.intattrs:
+            with open(source, "w", encoding="utf-8") as out:
+                out.write(
+                    "declare ptr @alloc(i64, i64, i64) allocsize(1,2) vscale_range(2,32)\n\n"
+                )
+                for index in range(args.functions):
+                    out.write(
+                        f"define ptr @f{index}(i64 %a, i64 %b, i64 %c) "
+                        "allocsize(1,2) vscale_range(2,32) {\nentry:\n"
+                    )
+                    out.write(
+                        "  %p = call ptr @alloc(i64 %a, i64 %b, i64 %c) "
+                        "allocsize(1,2) vscale_range(2,32)\n"
+                    )
+                    out.write("  ret ptr %p\n}\n\n")
 
         if args.eh:
             with open(source, "w", encoding="utf-8") as out:
@@ -201,6 +222,8 @@ def main():
             if args.eh
             else "wineh"
             if args.wineh
+            else "intattrs"
+            if args.intattrs
             else "mixed"
         )
         unit = "globals" if args.constants else "functions"
