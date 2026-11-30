@@ -1323,6 +1323,14 @@ mod tests {
     }
 
     #[test]
+    fn x86_defaults_do_not_shadow_flagged_pointer_specs() {
+        let layout =
+            canonicalize_data_layout("e-m:e-pe270:64:64", Some("x86_64-unknown-linux-gnu"));
+        assert!(layout.contains("pe270:64:64"), "{layout}");
+        assert!(!layout.contains("-p270:"), "{layout}");
+    }
+
+    #[test]
     fn pointer_width_and_flags_are_preserved() {
         let mut module = Module::new();
         module.data_layout = Some("e-p0:36:32-v64:256".to_string());
@@ -1583,7 +1591,10 @@ impl Module {
             let Some(abi) = values.next().and_then(|value| value.parse::<u64>().ok()) else {
                 continue;
             };
-            let size_bits = size.max(1);
+            if size == 0 || size > MAX_POINTER_BITS {
+                continue;
+            }
+            let size_bits = size;
             let abi = (abi / 8).max(1);
             let preferred = values
                 .next()
@@ -1602,7 +1613,7 @@ impl Module {
     }
 
     fn pointer_size(&self, addrspace: u32) -> u64 {
-        (self.pointer_bits(addrspace) + 7) / 8
+        self.pointer_bits(addrspace).div_ceil(8)
     }
 
     fn pointer_bits(&self, addrspace: u32) -> u64 {
@@ -1708,20 +1719,20 @@ impl Module {
             return *size;
         }
         let size = match self.types.get(ty) {
-            Type::Int(bits) => (u64::from(*bits) + 7) / 8,
-            Type::Float(kind) => (u64::from(kind.bits()) + 7) / 8,
+            Type::Int(bits) => u64::from(*bits).div_ceil(8),
+            Type::Float(kind) => u64::from(kind.bits()).div_ceil(8),
             Type::Pointer(addrspace) => self.pointer_size(*addrspace),
             Type::Array { elem, len } => self
                 .type_alloc_size_cached(*elem, cache)
                 .saturating_mul(*len),
-            Type::Vector { .. } => self.type_bit_width(ty).map_or(0, |bits| (bits + 7) / 8),
+            Type::Vector { .. } => self.type_bit_width(ty).map_or(0, |bits| bits.div_ceil(8)),
             Type::Target { name, types, ints } => match self.target_layout(name, types, ints) {
                 TargetLayout::Pointer(addrspace) => self.pointer_size(addrspace),
-                TargetLayout::Int(bits) => (u64::from(bits) + 7) / 8,
+                TargetLayout::Int(bits) => u64::from(bits).div_ceil(8),
                 TargetLayout::Array { elem_bits, len } => self.target_array_size(elem_bits, len),
                 TargetLayout::FixedVector { elem_bits, len }
                 | TargetLayout::ScalableVector { elem_bits, len } => {
-                    (u64::from(elem_bits).saturating_mul(len) + 7) / 8
+                    u64::from(elem_bits).saturating_mul(len).div_ceil(8)
                 }
                 TargetLayout::Void => 0,
             },
@@ -1814,7 +1825,7 @@ impl Module {
                 self.layout_spec(&key)
                     .map(|(abi, pref)| if preferred { pref.unwrap_or(abi) } else { abi })
                     .unwrap_or_else(|| {
-                        let bytes = (u64::from(kind.bits()) + 7) / 8;
+                        let bytes = u64::from(kind.bits()).div_ceil(8);
                         bytes.next_power_of_two().max(1)
                     })
             }
@@ -1928,7 +1939,7 @@ impl Module {
     }
 
     fn target_array_size(&self, elem_bits: u32, len: u64) -> u64 {
-        let elem_size = (u64::from(elem_bits) + 7) / 8;
+        let elem_size = u64::from(elem_bits).div_ceil(8);
         let align = self.integer_alignment(elem_bits, false).max(1);
         elem_size
             .div_ceil(align)
@@ -1950,8 +1961,29 @@ impl Module {
         {
             return element_alignment();
         }
-        ((bits + 7) / 8).next_power_of_two().max(1)
+        bits.div_ceil(8).next_power_of_two().max(1)
     }
+}
+
+const MAX_POINTER_BITS: u64 = (1 << 24) - 1;
+
+pub(crate) fn validate_data_layout(layout: &str) -> core::result::Result<(), String> {
+    for part in layout.split('-') {
+        let Some((name, rest)) = part.split_once(':') else {
+            continue;
+        };
+        if parse_pointer_addrspace(name).is_none() {
+            continue;
+        }
+        let size = rest
+            .split(':')
+            .next()
+            .and_then(|value| value.parse::<u64>().ok());
+        if !matches!(size, Some(size) if size != 0 && size <= MAX_POINTER_BITS) {
+            return Err("pointer size must be a non-zero 24-bit integer".to_string());
+        }
+    }
+    Ok(())
 }
 
 fn normalize_layout_key(name: &str) -> Option<(u8, u32)> {
@@ -2040,7 +2072,13 @@ pub fn canonicalize_data_layout(layout: &str, triple: Option<&str>) -> String {
         }
         for spec in ["p270:32:32", "p271:32:32", "p272:64:64"] {
             let key = spec.split(':').next().unwrap();
-            if !parts.iter().any(|part| part.starts_with(key)) {
+            let addrspace = parse_pointer_addrspace(key).unwrap();
+            let present = parts.iter().any(|part| {
+                part.split_once(':')
+                    .and_then(|(name, _)| parse_pointer_addrspace(name))
+                    == Some(addrspace)
+            });
+            if !present {
                 parts.insert(index, spec.to_string());
                 index += 1;
             }

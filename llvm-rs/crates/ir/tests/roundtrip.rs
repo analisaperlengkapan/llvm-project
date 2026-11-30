@@ -1732,3 +1732,55 @@ entry:\n\
         "{text}"
     );
 }
+
+#[test]
+fn atomic_defaults_use_store_size_not_abi_alignment() {
+    let source = "target datalayout = \"e-p:64:128\"\n\
+define void @f(ptr %slot, ptr %value) {\n\
+entry:\n\
+  %old = atomicrmw xchg ptr %slot, ptr %value seq_cst\n\
+  ret void\n\
+}\n\
+define void @g(ptr %slot, ptr %compare, ptr %new) {\n\
+entry:\n\
+  %r = cmpxchg ptr %slot, ptr %compare, ptr %new seq_cst seq_cst\n\
+  ret void\n\
+}\n";
+    let module = parse_module(source).expect("parse atomic pointers");
+    let text = print_module(&module);
+    assert!(
+        text.contains("atomicrmw xchg ptr %slot, ptr %value seq_cst, align 8"),
+        "{text}"
+    );
+    assert!(
+        text.contains("cmpxchg ptr %slot, ptr %compare, ptr %new seq_cst seq_cst, align 8"),
+        "{text}"
+    );
+
+    let flagged_source = "target datalayout = \"e-p0:64:64-pe200:64:128\"\n\
+define void @f(ptr addrspace(200) %slot, ptr addrspace(200) %value) {\n\
+entry:\n\
+  %old = atomicrmw xchg ptr addrspace(200) %slot, ptr addrspace(200) %value seq_cst\n\
+  ret void\n\
+}\n";
+    let module = parse_module(flagged_source).expect("parse flagged atomic pointer");
+    let text = print_module(&module);
+    assert!(
+        text.contains(
+            "atomicrmw xchg ptr addrspace(200) %slot, ptr addrspace(200) %value seq_cst, align 8"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn oversized_pointer_width_is_a_parse_error() {
+    let source = "target datalayout = \"e-p0:18446744073709551615:32\"\n\
+define void @f(ptr %p) {\n\
+entry:\n\
+  %v = load <1 x ptr>, ptr %p\n\
+  ret void\n\
+}\n";
+    let error = parse_module(source).expect_err("oversized pointer width must fail");
+    assert!(error.to_string().contains("pointer size"), "{error}");
+}

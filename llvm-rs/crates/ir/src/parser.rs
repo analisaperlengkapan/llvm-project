@@ -890,7 +890,11 @@ impl<'a> Parser<'a> {
                         self.expect_punct('=')?;
                         let value = self.expect_string()?;
                         match which.as_str() {
-                            "datalayout" => self.module.data_layout = Some(value),
+                            "datalayout" => {
+                                crate::module::validate_data_layout(&value)
+                                    .map_err(|message| self.error(message))?;
+                                self.module.data_layout = Some(value);
+                            }
                             "triple" => self.module.target_triple = Some(value),
                             other => {
                                 return Err(
@@ -2982,7 +2986,7 @@ impl<'a> Parser<'a> {
                 }
                 let align = Some(
                     self.parse_optional_align()?
-                        .unwrap_or_else(|| default_alignment(&self.module, ty)),
+                        .unwrap_or_else(|| self.module.type_store_size(ty)),
                 );
                 Ok((
                     InstKind::AtomicRmw {
@@ -3028,7 +3032,7 @@ impl<'a> Parser<'a> {
                 }
                 let align = Some(
                     self.parse_optional_align()?
-                        .unwrap_or_else(|| default_alignment(&self.module, ty)),
+                        .unwrap_or_else(|| self.module.type_store_size(ty)),
                 );
                 let i1 = self.module.types.int(1);
                 let result_ty = self.module.types.intern(Type::Struct {
