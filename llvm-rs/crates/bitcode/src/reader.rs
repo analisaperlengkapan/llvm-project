@@ -32,11 +32,13 @@ const MODULE_VERSION: u64 = 1;
 const MODULE_TRIPLE: u64 = 2;
 const MODULE_DATALAYOUT: u64 = 3;
 const MODULE_SECTIONNAME: u64 = 5;
+const MODULE_GCNAME: u64 = 11;
 const MODULE_COMDAT: u64 = 12;
 const MODULE_GLOBALVAR: u64 = 7;
 const MODULE_FUNCTION: u64 = 8;
 const MODULE_ALIAS: u64 = 14;
 const MODULE_SOURCE_FILENAME: u64 = 16;
+const MODULE_ASM: u64 = 4;
 const MODULE_IFUNC: u64 = 18;
 
 const TYPE_VOID: u64 = 2;
@@ -52,6 +54,7 @@ const TYPE_X86_FP80: u64 = 13;
 const TYPE_FP128: u64 = 14;
 const TYPE_PPC_FP128: u64 = 15;
 const TYPE_METADATA: u64 = 16;
+const TYPE_X86_MMX: u64 = 17;
 const TYPE_STRUCT_ANON: u64 = 18;
 const TYPE_STRUCT_NAME: u64 = 19;
 const TYPE_STRUCT_NAMED: u64 = 20;
@@ -59,6 +62,7 @@ const TYPE_FUNCTION: u64 = 21;
 const TYPE_TOKEN: u64 = 22;
 const TYPE_BFLOAT: u64 = 23;
 const TYPE_OPAQUE_POINTER: u64 = 25;
+const TYPE_TARGET_TYPE: u64 = 26;
 const TYPE_BYTE: u64 = 27;
 
 const CST_SETTYPE: u64 = 1;
@@ -73,7 +77,13 @@ const CST_CSTRING: u64 = 9;
 const CST_DATA: u64 = 22;
 const CST_BLOCKADDRESS: u64 = 21;
 const CST_INLINEASM: u64 = 30;
+const CST_CE_BINOP: u64 = 10;
+const CST_DSO_LOCAL_EQUIVALENT: u64 = 27;
 const CST_CE_CAST: u64 = 11;
+const CST_CE_INSERTELT: u64 = 15;
+const CST_CE_SHUFFLEVEC: u64 = 16;
+const CST_PTRAUTH: u64 = 33;
+const CST_CE_GEP_WITH_INRANGE: u64 = 31;
 const CST_CE_GEP: u64 = 32;
 const CST_POISON: u64 = 26;
 
@@ -153,6 +163,28 @@ pub struct ReadOptions {
     pub llvm19_compat: bool,
 }
 
+fn unwrap_bitcode_wrapper(bytes: &[u8]) -> Result<&[u8]> {
+    const WRAPPER_MAGIC: [u8; 4] = [0xde, 0xc0, 0x17, 0x0b];
+    if bytes.len() < 20 || bytes[..4] != WRAPPER_MAGIC {
+        return Ok(bytes);
+    }
+    let word = |offset: usize| {
+        u32::from_le_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ]) as usize
+    };
+    let offset = word(8);
+    let size = word(12);
+    if offset < 20 || offset > bytes.len() {
+        return Err(Error::bitcode("invalid bitcode wrapper offset"));
+    }
+    let end = offset.saturating_add(size).min(bytes.len());
+    Ok(&bytes[offset..end])
+}
+
 /// Reads a bitcode file into a module.
 pub fn read_bitcode(bytes: &[u8]) -> Result<Module> {
     read_bitcode_with_options(bytes, ReadOptions::default())
@@ -160,17 +192,21 @@ pub fn read_bitcode(bytes: &[u8]) -> Result<Module> {
 
 /// Reads a bitcode file with explicit options.
 pub fn read_bitcode_with_options(bytes: &[u8], options: ReadOptions) -> Result<Module> {
+    let bytes = unwrap_bitcode_wrapper(bytes)?;
     let mut stream = ModuleStream::open(bytes)?;
     let target_triple = stream.target_triple().map(<[u8]>::to_vec);
     let mut reader = Reader {
         module: Module::new(),
         strtab: stream.strtab().to_vec(),
         sections: Vec::new(),
+        gc_names: Vec::new(),
         types: Vec::new(),
         values: Vec::new(),
         pending_globals: Vec::new(),
         pending_block_addresses: Vec::new(),
         pending_personalities: Vec::new(),
+        pending_prefixes: Vec::new(),
+        pending_prologues: Vec::new(),
         defined_functions: Vec::new(),
         next_body: 0,
         attr_groups: FastHashMap::default(),
@@ -197,11 +233,14 @@ struct Reader {
     module: Module,
     strtab: Vec<u8>,
     sections: Vec<String>,
+    gc_names: Vec<String>,
     types: Vec<TypeId>,
     values: Vec<ValueRef>,
     pending_globals: Vec<(GlobalId, u32)>,
     pending_block_addresses: Vec<(ConstId, u32, u32)>,
     pending_personalities: Vec<(FuncId, u32)>,
+    pending_prefixes: Vec<(FuncId, u32)>,
+    pending_prologues: Vec<(FuncId, u32)>,
     defined_functions: Vec<FuncId>,
     next_body: usize,
     attr_groups: FastHashMap<u64, (u32, Arc<Vec<Attribute>>)>,
@@ -246,10 +285,18 @@ impl Reader {
                     );
                 }
                 MODULE_DATALAYOUT => {
-                    self.module.data_layout = Some(
-                        bytes_to_utf8(&record.operands)
-                            .ok_or_else(|| Error::bitcode("data layout is not valid UTF-8"))?,
-                    );
+                    let layout = bytes_to_utf8(&record.operands)
+                        .ok_or_else(|| Error::bitcode("data layout is not valid UTF-8"))?;
+                    self.module.data_layout = Some(llvm_rust_ir::canonicalize_data_layout(
+                        &layout,
+                        self.module.target_triple.is_some(),
+                    ));
+                }
+                MODULE_ASM => {
+                    let bytes: Vec<u8> = record.operands.iter().map(|b| *b as u8).collect();
+                    self.module
+                        .module_asm
+                        .push(String::from_utf8_lossy(&bytes).into_owned());
                 }
                 MODULE_SOURCE_FILENAME => {
                     self.module.source_filename = Some(
@@ -261,6 +308,11 @@ impl Reader {
                     let name = bytes_to_utf8(&record.operands)
                         .ok_or_else(|| Error::bitcode("section name is not valid UTF-8"))?;
                     self.sections.push(name);
+                }
+                MODULE_GCNAME => {
+                    let name = bytes_to_utf8(&record.operands)
+                        .ok_or_else(|| Error::bitcode("GC name is not valid UTF-8"))?;
+                    self.gc_names.push(name);
                 }
                 MODULE_COMDAT => self.read_comdat(record)?,
                 MODULE_GLOBALVAR => self.read_global(record)?,
@@ -344,6 +396,26 @@ impl Reader {
         Ok(())
     }
 
+    fn attribute_group(&mut self, attrs: &[Attribute]) -> Result<u32> {
+        let text = attrs
+            .iter()
+            .map(|attr| attr.0.trim())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if let Some((group, _)) = self
+            .module
+            .attr_groups
+            .iter()
+            .find(|(_, existing)| *existing == text)
+        {
+            return Ok(*group);
+        }
+        let group = u32::try_from(self.module.attr_groups.len())
+            .map_err(|_| Error::bitcode("too many attribute groups"))?;
+        self.module.attr_groups.push((group, text));
+        Ok(group)
+    }
+
     fn attribute_list(&self, id: u64) -> Result<Arc<Vec<(u32, Arc<Vec<Attribute>>)>>> {
         if id == 0 {
             return Ok(Arc::new(Vec::new()));
@@ -375,10 +447,32 @@ impl Reader {
                         self.module.named_types.push(id);
                     }
                 }
+                TYPE_TARGET_TYPE => {
+                    let name = pending_name
+                        .take()
+                        .unwrap_or_else(|| format!("__target_type_{}", self.types.len()));
+                    let count = record.operands.first().copied().unwrap_or(0) as usize;
+                    let mut types = Vec::new();
+                    for operand in record.operands.iter().skip(1).take(count) {
+                        types.push(self.type_at(*operand)?);
+                    }
+                    let ints = record
+                        .operands
+                        .iter()
+                        .skip(1 + count)
+                        .map(|value| *value as u32)
+                        .collect();
+                    let id = self.module.types.intern(Type::Target {
+                        name: std::rc::Rc::from(name.as_str()),
+                        types,
+                        ints,
+                    });
+                    self.types.push(id);
+                }
                 TYPE_STRUCT_NAMED => {
                     let name = pending_name
                         .take()
-                        .ok_or_else(|| Error::bitcode("named struct without a name"))?;
+                        .unwrap_or_else(|| format!("__unnamed_type_{}", self.types.len()));
                     let id = self.module.types.named(&name);
                     self.types.push(id);
                     let packed = record.operands.first().copied().unwrap_or(0) != 0;
@@ -410,6 +504,7 @@ impl Reader {
             TYPE_LABEL => Type::Label,
             TYPE_TOKEN => Type::Token,
             TYPE_METADATA => Type::Metadata,
+            TYPE_X86_MMX => Type::X86Mmx,
             TYPE_OPAQUE => Type::Opaque,
             TYPE_INTEGER => Type::Int(record.operands.first().copied().unwrap_or(0) as u32),
             TYPE_BYTE => Type::Int(8),
@@ -420,15 +515,10 @@ impl Reader {
             TYPE_X86_FP80 => Type::Float(llvm_rust_ir::FloatKind::X86Fp80),
             TYPE_FP128 => Type::Float(llvm_rust_ir::FloatKind::Fp128),
             TYPE_PPC_FP128 => Type::Float(llvm_rust_ir::FloatKind::PpcFp128),
-            TYPE_OPAQUE_POINTER => {
-                let address_space = record.operands.first().copied().unwrap_or(0);
-                if address_space != 0 {
-                    return Err(Error::bitcode(
-                        "nonzero pointer address spaces are not supported",
-                    ));
-                }
-                Type::Pointer
-            }
+            TYPE_OPAQUE_POINTER => Type::Pointer(
+                u32::try_from(record.operands.first().copied().unwrap_or(0))
+                    .map_err(|_| Error::bitcode("pointer address space is out of range"))?,
+            ),
             TYPE_ARRAY => {
                 let len = record.operands.first().copied().unwrap_or(0);
                 let elem = self.type_at(*record.operands.get(1).unwrap_or(&0))?;
@@ -519,11 +609,8 @@ impl Reader {
         let name = if unnamed { self.unnamed_name() } else { name };
         let ty = self.type_at(record.operands.get(2).copied().unwrap_or(0))?;
         let flags = record.operands.get(3).copied().unwrap_or(0);
-        if flags >> 2 != 0 {
-            return Err(Error::bitcode(
-                "nonzero global address spaces are not supported",
-            ));
-        }
+        let addrspace = u32::try_from(flags >> 2)
+            .map_err(|_| Error::bitcode("global address space is out of range"))?;
         let is_const = flags & 1 != 0;
         let init = record.operands.get(4).copied().unwrap_or(0);
         let linkage = decode_linkage(record.operands.get(5).copied().unwrap_or(0));
@@ -534,6 +621,7 @@ impl Reader {
         let unnamed_code = record.operands.get(10).copied().unwrap_or(0);
         let unnamed_addr = unnamed_code == 1;
         let local_unnamed_addr = unnamed_code == 2;
+        let externally_initialized = record.operands.get(11).copied().unwrap_or(0) != 0;
         let dso_local = record.operands.get(15).copied().unwrap_or(0) != 0;
         let comdat = self.comdat_ref(record.operands.get(13).copied().unwrap_or(0))?;
         let symbol = self.module.intern(&name);
@@ -552,6 +640,8 @@ impl Reader {
                 unnamed_addr,
                 local_unnamed_addr,
                 dso_local,
+                externally_initialized,
+                addrspace,
                 align,
                 section,
                 comdat,
@@ -575,11 +665,8 @@ impl Reader {
         let unnamed = name.is_empty();
         let name = if unnamed { self.unnamed_name() } else { name };
         let ty = self.type_at(record.operands.get(2).copied().unwrap_or(0))?;
-        if record.operands.get(3).copied().unwrap_or(0) != 0 {
-            return Err(Error::bitcode(
-                "nonzero alias address spaces are not supported",
-            ));
-        }
+        let addrspace = u32::try_from(record.operands.get(3).copied().unwrap_or(0))
+            .map_err(|_| Error::bitcode("alias address space is out of range"))?;
         let aliasee = record.operands.get(4).copied().unwrap_or(0);
         let linkage = decode_linkage(record.operands.get(5).copied().unwrap_or(0));
         let visibility = decode_visibility(record.operands.get(6).copied().unwrap_or(0));
@@ -624,6 +711,8 @@ impl Reader {
                 unnamed_addr,
                 local_unnamed_addr,
                 dso_local,
+                externally_initialized: false,
+                addrspace,
                 align: None,
                 section: None,
                 comdat: None,
@@ -645,9 +734,12 @@ impl Reader {
         let unnamed = name.is_empty();
         let name = if unnamed { self.unnamed_name() } else { name };
         let ty = self.type_at(record.operands.get(2).copied().unwrap_or(0))?;
+        let calling_conv = record.operands.get(3).copied().unwrap_or(0) as u32;
         let is_declaration = record.operands.get(4).copied().unwrap_or(0) != 0;
         let linkage = decode_linkage(record.operands.get(5).copied().unwrap_or(0));
         let align = decode_align(record.operands.get(7).copied().unwrap_or(0));
+        let section = self.section_at(record.operands.get(8).copied().unwrap_or(0));
+        let gc = self.gc_at(record.operands.get(10).copied().unwrap_or(0));
         let visibility = decode_visibility(record.operands.get(9).copied().unwrap_or(0));
         let unnamed_code = record.operands.get(11).copied().unwrap_or(0);
         let unnamed_addr = unnamed_code == 1;
@@ -664,6 +756,11 @@ impl Reader {
         function.local_unnamed_addr = local_unnamed_addr;
         function.dso_local = dso_local;
         function.comdat = comdat;
+        function.section = section;
+        function.gc = gc;
+        function.calling_conv = calling_conv;
+        function.addrspace = u32::try_from(record.operands.get(18).copied().unwrap_or(0))
+            .map_err(|_| Error::bitcode("function address space is out of range"))?;
         if let Type::Function { params, .. } = self.module.types.get(ty) {
             for &param in params {
                 function.add_param(None, param, Vec::new());
@@ -673,7 +770,12 @@ impl Reader {
         for (index, attrs) in attr_list.iter() {
             match *index {
                 0 => function.ret_attrs = attrs.clone(),
-                u32::MAX => function.attrs = attrs.clone(),
+                u32::MAX => {
+                    function.attrs = attrs.clone();
+                    if !attrs.is_empty() {
+                        function.attr_group = Some(self.attribute_group(attrs)?);
+                    }
+                }
                 _ => {
                     let Some(param) = function.params.get_mut(*index as usize - 1) else {
                         return Err(Error::bitcode(format!(
@@ -691,6 +793,18 @@ impl Reader {
             let personality = u32::try_from(personality - 1)
                 .map_err(|_| Error::bitcode("personality value id is out of range"))?;
             self.pending_personalities.push((id, personality));
+        }
+        let prefix = record.operands.get(15).copied().unwrap_or(0);
+        if prefix != 0 {
+            let prefix = u32::try_from(prefix - 1)
+                .map_err(|_| Error::bitcode("prefix value id is out of range"))?;
+            self.pending_prefixes.push((id, prefix));
+        }
+        let prologue = record.operands.get(12).copied().unwrap_or(0);
+        if prologue != 0 {
+            let prologue = u32::try_from(prologue - 1)
+                .map_err(|_| Error::bitcode("prologue value id is out of range"))?;
+            self.pending_prologues.push((id, prologue));
         }
         if unnamed {
             self.module.mark_unnamed_function(id);
@@ -775,9 +889,10 @@ impl Reader {
             CST_NULL => match self.module.types.get(ty) {
                 Type::Int(_) => ConstKind::Int(0),
                 Type::Float(_) => ConstKind::Float(0),
-                Type::Array { .. } | Type::Struct { .. } | Type::Vector { .. } => {
-                    ConstKind::ZeroInitializer
-                }
+                Type::Array { .. }
+                | Type::Struct { .. }
+                | Type::Vector { .. }
+                | Type::Target { .. } => ConstKind::ZeroInitializer,
                 _ => ConstKind::Null,
             },
             CST_UNDEF => ConstKind::Undef,
@@ -786,7 +901,7 @@ impl Reader {
                 if record.operands.len() < 3 {
                     return Err(Error::bitcode("invalid inline asm record"));
                 }
-                if !matches!(self.module.types.get(ty), Type::Pointer) {
+                if !matches!(self.module.types.get(ty), Type::Pointer(_)) {
                     return Err(Error::bitcode("inline asm type is not a pointer"));
                 }
                 let fn_ty = self.type_at(record.operands[0])?;
@@ -832,7 +947,7 @@ impl Reader {
                 if record.operands.len() < 3 {
                     return Err(Error::bitcode("invalid blockaddress record"));
                 }
-                if !matches!(self.module.types.get(ty), Type::Pointer) {
+                if !matches!(self.module.types.get(ty), Type::Pointer(_)) {
                     return Err(Error::bitcode("blockaddress type is not a pointer"));
                 }
                 pending = Some((record.operands[1] as u32, record.operands[2] as u32));
@@ -880,12 +995,45 @@ impl Reader {
                     | llvm_rust_ir::FloatKind::Double => {
                         ConstKind::Float(record.operands.first().copied().unwrap_or(0))
                     }
-                    _ => {
-                        return Err(Error::bitcode(format!(
-                            "constants of type {kind:?} are not supported"
-                        )));
+                    llvm_rust_ir::FloatKind::Fp128 | llvm_rust_ir::FloatKind::PpcFp128 => {
+                        let high = record.operands.first().copied().unwrap_or(0);
+                        let low = record.operands.get(1).copied().unwrap_or(0);
+                        ConstKind::Float128(u128::from(low) | (u128::from(high) << 64))
+                    }
+                    llvm_rust_ir::FloatKind::X86Fp80 => {
+                        let word0 = record.operands.first().copied().unwrap_or(0);
+                        let word1 = record.operands.get(1).copied().unwrap_or(0);
+                        let low = (word1 & 0xffff) | (word0 << 16);
+                        let high = word0 >> 48;
+                        ConstKind::Float128(u128::from(low) | (u128::from(high) << 64))
                     }
                 }
+            }
+            CST_DSO_LOCAL_EQUIVALENT => {
+                if record.operands.len() < 2 {
+                    return Err(Error::bitcode("invalid dso_local_equivalent record"));
+                }
+                let value_ty = self.type_at(record.operands[0])?;
+                let value = self.resolve_const_in(record.operands[1] as u32, locals, local_base)?;
+                ConstKind::Expr(ConstExpr::DsoLocalEquivalent {
+                    value: Operand::constant(value_ty, value),
+                })
+            }
+            CST_CE_BINOP => {
+                if record.operands.len() < 3 {
+                    return Err(Error::bitcode("invalid binary constant expression record"));
+                }
+                let is_float = matches!(self.module.types.get(ty), Type::Float(_));
+                let op = binop_from_code(record.operands[0] as u32, is_float)?;
+                let lhs = self.resolve_const_in(record.operands[1] as u32, locals, local_base)?;
+                let rhs = self.resolve_const_in(record.operands[2] as u32, locals, local_base)?;
+                let flags = record.operands.get(3).copied().unwrap_or(0) as u32;
+                ConstKind::Expr(ConstExpr::Binary {
+                    op,
+                    lhs: Operand::constant(ty, lhs),
+                    rhs: Operand::constant(ty, rhs),
+                    flags,
+                })
             }
             CST_CE_CAST => {
                 if record.operands.len() < 3 {
@@ -900,6 +1048,108 @@ impl Reader {
                     value: Operand::constant(operand_ty, value),
                 })
             }
+            CST_CE_INSERTELT => {
+                let operand_at = |reader: &mut Self, index: usize| -> Result<Operand> {
+                    let id = reader.resolve_const_in(
+                        record.operands[index] as u32,
+                        locals,
+                        local_base,
+                    )?;
+                    Ok(Operand::constant(reader.module.constant(id).ty, id))
+                };
+                let (vector, value, index) = if record.operands.len() >= 4 {
+                    let index_ty = self.type_at(record.operands[2])?;
+                    let index =
+                        self.resolve_const_in(record.operands[3] as u32, locals, local_base)?;
+                    (
+                        operand_at(self, 0)?,
+                        operand_at(self, 1)?,
+                        Operand::constant(index_ty, index),
+                    )
+                } else if record.operands.len() >= 3 {
+                    (
+                        operand_at(self, 0)?,
+                        operand_at(self, 1)?,
+                        operand_at(self, 2)?,
+                    )
+                } else {
+                    return Err(Error::bitcode("invalid insertelement constant expression"));
+                };
+                ConstKind::Expr(ConstExpr::InsertElement {
+                    vector,
+                    value,
+                    index,
+                })
+            }
+            CST_CE_SHUFFLEVEC => {
+                if record.operands.len() < 3 {
+                    return Err(Error::bitcode("invalid shufflevector constant expression"));
+                }
+                let mut values = Vec::new();
+                for operand in record.operands.iter().take(3) {
+                    let id = self.resolve_const_in(*operand as u32, locals, local_base)?;
+                    values.push(Operand::constant(self.module.constant(id).ty, id));
+                }
+                ConstKind::Expr(ConstExpr::ShuffleVector {
+                    lhs: values[0],
+                    rhs: values[1],
+                    mask: values[2],
+                })
+            }
+            CST_PTRAUTH => {
+                let mut operands = Vec::new();
+                for operand in &record.operands {
+                    let id = self.resolve_const_in(*operand as u32, locals, local_base)?;
+                    operands.push(Operand::constant(self.module.constant(id).ty, id));
+                }
+                ConstKind::Expr(ConstExpr::Ptrauth { operands })
+            }
+            CST_CE_GEP_WITH_INRANGE => {
+                if record.operands.len() < 5 {
+                    return Err(Error::bitcode(
+                        "invalid getelementptr inrange constant expression record",
+                    ));
+                }
+                let source_ty = self.type_at(record.operands[0])?;
+                let flags = record.operands[1];
+                let bit_width = record.operands[2];
+                let (inrange, mut index) = if bit_width <= 64 {
+                    (
+                        Some((
+                            i128::from(decode_signed(record.operands[3])),
+                            i128::from(decode_signed(record.operands[4])),
+                        )),
+                        5,
+                    )
+                } else {
+                    (None, 5 + 2 * ((bit_width as usize).div_ceil(64)))
+                };
+                let mut operands = Vec::new();
+                while index + 1 < record.operands.len() {
+                    let operand_ty = self.type_at(record.operands[index])?;
+                    let value = self.resolve_const_in(
+                        record.operands[index + 1] as u32,
+                        locals,
+                        local_base,
+                    )?;
+                    operands.push(GepIndex {
+                        ty: operand_ty,
+                        value: Operand::constant(operand_ty, value),
+                    });
+                    index += 2;
+                }
+                let mut operands = operands.into_iter();
+                let ptr = operands
+                    .next()
+                    .ok_or_else(|| Error::bitcode("getelementptr constant has no pointer"))?;
+                ConstKind::Expr(ConstExpr::Gep {
+                    flags: flags as u32,
+                    inrange,
+                    source_ty,
+                    ptr: ptr.value,
+                    indices: operands.collect(),
+                })
+            }
             CST_CE_GEP => {
                 if record.operands.len() < 4 || !record.operands.len().is_multiple_of(2) {
                     return Err(Error::bitcode(
@@ -908,12 +1158,19 @@ impl Reader {
                 }
                 let source_ty = self.type_at(record.operands[0])?;
                 let flags = record.operands[1];
-                if flags & !0b11 != 0 {
+                if flags & !0b111 != 0 {
                     return Err(Error::bitcode(format!(
                         "unsupported getelementptr constant expression flags {flags}"
                     )));
                 }
-                if !matches!(self.module.types.get(ty), Type::Pointer) {
+                let result_ty = self.module.types.get(ty);
+                let is_pointer = matches!(result_ty, Type::Pointer(_))
+                    || matches!(
+                        result_ty,
+                        Type::Vector { elem, .. }
+                            if matches!(self.module.types.get(*elem), Type::Pointer(_))
+                    );
+                if !is_pointer {
                     return Err(Error::bitcode(
                         "getelementptr constant expression result is not a pointer",
                     ));
@@ -938,7 +1195,8 @@ impl Reader {
                     .next()
                     .ok_or_else(|| Error::bitcode("getelementptr constant has no pointer"))?;
                 ConstKind::Expr(ConstExpr::Gep {
-                    inbounds: flags & 1 != 0,
+                    flags: flags as u32,
+                    inrange: None,
                     source_ty,
                     ptr: ptr.value,
                     indices: operands.collect(),
@@ -1021,6 +1279,16 @@ impl Reader {
             let personality = self.resolve_module_operand(value)?;
             self.module.functions[function].personality = Some(personality);
         }
+        let pending = core::mem::take(&mut self.pending_prefixes);
+        for (function, value) in pending {
+            let prefix = self.resolve_module_operand(value)?;
+            self.module.functions[function].prefix = Some(prefix);
+        }
+        let pending = core::mem::take(&mut self.pending_prologues);
+        for (function, value) in pending {
+            let prologue = self.resolve_module_operand(value)?;
+            self.module.functions[function].prologue = Some(prologue);
+        }
         Ok(())
     }
 
@@ -1028,7 +1296,13 @@ impl Reader {
         let ptr = self.ptr_type()?;
         match self.values.get(value as usize).copied() {
             Some(ValueRef::Function(id)) => Ok(Operand::function(ptr, id)),
-            Some(ValueRef::Global(id)) => Ok(Operand::global(ptr, id)),
+            Some(ValueRef::Global(id)) => {
+                let ty = self
+                    .module
+                    .types
+                    .pointer_in(self.module.globals[id].addrspace);
+                Ok(Operand::global(ty, id))
+            }
             Some(ValueRef::Constant(id)) => {
                 let ty = self.module.constant(id).ty;
                 Ok(Operand::constant(ty, id))
@@ -1068,13 +1342,19 @@ impl Reader {
         match self.values.get(value as usize).copied() {
             Some(ValueRef::Constant(id)) => Ok(id),
             Some(ValueRef::Global(id)) => {
-                let ptr = self.ptr_type()?;
+                let ty = self
+                    .module
+                    .types
+                    .pointer_in(self.module.globals[id].addrspace);
                 Ok(self
                     .module
-                    .add_constant(Constant::new(ptr, ConstKind::Global(id))))
+                    .add_constant(Constant::new(ty, ConstKind::Global(id))))
             }
             Some(ValueRef::Function(id)) => {
-                let ty = self.ptr_type()?;
+                let ty = self
+                    .module
+                    .types
+                    .pointer_in(self.module.functions[id].addrspace);
                 Ok(self
                     .module
                     .add_constant(Constant::new(ty, ConstKind::Function(id))))
@@ -1109,6 +1389,13 @@ impl Reader {
             return None;
         }
         self.sections.get((index - 1) as usize).cloned()
+    }
+
+    fn gc_at(&self, index: u64) -> Option<String> {
+        if index == 0 {
+            return None;
+        }
+        self.gc_names.get((index - 1) as usize).cloned()
     }
 
     fn read_body(&mut self, block: &Block) -> Result<()> {
@@ -1230,6 +1517,7 @@ impl Reader {
             if block_name.is_none() {
                 let symbol = self.module.intern(&slot.to_string());
                 self.module.functions[id].blocks[block_id].name = Some(symbol);
+                self.module.functions[id].blocks[block_id].name_is_slot = true;
                 slot = slot
                     .checked_add(1)
                     .ok_or_else(|| Error::bitcode("too many unnamed values"))?;
@@ -1279,7 +1567,9 @@ impl Reader {
                         let name = bytes_to_utf8(&record.operands[1..])
                             .ok_or_else(|| Error::bitcode("block name is not valid UTF-8"))?;
                         let symbol = self.module.intern(&name);
-                        self.module.functions[state.id].blocks[block].name = Some(symbol);
+                        let function = &mut self.module.functions[state.id];
+                        function.blocks[block].name = Some(symbol);
+                        function.blocks[block].name_is_slot = false;
                     }
                 }
                 _ => {}
@@ -1292,7 +1582,10 @@ impl Reader {
         if (value as usize) < self.values.len() {
             return Ok(match self.values[value as usize] {
                 ValueRef::Global(id) => {
-                    let ty = self.ptr_type()?;
+                    let ty = self
+                        .module
+                        .types
+                        .pointer_in(self.module.globals[id].addrspace);
                     Operand::global(ty, id)
                 }
                 ValueRef::Function(id) => {
@@ -1418,6 +1711,9 @@ impl Reader {
     }
 
     fn read_instruction(&mut self, record: &Record, state: &mut FuncState) -> Result<()> {
+        if matches!(record.code, 33 | 35 | 55 | 61..=65) {
+            return Ok(());
+        }
         let inst_id = state.next_value;
         let block = *state
             .blocks
@@ -1518,6 +1814,8 @@ impl Reader {
                 } else if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Shl) {
                     int_flags.nuw = flags & 1 != 0;
                     int_flags.nsw = flags & 2 != 0;
+                } else if op == BinOp::Or {
+                    int_flags.disjoint = flags & 1 != 0;
                 }
                 Ok((
                     InstKind::Binary {
@@ -1574,27 +1872,39 @@ impl Reader {
                 let elem_ty = self.type_at(record.operands[0])?;
                 let size_value = record.operands[2] as u32;
                 let size = self.resolve_value(state, size_value)?;
+                let i32_ty = self.module.types.int(32);
                 let count = match size.kind {
                     OperandKind::Const(id)
-                        if self.module.constant(id).kind == ConstKind::Int(1) =>
+                        if size.ty == i32_ty
+                            && self.module.constant(id).kind == ConstKind::Int(1) =>
                     {
                         None
                     }
                     _ => Some(size),
                 };
                 let packed = record.operands[3];
+                let inalloca = packed & (1 << 5) != 0;
                 let encoded = (packed & 0x1f) | (((packed >> 8) & 0x7) << 5);
                 let align = if encoded == 0 {
                     None
                 } else {
                     Some(1u64 << (encoded - 1))
                 };
-                let ptr = self.ptr_type()?;
+                let addrspace = record
+                    .operands
+                    .get(4)
+                    .copied()
+                    .unwrap_or_else(|| u64::from(self.module.alloca_address_space()));
+                let addrspace = u32::try_from(addrspace)
+                    .map_err(|_| Error::bitcode("alloca address space is out of range"))?;
+                let ptr = self.module.types.pointer_in(addrspace);
                 Ok((
                     InstKind::Alloca {
                         elem_ty,
                         count,
                         align,
+                        inalloca,
+                        addrspace,
                     },
                     Some(ptr),
                 ))
@@ -1730,7 +2040,7 @@ impl Reader {
                     .ok_or_else(|| Error::bitcode("unsupported atomicrmw syncscope"))?;
                 index += 1;
                 let align = decode_align(record.operands[index]);
-                if align.is_none() || !ordering.is_rmw_valid() {
+                if !ordering.is_rmw_valid() {
                     return Err(Error::bitcode("invalid atomicrmw"));
                 }
                 Ok((
@@ -1805,7 +2115,7 @@ impl Reader {
                 ))
             }
             FUNC_INST_GEP => {
-                let inbounds = record.operands.first().copied().unwrap_or(0) & 1 != 0;
+                let flags = record.operands.first().copied().unwrap_or(0) as u32;
                 let source_ty = self.type_at(record.operands[1])?;
                 let (ptr, mut index) = self.decode_typed_value(record, 2, inst_id, state)?;
                 let mut indices = Vec::new();
@@ -1817,15 +2127,25 @@ impl Reader {
                     });
                     index = next;
                 }
-                let ptr_ty = self.ptr_type()?;
+                let result_ty = match self.module.types.get(ptr.ty) {
+                    Type::Vector { .. } => ptr.ty,
+                    _ => indices
+                        .iter()
+                        .find_map(|index| match self.module.types.get(index.ty) {
+                            Type::Vector { len, scalable, .. } => Some((*len, *scalable)),
+                            _ => None,
+                        })
+                        .map(|(len, scalable)| self.module.types.vector(ptr.ty, len, scalable))
+                        .unwrap_or(ptr.ty),
+                };
                 Ok((
                     InstKind::Gep {
-                        inbounds,
+                        flags,
                         source_ty,
                         ptr,
                         indices,
                     },
-                    Some(ptr_ty),
+                    Some(result_ty),
                 ))
             }
             FUNC_INST_CALL => {
@@ -1877,6 +2197,11 @@ impl Reader {
                         index = next;
                     }
                 }
+                let call_attr_group = if call_attrs.is_empty() {
+                    None
+                } else {
+                    Some(self.attribute_group(&call_attrs)?)
+                };
                 let mut arg_attrs = vec![Arc::new(Vec::new()); args.len()];
                 for (index, attrs) in arg_attr_entries {
                     let slot = index
@@ -1915,6 +2240,7 @@ impl Reader {
                             fastmath: fmf,
                             ret_attrs,
                             attrs: call_attrs,
+                            attr_group: call_attr_group,
                         }),
                     },
                     result,
@@ -1998,6 +2324,11 @@ impl Reader {
                         index = next;
                     }
                 }
+                let call_attr_group = if call_attrs.is_empty() {
+                    None
+                } else {
+                    Some(self.attribute_group(&call_attrs)?)
+                };
                 let mut arg_attrs = vec![Arc::new(Vec::new()); args.len()];
                 for (index, attrs) in arg_attr_entries {
                     let slot = index
@@ -2026,6 +2357,7 @@ impl Reader {
                             fastmath: FastMath::default(),
                             ret_attrs,
                             attrs: call_attrs,
+                            attr_group: call_attr_group,
                         }),
                         default_dest,
                         indirect_dests,
@@ -2102,6 +2434,11 @@ impl Reader {
                         index = next;
                     }
                 }
+                let call_attr_group = if call_attrs.is_empty() {
+                    None
+                } else {
+                    Some(self.attribute_group(&call_attrs)?)
+                };
                 let mut arg_attrs = vec![Arc::new(Vec::new()); args.len()];
                 for (index, attrs) in arg_attr_entries {
                     let slot = index
@@ -2130,6 +2467,7 @@ impl Reader {
                             fastmath: FastMath::default(),
                             ret_attrs,
                             attrs: call_attrs,
+                            attr_group: call_attr_group,
                         }),
                         normal_dest,
                         unwind_dest,
@@ -2321,11 +2659,13 @@ impl Reader {
                 let to = self.type_at(record.operands[index])?;
                 index += 1;
                 let opcode = record.operands[index] as u32;
+                let flags = record.operands.get(index + 1).copied().unwrap_or(0) as u32;
                 Ok((
                     InstKind::Cast {
                         op: cast_from_code(opcode)?,
                         value,
                         to,
+                        flags,
                     },
                     Some(to),
                 ))
@@ -2811,10 +3151,13 @@ mod tests {
             module: Module::new(),
             strtab: Vec::new(),
             sections: Vec::new(),
+            gc_names: Vec::new(),
             types: Vec::new(),
             values: Vec::new(),
             pending_globals: Vec::new(),
             pending_personalities: Vec::new(),
+            pending_prefixes: Vec::new(),
+            pending_prologues: Vec::new(),
             pending_block_addresses: Vec::new(),
             defined_functions: Vec::new(),
             next_body: 0,
@@ -2974,7 +3317,7 @@ mod tests {
             ),
             (
                 CST_CE_GEP,
-                vec![0, 4, 0, 0, 0, 0],
+                vec![0, 8, 0, 0, 0, 0],
                 "unsupported getelementptr constant expression flags",
             ),
         ];

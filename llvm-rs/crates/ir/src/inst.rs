@@ -291,12 +291,13 @@ pub struct IntFlags {
     pub nsw: bool,
     pub nuw: bool,
     pub exact: bool,
+    pub disjoint: bool,
 }
 
 impl IntFlags {
     /// Returns true when no flag is set.
     pub const fn is_empty(self) -> bool {
-        !self.nsw && !self.nuw && !self.exact
+        !self.nsw && !self.nuw && !self.exact && !self.disjoint
     }
 }
 
@@ -515,8 +516,7 @@ impl SyncScope {
     pub const fn from_code(code: u64) -> Option<Self> {
         Some(match code {
             0 => Self::SingleThread,
-            1 => Self::System,
-            _ => return None,
+            _ => Self::System,
         })
     }
 }
@@ -684,6 +684,7 @@ pub struct CallData {
     pub fastmath: FastMath,
     pub ret_attrs: Arc<Vec<Attribute>>,
     pub attrs: Arc<Vec<Attribute>>,
+    pub attr_group: Option<u32>,
 }
 
 /// Payload for a `cmpxchg` instruction.
@@ -737,6 +738,8 @@ pub enum InstKind {
         elem_ty: TypeId,
         count: Option<Operand>,
         align: Option<u64>,
+        inalloca: bool,
+        addrspace: u32,
     },
     Load {
         ty: TypeId,
@@ -767,7 +770,7 @@ pub enum InstKind {
         data: Box<CmpXchgData>,
     },
     Gep {
-        inbounds: bool,
+        flags: u32,
         source_ty: TypeId,
         ptr: Operand,
         indices: Vec<GepIndex>,
@@ -828,6 +831,7 @@ pub enum InstKind {
         op: CastOp,
         value: Operand,
         to: TypeId,
+        flags: u32,
     },
     Ret {
         value: Option<Operand>,

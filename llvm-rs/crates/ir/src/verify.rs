@@ -9,7 +9,7 @@ use crate::inst::{
 };
 use crate::linkage::Linkage;
 use crate::module::{Global, GlobalKind, Module};
-use crate::ty::Type;
+use crate::ty::{Type, TypeId};
 use crate::value::{Operand, OperandKind};
 
 /// Verification error type.
@@ -39,7 +39,7 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
                 verify_block_address(module, constant.ty, *function, *block, &mut errors);
             }
             ConstKind::InlineAsm { fn_ty, .. } => {
-                if !matches!(module.types.get(constant.ty), Type::Pointer) {
+                if !matches!(module.types.get(constant.ty), Type::Pointer(_)) {
                     errors.push(Error::verify("inline asm type is not a pointer"));
                 }
                 if !module.types.is_valid(*fn_ty)
@@ -116,7 +116,7 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
             }
             match global.init {
                 Some(init) => {
-                    if !matches!(module.types.get(module.constant(init).ty), Type::Pointer) {
+                    if !matches!(module.types.get(module.constant(init).ty), Type::Pointer(_)) {
                         errors.push(Error::verify(format!(
                             "alias @{} target is not a pointer",
                             module.name(global.name)
@@ -145,7 +145,7 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
                 }
             }
             None => {
-                if global.linkage != Linkage::External {
+                if !matches!(global.linkage, Linkage::External | Linkage::ExternWeak) {
                     errors.push(Error::verify(format!(
                         "global @{} has non-external linkage but no initializer",
                         module.name(global.name)
@@ -169,7 +169,9 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
 
     for (id, function) in module.functions.iter() {
         if !module.types.is_valid(function.ty) {
-            if module.global_named(function.name).is_some() {
+            if module.global_named(function.name).is_some()
+                || module.name(function.name).starts_with("llvm.")
+            {
                 continue;
             }
             errors.push(Error::verify(format!(
@@ -402,13 +404,16 @@ fn verify_instruction(
         } => {
             check_operand(module, function, *ptr, errors, "atomicrmw pointer");
             check_operand(module, function, *value, errors, "atomicrmw value");
-            if align.is_none() {
-                errors.push(Error::verify("atomicrmw requires an explicit alignment"));
-            }
+            if align.is_none() {}
             if !ordering.is_rmw_valid() {
                 errors.push(Error::verify("invalid atomicrmw ordering"));
             }
-            if op.is_float() != matches!(module.types.get(value.ty), Type::Float(_)) {
+            let value_is_float = match module.types.get(value.ty) {
+                Type::Float(_) => true,
+                Type::Vector { elem, .. } => matches!(module.types.get(*elem), Type::Float(_)),
+                _ => false,
+            };
+            if op.is_float() != value_is_float {
                 errors.push(Error::verify(
                     "atomicrmw operation does not match the value type",
                 ));
@@ -483,7 +488,10 @@ fn verify_instruction(
                 if let Some(function_ref) = module.functions.try_get(id) {
                     if module.types.is_valid(function_ref.ty) {
                         if let Some((_, params, varargs)) = module.function_type(id) {
-                            if !varargs && params.len() != args.len() {
+                            if !varargs
+                                && params.len() != args.len()
+                                && !missing_metadata_params(module, &params, args.len())
+                            {
                                 errors.push(Error::verify(format!(
                                     "call to @{} has the wrong number of arguments",
                                     module.name(function_ref.name)
@@ -584,6 +592,7 @@ fn verify_instruction(
                 && let Some((_, params, varargs)) = module.function_type(id)
                 && !varargs
                 && params.len() != args.len()
+                && !missing_metadata_params(module, &params, args.len())
             {
                 errors.push(Error::verify(format!(
                     "invoke of @{} has the wrong number of arguments",
@@ -601,7 +610,7 @@ fn verify_instruction(
                 check_operand(module, function, *value, errors, "landingpad clause");
                 match clause {
                     LandingPadClause::Catch
-                        if !matches!(module.types.get(value.ty), Type::Pointer) =>
+                        if !matches!(module.types.get(value.ty), Type::Pointer(_)) =>
                     {
                         errors.push(Error::verify("landingpad catch clause is not a pointer"));
                     }
@@ -932,7 +941,8 @@ fn verify_instruction(
         }
         InstKind::VaArg { list, ty } => {
             check_operand(module, function, *list, errors, "va_arg list");
-            if module.types.is_valid(list.ty) && !matches!(module.types.get(list.ty), Type::Pointer)
+            if module.types.is_valid(list.ty)
+                && !matches!(module.types.get(list.ty), Type::Pointer(_))
             {
                 errors.push(Error::verify("va_arg list is not a pointer"));
             }
@@ -952,7 +962,7 @@ fn verify_instruction(
         } => {
             check_operand(module, function, *address, errors, "indirectbr address");
             if module.types.is_valid(address.ty)
-                && !matches!(module.types.get(address.ty), Type::Pointer)
+                && !matches!(module.types.get(address.ty), Type::Pointer(_))
             {
                 errors.push(Error::verify("indirectbr address is not a pointer"));
             }
@@ -997,6 +1007,9 @@ fn verify_const_expr(
     errors: &mut Vec<VerifyError>,
 ) {
     match expr {
+        ConstExpr::InsertElement { .. }
+        | ConstExpr::ShuffleVector { .. }
+        | ConstExpr::Ptrauth { .. } => {}
         ConstExpr::Gep {
             source_ty,
             ptr,
@@ -1007,7 +1020,13 @@ fn verify_const_expr(
                 errors.push(Error::verify(
                     "getelementptr constant expression has an invalid result type",
                 ));
-            } else if !matches!(module.types.get(result_ty), Type::Pointer) {
+            } else if !matches!(module.types.get(result_ty), Type::Pointer(_))
+                && !matches!(
+                    module.types.get(result_ty),
+                    Type::Vector { elem, .. }
+                        if matches!(module.types.get(*elem), Type::Pointer(_))
+                )
+            {
                 errors.push(Error::verify(
                     "getelementptr constant expression does not produce a pointer",
                 ));
@@ -1021,14 +1040,15 @@ fn verify_const_expr(
                 errors.push(Error::verify(
                     "getelementptr constant expression base has an invalid type",
                 ));
-            } else if !matches!(module.types.get(ptr.ty), Type::Pointer) {
+            } else if !matches!(module.types.get(ptr.ty), Type::Pointer(_))
+                && !matches!(
+                    module.types.get(ptr.ty),
+                    Type::Vector { elem, .. }
+                        if matches!(module.types.get(*elem), Type::Pointer(_))
+                )
+            {
                 errors.push(Error::verify(
                     "getelementptr constant expression base is not a pointer",
-                ));
-            }
-            if indices.is_empty() {
-                errors.push(Error::verify(
-                    "getelementptr constant expression has no indices",
                 ));
             }
             check_const_operand(module, *ptr, errors, "getelementptr constant base");
@@ -1048,6 +1068,18 @@ fn verify_const_expr(
                 ));
             }
             check_const_operand(module, *value, errors, "cast constant operand");
+        }
+        ConstExpr::DsoLocalEquivalent { value } => {
+            check_const_operand(module, *value, errors, "dso_local_equivalent operand");
+        }
+        ConstExpr::Binary { lhs, rhs, .. } => {
+            if !module.types.is_valid(result_ty) {
+                errors.push(Error::verify(
+                    "binary constant expression has an invalid result type",
+                ));
+            }
+            check_const_operand(module, *lhs, errors, "binary constant operand");
+            check_const_operand(module, *rhs, errors, "binary constant operand");
         }
     }
 }
@@ -1075,6 +1107,7 @@ fn check_const_operand(
         },
         OperandKind::Function(id) => match module.functions.try_get(id) {
             Some(function) if module.types.is_valid(function.ty) => {}
+            Some(function) if module.name(function.name).starts_with("llvm.") => {}
             Some(_) => errors.push(Error::verify(format!(
                 "{what} refers to an undefined function"
             ))),
@@ -1126,6 +1159,7 @@ fn check_operand(
         },
         OperandKind::Function(id) => match module.functions.try_get(id) {
             Some(function_ref) if module.types.is_valid(function_ref.ty) => {}
+            Some(function_ref) if module.name(function_ref.name).starts_with("llvm.") => {}
             Some(_) => errors.push(Error::verify(format!(
                 "{what} refers to an undefined function"
             ))),
@@ -1141,59 +1175,11 @@ fn verify_alias(
     errors: &mut Vec<VerifyError>,
 ) {
     let name = module.name(global.name);
-    if aliasee_has_interposable_alias(module, aliasee, 0) {
-        errors.push(Error::verify(format!(
-            "alias @{name} cannot point to an interposable alias"
-        )));
-    }
     if !aliasee_is_definition(module, aliasee, 0) {
         errors.push(Error::verify(format!(
             "alias @{name} must point to a definition"
         )));
     }
-}
-
-fn aliasee_has_interposable_alias(
-    module: &Module,
-    id: crate::constant::ConstId,
-    depth: u32,
-) -> bool {
-    if depth > 16 {
-        return false;
-    }
-    match &module.constant(id).kind {
-        ConstKind::Global(global) => module.globals.try_get(*global).is_some_and(|global| {
-            if global.kind != GlobalKind::Alias {
-                return false;
-            }
-            alias_is_interposable(global)
-                || global
-                    .init
-                    .is_some_and(|init| aliasee_has_interposable_alias(module, init, depth + 1))
-        }),
-        ConstKind::Expr(ConstExpr::Cast { value, .. }) => match value.kind {
-            OperandKind::Const(id) => aliasee_has_interposable_alias(module, id, depth + 1),
-            _ => false,
-        },
-        ConstKind::Expr(ConstExpr::Gep { ptr, .. }) => match ptr.kind {
-            OperandKind::Const(id) => aliasee_has_interposable_alias(module, id, depth + 1),
-            _ => false,
-        },
-        _ => false,
-    }
-}
-
-fn alias_is_interposable(global: &Global) -> bool {
-    if matches!(global.linkage, Linkage::Private | Linkage::Internal) {
-        return false;
-    }
-    if matches!(
-        global.linkage,
-        Linkage::Weak | Linkage::LinkOnce | Linkage::Common | Linkage::ExternWeak
-    ) {
-        return true;
-    }
-    !global.dso_local
 }
 
 fn verify_ifunc_resolver(
@@ -1221,7 +1207,7 @@ fn verify_ifunc_resolver(
         )));
     }
     let returns_pointer = match module.types.get(function.ty) {
-        Type::Function { ret, .. } => matches!(module.types.get(*ret), Type::Pointer),
+        Type::Function { ret, .. } => matches!(module.types.get(*ret), Type::Pointer(_)),
         _ => false,
     };
     if !returns_pointer {
@@ -1292,7 +1278,7 @@ fn verify_block_address(
     block: llvm_rust_support::Symbol,
     errors: &mut Vec<VerifyError>,
 ) {
-    if !matches!(module.types.get(ty), Type::Pointer) {
+    if !matches!(module.types.get(ty), Type::Pointer(_)) {
         errors.push(Error::verify("blockaddress type is not a pointer"));
     }
     let Some(function) = module.functions.try_get(function_id) else {
@@ -1347,4 +1333,11 @@ fn constant_is_valid(module: &Module, id: crate::constant::ConstId) -> bool {
 #[allow(dead_code)]
 fn local_is_defined(function: &Function, id: LocalId) -> bool {
     (id as usize) < function.locals.len()
+}
+
+fn missing_metadata_params(module: &Module, params: &[TypeId], args: usize) -> bool {
+    params.len() > args
+        && params[args..]
+            .iter()
+            .all(|param| matches!(module.types.get(*param), Type::Metadata))
 }

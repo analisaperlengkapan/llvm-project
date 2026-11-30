@@ -82,6 +82,9 @@ fn inline_attr_groups(text: &str) -> String {
     let mut groups = HashMap::new();
     let mut body = Vec::new();
     for line in text.lines() {
+        if line.starts_with("; Function Attrs:") {
+            continue;
+        }
         if let Some(rest) = line.strip_prefix("attributes #")
             && let Some((id, tail)) = rest.split_once(" = { ")
             && let Some(inner) = tail.strip_suffix(" }")
@@ -244,12 +247,14 @@ lpad:
         "{text}"
     );
     assert!(
-        text.contains("%r = invoke i32 @may_throw() to label %normal unwind label %lpad"),
+        text.contains(
+            "%r = invoke i32 @may_throw()\n          to label %normal unwind label %lpad"
+        ),
         "{text}"
     );
     assert!(
         text.contains(
-            "landingpad { ptr, i32 } cleanup catch ptr null filter [0 x ptr] zeroinitializer"
+            "landingpad { ptr, i32 }\n          cleanup\n          catch ptr null\n          filter [0 x ptr] zeroinitializer"
         ),
         "{text}"
     );
@@ -300,7 +305,10 @@ cont:
         text.contains("%cp1 = catchpad within %cs [ptr null, i32 64, ptr null]"),
         "{text}"
     );
-    assert!(text.contains("catchret from %cp1 to label %cont"), "{text}");
+    assert!(
+        text.contains("catchret from %cp1\n          to label %cont"),
+        "{text}"
+    );
     assert!(
         text.contains("%lp = cleanuppad within none [ptr @dtor]"),
         "{text}"
@@ -331,17 +339,19 @@ attributes #1 = { readnone }
     let read = read_bitcode(&bytes).expect("read scoped memory");
     let text = print_module(&read);
     assert!(
-        text.contains("declare void @inline_legacy(ptr) memory(argmem: write)"),
+        text.contains("declare void @inline_legacy(ptr) #0"),
         "{text}"
     );
     assert!(
-        text.contains("declare void @inline_modern(ptr) memory(none)"),
+        text.contains("declare void @inline_modern(ptr) #1"),
         "{text}"
     );
     assert!(
-        text.contains("call void @callee() memory(argmem: write)"),
+        text.contains("attributes #0 = { memory(argmem: write) }"),
         "{text}"
     );
+    assert!(text.contains("attributes #1 = { memory(none) }"), "{text}");
+    assert!(text.contains("call void @callee() #0"), "{text}");
 }
 
 #[test]
@@ -361,17 +371,16 @@ entry:
     let read = read_bitcode(&bytes).expect("read AArch64 memory");
     let text = print_module(&read);
     assert!(
-        text.contains(
-            "declare void @read_default_write_inaccessible() memory(read, inaccessiblemem: write, target_mem: write)"
-        ),
+        text.contains("declare void @read_default_write_inaccessible() #0"),
         "{text}"
     );
     assert!(
         text.contains(
-            "call void @callee() memory(read, inaccessiblemem: write, target_mem: write)"
+            "attributes #0 = { memory(read, inaccessiblemem: write, target_mem: write) }"
         ),
         "{text}"
     );
+    assert!(text.contains("call void @callee() #0"), "{text}");
 
     let mut reparsed = parse_module(&text).expect("reparse AArch64 disassembly");
     let second = write_bitcode(&mut reparsed).expect("rewrite AArch64 memory");
@@ -410,15 +419,14 @@ entry:
     );
     assert!(!llvm19.contains("target_mem"), "{llvm19}");
     assert!(
-        llvm19.contains(
-            "declare void @read_default_write_inaccessible() memory(read, inaccessiblemem: write)"
-        ),
+        llvm19.contains("declare void @read_default_write_inaccessible() #0"),
         "{llvm19}"
     );
     assert!(
-        llvm19.contains("call void @callee() memory(read, inaccessiblemem: write)"),
+        llvm19.contains("attributes #0 = { memory(read, inaccessiblemem: write) }"),
         "{llvm19}"
     );
+    assert!(llvm19.contains("call void @callee() #0"), "{llvm19}");
 
     let target_aware = print_module(&read_bitcode(&bytes).expect("read target-aware"));
     assert!(target_aware.contains("target_mem: write"), "{target_aware}");
@@ -670,13 +678,13 @@ entry:
     let text = print_module(&read);
     assert!(
         text.contains(
-            "callbr void asm sideeffect \"jmp ${0:l}\", \"!i\"() to label %fallthrough [label %indirect]"
+            "callbr void asm sideeffect \"jmp ${0:l}\", \"!i\"()\n          to label %fallthrough [label %indirect]"
         ),
         "{text}"
     );
     assert!(
         text.contains(
-            "%r = callbr i32 asm \"add $0, $1\", \"=r,r,!i\"(i32 %x) to label %fallthrough [label %indirect]"
+            "%r = callbr i32 asm \"add $0, $1\", \"=r,r,!i\"(i32 %x)\n          to label %fallthrough [label %indirect]"
         ),
         "{text}"
     );

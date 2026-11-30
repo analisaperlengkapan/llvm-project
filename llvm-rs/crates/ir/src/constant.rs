@@ -3,7 +3,7 @@
 use llvm_rust_support::{Arena, Idx, Symbol};
 
 use crate::function::FuncId;
-use crate::inst::{CastOp, GepIndex};
+use crate::inst::{BinOp, CastOp, GepIndex};
 use crate::module::GlobalId;
 use crate::ty::TypeId;
 use crate::value::Operand;
@@ -25,6 +25,7 @@ pub enum ConstKind {
     Int(u128),
     /// Floating-point bit pattern. `f32` uses the low 32 bits.
     Float(u64),
+    Float128(u128),
     Null,
     Undef,
     Poison,
@@ -61,13 +62,41 @@ pub enum ConstKind {
 pub enum ConstExpr {
     /// `getelementptr` over constant operands.
     Gep {
-        inbounds: bool,
+        flags: u32,
+        inrange: Option<(i128, i128)>,
         source_ty: TypeId,
         ptr: Operand,
         indices: Vec<GepIndex>,
     },
     /// A cast between constant operands.
-    Cast { op: CastOp, value: Operand },
+    Cast {
+        op: CastOp,
+        value: Operand,
+    },
+    /// `dso_local_equivalent` over a global function value.
+    DsoLocalEquivalent {
+        value: Operand,
+    },
+    /// A binary operation over constant operands.
+    Binary {
+        op: BinOp,
+        lhs: Operand,
+        rhs: Operand,
+        flags: u32,
+    },
+    InsertElement {
+        vector: Operand,
+        value: Operand,
+        index: Operand,
+    },
+    ShuffleVector {
+        lhs: Operand,
+        rhs: Operand,
+        mask: Operand,
+    },
+    Ptrauth {
+        operands: Vec<Operand>,
+    },
 }
 
 impl Constant {

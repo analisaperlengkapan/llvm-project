@@ -46,6 +46,8 @@ pub struct Global {
     pub unnamed_addr: bool,
     pub local_unnamed_addr: bool,
     pub dso_local: bool,
+    pub externally_initialized: bool,
+    pub addrspace: u32,
     pub align: Option<u64>,
     pub section: Option<String>,
     pub comdat: Option<Symbol>,
@@ -190,6 +192,7 @@ pub struct Module {
     pub source_filename: Option<String>,
     pub target_triple: Option<String>,
     pub data_layout: Option<String>,
+    pub module_asm: Vec<String>,
     pub types: TypeTable,
     pub constants: ConstantPool,
     pub globals: Arena<Global>,
@@ -198,6 +201,7 @@ pub struct Module {
     pub interner: Interner,
     constant_keys: FastHashMap<ConstantKey, ConstId>,
     pub named_types: Vec<TypeId>,
+    type_aliases: FastHashMap<Symbol, TypeId>,
     pub attr_groups: Vec<(u32, String)>,
     global_names: FastHashMap<Symbol, GlobalId>,
     function_names: FastHashMap<Symbol, FuncId>,
@@ -215,6 +219,16 @@ impl Module {
     /// Creates an empty module.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Records a non-struct named type alias.
+    pub fn add_type_alias(&mut self, name: Symbol, ty: TypeId) {
+        self.type_aliases.insert(name, ty);
+    }
+
+    /// Resolves a named type alias.
+    pub fn type_alias(&self, name: Symbol) -> Option<TypeId> {
+        self.type_aliases.get(&name).copied()
     }
 
     /// Interns a name.
@@ -312,6 +326,8 @@ impl Module {
             unnamed_addr: false,
             local_unnamed_addr: false,
             dso_local: false,
+            externally_initialized: false,
+            addrspace: 0,
             align: None,
             section: None,
             comdat: None,
@@ -407,6 +423,60 @@ impl Module {
                         ConstExpr::Cast { value, .. } => {
                             rewrite_forward_operand(value, &function_to_global, &global_to_function)
                         }
+                        ConstExpr::DsoLocalEquivalent { value } => {
+                            rewrite_forward_operand(value, &function_to_global, &global_to_function)
+                        }
+                        ConstExpr::Binary { lhs, rhs, .. } => {
+                            rewrite_forward_operand(lhs, &function_to_global, &global_to_function)
+                                | rewrite_forward_operand(
+                                    rhs,
+                                    &function_to_global,
+                                    &global_to_function,
+                                )
+                        }
+                        ConstExpr::InsertElement {
+                            vector,
+                            value,
+                            index,
+                        } => {
+                            rewrite_forward_operand(
+                                vector,
+                                &function_to_global,
+                                &global_to_function,
+                            ) | rewrite_forward_operand(
+                                value,
+                                &function_to_global,
+                                &global_to_function,
+                            ) | rewrite_forward_operand(
+                                index,
+                                &function_to_global,
+                                &global_to_function,
+                            )
+                        }
+                        ConstExpr::ShuffleVector { lhs, rhs, mask } => {
+                            rewrite_forward_operand(lhs, &function_to_global, &global_to_function)
+                                | rewrite_forward_operand(
+                                    rhs,
+                                    &function_to_global,
+                                    &global_to_function,
+                                )
+                                | rewrite_forward_operand(
+                                    mask,
+                                    &function_to_global,
+                                    &global_to_function,
+                                )
+                        }
+                        ConstExpr::Ptrauth { operands } => {
+                            let mut changed = false;
+                            for operand in operands {
+                                changed |= rewrite_forward_operand(
+                                    operand,
+                                    &function_to_global,
+                                    &global_to_function,
+                                );
+                            }
+                            changed
+                        }
                     };
                     if changed {
                         rewrites.push((id, ConstKind::Expr(expr)));
@@ -449,6 +519,21 @@ impl Module {
         let pointer = self.types.pointer();
         let functions: Vec<FuncId> = self.functions.iter().map(|(id, _)| id).collect();
         for function_id in functions {
+            for slot in 0..3 {
+                let operand = match slot {
+                    0 => &mut self.functions[function_id].personality,
+                    1 => &mut self.functions[function_id].prefix,
+                    _ => &mut self.functions[function_id].prologue,
+                };
+                let Some(operand) = operand else { continue };
+                if let OperandKind::Function(function) = operand.kind
+                    && let Some(name) = invalid_functions.get(&function)
+                    && let Some(global) = function_to_global.get(name).copied()
+                {
+                    operand.kind = OperandKind::Global(global);
+                    operand.ty = pointer;
+                }
+            }
             let insts: Vec<_> = self.functions[function_id]
                 .insts
                 .iter()
@@ -729,6 +814,11 @@ impl Module {
         self.add_constant(Constant::new(ty, ConstKind::Float(bits)))
     }
 
+    /// Creates a wide floating-point constant from raw bits.
+    pub fn const_float128(&mut self, ty: TypeId, bits: u128) -> ConstId {
+        self.add_constant(Constant::new(ty, ConstKind::Float128(bits)))
+    }
+
     /// Creates a floating-point constant from a `f64`.
     pub fn const_float(&mut self, kind: FloatKind, value: f64) -> ConstId {
         let ty = self.types.intern(Type::Float(kind));
@@ -874,6 +964,8 @@ mod tests {
             unnamed_addr: false,
             local_unnamed_addr: false,
             dso_local: false,
+            externally_initialized: false,
+            addrspace: 0,
             align: None,
             section: None,
             comdat: None,
@@ -898,6 +990,8 @@ mod tests {
             unnamed_addr: false,
             local_unnamed_addr: false,
             dso_local: false,
+            externally_initialized: false,
+            addrspace: 0,
             align: None,
             section: None,
             comdat: None,
@@ -1043,4 +1137,63 @@ fn for_each_operand_mut(kind: &mut InstKind, mut visit: impl FnMut(&mut Operand)
         InstKind::CleanupRet { cleanup_pad, .. } => visit(cleanup_pad),
         InstKind::Fence { .. } | InstKind::Br { .. } | InstKind::Unreachable => {}
     }
+}
+
+/// Adds the LLVM 19 default layout entries that the assembly writer always
+/// prints, so textual and bitcode round trips agree with `llvm-dis`.
+impl Module {
+    /// Returns the data layout's default alloca address space.
+    pub fn alloca_address_space(&self) -> u32 {
+        self.data_layout
+            .as_deref()
+            .and_then(|layout| {
+                layout
+                    .split('-')
+                    .find_map(|part| part.strip_prefix('A'))
+                    .and_then(|value| value.parse().ok())
+            })
+            .unwrap_or(0)
+    }
+}
+
+pub fn canonicalize_data_layout(layout: &str, has_triple: bool) -> String {
+    let mut parts: Vec<String> = layout.split('-').map(str::to_string).collect();
+    if parts.iter().any(|part| part == "m:e") {
+        let mut index = 0;
+        while index < parts.len()
+            && (parts[index] == "e" || parts[index] == "E" || parts[index].starts_with("m:"))
+        {
+            index += 1;
+        }
+        for spec in ["p270:32:32", "p271:32:32", "p272:64:64"] {
+            let key = spec.split(':').next().unwrap();
+            if !parts.iter().any(|part| part.starts_with(key)) {
+                parts.insert(index, spec.to_string());
+                index += 1;
+            }
+        }
+    }
+    if has_triple
+        && parts.iter().any(|part| {
+            part.starts_with('i')
+                && part.split(':').next().is_some_and(|width| {
+                    width.len() > 1 && width[1..].chars().all(|ch| ch.is_ascii_digit())
+                })
+        })
+        && !parts.iter().any(|part| part.starts_with("i128:"))
+    {
+        let index = parts
+            .iter()
+            .position(|part| {
+                part.starts_with('f')
+                    || part.starts_with('v')
+                    || part.starts_with('a')
+                    || part.starts_with('s')
+                    || part.starts_with('n')
+                    || part.starts_with('S')
+            })
+            .unwrap_or(parts.len());
+        parts.insert(index, "i128:128".to_string());
+    }
+    parts.join("-")
 }

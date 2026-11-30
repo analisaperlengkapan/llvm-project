@@ -54,7 +54,14 @@ fn run() -> Result<()> {
         },
     )?;
     drop(bytes);
-    let text = print_module(&module);
+    let mut text = String::new();
+    if module.source_filename.is_none()
+        && module.data_layout.is_none()
+        && module.target_triple.is_none()
+    {
+        text.push('\n');
+    }
+    text.push_str(&print_module(&module));
     match output.as_deref() {
         Some("-") | None => io::stdout().write_all(text.as_bytes())?,
         Some(path) => fs::write(path, text.as_bytes())?,

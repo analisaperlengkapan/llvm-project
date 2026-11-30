@@ -51,11 +51,9 @@ fn expand_attribute(
     let number = number
         .parse::<u32>()
         .map_err(|_| Error::bitcode(format!("invalid attribute group `{text}`")))?;
-    let group = module
-        .attr_groups
-        .iter()
-        .find(|(id, _)| *id == number)
-        .ok_or_else(|| Error::bitcode(format!("unknown attribute group `{text}`")))?;
+    let Some(group) = module.attr_groups.iter().find(|(id, _)| *id == number) else {
+        return Ok(());
+    };
     for part in split_attributes(&group.1)? {
         expand_attribute(module, &Attribute(part), depth + 1, out)?;
     }
@@ -170,6 +168,10 @@ fn int_attribute_code(text: &str) -> Option<u64> {
         Some(41)
     } else if text.starts_with("dereferenceable_or_null(") {
         Some(42)
+    } else if text == "uwtable" || text.starts_with("uwtable(") {
+        Some(33)
+    } else if text.starts_with("nofpclass(") {
+        Some(87)
     } else {
         None
     }
@@ -272,6 +274,18 @@ pub(crate) fn encode_attribute(attr: &Attribute) -> Result<Vec<u64>> {
     {
         return Ok(vec![1, 42, parse_u64(value, "dereferenceable_or_null")?]);
     }
+    if text == "uwtable" {
+        return Ok(vec![1, 33, 1]);
+    }
+    if text.starts_with("uwtable(") {
+        return Ok(vec![1, 33, 2]);
+    }
+    if let Some(value) = text
+        .strip_prefix("nofpclass(")
+        .and_then(|value| value.strip_suffix(')'))
+    {
+        return Ok(vec![1, 87, parse_fpclass(value)?]);
+    }
     if text.starts_with("memory(") {
         let effects = parse_memory_attribute(text)
             .ok_or_else(|| Error::bitcode(format!("unsupported memory attribute `{text}`")))?;
@@ -284,6 +298,39 @@ pub(crate) fn encode_attribute(attr: &Attribute) -> Result<Vec<u64>> {
     Err(Error::bitcode(format!(
         "unsupported attribute in bitcode writer: `{text}`"
     )))
+}
+
+fn parse_fpclass(text: &str) -> Result<u64> {
+    if let Ok(value) = text.trim().parse::<u64>() {
+        return Ok(value);
+    }
+    let mut mask = 0u64;
+    for name in text.split_whitespace() {
+        let bits = match name {
+            "all" => 1023,
+            "none" => 0,
+            "nan" => 3,
+            "snan" => 1,
+            "qnan" => 2,
+            "inf" => 516,
+            "ninf" => 4,
+            "pinf" => 512,
+            "zero" => 96,
+            "nzero" => 32,
+            "pzero" => 64,
+            "sub" => 144,
+            "nsub" => 16,
+            "psub" => 128,
+            "norm" => 264,
+            "nnorm" => 8,
+            "pnorm" => 256,
+            "pos" => 263,
+            "neg" => 776,
+            other => return Err(Error::bitcode(format!("unknown fpclass name `{other}`"))),
+        };
+        mask |= bits;
+    }
+    Ok(mask)
 }
 
 fn parse_string_attribute(text: &str) -> Result<Option<(Vec<u8>, Option<Vec<u8>>)>> {
@@ -949,10 +996,56 @@ fn type_attribute_name(code: u64) -> Result<&'static str> {
     }
 }
 
+fn fpclass_names(mask: u64) -> String {
+    const NAMES: [(u64, &str); 18] = [
+        (1023, "all"),
+        (3, "nan"),
+        (1, "snan"),
+        (2, "qnan"),
+        (516, "inf"),
+        (4, "ninf"),
+        (512, "pinf"),
+        (96, "zero"),
+        (32, "nzero"),
+        (64, "pzero"),
+        (144, "sub"),
+        (16, "nsub"),
+        (128, "psub"),
+        (264, "norm"),
+        (8, "nnorm"),
+        (256, "pnorm"),
+        (263, "pos"),
+        (776, "neg"),
+    ];
+    if mask == 0 {
+        return "none".to_string();
+    }
+    let mut remaining = mask;
+    let mut parts = Vec::new();
+    for (bits, name) in NAMES {
+        if remaining & bits == bits {
+            parts.push(name);
+            remaining &= !bits;
+        }
+    }
+    if remaining != 0 {
+        return mask.to_string();
+    }
+    parts.join(" ")
+}
+
 fn decode_int_attribute(code: u64, value: u64) -> Result<Attribute> {
     Ok(Attribute(match code {
         1 => format!("align {value}"),
         25 => format!("alignstack({value})"),
+        33 => {
+            if value == 1 {
+                "uwtable".to_string()
+            } else {
+                "uwtable(sync)".to_string()
+            }
+        }
+        87 => format!("nofpclass({})", fpclass_names(value)),
         41 => format!("dereferenceable({value})"),
         42 => format!("dereferenceable_or_null({value})"),
         _ => {

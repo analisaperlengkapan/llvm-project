@@ -30,12 +30,14 @@ const MODULE_VERSION: u32 = 1;
 const MODULE_TRIPLE: u32 = 2;
 const MODULE_DATALAYOUT: u32 = 3;
 const MODULE_SECTIONNAME: u32 = 5;
+const MODULE_GCNAME: u32 = 11;
 const MODULE_COMDAT: u32 = 12;
 const MODULE_GLOBALVAR: u32 = 7;
 const MODULE_FUNCTION: u32 = 8;
 const MODULE_ALIAS: u32 = 14;
 const MODULE_IFUNC: u32 = 18;
 const MODULE_SOURCE_FILENAME: u32 = 16;
+const MODULE_ASM: u32 = 4;
 
 const TYPE_NUMENTRY: u32 = 1;
 const TYPE_VOID: u32 = 2;
@@ -56,8 +58,10 @@ const TYPE_STRUCT_NAME: u32 = 19;
 const TYPE_STRUCT_NAMED: u32 = 20;
 const TYPE_FUNCTION: u32 = 21;
 const TYPE_TOKEN: u32 = 22;
+const TYPE_X86_MMX: u32 = 17;
 const TYPE_BFLOAT: u32 = 23;
 const TYPE_OPAQUE_POINTER: u32 = 25;
+const TYPE_TARGET_TYPE: u32 = 26;
 
 const CST_SETTYPE: u32 = 1;
 const CST_NULL: u32 = 2;
@@ -67,7 +71,13 @@ const CST_WIDE_INTEGER: u32 = 5;
 const CST_FLOAT: u32 = 6;
 const CST_AGGREGATE: u32 = 7;
 const CST_STRING: u32 = 8;
+const CST_CE_BINOP: u32 = 10;
+const CST_CE_INSERTELT: u32 = 15;
+const CST_CE_SHUFFLEVEC: u32 = 16;
+const CST_PTRAUTH: u32 = 33;
+const CST_DSO_LOCAL_EQUIVALENT: u32 = 27;
 const CST_CE_CAST: u32 = 11;
+const CST_CE_GEP_WITH_INRANGE: u32 = 31;
 const CST_CE_GEP: u32 = 32;
 const CST_POISON: u32 = 26;
 const CST_BLOCKADDRESS: u32 = 21;
@@ -248,9 +258,10 @@ struct Writer<'a> {
 
 impl<'a> Writer<'a> {
     fn new(module: &'a mut Module, llvm19_compat: bool) -> Self {
+        let type_order = enumerate_type_order(module);
         let mut type_ids = vec![u32::MAX; module.types.len()];
-        for (index, (id, _)) in module.types.iter().enumerate() {
-            type_ids[id as usize] = index as u32;
+        for (index, id) in type_order.iter().enumerate() {
+            type_ids[*id as usize] = index as u32;
         }
         let global_ids: Vec<GlobalId> = module.ordered_globals().into_iter().collect();
         let function_ids: Vec<FuncId> = module.ordered_functions().into_iter().collect();
@@ -403,7 +414,12 @@ impl<'a> Writer<'a> {
             let operands: Vec<u64> = filename.bytes().map(|b| b as u64).collect();
             self.stream.emit_record(MODULE_SOURCE_FILENAME, &operands);
         }
+        for text in &self.module.module_asm {
+            let operands: Vec<u64> = text.bytes().map(|b| b as u64).collect();
+            self.stream.emit_record(MODULE_ASM, &operands);
+        }
         self.write_sections();
+        self.write_gc_names();
         self.write_comdats();
         self.write_globals()?;
         self.write_functions()?;
@@ -428,6 +444,34 @@ impl<'a> Writer<'a> {
             let operands: Vec<u64> = section.bytes().map(|b| b as u64).collect();
             self.stream.emit_record(MODULE_SECTIONNAME, &operands);
         }
+    }
+
+    fn write_gc_names(&mut self) {
+        let mut seen: Vec<String> = Vec::new();
+        for id in self.module.ordered_functions() {
+            if let Some(gc) = &self.module.functions[id].gc
+                && !seen.contains(gc)
+            {
+                seen.push(gc.clone());
+                let operands: Vec<u64> = gc.bytes().map(|b| b as u64).collect();
+                self.stream.emit_record(MODULE_GCNAME, &operands);
+            }
+        }
+    }
+
+    fn gc_index(&self, gc: &str) -> u64 {
+        let mut seen: Vec<&str> = Vec::new();
+        for id in self.module.ordered_functions() {
+            if let Some(name) = &self.module.functions[id].gc
+                && !seen.contains(&name.as_str())
+            {
+                seen.push(name);
+            }
+        }
+        seen.iter()
+            .position(|name| *name == gc)
+            .map(|index| index as u64 + 1)
+            .unwrap_or(0)
     }
 
     fn write_comdats(&mut self) {
@@ -458,15 +502,14 @@ impl<'a> Writer<'a> {
 
     fn write_types(&mut self) -> Result<()> {
         self.stream.enter_subblock(TYPE_BLOCK, 4);
-        self.stream
-            .emit_record(TYPE_NUMENTRY, &[self.type_ids.len() as u64]);
-        let types: Vec<(TypeId, Type)> = self
-            .module
-            .types
+        let count = self
+            .type_ids
             .iter()
-            .map(|(id, ty)| (id, ty.clone()))
-            .collect();
-        for (id, ty) in types {
+            .filter(|index| **index != u32::MAX)
+            .count();
+        self.stream.emit_record(TYPE_NUMENTRY, &[count as u64]);
+        for id in enumerate_type_order(self.module) {
+            let ty = self.module.types.get(id).clone();
             self.write_type(id, &ty)?;
         }
         self.stream.exit_block();
@@ -478,6 +521,7 @@ impl<'a> Writer<'a> {
             Type::Void => self.stream.emit_record(TYPE_VOID, &[]),
             Type::Label => self.stream.emit_record(TYPE_LABEL, &[]),
             Type::Token => self.stream.emit_record(TYPE_TOKEN, &[]),
+            Type::X86Mmx => self.stream.emit_record(TYPE_X86_MMX, &[]),
             Type::Metadata => self.stream.emit_record(TYPE_METADATA, &[]),
             Type::Opaque => self.stream.emit_record(TYPE_OPAQUE, &[0]),
             Type::Int(bits) => self.stream.emit_record(TYPE_INTEGER, &[*bits as u64]),
@@ -493,8 +537,9 @@ impl<'a> Writer<'a> {
                 };
                 self.stream.emit_record(code, &[]);
             }
-            Type::Pointer => {
-                self.stream.emit_record(TYPE_OPAQUE_POINTER, &[0]);
+            Type::Pointer(addrspace) => {
+                self.stream
+                    .emit_record(TYPE_OPAQUE_POINTER, &[u64::from(*addrspace)]);
             }
             Type::Array { elem, len } => {
                 let elem = self.type_index(*elem)?;
@@ -511,6 +556,16 @@ impl<'a> Writer<'a> {
                     operands.push(1);
                 }
                 self.stream.emit_record(TYPE_VECTOR, &operands);
+            }
+            Type::Target { name, types, ints } => {
+                let name_operands: Vec<u64> = name.bytes().map(|b| b as u64).collect();
+                self.stream.emit_record(TYPE_STRUCT_NAME, &name_operands);
+                let mut operands = vec![types.len() as u64];
+                for ty in types {
+                    operands.push(self.type_index(*ty)? as u64);
+                }
+                operands.extend(ints.iter().map(|value| u64::from(*value)));
+                self.stream.emit_record(TYPE_TARGET_TYPE, &operands);
             }
             Type::Struct {
                 fields,
@@ -782,7 +837,7 @@ impl<'a> Writer<'a> {
                 (self.add_string(&name) as u64, name.len() as u64)
             };
             let type_id = self.type_index(global.ty)? as u64;
-            let flags = 2 | global.is_const as u64;
+            let flags = 2 | global.is_const as u64 | (u64::from(global.addrspace) << 2);
             let init = match global.init {
                 Some(id) => self.const_value_id(id)? as u64 + 1,
                 None => 0,
@@ -803,7 +858,7 @@ impl<'a> Writer<'a> {
                 visibility_code(global.visibility) as u64,
                 global.tls_model.bitcode_code(),
                 unnamed_addr_code(global.unnamed_addr, global.local_unnamed_addr),
-                0,
+                global.externally_initialized as u64,
                 0,
                 self.comdat_bitcode_id(global.comdat),
                 0,
@@ -837,12 +892,20 @@ impl<'a> Writer<'a> {
                 Some(init) => self.const_value_id(init)? as u64,
                 None => return Err(Error::bitcode("alias is missing its target")),
             };
+            let aliasee_addrspace = match self
+                .module
+                .types
+                .get(self.module.constant(alias.init.unwrap()).ty)
+            {
+                llvm_rust_ir::Type::Pointer(addrspace) => *addrspace,
+                _ => alias.addrspace,
+            };
             let ifunc = alias.kind == GlobalKind::IFunc;
             let mut operands = vec![
                 name_offset,
                 name_len,
                 type_id,
-                0,
+                u64::from(aliasee_addrspace),
                 aliasee,
                 linkage_code(alias.linkage) as u64,
                 visibility_code(alias.visibility) as u64,
@@ -868,15 +931,25 @@ impl<'a> Writer<'a> {
 
     fn write_functions(&mut self) -> Result<()> {
         for function_id in self.module.ordered_functions() {
+            let gc_id = self.module.functions[function_id]
+                .gc
+                .as_deref()
+                .map(|gc| self.gc_index(gc))
+                .unwrap_or(0);
             let function = self.take_function(function_id);
-            let result = self.write_function_record(function_id, &function);
+            let result = self.write_function_record(function_id, &function, gc_id);
             self.module.functions[function_id] = function;
             result?;
         }
         Ok(())
     }
 
-    fn write_function_record(&mut self, function_id: FuncId, function: &Function) -> Result<()> {
+    fn write_function_record(
+        &mut self,
+        function_id: FuncId,
+        function: &Function,
+        gc_id: u64,
+    ) -> Result<()> {
         let name = self.module.name(function.name).to_string();
         let (name_offset, name_len) = if self.module.is_unnamed_function(function_id) {
             (0, 0)
@@ -893,11 +966,24 @@ impl<'a> Writer<'a> {
             Some(personality) => self.operand_value_id(&personality)? as u64 + 1,
             None => 0,
         };
+        let prefix = match function.prefix {
+            Some(prefix) => self.operand_value_id(&prefix)? as u64 + 1,
+            None => 0,
+        };
+        let prologue = match function.prologue {
+            Some(prologue) => self.operand_value_id(&prologue)? as u64 + 1,
+            None => 0,
+        };
+        let section = match &function.section {
+            Some(section) => self.add_string(section) as u64 + 1,
+            None => 0,
+        };
+        let gc = gc_id;
         let operands = vec![
             name_offset,
             name_len,
             type_id,
-            0,
+            function.calling_conv as u64,
             function.is_declaration as u64,
             linkage_code(function.linkage) as u64,
             attr_list,
@@ -907,17 +993,17 @@ impl<'a> Writer<'a> {
                     .copied()
                     .or(function.align),
             ) as u64,
-            0,
+            section,
             visibility_code(function.visibility) as u64,
-            0,
+            gc,
             unnamed_addr_code(function.unnamed_addr, function.local_unnamed_addr),
-            0,
+            prologue,
             0,
             self.comdat_bitcode_id(function.comdat),
-            0,
+            prefix,
             personality,
             function.dso_local as u64,
-            0,
+            u64::from(function.addrspace),
             0,
             0,
             0,
@@ -949,6 +1035,10 @@ impl<'a> Writer<'a> {
                 ConstKind::Int(value) => {
                     let bits = self.module.types.get(constant.ty).int_bits().unwrap_or(64);
                     if bits > 128 {
+                        if value == 0 {
+                            self.stream.emit_record(CST_NULL, &[]);
+                            continue;
+                        }
                         return Err(Error::bitcode(format!(
                             "integer constants wider than 128 bits are not supported (i{bits})"
                         )));
@@ -971,6 +1061,10 @@ impl<'a> Writer<'a> {
                     let words = self.float_words(constant.ty, bits)?;
                     self.stream.emit_record(CST_FLOAT, &words);
                 }
+                ConstKind::Float128(bits) => {
+                    let words = self.float128_words(constant.ty, bits)?;
+                    self.stream.emit_record(CST_FLOAT, &words);
+                }
                 ConstKind::MetadataString(_) => {
                     return Err(Error::bitcode(
                         "metadata strings are not supported in bitcode yet",
@@ -978,22 +1072,33 @@ impl<'a> Writer<'a> {
                 }
                 ConstKind::Expr(expr) => match expr {
                     ConstExpr::Gep {
-                        inbounds,
+                        flags,
+                        inrange,
                         source_ty,
                         ptr,
                         indices,
                     } => {
-                        let mut operands = vec![
-                            self.type_index(source_ty)? as u64,
-                            if inbounds { 3 } else { 0 },
-                            self.type_index(ptr.ty)? as u64,
-                            self.operand_value_id(&ptr)? as u64,
-                        ];
+                        let mut operands = vec![self.type_index(source_ty)? as u64];
+                        if let Some((lower, upper)) = inrange {
+                            operands.push(u64::from(flags));
+                            operands.push(64);
+                            operands.push(encode_signed(lower as i64));
+                            operands.push(encode_signed(upper as i64));
+                        } else {
+                            operands.push(u64::from(flags));
+                        }
+                        operands.push(self.type_index(ptr.ty)? as u64);
+                        operands.push(self.operand_value_id(&ptr)? as u64);
                         for index in indices {
                             operands.push(self.type_index(index.ty)? as u64);
                             operands.push(self.operand_value_id(&index.value)? as u64);
                         }
-                        self.stream.emit_record(CST_CE_GEP, &operands);
+                        let code = if inrange.is_some() {
+                            CST_CE_GEP_WITH_INRANGE
+                        } else {
+                            CST_CE_GEP
+                        };
+                        self.stream.emit_record(code, &operands);
                     }
                     ConstExpr::Cast { op, value } => {
                         let operands = [
@@ -1002,6 +1107,56 @@ impl<'a> Writer<'a> {
                             self.operand_value_id(&value)? as u64,
                         ];
                         self.stream.emit_record(CST_CE_CAST, &operands);
+                    }
+                    ConstExpr::DsoLocalEquivalent { value } => {
+                        let operands = [
+                            self.type_index(value.ty)? as u64,
+                            self.operand_value_id(&value)? as u64,
+                        ];
+                        self.stream.emit_record(CST_DSO_LOCAL_EQUIVALENT, &operands);
+                    }
+                    ConstExpr::Binary {
+                        op,
+                        lhs,
+                        rhs,
+                        flags,
+                    } => {
+                        let mut operands = vec![
+                            binop_code(op) as u64,
+                            self.operand_value_id(&lhs)? as u64,
+                            self.operand_value_id(&rhs)? as u64,
+                        ];
+                        if flags != 0 {
+                            operands.push(u64::from(flags));
+                        }
+                        self.stream.emit_record(CST_CE_BINOP, &operands);
+                    }
+                    ConstExpr::InsertElement {
+                        vector,
+                        value,
+                        index,
+                    } => {
+                        let operands = [
+                            self.operand_value_id(&vector)? as u64,
+                            self.operand_value_id(&value)? as u64,
+                            self.operand_value_id(&index)? as u64,
+                        ];
+                        self.stream.emit_record(CST_CE_INSERTELT, &operands);
+                    }
+                    ConstExpr::ShuffleVector { lhs, rhs, mask } => {
+                        let operands = [
+                            self.operand_value_id(&lhs)? as u64,
+                            self.operand_value_id(&rhs)? as u64,
+                            self.operand_value_id(&mask)? as u64,
+                        ];
+                        self.stream.emit_record(CST_CE_SHUFFLEVEC, &operands);
+                    }
+                    ConstExpr::Ptrauth { operands } => {
+                        let mut values = Vec::with_capacity(operands.len());
+                        for operand in operands {
+                            values.push(self.operand_value_id(&operand)? as u64);
+                        }
+                        self.stream.emit_record(CST_PTRAUTH, &values);
                     }
                 },
                 ConstKind::BlockAddress { function, block } => {
@@ -1082,6 +1237,21 @@ impl<'a> Writer<'a> {
             }
             Type::Float(llvm_rust_ir::FloatKind::X86Fp80) => Ok(vec![bits]),
             _ => Err(Error::bitcode("float constant with a non-float type")),
+        }
+    }
+
+    fn float128_words(&self, ty: TypeId, bits: u128) -> Result<Vec<u64>> {
+        match self.module.types.get(ty) {
+            Type::Float(llvm_rust_ir::FloatKind::Fp128)
+            | Type::Float(llvm_rust_ir::FloatKind::PpcFp128) => {
+                Ok(vec![(bits >> 64) as u64, bits as u64])
+            }
+            Type::Float(llvm_rust_ir::FloatKind::X86Fp80) => {
+                let low = bits as u64;
+                let high = ((bits >> 64) & 0xffff) as u64;
+                Ok(vec![(high << 48) | (low >> 16), low & 0xffff])
+            }
+            _ => Err(Error::bitcode("wide float constant with a non-wide type")),
         }
     }
 
@@ -1239,6 +1409,8 @@ impl<'a> Writer<'a> {
                 elem_ty,
                 count,
                 align,
+                inalloca,
+                addrspace,
             } => {
                 let elem = self.type_index(*elem_ty)? as u64;
                 let (size_ty, size_value) = match count {
@@ -1260,12 +1432,16 @@ impl<'a> Writer<'a> {
                     }
                 };
                 let align = encode_align(*align) as u64;
-                let packed = (align & 0x1f) | (1 << 6) | ((align >> 5) << 8);
+                let packed =
+                    (align & 0x1f) | ((*inalloca as u64) << 5) | (1 << 6) | ((align >> 5) << 8);
                 let mut operands = Operands::new();
                 operands.push(elem);
                 operands.push(self.type_index(size_ty)? as u64);
                 operands.push(size_value as u64);
                 operands.push(packed);
+                if *addrspace != self.module.alloca_address_space() {
+                    operands.push(u64::from(*addrspace));
+                }
                 self.stream.emit_record(FUNC_INST_ALLOCA, &operands);
             }
             InstKind::Load {
@@ -1327,7 +1503,7 @@ impl<'a> Writer<'a> {
                 ordering,
                 syncscope,
             } => {
-                if align.is_none() || !ordering.is_rmw_valid() {
+                if !ordering.is_rmw_valid() {
                     return Err(Error::bitcode("invalid atomicrmw"));
                 }
                 let mut operands = Operands::new();
@@ -1371,13 +1547,13 @@ impl<'a> Writer<'a> {
                 self.stream.emit_record(FUNC_INST_CMPXCHG, &operands);
             }
             InstKind::Gep {
-                inbounds,
+                flags,
                 source_ty,
                 ptr,
                 indices,
             } => {
                 let mut operands = Operands::new();
-                operands.push(*inbounds as u64);
+                operands.push(u64::from(*flags));
                 operands.push(self.type_index(*source_ty)? as u64);
                 self.push_value_and_type(&mut operands, ptr, inst_id)?;
                 for index in indices {
@@ -1615,11 +1791,19 @@ impl<'a> Writer<'a> {
                 }
                 self.stream.emit_record(FUNC_INST_VSELECT, &operands);
             }
-            InstKind::Cast { op, value, to } => {
+            InstKind::Cast {
+                op,
+                value,
+                to,
+                flags,
+            } => {
                 let mut operands = Operands::new();
                 self.push_value_and_type(&mut operands, value, inst_id)?;
                 operands.push(self.type_index(*to)? as u64);
                 operands.push(cast_code(*op) as u64);
+                if *flags != 0 {
+                    operands.push(u64::from(*flags));
+                }
                 self.stream.emit_record(FUNC_INST_CAST, &operands);
             }
             InstKind::Ret { value } => {
@@ -1800,7 +1984,13 @@ impl<'a> Writer<'a> {
                 .get(id.index())
                 .copied()
                 .filter(|index| *index != u32::MAX)
-                .ok_or_else(|| Error::bitcode("unknown function operand")),
+                .ok_or_else(|| {
+                    Error::bitcode(format!(
+                        "unknown function operand {} of {}",
+                        id.index(),
+                        self.functions.len()
+                    ))
+                }),
         }
     }
 
@@ -1848,6 +2038,46 @@ impl<'a> Writer<'a> {
     fn finish(self) -> Vec<u8> {
         self.stream.finish()
     }
+}
+
+fn enumerate_type_order(module: &Module) -> Vec<TypeId> {
+    fn visit(module: &Module, id: TypeId, state: &mut [u8], order: &mut Vec<TypeId>) {
+        let index = id as usize;
+        if state.get(index).copied().unwrap_or(2) != 0 {
+            return;
+        }
+        state[index] = 1;
+        match module.types.get(id) {
+            Type::Array { elem, .. } => visit(module, *elem, state, order),
+            Type::Vector { elem, .. } => visit(module, *elem, state, order),
+            Type::Struct { fields, .. } => {
+                for field in fields {
+                    visit(module, *field, state, order);
+                }
+            }
+            Type::Target { types, .. } => {
+                for ty in types {
+                    visit(module, *ty, state, order);
+                }
+            }
+            Type::Function { ret, params, .. } => {
+                visit(module, *ret, state, order);
+                for param in params {
+                    visit(module, *param, state, order);
+                }
+            }
+            _ => {}
+        }
+        state[index] = 2;
+        order.push(id);
+    }
+
+    let mut state = vec![0u8; module.types.len()];
+    let mut order = Vec::with_capacity(module.types.len());
+    for (id, _) in module.types.iter() {
+        visit(module, id, &mut state, &mut order);
+    }
+    order
 }
 
 fn unnamed_addr_code(unnamed: bool, local: bool) -> u64 {
@@ -2051,6 +2281,7 @@ fn binary_flags(op: BinOp, flags: IntFlags, fastmath: FastMath) -> u64 {
         BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Shl => {
             flags.nuw as u64 | ((flags.nsw as u64) << 1)
         }
+        BinOp::Or => flags.disjoint as u64,
         _ => 0,
     }
 }

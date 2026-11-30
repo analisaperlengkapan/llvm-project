@@ -19,13 +19,17 @@ pub mod verify;
 
 pub use constant::{ConstExpr, ConstId, ConstKind, Constant};
 pub use function::{Block, BlockId, FuncId, Function, Local, LocalId, Param};
+pub use function::{calling_conv_name, parse_calling_conv};
 pub use inst::{
     AtomicOrdering, AtomicRmwOp, Attribute, BinOp, CallData, CastOp, CmpXchgData, FastMath,
     FcmpPred, GepIndex, IcmpPred, InsertValueData, InstId, InstKind, Instruction, IntFlags,
     LandingPadClause, SyncScope, TailKind, UnOp,
 };
 pub use linkage::{Linkage, Visibility};
-pub use module::{Comdat, ComdatSelection, Global, GlobalId, GlobalKind, Module, ThreadLocal};
+pub use module::{
+    Comdat, ComdatSelection, Global, GlobalId, GlobalKind, Module, ThreadLocal,
+    canonicalize_data_layout,
+};
 pub use parser::{ParseError, lex_count, parse_module};
 pub use print::print_module;
 pub use ty::{FloatKind, Type, TypeId, TypeTable};

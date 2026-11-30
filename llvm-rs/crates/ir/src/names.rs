@@ -19,7 +19,7 @@ pub fn is_unquoted_name(name: &str) -> bool {
 }
 
 fn is_name_start(byte: u8) -> bool {
-    byte.is_ascii_alphabetic() || matches!(byte, b'-' | b'$' | b'.' | b'_')
+    byte.is_ascii_alphabetic() || matches!(byte, b'-' | b'.' | b'_')
 }
 
 fn is_name_char(byte: u8) -> bool {
@@ -35,7 +35,7 @@ pub fn write_name(f: &mut impl fmt::Write, name: &str) -> fmt::Result {
     for byte in name.bytes() {
         match byte {
             b'"' => f.write_str("\\22")?,
-            b'\\' => f.write_str("\\5C")?,
+            b'\\' => f.write_str("\\\\")?,
             0x20..=0x7e => f.write_char(byte as char)?,
             _ => write!(f, "\\{byte:02X}")?,
         }
@@ -109,12 +109,12 @@ mod tests {
         assert_eq!(quote_name("main"), "main");
         assert_eq!(quote_name("a b"), "\"a b\"");
         assert_eq!(quote_name("a\"b"), "\"a\\22b\"");
-        assert_eq!(quote_name("a\\b"), "\"a\\5Cb\"");
+        assert_eq!(quote_name("a\\b"), "\"a\\\\b\"");
     }
 
     #[test]
     fn quotes_bytes_with_hex_escapes() {
-        assert_eq!(quote_bytes(b"a\"b\\\x00\x1f"), "\"a\\22b\\5C\\00\\1F\"");
+        assert_eq!(quote_bytes(b"a\"b\\\x00\x1f"), "\"a\\22b\\\\\\00\\1F\"");
     }
 
     #[test]
@@ -133,7 +133,7 @@ pub fn write_quoted_bytes(out: &mut String, bytes: &[u8]) {
     for &byte in bytes {
         match byte {
             b'"' => out.push_str("\\22"),
-            b'\\' => out.push_str("\\5C"),
+            b'\\' => out.push_str("\\\\"),
             0x20..=0x7e => out.push(byte as char),
             _ => {
                 out.push('\\');

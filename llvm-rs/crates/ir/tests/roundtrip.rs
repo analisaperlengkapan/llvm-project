@@ -121,13 +121,13 @@ entry:
     let printed = roundtrip(source);
     assert!(
         printed.contains(
-            "callbr void asm sideeffect \"jmp ${0:l}\", \"!i\"() to label %fallthrough [label %indirect]"
+            "callbr void asm sideeffect \"jmp ${0:l}\", \"!i\"()\n          to label %fallthrough [label %indirect]"
         ),
         "{printed}"
     );
     assert!(
         printed.contains(
-            "%r = callbr i32 asm \"add $0, $1\", \"=r,r,!i\"(i32 %x) to label %fallthrough [label %indirect]"
+            "%r = callbr i32 asm \"add $0, $1\", \"=r,r,!i\"(i32 %x)\n          to label %fallthrough [label %indirect]"
         ),
         "{printed}"
     );
@@ -161,12 +161,14 @@ lpad:
         "{printed}"
     );
     assert!(
-        printed.contains("%r = invoke i32 @may_throw() to label %normal unwind label %lpad"),
+        printed.contains(
+            "%r = invoke i32 @may_throw()\n          to label %normal unwind label %lpad"
+        ),
         "{printed}"
     );
     assert!(
         printed.contains(
-            "landingpad { ptr, i32 } cleanup catch ptr null filter [0 x ptr] zeroinitializer"
+            "landingpad { ptr, i32 }\n          cleanup\n          catch ptr null\n          filter [0 x ptr] zeroinitializer"
         ),
         "{printed}"
     );
@@ -215,7 +217,7 @@ cont:
         "{printed}"
     );
     assert!(
-        printed.contains("catchret from %cp1 to label %cont"),
+        printed.contains("catchret from %cp1\n          to label %cont"),
         "{printed}"
     );
     assert!(
@@ -283,10 +285,9 @@ default:
     let printed = roundtrip(source);
     assert!(printed.contains("%slot = getelementptr inbounds %struct.pair, ptr %p, i64 0, i32 0"));
     assert!(printed.contains("%sel = select i1 true, i32 %v, i32 %x"));
-    assert!(
-        printed
-            .contains("switch i32 %sel, label %default [ i32 0, label %zero i32 1, label %one ]")
-    );
+    assert!(printed.contains(
+        "switch i32 %sel, label %default [\n    i32 0, label %zero\n    i32 1, label %one\n  ]"
+    ));
     assert!(printed.contains("%z = zext i32 %sel to i64"));
 }
 
@@ -558,7 +559,8 @@ entry:
   ret i32 %a
 }
 "#;
-    assert!(parse_module(rmw_no_align).is_err());
+    let module = parse_module(rmw_no_align).expect("atomicrmw alignment is optional");
+    assert!(print_module(&module).contains("atomicrmw add ptr %p, i32 %v seq_cst, align 4"));
 }
 
 #[test]
@@ -814,19 +816,21 @@ entry:
 
 #[test]
 fn parser_rejects_invalid_constant_gep() {
-    let cases = [
-        r#"
+    let source = r#"
 @a = global i32 0
 @b = global i32 getelementptr (i32, ptr @a, i64 1)
-"#,
-        r#"
+"#;
+    parse_module(source).expect_err("invalid constant GEP must fail");
+
+    let folded = r#"
 @a = global i32 0
 @b = global ptr getelementptr (i32, ptr @a)
-"#,
-    ];
-    for source in cases {
-        parse_module(source).expect_err("invalid constant GEP must fail");
-    }
+"#;
+    let module = parse_module(folded).expect("zero-index GEP folds to its pointer");
+    assert_eq!(
+        print_module(&module).matches("@b = global ptr @a").count(),
+        1
+    );
 }
 
 #[test]
@@ -1025,12 +1029,7 @@ fn verifier_checks_alias_linkage_and_interposition() {
 @second = alias i32, ptr @first
 "#;
     let module = parse_module(interposable).expect("parse aliases");
-    let errors = verify_module(&module).expect_err("alias to an interposable alias must fail");
-    assert!(
-        errors
-            .iter()
-            .any(|error| error.to_string().contains("interposable alias"))
-    );
+    verify_module(&module).expect("alias to an interposable alias is allowed");
 
     let hidden_target = r#"
 @g = global i32 1

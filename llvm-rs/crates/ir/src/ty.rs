@@ -63,10 +63,11 @@ pub enum Type {
     Label,
     Token,
     Metadata,
+    X86Mmx,
     Opaque,
     Int(u32),
     Float(FloatKind),
-    Pointer,
+    Pointer(u32),
     Array {
         elem: TypeId,
         len: u64,
@@ -80,6 +81,11 @@ pub enum Type {
         fields: Vec<TypeId>,
         packed: bool,
         name: Option<Rc<str>>,
+    },
+    Target {
+        name: Rc<str>,
+        types: Vec<TypeId>,
+        ints: Vec<u32>,
     },
     Function {
         ret: TypeId,
@@ -109,14 +115,16 @@ enum TypeKey {
     Label,
     Token,
     Metadata,
+    X86Mmx,
     Opaque,
     Int(u32),
     Float(FloatKind),
-    Pointer,
+    Pointer(u32),
     Array(TypeId, u64),
     Vector(TypeId, u32, bool),
     Struct(Vec<TypeId>, bool),
     Named(Rc<str>),
+    Target(Rc<str>, Vec<TypeId>, Vec<u32>),
     Function(TypeId, Vec<TypeId>, bool),
 }
 
@@ -127,10 +135,11 @@ impl TypeKey {
             Type::Label => Self::Label,
             Type::Token => Self::Token,
             Type::Metadata => Self::Metadata,
+            Type::X86Mmx => Self::X86Mmx,
             Type::Opaque => Self::Opaque,
             Type::Int(bits) => Self::Int(*bits),
             Type::Float(kind) => Self::Float(*kind),
-            Type::Pointer => Self::Pointer,
+            Type::Pointer(addrspace) => Self::Pointer(*addrspace),
             Type::Array { elem, len } => Self::Array(*elem, *len),
             Type::Vector {
                 elem,
@@ -145,6 +154,9 @@ impl TypeKey {
                 packed,
                 name: None,
             } => Self::Struct(fields.clone(), *packed),
+            Type::Target { name, types, ints } => {
+                Self::Target(Rc::clone(name), types.clone(), ints.clone())
+            }
             Type::Function {
                 ret,
                 params,
@@ -164,7 +176,7 @@ pub struct TypeTable {
     named: FastHashMap<Rc<str>, TypeId>,
     int_cache: Vec<Option<TypeId>>,
     float_cache: [Option<TypeId>; 7],
-    simple_cache: [Option<TypeId>; 6],
+    simple_cache: [Option<TypeId>; 7],
 }
 
 impl Default for TypeTable {
@@ -177,7 +189,7 @@ impl Default for TypeTable {
             named: FastHashMap::default(),
             int_cache: vec![None; 129],
             float_cache: [None; 7],
-            simple_cache: [None; 6],
+            simple_cache: [None; 7],
         }
     }
 }
@@ -195,8 +207,10 @@ fn primitive_slot(ty: &Type) -> Option<PrimitiveSlot> {
         Type::Label => Some(PrimitiveSlot::Simple(1)),
         Type::Token => Some(PrimitiveSlot::Simple(2)),
         Type::Metadata => Some(PrimitiveSlot::Simple(3)),
-        Type::Opaque => Some(PrimitiveSlot::Simple(4)),
-        Type::Pointer => Some(PrimitiveSlot::Simple(5)),
+        Type::X86Mmx => Some(PrimitiveSlot::Simple(4)),
+        Type::Opaque => Some(PrimitiveSlot::Simple(5)),
+        Type::Pointer(0) => Some(PrimitiveSlot::Simple(6)),
+        Type::Pointer(_) => None,
         Type::Int(bits) if (*bits as usize) < 129 => Some(PrimitiveSlot::Int(*bits as usize)),
         Type::Float(kind) => Some(PrimitiveSlot::Float(float_index(*kind))),
         _ => None,
@@ -406,6 +420,13 @@ impl TypeTable {
     }
 
     /// Returns `token`.
+    pub fn x86_mmx(&mut self) -> TypeId {
+        if let Some(id) = self.simple_cache[4] {
+            return id;
+        }
+        self.intern(Type::X86Mmx)
+    }
+
     pub fn token(&mut self) -> TypeId {
         if let Some(id) = self.simple_cache[2] {
             return id;
@@ -434,7 +455,15 @@ impl TypeTable {
         if let Some(id) = self.simple_cache[5] {
             return id;
         }
-        self.intern(Type::Pointer)
+        self.intern(Type::Pointer(0))
+    }
+
+    /// Returns `ptr addrspace(n)`.
+    pub fn pointer_in(&mut self, addrspace: u32) -> TypeId {
+        if addrspace == 0 {
+            return self.pointer();
+        }
+        self.intern(Type::Pointer(addrspace))
     }
 
     /// Returns an array type.
@@ -483,6 +512,7 @@ pub fn write_type(out: &mut String, table: &TypeTable, id: TypeId) {
         Type::Void => out.push_str("void"),
         Type::Label => out.push_str("label"),
         Type::Token => out.push_str("token"),
+        Type::X86Mmx => out.push_str("x86_mmx"),
         Type::Metadata => out.push_str("metadata"),
         Type::Opaque => out.push_str("opaque"),
         Type::Int(bits) => {
@@ -490,7 +520,12 @@ pub fn write_type(out: &mut String, table: &TypeTable, id: TypeId) {
             write_u64(out, u64::from(*bits));
         }
         Type::Float(kind) => out.push_str(kind.as_str()),
-        Type::Pointer => out.push_str("ptr"),
+        Type::Pointer(0) => out.push_str("ptr"),
+        Type::Pointer(addrspace) => {
+            out.push_str("ptr addrspace(");
+            write_u64(out, u64::from(*addrspace));
+            out.push(')');
+        }
         Type::Array { elem, len } => {
             out.push('[');
             write_u64(out, *len);
@@ -512,6 +547,20 @@ pub fn write_type(out: &mut String, table: &TypeTable, id: TypeId) {
             write_type(out, table, *elem);
             out.push('>');
         }
+        Type::Target { name, types, ints } => {
+            out.push_str("target(\"");
+            out.push_str(name);
+            out.push('"');
+            for ty in types {
+                out.push_str(", ");
+                write_type(out, table, *ty);
+            }
+            for value in ints {
+                out.push_str(", ");
+                write_u64(out, u64::from(*value));
+            }
+            out.push(')');
+        }
         Type::Struct {
             name: Some(name), ..
         } => {
@@ -523,6 +572,10 @@ pub fn write_type(out: &mut String, table: &TypeTable, id: TypeId) {
             packed,
             name: None,
         } => {
+            if fields.is_empty() {
+                out.push_str(if *packed { "<{}>" } else { "{}" });
+                return;
+            }
             out.push_str(if *packed { "<{ " } else { "{ " });
             for (index, field) in fields.iter().enumerate() {
                 if index > 0 {
@@ -582,11 +635,13 @@ impl fmt::Display for TypeDisplay<'_> {
             Type::Void => f.write_str("void"),
             Type::Label => f.write_str("label"),
             Type::Token => f.write_str("token"),
+            Type::X86Mmx => f.write_str("x86_mmx"),
             Type::Metadata => f.write_str("metadata"),
             Type::Opaque => f.write_str("opaque"),
             Type::Int(bits) => write!(f, "i{bits}"),
             Type::Float(kind) => f.write_str(kind.as_str()),
-            Type::Pointer => f.write_str("ptr"),
+            Type::Pointer(0) => f.write_str("ptr"),
+            Type::Pointer(addrspace) => write!(f, "ptr addrspace({addrspace})"),
             Type::Array { elem, len } => {
                 write!(f, "[{len} x {}]", self.table.display(*elem))
             }
@@ -600,6 +655,16 @@ impl fmt::Display for TypeDisplay<'_> {
                 } else {
                     write!(f, "<{len} x {}>", self.table.display(*elem))
                 }
+            }
+            Type::Target { name, types, ints } => {
+                write!(f, "target(\"{name}\"")?;
+                for ty in types {
+                    write!(f, ", {}", self.table.display(*ty))?;
+                }
+                for value in ints {
+                    write!(f, ", {value}")?;
+                }
+                f.write_str(")")
             }
             Type::Struct {
                 name: Some(name), ..
