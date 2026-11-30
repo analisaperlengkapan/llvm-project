@@ -309,6 +309,11 @@ impl<'a> Lexer<'a> {
                 b'0'..=b'9' => return Ok(Some(self.read_number(start)?)),
                 b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'.' | b'-' => {
                     let ident = Cow::Borrowed(self.read_while(is_ident_char));
+                    if matches!(ident.get(..3), Some("u0x" | "s0x" | "U0x" | "S0x"))
+                        && let Some(value) = parse_int_literal(&ident)
+                    {
+                        return Ok(Some(self.token(TokenKind::Int(value), start)));
+                    }
                     return Ok(Some(self.token(TokenKind::Ident(ident), start)));
                 }
                 _ => {
@@ -715,6 +720,14 @@ fn token_text(kind: &TokenKind<'_>) -> String {
         TokenKind::Eol => "\n".to_string(),
         TokenKind::Eof => String::new(),
     }
+}
+
+fn is_function_only_attr(text: &str) -> bool {
+    matches!(text, "allocsize" | "vscale_range")
+}
+
+fn is_value_attr_keyword(text: &str) -> bool {
+    is_attr_keyword(text) && !is_function_only_attr(text)
 }
 
 fn is_attr_keyword(text: &str) -> bool {
@@ -1326,7 +1339,7 @@ impl<'a> Parser<'a> {
                     calling_conv = crate::parse_calling_conv(other).unwrap();
                     self.advance();
                 }
-                other if is_attr_keyword(other) => {
+                other if is_value_attr_keyword(other) => {
                     attrs.push(self.parse_attribute()?);
                 }
                 _ => break,
@@ -1436,7 +1449,7 @@ impl<'a> Parser<'a> {
         let mut attrs = Vec::new();
         loop {
             match self.peek_kind() {
-                TokenKind::Ident(text) if is_attr_keyword(text) => {
+                TokenKind::Ident(text) if is_value_attr_keyword(text) => {
                     attrs.push(self.parse_attribute()?);
                 }
                 TokenKind::AttrGroup(_) | TokenKind::Str(_) => {
@@ -1604,15 +1617,19 @@ impl<'a> Parser<'a> {
         let name = self.expect_ident()?;
         let mut text = name.clone();
         if matches!(name.as_str(), "allocsize" | "vscale_range") && self.at_punct('(') {
-            self.expect_punct('(')?;
-            let first = self.expect_int()?;
-            self.expect_punct(',')?;
-            let second = self.expect_int()?;
-            self.expect_punct(')')?;
-            if first > u128::from(u32::MAX) || second > u128::from(u32::MAX) {
-                return Err(self.error(format!("{name} arguments must fit in 32 bits")));
+            let (first, second) = self.parse_attribute_pair(&name)?;
+            if name == "allocsize" {
+                let second = second.filter(|value| *value != u32::MAX);
+                if second == Some(first) {
+                    return Err(self.error("'allocsize' indices can't refer to the same parameter"));
+                }
+                return Ok(Attribute(match second {
+                    Some(second) => format!("allocsize({first},{second})"),
+                    None => format!("allocsize({first})"),
+                }));
             }
-            return Ok(Attribute(format!("{name}({first},{second})")));
+            let second = second.unwrap_or(first);
+            return Ok(Attribute(format!("vscale_range({first},{second})")));
         }
         if is_type_attribute(&name) && self.at_punct('(') {
             self.expect_punct('(')?;
@@ -1638,6 +1655,40 @@ impl<'a> Parser<'a> {
             text.push_str(&format!(" {value}"));
         }
         Ok(Attribute(text))
+    }
+
+    fn parse_attribute_pair(&mut self, name: &str) -> Result<(u32, Option<u32>)> {
+        self.expect_punct('(')?;
+        self.skip_eol();
+        let first = self.expect_attr_int()?;
+        self.skip_eol();
+        let second = if self.eat_punct(',') {
+            self.skip_eol();
+            Some(self.expect_attr_int()?)
+        } else {
+            None
+        };
+        self.skip_eol();
+        self.expect_punct(')')?;
+        if first > u128::from(u32::MAX) || second.is_some_and(|value| value > u128::from(u32::MAX))
+        {
+            return Err(self.error(format!("{name} arguments must fit in 32 bits")));
+        }
+        Ok((first as u32, second.map(|value| value as u32)))
+    }
+
+    fn expect_attr_int(&mut self) -> Result<u128> {
+        let token = self.take();
+        match token.kind {
+            TokenKind::Int(value) => Ok(value),
+            TokenKind::Ident(text) => parse_int_literal(&text).ok_or_else(|| {
+                Error::parse_at(format!("expected an integer, found {text:?}"), token.span)
+            }),
+            other => Err(Error::parse_at(
+                format!("expected an integer, found {other:?}"),
+                token.span,
+            )),
+        }
     }
 
     fn consume_balanced_text(&mut self, out: &mut String) -> Result<()> {
@@ -3878,7 +3929,7 @@ impl<'a> Parser<'a> {
         let mut ret_attrs = Vec::new();
         loop {
             match self.peek_kind().clone() {
-                TokenKind::Ident(text) if is_attr_keyword(&text) => {
+                TokenKind::Ident(text) if is_value_attr_keyword(&text) => {
                     ret_attrs.push(self.parse_attribute()?);
                 }
                 TokenKind::Str(_) => ret_attrs.push(self.parse_attribute_token()?),

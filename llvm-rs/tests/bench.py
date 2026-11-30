@@ -37,8 +37,8 @@ def main():
     parser.add_argument("--llvm-bin", default="/usr/lib/llvm-19/bin")
     parser.add_argument("--rust-bin", default="/tmp/llvm-rust-target/release")
     parser.add_argument("--functions", type=int, default=1000)
-    parser.add_argument("--runs", type=int, default=5)
-    parser.add_argument("--warmup", type=int, default=1)
+    parser.add_argument("--runs", type=int, default=11)
+    parser.add_argument("--warmup", type=int, default=3)
     mode.add_argument(
         "--eh",
         action="store_true",

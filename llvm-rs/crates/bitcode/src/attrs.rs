@@ -267,10 +267,24 @@ pub(crate) fn encode_attribute(attr: &Attribute) -> Result<Vec<u64>> {
         return Ok(vec![1, 25, parse_u64(value.trim(), "alignstack")?]);
     }
     if let Some((first, second)) = parse_u32_pair(text, "allocsize") {
-        return Ok(vec![1, 51, (u64::from(first) << 32) | u64::from(second)]);
+        let second = second.filter(|value| *value != u32::MAX);
+        if second == Some(first) {
+            return Err(Error::bitcode(
+                "'allocsize' indices can't refer to the same parameter",
+            ));
+        }
+        return Ok(vec![
+            1,
+            51,
+            (u64::from(first) << 32) | u64::from(second.unwrap_or(u32::MAX)),
+        ]);
     }
     if let Some((first, second)) = parse_u32_pair(text, "vscale_range") {
-        return Ok(vec![1, 74, (u64::from(first) << 32) | u64::from(second)]);
+        return Ok(vec![
+            1,
+            74,
+            (u64::from(first) << 32) | u64::from(second.unwrap_or(first)),
+        ]);
     }
     if let Some(value) = text
         .strip_prefix("dereferenceable(")
@@ -313,13 +327,22 @@ pub(crate) fn encode_attribute(attr: &Attribute) -> Result<Vec<u64>> {
     )))
 }
 
-fn parse_u32_pair(text: &str, name: &str) -> Option<(u32, u32)> {
+fn parse_u32_pair(text: &str, name: &str) -> Option<(u32, Option<u32>)> {
     let inner = text
         .strip_prefix(name)?
         .strip_prefix('(')?
         .strip_suffix(')')?;
-    let (first, second) = inner.split_once(',')?;
-    Some((first.trim().parse().ok()?, second.trim().parse().ok()?))
+    let mut parts = inner.split(',');
+    let first = parts.next()?.trim().parse().ok()?;
+    let second = parts
+        .next()
+        .map(|value| value.trim().parse())
+        .transpose()
+        .ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((first, second))
 }
 
 fn parse_fpclass(text: &str) -> Result<u64> {
@@ -1060,7 +1083,14 @@ fn decode_int_attribute(code: u64, value: u64) -> Result<Attribute> {
     Ok(Attribute(match code {
         1 => format!("align {value}"),
         25 => format!("alignstack({value})"),
-        51 => format!("allocsize({},{})", value >> 32, value & 0xffff_ffff),
+        51 => {
+            let count = value & 0xffff_ffff;
+            if count == u64::from(u32::MAX) {
+                format!("allocsize({})", value >> 32)
+            } else {
+                format!("allocsize({},{})", value >> 32, count)
+            }
+        }
         74 => format!("vscale_range({},{})", value >> 32, value & 0xffff_ffff),
         33 => {
             if value == 1 {
@@ -1382,17 +1412,24 @@ mod tests {
     #[test]
     fn integer_pair_attributes_round_trip() {
         for (text, code, packed) in [
+            ("allocsize(0)", 51, u64::from(u32::MAX)),
+            ("allocsize(0,4294967295)", 51, u64::from(u32::MAX)),
             ("allocsize(0,1)", 51, 1),
             ("allocsize(1,2)", 51, (1u64 << 32) | 2),
+            ("vscale_range(2)", 74, (2u64 << 32) | 2),
             ("vscale_range(1,16)", 74, (1u64 << 32) | 16),
+            ("vscale_range(2,0)", 74, 2u64 << 32),
             ("vscale_range(2,32)", 74, (2u64 << 32) | 32),
         ] {
             let attr = Attribute(text.to_string());
             assert_eq!(encode_attribute(&attr).unwrap(), vec![1, code, packed]);
-            assert_eq!(
-                decode_int_attribute(code, packed).unwrap(),
-                Attribute(text.to_string())
-            );
+            let decoded = decode_int_attribute(code, packed).unwrap();
+            let expected = match text {
+                "allocsize(0,4294967295)" => "allocsize(0)",
+                "vscale_range(2)" => "vscale_range(2,2)",
+                _ => text,
+            };
+            assert_eq!(decoded, Attribute(expected.to_string()));
         }
     }
 

@@ -120,9 +120,14 @@ The M1 spike is implemented and differential-tested against LLVM 19.1.7.
   would otherwise imply different target effects, so Rust disassembly can
   be reassembled without changing the target contract. Parameter and return
   `readnone`/`readonly`/`writeonly` remain distinct flags. `allocsize` and
-  `vscale_range` are parsed as canonical two-integer attributes and encoded
-  in LLVM 19's packed 32-bit pair form; arguments that do not fit in 32 bits
-  are rejected instead of truncated.
+  `vscale_range` are parsed as canonical integer attributes and encoded in
+  LLVM 19's packed 32-bit pair form; arguments that do not fit in 32 bits are
+  rejected instead of truncated. Single-argument `allocsize` uses LLVM's
+  all-ones count sentinel and prints without the omitted index, while a
+  single `vscale_range` bound expands to an exact range. Wrapped attributes,
+  `u0x` integer arguments, function and call-site allocsize parameter bounds,
+  duplicate allocsize indices, and invalid vscale bounds are rejected or
+  normalized like LLVM.
 - `constants`: `getelementptr` and cast constant expressions, including
   `inbounds` GEPs, pointer-to-integer and integer-to-pointer casts, nested
   expressions, and forward global references. The bitcode reader and writer
@@ -218,7 +223,8 @@ AArch64 downgrade path. The corpus covers TLS models,
 sections, opaque types, `i128` constants, hexadecimal floats and
 subnormal/signaling-NaN cases, float and double `CST_DATA` arrays, function
 and multiple-group alignment, type attributes with quoted names, packed
-`allocsize`/`vscale_range` pairs, raw non-UTF-8 attribute strings, parameter
+optional-form `allocsize`/`vscale_range` attributes, raw non-UTF-8 attribute
+strings, parameter
 memory attributes, argument-indexed call-site attributes,
 `local_unnamed_addr`, forward references in constants and instructions,
 UTF-8 section names, aliases with weak/hidden visibility and
@@ -305,12 +311,14 @@ C++ / 33.3 ms Rust assembly and 59.3 ms / 34.2 ms disassembly, so the new
 records did not regress the existing path.
 
 The `allocsize`/`vscale_range` slice adds a 180,959-byte corpus with 1000
-three-parameter functions and one attributed call each. Rust measured 9.8 ms
-assembly and 6.3 ms disassembly against 25.1 ms and 22.2 ms for C++, with peak
-RSS 15.1 MiB versus 53.8 MiB and 52.9 MiB (7 runs, 2 warmups). That is about
-2.6x and 3.5x faster with 3.6x lower peak RSS. The mixed corpus measured
-73.9/32.1 ms assembly and 60.2/23.9 ms disassembly on the same machine, so the
-new attribute path did not regress the existing corpus.
+three-parameter functions and one attributed call each. Rust measured 10.3 ms
+assembly (10.1-10.6 ms) and 6.4 ms disassembly (6.4-6.5 ms) against 25.7 ms
+(25.1-27.2 ms) and 23.3 ms (22.4-24.9 ms) for C++, with peak RSS 15.1 MiB
+versus 53.8 MiB and 53.1 MiB (11 runs, 3 warmups). That is about 2.5x and 3.6x
+faster with 3.5x lower peak RSS. The mixed corpus measured 73.1/32.2 ms
+assembly (C++ 72.2-92.4 ms, Rust 31.5-34.7 ms) and 59.2/24.3 ms disassembly
+(C++ 58.6-63.0 ms, Rust 23.9-25.0 ms) on the same machine, so the new
+attribute path did not regress the existing corpus.
 
 The Windows-funclet slice adds a 543,977-byte corpus with 1000 functions that
 mix `invoke`, `catchswitch`, two `catchpad`/`catchret` handlers, and a

@@ -253,7 +253,11 @@ fn function_attr_text(module: &Module, function: &Function) -> Option<String> {
         return Some(text.clone());
     }
     let text = inline_group_text(function);
-    if text.is_empty() {
+    let has_group = function
+        .attrs
+        .iter()
+        .any(|attr| parse_group_ref(&attr.0).is_some());
+    if text.is_empty() && !has_group {
         return None;
     }
     let mut parts = Vec::new();
