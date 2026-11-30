@@ -8,8 +8,8 @@ use llvm_rust_ir::{
     AtomicOrdering, AtomicRmwOp, Attribute, BinOp, BlockId, CallData, CastOp, CmpXchgData,
     ComdatSelection, ConstExpr, ConstId, ConstKind, Constant, FastMath, FcmpPred, FuncId, Function,
     GepIndex, Global, GlobalId, GlobalKind, IcmpPred, InsertValueData, InstId, InstKind, IntFlags,
-    LandingPadClause, Linkage, Module, Operand, OperandKind, SyncScope, TailKind, ThreadLocal,
-    Type, TypeId, Visibility,
+    LandingPadClause, Linkage, Module, Operand, OperandBundle, OperandKind, SyncScope, TailKind,
+    ThreadLocal, Type, TypeId, Visibility,
 };
 use llvm_rust_support::{Error, FastHashMap, Result, Symbol};
 
@@ -27,6 +27,8 @@ const CONSTANTS_BLOCK: u32 = 11;
 const FUNCTION_BLOCK: u32 = 12;
 const VALUE_SYMTAB_BLOCK: u32 = 14;
 const TYPE_BLOCK: u32 = 17;
+const OPERAND_BUNDLE_TAGS_BLOCK: u32 = 21;
+const SYNC_SCOPE_NAMES_BLOCK: u32 = 26;
 
 const MODULE_VERSION: u64 = 1;
 const MODULE_TRIPLE: u64 = 2;
@@ -107,6 +109,7 @@ const FUNC_INST_CLEANUPPAD: u64 = 51;
 const FUNC_INST_CATCHSWITCH: u64 = 52;
 const FUNC_INST_PHI: u64 = 16;
 const FUNC_INST_ALLOCA: u64 = 19;
+const FUNC_INST_OPERAND_BUNDLE: u64 = 55;
 const FUNC_INST_LOAD: u64 = 20;
 const FUNC_INST_LOADATOMIC: u64 = 41;
 const FUNC_INST_CMP2: u64 = 28;
@@ -154,6 +157,7 @@ struct FuncState {
     blocks: Vec<BlockId>,
     current_block: usize,
     deferred_phis: Vec<(InstId, Record, u32, TypeId)>,
+    pending_bundles: Vec<OperandBundle>,
 }
 
 /// Options controlling textual memory-effect compatibility while reading.
@@ -212,6 +216,8 @@ pub fn read_bitcode_with_options(bytes: &[u8], options: ReadOptions) -> Result<M
         attr_groups: FastHashMap::default(),
         attr_lists: Vec::new(),
         attr_budget: bytes.len().saturating_mul(8).saturating_add(4096),
+        operand_bundle_tags: Vec::new(),
+        sync_scope_names: Vec::new(),
         next_unnamed: 0,
         llvm19_compat: options.llvm19_compat,
     };
@@ -246,6 +252,8 @@ struct Reader {
     attr_groups: FastHashMap<u64, (u32, Arc<Vec<Attribute>>)>,
     attr_lists: Vec<Arc<Vec<(u32, Arc<Vec<Attribute>>)>>>,
     attr_budget: usize,
+    operand_bundle_tags: Vec<String>,
+    sync_scope_names: Vec<String>,
     next_unnamed: u32,
     llvm19_compat: bool,
 }
@@ -289,7 +297,7 @@ impl Reader {
                         .ok_or_else(|| Error::bitcode("data layout is not valid UTF-8"))?;
                     self.module.data_layout = Some(llvm_rust_ir::canonicalize_data_layout(
                         &layout,
-                        self.module.target_triple.is_some(),
+                        self.module.target_triple.as_deref(),
                     ));
                 }
                 MODULE_ASM => {
@@ -327,6 +335,8 @@ impl Reader {
                 CONSTANTS_BLOCK => {
                     self.read_constants(child, true)?;
                 }
+                OPERAND_BUNDLE_TAGS_BLOCK => self.read_operand_bundle_tags(child)?,
+                SYNC_SCOPE_NAMES_BLOCK => self.read_sync_scope_names(child)?,
                 FUNCTION_BLOCK => self.read_body(child)?,
                 _ => {}
             },
@@ -818,23 +828,81 @@ impl Reader {
 
     fn read_constants(&mut self, block: &Block, module_level: bool) -> Result<()> {
         let mut current_ty = None;
+        let mut records = Vec::new();
         for record in block.records() {
             if record.code == CST_SETTYPE {
                 current_ty = Some(self.type_at(record.operands.first().copied().unwrap_or(0))?);
                 continue;
             }
             let ty = current_ty.ok_or_else(|| Error::bitcode("constant without a type"))?;
+            records.push((record.code, ty, record));
+        }
+        if !module_level {
+            return Err(Error::bitcode(
+                "module constants block without a value base",
+            ));
+        }
+        let base = self.values.len() as u32;
+        let ids: Vec<ConstId> = records
+            .iter()
+            .map(|(_, ty, _)| self.module.add_constant_slot(*ty))
+            .collect();
+        for (index, (code, ty, record)) in records.iter().enumerate() {
             let (kind, pending) =
-                self.read_constant_kind_with_locals(record.code, ty, record, None, 0)?;
-            let id = self.module.add_constant(Constant::new(ty, kind));
-            if module_level {
-                self.values.push(ValueRef::Constant(id));
-            }
+                self.read_constant_kind_with_locals(*code, *ty, record, Some(&ids), base)?;
+            self.module.constants[ids[index]] = Constant::new(*ty, kind);
             if let Some((function, block)) = pending {
-                self.pending_block_addresses.push((id, function, block));
+                self.pending_block_addresses
+                    .push((ids[index], function, block));
             }
         }
+        for id in ids {
+            self.values.push(ValueRef::Constant(id));
+        }
         Ok(())
+    }
+
+    fn read_operand_bundle_tags(&mut self, block: &Block) -> Result<()> {
+        for record in block.records() {
+            if record.code != 1 {
+                continue;
+            }
+            let tag = bytes_to_utf8(&record.operands)
+                .ok_or_else(|| Error::bitcode("operand bundle tag is not valid UTF-8"))?;
+            self.operand_bundle_tags.push(tag);
+        }
+        Ok(())
+    }
+
+    fn read_sync_scope_names(&mut self, block: &Block) -> Result<()> {
+        for record in block.records() {
+            if record.code != 1 {
+                continue;
+            }
+            let name = bytes_to_utf8(&record.operands)
+                .ok_or_else(|| Error::bitcode("sync scope name is not valid UTF-8"))?;
+            self.sync_scope_names.push(name);
+        }
+        Ok(())
+    }
+
+    fn sync_scope_at(&mut self, code: u64) -> Result<SyncScope> {
+        Ok(match code {
+            0 => SyncScope::SingleThread,
+            1 => SyncScope::System,
+            _ => {
+                let name = self
+                    .sync_scope_names
+                    .get(code as usize)
+                    .cloned()
+                    .ok_or_else(|| Error::bitcode("sync scope index is out of range"))?;
+                SyncScope::Custom(
+                    self.module
+                        .intern_sync_scope(&name)
+                        .ok_or_else(|| Error::bitcode("too many custom synchronization scopes"))?,
+                )
+            }
+        })
     }
 
     /// Reads a function-local constants block.
@@ -1429,6 +1497,7 @@ impl Reader {
             blocks: Vec::new(),
             current_block: 0,
             deferred_phis: Vec::new(),
+            pending_bundles: Vec::new(),
         };
         let mut saw_declare_blocks = false;
         for item in &block.items {
@@ -1515,9 +1584,10 @@ impl Reader {
         }
         for (block_id, block_name, insts) in order {
             if block_name.is_none() {
-                let symbol = self.module.intern(&slot.to_string());
-                self.module.functions[id].blocks[block_id].name = Some(symbol);
-                self.module.functions[id].blocks[block_id].name_is_slot = true;
+                let symbol = self.module.intern(&format!("\u{1}{slot}"));
+                let function = &mut self.module.functions[id];
+                function.set_block_name(block_id, symbol);
+                function.blocks[block_id].name_is_slot = true;
                 slot = slot
                     .checked_add(1)
                     .ok_or_else(|| Error::bitcode("too many unnamed values"))?;
@@ -1568,7 +1638,7 @@ impl Reader {
                             .ok_or_else(|| Error::bitcode("block name is not valid UTF-8"))?;
                         let symbol = self.module.intern(&name);
                         let function = &mut self.module.functions[state.id];
-                        function.blocks[block].name = Some(symbol);
+                        function.set_block_name(block, symbol);
                         function.blocks[block].name_is_slot = false;
                     }
                 }
@@ -1711,7 +1781,29 @@ impl Reader {
     }
 
     fn read_instruction(&mut self, record: &Record, state: &mut FuncState) -> Result<()> {
-        if matches!(record.code, 33 | 35 | 55 | 61..=65) {
+        if matches!(record.code, 33 | 35 | 61..=65) {
+            return Ok(());
+        }
+        if record.code == FUNC_INST_OPERAND_BUNDLE {
+            let tag_id = record
+                .operands
+                .first()
+                .copied()
+                .ok_or_else(|| Error::bitcode("operand bundle without a tag"))?;
+            let tag = self
+                .operand_bundle_tags
+                .get(tag_id as usize)
+                .cloned()
+                .ok_or_else(|| Error::bitcode("operand bundle tag index is out of range"))?;
+            let mut inputs = Vec::new();
+            let mut index = 1;
+            while index < record.operands.len() {
+                let (input, next) =
+                    self.decode_typed_value(record, index, state.next_value, state)?;
+                inputs.push(input);
+                index = next;
+            }
+            state.pending_bundles.push(OperandBundle { tag, inputs });
             return Ok(());
         }
         let inst_id = state.next_value;
@@ -1942,8 +2034,7 @@ impl Reader {
                 let ordering = AtomicOrdering::from_code(record.operands[index])
                     .ok_or_else(|| Error::bitcode("invalid atomic load ordering"))?;
                 index += 1;
-                let syncscope = SyncScope::from_code(record.operands[index])
-                    .ok_or_else(|| Error::bitcode("unsupported atomic load syncscope"))?;
+                let syncscope = self.sync_scope_at(record.operands[index])?;
                 if align.is_none() || !ordering.is_load_valid() {
                     return Err(Error::bitcode("invalid atomic load"));
                 }
@@ -1992,8 +2083,7 @@ impl Reader {
                 let ordering = AtomicOrdering::from_code(record.operands[index])
                     .ok_or_else(|| Error::bitcode("invalid atomic store ordering"))?;
                 index += 1;
-                let syncscope = SyncScope::from_code(record.operands[index])
-                    .ok_or_else(|| Error::bitcode("unsupported atomic store syncscope"))?;
+                let syncscope = self.sync_scope_at(record.operands[index])?;
                 if align.is_none() || !ordering.is_store_valid() {
                     return Err(Error::bitcode("invalid atomic store"));
                 }
@@ -2036,8 +2126,7 @@ impl Reader {
                 let ordering = AtomicOrdering::from_code(record.operands[index])
                     .ok_or_else(|| Error::bitcode("invalid atomicrmw ordering"))?;
                 index += 1;
-                let syncscope = SyncScope::from_code(record.operands[index])
-                    .ok_or_else(|| Error::bitcode("unsupported atomicrmw syncscope"))?;
+                let syncscope = self.sync_scope_at(record.operands[index])?;
                 index += 1;
                 let align = decode_align(record.operands[index]);
                 if !ordering.is_rmw_valid() {
@@ -2076,8 +2165,7 @@ impl Reader {
                 let success = AtomicOrdering::from_code(record.operands[index])
                     .ok_or_else(|| Error::bitcode("invalid cmpxchg success ordering"))?;
                 index += 1;
-                let syncscope = SyncScope::from_code(record.operands[index])
-                    .ok_or_else(|| Error::bitcode("unsupported cmpxchg syncscope"))?;
+                let syncscope = self.sync_scope_at(record.operands[index])?;
                 index += 1;
                 let failure = AtomicOrdering::from_code(record.operands[index])
                     .ok_or_else(|| Error::bitcode("invalid cmpxchg failure ordering"))?;
@@ -2164,6 +2252,7 @@ impl Reader {
                 }
                 let mut index = 1;
                 let flags = record.operands.get(index).copied().unwrap_or(0);
+                let calling_conv = ((flags >> 1) & 0x3ff) as u32;
                 index += 1;
                 let fmf = if flags & (1 << 17) != 0 {
                     let value = record.operands.get(index).copied().unwrap_or(0);
@@ -2238,6 +2327,8 @@ impl Reader {
                             args,
                             arg_attrs,
                             fastmath: fmf,
+                            calling_conv,
+                            operand_bundles: std::mem::take(&mut state.pending_bundles),
                             ret_attrs,
                             attrs: call_attrs,
                             attr_group: call_attr_group,
@@ -2262,6 +2353,7 @@ impl Reader {
                 }
                 let mut index = 1;
                 let flags = record.operands.get(index).copied().unwrap_or(0);
+                let calling_conv = ((flags >> 1) & 0x3ff) as u32;
                 index += 1;
                 if flags & (1 << 15) == 0 {
                     return Err(Error::bitcode(
@@ -2355,6 +2447,8 @@ impl Reader {
                             args,
                             arg_attrs,
                             fastmath: FastMath::default(),
+                            calling_conv,
+                            operand_bundles: std::mem::take(&mut state.pending_bundles),
                             ret_attrs,
                             attrs: call_attrs,
                             attr_group: call_attr_group,
@@ -2381,6 +2475,7 @@ impl Reader {
                 }
                 let mut index = 1;
                 let flags = record.operands.get(index).copied().unwrap_or(0);
+                let calling_conv = (flags & 0x3ff) as u32;
                 index += 1;
                 if flags & (1 << 13) == 0 {
                     return Err(Error::bitcode(
@@ -2465,6 +2560,8 @@ impl Reader {
                             args,
                             arg_attrs,
                             fastmath: FastMath::default(),
+                            calling_conv,
+                            operand_bundles: std::mem::take(&mut state.pending_bundles),
                             ret_attrs,
                             attrs: call_attrs,
                             attr_group: call_attr_group,
@@ -2852,8 +2949,7 @@ impl Reader {
                 if !ordering.is_fence_valid() {
                     return Err(Error::bitcode("invalid fence ordering"));
                 }
-                let syncscope = SyncScope::from_code(record.operands[1])
-                    .ok_or_else(|| Error::bitcode("unsupported fence syncscope"))?;
+                let syncscope = self.sync_scope_at(record.operands[1])?;
                 Ok((
                     InstKind::Fence {
                         ordering,
@@ -3164,6 +3260,8 @@ mod tests {
             attr_groups,
             attr_lists: Vec::new(),
             attr_budget: 4096,
+            operand_bundle_tags: Vec::new(),
+            sync_scope_names: Vec::new(),
             next_unnamed: 0,
             llvm19_compat: false,
         }
@@ -3346,6 +3444,7 @@ mod tests {
             blocks: Vec::new(),
             current_block: 0,
             deferred_phis: Vec::new(),
+            pending_bundles: Vec::new(),
         };
         let error = reader
             .resolve_value(&mut state, 0)
@@ -3370,6 +3469,7 @@ mod tests {
             blocks: Vec::new(),
             current_block: 0,
             deferred_phis: Vec::new(),
+            pending_bundles: Vec::new(),
         };
         let record = Record {
             code: FUNC_INST_VAARG,
@@ -3394,6 +3494,7 @@ mod tests {
             blocks: Vec::new(),
             current_block: 0,
             deferred_phis: Vec::new(),
+            pending_bundles: Vec::new(),
         };
         for code in [
             FUNC_INST_EXTRACTVAL,

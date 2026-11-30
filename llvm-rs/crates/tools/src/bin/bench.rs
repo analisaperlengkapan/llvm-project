@@ -101,8 +101,12 @@ fn run() -> Result<()> {
             }
             Mode::AssembleVerify => {
                 let mut module = parse_module(black_box(&source))?;
-                let errors = verify_module(&module).unwrap_or_default();
-                black_box(errors);
+                if let Err(errors) = verify_module(&module) {
+                    return Err(Error::verify(format!(
+                        "module failed verification with {} error(s)",
+                        errors.len()
+                    )));
+                }
                 let bitcode = write_bitcode(&mut module)?;
                 bytes = bitcode.len();
                 black_box(bitcode);

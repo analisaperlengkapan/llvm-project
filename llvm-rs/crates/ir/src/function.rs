@@ -243,6 +243,15 @@ impl Function {
         self.block_names.get(&name).copied()
     }
 
+    /// Sets a block name and keeps the name index in sync.
+    pub fn set_block_name(&mut self, id: BlockId, name: Symbol) {
+        if let Some(old) = self.blocks[id].name {
+            self.block_names.remove(&old);
+        }
+        self.blocks[id].name = Some(name);
+        self.block_names.insert(name, id);
+    }
+
     /// Adds an instruction to a block and returns its handle.
     pub fn add_inst(&mut self, block: BlockId, instruction: Instruction) -> InstId {
         let id = self.insts.alloc(instruction);

@@ -321,7 +321,9 @@ fn verify_instruction(
     ret: crate::ty::TypeId,
     errors: &mut Vec<VerifyError>,
 ) {
-    let result_ty = inst.result.map(|local| function.local_type(local));
+    let result_ty = inst
+        .result
+        .and_then(|local| function.locals.get(local as usize).map(|local| local.ty));
     match &inst.kind {
         InstKind::Binary { lhs, rhs, .. } => {
             check_operand(module, function, *lhs, errors, "operand");
@@ -479,10 +481,26 @@ fn verify_instruction(
             }
         }
         InstKind::Call { data, .. } => {
-            let CallData { callee, args, .. } = &**data;
+            let CallData {
+                callee,
+                args,
+                operand_bundles,
+                ..
+            } = &**data;
             check_operand(module, function, *callee, errors, "call callee");
             for arg in args {
                 check_operand(module, function, *arg, errors, "call argument");
+            }
+            for bundle in operand_bundles {
+                for input in &bundle.inputs {
+                    check_operand(
+                        module,
+                        function,
+                        *input,
+                        errors,
+                        "call operand bundle input",
+                    );
+                }
             }
             if let OperandKind::Function(id) = callee.kind {
                 if let Some(function_ref) = module.functions.try_get(id) {
@@ -507,10 +525,26 @@ fn verify_instruction(
             default_dest,
             indirect_dests,
         } => {
-            let CallData { callee, args, .. } = &**data;
+            let CallData {
+                callee,
+                args,
+                operand_bundles,
+                ..
+            } = &**data;
             check_operand(module, function, *callee, errors, "callbr callee");
             for arg in args {
                 check_operand(module, function, *arg, errors, "callbr argument");
+            }
+            for bundle in operand_bundles {
+                for input in &bundle.inputs {
+                    check_operand(
+                        module,
+                        function,
+                        *input,
+                        errors,
+                        "callbr operand bundle input",
+                    );
+                }
             }
             check_block(
                 function,
@@ -579,10 +613,26 @@ fn verify_instruction(
             normal_dest,
             unwind_dest,
         } => {
-            let CallData { callee, args, .. } = &**data;
+            let CallData {
+                callee,
+                args,
+                operand_bundles,
+                ..
+            } = &**data;
             check_operand(module, function, *callee, errors, "invoke callee");
             for arg in args {
                 check_operand(module, function, *arg, errors, "invoke argument");
+            }
+            for bundle in operand_bundles {
+                for input in &bundle.inputs {
+                    check_operand(
+                        module,
+                        function,
+                        *input,
+                        errors,
+                        "invoke operand bundle input",
+                    );
+                }
             }
             check_block(function, *normal_dest, errors, "invoke normal destination");
             check_block(function, *unwind_dest, errors, "invoke unwind destination");

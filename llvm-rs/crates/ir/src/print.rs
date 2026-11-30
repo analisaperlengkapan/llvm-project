@@ -8,7 +8,7 @@ use crate::constant::{ConstExpr, ConstId, ConstKind, Constant};
 use crate::function::{BlockId, FuncId, Function};
 use crate::inst::{
     Attribute, BinOp, CallData, CastOp, CmpXchgData, FastMath, InsertValueData, InstKind,
-    Instruction, IntFlags, LandingPadClause, TailKind,
+    Instruction, IntFlags, LandingPadClause, OperandBundle, SyncScope, TailKind,
 };
 use crate::linkage::{Linkage, Visibility};
 use crate::module::{Global, GlobalId, GlobalKind, Module};
@@ -259,6 +259,7 @@ fn collect_operand_types(
     seen: &mut std::collections::HashSet<TypeId>,
     ordered: &mut Vec<TypeId>,
 ) {
+    collect_type_order(module, operand.ty, seen, ordered);
     if let OperandKind::Const(id) = operand.kind {
         collect_constant_types(module, id, seen, ordered);
     }
@@ -355,6 +356,13 @@ fn collect_instruction_types(
         InstKind::Store { value, ptr, .. } => {
             collect_operand_types(module, *value, seen, ordered);
             collect_operand_types(module, *ptr, seen, ordered);
+        }
+        InstKind::ExtractValue { aggregate, .. } => {
+            collect_operand_types(module, *aggregate, seen, ordered);
+        }
+        InstKind::InsertValue { data, .. } => {
+            collect_operand_types(module, data.aggregate, seen, ordered);
+            collect_operand_types(module, data.value, seen, ordered);
         }
         InstKind::Call { data, .. }
         | InstKind::CallBr { data, .. }
@@ -673,22 +681,21 @@ fn print_function(
     }
     out.push_str(" {\n");
     let predecessors = block_predecessors(function);
+    let block_positions = block_slot_numbers(module, function);
     for (index, (block_id, block)) in function.blocks_in_order().enumerate() {
         if index > 0 {
             out.push('\n');
         }
         let line_start = out.len();
-        let named = block.name.is_some_and(|name| {
-            let text = module.name(name);
-            index > 0 || !text.chars().all(|ch| ch.is_ascii_digit())
-        });
+        let named = block.name.is_some_and(|_| !block.name_is_slot);
         match block.name {
             Some(_) if named => {
-                write_block_label(out, module, function, block_id);
+                write_block_label(out, module, function, block_id, &block_positions);
                 out.push(':');
             }
             _ if index > 0 => {
-                let _ = write!(out, "{index}:");
+                write_block_label(out, module, function, block_id, &block_positions);
+                out.push(':');
             }
             _ => {}
         }
@@ -705,7 +712,7 @@ fn print_function(
                         out.push_str(", ");
                     }
                     out.push('%');
-                    write_block_label(out, module, function, *pred);
+                    write_block_label(out, module, function, *pred, &block_positions);
                 }
             }
         }
@@ -724,11 +731,38 @@ fn print_function(
                 let _ = write_name(out, name);
                 out.push_str(" = ");
             }
-            write_instruction(module, function, inst, block_id, out);
+            write_instruction(module, function, inst, block_id, &block_positions, out);
             out.push('\n');
         }
     }
     out.push_str("}\n");
+}
+
+fn block_slot_numbers(module: &Module, function: &Function) -> Vec<Option<usize>> {
+    let mut slots = vec![None; function.blocks.len()];
+    let mut next = 0;
+    let unnamed = |name: Option<llvm_rust_support::Symbol>| {
+        name.is_none_or(|name| module.name(name).bytes().all(|byte| byte.is_ascii_digit()))
+    };
+    for param in &function.params {
+        if unnamed(param.name) {
+            next += 1;
+        }
+    }
+    for (block_id, block) in function.blocks_in_order() {
+        if block.name.is_none() || block.name_is_slot {
+            slots[block_id.index()] = Some(next);
+            next += 1;
+        }
+        for inst_id in &block.insts {
+            if let Some(result) = function.insts[*inst_id].result
+                && unnamed(function.locals[result as usize].name)
+            {
+                next += 1;
+            }
+        }
+    }
+    slots
 }
 
 fn pad_to_column(out: &mut String, line_start: usize, column: usize) {
@@ -737,26 +771,38 @@ fn pad_to_column(out: &mut String, line_start: usize, column: usize) {
     }
 }
 
-fn write_block_label(out: &mut String, module: &Module, function: &Function, block: BlockId) {
-    for (index, (id, data)) in function.blocks_in_order().enumerate() {
-        if id != block {
-            continue;
-        }
-        if let Some(name) = data.name {
-            let text = module.name(name);
-            if !data.name_is_slot && text.bytes().all(|byte| byte.is_ascii_digit()) {
-                out.push('"');
-                out.push_str(text);
-                out.push('"');
-            } else {
-                let _ = write_name(out, text);
-            }
+fn write_block_label(
+    out: &mut String,
+    module: &Module,
+    function: &Function,
+    block: BlockId,
+    positions: &[Option<usize>],
+) {
+    let data = &function.blocks[block];
+    if data.name_is_slot {
+        let index = positions
+            .get(block.index())
+            .copied()
+            .flatten()
+            .unwrap_or(block.index());
+        let _ = write!(out, "{index}");
+    } else if let Some(name) = data.name {
+        let text = module.name(name);
+        if text.bytes().all(|byte| byte.is_ascii_digit()) {
+            out.push('"');
+            out.push_str(text);
+            out.push('"');
         } else {
-            let _ = write!(out, "{index}");
+            let _ = write_name(out, text);
         }
-        return;
+    } else {
+        let index = positions
+            .get(block.index())
+            .copied()
+            .flatten()
+            .unwrap_or(block.index());
+        let _ = write!(out, "{index}");
     }
-    let _ = write!(out, "{}", block.index());
 }
 
 fn block_predecessors(function: &Function) -> Vec<Vec<BlockId>> {
@@ -840,6 +886,7 @@ fn write_instruction(
     function: &Function,
     inst: &Instruction,
     _block: BlockId,
+    positions: &[Option<usize>],
     out: &mut String,
 ) {
     match &inst.kind {
@@ -907,7 +954,7 @@ fn write_instruction(
                 out.push_str(", align ");
                 write_i128(out, i128::from(*align));
             }
-            if *addrspace != 0 {
+            if *addrspace != module.alloca_address_space() {
                 out.push_str(", addrspace(");
                 write_i128(out, i128::from(*addrspace));
                 out.push(')');
@@ -933,9 +980,7 @@ fn write_instruction(
             write_operand(module, function, *ptr, out);
             if ordering.is_atomic() {
                 out.push(' ');
-                if *syncscope == crate::inst::SyncScope::SingleThread {
-                    out.push_str("syncscope(\"singlethread\") ");
-                }
+                write_sync_scope(module, syncscope, out);
                 out.push_str(ordering.as_str());
             }
             if let Some(align) = align {
@@ -963,9 +1008,7 @@ fn write_instruction(
             write_operand(module, function, *ptr, out);
             if ordering.is_atomic() {
                 out.push(' ');
-                if *syncscope == crate::inst::SyncScope::SingleThread {
-                    out.push_str("syncscope(\"singlethread\") ");
-                }
+                write_sync_scope(module, syncscope, out);
                 out.push_str(ordering.as_str());
             }
             if let Some(align) = align {
@@ -992,9 +1035,7 @@ fn write_instruction(
             out.push_str(", ");
             write_operand(module, function, *value, out);
             out.push(' ');
-            if *syncscope == crate::inst::SyncScope::SingleThread {
-                out.push_str("syncscope(\"singlethread\") ");
-            }
+            write_sync_scope(module, syncscope, out);
             out.push_str(ordering.as_str());
             if let Some(align) = align {
                 out.push_str(", align ");
@@ -1026,9 +1067,7 @@ fn write_instruction(
             out.push_str(", ");
             write_operand(module, function, *new, out);
             out.push(' ');
-            if *syncscope == crate::inst::SyncScope::SingleThread {
-                out.push_str("syncscope(\"singlethread\") ");
-            }
+            write_sync_scope(module, syncscope, out);
             out.push_str(success.as_str());
             out.push(' ');
             out.push_str(failure.as_str());
@@ -1061,6 +1100,8 @@ fn write_instruction(
                 args,
                 arg_attrs,
                 fastmath,
+                calling_conv,
+                operand_bundles,
                 ret_attrs,
                 attrs,
                 attr_group,
@@ -1076,6 +1117,8 @@ fn write_instruction(
                 args,
                 arg_attrs,
                 *fastmath,
+                *calling_conv,
+                operand_bundles,
                 ret_attrs,
                 attrs,
                 *attr_group,
@@ -1094,6 +1137,8 @@ fn write_instruction(
                 args,
                 arg_attrs,
                 fastmath,
+                calling_conv,
+                operand_bundles,
                 ret_attrs,
                 attrs,
                 attr_group,
@@ -1109,20 +1154,22 @@ fn write_instruction(
                 args,
                 arg_attrs,
                 *fastmath,
+                *calling_conv,
+                operand_bundles,
                 ret_attrs,
                 attrs,
                 *attr_group,
                 out,
             );
             out.push_str("\n          to label %");
-            write_block_label(out, module, function, *default_dest);
+            write_block_label(out, module, function, *default_dest, positions);
             out.push_str(" [");
             for (index, destination) in indirect_dests.iter().enumerate() {
                 if index != 0 {
                     out.push_str(", ");
                 }
                 out.push_str("label %");
-                write_block_label(out, module, function, *destination);
+                write_block_label(out, module, function, *destination, positions);
             }
             out.push(']');
         }
@@ -1138,6 +1185,8 @@ fn write_instruction(
                 args,
                 arg_attrs,
                 fastmath,
+                calling_conv,
+                operand_bundles,
                 ret_attrs,
                 attrs,
                 attr_group,
@@ -1153,15 +1202,17 @@ fn write_instruction(
                 args,
                 arg_attrs,
                 *fastmath,
+                *calling_conv,
+                operand_bundles,
                 ret_attrs,
                 attrs,
                 *attr_group,
                 out,
             );
             out.push_str("\n          to label %");
-            write_block_label(out, module, function, *normal_dest);
+            write_block_label(out, module, function, *normal_dest, positions);
             out.push_str(" unwind label %");
-            write_block_label(out, module, function, *unwind_dest);
+            write_block_label(out, module, function, *unwind_dest, positions);
         }
         InstKind::LandingPad {
             ty,
@@ -1198,7 +1249,7 @@ fn write_instruction(
                     out.push_str(", ");
                 }
                 out.push_str("label %");
-                write_block_label(out, module, function, *handler);
+                write_block_label(out, module, function, *handler, positions);
             }
             out.push(']');
             write_unwind_dest(module, function, *unwind_dest, out);
@@ -1220,7 +1271,7 @@ fn write_instruction(
             out.push_str("catchret from ");
             write_value(module, function, *catch_pad, out);
             out.push_str("\n          to label %");
-            write_block_label(out, module, function, *successor);
+            write_block_label(out, module, function, *successor, positions);
         }
         InstKind::CleanupRet {
             cleanup_pad,
@@ -1246,7 +1297,7 @@ fn write_instruction(
                 out.push_str("[ ");
                 write_value(module, function, *value, out);
                 out.push_str(", %");
-                write_block_label(out, module, function, *block);
+                write_block_label(out, module, function, *block, positions);
                 out.push_str(" ]");
             }
         }
@@ -1297,7 +1348,7 @@ fn write_instruction(
         }
         InstKind::Br { dest } => {
             out.push_str("br label %");
-            write_block_label(out, module, function, *dest);
+            write_block_label(out, module, function, *dest, positions);
         }
         InstKind::CondBr {
             cond,
@@ -1308,9 +1359,9 @@ fn write_instruction(
             write_operand(module, function, *cond, out);
             out.push_str(", ");
             out.push_str("label %");
-            write_block_label(out, module, function, *then_block);
+            write_block_label(out, module, function, *then_block, positions);
             out.push_str(", label %");
-            write_block_label(out, module, function, *else_block);
+            write_block_label(out, module, function, *else_block, positions);
         }
         InstKind::Switch {
             value,
@@ -1320,7 +1371,7 @@ fn write_instruction(
             out.push_str("switch ");
             write_operand(module, function, *value, out);
             out.push_str(", label %");
-            write_block_label(out, module, function, *default);
+            write_block_label(out, module, function, *default, positions);
             out.push_str(" [");
             for (case, block) in cases {
                 out.push_str("\n    ");
@@ -1329,7 +1380,7 @@ fn write_instruction(
                 out.push(' ');
                 write_constant(module, *case, out);
                 out.push_str(", label %");
-                write_block_label(out, module, function, *block);
+                write_block_label(out, module, function, *block, positions);
             }
             out.push_str("\n  ]");
         }
@@ -1395,9 +1446,7 @@ fn write_instruction(
             syncscope,
         } => {
             out.push_str("fence ");
-            if *syncscope == crate::inst::SyncScope::SingleThread {
-                out.push_str("syncscope(\"singlethread\") ");
-            }
+            write_sync_scope(module, syncscope, out);
             out.push_str(ordering.as_str());
         }
         InstKind::VaArg { list, ty } => {
@@ -1418,7 +1467,7 @@ fn write_instruction(
                     out.push_str(", ");
                 }
                 out.push_str("label %");
-                write_block_label(out, module, function, *destination);
+                write_block_label(out, module, function, *destination, positions);
             }
             out.push(']');
         }
@@ -1438,6 +1487,8 @@ fn write_call(
     args: &[Operand],
     arg_attrs: &[Arc<Vec<Attribute>>],
     fastmath: FastMath,
+    calling_conv: u32,
+    operand_bundles: &[OperandBundle],
     ret_attrs: &[Attribute],
     attrs: &[Attribute],
     attr_group: Option<u32>,
@@ -1447,9 +1498,15 @@ fn write_call(
     out.push_str(mnemonic);
     write_fastmath(fastmath, out);
     out.push(' ');
-    for attr in attrs.iter().filter(|attr| is_calling_convention(attr)) {
-        out.push_str(&attr.0);
-        out.push(' ');
+    match crate::calling_conv_name(calling_conv) {
+        Some(name) => {
+            out.push_str(name);
+            out.push(' ');
+        }
+        None if calling_conv != 0 => {
+            let _ = write!(out, "cc {calling_conv} ");
+        }
+        None => {}
     }
     for attr in ret_attrs {
         out.push_str(&attr.0);
@@ -1505,9 +1562,42 @@ fn write_call(
         out.push_str(" #");
         let _ = write!(out, "{group}");
     } else {
-        for attr in attrs.iter().filter(|attr| !is_calling_convention(attr)) {
+        for attr in attrs.iter() {
             out.push(' ');
             out.push_str(&attr.0);
+        }
+    }
+    if !operand_bundles.is_empty() {
+        out.push_str(" [ ");
+        for (index, bundle) in operand_bundles.iter().enumerate() {
+            if index > 0 {
+                out.push_str(", ");
+            }
+            write_quoted_bytes(out, bundle.tag.as_bytes());
+            out.push('(');
+            for (position, input) in bundle.inputs.iter().enumerate() {
+                if position > 0 {
+                    out.push_str(", ");
+                }
+                write_type(out, &module.types, input.ty);
+                out.push(' ');
+                write_value(module, function, *input, out);
+            }
+            out.push(')');
+        }
+        out.push_str(" ]");
+    }
+}
+
+fn write_sync_scope(module: &Module, syncscope: &SyncScope, out: &mut String) {
+    match syncscope {
+        SyncScope::System => {}
+        SyncScope::SingleThread => out.push_str("syncscope(\"singlethread\") "),
+        SyncScope::Custom(index) => {
+            let name = module.sync_scope_name(*index).unwrap_or("");
+            out.push_str("syncscope(");
+            write_quoted_bytes(out, name.as_bytes());
+            out.push_str(") ");
         }
     }
 }
@@ -1581,7 +1671,7 @@ fn write_unwind_dest(
     match unwind_dest {
         Some(dest) => {
             out.push_str("label %");
-            write_block_label(out, module, function, dest);
+            write_block_label(out, module, function, dest, &[]);
         }
         None => out.push_str("to caller"),
     }
@@ -2049,12 +2139,4 @@ fn write_fastmath(flags: FastMath, out: &mut String) {
     if flags.afn {
         out.push_str(" afn");
     }
-}
-
-fn is_calling_convention(attr: &Attribute) -> bool {
-    attr.0.starts_with("cc ")
-        || matches!(
-            attr.0.as_str(),
-            "fastcc" | "coldcc" | "swiftcc" | "tailcc" | "preserve_mostcc" | "preserve_allcc"
-        )
 }

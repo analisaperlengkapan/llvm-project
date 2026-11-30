@@ -275,9 +275,12 @@ pub(crate) fn encode_attribute(attr: &Attribute) -> Result<Vec<u64>> {
         return Ok(vec![1, 42, parse_u64(value, "dereferenceable_or_null")?]);
     }
     if text == "uwtable" {
+        return Ok(vec![1, 33, 2]);
+    }
+    if text == "uwtable(sync)" {
         return Ok(vec![1, 33, 1]);
     }
-    if text.starts_with("uwtable(") {
+    if text == "uwtable(async)" {
         return Ok(vec![1, 33, 2]);
     }
     if let Some(value) = text
@@ -1040,9 +1043,9 @@ fn decode_int_attribute(code: u64, value: u64) -> Result<Attribute> {
         25 => format!("alignstack({value})"),
         33 => {
             if value == 1 {
-                "uwtable".to_string()
-            } else {
                 "uwtable(sync)".to_string()
+            } else {
+                "uwtable".to_string()
             }
         }
         87 => format!("nofpclass({})", fpclass_names(value)),

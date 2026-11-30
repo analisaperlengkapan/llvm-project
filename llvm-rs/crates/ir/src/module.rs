@@ -213,6 +213,7 @@ pub struct Module {
     unnamed_functions: HashSet<FuncId>,
     unnamed_global_slots: FastHashMap<GlobalId, u32>,
     unnamed_function_slots: FastHashMap<FuncId, u32>,
+    sync_scopes: Vec<Symbol>,
 }
 
 impl Module {
@@ -234,6 +235,24 @@ impl Module {
     /// Interns a name.
     pub fn intern(&mut self, name: &str) -> Symbol {
         self.interner.intern(name)
+    }
+
+    /// Interns a custom synchronization scope name.
+    pub fn intern_sync_scope(&mut self, name: &str) -> Option<u8> {
+        let symbol = self.intern(name);
+        if let Some(index) = self.sync_scopes.iter().position(|scope| *scope == symbol) {
+            return Some(index as u8);
+        }
+        let index = u8::try_from(self.sync_scopes.len()).ok()?;
+        self.sync_scopes.push(symbol);
+        Some(index)
+    }
+
+    /// Resolves a custom synchronization scope name.
+    pub fn sync_scope_name(&self, index: u8) -> Option<&str> {
+        self.sync_scopes
+            .get(index as usize)
+            .map(|symbol| self.name(*symbol))
     }
 
     /// Resolves a name.
@@ -366,6 +385,12 @@ impl Module {
         id
     }
 
+    fn is_forward_function_placeholder(&self, id: FuncId) -> bool {
+        let function = &self.functions[id];
+        (function.is_declaration || !self.types.is_valid(function.ty))
+            && self.global_named(function.name).is_some()
+    }
+
     /// Resolves constants that named a symbol before its kind was known.
     ///
     /// Forward references start as function placeholders. Once parsing is
@@ -373,10 +398,10 @@ impl Module {
     /// to the real global or function with the same name.
     pub fn resolve_forward_references(&mut self) {
         let mut function_to_global = FastHashMap::default();
-        for (id, function) in self.functions.iter() {
-            if !self.types.is_valid(function.ty)
-                && let Some(global) = self.global_named(function.name)
-            {
+        let function_ids: Vec<FuncId> = self.functions.iter().map(|(id, _)| id).collect();
+        for id in function_ids {
+            if self.is_forward_function_placeholder(id) {
+                let global = self.global_named(self.functions[id].name).unwrap();
                 function_to_global.insert(id, global);
             }
         }
@@ -505,15 +530,18 @@ impl Module {
         }
         let mut function_to_global = FastHashMap::default();
         let mut invalid_functions = FastHashMap::default();
-        for (id, function) in self.functions.iter() {
+        let function_ids: Vec<FuncId> = self.functions.iter().map(|(id, _)| id).collect();
+        for id in function_ids {
+            let function = &self.functions[id];
+            if self.is_forward_function_placeholder(id) {
+                let global = self.global_named(function.name).unwrap();
+                function_to_global.insert(function.name, global);
+            }
             if !self.types.is_valid(function.ty) {
                 invalid_functions.insert(id, function.name);
-                if let Some(global) = self.global_named(function.name) {
-                    function_to_global.insert(function.name, global);
-                }
             }
         }
-        if invalid_globals.is_empty() && invalid_functions.is_empty() {
+        if invalid_globals.is_empty() && function_to_global.is_empty() {
             return;
         }
         let pointer = self.types.pointer();
@@ -1154,14 +1182,105 @@ impl Module {
             })
             .unwrap_or(0)
     }
+
+    /// Returns the ABI alignment of a type from the module data layout.
+    pub fn abi_alignment(&self, ty: TypeId) -> u64 {
+        self.alignment_for(ty, false)
+    }
+
+    /// Returns the preferred alignment of a type from the module data layout.
+    pub fn preferred_alignment(&self, ty: TypeId) -> u64 {
+        match self.types.get(ty) {
+            Type::Struct { .. } | Type::Target { .. } => 8,
+            _ => self.alignment_for(ty, true),
+        }
+    }
+
+    fn layout_spec(&self, key: &str) -> Option<(u64, Option<u64>)> {
+        let layout = self.data_layout.as_deref()?;
+        for part in layout.split('-') {
+            let Some((name, rest)) = part.split_once(':') else {
+                continue;
+            };
+            if name != key {
+                continue;
+            }
+            let mut values = rest.split(':');
+            let abi = values.next()?.parse::<u64>().ok()? / 8;
+            let preferred = values
+                .next()
+                .and_then(|value| value.parse::<u64>().ok())
+                .map(|value| value / 8);
+            return Some((abi, preferred));
+        }
+        None
+    }
+
+    fn pointer_alignment(&self, addrspace: u32, preferred: bool) -> u64 {
+        self.layout_spec(&format!("p{addrspace}"))
+            .or_else(|| self.layout_spec("p"))
+            .map(|(abi, pref)| if preferred { pref.unwrap_or(abi) } else { abi })
+            .unwrap_or(8)
+    }
+
+    fn alignment_for(&self, ty: TypeId, preferred: bool) -> u64 {
+        match self.types.get(ty) {
+            Type::Int(bits) => {
+                let key = format!("i{bits}");
+                self.layout_spec(&key)
+                    .map(|(abi, pref)| if preferred { pref.unwrap_or(abi) } else { abi })
+                    .unwrap_or_else(|| {
+                        let bytes = (u64::from(*bits) + 7) / 8;
+                        bytes.next_power_of_two().clamp(1, 16)
+                    })
+            }
+            Type::Float(kind) => {
+                let key = format!("f{}", kind.bits());
+                self.layout_spec(&key)
+                    .map(|(abi, pref)| if preferred { pref.unwrap_or(abi) } else { abi })
+                    .unwrap_or_else(|| match kind {
+                        FloatKind::Half | FloatKind::BFloat => 2,
+                        FloatKind::Float => 4,
+                        FloatKind::Double => 8,
+                        FloatKind::X86Fp80 | FloatKind::Fp128 | FloatKind::PpcFp128 => 16,
+                    })
+            }
+            Type::Pointer(addrspace) => self.pointer_alignment(*addrspace, preferred),
+            Type::Array { elem, .. } => self.alignment_for(*elem, preferred),
+            Type::Vector { elem, len, .. } => {
+                (self.alignment_for(*elem, false) * u64::from(*len)).next_power_of_two()
+            }
+            Type::Struct { fields, packed, .. } => {
+                if *packed {
+                    1
+                } else {
+                    fields
+                        .iter()
+                        .map(|field| self.alignment_for(*field, preferred))
+                        .max()
+                        .unwrap_or(1)
+                }
+            }
+            Type::Target { .. } => 8,
+            _ => 1,
+        }
+    }
 }
 
-pub fn canonicalize_data_layout(layout: &str, has_triple: bool) -> String {
+pub fn canonicalize_data_layout(layout: &str, triple: Option<&str>) -> String {
     let mut parts: Vec<String> = layout.split('-').map(str::to_string).collect();
-    if parts.iter().any(|part| part == "m:e") {
+    let triple = triple.unwrap_or("");
+    let is_x86 = matches!(
+        triple.split('-').next().unwrap_or(""),
+        "i386" | "i486" | "i586" | "i686" | "x86_64" | "amd64"
+    ) || triple.starts_with("x86_64");
+    if is_x86 && parts.iter().any(|part| part == "m:e") {
         let mut index = 0;
         while index < parts.len()
-            && (parts[index] == "e" || parts[index] == "E" || parts[index].starts_with("m:"))
+            && (parts[index] == "e"
+                || parts[index] == "E"
+                || parts[index].starts_with("m:")
+                || parts[index].starts_with('p'))
         {
             index += 1;
         }
@@ -1173,7 +1292,8 @@ pub fn canonicalize_data_layout(layout: &str, has_triple: bool) -> String {
             }
         }
     }
-    if has_triple
+    if is_x86
+        && !triple.contains("-iamcu")
         && parts.iter().any(|part| {
             part.starts_with('i')
                 && part.split(':').next().is_some_and(|width| {

@@ -16,7 +16,7 @@ use crate::function::{BlockId, Function, LocalId};
 use crate::inst::{
     AtomicOrdering, AtomicRmwOp, Attribute, BinOp, CallData, CastOp, CmpXchgData, FastMath,
     FcmpPred, GepIndex, IcmpPred, InsertValueData, InstKind, Instruction, IntFlags,
-    LandingPadClause, SyncScope, TailKind,
+    LandingPadClause, OperandBundle, SyncScope, TailKind,
 };
 use crate::linkage::{Linkage, Visibility};
 use crate::module::{ComdatSelection, Global, GlobalKind, Module, ThreadLocal};
@@ -46,6 +46,12 @@ pub fn parse_module(source: &str) -> core::result::Result<Module, ParseError> {
     }
     parser.module.resolve_forward_references();
     parser.module.resolve_forward_operands();
+    if let Some(layout) = parser.module.data_layout.clone() {
+        parser.module.data_layout = Some(crate::canonicalize_data_layout(
+            &layout,
+            parser.module.target_triple.as_deref(),
+        ));
+    }
     normalize_function_aligns(&mut parser.module);
     parser.module.assign_unnamed_slots();
     Ok(parser.module)
@@ -117,52 +123,48 @@ fn normalize_function_aligns(module: &mut crate::module::Module) {
         let attrs = Arc::make_mut(&mut function.attrs);
         let mut align = None;
         attrs.retain(|attr| {
-            if let Some(group) = attr
+            let text = attr.0.trim();
+            if let Some(group) = text.strip_prefix('#').and_then(|id| id.parse().ok())
+                && empty_groups.contains(&group)
+            {
+                if let Some((_, value)) = group_aligns.iter().find(|(id, _)| *id == group) {
+                    align = Some(*value);
+                }
+                return false;
+            }
+            if let Some(value) = text.strip_prefix("align ")
+                && let Ok(value) = value.trim().parse()
+            {
+                align = Some(value);
+                return false;
+            }
+            true
+        });
+        if let Some(group) = function.attr_group
+            && empty_groups.contains(&group)
+        {
+            if let Some((_, value)) = group_aligns.iter().find(|(id, _)| *id == group) {
+                align = Some(*value);
+            }
+            function.attr_group = None;
+        }
+        for attr in attrs.iter() {
+            let Some(group) = attr
                 .0
                 .trim()
                 .strip_prefix('#')
                 .and_then(|id| id.parse().ok())
-                && empty_groups.contains(&group)
-            {
-                return false;
+            else {
+                continue;
+            };
+            if let Some((_, value)) = group_aligns.iter().find(|(id, _)| *id == group) {
+                align = Some(*value);
             }
-            if let Some(value) = attr.0.trim().strip_prefix("align ") {
-                if let Ok(value) = value.trim().parse() {
-                    align = Some(value);
-                    return false;
-                }
-            }
-            true
-        });
-        if function
-            .attr_group
-            .is_some_and(|group| empty_groups.contains(&group))
+        }
+        if let Some(group) = function.attr_group
+            && let Some((_, value)) = group_aligns.iter().find(|(id, _)| *id == group)
         {
-            function.attr_group = None;
-        }
-        if align.is_none() {
-            for attr in attrs.iter() {
-                let Some(group) = attr
-                    .0
-                    .trim()
-                    .strip_prefix('#')
-                    .and_then(|id| id.parse().ok())
-                else {
-                    continue;
-                };
-                if let Some((_, value)) = group_aligns.iter().find(|(id, _)| *id == group) {
-                    align = Some(*value);
-                    break;
-                }
-            }
-        }
-        if align.is_none() {
-            if let Some(group) = function.attr_group {
-                align = group_aligns
-                    .iter()
-                    .find(|(id, _)| *id == group)
-                    .map(|(_, value)| *value);
-            }
+            align = Some(*value);
         }
         if align.is_some() {
             function.align = align;
@@ -799,7 +801,9 @@ fn is_attr_keyword(text: &str) -> bool {
 
 struct ParsedCall {
     fastmath: FastMath,
+    calling_conv: u32,
     attrs: Vec<Attribute>,
+    operand_bundles: Vec<OperandBundle>,
     ret_attrs: Vec<Attribute>,
     ret_ty: TypeId,
     fn_ty: TypeId,
@@ -1776,7 +1780,7 @@ impl<'a> Parser<'a> {
 
     fn parse_label_name(&mut self) -> Result<(Symbol, bool)> {
         let token = self.take();
-        let quoted = token.quoted;
+        let quoted = token.quoted || matches!(token.kind, TokenKind::Str(_));
         let name = match token.kind {
             TokenKind::Ident(name) | TokenKind::Local(name) => name,
             TokenKind::Comdat(name) => Cow::Owned(format!("${name}")),
@@ -1796,13 +1800,22 @@ impl<'a> Parser<'a> {
             self.next_value = self.next_value.max(value.saturating_add(1));
         }
         let is_slot = !quoted && name.bytes().all(|byte| byte.is_ascii_digit());
-        Ok((self.module.intern(&name), is_slot))
+        let symbol = self.block_symbol(&name, is_slot);
+        Ok((symbol, is_slot))
     }
 
     fn auto_block_name(&mut self) -> Symbol {
         let value = self.next_value;
         self.next_value += 1;
-        self.module.intern(&value.to_string())
+        self.block_symbol(&value.to_string(), true)
+    }
+
+    fn block_symbol(&mut self, name: &str, slot: bool) -> Symbol {
+        if slot {
+            self.module.intern(&format!("\u{1}{name}"))
+        } else {
+            self.module.intern(name)
+        }
     }
 
     fn is_label_start(&self) -> bool {
@@ -2246,8 +2259,15 @@ impl<'a> Parser<'a> {
             .function_named(symbol)
             .unwrap_or_else(|| self.module.function_or_insert(symbol));
         self.expect_punct(',')?;
-        let block = self.expect_local()?.0;
-        let block = self.module.intern(&block);
+        let token = self.take();
+        let (block_name, slot) = match token.kind {
+            TokenKind::Local(name) => {
+                let slot = !token.quoted && name.bytes().all(|byte| byte.is_ascii_digit());
+                (name, slot)
+            }
+            _ => return Err(Error::parse_at("expected a block label", token.span)),
+        };
+        let block = self.block_symbol(&block_name, slot);
         self.expect_punct(')')?;
         Ok(self.module.add_constant(Constant::new(
             result_ty,
@@ -2537,31 +2557,41 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_phi_block(&mut self, function: &mut Function) -> Result<BlockId> {
-        let name = if matches!(self.peek_kind(), TokenKind::Local(_)) {
-            self.expect_local()?.0
-        } else if let TokenKind::Int(value) = self.peek_kind() {
-            let name = Cow::Owned(value.to_string());
-            self.advance();
-            name
-        } else {
-            return Err(self.error("expected a phi predecessor block"));
+        let token = self.take();
+        let (name, slot) = match token.kind {
+            TokenKind::Local(name) => {
+                let slot = !token.quoted && name.bytes().all(|byte| byte.is_ascii_digit());
+                (name, slot)
+            }
+            TokenKind::Int(value) => (Cow::Owned(value.to_string()), true),
+            _ => {
+                return Err(Error::parse_at(
+                    "expected a phi predecessor block",
+                    token.span,
+                ));
+            }
         };
-        let symbol = self.module.intern(&name);
+        let symbol = self.block_symbol(&name, slot);
         Ok(function.block_or_insert(symbol))
     }
 
     fn parse_block_ref(&mut self, function: &mut Function) -> Result<BlockId> {
         self.expect_ident_is("label")?;
-        let name = if matches!(self.peek_kind(), TokenKind::Local(_)) {
-            self.expect_local()?.0
-        } else if let TokenKind::Int(value) = self.peek_kind() {
-            let name = Cow::Owned(value.to_string());
-            self.advance();
-            name
-        } else {
-            return Err(self.error("expected a basic block reference"));
+        let token = self.take();
+        let (name, slot) = match token.kind {
+            TokenKind::Local(name) => {
+                let slot = !token.quoted && name.bytes().all(|byte| byte.is_ascii_digit());
+                (name, slot)
+            }
+            TokenKind::Int(value) => (Cow::Owned(value.to_string()), true),
+            _ => {
+                return Err(Error::parse_at(
+                    "expected a basic block reference",
+                    token.span,
+                ));
+            }
         };
-        let symbol = self.module.intern(&name);
+        let symbol = self.block_symbol(&name, slot);
         Ok(function.block_or_insert(symbol))
     }
 
@@ -3460,9 +3490,13 @@ impl<'a> Parser<'a> {
         let name = self.expect_string()?;
         self.expect_punct(')')?;
         match name.as_str() {
-            "system" => Ok(SyncScope::System),
+            "" => Ok(SyncScope::System),
             "singlethread" => Ok(SyncScope::SingleThread),
-            _ => Ok(SyncScope::System),
+            _ => self
+                .module
+                .intern_sync_scope(&name)
+                .map(SyncScope::Custom)
+                .ok_or_else(|| self.error("too many custom synchronization scopes")),
         }
     }
 
@@ -3532,6 +3566,8 @@ impl<'a> Parser<'a> {
                     args: call.args,
                     arg_attrs: call.arg_attrs,
                     fastmath: call.fastmath,
+                    calling_conv: call.calling_conv,
+                    operand_bundles: call.operand_bundles,
                     ret_attrs: call.ret_attrs.into(),
                     attrs: call.attrs.into(),
                     attr_group: None,
@@ -3572,6 +3608,8 @@ impl<'a> Parser<'a> {
                     args: call.args,
                     arg_attrs: call.arg_attrs,
                     fastmath: call.fastmath,
+                    calling_conv: call.calling_conv,
+                    operand_bundles: call.operand_bundles,
                     ret_attrs: call.ret_attrs.into(),
                     attrs: call.attrs.into(),
                     attr_group: None,
@@ -3605,6 +3643,8 @@ impl<'a> Parser<'a> {
                     args: call.args,
                     arg_attrs: call.arg_attrs,
                     fastmath: call.fastmath,
+                    calling_conv: call.calling_conv,
+                    operand_bundles: call.operand_bundles,
                     ret_attrs: call.ret_attrs.into(),
                     attrs: call.attrs.into(),
                     attr_group: None,
@@ -3772,16 +3812,15 @@ impl<'a> Parser<'a> {
         self.expect_ident_is(mnemonic)?;
         let fastmath = self.parse_fastmath()?;
         let mut attrs = Vec::new();
+        let mut calling_conv = 0;
         if let TokenKind::Ident(text) = self.peek_kind() {
             if &**text == "cc" {
                 self.advance();
                 let value = self.expect_int()?;
-                attrs.push(Attribute(format!("cc {value}")));
-            } else if matches!(
-                &**text,
-                "fastcc" | "coldcc" | "swiftcc" | "tailcc" | "preserve_mostcc" | "preserve_allcc"
-            ) {
-                attrs.push(Attribute(text.to_string()));
+                calling_conv = u32::try_from(value)
+                    .map_err(|_| self.error("calling convention is out of range"))?;
+            } else if let Some(value) = crate::parse_calling_conv(text) {
+                calling_conv = value;
                 self.advance();
             }
         }
@@ -3831,9 +3870,7 @@ impl<'a> Parser<'a> {
         self.skip_eol();
         self.expect_punct(')')?;
         self.parse_call_attrs(&mut attrs)?;
-        if self.at_punct('[') {
-            self.skip_balanced_group();
-        }
+        let operand_bundles = self.parse_operand_bundles(function)?;
         let fn_ty = if matches!(self.module.types.get(ty), Type::Function { .. }) {
             ty
         } else if let OperandKind::Function(id) = callee.kind {
@@ -3853,7 +3890,9 @@ impl<'a> Parser<'a> {
                     .collect();
                 return Ok(ParsedCall {
                     fastmath,
+                    calling_conv,
                     attrs,
+                    operand_bundles,
                     ret_attrs,
                     ret_ty,
                     fn_ty,
@@ -3901,7 +3940,9 @@ impl<'a> Parser<'a> {
         }
         Ok(ParsedCall {
             fastmath,
+            calling_conv,
             attrs,
+            operand_bundles,
             ret_attrs,
             ret_ty,
             fn_ty,
@@ -3930,6 +3971,41 @@ impl<'a> Parser<'a> {
                 _ => return Ok(()),
             }
         }
+    }
+
+    fn parse_operand_bundles(&mut self, function: &mut Function) -> Result<Vec<OperandBundle>> {
+        let mut bundles = Vec::new();
+        if !self.at_punct('[') {
+            return Ok(bundles);
+        }
+        self.expect_punct('[')?;
+        self.skip_eol();
+        if self.eat_punct(']') {
+            return Ok(bundles);
+        }
+        loop {
+            let tag = self.expect_string()?;
+            self.expect_punct('(')?;
+            let mut inputs = Vec::new();
+            if !self.at_punct(')') {
+                loop {
+                    let ty = self.parse_type()?;
+                    inputs.push(self.parse_value(function, ty)?);
+                    if !self.eat_punct(',') {
+                        break;
+                    }
+                    self.skip_eol();
+                }
+            }
+            self.expect_punct(')')?;
+            bundles.push(OperandBundle { tag, inputs });
+            if !self.eat_punct(',') {
+                break;
+            }
+            self.skip_eol();
+        }
+        self.expect_punct(']')?;
+        Ok(bundles)
     }
 
     fn parse_fastmath(&mut self) -> Result<FastMath> {
@@ -4323,29 +4399,7 @@ fn alloca_default_alignment(module: &Module, ty: TypeId) -> u64 {
 }
 
 fn default_alignment(module: &Module, ty: TypeId) -> u64 {
-    match module.types.get(ty) {
-        Type::Int(bits) => {
-            let bytes = u64::from(bits.div_ceil(8)).max(1);
-            bytes.next_power_of_two().min(16)
-        }
-        Type::Target { .. } => 8,
-        Type::Float(FloatKind::Half) | Type::Float(FloatKind::BFloat) => 2,
-        Type::Float(FloatKind::Float) => 4,
-        Type::Float(FloatKind::Double) => 8,
-        Type::Float(_) => 16,
-        Type::Pointer(_) => 8,
-        Type::Array { elem, .. } => default_alignment(module, *elem),
-        Type::Vector { elem, len, .. } => {
-            (default_alignment(module, *elem) * u64::from(*len)).next_power_of_two()
-        }
-        Type::Struct { packed: true, .. } => 1,
-        Type::Struct { fields, .. } => fields
-            .iter()
-            .map(|field| default_alignment(module, *field))
-            .max()
-            .unwrap_or(1),
-        _ => 1,
-    }
+    module.abi_alignment(ty)
 }
 
 fn mask_int(value: u128, bits: u32) -> u128 {

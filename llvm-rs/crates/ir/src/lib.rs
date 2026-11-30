@@ -23,7 +23,7 @@ pub use function::{calling_conv_name, parse_calling_conv};
 pub use inst::{
     AtomicOrdering, AtomicRmwOp, Attribute, BinOp, CallData, CastOp, CmpXchgData, FastMath,
     FcmpPred, GepIndex, IcmpPred, InsertValueData, InstId, InstKind, Instruction, IntFlags,
-    LandingPadClause, SyncScope, TailKind, UnOp,
+    LandingPadClause, OperandBundle, SyncScope, TailKind, UnOp,
 };
 pub use linkage::{Linkage, Visibility};
 pub use module::{

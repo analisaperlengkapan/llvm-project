@@ -744,3 +744,128 @@ define void @any() comdat {
     assert!(printed.contains("@\"quoted global\" = global i32 5, comdat($\"quoted name\")"));
     assert!(printed.contains("define void @any() comdat {"));
 }
+
+#[test]
+fn operand_bundles_survive_roundtrip() {
+    let source = r#"
+declare void @f()
+declare void @g(i32)
+
+define void @caller(i32 %x) {
+entry:
+  call void @f() [ "deopt"(i32 %x) ]
+  call void @g(i32 %x) [ "tag"(i32 %x), "deopt"(i32 %x) ]
+  ret void
+}
+"#;
+    let mut module = parse_module(source).expect("parse operand bundles");
+    let before = print_module(&module);
+    assert!(
+        before.contains(r#"call void @f() [ "deopt"(i32 %x) ]"#),
+        "{before}"
+    );
+    assert!(
+        before.contains(r#"call void @g(i32 %x) [ "tag"(i32 %x), "deopt"(i32 %x) ]"#),
+        "{before}"
+    );
+
+    let bytes = write_bitcode(&mut module).expect("write bitcode");
+    let read = read_bitcode(&bytes).expect("read bitcode");
+    assert_eq!(before, print_module(&read));
+}
+
+#[test]
+fn custom_sync_scopes_survive_roundtrip() {
+    let source = r#"
+define void @f(ptr %p) {
+entry:
+  %v = load atomic i32, ptr %p syncscope("agent") monotonic, align 4
+  store atomic i32 %v, ptr %p syncscope("agent") release, align 4
+  fence syncscope("agent-one-as") seq_cst
+  ret void
+}
+"#;
+    let mut module = parse_module(source).expect("parse custom sync scopes");
+    let before = print_module(&module);
+    assert!(
+        before.contains(r#"load atomic i32, ptr %p syncscope("agent") monotonic, align 4"#),
+        "{before}"
+    );
+    assert!(
+        before.contains(r#"fence syncscope("agent-one-as") seq_cst"#),
+        "{before}"
+    );
+
+    let bytes = write_bitcode(&mut module).expect("write bitcode");
+    let read = read_bitcode(&bytes).expect("read bitcode");
+    assert_eq!(before, print_module(&read));
+}
+
+#[test]
+fn call_calling_conventions_survive_roundtrip() {
+    let source = r#"
+declare fastcc void @f(i32)
+
+define void @g(i32 %x) {
+entry:
+  call fastcc void @f(i32 %x)
+  call cc 200 void @f(i32 %x)
+  ret void
+}
+"#;
+    let mut module = parse_module(source).expect("parse call calling conventions");
+    let before = print_module(&module);
+    assert!(before.contains("call fastcc void @f(i32 %x)"), "{before}");
+    assert!(before.contains("call cc 200 void @f(i32 %x)"), "{before}");
+
+    let bytes = write_bitcode(&mut module).expect("write bitcode");
+    let read = read_bitcode(&bytes).expect("read bitcode");
+    assert_eq!(before, print_module(&read));
+}
+
+#[test]
+fn forward_alias_references_resolve_to_the_alias() {
+    let source = r#"
+@a = alias void (), ptr @f
+
+define void @f() {
+  ret void
+}
+"#;
+    let mut module = parse_module(source).expect("parse forward alias");
+    let before = print_module(&module);
+    assert!(before.contains("@a = alias void (), ptr @f"), "{before}");
+
+    let bytes = write_bitcode(&mut module).expect("write bitcode");
+    let read = read_bitcode(&bytes).expect("read bitcode");
+    assert_eq!(before, print_module(&read));
+}
+
+#[test]
+fn quoted_numeric_block_labels_survive_roundtrip() {
+    let source = r#"
+define i32 @f() {
+  %1 = alloca i32
+  br label %2
+
+2:
+  br label %"2"
+
+"2":
+  br label %-3
+
+-3:
+  %3 = add i32 1, 1
+  ret i32 %3
+}
+"#;
+    let mut module = parse_module(source).expect("parse quoted block labels");
+    let before = print_module(&module);
+    assert!(before.contains("br label %2"), "{before}");
+    assert!(before.contains(r#"br label %"2""#), "{before}");
+    assert!(before.contains(r#""2":"#), "{before}");
+
+    let bytes = write_bitcode(&mut module).expect("write bitcode");
+    let read = read_bitcode(&bytes).expect("read bitcode");
+    assert_eq!(before, print_module(&read));
+}

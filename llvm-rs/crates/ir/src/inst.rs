@@ -501,23 +501,17 @@ pub enum SyncScope {
     #[default]
     System,
     SingleThread,
+    Custom(u8),
 }
 
 impl SyncScope {
-    /// Returns the bitcode encoding.
-    pub const fn code(self) -> u64 {
+    /// Returns the built-in bitcode encoding.
+    pub const fn builtin_code(&self) -> Option<u64> {
         match self {
-            Self::SingleThread => 0,
-            Self::System => 1,
+            Self::SingleThread => Some(0),
+            Self::System => Some(1),
+            Self::Custom(_) => None,
         }
-    }
-
-    /// Decodes a bitcode synchronization scope.
-    pub const fn from_code(code: u64) -> Option<Self> {
-        Some(match code {
-            0 => Self::SingleThread,
-            _ => Self::System,
-        })
     }
 }
 
@@ -669,6 +663,13 @@ pub enum LandingPadClause {
     Filter,
 }
 
+/// One operand bundle attached to a call-like instruction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OperandBundle {
+    pub tag: String,
+    pub inputs: Vec<Operand>,
+}
+
 /// Shared payload for `call`, `callbr`, and `invoke`.
 ///
 /// The three instructions share most fields, but `call` is much more common.
@@ -682,6 +683,8 @@ pub struct CallData {
     pub args: Vec<Operand>,
     pub arg_attrs: Vec<Arc<Vec<Attribute>>>,
     pub fastmath: FastMath,
+    pub calling_conv: u32,
+    pub operand_bundles: Vec<OperandBundle>,
     pub ret_attrs: Arc<Vec<Attribute>>,
     pub attrs: Arc<Vec<Attribute>>,
     pub attr_group: Option<u32>,
@@ -916,7 +919,11 @@ mod tests {
     #[test]
     #[cfg(target_pointer_width = "64")]
     fn instruction_layout_stays_compact() {
-        assert!(core::mem::size_of::<InstKind>() <= 48);
+        assert!(
+            core::mem::size_of::<InstKind>() <= 48,
+            "InstKind is {} bytes",
+            core::mem::size_of::<InstKind>()
+        );
         assert!(core::mem::size_of::<Instruction>() <= 64);
     }
 }

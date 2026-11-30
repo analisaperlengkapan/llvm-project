@@ -1161,3 +1161,95 @@ $c = comdat any
         "alias comdat must fail to parse"
     );
 }
+
+#[test]
+fn data_layout_drives_default_instruction_alignments() {
+    let source = r#"
+target datalayout = "e-m:e-i64:32-f64:64-n8:16:32-S128"
+
+define void @f() {
+entry:
+  %a = alloca i64
+  %b = alloca { i64 }
+  %l = load i64, ptr %a
+  store i64 %l, ptr %a
+  ret void
+}
+"#;
+    let module = parse_module(source).expect("parse data layout module");
+    let text = print_module(&module);
+    assert!(text.contains("%a = alloca i64, align 4"), "{text}");
+    assert!(text.contains("%b = alloca { i64 }, align 8"), "{text}");
+    assert!(text.contains("%l = load i64, ptr %a, align 4"), "{text}");
+    assert!(text.contains("store i64 %l, ptr %a, align 4"), "{text}");
+}
+
+#[test]
+fn data_layout_canonicalization_matches_llvm_target_rules() {
+    let x86 = r#"
+target datalayout = "e-m:e-p:32:32-i64:64-n8:16:32-S128"
+target triple = "i386-unknown-linux-gnu"
+"#;
+    let module = parse_module(x86).expect("parse x86 module");
+    let text = print_module(&module);
+    assert!(
+        text.contains(
+            r#"target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n8:16:32-S128""#
+        ),
+        "{text}"
+    );
+
+    let riscv = r#"
+target datalayout = "e-m:e-p:32:32-i64:64-n32-S128"
+target triple = "riscv32-unknown-linux-gnu"
+"#;
+    let module = parse_module(riscv).expect("parse riscv module");
+    let text = print_module(&module);
+    assert!(
+        text.contains(r#"target datalayout = "e-m:e-p:32:32-i64:64-n32-S128""#),
+        "{text}"
+    );
+}
+
+#[test]
+fn block_label_numbering_matches_llvm() {
+    let source = r#"
+define i32 @test1(i32 %X) {
+  %1 = alloca i32
+  br label %2
+  br label %3
+
+3:
+  br label %"2"
+
+"2":
+  br label %-3
+
+-3:
+  br label %-N-
+
+-N-:
+  br label %$N
+
+$N:
+  %4 = add i32 1, 1
+  ret i32 %4
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("br label %2\n\n2:"), "{printed}");
+    assert!(
+        printed.contains("2:                                                ; preds = %0"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("3:                                                ; preds = %2"),
+        "{printed}"
+    );
+    assert!(printed.contains(r#"br label %"2""#), "{printed}");
+    assert!(
+        printed.contains(r#""2":                                              ; preds = %3"#),
+        "{printed}"
+    );
+    assert!(printed.contains("%4 = add i32 1, 1"), "{printed}");
+}

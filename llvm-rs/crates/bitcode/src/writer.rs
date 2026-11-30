@@ -21,6 +21,8 @@ const FUNCTION_BLOCK: u32 = 12;
 const IDENTIFICATION_BLOCK: u32 = 13;
 const VALUE_SYMTAB_BLOCK: u32 = 14;
 const TYPE_BLOCK: u32 = 17;
+const OPERAND_BUNDLE_TAGS_BLOCK: u32 = 21;
+const SYNC_SCOPE_NAMES_BLOCK: u32 = 26;
 const STRTAB_BLOCK: u32 = 23;
 
 const IDENTIFICATION_STRING: u32 = 1;
@@ -121,9 +123,12 @@ const FUNC_INST_VAARG: u32 = 23;
 const FUNC_INST_INDIRECTBR: u32 = 31;
 const FUNC_INST_EXTRACTVAL: u32 = 26;
 const FUNC_INST_INSERTVAL: u32 = 27;
+const FUNC_INST_OPERAND_BUNDLE: u32 = 55;
 
 const VST_ENTRY: u32 = 1;
 const VST_BBENTRY: u32 = 2;
+const OPERAND_BUNDLE_TAG: u32 = 1;
+const SYNC_SCOPE_NAME: u32 = 1;
 const STRTAB_BLOB: u32 = 1;
 
 /// Serializes a module to LLVM bitcode.
@@ -227,6 +232,17 @@ fn intern_section(
     id
 }
 
+fn for_each_sync_scope<'a>(kind: &'a InstKind, f: &mut impl FnMut(&'a llvm_rust_ir::SyncScope)) {
+    match kind {
+        InstKind::Load { syncscope, .. }
+        | InstKind::Store { syncscope, .. }
+        | InstKind::AtomicRmw { syncscope, .. }
+        | InstKind::Fence { syncscope, .. } => f(syncscope),
+        InstKind::CmpXchg { data, .. } => f(&data.syncscope),
+        _ => {}
+    }
+}
+
 struct Writer<'a> {
     module: &'a mut Module,
     stream: BitWriter,
@@ -242,6 +258,10 @@ struct Writer<'a> {
     token_none: Option<ConstId>,
     sections: Vec<String>,
     section_ids: FastHashMap<String, u32>,
+    operand_bundle_tags: Vec<String>,
+    operand_bundle_ids: FastHashMap<String, u32>,
+    sync_scope_names: Vec<String>,
+    sync_scope_ids: FastHashMap<String, u64>,
     comdat_ids: Vec<u64>,
     function_attr_lists: FastHashMap<FuncId, u32>,
     function_aligns: FastHashMap<FuncId, u64>,
@@ -362,6 +382,50 @@ impl<'a> Writer<'a> {
                 intern_section(&mut sections, &mut section_ids, section);
             }
         }
+        for id in module.ordered_functions() {
+            let function = &module.functions[id];
+            if let Some(section) = &function.section {
+                intern_section(&mut sections, &mut section_ids, section);
+            }
+        }
+        let mut sync_scope_names = vec!["singlethread".to_string(), String::new()];
+        let mut operand_bundle_tags = Vec::new();
+        let mut operand_bundle_ids = FastHashMap::default();
+        for function_id in &function_ids {
+            for (_, inst) in module.functions[*function_id].insts.iter() {
+                let data = match &inst.kind {
+                    InstKind::Call { data, .. }
+                    | InstKind::CallBr { data, .. }
+                    | InstKind::Invoke { data, .. } => Some(&**data),
+                    _ => None,
+                };
+                let Some(data) = data else {
+                    continue;
+                };
+                for bundle in &data.operand_bundles {
+                    if !operand_bundle_ids.contains_key(&bundle.tag) {
+                        let id = operand_bundle_tags.len() as u32;
+                        operand_bundle_tags.push(bundle.tag.clone());
+                        operand_bundle_ids.insert(bundle.tag.clone(), id);
+                    }
+                }
+            }
+            for (_, inst) in module.functions[*function_id].insts.iter() {
+                for_each_sync_scope(&inst.kind, &mut |syncscope| {
+                    if let llvm_rust_ir::SyncScope::Custom(index) = syncscope
+                        && let Some(name) = module.sync_scope_name(*index)
+                        && !sync_scope_names.iter().any(|existing| existing == name)
+                    {
+                        sync_scope_names.push(name.to_string());
+                    }
+                });
+            }
+        }
+        let sync_scope_ids: FastHashMap<String, u64> = sync_scope_names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| (name.clone(), index as u64))
+            .collect();
         Self {
             module,
             stream: BitWriter::new(),
@@ -377,6 +441,10 @@ impl<'a> Writer<'a> {
             token_none,
             sections,
             section_ids,
+            operand_bundle_tags,
+            operand_bundle_ids,
+            sync_scope_names,
+            sync_scope_ids,
             comdat_ids,
             function_attr_lists: FastHashMap::default(),
             function_aligns: FastHashMap::default(),
@@ -425,6 +493,8 @@ impl<'a> Writer<'a> {
         self.write_functions()?;
         self.write_aliases()?;
         self.write_constants()?;
+        self.write_operand_bundle_tags();
+        self.write_sync_scope_names();
         self.write_bodies()?;
         self.stream.exit_block();
         self.write_strtab();
@@ -975,7 +1045,12 @@ impl<'a> Writer<'a> {
             None => 0,
         };
         let section = match &function.section {
-            Some(section) => self.add_string(section) as u64 + 1,
+            Some(section) => self
+                .section_ids
+                .get(section)
+                .copied()
+                .ok_or_else(|| Error::bitcode("function section was not interned"))?
+                as u64,
             None => 0,
         };
         let gc = gc_id;
@@ -1009,6 +1084,63 @@ impl<'a> Writer<'a> {
             0,
         ];
         self.stream.emit_record(MODULE_FUNCTION, &operands);
+        Ok(())
+    }
+
+    fn write_operand_bundle_tags(&mut self) {
+        if self.operand_bundle_tags.is_empty() {
+            return;
+        }
+        self.stream.enter_subblock(OPERAND_BUNDLE_TAGS_BLOCK, 3);
+        let tags = self.operand_bundle_tags.clone();
+        for tag in tags {
+            let operands: Vec<u64> = tag.bytes().map(u64::from).collect();
+            self.stream.emit_record(OPERAND_BUNDLE_TAG, &operands);
+        }
+        self.stream.exit_block();
+    }
+
+    fn write_sync_scope_names(&mut self) {
+        self.stream.enter_subblock(SYNC_SCOPE_NAMES_BLOCK, 2);
+        let names = self.sync_scope_names.clone();
+        for name in names {
+            let operands: Vec<u64> = name.bytes().map(u64::from).collect();
+            self.stream.emit_record(SYNC_SCOPE_NAME, &operands);
+        }
+        self.stream.exit_block();
+    }
+
+    fn syncscope_code(&self, syncscope: &llvm_rust_ir::SyncScope) -> Result<u64> {
+        if let Some(code) = syncscope.builtin_code() {
+            return Ok(code);
+        }
+        let llvm_rust_ir::SyncScope::Custom(index) = syncscope else {
+            unreachable!("built-in sync scopes return above");
+        };
+        let name = self
+            .module
+            .sync_scope_name(*index)
+            .ok_or_else(|| Error::bitcode("sync scope index is out of range"))?;
+        self.sync_scope_ids
+            .get(name)
+            .copied()
+            .ok_or_else(|| Error::bitcode("sync scope name was not interned"))
+    }
+
+    fn write_operand_bundles(&mut self, data: &CallData, inst_id: u32) -> Result<()> {
+        for bundle in &data.operand_bundles {
+            let tag = self
+                .operand_bundle_ids
+                .get(&bundle.tag)
+                .copied()
+                .ok_or_else(|| Error::bitcode("operand bundle tag was not interned"))?;
+            let mut operands = Operands::new();
+            operands.push(u64::from(tag));
+            for input in &bundle.inputs {
+                self.push_value_and_type(&mut operands, input, inst_id)?;
+            }
+            self.stream.emit_record(FUNC_INST_OPERAND_BUNDLE, &operands);
+        }
         Ok(())
     }
 
@@ -1307,7 +1439,7 @@ impl<'a> Writer<'a> {
         let has_names = function.locals.iter().any(|local| local.name.is_some())
             || function
                 .blocks_in_order()
-                .any(|(_, block)| block.name.is_some());
+                .any(|(_, block)| block.name.is_some() && !block.name_is_slot);
         if !has_names {
             return Ok(());
         }
@@ -1332,10 +1464,10 @@ impl<'a> Writer<'a> {
             }
         }
         for (index, (_, block)) in function.blocks_in_order().enumerate() {
+            if block.name_is_slot {
+                continue;
+            }
             if let Some(name) = block.name {
-                if is_unnamed_slot(self.module.name(name)) {
-                    continue;
-                }
                 let mut operands = Operands::new();
                 operands.push(index as u64);
                 operands.extend(self.module.name(name).bytes().map(|b| b as u64));
@@ -1462,7 +1594,7 @@ impl<'a> Writer<'a> {
                 operands.push(*volatile as u64);
                 let code = if ordering.is_atomic() {
                     operands.push(ordering.code());
-                    operands.push(syncscope.code());
+                    operands.push(self.syncscope_code(syncscope)?);
                     FUNC_INST_LOADATOMIC
                 } else {
                     FUNC_INST_LOAD
@@ -1487,7 +1619,7 @@ impl<'a> Writer<'a> {
                 operands.push(*volatile as u64);
                 let code = if ordering.is_atomic() {
                     operands.push(ordering.code());
-                    operands.push(syncscope.code());
+                    operands.push(self.syncscope_code(syncscope)?);
                     FUNC_INST_STOREATOMIC
                 } else {
                     FUNC_INST_STORE
@@ -1512,7 +1644,7 @@ impl<'a> Writer<'a> {
                 operands.push(op.code());
                 operands.push(*volatile as u64);
                 operands.push(ordering.code());
-                operands.push(syncscope.code());
+                operands.push(self.syncscope_code(syncscope)?);
                 operands.push(encode_align(*align) as u64);
                 self.stream.emit_record(FUNC_INST_ATOMICRMW, &operands);
             }
@@ -1540,7 +1672,7 @@ impl<'a> Writer<'a> {
                 self.push_value(&mut operands, new, inst_id)?;
                 operands.push(*volatile as u64);
                 operands.push(success.code());
-                operands.push(syncscope.code());
+                operands.push(self.syncscope_code(syncscope)?);
                 operands.push(failure.code());
                 operands.push(*weak as u64);
                 operands.push(encode_align(*align) as u64);
@@ -1567,6 +1699,7 @@ impl<'a> Writer<'a> {
                     callee,
                     args,
                     fastmath,
+                    calling_conv,
                     ..
                 } = &**data;
                 let attr_list = self
@@ -1583,6 +1716,7 @@ impl<'a> Writer<'a> {
                     TailKind::NoTail => 1 << 16,
                 };
                 flags |= 1 << 15;
+                flags |= u64::from(*calling_conv) << 1;
                 let fmf = fmf_bits(*fastmath);
                 if fmf != 0 {
                     flags |= 1 << 17;
@@ -1607,6 +1741,7 @@ impl<'a> Writer<'a> {
                         self.push_value_and_type(&mut operands, arg, inst_id)?;
                     }
                 }
+                self.write_operand_bundles(data, inst_id)?;
                 self.stream.emit_record(FUNC_INST_CALL, &operands);
             }
             InstKind::CallBr {
@@ -1618,6 +1753,7 @@ impl<'a> Writer<'a> {
                     fn_ty,
                     callee,
                     args,
+                    calling_conv,
                     ..
                 } = &**data;
                 let attr_list = self
@@ -1627,7 +1763,7 @@ impl<'a> Writer<'a> {
                     .unwrap_or(0) as u64;
                 let mut operands = Operands::new();
                 operands.push(attr_list);
-                operands.push(1 << 15);
+                operands.push((u64::from(*calling_conv) << 1) | (1 << 15));
                 operands.push(block_index(function, *default_dest)? as u64);
                 operands.push(indirect_dests.len() as u64);
                 for destination in indirect_dests {
@@ -1649,6 +1785,7 @@ impl<'a> Writer<'a> {
                         self.push_value_and_type(&mut operands, arg, inst_id)?;
                     }
                 }
+                self.write_operand_bundles(data, inst_id)?;
                 self.stream.emit_record(FUNC_INST_CALLBR, &operands);
             }
             InstKind::Invoke {
@@ -1660,6 +1797,7 @@ impl<'a> Writer<'a> {
                     fn_ty,
                     callee,
                     args,
+                    calling_conv,
                     ..
                 } = &**data;
                 let attr_list = self
@@ -1669,7 +1807,7 @@ impl<'a> Writer<'a> {
                     .unwrap_or(0) as u64;
                 let mut operands = Operands::new();
                 operands.push(attr_list);
-                operands.push(1 << 13);
+                operands.push(u64::from(*calling_conv) | (1 << 13));
                 operands.push(block_index(function, *normal_dest)? as u64);
                 operands.push(block_index(function, *unwind_dest)? as u64);
                 operands.push(self.type_index(*fn_ty)? as u64);
@@ -1688,6 +1826,7 @@ impl<'a> Writer<'a> {
                         self.push_value_and_type(&mut operands, arg, inst_id)?;
                     }
                 }
+                self.write_operand_bundles(data, inst_id)?;
                 self.stream.emit_record(FUNC_INST_INVOKE, &operands);
             }
             InstKind::LandingPad {
@@ -1910,8 +2049,10 @@ impl<'a> Writer<'a> {
                 ordering,
                 syncscope,
             } => {
-                self.stream
-                    .emit_record(FUNC_INST_FENCE, &[ordering.code(), syncscope.code()]);
+                self.stream.emit_record(
+                    FUNC_INST_FENCE,
+                    &[ordering.code(), self.syncscope_code(syncscope)?],
+                );
             }
             InstKind::VaArg { list, ty } => {
                 let mut operands = Operands::new();
