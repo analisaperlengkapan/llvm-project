@@ -1053,3 +1053,27 @@ fn inline_metadata_tuples_are_numbered_after_bitcode() {
     assert!(printed.contains("!0 = !{!1}"), "{printed}");
     assert!(printed.contains("!1 = !{i32 1}"), "{printed}");
 }
+
+#[test]
+fn quoted_metadata_call_arguments_survive_bitcode() {
+    let source = r#"
+declare i1 @llvm.type.test(ptr, metadata)
+
+define i1 @f(ptr %p) {
+entry:
+  %a = call i1 @llvm.type.test(ptr %p, metadata !"vtable1")
+  %b = call i1 @llvm.type.test(ptr %p, metadata !"\FF")
+  %c = and i1 %a, %b
+  ret i1 %c
+}
+"#;
+    let mut module = parse_module(source).expect("parse metadata call arguments");
+    verify_module(&module).expect("verify metadata call arguments");
+    let bytes = write_bitcode(&mut module).expect("write metadata call bitcode");
+    let read = read_bitcode(&bytes).expect("read metadata call bitcode");
+    verify_module(&read).expect("verify read metadata call");
+    let printed = print_module(&read);
+    assert!(printed.contains("metadata !\"vtable1\""), "{printed}");
+    assert!(printed.contains("metadata !\"\\FF\""), "{printed}");
+    parse_module(&printed).expect("reparse printed metadata call");
+}

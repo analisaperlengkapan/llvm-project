@@ -815,10 +815,7 @@ fn verify_instruction(
                 if let Some(function_ref) = module.functions.try_get(id) {
                     if module.types.is_valid(function_ref.ty) {
                         if let Some((_, params, varargs)) = module.function_type(id) {
-                            if !varargs
-                                && params.len() != args.len()
-                                && !missing_metadata_params(module, &params, args.len())
-                            {
+                            if !varargs && params.len() != args.len() {
                                 errors.push(Error::verify(format!(
                                     "call to @{} has the wrong number of arguments",
                                     module.name(function_ref.name)
@@ -959,7 +956,6 @@ fn verify_instruction(
                 && let Some((_, params, varargs)) = module.function_type(id)
                 && !varargs
                 && params.len() != args.len()
-                && !missing_metadata_params(module, &params, args.len())
             {
                 errors.push(Error::verify(format!(
                     "invoke of @{} has the wrong number of arguments",
@@ -1483,6 +1479,9 @@ fn check_const_operand(
         OperandKind::Local(_) => {
             errors.push(Error::verify(format!("{what} is a local value")));
         }
+        OperandKind::Metadata(_) => {
+            errors.push(Error::verify(format!("{what} is metadata")));
+        }
     }
 }
 
@@ -1532,6 +1531,15 @@ fn check_operand(
             ))),
             None => errors.push(Error::verify(format!("{what} function is out of range"))),
         },
+        OperandKind::Metadata(id) => {
+            if module.metadata.try_get(id).is_none() {
+                errors.push(Error::verify(format!("{what} metadata is out of range")));
+            } else if !matches!(module.types.get(operand.ty), Type::Metadata) {
+                errors.push(Error::verify(format!(
+                    "{what} metadata has a non-metadata type"
+                )));
+            }
+        }
     }
 }
 
@@ -1700,13 +1708,6 @@ fn constant_is_valid(module: &Module, id: crate::constant::ConstId) -> bool {
 #[allow(dead_code)]
 fn local_is_defined(function: &Function, id: LocalId) -> bool {
     (id as usize) < function.locals.len()
-}
-
-fn missing_metadata_params(module: &Module, params: &[TypeId], args: usize) -> bool {
-    params.len() > args
-        && params[args..]
-            .iter()
-            .all(|param| matches!(module.types.get(*param), Type::Metadata))
 }
 
 fn scalar_and_scalable(module: &Module, ty: TypeId) -> (TypeId, bool) {

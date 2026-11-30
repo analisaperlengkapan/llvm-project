@@ -1862,7 +1862,25 @@ fn write_callee(module: &Module, function: &Function, operand: Operand, out: &mu
             let _ = write_name(out, name);
         }
         OperandKind::Const(id) => write_constant(module, id, out),
+        OperandKind::Metadata(id) => write_metadata_operand(module, id, out),
     }
+}
+
+fn write_metadata_operand(module: &Module, id: MetadataId, out: &mut String) {
+    if !matches!(module.metadata(id), Metadata::Node { .. }) {
+        write_metadata_inline(module, id, &HashMap::new(), out);
+        return;
+    }
+    let ordered = module.ordered_metadata();
+    if let Some((number, _)) = ordered.iter().enumerate().find(|(_, node)| **node == id) {
+        let _ = write!(out, "!{number}");
+        return;
+    }
+    let mut ids = HashMap::with_capacity(ordered.len());
+    for (number, node) in ordered.iter().enumerate() {
+        ids.insert(*node, number as u32);
+    }
+    write_metadata_inline(module, id, &ids, out);
 }
 
 fn write_parent_pad(
@@ -1931,6 +1949,7 @@ fn write_value(module: &Module, function: &Function, operand: Operand, out: &mut
             out.push('@');
             write_function_name(out, module, id);
         }
+        OperandKind::Metadata(id) => write_metadata_operand(module, id, out),
     }
 }
 
@@ -2229,6 +2248,7 @@ fn write_const_value(
             write_function_name(out, module, id);
         }
         OperandKind::Local(_) => out.push_str("%<local>"),
+        OperandKind::Metadata(id) => write_metadata_operand(module, id, out),
     }
 }
 

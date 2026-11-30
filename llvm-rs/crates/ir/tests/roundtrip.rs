@@ -2265,3 +2265,86 @@ fn inline_metadata_tuples_are_numbered() {
     assert!(printed.contains("!1 = !{i32 1}"), "{printed}");
     assert!(printed.contains("!2 = !{i32 2}"), "{printed}");
 }
+
+#[test]
+fn unrooted_inline_metadata_tuples_are_numbered() {
+    let source = r#"
+!0 = !{!{i32 1}}
+!1 = distinct !{i32 2}
+"#;
+    let printed = roundtrip(source);
+    let first = printed.find("!0 = !{!2}").expect("!0 definition");
+    let second = printed
+        .find("!1 = distinct !{i32 2}")
+        .expect("!1 definition");
+    let third = printed.find("!2 = !{i32 1}").expect("inline definition");
+    assert!(first < second && second < third, "{printed}");
+}
+
+#[test]
+fn nested_inline_metadata_tuples_are_numbered() {
+    let source = r#"
+!root = !{!0}
+!0 = !{!{!{i32 1}}}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("!0 = !{!1}"), "{printed}");
+    assert!(printed.contains("!1 = !{!2}"), "{printed}");
+    assert!(printed.contains("!2 = !{i32 1}"), "{printed}");
+}
+
+#[test]
+fn missing_metadata_call_argument_is_rejected() {
+    let source = r#"
+declare i1 @llvm.type.test(ptr, metadata)
+
+define i1 @f(ptr %p) {
+entry:
+  %a = call i1 @llvm.type.test(ptr %p)
+  ret i1 %a
+}
+"#;
+    let module = parse_module(source).expect("parse missing metadata argument");
+    let errors = verify_module(&module).expect_err("missing metadata argument must fail");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.to_string().contains("wrong number of arguments")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn function_local_metadata_call_argument_is_rejected() {
+    let source = r#"
+declare void @g(metadata)
+
+define void @f(i32 %x) {
+entry:
+  call void @g(metadata i32 %x)
+  ret void
+}
+"#;
+    let error = parse_module(source).expect_err("local metadata argument must fail");
+    assert!(
+        error.to_string().contains("function-local metadata"),
+        "{error}"
+    );
+}
+
+#[test]
+fn numbered_metadata_call_argument_prints_as_reference() {
+    let source = r#"
+declare void @g(metadata)
+
+!0 = !{i32 1}
+
+define void @f() {
+entry:
+  call void @g(metadata !0)
+  ret void
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("call void @g(metadata !0)"), "{printed}");
+}

@@ -1130,6 +1130,11 @@ impl<'a> Parser<'a> {
             return Ok(MetadataOperand::Inline(id));
         }
         let ty = self.parse_type()?;
+        if matches!(self.peek_kind(), TokenKind::Local(_)) {
+            return Err(
+                self.error("function-local metadata operands are not supported in this slice")
+            );
+        }
         let value = self.parse_constant(ty)?;
         let id = self.module.add_metadata(Metadata::Value { ty, value });
         Ok(MetadataOperand::Inline(id))
@@ -4179,7 +4184,17 @@ impl<'a> Parser<'a> {
                 }
                 let arg_ty = self.parse_type()?;
                 if matches!(self.module.types.get(arg_ty), Type::Metadata) {
-                    self.skip_metadata_value(function)?;
+                    let metadata = self.parse_metadata_operand()?;
+                    let id = match metadata {
+                        MetadataOperand::Inline(id) | MetadataOperand::Node(id) => id,
+                        MetadataOperand::Null => {
+                            return Err(
+                                self.error("null metadata call arguments are not supported")
+                            );
+                        }
+                    };
+                    arg_attrs.push(Vec::new());
+                    args.push(Operand::metadata(arg_ty, id));
                 } else {
                     arg_attrs.push(self.parse_param_attrs()?);
                     args.push(self.parse_value(function, arg_ty)?);
@@ -4641,29 +4656,6 @@ impl<'a> Parser<'a> {
             }
             self.advance();
         }
-    }
-
-    fn skip_metadata_value(&mut self, function: &mut Function) -> Result<()> {
-        match self.peek_kind() {
-            TokenKind::MetaStr(_) => {
-                self.advance();
-            }
-            TokenKind::Meta(_) => {
-                self.advance();
-                if self.at_punct('(') {
-                    self.skip_balanced_group();
-                }
-            }
-            TokenKind::Punct('!') => {
-                self.advance();
-                self.skip_balanced_group();
-            }
-            _ => {
-                let ty = self.parse_type()?;
-                let _ = self.parse_value_forward(function, ty)?;
-            }
-        }
-        Ok(())
     }
 
     fn skip_metadata_attachment(&mut self) {

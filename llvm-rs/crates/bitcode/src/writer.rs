@@ -251,10 +251,47 @@ fn for_each_sync_scope<'a>(kind: &'a InstKind, f: &mut impl FnMut(&'a llvm_rust_
     }
 }
 
+fn enumerate_metadata_ids(module: &Module) -> Vec<u64> {
+    let mut ids = vec![0u64; module.metadata.len()];
+    let mut next = 0u64;
+    for (id, metadata) in module.metadata.iter() {
+        if matches!(metadata, Metadata::String(_)) {
+            next += 1;
+            ids[id.index()] = next;
+        }
+    }
+    for (id, metadata) in module.metadata.iter() {
+        if matches!(metadata, Metadata::Value { .. }) {
+            next += 1;
+            ids[id.index()] = next;
+        }
+    }
+    for (id, metadata) in module.metadata.iter() {
+        if matches!(metadata, Metadata::Node { distinct: true, .. }) {
+            next += 1;
+            ids[id.index()] = next;
+        }
+    }
+    for (id, metadata) in module.metadata.iter() {
+        if matches!(
+            metadata,
+            Metadata::Node {
+                distinct: false,
+                ..
+            }
+        ) {
+            next += 1;
+            ids[id.index()] = next;
+        }
+    }
+    ids
+}
+
 struct Writer<'a> {
     module: &'a mut Module,
     stream: BitWriter,
     type_ids: Vec<u32>,
+    metadata_ids: Vec<u64>,
     constants: Vec<ConstId>,
     const_ids: Vec<u32>,
     globals: Vec<u32>,
@@ -434,10 +471,12 @@ impl<'a> Writer<'a> {
             .enumerate()
             .map(|(index, name)| (name.clone(), index as u64))
             .collect();
+        let metadata_ids = enumerate_metadata_ids(module);
         Self {
             module,
             stream: BitWriter::new(),
             type_ids,
+            metadata_ids,
             constants,
             const_ids,
             globals,
@@ -1129,17 +1168,7 @@ impl<'a> Writer<'a> {
                 }
             }
         }
-        let mut ids = vec![0u64; self.module.metadata.len()];
-        let mut next = 0u64;
-        for id in strings
-            .iter()
-            .chain(values.iter())
-            .chain(distinct.iter())
-            .chain(nodes.iter())
-        {
-            next += 1;
-            ids[id.index()] = next;
-        }
+        let ids = self.metadata_ids.clone();
         self.stream.enter_subblock(METADATA_BLOCK, 4);
         for id in strings {
             let Metadata::String(text) = self.module.metadata(id) else {
@@ -1853,6 +1882,11 @@ impl<'a> Writer<'a> {
                     } => (params.len(), *varargs),
                     _ => (args.len(), false),
                 };
+                if args.len() < fixed || (!varargs && args.len() != fixed) {
+                    return Err(Error::bitcode(
+                        "call argument count does not match the function type",
+                    ));
+                }
                 for arg in args.iter().take(fixed) {
                     self.push_value(&mut operands, arg, inst_id)?;
                 }
@@ -1897,6 +1931,11 @@ impl<'a> Writer<'a> {
                     } => (params.len(), *varargs),
                     _ => (args.len(), false),
                 };
+                if args.len() < fixed || (!varargs && args.len() != fixed) {
+                    return Err(Error::bitcode(
+                        "call argument count does not match the function type",
+                    ));
+                }
                 for arg in args.iter().take(fixed) {
                     self.push_value(&mut operands, arg, inst_id)?;
                 }
@@ -1938,6 +1977,11 @@ impl<'a> Writer<'a> {
                     } => (params.len(), *varargs),
                     _ => (args.len(), false),
                 };
+                if args.len() < fixed || (!varargs && args.len() != fixed) {
+                    return Err(Error::bitcode(
+                        "call argument count does not match the function type",
+                    ));
+                }
                 for arg in args.iter().take(fixed) {
                     self.push_value(&mut operands, arg, inst_id)?;
                 }
@@ -2217,6 +2261,11 @@ impl<'a> Writer<'a> {
         value: &Operand,
         inst_id: u32,
     ) -> Result<()> {
+        if matches!(value.kind, OperandKind::Metadata(_)) {
+            return Err(Error::bitcode(
+                "metadata operands are only supported in fixed call arguments",
+            ));
+        }
         let value_id = self.operand_value_id(value)?;
         operands.push(inst_id.wrapping_sub(value_id) as u64);
         if value_id >= inst_id {
@@ -2252,6 +2301,13 @@ impl<'a> Writer<'a> {
                         self.functions.len()
                     ))
                 }),
+            OperandKind::Metadata(id) => self
+                .metadata_ids
+                .get(id.index())
+                .copied()
+                .filter(|index| *index != 0)
+                .and_then(|index| u32::try_from(index).ok())
+                .ok_or_else(|| Error::bitcode("metadata operand is not emitted")),
         }
     }
 

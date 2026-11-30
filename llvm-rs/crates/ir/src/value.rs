@@ -2,7 +2,7 @@
 
 use crate::constant::ConstId;
 use crate::function::{FuncId, LocalId};
-use crate::module::GlobalId;
+use crate::module::{GlobalId, MetadataId};
 use crate::ty::TypeId;
 
 /// What an operand refers to.
@@ -12,6 +12,7 @@ pub enum OperandKind {
     Const(ConstId),
     Global(GlobalId),
     Function(FuncId),
+    Metadata(MetadataId),
 }
 
 /// A typed operand. The type is kept next to the handle so the printer and
@@ -52,6 +53,14 @@ impl Operand {
         Self {
             ty,
             kind: OperandKind::Function(id),
+        }
+    }
+
+    /// Creates a metadata operand.
+    pub const fn metadata(ty: TypeId, id: MetadataId) -> Self {
+        Self {
+            ty,
+            kind: OperandKind::Metadata(id),
         }
     }
 }

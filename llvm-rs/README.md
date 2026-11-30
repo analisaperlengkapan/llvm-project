@@ -138,8 +138,9 @@ The M1 spike is implemented and differential-tested against LLVM 19.1.7.
   spaces keep their identity. Metadata strings preserve arbitrary bytes,
   including non-UTF-8 and NUL, and multiline tuples are accepted. Trailing
   commas are rejected, unrooted definitions keep record order, inline tuples
-  are numbered, and quoted metadata call arguments are consumed. Named
-  struct definitions referenced only by metadata are printed. The reader
+  are numbered, and quoted metadata call arguments are preserved through text
+  and bitcode. Named struct definitions referenced only by metadata are
+  printed. The reader
   accepts LLVM 19 bulk `METADATA_STRINGS`, `METADATA_VALUE`,
   `METADATA_NODE`, `METADATA_DISTINCT_NODE`, `METADATA_NAME`, and
   `METADATA_NAMED_NODE` records, resolves forward node references, rejects

@@ -1994,6 +1994,22 @@ impl Reader {
         Ok((operand, next))
     }
 
+    fn decode_metadata_value(
+        &mut self,
+        record: &Record,
+        index: usize,
+        inst_id: u32,
+    ) -> Result<(Operand, usize)> {
+        let relative = *record
+            .operands
+            .get(index)
+            .ok_or_else(|| Error::bitcode(format!("missing instruction operand {index}")))?;
+        let metadata_id = inst_id.wrapping_sub(relative as u32);
+        let id = self.metadata_slot(u64::from(metadata_id))?;
+        let ty = self.module.types.intern(Type::Metadata);
+        Ok((Operand::metadata(ty, id), index + 1))
+    }
+
     fn decode_typed_value(
         &mut self,
         record: &Record,
@@ -2510,17 +2526,22 @@ impl Reader {
                 index += 1;
                 let (callee, next) = self.decode_typed_value(record, index, inst_id, state)?;
                 index = next;
-                let (ret_ty, fixed, varargs) = match self.module.types.get(fn_ty) {
+                let (ret_ty, params, varargs) = match self.module.types.get(fn_ty) {
                     Type::Function {
                         ret,
                         params,
                         varargs,
-                    } => (*ret, params.len(), *varargs),
+                    } => (*ret, params.clone(), *varargs),
                     _ => return Err(Error::bitcode("call with a non-function type")),
                 };
                 let mut args = Vec::new();
-                for _ in 0..fixed {
-                    let (arg, next) = self.decode_value(record, index, inst_id, state)?;
+                for param_ty in &params {
+                    let (arg, next) = if matches!(self.module.types.get(*param_ty), Type::Metadata)
+                    {
+                        self.decode_metadata_value(record, index, inst_id)?
+                    } else {
+                        self.decode_value(record, index, inst_id, state)?
+                    };
                     args.push(arg);
                     index = next;
                 }
@@ -2643,17 +2664,22 @@ impl Reader {
                 index += 1;
                 let (callee, next) = self.decode_typed_value(record, index, inst_id, state)?;
                 index = next;
-                let (ret_ty, fixed, varargs) = match self.module.types.get(fn_ty) {
+                let (ret_ty, params, varargs) = match self.module.types.get(fn_ty) {
                     Type::Function {
                         ret,
                         params,
                         varargs,
-                    } => (*ret, params.len(), *varargs),
+                    } => (*ret, params.clone(), *varargs),
                     _ => return Err(Error::bitcode("callbr with a non-function type")),
                 };
                 let mut args = Vec::new();
-                for _ in 0..fixed {
-                    let (arg, next) = self.decode_value(record, index, inst_id, state)?;
+                for param_ty in &params {
+                    let (arg, next) = if matches!(self.module.types.get(*param_ty), Type::Metadata)
+                    {
+                        self.decode_metadata_value(record, index, inst_id)?
+                    } else {
+                        self.decode_value(record, index, inst_id, state)?
+                    };
                     args.push(arg);
                     index = next;
                 }
@@ -2756,17 +2782,22 @@ impl Reader {
                 index += 1;
                 let (callee, next) = self.decode_typed_value(record, index, inst_id, state)?;
                 index = next;
-                let (ret_ty, fixed, varargs) = match self.module.types.get(fn_ty) {
+                let (ret_ty, params, varargs) = match self.module.types.get(fn_ty) {
                     Type::Function {
                         ret,
                         params,
                         varargs,
-                    } => (*ret, params.len(), *varargs),
+                    } => (*ret, params.clone(), *varargs),
                     _ => return Err(Error::bitcode("invoke with a non-function type")),
                 };
                 let mut args = Vec::new();
-                for _ in 0..fixed {
-                    let (arg, next) = self.decode_value(record, index, inst_id, state)?;
+                for param_ty in &params {
+                    let (arg, next) = if matches!(self.module.types.get(*param_ty), Type::Metadata)
+                    {
+                        self.decode_metadata_value(record, index, inst_id)?
+                    } else {
+                        self.decode_value(record, index, inst_id, state)?
+                    };
                     args.push(arg);
                     index = next;
                 }

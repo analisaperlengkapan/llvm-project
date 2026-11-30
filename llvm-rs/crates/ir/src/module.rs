@@ -328,6 +328,37 @@ impl Module {
                 ordered.push(*id);
             }
         }
+        // Number inline tuples behind unrooted definitions without moving the
+        // definitions themselves.
+        let mut inline = Vec::new();
+        for id in &self.metadata_nodes {
+            let Metadata::Node { operands, .. } = self.metadata(*id) else {
+                continue;
+            };
+            for operand in operands.iter().rev() {
+                if let MetadataOperand::Inline(child) = operand
+                    && matches!(self.metadata(*child), Metadata::Node { .. })
+                {
+                    inline.push(*child);
+                }
+            }
+        }
+        while let Some(id) = inline.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            ordered.push(id);
+            let Metadata::Node { operands, .. } = self.metadata(id) else {
+                continue;
+            };
+            for operand in operands.iter().rev() {
+                if let MetadataOperand::Inline(child) = operand
+                    && matches!(self.metadata(*child), Metadata::Node { .. })
+                {
+                    inline.push(*child);
+                }
+            }
+        }
         ordered
     }
 
