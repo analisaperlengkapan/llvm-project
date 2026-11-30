@@ -1703,3 +1703,32 @@ entry:\n\
     assert!(text.contains("load float, ptr %p, align 4"), "{text}");
     assert!(text.contains("alloca %S, align 4"), "{text}");
 }
+
+#[test]
+fn pointer_width_and_flags_feed_implicit_alignment() {
+    let nonbyte_source = "target datalayout = \"e-p0:36:32-v64:256\"\n\
+define void @f(ptr %p) {\n\
+entry:\n\
+  %v = load <2 x ptr addrspace(2)>, ptr %p\n\
+  ret void\n\
+}\n";
+    let module = parse_module(nonbyte_source).expect("parse non-byte pointer vector");
+    let text = print_module(&module);
+    assert!(
+        text.contains("load <2 x ptr addrspace(2)>, ptr %p, align 16"),
+        "{text}"
+    );
+
+    let flagged_source = "target datalayout = \"e-p0:32:32-pe200:64:64:64:32\"\n\
+define ptr addrspace(200) @f(ptr %p) {\n\
+entry:\n\
+  %v = load ptr addrspace(200), ptr %p\n\
+  ret ptr addrspace(200) %v\n\
+}\n";
+    let module = parse_module(flagged_source).expect("parse flagged pointer");
+    let text = print_module(&module);
+    assert!(
+        text.contains("load ptr addrspace(200), ptr %p, align 8"),
+        "{text}"
+    );
+}

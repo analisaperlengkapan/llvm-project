@@ -1323,6 +1323,33 @@ mod tests {
     }
 
     #[test]
+    fn pointer_width_and_flags_are_preserved() {
+        let mut module = Module::new();
+        module.data_layout = Some("e-p0:36:32-v64:256".to_string());
+        let ptr2 = module.types.pointer_in(2);
+        assert_eq!(module.pointer_size(2), 5);
+        assert_eq!(module.pointer_bits(2), 36);
+        assert_eq!(module.abi_alignment(ptr2), 4);
+        let vector = module.types.intern(Type::Vector {
+            elem: ptr2,
+            len: 2,
+            scalable: false,
+        });
+        assert_eq!(module.type_bit_width(vector), Some(72));
+        assert_eq!(module.abi_alignment(vector), 16);
+
+        module.data_layout = Some("e-p0:32:32".to_string());
+        let ptr1 = module.types.pointer_in(1);
+        assert_eq!(module.abi_alignment(ptr1), 4);
+
+        module.data_layout = Some("e-p0:32:32-pe200:64:64:64:32".to_string());
+        let ptr200 = module.types.pointer_in(200);
+        assert_eq!(module.pointer_size(200), 8);
+        assert_eq!(module.abi_alignment(ptr200), 8);
+        assert_eq!(module.preferred_alignment(ptr200), 8);
+    }
+
+    #[test]
     fn vector_override_precedes_element_alignment() {
         let mut module = Module::new();
         module.data_layout = Some("e-i32:64-v128:32-ve".to_string());
@@ -1556,14 +1583,14 @@ impl Module {
             let Some(abi) = values.next().and_then(|value| value.parse::<u64>().ok()) else {
                 continue;
             };
-            let size = size / 8;
-            let abi = abi / 8;
+            let size_bits = size.max(1);
+            let abi = (abi / 8).max(1);
             let preferred = values
                 .next()
                 .and_then(|value| value.parse::<u64>().ok())
-                .map(|value| value / 8)
+                .map(|value| (value / 8).max(1))
                 .unwrap_or(abi);
-            let spec = (size.max(1), abi.max(1), preferred.max(1));
+            let spec = (size_bits, abi, preferred);
             if spec_addrspace == 0 {
                 address_space_zero = Some(spec);
             }
@@ -1575,9 +1602,13 @@ impl Module {
     }
 
     fn pointer_size(&self, addrspace: u32) -> u64 {
+        (self.pointer_bits(addrspace) + 7) / 8
+    }
+
+    fn pointer_bits(&self, addrspace: u32) -> u64 {
         self.pointer_layout(addrspace)
-            .map(|(size, _, _)| size)
-            .unwrap_or(8)
+            .map(|(size_bits, _, _)| size_bits)
+            .unwrap_or(64)
     }
 
     fn pointer_alignment(&self, addrspace: u32, preferred: bool) -> u64 {
@@ -1596,7 +1627,7 @@ impl Module {
         match self.types.get(ty) {
             Type::Int(bits) => Some(u64::from(*bits)),
             Type::Float(kind) => Some(u64::from(kind.bits())),
-            Type::Pointer(addrspace) => Some(self.pointer_size(*addrspace) * 8),
+            Type::Pointer(addrspace) => Some(self.pointer_bits(*addrspace)),
             Type::Array { elem, len } => self.type_bit_width(*elem)?.checked_mul(*len),
             Type::Vector { elem, len, .. } => {
                 self.type_bit_width(*elem)?.checked_mul(u64::from(*len))
@@ -1604,7 +1635,7 @@ impl Module {
             Type::Struct { .. } => self.type_store_size(ty).checked_mul(8),
             Type::X86Mmx => Some(64),
             Type::Target { name, types, ints } => match self.target_layout(name, types, ints) {
-                TargetLayout::Pointer(addrspace) => Some(self.pointer_size(addrspace) * 8),
+                TargetLayout::Pointer(addrspace) => Some(self.pointer_bits(addrspace)),
                 TargetLayout::Int(bits) => Some(u64::from(bits)),
                 TargetLayout::Array { elem_bits, len } => {
                     Some(self.target_array_size(elem_bits, len).checked_mul(8)?)
@@ -1940,7 +1971,14 @@ fn normalize_layout_key(name: &str) -> Option<(u8, u32)> {
 }
 
 fn parse_pointer_addrspace(name: &str) -> Option<u32> {
-    let rest = name.strip_prefix('p')?;
+    let mut rest = name.strip_prefix('p')?;
+    while let Some(flag) = rest.chars().next() {
+        match flag {
+            'e' | 'u' | 'z' | 'o' => rest = &rest[1..],
+            c if c.is_ascii_alphabetic() => return None,
+            _ => break,
+        }
+    }
     if rest.is_empty() {
         Some(0)
     } else {
