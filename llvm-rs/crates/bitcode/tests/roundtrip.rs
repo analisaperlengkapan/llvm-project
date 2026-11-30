@@ -1039,3 +1039,17 @@ fn byte_escaped_metadata_strings_survive_bitcode() {
     let read = read_bitcode(&bytes).expect("read bitcode");
     assert_eq!(before, print_module(&read));
 }
+
+#[test]
+fn inline_metadata_tuples_are_numbered_after_bitcode() {
+    let source = r#"
+!root = !{!0}
+!0 = !{!{i32 1}}
+"#;
+    let mut module = parse_module(source).expect("parse inline metadata tuple");
+    let bytes = write_bitcode(&mut module).expect("write inline metadata bitcode");
+    let read = read_bitcode(&bytes).expect("read inline metadata bitcode");
+    let printed = print_module(&read);
+    assert!(printed.contains("!0 = !{!1}"), "{printed}");
+    assert!(printed.contains("!1 = !{i32 1}"), "{printed}");
+}

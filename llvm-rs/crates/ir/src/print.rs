@@ -266,13 +266,14 @@ fn write_metadata_node(
         }
         match operand {
             MetadataOperand::Null => out.push_str("null"),
-            MetadataOperand::Node(operand) => match ids.get(operand) {
-                Some(number) => {
-                    let _ = write!(out, "!{number}");
+            MetadataOperand::Node(operand) | MetadataOperand::Inline(operand) => {
+                match ids.get(operand) {
+                    Some(number) => {
+                        let _ = write!(out, "!{number}");
+                    }
+                    None => write_metadata_inline(module, *operand, ids, out),
                 }
-                None => write_metadata_inline(module, *operand, ids, out),
-            },
-            MetadataOperand::Inline(operand) => write_metadata_inline(module, *operand, ids, out),
+            }
         }
     }
     out.push('}');

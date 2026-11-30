@@ -2199,3 +2199,69 @@ fn metadata_numbering_is_depth_first_from_named_roots() {
     assert!(printed.contains("!0 = !{i32 1}"), "{printed}");
     assert!(printed.contains("!1 = !{i32 0}"), "{printed}");
 }
+
+#[test]
+fn quoted_metadata_call_arguments_are_consumed() {
+    let source = r#"
+declare i1 @llvm.type.test(ptr, metadata)
+
+define i1 @f(ptr %p) {
+entry:
+  %a = call i1 @llvm.type.test(ptr %p, metadata !"vtable1")
+  %b = call i1 @llvm.type.test(ptr %p, metadata !"\FF")
+  %c = and i1 %a, %b
+  ret i1 %c
+}
+"#;
+    let module = parse_module(source).expect("parse quoted metadata call arguments");
+    verify_module(&module).expect("verify quoted metadata call arguments");
+    let printed = print_module(&module);
+    parse_module(&printed).expect("reparse printed calls");
+}
+
+#[test]
+fn trailing_metadata_commas_are_rejected() {
+    let cases = [
+        "!0 = !{i32 12,}\n",
+        "!0 = !{\n  i32 12,\n}\n",
+        "!root = !{!0,}\n!0 = !{i32 1}\n",
+        "!root = !{\n  !0,\n}\n!0 = !{i32 1}\n",
+    ];
+    for source in cases {
+        assert!(
+            parse_module(source).is_err(),
+            "trailing comma accepted in:\n{source}"
+        );
+    }
+    parse_module("!root = !{}\n!0 = !{}\n").expect("empty metadata lists");
+}
+
+#[test]
+fn unrooted_metadata_keeps_record_order() {
+    let source = r#"
+!0 = !{!2}
+!1 = distinct !{i32 1}
+!2 = distinct !{i32 2}
+"#;
+    let printed = roundtrip(source);
+    let first = printed.find("!0 = !{!2}").expect("!0 definition");
+    let second = printed
+        .find("!1 = distinct !{i32 1}")
+        .expect("!1 definition");
+    let third = printed
+        .find("!2 = distinct !{i32 2}")
+        .expect("!2 definition");
+    assert!(first < second && second < third, "{printed}");
+}
+
+#[test]
+fn inline_metadata_tuples_are_numbered() {
+    let source = r#"
+!root = !{!0}
+!0 = !{!{i32 1}, !{i32 2}}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("!0 = !{!1, !2}"), "{printed}");
+    assert!(printed.contains("!1 = !{i32 1}"), "{printed}");
+    assert!(printed.contains("!2 = !{i32 2}"), "{printed}");
+}

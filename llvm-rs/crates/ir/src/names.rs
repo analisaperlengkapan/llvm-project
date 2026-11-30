@@ -84,6 +84,7 @@ pub fn unescape_lexed_name(text: &str) -> String {
 
 /// Writes a metadata identifier using LLVM's `!name` escaping rules.
 pub fn write_metadata_identifier(out: &mut String, name: &str) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let bytes = encode_name_bytes(name);
     let Some((&first, rest)) = bytes.split_first() else {
         out.push_str("<empty name> ");
@@ -92,13 +93,17 @@ pub fn write_metadata_identifier(out: &mut String, name: &str) {
     if first.is_ascii_alphabetic() || matches!(first, b'-' | b'$' | b'.' | b'_') {
         out.push(first as char);
     } else {
-        out.push_str(&format!("\\{first:02X}"));
+        out.push('\\');
+        out.push(HEX[usize::from(first >> 4)] as char);
+        out.push(HEX[usize::from(first & 0xf)] as char);
     }
     for byte in rest {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'$' | b'.' | b'_') {
             out.push(*byte as char);
         } else {
-            out.push_str(&format!("\\{byte:02X}"));
+            out.push('\\');
+            out.push(HEX[usize::from(byte >> 4)] as char);
+            out.push(HEX[usize::from(byte & 0xf)] as char);
         }
     }
 }

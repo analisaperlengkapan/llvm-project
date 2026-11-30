@@ -293,23 +293,17 @@ impl Module {
     }
 
     /// Metadata nodes in LLVM's printer order: depth-first from named roots,
-    /// then any remaining definitions in record order.
+    /// then remaining definitions in record order.
     pub fn ordered_metadata(&self) -> Vec<MetadataId> {
-        let defined: HashSet<MetadataId> = self.metadata_nodes.iter().copied().collect();
-        let roots = self
-            .named_metadata
-            .iter()
-            .flat_map(|(_, nodes)| nodes.iter().copied())
-            .chain(self.metadata_nodes.iter().copied())
-            .filter(|id| defined.contains(id));
         let mut ordered = Vec::with_capacity(self.metadata_nodes.len());
         let mut seen = HashSet::new();
         let mut stack = Vec::new();
-        for root in roots {
-            if seen.contains(&root) {
-                continue;
+        for (_, roots) in &self.named_metadata {
+            for root in roots.iter().rev() {
+                if matches!(self.metadata(*root), Metadata::Node { .. }) {
+                    stack.push(*root);
+                }
             }
-            stack.push(root);
             while let Some(id) = stack.pop() {
                 if !seen.insert(id) {
                     continue;
@@ -323,10 +317,15 @@ impl Module {
                     else {
                         continue;
                     };
-                    if defined.contains(child) {
+                    if matches!(self.metadata(*child), Metadata::Node { .. }) {
                         stack.push(*child);
                     }
                 }
+            }
+        }
+        for id in &self.metadata_nodes {
+            if seen.insert(*id) {
+                ordered.push(*id);
             }
         }
         ordered

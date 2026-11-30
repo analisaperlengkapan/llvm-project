@@ -1014,8 +1014,11 @@ impl<'a> Parser<'a> {
         let metadata = if self.eat_ident("distinct") {
             self.skip_eol();
             self.parse_metadata_node(true)?
-        } else if let TokenKind::MetaStr(bytes) = self.peek_kind().clone() {
-            self.advance();
+        } else if matches!(self.peek_kind(), TokenKind::MetaStr(_)) {
+            let token = self.take();
+            let TokenKind::MetaStr(bytes) = token.kind else {
+                unreachable!("metadata string token changed");
+            };
             Metadata::String(bytes)
         } else if self.at_punct('!') {
             self.parse_metadata_node(false)?
@@ -1030,12 +1033,12 @@ impl<'a> Parser<'a> {
     fn parse_named_metadata_list(&mut self) -> Result<Vec<MetadataId>> {
         self.expect_punct('!')?;
         self.expect_punct('{')?;
+        self.skip_eol();
         let mut nodes = Vec::new();
+        if self.eat_punct('}') {
+            return Ok(nodes);
+        }
         loop {
-            self.skip_eol();
-            if self.eat_punct('}') {
-                break;
-            }
             let token = self.take();
             let TokenKind::Meta(name) = token.kind else {
                 return Err(Error::parse_at(
@@ -1055,6 +1058,10 @@ impl<'a> Parser<'a> {
             nodes.push(self.metadata_ref(number)?);
             self.skip_eol();
             if self.eat_metadata_comma() {
+                self.skip_eol();
+                if self.at_punct('}') {
+                    return Err(self.error("expected a metadata node after ','"));
+                }
                 continue;
             }
             self.expect_punct('}')?;
@@ -1066,15 +1073,19 @@ impl<'a> Parser<'a> {
     fn parse_metadata_node(&mut self, distinct: bool) -> Result<Metadata> {
         self.expect_punct('!')?;
         self.expect_punct('{')?;
+        self.skip_eol();
         let mut operands = Vec::new();
+        if self.eat_punct('}') {
+            return Ok(Metadata::Node { distinct, operands });
+        }
         loop {
-            self.skip_eol();
-            if self.eat_punct('}') {
-                break;
-            }
             operands.push(self.parse_metadata_operand()?);
             self.skip_eol();
             if self.eat_metadata_comma() {
+                self.skip_eol();
+                if self.at_punct('}') {
+                    return Err(self.error("expected a metadata operand after ','"));
+                }
                 continue;
             }
             self.expect_punct('}')?;
@@ -1087,15 +1098,21 @@ impl<'a> Parser<'a> {
         if self.eat_ident("null") {
             return Ok(MetadataOperand::Null);
         }
-        if let TokenKind::MetaStr(bytes) = self.peek_kind().clone() {
-            self.advance();
+        if matches!(self.peek_kind(), TokenKind::MetaStr(_)) {
+            let token = self.take();
+            let TokenKind::MetaStr(bytes) = token.kind else {
+                unreachable!("metadata string token changed");
+            };
             let id = self.module.add_metadata(Metadata::String(bytes));
             return Ok(MetadataOperand::Inline(id));
         }
-        if let TokenKind::Meta(name) = self.peek_kind().clone() {
-            let numeric = self.peek().numeric;
-            let span = self.peek().span;
-            self.advance();
+        if matches!(self.peek_kind(), TokenKind::Meta(_)) {
+            let token = self.take();
+            let numeric = token.numeric;
+            let span = token.span;
+            let TokenKind::Meta(name) = token.kind else {
+                unreachable!("metadata token changed");
+            };
             if !numeric {
                 return Err(Error::parse_at(
                     "metadata node operands must be numbered references",
@@ -4628,6 +4645,9 @@ impl<'a> Parser<'a> {
 
     fn skip_metadata_value(&mut self, function: &mut Function) -> Result<()> {
         match self.peek_kind() {
+            TokenKind::MetaStr(_) => {
+                self.advance();
+            }
             TokenKind::Meta(_) => {
                 self.advance();
                 if self.at_punct('(') {
