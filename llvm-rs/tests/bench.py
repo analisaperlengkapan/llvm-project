@@ -48,6 +48,11 @@ def main():
         action="store_true",
         help="generate catchswitch/catchpad/cleanuppad functions instead of the mixed corpus",
     )
+    parser.add_argument(
+        "--constants",
+        action="store_true",
+        help="generate a constants-heavy global corpus instead of functions",
+    )
     args = parser.parse_args()
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -99,6 +104,11 @@ def main():
                 out.write("  indirectbr ptr %target, [label %done]\n\n")
                 out.write("done:\n")
                 out.write("  ret i32 %sum5\n}\n\n")
+
+        if args.constants:
+            with open(source, "w", encoding="utf-8") as out:
+                for index in range(args.functions):
+                    out.write(f"@g{index} = global i64 {index}\n")
 
         if args.eh:
             with open(source, "w", encoding="utf-8") as out:

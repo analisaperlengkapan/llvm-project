@@ -1116,7 +1116,7 @@ mod tests {
     }
 
     #[test]
-    fn array_store_size_uses_element_allocation_stride() {
+    fn array_gep_stride_uses_element_allocation_size() {
         let mut module = Module::new();
         module.data_layout = Some("e-i32:64".to_string());
         let i32_ty = module.types.int(32);
@@ -1136,6 +1136,43 @@ mod tests {
             .define_named("T", vec![named], false)
             .expect("define recursive struct");
         assert!(!module.is_sized_type(named));
+    }
+
+    #[test]
+    fn shared_struct_sizedness_is_memoized() {
+        let mut module = Module::new();
+        let empty = module.types.intern(Type::Struct {
+            fields: Vec::new(),
+            packed: false,
+            name: None,
+        });
+        let mut current = empty;
+        for _ in 0..64 {
+            current = module.types.intern(Type::Struct {
+                fields: vec![current, current],
+                packed: false,
+                name: None,
+            });
+        }
+        assert!(module.is_sized_type(current));
+    }
+
+    #[test]
+    fn target_extensions_follow_llvm_layout_rules() {
+        let mut module = Module::new();
+        let void = module.types.void();
+        let image = module.types.intern(Type::Target {
+            name: "spirv.Image".into(),
+            types: vec![void],
+            ints: vec![1, 0, 0, 0, 0, 0, 0],
+        });
+        let literal = module.types.intern(Type::Target {
+            name: "spirv.Literal".into(),
+            types: Vec::new(),
+            ints: Vec::new(),
+        });
+        assert!(module.is_sized_type(image));
+        assert!(!module.is_sized_type(literal));
     }
 
     #[test]
@@ -1381,27 +1418,34 @@ impl Module {
 
     /// Returns true when a type has a complete by-value layout.
     pub fn is_sized_type(&self, ty: TypeId) -> bool {
-        self.is_sized_type_inner(ty, &mut HashSet::new())
+        self.is_sized_type_inner(ty, &mut HashSet::new(), &mut FastHashMap::default())
     }
 
-    fn is_sized_type_inner(&self, ty: TypeId, active: &mut HashSet<TypeId>) -> bool {
+    fn is_sized_type_inner(
+        &self,
+        ty: TypeId,
+        active: &mut HashSet<TypeId>,
+        completed: &mut FastHashMap<TypeId, bool>,
+    ) -> bool {
+        if let Some(sized) = completed.get(&ty) {
+            return *sized;
+        }
         if !active.insert(ty) {
             return false;
         }
         let sized = match self.types.get(ty) {
             Type::Int(_) | Type::Float(_) | Type::Pointer(_) | Type::X86Mmx => true,
             Type::Array { elem, .. } | Type::Vector { elem, .. } => {
-                self.is_sized_type_inner(*elem, active)
+                self.is_sized_type_inner(*elem, active, completed)
             }
             Type::Struct { fields, .. } => fields
                 .iter()
-                .all(|field| self.is_sized_type_inner(*field, active)),
-            Type::Target { types, .. } => types
-                .iter()
-                .all(|field| self.is_sized_type_inner(*field, active)),
+                .all(|field| self.is_sized_type_inner(*field, active, completed)),
+            Type::Target { name, .. } => target_extension_is_sized(name),
             _ => false,
         };
         active.remove(&ty);
+        completed.insert(ty, sized);
         sized
     }
 
@@ -1583,6 +1627,20 @@ pub fn canonicalize_data_layout(layout: &str, triple: Option<&str>) -> String {
         parts.insert(index, "i128:128".to_string());
     }
     parts.join("-")
+}
+
+/// Mirrors LLVM's target-extension layout table: unsized extensions use a
+/// `void` layout, while all others have a concrete layout type.
+fn target_extension_is_sized(name: &str) -> bool {
+    match name {
+        "spirv.IntegralConstant" | "spirv.Literal" | "amdgpu.stridemark" => false,
+        _ if name.starts_with("spirv.") => true,
+        "aarch64.svcount" | "riscv.vector.tuple" => true,
+        _ if name.starts_with("dx.") => true,
+        "amdgcn.named.barrier" | "llvm.test.vectorelement" => true,
+        "wasm.funcref" | "wasm.externref" => true,
+        _ => false,
+    }
 }
 
 fn retarget_operand_type(types: &TypeTable, operand: &mut Operand, expected: TypeId) -> Result<()> {

@@ -1540,3 +1540,31 @@ declare void @take(ptr byval(%"a b"))
     assert!(printed.contains(r#"%"a b" = type { i64 }"#), "{printed}");
     assert!(printed.contains(r#"ptr byval(%"a b")"#), "{printed}");
 }
+
+#[test]
+fn shared_struct_alloca_is_checked_once() {
+    let mut source = String::from("%T0 = type {}\n");
+    for index in 1..=40 {
+        let prev = index - 1;
+        source.push_str(&format!("%T{index} = type {{ %T{prev}, %T{prev} }}\n"));
+    }
+    source.push_str("define void @f() {\nentry:\n  %p = alloca %T40, align 8\n  ret void\n}\n");
+    let module = parse_module(&source).expect("parse shared struct alloca");
+    assert!(print_module(&module).contains("alloca %T40, align 8"));
+}
+
+#[test]
+fn spirv_image_alloca_is_sized() {
+    let source = r#"
+define void @f() {
+entry:
+  %p = alloca target("spirv.Image", void, 1, 0, 0, 0, 0, 0, 0), align 8
+  ret void
+}
+"#;
+    let module = parse_module(source).expect("parse spirv.Image alloca");
+    assert!(
+        print_module(&module)
+            .contains("alloca target(\"spirv.Image\", void, 1, 0, 0, 0, 0, 0, 0), align 8")
+    );
+}
