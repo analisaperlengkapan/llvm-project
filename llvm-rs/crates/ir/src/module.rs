@@ -161,6 +161,29 @@ enum MetadataValueKey {
     Unsupported(TypeId, ConstId),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum MetadataNodeKey {
+    Empty,
+    One(Option<MetadataId>),
+    Two(Option<MetadataId>, Option<MetadataId>),
+    Many(Vec<Option<MetadataId>>),
+}
+
+impl MetadataNodeKey {
+    fn new(operands: &[MetadataOperand]) -> Self {
+        let operand_id = |operand: &MetadataOperand| match operand {
+            MetadataOperand::Null => None,
+            MetadataOperand::Inline(id) | MetadataOperand::Node(id) => Some(*id),
+        };
+        match operands {
+            [] => Self::Empty,
+            [operand] => Self::One(operand_id(operand)),
+            [first, second] => Self::Two(operand_id(first), operand_id(second)),
+            _ => Self::Many(operands.iter().map(operand_id).collect()),
+        }
+    }
+}
+
 impl ConstantKey {
     fn new(constant: &Constant) -> Option<Self> {
         let ty = constant.ty;
@@ -354,32 +377,35 @@ impl Module {
         id
     }
 
-    fn metadata_value_key(
-        &self,
-        id: ConstId,
-        visiting: &mut FastHashSet<ConstId>,
-    ) -> MetadataValueKey {
+    fn metadata_value_key(&self, id: ConstId, visiting: &mut Vec<bool>) -> MetadataValueKey {
         let constant = self.constants.get(id);
         let ty = constant.ty;
-        if !visiting.insert(id) {
-            return MetadataValueKey::Unsupported(ty, id);
-        }
-        let key = match &constant.kind {
-            ConstKind::Aggregate(elements) => MetadataValueKey::Aggregate(
-                ty,
-                elements
-                    .iter()
-                    .map(|element| self.metadata_value_key(*element, visiting))
-                    .collect(),
-            ),
+        match &constant.kind {
+            ConstKind::Aggregate(elements) => {
+                let index = id.index();
+                if visiting.get(index).copied().unwrap_or(false) {
+                    return MetadataValueKey::Unsupported(ty, id);
+                }
+                if visiting.len() <= index {
+                    visiting.resize(index + 1, false);
+                }
+                visiting[index] = true;
+                let key = MetadataValueKey::Aggregate(
+                    ty,
+                    elements
+                        .iter()
+                        .map(|element| self.metadata_value_key(*element, visiting))
+                        .collect(),
+                );
+                visiting[index] = false;
+                key
+            }
             ConstKind::String(bytes) => MetadataValueKey::String(ty, bytes.clone()),
             ConstKind::MetadataString(bytes) => MetadataValueKey::MetadataString(ty, bytes.clone()),
             _ => ConstantKey::new(constant)
                 .map(MetadataValueKey::Scalar)
                 .unwrap_or(MetadataValueKey::Unsupported(ty, id)),
-        };
-        visiting.remove(&id);
-        key
+        }
     }
 
     fn add_metadata_string_rc(&mut self, text: Rc<[u8]>) -> MetadataId {
@@ -478,7 +504,7 @@ impl Module {
             .filter(|id| !self.metadata_redirects.contains_key(id))
             .collect();
         let mut canonical = std::mem::take(&mut self.metadata_redirects);
-        let mut nodes: FastHashMap<Vec<Option<MetadataId>>, MetadataId> = FastHashMap::default();
+        let mut nodes: FastHashMap<MetadataNodeKey, MetadataId> = FastHashMap::default();
         let mut values: FastHashMap<MetadataValueKey, MetadataId> = FastHashMap::default();
         self.canonicalize_metadata(&ids, &mut canonical, &mut nodes, &mut values);
         if canonical.iter().all(|(id, target)| id == target) {
@@ -543,19 +569,17 @@ impl Module {
         &mut self,
         ids: &[MetadataId],
         canonical: &mut FastHashMap<MetadataId, MetadataId>,
-        nodes: &mut FastHashMap<Vec<Option<MetadataId>>, MetadataId>,
+        nodes: &mut FastHashMap<MetadataNodeKey, MetadataId>,
         values: &mut FastHashMap<MetadataValueKey, MetadataId>,
     ) {
         enum Frame {
             Enter(MetadataId),
             Finish(MetadataId, bool, Vec<MetadataOperand>),
         }
-        let mut visiting = FastHashSet::default();
+        let mut visiting = vec![false; self.metadata.len()];
+        let mut constant_visiting = vec![false; self.constants.len()];
         let mut stack = Vec::new();
         for &root in ids {
-            if canonical.contains_key(&root) {
-                continue;
-            }
             stack.push(Frame::Enter(root));
             while let Some(frame) = stack.pop() {
                 match frame {
@@ -563,36 +587,75 @@ impl Module {
                         if canonical.contains_key(&id) {
                             continue;
                         }
-                        match self.metadata(id).clone() {
-                            Metadata::Placeholder | Metadata::String(_) => {
-                                canonical.insert(id, id);
-                            }
-                            Metadata::Value { ty: _, value } => {
-                                let key =
-                                    self.metadata_value_key(value, &mut FastHashSet::default());
-                                let target = *values.entry(key).or_insert(id);
-                                canonical.insert(id, target);
-                            }
-                            Metadata::Node { distinct, operands } => {
-                                if !visiting.insert(id) {
-                                    continue;
+                        if !matches!(self.metadata(id), Metadata::Node { .. }) {
+                            match self.metadata(id) {
+                                Metadata::Placeholder | Metadata::String(_) => {
+                                    canonical.insert(id, id);
                                 }
-                                stack.push(Frame::Finish(id, distinct, operands.clone()));
-                                for operand in operands.iter().rev() {
-                                    let (MetadataOperand::Inline(child)
-                                    | MetadataOperand::Node(child)) = operand
-                                    else {
-                                        continue;
-                                    };
-                                    if !canonical.contains_key(child) && !visiting.contains(child) {
-                                        stack.push(Frame::Enter(*child));
-                                    }
+                                Metadata::Value { value, .. } => {
+                                    let key =
+                                        self.metadata_value_key(*value, &mut constant_visiting);
+                                    let target = *values.entry(key).or_insert(id);
+                                    canonical.insert(id, target);
+                                }
+                                Metadata::Node { .. } => {
+                                    unreachable!("node was checked above");
+                                }
+                            }
+                            continue;
+                        }
+                        let metadata =
+                            std::mem::replace(self.metadata.get_mut(id), Metadata::Placeholder);
+                        let Metadata::Node { distinct, operands } = metadata else {
+                            unreachable!("node was checked above");
+                        };
+                        if visiting[id.index()] {
+                            *self.metadata.get_mut(id) = Metadata::Node { distinct, operands };
+                            continue;
+                        }
+                        visiting[id.index()] = true;
+                        let schedule = |child: MetadataId,
+                                        stack: &mut Vec<Frame>,
+                                        canonical: &FastHashMap<MetadataId, MetadataId>,
+                                        visiting: &[bool]| {
+                            if !canonical.contains_key(&child) && !visiting[child.index()] {
+                                stack.push(Frame::Enter(child));
+                            }
+                        };
+                        match operands.as_slice() {
+                            [] => stack.push(Frame::Finish(id, distinct, operands)),
+                            [MetadataOperand::Inline(child)] | [MetadataOperand::Node(child)] => {
+                                let child = *child;
+                                stack.push(Frame::Finish(id, distinct, operands));
+                                schedule(child, &mut stack, canonical, &visiting);
+                            }
+                            [MetadataOperand::Inline(a), MetadataOperand::Inline(b)]
+                            | [MetadataOperand::Inline(a), MetadataOperand::Node(b)]
+                            | [MetadataOperand::Node(a), MetadataOperand::Inline(b)]
+                            | [MetadataOperand::Node(a), MetadataOperand::Node(b)] => {
+                                let (a, b) = (*a, *b);
+                                stack.push(Frame::Finish(id, distinct, operands));
+                                schedule(b, &mut stack, canonical, &visiting);
+                                schedule(a, &mut stack, canonical, &visiting);
+                            }
+                            _ => {
+                                let children: Vec<MetadataId> = operands
+                                    .iter()
+                                    .filter_map(|operand| match operand {
+                                        MetadataOperand::Inline(child)
+                                        | MetadataOperand::Node(child) => Some(*child),
+                                        MetadataOperand::Null => None,
+                                    })
+                                    .collect();
+                                stack.push(Frame::Finish(id, distinct, operands));
+                                for child in children.into_iter().rev() {
+                                    schedule(child, &mut stack, canonical, &visiting);
                                 }
                             }
                         }
                     }
                     Frame::Finish(id, distinct, mut operands) => {
-                        visiting.remove(&id);
+                        visiting[id.index()] = false;
                         for operand in &mut operands {
                             let (MetadataOperand::Inline(child) | MetadataOperand::Node(child)) =
                                 operand
@@ -601,19 +664,20 @@ impl Module {
                             };
                             *child = resolved_metadata_id(canonical, *child);
                         }
-                        let self_reference = operands.len() == 1
-                            && operands.iter().any(|operand| {
-                                matches!(
-                                    operand,
-                                    MetadataOperand::Inline(child) | MetadataOperand::Node(child)
-                                        if *child == id
-                                )
-                            });
-                        let distinct = distinct || self_reference;
+                        let distinct = distinct
+                            || (operands.len() == 1
+                                && operands.iter().any(|operand| {
+                                    matches!(
+                                        operand,
+                                        MetadataOperand::Inline(child)
+                                            | MetadataOperand::Node(child)
+                                            if *child == id
+                                    )
+                                }));
                         let target = if distinct {
                             id
                         } else {
-                            let key = metadata_operand_key(&operands);
+                            let key = MetadataNodeKey::new(&operands);
                             match nodes.get(&key).copied() {
                                 Some(existing) => existing,
                                 None => {
@@ -635,8 +699,18 @@ impl Module {
     /// `uniquify_metadata` can leave superseded slots in the append-only
     /// arena; writers use this set to skip them.
     pub fn live_metadata(&self) -> FastHashSet<MetadataId> {
+        self.live_metadata_with_order(self.ordered_metadata())
+    }
+
+    /// Returns the canonical order and the live set from a single traversal.
+    pub fn live_metadata_in_order(&self) -> (Vec<MetadataId>, FastHashSet<MetadataId>) {
+        let ordered = self.ordered_metadata();
+        let live = self.live_metadata_with_order(ordered.clone());
+        (ordered, live)
+    }
+
+    fn live_metadata_with_order(&self, mut stack: Vec<MetadataId>) -> FastHashSet<MetadataId> {
         let mut live = FastHashSet::default();
-        let mut stack: Vec<MetadataId> = self.ordered_metadata();
         for (_, function) in self.functions.iter() {
             for operand in [
                 function.personality.as_ref(),
@@ -1925,16 +1999,6 @@ mod tests {
         assert_eq!(half_bits(-2.0), 0xc000);
         assert_eq!(half_bits(0.0), 0);
     }
-}
-
-fn metadata_operand_key(operands: &[MetadataOperand]) -> Vec<Option<MetadataId>> {
-    operands
-        .iter()
-        .map(|operand| match operand {
-            MetadataOperand::Null => None,
-            MetadataOperand::Inline(id) | MetadataOperand::Node(id) => Some(*id),
-        })
-        .collect()
 }
 
 fn resolved_metadata_id(

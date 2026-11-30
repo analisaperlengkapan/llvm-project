@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use llvm_rust_support::{Error, FastHashMap, FastHashSet, Result, Span, Symbol};
+use llvm_rust_support::{Error, FastHashMap, Result, Span, Symbol};
 
 use crate::constant::{ConstExpr, ConstId, ConstKind, Constant};
 use crate::function::{BlockId, Function, LocalId, empty_attributes, into_attributes};
@@ -963,7 +963,7 @@ struct Parser<'a> {
     metadata_operand_scratch: Vec<MetadataOperand>,
     metadata_line_cache: FastHashMap<&'a str, MetadataId>,
     metadata_redirects: FastHashMap<MetadataId, MetadataId>,
-    metadata_resolved: FastHashSet<MetadataId>,
+    metadata_resolved: Vec<bool>,
     function_shape: Option<(usize, usize, usize, usize)>,
 }
 
@@ -984,7 +984,7 @@ impl<'a> Parser<'a> {
             metadata_operand_scratch: Vec::new(),
             metadata_line_cache: FastHashMap::default(),
             metadata_redirects: FastHashMap::default(),
-            metadata_resolved: FastHashSet::default(),
+            metadata_resolved: Vec::new(),
             function_shape: None,
         }
     }
@@ -1082,14 +1082,20 @@ impl<'a> Parser<'a> {
                 token.span,
             ));
         }
-        // Identical raw right-hand sides produce identical node contents, so a
-        // repeated definition can share the first node without re-tokenizing.
-        let line = token
-            .numeric
-            .then(|| self.metadata_line_suffix(token.span.end as usize))
-            .flatten();
         self.expect_punct('=')?;
         self.skip_eol();
+        // Identical raw right-hand sides produce identical node contents, so a
+        // repeated definition can share the first node without re-tokenizing.
+        // Only node definitions are cached; strings and values are cheap to
+        // parse and distinct nodes must keep separate identities.
+        let line = token
+            .numeric
+            .then(|| {
+                self.at_punct('!')
+                    .then(|| self.metadata_line_suffix(token.span.end as usize))
+                    .flatten()
+            })
+            .flatten();
         if token.numeric {
             let number = name
                 .parse::<u32>()
@@ -1113,7 +1119,7 @@ impl<'a> Parser<'a> {
             if let Some((suffix, line_end)) = line
                 && self.metadata_line_ends_at(line_end)
                 && let Some(id) = self.metadata_slots.get(number)
-                && self.metadata_resolved.contains(&id)
+                && self.is_metadata_resolved(id)
                 && matches!(
                     self.module.metadata(id),
                     Metadata::Node {
@@ -1297,7 +1303,7 @@ impl<'a> Parser<'a> {
             };
             self.module.metadata_nodes.push(id);
             if resolved {
-                self.metadata_resolved.insert(id);
+                self.mark_metadata_resolved(id);
             }
             return Ok(());
         }
@@ -1305,7 +1311,7 @@ impl<'a> Parser<'a> {
             self.skip_eol();
             let (metadata, resolved) = self.parse_metadata_node_with_resolution(true)?;
             if resolved {
-                self.metadata_resolved.insert(id);
+                self.mark_metadata_resolved(id);
             }
             metadata
         } else if matches!(self.peek_kind(), TokenKind::MetaStr(_)) {
@@ -1324,7 +1330,7 @@ impl<'a> Parser<'a> {
                     operands: Vec::new(),
                 };
             } else {
-                self.metadata_resolved.insert(id);
+                self.mark_metadata_resolved(id);
                 self.module.metadata_nodes.push(id);
             }
             return Ok(());
@@ -1387,9 +1393,23 @@ impl<'a> Parser<'a> {
         operands.iter().all(|operand| match operand {
             MetadataOperand::Null => true,
             MetadataOperand::Inline(id) | MetadataOperand::Node(id) => {
-                self.metadata_resolved.contains(id)
+                self.is_metadata_resolved(*id)
             }
         })
+    }
+
+    fn is_metadata_resolved(&self, id: MetadataId) -> bool {
+        self.metadata_resolved
+            .get(id.index())
+            .copied()
+            .unwrap_or(false)
+    }
+
+    fn mark_metadata_resolved(&mut self, id: MetadataId) {
+        if self.metadata_resolved.len() <= id.index() {
+            self.metadata_resolved.resize(id.index() + 1, false);
+        }
+        self.metadata_resolved[id.index()] = true;
     }
 
     fn parse_metadata_node_operands(&mut self, operands: &mut Vec<MetadataOperand>) -> Result<()> {
@@ -1429,7 +1449,7 @@ impl<'a> Parser<'a> {
                 Some(id) => id,
                 None => self.module.add_metadata_string(bytes.into_owned()),
             };
-            self.metadata_resolved.insert(id);
+            self.mark_metadata_resolved(id);
             return Ok(MetadataOperand::Inline(id));
         }
         if matches!(self.peek_kind(), TokenKind::Meta(_)) {
@@ -1454,7 +1474,7 @@ impl<'a> Parser<'a> {
             let (node, resolved) = self.parse_metadata_node_with_resolution(false)?;
             let id = self.module.add_metadata(node);
             if resolved {
-                self.metadata_resolved.insert(id);
+                self.mark_metadata_resolved(id);
             }
             return Ok(MetadataOperand::Inline(id));
         }
@@ -1466,7 +1486,7 @@ impl<'a> Parser<'a> {
         }
         let value = self.parse_constant(ty)?;
         let id = self.module.add_metadata(Metadata::Value { ty, value });
-        self.metadata_resolved.insert(id);
+        self.mark_metadata_resolved(id);
         Ok(MetadataOperand::Inline(id))
     }
 
