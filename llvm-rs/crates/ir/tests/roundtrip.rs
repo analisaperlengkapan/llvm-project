@@ -2345,6 +2345,11 @@ fn multiline_metadata_suffixes_are_not_line_cached() {
 }
 
 #[test]
+fn metadata_number_with_letter_is_an_error() {
+    assert!(parse_module("!0abc = !{i32 1}\n").is_err());
+}
+
+#[test]
 fn repeated_metadata_number_is_an_error() {
     let source = r#"
 !0 = !{i32 1}

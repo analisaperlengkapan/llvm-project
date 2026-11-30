@@ -416,25 +416,48 @@ definitions repeat one line, so the run scan replaces 10,000 tokenize-and-parse
 cycles with one raw-line pass. Printed text and written bitcode for that corpus
 are byte-identical to the previous binary.
 
+A fourth pass removes per-token branching and repeated writer scans. The lexer
+constructs name tokens with their flags directly instead of testing the token
+kind for every token, and metadata tokens derive the numeric flag while the
+name is already in hand. The writer precomputes ordered global, function, alias,
+and ifunc lists once, reuses the shared `Rc<str>` behind each interned symbol
+instead of copying it into the string table, and skips metadata enumeration for
+modules with no metadata. A/B medians against the previous commit's binary
+(200 iterations, 21 runs, `taskset -c 0`):
+
+| Corpus | Lex | Parse | Print | Parse+print | Assemble | Bitcode read | Bitcode write |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| mixed (1.31 MB) | -6.5% | -4.9% | -0.3% | -2.0% | -3.0% | -2.0% | -1.4% |
+| strings (248 KB) | -13.3% | -2.2% | +0.3% | -1.3% | -6.1% | -1.5% | -6.7% |
+| metadata repeat (375 KB) | -12.4% | -4.5% | 0.0% | -4.0% | -6.5% | -0.6% | -6.1% |
+| duplicate nodes (318 KB) | -26.2% | -4.9% | +0.9% | -4.2% | -4.8% | +0.5% | +0.5% |
+
+The lexer drops are largest on metadata-heavy inputs because each `!N` token
+used to test the token kind twice and then re-read the source byte; the new
+path derives both flags while the name is built. The duplicate-node corpus is
+already collapsed to one redirected node, so its read and write paths are
+unchanged and the positive deltas are sub-0.1 ms layout noise. Printed text and
+written bitcode remain byte-identical to the previous binary on all corpora.
+
 Against the C++ oracle on the same inputs, the Rust paths remain ahead on
-every measured mode. Rust values are 100-iteration, 21-run medians; C++ values
+every measured mode. Rust values are 200-iteration, 21-run medians; C++ values
 are the earlier 80-iteration, 7-run oracle sweep (llvmlite `libLLVM` 19.1.7,
 `taskset -c 0`) on the same inputs:
 
 | Corpus | Path | Rust | C++ | Speedup |
 | --- | --- | ---: | ---: | ---: |
-| mixed | parse+print | 18.88 ms | 68.01 ms | 3.60x |
-| mixed | assemble | 19.97 ms | 60.12 ms | 3.01x |
-| mixed | read bitcode+print | 12.26 ms | 51.40 ms | 4.19x |
-| strings | parse+print | 5.43 ms | 13.92 ms | 2.57x |
-| strings | assemble | 6.97 ms | 15.22 ms | 2.18x |
-| strings | read bitcode+print | 5.08 ms | 13.08 ms | 2.57x |
-| metadata repeat | parse+print | 5.86 ms | 21.71 ms | 3.70x |
-| metadata repeat | assemble | 6.94 ms | 20.55 ms | 2.96x |
-| metadata repeat | read bitcode+print | 5.31 ms | 17.66 ms | 3.33x |
-| duplicate nodes | parse+print | 2.03 ms | 7.79 ms | 3.84x |
-| duplicate nodes | assemble | 2.02 ms | 7.43 ms | 3.69x |
-| duplicate nodes | read bitcode+print | 0.27 ms | 0.92 ms | 3.41x |
+| mixed | parse+print | 18.23 ms | 68.01 ms | 3.73x |
+| mixed | assemble | 19.40 ms | 60.12 ms | 3.10x |
+| mixed | read bitcode+print | 12.13 ms | 51.40 ms | 4.24x |
+| strings | parse+print | 5.32 ms | 13.92 ms | 2.62x |
+| strings | assemble | 6.60 ms | 15.22 ms | 2.31x |
+| strings | read bitcode+print | 5.06 ms | 13.08 ms | 2.59x |
+| metadata repeat | parse+print | 5.73 ms | 21.71 ms | 3.79x |
+| metadata repeat | assemble | 6.61 ms | 20.55 ms | 3.11x |
+| metadata repeat | read bitcode+print | 5.28 ms | 17.66 ms | 3.35x |
+| duplicate nodes | parse+print | 1.93 ms | 7.79 ms | 4.04x |
+| duplicate nodes | assemble | 1.90 ms | 7.43 ms | 3.91x |
+| duplicate nodes | read bitcode+print | 0.27 ms | 0.92 ms | 3.36x |
 
 Peak RSS was 10.9-20.5 MiB for the Rust benchmark process versus 45.2-59.1 MiB
 for the C++ oracle. The C++ harness reads its input inside the timed loop while

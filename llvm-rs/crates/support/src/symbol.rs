@@ -46,6 +46,11 @@ impl Interner {
         &self.names[symbol.0 as usize]
     }
 
+    /// Resolves a handle without copying its shared allocation.
+    pub fn resolve_shared(&self, symbol: Symbol) -> Rc<str> {
+        Rc::clone(&self.names[symbol.0 as usize])
+    }
+
     /// Returns the number of distinct strings.
     pub fn len(&self) -> usize {
         self.names.len()

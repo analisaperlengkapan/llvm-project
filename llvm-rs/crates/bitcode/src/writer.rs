@@ -214,16 +214,24 @@ fn ensure_token_none(module: &mut Module) {
 
 fn intern_string(
     strtab: &mut Vec<u8>,
-    str_offsets: &mut FastHashMap<String, u32>,
+    str_offsets: &mut FastHashMap<Rc<str>, u32>,
     text: &str,
 ) -> u32 {
-    if let Some(offset) = str_offsets.get(text) {
+    intern_shared(strtab, str_offsets, Rc::from(text))
+}
+
+fn intern_shared(
+    strtab: &mut Vec<u8>,
+    str_offsets: &mut FastHashMap<Rc<str>, u32>,
+    text: Rc<str>,
+) -> u32 {
+    if let Some(offset) = str_offsets.get(&*text) {
         return *offset;
     }
     let offset = strtab.len() as u32;
     strtab.extend_from_slice(text.as_bytes());
     strtab.push(0);
-    str_offsets.insert(text.to_string(), offset);
+    str_offsets.insert(text, offset);
     offset
 }
 
@@ -254,6 +262,9 @@ fn for_each_sync_scope<'a>(kind: &'a InstKind, f: &mut impl FnMut(&'a llvm_rust_
 }
 
 fn enumerate_metadata_ids(module: &Module) -> Vec<u64> {
+    if module.metadata.is_empty() && module.named_metadata.is_empty() {
+        return Vec::new();
+    }
     let mut ids = vec![0u64; module.metadata.len()];
     let mut live: Vec<_> = module.live_metadata().into_iter().collect();
     live.sort_unstable_by_key(|id| id.index());
@@ -289,11 +300,15 @@ struct Writer<'a> {
     metadata_ids: Vec<u64>,
     constants: Vec<ConstId>,
     const_ids: Vec<u32>,
+    global_ids: Vec<GlobalId>,
+    function_ids: Vec<FuncId>,
+    alias_ids: Vec<GlobalId>,
+    ifunc_ids: Vec<GlobalId>,
     globals: Vec<u32>,
     functions: Vec<u32>,
     base_local: u32,
     strtab: Vec<u8>,
-    str_offsets: FastHashMap<String, u32>,
+    str_offsets: FastHashMap<Rc<str>, u32>,
     i32_one: Option<ConstId>,
     token_none: Option<ConstId>,
     sections: Vec<Rc<str>>,
@@ -388,42 +403,62 @@ impl<'a> Writer<'a> {
         let mut str_offsets = FastHashMap::default();
         for id in &used_comdats {
             if let Some(comdat) = module.comdat_at(*id) {
-                intern_string(&mut strtab, &mut str_offsets, module.name(comdat.name));
+                intern_shared(
+                    &mut strtab,
+                    &mut str_offsets,
+                    module.name_shared(comdat.name),
+                );
             }
         }
-        for id in module.ordered_globals() {
+        for &id in &global_ids {
             let global = &module.globals[id];
             if !module.is_unnamed_global(id) {
-                intern_string(&mut strtab, &mut str_offsets, module.name(global.name));
+                intern_shared(
+                    &mut strtab,
+                    &mut str_offsets,
+                    module.name_shared(global.name),
+                );
             }
         }
-        for id in module.ordered_functions() {
+        for &id in &function_ids {
             let function = &module.functions[id];
             if !module.is_unnamed_function(id) {
-                intern_string(&mut strtab, &mut str_offsets, module.name(function.name));
+                intern_shared(
+                    &mut strtab,
+                    &mut str_offsets,
+                    module.name_shared(function.name),
+                );
             }
         }
-        for id in module.ordered_aliases() {
+        for &id in &alias_ids {
             let alias = &module.globals[id];
             if !module.is_unnamed_global(id) {
-                intern_string(&mut strtab, &mut str_offsets, module.name(alias.name));
+                intern_shared(
+                    &mut strtab,
+                    &mut str_offsets,
+                    module.name_shared(alias.name),
+                );
             }
         }
-        for id in module.ordered_ifuncs() {
+        for &id in &ifunc_ids {
             let ifunc = &module.globals[id];
             if !module.is_unnamed_global(id) {
-                intern_string(&mut strtab, &mut str_offsets, module.name(ifunc.name));
+                intern_shared(
+                    &mut strtab,
+                    &mut str_offsets,
+                    module.name_shared(ifunc.name),
+                );
             }
         }
         let mut sections = Vec::new();
         let mut section_ids = FastHashMap::default();
-        for id in module.ordered_globals() {
+        for &id in &global_ids {
             let global = &module.globals[id];
             if let Some(section) = &global.section {
                 intern_section(&mut sections, &mut section_ids, section);
             }
         }
-        for id in module.ordered_functions() {
+        for &id in &function_ids {
             let function = &module.functions[id];
             if let Some(section) = &function.section {
                 intern_section(&mut sections, &mut section_ids, section);
@@ -475,6 +510,10 @@ impl<'a> Writer<'a> {
             metadata_ids,
             constants,
             const_ids,
+            global_ids,
+            function_ids,
+            alias_ids,
+            ifunc_ids,
             globals,
             functions,
             base_local,
@@ -576,7 +615,8 @@ impl<'a> Writer<'a> {
 
     fn write_gc_names(&mut self) {
         let mut seen: Vec<String> = Vec::new();
-        for id in self.module.ordered_functions() {
+        for index in 0..self.function_ids.len() {
+            let id = self.function_ids[index];
             if let Some(gc) = &self.module.functions[id].gc
                 && !seen.contains(gc)
             {
@@ -589,7 +629,8 @@ impl<'a> Writer<'a> {
 
     fn gc_index(&self, gc: &str) -> u64 {
         let mut seen: Vec<&str> = Vec::new();
-        for id in self.module.ordered_functions() {
+        for index in 0..self.function_ids.len() {
+            let id = self.function_ids[index];
             if let Some(name) = &self.module.functions[id].gc
                 && !seen.contains(&name.as_str())
             {
@@ -979,7 +1020,8 @@ impl<'a> Writer<'a> {
     }
 
     fn write_globals(&mut self) -> Result<()> {
-        for global_id in self.module.ordered_globals() {
+        for index in 0..self.global_ids.len() {
+            let global_id = self.global_ids[index];
             let unnamed = self.module.is_unnamed_global(global_id);
             let (
                 name_offset,
@@ -1060,59 +1102,65 @@ impl<'a> Writer<'a> {
     }
 
     fn write_aliases(&mut self) -> Result<()> {
-        let ids = self
-            .module
-            .ordered_aliases()
-            .into_iter()
-            .chain(self.module.ordered_ifuncs());
-        for alias_id in ids {
-            let alias = self.module.globals[alias_id].clone();
-            let (name_offset, name_len) =
-                self.interned_name(alias.name, self.module.is_unnamed_global(alias_id))?;
-            let type_id = self.type_index(alias.ty)? as u64;
-            let aliasee = match alias.init {
-                Some(init) => self.const_value_id(init)? as u64,
-                None => return Err(Error::bitcode("alias is missing its target")),
-            };
-            let aliasee_addrspace = match self
-                .module
-                .types
-                .get(self.module.constant(alias.init.unwrap()).ty)
-            {
-                llvm_rust_ir::Type::Pointer(addrspace) => *addrspace,
-                _ => alias.addrspace,
-            };
-            let ifunc = alias.kind == GlobalKind::IFunc;
-            let mut operands = vec![
-                name_offset,
-                name_len,
-                type_id,
-                u64::from(aliasee_addrspace),
-                aliasee,
-                linkage_code(alias.linkage) as u64,
-                visibility_code(alias.visibility) as u64,
-            ];
-            if ifunc {
-                operands.push(alias.dso_local as u64);
-                operands.extend([0, 0]);
-            } else {
-                operands.extend([
-                    0,
-                    alias.tls_model.bitcode_code(),
-                    unnamed_addr_code(alias.unnamed_addr, alias.local_unnamed_addr),
-                    alias.dso_local as u64,
-                    0,
-                    0,
-                ]);
-            }
-            let code = if ifunc { MODULE_IFUNC } else { MODULE_ALIAS };
-            self.stream.emit_record(code, &operands);
+        for index in 0..self.alias_ids.len() {
+            let alias_id = self.alias_ids[index];
+            self.write_alias(alias_id)?;
+        }
+        for index in 0..self.ifunc_ids.len() {
+            let alias_id = self.ifunc_ids[index];
+            self.write_alias(alias_id)?;
         }
         Ok(())
     }
 
+    fn write_alias(&mut self, alias_id: GlobalId) -> Result<()> {
+        let alias = self.module.globals[alias_id].clone();
+        let (name_offset, name_len) =
+            self.interned_name(alias.name, self.module.is_unnamed_global(alias_id))?;
+        let type_id = self.type_index(alias.ty)? as u64;
+        let aliasee = match alias.init {
+            Some(init) => self.const_value_id(init)? as u64,
+            None => return Err(Error::bitcode("alias is missing its target")),
+        };
+        let aliasee_addrspace = match self
+            .module
+            .types
+            .get(self.module.constant(alias.init.unwrap()).ty)
+        {
+            llvm_rust_ir::Type::Pointer(addrspace) => *addrspace,
+            _ => alias.addrspace,
+        };
+        let ifunc = alias.kind == GlobalKind::IFunc;
+        let mut operands = vec![
+            name_offset,
+            name_len,
+            type_id,
+            u64::from(aliasee_addrspace),
+            aliasee,
+            linkage_code(alias.linkage) as u64,
+            visibility_code(alias.visibility) as u64,
+        ];
+        if ifunc {
+            operands.push(alias.dso_local as u64);
+            operands.extend([0, 0]);
+        } else {
+            operands.extend([
+                0,
+                alias.tls_model.bitcode_code(),
+                unnamed_addr_code(alias.unnamed_addr, alias.local_unnamed_addr),
+                alias.dso_local as u64,
+                0,
+                0,
+            ]);
+        }
+        let code = if ifunc { MODULE_IFUNC } else { MODULE_ALIAS };
+        self.stream.emit_record(code, &operands);
+        Ok(())
+    }
+
     fn write_functions(&mut self) -> Result<()> {
-        for function_id in self.module.ordered_functions() {
+        for index in 0..self.function_ids.len() {
+            let function_id = self.function_ids[index];
             let gc_id = self.module.functions[function_id]
                 .gc
                 .as_deref()
@@ -1598,7 +1646,8 @@ impl<'a> Writer<'a> {
     }
 
     fn write_bodies(&mut self) -> Result<()> {
-        for function_id in self.module.ordered_functions() {
+        for index in 0..self.function_ids.len() {
+            let function_id = self.function_ids[index];
             if self.module.functions[function_id].is_declaration {
                 continue;
             }

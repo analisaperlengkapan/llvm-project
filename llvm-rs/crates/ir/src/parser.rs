@@ -266,7 +266,7 @@ impl<'a> Lexer<'a> {
                     } else {
                         TokenKind::Global(name)
                     };
-                    return Ok(Some(self.token(kind, start)));
+                    return Ok(Some(self.sigil_token(kind, start)));
                 }
                 b'!' => {
                     self.pos += 1;
@@ -278,7 +278,7 @@ impl<'a> Lexer<'a> {
                         return Ok(Some(self.token(TokenKind::MetaStr(bytes), start)));
                     }
                     let name = self.read_sigil_name(start)?;
-                    return Ok(Some(self.token(TokenKind::Meta(name), start)));
+                    return Ok(Some(self.meta_token(name, start)));
                 }
                 b'$' => {
                     self.pos += 1;
@@ -334,17 +334,31 @@ impl<'a> Lexer<'a> {
     }
 
     fn token(&self, kind: TokenKind<'a>, start: usize) -> Token<'a> {
-        let quoted = matches!(
-            kind,
-            TokenKind::Global(_) | TokenKind::Local(_) | TokenKind::Meta(_)
-        ) && self.bytes.get(start + 1) == Some(&b'"');
-        let numeric = matches!(kind, TokenKind::Meta(_))
-            && self
-                .bytes
-                .get(start + 1)
-                .is_some_and(|byte| byte.is_ascii_digit());
         Token {
             kind,
+            span: Span::new(start, self.pos),
+            quoted: false,
+            numeric: false,
+        }
+    }
+
+    fn sigil_token(&self, kind: TokenKind<'a>, start: usize) -> Token<'a> {
+        Token {
+            kind,
+            span: Span::new(start, self.pos),
+            quoted: self.bytes.get(start + 1) == Some(&b'"'),
+            numeric: false,
+        }
+    }
+
+    fn meta_token(&self, name: Cow<'a, str>, start: usize) -> Token<'a> {
+        let quoted = self.bytes.get(start + 1) == Some(&b'"');
+        let numeric = self
+            .bytes
+            .get(start + 1)
+            .is_some_and(|byte| byte.is_ascii_digit());
+        Token {
+            kind: TokenKind::Meta(name),
             span: Span::new(start, self.pos),
             quoted,
             numeric,
@@ -498,14 +512,27 @@ impl<'a> Lexer<'a> {
 }
 
 fn is_ident_char(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'$' | b'-')
+    IDENT_CHAR[byte as usize]
 }
 
-fn is_name_char(byte: u8) -> bool {
-    if byte == b'\\' {
-        return true;
+const fn build_ident_table() -> [bool; 256] {
+    let mut table = [false; 256];
+    let mut byte = 0usize;
+    while byte < 256 {
+        let ch = byte as u8;
+        table[byte] = (ch >= b'a' && ch <= b'z')
+            || (ch >= b'A' && ch <= b'Z')
+            || (ch >= b'0' && ch <= b'9')
+            || matches!(ch, b'_' | b'.' | b'$' | b'-');
+        byte += 1;
     }
-    is_ident_char(byte)
+    table
+}
+
+const IDENT_CHAR: [bool; 256] = build_ident_table();
+
+fn is_name_char(byte: u8) -> bool {
+    byte == b'\\' || IDENT_CHAR[byte as usize]
 }
 
 fn hex_value(byte: u8) -> Option<u8> {

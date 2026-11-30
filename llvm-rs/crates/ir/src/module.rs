@@ -718,6 +718,11 @@ impl Module {
         self.interner.resolve(symbol)
     }
 
+    /// Resolves a name without copying its shared allocation.
+    pub fn name_shared(&self, symbol: Symbol) -> Rc<str> {
+        self.interner.resolve_shared(symbol)
+    }
+
     /// Adds a COMDAT declaration and returns its one-based bitcode ID.
     pub fn add_comdat(&mut self, name: Symbol, selection: ComdatSelection) -> Option<u32> {
         if self.comdat_names.contains_key(&name) {
