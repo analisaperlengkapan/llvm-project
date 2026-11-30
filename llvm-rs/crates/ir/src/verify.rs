@@ -5,7 +5,7 @@ use llvm_rust_support::Error;
 use crate::constant::{ConstExpr, ConstKind};
 use crate::function::{Function, LocalId};
 use crate::inst::{
-    CallData, CmpXchgData, InsertValueData, InstKind, Instruction, LandingPadClause,
+    AtomicRmwOp, CallData, CmpXchgData, InsertValueData, InstKind, Instruction, LandingPadClause,
 };
 use crate::linkage::Linkage;
 use crate::module::{Global, GlobalKind, Module};
@@ -363,6 +363,7 @@ fn verify_instruction(
             }
         }
         InstKind::Load {
+            ty,
             ptr,
             align,
             ordering,
@@ -375,6 +376,11 @@ fn verify_instruction(
                 }
                 if !ordering.is_load_valid() {
                     errors.push(Error::verify("invalid atomic load ordering"));
+                }
+                if !atomic_memory_type_ok(module, *ty) {
+                    errors.push(Error::verify(
+                        "atomic load operand must have integer, pointer, floating point, or vector type",
+                    ));
                 }
             }
         }
@@ -393,6 +399,11 @@ fn verify_instruction(
                 }
                 if !ordering.is_store_valid() {
                     errors.push(Error::verify("invalid atomic store ordering"));
+                }
+                if !atomic_memory_type_ok(module, value.ty) {
+                    errors.push(Error::verify(
+                        "atomic store operand must have integer, pointer, floating point, or vector type",
+                    ));
                 }
             }
         }
@@ -418,6 +429,11 @@ fn verify_instruction(
             if op.is_float() != value_is_float {
                 errors.push(Error::verify(
                     "atomicrmw operation does not match the value type",
+                ));
+            }
+            if !atomic_rmw_type_ok(module, *op, value.ty) {
+                errors.push(Error::verify(
+                    "atomicrmw operand type is not supported by the operation",
                 ));
             }
             match result_ty {
@@ -453,6 +469,11 @@ fn verify_instruction(
             if cmp.ty != new.ty {
                 errors.push(Error::verify(
                     "cmpxchg compare and new values have different types",
+                ));
+            }
+            if !cmpxchg_type_ok(module, cmp.ty) {
+                errors.push(Error::verify(
+                    "cmpxchg operand must have integer or pointer type",
                 ));
             }
             let result_ok =
@@ -1390,4 +1411,44 @@ fn missing_metadata_params(module: &Module, params: &[TypeId], args: usize) -> b
         && params[args..]
             .iter()
             .all(|param| matches!(module.types.get(*param), Type::Metadata))
+}
+
+fn scalar_and_scalable(module: &Module, ty: TypeId) -> (TypeId, bool) {
+    match module.types.get(ty) {
+        Type::Vector { elem, scalable, .. } => (*elem, *scalable),
+        _ => (ty, false),
+    }
+}
+
+fn atomic_memory_type_ok(module: &Module, ty: TypeId) -> bool {
+    let (scalar, _) = scalar_and_scalable(module, ty);
+    matches!(
+        module.types.get(scalar),
+        Type::Int(_) | Type::Float(_) | Type::Pointer(_)
+    )
+}
+
+fn atomic_rmw_type_ok(module: &Module, op: AtomicRmwOp, ty: TypeId) -> bool {
+    let is_vector = matches!(module.types.get(ty), Type::Vector { .. });
+    let (scalar, scalable) = scalar_and_scalable(module, ty);
+    if op == AtomicRmwOp::Xchg {
+        return !is_vector
+            && matches!(
+                module.types.get(scalar),
+                Type::Int(_) | Type::Float(_) | Type::Pointer(_)
+            );
+    }
+    if scalable {
+        return false;
+    }
+    if op.is_float() {
+        matches!(module.types.get(scalar), Type::Float(_))
+    } else {
+        matches!(module.types.get(scalar), Type::Int(_))
+    }
+}
+
+fn cmpxchg_type_ok(module: &Module, ty: TypeId) -> bool {
+    !matches!(module.types.get(ty), Type::Vector { .. })
+        && matches!(module.types.get(ty), Type::Int(_) | Type::Pointer(_))
 }

@@ -4,7 +4,7 @@ use std::io::{self, Read, Write};
 use std::process::exit;
 
 use llvm_rust_bitcode::{WriteOptions, write_bitcode_with_options};
-use llvm_rust_ir::{parse_module, verify_module};
+use llvm_rust_ir::{ParseOptions, parse_module_with_options, verify_module};
 use llvm_rust_support::{Error, Result};
 
 fn main() {
@@ -48,8 +48,13 @@ fn run() -> Result<()> {
         }
     };
 
-    let mut module =
-        parse_module(&source).map_err(|error| Error::parse(error.render(&path, &source)))?;
+    let mut module = parse_module_with_options(
+        &source,
+        ParseOptions {
+            llvm19_compat: llvm19,
+        },
+    )
+    .map_err(|error| Error::parse(error.render(&path, &source)))?;
     if let Err(errors) = verify_module(&module) {
         for error in &errors {
             eprintln!("{}: {}", path, error.message);

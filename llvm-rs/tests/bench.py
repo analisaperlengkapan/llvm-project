@@ -33,22 +33,23 @@ def measure(name, cmd, runs, warmup):
 
 def main():
     parser = argparse.ArgumentParser()
+    mode = parser.add_mutually_exclusive_group()
     parser.add_argument("--llvm-bin", default="/usr/lib/llvm-19/bin")
     parser.add_argument("--rust-bin", default="/tmp/llvm-rust-target/release")
     parser.add_argument("--functions", type=int, default=1000)
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--warmup", type=int, default=1)
-    parser.add_argument(
+    mode.add_argument(
         "--eh",
         action="store_true",
         help="generate invoke/landingpad/resume functions instead of the mixed corpus",
     )
-    parser.add_argument(
+    mode.add_argument(
         "--wineh",
         action="store_true",
         help="generate catchswitch/catchpad/cleanuppad functions instead of the mixed corpus",
     )
-    parser.add_argument(
+    mode.add_argument(
         "--constants",
         action="store_true",
         help="generate a constants-heavy global corpus instead of functions",
@@ -59,51 +60,52 @@ def main():
         source = os.path.join(tmp, "corpus.ll")
         cpp_bc = os.path.join(tmp, "cpp.bc")
         rust_bc = os.path.join(tmp, "rust.bc")
-        with open(source, "w", encoding="utf-8") as out:
-            out.write("declare void @use(ptr align 8, i32 noundef)\n")
-            out.write("@slot = global i32 0\n")
-            out.write("@dispatch = global ptr blockaddress(@f0, %done)\n")
-            out.write("%pair = type { i32, [2 x i8] }\n\n")
-            for index in range(args.functions):
-                out.write(
-                    f"define i32 @f{index}(i32 %a, i32 %b, %pair %p, <4 x i32> %vec, ptr %ap) {{\nentry:\n"
-                )
-                out.write("  %v0 = add i32 %a, %b\n")
-                for step in range(1, 10):
-                    out.write(f"  %v{step} = mul i32 %v{step - 1}, {step + 1}\n")
-                out.write("  %e = extractvalue %pair %p, 1, 0\n")
-                out.write("  %x = sext i8 %e to i32\n")
-                out.write("  %q = insertvalue %pair %p, i8 %e, 1, 1\n")
-                out.write("  %el = extractelement <4 x i32> %vec, i32 0\n")
-                out.write("  %n = insertelement <4 x i32> %vec, i32 %el, i32 0\n")
-                out.write("  %r = extractelement <4 x i32> %n, i32 0\n")
-                out.write("  %vsum = add <4 x i32> %vec, %n\n")
-                out.write(
-                    "  %vsh = shufflevector <4 x i32> %vec, <4 x i32> %n, "
-                    "<4 x i32> <i32 0, i32 5, i32 2, i32 7>\n"
-                )
-                out.write("  %vcmp = icmp slt <4 x i32> %vsh, %vsum\n")
-                out.write(
-                    "  %vsel = select <4 x i1> %vcmp, <4 x i32> %vsh, <4 x i32> %vsum\n"
-                )
-                out.write("  %vr = extractelement <4 x i32> %vsel, i32 1\n")
-                out.write("  %sum = add i32 %v9, %x\n")
-                out.write("  %sum2 = add i32 %sum, %r\n")
-                out.write("  %sum3 = add i32 %sum2, %vr\n")
-                out.write("  %av = load atomic i32, ptr @slot seq_cst, align 4\n")
-                out.write("  %sum4 = add i32 %sum3, %av\n")
-                out.write("  %va = va_arg ptr %ap, i32\n")
-                out.write("  %sum5 = add i32 %sum4, %va\n")
-                out.write("  store atomic i32 %sum5, ptr @slot release, align 4\n")
-                out.write("  call void @use(ptr align 8 @slot, i32 noundef %sum5)\n")
-                out.write("  br label %dispatch\n\n")
-                out.write("dispatch:\n")
-                out.write(
-                    f"  %target = phi ptr [ blockaddress(@f{index}, %done), %entry ]\n"
-                )
-                out.write("  indirectbr ptr %target, [label %done]\n\n")
-                out.write("done:\n")
-                out.write("  ret i32 %sum5\n}\n\n")
+        if not (args.eh or args.wineh or args.constants):
+            with open(source, "w", encoding="utf-8") as out:
+                out.write("declare void @use(ptr align 8, i32 noundef)\n")
+                out.write("@slot = global i32 0\n")
+                out.write("@dispatch = global ptr blockaddress(@f0, %done)\n")
+                out.write("%pair = type { i32, [2 x i8] }\n\n")
+                for index in range(args.functions):
+                    out.write(
+                        f"define i32 @f{index}(i32 %a, i32 %b, %pair %p, <4 x i32> %vec, ptr %ap) {{\nentry:\n"
+                    )
+                    out.write("  %v0 = add i32 %a, %b\n")
+                    for step in range(1, 10):
+                        out.write(f"  %v{step} = mul i32 %v{step - 1}, {step + 1}\n")
+                    out.write("  %e = extractvalue %pair %p, 1, 0\n")
+                    out.write("  %x = sext i8 %e to i32\n")
+                    out.write("  %q = insertvalue %pair %p, i8 %e, 1, 1\n")
+                    out.write("  %el = extractelement <4 x i32> %vec, i32 0\n")
+                    out.write("  %n = insertelement <4 x i32> %vec, i32 %el, i32 0\n")
+                    out.write("  %r = extractelement <4 x i32> %n, i32 0\n")
+                    out.write("  %vsum = add <4 x i32> %vec, %n\n")
+                    out.write(
+                        "  %vsh = shufflevector <4 x i32> %vec, <4 x i32> %n, "
+                        "<4 x i32> <i32 0, i32 5, i32 2, i32 7>\n"
+                    )
+                    out.write("  %vcmp = icmp slt <4 x i32> %vsh, %vsum\n")
+                    out.write(
+                        "  %vsel = select <4 x i1> %vcmp, <4 x i32> %vsh, <4 x i32> %vsum\n"
+                    )
+                    out.write("  %vr = extractelement <4 x i32> %vsel, i32 1\n")
+                    out.write("  %sum = add i32 %v9, %x\n")
+                    out.write("  %sum2 = add i32 %sum, %r\n")
+                    out.write("  %sum3 = add i32 %sum2, %vr\n")
+                    out.write("  %av = load atomic i32, ptr @slot seq_cst, align 4\n")
+                    out.write("  %sum4 = add i32 %sum3, %av\n")
+                    out.write("  %va = va_arg ptr %ap, i32\n")
+                    out.write("  %sum5 = add i32 %sum4, %va\n")
+                    out.write("  store atomic i32 %sum5, ptr @slot release, align 4\n")
+                    out.write("  call void @use(ptr align 8 @slot, i32 noundef %sum5)\n")
+                    out.write("  br label %dispatch\n\n")
+                    out.write("dispatch:\n")
+                    out.write(
+                        f"  %target = phi ptr [ blockaddress(@f{index}, %done), %entry ]\n"
+                    )
+                    out.write("  indirectbr ptr %target, [label %done]\n\n")
+                    out.write("done:\n")
+                    out.write("  ret i32 %sum5\n}\n\n")
 
         if args.constants:
             with open(source, "w", encoding="utf-8") as out:
@@ -176,7 +178,19 @@ def main():
         rust_dis = [*prefix, os.path.join(args.rust_bin, "llvm-dis-rust"), cpp_bc, "-o", os.devnull]
         measure("llvm-dis (C++) on C++ bitcode", cpp_dis, args.runs, args.warmup)
         measure("llvm-dis-rust on C++ bitcode", rust_dis, args.runs, args.warmup)
-        print(f"input: {os.path.getsize(source)} bytes, {args.functions} functions")
+        mode_name = (
+            "constants"
+            if args.constants
+            else "eh"
+            if args.eh
+            else "wineh"
+            if args.wineh
+            else "mixed"
+        )
+        unit = "globals" if args.constants else "functions"
+        print(
+            f"input: {os.path.getsize(source)} bytes, {args.functions} {unit}, mode={mode_name}"
+        )
 
 
 if __name__ == "__main__":

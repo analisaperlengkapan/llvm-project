@@ -1,4 +1,6 @@
-use llvm_rust_ir::{parse_module, print_module, verify_module};
+use llvm_rust_ir::{
+    ParseOptions, parse_module, parse_module_with_options, print_module, verify_module,
+};
 
 fn roundtrip(source: &str) -> String {
     let module = parse_module(source)
@@ -1548,9 +1550,9 @@ fn shared_struct_alloca_is_checked_once() {
         let prev = index - 1;
         source.push_str(&format!("%T{index} = type {{ %T{prev}, %T{prev} }}\n"));
     }
-    source.push_str("define void @f() {\nentry:\n  %p = alloca %T40, align 8\n  ret void\n}\n");
+    source.push_str("define void @f() {\nentry:\n  %p = alloca %T40\n  ret void\n}\n");
     let module = parse_module(&source).expect("parse shared struct alloca");
-    assert!(print_module(&module).contains("alloca %T40, align 8"));
+    assert!(print_module(&module).contains("alloca %T40"));
 }
 
 #[test]
@@ -1567,4 +1569,61 @@ entry:
         print_module(&module)
             .contains("alloca target(\"spirv.Image\", void, 1, 0, 0, 0, 0, 0, 0), align 8")
     );
+}
+
+#[test]
+fn spirv_image_loads_use_pointer_alignment() {
+    let source = r#"
+target datalayout = "e-p:32:32"
+
+define void @f(ptr %p) {
+entry:
+  %v = load target("spirv.Image", void, 1, 0, 0, 0, 0, 0, 0), ptr %p
+  store target("spirv.Image", void, 1, 0, 0, 0, 0, 0, 0) %v, ptr %p
+  ret void
+}
+"#;
+    let module = parse_module(source).expect("parse spirv.Image load");
+    verify_module(&module).expect("image load should verify");
+    let printed = print_module(&module);
+    assert_eq!(printed.matches("align 4").count(), 2, "{printed}");
+}
+
+#[test]
+fn llvm19_target_extension_layout_policy() {
+    let source = r#"
+define void @f() {
+entry:
+  %p = alloca target("spirv.Literal"), align 8
+  ret void
+}
+"#;
+    assert!(parse_module(source).is_err(), "newer policy must reject");
+    let module = parse_module_with_options(
+        source,
+        ParseOptions {
+            llvm19_compat: true,
+        },
+    )
+    .expect("LLVM 19 policy should accept spirv.Literal");
+    verify_module(&module).expect("LLVM 19 alloca should verify");
+    assert!(print_module(&module).contains(r#"alloca target("spirv.Literal"), align 8"#));
+}
+
+#[test]
+fn atomic_target_extension_types_are_rejected() {
+    let source = r#"
+define void @f(ptr %p) {
+entry:
+  %v = load target("spirv.Image", void, 1, 0, 0, 0, 0, 0, 0), ptr %p, align 8
+  %a = load atomic target("spirv.Image", void, 1, 0, 0, 0, 0, 0, 0), ptr %p monotonic, align 8
+  store atomic target("spirv.Image", void, 1, 0, 0, 0, 0, 0, 0) %v, ptr %p monotonic, align 8
+  %r = atomicrmw xchg ptr %p, target("spirv.Image", void, 1, 0, 0, 0, 0, 0, 0) %v monotonic, align 8
+  %c = cmpxchg ptr %p, target("spirv.Image", void, 1, 0, 0, 0, 0, 0, 0) %v, target("spirv.Image", void, 1, 0, 0, 0, 0, 0, 0) %v monotonic monotonic, align 8
+  ret void
+}
+"#;
+    let module = parse_module(source).expect("parse atomic target extensions");
+    let errors = verify_module(&module).expect_err("atomic target extensions must fail");
+    assert_eq!(errors.len(), 4, "{errors:?}");
 }

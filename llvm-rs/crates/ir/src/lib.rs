@@ -31,7 +31,7 @@ pub use module::{
     canonicalize_data_layout,
 };
 pub use names::{decode_name_bytes, encode_name_bytes};
-pub use parser::{ParseError, lex_count, parse_module};
+pub use parser::{ParseError, ParseOptions, lex_count, parse_module, parse_module_with_options};
 pub use print::print_module;
 pub use ty::{FloatKind, Type, TypeId, TypeTable};
 pub use value::{Operand, OperandKind};

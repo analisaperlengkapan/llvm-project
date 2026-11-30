@@ -192,6 +192,8 @@ pub struct Module {
     pub source_filename: Option<String>,
     pub target_triple: Option<String>,
     pub data_layout: Option<String>,
+    /// Selects LLVM 19's target-extension layout rules while parsing.
+    pub llvm19_compat: bool,
     pub module_asm: Vec<String>,
     pub types: TypeTable,
     pub constants: ConstantPool,
@@ -1155,6 +1157,9 @@ mod tests {
             });
         }
         assert!(module.is_sized_type(current));
+        assert_eq!(module.type_store_size(current), 0);
+        assert_eq!(module.abi_alignment(current), 1);
+        assert_eq!(module.preferred_alignment(current), 8);
     }
 
     #[test]
@@ -1173,6 +1178,29 @@ mod tests {
         });
         assert!(module.is_sized_type(image));
         assert!(!module.is_sized_type(literal));
+        assert_eq!(module.type_store_size(image), 8);
+        assert_eq!(module.abi_alignment(image), 8);
+
+        module.data_layout = Some("e-p:32:32".to_string());
+        assert_eq!(module.type_store_size(image), 4);
+        assert_eq!(module.abi_alignment(image), 4);
+        assert_eq!(module.preferred_alignment(image), 4);
+
+        module.llvm19_compat = true;
+        assert!(module.is_sized_type(literal));
+        assert_eq!(module.type_store_size(literal), 4);
+        assert_eq!(module.abi_alignment(literal), 4);
+
+        let padding = module.types.intern(Type::Target {
+            name: "spirv.Padding".into(),
+            types: Vec::new(),
+            ints: vec![7],
+        });
+        assert_eq!(module.type_store_size(padding), 4);
+        assert_eq!(module.abi_alignment(padding), 4);
+        module.llvm19_compat = false;
+        assert_eq!(module.type_store_size(padding), 7);
+        assert_eq!(module.abi_alignment(padding), 1);
     }
 
     #[test]
@@ -1411,7 +1439,14 @@ impl Module {
             }
             Type::Struct { .. } => self.type_store_size(ty).checked_mul(8),
             Type::X86Mmx => Some(64),
-            Type::Target { .. } => Some(64),
+            Type::Target { name, ints, .. } => match self.target_layout(name, ints) {
+                TargetLayout::Pointer(addrspace) => Some(self.pointer_size(addrspace) * 8),
+                TargetLayout::Int(bits) => Some(u64::from(bits)),
+                TargetLayout::Array { elem_bits, len } => {
+                    Some(u64::from(elem_bits).checked_mul(len)?)
+                }
+                _ => Some(64),
+            },
             _ => None,
         }
     }
@@ -1441,7 +1476,9 @@ impl Module {
             Type::Struct { fields, .. } => fields
                 .iter()
                 .all(|field| self.is_sized_type_inner(*field, active, completed)),
-            Type::Target { name, .. } => target_extension_is_sized(name),
+            Type::Target { name, ints, .. } => {
+                !matches!(self.target_layout(name, ints), TargetLayout::Void)
+            }
             _ => false,
         };
         active.remove(&ty);
@@ -1451,19 +1488,42 @@ impl Module {
 
     /// Returns the allocation size of a type in bytes.
     pub fn type_alloc_size(&self, ty: TypeId) -> u64 {
-        let store = self.type_store_size(ty);
-        let align = self.abi_alignment(ty).max(1);
+        let mut cache = LayoutCache::default();
+        self.type_alloc_size_cached(ty, &mut cache)
+    }
+
+    fn type_alloc_size_cached(&self, ty: TypeId, cache: &mut LayoutCache) -> u64 {
+        let store = self.type_store_size_cached(ty, cache);
+        let align = self.alignment_for_cached(ty, false, cache).max(1);
         store.div_ceil(align) * align
     }
 
     /// Returns the store size of a type in bytes.
     pub fn type_store_size(&self, ty: TypeId) -> u64 {
-        match self.types.get(ty) {
+        let mut cache = LayoutCache::default();
+        self.type_store_size_cached(ty, &mut cache)
+    }
+
+    fn type_store_size_cached(&self, ty: TypeId, cache: &mut LayoutCache) -> u64 {
+        if let Some(size) = cache.store_size.get(&ty) {
+            return *size;
+        }
+        let size = match self.types.get(ty) {
             Type::Int(bits) => (u64::from(*bits) + 7) / 8,
             Type::Float(kind) => (u64::from(kind.bits()) + 7) / 8,
             Type::Pointer(addrspace) => self.pointer_size(*addrspace),
-            Type::Array { elem, len } => self.type_alloc_size(*elem).saturating_mul(*len),
+            Type::Array { elem, len } => self
+                .type_alloc_size_cached(*elem, cache)
+                .saturating_mul(*len),
             Type::Vector { .. } => self.type_bit_width(ty).map_or(0, |bits| (bits + 7) / 8),
+            Type::Target { name, ints, .. } => match self.target_layout(name, ints) {
+                TargetLayout::Pointer(addrspace) => self.pointer_size(addrspace),
+                TargetLayout::Int(bits) => (u64::from(bits) + 7) / 8,
+                TargetLayout::Array { elem_bits, len } => {
+                    ((u64::from(elem_bits) + 7) / 8).saturating_mul(len)
+                }
+                _ => 0,
+            },
             Type::Struct { fields, packed, .. } => {
                 let mut offset = 0u64;
                 let mut align = 1u64;
@@ -1471,13 +1531,13 @@ impl Module {
                     let field_align = if *packed {
                         1
                     } else {
-                        self.abi_alignment(*field)
+                        self.alignment_for_cached(*field, false, cache)
                     };
                     align = align.max(field_align);
                     if !*packed {
                         offset = offset.div_ceil(field_align) * field_align;
                     }
-                    offset = offset.saturating_add(self.type_store_size(*field));
+                    offset = offset.saturating_add(self.type_store_size_cached(*field, cache));
                 }
                 if *packed {
                     offset
@@ -1486,9 +1546,10 @@ impl Module {
                 }
             }
             Type::X86Mmx => 8,
-            Type::Target { .. } => 8,
             _ => 0,
-        }
+        };
+        cache.store_size.insert(ty, size);
+        size
     }
 
     fn integer_alignment(&self, bits: u32, preferred: bool) -> u64 {
@@ -1537,7 +1598,15 @@ impl Module {
     }
 
     fn alignment_for(&self, ty: TypeId, preferred: bool) -> u64 {
-        match self.types.get(ty) {
+        let mut cache = LayoutCache::default();
+        self.alignment_for_cached(ty, preferred, &mut cache)
+    }
+
+    fn alignment_for_cached(&self, ty: TypeId, preferred: bool, cache: &mut LayoutCache) -> u64 {
+        if let Some(align) = cache.alignment(ty, preferred) {
+            return align;
+        }
+        let align = match self.types.get(ty) {
             Type::Int(bits) => self.integer_alignment(*bits, preferred),
             Type::Float(kind) => {
                 let key = format!("f{}", kind.bits());
@@ -1549,7 +1618,7 @@ impl Module {
                     })
             }
             Type::Pointer(addrspace) => self.pointer_alignment(*addrspace, preferred),
-            Type::Array { elem, .. } => self.alignment_for(*elem, preferred),
+            Type::Array { elem, .. } => self.alignment_for_cached(*elem, preferred, cache),
             Type::Vector { .. } => {
                 let bits = self.type_bit_width(ty).unwrap_or(0);
                 self.layout_spec(&format!("v{bits}"))
@@ -1558,22 +1627,102 @@ impl Module {
             }
             Type::Struct { fields, packed, .. } => {
                 if *packed && !preferred {
-                    return 1;
-                }
-                let layout = if *packed {
                     1
                 } else {
-                    fields
-                        .iter()
-                        .map(|field| self.abi_alignment(*field))
-                        .max()
-                        .unwrap_or(1)
-                };
-                let (abi, pref) = self.aggregate_alignment();
-                (if preferred { pref } else { abi }).max(layout)
+                    let layout = if *packed {
+                        1
+                    } else {
+                        fields
+                            .iter()
+                            .map(|field| self.alignment_for_cached(*field, false, cache))
+                            .max()
+                            .unwrap_or(1)
+                    };
+                    let (abi, pref) = self.aggregate_alignment();
+                    (if preferred { pref } else { abi }).max(layout)
+                }
             }
-            Type::Target { .. } => 8,
+            Type::Target { name, ints, .. } => match self.target_layout(name, ints) {
+                TargetLayout::Pointer(addrspace) => self.pointer_alignment(addrspace, preferred),
+                TargetLayout::Int(bits) => self.integer_alignment(bits, preferred),
+                TargetLayout::Array { elem_bits, .. } => {
+                    self.integer_alignment(elem_bits, preferred)
+                }
+                TargetLayout::Void => 1,
+                TargetLayout::Other => 8,
+            },
             _ => 1,
+        };
+        cache.set_alignment(ty, preferred, align);
+        align
+    }
+
+    fn target_layout(&self, name: &str, ints: &[u32]) -> TargetLayout {
+        if self.llvm19_compat && name.starts_with("spirv.") {
+            return TargetLayout::Pointer(0);
+        }
+        match name {
+            "spirv.Image" | "spirv.SignedImage" => TargetLayout::Pointer(0),
+            "spirv.IntegralConstant" | "spirv.Literal" => TargetLayout::Void,
+            "spirv.Type" => {
+                let size = ints.get(1).copied().unwrap_or(0);
+                let alignment = ints.get(2).copied().unwrap_or(0);
+                if size > 0 && alignment > 0 {
+                    TargetLayout::Array {
+                        elem_bits: alignment,
+                        len: u64::from(size) * 8 / u64::from(alignment),
+                    }
+                } else {
+                    TargetLayout::Int(32)
+                }
+            }
+            "spirv.Padding" | "dx.Padding" => TargetLayout::Array {
+                elem_bits: 8,
+                len: u64::from(ints.first().copied().unwrap_or(0)),
+            },
+            "amdgpu.stridemark" => TargetLayout::Void,
+            _ if name.starts_with("spirv.") => TargetLayout::Pointer(0),
+            "llvm.test.vectorelement" => TargetLayout::Int(32),
+            _ if name.starts_with("dx.") => TargetLayout::Pointer(0),
+            "wasm.funcref" | "wasm.externref" => TargetLayout::Pointer(0),
+            "aarch64.svcount" | "riscv.vector.tuple" | "amdgcn.named.barrier" => {
+                TargetLayout::Other
+            }
+            _ => TargetLayout::Void,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TargetLayout {
+    Void,
+    Pointer(u32),
+    Int(u32),
+    Array { elem_bits: u32, len: u64 },
+    Other,
+}
+
+#[derive(Default)]
+struct LayoutCache {
+    abi_alignment: FastHashMap<TypeId, u64>,
+    preferred_alignment: FastHashMap<TypeId, u64>,
+    store_size: FastHashMap<TypeId, u64>,
+}
+
+impl LayoutCache {
+    fn alignment(&self, ty: TypeId, preferred: bool) -> Option<u64> {
+        if preferred {
+            self.preferred_alignment.get(&ty).copied()
+        } else {
+            self.abi_alignment.get(&ty).copied()
+        }
+    }
+
+    fn set_alignment(&mut self, ty: TypeId, preferred: bool, align: u64) {
+        if preferred {
+            self.preferred_alignment.insert(ty, align);
+        } else {
+            self.abi_alignment.insert(ty, align);
         }
     }
 }
@@ -1627,20 +1776,6 @@ pub fn canonicalize_data_layout(layout: &str, triple: Option<&str>) -> String {
         parts.insert(index, "i128:128".to_string());
     }
     parts.join("-")
-}
-
-/// Mirrors LLVM's target-extension layout table: unsized extensions use a
-/// `void` layout, while all others have a concrete layout type.
-fn target_extension_is_sized(name: &str) -> bool {
-    match name {
-        "spirv.IntegralConstant" | "spirv.Literal" | "amdgpu.stridemark" => false,
-        _ if name.starts_with("spirv.") => true,
-        "aarch64.svcount" | "riscv.vector.tuple" => true,
-        _ if name.starts_with("dx.") => true,
-        "amdgcn.named.barrier" | "llvm.test.vectorelement" => true,
-        "wasm.funcref" | "wasm.externref" => true,
-        _ => false,
-    }
 }
 
 fn retarget_operand_type(types: &TypeTable, operand: &mut Operand, expected: TypeId) -> Result<()> {

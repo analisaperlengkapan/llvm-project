@@ -37,8 +37,22 @@ pub fn lex_count(source: &str) -> core::result::Result<usize, ParseError> {
     Ok(count)
 }
 
+/// Parser options that affect type layout rules.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ParseOptions {
+    pub llvm19_compat: bool,
+}
+
 pub fn parse_module(source: &str) -> core::result::Result<Module, ParseError> {
+    parse_module_with_options(source, ParseOptions::default())
+}
+
+pub fn parse_module_with_options(
+    source: &str,
+    options: ParseOptions,
+) -> core::result::Result<Module, ParseError> {
     let mut parser = Parser::new(Lexer::new(source));
+    parser.module.llvm19_compat = options.llvm19_compat;
     parser.ensure(2);
     parser.parse_top_level()?;
     if let Some(error) = parser.lex_error {

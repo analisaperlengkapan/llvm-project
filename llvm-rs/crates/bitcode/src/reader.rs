@@ -221,6 +221,7 @@ pub fn read_bitcode_with_options(bytes: &[u8], options: ReadOptions) -> Result<M
         next_unnamed: 0,
         llvm19_compat: options.llvm19_compat,
     };
+    reader.module.llvm19_compat = options.llvm19_compat;
     if let Some(triple) = target_triple {
         reader.module.target_triple = Some(
             String::from_utf8(triple)
