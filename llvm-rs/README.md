@@ -363,14 +363,14 @@ interning every local reference, checks primitive-type caches before hashing,
 caches the most recent function type, uniques metadata strings at parse time,
 switches the printer's maps to the FNV hashers, and writes decimal integers
 without `core::fmt`. A/B medians against the previous commit's binary
-(80 iterations, 7 runs, `taskset -c 0`) on the synthetic corpora:
+(100 iterations, 21 runs, `taskset -c 0`) on the synthetic corpora:
 
 | Corpus | Parse | Print | Parse+print | Assemble | Bitcode read |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| mixed (1.31 MB) | -6.3% | -4.2% | -2.5% | -5.3% | -1.2% |
-| strings (248 KB) | -25.4% | -8.2% | -23.5% | -14.9% | -4.4% |
-| metadata repeat (375 KB) | -31.8% | -4.0% | -30.2% | -28.9% | -6.9% |
-| duplicate nodes (318 KB) | -4.7% | -40.8% | -8.0% | -5.0% | -27.3% |
+| mixed (1.31 MB) | -5.6% | -3.7% | -4.2% | -5.0% | -3.2% |
+| strings (248 KB) | -26.3% | -8.7% | -22.7% | -15.4% | -2.4% |
+| metadata repeat (375 KB) | -33.4% | -5.9% | -29.5% | -28.8% | -6.7% |
+| duplicate nodes (318 KB) | -5.2% | -40.9% | -7.8% | -5.6% | -27.3% |
 
 Against the C++ oracle on the same inputs (llvmlite `libLLVM` 19.1.7,
 `taskset -c 0`, 80 iterations, 7 runs, medians), the Rust paths remain ahead on
