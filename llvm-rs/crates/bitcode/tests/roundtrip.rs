@@ -6,7 +6,7 @@ use llvm_rust_bitcode::{
     ReadOptions, WriteOptions, read_bitcode, read_bitcode_with_options, write_bitcode,
     write_bitcode_with_options,
 };
-use llvm_rust_ir::{parse_module, print_module};
+use llvm_rust_ir::{parse_module, print_module, verify_module};
 
 fn corpus() -> Vec<PathBuf> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus");
@@ -883,6 +883,23 @@ attributes #1 = { vscale_range(0) nounwind }
     let printed = print_module(&read);
     assert!(printed.contains("vscale_range(2,2)"), "{printed}");
     assert!(!printed.contains("vscale_range(0,0)"), "{printed}");
+    verify_module(&read).expect("merged range verifies");
+
+    let invalid = r#"
+declare void @f() #0 #1
+attributes #0 = { vscale_range(3) }
+attributes #1 = { vscale_range(0) nounwind }
+"#;
+    let mut module = parse_module(invalid).expect("parse invalid range with zero group");
+    let bytes = write_bitcode(&mut module).expect("write bitcode");
+    let read = read_bitcode(&bytes).expect("read bitcode");
+    let errors = verify_module(&read).expect_err("zero must not hide an earlier range");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.to_string().contains("minimum must be power-of-two")),
+        "{errors:?}"
+    );
 }
 
 #[test]

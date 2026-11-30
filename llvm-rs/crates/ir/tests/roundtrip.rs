@@ -861,6 +861,20 @@ attributes #1 = { vscale_range(0) nounwind }
 "#;
     let module = parse_module(source).expect("parse zero vscale group");
     verify_module(&module).expect("zero vscale is absent");
+
+    let invalid = r#"
+declare void @f() #0 #1
+attributes #0 = { vscale_range(3) }
+attributes #1 = { vscale_range(0) nounwind }
+"#;
+    let module = parse_module(invalid).expect("parse invalid range with zero group");
+    let errors = verify_module(&module).expect_err("zero must not hide an earlier range");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.to_string().contains("minimum must be power-of-two")),
+        "{errors:?}"
+    );
 }
 
 #[test]
