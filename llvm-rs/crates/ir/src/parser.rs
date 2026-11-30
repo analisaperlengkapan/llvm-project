@@ -4060,7 +4060,11 @@ impl<'a> Parser<'a> {
             return Ok(None);
         }
         self.expect_ident_is("align")?;
-        Ok(Some(self.expect_int()? as u64))
+        let align = self.expect_int()? as u64;
+        if align == 0 || !align.is_power_of_two() {
+            return Err(self.error("alignment is not a power of two"));
+        }
+        Ok(Some(align))
     }
 
     fn peek(&self) -> &Token<'a> {

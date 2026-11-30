@@ -566,6 +566,49 @@ entry:
 }
 
 #[test]
+fn rejects_non_power_of_two_atomic_sizes_and_alignments() {
+    let rmw_i24 = r#"
+define void @bad(ptr %p, i24 %v) {
+entry:
+  %a = atomicrmw xchg ptr %p, i24 %v seq_cst
+  ret void
+}
+"#;
+    let module = parse_module(rmw_i24).expect("parse i24 atomicrmw");
+    let errors = verify_module(&module).expect_err("i24 atomicrmw must fail verification");
+    assert!(errors.iter().any(|error| {
+        error
+            .message
+            .contains("atomicrmw operand size must be a power of two")
+    }));
+
+    let cmpxchg_i24 = r#"
+define {i24, i1} @bad(ptr %p, i24 %c, i24 %n) {
+entry:
+  %r = cmpxchg ptr %p, i24 %c, i24 %n seq_cst seq_cst
+  ret {i24, i1} %r
+}
+"#;
+    let module = parse_module(cmpxchg_i24).expect("parse i24 cmpxchg");
+    let errors = verify_module(&module).expect_err("i24 cmpxchg must fail verification");
+    assert!(errors.iter().any(|error| {
+        error
+            .message
+            .contains("cmpxchg operand size must be a power of two")
+    }));
+
+    let bad_align = r#"
+define i32 @bad(ptr %p, i32 %v) {
+entry:
+  %a = atomicrmw add ptr %p, i32 %v seq_cst, align 3
+  ret i32 %a
+}
+"#;
+    let error = parse_module(bad_align).expect_err("align 3 must fail");
+    assert!(error.to_string().contains("power of two"), "{error}");
+}
+
+#[test]
 fn rejects_invalid_atomic_load_store() {
     let load_release = r#"
 define i32 @bad(ptr %p) {
