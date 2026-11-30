@@ -1666,4 +1666,14 @@ entry:\n\
         text.contains("load <1 x ptr addrspace(1)>, ptr %p, align 4"),
         "{text}"
     );
+
+    let override_source = "target datalayout = \"e-f32:64-f32:32-ve\"\n\
+define <1 x float> @f(ptr %p) {\n\
+entry:\n\
+  %v = load <1 x float>, ptr %p\n\
+  ret <1 x float> %v\n\
+}\n";
+    let module = parse_module(override_source).expect("parse float override load");
+    let text = print_module(&module);
+    assert!(text.contains("load <1 x float>, ptr %p, align 4"), "{text}");
 }

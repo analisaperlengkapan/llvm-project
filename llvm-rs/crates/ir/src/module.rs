@@ -1288,6 +1288,23 @@ mod tests {
         module.data_layout = Some("e-p:64:64-p1:32:32-ve".to_string());
         assert_eq!(module.abi_alignment(ptr_vector), 4);
         assert_eq!(module.preferred_alignment(ptr_vector), 4);
+
+        module.data_layout = Some("e-f32:64-f32:32-ve".to_string());
+        assert_eq!(module.abi_alignment(float_vector), 4);
+        assert_eq!(module.preferred_alignment(float_vector), 4);
+    }
+
+    #[test]
+    fn vector_override_precedes_element_alignment() {
+        let mut module = Module::new();
+        module.data_layout = Some("e-i32:64-v128:32-ve".to_string());
+        let barrier = module.types.intern(Type::Target {
+            name: "amdgcn.named.barrier".into(),
+            types: Vec::new(),
+            ints: vec![1],
+        });
+        assert_eq!(module.abi_alignment(barrier), 4);
+        assert_eq!(module.preferred_alignment(barrier), 4);
     }
 
     #[test]
@@ -1470,6 +1487,7 @@ impl Module {
 
     fn layout_spec(&self, key: &str) -> Option<(u64, Option<u64>)> {
         let layout = self.data_layout.as_deref()?;
+        let mut spec = None;
         for part in layout.split('-') {
             let Some((name, rest)) = part.split_once(':') else {
                 continue;
@@ -1478,35 +1496,47 @@ impl Module {
                 continue;
             }
             let mut values = rest.split(':');
-            let abi = values.next()?.parse::<u64>().ok()? / 8;
+            let Some(abi) = values.next().and_then(|value| value.parse::<u64>().ok()) else {
+                continue;
+            };
             let preferred = values
                 .next()
                 .and_then(|value| value.parse::<u64>().ok())
                 .map(|value| value / 8);
-            return Some((abi, preferred));
+            spec = Some((abi / 8, preferred));
         }
-        None
+        spec
     }
 
     /// Decodes `p[addrspace]:size:abi[:preferred[:index]]` in bits.
     fn pointer_layout(&self, addrspace: u32) -> Option<(u64, u64, u64)> {
         let layout = self.data_layout.as_deref()?;
         let find = |key: &str| {
-            layout.split('-').find_map(|part| {
-                let (name, rest) = part.split_once(':')?;
+            let mut spec = None;
+            for part in layout.split('-') {
+                let Some((name, rest)) = part.split_once(':') else {
+                    continue;
+                };
                 if name != key {
-                    return None;
+                    continue;
                 }
                 let mut values = rest.split(':');
-                let size = values.next()?.parse::<u64>().ok()? / 8;
-                let abi = values.next()?.parse::<u64>().ok()? / 8;
+                let Some(size) = values.next().and_then(|value| value.parse::<u64>().ok()) else {
+                    continue;
+                };
+                let Some(abi) = values.next().and_then(|value| value.parse::<u64>().ok()) else {
+                    continue;
+                };
+                let size = size / 8;
+                let abi = abi / 8;
                 let preferred = values
                     .next()
                     .and_then(|value| value.parse::<u64>().ok())
                     .map(|value| value / 8)
                     .unwrap_or(abi);
-                Some((size.max(1), abi.max(1), preferred.max(1)))
-            })
+                spec = Some((size.max(1), abi.max(1), preferred.max(1)));
+            }
+            spec
         };
         find(&format!("p{addrspace}")).or_else(|| find("p"))
     }

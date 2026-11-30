@@ -1,4 +1,10 @@
-target datalayout = "e-p:64:64-p1:32:32-ve"
+target datalayout = "e-i32:64-p1:32:32-f32:32-ve"
+
+define <1 x i32> @integer_load(ptr %p) {
+entry:
+  %v = load <1 x i32>, ptr %p
+  ret <1 x i32> %v
+}
 
 define <1 x float> @float_load(ptr %p) {
 entry:
