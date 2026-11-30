@@ -309,11 +309,6 @@ impl<'a> Lexer<'a> {
                 b'0'..=b'9' => return Ok(Some(self.read_number(start)?)),
                 b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'.' | b'-' => {
                     let ident = Cow::Borrowed(self.read_while(is_ident_char));
-                    if matches!(ident.get(..3), Some("u0x" | "s0x" | "U0x" | "S0x"))
-                        && let Some(value) = parse_int_literal(&ident)
-                    {
-                        return Ok(Some(self.token(TokenKind::Int(value), start)));
-                    }
                     return Ok(Some(self.token(TokenKind::Ident(ident), start)));
                 }
                 _ => {

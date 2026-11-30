@@ -871,6 +871,21 @@ define i32 @f() {
 }
 
 #[test]
+fn zero_vscale_group_does_not_override_range_in_bitcode() {
+    let source = r#"
+declare void @f() #0 #1
+attributes #0 = { vscale_range(2) }
+attributes #1 = { vscale_range(0) nounwind }
+"#;
+    let mut module = parse_module(source).expect("parse zero vscale group");
+    let bytes = write_bitcode(&mut module).expect("write bitcode");
+    let read = read_bitcode(&bytes).expect("read bitcode");
+    let printed = print_module(&read);
+    assert!(printed.contains("vscale_range(2,2)"), "{printed}");
+    assert!(!printed.contains("vscale_range(0,0)"), "{printed}");
+}
+
+#[test]
 fn byte_escaped_bundle_and_syncscope_names_survive_roundtrip() {
     let source = r#"
 declare void @g()

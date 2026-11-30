@@ -200,12 +200,16 @@ fn type_attribute_code(text: &str) -> Option<u64> {
 /// Merges `incoming` into `existing` with LLVM's last-writer-wins rule for
 /// attributes of the same kind or string key.
 pub(crate) fn merge_attributes(existing: &mut Vec<Attribute>, incoming: &[Attribute]) {
+    existing.retain(|attr| !is_absent_attribute(attr));
     let mut positions: FastHashMap<AttributeKey, usize> = existing
         .iter()
         .enumerate()
         .map(|(index, attr)| (attribute_key(attr), index))
         .collect();
     for attr in incoming {
+        if is_absent_attribute(attr) {
+            continue;
+        }
         let key = attribute_key(attr);
         if let Some(&position) = positions.get(&key) {
             existing[position] = attr.clone();
@@ -216,12 +220,23 @@ pub(crate) fn merge_attributes(existing: &mut Vec<Attribute>, incoming: &[Attrib
     }
 }
 
+fn is_absent_attribute(attr: &Attribute) -> bool {
+    let text = attr.0.trim();
+    if let Some((0, max)) = parse_u32_pair(text, "vscale_range") {
+        return max.unwrap_or(0) == 0;
+    }
+    false
+}
+
 /// Collapses duplicate attributes in one decoded group, keeping the last value
 /// for each kind or string key.
 pub(crate) fn deduplicate_attributes(attrs: &mut Vec<Attribute>) {
     let mut positions: FastHashMap<AttributeKey, usize> = FastHashMap::default();
     let mut write = 0;
     for read in 0..attrs.len() {
+        if is_absent_attribute(&attrs[read]) {
+            continue;
+        }
         let key = attribute_key(&attrs[read]);
         if let Some(&position) = positions.get(&key) {
             attrs[position] = attrs[read].clone();
@@ -1162,6 +1177,28 @@ mod tests {
         let mut existing = attrs(&["align 8"]);
         merge_attributes(&mut existing, &attrs(&["align 16", "align 32"]));
         assert_eq!(existing, attrs(&["align 32"]));
+    }
+
+    #[test]
+    fn merge_drops_zero_vscale_range() {
+        let mut existing = attrs(&["vscale_range(2,2)", "nounwind"]);
+        merge_attributes(&mut existing, &attrs(&["vscale_range(0,0)"]));
+        assert_eq!(existing, attrs(&["vscale_range(2,2)", "nounwind"]));
+
+        let mut empty = attrs(&[]);
+        merge_attributes(&mut empty, &attrs(&["vscale_range(0)"]));
+        assert!(empty.is_empty());
+
+        let mut stale = attrs(&["vscale_range(0,0)", "nounwind"]);
+        merge_attributes(&mut stale, &[]);
+        assert_eq!(stale, attrs(&["nounwind"]));
+    }
+
+    #[test]
+    fn deduplicate_drops_zero_vscale_range() {
+        let mut values = attrs(&["vscale_range(0,0)", "vscale_range(2,2)", "vscale_range(0)"]);
+        deduplicate_attributes(&mut values);
+        assert_eq!(values, attrs(&["vscale_range(2,2)"]));
     }
 
     #[test]

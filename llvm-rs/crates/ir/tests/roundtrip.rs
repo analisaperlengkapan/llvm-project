@@ -814,6 +814,56 @@ entry:
 }
 
 #[test]
+fn hex_like_block_labels_remain_identifiers() {
+    let source = r#"
+define i32 @f() {
+entry:
+  br label %u0xA
+u0xA:
+  ret i32 0
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("br label %u0xA"), "{printed}");
+    assert!(printed.contains("u0xA:"), "{printed}");
+}
+
+#[test]
+fn later_attribute_group_wins_before_verification() {
+    let valid = r#"
+declare ptr @f(i64) #0 #1
+attributes #0 = { allocsize(1) }
+attributes #1 = { allocsize(0) }
+"#;
+    roundtrip(valid);
+
+    let invalid = r#"
+declare ptr @f(i64) #0 #1
+attributes #0 = { allocsize(0) }
+attributes #1 = { allocsize(1) }
+"#;
+    let module = parse_module(invalid).expect("parse overriding groups");
+    let errors = verify_module(&module).expect_err("winning allocsize must be verified");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.to_string().contains("out of bounds")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn zero_vscale_group_does_not_replace_a_range() {
+    let source = r#"
+declare void @f() #0 #1
+attributes #0 = { vscale_range(2) }
+attributes #1 = { vscale_range(0) nounwind }
+"#;
+    let module = parse_module(source).expect("parse zero vscale group");
+    verify_module(&module).expect("zero vscale is absent");
+}
+
+#[test]
 fn varargs_and_attribute_groups() {
     let source = r#"
 declare i32 @printf(ptr, ...)

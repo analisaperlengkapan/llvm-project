@@ -124,10 +124,13 @@ The M1 spike is implemented and differential-tested against LLVM 19.1.7.
   LLVM 19's packed 32-bit pair form; arguments that do not fit in 32 bits are
   rejected instead of truncated. Single-argument `allocsize` uses LLVM's
   all-ones count sentinel and prints without the omitted index, while a
-  single `vscale_range` bound expands to an exact range. Wrapped attributes,
-  `u0x` integer arguments, function and call-site allocsize parameter bounds,
-  duplicate allocsize indices, and invalid vscale bounds are rejected or
-  normalized like LLVM.
+  single `vscale_range` bound expands to an exact range. Hexadecimal integer
+  arguments are accepted inside attributes only, so identifiers such as
+  `u0xA` remain valid block labels. Wrapped attributes, function and call-site
+  allocsize parameter bounds, duplicate allocsize indices, and invalid vscale
+  bounds are rejected or normalized like LLVM. Attribute groups are merged
+  with inline-first, last-group-wins precedence before verification, and a
+  zero `vscale_range` is treated as absent.
 - `constants`: `getelementptr` and cast constant expressions, including
   `inbounds` GEPs, pointer-to-integer and integer-to-pointer casts, nested
   expressions, and forward global references. The bitcode reader and writer
@@ -312,12 +315,12 @@ records did not regress the existing path.
 
 The `allocsize`/`vscale_range` slice adds a 180,959-byte corpus with 1000
 three-parameter functions and one attributed call each. Rust measured 10.2 ms
-assembly (10.0-10.7 ms) and 6.3 ms disassembly (6.2-7.0 ms) against 25.3 ms
-(24.7-26.6 ms) and 22.0 ms (21.5-23.7 ms) for C++, with peak RSS 15.1 MiB
-versus 53.8 MiB and 53.1 MiB (11 runs, 3 warmups). That is about 2.5x and 3.5x
-faster with 3.5x lower peak RSS. The mixed corpus measured 72.1/32.2 ms
-assembly (C++ 70.9-86.8 ms, Rust 31.8-38.4 ms) and 59.2/24.7 ms disassembly
-(C++ 58.7-60.8 ms, Rust 24.1-26.0 ms) on the same machine, so the new
+assembly (10.1-10.5 ms) and 6.4 ms disassembly (6.3-6.5 ms) against 25.5 ms
+(24.9-27.5 ms) and 22.3 ms (21.8-23.7 ms) for C++, with peak RSS 15.1 MiB
+versus 53.9 MiB and 52.9 MiB (11 runs, 3 warmups). That is about 2.5x and 3.5x
+faster with 3.5x lower peak RSS. The mixed corpus measured 72.7/31.5 ms
+assembly (C++ 72.0-75.2 ms, Rust 31.3-33.8 ms) and 60.5/24.2 ms disassembly
+(C++ 59.4-70.1 ms, Rust 23.9-26.2 ms) on the same machine, so the new
 attribute path did not regress the existing corpus.
 
 The Windows-funclet slice adds a 543,977-byte corpus with 1000 functions that
