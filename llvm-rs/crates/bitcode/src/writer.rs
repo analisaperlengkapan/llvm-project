@@ -238,15 +238,14 @@ fn intern_shared(
 fn intern_section(
     sections: &mut Vec<Rc<str>>,
     section_ids: &mut FastHashMap<Rc<str>, u32>,
-    section: &str,
+    section: Rc<str>,
 ) -> u32 {
-    if let Some(id) = section_ids.get(section) {
+    if let Some(id) = section_ids.get(&*section) {
         return *id;
     }
     let id = sections.len() as u32 + 1;
-    let stored: Rc<str> = Rc::from(section);
-    sections.push(Rc::clone(&stored));
-    section_ids.insert(stored, id);
+    section_ids.insert(Rc::clone(&section), id);
+    sections.push(section);
     id
 }
 
@@ -455,13 +454,13 @@ impl<'a> Writer<'a> {
         for &id in &global_ids {
             let global = &module.globals[id];
             if let Some(section) = &global.section {
-                intern_section(&mut sections, &mut section_ids, section);
+                intern_section(&mut sections, &mut section_ids, Rc::clone(section));
             }
         }
         for &id in &function_ids {
             let function = &module.functions[id];
             if let Some(section) = &function.section {
-                intern_section(&mut sections, &mut section_ids, section);
+                intern_section(&mut sections, &mut section_ids, Rc::clone(section));
             }
         }
         let mut sync_scope_names = vec!["singlethread".to_string(), String::new()];
@@ -1203,14 +1202,14 @@ impl<'a> Writer<'a> {
         let section = match &function.section {
             Some(section) => self
                 .section_ids
-                .get(section.as_str())
+                .get(section.as_ref())
                 .copied()
                 .ok_or_else(|| Error::bitcode("function section was not interned"))?
                 as u64,
             None => 0,
         };
         let gc = gc_id;
-        let operands = vec![
+        let operands = [
             name_offset,
             name_len,
             type_id,

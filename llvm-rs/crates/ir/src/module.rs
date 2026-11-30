@@ -50,7 +50,7 @@ pub struct Global {
     pub externally_initialized: bool,
     pub addrspace: u32,
     pub align: Option<u64>,
-    pub section: Option<String>,
+    pub section: Option<Rc<str>>,
     pub comdat: Option<Symbol>,
 }
 

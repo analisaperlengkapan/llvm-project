@@ -257,7 +257,7 @@ pub fn read_bitcode_with_options(bytes: &[u8], options: ReadOptions) -> Result<M
 struct Reader {
     module: Module,
     strtab: Vec<u8>,
-    sections: Vec<String>,
+    sections: Vec<Rc<str>>,
     gc_names: Vec<String>,
     types: Vec<TypeId>,
     values: Vec<ValueRef>,
@@ -337,7 +337,7 @@ impl Reader {
                 MODULE_SECTIONNAME => {
                     let name = bytes_to_utf8(&record.operands)
                         .ok_or_else(|| Error::bitcode("section name is not valid UTF-8"))?;
-                    self.sections.push(name);
+                    self.sections.push(Rc::from(name));
                 }
                 MODULE_GCNAME => {
                     let name = bytes_to_utf8(&record.operands)
@@ -1690,7 +1690,7 @@ impl Reader {
             .map_err(|_| Error::bitcode("bitcode name is not valid UTF-8"))
     }
 
-    fn section_at(&self, index: u64) -> Option<String> {
+    fn section_at(&self, index: u64) -> Option<Rc<str>> {
         if index == 0 {
             return None;
         }

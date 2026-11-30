@@ -439,6 +439,13 @@ already collapsed to one redirected node, so its read and write paths are
 unchanged and the positive deltas are sub-0.1 ms layout noise. Printed text and
 written bitcode remain byte-identical to the previous binary on all corpora.
 
+A follow-up stores global and function section names as shared `Rc<str>`
+instead of `String`, so the parser, reader, and writer share one allocation
+instead of copying each name, and emits function records from a fixed array
+instead of a per-record `Vec`. On the strings corpus this cuts bitcode write
+another 2.4% and assembly 0.5%; the mixed and metadata-repeat paths stay within
++-0.3%. All outputs remain byte-identical.
+
 Against the C++ oracle on the same inputs, the Rust paths remain ahead on
 every measured mode. Rust values are 200-iteration, 21-run medians; C++ values
 are the earlier 80-iteration, 7-run oracle sweep (llvmlite `libLLVM` 19.1.7,
@@ -450,7 +457,7 @@ are the earlier 80-iteration, 7-run oracle sweep (llvmlite `libLLVM` 19.1.7,
 | mixed | assemble | 19.40 ms | 60.12 ms | 3.10x |
 | mixed | read bitcode+print | 12.13 ms | 51.40 ms | 4.24x |
 | strings | parse+print | 5.32 ms | 13.92 ms | 2.62x |
-| strings | assemble | 6.60 ms | 15.22 ms | 2.31x |
+| strings | assemble | 6.50 ms | 15.22 ms | 2.34x |
 | strings | read bitcode+print | 5.06 ms | 13.08 ms | 2.59x |
 | metadata repeat | parse+print | 5.73 ms | 21.71 ms | 3.79x |
 | metadata repeat | assemble | 6.61 ms | 20.55 ms | 3.11x |

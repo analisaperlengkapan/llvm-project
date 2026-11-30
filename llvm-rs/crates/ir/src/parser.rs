@@ -1710,7 +1710,7 @@ impl<'a> Parser<'a> {
                     }
                     "section" => {
                         self.advance();
-                        section = Some(self.expect_string()?);
+                        section = Some(self.expect_rc_string()?);
                     }
                     "comdat" => {
                         if kind.is_alias() {
@@ -2040,7 +2040,7 @@ impl<'a> Parser<'a> {
                             }
                             "section" => {
                                 self.advance();
-                                function.section = Some(self.expect_string()?);
+                                function.section = Some(self.expect_rc_string()?);
                             }
                             "gc" => {
                                 self.advance();
@@ -4900,6 +4900,30 @@ impl<'a> Parser<'a> {
                     .map_err(|_| self.error("string literal is not valid UTF-8"))
             }
             other => Err(self.error(format!("expected a string, found {other:?}"))),
+        }
+    }
+
+    fn expect_rc_string(&mut self) -> Result<Rc<str>> {
+        let token = self.take();
+        let TokenKind::Str(bytes) = token.kind else {
+            return Err(Error::parse_at(
+                format!("expected a string, found {:?}", token.kind),
+                token.span,
+            ));
+        };
+        match bytes {
+            Cow::Borrowed(bytes) => {
+                let text = core::str::from_utf8(bytes).map_err(|_| {
+                    Error::parse_at("string literal is not valid UTF-8", token.span)
+                })?;
+                Ok(Rc::from(text))
+            }
+            Cow::Owned(bytes) => {
+                let text = String::from_utf8(bytes).map_err(|_| {
+                    Error::parse_at("string literal is not valid UTF-8", token.span)
+                })?;
+                Ok(Rc::from(text))
+            }
         }
     }
 

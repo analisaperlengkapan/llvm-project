@@ -1,5 +1,6 @@
 //! Functions, parameters, basic blocks, and local value slots.
 
+use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
 use llvm_rust_support::{Arena, FastHashMap, Idx, Symbol};
@@ -55,7 +56,7 @@ pub struct Function {
     pub local_unnamed_addr: bool,
     pub align: Option<u64>,
     pub comdat: Option<Symbol>,
-    pub section: Option<String>,
+    pub section: Option<Rc<str>>,
     pub gc: Option<String>,
     pub calling_conv: u32,
     pub addrspace: u32,
