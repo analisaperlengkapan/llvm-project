@@ -237,10 +237,12 @@ functions with two identical metadata call arguments each.
 
 ## M1 results
 
-Differential harness: all 57 generic corpus inputs in `tests/corpus/` (56 text
+Differential harness: all 58 generic corpus inputs in `tests/corpus/` (57 text
 modules plus the checked-in bitcode fixture) match the selected C++ oracle in
 both directions after normalizing `source_filename`, `ModuleID`, and
-target-memory spelling. The
+target-memory spelling. The latest run against LLVM 19.1.7 (60 PASS, 0 FAIL,
+v2 SKIP) covers the metadata writer and reader paths in `metadata`,
+`metadata_call`, `metadata_edge`, and `duplicate_attrs`. The
 `tests/corpus/aarch64_memory.ll` fixture is checked separately against
 LLVM 19 with `--llvm19`, covering legacy AArch64 memory with differing
 default and inaccessible access. A separate
