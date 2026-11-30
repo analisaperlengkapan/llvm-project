@@ -77,10 +77,12 @@ fn run() -> Result<()> {
 
     let start = Instant::now();
     let mut bytes = 0usize;
+    let mut tokens = 0usize;
     for _ in 0..iterations {
         match mode {
             Mode::LexOnly => {
-                bytes = lex_count(black_box(&source))?;
+                tokens = lex_count(black_box(&source))?;
+                bytes = 0;
             }
             Mode::ParseOnly => {
                 let module = parse_module(black_box(&source))?;
@@ -143,12 +145,22 @@ fn run() -> Result<()> {
         }
     }
     let elapsed = start.elapsed();
-    println!(
-        "iterations={} total_ms={:.3} per_iter_us={:.3} output_bytes={}",
-        iterations,
-        elapsed.as_secs_f64() * 1000.0,
-        elapsed.as_secs_f64() * 1_000_000.0 / iterations as f64,
-        bytes
-    );
+    if mode == Mode::LexOnly {
+        println!(
+            "iterations={} total_ms={:.3} per_iter_us={:.3} output_tokens={}",
+            iterations,
+            elapsed.as_secs_f64() * 1000.0,
+            elapsed.as_secs_f64() * 1_000_000.0 / iterations as f64,
+            black_box(tokens)
+        );
+    } else {
+        println!(
+            "iterations={} total_ms={:.3} per_iter_us={:.3} output_bytes={}",
+            iterations,
+            elapsed.as_secs_f64() * 1000.0,
+            elapsed.as_secs_f64() * 1_000_000.0 / iterations as f64,
+            bytes
+        );
+    }
     Ok(())
 }

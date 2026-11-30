@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use llvm_rust_support::{Error, FastHashMap, Result, Span, Symbol};
+use llvm_rust_support::{Error, FastHashMap, FastHashSet, Result, Span, Symbol};
 
 use crate::constant::{ConstExpr, ConstId, ConstKind, Constant};
 use crate::function::{BlockId, Function, LocalId, empty_attributes, into_attributes};
@@ -436,7 +436,8 @@ impl<'a> Lexer<'a> {
             ));
         }
         self.pos = content_start;
-        let mut out = Vec::with_capacity(bytes.len() - content_start);
+        let mut out = bytes[content_start..cursor].to_vec();
+        self.pos = cursor;
         loop {
             if self.pos >= bytes.len() {
                 return Err(Error::parse_at(
@@ -962,6 +963,7 @@ struct Parser<'a> {
     metadata_operand_scratch: Vec<MetadataOperand>,
     metadata_line_cache: FastHashMap<&'a str, MetadataId>,
     metadata_redirects: FastHashMap<MetadataId, MetadataId>,
+    metadata_resolved: FastHashSet<MetadataId>,
     function_shape: Option<(usize, usize, usize, usize)>,
 }
 
@@ -982,6 +984,7 @@ impl<'a> Parser<'a> {
             metadata_operand_scratch: Vec::new(),
             metadata_line_cache: FastHashMap::default(),
             metadata_redirects: FastHashMap::default(),
+            metadata_resolved: FastHashSet::default(),
             function_shape: None,
         }
     }
@@ -1107,8 +1110,17 @@ impl<'a> Parser<'a> {
                 return self.expect_eol();
             }
             self.parse_metadata_definition(number, token.span)?;
-            if let Some((suffix, _)) = line
+            if let Some((suffix, line_end)) = line
+                && self.metadata_line_ends_at(line_end)
                 && let Some(id) = self.metadata_slots.get(number)
+                && self.metadata_resolved.contains(&id)
+                && matches!(
+                    self.module.metadata(id),
+                    Metadata::Node {
+                        distinct: false,
+                        ..
+                    }
+                )
             {
                 self.metadata_line_cache.insert(suffix, id);
             }
@@ -1133,16 +1145,24 @@ impl<'a> Parser<'a> {
         let source = self.lexer.source;
         let line_end = start + source[start..].find('\n')?;
         let suffix = &source[start..line_end];
-        if !suffix.trim_start().starts_with('=') {
+        let body = suffix.trim_start().strip_prefix('=')?.trim_start();
+        if body.is_empty() {
             return None;
         }
-        if suffix.split_whitespace().any(|word| word == "distinct") {
+        if suffix
+            .split(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '$' | '-')))
+            .any(|word| word == "distinct")
+        {
             return None;
         }
         let mut depth = 0i32;
         let mut in_string = false;
         let mut escaped = false;
+        let mut in_comment = false;
         for byte in suffix.bytes() {
+            if in_comment {
+                continue;
+            }
             if in_string {
                 if escaped {
                     escaped = false;
@@ -1154,6 +1174,7 @@ impl<'a> Parser<'a> {
                 continue;
             }
             match byte {
+                b';' => in_comment = true,
                 b'"' => in_string = true,
                 b'{' => depth += 1,
                 b'}' => {
@@ -1169,6 +1190,10 @@ impl<'a> Parser<'a> {
             return None;
         }
         Some((suffix, line_end))
+    }
+
+    fn metadata_line_ends_at(&self, line_end: usize) -> bool {
+        matches!(self.peek_kind(), TokenKind::Eol) && self.peek().span.start == line_end as u32
     }
 
     fn reset_to_line_end(&mut self, line_end: usize) {
@@ -1249,8 +1274,11 @@ impl<'a> Parser<'a> {
                 self.metadata_operand_scratch = operands;
                 return Err(error);
             }
-            if let Some(&existing) = self.metadata_node_cache.get(operands.as_slice()) {
-                if existing != id {
+            let resolved = self.metadata_operands_resolved(&operands);
+            if resolved {
+                if let Some(&existing) = self.metadata_node_cache.get(operands.as_slice())
+                    && existing != id
+                {
                     self.metadata_redirects.insert(id, existing);
                     self.metadata_slots.set(number, existing);
                     *self.module.metadata.get_mut(id) = Metadata::Node {
@@ -1261,24 +1289,45 @@ impl<'a> Parser<'a> {
                     self.metadata_operand_scratch = operands;
                     return Ok(());
                 }
+                self.metadata_node_cache.insert(operands.clone(), id);
             }
-            self.metadata_node_cache.insert(operands.clone(), id);
             *self.module.metadata.get_mut(id) = Metadata::Node {
                 distinct: false,
                 operands,
             };
             self.module.metadata_nodes.push(id);
+            if resolved {
+                self.metadata_resolved.insert(id);
+            }
             return Ok(());
         }
         let metadata = if self.eat_ident("distinct") {
             self.skip_eol();
-            self.parse_metadata_node(true)?
+            let (metadata, resolved) = self.parse_metadata_node_with_resolution(true)?;
+            if resolved {
+                self.metadata_resolved.insert(id);
+            }
+            metadata
         } else if matches!(self.peek_kind(), TokenKind::MetaStr(_)) {
             let token = self.take();
             let TokenKind::MetaStr(bytes) = token.kind else {
                 unreachable!("metadata string token changed");
             };
-            Metadata::String(Rc::from(bytes.into_owned()))
+            let existing = self
+                .module
+                .define_metadata_string(id, Rc::from(bytes.into_owned()));
+            if existing != id {
+                self.metadata_redirects.insert(id, existing);
+                self.metadata_slots.set(number, existing);
+                *self.module.metadata.get_mut(id) = Metadata::Node {
+                    distinct: false,
+                    operands: Vec::new(),
+                };
+            } else {
+                self.metadata_resolved.insert(id);
+                self.module.metadata_nodes.push(id);
+            }
+            return Ok(());
         } else {
             return Err(self.error("expected a metadata node or string"));
         };
@@ -1327,10 +1376,20 @@ impl<'a> Parser<'a> {
         Ok(nodes)
     }
 
-    fn parse_metadata_node(&mut self, distinct: bool) -> Result<Metadata> {
+    fn parse_metadata_node_with_resolution(&mut self, distinct: bool) -> Result<(Metadata, bool)> {
         let mut operands = Vec::new();
         self.parse_metadata_node_operands(&mut operands)?;
-        Ok(Metadata::Node { distinct, operands })
+        let resolved = self.metadata_operands_resolved(&operands);
+        Ok((Metadata::Node { distinct, operands }, resolved))
+    }
+
+    fn metadata_operands_resolved(&self, operands: &[MetadataOperand]) -> bool {
+        operands.iter().all(|operand| match operand {
+            MetadataOperand::Null => true,
+            MetadataOperand::Inline(id) | MetadataOperand::Node(id) => {
+                self.metadata_resolved.contains(id)
+            }
+        })
     }
 
     fn parse_metadata_node_operands(&mut self, operands: &mut Vec<MetadataOperand>) -> Result<()> {
@@ -1370,6 +1429,7 @@ impl<'a> Parser<'a> {
                 Some(id) => id,
                 None => self.module.add_metadata_string(bytes.into_owned()),
             };
+            self.metadata_resolved.insert(id);
             return Ok(MetadataOperand::Inline(id));
         }
         if matches!(self.peek_kind(), TokenKind::Meta(_)) {
@@ -1391,8 +1451,11 @@ impl<'a> Parser<'a> {
             return Ok(MetadataOperand::Node(self.metadata_ref(number)?));
         }
         if self.at_punct('!') {
-            let node = self.parse_metadata_node(false)?;
+            let (node, resolved) = self.parse_metadata_node_with_resolution(false)?;
             let id = self.module.add_metadata(node);
+            if resolved {
+                self.metadata_resolved.insert(id);
+            }
             return Ok(MetadataOperand::Inline(id));
         }
         let ty = self.parse_type()?;
@@ -1403,6 +1466,7 @@ impl<'a> Parser<'a> {
         }
         let value = self.parse_constant(ty)?;
         let id = self.module.add_metadata(Metadata::Value { ty, value });
+        self.metadata_resolved.insert(id);
         Ok(MetadataOperand::Inline(id))
     }
 
@@ -1951,6 +2015,7 @@ impl<'a> Parser<'a> {
                 function.blocks.len(),
                 function.insts.len(),
             ));
+            function.shrink_to_fit();
         }
         self.module.define_function(id, function);
         if unnamed {
@@ -4504,6 +4569,9 @@ impl<'a> Parser<'a> {
                 }
                 self.skip_eol();
             }
+        }
+        while arg_attrs.len() < args.len() {
+            arg_attrs.push(empty_attributes());
         }
         self.skip_eol();
         self.expect_punct(')')?;

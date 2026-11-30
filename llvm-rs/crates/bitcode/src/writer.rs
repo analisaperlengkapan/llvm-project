@@ -6,7 +6,7 @@ use llvm_rust_ir::{
     InstKind, IntFlags, Linkage, Metadata, MetadataId, MetadataOperand, Module, Operand,
     OperandKind, TailKind, Type, TypeId, Visibility,
 };
-use llvm_rust_support::{Error, FastHashMap, Result, Symbol};
+use llvm_rust_support::{Error, FastHashMap, FastHashSet, Result, Symbol};
 use std::rc::Rc;
 
 use crate::attrs::{
@@ -212,14 +212,6 @@ fn ensure_token_none(module: &mut Module) {
     }
 }
 
-fn intern_string(
-    strtab: &mut Vec<u8>,
-    str_offsets: &mut FastHashMap<Rc<str>, u32>,
-    text: &str,
-) -> u32 {
-    intern_shared(strtab, str_offsets, Rc::from(text))
-}
-
 fn intern_shared(
     strtab: &mut Vec<u8>,
     str_offsets: &mut FastHashMap<Rc<str>, u32>,
@@ -265,8 +257,21 @@ fn enumerate_metadata_ids(module: &Module) -> Vec<u64> {
         return Vec::new();
     }
     let mut ids = vec![0u64; module.metadata.len()];
-    let mut live: Vec<_> = module.live_metadata().into_iter().collect();
-    live.sort_unstable_by_key(|id| id.index());
+    let live_set = module.live_metadata();
+    let mut seen = FastHashSet::default();
+    let mut live = Vec::with_capacity(live_set.len());
+    for id in module.ordered_metadata() {
+        if live_set.contains(&id) && seen.insert(id) {
+            live.push(id);
+        }
+    }
+    let mut remaining: Vec<_> = live_set.into_iter().collect();
+    remaining.sort_unstable_by_key(|id| id.index());
+    for id in remaining {
+        if seen.insert(id) {
+            live.push(id);
+        }
+    }
     let mut next = 0u64;
     for category in 0..4 {
         for id in &live {
@@ -542,10 +547,6 @@ impl<'a> Writer<'a> {
         }
     }
 
-    fn add_string(&mut self, text: &str) -> u32 {
-        intern_string(&mut self.strtab, &mut self.str_offsets, text)
-    }
-
     fn interned_name(&self, symbol: Symbol, unnamed: bool) -> Result<(u64, u64)> {
         if unnamed {
             return Ok((0, 0));
@@ -583,7 +584,7 @@ impl<'a> Writer<'a> {
         }
         self.write_sections();
         self.write_gc_names();
-        self.write_comdats();
+        self.write_comdats()?;
         self.write_globals()?;
         self.write_functions()?;
         self.write_aliases()?;
@@ -642,20 +643,25 @@ impl<'a> Writer<'a> {
             .unwrap_or(0)
     }
 
-    fn write_comdats(&mut self) {
+    fn write_comdats(&mut self) -> Result<()> {
         let used = self.module.used_comdats();
         for id in used {
             let Some(comdat) = self.module.comdat_at(id) else {
                 continue;
             };
-            let name = self.module.name(comdat.name).to_string();
+            let name = self.module.name(comdat.name);
+            let offset = self
+                .str_offsets
+                .get(name)
+                .copied()
+                .ok_or_else(|| Error::bitcode("comdat name was not interned"))?
+                as u64;
+            let length = name.len() as u64;
             let selection = comdat.selection;
-            let offset = self.add_string(&name) as u64;
-            self.stream.emit_record(
-                MODULE_COMDAT,
-                &[offset, name.len() as u64, selection.bitcode_code()],
-            );
+            self.stream
+                .emit_record(MODULE_COMDAT, &[offset, length, selection.bitcode_code()]);
         }
+        Ok(())
     }
 
     fn comdat_bitcode_id(&self, comdat: Option<Symbol>) -> u64 {
@@ -1246,13 +1252,14 @@ impl<'a> Writer<'a> {
         if self.module.metadata.is_empty() && self.module.named_metadata.is_empty() {
             return Ok(());
         }
-        let entries: Vec<(MetadataId, Metadata)> = self
+        let mut entries: Vec<(MetadataId, Metadata)> = self
             .module
             .metadata
             .iter()
             .filter(|(id, _)| self.metadata_ids[id.index()] != 0)
             .map(|(id, metadata)| (id, metadata.clone()))
             .collect();
+        entries.sort_unstable_by_key(|(id, _)| self.metadata_ids[id.index()]);
         let mut strings = Vec::new();
         let mut values = Vec::new();
         let mut distinct = Vec::new();

@@ -139,9 +139,15 @@ The M1 spike is implemented and differential-tested against LLVM 19.1.7.
   including non-UTF-8 and NUL, and multiline tuples are accepted. Trailing
   commas are rejected, unrooted definitions keep record order, inline tuples
   are numbered, and quoted metadata call arguments are preserved through text
-  and bitcode. Call operands use LLVM's zero-based metadata value IDs, while
-  metadata block references stay one-based. Named struct definitions referenced
-  only by metadata are printed. The reader accepts LLVM 19 bulk
+  and bitcode. Call operands and named-metadata root lists use LLVM's
+  zero-based metadata value IDs, while numbered node references inside
+  metadata records are one-based. Function metadata IDs are reset to the
+  module prefix for each function body, so two functions cannot share a
+  local metadata slot. Numbered strings, equivalent inline and numbered
+  children, one-operand self-references, cyclic tuples, and identical
+  aggregate metadata values are canonicalized without collapsing distinct
+  identities. Named struct definitions referenced only by metadata are
+  printed. The reader accepts LLVM 19 bulk
   `METADATA_STRINGS`, `METADATA_VALUE`,
   `METADATA_NODE`, `METADATA_DISTINCT_NODE`, `METADATA_NAME`, and
   `METADATA_NAMED_NODE` records, resolves forward node references, rejects
@@ -415,6 +421,13 @@ improve or stay neutral. The duplicate-node corpus drops because its 10,000
 definitions repeat one line, so the run scan replaces 10,000 tokenize-and-parse
 cycles with one raw-line pass. Printed text and written bitcode for that corpus
 are byte-identical to the previous binary.
+
+The A/B tables in this section are median-only optimization screens. They are
+not gate measurements: the M1 results below use 11 timed runs after 3 warmups
+and report min/max plus peak RSS. The raw-line metadata cache is exercised with
+the `--metadata` corpus, whose definitions are mostly unique and therefore
+produce cache misses without hiding a memory regression; run
+`python3 tests/bench.py --metadata --runs 11 --warmup 3` for that check.
 
 A fourth pass removes per-token branching and repeated writer scans. The lexer
 constructs name tokens with their flags directly instead of testing the token

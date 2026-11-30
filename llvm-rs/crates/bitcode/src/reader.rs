@@ -1710,6 +1710,7 @@ impl Reader {
             .get(self.body_index())
             .ok_or_else(|| Error::bitcode("function body without a declaration"))?;
         self.next_body += 1;
+        let metadata_base = self.next_metadata_id;
         let base = self.values.len() as u32;
         let param_count = self.module.functions[id].params.len() as u32;
         let mut value_limit = base
@@ -1791,7 +1792,19 @@ impl Reader {
         if saw_declare_blocks {
             self.assign_unnamed_slots(state.id)?;
         }
+        self.reset_function_metadata(metadata_base);
         Ok(())
+    }
+
+    fn reset_function_metadata(&mut self, metadata_base: u64) {
+        // Function metadata IDs are private to this body. Keep the module
+        // prefix, but discard the local suffix before the next function.
+        self.next_metadata_id = metadata_base;
+        if let Ok(len) = usize::try_from(metadata_base)
+            && self.metadata_ids.len() > len
+        {
+            self.metadata_ids.truncate(len);
+        }
     }
 
     fn assign_unnamed_slots(&mut self, id: FuncId) -> Result<()> {
@@ -4072,6 +4085,22 @@ mod tests {
             .expect("decode second metadata argument");
         assert!(matches!(operand.kind, OperandKind::Metadata(id) if id == second));
         assert_eq!(next, 1);
+    }
+
+    #[test]
+    fn function_metadata_ids_restart_after_each_body() {
+        let mut reader = test_reader(Vec::new());
+        let first = reader
+            .push_metadata(Metadata::String(Rc::from(b"type_a".as_slice())))
+            .expect("first function metadata");
+        assert_eq!(reader.metadata_slot(1).expect("first slot"), first);
+        reader.reset_function_metadata(0);
+        assert!(reader.metadata_ids.is_empty());
+        let second = reader
+            .push_metadata(Metadata::String(Rc::from(b"type_b".as_slice())))
+            .expect("second function metadata");
+        assert_ne!(first, second);
+        assert_eq!(reader.metadata_slot(1).expect("second slot"), second);
     }
 }
 

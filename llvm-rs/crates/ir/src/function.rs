@@ -111,6 +111,19 @@ impl Function {
         function
     }
 
+    /// Releases speculative capacity after the body has been parsed.
+    pub fn shrink_to_fit(&mut self) {
+        self.params.shrink_to_fit();
+        self.locals.shrink_to_fit();
+        self.blocks.shrink_to_fit();
+        self.insts.shrink_to_fit();
+        self.block_order.shrink_to_fit();
+        self.block_names.shrink_to_fit();
+        for block in self.blocks.values_mut() {
+            block.insts.shrink_to_fit();
+        }
+    }
+
     /// Creates an empty function.
     pub fn new(name: Symbol, ty: TypeId) -> Self {
         Self {

@@ -136,6 +136,16 @@ impl<T> Arena<T> {
         self.items.reserve(additional);
     }
 
+    /// Returns the allocated slot capacity.
+    pub fn capacity(&self) -> usize {
+        self.items.capacity()
+    }
+
+    /// Releases unused slot capacity.
+    pub fn shrink_to_fit(&mut self) {
+        self.items.shrink_to_fit();
+    }
+
     /// Iterates over handles and values in insertion order.
     pub fn iter(&self) -> impl Iterator<Item = (Idx<T>, &T)> {
         self.items

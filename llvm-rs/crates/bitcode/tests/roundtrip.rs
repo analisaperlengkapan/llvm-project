@@ -1128,3 +1128,83 @@ entry:
         "{printed}"
     );
 }
+
+#[test]
+fn unrooted_metadata_order_survives_bitcode() {
+    let source = r#"
+!0 = !{!1, !2, !3}
+!1 = !{!4}
+!2 = !{i32 7}
+!3 = !{i32 8}
+!4 = !{i32 7}
+"#;
+    let mut module = parse_module(source).expect("parse unrooted metadata");
+    let before = print_module(&module);
+    let bytes = write_bitcode(&mut module).expect("write unrooted metadata");
+    let read = read_bitcode(&bytes).expect("read unrooted metadata");
+    let after = print_module(&read);
+    assert_eq!(before, after, "bitcode roundtrip reordered metadata");
+}
+
+#[test]
+fn invoke_only_metadata_is_emitted() {
+    let source = r#"
+declare void @g(metadata)
+declare i32 @__gxx_personality_v0(...)
+
+define void @f() personality ptr @__gxx_personality_v0 {
+entry:
+  invoke void @g(metadata !"tag") to label %normal unwind label %lpad
+normal:
+  ret void
+lpad:
+  %lp = landingpad { ptr, i32 } cleanup
+  resume { ptr, i32 } %lp
+}
+"#;
+    let mut module = parse_module(source).expect("parse invoke metadata");
+    verify_module(&module).expect("verify invoke metadata");
+    let bytes = write_bitcode(&mut module).expect("write invoke metadata");
+    let read = read_bitcode(&bytes).expect("read invoke metadata");
+    verify_module(&read).expect("verify read invoke metadata");
+    let printed = print_module(&read);
+    assert!(printed.contains("metadata !\"tag\""), "{printed}");
+}
+
+#[test]
+fn numbered_metadata_strings_survive_bitcode() {
+    let source = r#"
+!named = !{!0}
+!0 = !{!1, !2}
+!1 = !"same"
+!2 = !"same"
+"#;
+    let mut module = parse_module(source).expect("parse numbered metadata strings");
+    let bytes = write_bitcode(&mut module).expect("write numbered metadata strings");
+    let read = read_bitcode(&bytes).expect("read numbered metadata strings");
+    let strings = read
+        .metadata
+        .iter()
+        .filter(|(_, metadata)| matches!(metadata, Metadata::String(_)))
+        .count();
+    assert_eq!(strings, 1, "bitcode must keep one numbered string");
+    let root = read.named_metadata[0].1[0];
+    let Metadata::Node { operands, .. } = read.metadata(root) else {
+        panic!("named root is not a node");
+    };
+    assert_eq!(operands[0], operands[1], "string operands must share an id");
+}
+
+#[test]
+fn identical_aggregate_metadata_values_survive_bitcode() {
+    let source = r#"
+!named = !{!0, !1}
+!0 = !{[2 x i32] [i32 1, i32 2]}
+!1 = !{[2 x i32] [i32 1, i32 2]}
+"#;
+    let mut module = parse_module(source).expect("parse aggregate metadata values");
+    let before = print_module(&module);
+    let bytes = write_bitcode(&mut module).expect("write aggregate metadata values");
+    let read = read_bitcode(&bytes).expect("read aggregate metadata values");
+    assert_eq!(before, print_module(&read));
+}
