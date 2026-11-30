@@ -8,8 +8,8 @@ use llvm_rust_ir::{
     AtomicOrdering, AtomicRmwOp, Attribute, BinOp, BlockId, CallData, CastOp, CmpXchgData,
     ComdatSelection, ConstExpr, ConstId, ConstKind, Constant, FastMath, FcmpPred, FuncId, Function,
     GepIndex, Global, GlobalId, GlobalKind, IcmpPred, InsertValueData, InstId, InstKind, IntFlags,
-    LandingPadClause, Linkage, Module, Operand, OperandBundle, OperandKind, SyncScope, TailKind,
-    ThreadLocal, Type, TypeId, Visibility,
+    LandingPadClause, Linkage, Metadata, MetadataId, MetadataOperand, Module, Operand,
+    OperandBundle, OperandKind, SyncScope, TailKind, ThreadLocal, Type, TypeId, Visibility,
 };
 use llvm_rust_support::{Error, FastHashMap, Result, Symbol};
 
@@ -29,6 +29,16 @@ const VALUE_SYMTAB_BLOCK: u32 = 14;
 const TYPE_BLOCK: u32 = 17;
 const OPERAND_BUNDLE_TAGS_BLOCK: u32 = 21;
 const SYNC_SCOPE_NAMES_BLOCK: u32 = 26;
+const METADATA_BLOCK: u32 = 15;
+const METADATA_STRING_OLD: u64 = 1;
+const METADATA_VALUE: u64 = 2;
+const METADATA_NODE: u64 = 3;
+const METADATA_NAME: u64 = 4;
+const METADATA_DISTINCT_NODE: u64 = 5;
+const METADATA_NAMED_NODE: u64 = 10;
+const METADATA_STRINGS: u64 = 35;
+const METADATA_INDEX_OFFSET: u64 = 38;
+const METADATA_INDEX: u64 = 39;
 
 const MODULE_VERSION: u64 = 1;
 const MODULE_TRIPLE: u64 = 2;
@@ -216,8 +226,11 @@ pub fn read_bitcode_with_options(bytes: &[u8], options: ReadOptions) -> Result<M
         attr_groups: FastHashMap::default(),
         attr_lists: Vec::new(),
         attr_budget: bytes.len().saturating_mul(8).saturating_add(4096),
+        metadata_budget: bytes.len().saturating_mul(8).saturating_add(4096),
         operand_bundle_tags: Vec::new(),
         sync_scope_names: Vec::new(),
+        metadata_ids: Vec::new(),
+        next_metadata_id: 0,
         next_unnamed: 0,
         llvm19_compat: options.llvm19_compat,
     };
@@ -229,6 +242,7 @@ pub fn read_bitcode_with_options(bytes: &[u8], options: ReadOptions) -> Result<M
         );
     }
     stream.for_each_item(&mut |item| reader.read_module_item(item))?;
+    reader.finish_metadata()?;
     reader.validate_constant_cycles()?;
     reader.resolve_personalities()?;
     reader.resolve_globals()?;
@@ -254,8 +268,11 @@ struct Reader {
     attr_groups: FastHashMap<u64, (u32, Arc<Vec<Attribute>>)>,
     attr_lists: Vec<Arc<Vec<(u32, Arc<Vec<Attribute>>)>>>,
     attr_budget: usize,
+    metadata_budget: usize,
     operand_bundle_tags: Vec<String>,
     sync_scope_names: Vec<String>,
+    metadata_ids: Vec<Option<MetadataId>>,
+    next_metadata_id: u64,
     next_unnamed: u32,
     llvm19_compat: bool,
 }
@@ -339,6 +356,7 @@ impl Reader {
                 }
                 OPERAND_BUNDLE_TAGS_BLOCK => self.read_operand_bundle_tags(child)?,
                 SYNC_SCOPE_NAMES_BLOCK => self.read_sync_scope_names(child)?,
+                METADATA_BLOCK => self.read_metadata_block(child)?,
                 FUNCTION_BLOCK => self.read_body(child)?,
                 _ => {}
             },
@@ -894,6 +912,195 @@ impl Reader {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn read_metadata_block(&mut self, block: &Block) -> Result<()> {
+        let records: Vec<&Record> = block.records().collect();
+        let mut index = 0;
+        while index < records.len() {
+            let record = records[index];
+            match record.code {
+                METADATA_STRING_OLD => {
+                    let text = bytes_to_utf8(&record.operands)
+                        .ok_or_else(|| Error::bitcode("metadata string is not valid UTF-8"))?;
+                    self.push_metadata(Metadata::String(text))?;
+                }
+                METADATA_STRINGS => self.read_metadata_strings(record)?,
+                METADATA_VALUE => {
+                    if record.operands.len() != 2 {
+                        return Err(Error::bitcode("invalid metadata value record"));
+                    }
+                    let ty = self.type_at(record.operands[0])?;
+                    let value = self.resolve_const(
+                        u32::try_from(record.operands[1])
+                            .map_err(|_| Error::bitcode("metadata value id is out of range"))?,
+                    )?;
+                    self.push_metadata(Metadata::Value { ty, value })?;
+                }
+                METADATA_NODE | METADATA_DISTINCT_NODE => {
+                    let distinct = record.code == METADATA_DISTINCT_NODE;
+                    let mut operands = Vec::with_capacity(record.operands.len());
+                    for operand in &record.operands {
+                        if *operand == 0 {
+                            operands.push(MetadataOperand::Null);
+                        } else {
+                            let id = self.metadata_slot(*operand)?;
+                            operands.push(MetadataOperand::Node(id));
+                        }
+                    }
+                    self.push_metadata(Metadata::Node { distinct, operands })?;
+                }
+                METADATA_NAME => {
+                    let name = bytes_to_utf8(&record.operands)
+                        .ok_or_else(|| Error::bitcode("metadata name is not valid UTF-8"))?;
+                    let Some(named) = records.get(index + 1) else {
+                        return Err(Error::bitcode("metadata name without a named node record"));
+                    };
+                    if named.code != METADATA_NAMED_NODE {
+                        return Err(Error::bitcode("metadata name without a named node record"));
+                    }
+                    let mut nodes = Vec::with_capacity(named.operands.len());
+                    for operand in &named.operands {
+                        let bc_id = operand
+                            .checked_add(1)
+                            .ok_or_else(|| Error::bitcode("named metadata id overflow"))?;
+                        nodes.push(self.metadata_slot(bc_id)?);
+                    }
+                    let symbol = self.module.intern(&name);
+                    if !self.module.add_named_metadata(symbol, nodes) {
+                        return Err(Error::bitcode(format!(
+                            "duplicate named metadata `!{name}`"
+                        )));
+                    }
+                    index += 1;
+                }
+                METADATA_INDEX_OFFSET | METADATA_INDEX => {}
+                6 => {}
+                11 | 36 => {
+                    return Err(Error::bitcode(
+                        "metadata attachments are not supported in this slice",
+                    ));
+                }
+                other => {
+                    return Err(Error::bitcode(format!(
+                        "unsupported metadata record {other}"
+                    )));
+                }
+            }
+            index += 1;
+        }
+        Ok(())
+    }
+
+    fn read_metadata_strings(&mut self, record: &Record) -> Result<()> {
+        if record.operands.len() < 2 {
+            return Err(Error::bitcode("invalid metadata strings record"));
+        }
+        let count = usize::try_from(record.operands[0])
+            .map_err(|_| Error::bitcode("metadata string count overflow"))?;
+        let offset = usize::try_from(record.operands[1])
+            .map_err(|_| Error::bitcode("metadata string offset overflow"))?;
+        let blob = record
+            .blob
+            .as_deref()
+            .ok_or_else(|| Error::bitcode("metadata strings record without blob"))?;
+        if offset > blob.len() {
+            return Err(Error::bitcode("metadata string offset is out of range"));
+        }
+        let mut bit = 0;
+        let mut lengths = Vec::with_capacity(count);
+        for _ in 0..count {
+            lengths.push(
+                usize::try_from(read_vbr6(&blob[..offset], &mut bit)?)
+                    .map_err(|_| Error::bitcode("metadata string length overflow"))?,
+            );
+        }
+        let chars = &blob[offset..];
+        let mut position: usize = 0;
+        for length in lengths {
+            let end = position
+                .checked_add(length)
+                .ok_or_else(|| Error::bitcode("metadata string length overflow"))?;
+            if end > chars.len() {
+                return Err(Error::bitcode("truncated metadata string"));
+            }
+            let text = core::str::from_utf8(&chars[position..end])
+                .map_err(|_| Error::bitcode("metadata string is not valid UTF-8"))?
+                .to_string();
+            self.push_metadata(Metadata::String(text))?;
+            position = end;
+        }
+        Ok(())
+    }
+
+    fn metadata_slot(&mut self, bc_id: u64) -> Result<MetadataId> {
+        let index = usize::try_from(bc_id)
+            .ok()
+            .and_then(|value| value.checked_sub(1))
+            .ok_or_else(|| Error::bitcode("invalid metadata id 0"))?;
+        if index >= self.metadata_budget {
+            return Err(Error::bitcode("metadata ids exceed the input size budget"));
+        }
+        if index >= self.metadata_ids.len() {
+            self.metadata_ids.resize(index + 1, None);
+        }
+        if let Some(id) = self.metadata_ids[index] {
+            return Ok(id);
+        }
+        let id = self.module.add_metadata(Metadata::Placeholder);
+        self.metadata_ids[index] = Some(id);
+        Ok(id)
+    }
+
+    fn push_metadata(&mut self, metadata: Metadata) -> Result<MetadataId> {
+        self.next_metadata_id = self
+            .next_metadata_id
+            .checked_add(1)
+            .ok_or_else(|| Error::bitcode("metadata id overflow"))?;
+        let id = self.metadata_slot(self.next_metadata_id)?;
+        let is_node = matches!(metadata, Metadata::Node { .. });
+        *self.module.metadata.get_mut(id) = metadata;
+        if is_node {
+            self.module.metadata_nodes.push(id);
+        }
+        Ok(id)
+    }
+
+    fn finish_metadata(&mut self) -> Result<()> {
+        if self
+            .module
+            .metadata
+            .values()
+            .any(|metadata| matches!(metadata, Metadata::Placeholder))
+        {
+            return Err(Error::bitcode("unresolved metadata forward reference"));
+        }
+        for (name, nodes) in &self.module.named_metadata {
+            for id in nodes {
+                if !matches!(self.module.metadata(*id), Metadata::Node { .. }) {
+                    return Err(Error::bitcode(format!(
+                        "named metadata `!{}` references a non-node entry",
+                        self.module.name(*name)
+                    )));
+                }
+            }
+        }
+        let mut ordered = Vec::with_capacity(self.module.metadata_nodes.len());
+        let mut seen = HashSet::new();
+        for (_, nodes) in &self.module.named_metadata {
+            for id in nodes {
+                if seen.insert(*id) {
+                    ordered.push(*id);
+                }
+            }
+        }
+        for id in &self.module.metadata_nodes {
+            if seen.insert(*id) {
+                ordered.push(*id);
+            }
+        }
+        self.module.metadata_nodes = ordered;
         Ok(())
     }
 
@@ -3360,8 +3567,11 @@ mod tests {
             attr_groups,
             attr_lists: Vec::new(),
             attr_budget: 4096,
+            metadata_budget: 4096,
             operand_bundle_tags: Vec::new(),
             sync_scope_names: Vec::new(),
+            metadata_ids: Vec::new(),
+            next_metadata_id: 0,
             next_unnamed: 0,
             llvm19_compat: false,
         }
@@ -3727,5 +3937,30 @@ mod tests {
         reader
             .read_constant_kind(CST_BLOCKADDRESS, ty, &record)
             .expect_err("blockaddress without a block must fail");
+    }
+}
+
+fn read_vbr6(bytes: &[u8], bit: &mut usize) -> Result<u64> {
+    let mut value = 0u64;
+    let mut shift = 0;
+    loop {
+        if *bit + 6 > bytes.len() * 8 {
+            return Err(Error::bitcode("truncated VBR value"));
+        }
+        let mut chunk = 0u64;
+        for index in 0..6 {
+            let byte = bytes[*bit / 8];
+            let bit_value = (byte >> (*bit % 8)) & 1;
+            chunk |= u64::from(bit_value) << index;
+            *bit += 1;
+        }
+        if shift >= 64 {
+            return Err(Error::bitcode("VBR value is too large"));
+        }
+        value |= (chunk & 0x1f) << shift;
+        if chunk & 0x20 == 0 {
+            return Ok(value);
+        }
+        shift += 5;
     }
 }

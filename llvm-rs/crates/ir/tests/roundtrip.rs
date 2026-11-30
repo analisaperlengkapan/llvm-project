@@ -2066,3 +2066,63 @@ entry:\n\
     let error = parse_module(source).expect_err("oversized pointer width must fail");
     assert!(error.to_string().contains("pointer size"), "{error}");
 }
+
+#[test]
+fn module_metadata_roundtrip() {
+    let source = r#"
+!llvm.module.flags = !{!0, !1}
+!llvm.ident = !{!2}
+!rust.metadata = !{!3}
+
+!0 = !{i32 2, !"Debug Info Version", i32 3}
+!1 = !{i32 8, !"PIC Level", i32 2}
+!2 = !{!"llvm-rust"}
+!3 = !{i8 7, i64 -1, !"nested", null}
+"#;
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains("!llvm.module.flags = !{!0, !1}"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("!0 = !{i32 2, !\"Debug Info Version\", i32 3}"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("!3 = !{i8 7, i64 -1, !\"nested\", null}"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn metadata_forward_reference_and_distinct_node() {
+    let source = r#"
+!rust.metadata = !{!0, !1}
+
+!0 = distinct !{!1, !"later"}
+!1 = !{i32 1}
+"#;
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains("!0 = distinct !{!1, !\"later\"}"),
+        "{printed}"
+    );
+    assert!(printed.contains("!1 = !{i32 1}"), "{printed}");
+}
+
+#[test]
+fn undefined_metadata_reference_is_an_error() {
+    let source = "!rust.metadata = !{!0}\n";
+    let error = parse_module(source).expect_err("undefined metadata must fail");
+    assert!(
+        error.to_string().contains("referenced but never defined"),
+        "{error}"
+    );
+}
+
+#[test]
+fn duplicate_named_metadata_is_an_error() {
+    let source = "!rust.metadata = !{}\n!rust.metadata = !{}\n";
+    let error = parse_module(source).expect_err("duplicate named metadata must fail");
+    assert!(error.to_string().contains("redefinition"), "{error}");
+}

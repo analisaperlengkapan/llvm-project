@@ -2,8 +2,8 @@
 //!
 //! Supported: module headers, named types, globals, declarations,
 //! definitions, integer/float/aggregate constants, the core instruction set,
-//! and raw attribute spellings. Metadata is accepted and skipped; MC, debug
-//! info, and constant expressions are later milestones.
+//! raw attribute spellings, and module-level metadata strings and nodes. Debug
+//! metadata attachments are later milestones.
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -19,7 +19,9 @@ use crate::inst::{
     LandingPadClause, OperandBundle, SyncScope, TailKind,
 };
 use crate::linkage::{Linkage, Visibility};
-use crate::module::{ComdatSelection, Global, GlobalKind, Module, ThreadLocal};
+use crate::module::{
+    ComdatSelection, Global, GlobalKind, Metadata, MetadataId, MetadataOperand, Module, ThreadLocal,
+};
 use crate::names::{decode_name_bytes, quote_bytes};
 use crate::ty::{FloatKind, INVALID_TYPE, Type, TypeId};
 use crate::value::{Operand, OperandKind};
@@ -58,6 +60,7 @@ pub fn parse_module_with_options(
     if let Some(error) = parser.lex_error {
         return Err(error);
     }
+    parser.finish_metadata()?;
     parser.module.resolve_forward_references();
     parser.module.resolve_forward_operands()?;
     if let Some(layout) = parser.module.data_layout.clone() {
@@ -323,8 +326,10 @@ impl<'a> Lexer<'a> {
     }
 
     fn token(&self, kind: TokenKind<'a>, start: usize) -> Token<'a> {
-        let quoted = matches!(kind, TokenKind::Global(_) | TokenKind::Local(_))
-            && self.bytes.get(start + 1) == Some(&b'"');
+        let quoted = matches!(
+            kind,
+            TokenKind::Global(_) | TokenKind::Local(_) | TokenKind::Meta(_)
+        ) && self.bytes.get(start + 1) == Some(&b'"');
         Token {
             kind,
             span: Span::new(start, self.pos),
@@ -846,6 +851,8 @@ struct Parser<'a> {
     next_value: u32,
     next_unnamed: u64,
     unnamed_symbols: FastHashMap<u32, Symbol>,
+    metadata_slots: FastHashMap<u32, MetadataId>,
+    metadata_defined: FastHashMap<u32, ()>,
 }
 
 impl<'a> Parser<'a> {
@@ -860,6 +867,8 @@ impl<'a> Parser<'a> {
             next_value: 0,
             next_unnamed: 0,
             unnamed_symbols: FastHashMap::default(),
+            metadata_slots: FastHashMap::default(),
+            metadata_defined: FastHashMap::default(),
         }
     }
 
@@ -935,15 +944,190 @@ impl<'a> Parser<'a> {
                 TokenKind::Local(_) => self.parse_type_definition()?,
                 TokenKind::Global(_) => self.parse_global()?,
                 TokenKind::Comdat(_) => self.parse_comdat()?,
-                TokenKind::Meta(_) | TokenKind::Punct('!') | TokenKind::Punct('^') => {
-                    self.skip_balanced_line()
-                }
+                TokenKind::Meta(_) => self.parse_metadata_line()?,
+                TokenKind::Punct('!') | TokenKind::Punct('^') => self.skip_balanced_line(),
                 TokenKind::Eol => self.advance(),
                 other => {
                     return Err(self.error(format!("unexpected token {other:?} at top level")));
                 }
             }
         }
+    }
+
+    fn parse_metadata_line(&mut self) -> Result<()> {
+        let token = self.take();
+        let TokenKind::Meta(name) = token.kind else {
+            unreachable!("metadata line starts with a metadata token");
+        };
+        if token.quoted {
+            return Err(Error::parse_at(
+                "metadata name cannot be quoted",
+                token.span,
+            ));
+        }
+        self.expect_punct('=')?;
+        if name.bytes().all(|byte| byte.is_ascii_digit()) {
+            let number = name
+                .parse::<u32>()
+                .map_err(|_| Error::parse_at("invalid metadata number", token.span))?;
+            self.parse_metadata_definition(number, token.span)?;
+        } else {
+            if matches!(self.peek_kind(), TokenKind::Ident(text) if &**text == "distinct") {
+                return Err(self.error("named metadata cannot be distinct"));
+            }
+            let nodes = self.parse_named_metadata_list()?;
+            let symbol = self.module.intern(&name);
+            if !self.module.add_named_metadata(symbol, nodes) {
+                return Err(Error::parse_at(
+                    format!("redefinition of named metadata `!{name}`"),
+                    token.span,
+                ));
+            }
+        }
+        self.expect_eol()
+    }
+
+    fn parse_metadata_definition(&mut self, number: u32, span: Span) -> Result<()> {
+        if self.metadata_defined.insert(number, ()).is_some() {
+            return Err(Error::parse_at(
+                format!("redefinition of metadata `!{number}`"),
+                span,
+            ));
+        }
+        let id = self.metadata_ref(number)?;
+        let metadata = if self.eat_ident("distinct") {
+            self.parse_metadata_node(true)?
+        } else if let TokenKind::Meta(name) = self.peek_kind().clone()
+            && self.peek().quoted
+        {
+            self.advance();
+            Metadata::String(name.into_owned())
+        } else if self.at_punct('!') {
+            self.parse_metadata_node(false)?
+        } else {
+            return Err(self.error("expected a metadata node or string"));
+        };
+        *self.module.metadata.get_mut(id) = metadata;
+        self.module.metadata_nodes.push(id);
+        Ok(())
+    }
+
+    fn parse_named_metadata_list(&mut self) -> Result<Vec<MetadataId>> {
+        self.expect_punct('!')?;
+        self.expect_punct('{')?;
+        let mut nodes = Vec::new();
+        if self.eat_punct('}') {
+            return Ok(nodes);
+        }
+        loop {
+            let token = self.take();
+            let TokenKind::Meta(name) = token.kind else {
+                return Err(Error::parse_at(
+                    "named metadata entries must be metadata nodes",
+                    token.span,
+                ));
+            };
+            if token.quoted {
+                return Err(Error::parse_at(
+                    "named metadata entries must be metadata nodes",
+                    token.span,
+                ));
+            }
+            let number = name
+                .parse::<u32>()
+                .map_err(|_| Error::parse_at("invalid metadata number", token.span))?;
+            nodes.push(self.metadata_ref(number)?);
+            if !self.eat_metadata_comma() {
+                self.expect_punct('}')?;
+                break;
+            }
+        }
+        Ok(nodes)
+    }
+
+    fn parse_metadata_node(&mut self, distinct: bool) -> Result<Metadata> {
+        self.expect_punct('!')?;
+        self.expect_punct('{')?;
+        let mut operands = Vec::new();
+        if !self.eat_punct('}') {
+            loop {
+                operands.push(self.parse_metadata_operand()?);
+                if !self.eat_metadata_comma() {
+                    self.expect_punct('}')?;
+                    break;
+                }
+            }
+        }
+        Ok(Metadata::Node { distinct, operands })
+    }
+
+    fn parse_metadata_operand(&mut self) -> Result<MetadataOperand> {
+        if self.eat_ident("null") {
+            return Ok(MetadataOperand::Null);
+        }
+        if let TokenKind::Meta(name) = self.peek_kind().clone() {
+            let quoted = self.peek().quoted;
+            let span = self.peek().span;
+            self.advance();
+            if quoted {
+                let id = self
+                    .module
+                    .add_metadata(Metadata::String(name.into_owned()));
+                return Ok(MetadataOperand::Inline(id));
+            }
+            let number = name
+                .parse::<u32>()
+                .map_err(|_| Error::parse_at("invalid metadata number", span))?;
+            return Ok(MetadataOperand::Node(self.metadata_ref(number)?));
+        }
+        if self.at_punct('!') {
+            let node = self.parse_metadata_node(false)?;
+            let id = self.module.add_metadata(node);
+            return Ok(MetadataOperand::Inline(id));
+        }
+        let ty = self.parse_type()?;
+        let value = self.parse_constant(ty)?;
+        let id = self.module.add_metadata(Metadata::Value { ty, value });
+        Ok(MetadataOperand::Inline(id))
+    }
+
+    fn eat_metadata_comma(&mut self) -> bool {
+        if self.at_punct(',') {
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn metadata_ref(&mut self, number: u32) -> Result<MetadataId> {
+        if let Some(id) = self.metadata_slots.get(&number) {
+            return Ok(*id);
+        }
+        let id = self.module.add_metadata(Metadata::Placeholder);
+        self.metadata_slots.insert(number, id);
+        Ok(id)
+    }
+
+    fn finish_metadata(&self) -> Result<()> {
+        for (number, id) in &self.metadata_slots {
+            if matches!(self.module.metadata(*id), Metadata::Placeholder) {
+                return Err(Error::parse(format!(
+                    "metadata `!{number}` is referenced but never defined"
+                )));
+            }
+        }
+        for (name, nodes) in &self.module.named_metadata {
+            for id in nodes {
+                if !matches!(self.module.metadata(*id), Metadata::Node { .. }) {
+                    return Err(Error::parse(format!(
+                        "named metadata `!{}` references a non-node entry",
+                        self.module.name(*name)
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn parse_comdat(&mut self) -> Result<()> {

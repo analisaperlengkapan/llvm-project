@@ -71,7 +71,7 @@ The M1 spike is implemented and differential-tested against LLVM 19.1.7.
   directly from binary64 without narrowing through `f32`; tiny half inputs
   return signed zero instead of shifting by more than 63 bits.
 - `bitcode`: LLVM bitstream writer and reader covering the module, type,
-  constants, function, value-symbol-table, string-table, and
+  constants, function, value-symbol-table, string-table, metadata, and
   `PARAMATTR`/`PARAMATTR_GROUP` blocks, including `ALIAS` and `IFUNC` records.
   The reader handles abbreviations and block-info abbreviations emitted by
   LLVM 19. The writer deduplicates attribute groups and lists. The reader
@@ -131,6 +131,13 @@ The M1 spike is implemented and differential-tested against LLVM 19.1.7.
   bounds are rejected or normalized like LLVM. Attribute groups are merged
   with inline-first, last-group-wins precedence before verification, and a
   zero `vscale_range` is treated as absent.
+- `metadata`: module-level `!"..."` strings, typed values, uniqued and
+  distinct nodes, and named metadata round-trip through text and bitcode.
+  The reader accepts LLVM 19 bulk `METADATA_STRINGS`, `METADATA_VALUE`,
+  `METADATA_NODE`, `METADATA_DISTINCT_NODE`, `METADATA_NAME`, and
+  `METADATA_NAMED_NODE` records, resolves forward node references, and
+  preserves the textual node order on output. Metadata attachments and
+  debug-info records remain out of scope.
 - `constants`: `getelementptr` and cast constant expressions, including
   `inbounds` GEPs, pointer-to-integer and integer-to-pointer casts, nested
   expressions, and forward global references. The bitcode reader and writer
@@ -146,11 +153,10 @@ pointer type rather than the function signature. Section, source filename,
 triple, data layout, and symbol names must be valid UTF-8 in bitcode and are
 rejected otherwise instead of being lossily rewritten.
 
-This slice deliberately does not cover the metadata block (metadata strings
-parse and print in text, but do not round-trip through bitcode), other
-integer attributes such as `allockind`, debug info, other constant
-expressions (GEPs, casts, and `blockaddress` are supported), scalable vector
-shuffles, sync scopes beyond system and single-thread, or
+This slice deliberately does not cover metadata attachments or debug info,
+other integer attributes such as `allockind`, other constant expressions
+(GEPs, casts, and `blockaddress` are supported), scalable vector shuffles,
+sync scopes beyond system and single-thread, or
 `fp128`/`x86_fp80`/`ppc_fp128` constants (wide float records are rejected).
 MC, object, X86, and codegen are still out of scope.
 
@@ -208,12 +214,13 @@ python3 tests/bench.py --runs 11 --warmup 3
 ```
 
 Add `--eh` to replace the mixed corpus with 1000 `invoke`/`landingpad`/`resume`
-functions, or `--wineh` for 1000 functions using
-`catchswitch`/`catchpad`/`cleanuppad`.
+functions, `--wineh` for 1000 functions using
+`catchswitch`/`catchpad`/`cleanuppad`, or `--metadata` for 1000 named
+metadata entries and 1000 metadata nodes.
 
 ## M1 results
 
-Differential harness: all 43 generic corpus inputs in `tests/corpus/` (42 text
+Differential harness: all 56 generic corpus inputs in `tests/corpus/` (55 text
 modules plus the checked-in bitcode fixture) match the selected C++ oracle in
 both directions after normalizing `source_filename`, `ModuleID`, and
 target-memory spelling. The
@@ -322,6 +329,15 @@ faster with 3.5x lower peak RSS. The mixed corpus measured 72.7/31.5 ms
 assembly (C++ 72.0-75.2 ms, Rust 31.3-33.8 ms) and 60.5/24.2 ms disassembly
 (C++ 59.4-70.1 ms, Rust 23.9-26.2 ms) on the same machine, so the new
 attribute path did not regress the existing corpus.
+
+The module-metadata slice adds a 65,351-byte corpus with 1000 named metadata
+entries and 1000 nodes, of which 100 are distinct. Rust measured 4.7 ms
+assembly (4.7-5.6 ms) and 4.3 ms disassembly (4.2-4.5 ms) against 18.5 ms
+(18.4-18.9 ms) and 17.8 ms (17.3-19.0 ms) for C++, with peak RSS 15.2 MiB
+versus 53.4 MiB and 52.4 MiB (11 runs, 3 warmups). That is about 3.9x and
+4.1x faster with 3.5x lower peak RSS. The mixed corpus stayed at
+73.5/32.3 ms assembly and 59.3/25.2 ms disassembly (7 runs, 2 warmups), so
+the new metadata records did not regress the existing path.
 
 The Windows-funclet slice adds a 543,977-byte corpus with 1000 functions that
 mix `invoke`, `catchswitch`, two `catchpad`/`catchret` handlers, and a

@@ -27,8 +27,8 @@ pub use inst::{
 };
 pub use linkage::{Linkage, Visibility};
 pub use module::{
-    Comdat, ComdatSelection, Global, GlobalId, GlobalKind, Module, ThreadLocal,
-    canonicalize_data_layout,
+    Comdat, ComdatSelection, Global, GlobalId, GlobalKind, Metadata, MetadataId, MetadataOperand,
+    Module, ThreadLocal, canonicalize_data_layout,
 };
 pub use names::{decode_name_bytes, encode_name_bytes};
 pub use parser::{ParseError, ParseOptions, lex_count, parse_module, parse_module_with_options};

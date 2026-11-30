@@ -955,3 +955,39 @@ declare void @aligned() alignstack(16)
         "{printed}"
     );
 }
+
+#[test]
+fn module_metadata_bitcode_roundtrip() {
+    let source = r#"
+!llvm.module.flags = !{!0, !1}
+!llvm.ident = !{!2}
+
+!0 = !{i32 2, !"Debug Info Version", i32 3}
+!1 = !{i32 8, !"PIC Level", i32 2}
+!2 = !{!"llvm-rust"}
+"#;
+    let mut module = parse_module(source).expect("parse metadata");
+    verify_module(&module).expect("verify metadata");
+    let before = print_module(&module);
+    let bytes = write_bitcode(&mut module).expect("write bitcode");
+    let read = read_bitcode(&bytes).expect("read bitcode");
+    verify_module(&read).expect("verify read metadata");
+    assert_eq!(before, print_module(&read));
+}
+
+#[test]
+fn distinct_metadata_bitcode_roundtrip() {
+    let source = r#"
+!rust.metadata = !{!0, !1}
+
+!0 = distinct !{!1, !"later"}
+!1 = !{i8 1}
+"#;
+    let mut module = parse_module(source).expect("parse distinct metadata");
+    let bytes = write_bitcode(&mut module).expect("write bitcode");
+    let read = read_bitcode(&bytes).expect("read bitcode");
+    verify_module(&read).expect("verify read metadata");
+    let printed = print_module(&read);
+    assert!(printed.contains("distinct !{"), "{printed}");
+    assert!(printed.contains("!\"later\""), "{printed}");
+}

@@ -104,6 +104,35 @@ pub struct Comdat {
     pub selection: ComdatSelection,
 }
 
+/// Handle to one module-level metadata entry.
+pub type MetadataId = Idx<Metadata>;
+
+/// One operand of a metadata node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MetadataOperand {
+    Null,
+    /// A string, typed value, or nested node printed in place.
+    Inline(MetadataId),
+    /// A numbered metadata node printed as `!N`.
+    Node(MetadataId),
+}
+
+/// One module-level metadata entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Metadata {
+    /// Forward reference slot filled while parsing or reading.
+    Placeholder,
+    /// A metadata string, spelled `!"..."`.
+    String(String),
+    /// A typed constant wrapped as metadata, spelled `i32 3`.
+    Value { ty: TypeId, value: ConstId },
+    /// A generic metadata node, spelled `!{...}`.
+    Node {
+        distinct: bool,
+        operands: Vec<MetadataOperand>,
+    },
+}
+
 /// Key for the scalar constant cache.
 ///
 /// Aggregates, strings, constant expressions, inline asm, and unresolved
@@ -195,6 +224,9 @@ pub struct Module {
     /// Selects LLVM 19's target-extension layout rules while parsing.
     pub llvm19_compat: bool,
     pub module_asm: Vec<String>,
+    pub metadata: Arena<Metadata>,
+    pub metadata_nodes: Vec<MetadataId>,
+    pub named_metadata: Vec<(Symbol, Vec<MetadataId>)>,
     pub types: TypeTable,
     pub constants: ConstantPool,
     pub globals: Arena<Global>,
@@ -248,6 +280,29 @@ impl Module {
         let index = u8::try_from(self.sync_scopes.len()).ok()?;
         self.sync_scopes.push(symbol);
         Some(index)
+    }
+
+    /// Adds one metadata entry.
+    pub fn add_metadata(&mut self, metadata: Metadata) -> MetadataId {
+        self.metadata.alloc(metadata)
+    }
+
+    /// Returns one metadata entry.
+    pub fn metadata(&self, id: MetadataId) -> &Metadata {
+        self.metadata.get(id)
+    }
+
+    /// Adds named metadata, rejecting a duplicate name.
+    pub fn add_named_metadata(&mut self, name: Symbol, nodes: Vec<MetadataId>) -> bool {
+        if self
+            .named_metadata
+            .iter()
+            .any(|(existing, _)| *existing == name)
+        {
+            return false;
+        }
+        self.named_metadata.push((name, nodes));
+        true
     }
 
     /// Resolves a custom synchronization scope name.

@@ -64,13 +64,29 @@ def main():
         action="store_true",
         help="generate functions with allocsize and vscale_range attributes",
     )
+    mode.add_argument(
+        "--metadata",
+        action="store_true",
+        help="generate a module-level metadata-heavy corpus instead of functions",
+    )
     args = parser.parse_args()
 
     with tempfile.TemporaryDirectory() as tmp:
         source = os.path.join(tmp, "corpus.ll")
         cpp_bc = os.path.join(tmp, "cpp.bc")
         rust_bc = os.path.join(tmp, "rust.bc")
-        if not (args.eh or args.wineh or args.constants or args.scalars or args.intattrs):
+        if args.metadata:
+            with open(source, "w", encoding="utf-8") as out:
+                for index in range(args.functions):
+                    out.write(f"!rust.meta.{index} = !{{!{index}}}\n")
+                out.write("\n")
+                for index in range(args.functions):
+                    distinct = "distinct " if index % 10 == 0 else ""
+                    out.write(
+                        f"!{index} = {distinct}!{{i32 {index}, "
+                        f'!"rust metadata {index}"}}\n'
+                    )
+        elif not (args.eh or args.wineh or args.constants or args.scalars or args.intattrs):
             with open(source, "w", encoding="utf-8") as out:
                 out.write("declare void @use(ptr align 8, i32 noundef)\n")
                 out.write("@slot = global i32 0\n")
@@ -224,9 +240,17 @@ def main():
             if args.wineh
             else "intattrs"
             if args.intattrs
+            else "metadata"
+            if args.metadata
             else "mixed"
         )
-        unit = "globals" if args.constants else "functions"
+        unit = (
+            "metadata nodes"
+            if args.metadata
+            else "globals"
+            if args.constants
+            else "functions"
+        )
         print(
             f"input: {os.path.getsize(source)} bytes, {args.functions} {unit}, mode={mode_name}"
         )

@@ -3,7 +3,8 @@
 use llvm_rust_ir::{
     Attribute, BinOp, BlockId, CallData, CastOp, CmpXchgData, ConstExpr, ConstId, ConstKind,
     FastMath, FcmpPred, FuncId, Function, GlobalId, GlobalKind, IcmpPred, InsertValueData, InstId,
-    InstKind, IntFlags, Linkage, Module, Operand, OperandKind, TailKind, Type, TypeId, Visibility,
+    InstKind, IntFlags, Linkage, Metadata, MetadataId, MetadataOperand, Module, Operand,
+    OperandKind, TailKind, Type, TypeId, Visibility,
 };
 use llvm_rust_support::{Error, FastHashMap, Result, Symbol};
 
@@ -23,6 +24,13 @@ const VALUE_SYMTAB_BLOCK: u32 = 14;
 const TYPE_BLOCK: u32 = 17;
 const OPERAND_BUNDLE_TAGS_BLOCK: u32 = 21;
 const SYNC_SCOPE_NAMES_BLOCK: u32 = 26;
+const METADATA_BLOCK: u32 = 15;
+const METADATA_STRING_OLD: u32 = 1;
+const METADATA_VALUE: u32 = 2;
+const METADATA_NODE: u32 = 3;
+const METADATA_NAME: u32 = 4;
+const METADATA_DISTINCT_NODE: u32 = 5;
+const METADATA_NAMED_NODE: u32 = 10;
 const STRTAB_BLOCK: u32 = 23;
 
 const IDENTIFICATION_STRING: u32 = 1;
@@ -493,6 +501,7 @@ impl<'a> Writer<'a> {
         self.write_functions()?;
         self.write_aliases()?;
         self.write_constants()?;
+        self.write_metadata()?;
         self.write_operand_bundle_tags();
         self.write_sync_scope_names();
         self.write_bodies()?;
@@ -1084,6 +1093,108 @@ impl<'a> Writer<'a> {
             0,
         ];
         self.stream.emit_record(MODULE_FUNCTION, &operands);
+        Ok(())
+    }
+
+    fn write_metadata(&mut self) -> Result<()> {
+        if self.module.metadata.is_empty() && self.module.named_metadata.is_empty() {
+            return Ok(());
+        }
+        let entries: Vec<(MetadataId, Metadata)> = self
+            .module
+            .metadata
+            .iter()
+            .map(|(id, metadata)| (id, metadata.clone()))
+            .collect();
+        let mut strings = Vec::new();
+        let mut values = Vec::new();
+        let mut distinct = Vec::new();
+        let mut nodes = Vec::new();
+        for (id, metadata) in &entries {
+            match metadata {
+                Metadata::Placeholder => {
+                    return Err(Error::bitcode("unresolved metadata placeholder"));
+                }
+                Metadata::String(_) => strings.push(*id),
+                Metadata::Value { .. } => values.push(*id),
+                Metadata::Node {
+                    operands: _,
+                    distinct: is_distinct,
+                } => {
+                    if *is_distinct {
+                        distinct.push(*id);
+                    } else {
+                        nodes.push(*id);
+                    }
+                }
+            }
+        }
+        let mut ids = vec![0u64; self.module.metadata.len()];
+        let mut next = 0u64;
+        for id in strings
+            .iter()
+            .chain(values.iter())
+            .chain(distinct.iter())
+            .chain(nodes.iter())
+        {
+            next += 1;
+            ids[id.index()] = next;
+        }
+        self.stream.enter_subblock(METADATA_BLOCK, 4);
+        for id in strings {
+            let Metadata::String(text) = self.module.metadata(id) else {
+                unreachable!("metadata category changed");
+            };
+            let operands: Vec<u64> = text.bytes().map(|byte| byte as u64).collect();
+            self.stream.emit_record(METADATA_STRING_OLD, &operands);
+        }
+        for id in values {
+            let Metadata::Value { ty, value } = self.module.metadata(id) else {
+                unreachable!("metadata category changed");
+            };
+            let operands = [
+                self.type_index(*ty)? as u64,
+                self.const_value_id(*value)? as u64,
+            ];
+            self.stream.emit_record(METADATA_VALUE, &operands);
+        }
+        for id in distinct.iter().chain(nodes.iter()) {
+            let Metadata::Node { distinct, operands } = self.module.metadata(*id) else {
+                unreachable!("metadata category changed");
+            };
+            let mut record = Vec::with_capacity(operands.len());
+            for operand in operands {
+                let operand = match operand {
+                    MetadataOperand::Null => 0,
+                    MetadataOperand::Inline(id) | MetadataOperand::Node(id) => *ids
+                        .get(id.index())
+                        .filter(|value| **value != 0)
+                        .ok_or_else(|| Error::bitcode("metadata operand is not emitted"))?,
+                };
+                record.push(operand);
+            }
+            let code = if *distinct {
+                METADATA_DISTINCT_NODE
+            } else {
+                METADATA_NODE
+            };
+            self.stream.emit_record(code, &record);
+        }
+        for (name, named_nodes) in &self.module.named_metadata {
+            let name = self.module.name(*name);
+            let operands: Vec<u64> = name.bytes().map(|byte| byte as u64).collect();
+            self.stream.emit_record(METADATA_NAME, &operands);
+            let mut record = Vec::with_capacity(named_nodes.len());
+            for id in named_nodes {
+                let value = *ids
+                    .get(id.index())
+                    .filter(|value| **value != 0)
+                    .ok_or_else(|| Error::bitcode("named metadata is not emitted"))?;
+                record.push(value - 1);
+            }
+            self.stream.emit_record(METADATA_NAMED_NODE, &record);
+        }
+        self.stream.exit_block();
         Ok(())
     }
 

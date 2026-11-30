@@ -11,7 +11,7 @@ use crate::inst::{
     Instruction, IntFlags, LandingPadClause, OperandBundle, SyncScope, TailKind,
 };
 use crate::linkage::{Linkage, Visibility};
-use crate::module::{Global, GlobalId, GlobalKind, Module};
+use crate::module::{Global, GlobalId, GlobalKind, Metadata, MetadataId, MetadataOperand, Module};
 use crate::names::{encode_name_bytes, quote_name, unescape_name, write_name, write_quoted_bytes};
 use crate::ty::{FloatKind, Type, TypeId, write_type};
 use crate::value::{Operand, OperandKind};
@@ -185,7 +185,117 @@ pub fn print_module(module: &Module) -> String {
             let _ = writeln!(out, "attributes #{group} = {{ {text} }}");
         }
     }
+    print_metadata(module, &mut out);
     out
+}
+
+fn print_metadata(module: &Module, out: &mut String) {
+    if module.named_metadata.is_empty() && module.metadata_nodes.is_empty() {
+        return;
+    }
+    let mut ids = HashMap::with_capacity(module.metadata_nodes.len());
+    for (index, id) in module.metadata_nodes.iter().enumerate() {
+        ids.insert(*id, index as u32);
+    }
+    if !out.is_empty() && !out.ends_with("\n\n") {
+        out.push('\n');
+    }
+    for (name, nodes) in &module.named_metadata {
+        let _ = write!(out, "!{} = !{{", module.name(*name));
+        for (index, id) in nodes.iter().enumerate() {
+            if index != 0 {
+                out.push_str(", ");
+            }
+            match ids.get(id) {
+                Some(number) => {
+                    let _ = write!(out, "!{number}");
+                }
+                None => write_metadata_inline(module, *id, &ids, out),
+            }
+        }
+        out.push_str("}\n");
+    }
+    if !module.named_metadata.is_empty() && !module.metadata_nodes.is_empty() {
+        out.push('\n');
+    }
+    for id in &module.metadata_nodes {
+        let number = ids.get(id).copied().unwrap_or(0);
+        let _ = write!(out, "!{number} = ");
+        match module.metadata(*id) {
+            Metadata::Node { distinct, .. } => {
+                if *distinct {
+                    out.push_str("distinct ");
+                }
+                write_metadata_node(module, *id, &ids, out);
+            }
+            Metadata::String(text) => {
+                out.push('!');
+                write_quoted_bytes(out, text.as_bytes());
+            }
+            Metadata::Value { ty, value } => {
+                write_type(out, &module.types, *ty);
+                out.push(' ');
+                write_constant(module, *value, out);
+            }
+            Metadata::Placeholder => out.push_str("null"),
+        }
+        out.push('\n');
+    }
+}
+
+fn write_metadata_node(
+    module: &Module,
+    id: MetadataId,
+    ids: &HashMap<MetadataId, u32>,
+    out: &mut String,
+) {
+    let Metadata::Node { operands, .. } = module.metadata(id) else {
+        write_metadata_inline(module, id, ids, out);
+        return;
+    };
+    out.push_str("!{");
+    for (index, operand) in operands.iter().enumerate() {
+        if index != 0 {
+            out.push_str(", ");
+        }
+        match operand {
+            MetadataOperand::Null => out.push_str("null"),
+            MetadataOperand::Node(operand) => match ids.get(operand) {
+                Some(number) => {
+                    let _ = write!(out, "!{number}");
+                }
+                None => write_metadata_inline(module, *operand, ids, out),
+            },
+            MetadataOperand::Inline(operand) => write_metadata_inline(module, *operand, ids, out),
+        }
+    }
+    out.push('}');
+}
+
+fn write_metadata_inline(
+    module: &Module,
+    id: MetadataId,
+    ids: &HashMap<MetadataId, u32>,
+    out: &mut String,
+) {
+    match module.metadata(id) {
+        Metadata::String(text) => {
+            out.push('!');
+            write_quoted_bytes(out, text.as_bytes());
+        }
+        Metadata::Value { ty, value } => {
+            write_type(out, &module.types, *ty);
+            out.push(' ');
+            write_constant(module, *value, out);
+        }
+        Metadata::Node { distinct, .. } => {
+            if *distinct {
+                out.push_str("distinct ");
+            }
+            write_metadata_node(module, id, ids, out);
+        }
+        Metadata::Placeholder => out.push_str("null"),
+    }
 }
 
 fn group_body_text(text: &str) -> String {

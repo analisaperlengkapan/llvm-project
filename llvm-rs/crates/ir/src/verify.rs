@@ -9,7 +9,7 @@ use crate::inst::{
     LandingPadClause,
 };
 use crate::linkage::Linkage;
-use crate::module::{Global, GlobalKind, Module};
+use crate::module::{Global, GlobalKind, Metadata, MetadataOperand, Module};
 use crate::ty::{Type, TypeId};
 use crate::value::{Operand, OperandKind};
 
@@ -231,10 +231,62 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
         verify_function(module, function, ret, &mut errors);
     }
 
+    verify_metadata(module, &mut errors);
+
     if errors.is_empty() {
         Ok(())
     } else {
         Err(errors)
+    }
+}
+
+fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
+    for (id, metadata) in module.metadata.iter() {
+        match metadata {
+            Metadata::Placeholder => {
+                errors.push(Error::verify(format!(
+                    "metadata !{id:?} has an unresolved definition"
+                )));
+            }
+            Metadata::Value { ty, value } => {
+                if !module.types.is_valid(*ty) {
+                    errors.push(Error::verify("metadata value type is invalid"));
+                } else if module.constant(*value).ty != *ty {
+                    errors.push(Error::verify(
+                        "metadata value type does not match its constant",
+                    ));
+                }
+            }
+            Metadata::Node { operands, .. } => {
+                for operand in operands {
+                    let referenced = match operand {
+                        MetadataOperand::Null => continue,
+                        MetadataOperand::Inline(id) | MetadataOperand::Node(id) => *id,
+                    };
+                    match module.metadata.try_get(referenced) {
+                        Some(Metadata::Placeholder) => errors.push(Error::verify(
+                            "metadata node references an unresolved definition",
+                        )),
+                        Some(_) => {}
+                        None => {
+                            errors.push(Error::verify("metadata node references an unknown entry"))
+                        }
+                    }
+                }
+            }
+            Metadata::String(_) => {}
+        }
+    }
+    for (name, nodes) in &module.named_metadata {
+        for id in nodes {
+            match module.metadata.try_get(*id) {
+                Some(Metadata::Node { .. }) => {}
+                _ => errors.push(Error::verify(format!(
+                    "named metadata `!{}` references a non-node entry",
+                    module.name(*name)
+                ))),
+            }
+        }
     }
 }
 
