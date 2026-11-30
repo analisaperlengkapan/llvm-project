@@ -1201,6 +1201,51 @@ mod tests {
         module.llvm19_compat = false;
         assert_eq!(module.type_store_size(padding), 7);
         assert_eq!(module.abi_alignment(padding), 1);
+
+        let barrier = module.types.intern(Type::Target {
+            name: "amdgcn.named.barrier".into(),
+            types: Vec::new(),
+            ints: vec![1],
+        });
+        assert_eq!(module.type_store_size(barrier), 16);
+        assert_eq!(module.type_alloc_size(barrier), 16);
+        assert_eq!(module.type_bit_width(barrier), Some(128));
+
+        let svcount = module.types.intern(Type::Target {
+            name: "aarch64.svcount".into(),
+            types: Vec::new(),
+            ints: Vec::new(),
+        });
+        assert_eq!(module.type_store_size(svcount), 2);
+        assert_eq!(module.type_bit_width(svcount), Some(16));
+
+        let i8_ty = module.types.int(8);
+        let tuple_vector = module.types.intern(Type::Vector {
+            elem: i8_ty,
+            len: 4,
+            scalable: true,
+        });
+        let tuple = module.types.intern(Type::Target {
+            name: "riscv.vector.tuple".into(),
+            types: vec![tuple_vector],
+            ints: vec![2],
+        });
+        assert_eq!(module.type_store_size(tuple), 16);
+        assert_eq!(module.type_bit_width(tuple), Some(128));
+    }
+
+    #[test]
+    fn spirv_type_array_uses_padded_element_stride() {
+        let mut module = Module::new();
+        module.data_layout = Some("e-i64:128".to_string());
+        let ty = module.types.intern(Type::Target {
+            name: "spirv.Type".into(),
+            types: Vec::new(),
+            ints: vec![0, 16, 64],
+        });
+        assert_eq!(module.type_store_size(ty), 32);
+        assert_eq!(module.type_alloc_size(ty), 32);
+        assert_eq!(module.type_bit_width(ty), Some(256));
     }
 
     #[test]
@@ -1439,13 +1484,17 @@ impl Module {
             }
             Type::Struct { .. } => self.type_store_size(ty).checked_mul(8),
             Type::X86Mmx => Some(64),
-            Type::Target { name, ints, .. } => match self.target_layout(name, ints) {
+            Type::Target { name, types, ints } => match self.target_layout(name, types, ints) {
                 TargetLayout::Pointer(addrspace) => Some(self.pointer_size(addrspace) * 8),
                 TargetLayout::Int(bits) => Some(u64::from(bits)),
                 TargetLayout::Array { elem_bits, len } => {
+                    Some(self.target_array_size(elem_bits, len).checked_mul(8)?)
+                }
+                TargetLayout::FixedVector { elem_bits, len }
+                | TargetLayout::ScalableVector { elem_bits, len } => {
                     Some(u64::from(elem_bits).checked_mul(len)?)
                 }
-                _ => Some(64),
+                TargetLayout::Void => None,
             },
             _ => None,
         }
@@ -1476,8 +1525,8 @@ impl Module {
             Type::Struct { fields, .. } => fields
                 .iter()
                 .all(|field| self.is_sized_type_inner(*field, active, completed)),
-            Type::Target { name, ints, .. } => {
-                !matches!(self.target_layout(name, ints), TargetLayout::Void)
+            Type::Target { name, types, ints } => {
+                !matches!(self.target_layout(name, types, ints), TargetLayout::Void)
             }
             _ => false,
         };
@@ -1516,13 +1565,15 @@ impl Module {
                 .type_alloc_size_cached(*elem, cache)
                 .saturating_mul(*len),
             Type::Vector { .. } => self.type_bit_width(ty).map_or(0, |bits| (bits + 7) / 8),
-            Type::Target { name, ints, .. } => match self.target_layout(name, ints) {
+            Type::Target { name, types, ints } => match self.target_layout(name, types, ints) {
                 TargetLayout::Pointer(addrspace) => self.pointer_size(addrspace),
                 TargetLayout::Int(bits) => (u64::from(bits) + 7) / 8,
-                TargetLayout::Array { elem_bits, len } => {
-                    ((u64::from(elem_bits) + 7) / 8).saturating_mul(len)
+                TargetLayout::Array { elem_bits, len } => self.target_array_size(elem_bits, len),
+                TargetLayout::FixedVector { elem_bits, len }
+                | TargetLayout::ScalableVector { elem_bits, len } => {
+                    (u64::from(elem_bits).saturating_mul(len) + 7) / 8
                 }
-                _ => 0,
+                TargetLayout::Void => 0,
             },
             Type::Struct { fields, packed, .. } => {
                 let mut offset = 0u64;
@@ -1598,15 +1649,15 @@ impl Module {
     }
 
     fn alignment_for(&self, ty: TypeId, preferred: bool) -> u64 {
+        if !matches!(self.types.get(ty), Type::Array { .. } | Type::Struct { .. }) {
+            return self.scalar_alignment(ty, preferred).unwrap_or(1);
+        }
         let mut cache = LayoutCache::default();
         self.alignment_for_cached(ty, preferred, &mut cache)
     }
 
-    fn alignment_for_cached(&self, ty: TypeId, preferred: bool, cache: &mut LayoutCache) -> u64 {
-        if let Some(align) = cache.alignment(ty, preferred) {
-            return align;
-        }
-        let align = match self.types.get(ty) {
+    fn scalar_alignment(&self, ty: TypeId, preferred: bool) -> Option<u64> {
+        Some(match self.types.get(ty) {
             Type::Int(bits) => self.integer_alignment(*bits, preferred),
             Type::Float(kind) => {
                 let key = format!("f{}", kind.bits());
@@ -1618,13 +1669,32 @@ impl Module {
                     })
             }
             Type::Pointer(addrspace) => self.pointer_alignment(*addrspace, preferred),
-            Type::Array { elem, .. } => self.alignment_for_cached(*elem, preferred, cache),
             Type::Vector { .. } => {
                 let bits = self.type_bit_width(ty).unwrap_or(0);
-                self.layout_spec(&format!("v{bits}"))
-                    .map(|(abi, pref)| if preferred { pref.unwrap_or(abi) } else { abi })
-                    .unwrap_or_else(|| ((bits + 7) / 8).next_power_of_two().max(1))
+                self.vector_alignment(bits, preferred)
             }
+            Type::Target { name, types, ints } => match self.target_layout(name, types, ints) {
+                TargetLayout::Pointer(addrspace) => self.pointer_alignment(addrspace, preferred),
+                TargetLayout::Int(bits) => self.integer_alignment(bits, preferred),
+                TargetLayout::Array { elem_bits, .. } => {
+                    self.integer_alignment(elem_bits, preferred)
+                }
+                TargetLayout::FixedVector { elem_bits, len }
+                | TargetLayout::ScalableVector { elem_bits, len } => {
+                    self.vector_alignment(u64::from(elem_bits) * len, preferred)
+                }
+                TargetLayout::Void => 1,
+            },
+            _ => return None,
+        })
+    }
+
+    fn alignment_for_cached(&self, ty: TypeId, preferred: bool, cache: &mut LayoutCache) -> u64 {
+        if let Some(align) = cache.alignment(ty, preferred) {
+            return align;
+        }
+        let align = match self.types.get(ty) {
+            Type::Array { elem, .. } => self.alignment_for_cached(*elem, preferred, cache),
             Type::Struct { fields, packed, .. } => {
                 if *packed && !preferred {
                     1
@@ -1642,22 +1712,13 @@ impl Module {
                     (if preferred { pref } else { abi }).max(layout)
                 }
             }
-            Type::Target { name, ints, .. } => match self.target_layout(name, ints) {
-                TargetLayout::Pointer(addrspace) => self.pointer_alignment(addrspace, preferred),
-                TargetLayout::Int(bits) => self.integer_alignment(bits, preferred),
-                TargetLayout::Array { elem_bits, .. } => {
-                    self.integer_alignment(elem_bits, preferred)
-                }
-                TargetLayout::Void => 1,
-                TargetLayout::Other => 8,
-            },
-            _ => 1,
+            _ => self.scalar_alignment(ty, preferred).unwrap_or(1),
         };
         cache.set_alignment(ty, preferred, align);
         align
     }
 
-    fn target_layout(&self, name: &str, ints: &[u32]) -> TargetLayout {
+    fn target_layout(&self, name: &str, types: &[TypeId], ints: &[u32]) -> TargetLayout {
         if self.llvm19_compat && name.starts_with("spirv.") {
             return TargetLayout::Pointer(0);
         }
@@ -1685,11 +1746,48 @@ impl Module {
             "llvm.test.vectorelement" => TargetLayout::Int(32),
             _ if name.starts_with("dx.") => TargetLayout::Pointer(0),
             "wasm.funcref" | "wasm.externref" => TargetLayout::Pointer(0),
-            "aarch64.svcount" | "riscv.vector.tuple" | "amdgcn.named.barrier" => {
-                TargetLayout::Other
+            "aarch64.svcount" => TargetLayout::ScalableVector {
+                elem_bits: 1,
+                len: 16,
+            },
+            "riscv.vector.tuple" => {
+                let min_len = types
+                    .first()
+                    .and_then(|ty| match self.types.get(*ty) {
+                        Type::Vector {
+                            len,
+                            scalable: true,
+                            ..
+                        } => Some(u64::from(*len)),
+                        _ => None,
+                    })
+                    .unwrap_or(1);
+                TargetLayout::ScalableVector {
+                    elem_bits: 8,
+                    len: min_len.max(8) * u64::from(ints.first().copied().unwrap_or(1)),
+                }
             }
+            "amdgcn.named.barrier" => TargetLayout::FixedVector {
+                elem_bits: 32,
+                len: 4,
+            },
             _ => TargetLayout::Void,
         }
+    }
+
+    fn target_array_size(&self, elem_bits: u32, len: u64) -> u64 {
+        let elem_size = (u64::from(elem_bits) + 7) / 8;
+        let align = self.integer_alignment(elem_bits, false).max(1);
+        elem_size
+            .div_ceil(align)
+            .saturating_mul(align)
+            .saturating_mul(len)
+    }
+
+    fn vector_alignment(&self, bits: u64, preferred: bool) -> u64 {
+        self.layout_spec(&format!("v{bits}"))
+            .map(|(abi, pref)| if preferred { pref.unwrap_or(abi) } else { abi })
+            .unwrap_or_else(|| ((bits + 7) / 8).next_power_of_two().max(1))
     }
 }
 
@@ -1699,7 +1797,8 @@ enum TargetLayout {
     Pointer(u32),
     Int(u32),
     Array { elem_bits: u32, len: u64 },
-    Other,
+    FixedVector { elem_bits: u32, len: u64 },
+    ScalableVector { elem_bits: u32, len: u64 },
 }
 
 #[derive(Default)]

@@ -54,13 +54,18 @@ def main():
         action="store_true",
         help="generate a constants-heavy global corpus instead of functions",
     )
+    mode.add_argument(
+        "--scalars",
+        action="store_true",
+        help="generate scalar loads and stores without explicit alignment",
+    )
     args = parser.parse_args()
 
     with tempfile.TemporaryDirectory() as tmp:
         source = os.path.join(tmp, "corpus.ll")
         cpp_bc = os.path.join(tmp, "cpp.bc")
         rust_bc = os.path.join(tmp, "rust.bc")
-        if not (args.eh or args.wineh or args.constants):
+        if not (args.eh or args.wineh or args.constants or args.scalars):
             with open(source, "w", encoding="utf-8") as out:
                 out.write("declare void @use(ptr align 8, i32 noundef)\n")
                 out.write("@slot = global i32 0\n")
@@ -111,6 +116,15 @@ def main():
             with open(source, "w", encoding="utf-8") as out:
                 for index in range(args.functions):
                     out.write(f"@g{index} = global i64 {index}\n")
+
+        if args.scalars:
+            with open(source, "w", encoding="utf-8") as out:
+                for index in range(args.functions):
+                    out.write(f"define i32 @f{index}(ptr %p) {{\nentry:\n")
+                    out.write("  %a = load i32, ptr %p\n")
+                    out.write(f"  %b = add i32 %a, {index}\n")
+                    out.write("  store i32 %b, ptr %p\n")
+                    out.write("  ret i32 %b\n}\n\n")
 
         if args.eh:
             with open(source, "w", encoding="utf-8") as out:
@@ -181,6 +195,8 @@ def main():
         mode_name = (
             "constants"
             if args.constants
+            else "scalars"
+            if args.scalars
             else "eh"
             if args.eh
             else "wineh"

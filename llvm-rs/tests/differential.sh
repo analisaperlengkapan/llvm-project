@@ -145,40 +145,43 @@ for input in tests/corpus/*.ll tests/corpus/*.bc; do
 done
 
 if llvm19_complete "$LLVM19_BIN"; then
-    input=tests/corpus/aarch64_memory.ll
-    name=aarch64_memory
-    cpp_bc="$TMP/$name-cpp.bc"
-    rust_bc="$TMP/$name-rust.bc"
-    cpp_ll="$TMP/$name-cpp.ll"
-    rust_ll="$TMP/$name-rust.ll"
-    read_ll="$TMP/$name-read.ll"
-    read_bc="$TMP/$name-read.bc"
-    read_canon="$TMP/$name-read-canon.ll"
+    for input in tests/corpus/aarch64_memory.ll tests/corpus/llvm19/*.ll; do
+        [ -e "$input" ] || continue
+        name=$(basename "$input")
+        name=${name%.*}
+        cpp_bc="$TMP/$name-cpp.bc"
+        rust_bc="$TMP/$name-rust.bc"
+        cpp_ll="$TMP/$name-cpp.ll"
+        rust_ll="$TMP/$name-rust.ll"
+        read_ll="$TMP/$name-read.ll"
+        read_bc="$TMP/$name-read.bc"
+        read_canon="$TMP/$name-read-canon.ll"
 
-    "$LLVM19_BIN/llvm-as" "$input" -o "$cpp_bc"
-    ./target/debug/llvm-as-rust --llvm19 "$input" -o "$rust_bc"
-    "$LLVM19_BIN/llvm-dis" "$cpp_bc" -o "$cpp_ll"
-    "$LLVM19_BIN/llvm-dis" "$rust_bc" -o "$rust_ll"
-    if ! diff -u <(normalize "$cpp_ll") <(normalize "$rust_ll") >"$TMP/$name-writer.diff"; then
-        echo "FAIL writer: $name (LLVM 19)"
-        cat "$TMP/$name-writer.diff"
-        status=1
-    fi
+        "$LLVM19_BIN/llvm-as" "$input" -o "$cpp_bc"
+        ./target/debug/llvm-as-rust --llvm19 "$input" -o "$rust_bc"
+        "$LLVM19_BIN/llvm-dis" "$cpp_bc" -o "$cpp_ll"
+        "$LLVM19_BIN/llvm-dis" "$rust_bc" -o "$rust_ll"
+        if ! diff -u <(normalize "$cpp_ll") <(normalize "$rust_ll") >"$TMP/$name-writer.diff"; then
+            echo "FAIL writer: $name (LLVM 19)"
+            cat "$TMP/$name-writer.diff"
+            status=1
+        fi
 
-    ./target/debug/llvm-dis-rust --llvm19 "$cpp_bc" -o "$read_ll"
-    "$LLVM19_BIN/llvm-as" "$read_ll" -o "$read_bc"
-    "$LLVM19_BIN/llvm-dis" "$read_bc" -o "$read_canon"
-    if ! diff -u <(normalize "$cpp_ll") <(normalize "$read_canon") >"$TMP/$name-reader.diff"; then
-        echo "FAIL reader: $name (LLVM 19)"
-        cat "$TMP/$name-reader.diff"
-        status=1
-    fi
+        ./target/debug/llvm-dis-rust --llvm19 "$cpp_bc" -o "$read_ll"
+        "$LLVM19_BIN/llvm-as" "$read_ll" -o "$read_bc"
+        "$LLVM19_BIN/llvm-dis" "$read_bc" -o "$read_canon"
+        if ! diff -u <(normalize "$cpp_ll") <(normalize "$read_canon") >"$TMP/$name-reader.diff"; then
+            echo "FAIL reader: $name (LLVM 19)"
+            cat "$TMP/$name-reader.diff"
+            status=1
+        fi
 
-    if [ "$status" -eq 0 ]; then
-        echo "PASS $name"
-    fi
+        if [ "$status" -eq 0 ]; then
+            echo "PASS $name"
+        fi
+    done
 else
-    echo "FAIL LLVM 19 AArch64 fixture: no LLVM 19 oracle (set LLVM19_BIN or use LLVM 19 as LLVM_BIN)"
+    echo "FAIL LLVM 19 fixtures: no LLVM 19 oracle (set LLVM19_BIN or use LLVM 19 as LLVM_BIN)"
     status=1
 fi
 
