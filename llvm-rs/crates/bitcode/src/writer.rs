@@ -253,35 +253,28 @@ fn for_each_sync_scope<'a>(kind: &'a InstKind, f: &mut impl FnMut(&'a llvm_rust_
 
 fn enumerate_metadata_ids(module: &Module) -> Vec<u64> {
     let mut ids = vec![0u64; module.metadata.len()];
+    let mut live: Vec<_> = module.live_metadata().into_iter().collect();
+    live.sort_unstable_by_key(|id| id.index());
     let mut next = 0u64;
-    for (id, metadata) in module.metadata.iter() {
-        if matches!(metadata, Metadata::String(_)) {
-            next += 1;
-            ids[id.index()] = next;
-        }
-    }
-    for (id, metadata) in module.metadata.iter() {
-        if matches!(metadata, Metadata::Value { .. }) {
-            next += 1;
-            ids[id.index()] = next;
-        }
-    }
-    for (id, metadata) in module.metadata.iter() {
-        if matches!(metadata, Metadata::Node { distinct: true, .. }) {
-            next += 1;
-            ids[id.index()] = next;
-        }
-    }
-    for (id, metadata) in module.metadata.iter() {
-        if matches!(
-            metadata,
-            Metadata::Node {
-                distinct: false,
-                ..
+    for category in 0..4 {
+        for id in &live {
+            let metadata = module.metadata(*id);
+            let matches = match (category, metadata) {
+                (0, Metadata::String(_)) => true,
+                (1, Metadata::Value { .. }) => true,
+                (2, Metadata::Node { distinct: true, .. }) => true,
+                (
+                    3,
+                    Metadata::Node {
+                        distinct: false, ..
+                    },
+                ) => true,
+                _ => false,
+            };
+            if matches {
+                next += 1;
+                ids[id.index()] = next;
             }
-        ) {
-            next += 1;
-            ids[id.index()] = next;
         }
     }
     ids
@@ -1143,6 +1136,7 @@ impl<'a> Writer<'a> {
             .module
             .metadata
             .iter()
+            .filter(|(id, _)| self.metadata_ids[id.index()] != 0)
             .map(|(id, metadata)| (id, metadata.clone()))
             .collect();
         let mut strings = Vec::new();

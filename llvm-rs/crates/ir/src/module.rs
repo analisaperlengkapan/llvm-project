@@ -109,7 +109,7 @@ pub struct Comdat {
 pub type MetadataId = Idx<Metadata>;
 
 /// One operand of a metadata node.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum MetadataOperand {
     Null,
     /// A string, typed value, or nested node printed in place.
@@ -286,6 +286,9 @@ impl Module {
 
     /// Adds one metadata entry.
     pub fn add_metadata(&mut self, metadata: Metadata) -> MetadataId {
+        if let Metadata::String(bytes) = metadata {
+            return self.add_metadata_string_rc(bytes);
+        }
         self.metadata.alloc(metadata)
     }
 
@@ -294,13 +297,212 @@ impl Module {
     /// LLVM uniquifies `MDString`, so repeated inline strings share one
     /// metadata value instead of duplicating the payload and bitcode record.
     pub fn add_metadata_string(&mut self, bytes: Vec<u8>) -> MetadataId {
-        if let Some(&id) = self.metadata_strings.get(bytes.as_slice()) {
+        self.add_metadata_string_rc(Rc::from(bytes))
+    }
+
+    fn add_metadata_string_rc(&mut self, text: Rc<[u8]>) -> MetadataId {
+        if let Some(&id) = self.metadata_strings.get(text.as_ref()) {
             return id;
         }
-        let text: Rc<[u8]> = Rc::from(bytes);
         let id = self.metadata.alloc(Metadata::String(Rc::clone(&text)));
         self.metadata_strings.insert(text, id);
         id
+    }
+
+    /// Uniques typed values and non-distinct nodes.
+    ///
+    /// LLVM gives identical `ConstantAsMetadata` and `MDNode` operands one
+    /// identity. Parsing can produce separate slots for the same content, so
+    /// canonicalize them once after all forward references are resolved.
+    /// Metadata strings are interned by `add_metadata` instead.
+    pub fn uniquify_metadata(&mut self) {
+        let ids: Vec<MetadataId> = self.metadata.iter().map(|(id, _)| id).collect();
+        let mut canonical = FastHashMap::default();
+        let mut nodes = FastHashMap::default();
+        let mut values = FastHashMap::default();
+        let mut visiting = HashSet::new();
+        for id in &ids {
+            self.canonicalize_metadata(*id, &mut canonical, &mut nodes, &mut values, &mut visiting);
+        }
+        if canonical.iter().all(|(id, target)| id == target) {
+            return;
+        }
+
+        let mut ordered = Vec::with_capacity(self.metadata_nodes.len());
+        let mut seen = HashSet::new();
+        for mut id in self.metadata_nodes.drain(..) {
+            if let Some(&new) = canonical.get(&id) {
+                id = new;
+            }
+            if seen.insert(id) {
+                ordered.push(id);
+            }
+        }
+        self.metadata_nodes = ordered;
+
+        let live_nodes = self.metadata_nodes.clone();
+        for id in live_nodes {
+            if let Metadata::Node { operands, .. } = self.metadata.get_mut(id) {
+                for operand in operands {
+                    match operand {
+                        MetadataOperand::Inline(child) | MetadataOperand::Node(child) => {
+                            if let Some(&new) = canonical.get(child) {
+                                *child = new;
+                            }
+                        }
+                        MetadataOperand::Null => {}
+                    }
+                }
+            }
+        }
+        for (_, roots) in &mut self.named_metadata {
+            for root in roots {
+                if let Some(&new) = canonical.get(root) {
+                    *root = new;
+                }
+            }
+        }
+
+        let function_ids: Vec<FuncId> = self.functions.iter().map(|(id, _)| id).collect();
+        for function_id in function_ids {
+            let inst_ids: Vec<_> = self.functions[function_id]
+                .insts
+                .iter()
+                .map(|(id, _)| id)
+                .collect();
+            for inst_id in inst_ids {
+                let inst = &mut self.functions[function_id].insts[inst_id];
+                for_each_operand_mut(&mut inst.kind, |operand| {
+                    remap_operand_metadata(operand, &canonical);
+                });
+            }
+            if let Some(operand) = &mut self.functions[function_id].personality {
+                remap_operand_metadata(operand, &canonical);
+            }
+            if let Some(operand) = &mut self.functions[function_id].prefix {
+                remap_operand_metadata(operand, &canonical);
+            }
+            if let Some(operand) = &mut self.functions[function_id].prologue {
+                remap_operand_metadata(operand, &canonical);
+            }
+        }
+    }
+
+    fn canonicalize_metadata(
+        &mut self,
+        id: MetadataId,
+        canonical: &mut FastHashMap<MetadataId, MetadataId>,
+        nodes: &mut FastHashMap<Vec<MetadataOperand>, MetadataId>,
+        values: &mut FastHashMap<(TypeId, ConstId), MetadataId>,
+        visiting: &mut HashSet<MetadataId>,
+    ) -> MetadataId {
+        if let Some(&existing) = canonical.get(&id) {
+            return existing;
+        }
+        let is_node = matches!(self.metadata(id), Metadata::Node { .. });
+        if is_node && !visiting.insert(id) {
+            return id;
+        }
+        let metadata = if is_node {
+            std::mem::replace(self.metadata.get_mut(id), Metadata::Placeholder)
+        } else {
+            self.metadata(id).clone()
+        };
+        match metadata {
+            Metadata::Placeholder => id,
+            Metadata::String(_) => id,
+            Metadata::Value { ty, value } => {
+                let canonical_id = match values.get(&(ty, value)).copied() {
+                    Some(existing) => existing,
+                    None => {
+                        values.insert((ty, value), id);
+                        id
+                    }
+                };
+                canonical.insert(id, canonical_id);
+                canonical_id
+            }
+            Metadata::Node {
+                distinct,
+                mut operands,
+            } => {
+                for operand in &mut operands {
+                    match operand {
+                        MetadataOperand::Inline(child) | MetadataOperand::Node(child) => {
+                            *child = self
+                                .canonicalize_metadata(*child, canonical, nodes, values, visiting);
+                        }
+                        MetadataOperand::Null => {}
+                    }
+                }
+                visiting.remove(&id);
+                let existing = if distinct {
+                    None
+                } else {
+                    nodes.get(&operands).copied()
+                };
+                if existing.is_none() && !distinct {
+                    nodes.insert(operands.clone(), id);
+                }
+                let canonical_id = existing.unwrap_or(id);
+                *self.metadata.get_mut(id) = Metadata::Node { distinct, operands };
+                canonical.insert(id, canonical_id);
+                canonical_id
+            }
+        }
+    }
+
+    /// Returns metadata entries reachable from named roots and definitions.
+    ///
+    /// `uniquify_metadata` can leave superseded slots in the append-only
+    /// arena; writers use this set to skip them.
+    pub fn live_metadata(&self) -> HashSet<MetadataId> {
+        let mut live = HashSet::new();
+        let mut stack: Vec<MetadataId> = self.ordered_metadata();
+        for (_, function) in self.functions.iter() {
+            for operand in [
+                function.personality.as_ref(),
+                function.prefix.as_ref(),
+                function.prologue.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let OperandKind::Metadata(id) = operand.kind {
+                    stack.push(id);
+                }
+            }
+            for (_, inst) in function.insts.iter() {
+                let InstKind::Call { data, .. } = &inst.kind else {
+                    continue;
+                };
+                for arg in &data.args {
+                    if let OperandKind::Metadata(id) = arg.kind {
+                        stack.push(id);
+                    }
+                }
+                for bundle in &data.operand_bundles {
+                    for input in &bundle.inputs {
+                        if let OperandKind::Metadata(id) = input.kind {
+                            stack.push(id);
+                        }
+                    }
+                }
+            }
+        }
+        while let Some(id) = stack.pop() {
+            if !live.insert(id) {
+                continue;
+            }
+            if let Metadata::Node { operands, .. } = self.metadata(id) {
+                for operand in operands {
+                    if let MetadataOperand::Inline(child) | MetadataOperand::Node(child) = operand {
+                        stack.push(*child);
+                    }
+                }
+            }
+        }
+        live
     }
 
     /// Returns one metadata entry.
@@ -1530,6 +1732,14 @@ mod tests {
         assert_eq!(half_bits(1.0), 0x3c00);
         assert_eq!(half_bits(-2.0), 0xc000);
         assert_eq!(half_bits(0.0), 0);
+    }
+}
+
+fn remap_operand_metadata(operand: &mut Operand, canonical: &FastHashMap<MetadataId, MetadataId>) {
+    if let OperandKind::Metadata(id) = &mut operand.kind
+        && let Some(&new) = canonical.get(id)
+    {
+        *id = new;
     }
 }
 

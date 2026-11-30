@@ -62,6 +62,7 @@ pub fn parse_module_with_options(
         return Err(error);
     }
     parser.finish_metadata()?;
+    parser.module.uniquify_metadata();
     parser.module.resolve_forward_references();
     parser.module.resolve_forward_operands()?;
     if let Some(layout) = parser.module.data_layout.clone() {

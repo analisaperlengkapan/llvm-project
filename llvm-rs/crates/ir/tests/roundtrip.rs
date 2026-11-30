@@ -2295,6 +2295,41 @@ fn inline_metadata_tuples_are_numbered() {
 }
 
 #[test]
+fn identical_metadata_nodes_are_uniqued() {
+    let source = r#"
+!named = !{!0, !1, !2}
+!0 = !{i32 1}
+!1 = !{i32 1}
+!2 = distinct !{i32 1}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("!named = !{!0, !0, !1}"), "{printed}");
+    assert_eq!(
+        printed.matches("!{i32 1}").count(),
+        2,
+        "one uniqued node plus one distinct node: {printed}"
+    );
+    assert!(printed.contains("!0 = !{i32 1}"), "{printed}");
+    assert!(printed.contains("!1 = distinct !{i32 1}"), "{printed}");
+}
+
+#[test]
+fn nested_identical_metadata_nodes_are_uniqued() {
+    let source = r#"
+!named = !{!0, !1}
+!0 = !{!{i32 1}}
+!1 = !{!{i32 1}}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("!named = !{!0, !0}"), "{printed}");
+    assert_eq!(
+        printed.matches("!{i32 1}").count(),
+        1,
+        "nested node must be uniqued: {printed}"
+    );
+}
+
+#[test]
 fn unrooted_inline_metadata_tuples_are_numbered() {
     let source = r#"
 !0 = !{!{i32 1}}

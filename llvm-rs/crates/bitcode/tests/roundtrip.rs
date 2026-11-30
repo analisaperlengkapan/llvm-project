@@ -1055,6 +1055,27 @@ fn inline_metadata_tuples_are_numbered_after_bitcode() {
 }
 
 #[test]
+fn identical_metadata_nodes_stay_uniqued_after_bitcode() {
+    let source = r#"
+!named = !{!0, !1, !2}
+!0 = !{i32 1}
+!1 = !{i32 1}
+!2 = distinct !{i32 1}
+"#;
+    let mut module = parse_module(source).expect("parse identical metadata nodes");
+    let before = print_module(&module);
+    let bytes = write_bitcode(&mut module).expect("write uniqued metadata bitcode");
+    let read = read_bitcode(&bytes).expect("read uniqued metadata bitcode");
+    verify_module(&read).expect("verify read metadata");
+    assert_eq!(before, print_module(&read));
+    assert_eq!(
+        before.matches("!{i32 1}").count(),
+        2,
+        "one uniqued node plus one distinct node: {before}"
+    );
+}
+
+#[test]
 fn quoted_metadata_call_arguments_survive_bitcode() {
     let source = r#"
 declare i1 @llvm.type.test(ptr, metadata)
