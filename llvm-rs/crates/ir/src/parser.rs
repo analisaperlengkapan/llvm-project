@@ -7,6 +7,7 @@
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use llvm_rust_support::{Error, FastHashMap, Result, Span, Symbol};
@@ -195,13 +196,13 @@ enum TokenKind<'a> {
     Global(Cow<'a, str>),
     Comdat(Cow<'a, str>),
     Meta(Cow<'a, str>),
-    MetaStr(Vec<u8>),
+    MetaStr(Cow<'a, [u8]>),
     AttrGroup(u32),
     Ident(Cow<'a, str>),
     Int(u128),
     Float(Cow<'a, str>),
-    Str(Vec<u8>),
-    CStr(Vec<u8>),
+    Str(Cow<'a, [u8]>),
+    CStr(Cow<'a, [u8]>),
     Punct(char),
     Ellipsis,
     Eol,
@@ -377,9 +378,16 @@ impl<'a> Lexer<'a> {
     fn read_sigil_name(&mut self, start: usize) -> Result<Cow<'a, str>> {
         if self.peek_byte() == Some(b'"') {
             let bytes = self.read_quoted(start)?;
-            return String::from_utf8(bytes).map(Cow::Owned).map_err(|_| {
-                Error::parse_at("name is not valid UTF-8", Span::new(start, self.pos))
-            });
+            return match bytes {
+                Cow::Borrowed(bytes) => {
+                    core::str::from_utf8(bytes).map(Cow::Borrowed).map_err(|_| {
+                        Error::parse_at("name is not valid UTF-8", Span::new(start, self.pos))
+                    })
+                }
+                Cow::Owned(bytes) => String::from_utf8(bytes).map(Cow::Owned).map_err(|_| {
+                    Error::parse_at("name is not valid UTF-8", Span::new(start, self.pos))
+                }),
+            };
         }
         let name = self.read_while(is_name_char);
         if name.is_empty() {
@@ -391,21 +399,40 @@ impl<'a> Lexer<'a> {
         Ok(Cow::Borrowed(name))
     }
 
-    fn read_quoted(&mut self, start: usize) -> Result<Vec<u8>> {
+    fn read_quoted(&mut self, start: usize) -> Result<Cow<'a, [u8]>> {
         debug_assert_eq!(self.bytes[self.pos], b'"');
-        self.pos += 1;
-        let mut out = Vec::new();
+        let bytes = self.bytes;
+        let content_start = self.pos + 1;
+        let mut cursor = content_start;
+        while cursor < bytes.len() {
+            match bytes[cursor] {
+                b'"' => {
+                    self.pos = cursor + 1;
+                    return Ok(Cow::Borrowed(&bytes[content_start..cursor]));
+                }
+                b'\\' => break,
+                _ => cursor += 1,
+            }
+        }
+        if cursor >= bytes.len() {
+            return Err(Error::parse_at(
+                "unterminated string",
+                Span::new(start, bytes.len()),
+            ));
+        }
+        self.pos = content_start;
+        let mut out = Vec::with_capacity(bytes.len() - content_start);
         loop {
-            if self.pos >= self.bytes.len() {
+            if self.pos >= bytes.len() {
                 return Err(Error::parse_at(
                     "unterminated string",
                     Span::new(start, self.pos),
                 ));
             }
-            let byte = self.bytes[self.pos];
+            let byte = bytes[self.pos];
             self.pos += 1;
             match byte {
-                b'"' => return Ok(out),
+                b'"' => return Ok(Cow::Owned(out)),
                 b'\\' if self.peek_byte() == Some(b'\\') => {
                     self.pos += 1;
                     out.push(b'\\');
@@ -415,16 +442,16 @@ impl<'a> Lexer<'a> {
                     out.push(b'"');
                 }
                 b'\\' => {
-                    if self.pos + 1 >= self.bytes.len() {
+                    if self.pos + 1 >= bytes.len() {
                         return Err(Error::parse_at(
                             "truncated hex escape",
                             Span::new(start, self.pos),
                         ));
                     }
-                    let high = hex_value(self.bytes[self.pos]).ok_or_else(|| {
+                    let high = hex_value(bytes[self.pos]).ok_or_else(|| {
                         Error::parse_at("invalid hex escape", Span::new(self.pos, self.pos + 1))
                     })?;
-                    let low = hex_value(self.bytes[self.pos + 1]).ok_or_else(|| {
+                    let low = hex_value(bytes[self.pos + 1]).ok_or_else(|| {
                         Error::parse_at("invalid hex escape", Span::new(self.pos + 1, self.pos + 2))
                     })?;
                     self.pos += 2;
@@ -1019,7 +1046,7 @@ impl<'a> Parser<'a> {
             let TokenKind::MetaStr(bytes) = token.kind else {
                 unreachable!("metadata string token changed");
             };
-            Metadata::String(bytes)
+            Metadata::String(Rc::from(bytes.into_owned()))
         } else if self.at_punct('!') {
             self.parse_metadata_node(false)?
         } else {
@@ -1103,7 +1130,7 @@ impl<'a> Parser<'a> {
             let TokenKind::MetaStr(bytes) = token.kind else {
                 unreachable!("metadata string token changed");
             };
-            let id = self.module.add_metadata(Metadata::String(bytes));
+            let id = self.module.add_metadata_string(bytes.into_owned());
             return Ok(MetadataOperand::Inline(id));
         }
         if matches!(self.peek_kind(), TokenKind::Meta(_)) {
@@ -2100,7 +2127,7 @@ impl<'a> Parser<'a> {
                 value.to_string()
             }),
             TokenKind::Str(bytes) => Cow::Owned(
-                String::from_utf8(bytes)
+                String::from_utf8(bytes.into_owned())
                     .map_err(|_| Error::parse_at("label is not valid UTF-8", token.span))?,
             ),
             _ => return Err(Error::parse_at("expected a basic block label", token.span)),
@@ -2375,10 +2402,11 @@ impl<'a> Parser<'a> {
             }
             TokenKind::CStr(bytes) => Ok(self
                 .module
-                .add_constant(Constant::new(ty, ConstKind::String(bytes)))),
-            TokenKind::MetaStr(bytes) => Ok(self
-                .module
-                .add_constant(Constant::new(ty, ConstKind::MetadataString(bytes)))),
+                .add_constant(Constant::new(ty, ConstKind::String(bytes.into_owned())))),
+            TokenKind::MetaStr(bytes) => Ok(self.module.add_constant(Constant::new(
+                ty,
+                ConstKind::MetadataString(bytes.into_owned()),
+            ))),
             TokenKind::Meta(name) => {
                 if self.at_punct('(') {
                     self.skip_balanced_group();
@@ -4596,7 +4624,7 @@ impl<'a> Parser<'a> {
         match self.peek_kind().clone() {
             TokenKind::Str(bytes) => {
                 self.advance();
-                String::from_utf8(bytes)
+                String::from_utf8(bytes.into_owned())
                     .map_err(|_| self.error("string literal is not valid UTF-8"))
             }
             other => Err(self.error(format!("expected a string, found {other:?}"))),
@@ -4611,7 +4639,7 @@ impl<'a> Parser<'a> {
     fn expect_string_bytes(&mut self) -> Result<Vec<u8>> {
         let token = self.take();
         match token.kind {
-            TokenKind::Str(bytes) => Ok(bytes),
+            TokenKind::Str(bytes) => Ok(bytes.into_owned()),
             other => Err(Error::parse_at(
                 format!("expected a string, found {other:?}"),
                 token.span,

@@ -225,8 +225,9 @@ python3 tests/bench.py --runs 11 --warmup 3
 
 Add `--eh` to replace the mixed corpus with 1000 `invoke`/`landingpad`/`resume`
 functions, `--wineh` for 1000 functions using
-`catchswitch`/`catchpad`/`cleanuppad`, or `--metadata` for 1000 named
-metadata entries and 1000 metadata nodes.
+`catchswitch`/`catchpad`/`cleanuppad`, `--metadata` for 1000 named
+metadata entries and 1000 metadata nodes, or `--metadata-call` for 1000
+functions with two identical metadata call arguments each.
 
 ## M1 results
 
@@ -348,6 +349,13 @@ versus 53.4 MiB and 52.4 MiB (11 runs, 3 warmups). That is about 3.9x and
 4.1x faster with 3.5x lower peak RSS. The mixed corpus stayed at
 73.5/32.3 ms assembly and 59.3/25.2 ms disassembly (7 runs, 2 warmups), so
 the new metadata records did not regress the existing path.
+
+Inline metadata strings are uniqued like LLVM's `MDString`, so repeated
+`metadata !"..."` call arguments share one value. On a 374,933-byte corpus with
+2000 functions and 4000 identical metadata call arguments, in-process A/B
+(50 iterations, 7 runs) cut assembly from 10.30 ms to 9.74 ms and disassembly
+from 6.26 ms to 5.69 ms, and reduced written bitcode from 280,600 to 234,664
+bytes. `tests/bench.py --metadata-call` generates the same shape of corpus.
 
 The Windows-funclet slice adds a 543,977-byte corpus with 1000 functions that
 mix `invoke`, `catchswitch`, two `catchpad`/`catchret` handlers, and a

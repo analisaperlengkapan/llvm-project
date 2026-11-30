@@ -1,6 +1,7 @@
 //! The IR module: types, globals, functions, and constants.
 
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use llvm_rust_support::{Arena, Error, FastHashMap, Idx, Interner, Result, Symbol};
 
@@ -123,7 +124,7 @@ pub enum Metadata {
     /// Forward reference slot filled while parsing or reading.
     Placeholder,
     /// A metadata string, spelled `!"..."`.
-    String(Vec<u8>),
+    String(Rc<[u8]>),
     /// A typed constant wrapped as metadata, spelled `i32 3`.
     Value { ty: TypeId, value: ConstId },
     /// A generic metadata node, spelled `!{...}`.
@@ -227,6 +228,7 @@ pub struct Module {
     pub metadata: Arena<Metadata>,
     pub metadata_nodes: Vec<MetadataId>,
     pub named_metadata: Vec<(Symbol, Vec<MetadataId>)>,
+    metadata_strings: FastHashMap<Rc<[u8]>, MetadataId>,
     pub types: TypeTable,
     pub constants: ConstantPool,
     pub globals: Arena<Global>,
@@ -285,6 +287,20 @@ impl Module {
     /// Adds one metadata entry.
     pub fn add_metadata(&mut self, metadata: Metadata) -> MetadataId {
         self.metadata.alloc(metadata)
+    }
+
+    /// Adds one metadata string, reusing an existing entry for identical bytes.
+    ///
+    /// LLVM uniquifies `MDString`, so repeated inline strings share one
+    /// metadata value instead of duplicating the payload and bitcode record.
+    pub fn add_metadata_string(&mut self, bytes: Vec<u8>) -> MetadataId {
+        if let Some(&id) = self.metadata_strings.get(bytes.as_slice()) {
+            return id;
+        }
+        let text: Rc<[u8]> = Rc::from(bytes);
+        let id = self.metadata.alloc(Metadata::String(Rc::clone(&text)));
+        self.metadata_strings.insert(text, id);
+        id
     }
 
     /// Returns one metadata entry.

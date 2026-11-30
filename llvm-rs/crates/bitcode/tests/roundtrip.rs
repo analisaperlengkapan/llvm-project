@@ -6,7 +6,7 @@ use llvm_rust_bitcode::{
     ReadOptions, WriteOptions, read_bitcode, read_bitcode_with_options, write_bitcode,
     write_bitcode_with_options,
 };
-use llvm_rust_ir::{parse_module, print_module, verify_module};
+use llvm_rust_ir::{Metadata, parse_module, print_module, verify_module};
 
 fn corpus() -> Vec<PathBuf> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus");
@@ -1076,4 +1076,34 @@ entry:
     assert!(printed.contains("metadata !\"vtable1\""), "{printed}");
     assert!(printed.contains("metadata !\"\\FF\""), "{printed}");
     parse_module(&printed).expect("reparse printed metadata call");
+}
+
+#[test]
+fn repeated_metadata_call_strings_emit_one_record() {
+    let source = r#"
+declare i1 @llvm.type.test(ptr, metadata)
+
+define i1 @f(ptr %p) {
+entry:
+  %a = call i1 @llvm.type.test(ptr %p, metadata !"vtable")
+  %b = call i1 @llvm.type.test(ptr %p, metadata !"vtable")
+  %c = and i1 %a, %b
+  ret i1 %c
+}
+"#;
+    let mut module = parse_module(source).expect("parse repeated metadata strings");
+    let bytes = write_bitcode(&mut module).expect("write repeated metadata bitcode");
+    let read = read_bitcode(&bytes).expect("read repeated metadata bitcode");
+    let strings = read
+        .metadata
+        .iter()
+        .filter(|(_, metadata)| matches!(metadata, Metadata::String(_)))
+        .count();
+    assert_eq!(strings, 1, "bitcode must not duplicate an identical string");
+    let printed = print_module(&read);
+    assert_eq!(
+        printed.matches(r#"metadata !"vtable""#).count(),
+        2,
+        "{printed}"
+    );
 }

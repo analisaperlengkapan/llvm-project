@@ -69,6 +69,11 @@ def main():
         action="store_true",
         help="generate a module-level metadata-heavy corpus instead of functions",
     )
+    mode.add_argument(
+        "--metadata-call",
+        action="store_true",
+        help="generate functions with repeated metadata call arguments",
+    )
     args = parser.parse_args()
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -86,7 +91,14 @@ def main():
                         f"!{index} = {distinct}!{{i32 {index}, "
                         f'!"rust metadata {index}"}}\n'
                     )
-        elif not (args.eh or args.wineh or args.constants or args.scalars or args.intattrs):
+        elif not (
+            args.eh
+            or args.wineh
+            or args.constants
+            or args.scalars
+            or args.intattrs
+            or args.metadata_call
+        ):
             with open(source, "w", encoding="utf-8") as out:
                 out.write("declare void @use(ptr align 8, i32 noundef)\n")
                 out.write("@slot = global i32 0\n")
@@ -132,6 +144,19 @@ def main():
                     out.write("  indirectbr ptr %target, [label %done]\n\n")
                     out.write("done:\n")
                     out.write("  ret i32 %sum5\n}\n\n")
+
+        if args.metadata_call:
+            with open(source, "w", encoding="utf-8") as out:
+                out.write("declare i1 @llvm.type.test(ptr, metadata)\n\n")
+                for index in range(args.functions):
+                    out.write(f"define i1 @f{index}(ptr %p) {{\nentry:\n")
+                    out.write(
+                        '  %a = call i1 @llvm.type.test(ptr %p, metadata !"vtable")\n'
+                    )
+                    out.write(
+                        '  %b = call i1 @llvm.type.test(ptr %p, metadata !"vtable")\n'
+                    )
+                    out.write("  %c = and i1 %a, %b\n  ret i1 %c\n}\n\n")
 
         if args.constants:
             with open(source, "w", encoding="utf-8") as out:
@@ -242,11 +267,15 @@ def main():
             if args.intattrs
             else "metadata"
             if args.metadata
+            else "metadata-call"
+            if args.metadata_call
             else "mixed"
         )
         unit = (
             "metadata nodes"
             if args.metadata
+            else "metadata calls"
+            if args.metadata_call
             else "globals"
             if args.constants
             else "functions"

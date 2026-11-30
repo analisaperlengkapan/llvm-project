@@ -1,6 +1,7 @@
 //! LLVM bitcode reader for the Track B IR subset.
 
 use std::collections::HashSet;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use llvm_rust_ir::ty::INVALID_TYPE;
@@ -929,7 +930,7 @@ impl Reader {
                         .iter()
                         .map(|byte| *byte as u8)
                         .collect::<Vec<_>>();
-                    self.push_metadata(Metadata::String(text))?;
+                    self.push_metadata(Metadata::String(Rc::from(text)))?;
                 }
                 METADATA_STRINGS => self.read_metadata_strings(record)?,
                 METADATA_VALUE => {
@@ -1039,7 +1040,7 @@ impl Reader {
             if end > chars.len() {
                 return Err(Error::bitcode("truncated metadata string"));
             }
-            self.push_metadata(Metadata::String(chars[position..end].to_vec()))?;
+            self.push_metadata(Metadata::String(Rc::from(chars[position..end].to_vec())))?;
             position = end;
         }
         Ok(())
@@ -4033,17 +4034,17 @@ mod tests {
         let Metadata::String(bytes) = reader.module.metadata(id) else {
             panic!("expected metadata string");
         };
-        assert_eq!(bytes, &[0xff]);
+        assert_eq!(bytes.as_ref(), &[0xff]);
     }
 
     #[test]
     fn metadata_call_ids_decode_to_one_based_slots() {
         let mut reader = test_reader(Vec::new());
         let first = reader
-            .push_metadata(Metadata::String(b"a".to_vec()))
+            .push_metadata(Metadata::String(Rc::from(&b"a"[..])))
             .expect("first metadata");
         let second = reader
-            .push_metadata(Metadata::String(b"b".to_vec()))
+            .push_metadata(Metadata::String(Rc::from(&b"b"[..])))
             .expect("second metadata");
 
         let mut operands = crate::bitstream::Operands::new();

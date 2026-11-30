@@ -1,5 +1,5 @@
 use llvm_rust_ir::{
-    ParseOptions, parse_module, parse_module_with_options, print_module, verify_module,
+    Metadata, ParseOptions, parse_module, parse_module_with_options, print_module, verify_module,
 };
 
 fn roundtrip(source: &str) -> String {
@@ -2217,6 +2217,34 @@ entry:
     verify_module(&module).expect("verify quoted metadata call arguments");
     let printed = print_module(&module);
     parse_module(&printed).expect("reparse printed calls");
+}
+
+#[test]
+fn repeated_inline_metadata_strings_share_one_value() {
+    let source = r#"
+declare i1 @llvm.type.test(ptr, metadata)
+
+define i1 @f(ptr %p) {
+entry:
+  %a = call i1 @llvm.type.test(ptr %p, metadata !"vtable")
+  %b = call i1 @llvm.type.test(ptr %p, metadata !"vtable")
+  %c = and i1 %a, %b
+  ret i1 %c
+}
+"#;
+    let module = parse_module(source).expect("parse repeated metadata strings");
+    let strings = module
+        .metadata
+        .iter()
+        .filter(|(_, metadata)| matches!(metadata, Metadata::String(_)))
+        .count();
+    assert_eq!(strings, 1, "identical metadata strings must be uniqued");
+    let printed = print_module(&module);
+    assert_eq!(
+        printed.matches(r#"metadata !"vtable""#).count(),
+        2,
+        "{printed}"
+    );
 }
 
 #[test]
