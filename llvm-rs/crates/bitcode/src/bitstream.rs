@@ -163,6 +163,16 @@ impl BitWriter {
         }
     }
 
+    /// Emits an unabbreviated record whose operands are the bytes of `bytes`.
+    pub fn emit_bytes_record(&mut self, code: u32, bytes: &[u8]) {
+        self.write_code(UNABBREV_RECORD);
+        self.write_vbr(code as u64, 6);
+        self.write_vbr(bytes.len() as u64, 6);
+        for byte in bytes {
+            self.write_vbr(*byte as u64, 6);
+        }
+    }
+
     pub fn emit_blob_record(&mut self, abbrev: u32, blob: &[u8]) {
         self.write_code(abbrev);
         self.write_vbr(blob.len() as u64, 6);

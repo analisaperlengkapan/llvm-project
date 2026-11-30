@@ -883,6 +883,43 @@ struct ParsedCall {
     arg_attrs: Vec<Arc<Vec<Attribute>>>,
 }
 
+const METADATA_DENSE_LIMIT: u32 = 1 << 16;
+
+#[derive(Default)]
+struct MetadataSlots {
+    dense: Vec<Option<MetadataId>>,
+    sparse: FastHashMap<u32, MetadataId>,
+}
+
+impl MetadataSlots {
+    fn get(&self, number: u32) -> Option<MetadataId> {
+        match self.dense.get(number as usize) {
+            Some(slot) => *slot,
+            None => self.sparse.get(&number).copied(),
+        }
+    }
+
+    fn set(&mut self, number: u32, id: MetadataId) {
+        if number < METADATA_DENSE_LIMIT {
+            let index = number as usize;
+            if self.dense.len() <= index {
+                self.dense.resize(index + 1, None);
+            }
+            self.dense[index] = Some(id);
+        } else {
+            self.sparse.insert(number, id);
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (u32, MetadataId)> + '_ {
+        self.dense
+            .iter()
+            .enumerate()
+            .filter_map(|(index, slot)| (*slot).map(|id| (index as u32, id)))
+            .chain(self.sparse.iter().map(|(&number, &id)| (number, id)))
+    }
+}
+
 struct Parser<'a> {
     lexer: Lexer<'a>,
     tokens: VecDeque<Token<'a>>,
@@ -893,8 +930,10 @@ struct Parser<'a> {
     next_value: u32,
     next_unnamed: u64,
     unnamed_symbols: FastHashMap<u32, Symbol>,
-    metadata_slots: FastHashMap<u32, MetadataId>,
-    metadata_defined: FastHashMap<u32, ()>,
+    metadata_slots: MetadataSlots,
+    metadata_node_cache: FastHashMap<Vec<MetadataOperand>, MetadataId>,
+    metadata_redirects: FastHashMap<MetadataId, MetadataId>,
+    function_shape: Option<(usize, usize, usize, usize)>,
 }
 
 impl<'a> Parser<'a> {
@@ -909,8 +948,10 @@ impl<'a> Parser<'a> {
             next_value: 0,
             next_unnamed: 0,
             unnamed_symbols: FastHashMap::default(),
-            metadata_slots: FastHashMap::default(),
-            metadata_defined: FastHashMap::default(),
+            metadata_slots: MetadataSlots::default(),
+            metadata_node_cache: FastHashMap::default(),
+            metadata_redirects: FastHashMap::default(),
+            function_shape: None,
         }
     }
 
@@ -1032,7 +1073,9 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_metadata_definition(&mut self, number: u32, span: Span) -> Result<()> {
-        if self.metadata_defined.insert(number, ()).is_some() {
+        if let Some(id) = self.metadata_slots.get(number)
+            && !matches!(self.module.metadata(id), Metadata::Placeholder)
+        {
             return Err(Error::parse_at(
                 format!("redefinition of metadata `!{number}`"),
                 span,
@@ -1053,6 +1096,22 @@ impl<'a> Parser<'a> {
         } else {
             return Err(self.error("expected a metadata node or string"));
         };
+        if let Metadata::Node {
+            distinct: false,
+            operands,
+        } = &metadata
+        {
+            if let Some(&existing) = self.metadata_node_cache.get(operands) {
+                if existing != id {
+                    self.metadata_redirects.insert(id, existing);
+                    self.metadata_slots.set(number, existing);
+                    *self.module.metadata.get_mut(id) = metadata;
+                    return Ok(());
+                }
+            } else {
+                self.metadata_node_cache.insert(operands.clone(), id);
+            }
+        }
         *self.module.metadata.get_mut(id) = metadata;
         self.module.metadata_nodes.push(id);
         Ok(())
@@ -1181,17 +1240,19 @@ impl<'a> Parser<'a> {
     }
 
     fn metadata_ref(&mut self, number: u32) -> Result<MetadataId> {
-        if let Some(id) = self.metadata_slots.get(&number) {
-            return Ok(*id);
+        if let Some(id) = self.metadata_slots.get(number) {
+            return Ok(id);
         }
         let id = self.module.add_metadata(Metadata::Placeholder);
-        self.metadata_slots.insert(number, id);
+        self.metadata_slots.set(number, id);
         Ok(id)
     }
 
-    fn finish_metadata(&self) -> Result<()> {
-        for (number, id) in &self.metadata_slots {
-            if matches!(self.module.metadata(*id), Metadata::Placeholder) {
+    fn finish_metadata(&mut self) -> Result<()> {
+        let redirects = std::mem::take(&mut self.metadata_redirects);
+        self.module.apply_metadata_redirects(&redirects);
+        for (number, id) in self.metadata_slots.iter() {
+            if matches!(self.module.metadata(id), Metadata::Placeholder) {
                 return Err(Error::parse(format!(
                     "metadata `!{number}` is referenced but never defined"
                 )));
@@ -1608,7 +1669,21 @@ impl<'a> Parser<'a> {
         let (name, span, quoted) = self.expect_global()?;
         let symbol = self.definition_symbol(&name, quoted, "function", span)?;
         let unnamed = is_unnamed_symbol(&name, quoted);
-        let mut function = Function::new(symbol, 0);
+        let mut function = if is_declaration {
+            Function::new(symbol, 0)
+        } else {
+            match self.function_shape {
+                Some((params, locals, blocks, insts)) => Function::with_capacity(
+                    symbol,
+                    0,
+                    params.max(1),
+                    locals.max(1),
+                    blocks.max(1),
+                    insts.max(1),
+                ),
+                None => Function::new(symbol, 0),
+            }
+        };
         function.linkage = linkage;
         function.visibility = visibility;
         function.dso_local = dso_local || visibility.implies_dso_local();
@@ -1692,6 +1767,14 @@ impl<'a> Parser<'a> {
         let id = self.module.function_or_insert(symbol);
         if !self.module.functions[id].is_declaration {
             return Err(self.error(format!("redefinition of function @{name}")));
+        }
+        if !function.is_declaration {
+            self.function_shape = Some((
+                function.params.len(),
+                function.locals.len(),
+                function.blocks.len(),
+                function.insts.len(),
+            ));
         }
         self.module.define_function(id, function);
         if unnamed {

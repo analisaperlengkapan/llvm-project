@@ -7,6 +7,7 @@ use llvm_rust_ir::{
     OperandKind, TailKind, Type, TypeId, Visibility,
 };
 use llvm_rust_support::{Error, FastHashMap, Result, Symbol};
+use std::rc::Rc;
 
 use crate::attrs::{
     PARAMATTR_CODE_ENTRY, PARAMATTR_GRP_CODE_ENTRY, encode_attribute, expand_attributes,
@@ -227,16 +228,17 @@ fn intern_string(
 }
 
 fn intern_section(
-    sections: &mut Vec<String>,
-    section_ids: &mut FastHashMap<String, u32>,
+    sections: &mut Vec<Rc<str>>,
+    section_ids: &mut FastHashMap<Rc<str>, u32>,
     section: &str,
 ) -> u32 {
     if let Some(id) = section_ids.get(section) {
         return *id;
     }
     let id = sections.len() as u32 + 1;
-    sections.push(section.to_string());
-    section_ids.insert(section.to_string(), id);
+    let stored: Rc<str> = Rc::from(section);
+    sections.push(Rc::clone(&stored));
+    section_ids.insert(stored, id);
     id
 }
 
@@ -294,8 +296,8 @@ struct Writer<'a> {
     str_offsets: FastHashMap<String, u32>,
     i32_one: Option<ConstId>,
     token_none: Option<ConstId>,
-    sections: Vec<String>,
-    section_ids: FastHashMap<String, u32>,
+    sections: Vec<Rc<str>>,
+    section_ids: FastHashMap<Rc<str>, u32>,
     operand_bundle_tags: Vec<String>,
     operand_bundle_ids: FastHashMap<String, u32>,
     sync_scope_names: Vec<String>,
@@ -303,6 +305,7 @@ struct Writer<'a> {
     comdat_ids: Vec<u64>,
     function_attr_lists: FastHashMap<FuncId, u32>,
     function_aligns: FastHashMap<FuncId, u64>,
+    group_attr_lists: FastHashMap<(u32, bool), (u32, Option<u64>)>,
     call_attr_lists: FastHashMap<(FuncId, InstId), u32>,
     paramattr_groups: Vec<(u32, Vec<Attribute>)>,
     paramattr_group_ids: FastHashMap<(u32, Vec<Attribute>), u64>,
@@ -488,6 +491,7 @@ impl<'a> Writer<'a> {
             comdat_ids,
             function_attr_lists: FastHashMap::default(),
             function_aligns: FastHashMap::default(),
+            group_attr_lists: FastHashMap::default(),
             call_attr_lists: FastHashMap::default(),
             paramattr_groups: Vec::new(),
             paramattr_group_ids: FastHashMap::default(),
@@ -502,6 +506,19 @@ impl<'a> Writer<'a> {
 
     fn add_string(&mut self, text: &str) -> u32 {
         intern_string(&mut self.strtab, &mut self.str_offsets, text)
+    }
+
+    fn interned_name(&self, symbol: Symbol, unnamed: bool) -> Result<(u64, u64)> {
+        if unnamed {
+            return Ok((0, 0));
+        }
+        let name = self.module.name(symbol);
+        let offset = self
+            .str_offsets
+            .get(name)
+            .copied()
+            .ok_or_else(|| Error::bitcode("name was not interned"))?;
+        Ok((offset as u64, name.len() as u64))
     }
 
     fn write(&mut self) -> Result<()> {
@@ -552,8 +569,8 @@ impl<'a> Writer<'a> {
 
     fn write_sections(&mut self) {
         for section in &self.sections {
-            let operands: Vec<u64> = section.bytes().map(|b| b as u64).collect();
-            self.stream.emit_record(MODULE_SECTIONNAME, &operands);
+            self.stream
+                .emit_bytes_record(MODULE_SECTIONNAME, section.as_bytes());
         }
     }
 
@@ -870,37 +887,65 @@ impl<'a> Writer<'a> {
         if !self.module.types.is_valid(function.ty) {
             return Ok(());
         }
-        let mut entries = Vec::new();
-        let ret_attrs = expand_attributes(self.module, &function.ret_attrs)?;
-        if !ret_attrs.is_empty() {
-            entries.push((0, ret_attrs));
-        }
-        for (index, param) in function.params.iter().enumerate() {
-            let attrs = expand_attributes(self.module, &param.attrs)?;
-            if !attrs.is_empty() {
-                entries.push((index as u32 + 1, attrs));
+        let group_key = if function.ret_attrs.is_empty()
+            && function.params.iter().all(|param| param.attrs.is_empty())
+            && function.attrs.len() == 1
+        {
+            function.attrs[0]
+                .0
+                .trim()
+                .strip_prefix('#')
+                .and_then(|text| text.parse::<u32>().ok())
+        } else {
+            None
+        };
+        let target_memory = !self.llvm19_compat;
+        let cached = group_key
+            .and_then(|number| self.group_attr_lists.get(&(number, target_memory)).copied());
+        if let Some((list, function_align)) = cached {
+            if let Some(value) = function_align {
+                self.function_aligns.insert(function_id, value);
             }
-        }
-        let mut function_attrs =
-            expand_function_attributes(self.module, &function.attrs, !self.llvm19_compat)?;
-        let mut function_align = None;
-        function_attrs.retain(|attr| {
-            if let Some(value) = parse_align_attribute(&attr.0) {
-                function_align = Some(value);
-                false
-            } else {
-                true
+            if list != 0 {
+                self.function_attr_lists.insert(function_id, list);
             }
-        });
-        if let Some(value) = function_align {
-            self.function_aligns.insert(function_id, value);
-        }
-        if !function_attrs.is_empty() {
-            entries.push((function_attr_index(), function_attrs));
-        }
-        let list = self.add_attr_list(entries);
-        if list != 0 {
-            self.function_attr_lists.insert(function_id, list);
+        } else {
+            let mut entries = Vec::new();
+            let ret_attrs = expand_attributes(self.module, &function.ret_attrs)?;
+            if !ret_attrs.is_empty() {
+                entries.push((0, ret_attrs));
+            }
+            for (index, param) in function.params.iter().enumerate() {
+                let attrs = expand_attributes(self.module, &param.attrs)?;
+                if !attrs.is_empty() {
+                    entries.push((index as u32 + 1, attrs));
+                }
+            }
+            let mut function_attrs =
+                expand_function_attributes(self.module, &function.attrs, target_memory)?;
+            let mut function_align = None;
+            function_attrs.retain(|attr| {
+                if let Some(value) = parse_align_attribute(&attr.0) {
+                    function_align = Some(value);
+                    false
+                } else {
+                    true
+                }
+            });
+            if let Some(value) = function_align {
+                self.function_aligns.insert(function_id, value);
+            }
+            if !function_attrs.is_empty() {
+                entries.push((function_attr_index(), function_attrs));
+            }
+            let list = self.add_attr_list(entries);
+            if list != 0 {
+                self.function_attr_lists.insert(function_id, list);
+            }
+            if let Some(number) = group_key {
+                self.group_attr_lists
+                    .insert((number, target_memory), (list, function_align));
+            }
         }
 
         for (inst_id, inst) in function.insts.iter() {
@@ -934,46 +979,76 @@ impl<'a> Writer<'a> {
     }
 
     fn write_globals(&mut self) -> Result<()> {
-        let globals: Vec<(GlobalId, llvm_rust_ir::Global)> = self
-            .module
-            .ordered_globals()
-            .into_iter()
-            .map(|id| (id, self.module.globals[id].clone()))
-            .collect();
-        for (global_id, global) in globals {
-            let name = self.module.name(global.name).to_string();
-            let (name_offset, name_len) = if self.module.is_unnamed_global(global_id) {
-                (0, 0)
-            } else {
-                (self.add_string(&name) as u64, name.len() as u64)
+        for global_id in self.module.ordered_globals() {
+            let unnamed = self.module.is_unnamed_global(global_id);
+            let (
+                name_offset,
+                name_len,
+                ty,
+                flags,
+                init,
+                linkage,
+                align,
+                section,
+                visibility,
+                tls_model,
+                unnamed_addr,
+                local_unnamed_addr,
+                externally_initialized,
+                comdat,
+                dso_local,
+            ) = {
+                let global = &self.module.globals[global_id];
+                let (name_offset, name_len) = self.interned_name(global.name, unnamed)?;
+                let section = match global.section.as_deref() {
+                    Some(section) => self
+                        .section_ids
+                        .get(section)
+                        .copied()
+                        .ok_or_else(|| Error::bitcode("global section was not interned"))?
+                        as u64,
+                    None => 0,
+                };
+                (
+                    name_offset,
+                    name_len,
+                    global.ty,
+                    2 | global.is_const as u64 | (u64::from(global.addrspace) << 2),
+                    global.init,
+                    global.linkage,
+                    global.align,
+                    section,
+                    global.visibility,
+                    global.tls_model,
+                    global.unnamed_addr,
+                    global.local_unnamed_addr,
+                    global.externally_initialized,
+                    global.comdat,
+                    global.dso_local,
+                )
             };
-            let type_id = self.type_index(global.ty)? as u64;
-            let flags = 2 | global.is_const as u64 | (u64::from(global.addrspace) << 2);
-            let init = match global.init {
+            let type_id = self.type_index(ty)? as u64;
+            let init = match init {
                 Some(id) => self.const_value_id(id)? as u64 + 1,
                 None => 0,
             };
-            let operands = vec![
+            let operands = [
                 name_offset,
                 name_len,
                 type_id,
                 flags,
                 init,
-                linkage_code(global.linkage) as u64,
-                encode_align(global.align) as u64,
-                global
-                    .section
-                    .as_deref()
-                    .map(|section| self.section_ids[section] as u64)
-                    .unwrap_or(0),
-                visibility_code(global.visibility) as u64,
-                global.tls_model.bitcode_code(),
-                unnamed_addr_code(global.unnamed_addr, global.local_unnamed_addr),
-                global.externally_initialized as u64,
+                linkage_code(linkage) as u64,
+                encode_align(align) as u64,
+                section,
+                visibility_code(visibility) as u64,
+                tls_model.bitcode_code(),
+                unnamed_addr_code(unnamed_addr, local_unnamed_addr),
+                externally_initialized as u64,
                 0,
-                self.comdat_bitcode_id(global.comdat),
+                self.comdat_bitcode_id(comdat),
                 0,
-                global.dso_local as u64,
+                dso_local as u64,
                 0,
                 0,
                 0,
@@ -992,12 +1067,8 @@ impl<'a> Writer<'a> {
             .chain(self.module.ordered_ifuncs());
         for alias_id in ids {
             let alias = self.module.globals[alias_id].clone();
-            let name = self.module.name(alias.name).to_string();
-            let (name_offset, name_len) = if self.module.is_unnamed_global(alias_id) {
-                (0, 0)
-            } else {
-                (self.add_string(&name) as u64, name.len() as u64)
-            };
+            let (name_offset, name_len) =
+                self.interned_name(alias.name, self.module.is_unnamed_global(alias_id))?;
             let type_id = self.type_index(alias.ty)? as u64;
             let aliasee = match alias.init {
                 Some(init) => self.const_value_id(init)? as u64,
@@ -1061,12 +1132,8 @@ impl<'a> Writer<'a> {
         function: &Function,
         gc_id: u64,
     ) -> Result<()> {
-        let name = self.module.name(function.name).to_string();
-        let (name_offset, name_len) = if self.module.is_unnamed_function(function_id) {
-            (0, 0)
-        } else {
-            (self.add_string(&name) as u64, name.len() as u64)
-        };
+        let (name_offset, name_len) =
+            self.interned_name(function.name, self.module.is_unnamed_function(function_id))?;
         let type_id = self.type_index(function.ty)? as u64;
         let attr_list = self
             .function_attr_lists
@@ -1088,7 +1155,7 @@ impl<'a> Writer<'a> {
         let section = match &function.section {
             Some(section) => self
                 .section_ids
-                .get(section)
+                .get(section.as_str())
                 .copied()
                 .ok_or_else(|| Error::bitcode("function section was not interned"))?
                 as u64,

@@ -372,24 +372,47 @@ without `core::fmt`. A/B medians against the previous commit's binary
 | metadata repeat (375 KB) | -33.4% | -5.9% | -29.5% | -28.8% | -6.7% |
 | duplicate nodes (318 KB) | -5.2% | -40.9% | -7.8% | -5.6% | -27.3% |
 
-Against the C++ oracle on the same inputs (llvmlite `libLLVM` 19.1.7,
-`taskset -c 0`, 80 iterations, 7 runs, medians), the Rust paths remain ahead on
-every measured mode:
+A second pass removed the remaining per-function allocation churn and writer
+lookups. It reuses the previous function's arena capacities for the next
+definition, keeps numbered metadata slots in a dense vector with a sparse
+overflow map, caches metadata nodes by their operands and redirects duplicates
+before uniquing, interns section names as `Rc<str>`, caches expanded attribute
+group lists, and emits section names without a temporary operand vector. A/B
+medians against the previous commit's binary (100 iterations, 21 runs,
+`taskset -c 0`):
+
+| Corpus | Parse | Print | Parse+print | Assemble | Bitcode read |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| mixed (1.31 MB) | -8.8% | -4.8% | -10.7% | -7.5% | -1.0% |
+| strings (248 KB) | -1.5% | -3.9% | -1.3% | -34.9% | -1.9% |
+| metadata repeat (375 KB) | -3.7% | -2.6% | -2.5% | -1.9% | -0.7% |
+| duplicate nodes (318 KB) | -5.6% | -36.5% | -7.6% | -7.0% | +0.3% |
+
+The strings assemble drop comes from section-name interning and the cached
+attribute-group expansion: that corpus repeats one section per global and one
+attribute group per function, so the writer no longer rebuilds both for every
+record. The duplicate-node drop comes from resolving identical metadata nodes
+while parsing instead of revisiting the whole metadata arena afterwards.
+
+Against the C++ oracle on the same inputs, the Rust paths remain ahead on
+every measured mode. Rust values are 100-iteration, 21-run medians; C++ values
+are the earlier 80-iteration, 7-run oracle sweep (llvmlite `libLLVM` 19.1.7,
+`taskset -c 0`) on the same inputs:
 
 | Corpus | Path | Rust | C++ | Speedup |
 | --- | --- | ---: | ---: | ---: |
-| mixed | parse+print | 20.31 ms | 68.01 ms | 3.35x |
-| mixed | assemble | 21.52 ms | 60.12 ms | 2.79x |
-| mixed | read bitcode+print | 11.95 ms | 51.40 ms | 4.30x |
-| strings | parse+print | 5.43 ms | 13.92 ms | 2.56x |
-| strings | assemble | 10.58 ms | 15.22 ms | 1.44x |
-| strings | read bitcode+print | 4.99 ms | 13.08 ms | 2.62x |
-| metadata repeat | parse+print | 6.06 ms | 21.71 ms | 3.58x |
-| metadata repeat | assemble | 7.10 ms | 20.55 ms | 2.89x |
-| metadata repeat | read bitcode+print | 5.40 ms | 17.66 ms | 3.27x |
-| duplicate nodes | parse+print | 5.44 ms | 7.79 ms | 1.43x |
-| duplicate nodes | assemble | 5.39 ms | 7.43 ms | 1.38x |
-| duplicate nodes | read bitcode+print | 0.27 ms | 0.92 ms | 3.44x |
+| mixed | parse+print | 18.77 ms | 68.01 ms | 3.62x |
+| mixed | assemble | 20.06 ms | 60.12 ms | 3.00x |
+| mixed | read bitcode+print | 12.51 ms | 51.40 ms | 4.11x |
+| strings | parse+print | 5.38 ms | 13.92 ms | 2.59x |
+| strings | assemble | 6.96 ms | 15.22 ms | 2.19x |
+| strings | read bitcode+print | 5.00 ms | 13.08 ms | 2.62x |
+| metadata repeat | parse+print | 5.87 ms | 21.71 ms | 3.70x |
+| metadata repeat | assemble | 6.93 ms | 20.55 ms | 2.97x |
+| metadata repeat | read bitcode+print | 5.44 ms | 17.66 ms | 3.25x |
+| duplicate nodes | parse+print | 4.99 ms | 7.79 ms | 1.56x |
+| duplicate nodes | assemble | 4.93 ms | 7.43 ms | 1.51x |
+| duplicate nodes | read bitcode+print | 0.27 ms | 0.92 ms | 3.41x |
 
 Peak RSS was 10.9-20.5 MiB for the Rust benchmark process versus 45.2-59.1 MiB
 for the C++ oracle. The C++ harness reads its input inside the timed loop while

@@ -229,6 +229,8 @@ pub struct Module {
     pub metadata_nodes: Vec<MetadataId>,
     pub named_metadata: Vec<(Symbol, Vec<MetadataId>)>,
     metadata_strings: FastHashMap<Rc<[u8]>, MetadataId>,
+    metadata_values: FastHashMap<(TypeId, ConstId), MetadataId>,
+    metadata_redirects: FastHashMap<MetadataId, MetadataId>,
     pub types: TypeTable,
     pub constants: ConstantPool,
     pub globals: Arena<Global>,
@@ -300,10 +302,21 @@ impl Module {
 
     /// Adds one metadata entry.
     pub fn add_metadata(&mut self, metadata: Metadata) -> MetadataId {
-        if let Metadata::String(bytes) = metadata {
-            return self.add_metadata_string_rc(bytes);
+        match metadata {
+            Metadata::String(bytes) => self.add_metadata_string_rc(bytes),
+            Metadata::Value { ty, value } => self.add_metadata_value(ty, value),
+            metadata => self.metadata.alloc(metadata),
         }
-        self.metadata.alloc(metadata)
+    }
+
+    /// Adds one constant-as-metadata value, reusing an existing entry.
+    pub fn add_metadata_value(&mut self, ty: TypeId, value: ConstId) -> MetadataId {
+        if let Some(&id) = self.metadata_values.get(&(ty, value)) {
+            return id;
+        }
+        let id = self.metadata.alloc(Metadata::Value { ty, value });
+        self.metadata_values.insert((ty, value), id);
+        id
     }
 
     /// Adds one metadata string, reusing an existing entry for identical bytes.
@@ -331,6 +344,76 @@ impl Module {
         id
     }
 
+    /// Rewrites references to metadata slots that were merged during parsing.
+    pub fn apply_metadata_redirects(&mut self, redirects: &FastHashMap<MetadataId, MetadataId>) {
+        if redirects.is_empty() {
+            return;
+        }
+        for (&from, &to) in redirects {
+            self.metadata_redirects.insert(from, to);
+        }
+        let mut ordered = Vec::with_capacity(self.metadata_nodes.len());
+        let mut seen = FastHashSet::default();
+        for mut id in self.metadata_nodes.drain(..) {
+            if let Some(&new) = redirects.get(&id) {
+                id = new;
+            }
+            if seen.insert(id) {
+                ordered.push(id);
+            }
+        }
+        self.metadata_nodes = ordered;
+
+        let ids: Vec<MetadataId> = self.metadata.iter().map(|(id, _)| id).collect();
+        for id in ids {
+            if redirects.contains_key(&id) {
+                continue;
+            }
+            if let Metadata::Node { operands, .. } = self.metadata.get_mut(id) {
+                for operand in operands {
+                    match operand {
+                        MetadataOperand::Inline(child) | MetadataOperand::Node(child) => {
+                            if let Some(&new) = redirects.get(child) {
+                                *child = new;
+                            }
+                        }
+                        MetadataOperand::Null => {}
+                    }
+                }
+            }
+        }
+        for (_, roots) in &mut self.named_metadata {
+            for root in roots {
+                if let Some(&new) = redirects.get(root) {
+                    *root = new;
+                }
+            }
+        }
+        let function_ids: Vec<FuncId> = self.functions.iter().map(|(id, _)| id).collect();
+        for function_id in function_ids {
+            let inst_ids: Vec<_> = self.functions[function_id]
+                .insts
+                .iter()
+                .map(|(id, _)| id)
+                .collect();
+            for inst_id in inst_ids {
+                let inst = &mut self.functions[function_id].insts[inst_id];
+                for_each_operand_mut(&mut inst.kind, |operand| {
+                    remap_operand_metadata(operand, redirects);
+                });
+            }
+            if let Some(operand) = &mut self.functions[function_id].personality {
+                remap_operand_metadata(operand, redirects);
+            }
+            if let Some(operand) = &mut self.functions[function_id].prefix {
+                remap_operand_metadata(operand, redirects);
+            }
+            if let Some(operand) = &mut self.functions[function_id].prologue {
+                remap_operand_metadata(operand, redirects);
+            }
+        }
+    }
+
     /// Uniques typed values and non-distinct nodes.
     ///
     /// LLVM gives identical `ConstantAsMetadata` and `MDNode` operands one
@@ -341,8 +424,13 @@ impl Module {
         if self.metadata.is_empty() {
             return;
         }
-        let ids: Vec<MetadataId> = self.metadata.iter().map(|(id, _)| id).collect();
-        let mut canonical = FastHashMap::default();
+        let ids: Vec<MetadataId> = self
+            .metadata
+            .iter()
+            .map(|(id, _)| id)
+            .filter(|id| !self.metadata_redirects.contains_key(id))
+            .collect();
+        let mut canonical = std::mem::take(&mut self.metadata_redirects);
         let mut nodes = FastHashMap::default();
         let mut values = FastHashMap::default();
         let mut visiting = FastHashSet::default();

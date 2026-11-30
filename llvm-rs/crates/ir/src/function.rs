@@ -91,6 +91,25 @@ pub fn into_attributes(attrs: Vec<Attribute>) -> Arc<Vec<Attribute>> {
 }
 
 impl Function {
+    /// Creates an empty function with room for a typical body.
+    pub fn with_capacity(
+        name: Symbol,
+        ty: TypeId,
+        params: usize,
+        locals: usize,
+        blocks: usize,
+        insts: usize,
+    ) -> Self {
+        let mut function = Self::new(name, ty);
+        function.params = Vec::with_capacity(params);
+        function.locals = Vec::with_capacity(locals);
+        function.blocks = Arena::with_capacity(blocks);
+        function.insts = Arena::with_capacity(insts);
+        function.block_order = Vec::with_capacity(blocks);
+        function.block_names = FastHashMap::with_capacity_and_hasher(blocks, Default::default());
+        function
+    }
+
     /// Creates an empty function.
     pub fn new(name: Symbol, ty: TypeId) -> Self {
         Self {
