@@ -1677,3 +1677,29 @@ entry:\n\
     let text = print_module(&module);
     assert!(text.contains("load <1 x float>, ptr %p, align 4"), "{text}");
 }
+
+#[test]
+fn layout_spellings_use_last_matching_entry_for_implicit_alignment() {
+    let source = "target datalayout = \"e-p0:32:32-p0:32:64-p:32:32-f32:32-f32:64-f032:32-a:64:64-a0:32:32\"\n\
+%S = type { i32 }\n\
+define ptr @p_load(ptr %p) {\n\
+entry:\n\
+  %v = load ptr, ptr %p\n\
+  ret ptr %v\n\
+}\n\
+define float @f_load(ptr %p) {\n\
+entry:\n\
+  %v = load float, ptr %p\n\
+  ret float %v\n\
+}\n\
+define void @s_alloca() {\n\
+entry:\n\
+  %v = alloca %S\n\
+  ret void\n\
+}\n";
+    let module = parse_module(source).expect("parse spelling layout");
+    let text = print_module(&module);
+    assert!(text.contains("load ptr, ptr %p, align 4"), "{text}");
+    assert!(text.contains("load float, ptr %p, align 4"), "{text}");
+    assert!(text.contains("alloca %S, align 4"), "{text}");
+}

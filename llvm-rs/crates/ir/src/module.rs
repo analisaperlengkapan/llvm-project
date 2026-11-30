@@ -1295,6 +1295,34 @@ mod tests {
     }
 
     #[test]
+    fn layout_spellings_normalize_and_keep_last_entry() {
+        let mut module = Module::new();
+        module.data_layout =
+            Some("e-p0:32:32-p0:32:64-p:32:32-f32:32-f32:64-f032:32-a:64:64-a0:32:32".to_string());
+        let ptr = module.types.pointer_in(0);
+        assert_eq!(module.pointer_size(0), 4);
+        assert_eq!(module.abi_alignment(ptr), 4);
+        assert_eq!(module.preferred_alignment(ptr), 4);
+
+        let ptr1 = module.types.pointer_in(1);
+        assert_eq!(module.pointer_size(1), 4);
+        assert_eq!(module.abi_alignment(ptr1), 4);
+
+        let float_ty = module.types.float(FloatKind::Float);
+        assert_eq!(module.abi_alignment(float_ty), 4);
+        assert_eq!(module.preferred_alignment(float_ty), 4);
+
+        let i32_ty = module.types.int(32);
+        let struct_ty = module.types.intern(Type::Struct {
+            fields: vec![i32_ty],
+            packed: false,
+            name: None,
+        });
+        assert_eq!(module.abi_alignment(struct_ty), 4);
+        assert_eq!(module.preferred_alignment(struct_ty), 4);
+    }
+
+    #[test]
     fn vector_override_precedes_element_alignment() {
         let mut module = Module::new();
         module.data_layout = Some("e-i32:64-v128:32-ve".to_string());
@@ -1487,12 +1515,13 @@ impl Module {
 
     fn layout_spec(&self, key: &str) -> Option<(u64, Option<u64>)> {
         let layout = self.data_layout.as_deref()?;
+        let key = normalize_layout_key(key)?;
         let mut spec = None;
         for part in layout.split('-') {
             let Some((name, rest)) = part.split_once(':') else {
                 continue;
             };
-            if name != key {
+            if normalize_layout_key(name) != Some(key) {
                 continue;
             }
             let mut values = rest.split(':');
@@ -1511,34 +1540,38 @@ impl Module {
     /// Decodes `p[addrspace]:size:abi[:preferred[:index]]` in bits.
     fn pointer_layout(&self, addrspace: u32) -> Option<(u64, u64, u64)> {
         let layout = self.data_layout.as_deref()?;
-        let find = |key: &str| {
-            let mut spec = None;
-            for part in layout.split('-') {
-                let Some((name, rest)) = part.split_once(':') else {
-                    continue;
-                };
-                if name != key {
-                    continue;
-                }
-                let mut values = rest.split(':');
-                let Some(size) = values.next().and_then(|value| value.parse::<u64>().ok()) else {
-                    continue;
-                };
-                let Some(abi) = values.next().and_then(|value| value.parse::<u64>().ok()) else {
-                    continue;
-                };
-                let size = size / 8;
-                let abi = abi / 8;
-                let preferred = values
-                    .next()
-                    .and_then(|value| value.parse::<u64>().ok())
-                    .map(|value| value / 8)
-                    .unwrap_or(abi);
-                spec = Some((size.max(1), abi.max(1), preferred.max(1)));
+        let mut exact = None;
+        let mut address_space_zero = None;
+        for part in layout.split('-') {
+            let Some((name, rest)) = part.split_once(':') else {
+                continue;
+            };
+            let Some(spec_addrspace) = parse_pointer_addrspace(name) else {
+                continue;
+            };
+            let mut values = rest.split(':');
+            let Some(size) = values.next().and_then(|value| value.parse::<u64>().ok()) else {
+                continue;
+            };
+            let Some(abi) = values.next().and_then(|value| value.parse::<u64>().ok()) else {
+                continue;
+            };
+            let size = size / 8;
+            let abi = abi / 8;
+            let preferred = values
+                .next()
+                .and_then(|value| value.parse::<u64>().ok())
+                .map(|value| value / 8)
+                .unwrap_or(abi);
+            let spec = (size.max(1), abi.max(1), preferred.max(1));
+            if spec_addrspace == 0 {
+                address_space_zero = Some(spec);
             }
-            spec
-        };
-        find(&format!("p{addrspace}")).or_else(|| find("p"))
+            if spec_addrspace == addrspace {
+                exact = Some(spec);
+            }
+        }
+        exact.or(address_space_zero)
     }
 
     fn pointer_size(&self, addrspace: u32) -> u64 {
@@ -1887,6 +1920,31 @@ impl Module {
             return element_alignment();
         }
         ((bits + 7) / 8).next_power_of_two().max(1)
+    }
+}
+
+fn normalize_layout_key(name: &str) -> Option<(u8, u32)> {
+    let (specifier, rest) = name.split_at_checked(1)?;
+    let specifier = *specifier.as_bytes().first()?;
+    match specifier {
+        b'a' => {
+            if rest.is_empty() || rest.parse::<u32>().ok() == Some(0) {
+                Some((b'a', 0))
+            } else {
+                None
+            }
+        }
+        b'i' | b'f' | b'v' => Some((specifier, rest.parse::<u32>().ok()?)),
+        _ => None,
+    }
+}
+
+fn parse_pointer_addrspace(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix('p')?;
+    if rest.is_empty() {
+        Some(0)
+    } else {
+        rest.parse::<u32>().ok()
     }
 }
 
