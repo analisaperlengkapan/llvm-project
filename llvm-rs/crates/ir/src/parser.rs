@@ -932,6 +932,8 @@ struct Parser<'a> {
     unnamed_symbols: FastHashMap<u32, Symbol>,
     metadata_slots: MetadataSlots,
     metadata_node_cache: FastHashMap<Vec<MetadataOperand>, MetadataId>,
+    metadata_operand_scratch: Vec<MetadataOperand>,
+    metadata_line_cache: FastHashMap<&'a str, MetadataId>,
     metadata_redirects: FastHashMap<MetadataId, MetadataId>,
     function_shape: Option<(usize, usize, usize, usize)>,
 }
@@ -950,6 +952,8 @@ impl<'a> Parser<'a> {
             unnamed_symbols: FastHashMap::default(),
             metadata_slots: MetadataSlots::default(),
             metadata_node_cache: FastHashMap::default(),
+            metadata_operand_scratch: Vec::new(),
+            metadata_line_cache: FastHashMap::default(),
             metadata_redirects: FastHashMap::default(),
             function_shape: None,
         }
@@ -1048,13 +1052,39 @@ impl<'a> Parser<'a> {
                 token.span,
             ));
         }
+        // Identical raw right-hand sides produce identical node contents, so a
+        // repeated definition can share the first node without re-tokenizing.
+        let line = token
+            .numeric
+            .then(|| self.metadata_line_suffix(token.span.end as usize))
+            .flatten();
         self.expect_punct('=')?;
         self.skip_eol();
         if token.numeric {
             let number = name
                 .parse::<u32>()
                 .map_err(|_| Error::parse_at("invalid metadata number", token.span))?;
+            if let Some((suffix, line_end)) = line
+                && let Some(&cached) = self.metadata_line_cache.get(suffix)
+            {
+                self.check_metadata_redefinition(number, token.span)?;
+                let id = self.metadata_ref(number)?;
+                self.metadata_redirects.insert(id, cached);
+                self.metadata_slots.set(number, cached);
+                *self.module.metadata.get_mut(id) = Metadata::Node {
+                    distinct: false,
+                    operands: Vec::new(),
+                };
+                let line_end = self.redirect_metadata_line_run(suffix, line_end + 1, cached)?;
+                self.reset_to_line_end(line_end);
+                return self.expect_eol();
+            }
             self.parse_metadata_definition(number, token.span)?;
+            if let Some((suffix, _)) = line
+                && let Some(id) = self.metadata_slots.get(number)
+            {
+                self.metadata_line_cache.insert(suffix, id);
+            }
         } else {
             let name = unescape_lexed_name(&name);
             if matches!(self.peek_kind(), TokenKind::Ident(text) if &**text == "distinct") {
@@ -1072,7 +1102,102 @@ impl<'a> Parser<'a> {
         self.expect_eol()
     }
 
-    fn parse_metadata_definition(&mut self, number: u32, span: Span) -> Result<()> {
+    fn metadata_line_suffix(&self, start: usize) -> Option<(&'a str, usize)> {
+        let source = self.lexer.source;
+        let line_end = start + source[start..].find('\n')?;
+        let suffix = &source[start..line_end];
+        if !suffix.trim_start().starts_with('=') {
+            return None;
+        }
+        if suffix.split_whitespace().any(|word| word == "distinct") {
+            return None;
+        }
+        let mut depth = 0i32;
+        let mut in_string = false;
+        let mut escaped = false;
+        for byte in suffix.bytes() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if byte == b'\\' {
+                    escaped = true;
+                } else if byte == b'"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            match byte {
+                b'"' => in_string = true,
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if in_string || depth != 0 {
+            return None;
+        }
+        Some((suffix, line_end))
+    }
+
+    fn reset_to_line_end(&mut self, line_end: usize) {
+        // The cached line parsed successfully once; rewind the lexer and drop
+        // lookahead tokens from the skipped body.
+        self.tokens.clear();
+        self.lexer.pos = line_end;
+        self.finished = false;
+        self.lex_error = None;
+        self.ensure(2);
+    }
+
+    fn redirect_metadata_line_run(
+        &mut self,
+        suffix: &'a str,
+        mut cursor: usize,
+        cached: MetadataId,
+    ) -> Result<usize> {
+        let source = self.lexer.source;
+        let mut last_line_end = cursor - 1;
+        while cursor < source.len() {
+            let Some(relative) = source[cursor..].find('\n') else {
+                break;
+            };
+            let line_end = cursor + relative;
+            let Some(rest) = source[cursor..line_end].strip_prefix('!') else {
+                break;
+            };
+            let digits = rest
+                .bytes()
+                .take_while(|byte| byte.is_ascii_digit())
+                .count();
+            if digits == 0 {
+                break;
+            }
+            let Ok(number) = rest[..digits].parse::<u32>() else {
+                break;
+            };
+            if &rest[digits..] != suffix {
+                break;
+            }
+            self.check_metadata_redefinition(number, Span::new(cursor, line_end))?;
+            let id = self.metadata_ref(number)?;
+            self.metadata_redirects.insert(id, cached);
+            self.metadata_slots.set(number, cached);
+            *self.module.metadata.get_mut(id) = Metadata::Node {
+                distinct: false,
+                operands: Vec::new(),
+            };
+            last_line_end = line_end;
+            cursor = line_end + 1;
+        }
+        Ok(last_line_end)
+    }
+
+    fn check_metadata_redefinition(&self, number: u32, span: Span) -> Result<()> {
         if let Some(id) = self.metadata_slots.get(number)
             && !matches!(self.module.metadata(id), Metadata::Placeholder)
         {
@@ -1081,7 +1206,43 @@ impl<'a> Parser<'a> {
                 span,
             ));
         }
+        Ok(())
+    }
+
+    fn parse_metadata_definition(&mut self, number: u32, span: Span) -> Result<()> {
+        self.check_metadata_redefinition(number, span)?;
         let id = self.metadata_ref(number)?;
+        if !self.at_ident("distinct")
+            && !matches!(self.peek_kind(), TokenKind::MetaStr(_))
+            && self.at_punct('!')
+        {
+            let mut operands = std::mem::take(&mut self.metadata_operand_scratch);
+            if let Err(error) = self.parse_metadata_node_operands(&mut operands) {
+                operands.clear();
+                self.metadata_operand_scratch = operands;
+                return Err(error);
+            }
+            if let Some(&existing) = self.metadata_node_cache.get(operands.as_slice()) {
+                if existing != id {
+                    self.metadata_redirects.insert(id, existing);
+                    self.metadata_slots.set(number, existing);
+                    *self.module.metadata.get_mut(id) = Metadata::Node {
+                        distinct: false,
+                        operands: Vec::new(),
+                    };
+                    operands.clear();
+                    self.metadata_operand_scratch = operands;
+                    return Ok(());
+                }
+            }
+            self.metadata_node_cache.insert(operands.clone(), id);
+            *self.module.metadata.get_mut(id) = Metadata::Node {
+                distinct: false,
+                operands,
+            };
+            self.module.metadata_nodes.push(id);
+            return Ok(());
+        }
         let metadata = if self.eat_ident("distinct") {
             self.skip_eol();
             self.parse_metadata_node(true)?
@@ -1091,27 +1252,9 @@ impl<'a> Parser<'a> {
                 unreachable!("metadata string token changed");
             };
             Metadata::String(Rc::from(bytes.into_owned()))
-        } else if self.at_punct('!') {
-            self.parse_metadata_node(false)?
         } else {
             return Err(self.error("expected a metadata node or string"));
         };
-        if let Metadata::Node {
-            distinct: false,
-            operands,
-        } = &metadata
-        {
-            if let Some(&existing) = self.metadata_node_cache.get(operands) {
-                if existing != id {
-                    self.metadata_redirects.insert(id, existing);
-                    self.metadata_slots.set(number, existing);
-                    *self.module.metadata.get_mut(id) = metadata;
-                    return Ok(());
-                }
-            } else {
-                self.metadata_node_cache.insert(operands.clone(), id);
-            }
-        }
         *self.module.metadata.get_mut(id) = metadata;
         self.module.metadata_nodes.push(id);
         Ok(())
@@ -1158,12 +1301,18 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_metadata_node(&mut self, distinct: bool) -> Result<Metadata> {
+        let mut operands = Vec::new();
+        self.parse_metadata_node_operands(&mut operands)?;
+        Ok(Metadata::Node { distinct, operands })
+    }
+
+    fn parse_metadata_node_operands(&mut self, operands: &mut Vec<MetadataOperand>) -> Result<()> {
         self.expect_punct('!')?;
         self.expect_punct('{')?;
         self.skip_eol();
-        let mut operands = Vec::new();
+        operands.clear();
         if self.eat_punct('}') {
-            return Ok(Metadata::Node { distinct, operands });
+            return Ok(());
         }
         loop {
             operands.push(self.parse_metadata_operand()?);
@@ -1178,7 +1327,7 @@ impl<'a> Parser<'a> {
             self.expect_punct('}')?;
             break;
         }
-        Ok(Metadata::Node { distinct, operands })
+        Ok(())
     }
 
     fn parse_metadata_operand(&mut self) -> Result<MetadataOperand> {

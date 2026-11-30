@@ -394,6 +394,28 @@ attribute group per function, so the writer no longer rebuilds both for every
 record. The duplicate-node drop comes from resolving identical metadata nodes
 while parsing instead of revisiting the whole metadata arena afterwards.
 
+A third pass targets repeated metadata definition lines. The parser now
+recognizes a non-distinct, single-line numeric metadata definition, caches its
+right-hand side by the raw source slice, and redirects later identical
+definitions to the first node. When the duplicates are consecutive, one scan
+consumes the whole run without tokenizing each body. The same path reuses one
+operand scratch vector and bypasses the generic node parser for non-distinct
+`!{...}` definitions. A/B medians against the previous commit's binary
+(100 iterations, 21 runs, `taskset -c 0`):
+
+| Corpus | Parse | Parse+print | Assemble | Bitcode read |
+| --- | ---: | ---: | ---: | ---: |
+| mixed (1.31 MB) | -0.6% | -0.3% | -1.5% | -3.4% |
+| strings (248 KB) | +0.9% | +0.7% | +0.5% | -1.4% |
+| metadata repeat (375 KB) | -0.3% | -0.9% | -0.9% | -2.3% |
+| duplicate nodes (318 KB) | -62.4% | -59.5% | -59.4% | -1.0% |
+
+The strings deltas are sub-1% binary-layout noise; the other corpora either
+improve or stay neutral. The duplicate-node corpus drops because its 10,000
+definitions repeat one line, so the run scan replaces 10,000 tokenize-and-parse
+cycles with one raw-line pass. Printed text and written bitcode for that corpus
+are byte-identical to the previous binary.
+
 Against the C++ oracle on the same inputs, the Rust paths remain ahead on
 every measured mode. Rust values are 100-iteration, 21-run medians; C++ values
 are the earlier 80-iteration, 7-run oracle sweep (llvmlite `libLLVM` 19.1.7,
@@ -401,17 +423,17 @@ are the earlier 80-iteration, 7-run oracle sweep (llvmlite `libLLVM` 19.1.7,
 
 | Corpus | Path | Rust | C++ | Speedup |
 | --- | --- | ---: | ---: | ---: |
-| mixed | parse+print | 18.77 ms | 68.01 ms | 3.62x |
-| mixed | assemble | 20.06 ms | 60.12 ms | 3.00x |
-| mixed | read bitcode+print | 12.51 ms | 51.40 ms | 4.11x |
-| strings | parse+print | 5.38 ms | 13.92 ms | 2.59x |
-| strings | assemble | 6.96 ms | 15.22 ms | 2.19x |
-| strings | read bitcode+print | 5.00 ms | 13.08 ms | 2.62x |
-| metadata repeat | parse+print | 5.87 ms | 21.71 ms | 3.70x |
-| metadata repeat | assemble | 6.93 ms | 20.55 ms | 2.97x |
-| metadata repeat | read bitcode+print | 5.44 ms | 17.66 ms | 3.25x |
-| duplicate nodes | parse+print | 4.99 ms | 7.79 ms | 1.56x |
-| duplicate nodes | assemble | 4.93 ms | 7.43 ms | 1.51x |
+| mixed | parse+print | 18.88 ms | 68.01 ms | 3.60x |
+| mixed | assemble | 19.97 ms | 60.12 ms | 3.01x |
+| mixed | read bitcode+print | 12.26 ms | 51.40 ms | 4.19x |
+| strings | parse+print | 5.43 ms | 13.92 ms | 2.57x |
+| strings | assemble | 6.97 ms | 15.22 ms | 2.18x |
+| strings | read bitcode+print | 5.08 ms | 13.08 ms | 2.57x |
+| metadata repeat | parse+print | 5.86 ms | 21.71 ms | 3.70x |
+| metadata repeat | assemble | 6.94 ms | 20.55 ms | 2.96x |
+| metadata repeat | read bitcode+print | 5.31 ms | 17.66 ms | 3.33x |
+| duplicate nodes | parse+print | 2.03 ms | 7.79 ms | 3.84x |
+| duplicate nodes | assemble | 2.02 ms | 7.43 ms | 3.69x |
 | duplicate nodes | read bitcode+print | 0.27 ms | 0.92 ms | 3.41x |
 
 Peak RSS was 10.9-20.5 MiB for the Rust benchmark process versus 45.2-59.1 MiB

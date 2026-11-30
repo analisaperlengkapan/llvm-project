@@ -2314,6 +2314,46 @@ fn identical_metadata_nodes_are_uniqued() {
 }
 
 #[test]
+fn repeated_metadata_definition_lines_are_uniqued() {
+    let source = r#"
+!named = !{!0, !1, !2, !3}
+!0 = !{i32 1, !"dbg"}
+!1 = !{i32 1, !"dbg"}
+!2 = !{i32 1, !"dbg"}
+!3 = !{i32 1, !"dbg"}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("!named = !{!0, !0, !0, !0}"), "{printed}");
+    assert_eq!(
+        printed.matches("!{i32 1, !\"dbg\"}").count(),
+        1,
+        "repeated definition lines must share one node: {printed}"
+    );
+}
+
+#[test]
+fn multiline_metadata_suffixes_are_not_line_cached() {
+    let source = r#"
+!named = !{!0, !1}
+!0 = !{i32 1,
+  i32 2}
+!1 = !{i32 1,
+  i32 3}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("i32 3"), "{printed}");
+}
+
+#[test]
+fn repeated_metadata_number_is_an_error() {
+    let source = r#"
+!0 = !{i32 1}
+!0 = !{i32 1}
+"#;
+    assert!(parse_module(source).is_err());
+}
+
+#[test]
 fn nested_identical_metadata_nodes_are_uniqued() {
     let source = r#"
 !named = !{!0, !1}
