@@ -121,6 +121,7 @@ mod tests {
     fn name_bytes_round_trip() {
         let bytes = [0x00, 0x41, 0x7f, 0x80, 0xff];
         assert_eq!(encode_name_bytes(&decode_name_bytes(&bytes)), bytes);
+        assert_eq!(encode_name_bytes("α"), "α".as_bytes());
     }
 
     #[test]
@@ -138,8 +139,20 @@ pub fn decode_name_bytes(bytes: &[u8]) -> String {
 }
 
 /// Encodes a string produced by [`decode_name_bytes`] back to raw bytes.
+///
+/// Characters up to `U+00FF` represent one raw byte; wider characters are
+/// UTF-8 encoded so direct callers can pass ordinary Rust strings.
 pub fn encode_name_bytes(name: &str) -> Vec<u8> {
-    name.chars().map(|ch| ch as u32 as u8).collect()
+    let mut bytes = Vec::with_capacity(name.len());
+    let mut buffer = [0u8; 4];
+    for ch in name.chars() {
+        if ch as u32 <= 0xFF {
+            bytes.push(ch as u8);
+        } else {
+            bytes.extend_from_slice(ch.encode_utf8(&mut buffer).as_bytes());
+        }
+    }
+    bytes
 }
 
 /// Writes a byte string as an LLVM string literal, including quotes.

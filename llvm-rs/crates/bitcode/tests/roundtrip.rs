@@ -889,3 +889,37 @@ define void @f() {
     let read = read_bitcode(&bytes).expect("read bitcode");
     assert_eq!(before, print_module(&read));
 }
+
+#[test]
+fn forward_bundle_function_preserves_address_space() {
+    let source = r#"
+declare void @g()
+define void @f() {
+  call void @g() [ "tag"(ptr addrspace(1) @later) ]
+  ret void
+}
+declare void @later() addrspace(1)
+"#;
+    let mut module = parse_module(source).expect("parse bundle address space");
+    let before = print_module(&module);
+    assert!(before.contains("ptr addrspace(1) @later"), "{before}");
+
+    let bytes = write_bitcode(&mut module).expect("write bitcode");
+    let read = read_bitcode(&bytes).expect("read bitcode");
+    assert_eq!(before, print_module(&read));
+}
+
+#[test]
+fn bitcode_attribute_groups_use_equals_spelling() {
+    let source = r#"
+declare void @aligned() alignstack(16)
+"#;
+    let mut module = parse_module(source).expect("parse alignstack");
+    let bytes = write_bitcode(&mut module).expect("write bitcode");
+    let read = read_bitcode(&bytes).expect("read bitcode");
+    let printed = print_module(&read);
+    assert!(
+        printed.contains("attributes #0 = { alignstack=16 }"),
+        "{printed}"
+    );
+}

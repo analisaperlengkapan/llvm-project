@@ -1446,3 +1446,97 @@ entry:
     assert!(printed.contains(r#""\FF"(i32 1)"#), "{printed}");
     assert!(printed.contains(r#"syncscope("\FE")"#), "{printed}");
 }
+
+#[test]
+fn packed_struct_accesses_use_byte_abi_alignment() {
+    let source = r#"
+target datalayout = "e-a:64:64"
+define void @f(ptr %p) {
+  %v = load <{ i32, i8 }>, ptr %p
+  store <{ i32, i8 }> zeroinitializer, ptr %p
+  ret void
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains("load <{ i32, i8 }>, ptr %p, align 1"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("store <{ i32, i8 }> zeroinitializer, ptr %p, align 1"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn wide_integer_allocas_use_largest_integer_alignment() {
+    let source = r#"
+define void @f() {
+  %a = alloca i128
+  %b = alloca { i128 }
+  ret void
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("alloca i128, align 8"), "{printed}");
+    assert!(printed.contains("alloca { i128 }, align 8"), "{printed}");
+}
+
+#[test]
+fn alloca_of_recursive_struct_is_a_parse_error() {
+    let source = r#"
+%T = type { %T }
+define void @f() {
+  %p = alloca %T
+  ret void
+}
+"#;
+    let error = parse_module(source).expect_err("recursive alloca must fail");
+    assert!(error.message.contains("unsized"), "{error}");
+}
+
+#[test]
+fn bundle_forward_declaration_preserves_address_space() {
+    let source = r#"
+declare void @g()
+define void @f() {
+  call void @g() [ "tag"(ptr addrspace(1) @later) ]
+  ret void
+}
+declare void @later() addrspace(1)
+"#;
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains(r#"call void @g() [ "tag"(ptr addrspace(1) @later) ]"#),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("declare void @later() addrspace(1)"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn bundle_forward_declaration_rejects_address_space_mismatch() {
+    let source = r#"
+declare void @g()
+define void @f() {
+  call void @g() [ "tag"(ptr @later) ]
+  ret void
+}
+declare void @later() addrspace(1)
+"#;
+    let error = parse_module(source).expect_err("address space mismatch must fail");
+    assert!(error.message.contains("address space"), "{error}");
+}
+
+#[test]
+fn quoted_named_type_in_attribute_keeps_its_definition() {
+    let source = r#"
+%"a b" = type { i64 }
+declare void @take(ptr byval(%"a b"))
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains(r#"%"a b" = type { i64 }"#), "{printed}");
+    assert!(printed.contains(r#"ptr byval(%"a b")"#), "{printed}");
+}

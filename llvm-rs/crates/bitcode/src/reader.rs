@@ -843,12 +843,17 @@ impl Reader {
                 "module constants block without a value base",
             ));
         }
-        for (code, ty, record) in &records {
-            let id = self.module.add_constant_slot(*ty);
+        let ids: Vec<ConstId> = records
+            .iter()
+            .map(|(_, ty, _)| self.module.add_constant_slot(*ty))
+            .collect();
+        self.values
+            .extend(ids.iter().copied().map(ValueRef::Constant));
+        for (index, (code, ty, record)) in records.iter().enumerate() {
+            let id = ids[index];
             let (kind, pending) =
                 self.read_constant_kind_with_locals(*code, *ty, record, None, 0)?;
             self.module.constants[id] = Constant::new(*ty, kind);
-            self.values.push(ValueRef::Constant(id));
             if let Some((function, block)) = pending {
                 self.pending_block_addresses.push((id, function, block));
             }
@@ -861,25 +866,30 @@ impl Reader {
             Enter(ConstId),
             Exit(ConstId),
         }
-        let mut state: FastHashMap<ConstId, u8> = FastHashMap::default();
+        let mut state = vec![0u8; self.module.constants.len()];
+        let mut stack = Vec::new();
         for (id, _) in self.module.constants.iter() {
-            let mut stack = vec![Frame::Enter(id)];
+            if state[id.index()] == 2 {
+                continue;
+            }
+            stack.push(Frame::Enter(id));
             while let Some(frame) = stack.pop() {
                 match frame {
-                    Frame::Enter(id) => match state.get(&id) {
-                        Some(1) => return Err(Error::bitcode("cyclic constant reference")),
-                        Some(2) => {}
+                    Frame::Enter(id) if id.index() >= state.len() => {
+                        return Err(Error::bitcode("constant reference is out of range"));
+                    }
+                    Frame::Enter(id) => match state[id.index()] {
+                        1 => return Err(Error::bitcode("cyclic constant reference")),
+                        2 => {}
                         _ => {
-                            state.insert(id, 1);
+                            state[id.index()] = 1;
                             stack.push(Frame::Exit(id));
                             for child in constant_refs(&self.module.constant(id).kind) {
                                 stack.push(Frame::Enter(child));
                             }
                         }
                     },
-                    Frame::Exit(id) => {
-                        state.insert(id, 2);
-                    }
+                    Frame::Exit(id) => state[id.index()] = 2,
                 }
             }
         }
@@ -1681,7 +1691,10 @@ impl Reader {
                     Operand::global(ty, id)
                 }
                 ValueRef::Function(id) => {
-                    let ty = self.ptr_type()?;
+                    let ty = self
+                        .module
+                        .types
+                        .pointer_in(self.module.functions[id].addrspace);
                     Operand::function(ty, id)
                 }
                 ValueRef::Constant(id) => {
@@ -3351,6 +3364,59 @@ mod tests {
             next_unnamed: 0,
             llvm19_compat: false,
         }
+    }
+
+    #[test]
+    fn module_constants_can_reference_later_values() {
+        let mut reader = test_reader(Vec::new());
+        let ptr_ty = reader.module.types.pointer();
+        let i64_ty = reader.module.types.int(64);
+        reader.types = vec![ptr_ty, i64_ty];
+        let block = Block {
+            id: CONSTANTS_BLOCK,
+            code_len: 4,
+            items: vec![
+                Item::Record(Record {
+                    code: CST_SETTYPE,
+                    operands: vec![0].into(),
+                    blob: None,
+                }),
+                Item::Record(Record {
+                    code: CST_SETTYPE,
+                    operands: vec![1].into(),
+                    blob: None,
+                }),
+                Item::Record(Record {
+                    code: CST_CE_CAST,
+                    operands: vec![9, 0, 1].into(),
+                    blob: None,
+                }),
+                Item::Record(Record {
+                    code: CST_SETTYPE,
+                    operands: vec![0].into(),
+                    blob: None,
+                }),
+                Item::Record(Record {
+                    code: CST_NULL,
+                    operands: Vec::new().into(),
+                    blob: None,
+                }),
+            ],
+        };
+        reader
+            .read_constants(&block, true)
+            .expect("forward constant reference");
+        assert_eq!(reader.module.constants.len(), 2);
+        let cast = reader.module.constant(ConstId::from_raw(0));
+        let ConstKind::Expr(ConstExpr::Cast { op, value }) = &cast.kind else {
+            panic!("expected cast, got {:?}", cast.kind);
+        };
+        assert_eq!(*op, CastOp::PtrToInt);
+        assert_eq!(value.kind, OperandKind::Const(ConstId::from_raw(1)));
+        assert_eq!(
+            reader.module.constant(ConstId::from_raw(1)).kind,
+            ConstKind::Null
+        );
     }
 
     fn attr(value: &str) -> Attribute {

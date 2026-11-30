@@ -12,7 +12,7 @@ use crate::inst::{
 };
 use crate::linkage::{Linkage, Visibility};
 use crate::module::{Global, GlobalId, GlobalKind, Module};
-use crate::names::{encode_name_bytes, quote_name, write_name, write_quoted_bytes};
+use crate::names::{encode_name_bytes, quote_name, unescape_name, write_name, write_quoted_bytes};
 use crate::ty::{FloatKind, Type, TypeId, write_type};
 use crate::value::{Operand, OperandKind};
 
@@ -94,9 +94,16 @@ pub fn print_module(module: &Module) -> String {
         out.push('\n');
     }
 
+    let mut block_slot_cache = HashMap::new();
     let globals = module.ordered_globals();
     for id in &globals {
-        print_global(module, *id, &module.globals[*id], &mut out);
+        print_global(
+            module,
+            *id,
+            &module.globals[*id],
+            &mut out,
+            &mut block_slot_cache,
+        );
     }
     let aliases = module.ordered_aliases();
     let ifuncs = module.ordered_ifuncs();
@@ -104,13 +111,25 @@ pub fn print_module(module: &Module) -> String {
         out.push('\n');
     }
     for id in &aliases {
-        print_global(module, *id, &module.globals[*id], &mut out);
+        print_global(
+            module,
+            *id,
+            &module.globals[*id],
+            &mut out,
+            &mut block_slot_cache,
+        );
     }
     if !aliases.is_empty() && !ifuncs.is_empty() {
         out.push('\n');
     }
     for id in &ifuncs {
-        print_global(module, *id, &module.globals[*id], &mut out);
+        print_global(
+            module,
+            *id,
+            &module.globals[*id],
+            &mut out,
+            &mut block_slot_cache,
+        );
     }
     if !globals.is_empty() || !aliases.is_empty() || !ifuncs.is_empty() {
         out.push('\n');
@@ -121,7 +140,7 @@ pub fn print_module(module: &Module) -> String {
     let mut group_texts: Vec<String> = Vec::with_capacity(module.attr_groups.len());
     for (index, (raw, text)) in module.attr_groups.iter().enumerate() {
         group_map.insert(*raw, index as u32);
-        group_texts.push(text.clone());
+        group_texts.push(group_body_text(text));
     }
     for id in module.ordered_functions() {
         let function = &module.functions[id];
@@ -165,6 +184,61 @@ pub fn print_module(module: &Module) -> String {
         for (group, text) in group_texts.iter().enumerate() {
             let _ = writeln!(out, "attributes #{group} = {{ {text} }}");
         }
+    }
+    out
+}
+
+fn group_body_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    let mut quoted = false;
+    let mut escaped = false;
+    while index < text.len() {
+        let ch = text[index..].chars().next().expect("char boundary");
+        if quoted {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                quoted = false;
+            }
+            index += ch.len_utf8();
+            continue;
+        }
+        if ch == '"' {
+            quoted = true;
+            out.push(ch);
+            index += 1;
+            continue;
+        }
+        let at_boundary = text[..index]
+            .chars()
+            .next_back()
+            .is_none_or(char::is_whitespace);
+        let rest = &text[index..];
+        let normalized = at_boundary
+            .then(|| {
+                ["alignstack", "align"].into_iter().find_map(|name| {
+                    let value = rest
+                        .strip_prefix(name)?
+                        .strip_prefix('(')?
+                        .split_once(')')?
+                        .0;
+                    Some((name, value))
+                })
+            })
+            .flatten();
+        if let Some((name, value)) = normalized {
+            out.push_str(name);
+            out.push('=');
+            out.push_str(value);
+            index += name.len() + 1 + value.len() + 1;
+            continue;
+        }
+        out.push(ch);
+        index += ch.len_utf8();
     }
     out
 }
@@ -333,6 +407,11 @@ fn collect_attribute_types(
             continue;
         };
         let name = name.strip_prefix('%').unwrap_or(name);
+        let unquoted = name
+            .strip_prefix('"')
+            .and_then(|name| name.strip_suffix('"'))
+            .and_then(unescape_name);
+        let name = unquoted.as_deref().unwrap_or(name);
         for &id in &module.named_types {
             if module.types.name(id) == Some(name) {
                 collect_type_order(module, id, seen, ordered);
@@ -466,7 +545,13 @@ fn write_function_name(out: &mut String, module: &Module, id: FuncId) {
     write_declared_name(out, module.name(module.functions[id].name));
 }
 
-fn print_global(module: &Module, id: GlobalId, global: &Global, out: &mut String) {
+fn print_global(
+    module: &Module,
+    id: GlobalId,
+    global: &Global,
+    out: &mut String,
+    block_slot_cache: &mut HashMap<FuncId, Vec<Option<usize>>>,
+) {
     out.push('@');
     write_global_name(out, module, id);
     out.push_str(" = ");
@@ -510,7 +595,7 @@ fn print_global(module: &Module, id: GlobalId, global: &Global, out: &mut String
                 write_type(out, &module.types, aliasee.ty);
                 out.push(' ');
             }
-            write_constant(module, init, out);
+            write_constant_cached(module, init, out, block_slot_cache);
         }
         out.push('\n');
         return;
@@ -531,7 +616,7 @@ fn print_global(module: &Module, id: GlobalId, global: &Global, out: &mut String
     write_type(out, &module.types, global.ty);
     if let Some(init) = global.init {
         out.push(' ');
-        write_constant(module, init, out);
+        write_constant_cached(module, init, out, block_slot_cache);
     }
     if let Some(section) = &global.section {
         out.push_str(", section ");
@@ -1723,6 +1808,15 @@ fn write_value(module: &Module, function: &Function, operand: Operand, out: &mut
 }
 
 fn write_constant(module: &Module, id: ConstId, out: &mut String) {
+    write_constant_cached(module, id, out, &mut HashMap::new());
+}
+
+fn write_constant_cached(
+    module: &Module,
+    id: ConstId,
+    out: &mut String,
+    block_slot_cache: &mut HashMap<FuncId, Vec<Option<usize>>>,
+) {
     let constant: &Constant = module.constant(id);
     match &constant.kind {
         ConstKind::Int(value) => {
@@ -1762,7 +1856,7 @@ fn write_constant(module: &Module, id: ConstId, out: &mut String) {
             out.push('!');
             write_quoted_bytes(out, text.as_bytes());
         }
-        ConstKind::Expr(expr) => write_const_expr(module, constant.ty, expr, out),
+        ConstKind::Expr(expr) => write_const_expr(module, constant.ty, expr, out, block_slot_cache),
         ConstKind::Global(id) => {
             out.push('@');
             write_global_name(out, module, *id);
@@ -1778,8 +1872,10 @@ fn write_constant(module: &Module, id: ConstId, out: &mut String) {
             if let Some(target) = module.functions.try_get(*function)
                 && let Some(block) = target.block_named(*block)
             {
-                let positions = block_slot_numbers(module, target);
-                write_block_label(out, module, target, block, &positions);
+                let positions = block_slot_cache
+                    .entry(*function)
+                    .or_insert_with(|| block_slot_numbers(module, target));
+                write_block_label(out, module, target, block, positions);
             } else {
                 let _ = write_name(out, module.name(*block));
             }
@@ -1820,7 +1916,7 @@ fn write_constant(module: &Module, id: ConstId, out: &mut String) {
                 out.push_str("splat (");
                 write_type(out, &module.types, module.constant(elem).ty);
                 out.push(' ');
-                write_constant(module, elem, out);
+                write_constant_cached(module, elem, out, block_slot_cache);
                 out.push(')');
                 return;
             }
@@ -1842,7 +1938,7 @@ fn write_constant(module: &Module, id: ConstId, out: &mut String) {
                 let elem_constant = module.constant(*elem);
                 write_type(out, &module.types, elem_constant.ty);
                 out.push(' ');
-                write_constant(module, *elem, out);
+                write_constant_cached(module, *elem, out, block_slot_cache);
             }
             if padded && !elems.is_empty() {
                 out.push(' ');
@@ -1866,7 +1962,13 @@ fn operand_is_null(module: &Module, operand: Operand) -> bool {
     )
 }
 
-fn write_const_expr(module: &Module, result_ty: TypeId, expr: &ConstExpr, out: &mut String) {
+fn write_const_expr(
+    module: &Module,
+    result_ty: TypeId,
+    expr: &ConstExpr,
+    out: &mut String,
+    block_slot_cache: &mut HashMap<FuncId, Vec<Option<usize>>>,
+) {
     match expr {
         ConstExpr::Gep {
             flags,
@@ -1887,26 +1989,26 @@ fn write_const_expr(module: &Module, result_ty: TypeId, expr: &ConstExpr, out: &
             out.push('(');
             write_type(out, &module.types, *source_ty);
             out.push_str(", ");
-            write_const_operand(module, *ptr, out);
+            write_const_operand(module, *ptr, out, block_slot_cache);
             for index in indices {
                 out.push_str(", ");
                 write_type(out, &module.types, index.ty);
                 out.push(' ');
-                write_const_value(module, index.value, out);
+                write_const_value(module, index.value, out, block_slot_cache);
             }
             out.push(')');
         }
         ConstExpr::Cast { op, value } => {
             out.push_str(op.as_str());
             out.push_str(" (");
-            write_const_operand(module, *value, out);
+            write_const_operand(module, *value, out, block_slot_cache);
             out.push_str(" to ");
             write_type(out, &module.types, result_ty);
             out.push(')');
         }
         ConstExpr::DsoLocalEquivalent { value } => {
             out.push_str("dso_local_equivalent ");
-            write_const_value(module, *value, out);
+            write_const_value(module, *value, out, block_slot_cache);
         }
         ConstExpr::InsertElement {
             vector,
@@ -1914,20 +2016,20 @@ fn write_const_expr(module: &Module, result_ty: TypeId, expr: &ConstExpr, out: &
             index,
         } => {
             out.push_str("insertelement (");
-            write_const_operand(module, *vector, out);
+            write_const_operand(module, *vector, out, block_slot_cache);
             out.push_str(", ");
-            write_const_operand(module, *value, out);
+            write_const_operand(module, *value, out, block_slot_cache);
             out.push_str(", ");
-            write_const_operand(module, *index, out);
+            write_const_operand(module, *index, out, block_slot_cache);
             out.push(')');
         }
         ConstExpr::ShuffleVector { lhs, rhs, mask } => {
             out.push_str("shufflevector (");
-            write_const_operand(module, *lhs, out);
+            write_const_operand(module, *lhs, out, block_slot_cache);
             out.push_str(", ");
-            write_const_operand(module, *rhs, out);
+            write_const_operand(module, *rhs, out, block_slot_cache);
             out.push_str(", ");
-            write_const_operand(module, *mask, out);
+            write_const_operand(module, *mask, out, block_slot_cache);
             out.push(')');
         }
         ConstExpr::Ptrauth { operands } => {
@@ -1940,7 +2042,7 @@ fn write_const_expr(module: &Module, result_ty: TypeId, expr: &ConstExpr, out: &
                 if index > 0 {
                     out.push_str(", ");
                 }
-                write_const_operand(module, *operand, out);
+                write_const_operand(module, *operand, out, block_slot_cache);
             }
             out.push(')');
         }
@@ -1964,23 +2066,33 @@ fn write_const_expr(module: &Module, result_ty: TypeId, expr: &ConstExpr, out: &
                 out.push_str(" nsw");
             }
             out.push_str(" (");
-            write_const_operand(module, *lhs, out);
+            write_const_operand(module, *lhs, out, block_slot_cache);
             out.push_str(", ");
-            write_const_operand(module, *rhs, out);
+            write_const_operand(module, *rhs, out, block_slot_cache);
             out.push(')');
         }
     }
 }
 
-fn write_const_operand(module: &Module, operand: Operand, out: &mut String) {
+fn write_const_operand(
+    module: &Module,
+    operand: Operand,
+    out: &mut String,
+    block_slot_cache: &mut HashMap<FuncId, Vec<Option<usize>>>,
+) {
     write_type(out, &module.types, operand.ty);
     out.push(' ');
-    write_const_value(module, operand, out);
+    write_const_value(module, operand, out, block_slot_cache);
 }
 
-fn write_const_value(module: &Module, operand: Operand, out: &mut String) {
+fn write_const_value(
+    module: &Module,
+    operand: Operand,
+    out: &mut String,
+    block_slot_cache: &mut HashMap<FuncId, Vec<Option<usize>>>,
+) {
     match operand.kind {
-        OperandKind::Const(id) => write_constant(module, id, out),
+        OperandKind::Const(id) => write_constant_cached(module, id, out, block_slot_cache),
         OperandKind::Global(id) => {
             out.push('@');
             write_global_name(out, module, id);

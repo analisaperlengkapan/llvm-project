@@ -45,7 +45,7 @@ pub fn parse_module(source: &str) -> core::result::Result<Module, ParseError> {
         return Err(error);
     }
     parser.module.resolve_forward_references();
-    parser.module.resolve_forward_operands();
+    parser.module.resolve_forward_operands()?;
     if let Some(layout) = parser.module.data_layout.clone() {
         parser.module.data_layout = Some(crate::canonicalize_data_layout(
             &layout,
@@ -2825,6 +2825,9 @@ impl<'a> Parser<'a> {
                 self.advance();
                 let inalloca = self.eat_ident("inalloca");
                 let elem_ty = self.parse_type()?;
+                if !self.module.is_sized_type(elem_ty) {
+                    return Err(self.error("alloca of unsized type"));
+                }
                 let mut count = None;
                 let mut align = None;
                 let mut addrspace = alloca_address_space(&self.module);
@@ -2867,6 +2870,9 @@ impl<'a> Parser<'a> {
                 let atomic = self.eat_ident("atomic");
                 let volatile = self.eat_ident("volatile");
                 let ty = self.parse_type()?;
+                if !self.module.is_sized_type(ty) {
+                    return Err(self.error("load of unsized type"));
+                }
                 self.expect_punct(',')?;
                 let ptr_ty = self.parse_type()?;
                 let ptr = self.parse_value_forward(function, ptr_ty)?;
@@ -2904,6 +2910,9 @@ impl<'a> Parser<'a> {
                 let atomic = self.eat_ident("atomic");
                 let volatile = self.eat_ident("volatile");
                 let ty = self.parse_type()?;
+                if !self.module.is_sized_type(ty) {
+                    return Err(self.error("store of unsized type"));
+                }
                 let value = self.parse_value_forward(function, ty)?;
                 self.expect_punct(',')?;
                 let ptr_ty = self.parse_type()?;
@@ -2948,6 +2957,9 @@ impl<'a> Parser<'a> {
                 let ptr = self.parse_value_forward(function, ptr_ty)?;
                 self.expect_punct(',')?;
                 let ty = self.parse_type()?;
+                if !self.module.is_sized_type(ty) {
+                    return Err(self.error("atomicrmw of unsized type"));
+                }
                 let value = self.parse_value_forward(function, ty)?;
                 let syncscope = self.parse_syncscope()?;
                 let ordering = self.parse_atomic_ordering()?;
@@ -2979,6 +2991,9 @@ impl<'a> Parser<'a> {
                 let ptr = self.parse_value_forward(function, ptr_ty)?;
                 self.expect_punct(',')?;
                 let ty = self.parse_type()?;
+                if !self.module.is_sized_type(ty) {
+                    return Err(self.error("cmpxchg of unsized type"));
+                }
                 let cmp = self.parse_value_forward(function, ty)?;
                 self.expect_punct(',')?;
                 let new_ty = self.parse_type()?;

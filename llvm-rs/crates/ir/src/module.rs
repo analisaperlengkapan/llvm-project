@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use llvm_rust_support::{Arena, FastHashMap, Idx, Interner, Symbol};
+use llvm_rust_support::{Arena, Error, FastHashMap, Idx, Interner, Result, Symbol};
 
 use crate::constant::{ConstExpr, ConstId, ConstKind, Constant, ConstantPool};
 use crate::function::{FuncId, Function};
@@ -517,7 +517,7 @@ impl Module {
 
     /// Retargets instruction operands that named a symbol before its kind was
     /// known, mirroring [`Self::resolve_forward_references`] for constants.
-    pub fn resolve_forward_operands(&mut self) {
+    pub fn resolve_forward_operands(&mut self) -> Result<()> {
         let mut global_to_function = FastHashMap::default();
         let mut invalid_globals = FastHashMap::default();
         for (id, global) in self.globals.iter() {
@@ -542,10 +542,19 @@ impl Module {
             }
         }
         if invalid_globals.is_empty() && function_to_global.is_empty() {
-            return;
+            return Ok(());
         }
-        let pointer = self.types.pointer();
         let functions: Vec<FuncId> = self.functions.iter().map(|(id, _)| id).collect();
+        let function_addrspaces: FastHashMap<FuncId, u32> = self
+            .functions
+            .iter()
+            .map(|(id, function)| (id, function.addrspace))
+            .collect();
+        let global_addrspaces: FastHashMap<GlobalId, u32> = self
+            .globals
+            .iter()
+            .map(|(id, global)| (id, global.addrspace))
+            .collect();
         for function_id in functions {
             for slot in 0..3 {
                 let operand = match slot {
@@ -558,8 +567,11 @@ impl Module {
                     && let Some(name) = invalid_functions.get(&function)
                     && let Some(global) = function_to_global.get(name).copied()
                 {
+                    let expected = self
+                        .types
+                        .pointer_in(global_addrspaces.get(&global).copied().unwrap_or(0));
+                    retarget_operand_type(&self.types, operand, expected)?;
                     operand.kind = OperandKind::Global(global);
-                    operand.ty = pointer;
                 }
             }
             let insts: Vec<_> = self.functions[function_id]
@@ -569,27 +581,48 @@ impl Module {
                 .collect();
             for inst_id in insts {
                 let inst = &mut self.functions[function_id].insts[inst_id];
+                let mut retarget_error = None;
                 for_each_operand_mut(&mut inst.kind, |operand| match operand.kind {
                     OperandKind::Global(global) => {
                         if let Some(name) = invalid_globals.get(&global)
                             && let Some(function) = global_to_function.get(name).copied()
                         {
+                            let expected = self.types.pointer_in(
+                                function_addrspaces.get(&function).copied().unwrap_or(0),
+                            );
+                            if let Err(error) =
+                                retarget_operand_type(&self.types, operand, expected)
+                            {
+                                retarget_error = Some(error);
+                                return;
+                            }
                             operand.kind = OperandKind::Function(function);
-                            operand.ty = pointer;
                         }
                     }
                     OperandKind::Function(function) => {
                         if let Some(name) = invalid_functions.get(&function)
                             && let Some(global) = function_to_global.get(name).copied()
                         {
+                            let expected = self
+                                .types
+                                .pointer_in(global_addrspaces.get(&global).copied().unwrap_or(0));
+                            if let Err(error) =
+                                retarget_operand_type(&self.types, operand, expected)
+                            {
+                                retarget_error = Some(error);
+                                return;
+                            }
                             operand.kind = OperandKind::Global(global);
-                            operand.ty = pointer;
                         }
                     }
                     _ => {}
                 });
+                if let Some(error) = retarget_error {
+                    return Err(error);
+                }
             }
         }
+        Ok(())
     }
 
     /// Replaces a placeholder function with its definition.
@@ -1040,6 +1073,72 @@ mod tests {
     }
 
     #[test]
+    fn integer_alignments_follow_default_entries() {
+        let mut module = Module::new();
+        let i128_ty = module.types.int(128);
+        assert_eq!(module.abi_alignment(i128_ty), 4);
+        assert_eq!(module.preferred_alignment(i128_ty), 8);
+        let i64_ty = module.types.int(64);
+        assert_eq!(module.abi_alignment(i64_ty), 4);
+        assert_eq!(module.preferred_alignment(i64_ty), 8);
+        module.data_layout = Some("e-i128:128:128".to_string());
+        assert_eq!(module.abi_alignment(i128_ty), 16);
+        assert_eq!(module.preferred_alignment(i128_ty), 16);
+    }
+
+    #[test]
+    fn packed_struct_abi_alignment_is_one() {
+        let mut module = Module::new();
+        module.data_layout = Some("e-a:64:64".to_string());
+        let i32_ty = module.types.int(32);
+        let packed = module.types.intern(Type::Struct {
+            fields: vec![i32_ty],
+            packed: true,
+            name: None,
+        });
+        let unpacked = module.types.intern(Type::Struct {
+            fields: vec![i32_ty],
+            packed: false,
+            name: None,
+        });
+        assert_eq!(module.abi_alignment(packed), 1);
+        assert_eq!(module.preferred_alignment(packed), 8);
+        assert_eq!(module.abi_alignment(unpacked), 8);
+        module.data_layout = Some("e-a:64:64-p1:128:128".to_string());
+        let pointer = module.types.pointer_in(1);
+        let packed_pointer = module.types.intern(Type::Struct {
+            fields: vec![pointer],
+            packed: true,
+            name: None,
+        });
+        assert_eq!(module.abi_alignment(packed_pointer), 1);
+        assert_eq!(module.preferred_alignment(packed_pointer), 8);
+    }
+
+    #[test]
+    fn array_store_size_uses_element_allocation_stride() {
+        let mut module = Module::new();
+        module.data_layout = Some("e-i32:64".to_string());
+        let i32_ty = module.types.int(32);
+        let array = module.types.array(i32_ty, 2);
+        assert_eq!(module.type_alloc_size(i32_ty), 8);
+        assert_eq!(module.type_store_size(array), 16);
+        let nested = module.types.array(array, 2);
+        assert_eq!(module.type_store_size(nested), 32);
+    }
+
+    #[test]
+    fn recursive_struct_is_unsized() {
+        let mut module = Module::new();
+        let named = module.types.named("T");
+        module
+            .types
+            .define_named("T", vec![named], false)
+            .expect("define recursive struct");
+        assert!(!module.is_sized_type(named));
+    }
+
+    #[test]
     fn half_rounds_to_nearest() {
         assert_eq!(half_bits(1.0), 0x3c00);
         assert_eq!(half_bits(-2.0), 0xc000);
@@ -1280,13 +1379,46 @@ impl Module {
         }
     }
 
+    /// Returns true when a type has a complete by-value layout.
+    pub fn is_sized_type(&self, ty: TypeId) -> bool {
+        self.is_sized_type_inner(ty, &mut HashSet::new())
+    }
+
+    fn is_sized_type_inner(&self, ty: TypeId, active: &mut HashSet<TypeId>) -> bool {
+        if !active.insert(ty) {
+            return false;
+        }
+        let sized = match self.types.get(ty) {
+            Type::Int(_) | Type::Float(_) | Type::Pointer(_) | Type::X86Mmx => true,
+            Type::Array { elem, .. } | Type::Vector { elem, .. } => {
+                self.is_sized_type_inner(*elem, active)
+            }
+            Type::Struct { fields, .. } => fields
+                .iter()
+                .all(|field| self.is_sized_type_inner(*field, active)),
+            Type::Target { types, .. } => types
+                .iter()
+                .all(|field| self.is_sized_type_inner(*field, active)),
+            _ => false,
+        };
+        active.remove(&ty);
+        sized
+    }
+
+    /// Returns the allocation size of a type in bytes.
+    pub fn type_alloc_size(&self, ty: TypeId) -> u64 {
+        let store = self.type_store_size(ty);
+        let align = self.abi_alignment(ty).max(1);
+        store.div_ceil(align) * align
+    }
+
     /// Returns the store size of a type in bytes.
     pub fn type_store_size(&self, ty: TypeId) -> u64 {
         match self.types.get(ty) {
             Type::Int(bits) => (u64::from(*bits) + 7) / 8,
             Type::Float(kind) => (u64::from(kind.bits()) + 7) / 8,
             Type::Pointer(addrspace) => self.pointer_size(*addrspace),
-            Type::Array { elem, len } => self.type_store_size(*elem).saturating_mul(*len),
+            Type::Array { elem, len } => self.type_alloc_size(*elem).saturating_mul(*len),
             Type::Vector { .. } => self.type_bit_width(ty).map_or(0, |bits| (bits + 7) / 8),
             Type::Struct { fields, packed, .. } => {
                 let mut offset = 0u64;
@@ -1315,17 +1447,54 @@ impl Module {
         }
     }
 
+    fn integer_alignment(&self, bits: u32, preferred: bool) -> u64 {
+        const DEFAULTS: [(u32, u64, u64); 5] =
+            [(1, 1, 1), (8, 1, 1), (16, 2, 2), (32, 4, 4), (64, 4, 8)];
+        if let Some((abi, pref)) = self.layout_spec(&format!("i{bits}")) {
+            return if preferred { pref.unwrap_or(abi) } else { abi };
+        }
+        let mut best: Option<(u32, u64, u64)> = None;
+        let mut largest = DEFAULTS[4];
+        let mut consider = |width: u32, abi: u64, pref: u64| {
+            if width >= largest.0 {
+                largest = (width, abi, pref);
+            }
+            if width >= bits && best.is_none_or(|(best_width, _, _)| width <= best_width) {
+                best = Some((width, abi, pref));
+            }
+        };
+        for &(width, abi, pref) in &DEFAULTS {
+            consider(width, abi, pref);
+        }
+        if let Some(layout) = self.data_layout.as_deref() {
+            for part in layout.split('-') {
+                let Some(rest) = part.strip_prefix('i') else {
+                    continue;
+                };
+                let Some((width, rest)) = rest.split_once(':') else {
+                    continue;
+                };
+                let Ok(width) = width.parse::<u32>() else {
+                    continue;
+                };
+                let mut values = rest.split(':');
+                let Some(abi) = values.next().and_then(|value| value.parse::<u64>().ok()) else {
+                    continue;
+                };
+                let pref = values
+                    .next()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .unwrap_or(abi);
+                consider(width, (abi / 8).max(1), (pref / 8).max(1));
+            }
+        }
+        let (_, abi, pref) = best.unwrap_or(largest);
+        if preferred { pref } else { abi }
+    }
+
     fn alignment_for(&self, ty: TypeId, preferred: bool) -> u64 {
         match self.types.get(ty) {
-            Type::Int(bits) => {
-                let key = format!("i{bits}");
-                self.layout_spec(&key)
-                    .map(|(abi, pref)| if preferred { pref.unwrap_or(abi) } else { abi })
-                    .unwrap_or_else(|| {
-                        let bytes = (u64::from(*bits) + 7) / 8;
-                        bytes.next_power_of_two().max(1)
-                    })
-            }
+            Type::Int(bits) => self.integer_alignment(*bits, preferred),
             Type::Float(kind) => {
                 let key = format!("f{}", kind.bits());
                 self.layout_spec(&key)
@@ -1344,6 +1513,9 @@ impl Module {
                     .unwrap_or_else(|| ((bits + 7) / 8).next_power_of_two().max(1))
             }
             Type::Struct { fields, packed, .. } => {
+                if *packed && !preferred {
+                    return 1;
+                }
                 let layout = if *packed {
                     1
                 } else {
@@ -1411,4 +1583,22 @@ pub fn canonicalize_data_layout(layout: &str, triple: Option<&str>) -> String {
         parts.insert(index, "i128:128".to_string());
     }
     parts.join("-")
+}
+
+fn retarget_operand_type(types: &TypeTable, operand: &mut Operand, expected: TypeId) -> Result<()> {
+    if !types.is_valid(operand.ty) {
+        operand.ty = expected;
+        return Ok(());
+    }
+    let (Type::Pointer(actual), Type::Pointer(wanted)) =
+        (types.get(operand.ty), types.get(expected))
+    else {
+        return Ok(());
+    };
+    if actual != wanted {
+        return Err(Error::parse(format!(
+            "forward reference uses pointer address space {actual}, but the declaration uses {wanted}"
+        )));
+    }
+    Ok(())
 }
