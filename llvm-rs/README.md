@@ -131,13 +131,19 @@ The M1 spike is implemented and differential-tested against LLVM 19.1.7.
   bounds are rejected or normalized like LLVM. Attribute groups are merged
   with inline-first, last-group-wins precedence before verification, and a
   zero `vscale_range` is treated as absent.
-- `metadata`: module-level `!"..."` strings, typed values, uniqued and
+- `metadata`: module-level `!"..."` byte strings, typed values, uniqued and
   distinct nodes, and named metadata round-trip through text and bitcode.
-  The reader accepts LLVM 19 bulk `METADATA_STRINGS`, `METADATA_VALUE`,
+  Escaped metadata identifiers are decoded before interning and re-encoded
+  with LLVM's `\XX` rules, so `!llvm\2Emodule.flags` and names containing
+  spaces keep their identity. Metadata strings preserve arbitrary bytes,
+  including non-UTF-8 and NUL, and multiline tuples are accepted. Named
+  struct definitions referenced only by metadata are printed. The reader
+  accepts LLVM 19 bulk `METADATA_STRINGS`, `METADATA_VALUE`,
   `METADATA_NODE`, `METADATA_DISTINCT_NODE`, `METADATA_NAME`, and
-  `METADATA_NAMED_NODE` records, resolves forward node references, and
-  preserves the textual node order on output. Metadata attachments and
-  debug-info records remain out of scope.
+  `METADATA_NAMED_NODE` records, resolves forward node references, rejects
+  corrupt string-count tables, and numbers nodes depth-first from named
+  roots like `CreateMetadataSlot`. Metadata attachments and debug-info
+  records remain out of scope and are rejected rather than dropped.
 - `constants`: `getelementptr` and cast constant expressions, including
   `inbounds` GEPs, pointer-to-integer and integer-to-pointer casts, nested
   expressions, and forward global references. The bitcode reader and writer
@@ -220,7 +226,7 @@ metadata entries and 1000 metadata nodes.
 
 ## M1 results
 
-Differential harness: all 56 generic corpus inputs in `tests/corpus/` (55 text
+Differential harness: all 57 generic corpus inputs in `tests/corpus/` (56 text
 modules plus the checked-in bitcode fixture) match the selected C++ oracle in
 both directions after normalizing `source_filename`, `ModuleID`, and
 target-memory spelling. The

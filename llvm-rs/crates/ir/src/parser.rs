@@ -22,7 +22,7 @@ use crate::linkage::{Linkage, Visibility};
 use crate::module::{
     ComdatSelection, Global, GlobalKind, Metadata, MetadataId, MetadataOperand, Module, ThreadLocal,
 };
-use crate::names::{decode_name_bytes, quote_bytes};
+use crate::names::{decode_name_bytes, quote_bytes, unescape_lexed_name};
 use crate::ty::{FloatKind, INVALID_TYPE, Type, TypeId};
 use crate::value::{Operand, OperandKind};
 
@@ -195,6 +195,7 @@ enum TokenKind<'a> {
     Global(Cow<'a, str>),
     Comdat(Cow<'a, str>),
     Meta(Cow<'a, str>),
+    MetaStr(Vec<u8>),
     AttrGroup(u32),
     Ident(Cow<'a, str>),
     Int(u128),
@@ -212,6 +213,7 @@ struct Token<'a> {
     kind: TokenKind<'a>,
     span: Span,
     quoted: bool,
+    numeric: bool,
 }
 
 struct Lexer<'a> {
@@ -268,6 +270,10 @@ impl<'a> Lexer<'a> {
                     self.pos += 1;
                     if self.peek_byte() == Some(b'{') {
                         return Ok(Some(self.token(TokenKind::Punct('!'), start)));
+                    }
+                    if self.peek_byte() == Some(b'"') {
+                        let bytes = self.read_quoted(start)?;
+                        return Ok(Some(self.token(TokenKind::MetaStr(bytes), start)));
                     }
                     let name = self.read_sigil_name(start)?;
                     return Ok(Some(self.token(TokenKind::Meta(name), start)));
@@ -330,10 +336,16 @@ impl<'a> Lexer<'a> {
             kind,
             TokenKind::Global(_) | TokenKind::Local(_) | TokenKind::Meta(_)
         ) && self.bytes.get(start + 1) == Some(&b'"');
+        let numeric = matches!(kind, TokenKind::Meta(_))
+            && self
+                .bytes
+                .get(start + 1)
+                .is_some_and(|byte| byte.is_ascii_digit());
         Token {
             kind,
             span: Span::new(start, self.pos),
             quoted,
+            numeric,
         }
     }
 
@@ -342,6 +354,7 @@ impl<'a> Lexer<'a> {
             kind: TokenKind::Eof,
             span: Span::point(self.bytes.len()),
             quoted: false,
+            numeric: false,
         }
     }
 
@@ -709,6 +722,7 @@ fn token_text(kind: &TokenKind<'_>) -> String {
         TokenKind::Global(name) => format!("@{name}"),
         TokenKind::Comdat(name) => format!("${name}"),
         TokenKind::Meta(name) => format!("!{name}"),
+        TokenKind::MetaStr(bytes) => format!("!{}", quote_bytes(bytes)),
         TokenKind::AttrGroup(value) => format!("#{value}"),
         TokenKind::Ident(text) => text.to_string(),
         TokenKind::Int(value) => value.to_string(),
@@ -966,12 +980,14 @@ impl<'a> Parser<'a> {
             ));
         }
         self.expect_punct('=')?;
-        if name.bytes().all(|byte| byte.is_ascii_digit()) {
+        self.skip_eol();
+        if token.numeric {
             let number = name
                 .parse::<u32>()
                 .map_err(|_| Error::parse_at("invalid metadata number", token.span))?;
             self.parse_metadata_definition(number, token.span)?;
         } else {
+            let name = unescape_lexed_name(&name);
             if matches!(self.peek_kind(), TokenKind::Ident(text) if &**text == "distinct") {
                 return Err(self.error("named metadata cannot be distinct"));
             }
@@ -996,12 +1012,11 @@ impl<'a> Parser<'a> {
         }
         let id = self.metadata_ref(number)?;
         let metadata = if self.eat_ident("distinct") {
+            self.skip_eol();
             self.parse_metadata_node(true)?
-        } else if let TokenKind::Meta(name) = self.peek_kind().clone()
-            && self.peek().quoted
-        {
+        } else if let TokenKind::MetaStr(bytes) = self.peek_kind().clone() {
             self.advance();
-            Metadata::String(name.into_owned())
+            Metadata::String(bytes)
         } else if self.at_punct('!') {
             self.parse_metadata_node(false)?
         } else {
@@ -1016,10 +1031,11 @@ impl<'a> Parser<'a> {
         self.expect_punct('!')?;
         self.expect_punct('{')?;
         let mut nodes = Vec::new();
-        if self.eat_punct('}') {
-            return Ok(nodes);
-        }
         loop {
+            self.skip_eol();
+            if self.eat_punct('}') {
+                break;
+            }
             let token = self.take();
             let TokenKind::Meta(name) = token.kind else {
                 return Err(Error::parse_at(
@@ -1027,7 +1043,7 @@ impl<'a> Parser<'a> {
                     token.span,
                 ));
             };
-            if token.quoted {
+            if !token.numeric {
                 return Err(Error::parse_at(
                     "named metadata entries must be metadata nodes",
                     token.span,
@@ -1037,10 +1053,12 @@ impl<'a> Parser<'a> {
                 .parse::<u32>()
                 .map_err(|_| Error::parse_at("invalid metadata number", token.span))?;
             nodes.push(self.metadata_ref(number)?);
-            if !self.eat_metadata_comma() {
-                self.expect_punct('}')?;
-                break;
+            self.skip_eol();
+            if self.eat_metadata_comma() {
+                continue;
             }
+            self.expect_punct('}')?;
+            break;
         }
         Ok(nodes)
     }
@@ -1049,14 +1067,18 @@ impl<'a> Parser<'a> {
         self.expect_punct('!')?;
         self.expect_punct('{')?;
         let mut operands = Vec::new();
-        if !self.eat_punct('}') {
-            loop {
-                operands.push(self.parse_metadata_operand()?);
-                if !self.eat_metadata_comma() {
-                    self.expect_punct('}')?;
-                    break;
-                }
+        loop {
+            self.skip_eol();
+            if self.eat_punct('}') {
+                break;
             }
+            operands.push(self.parse_metadata_operand()?);
+            self.skip_eol();
+            if self.eat_metadata_comma() {
+                continue;
+            }
+            self.expect_punct('}')?;
+            break;
         }
         Ok(Metadata::Node { distinct, operands })
     }
@@ -1065,15 +1087,20 @@ impl<'a> Parser<'a> {
         if self.eat_ident("null") {
             return Ok(MetadataOperand::Null);
         }
+        if let TokenKind::MetaStr(bytes) = self.peek_kind().clone() {
+            self.advance();
+            let id = self.module.add_metadata(Metadata::String(bytes));
+            return Ok(MetadataOperand::Inline(id));
+        }
         if let TokenKind::Meta(name) = self.peek_kind().clone() {
-            let quoted = self.peek().quoted;
+            let numeric = self.peek().numeric;
             let span = self.peek().span;
             self.advance();
-            if quoted {
-                let id = self
-                    .module
-                    .add_metadata(Metadata::String(name.into_owned()));
-                return Ok(MetadataOperand::Inline(id));
+            if !numeric {
+                return Err(Error::parse_at(
+                    "metadata node operands must be numbered references",
+                    span,
+                ));
             }
             let number = name
                 .parse::<u32>()
@@ -2327,13 +2354,16 @@ impl<'a> Parser<'a> {
             TokenKind::CStr(bytes) => Ok(self
                 .module
                 .add_constant(Constant::new(ty, ConstKind::String(bytes)))),
+            TokenKind::MetaStr(bytes) => Ok(self
+                .module
+                .add_constant(Constant::new(ty, ConstKind::MetadataString(bytes)))),
             TokenKind::Meta(name) => {
                 if self.at_punct('(') {
                     self.skip_balanced_group();
                 }
                 Ok(self.module.add_constant(Constant::new(
                     ty,
-                    ConstKind::MetadataString(name.into_owned()),
+                    ConstKind::MetadataString(name.into_owned().into_bytes()),
                 )))
             }
             TokenKind::Global(name) => {

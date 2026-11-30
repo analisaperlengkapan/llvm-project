@@ -1145,7 +1145,7 @@ impl<'a> Writer<'a> {
             let Metadata::String(text) = self.module.metadata(id) else {
                 unreachable!("metadata category changed");
             };
-            let operands: Vec<u64> = text.bytes().map(|byte| byte as u64).collect();
+            let operands: Vec<u64> = text.iter().map(|byte| u64::from(*byte)).collect();
             self.stream.emit_record(METADATA_STRING_OLD, &operands);
         }
         for id in values {
@@ -1182,7 +1182,10 @@ impl<'a> Writer<'a> {
         }
         for (name, named_nodes) in &self.module.named_metadata {
             let name = self.module.name(*name);
-            let operands: Vec<u64> = name.bytes().map(|byte| byte as u64).collect();
+            let operands: Vec<u64> = llvm_rust_ir::encode_name_bytes(name)
+                .into_iter()
+                .map(u64::from)
+                .collect();
             self.stream.emit_record(METADATA_NAME, &operands);
             let mut record = Vec::with_capacity(named_nodes.len());
             for id in named_nodes {

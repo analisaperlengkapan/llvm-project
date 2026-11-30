@@ -10,6 +10,7 @@ use llvm_rust_ir::{
     GepIndex, Global, GlobalId, GlobalKind, IcmpPred, InsertValueData, InstId, InstKind, IntFlags,
     LandingPadClause, Linkage, Metadata, MetadataId, MetadataOperand, Module, Operand,
     OperandBundle, OperandKind, SyncScope, TailKind, ThreadLocal, Type, TypeId, Visibility,
+    decode_name_bytes,
 };
 use llvm_rust_support::{Error, FastHashMap, Result, Symbol};
 
@@ -30,6 +31,7 @@ const TYPE_BLOCK: u32 = 17;
 const OPERAND_BUNDLE_TAGS_BLOCK: u32 = 21;
 const SYNC_SCOPE_NAMES_BLOCK: u32 = 26;
 const METADATA_BLOCK: u32 = 15;
+const METADATA_ATTACHMENT_BLOCK: u32 = 16;
 const METADATA_STRING_OLD: u64 = 1;
 const METADATA_VALUE: u64 = 2;
 const METADATA_NODE: u64 = 3;
@@ -922,8 +924,11 @@ impl Reader {
             let record = records[index];
             match record.code {
                 METADATA_STRING_OLD => {
-                    let text = bytes_to_utf8(&record.operands)
-                        .ok_or_else(|| Error::bitcode("metadata string is not valid UTF-8"))?;
+                    let text = record
+                        .operands
+                        .iter()
+                        .map(|byte| *byte as u8)
+                        .collect::<Vec<_>>();
                     self.push_metadata(Metadata::String(text))?;
                 }
                 METADATA_STRINGS => self.read_metadata_strings(record)?,
@@ -952,8 +957,12 @@ impl Reader {
                     self.push_metadata(Metadata::Node { distinct, operands })?;
                 }
                 METADATA_NAME => {
-                    let name = bytes_to_utf8(&record.operands)
-                        .ok_or_else(|| Error::bitcode("metadata name is not valid UTF-8"))?;
+                    let raw = record
+                        .operands
+                        .iter()
+                        .map(|byte| *byte as u8)
+                        .collect::<Vec<_>>();
+                    let name = decode_name_bytes(&raw);
                     let Some(named) = records.get(index + 1) else {
                         return Err(Error::bitcode("metadata name without a named node record"));
                     };
@@ -1001,6 +1010,11 @@ impl Reader {
             .map_err(|_| Error::bitcode("metadata string count overflow"))?;
         let offset = usize::try_from(record.operands[1])
             .map_err(|_| Error::bitcode("metadata string offset overflow"))?;
+        if (count as u128) * 6 > (offset as u128) * 8 {
+            return Err(Error::bitcode(
+                "metadata string count exceeds the length table",
+            ));
+        }
         let blob = record
             .blob
             .as_deref()
@@ -1025,10 +1039,7 @@ impl Reader {
             if end > chars.len() {
                 return Err(Error::bitcode("truncated metadata string"));
             }
-            let text = core::str::from_utf8(&chars[position..end])
-                .map_err(|_| Error::bitcode("metadata string is not valid UTF-8"))?
-                .to_string();
-            self.push_metadata(Metadata::String(text))?;
+            self.push_metadata(Metadata::String(chars[position..end].to_vec()))?;
             position = end;
         }
         Ok(())
@@ -1086,21 +1097,7 @@ impl Reader {
                 }
             }
         }
-        let mut ordered = Vec::with_capacity(self.module.metadata_nodes.len());
-        let mut seen = HashSet::new();
-        for (_, nodes) in &self.module.named_metadata {
-            for id in nodes {
-                if seen.insert(*id) {
-                    ordered.push(*id);
-                }
-            }
-        }
-        for id in &self.module.metadata_nodes {
-            if seen.insert(*id) {
-                ordered.push(*id);
-            }
-        }
-        self.module.metadata_nodes = ordered;
+        self.module.metadata_nodes = self.module.ordered_metadata();
         Ok(())
     }
 
@@ -1771,6 +1768,11 @@ impl Reader {
                         state.locals.extend(ids.into_iter().map(LocalRef::Constant));
                     }
                     VALUE_SYMTAB_BLOCK => self.read_vst(child, &mut state)?,
+                    METADATA_ATTACHMENT_BLOCK => {
+                        return Err(Error::bitcode(
+                            "metadata attachments are not supported in this slice",
+                        ));
+                    }
                     _ => {}
                 },
             }
@@ -3937,6 +3939,60 @@ mod tests {
         reader
             .read_constant_kind(CST_BLOCKADDRESS, ty, &record)
             .expect_err("blockaddress without a block must fail");
+    }
+    #[test]
+    fn rejects_metadata_attachment_blocks() {
+        let mut reader = test_reader(Vec::new());
+        let ret = reader.module.types.void();
+        let ty = reader.module.types.function(ret, Vec::new(), false);
+        let symbol = reader.module.intern("f");
+        let id = reader.module.add_function(Function::new(symbol, ty));
+        reader.defined_functions.push(id);
+        let block = Block {
+            id: FUNCTION_BLOCK,
+            code_len: 0,
+            items: vec![Item::Block(Block {
+                id: METADATA_ATTACHMENT_BLOCK,
+                code_len: 0,
+                items: Vec::new(),
+            })],
+        };
+        let error = reader
+            .read_body(&block)
+            .expect_err("metadata attachments must be rejected");
+        assert!(error.message.contains("metadata attachments"), "{error}");
+    }
+
+    #[test]
+    fn rejects_oversized_metadata_string_count() {
+        let mut reader = test_reader(Vec::new());
+        let record = Record {
+            code: METADATA_STRINGS,
+            operands: vec![1000, 0].into(),
+            blob: Some(Vec::new()),
+        };
+        let error = reader
+            .read_metadata_strings(&record)
+            .expect_err("oversized string count must fail");
+        assert!(error.message.contains("length table"), "{error}");
+    }
+
+    #[test]
+    fn metadata_bulk_strings_preserve_bytes() {
+        let mut reader = test_reader(Vec::new());
+        let record = Record {
+            code: METADATA_STRINGS,
+            operands: vec![1, 1].into(),
+            blob: Some(vec![0x01, 0xff]),
+        };
+        reader
+            .read_metadata_strings(&record)
+            .expect("read bulk metadata string");
+        let id = reader.metadata_slot(1).expect("metadata slot");
+        let Metadata::String(bytes) = reader.module.metadata(id) else {
+            panic!("expected metadata string");
+        };
+        assert_eq!(bytes, &[0xff]);
     }
 }
 

@@ -123,7 +123,7 @@ pub enum Metadata {
     /// Forward reference slot filled while parsing or reading.
     Placeholder,
     /// A metadata string, spelled `!"..."`.
-    String(String),
+    String(Vec<u8>),
     /// A typed constant wrapped as metadata, spelled `i32 3`.
     Value { ty: TypeId, value: ConstId },
     /// A generic metadata node, spelled `!{...}`.
@@ -290,6 +290,46 @@ impl Module {
     /// Returns one metadata entry.
     pub fn metadata(&self, id: MetadataId) -> &Metadata {
         self.metadata.get(id)
+    }
+
+    /// Metadata nodes in LLVM's printer order: depth-first from named roots,
+    /// then any remaining definitions in record order.
+    pub fn ordered_metadata(&self) -> Vec<MetadataId> {
+        let defined: HashSet<MetadataId> = self.metadata_nodes.iter().copied().collect();
+        let roots = self
+            .named_metadata
+            .iter()
+            .flat_map(|(_, nodes)| nodes.iter().copied())
+            .chain(self.metadata_nodes.iter().copied())
+            .filter(|id| defined.contains(id));
+        let mut ordered = Vec::with_capacity(self.metadata_nodes.len());
+        let mut seen = HashSet::new();
+        let mut stack = Vec::new();
+        for root in roots {
+            if seen.contains(&root) {
+                continue;
+            }
+            stack.push(root);
+            while let Some(id) = stack.pop() {
+                if !seen.insert(id) {
+                    continue;
+                }
+                ordered.push(id);
+                let Metadata::Node { operands, .. } = self.metadata(id) else {
+                    continue;
+                };
+                for operand in operands.iter().rev() {
+                    let (MetadataOperand::Node(child) | MetadataOperand::Inline(child)) = operand
+                    else {
+                        continue;
+                    };
+                    if defined.contains(child) {
+                        stack.push(*child);
+                    }
+                }
+            }
+        }
+        ordered
     }
 
     /// Adds named metadata, rejecting a duplicate name.

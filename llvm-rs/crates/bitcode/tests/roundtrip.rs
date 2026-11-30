@@ -991,3 +991,51 @@ fn distinct_metadata_bitcode_roundtrip() {
     assert!(printed.contains("distinct !{"), "{printed}");
     assert!(printed.contains("!\"later\""), "{printed}");
 }
+
+#[test]
+fn metadata_only_named_struct_survives_bitcode() {
+    let source = r#"
+%S = type { i32 }
+!root = !{!0}
+!0 = !{%S zeroinitializer}
+"#;
+    let mut module = parse_module(source).expect("parse metadata-only struct");
+    verify_module(&module).expect("verify metadata-only struct");
+    let before = print_module(&module);
+    assert!(before.contains("%S = type { i32 }"), "{before}");
+
+    let bytes = write_bitcode(&mut module).expect("write bitcode");
+    let read = read_bitcode(&bytes).expect("read bitcode");
+    verify_module(&read).expect("verify read metadata-only struct");
+    let after = print_module(&read);
+    assert!(after.contains("%S = type { i32 }"), "{after}");
+    parse_module(&after).expect("reparse metadata-only struct");
+}
+
+#[test]
+fn escaped_metadata_names_survive_bitcode() {
+    let source = r#"
+!llvm\2Emodule.flags = !{!0}
+!0 = !{i32 1}
+"#;
+    let mut module = parse_module(source).expect("parse escaped metadata name");
+    let bytes = write_bitcode(&mut module).expect("write bitcode");
+    let read = read_bitcode(&bytes).expect("read bitcode");
+    let printed = print_module(&read);
+    assert!(printed.contains("!llvm.module.flags = !{!0}"), "{printed}");
+}
+
+#[test]
+fn byte_escaped_metadata_strings_survive_bitcode() {
+    let source = r#"
+!root = !{!0}
+!0 = !{!"\FF", !"\00"}
+"#;
+    let mut module = parse_module(source).expect("parse byte metadata strings");
+    let before = print_module(&module);
+    assert!(before.contains(r#"!"\FF""#), "{before}");
+
+    let bytes = write_bitcode(&mut module).expect("write bitcode");
+    let read = read_bitcode(&bytes).expect("read bitcode");
+    assert_eq!(before, print_module(&read));
+}

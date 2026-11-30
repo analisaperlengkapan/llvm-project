@@ -12,7 +12,10 @@ use crate::inst::{
 };
 use crate::linkage::{Linkage, Visibility};
 use crate::module::{Global, GlobalId, GlobalKind, Metadata, MetadataId, MetadataOperand, Module};
-use crate::names::{encode_name_bytes, quote_name, unescape_name, write_name, write_quoted_bytes};
+use crate::names::{
+    encode_name_bytes, quote_name, unescape_name, write_metadata_identifier, write_name,
+    write_quoted_bytes,
+};
 use crate::ty::{FloatKind, Type, TypeId, write_type};
 use crate::value::{Operand, OperandKind};
 
@@ -190,18 +193,21 @@ pub fn print_module(module: &Module) -> String {
 }
 
 fn print_metadata(module: &Module, out: &mut String) {
-    if module.named_metadata.is_empty() && module.metadata_nodes.is_empty() {
+    let ordered = module.ordered_metadata();
+    if module.named_metadata.is_empty() && ordered.is_empty() {
         return;
     }
-    let mut ids = HashMap::with_capacity(module.metadata_nodes.len());
-    for (index, id) in module.metadata_nodes.iter().enumerate() {
+    let mut ids = HashMap::with_capacity(ordered.len());
+    for (index, id) in ordered.iter().enumerate() {
         ids.insert(*id, index as u32);
     }
     if !out.is_empty() && !out.ends_with("\n\n") {
         out.push('\n');
     }
     for (name, nodes) in &module.named_metadata {
-        let _ = write!(out, "!{} = !{{", module.name(*name));
+        out.push('!');
+        write_metadata_identifier(out, module.name(*name));
+        out.push_str(" = !{");
         for (index, id) in nodes.iter().enumerate() {
             if index != 0 {
                 out.push_str(", ");
@@ -215,10 +221,10 @@ fn print_metadata(module: &Module, out: &mut String) {
         }
         out.push_str("}\n");
     }
-    if !module.named_metadata.is_empty() && !module.metadata_nodes.is_empty() {
+    if !module.named_metadata.is_empty() && !ordered.is_empty() {
         out.push('\n');
     }
-    for id in &module.metadata_nodes {
+    for id in &ordered {
         let number = ids.get(id).copied().unwrap_or(0);
         let _ = write!(out, "!{number} = ");
         match module.metadata(*id) {
@@ -230,7 +236,7 @@ fn print_metadata(module: &Module, out: &mut String) {
             }
             Metadata::String(text) => {
                 out.push('!');
-                write_quoted_bytes(out, text.as_bytes());
+                write_quoted_bytes(out, text);
             }
             Metadata::Value { ty, value } => {
                 write_type(out, &module.types, *ty);
@@ -281,7 +287,7 @@ fn write_metadata_inline(
     match module.metadata(id) {
         Metadata::String(text) => {
             out.push('!');
-            write_quoted_bytes(out, text.as_bytes());
+            write_quoted_bytes(out, text);
         }
         Metadata::Value { ty, value } => {
             write_type(out, &module.types, *ty);
@@ -436,6 +442,12 @@ fn ordered_named_types(module: &Module) -> Vec<TypeId> {
                     &mut ordered,
                 );
             }
+        }
+    }
+    for (_, metadata) in module.metadata.iter() {
+        if let Metadata::Value { ty, value } = metadata {
+            collect_type_order(module, *ty, &mut seen, &mut ordered);
+            collect_constant_types(module, *value, &mut seen, &mut ordered);
         }
     }
     ordered
@@ -1968,7 +1980,7 @@ fn write_constant_cached(
         }
         ConstKind::MetadataString(text) => {
             out.push('!');
-            write_quoted_bytes(out, text.as_bytes());
+            write_quoted_bytes(out, text);
         }
         ConstKind::Expr(expr) => write_const_expr(module, constant.ty, expr, out, block_slot_cache),
         ConstKind::Global(id) => {

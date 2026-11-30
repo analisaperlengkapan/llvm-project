@@ -55,6 +55,54 @@ pub fn unescape_name(text: &str) -> Option<String> {
     String::from_utf8(unescape_bytes(text)?).ok()
 }
 
+/// Decodes LLVM `\XX` and `\\` escapes from a lexed metadata identifier.
+pub fn unescape_lexed_name(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] != b'\\' {
+            out.push(bytes[idx]);
+            idx += 1;
+            continue;
+        }
+        if idx + 1 < bytes.len() && bytes[idx + 1] == b'\\' {
+            out.push(b'\\');
+            idx += 2;
+        } else if idx + 2 < bytes.len()
+            && let (Some(high), Some(low)) = (hex_value(bytes[idx + 1]), hex_value(bytes[idx + 2]))
+        {
+            out.push((high << 4) | low);
+            idx += 3;
+        } else {
+            out.push(b'\\');
+            idx += 1;
+        }
+    }
+    decode_name_bytes(&out)
+}
+
+/// Writes a metadata identifier using LLVM's `!name` escaping rules.
+pub fn write_metadata_identifier(out: &mut String, name: &str) {
+    let bytes = encode_name_bytes(name);
+    let Some((&first, rest)) = bytes.split_first() else {
+        out.push_str("<empty name> ");
+        return;
+    };
+    if first.is_ascii_alphabetic() || matches!(first, b'-' | b'$' | b'.' | b'_') {
+        out.push(first as char);
+    } else {
+        out.push_str(&format!("\\{first:02X}"));
+    }
+    for byte in rest {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'$' | b'.' | b'_') {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("\\{byte:02X}"));
+        }
+    }
+}
+
 /// Decodes LLVM `\XX` escapes to their underlying bytes.
 pub fn unescape_bytes(text: &str) -> Option<Vec<u8>> {
     let bytes = text.as_bytes();
@@ -122,6 +170,21 @@ mod tests {
         let bytes = [0x00, 0x41, 0x7f, 0x80, 0xff];
         assert_eq!(encode_name_bytes(&decode_name_bytes(&bytes)), bytes);
         assert_eq!(encode_name_bytes("α"), "α".as_bytes());
+    }
+
+    #[test]
+    fn metadata_identifiers_decode_and_reencode_escapes() {
+        assert_eq!(
+            unescape_lexed_name(r"llvm\2Emodule.flags"),
+            "llvm.module.flags"
+        );
+        assert_eq!(unescape_lexed_name(r"a\\b"), r"a\b");
+        let mut out = String::new();
+        write_metadata_identifier(&mut out, "llvm module.flags");
+        assert_eq!(out, r"llvm\20module.flags");
+        out.clear();
+        write_metadata_identifier(&mut out, "1name");
+        assert_eq!(out, r"\31name");
     }
 
     #[test]

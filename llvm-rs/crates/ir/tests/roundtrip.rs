@@ -2126,3 +2126,76 @@ fn duplicate_named_metadata_is_an_error() {
     let error = parse_module(source).expect_err("duplicate named metadata must fail");
     assert!(error.to_string().contains("redefinition"), "{error}");
 }
+
+#[test]
+fn metadata_only_named_struct_definition_is_printed() {
+    let source = r#"
+%S = type { i32 }
+!root = !{!0}
+!0 = !{%S zeroinitializer}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("%S = type { i32 }"), "{printed}");
+    assert!(printed.contains("!0 = !{%S zeroinitializer}"), "{printed}");
+}
+
+#[test]
+fn escaped_metadata_names_are_decoded_and_reencoded() {
+    let source = r#"
+!llvm\2Emodule.flags = !{!0}
+!llvm\20flags = !{!1}
+!\31foo = !{!2}
+!0 = !{i32 1}
+!1 = !{i32 2}
+!2 = !{i32 3}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("!llvm.module.flags = !{!0}"), "{printed}");
+    assert!(printed.contains(r"!llvm\20flags = !{!1}"), "{printed}");
+    assert!(printed.contains(r"!\31foo = !{!2}"), "{printed}");
+}
+
+#[test]
+fn metadata_strings_preserve_arbitrary_bytes() {
+    let source = r#"
+!root = !{!0}
+!0 = !{!"\FF", !"\00", !"ascii"}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains(r#"!"\FF""#), "{printed}");
+    assert!(printed.contains(r#"!"\00""#), "{printed}");
+    assert!(printed.contains(r#"!"ascii""#), "{printed}");
+}
+
+#[test]
+fn multiline_metadata_is_accepted() {
+    let source = r#"
+!root = !{
+  !0,
+  !1
+}
+!0 = !{
+  i32 1,
+  !"x"
+}
+!1 = !{null}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("!root = !{!0, !1}"), "{printed}");
+    assert!(printed.contains("!0 = !{i32 1, !\"x\"}"), "{printed}");
+}
+
+#[test]
+fn metadata_numbering_is_depth_first_from_named_roots() {
+    let source = r#"
+!a = !{!1}
+!b = !{!0}
+!0 = !{i32 0}
+!1 = !{i32 1}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("!a = !{!0}"), "{printed}");
+    assert!(printed.contains("!b = !{!1}"), "{printed}");
+    assert!(printed.contains("!0 = !{i32 1}"), "{printed}");
+    assert!(printed.contains("!1 = !{i32 0}"), "{printed}");
+}
