@@ -1676,10 +1676,10 @@ impl<'a> Parser<'a> {
                 Some((params, locals, blocks, insts)) => Function::with_capacity(
                     symbol,
                     0,
-                    params.max(1),
-                    locals.max(1),
-                    blocks.max(1),
-                    insts.max(1),
+                    params.clamp(1, 64),
+                    locals.clamp(1, 4096),
+                    blocks.clamp(1, 256),
+                    insts.clamp(1, 4096),
                 ),
                 None => Function::new(symbol, 0),
             }
