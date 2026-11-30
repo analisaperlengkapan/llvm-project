@@ -311,13 +311,13 @@ C++ / 33.3 ms Rust assembly and 59.3 ms / 34.2 ms disassembly, so the new
 records did not regress the existing path.
 
 The `allocsize`/`vscale_range` slice adds a 180,959-byte corpus with 1000
-three-parameter functions and one attributed call each. Rust measured 10.3 ms
-assembly (10.1-10.6 ms) and 6.4 ms disassembly (6.4-6.5 ms) against 25.7 ms
-(25.1-27.2 ms) and 23.3 ms (22.4-24.9 ms) for C++, with peak RSS 15.1 MiB
-versus 53.8 MiB and 53.1 MiB (11 runs, 3 warmups). That is about 2.5x and 3.6x
-faster with 3.5x lower peak RSS. The mixed corpus measured 73.1/32.2 ms
-assembly (C++ 72.2-92.4 ms, Rust 31.5-34.7 ms) and 59.2/24.3 ms disassembly
-(C++ 58.6-63.0 ms, Rust 23.9-25.0 ms) on the same machine, so the new
+three-parameter functions and one attributed call each. Rust measured 10.2 ms
+assembly (10.0-10.7 ms) and 6.3 ms disassembly (6.2-7.0 ms) against 25.3 ms
+(24.7-26.6 ms) and 22.0 ms (21.5-23.7 ms) for C++, with peak RSS 15.1 MiB
+versus 53.8 MiB and 53.1 MiB (11 runs, 3 warmups). That is about 2.5x and 3.5x
+faster with 3.5x lower peak RSS. The mixed corpus measured 72.1/32.2 ms
+assembly (C++ 70.9-86.8 ms, Rust 31.8-38.4 ms) and 59.2/24.7 ms disassembly
+(C++ 58.7-60.8 ms, Rust 24.1-26.0 ms) on the same machine, so the new
 attribute path did not regress the existing corpus.
 
 The Windows-funclet slice adds a 543,977-byte corpus with 1000 functions that
