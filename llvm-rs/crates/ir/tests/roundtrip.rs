@@ -1627,3 +1627,17 @@ entry:
     let errors = verify_module(&module).expect_err("atomic target extensions must fail");
     assert_eq!(errors.len(), 4, "{errors:?}");
 }
+
+#[test]
+fn ve_target_vector_load_uses_element_alignment() {
+    let source = "target datalayout = \"e-i32:64-ve\"\n\
+define void @f(ptr %p) {\n\
+entry:\n\
+  %v = load target(\"amdgcn.named.barrier\", 1), ptr %p\n\
+  ret void\n\
+}\n";
+    let module = parse_module(source).expect("parse target barrier load");
+    let text = print_module(&module);
+    assert!(text.contains("named.barrier"), "{text}");
+    assert!(text.contains("align 8"), "{text}");
+}
