@@ -1083,6 +1083,11 @@ fn for_each_operand_mut(kind: &mut InstKind, mut visit: impl FnMut(&mut Operand)
             for arg in &mut data.args {
                 visit(arg);
             }
+            for bundle in &mut data.operand_bundles {
+                for input in &mut bundle.inputs {
+                    visit(input);
+                }
+            }
         }
         InstKind::Phi { incoming } => {
             for (value, _) in incoming {
@@ -1141,6 +1146,11 @@ fn for_each_operand_mut(kind: &mut InstKind, mut visit: impl FnMut(&mut Operand)
             for arg in &mut data.args {
                 visit(arg);
             }
+            for bundle in &mut data.operand_bundles {
+                for input in &mut bundle.inputs {
+                    visit(input);
+                }
+            }
         }
         InstKind::LandingPad { clauses, .. } => {
             for (_, value) in clauses {
@@ -1190,10 +1200,7 @@ impl Module {
 
     /// Returns the preferred alignment of a type from the module data layout.
     pub fn preferred_alignment(&self, ty: TypeId) -> u64 {
-        match self.types.get(ty) {
-            Type::Struct { .. } | Type::Target { .. } => 8,
-            _ => self.alignment_for(ty, true),
-        }
+        self.alignment_for(ty, true)
     }
 
     fn layout_spec(&self, key: &str) -> Option<(u64, Option<u64>)> {
@@ -1216,11 +1223,96 @@ impl Module {
         None
     }
 
-    fn pointer_alignment(&self, addrspace: u32, preferred: bool) -> u64 {
-        self.layout_spec(&format!("p{addrspace}"))
-            .or_else(|| self.layout_spec("p"))
-            .map(|(abi, pref)| if preferred { pref.unwrap_or(abi) } else { abi })
+    /// Decodes `p[addrspace]:size:abi[:preferred[:index]]` in bits.
+    fn pointer_layout(&self, addrspace: u32) -> Option<(u64, u64, u64)> {
+        let layout = self.data_layout.as_deref()?;
+        let find = |key: &str| {
+            layout.split('-').find_map(|part| {
+                let (name, rest) = part.split_once(':')?;
+                if name != key {
+                    return None;
+                }
+                let mut values = rest.split(':');
+                let size = values.next()?.parse::<u64>().ok()? / 8;
+                let abi = values.next()?.parse::<u64>().ok()? / 8;
+                let preferred = values
+                    .next()
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .map(|value| value / 8)
+                    .unwrap_or(abi);
+                Some((size.max(1), abi.max(1), preferred.max(1)))
+            })
+        };
+        find(&format!("p{addrspace}")).or_else(|| find("p"))
+    }
+
+    fn pointer_size(&self, addrspace: u32) -> u64 {
+        self.pointer_layout(addrspace)
+            .map(|(size, _, _)| size)
             .unwrap_or(8)
+    }
+
+    fn pointer_alignment(&self, addrspace: u32, preferred: bool) -> u64 {
+        self.pointer_layout(addrspace)
+            .map(|(_, abi, pref)| if preferred { pref } else { abi })
+            .unwrap_or(8)
+    }
+
+    fn aggregate_alignment(&self) -> (u64, u64) {
+        self.layout_spec("a")
+            .map(|(abi, pref)| (abi, pref.unwrap_or(abi)))
+            .unwrap_or((1, 8))
+    }
+
+    fn type_bit_width(&self, ty: TypeId) -> Option<u64> {
+        match self.types.get(ty) {
+            Type::Int(bits) => Some(u64::from(*bits)),
+            Type::Float(kind) => Some(u64::from(kind.bits())),
+            Type::Pointer(addrspace) => Some(self.pointer_size(*addrspace) * 8),
+            Type::Array { elem, len } => self.type_bit_width(*elem)?.checked_mul(*len),
+            Type::Vector { elem, len, .. } => {
+                self.type_bit_width(*elem)?.checked_mul(u64::from(*len))
+            }
+            Type::Struct { .. } => self.type_store_size(ty).checked_mul(8),
+            Type::X86Mmx => Some(64),
+            Type::Target { .. } => Some(64),
+            _ => None,
+        }
+    }
+
+    /// Returns the store size of a type in bytes.
+    pub fn type_store_size(&self, ty: TypeId) -> u64 {
+        match self.types.get(ty) {
+            Type::Int(bits) => (u64::from(*bits) + 7) / 8,
+            Type::Float(kind) => (u64::from(kind.bits()) + 7) / 8,
+            Type::Pointer(addrspace) => self.pointer_size(*addrspace),
+            Type::Array { elem, len } => self.type_store_size(*elem).saturating_mul(*len),
+            Type::Vector { .. } => self.type_bit_width(ty).map_or(0, |bits| (bits + 7) / 8),
+            Type::Struct { fields, packed, .. } => {
+                let mut offset = 0u64;
+                let mut align = 1u64;
+                for field in fields {
+                    let field_align = if *packed {
+                        1
+                    } else {
+                        self.abi_alignment(*field)
+                    };
+                    align = align.max(field_align);
+                    if !*packed {
+                        offset = offset.div_ceil(field_align) * field_align;
+                    }
+                    offset = offset.saturating_add(self.type_store_size(*field));
+                }
+                if *packed {
+                    offset
+                } else {
+                    offset.div_ceil(align) * align
+                }
+            }
+            Type::X86Mmx => 8,
+            Type::Target { .. } => 8,
+            _ => 0,
+        }
     }
 
     fn alignment_for(&self, ty: TypeId, preferred: bool) -> u64 {
@@ -1231,35 +1323,38 @@ impl Module {
                     .map(|(abi, pref)| if preferred { pref.unwrap_or(abi) } else { abi })
                     .unwrap_or_else(|| {
                         let bytes = (u64::from(*bits) + 7) / 8;
-                        bytes.next_power_of_two().clamp(1, 16)
+                        bytes.next_power_of_two().max(1)
                     })
             }
             Type::Float(kind) => {
                 let key = format!("f{}", kind.bits());
                 self.layout_spec(&key)
                     .map(|(abi, pref)| if preferred { pref.unwrap_or(abi) } else { abi })
-                    .unwrap_or_else(|| match kind {
-                        FloatKind::Half | FloatKind::BFloat => 2,
-                        FloatKind::Float => 4,
-                        FloatKind::Double => 8,
-                        FloatKind::X86Fp80 | FloatKind::Fp128 | FloatKind::PpcFp128 => 16,
+                    .unwrap_or_else(|| {
+                        let bytes = (u64::from(kind.bits()) + 7) / 8;
+                        bytes.next_power_of_two().max(1)
                     })
             }
             Type::Pointer(addrspace) => self.pointer_alignment(*addrspace, preferred),
             Type::Array { elem, .. } => self.alignment_for(*elem, preferred),
-            Type::Vector { elem, len, .. } => {
-                (self.alignment_for(*elem, false) * u64::from(*len)).next_power_of_two()
+            Type::Vector { .. } => {
+                let bits = self.type_bit_width(ty).unwrap_or(0);
+                self.layout_spec(&format!("v{bits}"))
+                    .map(|(abi, pref)| if preferred { pref.unwrap_or(abi) } else { abi })
+                    .unwrap_or_else(|| ((bits + 7) / 8).next_power_of_two().max(1))
             }
             Type::Struct { fields, packed, .. } => {
-                if *packed {
+                let layout = if *packed {
                     1
                 } else {
                     fields
                         .iter()
-                        .map(|field| self.alignment_for(*field, preferred))
+                        .map(|field| self.abi_alignment(*field))
                         .max()
                         .unwrap_or(1)
-                }
+                };
+                let (abi, pref) = self.aggregate_alignment();
+                (if preferred { pref } else { abi }).max(layout)
             }
             Type::Target { .. } => 8,
             _ => 1,

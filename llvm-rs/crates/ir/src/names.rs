@@ -118,12 +118,28 @@ mod tests {
     }
 
     #[test]
+    fn name_bytes_round_trip() {
+        let bytes = [0x00, 0x41, 0x7f, 0x80, 0xff];
+        assert_eq!(encode_name_bytes(&decode_name_bytes(&bytes)), bytes);
+    }
+
+    #[test]
     fn unescapes_quoted_names() {
         assert_eq!(unescape_name("a\\20b").as_deref(), Some("a b"));
         assert_eq!(unescape_name("a\\22b").as_deref(), Some("a\"b"));
         assert_eq!(unescape_name("bad\\2"), None);
         assert_eq!(unescape_name("bad\\zz"), None);
     }
+}
+
+/// Decodes raw LLVM name bytes into a string that preserves every byte.
+pub fn decode_name_bytes(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| *byte as char).collect()
+}
+
+/// Encodes a string produced by [`decode_name_bytes`] back to raw bytes.
+pub fn encode_name_bytes(name: &str) -> Vec<u8> {
+    name.chars().map(|ch| ch as u32 as u8).collect()
 }
 
 /// Writes a byte string as an LLVM string literal, including quotes.

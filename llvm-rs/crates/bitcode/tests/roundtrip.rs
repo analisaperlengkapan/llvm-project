@@ -869,3 +869,23 @@ define i32 @f() {
     let read = read_bitcode(&bytes).expect("read bitcode");
     assert_eq!(before, print_module(&read));
 }
+
+#[test]
+fn byte_escaped_bundle_and_syncscope_names_survive_roundtrip() {
+    let source = r#"
+declare void @g()
+define void @f() {
+  call void @g() [ "\FF"(i32 1) ]
+  fence syncscope("\FE") seq_cst
+  ret void
+}
+"#;
+    let mut module = parse_module(source).expect("parse byte escapes");
+    let before = print_module(&module);
+    assert!(before.contains(r#""\FF"(i32 1)"#), "{before}");
+    assert!(before.contains(r#"syncscope("\FE")"#), "{before}");
+
+    let bytes = write_bitcode(&mut module).expect("write bitcode");
+    let read = read_bitcode(&bytes).expect("read bitcode");
+    assert_eq!(before, print_module(&read));
+}

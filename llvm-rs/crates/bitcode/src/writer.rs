@@ -1094,7 +1094,10 @@ impl<'a> Writer<'a> {
         self.stream.enter_subblock(OPERAND_BUNDLE_TAGS_BLOCK, 3);
         let tags = self.operand_bundle_tags.clone();
         for tag in tags {
-            let operands: Vec<u64> = tag.bytes().map(u64::from).collect();
+            let operands: Vec<u64> = llvm_rust_ir::encode_name_bytes(&tag)
+                .into_iter()
+                .map(u64::from)
+                .collect();
             self.stream.emit_record(OPERAND_BUNDLE_TAG, &operands);
         }
         self.stream.exit_block();
@@ -1104,7 +1107,10 @@ impl<'a> Writer<'a> {
         self.stream.enter_subblock(SYNC_SCOPE_NAMES_BLOCK, 2);
         let names = self.sync_scope_names.clone();
         for name in names {
-            let operands: Vec<u64> = name.bytes().map(u64::from).collect();
+            let operands: Vec<u64> = llvm_rust_ir::encode_name_bytes(&name)
+                .into_iter()
+                .map(u64::from)
+                .collect();
             self.stream.emit_record(SYNC_SCOPE_NAME, &operands);
         }
         self.stream.exit_block();

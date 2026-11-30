@@ -12,7 +12,7 @@ use crate::inst::{
 };
 use crate::linkage::{Linkage, Visibility};
 use crate::module::{Global, GlobalId, GlobalKind, Module};
-use crate::names::{quote_name, write_name, write_quoted_bytes};
+use crate::names::{encode_name_bytes, quote_name, write_name, write_quoted_bytes};
 use crate::ty::{FloatKind, Type, TypeId, write_type};
 use crate::value::{Operand, OperandKind};
 
@@ -374,6 +374,11 @@ fn collect_instruction_types(
             }
             collect_attribute_types(module, &data.ret_attrs, seen, ordered);
             collect_attribute_types(module, &data.attrs, seen, ordered);
+            for bundle in &data.operand_bundles {
+                for input in &bundle.inputs {
+                    collect_operand_types(module, *input, seen, ordered);
+                }
+            }
         }
         _ => {}
     }
@@ -1252,7 +1257,7 @@ fn write_instruction(
                 write_block_label(out, module, function, *handler, positions);
             }
             out.push(']');
-            write_unwind_dest(module, function, *unwind_dest, out);
+            write_unwind_dest(module, function, *unwind_dest, positions, out);
         }
         InstKind::CatchPad { parent_pad, args } => {
             out.push_str("catchpad ");
@@ -1279,7 +1284,7 @@ fn write_instruction(
         } => {
             out.push_str("cleanupret from ");
             write_value(module, function, *cleanup_pad, out);
-            write_unwind_dest(module, function, *unwind_dest, out);
+            write_unwind_dest(module, function, *unwind_dest, positions, out);
         }
         InstKind::Phi { incoming } => {
             out.push_str("phi ");
@@ -1573,7 +1578,7 @@ fn write_call(
             if index > 0 {
                 out.push_str(", ");
             }
-            write_quoted_bytes(out, bundle.tag.as_bytes());
+            write_quoted_bytes(out, &encode_name_bytes(&bundle.tag));
             out.push('(');
             for (position, input) in bundle.inputs.iter().enumerate() {
                 if position > 0 {
@@ -1596,7 +1601,7 @@ fn write_sync_scope(module: &Module, syncscope: &SyncScope, out: &mut String) {
         SyncScope::Custom(index) => {
             let name = module.sync_scope_name(*index).unwrap_or("");
             out.push_str("syncscope(");
-            write_quoted_bytes(out, name.as_bytes());
+            write_quoted_bytes(out, &encode_name_bytes(name));
             out.push_str(") ");
         }
     }
@@ -1665,13 +1670,14 @@ fn write_unwind_dest(
     module: &Module,
     function: &Function,
     unwind_dest: Option<BlockId>,
+    positions: &[Option<usize>],
     out: &mut String,
 ) {
     out.push_str(" unwind ");
     match unwind_dest {
         Some(dest) => {
             out.push_str("label %");
-            write_block_label(out, module, function, dest, &[]);
+            write_block_label(out, module, function, dest, positions);
         }
         None => out.push_str("to caller"),
     }
@@ -1769,7 +1775,14 @@ fn write_constant(module: &Module, id: ConstId, out: &mut String) {
             out.push_str("blockaddress(@");
             write_function_name(out, module, *function);
             out.push_str(", %");
-            let _ = write_name(out, module.name(*block));
+            if let Some(target) = module.functions.try_get(*function)
+                && let Some(block) = target.block_named(*block)
+            {
+                let positions = block_slot_numbers(module, target);
+                write_block_label(out, module, target, block, &positions);
+            } else {
+                let _ = write_name(out, module.name(*block));
+            }
             out.push(')');
         }
         ConstKind::InlineAsm {

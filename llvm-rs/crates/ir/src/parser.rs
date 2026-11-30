@@ -20,7 +20,7 @@ use crate::inst::{
 };
 use crate::linkage::{Linkage, Visibility};
 use crate::module::{ComdatSelection, Global, GlobalKind, Module, ThreadLocal};
-use crate::names::quote_bytes;
+use crate::names::{decode_name_bytes, quote_bytes};
 use crate::ty::{FloatKind, INVALID_TYPE, Type, TypeId};
 use crate::value::{Operand, OperandKind};
 
@@ -3487,7 +3487,7 @@ impl<'a> Parser<'a> {
             return Ok(SyncScope::System);
         }
         self.expect_punct('(')?;
-        let name = self.expect_string()?;
+        let name = self.expect_name_string()?;
         self.expect_punct(')')?;
         match name.as_str() {
             "" => Ok(SyncScope::System),
@@ -3984,26 +3984,30 @@ impl<'a> Parser<'a> {
             return Ok(bundles);
         }
         loop {
-            let tag = self.expect_string()?;
+            let tag = self.expect_name_string()?;
             self.expect_punct('(')?;
+            self.skip_eol();
             let mut inputs = Vec::new();
             if !self.at_punct(')') {
                 loop {
                     let ty = self.parse_type()?;
-                    inputs.push(self.parse_value(function, ty)?);
+                    inputs.push(self.parse_value_forward(function, ty)?);
                     if !self.eat_punct(',') {
                         break;
                     }
                     self.skip_eol();
                 }
             }
+            self.skip_eol();
             self.expect_punct(')')?;
             bundles.push(OperandBundle { tag, inputs });
+            self.skip_eol();
             if !self.eat_punct(',') {
                 break;
             }
             self.skip_eol();
         }
+        self.skip_eol();
         self.expect_punct(']')?;
         Ok(bundles)
     }
@@ -4257,6 +4261,11 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn expect_name_string(&mut self) -> Result<String> {
+        let bytes = self.expect_string_bytes()?;
+        Ok(decode_name_bytes(&bytes))
+    }
+
     fn expect_string_bytes(&mut self) -> Result<Vec<u8>> {
         let token = self.take();
         match token.kind {
@@ -4388,14 +4397,7 @@ fn is_debug_intrinsic(module: &Module, kind: &InstKind) -> bool {
 }
 
 fn alloca_default_alignment(module: &Module, ty: TypeId) -> u64 {
-    if matches!(
-        module.types.get(ty),
-        Type::Struct { .. } | Type::Target { .. }
-    ) {
-        8
-    } else {
-        default_alignment(module, ty)
-    }
+    module.preferred_alignment(ty)
 }
 
 fn default_alignment(module: &Module, ty: TypeId) -> u64 {

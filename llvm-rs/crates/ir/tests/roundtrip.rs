@@ -1253,3 +1253,196 @@ $N:
     );
     assert!(printed.contains("%4 = add i32 1, 1"), "{printed}");
 }
+
+#[test]
+fn data_layout_aligns_pointers_vectors_and_allocas() {
+    let source = r#"
+target datalayout = "e-p:128:64-p1:32:16-i32:64-i64:32:64"
+define void @f(ptr %p, ptr addrspace(1) %q, ptr addrspace(2) %r) {
+entry:
+  %v = load <4 x i32>, ptr %p
+  %a = alloca i64
+  %l = load i64, ptr %a
+  %s = alloca { i64 }
+  %x = load ptr, ptr %p
+  %y = load ptr addrspace(1), ptr addrspace(1) %q
+  %z = load ptr addrspace(2), ptr addrspace(2) %r
+  ret void
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains("%v = load <4 x i32>, ptr %p, align 16"),
+        "{printed}"
+    );
+    assert!(printed.contains("%a = alloca i64, align 8"), "{printed}");
+    assert!(
+        printed.contains("%l = load i64, ptr %a, align 4"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("%s = alloca { i64 }, align 8"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("%x = load ptr, ptr %p, align 8"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("%y = load ptr addrspace(1), ptr addrspace(1) %q, align 2"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("%z = load ptr addrspace(2), ptr addrspace(2) %r, align 8"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn vector_alignment_uses_explicit_vector_spec() {
+    let source = r#"
+target datalayout = "e-i32:64-v128:32"
+define void @f(ptr %p) {
+entry:
+  %v = load <4 x i32>, ptr %p
+  ret void
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains("%v = load <4 x i32>, ptr %p, align 4"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn operand_bundles_accept_forward_values_and_later_functions() {
+    let source = r#"
+declare void @g()
+
+define void @caller(i1 %c) {
+entry:
+  br label %def
+
+use:
+  call void @g() [
+    "tag"(
+      ptr @later,
+      i32 %x
+    )
+  ]
+  ret void
+
+def:
+  %x = add i32 1, 2
+  br label %use
+}
+
+declare void @later()
+"#;
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains(r#""tag"(ptr @later, i32 %x)"#),
+        "{printed}"
+    );
+}
+
+#[test]
+fn operand_bundle_types_are_declared() {
+    let source = r#"
+%T = type { i32 }
+declare void @g()
+define void @f() {
+entry:
+  call void @g() [ "tag"(%T zeroinitializer) ]
+  ret void
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("%T = type { i32 }"), "{printed}");
+    assert!(
+        printed.contains(r#""tag"(%T zeroinitializer)"#),
+        "{printed}"
+    );
+}
+
+#[test]
+fn blockaddress_uses_slot_aware_block_labels() {
+    let source = r#"
+define void @f() {
+entry:
+  br label %"2"
+
+"2":
+  ret void
+}
+
+define void @g() {
+entry:
+  %x = add i32 1, 2
+  br label %2
+
+2:
+  ret void
+}
+
+@quoted = global ptr blockaddress(@f, %"2")
+@slot = global ptr blockaddress(@g, %2)
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains(r#"blockaddress(@f, %"2")"#), "{printed}");
+    assert!(printed.contains("blockaddress(@g, %0)"), "{printed}");
+}
+
+#[test]
+fn cleanupret_unwind_uses_slot_numbers() {
+    let source = r#"
+declare void @may_throw()
+declare i32 @__CxxFrameHandler3(...)
+declare void @dtor(ptr)
+
+define void @f() personality ptr @__CxxFrameHandler3 {
+entry:
+  invoke void @may_throw() to label %cont unwind label %dispatch
+
+dispatch:
+  %cs = catchswitch within none [label %catch] unwind label %cleanup
+
+catch:
+  %cp = catchpad within %cs [ptr null, i32 64, ptr null]
+  catchret from %cp to label %cont
+
+cleanup:
+  %1 = cleanuppad within none [ptr @dtor]
+  cleanupret from %1 unwind label %5
+
+5:
+  %6 = cleanuppad within none []
+  cleanupret from %6 unwind to caller
+
+cont:
+  ret void
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains("cleanupret from %1 unwind label %1"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn byte_escapes_survive_bundle_and_syncscope_names() {
+    let source = r#"
+declare void @g()
+define void @f() {
+entry:
+  call void @g() [ "\FF"(i32 1) ]
+  fence syncscope("\FE") seq_cst
+  ret void
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains(r#""\FF"(i32 1)"#), "{printed}");
+    assert!(printed.contains(r#"syncscope("\FE")"#), "{printed}");
+}

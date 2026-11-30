@@ -228,6 +228,7 @@ pub fn read_bitcode_with_options(bytes: &[u8], options: ReadOptions) -> Result<M
         );
     }
     stream.for_each_item(&mut |item| reader.read_module_item(item))?;
+    reader.validate_constant_cycles()?;
     reader.resolve_personalities()?;
     reader.resolve_globals()?;
     reader.resolve_block_addresses()?;
@@ -842,22 +843,45 @@ impl Reader {
                 "module constants block without a value base",
             ));
         }
-        let base = self.values.len() as u32;
-        let ids: Vec<ConstId> = records
-            .iter()
-            .map(|(_, ty, _)| self.module.add_constant_slot(*ty))
-            .collect();
-        for (index, (code, ty, record)) in records.iter().enumerate() {
+        for (code, ty, record) in &records {
+            let id = self.module.add_constant_slot(*ty);
             let (kind, pending) =
-                self.read_constant_kind_with_locals(*code, *ty, record, Some(&ids), base)?;
-            self.module.constants[ids[index]] = Constant::new(*ty, kind);
+                self.read_constant_kind_with_locals(*code, *ty, record, None, 0)?;
+            self.module.constants[id] = Constant::new(*ty, kind);
+            self.values.push(ValueRef::Constant(id));
             if let Some((function, block)) = pending {
-                self.pending_block_addresses
-                    .push((ids[index], function, block));
+                self.pending_block_addresses.push((id, function, block));
             }
         }
-        for id in ids {
-            self.values.push(ValueRef::Constant(id));
+        Ok(())
+    }
+
+    fn validate_constant_cycles(&self) -> Result<()> {
+        enum Frame {
+            Enter(ConstId),
+            Exit(ConstId),
+        }
+        let mut state: FastHashMap<ConstId, u8> = FastHashMap::default();
+        for (id, _) in self.module.constants.iter() {
+            let mut stack = vec![Frame::Enter(id)];
+            while let Some(frame) = stack.pop() {
+                match frame {
+                    Frame::Enter(id) => match state.get(&id) {
+                        Some(1) => return Err(Error::bitcode("cyclic constant reference")),
+                        Some(2) => {}
+                        _ => {
+                            state.insert(id, 1);
+                            stack.push(Frame::Exit(id));
+                            for child in constant_refs(&self.module.constant(id).kind) {
+                                stack.push(Frame::Enter(child));
+                            }
+                        }
+                    },
+                    Frame::Exit(id) => {
+                        state.insert(id, 2);
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -867,8 +891,7 @@ impl Reader {
             if record.code != 1 {
                 continue;
             }
-            let tag = bytes_to_utf8(&record.operands)
-                .ok_or_else(|| Error::bitcode("operand bundle tag is not valid UTF-8"))?;
+            let tag = bytes_to_name(&record.operands);
             self.operand_bundle_tags.push(tag);
         }
         Ok(())
@@ -879,8 +902,7 @@ impl Reader {
             if record.code != 1 {
                 continue;
             }
-            let name = bytes_to_utf8(&record.operands)
-                .ok_or_else(|| Error::bitcode("sync scope name is not valid UTF-8"))?;
+            let name = bytes_to_name(&record.operands);
             self.sync_scope_names.push(name);
         }
         Ok(())
@@ -2375,6 +2397,9 @@ impl Reader {
                     .ok_or_else(|| Error::bitcode("callbr record has no indirect count"))?
                     as usize;
                 index += 1;
+                if indirect_count > record.operands.len().saturating_sub(index) {
+                    return Err(Error::bitcode("truncated callbr destinations"));
+                }
                 let mut indirect_dests = Vec::with_capacity(indirect_count);
                 for _ in 0..indirect_count {
                     let destination = record
@@ -2585,6 +2610,9 @@ impl Reader {
                     .ok_or_else(|| Error::bitcode("catchswitch record has no handler count"))?
                     as usize;
                 index += 1;
+                if count > record.operands.len().saturating_sub(index) {
+                    return Err(Error::bitcode("truncated catchswitch handlers"));
+                }
                 let mut handlers = Vec::with_capacity(count);
                 for _ in 0..count {
                     let handler = *record
@@ -2625,6 +2653,9 @@ impl Reader {
                     .ok_or_else(|| Error::bitcode("funclet pad record has no argument count"))?
                     as usize;
                 index += 1;
+                if count > record.operands.len().saturating_sub(index) {
+                    return Err(Error::bitcode("truncated funclet pad arguments"));
+                }
                 let mut args = Vec::with_capacity(count);
                 for _ in 0..count {
                     let (arg, next) = self.decode_typed_value(record, index, inst_id, state)?;
@@ -2694,6 +2725,9 @@ impl Reader {
                 index += 1;
                 let count = record.operands.get(index).copied().unwrap_or(0) as usize;
                 index += 1;
+                if count > record.operands.len().saturating_sub(index) {
+                    return Err(Error::bitcode("truncated landingpad clauses"));
+                }
                 let mut clauses = Vec::with_capacity(count);
                 for _ in 0..count {
                     let clause = match record.operands.get(index).copied().unwrap_or(0) {
@@ -3210,6 +3244,58 @@ fn decode_align(value: u64) -> Option<u64> {
     }
 }
 
+fn constant_refs(kind: &ConstKind) -> Vec<ConstId> {
+    fn push_operand(operand: &Operand, out: &mut Vec<ConstId>) {
+        if let OperandKind::Const(id) = operand.kind {
+            out.push(id);
+        }
+    }
+    let mut out = Vec::new();
+    match kind {
+        ConstKind::Aggregate(elements) => out.extend(elements.iter().copied()),
+        ConstKind::Expr(expr) => match expr {
+            ConstExpr::Gep { ptr, indices, .. } => {
+                push_operand(ptr, &mut out);
+                for index in indices {
+                    push_operand(&index.value, &mut out);
+                }
+            }
+            ConstExpr::Cast { value, .. } | ConstExpr::DsoLocalEquivalent { value } => {
+                push_operand(value, &mut out);
+            }
+            ConstExpr::Binary { lhs, rhs, .. } => {
+                push_operand(lhs, &mut out);
+                push_operand(rhs, &mut out);
+            }
+            ConstExpr::InsertElement {
+                vector,
+                value,
+                index,
+            } => {
+                push_operand(vector, &mut out);
+                push_operand(value, &mut out);
+                push_operand(index, &mut out);
+            }
+            ConstExpr::ShuffleVector { lhs, rhs, mask } => {
+                push_operand(lhs, &mut out);
+                push_operand(rhs, &mut out);
+                push_operand(mask, &mut out);
+            }
+            ConstExpr::Ptrauth { operands } => {
+                for operand in operands {
+                    push_operand(operand, &mut out);
+                }
+            }
+        },
+        _ => {}
+    }
+    out
+}
+
+fn bytes_to_name(bytes: &[u64]) -> String {
+    llvm_rust_ir::decode_name_bytes(&bytes.iter().map(|byte| *byte as u8).collect::<Vec<_>>())
+}
+
 fn bytes_to_utf8(bytes: &[u64]) -> Option<String> {
     let raw: Vec<u8> = bytes.iter().map(|b| *b as u8).collect();
     String::from_utf8(raw).ok()
@@ -3541,6 +3627,27 @@ mod tests {
             .expect_err("short fence record must fail");
         assert!(error.message.contains("invalid fence record"), "{error}");
     }
+    #[test]
+    fn rejects_cyclic_constants() {
+        let mut reader = test_reader(Vec::new());
+        let ty = reader.module.types.pointer();
+        let id = reader.module.add_constant_slot(ty);
+        reader.module.constants[id] = Constant::new(
+            ty,
+            ConstKind::Expr(ConstExpr::Cast {
+                op: CastOp::BitCast,
+                value: Operand {
+                    ty,
+                    kind: OperandKind::Const(id),
+                },
+            }),
+        );
+        let error = reader
+            .validate_constant_cycles()
+            .expect_err("self-referential constant must fail");
+        assert!(error.message.contains("cyclic constant"), "{error}");
+    }
+
     #[test]
     fn rejects_malformed_blockaddress_record() {
         let mut reader = test_reader(Vec::new());
