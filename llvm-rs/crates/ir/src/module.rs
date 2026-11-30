@@ -1,6 +1,6 @@
 //! The IR module: types, globals, functions, and constants.
 
-use std::collections::HashSet;
+use llvm_rust_support::FastHashSet;
 use std::rc::Rc;
 
 use llvm_rust_support::{Arena, Error, FastHashMap, Idx, Interner, Result, Symbol};
@@ -245,11 +245,25 @@ pub struct Module {
     global_order: FastHashMap<GlobalId, u32>,
     function_order: FastHashMap<FuncId, u32>,
     next_order: u32,
-    unnamed_globals: HashSet<GlobalId>,
-    unnamed_functions: HashSet<FuncId>,
+    unnamed_globals: FastHashSet<GlobalId>,
+    unnamed_functions: FastHashSet<FuncId>,
     unnamed_global_slots: FastHashMap<GlobalId, u32>,
     unnamed_function_slots: FastHashMap<FuncId, u32>,
     sync_scopes: Vec<Symbol>,
+}
+
+fn ids_in_order<K: Copy + Eq + std::hash::Hash>(ids: &[K], order: &FastHashMap<K, u32>) -> bool {
+    let mut previous = None;
+    for id in ids {
+        let value = order.get(id).copied().unwrap_or(u32::MAX);
+        if let Some(previous) = previous
+            && value < previous
+        {
+            return false;
+        }
+        previous = Some(value);
+    }
+    true
 }
 
 impl Module {
@@ -297,7 +311,15 @@ impl Module {
     /// LLVM uniquifies `MDString`, so repeated inline strings share one
     /// metadata value instead of duplicating the payload and bitcode record.
     pub fn add_metadata_string(&mut self, bytes: Vec<u8>) -> MetadataId {
+        if let Some(&id) = self.metadata_strings.get(bytes.as_slice()) {
+            return id;
+        }
         self.add_metadata_string_rc(Rc::from(bytes))
+    }
+
+    /// Looks up an existing metadata string without allocating a copy.
+    pub fn metadata_string_id(&self, bytes: &[u8]) -> Option<MetadataId> {
+        self.metadata_strings.get(bytes).copied()
     }
 
     fn add_metadata_string_rc(&mut self, text: Rc<[u8]>) -> MetadataId {
@@ -316,11 +338,14 @@ impl Module {
     /// canonicalize them once after all forward references are resolved.
     /// Metadata strings are interned by `add_metadata` instead.
     pub fn uniquify_metadata(&mut self) {
+        if self.metadata.is_empty() {
+            return;
+        }
         let ids: Vec<MetadataId> = self.metadata.iter().map(|(id, _)| id).collect();
         let mut canonical = FastHashMap::default();
         let mut nodes = FastHashMap::default();
         let mut values = FastHashMap::default();
-        let mut visiting = HashSet::new();
+        let mut visiting = FastHashSet::default();
         for id in &ids {
             self.canonicalize_metadata(*id, &mut canonical, &mut nodes, &mut values, &mut visiting);
         }
@@ -329,7 +354,7 @@ impl Module {
         }
 
         let mut ordered = Vec::with_capacity(self.metadata_nodes.len());
-        let mut seen = HashSet::new();
+        let mut seen = FastHashSet::default();
         for mut id in self.metadata_nodes.drain(..) {
             if let Some(&new) = canonical.get(&id) {
                 id = new;
@@ -394,7 +419,7 @@ impl Module {
         canonical: &mut FastHashMap<MetadataId, MetadataId>,
         nodes: &mut FastHashMap<Vec<MetadataOperand>, MetadataId>,
         values: &mut FastHashMap<(TypeId, ConstId), MetadataId>,
-        visiting: &mut HashSet<MetadataId>,
+        visiting: &mut FastHashSet<MetadataId>,
     ) -> MetadataId {
         if let Some(&existing) = canonical.get(&id) {
             return existing;
@@ -456,8 +481,8 @@ impl Module {
     ///
     /// `uniquify_metadata` can leave superseded slots in the append-only
     /// arena; writers use this set to skip them.
-    pub fn live_metadata(&self) -> HashSet<MetadataId> {
-        let mut live = HashSet::new();
+    pub fn live_metadata(&self) -> FastHashSet<MetadataId> {
+        let mut live = FastHashSet::default();
         let mut stack: Vec<MetadataId> = self.ordered_metadata();
         for (_, function) in self.functions.iter() {
             for operand in [
@@ -514,7 +539,7 @@ impl Module {
     /// then remaining definitions in record order.
     pub fn ordered_metadata(&self) -> Vec<MetadataId> {
         let mut ordered = Vec::with_capacity(self.metadata_nodes.len());
-        let mut seen = HashSet::new();
+        let mut seen = FastHashSet::default();
         let mut stack = Vec::new();
         for (_, roots) in &self.named_metadata {
             for root in roots.iter().rev() {
@@ -636,7 +661,7 @@ impl Module {
     /// Returns the indices of COMDATs referenced by globals or functions in
     /// module order.
     pub fn used_comdats(&self) -> Vec<u32> {
-        let mut seen = HashSet::new();
+        let mut seen = FastHashSet::default();
         let mut used = Vec::new();
         for id in self.ordered_globals() {
             if let Some(name) = self.globals[id].comdat {
@@ -1129,7 +1154,9 @@ impl Module {
                 .filter(|(_, global)| !global.kind.is_alias() && self.types.is_valid(global.ty))
                 .map(|(id, _)| id),
         );
-        ids.sort_unstable_by_key(|id| self.global_order.get(id).copied().unwrap_or(u32::MAX));
+        if !ids_in_order(&ids, &self.global_order) {
+            ids.sort_unstable_by_key(|id| self.global_order.get(id).copied().unwrap_or(u32::MAX));
+        }
         ids
     }
 
@@ -1151,7 +1178,9 @@ impl Module {
                 .filter(|(_, global)| global.kind == kind && self.types.is_valid(global.ty))
                 .map(|(id, _)| id),
         );
-        ids.sort_unstable_by_key(|id| self.global_order.get(id).copied().unwrap_or(u32::MAX));
+        if !ids_in_order(&ids, &self.global_order) {
+            ids.sort_unstable_by_key(|id| self.global_order.get(id).copied().unwrap_or(u32::MAX));
+        }
         ids
     }
 
@@ -1164,7 +1193,9 @@ impl Module {
                 .filter(|(_, function)| self.types.is_valid(function.ty))
                 .map(|(id, _)| id),
         );
-        ids.sort_unstable_by_key(|id| self.function_order.get(id).copied().unwrap_or(u32::MAX));
+        if !ids_in_order(&ids, &self.function_order) {
+            ids.sort_unstable_by_key(|id| self.function_order.get(id).copied().unwrap_or(u32::MAX));
+        }
         ids
     }
 
@@ -2014,13 +2045,13 @@ impl Module {
 
     /// Returns true when a type has a complete by-value layout.
     pub fn is_sized_type(&self, ty: TypeId) -> bool {
-        self.is_sized_type_inner(ty, &mut HashSet::new(), &mut FastHashMap::default())
+        self.is_sized_type_inner(ty, &mut FastHashSet::default(), &mut FastHashMap::default())
     }
 
     fn is_sized_type_inner(
         &self,
         ty: TypeId,
-        active: &mut HashSet<TypeId>,
+        active: &mut FastHashSet<TypeId>,
         completed: &mut FastHashMap<TypeId, bool>,
     ) -> bool {
         if let Some(sized) = completed.get(&ty) {

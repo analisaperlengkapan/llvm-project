@@ -177,6 +177,7 @@ pub struct TypeTable {
     int_cache: Vec<Option<TypeId>>,
     float_cache: [Option<TypeId>; 7],
     simple_cache: [Option<TypeId>; 7],
+    last_function: Option<(TypeId, Vec<TypeId>, bool, TypeId)>,
 }
 
 impl Default for TypeTable {
@@ -190,6 +191,7 @@ impl Default for TypeTable {
             int_cache: vec![None; 129],
             float_cache: [None; 7],
             simple_cache: [None; 7],
+            last_function: None,
         }
     }
 }
@@ -229,6 +231,9 @@ impl TypeTable {
     /// to attach the field list.
     pub fn intern(&mut self, ty: Type) -> TypeId {
         let slot = primitive_slot(&ty);
+        if let Some(id) = slot.and_then(|slot| self.cached_primitive(slot)) {
+            return id;
+        }
         let named = match &ty {
             Type::Struct {
                 name: Some(name), ..
@@ -255,6 +260,14 @@ impl TypeTable {
             self.cache_primitive(slot, id);
         }
         id
+    }
+
+    fn cached_primitive(&self, slot: PrimitiveSlot) -> Option<TypeId> {
+        match slot {
+            PrimitiveSlot::Simple(index) => self.simple_cache[index],
+            PrimitiveSlot::Int(bits) => self.int_cache[bits],
+            PrimitiveSlot::Float(index) => self.float_cache[index],
+        }
     }
 
     fn cache_primitive(&mut self, slot: PrimitiveSlot, id: TypeId) {
@@ -482,11 +495,21 @@ impl TypeTable {
 
     /// Returns a function type.
     pub fn function(&mut self, ret: TypeId, params: Vec<TypeId>, varargs: bool) -> TypeId {
-        self.intern(Type::Function {
+        if let Some((cached_ret, cached_params, cached_varargs, id)) = &self.last_function
+            && *cached_ret == ret
+            && *cached_varargs == varargs
+            && cached_params.as_slice() == params.as_slice()
+        {
+            return *id;
+        }
+        let stored = params.clone();
+        let id = self.intern(Type::Function {
             ret,
             params,
             varargs,
-        })
+        });
+        self.last_function = Some((ret, stored, varargs, id));
+        id
     }
 }
 
@@ -609,7 +632,7 @@ pub fn write_type(out: &mut String, table: &TypeTable, id: TypeId) {
     }
 }
 
-fn write_u64(out: &mut String, mut value: u64) {
+pub(crate) fn write_u64(out: &mut String, mut value: u64) {
     let mut buffer = [0u8; 20];
     let mut cursor = buffer.len();
     loop {

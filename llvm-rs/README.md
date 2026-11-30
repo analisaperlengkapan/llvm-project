@@ -357,6 +357,46 @@ Inline metadata strings are uniqued like LLVM's `MDString`, so repeated
 from 6.26 ms to 5.69 ms, and reduced written bitcode from 280,600 to 234,664
 bytes. `tests/bench.py --metadata-call` generates the same shape of corpus.
 
+A parser/print optimization pass then targeted the remaining allocations and
+hash lookups. It shares one empty attribute list, borrows local names instead of
+interning every local reference, checks primitive-type caches before hashing,
+caches the most recent function type, uniques metadata strings at parse time,
+switches the printer's maps to the FNV hashers, and writes decimal integers
+without `core::fmt`. A/B medians against the previous commit's binary
+(80 iterations, 7 runs, `taskset -c 0`) on the synthetic corpora:
+
+| Corpus | Parse | Print | Parse+print | Assemble | Bitcode read |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| mixed (1.31 MB) | -6.3% | -4.2% | -2.5% | -5.3% | -1.2% |
+| strings (248 KB) | -25.4% | -8.2% | -23.5% | -14.9% | -4.4% |
+| metadata repeat (375 KB) | -31.8% | -4.0% | -30.2% | -28.9% | -6.9% |
+| duplicate nodes (318 KB) | -4.7% | -40.8% | -8.0% | -5.0% | -27.3% |
+
+Against the C++ oracle on the same inputs (llvmlite `libLLVM` 19.1.7,
+`taskset -c 0`, 80 iterations, 7 runs, medians), the Rust paths remain ahead on
+every measured mode:
+
+| Corpus | Path | Rust | C++ | Speedup |
+| --- | --- | ---: | ---: | ---: |
+| mixed | parse+print | 20.31 ms | 68.01 ms | 3.35x |
+| mixed | assemble | 21.52 ms | 60.12 ms | 2.79x |
+| mixed | read bitcode+print | 11.95 ms | 51.40 ms | 4.30x |
+| strings | parse+print | 5.43 ms | 13.92 ms | 2.56x |
+| strings | assemble | 10.58 ms | 15.22 ms | 1.44x |
+| strings | read bitcode+print | 4.99 ms | 13.08 ms | 2.62x |
+| metadata repeat | parse+print | 6.06 ms | 21.71 ms | 3.58x |
+| metadata repeat | assemble | 7.10 ms | 20.55 ms | 2.89x |
+| metadata repeat | read bitcode+print | 5.40 ms | 17.66 ms | 3.27x |
+| duplicate nodes | parse+print | 5.44 ms | 7.79 ms | 1.43x |
+| duplicate nodes | assemble | 5.39 ms | 7.43 ms | 1.38x |
+| duplicate nodes | read bitcode+print | 0.27 ms | 0.92 ms | 3.44x |
+
+Peak RSS was 10.9-20.5 MiB for the Rust benchmark process versus 45.2-59.1 MiB
+for the C++ oracle. The C++ harness reads its input inside the timed loop while
+the Rust benchmark preloads it, but these page-cached reads are below 0.1 ms on
+these inputs. These are parser/printer/bitcode throughput and memory numbers,
+not generated-code quality.
+
 The Windows-funclet slice adds a 543,977-byte corpus with 1000 functions that
 mix `invoke`, `catchswitch`, two `catchpad`/`catchret` handlers, and a
 `cleanuppad`/`cleanupret`. Rust measured 13.1 ms assembly and 12.5 ms

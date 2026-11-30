@@ -4,7 +4,7 @@
 //! trade-off than the default SipHash implementation.
 
 use core::hash::{BuildHasherDefault, Hasher};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// FNV-1a hasher.
 #[derive(Clone, Copy, Debug)]
@@ -33,3 +33,6 @@ impl Hasher for FastHasher {
 
 /// Hash map using [`FastHasher`].
 pub type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+
+/// Hash set using [`FastHasher`].
+pub type FastHashSet<T> = HashSet<T, BuildHasherDefault<FastHasher>>;

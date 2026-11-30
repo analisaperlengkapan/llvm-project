@@ -1,6 +1,6 @@
 //! Functions, parameters, basic blocks, and local value slots.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use llvm_rust_support::{Arena, FastHashMap, Idx, Symbol};
 
@@ -75,6 +75,21 @@ pub struct Function {
     block_names: FastHashMap<Symbol, BlockId>,
 }
 
+/// Returns a shared empty attribute list.
+pub fn empty_attributes() -> Arc<Vec<Attribute>> {
+    static EMPTY: OnceLock<Arc<Vec<Attribute>>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(Vec::new())))
+}
+
+/// Converts an attribute list, reusing the shared empty list when possible.
+pub fn into_attributes(attrs: Vec<Attribute>) -> Arc<Vec<Attribute>> {
+    if attrs.is_empty() {
+        empty_attributes()
+    } else {
+        Arc::new(attrs)
+    }
+}
+
 impl Function {
     /// Creates an empty function.
     pub fn new(name: Symbol, ty: TypeId) -> Self {
@@ -93,8 +108,8 @@ impl Function {
             calling_conv: 0,
             addrspace: 0,
             is_declaration: true,
-            ret_attrs: Arc::new(Vec::new()),
-            attrs: Arc::new(Vec::new()),
+            ret_attrs: empty_attributes(),
+            attrs: empty_attributes(),
             attr_group: None,
             personality: None,
             prefix: None,
@@ -289,68 +304,78 @@ mod tests {
     }
 }
 
-/// Returns the textual spelling of a calling convention, or `None` for `ccc`.
-pub fn calling_conv_name(id: u32) -> Option<&'static str> {
-    Some(match id {
-        0 => return None,
-        8 => "fastcc",
-        9 => "coldcc",
-        10 => "ghccc",
-        13 => "anyregcc",
-        14 => "preserve_mostcc",
-        15 => "preserve_allcc",
-        16 => "swiftcc",
-        17 => "cxx_fast_tlscc",
-        18 => "tailcc",
-        19 => "cfguard_checkcc",
-        20 => "swifttailcc",
-        21 => "preserve_nonecc",
-        64 => "x86_stdcallcc",
-        65 => "x86_fastcallcc",
-        66 => "arm_apcscc",
-        67 => "arm_aapcscc",
-        68 => "arm_aapcs_vfpcc",
-        69 => "msp430_intrcc",
-        70 => "x86_thiscallcc",
-        71 => "ptx_kernel",
-        72 => "ptx_device",
-        75 => "spir_func",
-        76 => "spir_kernel",
-        77 => "intel_ocl_bicc",
-        78 => "x86_64_sysvcc",
-        79 => "win64cc",
-        80 => "x86_vectorcallcc",
-        81 => "hhvmcc",
-        82 => "hhvm_ccc",
-        83 => "x86_intrcc",
-        84 => "avr_intrcc",
-        85 => "avr_signalcc",
-        87 => "amdgpu_vs",
-        88 => "amdgpu_gs",
-        89 => "amdgpu_ps",
-        90 => "amdgpu_cs",
-        91 => "amdgpu_kernel",
-        92 => "x86_regcallcc",
-        93 => "amdgpu_hs",
-        94 => "msp430_builtin",
-        95 => "amdgpu_ls",
-        96 => "amdgpu_es",
-        97 => "aarch64_vector_pcs",
-        98 => "aarch64_sve_vector_pcs",
-        99 => "wasm_emscripten_invoke",
-        100 => "amdgpu_gfx",
-        102 => "aarch64_sme_preservemost_from_x0",
-        103 => "aarch64_sme_preservemost_from_x2",
-        104 => "amdgpu_cs_chain",
-        105 => "amdgpu_cs_chain_preserve",
-        106 => "m68k_rtdcc",
-        107 => "graalcc",
-        110 => "riscv_vector_cc",
-        _ => return None,
-    })
+macro_rules! calling_convs {
+    ($(($id:literal, $name:literal)),* $(,)?) => {
+        /// Returns the textual spelling of a calling convention, or `None` for `ccc`.
+        pub fn calling_conv_name(id: u32) -> Option<&'static str> {
+            match id {
+                $( $id => Some($name), )*
+                _ => None,
+            }
+        }
+
+        /// Parses a textual calling convention name.
+        pub fn parse_calling_conv(name: &str) -> Option<u32> {
+            match name {
+                $( $name => Some($id), )*
+                _ => None,
+            }
+        }
+    };
 }
 
-/// Parses a textual calling convention name.
-pub fn parse_calling_conv(name: &str) -> Option<u32> {
-    (0..=110).find(|id| calling_conv_name(*id) == Some(name))
+calling_convs! {
+    (8, "fastcc"),
+    (9, "coldcc"),
+    (10, "ghccc"),
+    (13, "anyregcc"),
+    (14, "preserve_mostcc"),
+    (15, "preserve_allcc"),
+    (16, "swiftcc"),
+    (17, "cxx_fast_tlscc"),
+    (18, "tailcc"),
+    (19, "cfguard_checkcc"),
+    (20, "swifttailcc"),
+    (21, "preserve_nonecc"),
+    (64, "x86_stdcallcc"),
+    (65, "x86_fastcallcc"),
+    (66, "arm_apcscc"),
+    (67, "arm_aapcscc"),
+    (68, "arm_aapcs_vfpcc"),
+    (69, "msp430_intrcc"),
+    (70, "x86_thiscallcc"),
+    (71, "ptx_kernel"),
+    (72, "ptx_device"),
+    (75, "spir_func"),
+    (76, "spir_kernel"),
+    (77, "intel_ocl_bicc"),
+    (78, "x86_64_sysvcc"),
+    (79, "win64cc"),
+    (80, "x86_vectorcallcc"),
+    (81, "hhvmcc"),
+    (82, "hhvm_ccc"),
+    (83, "x86_intrcc"),
+    (84, "avr_intrcc"),
+    (85, "avr_signalcc"),
+    (87, "amdgpu_vs"),
+    (88, "amdgpu_gs"),
+    (89, "amdgpu_ps"),
+    (90, "amdgpu_cs"),
+    (91, "amdgpu_kernel"),
+    (92, "x86_regcallcc"),
+    (93, "amdgpu_hs"),
+    (94, "msp430_builtin"),
+    (95, "amdgpu_ls"),
+    (96, "amdgpu_es"),
+    (97, "aarch64_vector_pcs"),
+    (98, "aarch64_sve_vector_pcs"),
+    (99, "wasm_emscripten_invoke"),
+    (100, "amdgpu_gfx"),
+    (102, "aarch64_sme_preservemost_from_x0"),
+    (103, "aarch64_sme_preservemost_from_x2"),
+    (104, "amdgpu_cs_chain"),
+    (105, "amdgpu_cs_chain_preserve"),
+    (106, "m68k_rtdcc"),
+    (107, "graalcc"),
+    (110, "riscv_vector_cc"),
 }

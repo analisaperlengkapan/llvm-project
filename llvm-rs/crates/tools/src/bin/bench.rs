@@ -5,7 +5,7 @@ use std::process::exit;
 use std::time::Instant;
 
 use llvm_rust_bitcode::{read_bitcode, write_bitcode};
-use llvm_rust_ir::{parse_module, print_module, verify_module};
+use llvm_rust_ir::{lex_count, parse_module, print_module, verify_module};
 use llvm_rust_support::{Error, Result};
 
 fn main() {
@@ -17,6 +17,7 @@ fn main() {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
+    LexOnly,
     ParseAndPrint,
     ParseOnly,
     PrintOnly,
@@ -42,6 +43,7 @@ fn run() -> Result<()> {
                     .parse()
                     .map_err(|_| Error::io("invalid iteration count"))?;
             }
+            "--lex-only" => mode = Mode::LexOnly,
             "--parse-only" => mode = Mode::ParseOnly,
             "--print-only" => mode = Mode::PrintOnly,
             "--assemble" => mode = Mode::Assemble,
@@ -77,6 +79,9 @@ fn run() -> Result<()> {
     let mut bytes = 0usize;
     for _ in 0..iterations {
         match mode {
+            Mode::LexOnly => {
+                bytes = lex_count(black_box(&source))?;
+            }
             Mode::ParseOnly => {
                 let module = parse_module(black_box(&source))?;
                 bytes = 0;

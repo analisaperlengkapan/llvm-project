@@ -1,7 +1,8 @@
 //! Deterministic textual LLVM IR printer.
 
-use std::collections::HashMap;
 use std::fmt::Write as _;
+
+use llvm_rust_support::{FastHashMap, FastHashSet};
 use std::sync::Arc;
 
 use crate::constant::{ConstExpr, ConstId, ConstKind, Constant};
@@ -16,7 +17,7 @@ use crate::names::{
     encode_name_bytes, quote_name, unescape_name, write_metadata_identifier, write_name,
     write_quoted_bytes,
 };
-use crate::ty::{FloatKind, Type, TypeId, write_type};
+use crate::ty::{FloatKind, Type, TypeId, write_type, write_u64};
 use crate::value::{Operand, OperandKind};
 
 /// Prints a module in canonical textual form.
@@ -97,7 +98,7 @@ pub fn print_module(module: &Module) -> String {
         out.push('\n');
     }
 
-    let mut block_slot_cache = HashMap::new();
+    let mut block_slot_cache = FastHashMap::default();
     let globals = module.ordered_globals();
     for id in &globals {
         print_global(
@@ -138,8 +139,8 @@ pub fn print_module(module: &Module) -> String {
         out.push('\n');
     }
 
-    let mut group_map = HashMap::new();
-    let mut inline_groups: HashMap<FuncId, u32> = HashMap::new();
+    let mut group_map = FastHashMap::default();
+    let mut inline_groups: FastHashMap<FuncId, u32> = FastHashMap::default();
     let mut group_texts: Vec<String> = Vec::with_capacity(module.attr_groups.len());
     for (index, (raw, text)) in module.attr_groups.iter().enumerate() {
         group_map.insert(*raw, index as u32);
@@ -194,9 +195,9 @@ pub fn print_module(module: &Module) -> String {
     out
 }
 
-fn metadata_numbering(module: &Module) -> (Vec<MetadataId>, HashMap<MetadataId, u32>) {
+fn metadata_numbering(module: &Module) -> (Vec<MetadataId>, FastHashMap<MetadataId, u32>) {
     let ordered = module.ordered_metadata();
-    let mut ids = HashMap::with_capacity(ordered.len());
+    let mut ids = FastHashMap::with_capacity_and_hasher(ordered.len(), Default::default());
     for (index, id) in ordered.iter().enumerate() {
         ids.insert(*id, index as u32);
     }
@@ -206,7 +207,7 @@ fn metadata_numbering(module: &Module) -> (Vec<MetadataId>, HashMap<MetadataId, 
 fn print_metadata(
     module: &Module,
     ordered: &[MetadataId],
-    ids: &HashMap<MetadataId, u32>,
+    ids: &FastHashMap<MetadataId, u32>,
     out: &mut String,
 ) {
     if module.named_metadata.is_empty() && ordered.is_empty() {
@@ -225,7 +226,8 @@ fn print_metadata(
             }
             match ids.get(id) {
                 Some(number) => {
-                    let _ = write!(out, "!{number}");
+                    out.push('!');
+                    write_u64(out, u64::from(*number));
                 }
                 None => write_metadata_inline(module, *id, &ids, out),
             }
@@ -237,7 +239,9 @@ fn print_metadata(
     }
     for id in ordered {
         let number = ids.get(id).copied().unwrap_or(0);
-        let _ = write!(out, "!{number} = ");
+        out.push('!');
+        write_u64(out, u64::from(number));
+        out.push_str(" = ");
         match module.metadata(*id) {
             Metadata::Node { distinct, .. } => {
                 if *distinct {
@@ -263,7 +267,7 @@ fn print_metadata(
 fn write_metadata_node(
     module: &Module,
     id: MetadataId,
-    ids: &HashMap<MetadataId, u32>,
+    ids: &FastHashMap<MetadataId, u32>,
     out: &mut String,
 ) {
     let Metadata::Node { operands, .. } = module.metadata(id) else {
@@ -280,7 +284,8 @@ fn write_metadata_node(
             MetadataOperand::Node(operand) | MetadataOperand::Inline(operand) => {
                 match ids.get(operand) {
                     Some(number) => {
-                        let _ = write!(out, "!{number}");
+                        out.push('!');
+                        write_u64(out, u64::from(*number));
                     }
                     None => write_metadata_inline(module, *operand, ids, out),
                 }
@@ -293,7 +298,7 @@ fn write_metadata_node(
 fn write_metadata_inline(
     module: &Module,
     id: MetadataId,
-    ids: &HashMap<MetadataId, u32>,
+    ids: &FastHashMap<MetadataId, u32>,
     out: &mut String,
 ) {
     match module.metadata(id) {
@@ -423,9 +428,7 @@ fn inline_group_text(function: &Function) -> String {
 }
 
 fn ordered_named_types(module: &Module) -> Vec<TypeId> {
-    use std::collections::HashSet;
-
-    let mut seen = HashSet::new();
+    let mut seen = FastHashSet::default();
     let mut ordered = Vec::with_capacity(module.named_types.len());
     for id in module
         .ordered_globals()
@@ -468,7 +471,7 @@ fn ordered_named_types(module: &Module) -> Vec<TypeId> {
 fn collect_operand_types(
     module: &Module,
     operand: Operand,
-    seen: &mut std::collections::HashSet<TypeId>,
+    seen: &mut FastHashSet<TypeId>,
     ordered: &mut Vec<TypeId>,
 ) {
     collect_type_order(module, operand.ty, seen, ordered);
@@ -480,7 +483,7 @@ fn collect_operand_types(
 fn collect_constant_types(
     module: &Module,
     id: ConstId,
-    seen: &mut std::collections::HashSet<TypeId>,
+    seen: &mut FastHashSet<TypeId>,
     ordered: &mut Vec<TypeId>,
 ) {
     collect_type_order(module, module.constant(id).ty, seen, ordered);
@@ -533,7 +536,7 @@ fn collect_constant_types(
 fn collect_attribute_types(
     module: &Module,
     attrs: &[Attribute],
-    seen: &mut std::collections::HashSet<TypeId>,
+    seen: &mut FastHashSet<TypeId>,
     ordered: &mut Vec<TypeId>,
 ) {
     for attr in attrs {
@@ -561,7 +564,7 @@ fn collect_attribute_types(
 fn collect_instruction_types(
     module: &Module,
     inst: &Instruction,
-    seen: &mut std::collections::HashSet<TypeId>,
+    seen: &mut FastHashSet<TypeId>,
     ordered: &mut Vec<TypeId>,
 ) {
     match &inst.kind {
@@ -604,12 +607,12 @@ fn collect_instruction_types(
 fn collect_type_order(
     module: &Module,
     id: TypeId,
-    seen: &mut std::collections::HashSet<TypeId>,
+    seen: &mut FastHashSet<TypeId>,
     ordered: &mut Vec<TypeId>,
 ) {
     match module.types.get(id) {
         Type::Struct { fields, name, .. } => {
-            if name.is_some() && !seen.insert(id) {
+            if !seen.insert(id) {
                 return;
             }
             if name.is_some() {
@@ -620,9 +623,15 @@ fn collect_type_order(
             }
         }
         Type::Array { elem, .. } | Type::Vector { elem, .. } => {
+            if !seen.insert(id) {
+                return;
+            }
             collect_type_order(module, *elem, seen, ordered);
         }
         Type::Function { ret, params, .. } => {
+            if !seen.insert(id) {
+                return;
+            }
             collect_type_order(module, *ret, seen, ordered);
             for param in params {
                 collect_type_order(module, *param, seen, ordered);
@@ -688,7 +697,7 @@ fn print_global(
     id: GlobalId,
     global: &Global,
     out: &mut String,
-    block_slot_cache: &mut HashMap<FuncId, Vec<Option<usize>>>,
+    block_slot_cache: &mut FastHashMap<FuncId, Vec<Option<usize>>>,
 ) {
     out.push('@');
     write_global_name(out, module, id);
@@ -779,9 +788,9 @@ fn print_function(
     module: &Module,
     id: FuncId,
     function: &Function,
-    group_map: &HashMap<u32, u32>,
+    group_map: &FastHashMap<u32, u32>,
     inline_group: Option<u32>,
-    metadata_ids: &HashMap<MetadataId, u32>,
+    metadata_ids: &FastHashMap<MetadataId, u32>,
     out: &mut String,
 ) {
     let Some((ret, params, varargs)) = module.function_type(id) else {
@@ -812,7 +821,9 @@ fn print_function(
             out.push(' ');
         }
         None if function.calling_conv != 0 => {
-            let _ = write!(out, "cc {} ", function.calling_conv);
+            out.push_str("cc ");
+            write_u64(out, u64::from(function.calling_conv));
+            out.push(' ');
         }
         None => {}
     }
@@ -860,12 +871,14 @@ fn print_function(
         .and_then(|group| group_map.get(&group).copied())
         .or(inline_group);
     if let Some(group) = group {
-        let _ = write!(out, " #{group}");
+        out.push_str(" #");
+        write_u64(out, u64::from(group));
     }
     for attr in function.attrs.iter() {
         if let Some(old) = parse_group_ref(&attr.0) {
             if let Some(group) = group_map.get(&old) {
-                let _ = write!(out, " #{group}");
+                out.push_str(" #");
+                write_u64(out, u64::from(*group));
             }
         } else if !is_group_attribute(&attr.0) {
             out.push(' ');
@@ -1022,7 +1035,7 @@ fn write_block_label(
             .copied()
             .flatten()
             .unwrap_or(block.index());
-        let _ = write!(out, "{index}");
+        write_u64(out, index as u64);
     } else if let Some(name) = data.name {
         let text = module.name(name);
         if text.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -1038,7 +1051,7 @@ fn write_block_label(
             .copied()
             .flatten()
             .unwrap_or(block.index());
-        let _ = write!(out, "{index}");
+        write_u64(out, index as u64);
     }
 }
 
@@ -1124,7 +1137,7 @@ fn write_instruction(
     inst: &Instruction,
     _block: BlockId,
     positions: &[Option<usize>],
-    metadata_ids: &HashMap<MetadataId, u32>,
+    metadata_ids: &FastHashMap<MetadataId, u32>,
     out: &mut String,
 ) {
     match &inst.kind {
@@ -1733,7 +1746,7 @@ fn write_call(
     ret_attrs: &[Attribute],
     attrs: &[Attribute],
     attr_group: Option<u32>,
-    metadata_ids: &HashMap<MetadataId, u32>,
+    metadata_ids: &FastHashMap<MetadataId, u32>,
     out: &mut String,
 ) {
     out.push_str(tail.prefix());
@@ -1746,7 +1759,9 @@ fn write_call(
             out.push(' ');
         }
         None if calling_conv != 0 => {
-            let _ = write!(out, "cc {calling_conv} ");
+            out.push_str("cc ");
+            write_u64(out, u64::from(calling_conv));
+            out.push(' ');
         }
         None => {}
     }
@@ -1764,7 +1779,9 @@ fn write_call(
     };
     let program_addrspace = program_address_space(module);
     if callee_addrspace != 0 || program_addrspace != 0 {
-        let _ = write!(out, "addrspace({callee_addrspace}) ");
+        out.push_str("addrspace(");
+        write_u64(out, u64::from(callee_addrspace));
+        out.push_str(") ");
     }
     let ty = match module.types.get(fn_ty) {
         Type::Function { varargs: true, .. } => fn_ty,
@@ -1802,7 +1819,7 @@ fn write_call(
     out.push(')');
     if let Some(group) = attr_group {
         out.push_str(" #");
-        let _ = write!(out, "{group}");
+        write_u64(out, u64::from(group));
     } else {
         for attr in attrs.iter() {
             out.push(' ');
@@ -1872,7 +1889,7 @@ fn write_callee(
     module: &Module,
     function: &Function,
     operand: Operand,
-    metadata_ids: &HashMap<MetadataId, u32>,
+    metadata_ids: &FastHashMap<MetadataId, u32>,
     out: &mut String,
 ) {
     match operand.kind {
@@ -1900,12 +1917,13 @@ fn write_callee(
 fn write_metadata_operand(
     module: &Module,
     id: MetadataId,
-    metadata_ids: &HashMap<MetadataId, u32>,
+    metadata_ids: &FastHashMap<MetadataId, u32>,
     out: &mut String,
 ) {
     match metadata_ids.get(&id) {
         Some(number) => {
-            let _ = write!(out, "!{number}");
+            out.push('!');
+            write_u64(out, u64::from(*number));
         }
         None => write_metadata_inline(module, id, metadata_ids, out),
     }
@@ -1915,7 +1933,7 @@ fn write_parent_pad(
     module: &Module,
     function: &Function,
     parent_pad: Option<Operand>,
-    metadata_ids: &HashMap<MetadataId, u32>,
+    metadata_ids: &FastHashMap<MetadataId, u32>,
     out: &mut String,
 ) {
     out.push_str("within ");
@@ -1946,7 +1964,7 @@ fn write_pad_args(
     module: &Module,
     function: &Function,
     args: &[Operand],
-    metadata_ids: &HashMap<MetadataId, u32>,
+    metadata_ids: &FastHashMap<MetadataId, u32>,
     out: &mut String,
 ) {
     out.push_str(" [");
@@ -1963,7 +1981,7 @@ fn write_operand(
     module: &Module,
     function: &Function,
     operand: Operand,
-    metadata_ids: &HashMap<MetadataId, u32>,
+    metadata_ids: &FastHashMap<MetadataId, u32>,
     out: &mut String,
 ) {
     write_type(out, &module.types, operand.ty);
@@ -1975,7 +1993,7 @@ fn write_value(
     module: &Module,
     function: &Function,
     operand: Operand,
-    metadata_ids: &HashMap<MetadataId, u32>,
+    metadata_ids: &FastHashMap<MetadataId, u32>,
     out: &mut String,
 ) {
     match operand.kind {
@@ -2001,14 +2019,14 @@ fn write_value(
 }
 
 fn write_constant(module: &Module, id: ConstId, out: &mut String) {
-    write_constant_cached(module, id, out, &mut HashMap::new());
+    write_constant_cached(module, id, out, &mut FastHashMap::default());
 }
 
 fn write_constant_cached(
     module: &Module,
     id: ConstId,
     out: &mut String,
-    block_slot_cache: &mut HashMap<FuncId, Vec<Option<usize>>>,
+    block_slot_cache: &mut FastHashMap<FuncId, Vec<Option<usize>>>,
 ) {
     let constant: &Constant = module.constant(id);
     match &constant.kind {
@@ -2160,7 +2178,7 @@ fn write_const_expr(
     result_ty: TypeId,
     expr: &ConstExpr,
     out: &mut String,
-    block_slot_cache: &mut HashMap<FuncId, Vec<Option<usize>>>,
+    block_slot_cache: &mut FastHashMap<FuncId, Vec<Option<usize>>>,
 ) {
     match expr {
         ConstExpr::Gep {
@@ -2271,7 +2289,7 @@ fn write_const_operand(
     module: &Module,
     operand: Operand,
     out: &mut String,
-    block_slot_cache: &mut HashMap<FuncId, Vec<Option<usize>>>,
+    block_slot_cache: &mut FastHashMap<FuncId, Vec<Option<usize>>>,
 ) {
     write_type(out, &module.types, operand.ty);
     out.push(' ');
@@ -2282,7 +2300,7 @@ fn write_const_value(
     module: &Module,
     operand: Operand,
     out: &mut String,
-    block_slot_cache: &mut HashMap<FuncId, Vec<Option<usize>>>,
+    block_slot_cache: &mut FastHashMap<FuncId, Vec<Option<usize>>>,
 ) {
     match operand.kind {
         OperandKind::Const(id) => write_constant_cached(module, id, out, block_slot_cache),
@@ -2295,7 +2313,9 @@ fn write_const_value(
             write_function_name(out, module, id);
         }
         OperandKind::Local(_) => out.push_str("%<local>"),
-        OperandKind::Metadata(id) => write_metadata_inline(module, id, &HashMap::new(), out),
+        OperandKind::Metadata(id) => {
+            write_metadata_inline(module, id, &FastHashMap::default(), out)
+        }
     }
 }
 

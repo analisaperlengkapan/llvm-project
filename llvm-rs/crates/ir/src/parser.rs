@@ -13,7 +13,7 @@ use std::sync::Arc;
 use llvm_rust_support::{Error, FastHashMap, Result, Span, Symbol};
 
 use crate::constant::{ConstExpr, ConstId, ConstKind, Constant};
-use crate::function::{BlockId, Function, LocalId};
+use crate::function::{BlockId, Function, LocalId, empty_attributes, into_attributes};
 use crate::inst::{
     AtomicOrdering, AtomicRmwOp, Attribute, BinOp, CallData, CastOp, CmpXchgData, FastMath,
     FcmpPred, GepIndex, IcmpPred, InsertValueData, InstKind, Instruction, IntFlags,
@@ -889,7 +889,7 @@ struct Parser<'a> {
     lex_error: Option<Error>,
     finished: bool,
     module: Module,
-    local_names: FastHashMap<Symbol, LocalId>,
+    local_names: FastHashMap<Cow<'a, str>, LocalId>,
     next_value: u32,
     next_unnamed: u64,
     unnamed_symbols: FastHashMap<u32, Symbol>,
@@ -1131,7 +1131,10 @@ impl<'a> Parser<'a> {
             let TokenKind::MetaStr(bytes) = token.kind else {
                 unreachable!("metadata string token changed");
             };
-            let id = self.module.add_metadata_string(bytes.into_owned());
+            let id = match self.module.metadata_string_id(bytes.as_ref()) {
+                Some(id) => id,
+                None => self.module.add_metadata_string(bytes.into_owned()),
+            };
             return Ok(MetadataOperand::Inline(id));
         }
         if matches!(self.peek_kind(), TokenKind::Meta(_)) {
@@ -1613,7 +1616,7 @@ impl<'a> Parser<'a> {
         function.local_unnamed_addr = local_unnamed_addr;
         function.calling_conv = calling_conv;
         function.is_declaration = is_declaration;
-        function.ret_attrs = attrs.into();
+        function.ret_attrs = into_attributes(attrs);
         self.expect_punct('(')?;
         let mut param_types = Vec::new();
         let mut varargs = false;
@@ -1624,7 +1627,7 @@ impl<'a> Parser<'a> {
                     break;
                 }
                 let ty = self.parse_type()?;
-                let param_attrs = self.parse_param_attrs()?;
+                let param_attrs = into_attributes(self.parse_param_attrs()?);
                 let param_name = match self.peek_kind() {
                     TokenKind::Local(name) => {
                         let name = name.clone();
@@ -1633,14 +1636,15 @@ impl<'a> Parser<'a> {
                     }
                     _ => None,
                 };
-                let local_symbol = if is_declaration {
-                    param_name.map(|name| self.module.intern(&name))
+                let (local_symbol, local_key) = if is_declaration {
+                    (param_name.map(|name| self.module.intern(&name)), None)
                 } else {
-                    Some(self.local_symbol(param_name)?)
+                    let (symbol, name) = self.local_symbol(param_name)?;
+                    (Some(symbol), Some(name))
                 };
                 let local_id = function.add_param(local_symbol, ty, param_attrs);
-                if let Some(symbol) = local_symbol {
-                    self.local_names.insert(symbol, local_id);
+                if let Some(key) = local_key {
+                    self.local_names.insert(key, local_id);
                 }
                 param_types.push(ty);
                 if !self.eat_punct(',') {
@@ -1676,18 +1680,13 @@ impl<'a> Parser<'a> {
             }
         });
         function.align = align;
-        function.attrs = function_attrs.into();
+        function.attrs = into_attributes(function_attrs);
         if is_declaration {
             if self.at_eol() {
                 self.advance();
             }
         } else {
             self.expect_punct('{')?;
-            for (index, param) in function.params.iter().enumerate() {
-                if let Some(name) = param.name {
-                    self.local_names.insert(name, index as LocalId);
-                }
-            }
             self.parse_body(&mut function)?;
         }
         let id = self.module.function_or_insert(symbol);
@@ -1983,18 +1982,21 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn local_symbol(&mut self, name: Option<Cow<'a, str>>) -> Result<Symbol> {
+    fn local_symbol(&mut self, name: Option<Cow<'a, str>>) -> Result<(Symbol, Cow<'a, str>)> {
         match name {
             Some(name) => {
                 if let Ok(value) = name.parse::<u32>() {
                     self.next_value = self.next_value.max(value.saturating_add(1));
                 }
-                Ok(self.module.intern(&name))
+                let symbol = self.module.intern(&name);
+                Ok((symbol, name))
             }
             None => {
                 let value = self.next_value;
                 self.next_value += 1;
-                Ok(self.module.intern(&value.to_string()))
+                let name = Cow::Owned(value.to_string());
+                let symbol = self.module.intern(&name);
+                Ok((symbol, name))
             }
         }
     }
@@ -2080,8 +2082,8 @@ impl<'a> Parser<'a> {
                 return Err(self.error("instruction does not produce a value"));
             }
             if let Some(ty) = result_ty {
-                let symbol = self.local_symbol(result_name)?;
-                let local = match self.local_names.get(&symbol).copied() {
+                let (symbol, name) = self.local_symbol(result_name)?;
+                let local = match self.local_names.get(name.as_ref()).copied() {
                     Some(existing)
                         if !function.local(existing).is_param
                             && function.local(existing).def.is_none() =>
@@ -2104,7 +2106,7 @@ impl<'a> Parser<'a> {
                     }
                     None => {
                         let local = function.add_local(Some(symbol), ty, inst_id);
-                        self.local_names.insert(symbol, local);
+                        self.local_names.insert(name, local);
                         local
                     }
                 };
@@ -2249,6 +2251,12 @@ impl<'a> Parser<'a> {
                 "fp128" => self.module.types.float(FloatKind::Fp128),
                 "x86_fp80" => self.module.types.float(FloatKind::X86Fp80),
                 "ppc_fp128" => self.module.types.float(FloatKind::PpcFp128),
+                "i1" => self.module.types.int(1),
+                "i8" => self.module.types.int(8),
+                "i16" => self.module.types.int(16),
+                "i32" => self.module.types.int(32),
+                "i64" => self.module.types.int(64),
+                "i128" => self.module.types.int(128),
                 other => {
                     if let Some(bits) = other.strip_prefix('i') {
                         if let Ok(bits) = bits.parse::<u32>() {
@@ -2835,10 +2843,9 @@ impl<'a> Parser<'a> {
     fn parse_value(&mut self, function: &mut Function, ty: TypeId) -> Result<Operand> {
         if matches!(self.peek_kind(), TokenKind::Local(_)) {
             let (name, _) = self.expect_local()?;
-            let symbol = self.module.intern(&name);
             let local = *self
                 .local_names
-                .get(&symbol)
+                .get(name.as_ref())
                 .ok_or_else(|| self.error(format!("use of undefined local value %{name}")))?;
             return Ok(Operand::local(function.local_type(local), local));
         }
@@ -2864,12 +2871,12 @@ impl<'a> Parser<'a> {
     fn parse_value_forward(&mut self, function: &mut Function, ty: TypeId) -> Result<Operand> {
         if matches!(self.peek_kind(), TokenKind::Local(_)) {
             let (name, _) = self.expect_local()?;
-            let symbol = self.module.intern(&name);
-            let local = match self.local_names.get(&symbol).copied() {
+            let local = match self.local_names.get(name.as_ref()).copied() {
                 Some(local) => local,
                 None => {
+                    let symbol = self.module.intern(&name);
                     let local = function.forward_local(symbol, ty);
-                    self.local_names.insert(symbol, local);
+                    self.local_names.insert(name, local);
                     local
                 }
             };
@@ -2884,12 +2891,12 @@ impl<'a> Parser<'a> {
     fn parse_phi_value(&mut self, function: &mut Function, ty: TypeId) -> Result<Operand> {
         if matches!(self.peek_kind(), TokenKind::Local(_)) {
             let (name, _) = self.expect_local()?;
-            let symbol = self.module.intern(&name);
-            let local = match self.local_names.get(&symbol).copied() {
+            let local = match self.local_names.get(name.as_ref()).copied() {
                 Some(local) => local,
                 None => {
+                    let symbol = self.module.intern(&name);
                     let local = function.forward_local(symbol, ty);
-                    self.local_names.insert(symbol, local);
+                    self.local_names.insert(name, local);
                     local
                 }
             };
@@ -3010,12 +3017,12 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Local(_) => {
                 let (name, _) = self.expect_local()?;
-                let symbol = self.module.intern(&name);
-                let local = match self.local_names.get(&symbol).copied() {
+                let local = match self.local_names.get(name.as_ref()).copied() {
                     Some(local) => local,
                     None => {
+                        let symbol = self.module.intern(&name);
                         let local = function.forward_local(symbol, INVALID_TYPE);
-                        self.local_names.insert(symbol, local);
+                        self.local_names.insert(name, local);
                         local
                     }
                 };
@@ -3925,8 +3932,8 @@ impl<'a> Parser<'a> {
                     fastmath: call.fastmath,
                     calling_conv: call.calling_conv,
                     operand_bundles: call.operand_bundles,
-                    ret_attrs: call.ret_attrs.into(),
-                    attrs: call.attrs.into(),
+                    ret_attrs: into_attributes(call.ret_attrs),
+                    attrs: into_attributes(call.attrs),
                     attr_group: None,
                 }),
             },
@@ -3967,8 +3974,8 @@ impl<'a> Parser<'a> {
                     fastmath: call.fastmath,
                     calling_conv: call.calling_conv,
                     operand_bundles: call.operand_bundles,
-                    ret_attrs: call.ret_attrs.into(),
-                    attrs: call.attrs.into(),
+                    ret_attrs: into_attributes(call.ret_attrs),
+                    attrs: into_attributes(call.attrs),
                     attr_group: None,
                 }),
                 default_dest,
@@ -4002,8 +4009,8 @@ impl<'a> Parser<'a> {
                     fastmath: call.fastmath,
                     calling_conv: call.calling_conv,
                     operand_bundles: call.operand_bundles,
-                    ret_attrs: call.ret_attrs.into(),
-                    attrs: call.attrs.into(),
+                    ret_attrs: into_attributes(call.ret_attrs),
+                    attrs: into_attributes(call.attrs),
                     attr_group: None,
                 }),
                 normal_dest,
@@ -4205,7 +4212,7 @@ impl<'a> Parser<'a> {
         self.expect_punct('(')?;
         self.skip_eol();
         let mut args = Vec::new();
-        let mut arg_attrs = Vec::new();
+        let mut arg_attrs: Vec<Arc<Vec<Attribute>>> = Vec::new();
         if !self.at_punct(')') {
             loop {
                 if self.eat_ellipsis() {
@@ -4222,10 +4229,15 @@ impl<'a> Parser<'a> {
                             );
                         }
                     };
-                    arg_attrs.push(Vec::new());
                     args.push(Operand::metadata(arg_ty, id));
                 } else {
-                    arg_attrs.push(self.parse_param_attrs()?);
+                    let attrs = self.parse_param_attrs()?;
+                    if !attrs.is_empty() {
+                        while arg_attrs.len() < args.len() {
+                            arg_attrs.push(empty_attributes());
+                        }
+                        arg_attrs.push(into_attributes(attrs));
+                    }
                     args.push(self.parse_value(function, arg_ty)?);
                 }
                 if !self.eat_punct(',') {
@@ -4252,7 +4264,7 @@ impl<'a> Parser<'a> {
                     .map(|ty| crate::function::Param {
                         name: None,
                         ty: *ty,
-                        attrs: Arc::new(Vec::new()),
+                        attrs: empty_attributes(),
                     })
                     .collect();
                 return Ok(ParsedCall {
@@ -4265,7 +4277,7 @@ impl<'a> Parser<'a> {
                     fn_ty,
                     callee,
                     args,
-                    arg_attrs: arg_attrs.into_iter().map(Arc::new).collect(),
+                    arg_attrs,
                 });
             }
             match self.module.types.get(declared) {
@@ -4315,7 +4327,7 @@ impl<'a> Parser<'a> {
             fn_ty,
             callee,
             args,
-            arg_attrs: arg_attrs.into_iter().map(Arc::new).collect(),
+            arg_attrs,
         })
     }
 
