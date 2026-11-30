@@ -2306,7 +2306,7 @@ impl<'a> Writer<'a> {
                 .get(id.index())
                 .copied()
                 .filter(|index| *index != 0)
-                .and_then(|index| u32::try_from(index).ok())
+                .and_then(|index| u32::try_from(index - 1).ok())
                 .ok_or_else(|| Error::bitcode("metadata operand is not emitted")),
         }
     }
@@ -2695,6 +2695,31 @@ mod tests {
         assert_eq!(
             read.functions[decl].attrs.as_ref(),
             &[Attribute("nounwind".to_string())]
+        );
+    }
+
+    #[test]
+    fn metadata_call_operands_use_zero_based_ids() {
+        let mut module = llvm_rust_ir::parse_module("!0 = !\"a\"\n!1 = !\"b\"\n").expect("parse");
+        let ids: Vec<MetadataId> = module
+            .metadata
+            .iter()
+            .filter_map(|(id, metadata)| matches!(metadata, Metadata::String(_)).then_some(id))
+            .collect();
+        assert_eq!(ids.len(), 2);
+        let ty = module.types.intern(Type::Metadata);
+        let writer = Writer::new(&mut module, false);
+        assert_eq!(
+            writer
+                .operand_value_id(&Operand::metadata(ty, ids[0]))
+                .expect("first metadata id"),
+            0
+        );
+        assert_eq!(
+            writer
+                .operand_value_id(&Operand::metadata(ty, ids[1]))
+                .expect("second metadata id"),
+            1
         );
     }
 }

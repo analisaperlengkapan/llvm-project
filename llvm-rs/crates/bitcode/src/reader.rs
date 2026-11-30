@@ -1768,6 +1768,8 @@ impl Reader {
                         state.locals.extend(ids.into_iter().map(LocalRef::Constant));
                     }
                     VALUE_SYMTAB_BLOCK => self.read_vst(child, &mut state)?,
+                    // LLVM 22 may nest the metadata block in a function block.
+                    METADATA_BLOCK => self.read_metadata_block(child)?,
                     METADATA_ATTACHMENT_BLOCK => {
                         return Err(Error::bitcode(
                             "metadata attachments are not supported in this slice",
@@ -1994,6 +1996,15 @@ impl Reader {
         Ok((operand, next))
     }
 
+    fn fixed_param_is_metadata(&self, fn_ty: TypeId, index: usize) -> bool {
+        let Type::Function { params, .. } = self.module.types.get(fn_ty) else {
+            return false;
+        };
+        params
+            .get(index)
+            .is_some_and(|param| matches!(self.module.types.get(*param), Type::Metadata))
+    }
+
     fn decode_metadata_value(
         &mut self,
         record: &Record,
@@ -2005,7 +2016,9 @@ impl Reader {
             .get(index)
             .ok_or_else(|| Error::bitcode(format!("missing instruction operand {index}")))?;
         let metadata_id = inst_id.wrapping_sub(relative as u32);
-        let id = self.metadata_slot(u64::from(metadata_id))?;
+        // Call operands use LLVM's zero-based metadata value IDs; metadata
+        // block references are one-based.
+        let id = self.metadata_slot(u64::from(metadata_id) + 1)?;
         let ty = self.module.types.intern(Type::Metadata);
         Ok((Operand::metadata(ty, id), index + 1))
     }
@@ -2526,18 +2539,17 @@ impl Reader {
                 index += 1;
                 let (callee, next) = self.decode_typed_value(record, index, inst_id, state)?;
                 index = next;
-                let (ret_ty, params, varargs) = match self.module.types.get(fn_ty) {
+                let (ret_ty, fixed, varargs) = match self.module.types.get(fn_ty) {
                     Type::Function {
                         ret,
                         params,
                         varargs,
-                    } => (*ret, params.clone(), *varargs),
+                    } => (*ret, params.len(), *varargs),
                     _ => return Err(Error::bitcode("call with a non-function type")),
                 };
                 let mut args = Vec::new();
-                for param_ty in &params {
-                    let (arg, next) = if matches!(self.module.types.get(*param_ty), Type::Metadata)
-                    {
+                for position in 0..fixed {
+                    let (arg, next) = if self.fixed_param_is_metadata(fn_ty, position) {
                         self.decode_metadata_value(record, index, inst_id)?
                     } else {
                         self.decode_value(record, index, inst_id, state)?
@@ -2664,18 +2676,17 @@ impl Reader {
                 index += 1;
                 let (callee, next) = self.decode_typed_value(record, index, inst_id, state)?;
                 index = next;
-                let (ret_ty, params, varargs) = match self.module.types.get(fn_ty) {
+                let (ret_ty, fixed, varargs) = match self.module.types.get(fn_ty) {
                     Type::Function {
                         ret,
                         params,
                         varargs,
-                    } => (*ret, params.clone(), *varargs),
+                    } => (*ret, params.len(), *varargs),
                     _ => return Err(Error::bitcode("callbr with a non-function type")),
                 };
                 let mut args = Vec::new();
-                for param_ty in &params {
-                    let (arg, next) = if matches!(self.module.types.get(*param_ty), Type::Metadata)
-                    {
+                for position in 0..fixed {
+                    let (arg, next) = if self.fixed_param_is_metadata(fn_ty, position) {
                         self.decode_metadata_value(record, index, inst_id)?
                     } else {
                         self.decode_value(record, index, inst_id, state)?
@@ -2782,18 +2793,17 @@ impl Reader {
                 index += 1;
                 let (callee, next) = self.decode_typed_value(record, index, inst_id, state)?;
                 index = next;
-                let (ret_ty, params, varargs) = match self.module.types.get(fn_ty) {
+                let (ret_ty, fixed, varargs) = match self.module.types.get(fn_ty) {
                     Type::Function {
                         ret,
                         params,
                         varargs,
-                    } => (*ret, params.clone(), *varargs),
+                    } => (*ret, params.len(), *varargs),
                     _ => return Err(Error::bitcode("invoke with a non-function type")),
                 };
                 let mut args = Vec::new();
-                for param_ty in &params {
-                    let (arg, next) = if matches!(self.module.types.get(*param_ty), Type::Metadata)
-                    {
+                for position in 0..fixed {
+                    let (arg, next) = if self.fixed_param_is_metadata(fn_ty, position) {
                         self.decode_metadata_value(record, index, inst_id)?
                     } else {
                         self.decode_value(record, index, inst_id, state)?
@@ -4024,6 +4034,43 @@ mod tests {
             panic!("expected metadata string");
         };
         assert_eq!(bytes, &[0xff]);
+    }
+
+    #[test]
+    fn metadata_call_ids_decode_to_one_based_slots() {
+        let mut reader = test_reader(Vec::new());
+        let first = reader
+            .push_metadata(Metadata::String(b"a".to_vec()))
+            .expect("first metadata");
+        let second = reader
+            .push_metadata(Metadata::String(b"b".to_vec()))
+            .expect("second metadata");
+
+        let mut operands = crate::bitstream::Operands::new();
+        operands.push(10);
+        let record = Record {
+            code: 0,
+            operands,
+            blob: None,
+        };
+        let (operand, next) = reader
+            .decode_metadata_value(&record, 0, 10)
+            .expect("decode first metadata argument");
+        assert!(matches!(operand.kind, OperandKind::Metadata(id) if id == first));
+        assert_eq!(next, 1);
+
+        let mut operands = crate::bitstream::Operands::new();
+        operands.push(9);
+        let record = Record {
+            code: 0,
+            operands,
+            blob: None,
+        };
+        let (operand, next) = reader
+            .decode_metadata_value(&record, 0, 10)
+            .expect("decode second metadata argument");
+        assert!(matches!(operand.kind, OperandKind::Metadata(id) if id == second));
+        assert_eq!(next, 1);
     }
 }
 
