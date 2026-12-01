@@ -191,20 +191,15 @@ fn ensure_implicit_alloca(module: &mut Module) {
 
 fn ensure_token_none(module: &mut Module) {
     let needs_token_none = module.functions.iter().any(|(_, function)| {
-        function.insts.iter().any(|(_, inst)| {
-            matches!(
-                inst.kind,
-                InstKind::CatchSwitch {
-                    parent_pad: None,
-                    ..
-                } | InstKind::CatchPad {
-                    parent_pad: None,
-                    ..
-                } | InstKind::CleanupPad {
-                    parent_pad: None,
-                    ..
-                }
-            )
+        function.insts.iter().any(|(_, inst)| match &inst.kind {
+            InstKind::CatchSwitch { data } => data.parent_pad.is_none(),
+            InstKind::CatchPad {
+                parent_pad: None, ..
+            }
+            | InstKind::CleanupPad {
+                parent_pad: None, ..
+            } => true,
+            _ => false,
         })
     });
     if !needs_token_none {
@@ -2190,11 +2185,10 @@ impl<'a> Writer<'a> {
                 self.push_value_and_type(&mut operands, value, inst_id)?;
                 self.stream.emit_record(FUNC_INST_RESUME, &operands);
             }
-            InstKind::CatchSwitch {
-                parent_pad,
-                handlers,
-                unwind_dest,
-            } => {
+            InstKind::CatchSwitch { data } => {
+                let parent_pad = &data.parent_pad;
+                let handlers = &data.handlers;
+                let unwind_dest = &data.unwind_dest;
                 let mut operands = Operands::new();
                 self.push_parent_pad(&mut operands, *parent_pad, inst_id)?;
                 operands.push(handlers.len() as u64);
@@ -2435,7 +2429,7 @@ impl<'a> Writer<'a> {
         value: &Operand,
         inst_id: u32,
     ) -> Result<()> {
-        if matches!(value.kind, OperandKind::Metadata(_)) {
+        if matches!(value.kind(), OperandKind::Metadata(_)) {
             return Err(Error::bitcode(
                 "metadata operands are only supported in fixed call arguments",
             ));
@@ -2449,7 +2443,7 @@ impl<'a> Writer<'a> {
     }
 
     fn operand_value_id(&self, value: &Operand) -> Result<u32> {
-        match value.kind {
+        match value.kind() {
             OperandKind::Local(id) => self
                 .local_values
                 .get(id as usize)

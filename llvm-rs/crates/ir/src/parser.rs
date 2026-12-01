@@ -3239,7 +3239,7 @@ impl<'a> Parser<'a> {
         }
         self.expect_punct(')')?;
         let zero_offset = inrange.is_none()
-            && indices.iter().all(|index| match index.value.kind {
+            && indices.iter().all(|index| match index.value.kind() {
                 OperandKind::Const(id) => {
                     matches!(self.module.constant(id).kind, ConstKind::Int(0))
                 }
@@ -3509,7 +3509,7 @@ impl<'a> Parser<'a> {
         addrspace: Option<u32>,
         span: Span,
     ) -> Result<()> {
-        match callee.kind {
+        match callee.kind() {
             OperandKind::Function(id) => {
                 self.pending_callee_addrspaces.push(PendingCalleeAddrspace {
                     symbol: self.module.functions[id].name,
@@ -4094,7 +4094,7 @@ impl<'a> Parser<'a> {
                 };
                 Ok((
                     InstKind::Gep {
-                        flags,
+                        flags: flags as u8,
                         source_ty,
                         ptr,
                         indices,
@@ -4343,7 +4343,7 @@ impl<'a> Parser<'a> {
                 let mask_ty = self.parse_type()?;
                 let mask = self.parse_value_forward(function, mask_ty)?;
                 let mask_ty = self.require_operand_type(mask, mask_ty, "shufflevector mask")?;
-                if !matches!(mask.kind, OperandKind::Const(_)) {
+                if !matches!(mask.kind(), OperandKind::Const(_)) {
                     return Err(self.error("shufflevector mask must be a constant"));
                 }
                 let mask = self.canonicalize_shuffle_mask(mask);
@@ -4487,7 +4487,7 @@ impl<'a> Parser<'a> {
     }
 
     fn canonicalize_shuffle_mask(&mut self, mask: Operand) -> Operand {
-        let OperandKind::Const(id) = mask.kind else {
+        let OperandKind::Const(id) = mask.kind() else {
             return mask;
         };
         let ty = mask.ty;
@@ -4554,7 +4554,7 @@ impl<'a> Parser<'a> {
     }
 
     fn resolved_operand_type(&mut self, operand: Operand) -> TypeId {
-        match operand.kind {
+        match operand.kind() {
             OperandKind::Global(_) | OperandKind::Function(_) => self.module.types.pointer(),
             _ => operand.ty,
         }
@@ -4777,9 +4777,11 @@ impl<'a> Parser<'a> {
         let ty = self.module.types.intern(Type::Token);
         Ok((
             InstKind::CatchSwitch {
-                parent_pad,
-                handlers,
-                unwind_dest,
+                data: Box::new(crate::inst::CatchSwitchData {
+                    parent_pad,
+                    handlers,
+                    unwind_dest,
+                }),
             },
             Some(ty),
         ))
@@ -4953,7 +4955,7 @@ impl<'a> Parser<'a> {
         let operand_bundles = self.parse_operand_bundles(function)?;
         let fn_ty = if matches!(self.module.types.get(ty), Type::Function { .. }) {
             ty
-        } else if let OperandKind::Function(id) = callee.kind {
+        } else if let OperandKind::Function(id) = callee.kind() {
             let declared = self.module.functions[id].ty;
             if !self.module.types.is_valid(declared) {
                 let params: Vec<TypeId> = args.iter().map(|arg| arg.ty).collect();
@@ -4997,12 +4999,12 @@ impl<'a> Parser<'a> {
             let params: Vec<TypeId> = args.iter().map(|arg| arg.ty).collect();
             self.module.types.function(ret_ty, params, false)
         };
-        if let OperandKind::Const(id) = callee.kind {
+        if let OperandKind::Const(id) = callee.kind() {
             if let ConstKind::InlineAsm(data) = &mut self.module.constants[id].kind {
                 data.fn_ty = fn_ty;
             }
         }
-        if let OperandKind::Function(id) = callee.kind {
+        if let OperandKind::Function(id) = callee.kind() {
             let name = self.module.name(self.module.functions[id].name);
             if name.starts_with("llvm.")
                 && !self.module.types.is_valid(self.module.functions[id].ty)
@@ -5471,7 +5473,7 @@ fn is_debug_intrinsic(module: &Module, kind: &InstKind) -> bool {
     let InstKind::Call { data, .. } = kind else {
         return false;
     };
-    let OperandKind::Function(id) = data.callee.kind else {
+    let OperandKind::Function(id) = data.callee.kind() else {
         return false;
     };
     module
@@ -6266,8 +6268,8 @@ entry:
             let inst = function.insts.get(block.insts[0]);
             match &inst.kind {
                 InstKind::Binary { lhs, rhs, .. } => {
-                    assert_eq!(lhs.kind, OperandKind::Local(0));
-                    assert_eq!(rhs.kind, OperandKind::Local(1));
+                    assert_eq!(lhs.kind(), OperandKind::Local(0));
+                    assert_eq!(rhs.kind(), OperandKind::Local(1));
                 }
                 other => panic!("unexpected instruction: {other:?}"),
             }
@@ -6293,7 +6295,7 @@ entry:
         assert_eq!(module.name(second), "+00");
         let block = function.blocks.iter().next().expect("entry block").1;
         match &function.insts.get(block.insts[0]).kind {
-            InstKind::Ret { value: Some(value) } => assert_eq!(value.kind, OperandKind::Local(0)),
+            InstKind::Ret { value: Some(value) } => assert_eq!(value.kind(), OperandKind::Local(0)),
             other => panic!("unexpected terminator: {other:?}"),
         }
 
@@ -6305,7 +6307,7 @@ entry:
         let function = &reparsed.functions[id];
         let block = function.blocks.iter().next().expect("entry block").1;
         match &function.insts.get(block.insts[0]).kind {
-            InstKind::Ret { value: Some(value) } => assert_eq!(value.kind, OperandKind::Local(0)),
+            InstKind::Ret { value: Some(value) } => assert_eq!(value.kind(), OperandKind::Local(0)),
             other => panic!("unexpected reparsed terminator: {other:?}"),
         }
     }

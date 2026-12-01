@@ -2086,7 +2086,7 @@ impl Reader {
         state: &mut FuncState,
     ) -> Result<(Option<Operand>, usize)> {
         let (operand, next) = self.decode_value(record, index, inst_id, state)?;
-        let is_none = match operand.kind {
+        let is_none = match operand.kind() {
             OperandKind::Const(id) => {
                 let constant = self.module.constant(id);
                 matches!(self.module.types.get(constant.ty), Type::Token)
@@ -2108,7 +2108,7 @@ impl Reader {
         let (mut operand, next) = self.decode_value(record, index, inst_id, state)?;
         if operand.ty == INVALID_TYPE {
             operand.ty = expected;
-            if let OperandKind::Local(id) = operand.kind {
+            if let OperandKind::Local(id) = operand.kind() {
                 self.module.functions[state.id].locals[id as usize].ty = expected;
             }
         }
@@ -2165,7 +2165,7 @@ impl Reader {
                 .get(next)
                 .ok_or_else(|| Error::bitcode("missing instruction operand type"))?;
             operand.ty = self.type_at(type_index)?;
-            if let OperandKind::Local(id) = operand.kind {
+            if let OperandKind::Local(id) = operand.kind() {
                 self.module.functions[state.id].locals[id as usize].ty = operand.ty;
             }
             next += 1;
@@ -2358,7 +2358,7 @@ impl Reader {
                 let size_value = record.operands[2] as u32;
                 let size = self.resolve_value(state, size_value)?;
                 let i32_ty = self.module.types.int(32);
-                let count = match size.kind {
+                let count = match size.kind() {
                     OperandKind::Const(id)
                         if size.ty == i32_ty
                             && self.module.constant(id).kind == ConstKind::Int(1) =>
@@ -2546,7 +2546,7 @@ impl Reader {
                 index = next;
                 if new.ty == INVALID_TYPE {
                     new.ty = cmp.ty;
-                    if let OperandKind::Local(id) = new.kind {
+                    if let OperandKind::Local(id) = new.kind() {
                         self.module.functions[state.id].locals[id as usize].ty = cmp.ty;
                     }
                 }
@@ -2596,7 +2596,8 @@ impl Reader {
                 ))
             }
             FUNC_INST_GEP => {
-                let flags = record.operands.first().copied().unwrap_or(0) as u32;
+                let flags = u8::try_from(record.operands.first().copied().unwrap_or(0))
+                    .map_err(|_| Error::bitcode("GEP flags are out of range"))?;
                 let source_ty = self.type_at(record.operands[1])?;
                 let (ptr, mut index) = self.decode_typed_value(record, 2, inst_id, state)?;
                 let mut indices = Vec::new();
@@ -3020,9 +3021,11 @@ impl Reader {
                 let ty = self.module.types.token();
                 Ok((
                     InstKind::CatchSwitch {
-                        parent_pad,
-                        handlers,
-                        unwind_dest,
+                        data: Box::new(llvm_rust_ir::CatchSwitchData {
+                            parent_pad,
+                            handlers,
+                            unwind_dest,
+                        }),
                     },
                     Some(ty),
                 ))
@@ -3310,7 +3313,7 @@ impl Reader {
                     self.decode_value_as(record, index, inst_id, state, first.ty)?;
                 index = next;
                 let (mask, _) = self.decode_typed_value(record, index, inst_id, state)?;
-                if !matches!(mask.kind, OperandKind::Const(_)) {
+                if !matches!(mask.kind(), OperandKind::Const(_)) {
                     return Err(Error::bitcode("shufflevector mask is not a constant"));
                 }
                 let (elem, _, scalable) =
@@ -3622,7 +3625,7 @@ fn decode_align(value: u64) -> Option<u64> {
 
 fn constant_refs(kind: &ConstKind) -> Vec<ConstId> {
     fn push_operand(operand: &Operand, out: &mut Vec<ConstId>) {
-        if let OperandKind::Const(id) = operand.kind {
+        if let OperandKind::Const(id) = operand.kind() {
             out.push(id);
         }
     }
@@ -3780,7 +3783,7 @@ mod tests {
             panic!("expected cast, got {:?}", cast.kind);
         };
         assert_eq!(*op, CastOp::PtrToInt);
-        assert_eq!(value.kind, OperandKind::Const(ConstId::from_raw(1)));
+        assert_eq!(value.kind(), OperandKind::Const(ConstId::from_raw(1)));
         assert_eq!(
             reader.module.constant(ConstId::from_raw(1)).kind,
             ConstKind::Null
@@ -4070,10 +4073,7 @@ mod tests {
             ty,
             ConstKind::Expr(ConstExpr::Cast {
                 op: CastOp::BitCast,
-                value: Operand {
-                    ty,
-                    kind: OperandKind::Const(id),
-                },
+                value: Operand::constant(ty, id),
             }),
         );
         let error = reader
@@ -4170,7 +4170,7 @@ mod tests {
         let (operand, next) = reader
             .decode_metadata_value(&record, 0, 10)
             .expect("decode first metadata argument");
-        assert!(matches!(operand.kind, OperandKind::Metadata(id) if id == first));
+        assert!(matches!(operand.kind(), OperandKind::Metadata(id) if id == first));
         assert_eq!(next, 1);
 
         let mut operands = crate::bitstream::Operands::new();
@@ -4183,7 +4183,7 @@ mod tests {
         let (operand, next) = reader
             .decode_metadata_value(&record, 0, 10)
             .expect("decode second metadata argument");
-        assert!(matches!(operand.kind, OperandKind::Metadata(id) if id == second));
+        assert!(matches!(operand.kind(), OperandKind::Metadata(id) if id == second));
         assert_eq!(next, 1);
     }
 

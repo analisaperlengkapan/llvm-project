@@ -514,7 +514,7 @@ fn collect_operand_types(
     ordered: &mut Vec<TypeId>,
 ) {
     collect_type_order(module, operand.ty, seen, ordered);
-    if let OperandKind::Const(id) = operand.kind {
+    if let OperandKind::Const(id) = operand.kind() {
         collect_constant_types(module, id, seen, ordered);
     }
 }
@@ -1138,15 +1138,11 @@ fn block_predecessors(function: &Function) -> Vec<Vec<BlockId>> {
                     add(*normal_dest);
                     add(*unwind_dest);
                 }
-                InstKind::CatchSwitch {
-                    handlers,
-                    unwind_dest,
-                    ..
-                } => {
-                    for dest in handlers {
+                InstKind::CatchSwitch { data } => {
+                    for dest in &data.handlers {
                         add(*dest);
                     }
-                    if let Some(dest) = unwind_dest {
+                    if let Some(dest) = &data.unwind_dest {
                         add(*dest);
                     }
                 }
@@ -1370,7 +1366,7 @@ fn write_instruction(
             indices,
         } => {
             out.push_str("getelementptr ");
-            write_gep_flags(*flags, out);
+            write_gep_flags(u32::from(*flags), out);
             write_type(out, &module.types, *source_ty);
             out.push_str(", ");
             write_operand(module, function, *ptr, metadata_ids, out);
@@ -1526,11 +1522,10 @@ fn write_instruction(
             out.push_str("resume ");
             write_operand(module, function, *value, metadata_ids, out);
         }
-        InstKind::CatchSwitch {
-            parent_pad,
-            handlers,
-            unwind_dest,
-        } => {
+        InstKind::CatchSwitch { data } => {
+            let parent_pad = &data.parent_pad;
+            let handlers = &data.handlers;
+            let unwind_dest = &data.unwind_dest;
             out.push_str("catchswitch ");
             write_parent_pad(module, function, *parent_pad, metadata_ids, out);
             out.push_str(" [");
@@ -1805,7 +1800,7 @@ fn write_call(
         out.push_str(&attr.0);
         out.push(' ');
     }
-    let callee_addrspace = match callee.kind {
+    let callee_addrspace = match callee.kind() {
         OperandKind::Function(id) => module.functions[id].addrspace,
         OperandKind::Global(id) => module.globals[id].addrspace,
         _ => match module.types.get(callee.ty) {
@@ -1919,7 +1914,7 @@ fn write_callee(
     metadata_ids: &FastHashMap<MetadataId, u32>,
     out: &mut String,
 ) {
-    match operand.kind {
+    match operand.kind() {
         OperandKind::Function(id) => {
             out.push('@');
             write_function_name(out, module, id);
@@ -2023,7 +2018,7 @@ fn write_value(
     metadata_ids: &FastHashMap<MetadataId, u32>,
     out: &mut String,
 ) {
-    match operand.kind {
+    match operand.kind() {
         OperandKind::Local(id) => {
             let name = function
                 .local_name(id)
@@ -2189,14 +2184,14 @@ fn write_constant_cached(
 
 fn operand_is_zero(module: &Module, operand: Operand) -> bool {
     matches!(
-        operand.kind,
+        operand.kind(),
         OperandKind::Const(id) if matches!(module.constant(id).kind, ConstKind::Int(0))
     )
 }
 
 fn operand_is_null(module: &Module, operand: Operand) -> bool {
     matches!(
-        operand.kind,
+        operand.kind(),
         OperandKind::Const(id) if matches!(module.constant(id).kind, ConstKind::Null)
     )
 }
@@ -2218,7 +2213,7 @@ fn write_const_expr(
                 indices,
             } = &**gep;
             out.push_str("getelementptr ");
-            write_gep_flags(*flags, out);
+            write_gep_flags(u32::from(*flags), out);
             if let Some((lower, upper)) = inrange {
                 out.push_str("inrange(");
                 write_i128(out, *lower);
@@ -2331,7 +2326,7 @@ fn write_const_value(
     out: &mut String,
     block_slot_cache: &mut FastHashMap<FuncId, Vec<Option<usize>>>,
 ) {
-    match operand.kind {
+    match operand.kind() {
         OperandKind::Const(id) => write_constant_cached(module, id, out, block_slot_cache),
         OperandKind::Global(id) => {
             out.push('@');

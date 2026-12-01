@@ -689,6 +689,14 @@ pub struct CallData {
     pub attr_group: Option<u32>,
 }
 
+/// Payload for a `catchswitch` instruction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatchSwitchData {
+    pub parent_pad: Option<Operand>,
+    pub handlers: Vec<BlockId>,
+    pub unwind_dest: Option<BlockId>,
+}
+
 /// Payload for a `cmpxchg` instruction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CmpXchgData {
@@ -772,7 +780,7 @@ pub enum InstKind {
         data: Box<CmpXchgData>,
     },
     Gep {
-        flags: u32,
+        flags: u8,
         source_ty: TypeId,
         ptr: Operand,
         indices: Vec<GepIndex>,
@@ -800,9 +808,7 @@ pub enum InstKind {
         value: Operand,
     },
     CatchSwitch {
-        parent_pad: Option<Operand>,
-        handlers: Vec<BlockId>,
-        unwind_dest: Option<BlockId>,
+        data: Box<CatchSwitchData>,
     },
     CatchPad {
         parent_pad: Option<Operand>,

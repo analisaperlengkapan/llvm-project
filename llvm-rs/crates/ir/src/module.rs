@@ -730,7 +730,7 @@ impl Module {
             .into_iter()
             .flatten()
             {
-                if let OperandKind::Metadata(id) = operand.kind {
+                if let OperandKind::Metadata(id) = operand.kind() {
                     stack.push(id);
                 }
             }
@@ -742,13 +742,13 @@ impl Module {
                     _ => continue,
                 };
                 for arg in &data.args {
-                    if let OperandKind::Metadata(id) = arg.kind {
+                    if let OperandKind::Metadata(id) = arg.kind() {
                         stack.push(id);
                     }
                 }
                 for bundle in &data.operand_bundles {
                     for input in &bundle.inputs {
-                        if let OperandKind::Metadata(id) = input.kind {
+                        if let OperandKind::Metadata(id) = input.kind() {
                             stack.push(id);
                         }
                     }
@@ -1185,7 +1185,7 @@ impl Module {
                     _ => self.functions[function_id].prologue_mut(),
                 };
                 let Some(operand) = operand else { continue };
-                match operand.kind {
+                match operand.kind() {
                     OperandKind::Function(function) => {
                         if let Some(name) = invalid_functions.get(&function)
                             && let Some(global) = function_to_global.get(name).copied()
@@ -1194,7 +1194,7 @@ impl Module {
                                 .types
                                 .pointer_in(global_addrspaces.get(&global).copied().unwrap_or(0));
                             retarget_operand_type(&self.types, operand, expected)?;
-                            operand.kind = OperandKind::Global(global);
+                            operand.set_kind(OperandKind::Global(global));
                         }
                     }
                     OperandKind::Global(global) => {
@@ -1205,7 +1205,7 @@ impl Module {
                                 function_addrspaces.get(&function).copied().unwrap_or(0),
                             );
                             retarget_operand_type(&self.types, operand, expected)?;
-                            operand.kind = OperandKind::Function(function);
+                            operand.set_kind(OperandKind::Function(function));
                         }
                     }
                     _ => {}
@@ -1219,7 +1219,7 @@ impl Module {
             for inst_id in insts {
                 let inst = &mut self.functions[function_id].insts[inst_id];
                 let mut retarget_error = None;
-                for_each_operand_mut(&mut inst.kind, |operand| match operand.kind {
+                for_each_operand_mut(&mut inst.kind, |operand| match operand.kind() {
                     OperandKind::Global(global) => {
                         if let Some(name) = invalid_globals.get(&global)
                             && let Some(function) = global_to_function.get(name).copied()
@@ -1233,7 +1233,7 @@ impl Module {
                                 retarget_error = Some(error);
                                 return;
                             }
-                            operand.kind = OperandKind::Function(function);
+                            operand.set_kind(OperandKind::Function(function));
                         }
                     }
                     OperandKind::Function(function) => {
@@ -1249,7 +1249,7 @@ impl Module {
                                 retarget_error = Some(error);
                                 return;
                             }
-                            operand.kind = OperandKind::Global(global);
+                            operand.set_kind(OperandKind::Global(global));
                         }
                     }
                     _ => {}
@@ -1620,16 +1620,16 @@ fn rewrite_forward_operand(
     function_to_global: &FastHashMap<FuncId, GlobalId>,
     global_to_function: &FastHashMap<GlobalId, FuncId>,
 ) -> bool {
-    match operand.kind {
+    match operand.kind() {
         OperandKind::Function(function) => {
             if let Some(global) = function_to_global.get(&function) {
-                operand.kind = OperandKind::Global(*global);
+                operand.set_kind(OperandKind::Global(*global));
                 return true;
             }
         }
         OperandKind::Global(global) => {
             if let Some(function) = global_to_function.get(&global) {
-                operand.kind = OperandKind::Function(*function);
+                operand.set_kind(OperandKind::Function(*function));
                 return true;
             }
         }
@@ -2106,8 +2106,8 @@ fn resolved_metadata_id(
 }
 
 fn remap_operand_metadata(operand: &mut Operand, canonical: &FastHashMap<MetadataId, MetadataId>) {
-    if let OperandKind::Metadata(id) = &mut operand.kind {
-        *id = resolved_metadata_id(canonical, *id);
+    if let OperandKind::Metadata(id) = operand.kind() {
+        operand.set_kind(OperandKind::Metadata(resolved_metadata_id(canonical, id)));
     }
 }
 
@@ -2117,7 +2117,7 @@ pub(crate) fn resolve_local_operand_types(function: &mut Function, types: &TypeT
     let local_types: Vec<TypeId> = function.locals.iter().map(|local| local.ty).collect();
     for inst in function.insts.values_mut() {
         for_each_operand_mut(&mut inst.kind, |operand| {
-            if let OperandKind::Local(local) = operand.kind
+            if let OperandKind::Local(local) = operand.kind()
                 && !types.is_valid(operand.ty)
             {
                 let ty = local_types[local as usize];
@@ -2240,7 +2240,8 @@ fn for_each_operand_mut(kind: &mut InstKind, mut visit: impl FnMut(&mut Operand)
             }
         }
         InstKind::Resume { value } => visit(value),
-        InstKind::CatchSwitch { parent_pad, .. } => {
+        InstKind::CatchSwitch { data } => {
+            let parent_pad = &mut data.parent_pad;
             if let Some(parent_pad) = parent_pad {
                 visit(parent_pad);
             }

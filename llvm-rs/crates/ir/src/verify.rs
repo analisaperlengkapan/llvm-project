@@ -819,7 +819,7 @@ fn verify_instruction(
                     );
                 }
             }
-            if let OperandKind::Function(id) = callee.kind {
+            if let OperandKind::Function(id) = callee.kind() {
                 if let Some(function_ref) = module.functions.try_get(id) {
                     if module.types.is_valid(function_ref.ty) {
                         if let Some((_, params, varargs)) = module.function_type(id) {
@@ -893,7 +893,7 @@ fn verify_instruction(
                     errors.push(Error::verify("callbr has a duplicate indirect destination"));
                 }
             }
-            match callee.kind {
+            match callee.kind() {
                 OperandKind::Const(id)
                     if module.constants.try_get(id).is_some_and(|constant| {
                         matches!(constant.kind, ConstKind::InlineAsm { .. })
@@ -901,7 +901,7 @@ fn verify_instruction(
                 _ => errors.push(Error::verify("callbr callee is not inline asm")),
             }
             for arg in args {
-                let OperandKind::Const(id) = arg.kind else {
+                let OperandKind::Const(id) = arg.kind() else {
                     continue;
                 };
                 let Some(ConstKind::BlockAddress {
@@ -960,7 +960,7 @@ fn verify_instruction(
             }
             check_block(function, *normal_dest, errors, "invoke normal destination");
             check_block(function, *unwind_dest, errors, "invoke unwind destination");
-            if let OperandKind::Function(id) = callee.kind
+            if let OperandKind::Function(id) = callee.kind()
                 && let Some(function_ref) = module.functions.try_get(id)
                 && module.types.is_valid(function_ref.ty)
                 && let Some((_, params, varargs)) = module.function_type(id)
@@ -999,11 +999,10 @@ fn verify_instruction(
         InstKind::Resume { value } => {
             check_operand(module, function, *value, errors, "resume value");
         }
-        InstKind::CatchSwitch {
-            parent_pad,
-            handlers,
-            unwind_dest,
-        } => {
+        InstKind::CatchSwitch { data } => {
+            let parent_pad = &data.parent_pad;
+            let handlers = &data.handlers;
+            let unwind_dest = &data.unwind_dest;
             if let Some(parent_pad) = parent_pad {
                 check_token_operand(
                     module,
@@ -1256,7 +1255,7 @@ fn verify_instruction(
                 "shufflevector second vector",
             );
             check_operand(module, function, *mask, errors, "shufflevector mask");
-            if !matches!(mask.kind, OperandKind::Const(_)) {
+            if !matches!(mask.kind(), OperandKind::Const(_)) {
                 errors.push(Error::verify("shufflevector mask is not a constant"));
             }
             match module.types.vector_info(first.ty) {
@@ -1458,7 +1457,7 @@ fn check_const_operand(
     errors: &mut Vec<VerifyError>,
     what: &str,
 ) {
-    match operand.kind {
+    match operand.kind() {
         OperandKind::Const(id) => match module.constants.try_get(id) {
             Some(constant) if constant.ty == operand.ty => {}
             Some(_) => errors.push(Error::verify(format!(
@@ -1496,7 +1495,7 @@ fn check_callee_pointer(
     errors: &mut Vec<VerifyError>,
     what: &str,
 ) {
-    let ty = match callee.kind {
+    let ty = match callee.kind() {
         // Symbol operands carry their value type; the operand itself is an
         // address, so only local and constant callees need a pointer check.
         OperandKind::Function(_) | OperandKind::Global(_) => return,
@@ -1514,7 +1513,7 @@ fn check_operand(
     errors: &mut Vec<VerifyError>,
     what: &str,
 ) {
-    match operand.kind {
+    match operand.kind() {
         OperandKind::Local(id) => {
             if id as usize >= function.locals.len() {
                 errors.push(Error::verify(format!("{what} local value is out of range")));
@@ -1630,7 +1629,7 @@ fn resolver_function(
             .filter(|global| global.kind == GlobalKind::Alias)
             .and_then(|global| global.init)
             .and_then(|init| resolver_function(module, init, depth + 1)),
-        ConstKind::Expr(ConstExpr::Cast { value, .. }) => match value.kind {
+        ConstKind::Expr(ConstExpr::Cast { value, .. }) => match value.kind() {
             OperandKind::Const(id) => resolver_function(module, id, depth + 1),
             _ => None,
         },
@@ -1656,11 +1655,11 @@ fn aliasee_is_definition(module: &Module, id: crate::constant::ConstId, depth: u
             .functions
             .try_get(*function)
             .is_some_and(|function| !function.is_declaration),
-        ConstKind::Expr(ConstExpr::Cast { value, .. }) => match value.kind {
+        ConstKind::Expr(ConstExpr::Cast { value, .. }) => match value.kind() {
             OperandKind::Const(id) => aliasee_is_definition(module, id, depth + 1),
             _ => false,
         },
-        ConstKind::Expr(ConstExpr::Gep(gep)) => match gep.ptr.kind {
+        ConstKind::Expr(ConstExpr::Gep(gep)) => match gep.ptr.kind() {
             OperandKind::Const(id) => aliasee_is_definition(module, id, depth + 1),
             _ => false,
         },
