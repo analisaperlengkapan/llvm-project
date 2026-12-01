@@ -521,9 +521,9 @@ output and 9.8% below C++ LLVM. Both the C++ `llvm-dis` oracle and
 Planning still has a CPU cost: in-process `--bitcode-write` rose from 4.01 ms
 before abbreviations to 5.22 ms with the cached and shared plans (50
 iterations, `taskset -c 0`). End-to-end process medians with 11 timed runs
-after 3 warmups are still well ahead of C++: `llvm-as-rust` 28.4 ms versus
-67.9 ms, and `llvm-dis-rust` 25.0 ms versus 67.6 ms on C++-produced bitcode.
-Peak RSS is 14.9 MiB versus 59.8/58.7 MiB. The smaller output is a layout
+after 3 warmups are still well ahead of C++: `llvm-as-rust` 27.2 ms versus
+62.7 ms, and `llvm-dis-rust` 24.9 ms versus 61.9 ms on C++-produced bitcode.
+Peak RSS is 9.2/13.5 MiB versus 59.4/57.8 MiB. The smaller output is a layout
 improvement, not a claim about generated code.
 
 The Windows-funclet slice adds a 543,977-byte corpus with 1000 functions that
