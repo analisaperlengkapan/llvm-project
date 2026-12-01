@@ -546,7 +546,7 @@ fn verify_function(
     }
     for (_, block) in function.blocks.iter() {
         if block.insts.is_empty() {
-            let label = block.name.map(|name| module.name(name)).unwrap_or("0");
+            let label = block.name().map(|name| module.name(name)).unwrap_or("0");
             errors.push(Error::verify(format!(
                 "block %{label} in @{} has no terminator",
                 module.name(function.name)

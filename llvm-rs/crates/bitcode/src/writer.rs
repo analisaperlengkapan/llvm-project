@@ -1757,7 +1757,7 @@ impl<'a> Writer<'a> {
         let has_names = function.locals.iter().any(|local| local.name().is_some())
             || function
                 .blocks_in_order()
-                .any(|(_, block)| block.name.is_some() && !block.name_is_slot);
+                .any(|(_, block)| block.name().is_some() && !block.name_is_slot);
         if !has_names {
             return Ok(());
         }
@@ -1792,7 +1792,7 @@ impl<'a> Writer<'a> {
             if block.name_is_slot {
                 continue;
             }
-            if let Some(name) = block.name {
+            if let Some(name) = block.name() {
                 let name = self.module.name(name);
                 write_vst_record(&mut self.stream, bb_abbrev, VST_BBENTRY, index as u64, name);
             }

@@ -1622,7 +1622,7 @@ impl Reader {
                 function_ref
                     .blocks
                     .get(block)
-                    .name
+                    .name()
                     .ok_or_else(|| Error::bitcode("blockaddress target block has no name"))?
             };
             self.module.constants[constant].kind = ConstKind::BlockAddress { function, block };
@@ -1902,21 +1902,21 @@ impl Reader {
 
     fn assign_unnamed_slots(&mut self, id: FuncId) -> Result<()> {
         let function = &self.module.functions[id];
-        if function.params.iter().all(|param| param.name.is_some())
+        if function.params.iter().all(|param| param.name().is_some())
             && function.locals.iter().all(|local| local.name().is_some())
             && function
                 .blocks_in_order()
-                .all(|(_, block)| block.name.is_some())
+                .all(|(_, block)| block.name().is_some())
         {
             return Ok(());
         }
         let mut slot = 0u32;
         let param_count = self.module.functions[id].params.len();
         for index in 0..param_count {
-            if self.module.functions[id].params[index].name.is_none() {
+            if self.module.functions[id].params[index].name().is_none() {
                 let symbol = self.slot_symbol(slot, false);
                 let function = &mut self.module.functions[id];
-                function.params[index].name = Some(symbol);
+                function.params[index].set_name(Some(symbol));
                 function.locals[index].set_name(Some(symbol));
                 slot = slot
                     .checked_add(1)
@@ -1928,7 +1928,7 @@ impl Reader {
             .map(|(block_id, _)| block_id)
             .collect();
         for block_id in blocks {
-            let block_name = self.module.functions[id].blocks[block_id].name;
+            let block_name = self.module.functions[id].blocks[block_id].name();
             if block_name.is_none() {
                 let symbol = self.slot_symbol(slot, true);
                 let function = &mut self.module.functions[id];
@@ -1991,7 +1991,7 @@ impl Reader {
                             let function = &mut self.module.functions[state.id];
                             function.locals[local as usize].set_name(Some(symbol));
                             if (local as usize) < function.params.len() {
-                                function.params[local as usize].name = Some(symbol);
+                                function.params[local as usize].set_name(Some(symbol));
                             }
                         }
                     }

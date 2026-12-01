@@ -89,17 +89,55 @@ fn encode_local_name(name: Option<Symbol>) -> Option<NonZeroU32> {
 /// A function parameter.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Param {
-    pub name: Option<Symbol>,
+    name: Option<NonZeroU32>,
     pub ty: TypeId,
     pub attrs: Arc<Vec<Attribute>>,
+}
+
+impl Param {
+    /// Creates a parameter.
+    #[inline]
+    pub fn new(name: Option<Symbol>, ty: TypeId, attrs: Arc<Vec<Attribute>>) -> Self {
+        Self {
+            name: encode_local_name(name),
+            ty,
+            attrs,
+        }
+    }
+
+    /// Returns the parameter name.
+    #[inline]
+    pub fn name(&self) -> Option<Symbol> {
+        self.name.map(|name| Symbol::from_raw(name.get() - 1))
+    }
+
+    /// Renames the parameter.
+    #[inline]
+    pub fn set_name(&mut self, name: Option<Symbol>) {
+        self.name = encode_local_name(name);
+    }
 }
 
 /// A basic block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Block {
-    pub name: Option<Symbol>,
+    name: Option<NonZeroU32>,
     pub name_is_slot: bool,
     pub insts: Vec<InstId>,
+}
+
+impl Block {
+    /// Returns the block label.
+    #[inline]
+    pub fn name(&self) -> Option<Symbol> {
+        self.name.map(|name| Symbol::from_raw(name.get() - 1))
+    }
+
+    /// Sets the block label without updating the function name index.
+    #[inline]
+    pub fn set_name(&mut self, name: Option<Symbol>) {
+        self.name = encode_local_name(name);
+    }
 }
 
 /// Rare function fields kept out of the hot `Function` layout.
@@ -410,7 +448,7 @@ impl Function {
         local.mark_param();
         self.locals.push(local);
         self.params.push(Param {
-            name,
+            name: encode_local_name(name),
             ty,
             attrs: attrs.into(),
         });
@@ -464,7 +502,7 @@ impl Function {
     #[inline]
     pub fn add_block(&mut self, name: Option<Symbol>) -> BlockId {
         let id = self.blocks.alloc(Block {
-            name,
+            name: encode_local_name(name),
             name_is_slot: false,
             insts: self.block_insts(),
         });
@@ -488,7 +526,7 @@ impl Function {
             return id;
         }
         let id = self.blocks.alloc(Block {
-            name: Some(name),
+            name: encode_local_name(Some(name)),
             name_is_slot: false,
             insts: self.block_insts(),
         });
@@ -525,10 +563,10 @@ impl Function {
 
     /// Sets a block name and keeps the name index in sync.
     pub fn set_block_name(&mut self, id: BlockId, name: Symbol) {
-        if let Some(old) = self.blocks[id].name {
+        if let Some(old) = self.blocks[id].name() {
             self.block_names.remove(&old);
         }
-        self.blocks[id].name = Some(name);
+        self.blocks[id].set_name(Some(name));
         self.block_names.insert(name, id);
     }
 
@@ -601,6 +639,8 @@ mod tests {
         assert_eq!(function.local_type(local), 2);
         assert_eq!(function.block_count(), 1);
         assert_eq!(core::mem::size_of::<Local>(), 12);
+        assert_eq!(core::mem::size_of::<Param>(), 16);
+        assert_eq!(core::mem::size_of::<Block>(), 32);
     }
 
     #[test]

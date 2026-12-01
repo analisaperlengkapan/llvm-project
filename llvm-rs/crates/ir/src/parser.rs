@@ -4962,11 +4962,7 @@ impl<'a> Parser<'a> {
                 self.module.functions[id].is_declaration = true;
                 self.module.functions[id].params = params
                     .iter()
-                    .map(|ty| crate::function::Param {
-                        name: None,
-                        ty: *ty,
-                        attrs: empty_attributes(),
-                    })
+                    .map(|ty| crate::function::Param::new(None, *ty, empty_attributes()))
                     .collect();
                 return Ok(ParsedCall {
                     fastmath,
@@ -6290,8 +6286,8 @@ entry:
         assert!(verify_module(&module).is_ok());
         let id = module.ordered_functions()[0];
         let function = &module.functions[id];
-        let first = function.params[0].name.expect("first parameter name");
-        let second = function.params[1].name.expect("second parameter name");
+        let first = function.params[0].name().expect("first parameter name");
+        let second = function.params[1].name().expect("second parameter name");
         assert_ne!(first, second);
         assert_eq!(module.name(first), "+0");
         assert_eq!(module.name(second), "+00");

@@ -878,7 +878,7 @@ fn print_function(
             out.push(' ');
             out.push_str(&attr.0);
         }
-        if let Some(name) = param.name {
+        if let Some(name) = param.name() {
             out.push_str(" %");
             let _ = write_name(out, module.name(name));
         }
@@ -963,8 +963,8 @@ fn print_function(
             out.push('\n');
         }
         let line_start = out.len();
-        let named = block.name.is_some_and(|_| !block.name_is_slot);
-        match block.name {
+        let named = block.name().is_some_and(|_| !block.name_is_slot);
+        match block.name() {
             Some(_) if named => {
                 write_block_label(out, module, function, block_id, &block_positions);
                 out.push(':');
@@ -1030,12 +1030,12 @@ fn block_slot_numbers(module: &Module, function: &Function) -> Vec<Option<usize>
         name.is_none_or(|name| module.name(name).bytes().all(|byte| byte.is_ascii_digit()))
     };
     for param in &function.params {
-        if unnamed(param.name) {
+        if unnamed(param.name()) {
             next += 1;
         }
     }
     for (block_id, block) in function.blocks_in_order() {
-        if block.name.is_none() || block.name_is_slot {
+        if block.name().is_none() || block.name_is_slot {
             slots[block_id.index()] = Some(next);
             next += 1;
         }
@@ -1071,7 +1071,7 @@ fn write_block_label(
             .flatten()
             .unwrap_or(block.index());
         write_u64(out, index as u64);
-    } else if let Some(name) = data.name {
+    } else if let Some(name) = data.name() {
         let text = module.name(name);
         if text.bytes().all(|byte| byte.is_ascii_digit()) {
             out.push('"');
