@@ -516,6 +516,25 @@ the Rust benchmark preloads it, but these page-cached reads are below 0.1 ms on
 these inputs. These are parser/printer/bitcode throughput and memory numbers,
 not generated-code quality.
 
+A scaling check with the packaged `dist` profile confirms that the lead holds
+beyond the 1.31 MB corpus. On the same machine and LLVM 19.1.7 oracle,
+`taskset -c 0 python3 tests/bench.py --rust-bin=<dist-bin> --functions N`
+measured 11 timed runs after 3 warmups at 1000 functions and 7 after 2 at 5000:
+
+| Functions | Tool | C++ | Rust (`dist`) | Speedup | C++ RSS | Rust RSS |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1000 | `llvm-as` | 68.4 ms | 24.0 ms | 2.85x | 61.9 MiB | 15.4 MiB |
+| 1000 | `llvm-dis` | 70.9 ms | 22.6 ms | 3.14x | 61.8 MiB | 15.4 MiB |
+| 5000 | `llvm-as` | 301.2 ms | 110.8 ms | 2.72x | 108.6 MiB | 32.1 MiB |
+| 5000 | `llvm-dis` | 312.7 ms | 112.0 ms | 2.79x | 111.9 MiB | 57.1 MiB |
+
+The 5000-function disassembler keeps more IR live at once, so its RSS advantage
+narrows from about 4.0x to 2.0x, but throughput remains about 2.7-2.8x higher.
+Fat LTO with one codegen unit (`--profile dist`) is 3-8% faster than the daily
+`release` profile on assembly and neutral on disassembly; the ratio table uses
+that profile so the comparison is not inflated by the daily build settings.
+
+
 ### Writer layout and abbreviations
 
 The writer originally emitted every record in unabbreviated form. On the
