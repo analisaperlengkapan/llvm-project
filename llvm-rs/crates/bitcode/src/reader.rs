@@ -1803,6 +1803,7 @@ impl Reader {
         if saw_declare_blocks {
             self.assign_unnamed_slots(state.id)?;
         }
+        self.module.functions[id].shrink_to_fit();
         self.reset_function_metadata(metadata_base);
         Ok(())
     }

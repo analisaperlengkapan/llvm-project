@@ -523,23 +523,28 @@ measured 11 timed runs after 3 warmups at 1000 functions and 7 after 2 at 5000:
 
 | Functions | Tool | C++ | Rust (`dist`) | Speedup | C++ RSS | Rust RSS |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| 1000 | `llvm-as` | 68.9 ms | 23.6 ms | 2.92x | 61.7 MiB | 15.4 MiB |
-| 1000 | `llvm-dis` | 71.7 ms | 22.6 ms | 3.17x | 61.4 MiB | 15.4 MiB |
-| 5000 | `llvm-as` | 304.2 ms | 112.3 ms | 2.71x | 109.5 MiB | 32.1 MiB |
-| 5000 | `llvm-dis` | 321.5 ms | 110.7 ms | 2.90x | 112.3 MiB | 57.1 MiB |
+| 1000 | `llvm-as` | 67.8 ms | 23.3 ms | 2.91x | 61.6 MiB | 15.5 MiB |
+| 1000 | `llvm-dis` | 70.5 ms | 20.3 ms | 3.47x | 61.3 MiB | 15.5 MiB |
+| 5000 | `llvm-as` | 299.2 ms | 108.5 ms | 2.76x | 108.1 MiB | 32.1 MiB |
+| 5000 | `llvm-dis` | 319.1 ms | 96.8 ms | 3.30x | 111.9 MiB | 44.7 MiB |
 
 The 5000-function disassembler keeps more IR live at once, so its RSS advantage
-narrows from about 4.0x to 2.0x, but throughput remains about 2.7-2.9x higher.
+narrows from about 4.0x to 2.5x, but throughput remains about 2.8-3.5x higher.
 Fat LTO with one codegen unit (`--profile dist`) is 3-8% faster than the daily
 `release` profile on assembly and neutral on disassembly; the ratio table uses
 that profile so the comparison is not inflated by the daily build settings.
 
 The bitstream reader now caches the stream end offset, drops a dead 64-bit mask
 branch, precomputes the VBR continuation masks, and inlines the hot read paths.
-A matched-build A/B with randomized process order measured 3.5% lower in-process
-bitcode read time, 2.0% lower in-process disassembly, and 1.5%/2.4% lower
-end-to-end `llvm-dis-rust` time at 1000/5000 functions. The differential suite
-still reports byte-identical output for every corpus (68 pass, 0 fail).
+After each function body it also shrinks the speculative local, instruction,
+block, and block-instruction arenas instead of retaining power-of-two growth
+slack. A matched-build A/B with randomized process order measured 3.5% lower
+in-process bitcode read time, 2.0% lower in-process disassembly, and
+1.5%/2.4% lower end-to-end `llvm-dis-rust` time at 1000/5000 functions for the
+read-path change alone. Adding the function shrink lowered end-to-end
+`llvm-dis-rust` by another 7.4%/10.8% and peak RSS from 57.2 to 44.7 MiB at
+5000 functions. The differential suite still reports byte-identical output for
+every corpus (68 pass, 0 fail).
 
 
 ### Writer layout and abbreviations
