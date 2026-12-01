@@ -19,13 +19,13 @@ RUSTFLAGS="-Cprofile-generate=$DATA" CARGO_TARGET_DIR="$GEN" \
     "$CARGO" build -q --profile dist -p llvm-rust-tools \
     --bin llvm-as-rust --bin llvm-dis-rust --bin llvm-rust-bench
 
-"$GEN/dist/llvm-as-rust" "$INPUT" -o "$DATA/train.bc"
-for _ in 1 2 3; do
-    "$GEN/dist/llvm-as-rust" "$INPUT" -o /dev/null
+LLVM_PROFILE_FILE="$DATA/as-%p.profraw" \
+    "$GEN/dist/llvm-as-rust" "$INPUT" -o "$DATA/train.bc"
+LLVM_PROFILE_FILE="$DATA/dis-%p.profraw" \
     "$GEN/dist/llvm-dis-rust" "$DATA/train.bc" -o /dev/null
-    "$GEN/dist/llvm-rust-bench" -n 10 --parse-only "$INPUT" >/dev/null
-    "$GEN/dist/llvm-rust-bench" -n 10 --assemble "$INPUT" >/dev/null
-    "$GEN/dist/llvm-rust-bench" -n 10 --disassemble "$INPUT" >/dev/null
+for mode in parse-only assemble disassemble; do
+    LLVM_PROFILE_FILE="$DATA/bench-$mode-%p.profraw" \
+        "$GEN/dist/llvm-rust-bench" -n 10 "--$mode" "$INPUT" >/dev/null
 done
 
 PROFDATA=${LLVM_PROFDATA:-}
