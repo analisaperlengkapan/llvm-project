@@ -17,6 +17,8 @@ pub const DEFINE_ABBREV: u32 = 2;
 pub const UNABBREV_RECORD: u32 = 3;
 pub const FIRST_APPLICATION_ABBREV: u32 = 4;
 
+const MAX_DEFERRED_ABBREVS: usize = 12;
+
 pub const BLOCK_ID_WIDTH: u32 = 8;
 pub const CODE_LEN_WIDTH: u32 = 4;
 pub const BLOCK_SIZE_WIDTH: u32 = 32;
@@ -30,6 +32,12 @@ pub enum AbbrevOp {
     Array(Box<AbbrevOp>),
     Char6,
     Blob,
+}
+
+#[derive(Debug)]
+struct RecordPlan {
+    shapes: Vec<(u32, usize)>,
+    selected: Vec<(u32, usize, Vec<u32>)>,
 }
 
 #[derive(Debug)]
@@ -48,7 +56,8 @@ pub struct BitWriter {
     code_len: u32,
     blocks: Vec<BlockFrame>,
     abbrevs: Vec<Vec<AbbrevOp>>,
-    deferred: Option<Vec<(u32, Operands)>>,
+    deferred: Option<(u32, Vec<(u32, Operands)>)>,
+    plan_cache: Vec<(u32, u32, Arc<RecordPlan>)>,
 }
 
 impl BitWriter {
@@ -61,6 +70,7 @@ impl BitWriter {
             blocks: Vec::new(),
             abbrevs: Vec::new(),
             deferred: None,
+            plan_cache: Vec::new(),
         }
     }
 
@@ -201,7 +211,7 @@ impl BitWriter {
     }
 
     pub fn emit_record(&mut self, code: u32, operands: &[u64]) {
-        if let Some(deferred) = &mut self.deferred {
+        if let Some((_, deferred)) = &mut self.deferred {
             deferred.push((code, operands.iter().copied().collect()));
             return;
         }
@@ -238,24 +248,25 @@ impl BitWriter {
     }
 
     /// Starts buffering records so they can be emitted with per-block
-    /// abbreviations. Nested blocks must not be entered until the buffer is
-    /// flushed.
-    pub fn begin_deferred_records(&mut self) {
+    /// abbreviations. `key` identifies the emitting section; plans are cached
+    /// per key and code length. Nested blocks must not be entered until the
+    /// buffer is flushed.
+    pub fn begin_deferred_records(&mut self, key: u32) {
         debug_assert!(self.deferred.is_none());
-        self.deferred = Some(Vec::new());
+        self.deferred = Some((key, Vec::new()));
     }
 
     /// Emits buffered records, choosing fixed-width abbreviations for the
     /// record shapes with the largest net bit savings.
     pub fn end_deferred_records(&mut self) {
-        let records = self
+        let (key, records) = self
             .deferred
             .take()
             .expect("deferred records were not started");
-        self.emit_records_with_abbrevs(&records);
+        self.emit_records_with_abbrevs(&records, key);
     }
 
-    fn emit_records_with_abbrevs(&mut self, records: &[(u32, Operands)]) {
+    fn emit_records_with_abbrevs(&mut self, records: &[(u32, Operands)], key: u32) {
         let code_len = self.code_len;
         let capacity = (1usize << code_len)
             .saturating_sub(FIRST_APPLICATION_ABBREV as usize)
@@ -267,98 +278,53 @@ impl BitWriter {
             return;
         }
 
-        struct Group {
-            code: u32,
-            arity: usize,
-            count: usize,
-            widths: Vec<u32>,
-            abbrev: Option<u32>,
-        }
-
-        let mut groups: Vec<Group> = Vec::new();
-        for (code, operands) in records {
-            let index = match groups
-                .iter()
-                .position(|group| group.code == *code && group.arity == operands.len())
+        let cache_index = self
+            .plan_cache
+            .iter()
+            .position(|(cached_key, cached_len, _)| *cached_key == key && *cached_len == code_len);
+        if let Some(index) = cache_index {
+            let plan = self.plan_cache[index].2.clone();
+            if !plan.selected.is_empty()
+                && plan.selected.len() <= capacity
+                && plan_fits(&plan, records)
             {
-                Some(index) => index,
-                None => {
-                    groups.push(Group {
-                        code: *code,
-                        arity: operands.len(),
-                        count: 0,
-                        widths: vec![1; operands.len()],
-                        abbrev: None,
-                    });
-                    groups.len() - 1
-                }
-            };
-            let group = &mut groups[index];
-            group.count += 1;
-            for (slot, value) in group.widths.iter_mut().zip(operands.iter()) {
-                *slot = (*slot).max(bit_width(*value));
+                self.emit_with_plan(records, &plan);
+                return;
             }
         }
 
-        let mut candidates: Vec<(i64, usize)> = groups
-            .iter()
-            .enumerate()
-            .filter_map(|(index, group)| {
-                if group.widths.iter().any(|width| *width > 32) {
-                    return None;
-                }
-                let raw: u64 = records
-                    .iter()
-                    .filter(|(code, operands)| *code == group.code && operands.len() == group.arity)
-                    .map(|(code, operands)| {
-                        u64::from(code_len)
-                            + vbr_bits(u64::from(*code), 6)
-                            + vbr_bits(operands.len() as u64, 6)
-                            + operands
-                                .iter()
-                                .map(|value| vbr_bits(*value, 6))
-                                .sum::<u64>()
-                    })
-                    .sum();
-                let abbreviated = u64::from(code_len)
-                    + group
-                        .widths
-                        .iter()
-                        .map(|width| u64::from(*width))
-                        .sum::<u64>();
-                let definition = u64::from(code_len)
-                    + vbr_bits(1 + group.widths.len() as u64, 5)
-                    + 1
-                    + vbr_bits(u64::from(group.code), 8)
-                    + group
-                        .widths
-                        .iter()
-                        .map(|width| 4 + vbr_bits(u64::from(*width), 5))
-                        .sum::<u64>();
-                let saved = raw as i64 - (abbreviated * group.count as u64 + definition) as i64;
-                (saved > 0).then_some((saved, index))
-            })
-            .collect();
-        candidates.sort_unstable_by_key(|(saved, _)| core::cmp::Reverse(*saved));
+        let plan = Arc::new(build_record_plan(records, code_len, capacity));
+        if records.len() <= 128 {
+            match cache_index {
+                Some(index) => self.plan_cache[index].2 = plan.clone(),
+                None => self.plan_cache.push((key, code_len, plan.clone())),
+            }
+        }
+        self.emit_with_plan(records, &plan);
+    }
 
-        for (_, index) in candidates.into_iter().take(capacity) {
-            let (code, widths) = {
-                let group = &groups[index];
-                (group.code, group.widths.clone())
-            };
+    fn emit_with_plan(&mut self, records: &[(u32, Operands)], plan: &RecordPlan) {
+        let mut abbrevs: Vec<(u32, usize, u32, &[u32])> = Vec::with_capacity(plan.selected.len());
+        for (code, arity, widths) in &plan.selected {
+            if !records
+                .iter()
+                .any(|(record_code, operands)| record_code == code && operands.len() == *arity)
+            {
+                continue;
+            }
             let mut ops = Vec::with_capacity(widths.len() + 1);
-            ops.push(AbbrevOp::Literal(u64::from(code)));
-            ops.extend(widths.into_iter().map(AbbrevOp::Fixed));
-            groups[index].abbrev = Some(self.define_abbrev(&ops));
+            ops.push(AbbrevOp::Literal(u64::from(*code)));
+            ops.extend(widths.iter().copied().map(AbbrevOp::Fixed));
+            let abbrev = self.define_abbrev(&ops);
+            abbrevs.push((*code, *arity, abbrev, widths.as_slice()));
         }
 
         for (code, operands) in records {
-            let group = groups
+            let entry = abbrevs
                 .iter()
-                .find(|group| group.code == *code && group.arity == operands.len());
-            if let Some(abbrev) = group.and_then(|group| group.abbrev) {
-                self.write_code(abbrev);
-                let widths = &group.expect("abbreviated group").widths;
+                .find(|(group_code, arity, _, _)| group_code == code && *arity == operands.len());
+            if let Some((_, _, abbrev, widths)) = entry {
+                self.write_code(*abbrev);
                 for (value, width) in operands.iter().zip(widths.iter()) {
                     self.write_bits(*value, *width);
                 }
@@ -1087,6 +1053,114 @@ fn decode_field(reader: &mut BitReader<'_>, op: &AbbrevOp) -> Result<u64> {
     }
 }
 
+fn build_record_plan(records: &[(u32, Operands)], code_len: u32, capacity: usize) -> RecordPlan {
+    struct Group {
+        code: u32,
+        arity: usize,
+        count: usize,
+        raw_bits: u64,
+        widths: Vec<u32>,
+    }
+
+    let mut groups: Vec<Group> = Vec::new();
+    for (code, operands) in records {
+        let index = match groups
+            .iter()
+            .position(|group| group.code == *code && group.arity == operands.len())
+        {
+            Some(index) => index,
+            None => {
+                groups.push(Group {
+                    code: *code,
+                    arity: operands.len(),
+                    count: 0,
+                    raw_bits: 0,
+                    widths: vec![1; operands.len()],
+                });
+                groups.len() - 1
+            }
+        };
+        let group = &mut groups[index];
+        group.count += 1;
+        group.raw_bits += u64::from(code_len)
+            + vbr_bits(u64::from(*code), 6)
+            + vbr_bits(operands.len() as u64, 6)
+            + operands
+                .iter()
+                .map(|value| vbr_bits(*value, 6))
+                .sum::<u64>();
+        for (slot, value) in group.widths.iter_mut().zip(operands.iter()) {
+            *slot = (*slot).max(bit_width(*value));
+        }
+    }
+
+    let mut candidates: Vec<(i64, usize)> = groups
+        .iter()
+        .enumerate()
+        .filter_map(|(index, group)| {
+            if group.widths.iter().any(|width| *width > 32) {
+                return None;
+            }
+            let abbreviated = u64::from(code_len)
+                + group
+                    .widths
+                    .iter()
+                    .map(|width| u64::from(*width))
+                    .sum::<u64>();
+            let definition = u64::from(code_len)
+                + vbr_bits(1 + group.widths.len() as u64, 5)
+                + 1
+                + vbr_bits(u64::from(group.code), 8)
+                + group
+                    .widths
+                    .iter()
+                    .map(|width| 4 + vbr_bits(u64::from(*width), 5))
+                    .sum::<u64>();
+            let saved =
+                group.raw_bits as i64 - (abbreviated * group.count as u64 + definition) as i64;
+            (saved > 0).then_some((saved, index))
+        })
+        .collect();
+    candidates.sort_unstable_by_key(|(saved, _)| core::cmp::Reverse(*saved));
+
+    let selected = candidates
+        .into_iter()
+        .take(capacity.min(MAX_DEFERRED_ABBREVS))
+        .map(|(_, index)| {
+            let group = &groups[index];
+            (group.code, group.arity, group.widths.clone())
+        })
+        .collect();
+    let mut shapes: Vec<(u32, usize)> = groups
+        .iter()
+        .map(|group| (group.code, group.arity))
+        .collect();
+    shapes.sort_unstable();
+    RecordPlan { shapes, selected }
+}
+
+fn plan_fits(plan: &RecordPlan, records: &[(u32, Operands)]) -> bool {
+    if plan.shapes.is_empty() {
+        return false;
+    }
+    records.iter().all(|(code, operands)| {
+        if plan.shapes.binary_search(&(*code, operands.len())).is_err() {
+            return false;
+        }
+        match plan
+            .selected
+            .iter()
+            .find(|(group_code, arity, _)| group_code == code && *arity == operands.len())
+        {
+            Some((_, _, widths)) => operands
+                .iter()
+                .zip(widths.iter())
+                .all(|(value, width)| bit_width(*value) <= *width),
+            None => true,
+        }
+    })
+}
+
 fn bit_width(value: u64) -> u32 {
     (u64::BITS - value.leading_zeros()).max(1)
 }
@@ -1134,7 +1208,7 @@ mod tests {
     fn deferred_records_roundtrip_through_abbreviations() {
         let mut writer = BitWriter::new();
         writer.enter_subblock(8, 4);
-        writer.begin_deferred_records();
+        writer.begin_deferred_records(1);
         for value in 0..100u64 {
             writer.emit_record(1, &[value, value % 3]);
         }
@@ -1148,6 +1222,27 @@ mod tests {
             assert_eq!(record.code, 1);
             assert_eq!(&record.operands[..], &[value as u64, value as u64 % 3]);
         }
+    }
+
+    #[test]
+    fn deferred_plan_cache_rebuilds_for_wider_operands() {
+        let mut writer = BitWriter::new();
+        writer.enter_subblock(8, 4);
+        writer.begin_deferred_records(7);
+        writer.emit_record(1, &[1, 2]);
+        writer.end_deferred_records();
+        writer.exit_block();
+        writer.enter_subblock(8, 4);
+        writer.begin_deferred_records(7);
+        writer.emit_record(1, &[0xffff, 2]);
+        writer.end_deferred_records();
+        writer.exit_block();
+        let bytes = writer.finish();
+        let stream = Bitstream::parse(&bytes).expect("parse cached blocks");
+        let first: Vec<_> = stream.blocks[0].records().collect();
+        let second: Vec<_> = stream.blocks[1].records().collect();
+        assert_eq!(&first[0].operands[..], &[1, 2]);
+        assert_eq!(&second[0].operands[..], &[0xffff, 2]);
     }
 
     #[test]

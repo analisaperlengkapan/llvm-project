@@ -506,18 +506,22 @@ chosen abbreviation uses a literal record code plus fixed-width fields sized
 from the actual operand maxima. The value symbol table uses a separate
 `Char6` array abbreviation, with a raw fallback for names outside the Char6
 alphabet. Module global/function runs, constants, metadata, and function bodies
-use the deferred path; wide fields and unsupported shapes stay raw.
+use the deferred path; wide fields and unsupported shapes stay raw. A cached
+plan is reused per section and code length while its shapes and field widths
+still fit, so repeated function bodies skip the grouping and ranking pass; a
+wider operand or a new record shape rebuilds the plan.
 
 The same mixed corpus now writes 396,468 bytes, 28.0% below the previous Rust
 output and 5.0% below C++ LLVM. Both the C++ `llvm-dis` oracle and
 `llvm-dis-rust` decode the abbreviated file to the same text as before.
 
-Planning has a CPU cost: in-process `--bitcode-write` rose from 4.01 ms to
-7.07 ms (20 iterations, `taskset -c 0`). End-to-end process medians with 11
-timed runs after 3 warmups are still well ahead of C++: `llvm-as-rust`
-30.8 ms versus 67.9 ms, and `llvm-dis-rust` 25.5 ms versus 66.3 ms on
-C++-produced bitcode. Peak RSS is 15.0 MiB versus 59.9/58.4 MiB. The smaller
-output is a layout improvement, not a claim about generated code.
+Planning still has a CPU cost: in-process `--bitcode-write` rose from 4.01 ms
+before abbreviations to 5.65 ms with the cached plan (30 iterations,
+`taskset -c 0`). End-to-end process medians with 11 timed runs after 3 warmups
+are still well ahead of C++: `llvm-as-rust` 28.4 ms versus 62.6 ms, and
+`llvm-dis-rust` 23.2 ms versus 59.3 ms on C++-produced bitcode. Peak RSS is
+15.1 MiB versus 60.0/58.4 MiB. The smaller output is a layout improvement, not
+a claim about generated code.
 
 The Windows-funclet slice adds a 543,977-byte corpus with 1000 functions that
 mix `invoke`, `catchswitch`, two `catchpad`/`catchret` handlers, and a

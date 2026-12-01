@@ -34,6 +34,12 @@ const METADATA_DISTINCT_NODE: u32 = 5;
 const METADATA_NAMED_NODE: u32 = 10;
 const STRTAB_BLOCK: u32 = 23;
 
+const DEFERRED_GLOBALS: u32 = 1;
+const DEFERRED_FUNCTIONS: u32 = 2;
+const DEFERRED_METADATA: u32 = 3;
+const DEFERRED_CONSTANTS: u32 = 4;
+const DEFERRED_FUNCTION_BODY: u32 = 5;
+
 const IDENTIFICATION_STRING: u32 = 1;
 const IDENTIFICATION_EPOCH: u32 = 2;
 
@@ -1034,7 +1040,7 @@ impl<'a> Writer<'a> {
     }
 
     fn write_globals(&mut self) -> Result<()> {
-        self.stream.begin_deferred_records();
+        self.stream.begin_deferred_records(DEFERRED_GLOBALS);
         for index in 0..self.global_ids.len() {
             let global_id = self.global_ids[index];
             let unnamed = self.module.is_unnamed_global(global_id);
@@ -1175,7 +1181,7 @@ impl<'a> Writer<'a> {
     }
 
     fn write_functions(&mut self) -> Result<()> {
-        self.stream.begin_deferred_records();
+        self.stream.begin_deferred_records(DEFERRED_FUNCTIONS);
         for index in 0..self.function_ids.len() {
             let function_id = self.function_ids[index];
             let gc_id = self.module.functions[function_id]
@@ -1266,7 +1272,7 @@ impl<'a> Writer<'a> {
             return Ok(());
         }
         self.stream.enter_subblock(METADATA_BLOCK, 4);
-        self.stream.begin_deferred_records();
+        self.stream.begin_deferred_records(DEFERRED_METADATA);
         for index in 0..self.metadata_order.len() {
             let id = self.metadata_order[index];
             let metadata = self.module.metadata(id).clone();
@@ -1398,7 +1404,7 @@ impl<'a> Writer<'a> {
             return Ok(());
         }
         self.stream.enter_subblock(CONSTANTS_BLOCK, 4);
-        self.stream.begin_deferred_records();
+        self.stream.begin_deferred_records(DEFERRED_CONSTANTS);
         let mut current_type = None;
         let constants = self.constants.clone();
         for id in constants {
@@ -1654,7 +1660,7 @@ impl<'a> Writer<'a> {
 
     fn write_body(&mut self, function_id: FuncId, function: &Function) -> Result<()> {
         self.stream.enter_subblock(FUNCTION_BLOCK, 4);
-        self.stream.begin_deferred_records();
+        self.stream.begin_deferred_records(DEFERRED_FUNCTION_BODY);
         self.stream
             .emit_record(FUNC_DECLAREBLOCKS, &[function.blocks.len() as u64]);
         self.local_values.clear();
