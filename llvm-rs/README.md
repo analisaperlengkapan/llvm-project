@@ -519,23 +519,23 @@ not generated-code quality.
 A scaling check with the packaged `dist` profile confirms that the lead holds
 beyond the 1.31 MB corpus. On the same machine and LLVM 19.1.7 oracle,
 `taskset -c 0 python3 tests/bench.py --rust-bin=<dist-bin> --functions N`
-measured 11 timed runs after 3 warmups at 1000 functions, 7 after 2 at 5000,
+measured 15 timed runs after 4 warmups at 1000 functions, 9 after 3 at 5000,
 and 5 after 2 at 10000:
 
 | Functions | Tool | C++ | Rust (`dist`) | Speedup | C++ RSS | Rust RSS |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| 1000 | `llvm-as` | 67.8 ms | 22.1 ms | 3.07x | 62.0 MiB | 15.5 MiB |
-| 1000 | `llvm-dis` | 71.3 ms | 17.1 ms | 4.17x | 61.4 MiB | 15.5 MiB |
-| 5000 | `llvm-as` | 310.6 ms | 101.1 ms | 3.07x | 108.2 MiB | 24.4 MiB |
-| 5000 | `llvm-dis` | 330.3 ms | 78.7 ms | 4.20x | 111.9 MiB | 20.1 MiB |
-| 10000 | `llvm-as` | 612.7 ms | 200.2 ms | 3.06x | 165.9 MiB | 46.0 MiB |
-| 10000 | `llvm-dis` | 638.0 ms | 155.7 ms | 4.10x | 175.8 MiB | 38.5 MiB |
+| 1000 | `llvm-as` | 72.3 ms | 21.3 ms | 3.39x | 62.0 MiB | 15.4 MiB |
+| 1000 | `llvm-dis` | 59.6 ms | 16.1 ms | 3.70x | 59.6 MiB | 15.4 MiB |
+| 5000 | `llvm-as` | 406.1 ms | 100.8 ms | 4.03x | 104.8 MiB | 24.0 MiB |
+| 5000 | `llvm-dis` | 269.6 ms | 74.8 ms | 3.60x | 93.9 MiB | 20.0 MiB |
+| 10000 | `llvm-as` | 714.1 ms | 202.1 ms | 3.53x | 158.8 MiB | 45.5 MiB |
+| 10000 | `llvm-dis` | 527.4 ms | 155.4 ms | 3.39x | 138.6 MiB | 37.9 MiB |
 
 The 5000-function assembler still keeps the whole module live, but the chunked
 disassembler now holds only one function of output at a time. Rust's memory
-advantage is about 3.6-5.6x across these cases, with throughput 3.1-4.2x higher.
+advantage is about 3.5-4.7x across these cases, with throughput 3.4-4.0x higher.
 At 10000 functions the doubling function and constant arenas raise Rust's
-disassembler peak to 38.5 MiB, still 4.6x below C++ and with 4.10x the
+disassembler peak to 37.9 MiB, still 3.7x below C++ and with 3.39x the
 throughput.
 Fat LTO with one codegen unit (`--profile dist`) is 3-8% faster than the daily
 `release` profile on assembly and neutral on disassembly; the ratio table uses
@@ -563,8 +563,13 @@ Aggregate constants are now uniqued too, taking the pool from 10,012 to 5,013
 entries and cutting another 2.7% from end-to-end disassembly time at 5000
 functions. Each `Local` slot then dropped from 24 to 16 bytes by packing the
 name and definition into niches and a sentinel; disassembly RSS fell from 27.4
-to 26.0 MiB and in-process assembly improved 3.5%. The differential suite still
-reports byte-identical output for every corpus (68 pass, 0 fail).
+to 26.0 MiB and in-process assembly improved 3.5%. Locals then dropped from 12
+to 8 bytes by packing a 20-bit name and a 12-bit type, instructions dropped from
+40 to 32 bytes by boxing the rare slice payloads, and the per-function block-name
+vector was removed in favor of scanning the block arena. On the 10000-function
+corpus disassembly peak RSS fell to 37.9 MiB and assembly to 45.5 MiB. The
+differential suite still reports byte-identical output for every corpus (68
+pass, 0 fail).
 
 
 ### Writer layout and abbreviations

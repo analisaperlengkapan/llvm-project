@@ -238,7 +238,6 @@ pub struct Function {
     inst_results: Vec<u32>,
     pub entry: Option<BlockId>,
     block_order: Vec<BlockId>,
-    block_names: Vec<(Symbol, BlockId)>,
     block_inst_capacity: usize,
 }
 
@@ -428,7 +427,6 @@ impl Function {
         function.insts = Arena::with_capacity(insts);
         function.inst_results = Vec::with_capacity(insts);
         function.block_order = Vec::with_capacity(blocks);
-        function.block_names = Vec::with_capacity(blocks);
         // A dense function must not reserve its per-block average for every
         // short block in the next function.
         function.block_inst_capacity = insts.div_ceil(blocks.max(1)).clamp(4, 64);
@@ -443,7 +441,6 @@ impl Function {
         self.insts.shrink_to_fit();
         self.inst_results.shrink_to_fit();
         self.block_order.shrink_to_fit();
-        self.block_names.shrink_to_fit();
         for block in self.blocks.values_mut() {
             block.insts.shrink_to_fit();
         }
@@ -476,7 +473,6 @@ impl Function {
             inst_results: Vec::new(),
             entry: None,
             block_order: Vec::new(),
-            block_names: Vec::new(),
             block_inst_capacity: 16,
         }
     }
@@ -666,9 +662,6 @@ impl Function {
             name_is_slot: false,
             insts: self.block_insts(),
         });
-        if let Some(name) = name {
-            self.block_names.push((name, id));
-        }
         if self.entry.is_none() {
             self.entry = Some(id);
         }
@@ -690,7 +683,6 @@ impl Function {
             name_is_slot: false,
             insts: self.block_insts(),
         });
-        self.block_names.push((name, id));
         if self.entry.is_none() {
             self.entry = Some(id);
         }
@@ -723,19 +715,15 @@ impl Function {
 
     #[inline]
     fn block_lookup(&self, name: Symbol) -> Option<BlockId> {
-        self.block_names
+        self.blocks
             .iter()
-            .find(|(existing, _)| *existing == name)
-            .map(|(_, id)| *id)
+            .find(|(_, block)| block.name() == Some(name))
+            .map(|(id, _)| id)
     }
 
-    /// Sets a block name and keeps the name index in sync.
+    /// Sets a block name.
     pub fn set_block_name(&mut self, id: BlockId, name: Symbol) {
-        if let Some(old) = self.blocks[id].name() {
-            self.block_names.retain(|(existing, _)| *existing != old);
-        }
         self.blocks[id].set_name(Some(name));
-        self.block_names.push((name, id));
     }
 
     /// Adds an instruction to a block and returns its handle.
@@ -809,7 +797,7 @@ mod tests {
         assert_eq!(core::mem::size_of::<Local>(), 8);
         assert_eq!(core::mem::size_of::<Param>(), 16);
         assert_eq!(core::mem::size_of::<Block>(), 32);
-        assert_eq!(core::mem::size_of::<Function>(), 232);
+        assert_eq!(core::mem::size_of::<Function>(), 208);
     }
 
     #[test]
@@ -835,6 +823,18 @@ mod tests {
         function.set_local_name(local, None);
         assert_eq!(function.local_name(local), None);
         assert_eq!(function.local_type(local), 9);
+    }
+
+    #[test]
+    fn block_lookup_scans_current_names() {
+        let mut function = Function::new(Symbol::default(), 0);
+        let first = function.add_block(Some(Symbol::from_raw(1)));
+        let second = function.add_block(Some(Symbol::from_raw(2)));
+        assert_eq!(function.block_named(Symbol::from_raw(1)), Some(first));
+        assert_eq!(function.block_named(Symbol::from_raw(2)), Some(second));
+        function.set_block_name(first, Symbol::from_raw(3));
+        assert_eq!(function.block_named(Symbol::from_raw(1)), None);
+        assert_eq!(function.block_named(Symbol::from_raw(3)), Some(first));
     }
 
     #[test]
