@@ -58,6 +58,8 @@ pub struct BitWriter {
     abbrevs: Vec<Vec<AbbrevOp>>,
     deferred: Option<(u32, Vec<(u32, Operands)>)>,
     plan_cache: Vec<(u32, u32, Arc<RecordPlan>)>,
+    last_plan: Option<Arc<RecordPlan>>,
+    function_blockinfo_plan: Option<Arc<RecordPlan>>,
 }
 
 impl BitWriter {
@@ -71,6 +73,8 @@ impl BitWriter {
             abbrevs: Vec::new(),
             deferred: None,
             plan_cache: Vec::new(),
+            last_plan: None,
+            function_blockinfo_plan: None,
         }
     }
 
@@ -117,6 +121,19 @@ impl BitWriter {
 
     pub fn write_code(&mut self, value: u32) {
         self.write_bits(value as u64, self.code_len);
+    }
+
+    /// Enters a block whose abbreviations were already defined in a preceding
+    /// blockinfo block. The placeholder operations are not emitted again.
+    pub fn enter_subblock_with_blockinfo(
+        &mut self,
+        block_id: u32,
+        code_len: u32,
+        abbrev_count: usize,
+    ) {
+        self.enter_subblock(block_id, code_len);
+        self.abbrevs.clear();
+        self.abbrevs.resize_with(abbrev_count, Vec::new);
     }
 
     pub fn enter_subblock(&mut self, block_id: u32, code_len: u32) {
@@ -278,6 +295,11 @@ impl BitWriter {
             return;
         }
 
+        if let Some(plan) = self.function_blockinfo_plan.clone() {
+            self.emit_with_plan(records, &plan, false);
+            return;
+        }
+
         let cache_index = self
             .plan_cache
             .iter()
@@ -288,7 +310,8 @@ impl BitWriter {
                 && plan.selected.len() <= capacity
                 && plan_fits(&plan, records)
             {
-                self.emit_with_plan(records, &plan);
+                self.last_plan = Some(plan.clone());
+                self.emit_with_plan(records, &plan, true);
                 return;
             }
         }
@@ -300,22 +323,28 @@ impl BitWriter {
                 None => self.plan_cache.push((key, code_len, plan.clone())),
             }
         }
-        self.emit_with_plan(records, &plan);
+        self.last_plan = Some(plan.clone());
+        self.emit_with_plan(records, &plan, true);
     }
 
-    fn emit_with_plan(&mut self, records: &[(u32, Operands)], plan: &RecordPlan) {
+    fn emit_with_plan(&mut self, records: &[(u32, Operands)], plan: &RecordPlan, define: bool) {
         let mut abbrevs: Vec<(u32, usize, u32, &[u32])> = Vec::with_capacity(plan.selected.len());
-        for (code, arity, widths) in &plan.selected {
-            if !records
-                .iter()
-                .any(|(record_code, operands)| record_code == code && operands.len() == *arity)
+        for (index, (code, arity, widths)) in plan.selected.iter().enumerate() {
+            if define
+                && !records
+                    .iter()
+                    .any(|(record_code, operands)| record_code == code && operands.len() == *arity)
             {
                 continue;
             }
-            let mut ops = Vec::with_capacity(widths.len() + 1);
-            ops.push(AbbrevOp::Literal(u64::from(*code)));
-            ops.extend(widths.iter().copied().map(AbbrevOp::Fixed));
-            let abbrev = self.define_abbrev(&ops);
+            let abbrev = if define {
+                let mut ops = Vec::with_capacity(widths.len() + 1);
+                ops.push(AbbrevOp::Literal(u64::from(*code)));
+                ops.extend(widths.iter().copied().map(AbbrevOp::Fixed));
+                self.define_abbrev(&ops)
+            } else {
+                FIRST_APPLICATION_ABBREV + index as u32
+            };
             abbrevs.push((*code, *arity, abbrev, widths.as_slice()));
         }
 
@@ -323,7 +352,12 @@ impl BitWriter {
             let entry = abbrevs
                 .iter()
                 .find(|(group_code, arity, _, _)| group_code == code && *arity == operands.len());
-            if let Some((_, _, abbrev, widths)) = entry {
+            if let Some((_, _, abbrev, widths)) = entry
+                && operands
+                    .iter()
+                    .zip(widths.iter())
+                    .all(|(value, width)| bit_width(*value) <= *width)
+            {
                 self.write_code(*abbrev);
                 for (value, width) in operands.iter().zip(widths.iter()) {
                     self.write_bits(*value, *width);
@@ -331,6 +365,36 @@ impl BitWriter {
             } else {
                 self.emit_raw_record(*code, operands);
             }
+        }
+    }
+
+    pub fn last_plan_len(&self) -> usize {
+        self.last_plan
+            .as_ref()
+            .map(|plan| plan.selected.len())
+            .unwrap_or(0)
+    }
+
+    /// Emits the last plan's abbreviations into the current block, in the same
+    /// order that [`Self::use_last_plan_for_functions`] will reference them.
+    pub fn emit_last_plan_abbrevs(&mut self) -> usize {
+        let Some(plan) = self.last_plan.clone() else {
+            return 0;
+        };
+        for (code, _, widths) in &plan.selected {
+            let mut ops = Vec::with_capacity(widths.len() + 1);
+            ops.push(AbbrevOp::Literal(u64::from(*code)));
+            ops.extend(widths.iter().copied().map(AbbrevOp::Fixed));
+            self.define_abbrev(&ops);
+        }
+        plan.selected.len()
+    }
+
+    pub fn use_last_plan_for_functions(&mut self) {
+        if let Some(plan) = &self.last_plan
+            && !plan.selected.is_empty()
+        {
+            self.function_blockinfo_plan = Some(plan.clone());
         }
     }
 

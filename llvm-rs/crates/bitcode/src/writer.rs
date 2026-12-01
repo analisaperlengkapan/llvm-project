@@ -13,7 +13,7 @@ use crate::attrs::{
     PARAMATTR_CODE_ENTRY, PARAMATTR_GRP_CODE_ENTRY, encode_attribute, expand_attributes,
     expand_function_attributes, function_attr_index,
 };
-use crate::bitstream::{AbbrevOp, BitWriter, Operands};
+use crate::bitstream::{AbbrevOp, BitWriter, FIRST_APPLICATION_ABBREV, Operands};
 
 const MODULE_BLOCK: u32 = 8;
 const PARAMATTR_BLOCK: u32 = 9;
@@ -39,6 +39,8 @@ const DEFERRED_FUNCTIONS: u32 = 2;
 const DEFERRED_METADATA: u32 = 3;
 const DEFERRED_CONSTANTS: u32 = 4;
 const DEFERRED_FUNCTION_BODY: u32 = 5;
+
+const VST_ABBREV_COUNT: usize = 2;
 
 const IDENTIFICATION_STRING: u32 = 1;
 const IDENTIFICATION_EPOCH: u32 = 2;
@@ -345,6 +347,7 @@ struct Writer<'a> {
     paramattr_lists: Vec<Vec<u64>>,
     paramattr_list_ids: FastHashMap<Vec<u64>, u32>,
     local_values: Vec<u32>,
+    function_blockinfo_count: Option<usize>,
     llvm19_compat: bool,
     #[cfg(test)]
     split_attr_slots: bool,
@@ -556,6 +559,7 @@ impl<'a> Writer<'a> {
             paramattr_lists: Vec::new(),
             paramattr_list_ids: FastHashMap::default(),
             local_values: Vec::new(),
+            function_blockinfo_count: None,
             llvm19_compat,
             #[cfg(test)]
             split_attr_slots: false,
@@ -579,6 +583,7 @@ impl<'a> Writer<'a> {
         self.write_identification();
         self.stream.enter_subblock(MODULE_BLOCK, 3);
         self.stream.emit_record(MODULE_VERSION, &[2]);
+        self.write_blockinfo();
         self.write_types()?;
         self.write_attributes()?;
         if let Some(triple) = &self.module.target_triple {
@@ -611,6 +616,28 @@ impl<'a> Writer<'a> {
         self.stream.exit_block();
         self.write_strtab();
         Ok(())
+    }
+
+    /// Defines the value symbol table abbreviations once for all function
+    /// bodies, matching LLVM's blockinfo layout.
+    fn write_blockinfo(&mut self) {
+        self.stream.enter_subblock(0, 2);
+        self.write_blockinfo_vst();
+        self.stream.exit_block();
+    }
+
+    fn write_blockinfo_vst(&mut self) {
+        self.stream.emit_record(1, &[u64::from(VALUE_SYMTAB_BLOCK)]);
+        self.stream.define_abbrev(&[
+            AbbrevOp::Literal(u64::from(VST_ENTRY)),
+            AbbrevOp::Vbr(6),
+            AbbrevOp::Array(Box::new(AbbrevOp::Char6)),
+        ]);
+        self.stream.define_abbrev(&[
+            AbbrevOp::Literal(u64::from(VST_BBENTRY)),
+            AbbrevOp::Vbr(6),
+            AbbrevOp::Array(Box::new(AbbrevOp::Char6)),
+        ]);
     }
 
     fn write_identification(&mut self) {
@@ -1645,21 +1672,52 @@ impl<'a> Writer<'a> {
     }
 
     fn write_bodies(&mut self) -> Result<()> {
+        let mut wrote_body = false;
         for index in 0..self.function_ids.len() {
             let function_id = self.function_ids[index];
             if self.module.functions[function_id].is_declaration {
                 continue;
             }
             let function = self.take_function(function_id);
-            let result = self.write_body(function_id, &function);
+            let result = self.write_body(function_id, &function, wrote_body);
             self.module.functions[function_id] = function;
             result?;
+            if !wrote_body {
+                wrote_body = true;
+                self.write_function_blockinfo();
+            }
         }
         Ok(())
     }
 
-    fn write_body(&mut self, function_id: FuncId, function: &Function) -> Result<()> {
-        self.stream.enter_subblock(FUNCTION_BLOCK, 4);
+    /// Shares the first function body's plan with later bodies. LLVM replaces
+    /// blockinfo wholesale, so the VST entries must be repeated here.
+    fn write_function_blockinfo(&mut self) {
+        if self.stream.last_plan_len() == 0 {
+            return;
+        }
+        self.stream.enter_subblock(0, 2);
+        self.write_blockinfo_vst();
+        self.stream.emit_record(1, &[u64::from(FUNCTION_BLOCK)]);
+        let count = self.stream.emit_last_plan_abbrevs();
+        self.stream.exit_block();
+        self.stream.use_last_plan_for_functions();
+        self.function_blockinfo_count = Some(count);
+    }
+
+    fn write_body(
+        &mut self,
+        function_id: FuncId,
+        function: &Function,
+        use_blockinfo: bool,
+    ) -> Result<()> {
+        match (use_blockinfo, self.function_blockinfo_count) {
+            (true, Some(count)) => {
+                self.stream
+                    .enter_subblock_with_blockinfo(FUNCTION_BLOCK, 4, count)
+            }
+            _ => self.stream.enter_subblock(FUNCTION_BLOCK, 4),
+        }
         self.stream.begin_deferred_records(DEFERRED_FUNCTION_BODY);
         self.stream
             .emit_record(FUNC_DECLAREBLOCKS, &[function.blocks.len() as u64]);
@@ -1703,17 +1761,10 @@ impl<'a> Writer<'a> {
         if !has_names {
             return Ok(());
         }
-        self.stream.enter_subblock(VALUE_SYMTAB_BLOCK, 4);
-        let entry_abbrev = self.stream.define_abbrev(&[
-            AbbrevOp::Literal(u64::from(VST_ENTRY)),
-            AbbrevOp::Vbr(6),
-            AbbrevOp::Array(Box::new(AbbrevOp::Char6)),
-        ]);
-        let bb_abbrev = self.stream.define_abbrev(&[
-            AbbrevOp::Literal(u64::from(VST_BBENTRY)),
-            AbbrevOp::Vbr(6),
-            AbbrevOp::Array(Box::new(AbbrevOp::Char6)),
-        ]);
+        self.stream
+            .enter_subblock_with_blockinfo(VALUE_SYMTAB_BLOCK, 4, VST_ABBREV_COUNT);
+        let entry_abbrev = FIRST_APPLICATION_ABBREV;
+        let bb_abbrev = FIRST_APPLICATION_ABBREV + 1;
         for (local_id, local) in function.locals.iter().enumerate() {
             if let Some(name) = local.name {
                 let name = self.module.name(name);
@@ -2790,6 +2841,23 @@ mod tests {
 
     use super::*;
     use crate::reader::read_bitcode;
+
+    #[test]
+    fn shared_function_blockinfo_handles_later_wider_body() {
+        let mut source = String::from(
+            "define i32 @a(i32 %x) {\nentry:\n  %y = add i32 %x, 1\n  ret i32 %y\n}\n\
+             define i32 @b(i32 %x) {\nentry:\n",
+        );
+        for index in 1..200 {
+            source.push_str(&format!("  %v{index} = add i32 %x, {index}\n"));
+        }
+        source.push_str("  ret i32 %v199\n}\n");
+        let mut module = llvm_rust_ir::parse_module(&source).expect("parse");
+        let expected = llvm_rust_ir::print_module(&module);
+        let bytes = write_bitcode(&mut module).expect("write");
+        let read = read_bitcode(&bytes).expect("read");
+        assert_eq!(expected, llvm_rust_ir::print_module(&read));
+    }
 
     #[test]
     fn roundtrips_duplicate_attribute_groups() {

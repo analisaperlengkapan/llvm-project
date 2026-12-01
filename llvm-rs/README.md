@@ -307,10 +307,10 @@ select, shufflevector, one atomic load, one atomic store, one `va_arg`, one
 
 | Tool | Median | Min-max | Peak RSS |
 | --- | ---: | ---: | ---: |
-| `llvm-as` (C++) | 65.0 ms | 61.7-68.1 ms | 59.8 MiB |
-| `llvm-as-rust` | 27.1 ms | 26.6-30.1 ms | 15.1 MiB |
-| `llvm-dis` (C++) on C++ bitcode | 62.2 ms | 60.2-65.4 ms | 58.3 MiB |
-| `llvm-dis-rust` on C++ bitcode | 23.4 ms | 23.1-24.1 ms | 15.1 MiB |
+| `llvm-as` (C++) | 67.9 ms | 65.4-71.9 ms | 59.8 MiB |
+| `llvm-as-rust` | 28.4 ms | 27.5-30.2 ms | 14.9 MiB |
+| `llvm-dis` (C++) on C++ bitcode | 67.6 ms | 62.7-74.1 ms | 58.7 MiB |
+| `llvm-dis-rust` on C++ bitcode | 25.0 ms | 23.4-25.8 ms | 14.9 MiB |
 
 Both disassemblers read the same C++-produced bitcode, so the comparison
 isolates decoder work from writer record layout. On this parser/printer/bitcode
@@ -509,19 +509,22 @@ alphabet. Module global/function runs, constants, metadata, and function bodies
 use the deferred path; wide fields and unsupported shapes stay raw. A cached
 plan is reused per section and code length while its shapes and field widths
 still fit, so repeated function bodies skip the grouping and ranking pass; a
-wider operand or a new record shape rebuilds the plan.
+wider operand or a new record shape rebuilds the plan. A blockinfo block now
+holds the VST abbreviations and, after the first body, the first body's plan;
+later bodies reference those abbreviations instead of redefining them. LLVM
+replaces blockinfo wholesale, so the later block repeats the VST entries.
 
-The same mixed corpus now writes 396,468 bytes, 28.0% below the previous Rust
-output and 5.0% below C++ LLVM. Both the C++ `llvm-dis` oracle and
+The same mixed corpus now writes 376,548 bytes, 31.6% below the original Rust
+output and 9.8% below C++ LLVM. Both the C++ `llvm-dis` oracle and
 `llvm-dis-rust` decode the abbreviated file to the same text as before.
 
 Planning still has a CPU cost: in-process `--bitcode-write` rose from 4.01 ms
-before abbreviations to 5.65 ms with the cached plan (30 iterations,
-`taskset -c 0`). End-to-end process medians with 11 timed runs after 3 warmups
-are still well ahead of C++: `llvm-as-rust` 28.4 ms versus 62.6 ms, and
-`llvm-dis-rust` 23.2 ms versus 59.3 ms on C++-produced bitcode. Peak RSS is
-15.1 MiB versus 60.0/58.4 MiB. The smaller output is a layout improvement, not
-a claim about generated code.
+before abbreviations to 5.22 ms with the cached and shared plans (50
+iterations, `taskset -c 0`). End-to-end process medians with 11 timed runs
+after 3 warmups are still well ahead of C++: `llvm-as-rust` 28.4 ms versus
+67.9 ms, and `llvm-dis-rust` 25.0 ms versus 67.6 ms on C++-produced bitcode.
+Peak RSS is 14.9 MiB versus 59.8/58.7 MiB. The smaller output is a layout
+improvement, not a claim about generated code.
 
 The Windows-funclet slice adds a 543,977-byte corpus with 1000 functions that
 mix `invoke`, `catchswitch`, two `catchpad`/`catchret` handlers, and a
