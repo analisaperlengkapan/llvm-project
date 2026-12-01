@@ -222,7 +222,7 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
             }
             continue;
         }
-        if function.entry.is_none() {
+        if function.entry().is_none() {
             errors.push(Error::verify(format!(
                 "function @{} has a body but no entry block",
                 module.name(function.name)

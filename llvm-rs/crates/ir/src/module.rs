@@ -285,8 +285,8 @@ pub struct Module {
     global_names: FastHashMap<Symbol, GlobalId>,
     function_names: FastHashMap<Symbol, FuncId>,
     comdat_names: FastHashMap<Symbol, u32>,
-    global_order: FastHashMap<GlobalId, u32>,
-    function_order: FastHashMap<FuncId, u32>,
+    global_order: Vec<u32>,
+    function_order: Vec<u32>,
     next_order: u32,
     unnamed_globals: FastHashSet<GlobalId>,
     unnamed_functions: FastHashSet<FuncId>,
@@ -295,10 +295,10 @@ pub struct Module {
     sync_scopes: Vec<Symbol>,
 }
 
-fn ids_in_order<K: Copy + Eq + std::hash::Hash>(ids: &[K], order: &FastHashMap<K, u32>) -> bool {
+fn ids_in_order<K: Copy>(ids: &[K], order: &[u32], index: impl Fn(K) -> usize) -> bool {
     let mut previous = None;
     for id in ids {
-        let value = order.get(id).copied().unwrap_or(u32::MAX);
+        let value = order.get(index(*id)).copied().unwrap_or(u32::MAX);
         if let Some(previous) = previous
             && value < previous
         {
@@ -1396,8 +1396,12 @@ impl Module {
         if self.unnamed_globals.contains(&id) {
             self.invalidate_unnamed_slots();
         }
-        if !self.global_order.contains_key(&id) {
-            self.global_order.insert(id, self.next_order);
+        let index = id.index();
+        if self.global_order.len() <= index {
+            self.global_order.resize(index + 1, u32::MAX);
+        }
+        if self.global_order[index] == u32::MAX {
+            self.global_order[index] = self.next_order;
             self.next_order += 1;
         }
     }
@@ -1406,8 +1410,12 @@ impl Module {
         if self.unnamed_functions.contains(&id) {
             self.invalidate_unnamed_slots();
         }
-        if !self.function_order.contains_key(&id) {
-            self.function_order.insert(id, self.next_order);
+        let index = id.index();
+        if self.function_order.len() <= index {
+            self.function_order.resize(index + 1, u32::MAX);
+        }
+        if self.function_order[index] == u32::MAX {
+            self.function_order[index] = self.next_order;
             self.next_order += 1;
         }
     }
@@ -1421,8 +1429,13 @@ impl Module {
                 .filter(|(_, global)| !global.kind.is_alias() && self.types.is_valid(global.ty))
                 .map(|(id, _)| id),
         );
-        if !ids_in_order(&ids, &self.global_order) {
-            ids.sort_unstable_by_key(|id| self.global_order.get(id).copied().unwrap_or(u32::MAX));
+        if !ids_in_order(&ids, &self.global_order, |id| id.index()) {
+            ids.sort_unstable_by_key(|id| {
+                self.global_order
+                    .get(id.index())
+                    .copied()
+                    .unwrap_or(u32::MAX)
+            });
         }
         ids
     }
@@ -1445,8 +1458,13 @@ impl Module {
                 .filter(|(_, global)| global.kind == kind && self.types.is_valid(global.ty))
                 .map(|(id, _)| id),
         );
-        if !ids_in_order(&ids, &self.global_order) {
-            ids.sort_unstable_by_key(|id| self.global_order.get(id).copied().unwrap_or(u32::MAX));
+        if !ids_in_order(&ids, &self.global_order, |id| id.index()) {
+            ids.sort_unstable_by_key(|id| {
+                self.global_order
+                    .get(id.index())
+                    .copied()
+                    .unwrap_or(u32::MAX)
+            });
         }
         ids
     }
@@ -1462,8 +1480,13 @@ impl Module {
                 })
                 .map(|(id, _)| id),
         );
-        if !ids_in_order(&ids, &self.function_order) {
-            ids.sort_unstable_by_key(|id| self.function_order.get(id).copied().unwrap_or(u32::MAX));
+        if !ids_in_order(&ids, &self.function_order, |id| id.index()) {
+            ids.sort_unstable_by_key(|id| {
+                self.function_order
+                    .get(id.index())
+                    .copied()
+                    .unwrap_or(u32::MAX)
+            });
         }
         ids
     }

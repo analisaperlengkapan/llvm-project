@@ -29,6 +29,7 @@ pub struct Local {
 const PARAM_FLAG: u32 = 1 << 31;
 const NO_DEF: u32 = PARAM_FLAG - 1;
 const NO_RESULT: u16 = u16::MAX;
+const NO_ENTRY: u32 = u32::MAX;
 
 const LOCAL_TYPE_BITS: u32 = 12;
 const LOCAL_TYPE_MASK: u32 = (1 << LOCAL_TYPE_BITS) - 1;
@@ -239,10 +240,10 @@ pub struct Function {
     pub blocks: Arena<Block>,
     pub insts: Arena<Instruction>,
     inst_results: Vec<u16>,
-    pub entry: Option<BlockId>,
+    entry: u32,
     defined_blocks: u32,
     blocks_reordered: bool,
-    block_inst_capacity: usize,
+    block_inst_capacity: u32,
 }
 
 /// Returns a shared empty attribute list.
@@ -447,7 +448,7 @@ impl Function {
         function.inst_results = Vec::with_capacity(insts);
         // A dense function must not reserve its per-block average for every
         // short block in the next function.
-        function.block_inst_capacity = insts.div_ceil(blocks.max(1)).clamp(4, 64);
+        function.block_inst_capacity = insts.div_ceil(blocks.max(1)).clamp(4, 64) as u32;
         function
     }
 
@@ -490,7 +491,7 @@ impl Function {
             blocks: Arena::new(),
             insts: Arena::new(),
             inst_results: Vec::new(),
-            entry: None,
+            entry: NO_ENTRY,
             defined_blocks: 0,
             blocks_reordered: false,
             block_inst_capacity: 16,
@@ -498,7 +499,7 @@ impl Function {
     }
 
     fn block_insts(&self) -> Vec<InstId> {
-        Vec::with_capacity(self.block_inst_capacity)
+        Vec::with_capacity(self.block_inst_capacity as usize)
     }
 
     /// Adds a parameter and its local slot.
@@ -712,6 +713,18 @@ impl Function {
             .0
     }
 
+    /// Returns the entry block.
+    #[inline]
+    pub fn entry(&self) -> Option<BlockId> {
+        (self.entry != NO_ENTRY).then(|| BlockId::from_raw(self.entry))
+    }
+
+    /// Sets the entry block.
+    #[inline]
+    pub fn set_entry(&mut self, entry: Option<BlockId>) {
+        self.entry = entry.map_or(NO_ENTRY, BlockId::raw);
+    }
+
     /// Adds a basic block with an optional name.
     #[inline]
     pub fn add_block(&mut self, name: Option<Symbol>) -> BlockId {
@@ -722,8 +735,8 @@ impl Function {
         };
         block.set_name(name);
         let id = self.blocks.alloc(block);
-        if self.entry.is_none() {
-            self.entry = Some(id);
+        if self.entry == NO_ENTRY {
+            self.entry = id.raw();
         }
         self.define_block(id);
         id
@@ -745,8 +758,8 @@ impl Function {
         };
         block.set_name(Some(name));
         let id = self.blocks.alloc(block);
-        if self.entry.is_none() {
-            self.entry = Some(id);
+        if self.entry == NO_ENTRY {
+            self.entry = id.raw();
         }
         id
     }
@@ -931,6 +944,17 @@ mod tests {
     }
 
     #[test]
+    fn entry_block_can_be_set_explicitly() {
+        let mut function = Function::new(Symbol::default(), 0);
+        let first = function.add_block(None);
+        let second = function.add_block(None);
+        assert_eq!(function.entry(), Some(first));
+        function.set_entry(Some(second));
+        assert_eq!(function.entry(), Some(second));
+        function.set_entry(None);
+        assert_eq!(function.entry(), None);
+    }
+    #[test]
     fn instruction_results_use_compact_slots() {
         let mut function = Function::new(Symbol::default(), 0);
         let entry = function.add_block(None);
@@ -968,7 +992,7 @@ mod tests {
         assert_eq!(function.block_count(), 1);
         assert_eq!(core::mem::size_of::<Local>(), 8);
         assert_eq!(core::mem::size_of::<Block>(), 32);
-        assert_eq!(core::mem::size_of::<Function>(), 168);
+        assert_eq!(core::mem::size_of::<Function>(), 160);
     }
 
     #[test]

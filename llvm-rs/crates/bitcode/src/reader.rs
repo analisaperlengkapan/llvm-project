@@ -1823,7 +1823,7 @@ impl Reader {
                             let block = function.add_block(None);
                             state.blocks.push(block);
                         }
-                        function.entry = state.blocks.first().copied();
+                        function.set_entry(state.blocks.first().copied());
                         continue;
                     }
                     self.read_instruction(record, &mut state)?;
