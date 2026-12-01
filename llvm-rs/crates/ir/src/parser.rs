@@ -3500,6 +3500,7 @@ impl<'a> Parser<'a> {
             OperandKind::Const(id) => {
                 let dso_value = match &self.module.constant(id).kind {
                     ConstKind::Expr(ConstExpr::DsoLocalEquivalent { value }) => Some(*value),
+                    ConstKind::InlineAsm { .. } => return Ok(()),
                     _ => None,
                 };
                 if let Some(value) = dso_value {
@@ -5769,6 +5770,23 @@ entry:
 
         let valid = source.replace("ptr %fp", "ptr addrspace(1) %fp");
         parse_module(&valid).expect("matching indirect call address space");
+    }
+
+    #[test]
+    fn accepts_inline_asm_call_under_program_address_space() {
+        let source = r#"
+target datalayout = "P1"
+
+define void @caller() {
+entry:
+  call void asm sideeffect "nop", ""()
+  call addrspace(1) void asm sideeffect "nop", ""()
+  ret void
+}
+"#;
+        let module = parse_module(source).expect("parse inline asm call");
+        let printed = print_module(&module);
+        parse_module(&printed).expect("reparse inline asm call");
     }
 
     #[test]
