@@ -4017,9 +4017,6 @@ impl<'a> Parser<'a> {
                     .types
                     .vector_info(first_ty)
                     .ok_or_else(|| self.error("shufflevector first operand is not a vector"))?;
-                if first_scalable {
-                    return Err(self.error("scalable shufflevector is not supported"));
-                }
                 if second_ty != first_ty {
                     return Err(self.error("shufflevector operands must have the same type"));
                 }
@@ -4028,13 +4025,18 @@ impl<'a> Parser<'a> {
                         .types
                         .vector_info(mask_ty)
                         .ok_or_else(|| self.error("shufflevector mask is not a vector"))?;
-                if mask_scalable {
-                    return Err(self.error("scalable shufflevector masks are not supported"));
+                if first_scalable != mask_scalable {
+                    return Err(
+                        self.error("shufflevector operands and mask must agree on scalability")
+                    );
                 }
                 if !matches!(self.module.types.get(mask_elem), Type::Int(32)) {
                     return Err(self.error("shufflevector mask element type must be i32"));
                 }
-                let result_ty = self.module.types.vector(first_elem, mask_len, false);
+                let result_ty = self
+                    .module
+                    .types
+                    .vector(first_elem, mask_len, mask_scalable);
                 Ok((
                     InstKind::ShuffleVector {
                         first,
@@ -5165,6 +5167,35 @@ mod tests {
             TokenKind::Ident(Cow::Borrowed("attributes"))
         );
         assert_eq!(tokens[1].kind, TokenKind::AttrGroup(0));
+    }
+
+    #[test]
+    fn accepts_scalable_shufflevector() {
+        let source = r#"
+define <vscale x 8 x i32> @widen(<vscale x 4 x i32> %a, <vscale x 4 x i32> %b) {
+entry:
+  %r = shufflevector <vscale x 4 x i32> %a, <vscale x 4 x i32> %b, <vscale x 8 x i32> zeroinitializer
+  ret <vscale x 8 x i32> %r
+}
+"#;
+        let module = parse_module(source).expect("parse scalable shuffle");
+        assert!(verify_module(&module).is_ok());
+        assert!(print_module(&module).contains(
+            "shufflevector <vscale x 4 x i32> %a, <vscale x 4 x i32> %b, <vscale x 8 x i32> zeroinitializer"
+        ));
+
+        let mixed = r#"
+define <vscale x 4 x i32> @bad(<vscale x 4 x i32> %a, <vscale x 4 x i32> %b) {
+entry:
+  %r = shufflevector <vscale x 4 x i32> %a, <vscale x 4 x i32> %b, <4 x i32> zeroinitializer
+  ret <vscale x 4 x i32> %r
+}
+"#;
+        let error = parse_module(mixed).expect_err("mixed scalability must fail");
+        assert!(
+            error.to_string().contains("agree on scalability"),
+            "{error}"
+        );
     }
 
     #[test]

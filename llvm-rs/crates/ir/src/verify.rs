@@ -1251,9 +1251,6 @@ fn verify_instruction(
             }
             match module.types.vector_info(first.ty) {
                 Some((elem, _, scalable)) => {
-                    if scalable {
-                        errors.push(Error::verify("scalable shufflevector is not supported"));
-                    }
                     if second.ty != first.ty {
                         errors.push(Error::verify(
                             "shufflevector operands must have the same type",
@@ -1261,9 +1258,9 @@ fn verify_instruction(
                     }
                     match module.types.vector_info(mask.ty) {
                         Some((mask_elem, mask_len, mask_scalable)) => {
-                            if mask_scalable {
+                            if scalable != mask_scalable {
                                 errors.push(Error::verify(
-                                    "scalable shufflevector masks are not supported",
+                                    "shufflevector operands and mask must agree on scalability",
                                 ));
                             }
                             if !matches!(module.types.get(mask_elem), Type::Int(32)) {
@@ -1272,7 +1269,7 @@ fn verify_instruction(
                                 ));
                             }
                             if result_ty.and_then(|id| module.types.vector_info(id))
-                                != Some((elem, mask_len, false))
+                                != Some((elem, mask_len, mask_scalable))
                             {
                                 errors.push(Error::verify(
                                     "shufflevector result type does not match the mask",

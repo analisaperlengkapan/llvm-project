@@ -3212,9 +3212,6 @@ impl Reader {
                     self.module.types.vector_info(first.ty).ok_or_else(|| {
                         Error::bitcode("shufflevector first operand is not a vector")
                     })?;
-                if scalable {
-                    return Err(Error::bitcode("scalable shufflevector is not supported"));
-                }
                 if second.ty != first.ty {
                     return Err(Error::bitcode(
                         "shufflevector operands must have the same type",
@@ -3225,9 +3222,9 @@ impl Reader {
                         .types
                         .vector_info(mask.ty)
                         .ok_or_else(|| Error::bitcode("shufflevector mask is not a vector"))?;
-                if mask_scalable {
+                if scalable != mask_scalable {
                     return Err(Error::bitcode(
-                        "scalable shufflevector masks are not supported",
+                        "shufflevector operands and mask must agree on scalability",
                     ));
                 }
                 if !matches!(self.module.types.get(mask_elem), Type::Int(32)) {
@@ -3235,7 +3232,7 @@ impl Reader {
                         "shufflevector mask element type must be i32",
                     ));
                 }
-                let result = self.module.types.vector(elem, mask_len, false);
+                let result = self.module.types.vector(elem, mask_len, mask_scalable);
                 Ok((
                     InstKind::ShuffleVector {
                         first,

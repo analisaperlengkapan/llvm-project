@@ -46,7 +46,8 @@ The M1 spike is implemented and differential-tested against LLVM 19.1.7.
   TLS models, sections, function alignment, wide integers, and per-kind
   floating-point hex literals; binary/unary, vector arithmetic and vector
   comparisons, `icmp`/`fcmp`, `alloca`, `load`, `store`, `getelementptr`,
-  `call`, `phi`, vector `select`, `shufflevector`, `freeze`, `fence` with
+  `call`, `phi`, vector `select`, `shufflevector` including scalable operands
+  and masks, `freeze`, `fence` with
   system and single-thread sync scopes, atomic `load`/`store` with orderings
   and sync scopes, `atomicrmw`, `cmpxchg`, `va_arg`, `indirectbr`, inline asm
   constants, the `callbr` asm-goto terminator, `invoke`, `landingpad`,
@@ -240,10 +241,10 @@ functions with two identical metadata call arguments each.
 
 ## M1 results
 
-Differential harness: all 58 generic corpus inputs in `tests/corpus/` (57 text
+Differential harness: all 60 generic corpus inputs in `tests/corpus/` (59 text
 modules plus the checked-in bitcode fixture) match the selected C++ oracle in
 both directions after normalizing `source_filename`, `ModuleID`, and
-target-memory spelling. The latest run against LLVM 19.1.7 (60 PASS, 0 FAIL,
+target-memory spelling. The latest run against LLVM 19.1.7 (61 PASS, 0 FAIL,
 v2 SKIP) covers the metadata writer and reader paths in `metadata`,
 `metadata_call`, `metadata_edge`, and `duplicate_attrs`. The
 `tests/corpus/aarch64_memory.ll` fixture is checked separately against
@@ -275,7 +276,8 @@ value/block numbering, exact shift/divide flags, `phi` self references, and
 aggregate/vector element extraction and insertion (`extractvalue`,
 `insertvalue`, `extractelement`, and `insertelement`), vector integer and
 floating-point arithmetic, vector comparisons and `select`, `shufflevector`
-including shrinking masks and `undef` masks canonicalized to `poison`,
+including shrinking masks, scalable operands and masks, mask-length changes,
+and `undef` masks canonicalized to `poison`,
 `freeze` on scalar, vector, and floating-point values, `fence` orderings and
 `syncscope("singlethread")`, atomic `load`/`store` with all valid orderings,
 volatile forms, and single-thread scope, `atomicrmw` integer and floating-point
