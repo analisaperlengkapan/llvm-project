@@ -555,6 +555,38 @@ abbreviation tables across blocks, moves decoded instruction kinds instead of
 cloning them, and streams printer names and escaped bytes directly. The CLI
 tools also exit without walking their arenas at process teardown.
 
+### In-process C++ vs Rust core
+
+Process-level timings include dynamic-loader and startup costs. To isolate the
+core work, `tests/cpp-core-bench.c` links the installed LLVM 19 C API and
+reuses one context, preloads the input, and parses, prints, or writes bitcode
+to memory inside the timed loop. It needs no LLVM development headers and does
+not build LLVM:
+
+```sh
+cc -O2 -o /tmp/llvm-c-api-bench tests/cpp-core-bench.c \
+   -L/usr/lib/x86_64-linux-gnu -lLLVM-19 \
+   -Wl,-rpath,/usr/lib/x86_64-linux-gnu
+/tmp/llvm-c-api-bench /tmp/mixed.ll 50 parse
+/tmp/llvm-rust-fix-target/release/llvm-rust-bench -n 50 --parse-only /tmp/mixed.ll
+```
+
+Medians of five runs on the 1.31 MB mixed corpus, 50 iterations per run,
+`taskset -c 0`:
+
+| Path | C++ | Rust | Ratio | C++ RSS | Rust RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Parse | 26.95 ms | 15.32 ms | 1.76x | 59.8 MiB | 9.2 MiB |
+| Parse + print | 52.58 ms | 18.03 ms | 2.92x | 62.5 MiB | 10.3 MiB |
+| Parse + write bitcode | 38.53 ms | 20.35 ms | 1.89x | 62.4 MiB | 10.1 MiB |
+| Read bitcode | 21.86 ms | 10.08 ms | 2.17x | 80.6 MiB | 17.1 MiB |
+
+The C++ side still pays for its much larger type system, attribute machinery,
+and module representation, but the gap is smaller than the process-level
+numbers because loader startup is gone. Rust remains faster on every core
+path and uses 4.7-6.5x less peak RSS. These are parser/printer/bitcode
+throughput and memory measurements, not generated-code quality.
+
 A clean release build of the two Rust tools, using a separate target
 directory, took 9.6 s wall, 31.4 s user, and 2.0 s system time. This is a
 Rust-only observation, not a cross-toolchain build-time result. A C++ compile
