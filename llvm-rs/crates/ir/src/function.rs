@@ -1,6 +1,5 @@
 //! Functions, parameters, basic blocks, and local value slots.
 
-use core::num::NonZeroU32;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
@@ -123,18 +122,15 @@ impl Local {
     }
 }
 
-fn encode_local_name(name: Option<Symbol>) -> Option<NonZeroU32> {
-    name.map(|name| {
-        NonZeroU32::new(name.raw().checked_add(1).expect("symbol index exhausted"))
-            .expect("symbol index overflow")
-    })
-}
+const BLOCK_NAME_MASK: u32 = u32::MAX >> 1;
+const BLOCK_SLOT_BIT: u32 = 1 << 31;
+const BLOCK_ORDER_UNDEFINED: u32 = u32::MAX;
 
 /// A basic block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Block {
-    name: Option<NonZeroU32>,
-    pub name_is_slot: bool,
+    name_and_slot: u32,
+    order: u32,
     pub insts: Vec<InstId>,
 }
 
@@ -142,13 +138,47 @@ impl Block {
     /// Returns the block label.
     #[inline]
     pub fn name(&self) -> Option<Symbol> {
-        self.name.map(|name| Symbol::from_raw(name.get() - 1))
+        let name = self.name_and_slot & BLOCK_NAME_MASK;
+        (name != 0).then(|| Symbol::from_raw(name - 1))
     }
 
     /// Sets the block label without updating the function name index.
     #[inline]
     pub fn set_name(&mut self, name: Option<Symbol>) {
-        self.name = encode_local_name(name);
+        let slot = self.name_and_slot & BLOCK_SLOT_BIT;
+        let name = match name {
+            Some(name) => {
+                let raw = name.raw().checked_add(1).expect("symbol index exhausted");
+                assert!(
+                    raw <= BLOCK_NAME_MASK,
+                    "symbol index exceeds block encoding"
+                );
+                raw
+            }
+            None => 0,
+        };
+        self.name_and_slot = slot | name;
+    }
+
+    /// Returns true when the block label is an unnamed slot.
+    #[inline]
+    pub fn name_is_slot(&self) -> bool {
+        self.name_and_slot & BLOCK_SLOT_BIT != 0
+    }
+
+    /// Marks the block label as an unnamed slot.
+    #[inline]
+    pub fn set_name_is_slot(&mut self, is_slot: bool) {
+        if is_slot {
+            self.name_and_slot |= BLOCK_SLOT_BIT;
+        } else {
+            self.name_and_slot &= BLOCK_NAME_MASK;
+        }
+    }
+
+    #[inline]
+    fn is_defined(&self) -> bool {
+        self.order != BLOCK_ORDER_UNDEFINED
     }
 }
 
@@ -157,6 +187,7 @@ impl Block {
 struct FunctionExtras {
     local_overflow: FastHashMap<LocalId, (Option<Symbol>, TypeId)>,
     param_attrs: FastHashMap<LocalId, Arc<Vec<Attribute>>>,
+    block_order: Vec<BlockId>,
     align: Option<u64>,
     comdat: Option<Symbol>,
     section: Option<Rc<str>>,
@@ -172,6 +203,7 @@ impl FunctionExtras {
     fn is_empty(&self) -> bool {
         self.local_overflow.is_empty()
             && self.param_attrs.is_empty()
+            && self.block_order.is_empty()
             && self.align.is_none()
             && self.comdat.is_none()
             && self.section.is_none()
@@ -207,7 +239,8 @@ pub struct Function {
     pub insts: Arena<Instruction>,
     inst_results: Vec<u32>,
     pub entry: Option<BlockId>,
-    block_order: Vec<BlockId>,
+    defined_blocks: u32,
+    blocks_reordered: bool,
     block_inst_capacity: usize,
 }
 
@@ -223,6 +256,22 @@ pub fn into_attributes(attrs: Vec<Attribute>) -> Arc<Vec<Attribute>> {
         empty_attributes()
     } else {
         Arc::new(attrs)
+    }
+}
+
+/// Iterator over defined blocks in source order.
+pub struct BlocksInOrder<'a> {
+    function: &'a Function,
+    index: usize,
+}
+
+impl<'a> Iterator for BlocksInOrder<'a> {
+    type Item = (BlockId, &'a Block);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let id = self.function.block_at(self.index)?;
+        self.index += 1;
+        Some((id, &self.function.blocks[id]))
     }
 }
 
@@ -395,7 +444,6 @@ impl Function {
         function.blocks = Arena::with_capacity(blocks);
         function.insts = Arena::with_capacity(insts);
         function.inst_results = Vec::with_capacity(insts);
-        function.block_order = Vec::with_capacity(blocks);
         // A dense function must not reserve its per-block average for every
         // short block in the next function.
         function.block_inst_capacity = insts.div_ceil(blocks.max(1)).clamp(4, 64);
@@ -408,13 +456,13 @@ impl Function {
         self.blocks.shrink_to_fit();
         self.insts.shrink_to_fit();
         self.inst_results.shrink_to_fit();
-        self.block_order.shrink_to_fit();
         for block in self.blocks.values_mut() {
             block.insts.shrink_to_fit();
         }
         if let Some(extras) = &mut self.extras {
             extras.local_overflow.shrink_to_fit();
             extras.param_attrs.shrink_to_fit();
+            extras.block_order.shrink_to_fit();
         }
     }
 
@@ -441,7 +489,8 @@ impl Function {
             insts: Arena::new(),
             inst_results: Vec::new(),
             entry: None,
-            block_order: Vec::new(),
+            defined_blocks: 0,
+            blocks_reordered: false,
             block_inst_capacity: 16,
         }
     }
@@ -664,15 +713,17 @@ impl Function {
     /// Adds a basic block with an optional name.
     #[inline]
     pub fn add_block(&mut self, name: Option<Symbol>) -> BlockId {
-        let id = self.blocks.alloc(Block {
-            name: encode_local_name(name),
-            name_is_slot: false,
+        let mut block = Block {
+            name_and_slot: 0,
+            order: BLOCK_ORDER_UNDEFINED,
             insts: self.block_insts(),
-        });
+        };
+        block.set_name(name);
+        let id = self.blocks.alloc(block);
         if self.entry.is_none() {
             self.entry = Some(id);
         }
-        self.block_order.push(id);
+        self.define_block(id);
         id
     }
 
@@ -685,11 +736,13 @@ impl Function {
         if let Some(id) = self.block_lookup(name) {
             return id;
         }
-        let id = self.blocks.alloc(Block {
-            name: encode_local_name(Some(name)),
-            name_is_slot: false,
+        let mut block = Block {
+            name_and_slot: 0,
+            order: BLOCK_ORDER_UNDEFINED,
             insts: self.block_insts(),
-        });
+        };
+        block.set_name(Some(name));
+        let id = self.blocks.alloc(block);
         if self.entry.is_none() {
             self.entry = Some(id);
         }
@@ -698,21 +751,66 @@ impl Function {
 
     /// Records that a block was defined in the function body.
     pub fn mark_block_defined(&mut self, id: BlockId) {
-        if !self.block_order.contains(&id) {
-            self.block_order.push(id);
-        }
+        self.define_block(id);
     }
 
-    /// Returns the blocks in source/definition order.
-    pub fn block_order(&self) -> &[BlockId] {
-        &self.block_order
+    fn define_block(&mut self, id: BlockId) {
+        if self.blocks[id].is_defined() {
+            return;
+        }
+        let order = self.defined_blocks;
+        self.blocks[id].order = order;
+        if !self.blocks_reordered && id.index() != order as usize {
+            self.blocks_reordered = true;
+            let mut ids: Vec<BlockId> = self
+                .blocks
+                .iter()
+                .filter(|(_, block)| block.is_defined())
+                .map(|(id, _)| id)
+                .collect();
+            ids.sort_unstable_by_key(|id| self.blocks[*id].order);
+            self.extras.get_or_insert_with(Default::default).block_order = ids;
+        } else if self.blocks_reordered {
+            self.extras
+                .as_mut()
+                .expect("reordered blocks without extras")
+                .block_order
+                .push(id);
+        }
+        self.defined_blocks += 1;
+    }
+
+    /// Returns the definition-order position of a defined block.
+    pub fn block_position(&self, id: BlockId) -> Option<usize> {
+        if let Some(extras) = &self.extras
+            && self.blocks_reordered
+        {
+            return extras.block_order.iter().position(|block| *block == id);
+        }
+        (id.index() < self.defined_blocks as usize).then_some(id.index())
+    }
+
+    /// Returns a block by definition-order position.
+    pub fn block_at(&self, index: usize) -> Option<BlockId> {
+        if let Some(extras) = &self.extras
+            && self.blocks_reordered
+        {
+            return extras.block_order.get(index).copied();
+        }
+        (index < self.defined_blocks as usize).then(|| BlockId::from_raw(index as u32))
+    }
+
+    /// Returns true when a block was defined in the function body.
+    pub fn is_block_defined(&self, id: BlockId) -> bool {
+        self.blocks.try_get(id).is_some_and(Block::is_defined)
     }
 
     /// Iterates over blocks in definition order.
-    pub fn blocks_in_order(&self) -> impl Iterator<Item = (BlockId, &Block)> {
-        self.block_order
-            .iter()
-            .map(move |id| (*id, &self.blocks[*id]))
+    pub fn blocks_in_order(&self) -> BlocksInOrder<'_> {
+        BlocksInOrder {
+            function: self,
+            index: 0,
+        }
     }
 
     /// Looks up an existing block by name.
@@ -803,7 +901,7 @@ mod tests {
         assert_eq!(function.block_count(), 1);
         assert_eq!(core::mem::size_of::<Local>(), 8);
         assert_eq!(core::mem::size_of::<Block>(), 32);
-        assert_eq!(core::mem::size_of::<Function>(), 192);
+        assert_eq!(core::mem::size_of::<Function>(), 168);
     }
 
     #[test]
@@ -831,6 +929,42 @@ mod tests {
         assert_eq!(function.local_type(local), 9);
     }
 
+    #[test]
+    fn block_order_falls_back_when_arena_order_differs() {
+        let mut function = Function::new(Symbol::default(), 0);
+        let first = function.add_block(Some(Symbol::from_raw(1)));
+        let later = function.block_or_insert(Symbol::from_raw(3));
+        let middle = function.add_block(Some(Symbol::from_raw(2)));
+        function.mark_block_defined(later);
+        let order: Vec<_> = function.blocks_in_order().map(|(id, _)| id).collect();
+        assert_eq!(order, vec![first, middle, later]);
+        assert_eq!(function.block_position(later), Some(2));
+        assert_eq!(function.block_at(2), Some(later));
+        assert!(function.is_block_defined(later));
+    }
+    #[test]
+    fn block_order_uses_arena_order_without_forward_labels() {
+        let mut function = Function::new(Symbol::default(), 0);
+        let first = function.add_block(Some(Symbol::from_raw(1)));
+        let second = function.add_block(Some(Symbol::from_raw(2)));
+        let order: Vec<_> = function.blocks_in_order().map(|(id, _)| id).collect();
+        assert_eq!(order, vec![first, second]);
+        assert_eq!(function.block_position(second), Some(1));
+        assert_eq!(function.block_at(1), Some(second));
+    }
+    #[test]
+    fn block_name_slot_shares_one_word() {
+        let mut function = Function::new(Symbol::default(), 0);
+        let block = function.add_block(Some(Symbol::from_raw(7)));
+        assert_eq!(function.blocks[block].name(), Some(Symbol::from_raw(7)));
+        assert!(!function.blocks[block].name_is_slot());
+        function.blocks[block].set_name_is_slot(true);
+        assert_eq!(function.blocks[block].name(), Some(Symbol::from_raw(7)));
+        assert!(function.blocks[block].name_is_slot());
+        function.blocks[block].set_name(Some(Symbol::from_raw(9)));
+        assert!(function.blocks[block].name_is_slot());
+        assert_eq!(function.blocks[block].name(), Some(Symbol::from_raw(9)));
+    }
     #[test]
     fn block_lookup_scans_current_names() {
         let mut function = Function::new(Symbol::default(), 0);

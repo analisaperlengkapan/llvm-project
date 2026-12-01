@@ -1689,7 +1689,7 @@ fn verify_block_address(
         errors.push(Error::verify("blockaddress block is undefined"));
         return;
     };
-    if !function.block_order().contains(&block_id) {
+    if !function.is_block_defined(block_id) {
         errors.push(Error::verify("blockaddress block is not defined"));
     }
 }

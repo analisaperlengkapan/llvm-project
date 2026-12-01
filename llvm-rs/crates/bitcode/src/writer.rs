@@ -1754,7 +1754,7 @@ impl<'a> Writer<'a> {
             .any(|local| function.local_name(local as u32).is_some())
             || function
                 .blocks_in_order()
-                .any(|(_, block)| block.name().is_some() && !block.name_is_slot);
+                .any(|(_, block)| block.name().is_some() && !block.name_is_slot());
         if !has_names {
             return Ok(());
         }
@@ -1786,7 +1786,7 @@ impl<'a> Writer<'a> {
             }
         }
         for (index, (_, block)) in function.blocks_in_order().enumerate() {
-            if block.name_is_slot {
+            if block.name_is_slot() {
                 continue;
             }
             if let Some(name) = block.name() {
@@ -2624,9 +2624,7 @@ fn result_type(function: &Function, inst: InstId) -> Result<TypeId> {
 
 fn block_index(function: &Function, block: BlockId) -> Result<u32> {
     function
-        .block_order()
-        .iter()
-        .position(|id| *id == block)
+        .block_position(block)
         .map(|index| index as u32)
         .ok_or_else(|| Error::bitcode("branch to an undefined block"))
 }

@@ -2548,7 +2548,7 @@ impl<'a> Parser<'a> {
             if self.is_label_start() {
                 let (name, is_slot) = self.parse_label_name()?;
                 let block = function.block_or_insert(name);
-                function.blocks[block].name_is_slot = is_slot;
+                function.blocks[block].set_name_is_slot(is_slot);
                 function.mark_block_defined(block);
                 current = Some(block);
                 current_terminated = false;
@@ -2558,7 +2558,7 @@ impl<'a> Parser<'a> {
                 Some(_block) if current_terminated => {
                     let name = self.auto_block_name();
                     let block = function.block_or_insert(name);
-                    function.blocks[block].name_is_slot = true;
+                    function.blocks[block].set_name_is_slot(true);
                     function.mark_block_defined(block);
                     current = Some(block);
                     current_terminated = false;
@@ -2568,7 +2568,7 @@ impl<'a> Parser<'a> {
                 None => {
                     let name = self.auto_block_name();
                     let block = function.block_or_insert(name);
-                    function.blocks[block].name_is_slot = true;
+                    function.blocks[block].set_name_is_slot(true);
                     function.mark_block_defined(block);
                     current = Some(block);
                     current_terminated = false;

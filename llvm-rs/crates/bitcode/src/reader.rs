@@ -1617,9 +1617,7 @@ impl Reader {
                     .try_get(function)
                     .ok_or_else(|| Error::bitcode("blockaddress function is undefined"))?;
                 let block = function_ref
-                    .block_order()
-                    .get(block_index as usize)
-                    .copied()
+                    .block_at(block_index as usize)
                     .ok_or_else(|| Error::bitcode("blockaddress block index is out of range"))?;
                 function_ref
                     .blocks
@@ -1934,7 +1932,7 @@ impl Reader {
                 let symbol = self.slot_symbol(slot, true);
                 let function = &mut self.module.functions[id];
                 function.set_block_name(block_id, symbol);
-                function.blocks[block_id].name_is_slot = true;
+                function.blocks[block_id].set_name_is_slot(true);
                 slot = slot
                     .checked_add(1)
                     .ok_or_else(|| Error::bitcode("too many unnamed values"))?;
@@ -2000,7 +1998,7 @@ impl Reader {
                         let symbol = self.intern_value_name(&record.operands[1..])?;
                         let function = &mut self.module.functions[state.id];
                         function.set_block_name(block, symbol);
-                        function.blocks[block].name_is_slot = false;
+                        function.blocks[block].set_name_is_slot(false);
                     }
                 }
                 _ => {}

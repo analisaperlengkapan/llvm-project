@@ -963,7 +963,7 @@ fn print_function(
             out.push('\n');
         }
         let line_start = out.len();
-        let named = block.name().is_some_and(|_| !block.name_is_slot);
+        let named = block.name().is_some_and(|_| !block.name_is_slot());
         match block.name() {
             Some(_) if named => {
                 write_block_label(out, module, function, block_id, &block_positions);
@@ -1035,7 +1035,7 @@ fn block_slot_numbers(module: &Module, function: &Function) -> Vec<Option<usize>
         }
     }
     for (block_id, block) in function.blocks_in_order() {
-        if block.name().is_none() || block.name_is_slot {
+        if block.name().is_none() || block.name_is_slot() {
             slots[block_id.index()] = Some(next);
             next += 1;
         }
@@ -1064,7 +1064,7 @@ fn write_block_label(
     positions: &[Option<usize>],
 ) {
     let data = &function.blocks[block];
-    if data.name_is_slot {
+    if data.name_is_slot() {
         let index = positions
             .get(block.index())
             .copied()
