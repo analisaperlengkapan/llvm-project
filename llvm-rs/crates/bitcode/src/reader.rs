@@ -823,12 +823,13 @@ impl Reader {
                     }
                 }
                 _ => {
-                    let Some(param) = function.params.get_mut(*index as usize - 1) else {
+                    let param = *index as usize - 1;
+                    if param >= function.param_count() {
                         return Err(Error::bitcode(format!(
                             "attribute index {index} is out of range"
                         )));
-                    };
-                    param.attrs = attrs.clone();
+                    }
+                    function.set_param_attrs(param, attrs.clone());
                 }
             }
         }
@@ -1769,7 +1770,7 @@ impl Reader {
         self.next_body += 1;
         let metadata_base = self.next_metadata_id;
         let base = self.values.len() as u32;
-        let param_count = self.module.functions[id].params.len() as u32;
+        let param_count = self.module.functions[id].param_count() as u32;
         let mut value_limit = base
             .checked_add(param_count)
             .and_then(|value| value.checked_add(1))
@@ -1903,7 +1904,7 @@ impl Reader {
 
     fn assign_unnamed_slots(&mut self, id: FuncId) -> Result<()> {
         let function = &self.module.functions[id];
-        if function.params.iter().all(|param| param.name().is_some())
+        if (0..function.param_count()).all(|param| function.local_name(param as u32).is_some())
             && (0..function.locals.len()).all(|local| function.local_name(local as u32).is_some())
             && function
                 .blocks_in_order()
@@ -1912,12 +1913,11 @@ impl Reader {
             return Ok(());
         }
         let mut slot = 0u32;
-        let param_count = self.module.functions[id].params.len();
+        let param_count = self.module.functions[id].param_count();
         for index in 0..param_count {
-            if self.module.functions[id].params[index].name().is_none() {
+            if self.module.functions[id].local_name(index as u32).is_none() {
                 let symbol = self.slot_symbol(slot, false);
                 let function = &mut self.module.functions[id];
-                function.params[index].set_name(Some(symbol));
                 function.set_local_name(index as u32, Some(symbol));
                 slot = slot
                     .checked_add(1)
@@ -1988,8 +1988,8 @@ impl Reader {
                             let symbol = self.intern_value_name(&record.operands[1..])?;
                             let function = &mut self.module.functions[state.id];
                             function.set_local_name(local, Some(symbol));
-                            if (local as usize) < function.params.len() {
-                                function.params[local as usize].set_name(Some(symbol));
+                            if (local as usize) < function.param_count() {
+                                function.set_local_name(local, Some(symbol));
                             }
                         }
                     }

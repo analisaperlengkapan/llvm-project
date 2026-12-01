@@ -2165,7 +2165,7 @@ impl<'a> Parser<'a> {
         }
         if !function.is_declaration {
             self.function_shape = Some((
-                function.params.len(),
+                function.param_count(),
                 function.locals.len(),
                 function.blocks.len(),
                 function.insts.len(),
@@ -4977,10 +4977,10 @@ impl<'a> Parser<'a> {
                 let fn_ty = self.module.types.function(ret_ty, params.clone(), false);
                 self.module.functions[id].ty = fn_ty;
                 self.module.functions[id].is_declaration = true;
-                self.module.functions[id].params = params
-                    .iter()
-                    .map(|ty| crate::function::Param::new(None, *ty, empty_attributes()))
-                    .collect();
+                debug_assert_eq!(self.module.functions[id].param_count(), 0);
+                for ty in params {
+                    self.module.functions[id].add_param(None, ty, empty_attributes());
+                }
                 return Ok(ParsedCall {
                     fastmath,
                     calling_conv,
@@ -6278,7 +6278,7 @@ entry:
             assert!(verify_module(&module).is_ok());
             let id = module.ordered_functions()[0];
             let function = &module.functions[id];
-            assert_eq!(function.params.len(), 2);
+            assert_eq!(function.param_count(), 2);
             let block = function.blocks.iter().next().expect("entry block").1;
             let inst = function.insts.get(block.insts[0]);
             match &inst.kind {
@@ -6303,8 +6303,8 @@ entry:
         assert!(verify_module(&module).is_ok());
         let id = module.ordered_functions()[0];
         let function = &module.functions[id];
-        let first = function.params[0].name().expect("first parameter name");
-        let second = function.params[1].name().expect("second parameter name");
+        let first = function.local_name(0).expect("first parameter name");
+        let second = function.local_name(1).expect("second parameter name");
         assert_ne!(first, second);
         assert_eq!(module.name(first), "+0");
         assert_eq!(module.name(second), "+00");

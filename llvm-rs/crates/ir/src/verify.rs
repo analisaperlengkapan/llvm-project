@@ -188,14 +188,14 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
             )));
             continue;
         };
-        if params.len() != function.params.len() {
+        if params.len() != function.param_count() {
             errors.push(Error::verify(format!(
                 "function @{} parameter count does not match its type",
                 module.name(function.name)
             )));
         } else {
-            for (index, param) in function.params.iter().enumerate() {
-                if param.ty != params[index] {
+            for (index, expected) in params.iter().enumerate() {
+                if function.local_type(index as u32) != *expected {
                     errors.push(Error::verify(format!(
                         "parameter {index} of @{} does not match the function type",
                         module.name(function.name)
@@ -294,7 +294,7 @@ fn verify_function_attributes(module: &Module, function: &Function, errors: &mut
     verify_attribute_set(
         module,
         &function.attrs,
-        function.params.len(),
+        function.param_count(),
         function,
         None,
         errors,

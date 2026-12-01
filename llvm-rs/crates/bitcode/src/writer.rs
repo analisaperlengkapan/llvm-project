@@ -972,7 +972,7 @@ impl<'a> Writer<'a> {
             return Ok(());
         }
         let group_key = if function.ret_attrs.is_empty()
-            && function.params.iter().all(|param| param.attrs.is_empty())
+            && (0..function.param_count()).all(|index| function.param_attrs(index).is_empty())
             && function.attrs.len() == 1
         {
             function.attrs[0]
@@ -999,8 +999,8 @@ impl<'a> Writer<'a> {
             if !ret_attrs.is_empty() {
                 entries.push((0, ret_attrs));
             }
-            for (index, param) in function.params.iter().enumerate() {
-                let attrs = expand_attributes(self.module, &param.attrs)?;
+            for index in 0..function.param_count() {
+                let attrs = expand_attributes(self.module, function.param_attrs(index))?;
                 if !attrs.is_empty() {
                     entries.push((index as u32 + 1, attrs));
                 }
@@ -1720,8 +1720,8 @@ impl<'a> Writer<'a> {
             .emit_record(FUNC_DECLAREBLOCKS, &[function.blocks.len() as u64]);
         self.local_values.clear();
         self.local_values.resize(function.locals.len(), u32::MAX);
-        let mut next_local = function.params.len() as u32;
-        for index in 0..function.params.len() {
+        let mut next_local = function.param_count() as u32;
+        for index in 0..function.param_count() {
             self.local_values[index] = self.base_local + index as u32;
         }
         for (_, block) in function.blocks_in_order() {
@@ -1732,7 +1732,7 @@ impl<'a> Writer<'a> {
                 }
             }
         }
-        let mut next_local = function.params.len() as u32;
+        let mut next_local = function.param_count() as u32;
         for (_, block) in function.blocks_in_order() {
             for inst_id in &block.insts {
                 let inst = function.insts.get(*inst_id);
@@ -2871,10 +2871,10 @@ mod tests {
         ]);
         let dup_name = module.intern("dup");
         let dup = module.function_named(dup_name).expect("dup");
-        module.functions[dup].params[0].attrs = Arc::clone(&attrs);
+        module.functions[dup].set_param_attrs(0, Arc::clone(&attrs));
         let dup2_name = module.intern("dup2");
         let dup2 = module.function_named(dup2_name).expect("dup2");
-        module.functions[dup2].params[0].attrs = attrs;
+        module.functions[dup2].set_param_attrs(0, attrs);
 
         let mut writer = Writer::new(&mut module, false);
         writer.split_attr_slots = true;
@@ -2890,7 +2890,7 @@ mod tests {
             .find_map(|(id, function)| (read.name(function.name) == "dup").then_some(id))
             .expect("dup function");
         assert_eq!(
-            read.functions[dup].params[0].attrs.as_ref(),
+            read.functions[dup].param_attrs(0),
             &[Attribute("align 16".to_string())]
         );
         let dup2 = read
@@ -2899,8 +2899,8 @@ mod tests {
             .find_map(|(id, function)| (read.name(function.name) == "dup2").then_some(id))
             .expect("dup2 function");
         assert!(Arc::ptr_eq(
-            &read.functions[dup].params[0].attrs,
-            &read.functions[dup2].params[0].attrs
+            read.functions[dup].param_attrs_arc(0).expect("dup attrs"),
+            read.functions[dup2].param_attrs_arc(0).expect("dup2 attrs")
         ));
         let decl = read
             .functions

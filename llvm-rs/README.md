@@ -524,18 +524,18 @@ and 5 after 2 at 10000:
 
 | Functions | Tool | C++ | Rust (`dist`) | Speedup | C++ RSS | Rust RSS |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| 1000 | `llvm-as` | 72.3 ms | 21.3 ms | 3.39x | 62.0 MiB | 15.4 MiB |
-| 1000 | `llvm-dis` | 59.6 ms | 16.1 ms | 3.70x | 59.6 MiB | 15.4 MiB |
-| 5000 | `llvm-as` | 406.1 ms | 100.8 ms | 4.03x | 104.8 MiB | 24.0 MiB |
-| 5000 | `llvm-dis` | 269.6 ms | 74.8 ms | 3.60x | 93.9 MiB | 20.0 MiB |
-| 10000 | `llvm-as` | 714.1 ms | 202.1 ms | 3.53x | 158.8 MiB | 45.5 MiB |
-| 10000 | `llvm-dis` | 527.4 ms | 155.4 ms | 3.39x | 138.6 MiB | 37.9 MiB |
+| 1000 | `llvm-as` | 70.6 ms | 20.9 ms | 3.38x | 62.1 MiB | 15.2 MiB |
+| 1000 | `llvm-dis` | 57.8 ms | 15.5 ms | 3.73x | 59.6 MiB | 15.2 MiB |
+| 5000 | `llvm-as` | 337.8 ms | 98.0 ms | 3.45x | 104.8 MiB | 23.5 MiB |
+| 5000 | `llvm-dis` | 253.8 ms | 72.7 ms | 3.49x | 94.3 MiB | 18.2 MiB |
+| 10000 | `llvm-as` | 683.7 ms | 196.9 ms | 3.47x | 159.2 MiB | 44.5 MiB |
+| 10000 | `llvm-dis` | 509.5 ms | 149.5 ms | 3.41x | 138.7 MiB | 34.5 MiB |
 
 The 5000-function assembler still keeps the whole module live, but the chunked
 disassembler now holds only one function of output at a time. Rust's memory
-advantage is about 3.5-4.7x across these cases, with throughput 3.4-4.0x higher.
+advantage is about 3.6-5.2x across these cases, with throughput 3.4-3.7x higher.
 At 10000 functions the doubling function and constant arenas raise Rust's
-disassembler peak to 37.9 MiB, still 3.7x below C++ and with 3.39x the
+disassembler peak to 34.5 MiB, still 4.0x below C++ and with 3.41x the
 throughput.
 Fat LTO with one codegen unit (`--profile dist`) is 3-8% faster than the daily
 `release` profile on assembly and neutral on disassembly; the ratio table uses
@@ -566,10 +566,13 @@ name and definition into niches and a sentinel; disassembly RSS fell from 27.4
 to 26.0 MiB and in-process assembly improved 3.5%. Locals then dropped from 12
 to 8 bytes by packing a 20-bit name and a 12-bit type, instructions dropped from
 40 to 32 bytes by boxing the rare slice payloads, and the per-function block-name
-vector was removed in favor of scanning the block arena. On the 10000-function
-corpus disassembly peak RSS fell to 37.9 MiB and assembly to 45.5 MiB. The
-differential suite still reports byte-identical output for every corpus (68
-pass, 0 fail).
+vector was removed in favor of scanning the block arena. Parameters then stopped
+duplicating their names, types, and attributes in a separate `Param` vector:
+they now use their existing local slots, with parameter attributes kept in the
+lazy extras map only when non-empty. `Function` dropped from 208 to 192 bytes,
+and on the 10000-function corpus disassembly peak RSS fell to 34.5 MiB and
+assembly to 44.5 MiB. The differential suite still reports byte-identical
+output for every corpus (68 pass, 0 fail).
 
 
 ### Writer layout and abbreviations

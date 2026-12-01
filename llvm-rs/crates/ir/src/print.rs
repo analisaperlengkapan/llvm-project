@@ -484,8 +484,8 @@ fn ordered_named_types(module: &Module) -> Vec<TypeId> {
     for id in module.ordered_functions() {
         let function = &module.functions[id];
         collect_type_order(module, function.ty, &mut seen, &mut ordered);
-        for param in &function.params {
-            collect_attribute_types(module, &param.attrs, &mut seen, &mut ordered);
+        for index in 0..function.param_count() {
+            collect_attribute_types(module, function.param_attrs(index), &mut seen, &mut ordered);
         }
         for (_, block) in function.blocks_in_order() {
             for &inst_id in &block.insts {
@@ -869,16 +869,16 @@ fn print_function(
     out.push_str(" @");
     write_function_name(out, module, id);
     out.push('(');
-    for (index, param) in function.params.iter().enumerate() {
+    for index in 0..function.param_count() {
         if index > 0 {
             out.push_str(", ");
         }
-        write_type(out, &module.types, param.ty);
-        for attr in param.attrs.iter() {
+        write_type(out, &module.types, function.local_type(index as u32));
+        for attr in function.param_attrs(index) {
             out.push(' ');
             out.push_str(&attr.0);
         }
-        if let Some(name) = param.name() {
+        if let Some(name) = function.local_name(index as u32) {
             out.push_str(" %");
             let _ = write_name(out, module.name(name));
         }
@@ -1029,8 +1029,8 @@ fn block_slot_numbers(module: &Module, function: &Function) -> Vec<Option<usize>
     let unnamed = |name: Option<llvm_rust_support::Symbol>| {
         name.is_none_or(|name| module.name(name).bytes().all(|byte| byte.is_ascii_digit()))
     };
-    for param in &function.params {
-        if unnamed(param.name()) {
+    for index in 0..function.param_count() {
+        if unnamed(function.local_name(index as u32)) {
             next += 1;
         }
     }

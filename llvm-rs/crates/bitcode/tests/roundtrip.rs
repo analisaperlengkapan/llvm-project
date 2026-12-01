@@ -493,11 +493,20 @@ fn shared_attribute_lists_are_not_charged_per_declaration() {
     );
     let read = read_bitcode(&bytes).expect("read shared attribute corpus");
     assert_eq!(read.functions.len(), 100);
-    let first = read.functions.iter().next().expect("function").1.params[0]
-        .attrs
+    let first = read
+        .functions
+        .iter()
+        .next()
+        .expect("function")
+        .1
+        .param_attrs_arc(0)
+        .expect("attrs")
         .clone();
     for (_, function) in read.functions.iter() {
-        assert!(std::sync::Arc::ptr_eq(&first, &function.params[0].attrs));
+        assert!(std::sync::Arc::ptr_eq(
+            &first,
+            function.param_attrs_arc(0).expect("attrs")
+        ));
     }
 }
 

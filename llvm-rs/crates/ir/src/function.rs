@@ -130,38 +130,6 @@ fn encode_local_name(name: Option<Symbol>) -> Option<NonZeroU32> {
     })
 }
 
-/// A function parameter.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Param {
-    name: Option<NonZeroU32>,
-    pub ty: TypeId,
-    pub attrs: Arc<Vec<Attribute>>,
-}
-
-impl Param {
-    /// Creates a parameter.
-    #[inline]
-    pub fn new(name: Option<Symbol>, ty: TypeId, attrs: Arc<Vec<Attribute>>) -> Self {
-        Self {
-            name: encode_local_name(name),
-            ty,
-            attrs,
-        }
-    }
-
-    /// Returns the parameter name.
-    #[inline]
-    pub fn name(&self) -> Option<Symbol> {
-        self.name.map(|name| Symbol::from_raw(name.get() - 1))
-    }
-
-    /// Renames the parameter.
-    #[inline]
-    pub fn set_name(&mut self, name: Option<Symbol>) {
-        self.name = encode_local_name(name);
-    }
-}
-
 /// A basic block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Block {
@@ -188,6 +156,7 @@ impl Block {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct FunctionExtras {
     local_overflow: FastHashMap<LocalId, (Option<Symbol>, TypeId)>,
+    param_attrs: FastHashMap<LocalId, Arc<Vec<Attribute>>>,
     align: Option<u64>,
     comdat: Option<Symbol>,
     section: Option<Rc<str>>,
@@ -202,6 +171,7 @@ impl FunctionExtras {
     #[inline]
     fn is_empty(&self) -> bool {
         self.local_overflow.is_empty()
+            && self.param_attrs.is_empty()
             && self.align.is_none()
             && self.comdat.is_none()
             && self.section.is_none()
@@ -231,8 +201,8 @@ pub struct Function {
     pub ret_attrs: Arc<Vec<Attribute>>,
     pub attrs: Arc<Vec<Attribute>>,
     extras: Option<Box<FunctionExtras>>,
-    pub params: Vec<Param>,
     pub locals: Vec<Local>,
+    param_count: u32,
     pub blocks: Arena<Block>,
     pub insts: Arena<Instruction>,
     inst_results: Vec<u32>,
@@ -421,8 +391,7 @@ impl Function {
         insts: usize,
     ) -> Self {
         let mut function = Self::new(name, ty);
-        function.params = Vec::with_capacity(params);
-        function.locals = Vec::with_capacity(locals);
+        function.locals = Vec::with_capacity(locals.max(params));
         function.blocks = Arena::with_capacity(blocks);
         function.insts = Arena::with_capacity(insts);
         function.inst_results = Vec::with_capacity(insts);
@@ -435,7 +404,6 @@ impl Function {
 
     /// Releases speculative capacity after the body has been parsed.
     pub fn shrink_to_fit(&mut self) {
-        self.params.shrink_to_fit();
         self.locals.shrink_to_fit();
         self.blocks.shrink_to_fit();
         self.insts.shrink_to_fit();
@@ -446,6 +414,7 @@ impl Function {
         }
         if let Some(extras) = &mut self.extras {
             extras.local_overflow.shrink_to_fit();
+            extras.param_attrs.shrink_to_fit();
         }
     }
 
@@ -466,8 +435,8 @@ impl Function {
             ret_attrs: empty_attributes(),
             attrs: empty_attributes(),
             extras: None,
-            params: Vec::new(),
             locals: Vec::new(),
+            param_count: 0,
             blocks: Arena::new(),
             insts: Arena::new(),
             inst_results: Vec::new(),
@@ -492,12 +461,50 @@ impl Function {
         let mut local = self.make_local(id, name, ty);
         local.mark_param();
         self.locals.push(local);
-        self.params.push(Param {
-            name: encode_local_name(name),
-            ty,
-            attrs: attrs.into(),
-        });
+        self.param_count += 1;
+        let attrs = attrs.into();
+        if !attrs.is_empty() {
+            self.extras
+                .get_or_insert_with(Default::default)
+                .param_attrs
+                .insert(id, attrs);
+        }
         id
+    }
+
+    /// Returns the number of function parameters.
+    #[inline]
+    pub fn param_count(&self) -> usize {
+        self.param_count as usize
+    }
+
+    /// Returns the attributes of parameter `index`.
+    pub fn param_attrs(&self, index: usize) -> &[Attribute] {
+        self.param_attrs_arc(index).map_or(&[], |attrs| attrs)
+    }
+
+    /// Returns the shared attribute list of parameter `index`.
+    pub fn param_attrs_arc(&self, index: usize) -> Option<&Arc<Vec<Attribute>>> {
+        let index = u32::try_from(index).ok()?;
+        self.extras
+            .as_ref()
+            .and_then(|extras| extras.param_attrs.get(&index))
+    }
+
+    /// Replaces the attributes of parameter `index`.
+    pub fn set_param_attrs(&mut self, index: usize, attrs: Arc<Vec<Attribute>>) {
+        let index = u32::try_from(index).expect("parameter index exceeds u32");
+        assert!(index < self.param_count, "parameter index out of range");
+        if attrs.is_empty() {
+            if let Some(extras) = &mut self.extras {
+                extras.param_attrs.remove(&index);
+            }
+            return;
+        }
+        self.extras
+            .get_or_insert_with(Default::default)
+            .param_attrs
+            .insert(index, attrs);
     }
 
     /// Adds an instruction result slot.
@@ -795,9 +802,8 @@ mod tests {
         assert_eq!(function.local_type(local), 2);
         assert_eq!(function.block_count(), 1);
         assert_eq!(core::mem::size_of::<Local>(), 8);
-        assert_eq!(core::mem::size_of::<Param>(), 16);
         assert_eq!(core::mem::size_of::<Block>(), 32);
-        assert_eq!(core::mem::size_of::<Function>(), 208);
+        assert_eq!(core::mem::size_of::<Function>(), 192);
     }
 
     #[test]
@@ -835,6 +841,25 @@ mod tests {
         function.set_block_name(first, Symbol::from_raw(3));
         assert_eq!(function.block_named(Symbol::from_raw(1)), None);
         assert_eq!(function.block_named(Symbol::from_raw(3)), Some(first));
+    }
+
+    #[test]
+    fn parameters_share_local_slots() {
+        let mut function = Function::new(Symbol::default(), 0);
+        let attrs = Arc::new(vec![Attribute("align 8".to_string())]);
+        let param = function.add_param(Some(Symbol::from_raw(5)), 3, Arc::clone(&attrs));
+        assert_eq!(param, 0);
+        assert_eq!(function.param_count(), 1);
+        assert_eq!(function.local_name(param), Some(Symbol::from_raw(5)));
+        assert_eq!(function.local_type(param), 3);
+        assert_eq!(function.param_attrs(0), attrs.as_slice());
+        assert!(Arc::ptr_eq(
+            function.param_attrs_arc(0).expect("param attrs"),
+            &attrs
+        ));
+        function.set_param_attrs(0, empty_attributes());
+        assert!(function.param_attrs(0).is_empty());
+        assert!(function.param_attrs_arc(0).is_none());
     }
 
     #[test]
