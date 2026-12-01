@@ -523,13 +523,13 @@ measured 11 timed runs after 3 warmups at 1000 functions and 7 after 2 at 5000:
 
 | Functions | Tool | C++ | Rust (`dist`) | Speedup | C++ RSS | Rust RSS |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| 1000 | `llvm-as` | 68.4 ms | 23.4 ms | 2.92x | 61.7 MiB | 15.2 MiB |
-| 1000 | `llvm-dis` | 71.4 ms | 20.5 ms | 3.48x | 61.2 MiB | 15.2 MiB |
-| 5000 | `llvm-as` | 315.6 ms | 112.3 ms | 2.81x | 108.2 MiB | 31.8 MiB |
-| 5000 | `llvm-dis` | 326.3 ms | 99.0 ms | 3.30x | 111.8 MiB | 42.0 MiB |
+| 1000 | `llvm-as` | 67.3 ms | 23.1 ms | 2.91x | 61.7 MiB | 15.2 MiB |
+| 1000 | `llvm-dis` | 70.5 ms | 19.8 ms | 3.56x | 61.4 MiB | 15.2 MiB |
+| 5000 | `llvm-as` | 299.7 ms | 110.7 ms | 2.71x | 108.3 MiB | 31.9 MiB |
+| 5000 | `llvm-dis` | 319.8 ms | 96.1 ms | 3.33x | 112.3 MiB | 38.8 MiB |
 
 The 5000-function disassembler keeps more IR live at once, so its RSS advantage
-narrows from about 4.0x to 2.7x, but throughput remains about 2.8-3.5x higher.
+narrows from about 4.1x to 2.9x, but throughput remains about 2.7-3.6x higher.
 Fat LTO with one codegen unit (`--profile dist`) is 3-8% faster than the daily
 `release` profile on assembly and neutral on disassembly; the ratio table uses
 that profile so the comparison is not inflated by the daily build settings.
@@ -545,9 +545,12 @@ read-path change alone. Adding the function shrink lowered end-to-end
 `llvm-dis-rust` by another 7.4%/10.8% and peak RSS from 57.2 to 44.7 MiB at
 5000 functions. Boxing the `getelementptr` and inline-assembly constant payloads
 then reduced a `Constant` from 112 to 64 bytes: a randomized A/B measured 1.3%
-faster end-to-end disassembly and peak RSS of 42.0 MiB at 5000 functions. The
-differential suite still reports byte-identical output for every corpus
-(68 pass, 0 fail).
+faster end-to-end disassembly and peak RSS of 42.0 MiB at 5000 functions.
+Function-local scalar constants now resolve through the module constant cache
+instead of reserving permanent arena slots; on the 5000-function corpus the
+pool falls from 60,012 to 10,012 constants, end-to-end disassembly is another
+0.6% faster, and peak RSS reaches 38.8 MiB. The differential suite still reports
+byte-identical output for every corpus (68 pass, 0 fail).
 
 
 ### Writer layout and abbreviations

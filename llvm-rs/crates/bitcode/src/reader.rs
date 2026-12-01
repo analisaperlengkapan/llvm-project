@@ -1147,11 +1147,26 @@ impl Reader {
         })
     }
 
+    fn constant_has_local_refs(code: u64) -> bool {
+        matches!(
+            code,
+            CST_AGGREGATE
+                | CST_CE_BINOP
+                | CST_CE_CAST
+                | CST_CE_INSERTELT
+                | CST_CE_SHUFFLEVEC
+                | CST_PTRAUTH
+                | CST_DSO_LOCAL_EQUIVALENT
+                | CST_CE_GEP_WITH_INRANGE
+                | CST_CE_GEP
+        )
+    }
+
     /// Reads a function-local constants block.
     ///
     /// LLVM emits local constants in the function value namespace, and an
-    /// aggregate may reference a later constant. Reserve the local slots
-    /// before decoding so forward references resolve to stable handles.
+    /// aggregate may reference a later constant. Reserve local slots for
+    /// records that can contain references before decoding them.
     fn read_function_constants(&mut self, block: &Block, local_base: u32) -> Result<Vec<ConstId>> {
         let mut current_ty = None;
         let mut records = Vec::new();
@@ -1163,17 +1178,41 @@ impl Reader {
             let ty = current_ty.ok_or_else(|| Error::bitcode("constant without a type"))?;
             records.push((record.code, ty, record));
         }
-        let ids: Vec<ConstId> = records
+        let has_refs: Vec<bool> = records
             .iter()
-            .map(|(_, ty, _)| self.module.add_constant_slot(*ty))
+            .map(|(code, _, _)| Self::constant_has_local_refs(*code))
             .collect();
+        let mut ids = vec![ConstId::from_raw(u32::MAX); records.len()];
+        // Scalar records cannot refer to another local constant. Decode them
+        // through the module cache so repeated integers do not each reserve a
+        // permanent arena slot.
         for (index, (code, ty, record)) in records.iter().enumerate() {
+            if has_refs[index] {
+                continue;
+            }
+            let (kind, pending) =
+                self.read_constant_kind_with_locals(*code, *ty, record, None, local_base)?;
+            let id = self.module.add_constant(Constant::new(*ty, kind));
+            ids[index] = id;
+            if let Some((function, block)) = pending {
+                self.pending_block_addresses.push((id, function, block));
+            }
+        }
+        for (index, (_, ty, _)) in records.iter().enumerate() {
+            if has_refs[index] {
+                ids[index] = self.module.add_constant_slot(*ty);
+            }
+        }
+        for (index, (code, ty, record)) in records.iter().enumerate() {
+            if !has_refs[index] {
+                continue;
+            }
+            let id = ids[index];
             let (kind, pending) =
                 self.read_constant_kind_with_locals(*code, *ty, record, Some(&ids), local_base)?;
-            self.module.constants[ids[index]] = Constant::new(*ty, kind);
+            self.module.constants[id] = Constant::new(*ty, kind);
             if let Some((function, block)) = pending {
-                self.pending_block_addresses
-                    .push((ids[index], function, block));
+                self.pending_block_addresses.push((id, function, block));
             }
         }
         Ok(ids)
