@@ -1731,8 +1731,7 @@ impl<'a> Writer<'a> {
         }
         for (_, block) in function.blocks_in_order() {
             for inst_id in &block.insts {
-                let inst = function.insts.get(*inst_id);
-                if let Some(local) = inst.result {
+                if let Some(local) = function.inst_result(*inst_id) {
                     self.local_values[local as usize] = self.base_local + next_local;
                     next_local += 1;
                 }
@@ -1744,7 +1743,7 @@ impl<'a> Writer<'a> {
                 let inst = function.insts.get(*inst_id);
                 let inst_value = self.base_local + next_local;
                 self.write_instruction(function_id, function, inst, *inst_id, inst_value)?;
-                if inst.result.is_some() {
+                if function.inst_result(*inst_id).is_some() {
                     next_local += 1;
                 }
             }
@@ -2243,7 +2242,7 @@ impl<'a> Writer<'a> {
                 self.stream.emit_record(FUNC_INST_CLEANUPRET, &operands);
             }
             InstKind::Phi { incoming } => {
-                let ty = result_type(function, inst)?;
+                let ty = result_type(function, arena_id)?;
                 let mut operands = Operands::new();
                 operands.push(self.type_index(ty)? as u64);
                 for (value, block) in incoming {
@@ -2621,8 +2620,9 @@ fn type_attribute_code(name: &str) -> Result<u64> {
     })
 }
 
-fn result_type(function: &Function, inst: &llvm_rust_ir::Instruction) -> Result<TypeId> {
-    inst.result
+fn result_type(function: &Function, inst: InstId) -> Result<TypeId> {
+    function
+        .inst_result(inst)
         .map(|local| function.local_type(local))
         .ok_or_else(|| Error::bitcode("instruction has no result type"))
 }

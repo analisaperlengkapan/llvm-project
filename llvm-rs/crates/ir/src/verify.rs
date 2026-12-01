@@ -568,7 +568,7 @@ fn verify_function(
                     module.name(function.name)
                 )));
             }
-            if let Some(result) = inst.result {
+            if let Some(result) = function.inst_result(inst_id) {
                 if result as usize >= function.locals.len() {
                     errors.push(Error::verify(format!(
                         "instruction result in @{} is out of range",
@@ -581,7 +581,14 @@ fn verify_function(
                     )));
                 }
             }
-            verify_instruction(module, function, inst, ret, errors);
+            verify_instruction(
+                module,
+                function,
+                inst,
+                function.inst_result(inst_id),
+                ret,
+                errors,
+            );
         }
     }
 }
@@ -590,12 +597,12 @@ fn verify_instruction(
     module: &Module,
     function: &Function,
     inst: &Instruction,
+    result: Option<LocalId>,
     ret: crate::ty::TypeId,
     errors: &mut Vec<VerifyError>,
 ) {
-    let result_ty = inst
-        .result
-        .and_then(|local| function.locals.get(local as usize).map(|local| local.ty));
+    let result_ty =
+        result.and_then(|local| function.locals.get(local as usize).map(|local| local.ty));
     match &inst.kind {
         InstKind::Binary { lhs, rhs, .. } => {
             check_operand(module, function, *lhs, errors, "operand");
@@ -1061,7 +1068,7 @@ fn verify_instruction(
             }
         }
         InstKind::Phi { incoming } => {
-            let expected = inst.result.map(|local| function.local_type(local));
+            let expected = result.map(|local| function.local_type(local));
             for (value, block) in incoming {
                 check_operand(module, function, *value, errors, "phi value");
                 check_block(function, *block, errors, "phi predecessor");

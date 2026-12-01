@@ -1788,6 +1788,17 @@ impl Reader {
             deferred_phis: Vec::new(),
             pending_bundles: Vec::new(),
         };
+        let inst_count = block
+            .items
+            .iter()
+            .filter(|item| match item {
+                Item::Record(record) => {
+                    record.code != FUNC_DECLAREBLOCKS && record.code != FUNC_BLOCKADDR_USERS
+                }
+                Item::Block(_) => false,
+            })
+            .count();
+        self.module.functions[id].reserve_insts(inst_count);
         let mut saw_declare_blocks = false;
         for item in &block.items {
             match item {
@@ -1922,7 +1933,7 @@ impl Reader {
             let inst_count = self.module.functions[id].blocks[block_id].insts.len();
             for index in 0..inst_count {
                 let inst_id = self.module.functions[id].blocks[block_id].insts[index];
-                let Some(local) = self.module.functions[id].insts.get(inst_id).result else {
+                let Some(local) = self.module.functions[id].inst_result(inst_id) else {
                     continue;
                 };
                 if self.module.functions[id].locals[local as usize]
@@ -2214,10 +2225,10 @@ impl Reader {
             let inst = function.add_inst(
                 block,
                 llvm_rust_ir::Instruction {
-                    result: Some(local),
                     kind: InstKind::Unreachable,
                 },
             );
+            function.set_inst_result(inst, Some(local));
             function.define_local(local, ty, inst);
             state
                 .deferred_phis
@@ -2227,7 +2238,7 @@ impl Reader {
         let (kind, result_ty) = self.decode_instruction(record, inst_id, state)?;
         let is_terminator = kind.is_terminator();
         let function = &mut self.module.functions[state.id];
-        let inst = function.add_inst(block, llvm_rust_ir::Instruction { result: None, kind });
+        let inst = function.add_inst(block, llvm_rust_ir::Instruction { kind });
         if let Some(ty) = result_ty {
             let index = (inst_id - state.base) as usize;
             let local = match state.locals.get(index).copied() {
@@ -2243,7 +2254,7 @@ impl Reader {
                 None => return Err(Error::bitcode("instruction result slot is out of range")),
             };
             function.define_local(local, ty, inst);
-            function.insts[inst].result = Some(local);
+            function.set_inst_result(inst, Some(local));
             state.next_value = state
                 .next_value
                 .checked_add(1)

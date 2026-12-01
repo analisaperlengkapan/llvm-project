@@ -30,6 +30,7 @@ pub struct Local {
 }
 
 const NO_DEF: u32 = u32::MAX;
+const NO_RESULT: u32 = u32::MAX;
 
 impl Local {
     fn new(name: Option<Symbol>, ty: TypeId) -> Self {
@@ -124,6 +125,7 @@ pub struct Function {
     pub locals: Vec<Local>,
     pub blocks: Arena<Block>,
     pub insts: Arena<Instruction>,
+    inst_results: Vec<u32>,
     pub entry: Option<BlockId>,
     block_order: Vec<BlockId>,
     block_names: FastHashMap<Symbol, BlockId>,
@@ -160,6 +162,7 @@ impl Function {
         function.locals = Vec::with_capacity(locals);
         function.blocks = Arena::with_capacity(blocks);
         function.insts = Arena::with_capacity(insts);
+        function.inst_results = Vec::with_capacity(insts);
         function.block_order = Vec::with_capacity(blocks);
         function.block_names = FastHashMap::with_capacity_and_hasher(blocks, Default::default());
         // A dense function must not reserve its per-block average for every
@@ -174,6 +177,7 @@ impl Function {
         self.locals.shrink_to_fit();
         self.blocks.shrink_to_fit();
         self.insts.shrink_to_fit();
+        self.inst_results.shrink_to_fit();
         self.block_order.shrink_to_fit();
         self.block_names.shrink_to_fit();
         for block in self.blocks.values_mut() {
@@ -209,6 +213,7 @@ impl Function {
             locals: Vec::new(),
             blocks: Arena::new(),
             insts: Arena::new(),
+            inst_results: Vec::new(),
             entry: None,
             block_order: Vec::new(),
             block_names: FastHashMap::default(),
@@ -358,8 +363,28 @@ impl Function {
     #[inline]
     pub fn add_inst(&mut self, block: BlockId, instruction: Instruction) -> InstId {
         let id = self.insts.alloc(instruction);
+        self.inst_results.push(NO_RESULT);
         self.blocks[block].insts.push(id);
         id
+    }
+
+    /// Reserves room for instruction bodies and their result slots.
+    pub fn reserve_insts(&mut self, additional: usize) {
+        self.insts.reserve(additional);
+        self.inst_results.reserve(additional);
+    }
+
+    /// Returns the local slot defined by an instruction.
+    #[inline]
+    pub fn inst_result(&self, id: InstId) -> Option<LocalId> {
+        let raw = self.inst_results[id.index()];
+        (raw != NO_RESULT).then_some(raw)
+    }
+
+    /// Sets the local slot defined by an instruction.
+    #[inline]
+    pub fn set_inst_result(&mut self, id: InstId, result: Option<LocalId>) {
+        self.inst_results[id.index()] = result.unwrap_or(NO_RESULT);
     }
 
     /// Returns the number of basic blocks.
@@ -382,11 +407,12 @@ mod tests {
         let inst = function.add_inst(
             entry,
             Instruction {
-                result: None,
                 kind: InstKind::Unreachable,
             },
         );
         let local = function.add_local(None, 2, inst);
+        function.set_inst_result(inst, Some(local));
+        assert_eq!(function.inst_result(inst), Some(local));
         assert_eq!(function.local_type(local), 2);
         assert_eq!(function.block_count(), 1);
     }
@@ -404,11 +430,11 @@ mod tests {
         let inst = function.add_inst(
             entry,
             Instruction {
-                result: None,
                 kind: InstKind::Unreachable,
             },
         );
         let local = function.add_local(None, 2, inst);
+        assert_eq!(function.inst_result(inst), None);
         assert_eq!(function.local(local).name(), None);
         assert!(!function.local(local).is_param());
         assert_eq!(function.local(local).def(), Some(inst));

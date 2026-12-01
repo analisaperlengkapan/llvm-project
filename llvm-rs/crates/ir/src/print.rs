@@ -6,7 +6,7 @@ use llvm_rust_support::{FastHashMap, FastHashSet};
 use std::sync::Arc;
 
 use crate::constant::{ConstExpr, ConstId, ConstKind, Constant, GepExpr, InlineAsmData};
-use crate::function::{BlockId, FuncId, Function};
+use crate::function::{BlockId, FuncId, Function, LocalId};
 use crate::inst::{
     Attribute, BinOp, CallData, CastOp, CmpXchgData, FastMath, InsertValueData, InstKind,
     Instruction, IntFlags, LandingPadClause, OperandBundle, SyncScope, TailKind,
@@ -998,7 +998,7 @@ fn print_function(
         for &inst_id in &block.insts {
             out.push_str("  ");
             let inst = &function.insts[inst_id];
-            if let Some(result) = inst.result {
+            if let Some(result) = function.inst_result(inst_id) {
                 let name = function
                     .local_name(result)
                     .map(|name| module.name(name))
@@ -1011,6 +1011,7 @@ fn print_function(
                 module,
                 function,
                 inst,
+                function.inst_result(inst_id),
                 block_id,
                 &block_positions,
                 metadata_ids,
@@ -1039,7 +1040,7 @@ fn block_slot_numbers(module: &Module, function: &Function) -> Vec<Option<usize>
             next += 1;
         }
         for inst_id in &block.insts {
-            if let Some(result) = function.insts[*inst_id].result
+            if let Some(result) = function.inst_result(*inst_id)
                 && unnamed(function.locals[result as usize].name())
             {
                 next += 1;
@@ -1169,6 +1170,7 @@ fn write_instruction(
     module: &Module,
     function: &Function,
     inst: &Instruction,
+    result: Option<LocalId>,
     _block: BlockId,
     positions: &[Option<usize>],
     metadata_ids: &FastHashMap<MetadataId, u32>,
@@ -1574,7 +1576,7 @@ fn write_instruction(
             if let Some((first, _)) = incoming.first() {
                 write_type(out, &module.types, first.ty);
                 out.push(' ');
-            } else if let Some(result) = inst.result {
+            } else if let Some(result) = result {
                 write_type(out, &module.types, function.local_type(result));
                 out.push(' ');
             }

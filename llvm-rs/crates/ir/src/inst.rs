@@ -4,7 +4,7 @@ use core::fmt;
 use std::sync::Arc;
 
 use crate::constant::ConstId;
-use crate::function::{BlockId, LocalId};
+use crate::function::BlockId;
 use crate::ty::TypeId;
 use crate::value::Operand;
 
@@ -652,7 +652,6 @@ impl fmt::Display for Attribute {
 /// One instruction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Instruction {
-    pub result: Option<LocalId>,
     pub kind: InstKind,
 }
 

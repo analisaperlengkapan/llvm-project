@@ -2599,7 +2599,7 @@ impl<'a> Parser<'a> {
                 continue;
             }
             let terminated = kind.is_terminator();
-            let inst_id = function.add_inst(block, Instruction { result: None, kind });
+            let inst_id = function.add_inst(block, Instruction { kind });
             current_terminated = terminated;
             if result_name.is_some() && result_ty.is_none() {
                 return Err(self.error("instruction does not produce a value"));
@@ -2644,7 +2644,7 @@ impl<'a> Parser<'a> {
                         }
                     }
                 };
-                function.insts[inst_id].result = Some(local);
+                function.set_inst_result(inst_id, Some(local));
             }
             if self.at_eol() {
                 self.advance();
