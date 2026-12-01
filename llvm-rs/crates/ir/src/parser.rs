@@ -1035,6 +1035,12 @@ struct PendingCalleeAddrspace {
     span: Span,
 }
 
+struct PendingLocalCalleeAddrspace {
+    local: LocalId,
+    addrspace: Option<u32>,
+    span: Span,
+}
+
 struct Parser<'a> {
     lexer: Lexer<'a>,
     tokens: VecDeque<Token<'a>>,
@@ -1057,6 +1063,7 @@ struct Parser<'a> {
     function_shape: Option<(usize, usize, usize, usize)>,
     explicit_function_addrspaces: FastHashSet<Symbol>,
     pending_callee_addrspaces: Vec<PendingCalleeAddrspace>,
+    pending_local_callee_addrspaces: Vec<PendingLocalCalleeAddrspace>,
     // Once an operand names a local before its definition, definitions must
     // reuse the placeholder; before that they can skip the name lookup.
     saw_forward_local: bool,
@@ -1086,6 +1093,7 @@ impl<'a> Parser<'a> {
             function_shape: None,
             explicit_function_addrspaces: FastHashSet::default(),
             pending_callee_addrspaces: Vec::new(),
+            pending_local_callee_addrspaces: Vec::new(),
             saw_forward_local: false,
         }
     }
@@ -1979,6 +1987,7 @@ impl<'a> Parser<'a> {
         self.local_names.clear();
         self.slot_locals.clear();
         self.large_slot_locals.clear();
+        self.pending_local_callee_addrspaces.clear();
         self.saw_forward_local = false;
         self.next_value = 0;
         let mut linkage = Linkage::External;
@@ -2139,6 +2148,8 @@ impl<'a> Parser<'a> {
             self.expect_punct('{')?;
             self.parse_body(&mut function)?;
         }
+        crate::module::resolve_local_operand_types(&mut function, &self.module.types);
+        self.check_pending_local_callee_addrspaces(&function)?;
         let id = self.module.function_or_insert(symbol);
         if !self.module.functions[id].is_declaration {
             return Err(self.error(format!("redefinition of function @{name}")));
@@ -3497,6 +3508,14 @@ impl<'a> Parser<'a> {
                     span,
                 })
             }
+            OperandKind::Local(local) => {
+                self.pending_local_callee_addrspaces
+                    .push(PendingLocalCalleeAddrspace {
+                        local,
+                        addrspace,
+                        span,
+                    });
+            }
             OperandKind::Const(id) => {
                 let dso_value = match &self.module.constant(id).kind {
                     ConstKind::Expr(ConstExpr::DsoLocalEquivalent { value }) => Some(*value),
@@ -3528,6 +3547,30 @@ impl<'a> Parser<'a> {
                 format!("call uses pointer address space {expected}, but the callee uses {actual}"),
                 span,
             ));
+        }
+        Ok(())
+    }
+
+    fn check_pending_local_callee_addrspaces(&self, function: &Function) -> Result<()> {
+        for pending in &self.pending_local_callee_addrspaces {
+            let ty = function.local_type(pending.local);
+            if !self.module.types.is_valid(ty) {
+                continue;
+            }
+            let Type::Pointer(actual) = self.module.types.get(ty) else {
+                continue;
+            };
+            let expected = pending
+                .addrspace
+                .unwrap_or_else(|| self.module.program_address_space());
+            if *actual != expected {
+                return Err(Error::parse_at(
+                    format!(
+                        "call uses pointer address space {expected}, but the callee uses {actual}"
+                    ),
+                    pending.span,
+                ));
+            }
         }
         Ok(())
     }
@@ -4814,6 +4857,12 @@ impl<'a> Parser<'a> {
         loop {
             if matches!(self.peek_kind(), TokenKind::Ident(text) if &**text == "addrspace") {
                 let span = self.peek().span;
+                if mnemonic == "callbr" {
+                    return Err(Error::parse_at(
+                        "callbr does not support an address space modifier",
+                        span,
+                    ));
+                }
                 self.advance();
                 self.expect_punct('(')?;
                 let addrspace = u32::try_from(self.expect_int()?)
@@ -5787,6 +5836,50 @@ entry:
         let module = parse_module(source).expect("parse inline asm call");
         let printed = print_module(&module);
         parse_module(&printed).expect("reparse inline asm call");
+    }
+
+    #[test]
+    fn rejects_forward_indirect_call_address_space_mismatch() {
+        let source = r#"
+target datalayout = "P1"
+
+define void @caller() {
+entry:
+  br label %def
+call:
+  call void %fp()
+  ret void
+def:
+  %fp = load ptr, ptr null
+  br label %call
+}
+"#;
+        let error = parse_module(source).expect_err("forward indirect call address space mismatch");
+        assert!(error.message.contains("address space"), "{error:?}");
+
+        let valid = source.replace(
+            "%fp = load ptr, ptr null",
+            "%fp = load ptr addrspace(1), ptr null",
+        );
+        let module = parse_module(&valid).expect("matching forward indirect call address space");
+        verify_module(&module).expect("verify matching forward indirect call");
+    }
+
+    #[test]
+    fn rejects_callbr_address_space_modifier() {
+        let source = r#"
+define void @jump() {
+entry:
+  callbr addrspace(1) void asm sideeffect "nop", ""()
+          to label %fallthrough [label %indirect]
+fallthrough:
+  ret void
+indirect:
+  ret void
+}
+"#;
+        let error = parse_module(source).expect_err("callbr address space modifier");
+        assert!(error.message.contains("callbr"), "{error:?}");
     }
 
     #[test]

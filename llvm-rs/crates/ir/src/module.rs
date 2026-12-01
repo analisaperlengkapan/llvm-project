@@ -2079,6 +2079,24 @@ fn remap_operand_metadata(operand: &mut Operand, canonical: &FastHashMap<Metadat
     }
 }
 
+/// Fills in operand types that were left invalid while a local value was
+/// still forward-referenced.
+pub(crate) fn resolve_local_operand_types(function: &mut Function, types: &TypeTable) {
+    let local_types: Vec<TypeId> = function.locals.iter().map(|local| local.ty).collect();
+    for inst in function.insts.values_mut() {
+        for_each_operand_mut(&mut inst.kind, |operand| {
+            if let OperandKind::Local(local) = operand.kind
+                && !types.is_valid(operand.ty)
+            {
+                let ty = local_types[local as usize];
+                if types.is_valid(ty) {
+                    operand.ty = ty;
+                }
+            }
+        });
+    }
+}
+
 fn for_each_operand_mut(kind: &mut InstKind, mut visit: impl FnMut(&mut Operand)) {
     match kind {
         InstKind::Binary { lhs, rhs, .. } | InstKind::ICmp { lhs, rhs, .. } => {
