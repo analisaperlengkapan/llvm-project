@@ -420,6 +420,7 @@ impl Default for BitWriter {
 pub struct BitReader<'a> {
     bytes: &'a [u8],
     bit: usize,
+    end_bit: usize,
 }
 
 impl<'a> BitReader<'a> {
@@ -427,15 +428,19 @@ impl<'a> BitReader<'a> {
         if bytes.len() < 4 || &bytes[..4] != b"BC\xc0\xde" {
             return Err(Error::bitcode("missing bitcode magic"));
         }
-        Ok(Self { bytes, bit: 32 })
+        Ok(Self {
+            bytes,
+            bit: 32,
+            end_bit: bytes.len() * 8,
+        })
     }
 
     pub fn at_end(&self) -> bool {
-        self.bit >= self.bytes.len() * 8
+        self.bit >= self.end_bit
     }
 
     pub fn remaining_bits(&self) -> usize {
-        (self.bytes.len() * 8).saturating_sub(self.bit)
+        self.end_bit.saturating_sub(self.bit)
     }
 
     pub fn position(&self) -> usize {
@@ -443,7 +448,7 @@ impl<'a> BitReader<'a> {
     }
 
     pub fn seek(&mut self, bit: usize) -> Result<()> {
-        if bit > self.bytes.len() * 8 {
+        if bit > self.end_bit {
             return Err(Error::bitcode("unexpected end of bitstream"));
         }
         self.bit = bit;
@@ -461,6 +466,7 @@ impl<'a> BitReader<'a> {
         self.seek(end)
     }
 
+    #[inline]
     pub fn read_bits(&mut self, bits: u32) -> Result<u64> {
         if bits > 32 {
             return Err(Error::bitcode("invalid bit width"));
@@ -469,17 +475,13 @@ impl<'a> BitReader<'a> {
             return Ok(0);
         }
         let end = self.bit + bits as usize;
-        if end > self.bytes.len() * 8 {
+        if end > self.end_bit {
             return Err(Error::bitcode("unexpected end of bitstream"));
         }
         let byte = self.bit / 8;
         let offset = (self.bit % 8) as u32;
-        let mask = if bits == 64 {
-            u64::MAX
-        } else {
-            (1u64 << bits) - 1
-        };
-        if offset + bits <= 64 && byte + 8 <= self.bytes.len() {
+        let mask = (1u64 << bits) - 1;
+        if byte + 8 <= self.bytes.len() {
             let word = u64::from_le_bytes(
                 self.bytes[byte..byte + 8]
                     .try_into()
@@ -511,14 +513,17 @@ impl<'a> BitReader<'a> {
         Ok(bytes)
     }
 
+    #[inline]
     pub fn read_vbr(&mut self, chunk_bits: u32) -> Result<u64> {
         let data_bits = chunk_bits - 1;
+        let data_mask = (1u64 << data_bits) - 1;
+        let continuation = 1u64 << data_bits;
         let mut value = 0u64;
         let mut shift = 0u32;
         loop {
             let chunk = self.read_bits(chunk_bits)?;
-            value |= (chunk & ((1u64 << data_bits) - 1)) << shift;
-            if chunk & (1u64 << data_bits) == 0 {
+            value |= (chunk & data_mask) << shift;
+            if chunk & continuation == 0 {
                 return Ok(value);
             }
             shift += data_bits;
@@ -534,7 +539,7 @@ impl<'a> BitReader<'a> {
 
     pub fn read_u32(&mut self) -> Result<u32> {
         self.align32();
-        if self.bit + 32 > self.bytes.len() * 8 {
+        if self.bit + 32 > self.end_bit {
             return Err(Error::bitcode("unexpected end of bitstream"));
         }
         let start = self.bit / 8;

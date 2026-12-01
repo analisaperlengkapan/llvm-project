@@ -523,16 +523,23 @@ measured 11 timed runs after 3 warmups at 1000 functions and 7 after 2 at 5000:
 
 | Functions | Tool | C++ | Rust (`dist`) | Speedup | C++ RSS | Rust RSS |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| 1000 | `llvm-as` | 68.4 ms | 24.0 ms | 2.85x | 61.9 MiB | 15.4 MiB |
-| 1000 | `llvm-dis` | 70.9 ms | 22.6 ms | 3.14x | 61.8 MiB | 15.4 MiB |
-| 5000 | `llvm-as` | 301.2 ms | 110.8 ms | 2.72x | 108.6 MiB | 32.1 MiB |
-| 5000 | `llvm-dis` | 312.7 ms | 112.0 ms | 2.79x | 111.9 MiB | 57.1 MiB |
+| 1000 | `llvm-as` | 68.9 ms | 23.6 ms | 2.92x | 61.7 MiB | 15.4 MiB |
+| 1000 | `llvm-dis` | 71.7 ms | 22.6 ms | 3.17x | 61.4 MiB | 15.4 MiB |
+| 5000 | `llvm-as` | 304.2 ms | 112.3 ms | 2.71x | 109.5 MiB | 32.1 MiB |
+| 5000 | `llvm-dis` | 321.5 ms | 110.7 ms | 2.90x | 112.3 MiB | 57.1 MiB |
 
 The 5000-function disassembler keeps more IR live at once, so its RSS advantage
-narrows from about 4.0x to 2.0x, but throughput remains about 2.7-2.8x higher.
+narrows from about 4.0x to 2.0x, but throughput remains about 2.7-2.9x higher.
 Fat LTO with one codegen unit (`--profile dist`) is 3-8% faster than the daily
 `release` profile on assembly and neutral on disassembly; the ratio table uses
 that profile so the comparison is not inflated by the daily build settings.
+
+The bitstream reader now caches the stream end offset, drops a dead 64-bit mask
+branch, precomputes the VBR continuation masks, and inlines the hot read paths.
+A matched-build A/B with randomized process order measured 3.5% lower in-process
+bitcode read time, 2.0% lower in-process disassembly, and 1.5%/2.4% lower
+end-to-end `llvm-dis-rust` time at 1000/5000 functions. The differential suite
+still reports byte-identical output for every corpus (68 pass, 0 fail).
 
 
 ### Writer layout and abbreviations
