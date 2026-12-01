@@ -47,7 +47,7 @@ The M1 spike is implemented and differential-tested against LLVM 19.1.7.
   floating-point hex literals; binary/unary, vector arithmetic and vector
   comparisons, `icmp`/`fcmp`, `alloca`, `load`, `store`, `getelementptr`,
   `call`, `phi`, vector `select`, `shufflevector` including scalable operands
-  and masks, `freeze`, `fence` with
+  and masks, `splat` constants with C++ canonicalization, `freeze`, `fence` with
   system and single-thread sync scopes, atomic `load`/`store` with orderings
   and sync scopes, `atomicrmw`, `cmpxchg`, `va_arg`, `indirectbr`, inline asm
   constants, the `callbr` asm-goto terminator, `invoke`, `landingpad`,
@@ -241,10 +241,10 @@ functions with two identical metadata call arguments each.
 
 ## M1 results
 
-Differential harness: all 60 generic corpus inputs in `tests/corpus/` (59 text
+Differential harness: all 61 generic corpus inputs in `tests/corpus/` (60 text
 modules plus the checked-in bitcode fixture) match the selected C++ oracle in
 both directions after normalizing `source_filename`, `ModuleID`, and
-target-memory spelling. The latest run against LLVM 19.1.7 (61 PASS, 0 FAIL,
+target-memory spelling. The latest run against LLVM 19.1.7 (62 PASS, 0 FAIL,
 v2 SKIP) covers the metadata writer and reader paths in `metadata`,
 `metadata_call`, `metadata_edge`, and `duplicate_attrs`. The
 `tests/corpus/aarch64_memory.ll` fixture is checked separately against
@@ -277,7 +277,10 @@ aggregate/vector element extraction and insertion (`extractvalue`,
 `insertvalue`, `extractelement`, and `insertelement`), vector integer and
 floating-point arithmetic, vector comparisons and `select`, `shufflevector`
 including shrinking masks, scalable operands and masks, mask-length changes,
-and `undef` masks canonicalized to `poison`,
+and `undef` masks canonicalized to `poison`, `splat` constants in fixed and
+scalable vectors with C++ canonicalization (zero to `zeroinitializer`,
+`poison`/`undef` folding, and the scalable shuffle expression for non-zero
+values),
 `freeze` on scalar, vector, and floating-point values, `fence` orderings and
 `syncscope("singlethread")`, atomic `load`/`store` with all valid orderings,
 volatile forms, and single-thread scope, `atomicrmw` integer and floating-point
@@ -593,6 +596,14 @@ A 256-entry cache for i32 literals 0..255 avoids rehashing repeated small
 constants. Against the previous commit it cut parse by 4.2% and assemble by
 2.3% on the mixed corpus (15 runs of 100 iterations, `taskset -c 0`). The
 bitcode reader does not use `const_int`, so its 1.7% change was noise.
+
+A final CLI rerun after `splat` canonicalization and the result-local fast path
+(12 interleaved runs plus one warmup, `taskset -c 0`, 1,308,925-byte mixed
+corpus, output to `/dev/null`) measured `llvm-as` at 70.71 ms / 60.07 MiB versus
+`llvm-as-rust` at 25.05 ms / 14.12 MiB, and `llvm-dis` on C++ bitcode at
+59.08 ms / 57.61 MiB versus `llvm-dis-rust` at 21.61 ms / 14.12 MiB. That is
+2.82x and 2.73x faster with 4.25x and 4.08x lower peak RSS; normalizing the
+C++ and Rust bitcode through C++ `llvm-dis` produced identical text.
 
 A clean release build of the two Rust tools, using a separate target
 directory, took 9.6 s wall, 31.4 s user, and 2.0 s system time. This is a

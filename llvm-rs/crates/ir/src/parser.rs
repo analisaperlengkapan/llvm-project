@@ -965,6 +965,9 @@ struct Parser<'a> {
     metadata_redirects: FastHashMap<MetadataId, MetadataId>,
     metadata_resolved: Vec<bool>,
     function_shape: Option<(usize, usize, usize, usize)>,
+    // Once an operand names a local before its definition, definitions must
+    // reuse the placeholder; before that they can skip the name lookup.
+    saw_forward_local: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -986,6 +989,7 @@ impl<'a> Parser<'a> {
             metadata_redirects: FastHashMap::default(),
             metadata_resolved: Vec::new(),
             function_shape: None,
+            saw_forward_local: false,
         }
     }
 
@@ -1867,6 +1871,7 @@ impl<'a> Parser<'a> {
     fn parse_function(&mut self, is_declaration: bool) -> Result<()> {
         self.advance();
         self.local_names.clear();
+        self.saw_forward_local = false;
         self.next_value = 0;
         let mut linkage = Linkage::External;
         let mut visibility = Visibility::Default;
@@ -2428,31 +2433,42 @@ impl<'a> Parser<'a> {
             }
             if let Some(ty) = result_ty {
                 let (symbol, name) = self.local_symbol(result_name)?;
-                let local = match self.local_names.get(name.as_ref()).copied() {
-                    Some(existing)
-                        if !function.local(existing).is_param
-                            && function.local(existing).def.is_none() =>
-                    {
-                        let previous = function.local(existing).ty;
-                        if previous != INVALID_TYPE && previous != ty {
-                            return Err(self.error(format!(
-                                "forward reference type mismatch for %{}",
-                                self.module.name(symbol)
-                            )));
-                        }
-                        function.define_local(existing, ty, inst_id);
-                        existing
-                    }
-                    Some(_) => {
+                let local = if !self.saw_forward_local {
+                    let local = function.add_local(Some(symbol), ty, inst_id);
+                    if self.local_names.insert(name, local).is_some() {
                         return Err(self.error(format!(
                             "redefinition of local value %{}",
                             self.module.name(symbol)
                         )));
                     }
-                    None => {
-                        let local = function.add_local(Some(symbol), ty, inst_id);
-                        self.local_names.insert(name, local);
-                        local
+                    local
+                } else {
+                    match self.local_names.get(name.as_ref()).copied() {
+                        Some(existing)
+                            if !function.local(existing).is_param
+                                && function.local(existing).def.is_none() =>
+                        {
+                            let previous = function.local(existing).ty;
+                            if previous != INVALID_TYPE && previous != ty {
+                                return Err(self.error(format!(
+                                    "forward reference type mismatch for %{}",
+                                    self.module.name(symbol)
+                                )));
+                            }
+                            function.define_local(existing, ty, inst_id);
+                            existing
+                        }
+                        Some(_) => {
+                            return Err(self.error(format!(
+                                "redefinition of local value %{}",
+                                self.module.name(symbol)
+                            )));
+                        }
+                        None => {
+                            let local = function.add_local(Some(symbol), ty, inst_id);
+                            self.local_names.insert(name, local);
+                            local
+                        }
                     }
                 };
                 function.insts[inst_id].result = Some(local);
@@ -2804,6 +2820,19 @@ impl<'a> Parser<'a> {
                     }
                     let value = self.parse_constant(value_ty)?;
                     self.expect_punct(')')?;
+                    if self.is_zero_constant(value) {
+                        return Ok(self.module.const_zero(ty));
+                    }
+                    if matches!(self.module.constant(value).kind, ConstKind::Poison) {
+                        return Ok(if scalable {
+                            self.module.const_undef(ty)
+                        } else {
+                            self.module.const_poison(ty)
+                        });
+                    }
+                    if matches!(self.module.constant(value).kind, ConstKind::Undef) {
+                        return Ok(self.module.const_undef(ty));
+                    }
                     if scalable {
                         let poison = self.module.const_poison(ty);
                         let i64_ty = self.module.types.int(64);
@@ -3149,7 +3178,10 @@ impl<'a> Parser<'a> {
 
     fn is_zero_constant(&self, id: ConstId) -> bool {
         match &self.module.constant(id).kind {
-            ConstKind::Int(0) | ConstKind::Null | ConstKind::ZeroInitializer => true,
+            ConstKind::Int(0)
+            | ConstKind::Float(0)
+            | ConstKind::Null
+            | ConstKind::ZeroInitializer => true,
             ConstKind::Aggregate(elems) => elems.iter().all(|elem| self.is_zero_constant(*elem)),
             _ => false,
         }
@@ -3222,6 +3254,7 @@ impl<'a> Parser<'a> {
                     let symbol = self.module.intern(&name);
                     let local = function.forward_local(symbol, ty);
                     self.local_names.insert(name, local);
+                    self.saw_forward_local = true;
                     local
                 }
             };
@@ -3242,6 +3275,7 @@ impl<'a> Parser<'a> {
                     let symbol = self.module.intern(&name);
                     let local = function.forward_local(symbol, ty);
                     self.local_names.insert(name, local);
+                    self.saw_forward_local = true;
                     local
                 }
             };
@@ -3368,6 +3402,7 @@ impl<'a> Parser<'a> {
                         let symbol = self.module.intern(&name);
                         let local = function.forward_local(symbol, INVALID_TYPE);
                         self.local_names.insert(name, local);
+                        self.saw_forward_local = true;
                         local
                     }
                 };
@@ -5167,6 +5202,59 @@ mod tests {
             TokenKind::Ident(Cow::Borrowed("attributes"))
         );
         assert_eq!(tokens[1].kind, TokenKind::AttrGroup(0));
+    }
+
+    #[test]
+    fn canonicalizes_splat_constants() {
+        let source = r#"
+@f0 = global <4 x i32> splat (i32 0)
+@f5 = global <4 x i32> splat (i32 5)
+@fp = global <4 x i32> splat (i32 poison)
+@fu = global <4 x i32> splat (i32 undef)
+@fn = global <4 x ptr> splat (ptr null)
+@fd = global <4 x double> splat (double 0.0)
+
+define <vscale x 4 x i32> @s0() {
+  ret <vscale x 4 x i32> splat (i32 0)
+}
+
+define <vscale x 4 x i32> @s5() {
+  ret <vscale x 4 x i32> splat (i32 5)
+}
+
+define <vscale x 4 x i32> @sp() {
+  ret <vscale x 4 x i32> splat (i32 poison)
+}
+"#;
+        let module = parse_module(source).expect("parse splats");
+        let text = print_module(&module);
+        assert!(
+            text.contains("@f0 = global <4 x i32> zeroinitializer"),
+            "{text}"
+        );
+        assert!(
+            text.contains("@f5 = global <4 x i32> <i32 5, i32 5, i32 5, i32 5>"),
+            "{text}"
+        );
+        assert!(text.contains("@fp = global <4 x i32> poison"), "{text}");
+        assert!(text.contains("@fu = global <4 x i32> undef"), "{text}");
+        assert!(
+            text.contains("@fn = global <4 x ptr> zeroinitializer"),
+            "{text}"
+        );
+        assert!(
+            text.contains("@fd = global <4 x double> zeroinitializer"),
+            "{text}"
+        );
+        assert!(
+            text.contains("ret <vscale x 4 x i32> zeroinitializer"),
+            "{text}"
+        );
+        assert!(
+            text.contains("ret <vscale x 4 x i32> shufflevector ("),
+            "{text}"
+        );
+        assert!(text.contains("ret <vscale x 4 x i32> undef"), "{text}");
     }
 
     #[test]
