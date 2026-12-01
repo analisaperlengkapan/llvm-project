@@ -2618,8 +2618,8 @@ impl<'a> Parser<'a> {
                 } else {
                     match self.local_lookup(&name, numeric) {
                         Some(existing)
-                            if !function.local(existing).is_param
-                                && function.local(existing).def.is_none() =>
+                            if !function.local(existing).is_param()
+                                && function.local(existing).def().is_none() =>
                         {
                             let previous = function.local(existing).ty;
                             if previous != INVALID_TYPE && previous != ty {

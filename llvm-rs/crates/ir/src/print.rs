@@ -1040,7 +1040,7 @@ fn block_slot_numbers(module: &Module, function: &Function) -> Vec<Option<usize>
         }
         for inst_id in &block.insts {
             if let Some(result) = function.insts[*inst_id].result
-                && unnamed(function.locals[result as usize].name)
+                && unnamed(function.locals[result as usize].name())
             {
                 next += 1;
             }

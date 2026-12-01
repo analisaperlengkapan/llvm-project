@@ -523,14 +523,14 @@ measured 11 timed runs after 3 warmups at 1000 functions and 7 after 2 at 5000:
 
 | Functions | Tool | C++ | Rust (`dist`) | Speedup | C++ RSS | Rust RSS |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| 1000 | `llvm-as` | 68.3 ms | 23.1 ms | 2.96x | 62.0 MiB | 15.2 MiB |
-| 1000 | `llvm-dis` | 71.6 ms | 18.5 ms | 3.87x | 61.4 MiB | 15.2 MiB |
-| 5000 | `llvm-as` | 303.5 ms | 106.5 ms | 2.85x | 108.3 MiB | 31.4 MiB |
-| 5000 | `llvm-dis` | 315.3 ms | 86.2 ms | 3.66x | 111.8 MiB | 27.4 MiB |
+| 1000 | `llvm-as` | 68.0 ms | 23.0 ms | 2.96x | 61.4 MiB | 15.4 MiB |
+| 1000 | `llvm-dis` | 70.6 ms | 18.8 ms | 3.76x | 61.8 MiB | 15.4 MiB |
+| 5000 | `llvm-as` | 301.6 ms | 107.5 ms | 2.81x | 109.8 MiB | 30.1 MiB |
+| 5000 | `llvm-dis` | 313.5 ms | 87.4 ms | 3.59x | 111.8 MiB | 26.0 MiB |
 
 The 5000-function assembler still keeps the whole module live, but the chunked
 disassembler now holds only one function of output at a time. Rust's memory
-advantage is about 3.4-4.1x across these cases, with throughput 2.9-3.9x higher.
+advantage is about 3.7-4.3x across these cases, with throughput 2.8-3.8x higher.
 Fat LTO with one codegen unit (`--profile dist`) is 3-8% faster than the daily
 `release` profile on assembly and neutral on disassembly; the ratio table uses
 that profile so the comparison is not inflated by the daily build settings.
@@ -555,8 +555,10 @@ text in per-function chunks instead of building one 7 MiB string: a randomized
 A/B measured 4.5% faster end-to-end disassembly and peak RSS of 27.6 MiB.
 Aggregate constants are now uniqued too, taking the pool from 10,012 to 5,013
 entries and cutting another 2.7% from end-to-end disassembly time at 5000
-functions. The differential suite still reports byte-identical output for every
-corpus (68 pass, 0 fail).
+functions. Each `Local` slot then dropped from 24 to 16 bytes by packing the
+name and definition into niches and a sentinel; disassembly RSS fell from 27.4
+to 26.0 MiB and in-process assembly improved 3.5%. The differential suite still
+reports byte-identical output for every corpus (68 pass, 0 fail).
 
 
 ### Writer layout and abbreviations

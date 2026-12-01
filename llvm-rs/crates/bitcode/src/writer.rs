@@ -1756,7 +1756,7 @@ impl<'a> Writer<'a> {
     }
 
     fn write_function_vst(&mut self, function: &Function) -> Result<()> {
-        let has_names = function.locals.iter().any(|local| local.name.is_some())
+        let has_names = function.locals.iter().any(|local| local.name().is_some())
             || function
                 .blocks_in_order()
                 .any(|(_, block)| block.name.is_some() && !block.name_is_slot);
@@ -1768,7 +1768,7 @@ impl<'a> Writer<'a> {
         let entry_abbrev = FIRST_APPLICATION_ABBREV;
         let bb_abbrev = FIRST_APPLICATION_ABBREV + 1;
         for (local_id, local) in function.locals.iter().enumerate() {
-            if let Some(name) = local.name {
+            if let Some(name) = local.name() {
                 let name = self.module.name(name);
                 if is_unnamed_slot(name) {
                     continue;

@@ -1,5 +1,6 @@
 //! Functions, parameters, basic blocks, and local value slots.
 
+use core::num::NonZeroU32;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
@@ -22,10 +23,60 @@ pub type LocalId = u32;
 /// A parameter or instruction result.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Local {
-    pub name: Option<Symbol>,
+    name: Option<NonZeroU32>,
     pub ty: TypeId,
-    pub def: Option<InstId>,
-    pub is_param: bool,
+    def: u32,
+    param: bool,
+}
+
+const NO_DEF: u32 = u32::MAX;
+
+impl Local {
+    fn new(name: Option<Symbol>, ty: TypeId) -> Self {
+        Self {
+            name: encode_local_name(name),
+            ty,
+            def: NO_DEF,
+            param: false,
+        }
+    }
+
+    /// Returns the local's name.
+    #[inline]
+    pub fn name(&self) -> Option<Symbol> {
+        self.name.map(|name| Symbol::from_raw(name.get() - 1))
+    }
+
+    /// Renames the local.
+    #[inline]
+    pub fn set_name(&mut self, name: Option<Symbol>) {
+        self.name = encode_local_name(name);
+    }
+
+    /// Returns the instruction defining this local, if any.
+    #[inline]
+    pub fn def(&self) -> Option<InstId> {
+        (self.def != NO_DEF).then(|| InstId::from_raw(self.def))
+    }
+
+    /// Sets the defining instruction.
+    #[inline]
+    pub fn set_def(&mut self, def: Option<InstId>) {
+        self.def = def.map_or(NO_DEF, InstId::raw);
+    }
+
+    /// Returns true for function parameters.
+    #[inline]
+    pub fn is_param(&self) -> bool {
+        self.param
+    }
+}
+
+fn encode_local_name(name: Option<Symbol>) -> Option<NonZeroU32> {
+    name.map(|name| {
+        NonZeroU32::new(name.raw().checked_add(1).expect("symbol index exhausted"))
+            .expect("symbol index overflow")
+    })
 }
 
 /// A function parameter.
@@ -177,12 +228,9 @@ impl Function {
         attrs: impl Into<Arc<Vec<Attribute>>>,
     ) -> LocalId {
         let id = u32::try_from(self.locals.len()).expect("too many locals");
-        self.locals.push(Local {
-            name,
-            ty,
-            def: None,
-            is_param: true,
-        });
+        let mut local = Local::new(name, ty);
+        local.param = true;
+        self.locals.push(local);
         self.params.push(Param {
             name,
             ty,
@@ -194,12 +242,9 @@ impl Function {
     /// Adds an instruction result slot.
     pub fn add_local(&mut self, name: Option<Symbol>, ty: TypeId, def: InstId) -> LocalId {
         let id = u32::try_from(self.locals.len()).expect("too many locals");
-        self.locals.push(Local {
-            name,
-            ty,
-            def: Some(def),
-            is_param: false,
-        });
+        let mut local = Local::new(name, ty);
+        local.set_def(Some(def));
+        self.locals.push(local);
         id
     }
 
@@ -211,12 +256,7 @@ impl Function {
     /// Reserves a local slot without a name.
     pub fn reserve_local(&mut self, name: Option<Symbol>, ty: TypeId) -> LocalId {
         let id = u32::try_from(self.locals.len()).expect("too many locals");
-        self.locals.push(Local {
-            name,
-            ty,
-            def: None,
-            is_param: false,
-        });
+        self.locals.push(Local::new(name, ty));
         id
     }
 
@@ -224,7 +264,7 @@ impl Function {
     pub fn define_local(&mut self, id: LocalId, ty: TypeId, def: InstId) {
         let local = &mut self.locals[id as usize];
         local.ty = ty;
-        local.def = Some(def);
+        local.set_def(Some(def));
     }
 
     /// Returns a local slot.
@@ -239,7 +279,7 @@ impl Function {
 
     /// Returns the name of a local slot.
     pub fn local_name(&self, id: LocalId) -> Option<Symbol> {
-        self.locals[id as usize].name
+        self.locals[id as usize].name()
     }
 
     /// Adds a basic block with an optional name.
@@ -349,6 +389,32 @@ mod tests {
         let local = function.add_local(None, 2, inst);
         assert_eq!(function.local_type(local), 2);
         assert_eq!(function.block_count(), 1);
+    }
+
+    #[test]
+    fn local_slots_keep_name_def_and_param() {
+        let mut function = Function::new(Symbol::default(), 0);
+        let name = Symbol::from_raw(7);
+        let param = function.add_param(Some(name), 1, Vec::new());
+        assert_eq!(function.local(param).name(), Some(name));
+        assert!(function.local(param).is_param());
+        assert_eq!(function.local(param).def(), None);
+
+        let entry = function.add_block(None);
+        let inst = function.add_inst(
+            entry,
+            Instruction {
+                result: None,
+                kind: InstKind::Unreachable,
+            },
+        );
+        let local = function.add_local(None, 2, inst);
+        assert_eq!(function.local(local).name(), None);
+        assert!(!function.local(local).is_param());
+        assert_eq!(function.local(local).def(), Some(inst));
+
+        function.locals[local as usize].set_name(Some(name));
+        assert_eq!(function.local(local).name(), Some(name));
     }
 }
 

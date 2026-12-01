@@ -9,6 +9,13 @@ use std::rc::Rc;
 pub struct Symbol(u32);
 
 impl Symbol {
+    /// Creates a handle from a raw index.
+    ///
+    /// The caller is responsible for using an index from the same interner.
+    pub const fn from_raw(raw: u32) -> Self {
+        Self(raw)
+    }
+
     /// Returns the raw index.
     pub const fn raw(self) -> u32 {
         self.0

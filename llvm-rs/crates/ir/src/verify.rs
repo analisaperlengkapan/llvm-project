@@ -515,9 +515,9 @@ fn verify_function(
     errors: &mut Vec<VerifyError>,
 ) {
     for (index, local) in function.locals.iter().enumerate() {
-        if !local.is_param && local.def.is_none() {
+        if !local.is_param() && local.def().is_none() {
             let name = local
-                .name
+                .name()
                 .map(|name| module.name(name).to_string())
                 .unwrap_or_else(|| index.to_string());
             errors.push(Error::verify(format!(
@@ -574,7 +574,7 @@ fn verify_function(
                         "instruction result in @{} is out of range",
                         module.name(function.name)
                     )));
-                } else if function.local(result).def != Some(inst_id) {
+                } else if function.local(result).def() != Some(inst_id) {
                     errors.push(Error::verify(format!(
                         "instruction result in @{} does not point back to the instruction",
                         module.name(function.name)
@@ -1517,7 +1517,7 @@ fn check_operand(
                 )));
             } else {
                 let local = function.local(id);
-                if !local.is_param && local.def.is_none() {
+                if !local.is_param() && local.def().is_none() {
                     errors.push(Error::verify(format!(
                         "{what} refers to a local value that is never defined"
                     )));

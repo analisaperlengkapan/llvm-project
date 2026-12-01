@@ -1884,7 +1884,7 @@ impl Reader {
     fn assign_unnamed_slots(&mut self, id: FuncId) -> Result<()> {
         let function = &self.module.functions[id];
         if function.params.iter().all(|param| param.name.is_some())
-            && function.locals.iter().all(|local| local.name.is_some())
+            && function.locals.iter().all(|local| local.name().is_some())
             && function
                 .blocks_in_order()
                 .all(|(_, block)| block.name.is_some())
@@ -1898,7 +1898,7 @@ impl Reader {
                 let symbol = self.slot_symbol(slot, false);
                 let function = &mut self.module.functions[id];
                 function.params[index].name = Some(symbol);
-                function.locals[index].name = Some(symbol);
+                function.locals[index].set_name(Some(symbol));
                 slot = slot
                     .checked_add(1)
                     .ok_or_else(|| Error::bitcode("too many unnamed values"))?;
@@ -1926,11 +1926,11 @@ impl Reader {
                     continue;
                 };
                 if self.module.functions[id].locals[local as usize]
-                    .name
+                    .name()
                     .is_none()
                 {
                     let symbol = self.slot_symbol(slot, false);
-                    self.module.functions[id].locals[local as usize].name = Some(symbol);
+                    self.module.functions[id].locals[local as usize].set_name(Some(symbol));
                     slot = slot
                         .checked_add(1)
                         .ok_or_else(|| Error::bitcode("too many unnamed values"))?;
@@ -1970,7 +1970,7 @@ impl Reader {
                         if let Some(LocalRef::Local(local)) = state.locals.get(index).copied() {
                             let symbol = self.intern_value_name(&record.operands[1..])?;
                             let function = &mut self.module.functions[state.id];
-                            function.locals[local as usize].name = Some(symbol);
+                            function.locals[local as usize].set_name(Some(symbol));
                             if (local as usize) < function.params.len() {
                                 function.params[local as usize].name = Some(symbol);
                             }
