@@ -43,24 +43,43 @@ mkdir -p "$DATA"
 # passed that way. Encoded flags keep every option as one argument and take
 # precedence over RUSTFLAGS. Drop inherited PGO options before adding ours.
 encoded_flags() {
-    local filtered=""
-    local flags=${CARGO_ENCODED_RUSTFLAGS:-}
-    local IFS=$'\037'
-    for flag in $flags; do
-        case "$flag" in
-            -Cprofile-generate*|-Cprofile-use*) continue ;;
-        esac
-        if [ -n "$filtered" ]; then
-            filtered="$filtered"$'\037'"$flag"
-        else
-            filtered="$flag"
-        fi
-    done
-    if [ -n "$filtered" ]; then
-        printf '%s' "$filtered"
-        printf '\037'
+    local -a flags=()
+    local -a filtered=()
+    if [ -n "${CARGO_ENCODED_RUSTFLAGS:-}" ]; then
+        mapfile -d $'\037' -t flags < <(printf '%s\037' "$CARGO_ENCODED_RUSTFLAGS")
     fi
-    printf '%s' "$1"
+    local index=0
+    while [ "$index" -lt "${#flags[@]}" ]; do
+        local flag=${flags[$index]}
+        case "$flag" in
+            -Cprofile-generate*|-Cprofile-use*|--codegen=profile-generate*|--codegen=profile-use*)
+                index=$((index + 1))
+                continue
+                ;;
+            -C|--codegen)
+                local next=${flags[$((index + 1))]:-}
+                case "$next" in
+                    profile-generate*|profile-use*)
+                        index=$((index + 2))
+                        continue
+                        ;;
+                esac
+                ;;
+        esac
+        filtered+=("$flag")
+        index=$((index + 1))
+    done
+    local output=""
+    for flag in "${filtered[@]}"; do
+        if [ -n "$output" ]; then
+            output="$output"$'\037'
+        fi
+        output="$output$flag"
+    done
+    if [ -n "$output" ]; then
+        output="$output"$'\037'
+    fi
+    printf '%s' "$output$1"
 }
 
 CARGO_ENCODED_RUSTFLAGS=$(encoded_flags "-Cprofile-generate=$DATA") \

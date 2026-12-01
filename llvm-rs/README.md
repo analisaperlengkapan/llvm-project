@@ -635,6 +635,8 @@ tests/pgo-build.sh /tmp/mixed.ll /tmp/numeric.ll   # merged profile
 Relative training paths are resolved before the script changes directory. The
 script uses encoded compiler flags and an explicit host target, so profile
 paths containing spaces and an inherited `build.target` do not break training.
+It removes inherited PGO options in joined and split `-C`/`--codegen` forms
+before adding exactly one mode for each build.
 
 `tests/bench.py --numeric --emit /tmp/numeric.ll --emit-only` writes the
 numbered-slot training corpus. Training the profile on the mixed corpus and
@@ -654,20 +656,24 @@ parser/printer/bitcode throughput measurements, not a generated-code claim.
 ### Final performance pass
 
 The last parser and bitcode optimization pass used PGO `dist` tools from
-`tests/pgo-build.sh`, `taskset -c 0`, nine timed runs after three warmups, and
+`tests/pgo-build.sh`, `taskset -c 0`, eleven timed runs after three warmups, and
 the same C++ LLVM 19.1.7 oracle. Values are median [min-max]; peak RSS is the
-maximum observed. Disassembly reads C++-produced bitcode.
+maximum observed. Disassembly reads C++-produced bitcode. This image ships the
+LLVM 19 runtime library without the command-line tools, so the C++ figures come
+from the small C API oracle in `tests/cpp-core-bench.c`, wrapped as
+`llvm-as`/`llvm-dis`; the Rust figures use the PGO CLI tools.
 
 | Corpus | Bytes | Tool | C++ LLVM 19 | Rust PGO | Speedup | C++ RSS | Rust RSS |
 | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| mixed | 1,571,125 | `llvm-as` | 84.4 [82.2-103.8] ms | 25.5 [23.7-27.1] ms | 3.3x | 63.1 MiB | 15.4 MiB |
-| mixed | 1,571,125 | `llvm-dis` | 69.4 [68.7-71.6] ms | 22.1 [21.7-22.5] ms | 3.1x | 59.6 MiB | 15.8 MiB |
-| numeric | 759,690 | `llvm-as` | 40.9 [40.5-41.3] ms | 11.6 [11.5-12.0] ms | 3.5x | 56.0 MiB | 15.2 MiB |
-| numeric | 759,690 | `llvm-dis` | 34.8 [34.5-36.7] ms | 11.6 [11.5-12.6] ms | 3.0x | 52.8 MiB | 15.2 MiB |
+| mixed | 1,571,125 | `llvm-as` | 75.0 [73.2-80.5] ms | 23.4 [23.1-23.8] ms | 3.2x | 63.5 MiB | 15.1 MiB |
+| mixed | 1,571,125 | `llvm-dis` | 83.4 [81.6-88.5] ms | 22.8 [21.7-32.1] ms | 3.7x | 63.6 MiB | 15.8 MiB |
+| numeric | 759,690 | `llvm-as` | 37.4 [36.3-39.6] ms | 11.7 [11.3-12.4] ms | 3.2x | 56.0 MiB | 15.2 MiB |
+| numeric | 759,690 | `llvm-dis` | 42.6 [40.7-47.5] ms | 13.2 [11.3-16.2] ms | 3.2x | 54.6 MiB | 15.2 MiB |
 
-Rust is 3.0-3.5x faster with 3.4-4.1x lower peak RSS on this pass. The ranges
-include C++ startup and page-cache variance; the Rust maximums stayed within
-1.7 ms of their medians.
+Rust is 3.2-3.7x faster with 3.6-4.2x lower peak RSS on this pass. The ranges
+include C++ startup and page-cache variance; one mixed disassembly run hit a
+32.1 ms outlier, while the other Rust maxima stayed within 3.0 ms of their
+medians.
 
 ### Numbered local slots
 
