@@ -1935,10 +1935,17 @@ impl<'a> Parser<'a> {
             if kind == GlobalKind::IFunc {
                 tls_model = ThreadLocal::None;
             }
-            if let Some(init) = init
-                && let Type::Pointer(aspace) = self.module.types.get(self.module.constants[init].ty)
-            {
-                addrspace = *aspace;
+            if let Some(init) = init {
+                let target_ty = self.module.constant(init).ty;
+                if !self.module.types.is_valid(target_ty) {
+                    return Err(self.error("alias and ifunc targets must have pointer type"));
+                }
+                match self.module.types.get(target_ty) {
+                    Type::Pointer(aspace) => addrspace = *aspace,
+                    _ => {
+                        return Err(self.error("alias and ifunc targets must have pointer type"));
+                    }
+                }
             }
         }
         let global = Global {
@@ -3498,33 +3505,28 @@ impl<'a> Parser<'a> {
                 if let Some(value) = dso_value {
                     return self.queue_callee_addrspace(value, addrspace, span);
                 }
-                if let Some(addrspace) = addrspace
-                    && self.module.types.is_valid(callee.ty)
-                    && let Type::Pointer(actual) = self.module.types.get(callee.ty)
-                    && *actual != addrspace
-                {
-                    return Err(Error::parse_at(
-                        format!(
-                            "call uses pointer address space {addrspace}, but the callee uses {actual}"
-                        ),
-                        span,
-                    ));
-                }
+                self.check_operand_callee_addrspace(callee, addrspace, span)?;
             }
-            _ => {
-                if let Some(addrspace) = addrspace
-                    && self.module.types.is_valid(callee.ty)
-                    && let Type::Pointer(actual) = self.module.types.get(callee.ty)
-                    && *actual != addrspace
-                {
-                    return Err(Error::parse_at(
-                        format!(
-                            "call uses pointer address space {addrspace}, but the callee uses {actual}"
-                        ),
-                        span,
-                    ));
-                }
-            }
+            _ => self.check_operand_callee_addrspace(callee, addrspace, span)?,
+        }
+        Ok(())
+    }
+
+    fn check_operand_callee_addrspace(
+        &self,
+        callee: Operand,
+        addrspace: Option<u32>,
+        span: Span,
+    ) -> Result<()> {
+        let expected = addrspace.unwrap_or_else(|| self.module.program_address_space());
+        if self.module.types.is_valid(callee.ty)
+            && let Type::Pointer(actual) = self.module.types.get(callee.ty)
+            && *actual != expected
+        {
+            return Err(Error::parse_at(
+                format!("call uses pointer address space {expected}, but the callee uses {actual}"),
+                span,
+            ));
         }
         Ok(())
     }
@@ -5748,6 +5750,33 @@ entry:
 "#;
         let error = parse_module(source).expect_err("implicit call address space mismatch");
         assert!(error.message.contains("address space"), "{error:?}");
+    }
+
+    #[test]
+    fn rejects_implicit_indirect_call_address_space_mismatch() {
+        let source = r#"
+target datalayout = "P1"
+
+define void @caller(ptr %fp) {
+entry:
+  call void %fp()
+  ret void
+}
+"#;
+        let error =
+            parse_module(source).expect_err("implicit indirect call address space mismatch");
+        assert!(error.message.contains("address space"), "{error:?}");
+
+        let valid = source.replace("ptr %fp", "ptr addrspace(1) %fp");
+        parse_module(&valid).expect("matching indirect call address space");
+    }
+
+    #[test]
+    fn rejects_untyped_alias_target() {
+        for source in ["@a = alias i32, null", "@a = alias i32, i32 0"] {
+            let error = parse_module(source).expect_err("untyped alias target");
+            assert!(error.message.contains("pointer type"), "{error:?}");
+        }
     }
 
     #[test]
