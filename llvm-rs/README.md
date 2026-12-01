@@ -519,7 +519,8 @@ not generated-code quality.
 A scaling check with the packaged `dist` profile confirms that the lead holds
 beyond the 1.31 MB corpus. On the same machine and LLVM 19.1.7 oracle,
 `taskset -c 0 python3 tests/bench.py --rust-bin=<dist-bin> --functions N`
-measured 11 timed runs after 3 warmups at 1000 functions and 7 after 2 at 5000:
+measured 11 timed runs after 3 warmups at 1000 functions, 7 after 2 at 5000,
+and 5 after 2 at 10000:
 
 | Functions | Tool | C++ | Rust (`dist`) | Speedup | C++ RSS | Rust RSS |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: |
@@ -527,10 +528,15 @@ measured 11 timed runs after 3 warmups at 1000 functions and 7 after 2 at 5000:
 | 1000 | `llvm-dis` | 70.6 ms | 18.8 ms | 3.76x | 61.8 MiB | 15.4 MiB |
 | 5000 | `llvm-as` | 301.6 ms | 107.5 ms | 2.81x | 109.8 MiB | 30.1 MiB |
 | 5000 | `llvm-dis` | 313.5 ms | 87.4 ms | 3.59x | 111.8 MiB | 26.0 MiB |
+| 10000 | `llvm-as` | 591.4 ms | 218.9 ms | 2.70x | 165.6 MiB | 57.4 MiB |
+| 10000 | `llvm-dis` | 636.3 ms | 173.2 ms | 3.67x | 175.8 MiB | 49.9 MiB |
 
 The 5000-function assembler still keeps the whole module live, but the chunked
 disassembler now holds only one function of output at a time. Rust's memory
-advantage is about 3.7-4.3x across these cases, with throughput 2.8-3.8x higher.
+advantage is about 2.9-4.3x across these cases, with throughput 2.7-3.8x higher.
+At 10000 functions the doubling function and constant arenas raise Rust's
+disassembler peak to 49.9 MiB, still 3.5x below C++ and with 3.67x the
+throughput.
 Fat LTO with one codegen unit (`--profile dist`) is 3-8% faster than the daily
 `release` profile on assembly and neutral on disassembly; the ratio table uses
 that profile so the comparison is not inflated by the daily build settings.
