@@ -626,18 +626,41 @@ Rust tools themselves, so this still builds no LLVM:
 ```sh
 rustup component add llvm-tools-preview
 tests/pgo-build.sh /tmp/mixed.ll
+tests/pgo-build.sh /tmp/mixed.ll /tmp/numeric.ll   # merged profile
 # tools are in target/pgo-use/dist
 ```
 
-Training the profile on the mixed corpus and measuring on the same corpus:
-C++ `llvm-as` 49.85 ms / 57.32 MiB, `dist` 16.10 ms, PGO 13.42 ms; C++
-`llvm-dis` 41.94 ms / 55.02 MiB, `dist` 15.46 ms, PGO 12.64 ms. That is
-3.71x/3.32x over C++ with 4.02x/3.86x lower RSS. On an independent 343,114-byte
-branch-and-phi corpus that was not used for training: C++ 32.37/29.25 ms versus
-PGO 6.84/6.63 ms (4.73x/4.41x), with the `dist` build at 7.81/7.64 ms. The PGO
-binaries are 1.2 MiB (`llvm-as-rust`) and 0.88 MiB (`llvm-dis-rust`); RSS stays
-at 14.2 MiB. These are parser/printer/bitcode throughput measurements, not a
+`tests/bench.py --numeric --emit /tmp/numeric.ll --emit-only` writes the
+numbered-slot training corpus. Training the profile on the mixed corpus and
+measuring on the same corpus: C++ `llvm-as` 49.59 ms / 57.33 MiB, `dist`
+16.11 ms, PGO 13.31 ms; C++ `llvm-dis` 40.84 ms / 55.02 MiB, `dist` 15.09 ms,
+PGO 12.99 ms. That is 3.73x/3.14x over C++ with 4.06x/3.90x lower RSS. On a
+1,200-function numbered-slot corpus the same builds measured C++ `llvm-as`
+39.22 ms / 55.96 MiB, `dist` 12.86 ms, PGO 10.88 ms, and C++ `llvm-dis`
+33.98 ms / 52.38 MiB, `dist` 13.11 ms, PGO 10.94 ms: 3.60x/3.11x faster with
+3.93x/3.68x lower RSS. On an independent 343,114-byte branch-and-phi corpus
+that was not used for training: C++ 32.37/29.25 ms versus PGO 6.84/6.63 ms
+(4.73x/4.41x), with the `dist` build at 7.81/7.64 ms. The PGO binaries are
+1.2 MiB (`llvm-as-rust`) and 0.88 MiB (`llvm-dis-rust`); RSS stays at
+14.2 MiB. These are parser/printer/bitcode throughput measurements, not a
 generated-code claim.
+
+### Numbered local slots
+
+LLVM treats `%0` as a numbered slot and `%"0"` as a quoted name; they are
+distinct values. The lexer marks numbered tokens, and the parser keeps a
+slot-indexed table separate from the quoted-name map, so both spellings
+resolve distinctly. `tests/corpus/numeric_slots.ll` covers numbered
+parameters, a phi, and a forward reference; it is part of the 63-input
+differential suite. Preserving a quoted numeric spelling through bitcode and
+the printer is a later milestone.
+
+The slot table is primarily a namespace-correctness fix. Against a build that
+sent both spellings through one string map, `dist` assembly measured 12.95 ms
+to 12.75 ms on the 1,200-function numeric corpus and 15.81 ms to 15.88 ms on
+the mixed corpus (31 interleaved runs, CPU 0), so the throughput change is
+within code-layout noise. A fixed two-token parser window cut lexing by 14%
+but made end-to-end assembly 4-6% slower, so it was reverted.
 
 A clean release build of the two Rust tools, using a separate target
 directory, took 9.6 s wall, 31.4 s user, and 2.0 s system time. This is a

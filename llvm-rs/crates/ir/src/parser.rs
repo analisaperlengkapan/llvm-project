@@ -343,11 +343,19 @@ impl<'a> Lexer<'a> {
     }
 
     fn sigil_token(&self, kind: TokenKind<'a>, start: usize) -> Token<'a> {
+        let quoted = self.bytes.get(start + 1) == Some(&b'"');
+        let numeric = !quoted
+            && match &kind {
+                TokenKind::Local(name) | TokenKind::Global(name) => {
+                    !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit())
+                }
+                _ => false,
+            };
         Token {
             kind,
             span: Span::new(start, self.pos),
-            quoted: self.bytes.get(start + 1) == Some(&b'"'),
-            numeric: false,
+            quoted,
+            numeric,
         }
     }
 
@@ -948,6 +956,27 @@ impl MetadataSlots {
     }
 }
 
+/// Above this numbered slot, fall back to a name map so a pathological
+/// `%4294967295` cannot force a huge allocation.
+const SLOT_LOCAL_LIMIT: usize = 1 << 16;
+
+fn slot_index(name: &str) -> Option<usize> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || (bytes.len() > 1 && bytes[0] == b'0') {
+        return None;
+    }
+    let mut value = 0usize;
+    for &byte in bytes {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        value = value
+            .checked_mul(10)?
+            .checked_add(usize::from(byte - b'0'))?;
+    }
+    (value < SLOT_LOCAL_LIMIT).then_some(value)
+}
+
 struct Parser<'a> {
     lexer: Lexer<'a>,
     tokens: VecDeque<Token<'a>>,
@@ -955,6 +984,8 @@ struct Parser<'a> {
     finished: bool,
     module: Module,
     local_names: FastHashMap<Cow<'a, str>, LocalId>,
+    slot_locals: Vec<Option<LocalId>>,
+    large_slot_locals: FastHashMap<Cow<'a, str>, LocalId>,
     next_value: u32,
     next_unnamed: u64,
     unnamed_symbols: FastHashMap<u32, Symbol>,
@@ -979,6 +1010,8 @@ impl<'a> Parser<'a> {
             finished: false,
             module: Module::new(),
             local_names: FastHashMap::with_capacity_and_hasher(64, Default::default()),
+            slot_locals: Vec::new(),
+            large_slot_locals: FastHashMap::default(),
             next_value: 0,
             next_unnamed: 0,
             unnamed_symbols: FastHashMap::default(),
@@ -1563,7 +1596,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_type_definition(&mut self) -> Result<()> {
-        let (name, _) = self.expect_local()?;
+        let (name, _, _) = self.expect_local()?;
         self.expect_punct('=')?;
         self.expect_ident_is("type")?;
         if self.eat_ident("opaque") {
@@ -1871,6 +1904,8 @@ impl<'a> Parser<'a> {
     fn parse_function(&mut self, is_declaration: bool) -> Result<()> {
         self.advance();
         self.local_names.clear();
+        self.slot_locals.clear();
+        self.large_slot_locals.clear();
         self.saw_forward_local = false;
         self.next_value = 0;
         let mut linkage = Linkage::External;
@@ -1971,20 +2006,21 @@ impl<'a> Parser<'a> {
                 let param_name = match self.peek_kind() {
                     TokenKind::Local(name) => {
                         let name = name.clone();
+                        let numeric = self.peek().numeric;
                         self.advance();
-                        Some(name)
+                        Some((name, numeric))
                     }
                     _ => None,
                 };
                 let (local_symbol, local_key) = if is_declaration {
-                    (param_name.map(|name| self.module.intern(&name)), None)
+                    (param_name.map(|(name, _)| self.module.intern(&name)), None)
                 } else {
-                    let (symbol, name) = self.local_symbol(param_name)?;
-                    (Some(symbol), Some(name))
+                    let (symbol, name, numeric) = self.local_symbol(param_name)?;
+                    (Some(symbol), Some((name, numeric)))
                 };
                 let local_id = function.add_param(local_symbol, ty, param_attrs);
-                if let Some(key) = local_key {
-                    self.local_names.insert(key, local_id);
+                if let Some((name, numeric)) = local_key {
+                    self.local_bind(name, numeric, local_id);
                 }
                 param_types.push(ty);
                 if !self.eat_punct(',') {
@@ -2331,21 +2367,49 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn local_symbol(&mut self, name: Option<Cow<'a, str>>) -> Result<(Symbol, Cow<'a, str>)> {
+    #[inline]
+    fn local_lookup(&self, name: &str, numeric: bool) -> Option<LocalId> {
+        if numeric {
+            if let Some(index) = slot_index(name) {
+                return self.slot_locals.get(index).copied().flatten();
+            }
+            return self.large_slot_locals.get(name).copied();
+        }
+        self.local_names.get(name).copied()
+    }
+
+    #[inline]
+    fn local_bind(&mut self, name: Cow<'a, str>, numeric: bool, local: LocalId) -> Option<LocalId> {
+        if numeric {
+            if let Some(index) = slot_index(&name) {
+                if self.slot_locals.len() <= index {
+                    self.slot_locals.resize(index + 1, None);
+                }
+                return self.slot_locals[index].replace(local);
+            }
+            return self.large_slot_locals.insert(name, local);
+        }
+        self.local_names.insert(name, local)
+    }
+
+    fn local_symbol(
+        &mut self,
+        name: Option<(Cow<'a, str>, bool)>,
+    ) -> Result<(Symbol, Cow<'a, str>, bool)> {
         match name {
-            Some(name) => {
+            Some((name, numeric)) => {
                 if let Ok(value) = name.parse::<u32>() {
                     self.next_value = self.next_value.max(value.saturating_add(1));
                 }
                 let symbol = self.module.intern(&name);
-                Ok((symbol, name))
+                Ok((symbol, name, numeric))
             }
             None => {
                 let value = self.next_value;
                 self.next_value += 1;
                 let name = Cow::Owned(value.to_string());
                 let symbol = self.module.intern(&name);
-                Ok((symbol, name))
+                Ok((symbol, name, true))
             }
         }
     }
@@ -2399,9 +2463,10 @@ impl<'a> Parser<'a> {
             let result_name = if let TokenKind::Local(name) = self.peek_kind() {
                 if matches!(self.peek_kind_at(1), TokenKind::Punct('=')) {
                     let name = name.clone();
+                    let numeric = self.peek().numeric;
                     self.advance();
                     self.advance();
-                    Some(name)
+                    Some((name, numeric))
                 } else {
                     None
                 }
@@ -2432,10 +2497,10 @@ impl<'a> Parser<'a> {
                 return Err(self.error("instruction does not produce a value"));
             }
             if let Some(ty) = result_ty {
-                let (symbol, name) = self.local_symbol(result_name)?;
+                let (symbol, name, numeric) = self.local_symbol(result_name)?;
                 let local = if !self.saw_forward_local {
                     let local = function.add_local(Some(symbol), ty, inst_id);
-                    if self.local_names.insert(name, local).is_some() {
+                    if self.local_bind(name, numeric, local).is_some() {
                         return Err(self.error(format!(
                             "redefinition of local value %{}",
                             self.module.name(symbol)
@@ -2443,7 +2508,7 @@ impl<'a> Parser<'a> {
                     }
                     local
                 } else {
-                    match self.local_names.get(name.as_ref()).copied() {
+                    match self.local_lookup(&name, numeric) {
                         Some(existing)
                             if !function.local(existing).is_param
                                 && function.local(existing).def.is_none() =>
@@ -2466,7 +2531,7 @@ impl<'a> Parser<'a> {
                         }
                         None => {
                             let local = function.add_local(Some(symbol), ty, inst_id);
-                            self.local_names.insert(name, local);
+                            self.local_bind(name, numeric, local);
                             local
                         }
                     }
@@ -3219,10 +3284,9 @@ impl<'a> Parser<'a> {
 
     fn parse_value(&mut self, function: &mut Function, ty: TypeId) -> Result<Operand> {
         if matches!(self.peek_kind(), TokenKind::Local(_)) {
-            let (name, _) = self.expect_local()?;
-            let local = *self
-                .local_names
-                .get(name.as_ref())
+            let (name, numeric, _) = self.expect_local()?;
+            let local = self
+                .local_lookup(&name, numeric)
                 .ok_or_else(|| self.error(format!("use of undefined local value %{name}")))?;
             return Ok(Operand::local(function.local_type(local), local));
         }
@@ -3247,13 +3311,13 @@ impl<'a> Parser<'a> {
 
     fn parse_value_forward(&mut self, function: &mut Function, ty: TypeId) -> Result<Operand> {
         if matches!(self.peek_kind(), TokenKind::Local(_)) {
-            let (name, _) = self.expect_local()?;
-            let local = match self.local_names.get(name.as_ref()).copied() {
+            let (name, numeric, _) = self.expect_local()?;
+            let local = match self.local_lookup(&name, numeric) {
                 Some(local) => local,
                 None => {
                     let symbol = self.module.intern(&name);
                     let local = function.forward_local(symbol, ty);
-                    self.local_names.insert(name, local);
+                    self.local_bind(name, numeric, local);
                     self.saw_forward_local = true;
                     local
                 }
@@ -3268,13 +3332,13 @@ impl<'a> Parser<'a> {
 
     fn parse_phi_value(&mut self, function: &mut Function, ty: TypeId) -> Result<Operand> {
         if matches!(self.peek_kind(), TokenKind::Local(_)) {
-            let (name, _) = self.expect_local()?;
-            let local = match self.local_names.get(name.as_ref()).copied() {
+            let (name, numeric, _) = self.expect_local()?;
+            let local = match self.local_lookup(&name, numeric) {
                 Some(local) => local,
                 None => {
                     let symbol = self.module.intern(&name);
                     let local = function.forward_local(symbol, ty);
-                    self.local_names.insert(name, local);
+                    self.local_bind(name, numeric, local);
                     self.saw_forward_local = true;
                     local
                 }
@@ -3395,13 +3459,13 @@ impl<'a> Parser<'a> {
                 }
             }
             TokenKind::Local(_) => {
-                let (name, _) = self.expect_local()?;
-                let local = match self.local_names.get(name.as_ref()).copied() {
+                let (name, numeric, _) = self.expect_local()?;
+                let local = match self.local_lookup(&name, numeric) {
                     Some(local) => local,
                     None => {
                         let symbol = self.module.intern(&name);
                         let local = function.forward_local(symbol, INVALID_TYPE);
-                        self.local_names.insert(name, local);
+                        self.local_bind(name, numeric, local);
                         self.saw_forward_local = true;
                         local
                     }
@@ -4918,10 +4982,10 @@ impl<'a> Parser<'a> {
         )))
     }
 
-    fn expect_local(&mut self) -> Result<(Cow<'a, str>, Span)> {
+    fn expect_local(&mut self) -> Result<(Cow<'a, str>, bool, Span)> {
         let token = self.take();
         match token.kind {
-            TokenKind::Local(name) => Ok((name, token.span)),
+            TokenKind::Local(name) => Ok((name, token.numeric, token.span)),
             other => Err(Error::parse_at(
                 format!("expected a local name, found {other:?}"),
                 token.span,
@@ -5503,5 +5567,41 @@ d:
                 "switch i32 %x, label %d [\n    i32 0, label %a\n    i32 1, label %b\n  ]"
             )
         );
+    }
+
+    #[test]
+    fn separates_numbered_and_quoted_locals() {
+        let cases = [
+            r#"
+define i32 @f(i32 %0, i32 %"0") {
+entry:
+  %1 = add i32 %0, %"0"
+  ret i32 %1
+}
+"#,
+            r#"
+define i32 @f(i32 %65536, i32 %"65536") {
+entry:
+  %65537 = add i32 %65536, %"65536"
+  ret i32 %65537
+}
+"#,
+        ];
+        for source in cases {
+            let module = parse_module(source).expect("parse numbered and quoted locals");
+            assert!(verify_module(&module).is_ok());
+            let id = module.ordered_functions()[0];
+            let function = &module.functions[id];
+            assert_eq!(function.params.len(), 2);
+            let block = function.blocks.iter().next().expect("entry block").1;
+            let inst = function.insts.get(block.insts[0]);
+            match &inst.kind {
+                InstKind::Binary { lhs, rhs, .. } => {
+                    assert_eq!(lhs.kind, OperandKind::Local(0));
+                    assert_eq!(rhs.kind, OperandKind::Local(1));
+                }
+                other => panic!("unexpected instruction: {other:?}"),
+            }
+        }
     }
 }

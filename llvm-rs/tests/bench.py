@@ -3,6 +3,7 @@
 
 import argparse
 import os
+import shutil
 import statistics
 import subprocess
 import tempfile
@@ -39,6 +40,16 @@ def main():
     parser.add_argument("--functions", type=int, default=1000)
     parser.add_argument("--runs", type=int, default=11)
     parser.add_argument("--warmup", type=int, default=3)
+    parser.add_argument(
+        "--emit",
+        metavar="PATH",
+        help="write the generated corpus to PATH before benchmarking",
+    )
+    parser.add_argument(
+        "--emit-only",
+        action="store_true",
+        help="write --emit and exit without running the benchmark",
+    )
     mode.add_argument(
         "--eh",
         action="store_true",
@@ -74,7 +85,14 @@ def main():
         action="store_true",
         help="generate functions with repeated metadata call arguments",
     )
+    mode.add_argument(
+        "--numeric",
+        action="store_true",
+        help="generate functions whose locals use numbered slots instead of names",
+    )
     args = parser.parse_args()
+    if args.emit_only and not args.emit:
+        parser.error("--emit-only requires --emit")
 
     with tempfile.TemporaryDirectory() as tmp:
         source = os.path.join(tmp, "corpus.ll")
@@ -91,6 +109,37 @@ def main():
                         f"!{index} = {distinct}!{{i32 {index}, "
                         f'!"rust metadata {index}"}}\n'
                     )
+        elif args.numeric:
+            with open(source, "w", encoding="utf-8") as out:
+                for index in range(args.functions):
+                    out.write(
+                        f"define i64 @n{index}(i64 %0, i64 %1, i64 %2) {{\nentry:\n"
+                    )
+                    out.write("  %3 = add i64 %0, %1\n")
+                    out.write("  %4 = mul i64 %3, %2\n")
+                    out.write("  %5 = sub i64 %4, %0\n")
+                    out.write("  %6 = xor i64 %5, %1\n")
+                    out.write("  %7 = shl i64 %6, 2\n")
+                    out.write("  %8 = ashr i64 %7, 1\n")
+                    out.write("  %9 = icmp slt i64 %8, %2\n")
+                    out.write("  %10 = select i1 %9, i64 %8, i64 %4\n")
+                    out.write("  %11 = alloca i32, align 4\n")
+                    out.write("  store i32 7, ptr %11, align 4\n")
+                    out.write("  %12 = load i32, ptr %11, align 4\n")
+                    out.write("  %13 = zext i32 %12 to i64\n")
+                    out.write("  %14 = add i64 %10, %13\n")
+                    out.write(
+                        "  %15 = insertelement <4 x i64> zeroinitializer, "
+                        "i64 %14, i32 0\n"
+                    )
+                    out.write(
+                        "  %16 = shufflevector <4 x i64> %15, "
+                        "<4 x i64> zeroinitializer, <4 x i32> zeroinitializer\n"
+                    )
+                    out.write("  %17 = extractelement <4 x i64> %16, i32 1\n")
+                    out.write("  %18 = add i64 %14, %17\n")
+                    out.write("  ret i64 %18\n")
+                    out.write("}\n\n")
         elif not (
             args.eh
             or args.wineh
@@ -243,6 +292,12 @@ def main():
                     out.write("cont:\n")
                     out.write("  ret i32 0\n}\n\n")
 
+        if args.emit:
+            shutil.copyfile(source, args.emit)
+            print(f"wrote {args.emit} ({os.path.getsize(args.emit)} bytes)")
+            if args.emit_only:
+                return
+
         prefix = ["taskset", "-c", "0"]
         cpp_as = [*prefix, os.path.join(args.llvm_bin, "llvm-as"), source, "-o", cpp_bc]
         rust_as = [*prefix, os.path.join(args.rust_bin, "llvm-as-rust"), source, "-o", rust_bc]
@@ -269,6 +324,8 @@ def main():
             if args.metadata
             else "metadata-call"
             if args.metadata_call
+            else "numeric"
+            if args.numeric
             else "mixed"
         )
         unit = (

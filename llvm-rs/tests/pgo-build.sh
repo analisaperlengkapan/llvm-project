@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
-# Build a profile-guided `dist` toolchain from one training IR file.
+# Build a profile-guided `dist` toolchain from one or more training IR files.
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
-INPUT=${1:?usage: tests/pgo-build.sh training.ll}
+if [ "$#" -eq 0 ]; then
+    echo "usage: tests/pgo-build.sh training.ll [more.ll ...]" >&2
+    exit 2
+fi
 CARGO=${CARGO:-cargo}
 TARGET=${CARGO_TARGET_DIR:-$ROOT/target}
 GEN=$TARGET/pgo-gen
@@ -19,13 +22,18 @@ RUSTFLAGS="-Cprofile-generate=$DATA" CARGO_TARGET_DIR="$GEN" \
     "$CARGO" build -q --profile dist -p llvm-rust-tools \
     --bin llvm-as-rust --bin llvm-dis-rust --bin llvm-rust-bench
 
-LLVM_PROFILE_FILE="$DATA/as-%p.profraw" \
-    "$GEN/dist/llvm-as-rust" "$INPUT" -o "$DATA/train.bc"
-LLVM_PROFILE_FILE="$DATA/dis-%p.profraw" \
-    "$GEN/dist/llvm-dis-rust" "$DATA/train.bc" -o /dev/null
-for mode in parse-only assemble disassemble; do
-    LLVM_PROFILE_FILE="$DATA/bench-$mode-%p.profraw" \
-        "$GEN/dist/llvm-rust-bench" -n 10 "--$mode" "$INPUT" >/dev/null
+tag=0
+for input in "$@"; do
+    bitcode="$DATA/train-$tag.bc"
+    LLVM_PROFILE_FILE="$DATA/as-$tag-%p.profraw" \
+        "$GEN/dist/llvm-as-rust" "$input" -o "$bitcode"
+    LLVM_PROFILE_FILE="$DATA/dis-$tag-%p.profraw" \
+        "$GEN/dist/llvm-dis-rust" "$bitcode" -o /dev/null
+    for mode in parse-only assemble disassemble; do
+        LLVM_PROFILE_FILE="$DATA/bench-$tag-$mode-%p.profraw" \
+            "$GEN/dist/llvm-rust-bench" -n 10 "--$mode" "$input" >/dev/null
+    done
+    tag=$((tag + 1))
 done
 
 PROFDATA=${LLVM_PROFDATA:-}
