@@ -304,15 +304,15 @@ select, shufflevector, one atomic load, one atomic store, one `va_arg`, one
 
 | Tool | Median | Min-max | Peak RSS |
 | --- | ---: | ---: | ---: |
-| `llvm-as` (C++) | 72.3 ms | 71.1-76.9 ms | 62.0 MiB |
-| `llvm-as-rust` | 31.4 ms | 31.0-32.8 ms | 16.4 MiB |
-| `llvm-dis` (C++) on C++ bitcode | 59.9 ms | 59.4-61.9 ms | 59.4 MiB |
-| `llvm-dis-rust` on C++ bitcode | 34.0 ms | 33.2-37.4 ms | 26.1 MiB |
+| `llvm-as` (C++) | 65.0 ms | 61.7-68.1 ms | 59.8 MiB |
+| `llvm-as-rust` | 27.1 ms | 26.6-30.1 ms | 15.1 MiB |
+| `llvm-dis` (C++) on C++ bitcode | 62.2 ms | 60.2-65.4 ms | 58.3 MiB |
+| `llvm-dis-rust` on C++ bitcode | 23.4 ms | 23.1-24.1 ms | 15.1 MiB |
 
 Both disassemblers read the same C++-produced bitcode, so the comparison
 isolates decoder work from writer record layout. On this parser/printer/bitcode
-corpus, Rust throughput was about 2.3x the C++ assembler and 1.8x the C++
-disassembler, and peak RSS was about 3.8x and 2.3x lower respectively. The
+corpus, Rust throughput was about 2.4x the C++ assembler and 2.7x the C++
+disassembler, and peak RSS was about 4.0x and 3.9x lower respectively. The
 `blockaddress`/`indirectbr` arm adds a dispatch block per function, so absolute
 times rose with the larger corpus while Rust kept a clear lead. A same-corpus
 A/B against the pre-blockaddress commit (1,170,987 bytes) measured assembly
@@ -321,9 +321,14 @@ higher absolute numbers above come from corpus growth, not a code regression.
 A constants-heavy 50k-global module exposed a real +5% read regression from a
 first two-pass module-constant decoder; restoring single-pass module constants
 with deferred blockaddress IDs removed it (25-pair A/B: read -0.7%,
-disassemble -1.5%). These are throughput and memory measurements, not a
-generated-code performance claim. The Rust binaries are 5.6 MiB
-(`llvm-as-rust`) and 4.7 MiB (`llvm-dis-rust`); the C++ tools need the 124 MiB
+disassemble -1.5%). A later decoder pass keeps up to eight record operands
+inline instead of reserving a heap vector from the abbreviation field count;
+a same-machine A/B on the C++ mixed bitcode measured 23.9 -> 23.0 ms for
+`llvm-dis-rust` (about 4%). The parser also tracks block termination instead of
+rescanning the previous instruction and skips cloning shuffle masks that
+contain no `undef`. These are throughput and memory measurements, not a
+generated-code performance claim. The Rust binaries are 8.3 MiB
+(`llvm-as-rust`) and 6.3 MiB (`llvm-dis-rust`); the C++ tools need the 124 MiB
 `libLLVM.so.19.1`.
 
 The `callbr`/inline-asm slice keeps the same corpus at 73.3 ms C++ / 32.6 ms

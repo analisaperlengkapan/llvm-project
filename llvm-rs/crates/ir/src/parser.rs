@@ -2347,6 +2347,7 @@ impl<'a> Parser<'a> {
 
     fn parse_body(&mut self, function: &mut Function) -> Result<()> {
         let mut current: Option<BlockId> = None;
+        let mut current_terminated = false;
         loop {
             self.skip_eol();
             if self.eat_punct('}') {
@@ -2366,20 +2367,17 @@ impl<'a> Parser<'a> {
                 function.blocks[block].name_is_slot = is_slot;
                 function.mark_block_defined(block);
                 current = Some(block);
+                current_terminated = false;
                 continue;
             }
             let block = match current {
-                Some(block)
-                    if function.blocks[block]
-                        .insts
-                        .last()
-                        .is_some_and(|id| function.insts[*id].kind.is_terminator()) =>
-                {
+                Some(_block) if current_terminated => {
                     let name = self.auto_block_name();
                     let block = function.block_or_insert(name);
                     function.blocks[block].name_is_slot = true;
                     function.mark_block_defined(block);
                     current = Some(block);
+                    current_terminated = false;
                     block
                 }
                 Some(block) => block,
@@ -2389,6 +2387,7 @@ impl<'a> Parser<'a> {
                     function.blocks[block].name_is_slot = true;
                     function.mark_block_defined(block);
                     current = Some(block);
+                    current_terminated = false;
                     block
                 }
             };
@@ -2421,7 +2420,9 @@ impl<'a> Parser<'a> {
                 }
                 continue;
             }
+            let terminated = kind.is_terminator();
             let inst_id = function.add_inst(block, Instruction { result: None, kind });
+            current_terminated = terminated;
             if result_name.is_some() && result_ty.is_none() {
                 return Err(self.error("instruction does not produce a value"));
             }
@@ -4153,26 +4154,27 @@ impl<'a> Parser<'a> {
             return mask;
         };
         let ty = mask.ty;
-        let kind = self.module.constant(id).kind.clone();
+        let kind = &self.module.constant(id).kind;
         match kind {
             ConstKind::Undef => Operand::constant(ty, self.module.const_poison(ty)),
             ConstKind::Aggregate(elems) => {
-                let mut changed = false;
+                if !elems
+                    .iter()
+                    .any(|&elem| matches!(self.module.constant(elem).kind, ConstKind::Undef))
+                {
+                    return mask;
+                }
+                let elems = elems.clone();
                 let mut canonical = Vec::with_capacity(elems.len());
                 for elem in elems {
                     let elem_ty = self.module.constant(elem).ty;
                     if matches!(self.module.constant(elem).kind, ConstKind::Undef) {
                         canonical.push(self.module.const_poison(elem_ty));
-                        changed = true;
                     } else {
                         canonical.push(elem);
                     }
                 }
-                if changed {
-                    Operand::constant(ty, self.module.const_aggregate(ty, canonical))
-                } else {
-                    mask
-                }
+                Operand::constant(ty, self.module.const_aggregate(ty, canonical))
             }
             _ => mask,
         }

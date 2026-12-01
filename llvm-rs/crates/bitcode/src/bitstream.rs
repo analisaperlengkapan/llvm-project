@@ -319,7 +319,7 @@ impl<'a> BitReader<'a> {
     }
 }
 
-const INLINE_OPERANDS: usize = 4;
+const INLINE_OPERANDS: usize = 8;
 
 /// Record operands, keeping small records inline to avoid a heap allocation.
 #[derive(Clone, Debug)]
@@ -858,7 +858,7 @@ fn read_abbreviated(reader: &mut BitReader<'_>, abbrev: &Abbrev) -> Result<Recor
         AbbrevOp::Literal(value) => *value,
         other => decode_field(reader, other)?,
     };
-    let mut operands = Operands::with_capacity(abbrev.ops.len());
+    let mut operands = Operands::new();
     let mut blob = None;
     for op in ops {
         match op {
