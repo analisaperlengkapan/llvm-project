@@ -680,14 +680,14 @@ from the small C API oracle in `tests/cpp-core-bench.c`, wrapped as
 
 | Corpus | Bytes | Tool | C++ LLVM 19 | Rust PGO | Speedup | C++ RSS | Rust RSS |
 | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| mixed | 1,571,125 | `llvm-as` | 76.5 [75.5-92.1] ms | 23.4 [22.9-24.9] ms | 3.3x | 63.4 MiB | 15.4 MiB |
-| mixed | 1,571,125 | `llvm-dis` | 82.3 [80.6-107.2] ms | 22.1 [21.2-23.1] ms | 3.7x | 63.5 MiB | 15.8 MiB |
-| numeric | 759,690 | `llvm-as` | 38.4 [37.7-41.0] ms | 11.7 [11.3-11.9] ms | 3.3x | 56.2 MiB | 15.1 MiB |
-| numeric | 759,690 | `llvm-dis` | 41.7 [40.9-43.5] ms | 11.3 [11.2-11.6] ms | 3.7x | 54.5 MiB | 15.1 MiB |
+| mixed | 1,571,125 | `llvm-as` | 79.0 [76.8-85.1] ms | 23.4 [23.1-25.1] ms | 3.4x | 63.7 MiB | 15.1 MiB |
+| mixed | 1,571,125 | `llvm-dis` | 83.5 [82.0-91.4] ms | 22.0 [21.8-22.9] ms | 3.8x | 64.0 MiB | 15.8 MiB |
+| numeric | 759,690 | `llvm-as` | 39.4 [38.3-43.9] ms | 11.7 [11.6-12.2] ms | 3.4x | 56.4 MiB | 15.2 MiB |
+| numeric | 759,690 | `llvm-dis` | 41.7 [41.3-42.7] ms | 11.4 [11.2-11.5] ms | 3.7x | 54.6 MiB | 15.2 MiB |
 
-Rust is 3.3-3.7x faster with 3.6-4.1x lower peak RSS on this pass. The ranges
+Rust is 3.4-3.8x faster with 3.6-4.2x lower peak RSS on this pass. The ranges
 include C++ startup and page-cache variance; one C++ mixed disassembly run hit
-a 107.2 ms outlier, while the Rust maxima stayed within 1.5 ms of their
+a 91.4 ms outlier, while the Rust maxima stayed within 1.7 ms of their
 medians.
 
 The process-level C++ numbers use the file wrappers in `tests/cpp-cli.c`; the

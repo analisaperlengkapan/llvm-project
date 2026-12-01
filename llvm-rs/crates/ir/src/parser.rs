@@ -1031,7 +1031,7 @@ fn slot_index(name: &str) -> Option<usize> {
 
 struct PendingCalleeAddrspace {
     symbol: Symbol,
-    addrspace: u32,
+    addrspace: Option<u32>,
     span: Span,
 }
 
@@ -1931,8 +1931,10 @@ impl<'a> Parser<'a> {
         }
         self.expect_eol()?;
         dso_local |= visibility.implies_dso_local();
-        if kind == GlobalKind::IFunc {
-            tls_model = ThreadLocal::None;
+        if kind.is_alias() {
+            if kind == GlobalKind::IFunc {
+                tls_model = ThreadLocal::None;
+            }
             if let Some(init) = init
                 && let Type::Pointer(aspace) = self.module.types.get(self.module.constants[init].ty)
             {
@@ -3470,7 +3472,7 @@ impl<'a> Parser<'a> {
     fn queue_callee_addrspace(
         &mut self,
         callee: Operand,
-        addrspace: u32,
+        addrspace: Option<u32>,
         span: Span,
     ) -> Result<()> {
         match callee.kind {
@@ -3488,8 +3490,30 @@ impl<'a> Parser<'a> {
                     span,
                 })
             }
+            OperandKind::Const(id) => {
+                let dso_value = match &self.module.constant(id).kind {
+                    ConstKind::Expr(ConstExpr::DsoLocalEquivalent { value }) => Some(*value),
+                    _ => None,
+                };
+                if let Some(value) = dso_value {
+                    return self.queue_callee_addrspace(value, addrspace, span);
+                }
+                if let Some(addrspace) = addrspace
+                    && self.module.types.is_valid(callee.ty)
+                    && let Type::Pointer(actual) = self.module.types.get(callee.ty)
+                    && *actual != addrspace
+                {
+                    return Err(Error::parse_at(
+                        format!(
+                            "call uses pointer address space {addrspace}, but the callee uses {actual}"
+                        ),
+                        span,
+                    ));
+                }
+            }
             _ => {
-                if self.module.types.is_valid(callee.ty)
+                if let Some(addrspace) = addrspace
+                    && self.module.types.is_valid(callee.ty)
                     && let Type::Pointer(actual) = self.module.types.get(callee.ty)
                     && *actual != addrspace
                 {
@@ -3507,30 +3531,24 @@ impl<'a> Parser<'a> {
 
     fn check_pending_callee_addrspaces(&self) -> Result<()> {
         for pending in &self.pending_callee_addrspaces {
-            let actual = if let Some(global) = self.module.global_named(pending.symbol) {
-                let global = &self.module.globals[global];
-                if matches!(global.kind, GlobalKind::Alias | GlobalKind::IFunc)
-                    && let Some(init) = global.init
-                    && self.module.types.is_valid(self.module.constant(init).ty)
-                    && let Type::Pointer(addrspace) =
-                        self.module.types.get(self.module.constant(init).ty)
-                {
-                    Some(*addrspace)
-                } else {
-                    Some(global.addrspace)
-                }
+            let actual = if let Some(global) = self.module.global_named(pending.symbol)
+                && self.module.types.is_valid(self.module.globals[global].ty)
+            {
+                Some(self.module.globals[global].addrspace)
             } else {
                 self.module
                     .function_named(pending.symbol)
                     .map(|function| self.module.functions[function].addrspace)
             };
+            let expected = pending
+                .addrspace
+                .unwrap_or_else(|| self.module.program_address_space());
             if let Some(actual) = actual
-                && actual != pending.addrspace
+                && actual != expected
             {
                 return Err(Error::parse_at(
                     format!(
-                        "call uses address space {}, but @{} is in address space {actual}",
-                        pending.addrspace,
+                        "call uses address space {expected}, but @{} is in address space {actual}",
                         self.module.name(pending.symbol)
                     ),
                     pending.span,
@@ -4817,9 +4835,7 @@ impl<'a> Parser<'a> {
             _ => ty,
         };
         let callee = self.parse_callee(function)?;
-        if let Some(addrspace) = callee_addrspace {
-            self.queue_callee_addrspace(callee, addrspace, self.peek().span)?;
-        }
+        self.queue_callee_addrspace(callee, callee_addrspace, self.peek().span)?;
         self.expect_punct('(')?;
         self.skip_eol();
         let mut args = Vec::new();
@@ -5661,6 +5677,77 @@ entry:
             "{printed}"
         );
         parse_module(&printed).expect("reparse addressed call");
+    }
+
+    #[test]
+    fn forward_pointer_and_call_share_function_address_space() {
+        let source = r#"
+define void @caller(ptr addrspace(1) %slot) {
+entry:
+  store ptr addrspace(1) @g, ptr addrspace(1) %slot
+  call addrspace(1) void @g()
+  ret void
+}
+
+define void @g() addrspace(1) {
+entry:
+  ret void
+}
+"#;
+        let module = parse_module(source).expect("parse shared forward function");
+        let printed = print_module(&module);
+        assert!(printed.contains("call addrspace(1) void @g()"), "{printed}");
+        parse_module(&printed).expect("reparse shared forward function");
+    }
+
+    #[test]
+    fn nonzero_alias_address_space_survives_print() {
+        let source = r#"
+target datalayout = "P1"
+
+define void @f() addrspace(1) {
+entry:
+  ret void
+}
+
+@a = alias void (), ptr addrspace(1) @f
+
+define void @caller() {
+entry:
+  call addrspace(1) void @a()
+  call addrspace(1) void dso_local_equivalent @a()
+  ret void
+}
+"#;
+        let module = parse_module(source).expect("parse nonzero alias address space");
+        let printed = print_module(&module);
+        assert!(printed.contains("call addrspace(1) void @a()"), "{printed}");
+        assert!(
+            printed.contains("call addrspace(1) void dso_local_equivalent @a()"),
+            "{printed}"
+        );
+        assert!(
+            !printed.contains("call addrspace(0) void @a()"),
+            "{printed}"
+        );
+        parse_module(&printed).expect("reparse nonzero alias address space");
+    }
+
+    #[test]
+    fn rejects_implicit_call_address_space_mismatch() {
+        let source = r#"
+target datalayout = "P1"
+
+declare void @g() addrspace(0)
+
+define void @caller() {
+entry:
+  call void @g()
+  ret void
+}
+"#;
+        let error = parse_module(source).expect_err("implicit call address space mismatch");
+        assert!(error.message.contains("address space"), "{error:?}");
     }
 
     #[test]
