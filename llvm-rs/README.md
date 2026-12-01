@@ -529,7 +529,8 @@ before abbreviations to 5.22 ms with the cached and shared plans (50
 iterations, `taskset -c 0`). End-to-end process medians with 11 timed runs
 after 3 warmups are still well ahead of C++: `llvm-as-rust` 27.2 ms versus
 62.7 ms, and `llvm-dis-rust` 24.9 ms versus 61.9 ms on C++-produced bitcode.
-Peak RSS is 9.2/13.5 MiB versus 59.4/57.8 MiB. The smaller output is a layout
+Peak RSS is 9.2/13.5 MiB versus 59.4/57.8 MiB. Min-max ranges for the final
+optimization pass are in the table below. The smaller output is a layout
 improvement, not a claim about generated code.
 
 The Windows-funclet slice adds a 543,977-byte corpus with 1000 functions that
@@ -606,8 +607,9 @@ corpus, output to `/dev/null`) measured `llvm-as` at 70.71 ms / 60.07 MiB versus
 2.82x and 2.73x faster with 4.25x and 4.08x lower peak RSS; normalizing the
 C++ and Rust bitcode through C++ `llvm-dis` produced identical text.
 
-The new `dist` profile (fat LTO, one codegen unit, stripped) adds about 1.5% on
-the in-process paths and shrinks `llvm-as-rust` from 8.3 MiB to 1.0 MiB. On a
+The new `dist` profile (fat LTO, one codegen unit) adds about 1.5% on the
+in-process paths. It keeps debug info for benchmark artifacts; strip packaged
+binaries separately. On a
 regenerated 770,555-byte corpus (1200 functions with scalar and vector
 arithmetic, vector select, alloca/load/store, GEP, and an attributed call),
 15 interleaved runs plus one warmup on `taskset -c 0` measured C++ `llvm-as` at
@@ -627,8 +629,12 @@ Rust tools themselves, so this still builds no LLVM:
 rustup component add llvm-tools-preview
 tests/pgo-build.sh /tmp/mixed.ll
 tests/pgo-build.sh /tmp/mixed.ll /tmp/numeric.ll   # merged profile
-# tools are in target/pgo-use/dist
+# tools are in target/pgo-use/<host>/dist
 ```
+
+Relative training paths are resolved before the script changes directory. The
+script uses encoded compiler flags and an explicit host target, so profile
+paths containing spaces and an inherited `build.target` do not break training.
 
 `tests/bench.py --numeric --emit /tmp/numeric.ll --emit-only` writes the
 numbered-slot training corpus. Training the profile on the mixed corpus and
@@ -640,10 +646,28 @@ PGO 12.99 ms. That is 3.73x/3.14x over C++ with 4.06x/3.90x lower RSS. On a
 33.98 ms / 52.38 MiB, `dist` 13.11 ms, PGO 10.94 ms: 3.60x/3.11x faster with
 3.93x/3.68x lower RSS. On an independent 343,114-byte branch-and-phi corpus
 that was not used for training: C++ 32.37/29.25 ms versus PGO 6.84/6.63 ms
-(4.73x/4.41x), with the `dist` build at 7.81/7.64 ms. The PGO binaries are
-1.2 MiB (`llvm-as-rust`) and 0.88 MiB (`llvm-dis-rust`); RSS stays at
-14.2 MiB. These are parser/printer/bitcode throughput measurements, not a
-generated-code claim.
+(4.73x/4.41x), with the `dist` build at 7.81/7.64 ms. The benchmark `dist`
+binaries keep debug info; strip a package copy separately. RSS stays at
+14.2 MiB. Min-max ranges for the final pass are in the table below. These are
+parser/printer/bitcode throughput measurements, not a generated-code claim.
+
+### Final performance pass
+
+The last parser and bitcode optimization pass used PGO `dist` tools from
+`tests/pgo-build.sh`, `taskset -c 0`, nine timed runs after three warmups, and
+the same C++ LLVM 19.1.7 oracle. Values are median [min-max]; peak RSS is the
+maximum observed. Disassembly reads C++-produced bitcode.
+
+| Corpus | Bytes | Tool | C++ LLVM 19 | Rust PGO | Speedup | C++ RSS | Rust RSS |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| mixed | 1,571,125 | `llvm-as` | 84.4 [82.2-103.8] ms | 25.5 [23.7-27.1] ms | 3.3x | 63.1 MiB | 15.4 MiB |
+| mixed | 1,571,125 | `llvm-dis` | 69.4 [68.7-71.6] ms | 22.1 [21.7-22.5] ms | 3.1x | 59.6 MiB | 15.8 MiB |
+| numeric | 759,690 | `llvm-as` | 40.9 [40.5-41.3] ms | 11.6 [11.5-12.0] ms | 3.5x | 56.0 MiB | 15.2 MiB |
+| numeric | 759,690 | `llvm-dis` | 34.8 [34.5-36.7] ms | 11.6 [11.5-12.6] ms | 3.0x | 52.8 MiB | 15.2 MiB |
+
+Rust is 3.0-3.5x faster with 3.4-4.1x lower peak RSS on this pass. The ranges
+include C++ startup and page-cache variance; the Rust maximums stayed within
+1.7 ms of their medians.
 
 ### Numbered local slots
 
@@ -652,8 +676,9 @@ distinct values. The lexer marks numbered tokens, and the parser keeps a
 slot-indexed table separate from the quoted-name map, so both spellings
 resolve distinctly. `tests/corpus/numeric_slots.ll` covers numbered
 parameters, a phi, and a forward reference; it is part of the 63-input
-differential suite. Preserving a quoted numeric spelling through bitcode and
-the printer is a later milestone.
+differential suite. `tests/corpus/quoted_numeric_params.ll` checks that quoted
+names such as `%"+0"` and `%"+00"` stay distinct through bitcode and the
+printer; quoted spellings are never treated as numbered slots.
 
 The slot table is primarily a namespace-correctness fix. Against a build that
 sent both spellings through one string map, `dist` assembly measured 12.95 ms

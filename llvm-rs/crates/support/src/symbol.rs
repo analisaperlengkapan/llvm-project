@@ -1,5 +1,6 @@
 //! String interning for names that appear many times.
 
+use core::cell::RefCell;
 use core::fmt;
 use std::rc::Rc;
 
@@ -23,6 +24,7 @@ pub struct Interner {
     storage: String,
     names: Vec<(usize, usize)>,
     buckets: Vec<u32>,
+    shared: RefCell<Vec<Option<Rc<str>>>>,
 }
 
 const HASH_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -56,6 +58,7 @@ impl Interner {
         self.storage.push_str(name);
         let symbol = Symbol(u32::try_from(self.names.len()).expect("too many interned symbols"));
         self.names.push((offset, name.len()));
+        self.shared.get_mut().push(None);
         self.insert(symbol, hash);
         symbol
     }
@@ -68,8 +71,19 @@ impl Interner {
     }
 
     /// Resolves a handle into a shared string allocation.
+    ///
+    /// The allocation is created on the first lookup and reused afterwards.
     pub fn resolve_shared(&self, symbol: Symbol) -> Rc<str> {
-        Rc::from(self.resolve(symbol))
+        let index = symbol.0 as usize;
+        {
+            let shared = self.shared.borrow();
+            if let Some(shared) = shared[index].as_ref() {
+                return Rc::clone(shared);
+            }
+        }
+        let shared: Rc<str> = Rc::from(self.resolve(symbol));
+        self.shared.borrow_mut()[index] = Some(Rc::clone(&shared));
+        shared
     }
 
     /// Returns the number of distinct strings.
@@ -87,6 +101,7 @@ impl Interner {
         self.storage.clear();
         self.names.clear();
         self.buckets.clear();
+        self.shared.get_mut().clear();
     }
 
     fn ensure_capacity(&mut self) {
@@ -170,6 +185,15 @@ mod tests {
         interner.intern("x");
         interner.clear();
         assert!(interner.is_empty());
+    }
+
+    #[test]
+    fn shared_lookup_reuses_allocation() {
+        let mut interner = Interner::new();
+        let symbol = interner.intern("shared");
+        let first = interner.resolve_shared(symbol);
+        let second = interner.resolve_shared(symbol);
+        assert!(Rc::ptr_eq(&first, &second));
     }
 
     #[test]

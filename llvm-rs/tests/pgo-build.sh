@@ -3,35 +3,81 @@
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
-cd "$ROOT"
 
 if [ "$#" -eq 0 ]; then
     echo "usage: tests/pgo-build.sh training.ll [more.ll ...]" >&2
     exit 2
 fi
+
+INPUTS=()
+for input in "$@"; do
+    case "$input" in
+        /*) ;;
+        *) input="$PWD/$input" ;;
+    esac
+    if [ ! -f "$input" ]; then
+        echo "training input not found: $input" >&2
+        exit 2
+    fi
+    INPUTS+=("$input")
+done
+cd "$ROOT"
+
 CARGO=${CARGO:-cargo}
 TARGET=${CARGO_TARGET_DIR:-$ROOT/target}
+HOST=$(rustc -vV | sed -n 's/^host: //p')
+if [ -z "$HOST" ]; then
+    echo "cannot determine the host target" >&2
+    exit 1
+fi
 GEN=$TARGET/pgo-gen
 USE=$TARGET/pgo-use
 DATA=$TARGET/pgo-data
+GEN_BIN=$GEN/$HOST/dist
+USE_BIN=$USE/$HOST/dist
 
 rm -rf "$GEN" "$USE" "$DATA"
 mkdir -p "$DATA"
 
-RUSTFLAGS="-Cprofile-generate=$DATA" CARGO_TARGET_DIR="$GEN" \
-    "$CARGO" build -q --profile dist -p llvm-rust-tools \
+# Cargo splits RUSTFLAGS on whitespace, so a profile path with spaces cannot be
+# passed that way. Encoded flags keep every option as one argument and take
+# precedence over RUSTFLAGS. Drop inherited PGO options before adding ours.
+encoded_flags() {
+    local filtered=""
+    local flags=${CARGO_ENCODED_RUSTFLAGS:-}
+    local IFS=$'\037'
+    for flag in $flags; do
+        case "$flag" in
+            -Cprofile-generate*|-Cprofile-use*) continue ;;
+        esac
+        if [ -n "$filtered" ]; then
+            filtered="$filtered"$'\037'"$flag"
+        else
+            filtered="$flag"
+        fi
+    done
+    if [ -n "$filtered" ]; then
+        printf '%s' "$filtered"
+        printf '\037'
+    fi
+    printf '%s' "$1"
+}
+
+CARGO_ENCODED_RUSTFLAGS=$(encoded_flags "-Cprofile-generate=$DATA") \
+    CARGO_TARGET_DIR="$GEN" \
+    "$CARGO" build -q --profile dist --target "$HOST" -p llvm-rust-tools \
     --bin llvm-as-rust --bin llvm-dis-rust --bin llvm-rust-bench
 
 tag=0
-for input in "$@"; do
+for input in "${INPUTS[@]}"; do
     bitcode="$DATA/train-$tag.bc"
     LLVM_PROFILE_FILE="$DATA/as-$tag-%p.profraw" \
-        "$GEN/dist/llvm-as-rust" "$input" -o "$bitcode"
+        "$GEN_BIN/llvm-as-rust" "$input" -o "$bitcode"
     LLVM_PROFILE_FILE="$DATA/dis-$tag-%p.profraw" \
-        "$GEN/dist/llvm-dis-rust" "$bitcode" -o /dev/null
+        "$GEN_BIN/llvm-dis-rust" "$bitcode" -o /dev/null
     for mode in parse-only assemble disassemble; do
         LLVM_PROFILE_FILE="$DATA/bench-$tag-$mode-%p.profraw" \
-            "$GEN/dist/llvm-rust-bench" -n 10 "--$mode" "$input" >/dev/null
+            "$GEN_BIN/llvm-rust-bench" -n 10 "--$mode" "$input" >/dev/null
     done
     tag=$((tag + 1))
 done
@@ -46,8 +92,9 @@ if [ -z "$PROFDATA" ]; then
 fi
 
 "$PROFDATA" merge -o "$DATA/merged.profdata" "$DATA"/*.profraw
-RUSTFLAGS="-Cprofile-use=$DATA/merged.profdata" CARGO_TARGET_DIR="$USE" \
-    "$CARGO" build -q --profile dist -p llvm-rust-tools \
+CARGO_ENCODED_RUSTFLAGS=$(encoded_flags "-Cprofile-use=$DATA/merged.profdata") \
+    CARGO_TARGET_DIR="$USE" \
+    "$CARGO" build -q --profile dist --target "$HOST" -p llvm-rust-tools \
     --bin llvm-as-rust --bin llvm-dis-rust --bin llvm-rust-bench
 
-echo "PGO tools: $USE/dist"
+echo "PGO tools: $USE_BIN"

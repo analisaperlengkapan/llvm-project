@@ -864,7 +864,7 @@ impl Module {
         self.interner.resolve(symbol)
     }
 
-    /// Resolves a name without copying its shared allocation.
+    /// Resolves a name into a shared allocation reused across lookups.
     pub fn name_shared(&self, symbol: Symbol) -> Rc<str> {
         self.interner.resolve_shared(symbol)
     }

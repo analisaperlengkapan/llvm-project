@@ -109,7 +109,9 @@ impl Function {
         function.insts = Arena::with_capacity(insts);
         function.block_order = Vec::with_capacity(blocks);
         function.block_names = FastHashMap::with_capacity_and_hasher(blocks, Default::default());
-        function.block_inst_capacity = insts.div_ceil(blocks.max(1)).max(4);
+        // A dense function must not reserve its per-block average for every
+        // short block in the next function.
+        function.block_inst_capacity = insts.div_ceil(blocks.max(1)).clamp(4, 64);
         function
     }
 

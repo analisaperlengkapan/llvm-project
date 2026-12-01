@@ -2424,7 +2424,7 @@ impl<'a> Parser<'a> {
     ) -> Result<(Symbol, Cow<'a, str>, bool)> {
         match name {
             Some((name, numeric)) => {
-                if let Ok(value) = name.parse::<u32>() {
+                if numeric && let Ok(value) = name.parse::<u32>() {
                     self.next_value = self.next_value.max(value.saturating_add(1));
                     let symbol = self.slot_symbol(value, &name);
                     return Ok((symbol, name, numeric));
@@ -2590,10 +2590,10 @@ impl<'a> Parser<'a> {
             _ => return Err(Error::parse_at("expected a basic block label", token.span)),
         };
         self.expect_punct(':')?;
-        if let Ok(value) = name.parse::<u32>() {
+        let is_slot = !quoted && name.bytes().all(|byte| byte.is_ascii_digit());
+        if is_slot && let Ok(value) = name.parse::<u32>() {
             self.next_value = self.next_value.max(value.saturating_add(1));
         }
-        let is_slot = !quoted && name.bytes().all(|byte| byte.is_ascii_digit());
         let symbol = self.block_symbol(&name, is_slot);
         Ok((symbol, is_slot))
     }
@@ -5629,6 +5629,42 @@ entry:
                 }
                 other => panic!("unexpected instruction: {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn keeps_quoted_numeric_names_distinct_across_round_trip() {
+        let source = r#"
+define i32 @f(i32 %"+0", i32 %"+00") {
+entry:
+  ret i32 %"+0"
+}
+"#;
+        let module = parse_module(source).expect("parse quoted numeric parameters");
+        assert!(verify_module(&module).is_ok());
+        let id = module.ordered_functions()[0];
+        let function = &module.functions[id];
+        let first = function.params[0].name.expect("first parameter name");
+        let second = function.params[1].name.expect("second parameter name");
+        assert_ne!(first, second);
+        assert_eq!(module.name(first), "+0");
+        assert_eq!(module.name(second), "+00");
+        let block = function.blocks.iter().next().expect("entry block").1;
+        match &function.insts.get(block.insts[0]).kind {
+            InstKind::Ret { value: Some(value) } => assert_eq!(value.kind, OperandKind::Local(0)),
+            other => panic!("unexpected terminator: {other:?}"),
+        }
+
+        let printed = print_module(&module);
+        assert!(printed.contains("%\"+0\""));
+        assert!(printed.contains("%\"+00\""));
+        let reparsed = parse_module(&printed).expect("reparse printed module");
+        let id = reparsed.ordered_functions()[0];
+        let function = &reparsed.functions[id];
+        let block = function.blocks.iter().next().expect("entry block").1;
+        match &function.insts.get(block.insts[0]).kind {
+            InstKind::Ret { value: Some(value) } => assert_eq!(value.kind, OperandKind::Local(0)),
+            other => panic!("unexpected reparsed terminator: {other:?}"),
         }
     }
 }
