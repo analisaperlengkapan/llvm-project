@@ -25,11 +25,11 @@ pub type LocalId = u32;
 pub struct Local {
     name: Option<NonZeroU32>,
     pub ty: TypeId,
-    def: u32,
-    param: bool,
+    def_and_param: u32,
 }
 
-const NO_DEF: u32 = u32::MAX;
+const PARAM_FLAG: u32 = 1 << 31;
+const NO_DEF: u32 = PARAM_FLAG - 1;
 const NO_RESULT: u32 = u32::MAX;
 
 impl Local {
@@ -37,8 +37,7 @@ impl Local {
         Self {
             name: encode_local_name(name),
             ty,
-            def: NO_DEF,
-            param: false,
+            def_and_param: NO_DEF,
         }
     }
 
@@ -57,19 +56,26 @@ impl Local {
     /// Returns the instruction defining this local, if any.
     #[inline]
     pub fn def(&self) -> Option<InstId> {
-        (self.def != NO_DEF).then(|| InstId::from_raw(self.def))
+        let def = self.def_and_param & !PARAM_FLAG;
+        (def != NO_DEF).then(|| InstId::from_raw(def))
     }
 
     /// Sets the defining instruction.
     #[inline]
     pub fn set_def(&mut self, def: Option<InstId>) {
-        self.def = def.map_or(NO_DEF, InstId::raw);
+        let def = def.map_or(NO_DEF, InstId::raw);
+        debug_assert!(def < PARAM_FLAG, "instruction index is too large");
+        self.def_and_param = (self.def_and_param & PARAM_FLAG) | def;
     }
 
     /// Returns true for function parameters.
     #[inline]
     pub fn is_param(&self) -> bool {
-        self.param
+        self.def_and_param & PARAM_FLAG != 0
+    }
+
+    fn mark_param(&mut self) {
+        self.def_and_param |= PARAM_FLAG;
     }
 }
 
@@ -234,7 +240,7 @@ impl Function {
     ) -> LocalId {
         let id = u32::try_from(self.locals.len()).expect("too many locals");
         let mut local = Local::new(name, ty);
-        local.param = true;
+        local.mark_param();
         self.locals.push(local);
         self.params.push(Param {
             name,
@@ -415,6 +421,7 @@ mod tests {
         assert_eq!(function.inst_result(inst), Some(local));
         assert_eq!(function.local_type(local), 2);
         assert_eq!(function.block_count(), 1);
+        assert_eq!(core::mem::size_of::<Local>(), 12);
     }
 
     #[test]
