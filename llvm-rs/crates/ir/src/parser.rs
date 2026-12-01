@@ -2628,7 +2628,7 @@ impl<'a> Parser<'a> {
                             if !function.local(existing).is_param()
                                 && function.local(existing).def().is_none() =>
                         {
-                            let previous = function.local(existing).ty;
+                            let previous = function.local_type(existing);
                             if previous != INVALID_TYPE && previous != ty {
                                 return Err(self.error(format!(
                                     "forward reference type mismatch for %{}",
@@ -3401,7 +3401,7 @@ impl<'a> Parser<'a> {
                 .ok_or_else(|| self.error(format!("use of undefined local value %{name}")))?;
             let local_ty = function.local_type(local);
             if local_ty == INVALID_TYPE {
-                function.locals[local as usize].ty = ty;
+                function.set_local_type(local, ty);
                 return Ok(Operand::local(ty, local));
             }
             return Ok(Operand::local(local_ty, local));
@@ -3439,7 +3439,7 @@ impl<'a> Parser<'a> {
                 }
             };
             if function.local_type(local) == INVALID_TYPE {
-                function.locals[local as usize].ty = ty;
+                function.set_local_type(local, ty);
             }
             return Ok(Operand::local(function.local_type(local), local));
         }

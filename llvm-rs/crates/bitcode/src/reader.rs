@@ -1904,7 +1904,7 @@ impl Reader {
     fn assign_unnamed_slots(&mut self, id: FuncId) -> Result<()> {
         let function = &self.module.functions[id];
         if function.params.iter().all(|param| param.name().is_some())
-            && function.locals.iter().all(|local| local.name().is_some())
+            && (0..function.locals.len()).all(|local| function.local_name(local as u32).is_some())
             && function
                 .blocks_in_order()
                 .all(|(_, block)| block.name().is_some())
@@ -1918,7 +1918,7 @@ impl Reader {
                 let symbol = self.slot_symbol(slot, false);
                 let function = &mut self.module.functions[id];
                 function.params[index].set_name(Some(symbol));
-                function.locals[index].set_name(Some(symbol));
+                function.set_local_name(index as u32, Some(symbol));
                 slot = slot
                     .checked_add(1)
                     .ok_or_else(|| Error::bitcode("too many unnamed values"))?;
@@ -1945,12 +1945,9 @@ impl Reader {
                 let Some(local) = self.module.functions[id].inst_result(inst_id) else {
                     continue;
                 };
-                if self.module.functions[id].locals[local as usize]
-                    .name()
-                    .is_none()
-                {
+                if self.module.functions[id].local_name(local).is_none() {
                     let symbol = self.slot_symbol(slot, false);
-                    self.module.functions[id].locals[local as usize].set_name(Some(symbol));
+                    self.module.functions[id].set_local_name(local, Some(symbol));
                     slot = slot
                         .checked_add(1)
                         .ok_or_else(|| Error::bitcode("too many unnamed values"))?;
@@ -1990,7 +1987,7 @@ impl Reader {
                         if let Some(LocalRef::Local(local)) = state.locals.get(index).copied() {
                             let symbol = self.intern_value_name(&record.operands[1..])?;
                             let function = &mut self.module.functions[state.id];
-                            function.locals[local as usize].set_name(Some(symbol));
+                            function.set_local_name(local, Some(symbol));
                             if (local as usize) < function.params.len() {
                                 function.params[local as usize].set_name(Some(symbol));
                             }
@@ -2110,7 +2107,7 @@ impl Reader {
         if operand.ty == INVALID_TYPE {
             operand.ty = expected;
             if let OperandKind::Local(id) = operand.kind() {
-                self.module.functions[state.id].locals[id as usize].ty = expected;
+                self.module.functions[state.id].set_local_type(id, expected);
             }
         }
         Ok((operand, next))
@@ -2167,7 +2164,7 @@ impl Reader {
                 .ok_or_else(|| Error::bitcode("missing instruction operand type"))?;
             operand.ty = self.type_at(type_index)?;
             if let OperandKind::Local(id) = operand.kind() {
-                self.module.functions[state.id].locals[id as usize].ty = operand.ty;
+                self.module.functions[state.id].set_local_type(id, operand.ty);
             }
             next += 1;
         }
@@ -2548,7 +2545,7 @@ impl Reader {
                 if new.ty == INVALID_TYPE {
                     new.ty = cmp.ty;
                     if let OperandKind::Local(id) = new.kind() {
-                        self.module.functions[state.id].locals[id as usize].ty = cmp.ty;
+                        self.module.functions[state.id].set_local_type(id, cmp.ty);
                     }
                 }
                 if record.operands.len() != index + 6 {

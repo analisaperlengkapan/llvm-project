@@ -4,11 +4,11 @@ use core::num::NonZeroU32;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
-use llvm_rust_support::{Arena, Idx, Symbol};
+use llvm_rust_support::{Arena, FastHashMap, Idx, Symbol};
 
 use crate::inst::{Attribute, InstId, Instruction};
 use crate::linkage::{Linkage, Visibility};
-use crate::ty::TypeId;
+use crate::ty::{INVALID_TYPE, TypeId};
 use crate::value::Operand;
 
 /// Handle to a function in the module arena.
@@ -23,34 +23,78 @@ pub type LocalId = u32;
 /// A parameter or instruction result.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Local {
-    name: Option<NonZeroU32>,
-    pub ty: TypeId,
     def_and_param: u32,
+    name_and_ty: u32,
 }
 
 const PARAM_FLAG: u32 = 1 << 31;
 const NO_DEF: u32 = PARAM_FLAG - 1;
 const NO_RESULT: u32 = u32::MAX;
 
+const LOCAL_TYPE_BITS: u32 = 12;
+const LOCAL_TYPE_MASK: u32 = (1 << LOCAL_TYPE_BITS) - 1;
+const LOCAL_TYPE_OVERFLOW: u32 = LOCAL_TYPE_MASK;
+const LOCAL_NAME_MASK: u32 = (1 << (32 - LOCAL_TYPE_BITS)) - 1;
+const LOCAL_OVERFLOW: u32 = (LOCAL_NAME_MASK << LOCAL_TYPE_BITS) | LOCAL_TYPE_OVERFLOW;
+
 impl Local {
-    fn new(name: Option<Symbol>, ty: TypeId) -> Self {
+    fn pack_common(name: Option<Symbol>, ty: TypeId) -> Option<u32> {
+        let ty = if ty == INVALID_TYPE {
+            LOCAL_TYPE_OVERFLOW
+        } else {
+            if ty >= LOCAL_TYPE_OVERFLOW {
+                return None;
+            }
+            ty
+        };
+        let name = match name {
+            Some(name) => {
+                let name = name.raw().checked_add(1)?;
+                if name >= LOCAL_NAME_MASK {
+                    return None;
+                }
+                name
+            }
+            None => 0,
+        };
+        Some((name << LOCAL_TYPE_BITS) | ty)
+    }
+
+    fn from_packed(name_and_ty: u32) -> Self {
         Self {
-            name: encode_local_name(name),
-            ty,
             def_and_param: NO_DEF,
+            name_and_ty,
         }
     }
 
-    /// Returns the local's name.
-    #[inline]
-    pub fn name(&self) -> Option<Symbol> {
-        self.name.map(|name| Symbol::from_raw(name.get() - 1))
+    #[inline(always)]
+    fn is_overflow(&self) -> bool {
+        self.name_and_ty == LOCAL_OVERFLOW
     }
 
-    /// Renames the local.
+    #[inline(always)]
+    fn common_name(&self) -> Option<Symbol> {
+        if self.is_overflow() {
+            return None;
+        }
+        let name = self.name_and_ty >> LOCAL_TYPE_BITS;
+        (name != 0).then(|| Symbol::from_raw(name - 1))
+    }
+
+    #[inline(always)]
+    fn common_type(&self) -> TypeId {
+        let ty = self.name_and_ty & LOCAL_TYPE_MASK;
+        if ty == LOCAL_TYPE_OVERFLOW {
+            INVALID_TYPE
+        } else {
+            ty
+        }
+    }
+
+    /// Returns the local's name when it is stored inline.
     #[inline]
-    pub fn set_name(&mut self, name: Option<Symbol>) {
-        self.name = encode_local_name(name);
+    pub fn name(&self) -> Option<Symbol> {
+        self.common_name()
     }
 
     /// Returns the instruction defining this local, if any.
@@ -143,6 +187,7 @@ impl Block {
 /// Rare function fields kept out of the hot `Function` layout.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct FunctionExtras {
+    local_overflow: FastHashMap<LocalId, (Option<Symbol>, TypeId)>,
     align: Option<u64>,
     comdat: Option<Symbol>,
     section: Option<Rc<str>>,
@@ -156,7 +201,8 @@ struct FunctionExtras {
 impl FunctionExtras {
     #[inline]
     fn is_empty(&self) -> bool {
-        self.align.is_none()
+        self.local_overflow.is_empty()
+            && self.align.is_none()
             && self.comdat.is_none()
             && self.section.is_none()
             && self.gc.is_none()
@@ -401,6 +447,9 @@ impl Function {
         for block in self.blocks.values_mut() {
             block.insts.shrink_to_fit();
         }
+        if let Some(extras) = &mut self.extras {
+            extras.local_overflow.shrink_to_fit();
+        }
     }
 
     /// Creates an empty function.
@@ -444,7 +493,7 @@ impl Function {
         attrs: impl Into<Arc<Vec<Attribute>>>,
     ) -> LocalId {
         let id = u32::try_from(self.locals.len()).expect("too many locals");
-        let mut local = Local::new(name, ty);
+        let mut local = self.make_local(id, name, ty);
         local.mark_param();
         self.locals.push(local);
         self.params.push(Param {
@@ -458,7 +507,7 @@ impl Function {
     /// Adds an instruction result slot.
     pub fn add_local(&mut self, name: Option<Symbol>, ty: TypeId, def: InstId) -> LocalId {
         let id = u32::try_from(self.locals.len()).expect("too many locals");
-        let mut local = Local::new(name, ty);
+        let mut local = self.make_local(id, name, ty);
         local.set_def(Some(def));
         self.locals.push(local);
         id
@@ -472,15 +521,94 @@ impl Function {
     /// Reserves a local slot without a name.
     pub fn reserve_local(&mut self, name: Option<Symbol>, ty: TypeId) -> LocalId {
         let id = u32::try_from(self.locals.len()).expect("too many locals");
-        self.locals.push(Local::new(name, ty));
+        let local = self.make_local(id, name, ty);
+        self.locals.push(local);
         id
     }
 
     /// Defines a previously reserved local slot.
     pub fn define_local(&mut self, id: LocalId, ty: TypeId, def: InstId) {
+        self.set_local_type(id, ty);
+        self.locals[id as usize].set_def(Some(def));
+    }
+
+    fn make_local(&mut self, id: LocalId, name: Option<Symbol>, ty: TypeId) -> Local {
+        match Local::pack_common(name, ty) {
+            Some(packed) => Local::from_packed(packed),
+            None => {
+                self.extras
+                    .get_or_insert_with(Default::default)
+                    .local_overflow
+                    .insert(id, (name, ty));
+                Local::from_packed(LOCAL_OVERFLOW)
+            }
+        }
+    }
+
+    /// Replaces the type of a local slot.
+    #[inline]
+    pub fn set_local_type(&mut self, id: LocalId, ty: TypeId) {
         let local = &mut self.locals[id as usize];
-        local.ty = ty;
-        local.set_def(Some(def));
+        if !local.is_overflow()
+            && let Some(packed) = Local::pack_common(local.common_name(), ty)
+        {
+            local.name_and_ty = packed;
+            return;
+        }
+        self.set_local_type_slow(id, ty);
+    }
+
+    #[cold]
+    fn set_local_type_slow(&mut self, id: LocalId, ty: TypeId) {
+        if self.locals[id as usize].is_overflow() {
+            self.extras
+                .as_mut()
+                .expect("overflow local without extras")
+                .local_overflow
+                .get_mut(&id)
+                .expect("missing overflow local")
+                .1 = ty;
+            return;
+        }
+        let name = self.locals[id as usize].common_name();
+        self.extras
+            .get_or_insert_with(Default::default)
+            .local_overflow
+            .insert(id, (name, ty));
+        self.locals[id as usize].name_and_ty = LOCAL_OVERFLOW;
+    }
+
+    /// Replaces the name of a local slot.
+    #[inline]
+    pub fn set_local_name(&mut self, id: LocalId, name: Option<Symbol>) {
+        let local = &mut self.locals[id as usize];
+        if !local.is_overflow()
+            && let Some(packed) = Local::pack_common(name, local.common_type())
+        {
+            local.name_and_ty = packed;
+            return;
+        }
+        self.set_local_name_slow(id, name);
+    }
+
+    #[cold]
+    fn set_local_name_slow(&mut self, id: LocalId, name: Option<Symbol>) {
+        if self.locals[id as usize].is_overflow() {
+            self.extras
+                .as_mut()
+                .expect("overflow local without extras")
+                .local_overflow
+                .get_mut(&id)
+                .expect("missing overflow local")
+                .0 = name;
+            return;
+        }
+        let ty = self.locals[id as usize].common_type();
+        self.extras
+            .get_or_insert_with(Default::default)
+            .local_overflow
+            .insert(id, (name, ty));
+        self.locals[id as usize].name_and_ty = LOCAL_OVERFLOW;
     }
 
     /// Returns a local slot.
@@ -489,13 +617,45 @@ impl Function {
     }
 
     /// Returns the type of a local slot.
+    #[inline(always)]
     pub fn local_type(&self, id: LocalId) -> TypeId {
-        self.locals[id as usize].ty
+        let local = &self.locals[id as usize];
+        if !local.is_overflow() {
+            return local.common_type();
+        }
+        self.local_type_slow(id)
+    }
+
+    #[cold]
+    fn local_type_slow(&self, id: LocalId) -> TypeId {
+        self.extras
+            .as_ref()
+            .expect("overflow local without extras")
+            .local_overflow
+            .get(&id)
+            .expect("missing overflow local")
+            .1
     }
 
     /// Returns the name of a local slot.
+    #[inline(always)]
     pub fn local_name(&self, id: LocalId) -> Option<Symbol> {
-        self.locals[id as usize].name()
+        let local = &self.locals[id as usize];
+        if !local.is_overflow() {
+            return local.common_name();
+        }
+        self.local_name_slow(id)
+    }
+
+    #[cold]
+    fn local_name_slow(&self, id: LocalId) -> Option<Symbol> {
+        self.extras
+            .as_ref()
+            .expect("overflow local without extras")
+            .local_overflow
+            .get(&id)
+            .expect("missing overflow local")
+            .0
     }
 
     /// Adds a basic block with an optional name.
@@ -646,10 +806,35 @@ mod tests {
         assert_eq!(function.inst_result(inst), Some(local));
         assert_eq!(function.local_type(local), 2);
         assert_eq!(function.block_count(), 1);
-        assert_eq!(core::mem::size_of::<Local>(), 12);
+        assert_eq!(core::mem::size_of::<Local>(), 8);
         assert_eq!(core::mem::size_of::<Param>(), 16);
         assert_eq!(core::mem::size_of::<Block>(), 32);
         assert_eq!(core::mem::size_of::<Function>(), 232);
+    }
+
+    #[test]
+    fn invalid_local_type_stays_inline() {
+        let mut function = Function::new(Symbol::default(), 0);
+        let local = function.reserve_local(Some(Symbol::from_raw(7)), INVALID_TYPE);
+        assert_eq!(function.local_type(local), INVALID_TYPE);
+        assert_eq!(function.local_name(local), Some(Symbol::from_raw(7)));
+        assert!(function.extras.is_none());
+    }
+
+    #[test]
+    fn local_overflow_preserves_name_and_type() {
+        let mut function = Function::new(Symbol::default(), 0);
+        let name = Symbol::from_raw((1 << 20) + 7);
+        let ty = 5000;
+        let local = function.reserve_local(Some(name), ty);
+        assert_eq!(function.local_name(local), Some(name));
+        assert_eq!(function.local_type(local), ty);
+        function.set_local_type(local, 9);
+        assert_eq!(function.local_type(local), 9);
+        assert_eq!(function.local_name(local), Some(name));
+        function.set_local_name(local, None);
+        assert_eq!(function.local_name(local), None);
+        assert_eq!(function.local_type(local), 9);
     }
 
     #[test]
@@ -657,7 +842,7 @@ mod tests {
         let mut function = Function::new(Symbol::default(), 0);
         let name = Symbol::from_raw(7);
         let param = function.add_param(Some(name), 1, Vec::new());
-        assert_eq!(function.local(param).name(), Some(name));
+        assert_eq!(function.local_name(param), Some(name));
         assert!(function.local(param).is_param());
         assert_eq!(function.local(param).def(), None);
 
@@ -670,12 +855,12 @@ mod tests {
         );
         let local = function.add_local(None, 2, inst);
         assert_eq!(function.inst_result(inst), None);
-        assert_eq!(function.local(local).name(), None);
+        assert_eq!(function.local_name(local), None);
         assert!(!function.local(local).is_param());
         assert_eq!(function.local(local).def(), Some(inst));
 
-        function.locals[local as usize].set_name(Some(name));
-        assert_eq!(function.local(local).name(), Some(name));
+        function.set_local_name(local, Some(name));
+        assert_eq!(function.local_name(local), Some(name));
     }
 }
 

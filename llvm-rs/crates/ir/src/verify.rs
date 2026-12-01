@@ -601,8 +601,12 @@ fn verify_instruction(
     ret: crate::ty::TypeId,
     errors: &mut Vec<VerifyError>,
 ) {
-    let result_ty =
-        result.and_then(|local| function.locals.get(local as usize).map(|local| local.ty));
+    let result_ty = result.and_then(|local| {
+        function
+            .locals
+            .get(local as usize)
+            .map(|_| function.local_type(local))
+    });
     match &inst.kind {
         InstKind::Binary { lhs, rhs, .. } => {
             check_operand(module, function, *lhs, errors, "operand");
