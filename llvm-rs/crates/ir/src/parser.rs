@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use llvm_rust_support::{Error, FastHashMap, Result, Span, Symbol};
+use llvm_rust_support::{Error, FastHashMap, FastHashSet, Result, Span, Symbol};
 
 use crate::constant::{ConstExpr, ConstId, ConstKind, Constant};
 use crate::function::{BlockId, Function, LocalId, empty_attributes, into_attributes};
@@ -79,6 +79,13 @@ pub fn parse_module_with_options(
             parser.module.target_triple.as_deref(),
         ));
     }
+    let program_addrspace = parser.module.program_address_space();
+    let explicit_addrspaces = std::mem::take(&mut parser.explicit_function_addrspaces);
+    for function in parser.module.functions.values_mut() {
+        if !explicit_addrspaces.contains(&function.name) {
+            function.addrspace = program_addrspace;
+        }
+    }
     normalize_function_aligns(&mut parser.module);
     parser.module.assign_unnamed_slots();
     Ok(parser.module)
@@ -86,46 +93,81 @@ pub fn parse_module_with_options(
 
 fn take_align(text: &mut String) -> Option<u64> {
     let mut offset = 0;
-    while let Some(relative) = text[offset..].find("align") {
-        let start = offset + relative;
-        let end = start + "align".len();
-        let boundary = text[..start]
-            .chars()
-            .next_back()
-            .is_none_or(char::is_whitespace)
-            && text[end..]
-                .chars()
-                .next()
-                .is_some_and(|ch| ch.is_whitespace() || ch == '=');
-        if boundary {
-            let mut cursor = end;
-            while text[cursor..].starts_with(char::is_whitespace) {
-                cursor += text[cursor..].chars().next().unwrap().len_utf8();
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut depth = 0usize;
+    while offset < text.len() {
+        let ch = text[offset..].chars().next().unwrap();
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
             }
-            if text[cursor..].starts_with('=') {
-                cursor += 1;
+            offset += ch.len_utf8();
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_string = true;
+                offset += 1;
+                continue;
+            }
+            '(' => {
+                depth += 1;
+                offset += 1;
+                continue;
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                offset += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if depth == 0 && text[offset..].starts_with("align") {
+            let start = offset;
+            let end = start + "align".len();
+            let boundary = text[..start]
+                .chars()
+                .next_back()
+                .is_none_or(char::is_whitespace)
+                && text[end..]
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_whitespace() || ch == '=');
+            if boundary {
+                let mut cursor = end;
                 while text[cursor..].starts_with(char::is_whitespace) {
                     cursor += text[cursor..].chars().next().unwrap().len_utf8();
                 }
-            }
-            let digits_start = cursor;
-            while text[cursor..]
-                .chars()
-                .next()
-                .is_some_and(|ch| ch.is_ascii_digit())
-            {
-                cursor += 1;
-            }
-            if let Ok(value) = text[digits_start..cursor].parse() {
-                let mut remove_end = cursor;
-                while text[remove_end..].starts_with(char::is_whitespace) {
-                    remove_end += text[remove_end..].chars().next().unwrap().len_utf8();
+                if text[cursor..].starts_with('=') {
+                    cursor += 1;
+                    while text[cursor..].starts_with(char::is_whitespace) {
+                        cursor += text[cursor..].chars().next().unwrap().len_utf8();
+                    }
                 }
-                text.replace_range(start..remove_end, "");
-                return Some(value);
+                let digits_start = cursor;
+                while text[cursor..]
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_ascii_digit())
+                {
+                    cursor += 1;
+                }
+                if let Ok(value) = text[digits_start..cursor].parse() {
+                    let mut remove_end = cursor;
+                    while text[remove_end..].starts_with(char::is_whitespace) {
+                        remove_end += text[remove_end..].chars().next().unwrap().len_utf8();
+                    }
+                    text.replace_range(start..remove_end, "");
+                    return Some(value);
+                }
             }
         }
-        offset = end;
+        offset += ch.len_utf8();
     }
     None
 }
@@ -137,7 +179,8 @@ fn normalize_function_aligns(module: &mut crate::module::Module) {
         if let Some(align) = take_align(text) {
             group_aligns.push((*id, align));
         }
-        if text.trim().is_empty() {
+        *text = text.trim().to_string();
+        if text.is_empty() {
             empty_groups.push(*id);
         }
     }
@@ -1005,6 +1048,7 @@ struct Parser<'a> {
     metadata_redirects: FastHashMap<MetadataId, MetadataId>,
     metadata_resolved: Vec<bool>,
     function_shape: Option<(usize, usize, usize, usize)>,
+    explicit_function_addrspaces: FastHashSet<Symbol>,
     // Once an operand names a local before its definition, definitions must
     // reuse the placeholder; before that they can skip the name lookup.
     saw_forward_local: bool,
@@ -1032,6 +1076,7 @@ impl<'a> Parser<'a> {
             metadata_redirects: FastHashMap::default(),
             metadata_resolved: Vec::new(),
             function_shape: None,
+            explicit_function_addrspaces: FastHashSet::default(),
             saw_forward_local: false,
         }
     }
@@ -1994,6 +2039,7 @@ impl<'a> Parser<'a> {
                 None => Function::new(symbol, 0),
             }
         };
+        function.addrspace = self.module.program_address_space();
         function.linkage = linkage;
         function.visibility = visibility;
         function.dso_local = dso_local || visibility.implies_dso_local();
@@ -2204,6 +2250,7 @@ impl<'a> Parser<'a> {
                                 function.addrspace = u32::try_from(value).map_err(|_| {
                                     self.error("function address space is out of range")
                                 })?;
+                                self.explicit_function_addrspaces.insert(function.name);
                             }
                             "unnamed_addr" | "local_unnamed_addr" => {
                                 attrs.push(Attribute(text.to_string()));
@@ -4659,13 +4706,14 @@ impl<'a> Parser<'a> {
                 self.advance();
             }
         }
-        if self.eat_ident("addrspace") {
-            self.expect_punct('(')?;
-            let _ = self.expect_int()?;
-            self.expect_punct(')')?;
-        }
         let mut ret_attrs = Vec::new();
         loop {
+            if self.eat_ident("addrspace") {
+                self.expect_punct('(')?;
+                let _ = self.expect_int()?;
+                self.expect_punct(')')?;
+                continue;
+            }
             match self.peek_kind().clone() {
                 TokenKind::Ident(text) if is_value_attr_keyword(&text) => {
                     ret_attrs.push(self.parse_attribute()?);
@@ -5501,6 +5549,133 @@ declare void @f() #0
         let printed = print_module(&module);
         assert!(printed.contains("align 16"), "{printed}");
         assert!(printed.contains(r#""key"="\FF""#), "{printed}");
+    }
+
+    #[test]
+    fn parses_addressed_call_return_attributes() {
+        let source = r#"
+declare i32 @g() addrspace(1)
+
+define void @f() {
+entry:
+  %v = call zeroext addrspace(1) i32 @g()
+  ret void
+}
+"#;
+        let module = parse_module(source).expect("parse addressed call");
+        let printed = print_module(&module);
+        assert!(
+            printed.contains("call zeroext addrspace(1) i32 @g()"),
+            "{printed}"
+        );
+        parse_module(&printed).expect("reparse addressed call");
+    }
+
+    #[test]
+    fn applies_program_address_space_to_functions() {
+        let source = r#"
+target datalayout = "P1"
+
+define void @f() {
+entry:
+  ret void
+}
+
+define void @g() addrspace(0) {
+entry:
+  ret void
+}
+"#;
+        let mut module = parse_module(source).expect("parse program address space");
+        let f_name = module.intern("f");
+        let g_name = module.intern("g");
+        let f = module.function_named(f_name).expect("f");
+        let g = module.function_named(g_name).expect("g");
+        assert_eq!(module.functions[f].addrspace, 1);
+        assert_eq!(module.functions[g].addrspace, 0);
+        let printed = print_module(&module);
+        assert!(
+            printed.contains("define void @f() addrspace(1)"),
+            "{printed}"
+        );
+        assert!(
+            printed.contains("define void @g() addrspace(0)"),
+            "{printed}"
+        );
+        parse_module(&printed).expect("reparse program address space");
+    }
+
+    #[test]
+    fn forward_calls_bind_to_aliases() {
+        let source = r#"
+define void @caller() {
+entry:
+  call void @a()
+  ret void
+}
+
+@a = alias void (), ptr @g
+
+define void @g() {
+entry:
+  ret void
+}
+
+define void @later_caller() {
+entry:
+  call void @a()
+  ret void
+}
+"#;
+        let module = parse_module(source).expect("parse forward alias call");
+        let printed = print_module(&module);
+        assert!(printed.contains("@a = alias void (), ptr @g"), "{printed}");
+        assert!(printed.contains("call void @a()"), "{printed}");
+        assert!(!printed.contains("declare void @a()"), "{printed}");
+        assert_eq!(printed.matches("call void @a()").count(), 2, "{printed}");
+        parse_module(&printed).expect("reparse forward alias call");
+    }
+
+    #[test]
+    fn forward_prefix_and_prologue_bind_to_functions() {
+        let source = r#"
+define void @f() prefix ptr @later prologue ptr @later {
+entry:
+  ret void
+}
+
+define void @later() {
+entry:
+  ret void
+}
+"#;
+        let module = parse_module(source).expect("parse forward prefix");
+        let printed = print_module(&module);
+        assert!(printed.contains("prefix ptr @later"), "{printed}");
+        assert!(printed.contains("prologue ptr @later"), "{printed}");
+        parse_module(&printed).expect("reparse forward prefix");
+    }
+
+    #[test]
+    fn quoted_alignment_text_is_not_extracted() {
+        let source = r#"
+attributes #0 = { "custom"="keep align 16 here" align=16 }
+
+define void @f() #0 {
+entry:
+  ret void
+}
+"#;
+        let module = parse_module(source).expect("parse");
+        let printed = print_module(&module);
+        assert!(
+            printed.contains(r#""custom"="keep align 16 here""#),
+            "{printed}"
+        );
+        let id = module.ordered_functions()[0];
+        assert_eq!(module.functions[id].align, Some(16));
+        let reparsed = parse_module(&printed).expect("reparse");
+        assert_eq!(print_module(&reparsed), printed);
     }
 
     #[test]

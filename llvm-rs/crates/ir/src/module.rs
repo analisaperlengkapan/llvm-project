@@ -989,15 +989,17 @@ impl Module {
         if let Some(id) = self.function_named(name) {
             return id;
         }
-        let id = self.functions.alloc(Function::new(name, INVALID_TYPE));
+        let mut function = Function::new(name, INVALID_TYPE);
+        function.is_placeholder = true;
+        function.addrspace = self.program_address_space();
+        let id = self.functions.alloc(function);
         self.function_names.insert(name, id);
         id
     }
 
     fn is_forward_function_placeholder(&self, id: FuncId) -> bool {
         let function = &self.functions[id];
-        (function.is_declaration || !self.types.is_valid(function.ty))
-            && self.global_named(function.name).is_some()
+        function.is_placeholder && self.global_named(function.name).is_some()
     }
 
     /// Resolves constants that named a symbol before its kind was known.
@@ -1145,6 +1147,10 @@ impl Module {
             if self.is_forward_function_placeholder(id) {
                 let global = self.global_named(function.name).unwrap();
                 function_to_global.insert(function.name, global);
+                // A call can give the placeholder a valid signature before the
+                // alias or ifunc definition is seen. It is still a placeholder
+                // and must not be emitted as a separate function.
+                invalid_functions.insert(id, function.name);
             }
             if !self.types.is_valid(function.ty) {
                 invalid_functions.insert(id, function.name);
@@ -1172,15 +1178,30 @@ impl Module {
                     _ => &mut self.functions[function_id].prologue,
                 };
                 let Some(operand) = operand else { continue };
-                if let OperandKind::Function(function) = operand.kind
-                    && let Some(name) = invalid_functions.get(&function)
-                    && let Some(global) = function_to_global.get(name).copied()
-                {
-                    let expected = self
-                        .types
-                        .pointer_in(global_addrspaces.get(&global).copied().unwrap_or(0));
-                    retarget_operand_type(&self.types, operand, expected)?;
-                    operand.kind = OperandKind::Global(global);
+                match operand.kind {
+                    OperandKind::Function(function) => {
+                        if let Some(name) = invalid_functions.get(&function)
+                            && let Some(global) = function_to_global.get(name).copied()
+                        {
+                            let expected = self
+                                .types
+                                .pointer_in(global_addrspaces.get(&global).copied().unwrap_or(0));
+                            retarget_operand_type(&self.types, operand, expected)?;
+                            operand.kind = OperandKind::Global(global);
+                        }
+                    }
+                    OperandKind::Global(global) => {
+                        if let Some(name) = invalid_globals.get(&global)
+                            && let Some(function) = global_to_function.get(name).copied()
+                        {
+                            let expected = self.types.pointer_in(
+                                function_addrspaces.get(&function).copied().unwrap_or(0),
+                            );
+                            retarget_operand_type(&self.types, operand, expected)?;
+                            operand.kind = OperandKind::Function(function);
+                        }
+                    }
+                    _ => {}
                 }
             }
             let insts: Vec<_> = self.functions[function_id]
@@ -1429,7 +1450,9 @@ impl Module {
         ids.extend(
             self.functions
                 .iter()
-                .filter(|(_, function)| self.types.is_valid(function.ty))
+                .filter(|(id, function)| {
+                    self.types.is_valid(function.ty) && !self.is_forward_function_placeholder(*id)
+                })
                 .map(|(id, _)| id),
         );
         if !ids_in_order(&ids, &self.function_order) {
@@ -2189,6 +2212,19 @@ fn for_each_operand_mut(kind: &mut InstKind, mut visit: impl FnMut(&mut Operand)
 /// Adds the LLVM 19 default layout entries that the assembly writer always
 /// prints, so textual and bitcode round trips agree with `llvm-dis`.
 impl Module {
+    /// Returns the data layout's default program address space.
+    pub fn program_address_space(&self) -> u32 {
+        self.data_layout
+            .as_deref()
+            .and_then(|layout| {
+                layout
+                    .split('-')
+                    .find_map(|part| part.strip_prefix('P'))
+                    .and_then(|value| value.parse().ok())
+            })
+            .unwrap_or(0)
+    }
+
     /// Returns the data layout's default alloca address space.
     pub fn alloca_address_space(&self) -> u32 {
         self.data_layout

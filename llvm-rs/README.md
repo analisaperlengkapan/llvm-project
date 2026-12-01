@@ -22,6 +22,21 @@ The remaining M1 steps are:
 
 Do not start with MC, CodeGen, or the target backends.
 
+## Executable slice
+
+The workspace is not an empty proposal. `crates/tools` builds three runnable
+binaries over the same parser, verifier, printer, and bitcode crates:
+
+- `llvm-as-rust` reads textual IR, verifies it, and writes bitcode.
+- `llvm-dis-rust` reads bitcode and writes textual IR.
+- `llvm-rust-bench` drives lex, parse, print, assemble, and bitcode modes for
+  local measurements.
+
+Both file tools accept an input path or stdin, `-o PATH` (or `-o -`/no `-o`
+for stdout), and `--llvm19` for the LLVM 19 compatibility path. `llvm-as-rust`
+runs the verifier before writing, so the executable compatibility surface is
+part of the M1 slice rather than a later add-on.
+
 ## Planned layout
 
 ```text
@@ -674,6 +689,24 @@ Rust is 3.2-3.7x faster with 3.6-4.2x lower peak RSS on this pass. The ranges
 include C++ startup and page-cache variance; one mixed disassembly run hit a
 32.1 ms outlier, while the other Rust maxima stayed within 3.0 ms of their
 medians.
+
+The process-level C++ numbers use the file wrappers in `tests/cpp-cli.c`; the
+in-process harness in `tests/cpp-core-bench.c` does not write bitcode or text
+files. Build the wrappers and run the same corpus:
+
+```sh
+tests/cpp-cli-wrappers.sh /tmp/llvm-cpp-cli
+python3 tests/bench.py --functions 1200 --runs 11 --warmup 3 \
+  --llvm-bin /tmp/llvm-cpp-cli/bin \
+  --rust-bin target/pgo-use/<host>/dist
+python3 tests/bench.py --functions 1200 --numeric --runs 11 --warmup 3 \
+  --llvm-bin /tmp/llvm-cpp-cli/bin \
+  --rust-bin target/pgo-use/<host>/dist
+```
+
+Set `LLVM_LIBDIR` if `libLLVM-19.so` is not under
+`/usr/lib/x86_64-linux-gnu`. The wrapper supplies the `llvm-as INPUT -o FILE`
+and `llvm-dis INPUT -o FILE` interface that `tests/bench.py` expects.
 
 ### Numbered local slots
 

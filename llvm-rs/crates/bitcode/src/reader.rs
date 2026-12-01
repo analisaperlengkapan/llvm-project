@@ -1603,9 +1603,14 @@ impl Reader {
     }
 
     fn resolve_module_operand(&mut self, value: u32) -> Result<Operand> {
-        let ptr = self.ptr_type()?;
         match self.values.get(value as usize).copied() {
-            Some(ValueRef::Function(id)) => Ok(Operand::function(ptr, id)),
+            Some(ValueRef::Function(id)) => {
+                let ty = self
+                    .module
+                    .types
+                    .pointer_in(self.module.functions[id].addrspace);
+                Ok(Operand::function(ty, id))
+            }
             Some(ValueRef::Global(id)) => {
                 let ty = self
                     .module
@@ -3411,10 +3416,6 @@ impl Reader {
             })
             .ok_or_else(|| Error::bitcode("module has no i1 type"))
     }
-
-    fn ptr_type(&mut self) -> Result<TypeId> {
-        Ok(self.module.types.pointer())
-    }
 }
 
 fn binop_from_code(code: u32, is_float: bool) -> Result<BinOp> {
@@ -4025,7 +4026,7 @@ mod tests {
     #[test]
     fn rejects_malformed_blockaddress_record() {
         let mut reader = test_reader(Vec::new());
-        let ty = reader.ptr_type().expect("pointer type");
+        let ty = reader.module.types.pointer();
         let record = Record {
             code: CST_BLOCKADDRESS,
             operands: vec![0, 1].into(),

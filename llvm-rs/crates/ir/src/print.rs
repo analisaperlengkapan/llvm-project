@@ -1873,16 +1873,7 @@ fn write_gep_flags(flags: u32, out: &mut String) {
 }
 
 fn program_address_space(module: &Module) -> u32 {
-    module
-        .data_layout
-        .as_deref()
-        .and_then(|layout| {
-            layout
-                .split('-')
-                .find_map(|part| part.strip_prefix('P'))
-                .and_then(|value| value.parse().ok())
-        })
-        .unwrap_or(0)
+    module.program_address_space()
 }
 
 fn write_callee(

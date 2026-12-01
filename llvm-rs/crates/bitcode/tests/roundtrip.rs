@@ -842,6 +842,82 @@ define void @f() {
 }
 
 #[test]
+fn forward_calls_bind_to_alias_records() {
+    let source = r#"
+define void @caller() {
+entry:
+  call void @a()
+  ret void
+}
+
+@a = alias void (), ptr @g
+
+define void @g() {
+entry:
+  ret void
+}
+
+define void @later_caller() {
+entry:
+  call void @a()
+  ret void
+}
+"#;
+    let mut module = parse_module(source).expect("parse forward alias call");
+    let before = print_module(&module);
+    assert!(!before.contains("declare void @a()"), "{before}");
+    let bytes = write_bitcode(&mut module).expect("write alias call bitcode");
+    let read = read_bitcode(&bytes).expect("read alias call bitcode");
+    assert_eq!(before, print_module(&read));
+}
+
+#[test]
+fn forward_prefix_and_prologue_bind_to_functions() {
+    let source = r#"
+target datalayout = "P1"
+
+define void @f() prefix ptr addrspace(1) @later prologue ptr addrspace(1) @later {
+entry:
+  ret void
+}
+
+define void @later() {
+entry:
+  ret void
+}
+"#;
+    let mut module = parse_module(source).expect("parse forward prefix");
+    let before = print_module(&module);
+    let bytes = write_bitcode(&mut module).expect("write prefix bitcode");
+    let read = read_bitcode(&bytes).expect("read prefix bitcode");
+    assert_eq!(before, print_module(&read));
+}
+
+#[test]
+fn program_address_space_survives_roundtrip() {
+    let source = r#"
+target datalayout = "P1"
+
+define void @f() {
+entry:
+  ret void
+}
+
+define void @g() addrspace(0) {
+entry:
+  ret void
+}
+"#;
+    let mut module = parse_module(source).expect("parse program address space");
+    let before = print_module(&module);
+    assert!(before.contains("define void @f() addrspace(1)"), "{before}");
+    assert!(before.contains("define void @g() addrspace(0)"), "{before}");
+    let bytes = write_bitcode(&mut module).expect("write address space bitcode");
+    let read = read_bitcode(&bytes).expect("read address space bitcode");
+    assert_eq!(before, print_module(&read));
+}
+
+#[test]
 fn quoted_numeric_block_labels_survive_roundtrip() {
     let source = r#"
 define i32 @f() {

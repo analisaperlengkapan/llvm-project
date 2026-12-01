@@ -43,21 +43,39 @@ mkdir -p "$DATA"
 # passed that way. Encoded flags keep every option as one argument and take
 # precedence over RUSTFLAGS. Drop inherited PGO options before adding ours.
 encoded_flags() {
-    local -a flags=()
-    local -a filtered=()
-    if [ -n "${CARGO_ENCODED_RUSTFLAGS:-}" ]; then
-        mapfile -d $'\037' -t flags < <(printf '%s\037' "$CARGO_ENCODED_RUSTFLAGS")
+    local encoded=${CARGO_ENCODED_RUSTFLAGS:-}
+    local flags=()
+    local filtered=()
+    local flag_count=0
+    local filtered_count=0
+    local flag
+    local read_status=1
+    if [ -n "$encoded" ]; then
+        # Bash 3.2 has no mapfile. The loop keeps spaces inside each flag and
+        # does not perform pathname expansion.
+        while IFS= read -r -d $'\037' flag; do
+            flags[$flag_count]="$flag"
+            flag_count=$((flag_count + 1))
+        done < <(printf '%s\037' "$encoded")
+        read_status=$?
+        if [ "$read_status" -gt 1 ] || [ "$flag_count" -eq 0 ]; then
+            echo "cannot decode CARGO_ENCODED_RUSTFLAGS" >&2
+            return 1
+        fi
     fi
     local index=0
-    while [ "$index" -lt "${#flags[@]}" ]; do
-        local flag=${flags[$index]}
+    while [ "$index" -lt "$flag_count" ]; do
+        flag=${flags[$index]}
         case "$flag" in
             -Cprofile-generate*|-Cprofile-use*|--codegen=profile-generate*|--codegen=profile-use*)
                 index=$((index + 1))
                 continue
                 ;;
             -C|--codegen)
-                local next=${flags[$((index + 1))]:-}
+                local next=""
+                if [ $((index + 1)) -lt "$flag_count" ]; then
+                    next=${flags[$((index + 1))]}
+                fi
                 case "$next" in
                     profile-generate*|profile-use*)
                         index=$((index + 2))
@@ -66,23 +84,33 @@ encoded_flags() {
                 esac
                 ;;
         esac
-        filtered+=("$flag")
+        filtered[$filtered_count]="$flag"
+        filtered_count=$((filtered_count + 1))
         index=$((index + 1))
     done
     local output=""
-    for flag in "${filtered[@]}"; do
-        if [ -n "$output" ]; then
+    local first=1
+    index=0
+    while [ "$index" -lt "$filtered_count" ]; do
+        if [ "$first" -eq 0 ]; then
             output="$output"$'\037'
         fi
-        output="$output$flag"
+        output="$output${filtered[$index]}"
+        first=0
+        index=$((index + 1))
     done
-    if [ -n "$output" ]; then
+    if [ "$filtered_count" -gt 0 ]; then
         output="$output"$'\037'
     fi
     printf '%s' "$output$1"
 }
 
-CARGO_ENCODED_RUSTFLAGS=$(encoded_flags "-Cprofile-generate=$DATA") \
+encoded_flags_value=""
+if ! encoded_flags_value=$(encoded_flags "-Cprofile-generate=$DATA"); then
+    echo "failed to prepare profile-generate flags" >&2
+    exit 1
+fi
+CARGO_ENCODED_RUSTFLAGS="$encoded_flags_value" \
     CARGO_TARGET_DIR="$GEN" \
     "$CARGO" build -q --profile dist --target "$HOST" -p llvm-rust-tools \
     --bin llvm-as-rust --bin llvm-dis-rust --bin llvm-rust-bench
@@ -111,7 +139,12 @@ if [ -z "$PROFDATA" ]; then
 fi
 
 "$PROFDATA" merge -o "$DATA/merged.profdata" "$DATA"/*.profraw
-CARGO_ENCODED_RUSTFLAGS=$(encoded_flags "-Cprofile-use=$DATA/merged.profdata") \
+encoded_flags_value=""
+if ! encoded_flags_value=$(encoded_flags "-Cprofile-use=$DATA/merged.profdata"); then
+    echo "failed to prepare profile-use flags" >&2
+    exit 1
+fi
+CARGO_ENCODED_RUSTFLAGS="$encoded_flags_value" \
     CARGO_TARGET_DIR="$USE" \
     "$CARGO" build -q --profile dist --target "$HOST" -p llvm-rust-tools \
     --bin llvm-as-rust --bin llvm-dis-rust --bin llvm-rust-bench

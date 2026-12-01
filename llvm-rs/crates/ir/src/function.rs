@@ -61,6 +61,8 @@ pub struct Function {
     pub calling_conv: u32,
     pub addrspace: u32,
     pub is_declaration: bool,
+    /// True when the parser inferred this function from a forward reference.
+    pub is_placeholder: bool,
     pub ret_attrs: Arc<Vec<Attribute>>,
     pub attrs: Arc<Vec<Attribute>>,
     pub attr_group: Option<u32>,
@@ -145,6 +147,7 @@ impl Function {
             calling_conv: 0,
             addrspace: 0,
             is_declaration: true,
+            is_placeholder: false,
             ret_attrs: empty_attributes(),
             attrs: empty_attributes(),
             attr_group: None,
