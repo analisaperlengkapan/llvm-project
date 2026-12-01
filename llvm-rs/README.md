@@ -618,6 +618,27 @@ lower peak RSS; the daily thin-LTO release build was 17.01 ms and 15.12 ms.
 Rust bitcode was 223,792 bytes versus 284,908 bytes for C++ (21.5% smaller),
 and both disassembled to identical text.
 
+### Profile-guided `dist` build
+
+Track B allows PGO for release measurements. The profile is produced by the
+Rust tools themselves, so this still builds no LLVM:
+
+```sh
+rustup component add llvm-tools-preview
+tests/pgo-build.sh /tmp/mixed.ll
+# tools are in target/pgo-use/dist
+```
+
+Training the profile on the mixed corpus and measuring on the same corpus:
+C++ `llvm-as` 49.85 ms / 57.32 MiB, `dist` 16.10 ms, PGO 13.42 ms; C++
+`llvm-dis` 41.94 ms / 55.02 MiB, `dist` 15.46 ms, PGO 12.64 ms. That is
+3.71x/3.32x over C++ with 4.02x/3.86x lower RSS. On an independent 343,114-byte
+branch-and-phi corpus that was not used for training: C++ 32.37/29.25 ms versus
+PGO 6.84/6.63 ms (4.73x/4.41x), with the `dist` build at 7.81/7.64 ms. The PGO
+binaries are 1.2 MiB (`llvm-as-rust`) and 0.88 MiB (`llvm-dis-rust`); RSS stays
+at 14.2 MiB. These are parser/printer/bitcode throughput measurements, not a
+generated-code claim.
+
 A clean release build of the two Rust tools, using a separate target
 directory, took 9.6 s wall, 31.4 s user, and 2.0 s system time. This is a
 Rust-only observation, not a cross-toolchain build-time result. A C++ compile
