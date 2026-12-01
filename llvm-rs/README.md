@@ -576,16 +576,21 @@ Medians of five runs on the 1.31 MB mixed corpus, 50 iterations per run,
 
 | Path | C++ | Rust | Ratio | C++ RSS | Rust RSS |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Parse | 26.95 ms | 15.32 ms | 1.76x | 59.8 MiB | 9.2 MiB |
-| Parse + print | 52.58 ms | 18.03 ms | 2.92x | 62.5 MiB | 10.3 MiB |
-| Parse + write bitcode | 38.53 ms | 20.35 ms | 1.89x | 62.4 MiB | 10.1 MiB |
-| Read bitcode | 21.86 ms | 10.08 ms | 2.17x | 80.6 MiB | 17.1 MiB |
+| Parse | 26.95 ms | 14.48 ms | 1.86x | 59.8 MiB | 9.2 MiB |
+| Parse + print | 52.58 ms | 17.54 ms | 3.00x | 62.5 MiB | 10.4 MiB |
+| Parse + write bitcode | 38.53 ms | 19.63 ms | 1.96x | 62.4 MiB | 10.2 MiB |
+| Read bitcode | 21.86 ms | 9.73 ms | 2.25x | 80.6 MiB | 16.9 MiB |
 
 The C++ side still pays for its much larger type system, attribute machinery,
 and module representation, but the gap is smaller than the process-level
 numbers because loader startup is gone. Rust remains faster on every core
 path and uses 4.7-6.5x less peak RSS. These are parser/printer/bitcode
 throughput and memory measurements, not generated-code quality.
+
+A 256-entry cache for i32 literals 0..255 avoids rehashing repeated small
+constants. Against the previous commit it cut parse by 4.2% and assemble by
+2.3% on the mixed corpus (15 runs of 100 iterations, `taskset -c 0`). The
+bitcode reader does not use `const_int`, so its 1.7% change was noise.
 
 A clean release build of the two Rust tools, using a separate target
 directory, took 9.6 s wall, 31.4 s user, and 2.0 s system time. This is a

@@ -270,6 +270,7 @@ pub struct Module {
     pub comdats: Vec<Comdat>,
     pub interner: Interner,
     constant_keys: FastHashMap<ConstantKey, ConstId>,
+    small_int32: Vec<Option<ConstId>>,
     pub named_types: Vec<TypeId>,
     type_aliases: FastHashMap<Symbol, TypeId>,
     pub attr_groups: Vec<(u32, String)>,
@@ -1458,6 +1459,17 @@ impl Module {
 
     /// Creates an integer constant.
     pub fn const_int(&mut self, ty: TypeId, value: u128) -> ConstId {
+        if value <= 255 && matches!(self.types.get(ty), Type::Int(32)) {
+            if self.small_int32.is_empty() {
+                self.small_int32.resize(256, None);
+            }
+            if let Some(id) = self.small_int32[value as usize] {
+                return id;
+            }
+            let id = self.add_constant(Constant::new(ty, ConstKind::Int(value)));
+            self.small_int32[value as usize] = Some(id);
+            return id;
+        }
         self.add_constant(Constant::new(ty, ConstKind::Int(value)))
     }
 
@@ -1598,6 +1610,18 @@ fn half_bits(value: f64) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caches_small_i32_constants() {
+        let mut module = Module::new();
+        let i32_ty = module.types.int(32);
+        let i64_ty = module.types.int(64);
+        let first = module.const_int(i32_ty, 7);
+        assert_eq!(module.const_int(i32_ty, 7), first);
+        assert_ne!(module.const_int(i64_ty, 7), first);
+        let wide = module.const_int(i32_ty, 300);
+        assert_eq!(module.const_int(i32_ty, 300), wide);
+    }
 
     #[test]
     fn interns_names_and_finds_symbols() {
