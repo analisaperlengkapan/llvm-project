@@ -48,6 +48,7 @@ pub struct BitWriter {
     code_len: u32,
     blocks: Vec<BlockFrame>,
     abbrevs: Vec<Vec<AbbrevOp>>,
+    deferred: Option<Vec<(u32, Operands)>>,
 }
 
 impl BitWriter {
@@ -59,6 +60,7 @@ impl BitWriter {
             code_len: 2,
             blocks: Vec::new(),
             abbrevs: Vec::new(),
+            deferred: None,
         }
     }
 
@@ -136,18 +138,62 @@ impl BitWriter {
 
     pub fn define_abbrev(&mut self, ops: &[AbbrevOp]) -> u32 {
         self.write_code(DEFINE_ABBREV);
-        self.write_vbr(ops.len() as u64, 5);
+        let field_count: usize = ops
+            .iter()
+            .map(|op| {
+                if matches!(op, AbbrevOp::Array(_)) {
+                    2
+                } else {
+                    1
+                }
+            })
+            .sum();
+        self.write_vbr(field_count as u64, 5);
         for op in ops {
             match op {
                 AbbrevOp::Literal(value) => {
                     self.write_bits(1, 1);
                     self.write_vbr(*value, 8);
                 }
+                AbbrevOp::Fixed(width) => {
+                    self.write_bits(0, 1);
+                    self.write_bits(1, 3);
+                    self.write_vbr(u64::from(*width), 5);
+                }
+                AbbrevOp::Vbr(width) => {
+                    self.write_bits(0, 1);
+                    self.write_bits(2, 3);
+                    self.write_vbr(u64::from(*width), 5);
+                }
+                AbbrevOp::Char6 => {
+                    self.write_bits(0, 1);
+                    self.write_bits(4, 3);
+                }
                 AbbrevOp::Blob => {
                     self.write_bits(0, 1);
                     self.write_bits(5, 3);
                 }
-                _ => unreachable!("writer only defines literal and blob abbreviations"),
+                AbbrevOp::Array(element) => {
+                    self.write_bits(0, 1);
+                    self.write_bits(3, 3);
+                    match **element {
+                        AbbrevOp::Fixed(width) => {
+                            self.write_bits(0, 1);
+                            self.write_bits(1, 3);
+                            self.write_vbr(u64::from(width), 5);
+                        }
+                        AbbrevOp::Vbr(width) => {
+                            self.write_bits(0, 1);
+                            self.write_bits(2, 3);
+                            self.write_vbr(u64::from(width), 5);
+                        }
+                        AbbrevOp::Char6 => {
+                            self.write_bits(0, 1);
+                            self.write_bits(4, 3);
+                        }
+                        _ => unreachable!("unsupported array abbreviation element"),
+                    }
+                }
             }
         }
         self.abbrevs.push(ops.to_vec());
@@ -155,6 +201,14 @@ impl BitWriter {
     }
 
     pub fn emit_record(&mut self, code: u32, operands: &[u64]) {
+        if let Some(deferred) = &mut self.deferred {
+            deferred.push((code, operands.iter().copied().collect()));
+            return;
+        }
+        self.emit_raw_record(code, operands);
+    }
+
+    fn emit_raw_record(&mut self, code: u32, operands: &[u64]) {
         self.write_code(UNABBREV_RECORD);
         self.write_vbr(code as u64, 6);
         self.write_vbr(operands.len() as u64, 6);
@@ -181,6 +235,137 @@ impl BitWriter {
             self.write_bits(*byte as u64, 8);
         }
         self.align32();
+    }
+
+    /// Starts buffering records so they can be emitted with per-block
+    /// abbreviations. Nested blocks must not be entered until the buffer is
+    /// flushed.
+    pub fn begin_deferred_records(&mut self) {
+        debug_assert!(self.deferred.is_none());
+        self.deferred = Some(Vec::new());
+    }
+
+    /// Emits buffered records, choosing fixed-width abbreviations for the
+    /// record shapes with the largest net bit savings.
+    pub fn end_deferred_records(&mut self) {
+        let records = self
+            .deferred
+            .take()
+            .expect("deferred records were not started");
+        self.emit_records_with_abbrevs(&records);
+    }
+
+    fn emit_records_with_abbrevs(&mut self, records: &[(u32, Operands)]) {
+        let code_len = self.code_len;
+        let capacity = (1usize << code_len)
+            .saturating_sub(FIRST_APPLICATION_ABBREV as usize)
+            .saturating_sub(self.abbrevs.len());
+        if capacity == 0 || records.is_empty() {
+            for (code, operands) in records {
+                self.emit_raw_record(*code, operands);
+            }
+            return;
+        }
+
+        struct Group {
+            code: u32,
+            arity: usize,
+            count: usize,
+            widths: Vec<u32>,
+            abbrev: Option<u32>,
+        }
+
+        let mut groups: Vec<Group> = Vec::new();
+        for (code, operands) in records {
+            let index = match groups
+                .iter()
+                .position(|group| group.code == *code && group.arity == operands.len())
+            {
+                Some(index) => index,
+                None => {
+                    groups.push(Group {
+                        code: *code,
+                        arity: operands.len(),
+                        count: 0,
+                        widths: vec![1; operands.len()],
+                        abbrev: None,
+                    });
+                    groups.len() - 1
+                }
+            };
+            let group = &mut groups[index];
+            group.count += 1;
+            for (slot, value) in group.widths.iter_mut().zip(operands.iter()) {
+                *slot = (*slot).max(bit_width(*value));
+            }
+        }
+
+        let mut candidates: Vec<(i64, usize)> = groups
+            .iter()
+            .enumerate()
+            .filter_map(|(index, group)| {
+                if group.widths.iter().any(|width| *width > 32) {
+                    return None;
+                }
+                let raw: u64 = records
+                    .iter()
+                    .filter(|(code, operands)| *code == group.code && operands.len() == group.arity)
+                    .map(|(code, operands)| {
+                        u64::from(code_len)
+                            + vbr_bits(u64::from(*code), 6)
+                            + vbr_bits(operands.len() as u64, 6)
+                            + operands
+                                .iter()
+                                .map(|value| vbr_bits(*value, 6))
+                                .sum::<u64>()
+                    })
+                    .sum();
+                let abbreviated = u64::from(code_len)
+                    + group
+                        .widths
+                        .iter()
+                        .map(|width| u64::from(*width))
+                        .sum::<u64>();
+                let definition = u64::from(code_len)
+                    + vbr_bits(1 + group.widths.len() as u64, 5)
+                    + 1
+                    + vbr_bits(u64::from(group.code), 8)
+                    + group
+                        .widths
+                        .iter()
+                        .map(|width| 4 + vbr_bits(u64::from(*width), 5))
+                        .sum::<u64>();
+                let saved = raw as i64 - (abbreviated * group.count as u64 + definition) as i64;
+                (saved > 0).then_some((saved, index))
+            })
+            .collect();
+        candidates.sort_unstable_by_key(|(saved, _)| core::cmp::Reverse(*saved));
+
+        for (_, index) in candidates.into_iter().take(capacity) {
+            let (code, widths) = {
+                let group = &groups[index];
+                (group.code, group.widths.clone())
+            };
+            let mut ops = Vec::with_capacity(widths.len() + 1);
+            ops.push(AbbrevOp::Literal(u64::from(code)));
+            ops.extend(widths.into_iter().map(AbbrevOp::Fixed));
+            groups[index].abbrev = Some(self.define_abbrev(&ops));
+        }
+
+        for (code, operands) in records {
+            let group = groups
+                .iter()
+                .find(|group| group.code == *code && group.arity == operands.len());
+            if let Some(abbrev) = group.and_then(|group| group.abbrev) {
+                self.write_code(abbrev);
+                let widths = &group.expect("abbreviated group").widths;
+                for (value, width) in operands.iter().zip(widths.iter()) {
+                    self.write_bits(*value, *width);
+                }
+            } else {
+                self.emit_raw_record(*code, operands);
+            }
+        }
     }
 
     pub fn finish(mut self) -> Vec<u8> {
@@ -902,6 +1087,21 @@ fn decode_field(reader: &mut BitReader<'_>, op: &AbbrevOp) -> Result<u64> {
     }
 }
 
+fn bit_width(value: u64) -> u32 {
+    (u64::BITS - value.leading_zeros()).max(1)
+}
+
+fn vbr_bits(mut value: u64, width: u32) -> u64 {
+    let threshold = 1u64 << (width - 1);
+    let data = width - 1;
+    let mut bits = 0;
+    while value >= threshold {
+        bits += u64::from(width);
+        value >>= data;
+    }
+    bits + u64::from(width)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -928,6 +1128,48 @@ mod tests {
             UNABBREV_RECORD as u64
         );
         assert!(read_unabbreviated(&mut reader).is_err());
+    }
+
+    #[test]
+    fn deferred_records_roundtrip_through_abbreviations() {
+        let mut writer = BitWriter::new();
+        writer.enter_subblock(8, 4);
+        writer.begin_deferred_records();
+        for value in 0..100u64 {
+            writer.emit_record(1, &[value, value % 3]);
+        }
+        writer.end_deferred_records();
+        writer.exit_block();
+        let bytes = writer.finish();
+        let stream = Bitstream::parse(&bytes).expect("parse abbreviated block");
+        let records: Vec<_> = stream.blocks[0].records().collect();
+        assert_eq!(records.len(), 100);
+        for (value, record) in records.iter().enumerate() {
+            assert_eq!(record.code, 1);
+            assert_eq!(&record.operands[..], &[value as u64, value as u64 % 3]);
+        }
+    }
+
+    #[test]
+    fn char6_array_abbreviation_roundtrips() {
+        let mut writer = BitWriter::new();
+        writer.enter_subblock(14, 4);
+        let abbrev = writer.define_abbrev(&[
+            AbbrevOp::Literal(1),
+            AbbrevOp::Vbr(6),
+            AbbrevOp::Array(Box::new(AbbrevOp::Char6)),
+        ]);
+        writer.write_code(abbrev);
+        writer.write_vbr(42, 6);
+        writer.write_vbr(3, 6);
+        for index in 0..3u64 {
+            writer.write_bits(index, 6);
+        }
+        writer.exit_block();
+        let bytes = writer.finish();
+        let stream = Bitstream::parse(&bytes).expect("parse char6 block");
+        let record = stream.blocks[0].records().next().expect("record");
+        assert_eq!(&record.operands[..], &[42, 97, 98, 99]);
     }
 
     #[test]

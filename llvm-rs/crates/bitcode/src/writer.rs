@@ -1034,6 +1034,7 @@ impl<'a> Writer<'a> {
     }
 
     fn write_globals(&mut self) -> Result<()> {
+        self.stream.begin_deferred_records();
         for index in 0..self.global_ids.len() {
             let global_id = self.global_ids[index];
             let unnamed = self.module.is_unnamed_global(global_id);
@@ -1112,6 +1113,7 @@ impl<'a> Writer<'a> {
             ];
             self.stream.emit_record(MODULE_GLOBALVAR, &operands);
         }
+        self.stream.end_deferred_records();
         Ok(())
     }
 
@@ -1173,6 +1175,7 @@ impl<'a> Writer<'a> {
     }
 
     fn write_functions(&mut self) -> Result<()> {
+        self.stream.begin_deferred_records();
         for index in 0..self.function_ids.len() {
             let function_id = self.function_ids[index];
             let gc_id = self.module.functions[function_id]
@@ -1185,6 +1188,7 @@ impl<'a> Writer<'a> {
             self.module.functions[function_id] = function;
             result?;
         }
+        self.stream.end_deferred_records();
         Ok(())
     }
 
@@ -1262,6 +1266,7 @@ impl<'a> Writer<'a> {
             return Ok(());
         }
         self.stream.enter_subblock(METADATA_BLOCK, 4);
+        self.stream.begin_deferred_records();
         for index in 0..self.metadata_order.len() {
             let id = self.metadata_order[index];
             let metadata = self.module.metadata(id).clone();
@@ -1320,6 +1325,7 @@ impl<'a> Writer<'a> {
             }
             self.stream.emit_record(METADATA_NAMED_NODE, &record);
         }
+        self.stream.end_deferred_records();
         self.stream.exit_block();
         Ok(())
     }
@@ -1392,6 +1398,7 @@ impl<'a> Writer<'a> {
             return Ok(());
         }
         self.stream.enter_subblock(CONSTANTS_BLOCK, 4);
+        self.stream.begin_deferred_records();
         let mut current_type = None;
         let constants = self.constants.clone();
         for id in constants {
@@ -1596,6 +1603,7 @@ impl<'a> Writer<'a> {
                 }
             }
         }
+        self.stream.end_deferred_records();
         self.stream.exit_block();
         Ok(())
     }
@@ -1646,6 +1654,7 @@ impl<'a> Writer<'a> {
 
     fn write_body(&mut self, function_id: FuncId, function: &Function) -> Result<()> {
         self.stream.enter_subblock(FUNCTION_BLOCK, 4);
+        self.stream.begin_deferred_records();
         self.stream
             .emit_record(FUNC_DECLAREBLOCKS, &[function.blocks.len() as u64]);
         self.local_values.clear();
@@ -1674,6 +1683,7 @@ impl<'a> Writer<'a> {
                 }
             }
         }
+        self.stream.end_deferred_records();
         self.write_function_vst(function)?;
         self.stream.exit_block();
         Ok(())
@@ -1688,9 +1698,20 @@ impl<'a> Writer<'a> {
             return Ok(());
         }
         self.stream.enter_subblock(VALUE_SYMTAB_BLOCK, 4);
+        let entry_abbrev = self.stream.define_abbrev(&[
+            AbbrevOp::Literal(u64::from(VST_ENTRY)),
+            AbbrevOp::Vbr(6),
+            AbbrevOp::Array(Box::new(AbbrevOp::Char6)),
+        ]);
+        let bb_abbrev = self.stream.define_abbrev(&[
+            AbbrevOp::Literal(u64::from(VST_BBENTRY)),
+            AbbrevOp::Vbr(6),
+            AbbrevOp::Array(Box::new(AbbrevOp::Char6)),
+        ]);
         for (local_id, local) in function.locals.iter().enumerate() {
             if let Some(name) = local.name {
-                if is_unnamed_slot(self.module.name(name)) {
+                let name = self.module.name(name);
+                if is_unnamed_slot(name) {
                     continue;
                 }
                 let value = self
@@ -1701,10 +1722,13 @@ impl<'a> Writer<'a> {
                     .ok_or_else(|| {
                         Error::bitcode("local value is missing from the bitcode value map")
                     })?;
-                let mut operands = Operands::new();
-                operands.push(value as u64);
-                operands.extend(self.module.name(name).bytes().map(|b| b as u64));
-                self.stream.emit_record(VST_ENTRY, &operands);
+                write_vst_record(
+                    &mut self.stream,
+                    entry_abbrev,
+                    VST_ENTRY,
+                    value as u64,
+                    name,
+                );
             }
         }
         for (index, (_, block)) in function.blocks_in_order().enumerate() {
@@ -1712,10 +1736,8 @@ impl<'a> Writer<'a> {
                 continue;
             }
             if let Some(name) = block.name {
-                let mut operands = Operands::new();
-                operands.push(index as u64);
-                operands.extend(self.module.name(name).bytes().map(|b| b as u64));
-                self.stream.emit_record(VST_BBENTRY, &operands);
+                let name = self.module.name(name);
+                write_vst_record(&mut self.stream, bb_abbrev, VST_BBENTRY, index as u64, name);
             }
         }
         self.stream.exit_block();
@@ -2726,6 +2748,33 @@ fn encode_cast_op(op: CastOp) -> u64 {
         CastOp::IntToPtr => 10,
         CastOp::BitCast => 11,
         CastOp::AddrSpaceCast => 12,
+    }
+}
+
+const CHAR6: &[u8; 64] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._";
+
+fn write_vst_record(stream: &mut BitWriter, abbrev: u32, code: u32, value: u64, name: &str) {
+    let encoded: Option<Vec<u32>> = name
+        .bytes()
+        .map(|byte| {
+            CHAR6
+                .iter()
+                .position(|candidate| *candidate == byte)
+                .map(|i| i as u32)
+        })
+        .collect();
+    if let Some(encoded) = encoded {
+        stream.write_code(abbrev);
+        stream.write_vbr(value, 6);
+        stream.write_vbr(encoded.len() as u64, 6);
+        for byte in encoded {
+            stream.write_bits(u64::from(byte), 6);
+        }
+    } else {
+        let mut operands = Operands::new();
+        operands.push(value);
+        operands.extend(name.bytes().map(u64::from));
+        stream.emit_record(code, &operands);
     }
 }
 

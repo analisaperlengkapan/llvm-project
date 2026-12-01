@@ -74,9 +74,12 @@ The M1 spike is implemented and differential-tested against LLVM 19.1.7.
   constants, function, value-symbol-table, string-table, metadata, and
   `PARAMATTR`/`PARAMATTR_GROUP` blocks, including `ALIAS` and `IFUNC` records.
   The reader handles abbreviations and block-info abbreviations emitted by
-  LLVM 19. The writer deduplicates attribute groups and lists. The reader
-  interns a default pointer type when the on-disk type table has none, so
-  direct calls do not require a pointer type record.
+  LLVM 19. The writer emits per-block fixed-width abbreviations for repeated
+  record shapes and Char6 value-symbol names, falling back to raw records when
+  a field is wider than 32 bits or a name is outside the Char6 alphabet. The
+  writer deduplicates attribute groups and lists. The reader interns a default
+  pointer type when the on-disk type table has none, so direct calls do not
+  require a pointer type record.
 - `bitcode` attributes: return, parameter, function, call-site, and
   argument-indexed call-site attributes; `#N` group references; common enum
   attributes (`noundef`, `signext`, `zeroext`, `nonnull`, `noalias`, `inreg`,
@@ -491,6 +494,30 @@ for the C++ oracle. The C++ harness reads its input inside the timed loop while
 the Rust benchmark preloads it, but these page-cached reads are below 0.1 ms on
 these inputs. These are parser/printer/bitcode throughput and memory numbers,
 not generated-code quality.
+
+### Writer layout and abbreviations
+
+The writer originally emitted every record in unabbreviated form. On the
+1.31 MB mixed corpus that produced 550,456 bytes of bitcode, larger than the
+C++ oracle's 417,368 bytes. The writer now buffers contiguous record runs,
+groups records by `(code, operand count)`, and defines up to the block's
+abbreviation capacity for the shapes with the largest net bit savings. Each
+chosen abbreviation uses a literal record code plus fixed-width fields sized
+from the actual operand maxima. The value symbol table uses a separate
+`Char6` array abbreviation, with a raw fallback for names outside the Char6
+alphabet. Module global/function runs, constants, metadata, and function bodies
+use the deferred path; wide fields and unsupported shapes stay raw.
+
+The same mixed corpus now writes 396,468 bytes, 28.0% below the previous Rust
+output and 5.0% below C++ LLVM. Both the C++ `llvm-dis` oracle and
+`llvm-dis-rust` decode the abbreviated file to the same text as before.
+
+Planning has a CPU cost: in-process `--bitcode-write` rose from 4.01 ms to
+7.07 ms (20 iterations, `taskset -c 0`). End-to-end process medians with 11
+timed runs after 3 warmups are still well ahead of C++: `llvm-as-rust`
+30.8 ms versus 67.9 ms, and `llvm-dis-rust` 25.5 ms versus 66.3 ms on
+C++-produced bitcode. Peak RSS is 15.0 MiB versus 59.9/58.4 MiB. The smaller
+output is a layout improvement, not a claim about generated code.
 
 The Windows-funclet slice adds a 543,977-byte corpus with 1000 functions that
 mix `invoke`, `catchswitch`, two `catchpad`/`catchret` handlers, and a
