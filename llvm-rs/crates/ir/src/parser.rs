@@ -2148,8 +2148,12 @@ impl<'a> Parser<'a> {
             self.expect_punct('{')?;
             self.parse_body(&mut function)?;
         }
-        crate::module::resolve_local_operand_types(&mut function, &self.module.types);
-        self.check_pending_local_callee_addrspaces(&function)?;
+        if self.saw_forward_local {
+            crate::module::resolve_local_operand_types(&mut function, &self.module.types);
+        }
+        if !self.pending_local_callee_addrspaces.is_empty() {
+            self.check_pending_local_callee_addrspaces(&function)?;
+        }
         let id = self.module.function_or_insert(symbol);
         if !self.module.functions[id].is_declaration {
             return Err(self.error(format!("redefinition of function @{name}")));
@@ -3388,7 +3392,12 @@ impl<'a> Parser<'a> {
             let local = self
                 .local_lookup(&name, numeric)
                 .ok_or_else(|| self.error(format!("use of undefined local value %{name}")))?;
-            return Ok(Operand::local(function.local_type(local), local));
+            let local_ty = function.local_type(local);
+            if local_ty == INVALID_TYPE {
+                function.locals[local as usize].ty = ty;
+                return Ok(Operand::local(ty, local));
+            }
+            return Ok(Operand::local(local_ty, local));
         }
         if matches!(self.peek_kind(), TokenKind::Global(_)) {
             let (name, span, quoted) = self.expect_global()?;
@@ -3558,7 +3567,10 @@ impl<'a> Parser<'a> {
                 continue;
             }
             let Type::Pointer(actual) = self.module.types.get(ty) else {
-                continue;
+                return Err(Error::parse_at(
+                    "call callee must have pointer type",
+                    pending.span,
+                ));
             };
             let expected = pending
                 .addrspace
@@ -5863,6 +5875,45 @@ def:
         );
         let module = parse_module(&valid).expect("matching forward indirect call address space");
         verify_module(&module).expect("verify matching forward indirect call");
+    }
+
+    #[test]
+    fn rejects_nonpointer_forward_callee() {
+        let source = r#"
+define void @caller() {
+entry:
+  br label %def
+call:
+  call void %fp()
+  ret void
+def:
+  %fp = load i32, ptr null
+  br label %call
+}
+"#;
+        let error = parse_module(source).expect_err("non-pointer forward callee");
+        assert!(error.message.contains("pointer"), "{error:?}");
+    }
+
+    #[test]
+    fn callbr_program_address_space_round_trips() {
+        let source = r#"
+target datalayout = "P1"
+
+define void @jump() {
+entry:
+  callbr void asm sideeffect "nop", "!i"()
+          to label %fallthrough [label %indirect]
+fallthrough:
+  ret void
+indirect:
+  ret void
+}
+"#;
+        let module = parse_module(source).expect("parse callbr under P1");
+        let printed = print_module(&module);
+        assert!(!printed.contains("callbr addrspace"), "{printed}");
+        parse_module(&printed).expect("reparse callbr under P1");
     }
 
     #[test]

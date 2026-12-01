@@ -1778,7 +1778,7 @@ fn write_call(
         },
     };
     let program_addrspace = program_address_space(module);
-    if callee_addrspace != 0 || program_addrspace != 0 {
+    if mnemonic != "callbr" && (callee_addrspace != 0 || program_addrspace != 0) {
         out.push_str("addrspace(");
         write_u64(out, u64::from(callee_addrspace));
         out.push_str(") ");

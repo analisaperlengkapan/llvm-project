@@ -591,6 +591,27 @@ def:
 }
 
 #[test]
+fn round_trips_short_form_forward_indirect_call() {
+    let source = r#"
+define void @caller() {
+entry:
+  br label %def
+call:
+  call void %fp(ptr %fp)
+  ret void
+def:
+  %fp = load ptr, ptr null
+  br label %call
+}
+"#;
+    let mut module = parse_module(source).expect("parse short-form forward call");
+    let bytes = write_bitcode(&mut module).expect("write short-form forward call");
+    let read = read_bitcode(&bytes).expect("read short-form forward call");
+    let text = print_module(&read);
+    assert!(text.contains("call void %fp(ptr %fp)"), "{text}");
+}
+
+#[test]
 fn round_trips_blockaddress_and_indirectbr() {
     let source = r#"
 @dispatch = global ptr blockaddress(@f, %case_a)
