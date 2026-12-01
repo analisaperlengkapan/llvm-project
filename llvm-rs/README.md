@@ -524,18 +524,18 @@ and 5 after 2 at 10000:
 
 | Functions | Tool | C++ | Rust (`dist`) | Speedup | C++ RSS | Rust RSS |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| 1000 | `llvm-as` | 71.9 ms | 20.9 ms | 3.44x | 61.9 MiB | 15.4 MiB |
-| 1000 | `llvm-dis` | 57.8 ms | 15.4 ms | 3.75x | 59.6 MiB | 15.4 MiB |
-| 5000 | `llvm-as` | 336.1 ms | 95.4 ms | 3.52x | 104.9 MiB | 23.4 MiB |
-| 5000 | `llvm-dis` | 254.1 ms | 73.2 ms | 3.47x | 93.9 MiB | 18.0 MiB |
-| 10000 | `llvm-as` | 679.7 ms | 198.9 ms | 3.42x | 158.9 MiB | 44.0 MiB |
-| 10000 | `llvm-dis` | 527.5 ms | 147.8 ms | 3.57x | 138.9 MiB | 34.0 MiB |
+| 1000 | `llvm-as` | 70.7 ms | 21.0 ms | 3.37x | 62.0 MiB | 15.2 MiB |
+| 1000 | `llvm-dis` | 58.7 ms | 15.6 ms | 3.76x | 59.6 MiB | 15.2 MiB |
+| 5000 | `llvm-as` | 342.4 ms | 98.6 ms | 3.47x | 104.9 MiB | 23.0 MiB |
+| 5000 | `llvm-dis` | 255.9 ms | 72.0 ms | 3.55x | 94.3 MiB | 17.8 MiB |
+| 10000 | `llvm-as` | 699.7 ms | 195.2 ms | 3.59x | 159.2 MiB | 43.2 MiB |
+| 10000 | `llvm-dis` | 516.7 ms | 148.0 ms | 3.49x | 138.7 MiB | 33.4 MiB |
 
 The 5000-function assembler still keeps the whole module live, but the chunked
 disassembler now holds only one function of output at a time. Rust's memory
-advantage is about 3.6-5.2x across these cases, with throughput 3.4-3.8x higher.
+advantage is about 3.7-5.3x across these cases, with throughput 3.4-3.8x higher.
 At 10000 functions the doubling function and constant arenas raise Rust's
-disassembler peak to 34.0 MiB, still 4.1x below C++ and with 3.57x the
+disassembler peak to 33.4 MiB, still 4.2x below C++ and with 3.49x the
 throughput.
 Fat LTO with one codegen unit (`--profile dist`) is 3-8% faster than the daily
 `release` profile on assembly and neutral on disassembly; the ratio table uses
@@ -574,8 +574,12 @@ and on the 10000-function corpus disassembly peak RSS fell to 34.5 MiB and
 assembly to 44.5 MiB. Block definition order then moved into each block, with
 the name and unnamed-slot bit sharing one word; `Function` dropped from 192 to
 168 bytes and the common non-reordered case allocates no order vector at all.
-Disassembly peak RSS fell to 34.0 MiB and assembly to 44.0 MiB. The differential
-suite still reports byte-identical output for every corpus (68 pass, 0 fail).
+Disassembly peak RSS fell to 34.0 MiB and assembly to 44.0 MiB. Instruction
+result slots then shrank from 32 to 16 bits: normal functions fit their local
+IDs directly, and larger functions use a cold overflow map. Disassembly peak RSS
+fell to 33.4 MiB and assembly to 43.2 MiB, with end-to-end disassembly 0.6%
+faster and assembly within 0.2% of the previous build. The differential suite
+still reports byte-identical output for every corpus (68 pass, 0 fail).
 
 
 ### Writer layout and abbreviations

@@ -1738,7 +1738,7 @@ impl<'a> Writer<'a> {
                 let inst = function.insts.get(*inst_id);
                 let inst_value = self.base_local + next_local;
                 self.write_instruction(function_id, function, inst, *inst_id, inst_value)?;
-                if function.inst_result(*inst_id).is_some() {
+                if function.has_inst_result(*inst_id) {
                     next_local += 1;
                 }
             }

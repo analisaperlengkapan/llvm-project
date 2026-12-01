@@ -28,7 +28,7 @@ pub struct Local {
 
 const PARAM_FLAG: u32 = 1 << 31;
 const NO_DEF: u32 = PARAM_FLAG - 1;
-const NO_RESULT: u32 = u32::MAX;
+const NO_RESULT: u16 = u16::MAX;
 
 const LOCAL_TYPE_BITS: u32 = 12;
 const LOCAL_TYPE_MASK: u32 = (1 << LOCAL_TYPE_BITS) - 1;
@@ -187,6 +187,7 @@ impl Block {
 struct FunctionExtras {
     local_overflow: FastHashMap<LocalId, (Option<Symbol>, TypeId)>,
     param_attrs: FastHashMap<LocalId, Arc<Vec<Attribute>>>,
+    inst_result_overflow: FastHashMap<InstId, LocalId>,
     block_order: Vec<BlockId>,
     align: Option<u64>,
     comdat: Option<Symbol>,
@@ -237,7 +238,7 @@ pub struct Function {
     param_count: u32,
     pub blocks: Arena<Block>,
     pub insts: Arena<Instruction>,
-    inst_results: Vec<u32>,
+    inst_results: Vec<u16>,
     pub entry: Option<BlockId>,
     defined_blocks: u32,
     blocks_reordered: bool,
@@ -462,6 +463,7 @@ impl Function {
         if let Some(extras) = &mut self.extras {
             extras.local_overflow.shrink_to_fit();
             extras.param_attrs.shrink_to_fit();
+            extras.inst_result_overflow.shrink_to_fit();
             extras.block_order.shrink_to_fit();
         }
     }
@@ -850,13 +852,59 @@ impl Function {
     #[inline]
     pub fn inst_result(&self, id: InstId) -> Option<LocalId> {
         let raw = self.inst_results[id.index()];
-        (raw != NO_RESULT).then_some(raw)
+        if raw != NO_RESULT {
+            return Some(u32::from(raw));
+        }
+        self.inst_result_overflow(id)
+    }
+
+    /// Returns true when an instruction defines a local slot.
+    #[inline]
+    pub fn has_inst_result(&self, id: InstId) -> bool {
+        self.inst_results[id.index()] != NO_RESULT || self.inst_result_overflow(id).is_some()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn inst_result_overflow(&self, id: InstId) -> Option<LocalId> {
+        self.extras
+            .as_ref()
+            .and_then(|extras| extras.inst_result_overflow.get(&id))
+            .copied()
     }
 
     /// Sets the local slot defined by an instruction.
     #[inline]
     pub fn set_inst_result(&mut self, id: InstId, result: Option<LocalId>) {
-        self.inst_results[id.index()] = result.unwrap_or(NO_RESULT);
+        let index = id.index();
+        let Some(result) = result else {
+            self.inst_results[index] = NO_RESULT;
+            self.clear_inst_result_overflow(id);
+            return;
+        };
+        if result < u32::from(NO_RESULT) {
+            self.inst_results[index] = result as u16;
+        } else {
+            self.inst_results[index] = NO_RESULT;
+            self.set_inst_result_overflow(id, result);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn clear_inst_result_overflow(&mut self, id: InstId) {
+        if let Some(extras) = &mut self.extras {
+            extras.inst_result_overflow.remove(&id);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn set_inst_result_overflow(&mut self, id: InstId, result: LocalId) {
+        self.extras
+            .get_or_insert_with(Default::default)
+            .inst_result_overflow
+            .insert(id, result);
     }
 
     /// Returns the number of basic blocks.
@@ -882,6 +930,25 @@ mod tests {
         assert!(function.extras.is_none());
     }
 
+    #[test]
+    fn instruction_results_use_compact_slots() {
+        let mut function = Function::new(Symbol::default(), 0);
+        let entry = function.add_block(None);
+        let inst = function.add_inst(
+            entry,
+            Instruction {
+                kind: InstKind::Unreachable,
+            },
+        );
+        let local = function.add_local(None, 2, inst);
+        function.set_inst_result(inst, Some(local));
+        assert_eq!(function.inst_result(inst), Some(local));
+        let overflow = 100_000;
+        function.set_inst_result(inst, Some(overflow));
+        assert_eq!(function.inst_result(inst), Some(overflow));
+        function.set_inst_result(inst, None);
+        assert_eq!(function.inst_result(inst), None);
+    }
     #[test]
     fn locals_and_blocks_are_stable() {
         let mut function = Function::new(Symbol::default(), 0);
