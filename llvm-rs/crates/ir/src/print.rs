@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use llvm_rust_support::{FastHashMap, FastHashSet};
 use std::sync::Arc;
 
-use crate::constant::{ConstExpr, ConstId, ConstKind, Constant};
+use crate::constant::{ConstExpr, ConstId, ConstKind, Constant, GepExpr, InlineAsmData};
 use crate::function::{BlockId, FuncId, Function};
 use crate::inst::{
     Attribute, BinOp, CallData, CastOp, CmpXchgData, FastMath, InsertValueData, InstKind,
@@ -488,15 +488,10 @@ fn collect_constant_types(
 ) {
     collect_type_order(module, module.constant(id).ty, seen, ordered);
     match &module.constant(id).kind {
-        ConstKind::Expr(ConstExpr::Gep {
-            source_ty,
-            ptr,
-            indices,
-            ..
-        }) => {
-            collect_type_order(module, *source_ty, seen, ordered);
-            collect_operand_types(module, *ptr, seen, ordered);
-            for index in indices {
+        ConstKind::Expr(ConstExpr::Gep(gep)) => {
+            collect_type_order(module, gep.source_ty, seen, ordered);
+            collect_operand_types(module, gep.ptr, seen, ordered);
+            for index in &gep.indices {
                 collect_operand_types(module, index.value, seen, ordered);
             }
         }
@@ -2083,15 +2078,16 @@ fn write_constant_cached(
             }
             out.push(')');
         }
-        ConstKind::InlineAsm {
-            asm,
-            constraints,
-            sideeffect,
-            alignstack,
-            inteldialect,
-            unwind,
-            ..
-        } => {
+        ConstKind::InlineAsm(data) => {
+            let InlineAsmData {
+                asm,
+                constraints,
+                sideeffect,
+                alignstack,
+                inteldialect,
+                unwind,
+                ..
+            } = &**data;
             out.push_str("asm");
             if *sideeffect {
                 out.push_str(" sideeffect");
@@ -2172,13 +2168,14 @@ fn write_const_expr(
     block_slot_cache: &mut FastHashMap<FuncId, Vec<Option<usize>>>,
 ) {
     match expr {
-        ConstExpr::Gep {
-            flags,
-            inrange,
-            source_ty,
-            ptr,
-            indices,
-        } => {
+        ConstExpr::Gep(gep) => {
+            let GepExpr {
+                flags,
+                inrange,
+                source_ty,
+                ptr,
+                indices,
+            } = &**gep;
             out.push_str("getelementptr ");
             write_gep_flags(*flags, out);
             if let Some((lower, upper)) = inrange {

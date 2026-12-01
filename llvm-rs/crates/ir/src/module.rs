@@ -1041,13 +1041,13 @@ impl Module {
                 ConstKind::Expr(expr) => {
                     let mut expr = expr.clone();
                     let changed = match &mut expr {
-                        ConstExpr::Gep { ptr, indices, .. } => {
+                        ConstExpr::Gep(gep) => {
                             let mut changed = rewrite_forward_operand(
-                                ptr,
+                                &mut gep.ptr,
                                 &function_to_global,
                                 &global_to_function,
                             );
-                            for index in indices {
+                            for index in &mut gep.indices {
                                 changed |= rewrite_forward_operand(
                                     &mut index.value,
                                     &function_to_global,

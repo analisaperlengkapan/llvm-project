@@ -523,13 +523,13 @@ measured 11 timed runs after 3 warmups at 1000 functions and 7 after 2 at 5000:
 
 | Functions | Tool | C++ | Rust (`dist`) | Speedup | C++ RSS | Rust RSS |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| 1000 | `llvm-as` | 67.8 ms | 23.3 ms | 2.91x | 61.6 MiB | 15.5 MiB |
-| 1000 | `llvm-dis` | 70.5 ms | 20.3 ms | 3.47x | 61.3 MiB | 15.5 MiB |
-| 5000 | `llvm-as` | 299.2 ms | 108.5 ms | 2.76x | 108.1 MiB | 32.1 MiB |
-| 5000 | `llvm-dis` | 319.1 ms | 96.8 ms | 3.30x | 111.9 MiB | 44.7 MiB |
+| 1000 | `llvm-as` | 68.4 ms | 23.4 ms | 2.92x | 61.7 MiB | 15.2 MiB |
+| 1000 | `llvm-dis` | 71.4 ms | 20.5 ms | 3.48x | 61.2 MiB | 15.2 MiB |
+| 5000 | `llvm-as` | 315.6 ms | 112.3 ms | 2.81x | 108.2 MiB | 31.8 MiB |
+| 5000 | `llvm-dis` | 326.3 ms | 99.0 ms | 3.30x | 111.8 MiB | 42.0 MiB |
 
 The 5000-function disassembler keeps more IR live at once, so its RSS advantage
-narrows from about 4.0x to 2.5x, but throughput remains about 2.8-3.5x higher.
+narrows from about 4.0x to 2.7x, but throughput remains about 2.8-3.5x higher.
 Fat LTO with one codegen unit (`--profile dist`) is 3-8% faster than the daily
 `release` profile on assembly and neutral on disassembly; the ratio table uses
 that profile so the comparison is not inflated by the daily build settings.
@@ -543,8 +543,11 @@ in-process bitcode read time, 2.0% lower in-process disassembly, and
 1.5%/2.4% lower end-to-end `llvm-dis-rust` time at 1000/5000 functions for the
 read-path change alone. Adding the function shrink lowered end-to-end
 `llvm-dis-rust` by another 7.4%/10.8% and peak RSS from 57.2 to 44.7 MiB at
-5000 functions. The differential suite still reports byte-identical output for
-every corpus (68 pass, 0 fail).
+5000 functions. Boxing the `getelementptr` and inline-assembly constant payloads
+then reduced a `Constant` from 112 to 64 bytes: a randomized A/B measured 1.3%
+faster end-to-end disassembly and peak RSS of 42.0 MiB at 5000 functions. The
+differential suite still reports byte-identical output for every corpus
+(68 pass, 0 fail).
 
 
 ### Writer layout and abbreviations

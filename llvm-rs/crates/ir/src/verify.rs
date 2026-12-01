@@ -39,12 +39,12 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
             ConstKind::BlockAddress { function, block } => {
                 verify_block_address(module, constant.ty, *function, *block, &mut errors);
             }
-            ConstKind::InlineAsm { fn_ty, .. } => {
+            ConstKind::InlineAsm(data) => {
                 if !matches!(module.types.get(constant.ty), Type::Pointer(_)) {
                     errors.push(Error::verify("inline asm type is not a pointer"));
                 }
-                if !module.types.is_valid(*fn_ty)
-                    || !matches!(module.types.get(*fn_ty), Type::Function { .. })
+                if !module.types.is_valid(data.fn_ty)
+                    || !matches!(module.types.get(data.fn_ty), Type::Function { .. })
                 {
                     errors.push(Error::verify("inline asm type is not a function type"));
                 }
@@ -1373,12 +1373,10 @@ fn verify_const_expr(
         ConstExpr::InsertElement { .. }
         | ConstExpr::ShuffleVector { .. }
         | ConstExpr::Ptrauth { .. } => {}
-        ConstExpr::Gep {
-            source_ty,
-            ptr,
-            indices,
-            ..
-        } => {
+        ConstExpr::Gep(gep) => {
+            let source_ty = gep.source_ty;
+            let ptr = gep.ptr;
+            let indices = &gep.indices;
             if !module.types.is_valid(result_ty) {
                 errors.push(Error::verify(
                     "getelementptr constant expression has an invalid result type",
@@ -1394,7 +1392,7 @@ fn verify_const_expr(
                     "getelementptr constant expression does not produce a pointer",
                 ));
             }
-            if !module.types.is_valid(*source_ty) {
+            if !module.types.is_valid(source_ty) {
                 errors.push(Error::verify(
                     "getelementptr constant expression has an invalid source type",
                 ));
@@ -1414,7 +1412,7 @@ fn verify_const_expr(
                     "getelementptr constant expression base is not a pointer",
                 ));
             }
-            check_const_operand(module, *ptr, errors, "getelementptr constant base");
+            check_const_operand(module, ptr, errors, "getelementptr constant base");
             for index in indices {
                 if !module.types.is_valid(index.ty) {
                     errors.push(Error::verify(
@@ -1655,7 +1653,7 @@ fn aliasee_is_definition(module: &Module, id: crate::constant::ConstId, depth: u
             OperandKind::Const(id) => aliasee_is_definition(module, id, depth + 1),
             _ => false,
         },
-        ConstKind::Expr(ConstExpr::Gep { ptr, .. }) => match ptr.kind {
+        ConstKind::Expr(ConstExpr::Gep(gep)) => match gep.ptr.kind {
             OperandKind::Const(id) => aliasee_is_definition(module, id, depth + 1),
             _ => false,
         },

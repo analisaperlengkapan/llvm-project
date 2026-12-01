@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use llvm_rust_support::{Error, FastHashMap, FastHashSet, Result, Span, Symbol};
 
-use crate::constant::{ConstExpr, ConstId, ConstKind, Constant};
+use crate::constant::{ConstExpr, ConstId, ConstKind, Constant, GepExpr, InlineAsmData};
 use crate::function::{BlockId, Function, LocalId, empty_attributes, into_attributes};
 use crate::inst::{
     AtomicOrdering, AtomicRmwOp, Attribute, BinOp, CallData, CastOp, CmpXchgData, FastMath,
@@ -3260,13 +3260,13 @@ impl<'a> Parser<'a> {
         };
         Ok(self.module.add_constant(Constant::new(
             result_ty,
-            ConstKind::Expr(ConstExpr::Gep {
+            ConstKind::Expr(ConstExpr::Gep(Box::new(GepExpr {
                 flags,
                 inrange,
                 source_ty,
                 ptr,
                 indices,
-            }),
+            }))),
         )))
     }
 
@@ -3741,7 +3741,7 @@ impl<'a> Parser<'a> {
         let ty = self.module.types.pointer();
         Ok(self.module.add_constant(Constant::new(
             ty,
-            ConstKind::InlineAsm {
+            ConstKind::InlineAsm(Box::new(InlineAsmData {
                 fn_ty,
                 asm,
                 constraints,
@@ -3749,7 +3749,7 @@ impl<'a> Parser<'a> {
                 alignstack,
                 inteldialect,
                 unwind,
-            },
+            })),
         )))
     }
 
@@ -4995,11 +4995,8 @@ impl<'a> Parser<'a> {
             self.module.types.function(ret_ty, params, false)
         };
         if let OperandKind::Const(id) = callee.kind {
-            if let ConstKind::InlineAsm {
-                fn_ty: asm_fn_ty, ..
-            } = &mut self.module.constants[id].kind
-            {
-                *asm_fn_ty = fn_ty;
+            if let ConstKind::InlineAsm(data) = &mut self.module.constants[id].kind {
+                data.fn_ty = fn_ty;
             }
         }
         if let OperandKind::Function(id) = callee.kind {

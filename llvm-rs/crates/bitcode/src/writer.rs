@@ -2,9 +2,9 @@
 
 use llvm_rust_ir::{
     Attribute, BinOp, BlockId, CallData, CastOp, CmpXchgData, ConstExpr, ConstId, ConstKind,
-    FastMath, FcmpPred, FuncId, Function, GlobalId, GlobalKind, IcmpPred, InsertValueData, InstId,
-    InstKind, IntFlags, Linkage, Metadata, MetadataId, MetadataOperand, Module, Operand,
-    OperandKind, TailKind, Type, TypeId, Visibility,
+    FastMath, FcmpPred, FuncId, Function, GepExpr, GlobalId, GlobalKind, IcmpPred, InlineAsmData,
+    InsertValueData, InstId, InstKind, IntFlags, Linkage, Metadata, MetadataId, MetadataOperand,
+    Module, Operand, OperandKind, TailKind, Type, TypeId, Visibility,
 };
 use llvm_rust_support::{Error, FastHashMap, FastHashSet, Result, Symbol};
 use std::rc::Rc;
@@ -1486,13 +1486,14 @@ impl<'a> Writer<'a> {
                     ));
                 }
                 ConstKind::Expr(expr) => match expr {
-                    ConstExpr::Gep {
-                        flags,
-                        inrange,
-                        source_ty,
-                        ptr,
-                        indices,
-                    } => {
+                    ConstExpr::Gep(gep) => {
+                        let GepExpr {
+                            flags,
+                            inrange,
+                            source_ty,
+                            ptr,
+                            indices,
+                        } = *gep;
                         let mut operands = vec![self.type_index(source_ty)? as u64];
                         if let Some((lower, upper)) = inrange {
                             operands.push(u64::from(flags));
@@ -1598,15 +1599,16 @@ impl<'a> Writer<'a> {
                     ];
                     self.stream.emit_record(CST_BLOCKADDRESS, &operands);
                 }
-                ConstKind::InlineAsm {
-                    fn_ty,
-                    asm,
-                    constraints,
-                    sideeffect,
-                    alignstack,
-                    inteldialect,
-                    unwind,
-                } => {
+                ConstKind::InlineAsm(data) => {
+                    let InlineAsmData {
+                        fn_ty,
+                        asm,
+                        constraints,
+                        sideeffect,
+                        alignstack,
+                        inteldialect,
+                        unwind,
+                    } = *data;
                     let flags = sideeffect as u64
                         | (alignstack as u64) << 1
                         | (inteldialect as u64) << 2

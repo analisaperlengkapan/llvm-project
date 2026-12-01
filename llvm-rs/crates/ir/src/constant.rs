@@ -46,28 +46,36 @@ pub enum ConstKind {
         block: Symbol,
     },
     /// `asm [sideeffect] [alignstack] [inteldialect] [unwind] "...", "..."`.
-    InlineAsm {
-        fn_ty: TypeId,
-        asm: Vec<u8>,
-        constraints: Vec<u8>,
-        sideeffect: bool,
-        alignstack: bool,
-        inteldialect: bool,
-        unwind: bool,
-    },
+    InlineAsm(Box<InlineAsmData>),
+}
+
+/// Boxed payload for a constant `getelementptr` expression.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GepExpr {
+    pub flags: u32,
+    pub inrange: Option<(i128, i128)>,
+    pub source_ty: TypeId,
+    pub ptr: Operand,
+    pub indices: Vec<GepIndex>,
+}
+
+/// Boxed payload for an inline assembly constant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InlineAsmData {
+    pub fn_ty: TypeId,
+    pub asm: Vec<u8>,
+    pub constraints: Vec<u8>,
+    pub sideeffect: bool,
+    pub alignstack: bool,
+    pub inteldialect: bool,
+    pub unwind: bool,
 }
 
 /// A constant expression.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConstExpr {
     /// `getelementptr` over constant operands.
-    Gep {
-        flags: u32,
-        inrange: Option<(i128, i128)>,
-        source_ty: TypeId,
-        ptr: Operand,
-        indices: Vec<GepIndex>,
-    },
+    Gep(Box<GepExpr>),
     /// A cast between constant operands.
     Cast {
         op: CastOp,

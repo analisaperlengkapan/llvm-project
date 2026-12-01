@@ -17,7 +17,7 @@ pub mod ty;
 pub mod value;
 pub mod verify;
 
-pub use constant::{ConstExpr, ConstId, ConstKind, Constant};
+pub use constant::{ConstExpr, ConstId, ConstKind, Constant, GepExpr, InlineAsmData};
 pub use function::{Block, BlockId, FuncId, Function, Local, LocalId, Param};
 pub use function::{calling_conv_name, parse_calling_conv};
 pub use inst::{

@@ -8,10 +8,10 @@ use llvm_rust_ir::ty::INVALID_TYPE;
 use llvm_rust_ir::{
     AtomicOrdering, AtomicRmwOp, Attribute, BinOp, BlockId, CallData, CastOp, CmpXchgData,
     ComdatSelection, ConstExpr, ConstId, ConstKind, Constant, FastMath, FcmpPred, FuncId, Function,
-    GepIndex, Global, GlobalId, GlobalKind, IcmpPred, InsertValueData, InstId, InstKind, IntFlags,
-    LandingPadClause, Linkage, Metadata, MetadataId, MetadataOperand, Module, Operand,
-    OperandBundle, OperandKind, SyncScope, TailKind, ThreadLocal, Type, TypeId, Visibility,
-    decode_name_bytes,
+    GepExpr, GepIndex, Global, GlobalId, GlobalKind, IcmpPred, InlineAsmData, InsertValueData,
+    InstId, InstKind, IntFlags, LandingPadClause, Linkage, Metadata, MetadataId, MetadataOperand,
+    Module, Operand, OperandBundle, OperandKind, SyncScope, TailKind, ThreadLocal, Type, TypeId,
+    Visibility, decode_name_bytes,
 };
 use llvm_rust_support::{Error, FastHashMap, Result, Symbol};
 
@@ -1237,7 +1237,7 @@ impl Reader {
                 if constraints_end > record.operands.len() {
                     return Err(Error::bitcode("truncated inline asm constraints"));
                 }
-                ConstKind::InlineAsm {
+                ConstKind::InlineAsm(Box::new(InlineAsmData {
                     fn_ty,
                     asm: record.operands[asm_start..asm_end]
                         .iter()
@@ -1251,7 +1251,7 @@ impl Reader {
                     alignstack: flags & 2 != 0,
                     inteldialect: flags & 4 != 0,
                     unwind: flags & 8 != 0,
-                }
+                }))
             }
             CST_BLOCKADDRESS => {
                 if record.operands.len() < 3 {
@@ -1452,13 +1452,13 @@ impl Reader {
                 let ptr = operands
                     .next()
                     .ok_or_else(|| Error::bitcode("getelementptr constant has no pointer"))?;
-                ConstKind::Expr(ConstExpr::Gep {
+                ConstKind::Expr(ConstExpr::Gep(Box::new(GepExpr {
                     flags: flags as u32,
                     inrange,
                     source_ty,
                     ptr: ptr.value,
                     indices: operands.collect(),
-                })
+                })))
             }
             CST_CE_GEP => {
                 if record.operands.len() < 4 || !record.operands.len().is_multiple_of(2) {
@@ -1504,13 +1504,13 @@ impl Reader {
                 let ptr = operands
                     .next()
                     .ok_or_else(|| Error::bitcode("getelementptr constant has no pointer"))?;
-                ConstKind::Expr(ConstExpr::Gep {
+                ConstKind::Expr(ConstExpr::Gep(Box::new(GepExpr {
                     flags: flags as u32,
                     inrange: None,
                     source_ty,
                     ptr: ptr.value,
                     indices: operands.collect(),
-                })
+                })))
             }
             CST_STRING | CST_CSTRING => {
                 let mut bytes: Vec<u8> = record.operands.iter().map(|b| *b as u8).collect();
@@ -3572,9 +3572,9 @@ fn constant_refs(kind: &ConstKind) -> Vec<ConstId> {
     match kind {
         ConstKind::Aggregate(elements) => out.extend(elements.iter().copied()),
         ConstKind::Expr(expr) => match expr {
-            ConstExpr::Gep { ptr, indices, .. } => {
-                push_operand(ptr, &mut out);
-                for index in indices {
+            ConstExpr::Gep(gep) => {
+                push_operand(&gep.ptr, &mut out);
+                for index in &gep.indices {
                     push_operand(&index.value, &mut out);
                 }
             }
