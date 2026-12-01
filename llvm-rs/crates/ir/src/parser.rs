@@ -56,6 +56,14 @@ pub fn parse_module_with_options(
 ) -> core::result::Result<Module, ParseError> {
     let mut parser = Parser::new(Lexer::new(source));
     parser.module.llvm19_compat = options.llvm19_compat;
+    parser
+        .module
+        .functions
+        .reserve((source.len() / 512).clamp(4, 1 << 20));
+    parser
+        .module
+        .constants
+        .reserve((source.len() / 128).clamp(16, 1 << 22));
     parser.ensure(2);
     parser.parse_top_level()?;
     if let Some(error) = parser.lex_error {
@@ -986,6 +994,7 @@ struct Parser<'a> {
     local_names: FastHashMap<Cow<'a, str>, LocalId>,
     slot_locals: Vec<Option<LocalId>>,
     large_slot_locals: FastHashMap<Cow<'a, str>, LocalId>,
+    slot_symbols: Vec<Option<Symbol>>,
     next_value: u32,
     next_unnamed: u64,
     unnamed_symbols: FastHashMap<u32, Symbol>,
@@ -1005,13 +1014,14 @@ impl<'a> Parser<'a> {
     fn new(lexer: Lexer<'a>) -> Self {
         Self {
             lexer,
-            tokens: VecDeque::with_capacity(2),
+            tokens: VecDeque::with_capacity(8),
             lex_error: None,
             finished: false,
             module: Module::new(),
             local_names: FastHashMap::with_capacity_and_hasher(64, Default::default()),
             slot_locals: Vec::new(),
             large_slot_locals: FastHashMap::default(),
+            slot_symbols: Vec::new(),
             next_value: 0,
             next_unnamed: 0,
             unnamed_symbols: FastHashMap::default(),
@@ -2392,6 +2402,22 @@ impl<'a> Parser<'a> {
         self.local_names.insert(name, local)
     }
 
+    fn slot_symbol(&mut self, slot: u32, name: &str) -> Symbol {
+        let index = slot as usize;
+        if index >= SLOT_LOCAL_LIMIT {
+            return self.module.intern(name);
+        }
+        if self.slot_symbols.len() <= index {
+            self.slot_symbols.resize(index + 1, None);
+        }
+        if let Some(symbol) = self.slot_symbols[index] {
+            return symbol;
+        }
+        let symbol = self.module.intern(name);
+        self.slot_symbols[index] = Some(symbol);
+        symbol
+    }
+
     fn local_symbol(
         &mut self,
         name: Option<(Cow<'a, str>, bool)>,
@@ -2400,6 +2426,8 @@ impl<'a> Parser<'a> {
             Some((name, numeric)) => {
                 if let Ok(value) = name.parse::<u32>() {
                     self.next_value = self.next_value.max(value.saturating_add(1));
+                    let symbol = self.slot_symbol(value, &name);
+                    return Ok((symbol, name, numeric));
                 }
                 let symbol = self.module.intern(&name);
                 Ok((symbol, name, numeric))
@@ -2408,7 +2436,7 @@ impl<'a> Parser<'a> {
                 let value = self.next_value;
                 self.next_value += 1;
                 let name = Cow::Owned(value.to_string());
-                let symbol = self.module.intern(&name);
+                let symbol = self.slot_symbol(value, &name);
                 Ok((symbol, name, true))
             }
         }
@@ -2726,11 +2754,7 @@ impl<'a> Parser<'a> {
                     self.expect_ident_is("x")?;
                     let elem = self.parse_type()?;
                     self.expect_punct('>')?;
-                    self.module.types.intern(Type::Vector {
-                        elem,
-                        len,
-                        scalable,
-                    })
+                    self.module.types.vector(elem, len, scalable)
                 }
             }
             TokenKind::Punct('{') => {
@@ -4863,10 +4887,12 @@ impl<'a> Parser<'a> {
         Ok(Some(align))
     }
 
+    #[inline]
     fn peek(&self) -> &Token<'a> {
         self.tokens.front().expect("parser always keeps a token")
     }
 
+    #[inline]
     fn peek_kind(&self) -> &TokenKind<'a> {
         &self.peek().kind
     }
@@ -4884,6 +4910,7 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[inline]
     fn advance(&mut self) {
         if self.tokens.len() > 1 {
             self.tokens.pop_front();

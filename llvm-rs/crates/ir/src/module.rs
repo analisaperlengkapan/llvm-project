@@ -270,6 +270,7 @@ pub struct Module {
     pub comdats: Vec<Comdat>,
     pub interner: Interner,
     constant_keys: FastHashMap<ConstantKey, ConstId>,
+    last_constant: Option<(ConstantKey, ConstId)>,
     small_int32: Vec<Option<ConstId>>,
     pub named_types: Vec<TypeId>,
     type_aliases: FastHashMap<Symbol, TypeId>,
@@ -318,6 +319,7 @@ impl Module {
     }
 
     /// Interns a name.
+    #[inline]
     pub fn intern(&mut self, name: &str) -> Symbol {
         self.interner.intern(name)
     }
@@ -857,6 +859,7 @@ impl Module {
     }
 
     /// Resolves a name.
+    #[inline]
     pub fn name(&self, symbol: Symbol) -> &str {
         self.interner.resolve(symbol)
     }
@@ -1436,15 +1439,23 @@ impl Module {
     }
 
     /// Adds a constant to the module pool, reusing an identical scalar.
+    #[inline]
     pub fn add_constant(&mut self, constant: Constant) -> ConstId {
         let Some(key) = ConstantKey::new(&constant) else {
             return self.constants.alloc(constant);
         };
+        if let Some((cached, id)) = self.last_constant
+            && cached == key
+        {
+            return id;
+        }
         if let Some(&id) = self.constant_keys.get(&key) {
+            self.last_constant = Some((key, id));
             return id;
         }
         let id = self.constants.alloc(constant);
         self.constant_keys.insert(key, id);
+        self.last_constant = Some((key, id));
         id
     }
 
@@ -1458,6 +1469,7 @@ impl Module {
     }
 
     /// Creates an integer constant.
+    #[inline]
     pub fn const_int(&mut self, ty: TypeId, value: u128) -> ConstId {
         if value <= 255 && matches!(self.types.get(ty), Type::Int(32)) {
             if self.small_int32.is_empty() {
@@ -2315,6 +2327,12 @@ impl Module {
 
     /// Returns true when a type has a complete by-value layout.
     pub fn is_sized_type(&self, ty: TypeId) -> bool {
+        if matches!(
+            self.types.get(ty),
+            Type::Int(_) | Type::Float(_) | Type::Pointer(_) | Type::X86Mmx
+        ) {
+            return true;
+        }
         self.is_sized_type_inner(ty, &mut FastHashSet::default(), &mut FastHashMap::default())
     }
 
@@ -2419,7 +2437,9 @@ impl Module {
     fn integer_alignment(&self, bits: u32, preferred: bool) -> u64 {
         const DEFAULTS: [(u32, u64, u64); 5] =
             [(1, 1, 1), (8, 1, 1), (16, 2, 2), (32, 4, 4), (64, 4, 8)];
-        if let Some((abi, pref)) = self.layout_spec(&format!("i{bits}")) {
+        if self.data_layout.is_some()
+            && let Some((abi, pref)) = self.layout_spec(&format!("i{bits}"))
+        {
             return if preferred { pref.unwrap_or(abi) } else { abi };
         }
         let mut best: Option<(u32, u64, u64)> = None;
@@ -2473,13 +2493,17 @@ impl Module {
         Some(match self.types.get(ty) {
             Type::Int(bits) => self.integer_alignment(*bits, preferred),
             Type::Float(kind) => {
+                let fallback = || {
+                    let bytes = u64::from(kind.bits()).div_ceil(8);
+                    bytes.next_power_of_two().max(1)
+                };
+                if self.data_layout.is_none() {
+                    return Some(fallback());
+                }
                 let key = format!("f{}", kind.bits());
                 self.layout_spec(&key)
                     .map(|(abi, pref)| if preferred { pref.unwrap_or(abi) } else { abi })
-                    .unwrap_or_else(|| {
-                        let bytes = u64::from(kind.bits()).div_ceil(8);
-                        bytes.next_power_of_two().max(1)
-                    })
+                    .unwrap_or_else(fallback)
             }
             Type::Pointer(addrspace) => self.pointer_alignment(*addrspace, preferred),
             Type::Vector { elem, .. } => {

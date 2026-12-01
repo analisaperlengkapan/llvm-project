@@ -218,13 +218,13 @@ pub fn read_bitcode_with_options(bytes: &[u8], options: ReadOptions) -> Result<M
         sections: Vec::new(),
         gc_names: Vec::new(),
         types: Vec::new(),
-        values: Vec::new(),
+        values: Vec::with_capacity((bytes.len() / 64).clamp(16, 1 << 22)),
         pending_globals: Vec::new(),
         pending_block_addresses: Vec::new(),
         pending_personalities: Vec::new(),
         pending_prefixes: Vec::new(),
         pending_prologues: Vec::new(),
-        defined_functions: Vec::new(),
+        defined_functions: Vec::with_capacity((bytes.len() / 512).clamp(4, 1 << 20)),
         next_body: 0,
         attr_groups: FastHashMap::default(),
         attr_lists: Vec::new(),
@@ -235,6 +235,8 @@ pub fn read_bitcode_with_options(bytes: &[u8], options: ReadOptions) -> Result<M
         metadata_ids: Vec::new(),
         next_metadata_id: 0,
         next_unnamed: 0,
+        slot_symbols: Vec::new(),
+        block_slot_symbols: Vec::new(),
         llvm19_compat: options.llvm19_compat,
     };
     reader.module.llvm19_compat = options.llvm19_compat;
@@ -277,6 +279,8 @@ struct Reader {
     metadata_ids: Vec<Option<MetadataId>>,
     next_metadata_id: u64,
     next_unnamed: u32,
+    slot_symbols: Vec<Option<Symbol>>,
+    block_slot_symbols: Vec<Option<Symbol>>,
     llvm19_compat: bool,
 }
 
@@ -1727,13 +1731,15 @@ impl Reader {
                     .ok_or_else(|| Error::bitcode("too many function values"))?;
             }
         }
+        let mut locals = Vec::with_capacity((value_limit - base) as usize);
+        locals.extend((0..param_count).map(LocalRef::Local));
         let mut state = FuncState {
             id,
             base,
             next_value: base + param_count,
             value_limit,
-            locals: (0..param_count).map(LocalRef::Local).collect(),
-            blocks: Vec::new(),
+            locals,
+            blocks: Vec::with_capacity(4),
             current_block: 0,
             deferred_phis: Vec::new(),
             pending_bundles: Vec::new(),
@@ -1807,6 +1813,29 @@ impl Reader {
         }
     }
 
+    fn slot_symbol(&mut self, slot: u32, block: bool) -> Symbol {
+        let cache = if block {
+            &mut self.block_slot_symbols
+        } else {
+            &mut self.slot_symbols
+        };
+        let index = slot as usize;
+        if cache.len() <= index {
+            cache.resize(index + 1, None);
+        }
+        if let Some(symbol) = cache[index] {
+            return symbol;
+        }
+        let name = if block {
+            format!("\u{1}{slot}")
+        } else {
+            slot.to_string()
+        };
+        let symbol = self.module.intern(&name);
+        cache[index] = Some(symbol);
+        symbol
+    }
+
     fn assign_unnamed_slots(&mut self, id: FuncId) -> Result<()> {
         let function = &self.module.functions[id];
         if function.params.iter().all(|param| param.name.is_some())
@@ -1821,7 +1850,7 @@ impl Reader {
         let param_count = self.module.functions[id].params.len();
         for index in 0..param_count {
             if self.module.functions[id].params[index].name.is_none() {
-                let symbol = self.module.intern(&slot.to_string());
+                let symbol = self.slot_symbol(slot, false);
                 let function = &mut self.module.functions[id];
                 function.params[index].name = Some(symbol);
                 function.locals[index].name = Some(symbol);
@@ -1830,19 +1859,14 @@ impl Reader {
                     .ok_or_else(|| Error::bitcode("too many unnamed values"))?;
             }
         }
-        let mut order = Vec::new();
-        for (block_id, block) in self.module.functions[id].blocks_in_order() {
-            let mut insts = Vec::new();
-            for inst_id in &block.insts {
-                if let Some(local) = self.module.functions[id].insts.get(*inst_id).result {
-                    insts.push(local);
-                }
-            }
-            order.push((block_id, block.name, insts));
-        }
-        for (block_id, block_name, insts) in order {
+        let blocks: Vec<BlockId> = self.module.functions[id]
+            .blocks_in_order()
+            .map(|(block_id, _)| block_id)
+            .collect();
+        for block_id in blocks {
+            let block_name = self.module.functions[id].blocks[block_id].name;
             if block_name.is_none() {
-                let symbol = self.module.intern(&format!("\u{1}{slot}"));
+                let symbol = self.slot_symbol(slot, true);
                 let function = &mut self.module.functions[id];
                 function.set_block_name(block_id, symbol);
                 function.blocks[block_id].name_is_slot = true;
@@ -1850,12 +1874,17 @@ impl Reader {
                     .checked_add(1)
                     .ok_or_else(|| Error::bitcode("too many unnamed values"))?;
             }
-            for local in insts {
+            let inst_count = self.module.functions[id].blocks[block_id].insts.len();
+            for index in 0..inst_count {
+                let inst_id = self.module.functions[id].blocks[block_id].insts[index];
+                let Some(local) = self.module.functions[id].insts.get(inst_id).result else {
+                    continue;
+                };
                 if self.module.functions[id].locals[local as usize]
                     .name
                     .is_none()
                 {
-                    let symbol = self.module.intern(&slot.to_string());
+                    let symbol = self.slot_symbol(slot, false);
                     self.module.functions[id].locals[local as usize].name = Some(symbol);
                     slot = slot
                         .checked_add(1)
@@ -1870,6 +1899,22 @@ impl Reader {
         self.next_body
     }
 
+    fn intern_value_name(&mut self, bytes: &[u64]) -> Result<Symbol> {
+        const STACK_NAME: usize = 64;
+        if bytes.len() <= STACK_NAME {
+            let mut buf = [0u8; STACK_NAME];
+            for (out, value) in buf.iter_mut().zip(bytes) {
+                *out = *value as u8;
+            }
+            let name = core::str::from_utf8(&buf[..bytes.len()])
+                .map_err(|_| Error::bitcode("value name is not valid UTF-8"))?;
+            return Ok(self.module.intern(name));
+        }
+        let name =
+            bytes_to_utf8(bytes).ok_or_else(|| Error::bitcode("value name is not valid UTF-8"))?;
+        Ok(self.module.intern(&name))
+    }
+
     fn read_vst(&mut self, block: &Block, state: &mut FuncState) -> Result<()> {
         for record in block.records() {
             match record.code {
@@ -1878,9 +1923,7 @@ impl Reader {
                     if value >= state.base {
                         let index = (value - state.base) as usize;
                         if let Some(LocalRef::Local(local)) = state.locals.get(index).copied() {
-                            let name = bytes_to_utf8(&record.operands[1..])
-                                .ok_or_else(|| Error::bitcode("value name is not valid UTF-8"))?;
-                            let symbol = self.module.intern(&name);
+                            let symbol = self.intern_value_name(&record.operands[1..])?;
                             let function = &mut self.module.functions[state.id];
                             function.locals[local as usize].name = Some(symbol);
                             if (local as usize) < function.params.len() {
@@ -1892,9 +1935,7 @@ impl Reader {
                 VST_BBENTRY => {
                     let index = record.operands.first().copied().unwrap_or(0) as usize;
                     if let Some(block) = state.blocks.get(index).copied() {
-                        let name = bytes_to_utf8(&record.operands[1..])
-                            .ok_or_else(|| Error::bitcode("block name is not valid UTF-8"))?;
-                        let symbol = self.module.intern(&name);
+                        let symbol = self.intern_value_name(&record.operands[1..])?;
                         let function = &mut self.module.functions[state.id];
                         function.set_block_name(block, symbol);
                         function.blocks[block].name_is_slot = false;
@@ -3627,6 +3668,8 @@ mod tests {
             metadata_ids: Vec::new(),
             next_metadata_id: 0,
             next_unnamed: 0,
+            slot_symbols: Vec::new(),
+            block_slot_symbols: Vec::new(),
             llvm19_compat: false,
         }
     }

@@ -468,18 +468,33 @@ impl<'a> BitReader<'a> {
         if bits == 0 {
             return Ok(0);
         }
-        if self.bit + bits as usize > self.bytes.len() * 8 {
+        let end = self.bit + bits as usize;
+        if end > self.bytes.len() * 8 {
             return Err(Error::bitcode("unexpected end of bitstream"));
         }
         let byte = self.bit / 8;
         let offset = (self.bit % 8) as u32;
+        let mask = if bits == 64 {
+            u64::MAX
+        } else {
+            (1u64 << bits) - 1
+        };
+        if offset + bits <= 64 && byte + 8 <= self.bytes.len() {
+            let word = u64::from_le_bytes(
+                self.bytes[byte..byte + 8]
+                    .try_into()
+                    .expect("eight-byte window"),
+            );
+            self.bit = end;
+            return Ok((word >> offset) & mask);
+        }
         let needed = ((offset + bits) as usize).div_ceil(8);
         let mut word = 0u64;
         for index in 0..needed {
             word |= (self.bytes[byte + index] as u64) << (index * 8);
         }
-        self.bit += bits as usize;
-        Ok((word >> offset) & ((1u64 << bits) - 1))
+        self.bit = end;
+        Ok((word >> offset) & mask)
     }
 
     fn read_aligned_bytes(&mut self, len: usize) -> Result<&'a [u8]> {
@@ -1251,6 +1266,20 @@ mod tests {
         let bit = reader.bit;
         assert_eq!(reader.read_bits(0).expect("zero width"), 0);
         assert_eq!(reader.bit, bit);
+    }
+
+    #[test]
+    fn unaligned_wide_fields_roundtrip() {
+        let mut writer = BitWriter::new();
+        writer.write_bits(0b101, 3);
+        writer.write_bits(u64::from(u32::MAX - 1), 32);
+        let bytes = writer.finish();
+        let mut reader = BitReader::new(&bytes).expect("bitcode header");
+        assert_eq!(reader.read_bits(3).expect("prefix"), 0b101);
+        assert_eq!(
+            reader.read_bits(32).expect("wide value"),
+            u64::from(u32::MAX - 1)
+        );
     }
 
     #[test]

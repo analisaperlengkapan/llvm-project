@@ -3,8 +3,6 @@
 use core::fmt;
 use std::rc::Rc;
 
-use crate::fast_hash::FastHashMap;
-
 /// A handle to an interned string.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Symbol(u32);
@@ -16,11 +14,28 @@ impl Symbol {
     }
 }
 
-/// Interner that keeps one allocation per distinct name.
+/// Interner that keeps names in one byte arena.
+///
+/// The open-addressed table stores symbol indices rather than owned keys, so
+/// interning a name allocates only when the arena grows.
 #[derive(Default)]
 pub struct Interner {
-    names: Vec<Rc<str>>,
-    map: FastHashMap<Rc<str>, Symbol>,
+    storage: String,
+    names: Vec<(usize, usize)>,
+    buckets: Vec<u32>,
+}
+
+const HASH_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const HASH_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+#[inline]
+fn hash_name(name: &str) -> u64 {
+    let mut hash = HASH_OFFSET;
+    for &byte in name.as_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(HASH_PRIME);
+    }
+    hash
 }
 
 impl Interner {
@@ -30,25 +45,31 @@ impl Interner {
     }
 
     /// Interns `name` and returns its handle.
+    #[inline]
     pub fn intern(&mut self, name: &str) -> Symbol {
-        if let Some(&symbol) = self.map.get(name) {
+        self.ensure_capacity();
+        let hash = hash_name(name);
+        if let Some(symbol) = self.find(name, hash) {
             return symbol;
         }
-        let stored: Rc<str> = Rc::from(name);
+        let offset = self.storage.len();
+        self.storage.push_str(name);
         let symbol = Symbol(u32::try_from(self.names.len()).expect("too many interned symbols"));
-        self.names.push(Rc::clone(&stored));
-        self.map.insert(stored, symbol);
+        self.names.push((offset, name.len()));
+        self.insert(symbol, hash);
         symbol
     }
 
     /// Resolves a handle back to its string.
+    #[inline]
     pub fn resolve(&self, symbol: Symbol) -> &str {
-        &self.names[symbol.0 as usize]
+        let (offset, len) = self.names[symbol.0 as usize];
+        &self.storage[offset..offset + len]
     }
 
-    /// Resolves a handle without copying its shared allocation.
+    /// Resolves a handle into a shared string allocation.
     pub fn resolve_shared(&self, symbol: Symbol) -> Rc<str> {
-        Rc::clone(&self.names[symbol.0 as usize])
+        Rc::from(self.resolve(symbol))
     }
 
     /// Returns the number of distinct strings.
@@ -63,15 +84,65 @@ impl Interner {
 
     /// Removes every string. Existing handles become invalid.
     pub fn clear(&mut self) {
+        self.storage.clear();
         self.names.clear();
-        self.map.clear();
+        self.buckets.clear();
+    }
+
+    fn ensure_capacity(&mut self) {
+        if self.buckets.is_empty() {
+            self.buckets.resize(64, 0);
+        } else if (self.names.len() + 1) * 4 >= self.buckets.len() * 3 {
+            self.rehash(self.buckets.len() * 2);
+        }
+    }
+
+    fn rehash(&mut self, capacity: usize) {
+        self.buckets.clear();
+        self.buckets.resize(capacity, 0);
+        for index in 0..self.names.len() {
+            let symbol = Symbol(index as u32);
+            let hash = hash_name(self.resolve(symbol));
+            self.insert(symbol, hash);
+        }
+    }
+
+    #[inline]
+    fn find(&self, name: &str, hash: u64) -> Option<Symbol> {
+        let mask = self.buckets.len() - 1;
+        let mut index = hash as usize & mask;
+        loop {
+            let slot = self.buckets[index];
+            if slot == 0 {
+                return None;
+            }
+            let symbol = Symbol(slot - 1);
+            if self.resolve(symbol) == name {
+                return Some(symbol);
+            }
+            index = (index + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, symbol: Symbol, hash: u64) {
+        let mask = self.buckets.len() - 1;
+        let mut index = hash as usize & mask;
+        while self.buckets[index] != 0 {
+            index = (index + 1) & mask;
+        }
+        self.buckets[index] = symbol.0 + 1;
     }
 }
 
 impl fmt::Debug for Interner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list()
-            .entries(self.names.iter().map(|name| &**name))
+            .entries(
+                self.names
+                    .iter()
+                    .map(|&(offset, len)| &self.storage[offset..offset + len]),
+            )
             .finish()
     }
 }
@@ -99,5 +170,20 @@ mod tests {
         interner.intern("x");
         interner.clear();
         assert!(interner.is_empty());
+    }
+
+    #[test]
+    fn grows_across_rehashes() {
+        let mut interner = Interner::new();
+        for index in 0..1000 {
+            let name = format!("name{index}");
+            assert_eq!(interner.intern(&name), interner.intern(&name));
+        }
+        for index in 0..1000 {
+            assert_eq!(
+                interner.resolve(Symbol(index)).to_string(),
+                format!("name{index}")
+            );
+        }
     }
 }

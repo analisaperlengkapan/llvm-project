@@ -74,6 +74,7 @@ pub struct Function {
     pub entry: Option<BlockId>,
     block_order: Vec<BlockId>,
     block_names: FastHashMap<Symbol, BlockId>,
+    block_inst_capacity: usize,
 }
 
 /// Returns a shared empty attribute list.
@@ -108,6 +109,7 @@ impl Function {
         function.insts = Arena::with_capacity(insts);
         function.block_order = Vec::with_capacity(blocks);
         function.block_names = FastHashMap::with_capacity_and_hasher(blocks, Default::default());
+        function.block_inst_capacity = insts.div_ceil(blocks.max(1)).max(4);
         function
     }
 
@@ -154,7 +156,12 @@ impl Function {
             entry: None,
             block_order: Vec::new(),
             block_names: FastHashMap::default(),
+            block_inst_capacity: 16,
         }
+    }
+
+    fn block_insts(&self) -> Vec<InstId> {
+        Vec::with_capacity(self.block_inst_capacity)
     }
 
     /// Adds a parameter and its local slot.
@@ -231,11 +238,12 @@ impl Function {
     }
 
     /// Adds a basic block with an optional name.
+    #[inline]
     pub fn add_block(&mut self, name: Option<Symbol>) -> BlockId {
         let id = self.blocks.alloc(Block {
             name,
             name_is_slot: false,
-            insts: Vec::new(),
+            insts: self.block_insts(),
         });
         if let Some(name) = name {
             self.block_names.insert(name, id);
@@ -251,6 +259,7 @@ impl Function {
     ///
     /// Forward branches are resolved by this placeholder and filled in when
     /// the label is parsed.
+    #[inline]
     pub fn block_or_insert(&mut self, name: Symbol) -> BlockId {
         if let Some(&id) = self.block_names.get(&name) {
             return id;
@@ -258,7 +267,7 @@ impl Function {
         let id = self.blocks.alloc(Block {
             name: Some(name),
             name_is_slot: false,
-            insts: Vec::new(),
+            insts: self.block_insts(),
         });
         self.block_names.insert(name, id);
         if self.entry.is_none() {
@@ -301,6 +310,7 @@ impl Function {
     }
 
     /// Adds an instruction to a block and returns its handle.
+    #[inline]
     pub fn add_inst(&mut self, block: BlockId, instruction: Instruction) -> InstId {
         let id = self.insts.alloc(instruction);
         self.blocks[block].insts.push(id);

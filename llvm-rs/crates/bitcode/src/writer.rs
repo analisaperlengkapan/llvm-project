@@ -2808,24 +2808,24 @@ fn encode_cast_op(op: CastOp) -> u64 {
     }
 }
 
-const CHAR6: &[u8; 64] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._";
+fn char6_code(byte: u8) -> Option<u32> {
+    Some(match byte {
+        b'a'..=b'z' => u32::from(byte - b'a'),
+        b'A'..=b'Z' => 26 + u32::from(byte - b'A'),
+        b'0'..=b'9' => 52 + u32::from(byte - b'0'),
+        b'.' => 62,
+        b'_' => 63,
+        _ => return None,
+    })
+}
 
 fn write_vst_record(stream: &mut BitWriter, abbrev: u32, code: u32, value: u64, name: &str) {
-    let encoded: Option<Vec<u32>> = name
-        .bytes()
-        .map(|byte| {
-            CHAR6
-                .iter()
-                .position(|candidate| *candidate == byte)
-                .map(|i| i as u32)
-        })
-        .collect();
-    if let Some(encoded) = encoded {
+    if name.bytes().all(|byte| char6_code(byte).is_some()) {
         stream.write_code(abbrev);
         stream.write_vbr(value, 6);
-        stream.write_vbr(encoded.len() as u64, 6);
-        for byte in encoded {
-            stream.write_bits(u64::from(byte), 6);
+        stream.write_vbr(name.len() as u64, 6);
+        for byte in name.bytes() {
+            stream.write_bits(u64::from(char6_code(byte).expect("checked Char6")), 6);
         }
     } else {
         let mut operands = Operands::new();
