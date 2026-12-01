@@ -27,25 +27,52 @@ pub fn print_module(module: &Module) -> String {
         .iter()
         .map(|(_, function)| function.insts.len())
         .sum();
-    let mut out = String::with_capacity(
+    let mut result = String::with_capacity(
         instruction_count.saturating_mul(48)
             + module.globals.len().saturating_mul(64)
             + module.named_types.len().saturating_mul(32)
             + 4096,
     );
+    let mut chunk = String::new();
+    print_module_into(module, &mut chunk, &mut |chunk| {
+        result.push_str(chunk);
+        Ok(())
+    })
+    .expect("writing to String cannot fail");
+    result
+}
+
+/// Prints a module in chunks, flushing after each function.
+///
+/// This keeps the textual output out of a single large allocation, which
+/// matters for large modules where the full string is much larger than one
+/// function body.
+pub fn print_module_chunks(
+    module: &Module,
+    emit: &mut dyn FnMut(&str) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut chunk = String::new();
+    print_module_into(module, &mut chunk, emit)
+}
+
+fn print_module_into(
+    module: &Module,
+    out: &mut String,
+    emit: &mut dyn FnMut(&str) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     if let Some(value) = &module.source_filename {
         out.push_str("source_filename = ");
-        write_quoted_bytes(&mut out, value.as_bytes());
+        write_quoted_bytes(out, value.as_bytes());
         out.push('\n');
     }
     if let Some(value) = &module.data_layout {
         out.push_str("target datalayout = ");
-        write_quoted_bytes(&mut out, value.as_bytes());
+        write_quoted_bytes(out, value.as_bytes());
         out.push('\n');
     }
     if let Some(value) = &module.target_triple {
         out.push_str("target triple = ");
-        write_quoted_bytes(&mut out, value.as_bytes());
+        write_quoted_bytes(out, value.as_bytes());
         out.push('\n');
     }
     if module.source_filename.is_some()
@@ -57,7 +84,7 @@ pub fn print_module(module: &Module) -> String {
     if !module.module_asm.is_empty() {
         for text in &module.module_asm {
             out.push_str("module asm ");
-            write_quoted_bytes(&mut out, text.as_bytes());
+            write_quoted_bytes(out, text.as_bytes());
             out.push('\n');
         }
         out.push('\n');
@@ -105,7 +132,7 @@ pub fn print_module(module: &Module) -> String {
             module,
             *id,
             &module.globals[*id],
-            &mut out,
+            out,
             &mut block_slot_cache,
         );
     }
@@ -119,7 +146,7 @@ pub fn print_module(module: &Module) -> String {
             module,
             *id,
             &module.globals[*id],
-            &mut out,
+            out,
             &mut block_slot_cache,
         );
     }
@@ -131,12 +158,16 @@ pub fn print_module(module: &Module) -> String {
             module,
             *id,
             &module.globals[*id],
-            &mut out,
+            out,
             &mut block_slot_cache,
         );
     }
     if !globals.is_empty() || !aliases.is_empty() || !ifuncs.is_empty() {
         out.push('\n');
+    }
+    if !out.is_empty() {
+        emit(out)?;
+        out.clear();
     }
 
     let mut group_map = FastHashMap::default();
@@ -181,8 +212,12 @@ pub fn print_module(module: &Module) -> String {
             &group_map,
             inline_groups.get(&id).copied(),
             &metadata_ids,
-            &mut out,
+            out,
         );
+        if !out.is_empty() {
+            emit(out)?;
+            out.clear();
+        }
     }
 
     if !group_texts.is_empty() {
@@ -191,8 +226,12 @@ pub fn print_module(module: &Module) -> String {
             let _ = writeln!(out, "attributes #{group} = {{ {text} }}");
         }
     }
-    print_metadata(module, &ordered_metadata, &metadata_ids, &mut out);
-    out
+    print_metadata(module, &ordered_metadata, &metadata_ids, out);
+    if !out.is_empty() {
+        emit(out)?;
+        out.clear();
+    }
+    Ok(())
 }
 
 fn metadata_numbering(module: &Module) -> (Vec<MetadataId>, FastHashMap<MetadataId, u32>) {
@@ -2465,5 +2504,25 @@ fn write_fastmath(flags: FastMath, out: &mut String) {
     }
     if flags.afn {
         out.push_str(" afn");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{print_module, print_module_chunks};
+    use crate::parse_module;
+
+    #[test]
+    fn chunked_output_matches_full() {
+        let source = "define i32 @f(i32 %a) {\nentry:\n  %x = add i32 %a, 1\n  ret i32 %x\n}\n\ndefine i32 @g() {\nentry:\n  ret i32 0\n}\n";
+        let module = parse_module(source).unwrap();
+        let full = print_module(&module);
+        let mut chunked = String::new();
+        print_module_chunks(&module, &mut |chunk| {
+            chunked.push_str(chunk);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(full, chunked);
     }
 }

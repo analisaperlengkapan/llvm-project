@@ -32,7 +32,7 @@ pub use module::{
 };
 pub use names::{decode_name_bytes, encode_name_bytes};
 pub use parser::{ParseError, ParseOptions, lex_count, parse_module, parse_module_with_options};
-pub use print::print_module;
+pub use print::{print_module, print_module_chunks};
 pub use ty::{FloatKind, Type, TypeId, TypeTable};
 pub use value::{Operand, OperandKind};
 pub use verify::{VerifyError, verify_module};

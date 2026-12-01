@@ -1,10 +1,10 @@
 use std::env;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::process::exit;
 
 use llvm_rust_bitcode::{ReadOptions, read_bitcode_with_options};
-use llvm_rust_ir::print_module;
+use llvm_rust_ir::print_module_chunks;
 use llvm_rust_support::{Error, Result};
 
 fn main() {
@@ -54,20 +54,19 @@ fn run() -> Result<()> {
         },
     )?;
     drop(bytes);
-    let mut text = String::new();
+    let mut writer: BufWriter<Box<dyn Write>> = BufWriter::new(match output.as_deref() {
+        Some("-") | None => Box::new(io::stdout()),
+        Some(path) => Box::new(fs::File::create(path)?),
+    });
     if module.source_filename.is_none()
         && module.data_layout.is_none()
         && module.target_triple.is_none()
     {
-        text.push('\n');
+        writer.write_all(b"\n")?;
     }
-    text.push_str(&print_module(&module));
-    match output.as_deref() {
-        Some("-") | None => io::stdout().write_all(text.as_bytes())?,
-        Some(path) => fs::write(path, text.as_bytes())?,
-    }
-    io::stdout().flush()?;
-    // The process is exiting; let the kernel reclaim the module and text
-    // allocations instead of walking the arena and every owned string.
+    print_module_chunks(&module, &mut |chunk| writer.write_all(chunk.as_bytes()))?;
+    writer.flush()?;
+    // The process is exiting; let the kernel reclaim the module allocations
+    // instead of walking the arena and every owned string.
     std::process::exit(0);
 }
