@@ -241,7 +241,7 @@ functions with two identical metadata call arguments each.
 
 ## M1 results
 
-Differential harness: all 61 generic corpus inputs in `tests/corpus/` (60 text
+Differential harness: all 60 generic corpus inputs in `tests/corpus/` (59 text
 modules plus the checked-in bitcode fixture) match the selected C++ oracle in
 both directions after normalizing `source_filename`, `ModuleID`, and
 target-memory spelling. The latest run against LLVM 19.1.7 (62 PASS, 0 FAIL,
