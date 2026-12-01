@@ -524,18 +524,18 @@ and 5 after 2 at 10000:
 
 | Functions | Tool | C++ | Rust (`dist`) | Speedup | C++ RSS | Rust RSS |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| 1000 | `llvm-as` | 68.2 ms | 22.2 ms | 3.07x | 61.7 MiB | 15.4 MiB |
-| 1000 | `llvm-dis` | 71.0 ms | 17.4 ms | 4.08x | 61.3 MiB | 15.4 MiB |
-| 5000 | `llvm-as` | 307.8 ms | 104.7 ms | 2.94x | 108.2 MiB | 28.1 MiB |
-| 5000 | `llvm-dis` | 319.9 ms | 81.7 ms | 3.92x | 112.3 MiB | 24.1 MiB |
-| 10000 | `llvm-as` | 623.4 ms | 213.4 ms | 2.92x | 168.4 MiB | 53.6 MiB |
-| 10000 | `llvm-dis` | 637.3 ms | 166.7 ms | 3.82x | 175.8 MiB | 46.0 MiB |
+| 1000 | `llvm-as` | 68.4 ms | 23.2 ms | 2.95x | 62.0 MiB | 15.5 MiB |
+| 1000 | `llvm-dis` | 70.8 ms | 17.7 ms | 4.00x | 61.8 MiB | 15.5 MiB |
+| 5000 | `llvm-as` | 297.3 ms | 105.3 ms | 2.82x | 108.6 MiB | 28.0 MiB |
+| 5000 | `llvm-dis` | 312.0 ms | 81.2 ms | 3.84x | 111.9 MiB | 23.9 MiB |
+| 10000 | `llvm-as` | 597.9 ms | 214.3 ms | 2.79x | 165.2 MiB | 53.2 MiB |
+| 10000 | `llvm-dis` | 634.2 ms | 165.1 ms | 3.84x | 175.4 MiB | 45.8 MiB |
 
 The 5000-function assembler still keeps the whole module live, but the chunked
 disassembler now holds only one function of output at a time. Rust's memory
-advantage is about 3.1-4.7x across these cases, with throughput 2.9-4.1x higher.
+advantage is about 3.1-4.7x across these cases, with throughput 2.8-4.0x higher.
 At 10000 functions the doubling function and constant arenas raise Rust's
-disassembler peak to 46.0 MiB, still 3.8x below C++ and with 3.82x the
+disassembler peak to 45.8 MiB, still 3.8x below C++ and with 3.84x the
 throughput.
 Fat LTO with one codegen unit (`--profile dist`) is 3-8% faster than the daily
 `release` profile on assembly and neutral on disassembly; the ratio table uses

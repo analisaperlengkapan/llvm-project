@@ -4,7 +4,7 @@ use core::num::NonZeroU32;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
-use llvm_rust_support::{Arena, FastHashMap, Idx, Symbol};
+use llvm_rust_support::{Arena, Idx, Symbol};
 
 use crate::inst::{Attribute, InstId, Instruction};
 use crate::linkage::{Linkage, Visibility};
@@ -192,7 +192,7 @@ pub struct Function {
     inst_results: Vec<u32>,
     pub entry: Option<BlockId>,
     block_order: Vec<BlockId>,
-    block_names: FastHashMap<Symbol, BlockId>,
+    block_names: Vec<(Symbol, BlockId)>,
     block_inst_capacity: usize,
 }
 
@@ -382,7 +382,7 @@ impl Function {
         function.insts = Arena::with_capacity(insts);
         function.inst_results = Vec::with_capacity(insts);
         function.block_order = Vec::with_capacity(blocks);
-        function.block_names = FastHashMap::with_capacity_and_hasher(blocks, Default::default());
+        function.block_names = Vec::with_capacity(blocks);
         // A dense function must not reserve its per-block average for every
         // short block in the next function.
         function.block_inst_capacity = insts.div_ceil(blocks.max(1)).clamp(4, 64);
@@ -427,7 +427,7 @@ impl Function {
             inst_results: Vec::new(),
             entry: None,
             block_order: Vec::new(),
-            block_names: FastHashMap::default(),
+            block_names: Vec::new(),
             block_inst_capacity: 16,
         }
     }
@@ -507,7 +507,7 @@ impl Function {
             insts: self.block_insts(),
         });
         if let Some(name) = name {
-            self.block_names.insert(name, id);
+            self.block_names.push((name, id));
         }
         if self.entry.is_none() {
             self.entry = Some(id);
@@ -522,7 +522,7 @@ impl Function {
     /// the label is parsed.
     #[inline]
     pub fn block_or_insert(&mut self, name: Symbol) -> BlockId {
-        if let Some(&id) = self.block_names.get(&name) {
+        if let Some(id) = self.block_lookup(name) {
             return id;
         }
         let id = self.blocks.alloc(Block {
@@ -530,7 +530,7 @@ impl Function {
             name_is_slot: false,
             insts: self.block_insts(),
         });
-        self.block_names.insert(name, id);
+        self.block_names.push((name, id));
         if self.entry.is_none() {
             self.entry = Some(id);
         }
@@ -558,16 +558,24 @@ impl Function {
 
     /// Looks up an existing block by name.
     pub fn block_named(&self, name: Symbol) -> Option<BlockId> {
-        self.block_names.get(&name).copied()
+        self.block_lookup(name)
+    }
+
+    #[inline]
+    fn block_lookup(&self, name: Symbol) -> Option<BlockId> {
+        self.block_names
+            .iter()
+            .find(|(existing, _)| *existing == name)
+            .map(|(_, id)| *id)
     }
 
     /// Sets a block name and keeps the name index in sync.
     pub fn set_block_name(&mut self, id: BlockId, name: Symbol) {
         if let Some(old) = self.blocks[id].name() {
-            self.block_names.remove(&old);
+            self.block_names.retain(|(existing, _)| *existing != old);
         }
         self.blocks[id].set_name(Some(name));
-        self.block_names.insert(name, id);
+        self.block_names.push((name, id));
     }
 
     /// Adds an instruction to a block and returns its handle.
@@ -641,6 +649,7 @@ mod tests {
         assert_eq!(core::mem::size_of::<Local>(), 12);
         assert_eq!(core::mem::size_of::<Param>(), 16);
         assert_eq!(core::mem::size_of::<Block>(), 32);
+        assert_eq!(core::mem::size_of::<Function>(), 232);
     }
 
     #[test]
