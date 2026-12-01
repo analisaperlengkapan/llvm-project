@@ -1235,7 +1235,7 @@ fn write_instruction(
             }
             if let Some(align) = align {
                 out.push_str(", align ");
-                write_i128(out, i128::from(*align));
+                write_i128(out, i128::from(align.get()));
             }
             if *addrspace != module.alloca_address_space() {
                 out.push_str(", addrspace(");
@@ -1268,7 +1268,7 @@ fn write_instruction(
             }
             if let Some(align) = align {
                 out.push_str(", align ");
-                write_i128(out, i128::from(*align));
+                write_i128(out, i128::from(align.get()));
             }
         }
         InstKind::Store {
@@ -1296,7 +1296,7 @@ fn write_instruction(
             }
             if let Some(align) = align {
                 out.push_str(", align ");
-                write_i128(out, i128::from(*align));
+                write_i128(out, i128::from(align.get()));
             }
         }
         InstKind::AtomicRmw {
@@ -1322,7 +1322,7 @@ fn write_instruction(
             out.push_str(ordering.as_str());
             if let Some(align) = align {
                 out.push_str(", align ");
-                write_i128(out, i128::from(*align));
+                write_i128(out, i128::from(align.get()));
             }
         }
         InstKind::CmpXchg { data } => {
@@ -1356,7 +1356,7 @@ fn write_instruction(
             out.push_str(failure.as_str());
             if let Some(align) = align {
                 out.push_str(", align ");
-                write_i128(out, i128::from(*align));
+                write_i128(out, i128::from(align.get()));
             }
         }
         InstKind::Gep {
@@ -2477,29 +2477,29 @@ fn write_int_flags(flags: IntFlags, out: &mut String) {
 }
 
 fn write_fastmath(flags: FastMath, out: &mut String) {
-    if flags.fast {
+    if flags.fast() {
         out.push_str(" fast");
         return;
     }
-    if flags.reassoc {
+    if flags.reassoc() {
         out.push_str(" reassoc");
     }
-    if flags.nnan {
+    if flags.nnan() {
         out.push_str(" nnan");
     }
-    if flags.ninf {
+    if flags.ninf() {
         out.push_str(" ninf");
     }
-    if flags.nsz {
+    if flags.nsz() {
         out.push_str(" nsz");
     }
-    if flags.arcp {
+    if flags.arcp() {
         out.push_str(" arcp");
     }
-    if flags.contract {
+    if flags.contract() {
         out.push_str(" contract");
     }
-    if flags.afn {
+    if flags.afn() {
         out.push_str(" afn");
     }
 }

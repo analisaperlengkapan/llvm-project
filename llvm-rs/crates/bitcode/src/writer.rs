@@ -1,5 +1,6 @@
 //! LLVM bitcode writer for the Track B IR subset.
 
+use llvm_rust_ir::inst::alignment_value;
 use llvm_rust_ir::{
     Attribute, BinOp, BlockId, CallData, CastOp, CmpXchgData, ConstExpr, ConstId, ConstKind,
     FastMath, FcmpPred, FuncId, Function, GepExpr, GlobalId, GlobalKind, IcmpPred, InlineAsmData,
@@ -1881,7 +1882,7 @@ impl<'a> Writer<'a> {
                         (i32_ty, self.const_value_id(one)?)
                     }
                 };
-                let align = encode_align(*align) as u64;
+                let align = encode_align(alignment_value(*align)) as u64;
                 let packed =
                     (align & 0x1f) | ((*inalloca as u64) << 5) | (1 << 6) | ((align >> 5) << 8);
                 let mut operands = Operands::new();
@@ -1908,7 +1909,7 @@ impl<'a> Writer<'a> {
                 let mut operands = Operands::new();
                 self.push_value_and_type(&mut operands, ptr, inst_id)?;
                 operands.push(self.type_index(*ty)? as u64);
-                operands.push(encode_align(*align) as u64);
+                operands.push(encode_align(alignment_value(*align)) as u64);
                 operands.push(*volatile as u64);
                 let code = if ordering.is_atomic() {
                     operands.push(ordering.code());
@@ -1933,7 +1934,7 @@ impl<'a> Writer<'a> {
                 let mut operands = Operands::new();
                 self.push_value_and_type(&mut operands, ptr, inst_id)?;
                 self.push_value_and_type(&mut operands, value, inst_id)?;
-                operands.push(encode_align(*align) as u64);
+                operands.push(encode_align(alignment_value(*align)) as u64);
                 operands.push(*volatile as u64);
                 let code = if ordering.is_atomic() {
                     operands.push(ordering.code());
@@ -1963,7 +1964,7 @@ impl<'a> Writer<'a> {
                 operands.push(*volatile as u64);
                 operands.push(ordering.code());
                 operands.push(self.syncscope_code(syncscope)?);
-                operands.push(encode_align(*align) as u64);
+                operands.push(encode_align(alignment_value(*align)) as u64);
                 self.stream.emit_record(FUNC_INST_ATOMICRMW, &operands);
             }
             InstKind::CmpXchg { data } => {
@@ -1993,7 +1994,7 @@ impl<'a> Writer<'a> {
                 operands.push(self.syncscope_code(syncscope)?);
                 operands.push(failure.code());
                 operands.push(*weak as u64);
-                operands.push(encode_align(*align) as u64);
+                operands.push(encode_align(alignment_value(*align)) as u64);
                 self.stream.emit_record(FUNC_INST_CMPXCHG, &operands);
             }
             InstKind::Gep {
@@ -2773,16 +2774,16 @@ fn binary_flags(op: BinOp, flags: IntFlags, fastmath: FastMath) -> u64 {
 }
 
 fn fmf_bits(flags: FastMath) -> u64 {
-    if flags.fast {
+    if flags.fast() {
         return 0xfe;
     }
-    (flags.nnan as u64) << 1
-        | (flags.ninf as u64) << 2
-        | (flags.nsz as u64) << 3
-        | (flags.arcp as u64) << 4
-        | (flags.contract as u64) << 5
-        | (flags.afn as u64) << 6
-        | (flags.reassoc as u64) << 7
+    (flags.nnan() as u64) << 1
+        | (flags.ninf() as u64) << 2
+        | (flags.nsz() as u64) << 3
+        | (flags.arcp() as u64) << 4
+        | (flags.contract() as u64) << 5
+        | (flags.afn() as u64) << 6
+        | (flags.reassoc() as u64) << 7
 }
 
 fn encode_cast_op(op: CastOp) -> u64 {

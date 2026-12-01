@@ -17,7 +17,7 @@ use crate::function::{BlockId, Function, LocalId, empty_attributes, into_attribu
 use crate::inst::{
     AtomicOrdering, AtomicRmwOp, Attribute, BinOp, CallData, CastOp, CmpXchgData, FastMath,
     FcmpPred, GepIndex, IcmpPred, InsertValueData, InstKind, Instruction, IntFlags,
-    LandingPadClause, OperandBundle, SyncScope, TailKind,
+    LandingPadClause, OperandBundle, SyncScope, TailKind, alignment,
 };
 use crate::linkage::{Linkage, Visibility};
 use crate::module::{
@@ -3887,7 +3887,7 @@ impl<'a> Parser<'a> {
                     InstKind::Alloca {
                         elem_ty,
                         count,
-                        align,
+                        align: alignment(align),
                         inalloca,
                         addrspace,
                     },
@@ -3926,7 +3926,7 @@ impl<'a> Parser<'a> {
                     InstKind::Load {
                         ty,
                         ptr,
-                        align,
+                        align: alignment(align),
                         volatile,
                         ordering,
                         syncscope,
@@ -3967,7 +3967,7 @@ impl<'a> Parser<'a> {
                     InstKind::Store {
                         value,
                         ptr,
-                        align,
+                        align: alignment(align),
                         volatile,
                         ordering,
                         syncscope,
@@ -4004,7 +4004,7 @@ impl<'a> Parser<'a> {
                         op,
                         ptr,
                         value,
-                        align,
+                        align: alignment(align),
                         volatile,
                         ordering,
                         syncscope,
@@ -4057,7 +4057,7 @@ impl<'a> Parser<'a> {
                             ptr,
                             cmp,
                             new,
-                            align,
+                            align: alignment(align),
                             volatile,
                             success,
                             failure,
@@ -4097,7 +4097,7 @@ impl<'a> Parser<'a> {
                         flags: flags as u8,
                         source_ty,
                         ptr,
-                        indices,
+                        indices: indices.into_boxed_slice(),
                     },
                     Some(result_ty),
                 ))
@@ -4226,7 +4226,7 @@ impl<'a> Parser<'a> {
                     InstKind::Switch {
                         value,
                         default,
-                        cases,
+                        cases: cases.into_boxed_slice(),
                     },
                     None,
                 ))
@@ -4244,7 +4244,10 @@ impl<'a> Parser<'a> {
                     .aggregate_indexed(aggregate_ty, &indices)
                     .ok_or_else(|| self.error("invalid extractvalue indices"))?;
                 Ok((
-                    InstKind::ExtractValue { aggregate, indices },
+                    InstKind::ExtractValue {
+                        aggregate,
+                        indices: indices.into_boxed_slice(),
+                    },
                     Some(result_ty),
                 ))
             }
@@ -4436,7 +4439,7 @@ impl<'a> Parser<'a> {
                 Ok((
                     InstKind::IndirectBr {
                         address,
-                        destinations,
+                        destinations: destinations.into_boxed_slice(),
                     },
                     None,
                 ))
@@ -4662,7 +4665,7 @@ impl<'a> Parser<'a> {
                     attr_group: None,
                 }),
                 default_dest,
-                indirect_dests,
+                indirect_dests: indirect_dests.into_boxed_slice(),
             },
             result_ty,
         ))
@@ -4812,7 +4815,13 @@ impl<'a> Parser<'a> {
         let parent_pad = self.parse_parent_pad(function)?;
         let args = self.parse_pad_args(function)?;
         let ty = self.module.types.intern(Type::Token);
-        Ok((InstKind::CatchPad { parent_pad, args }, Some(ty)))
+        Ok((
+            InstKind::CatchPad {
+                parent_pad,
+                args: args.into_boxed_slice(),
+            },
+            Some(ty),
+        ))
     }
 
     fn parse_cleanuppad(&mut self, function: &mut Function) -> Result<(InstKind, Option<TypeId>)> {
@@ -4820,7 +4829,13 @@ impl<'a> Parser<'a> {
         let parent_pad = self.parse_parent_pad(function)?;
         let args = self.parse_pad_args(function)?;
         let ty = self.module.types.intern(Type::Token);
-        Ok((InstKind::CleanupPad { parent_pad, args }, Some(ty)))
+        Ok((
+            InstKind::CleanupPad {
+                parent_pad,
+                args: args.into_boxed_slice(),
+            },
+            Some(ty),
+        ))
     }
 
     fn parse_catchret(&mut self, function: &mut Function) -> Result<(InstKind, Option<TypeId>)> {

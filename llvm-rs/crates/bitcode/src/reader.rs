@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use llvm_rust_ir::inst::alignment;
 use llvm_rust_ir::ty::INVALID_TYPE;
 use llvm_rust_ir::{
     AtomicOrdering, AtomicRmwOp, Attribute, BinOp, BlockId, CallData, CastOp, CmpXchgData,
@@ -2387,7 +2388,7 @@ impl Reader {
                     InstKind::Alloca {
                         elem_ty,
                         count,
-                        align,
+                        align: alignment(align),
                         inalloca,
                         addrspace,
                     },
@@ -2405,7 +2406,7 @@ impl Reader {
                     InstKind::Load {
                         ty,
                         ptr,
-                        align,
+                        align: alignment(align),
                         volatile,
                         ordering: AtomicOrdering::NotAtomic,
                         syncscope: SyncScope::System,
@@ -2435,7 +2436,7 @@ impl Reader {
                     InstKind::Load {
                         ty,
                         ptr,
-                        align,
+                        align: alignment(align),
                         volatile,
                         ordering,
                         syncscope,
@@ -2454,7 +2455,7 @@ impl Reader {
                     InstKind::Store {
                         value,
                         ptr,
-                        align,
+                        align: alignment(align),
                         volatile,
                         ordering: AtomicOrdering::NotAtomic,
                         syncscope: SyncScope::System,
@@ -2484,7 +2485,7 @@ impl Reader {
                     InstKind::Store {
                         value,
                         ptr,
-                        align,
+                        align: alignment(align),
                         volatile,
                         ordering,
                         syncscope,
@@ -2530,7 +2531,7 @@ impl Reader {
                         op,
                         ptr,
                         value,
-                        align,
+                        align: alignment(align),
                         volatile,
                         ordering,
                         syncscope,
@@ -2584,7 +2585,7 @@ impl Reader {
                             ptr,
                             cmp,
                             new,
-                            align,
+                            align: alignment(align),
                             volatile,
                             success,
                             failure,
@@ -2625,7 +2626,7 @@ impl Reader {
                         flags,
                         source_ty,
                         ptr,
-                        indices,
+                        indices: indices.into_boxed_slice(),
                     },
                     Some(result_ty),
                 ))
@@ -2859,7 +2860,7 @@ impl Reader {
                             attr_group: call_attr_group,
                         }),
                         default_dest,
-                        indirect_dests,
+                        indirect_dests: indirect_dests.into_boxed_slice(),
                     },
                     result,
                 ))
@@ -3052,6 +3053,7 @@ impl Reader {
                     return Err(Error::bitcode("funclet pad record has trailing operands"));
                 }
                 let ty = self.module.types.token();
+                let args = args.into_boxed_slice();
                 let kind = if record.code == FUNC_INST_CATCHPAD {
                     InstKind::CatchPad { parent_pad, args }
                 } else {
@@ -3230,7 +3232,7 @@ impl Reader {
                     InstKind::Switch {
                         value,
                         default,
-                        cases,
+                        cases: cases.into_boxed_slice(),
                     },
                     None,
                 ))
@@ -3247,7 +3249,13 @@ impl Reader {
                     .types
                     .aggregate_indexed(aggregate.ty, &indices)
                     .ok_or_else(|| Error::bitcode("invalid extractvalue indices"))?;
-                Ok((InstKind::ExtractValue { aggregate, indices }, Some(result)))
+                Ok((
+                    InstKind::ExtractValue {
+                        aggregate,
+                        indices: indices.into_boxed_slice(),
+                    },
+                    Some(result),
+                ))
             }
             FUNC_INST_INSERTVAL => {
                 let (aggregate, index) = self.decode_typed_value(record, 0, inst_id, state)?;
@@ -3388,7 +3396,7 @@ impl Reader {
                 Ok((
                     InstKind::IndirectBr {
                         address,
-                        destinations,
+                        destinations: destinations.into_boxed_slice(),
                     },
                     None,
                 ))
@@ -3562,22 +3570,25 @@ fn fcmp_from_code(code: u32) -> Result<FcmpPred> {
 }
 
 fn decode_fastmath(bits: u64) -> FastMath {
+    let mut flags = FastMath::default();
     if bits & 0xfe == 0xfe {
-        return FastMath {
-            fast: true,
-            ..FastMath::default()
-        };
+        flags.set("fast");
+        return flags;
     }
-    FastMath {
-        fast: false,
-        nnan: bits & (1 << 1) != 0,
-        ninf: bits & (1 << 2) != 0,
-        nsz: bits & (1 << 3) != 0,
-        arcp: bits & (1 << 4) != 0,
-        contract: bits & (1 << 5) != 0,
-        afn: bits & (1 << 6) != 0,
-        reassoc: bits & (1 << 7) != 0,
+    for (bit, name) in [
+        (1, "nnan"),
+        (2, "ninf"),
+        (3, "nsz"),
+        (4, "arcp"),
+        (5, "contract"),
+        (6, "afn"),
+        (7, "reassoc"),
+    ] {
+        if bits & (1 << bit) != 0 {
+            flags.set(name);
+        }
     }
+    flags
 }
 
 fn decode_signed(value: u64) -> i64 {
