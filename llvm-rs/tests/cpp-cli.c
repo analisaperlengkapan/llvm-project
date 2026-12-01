@@ -23,6 +23,7 @@ extern LLVMMemoryBufferRef LLVMCreateMemoryBufferWithMemoryRangeCopy(const char 
 extern LLVMBool LLVMParseIRInContext(LLVMContextRef, LLVMMemoryBufferRef, LLVMModuleRef *, char **);
 extern LLVMBool LLVMParseBitcodeInContext2(LLVMContextRef, LLVMMemoryBufferRef, LLVMModuleRef *);
 extern LLVMMemoryBufferRef LLVMWriteBitcodeToMemoryBuffer(LLVMModuleRef);
+extern LLVMBool LLVMVerifyModule(LLVMModuleRef, int, char **);
 extern const char *LLVMGetBufferStart(LLVMMemoryBufferRef);
 extern size_t LLVMGetBufferSize(LLVMMemoryBufferRef);
 extern void LLVMDisposeMemoryBuffer(LLVMMemoryBufferRef);
@@ -78,6 +79,12 @@ int main(int argc, char **argv) {
     if (strcmp(argv[1], "as") == 0) {
         if (LLVMParseIRInContext(context, input, &module, &message)) {
             fprintf(stderr, "parse IR: %s\n", message ? message : "unknown error");
+            LLVMDisposeMessage(message);
+            return 1;
+        }
+        /* llvm-as verifies before writing; keep the oracle on equal footing. */
+        if (LLVMVerifyModule(module, 2, &message)) {
+            fprintf(stderr, "verify IR: %s\n", message ? message : "unknown error");
             LLVMDisposeMessage(message);
             return 1;
         }

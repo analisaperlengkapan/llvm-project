@@ -2219,6 +2219,7 @@ impl Module {
             .and_then(|layout| {
                 layout
                     .split('-')
+                    .rev()
                     .find_map(|part| part.strip_prefix('P'))
                     .and_then(|value| value.parse().ok())
             })

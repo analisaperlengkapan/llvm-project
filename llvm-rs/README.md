@@ -680,19 +680,20 @@ from the small C API oracle in `tests/cpp-core-bench.c`, wrapped as
 
 | Corpus | Bytes | Tool | C++ LLVM 19 | Rust PGO | Speedup | C++ RSS | Rust RSS |
 | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| mixed | 1,571,125 | `llvm-as` | 75.0 [73.2-80.5] ms | 23.4 [23.1-23.8] ms | 3.2x | 63.5 MiB | 15.1 MiB |
-| mixed | 1,571,125 | `llvm-dis` | 83.4 [81.6-88.5] ms | 22.8 [21.7-32.1] ms | 3.7x | 63.6 MiB | 15.8 MiB |
-| numeric | 759,690 | `llvm-as` | 37.4 [36.3-39.6] ms | 11.7 [11.3-12.4] ms | 3.2x | 56.0 MiB | 15.2 MiB |
-| numeric | 759,690 | `llvm-dis` | 42.6 [40.7-47.5] ms | 13.2 [11.3-16.2] ms | 3.2x | 54.6 MiB | 15.2 MiB |
+| mixed | 1,571,125 | `llvm-as` | 76.5 [75.5-92.1] ms | 23.4 [22.9-24.9] ms | 3.3x | 63.4 MiB | 15.4 MiB |
+| mixed | 1,571,125 | `llvm-dis` | 82.3 [80.6-107.2] ms | 22.1 [21.2-23.1] ms | 3.7x | 63.5 MiB | 15.8 MiB |
+| numeric | 759,690 | `llvm-as` | 38.4 [37.7-41.0] ms | 11.7 [11.3-11.9] ms | 3.3x | 56.2 MiB | 15.1 MiB |
+| numeric | 759,690 | `llvm-dis` | 41.7 [40.9-43.5] ms | 11.3 [11.2-11.6] ms | 3.7x | 54.5 MiB | 15.1 MiB |
 
-Rust is 3.2-3.7x faster with 3.6-4.2x lower peak RSS on this pass. The ranges
-include C++ startup and page-cache variance; one mixed disassembly run hit a
-32.1 ms outlier, while the other Rust maxima stayed within 3.0 ms of their
+Rust is 3.3-3.7x faster with 3.6-4.1x lower peak RSS on this pass. The ranges
+include C++ startup and page-cache variance; one C++ mixed disassembly run hit
+a 107.2 ms outlier, while the Rust maxima stayed within 1.5 ms of their
 medians.
 
 The process-level C++ numbers use the file wrappers in `tests/cpp-cli.c`; the
-in-process harness in `tests/cpp-core-bench.c` does not write bitcode or text
-files. Build the wrappers and run the same corpus:
+wrappers verify the module before writing bitcode, matching the Rust
+assembler. The in-process harness in `tests/cpp-core-bench.c` does not write
+bitcode or text files. Build the wrappers and run the same corpus:
 
 ```sh
 tests/cpp-cli-wrappers.sh /tmp/llvm-cpp-cli

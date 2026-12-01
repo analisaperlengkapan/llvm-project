@@ -918,6 +918,30 @@ entry:
 }
 
 #[test]
+fn last_program_address_space_entry_survives_roundtrip() {
+    let source = r#"
+target datalayout = "P1-P0"
+
+define void @f() {
+entry:
+  ret void
+}
+
+define void @g() addrspace(1) {
+entry:
+  ret void
+}
+"#;
+    let mut module = parse_module(source).expect("parse reversed program address space");
+    let before = print_module(&module);
+    assert!(before.contains("define void @f() {"), "{before}");
+    assert!(before.contains("define void @g() addrspace(1)"), "{before}");
+    let bytes = write_bitcode(&mut module).expect("write reversed layout bitcode");
+    let read = read_bitcode(&bytes).expect("read reversed layout bitcode");
+    assert_eq!(before, print_module(&read));
+}
+
+#[test]
 fn quoted_numeric_block_labels_survive_roundtrip() {
     let source = r#"
 define i32 @f() {

@@ -86,6 +86,7 @@ pub fn parse_module_with_options(
             function.addrspace = program_addrspace;
         }
     }
+    parser.check_pending_callee_addrspaces()?;
     normalize_function_aligns(&mut parser.module);
     parser.module.assign_unnamed_slots();
     Ok(parser.module)
@@ -1028,6 +1029,12 @@ fn slot_index(name: &str) -> Option<usize> {
     (value < SLOT_LOCAL_LIMIT).then_some(value)
 }
 
+struct PendingCalleeAddrspace {
+    symbol: Symbol,
+    addrspace: u32,
+    span: Span,
+}
+
 struct Parser<'a> {
     lexer: Lexer<'a>,
     tokens: VecDeque<Token<'a>>,
@@ -1049,6 +1056,7 @@ struct Parser<'a> {
     metadata_resolved: Vec<bool>,
     function_shape: Option<(usize, usize, usize, usize)>,
     explicit_function_addrspaces: FastHashSet<Symbol>,
+    pending_callee_addrspaces: Vec<PendingCalleeAddrspace>,
     // Once an operand names a local before its definition, definitions must
     // reuse the placeholder; before that they can skip the name lookup.
     saw_forward_local: bool,
@@ -1077,6 +1085,7 @@ impl<'a> Parser<'a> {
             metadata_resolved: Vec::new(),
             function_shape: None,
             explicit_function_addrspaces: FastHashSet::default(),
+            pending_callee_addrspaces: Vec::new(),
             saw_forward_local: false,
         }
     }
@@ -3458,6 +3467,79 @@ impl<'a> Parser<'a> {
         Ok(function.block_or_insert(symbol))
     }
 
+    fn queue_callee_addrspace(
+        &mut self,
+        callee: Operand,
+        addrspace: u32,
+        span: Span,
+    ) -> Result<()> {
+        match callee.kind {
+            OperandKind::Function(id) => {
+                self.pending_callee_addrspaces.push(PendingCalleeAddrspace {
+                    symbol: self.module.functions[id].name,
+                    addrspace,
+                    span,
+                })
+            }
+            OperandKind::Global(id) => {
+                self.pending_callee_addrspaces.push(PendingCalleeAddrspace {
+                    symbol: self.module.globals[id].name,
+                    addrspace,
+                    span,
+                })
+            }
+            _ => {
+                if self.module.types.is_valid(callee.ty)
+                    && let Type::Pointer(actual) = self.module.types.get(callee.ty)
+                    && *actual != addrspace
+                {
+                    return Err(Error::parse_at(
+                        format!(
+                            "call uses pointer address space {addrspace}, but the callee uses {actual}"
+                        ),
+                        span,
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_pending_callee_addrspaces(&self) -> Result<()> {
+        for pending in &self.pending_callee_addrspaces {
+            let actual = if let Some(global) = self.module.global_named(pending.symbol) {
+                let global = &self.module.globals[global];
+                if matches!(global.kind, GlobalKind::Alias | GlobalKind::IFunc)
+                    && let Some(init) = global.init
+                    && self.module.types.is_valid(self.module.constant(init).ty)
+                    && let Type::Pointer(addrspace) =
+                        self.module.types.get(self.module.constant(init).ty)
+                {
+                    Some(*addrspace)
+                } else {
+                    Some(global.addrspace)
+                }
+            } else {
+                self.module
+                    .function_named(pending.symbol)
+                    .map(|function| self.module.functions[function].addrspace)
+            };
+            if let Some(actual) = actual
+                && actual != pending.addrspace
+            {
+                return Err(Error::parse_at(
+                    format!(
+                        "call uses address space {}, but @{} is in address space {actual}",
+                        pending.addrspace,
+                        self.module.name(pending.symbol)
+                    ),
+                    pending.span,
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn parse_callee(&mut self, function: &mut Function) -> Result<Operand> {
         match self.peek_kind().clone() {
             TokenKind::Ident(text) if &*text == "asm" => {
@@ -4707,11 +4789,18 @@ impl<'a> Parser<'a> {
             }
         }
         let mut ret_attrs = Vec::new();
+        let mut callee_addrspace = None;
         loop {
-            if self.eat_ident("addrspace") {
+            if matches!(self.peek_kind(), TokenKind::Ident(text) if &**text == "addrspace") {
+                let span = self.peek().span;
+                self.advance();
                 self.expect_punct('(')?;
-                let _ = self.expect_int()?;
+                let addrspace = u32::try_from(self.expect_int()?)
+                    .map_err(|_| self.error("call address space is out of range"))?;
                 self.expect_punct(')')?;
+                if callee_addrspace.replace(addrspace).is_some() {
+                    return Err(Error::parse_at("duplicate call address space", span));
+                }
                 continue;
             }
             match self.peek_kind().clone() {
@@ -4728,6 +4817,9 @@ impl<'a> Parser<'a> {
             _ => ty,
         };
         let callee = self.parse_callee(function)?;
+        if let Some(addrspace) = callee_addrspace {
+            self.queue_callee_addrspace(callee, addrspace, self.peek().span)?;
+        }
         self.expect_punct('(')?;
         self.skip_eol();
         let mut args = Vec::new();
@@ -5569,6 +5661,76 @@ entry:
             "{printed}"
         );
         parse_module(&printed).expect("reparse addressed call");
+    }
+
+    #[test]
+    fn uses_last_program_address_space_entry() {
+        let source = r#"
+target datalayout = "P1-P0"
+
+define void @f() {
+entry:
+  ret void
+}
+
+define void @g() addrspace(1) {
+entry:
+  ret void
+}
+"#;
+        let mut module = parse_module(source).expect("parse reversed program address space");
+        let f_name = module.intern("f");
+        let g_name = module.intern("g");
+        assert_eq!(
+            module.functions[module.function_named(f_name).unwrap()].addrspace,
+            0
+        );
+        assert_eq!(
+            module.functions[module.function_named(g_name).unwrap()].addrspace,
+            1
+        );
+        let printed = print_module(&module);
+        assert!(printed.contains("define void @f() {"), "{printed}");
+        assert!(
+            printed.contains("define void @g() addrspace(1)"),
+            "{printed}"
+        );
+        parse_module(&printed).expect("reparse reversed program address space");
+    }
+
+    #[test]
+    fn rejects_mismatched_call_address_space() {
+        let source = r#"
+declare i32 @g()
+
+define void @f() {
+entry:
+  %v = call zeroext addrspace(1) i32 @g()
+  ret void
+}
+"#;
+        let error = parse_module(source).expect_err("mismatched call address space");
+        assert!(error.message.contains("address space"), "{error:?}");
+    }
+
+    #[test]
+    fn checks_forward_call_address_space_after_resolution() {
+        let valid = r#"
+define void @caller() {
+entry:
+  call addrspace(1) void @f()
+  ret void
+}
+
+define void @f() addrspace(1) {
+entry:
+  ret void
+}
+"#;
+        parse_module(valid).expect("matching forward call address space");
+        let invalid = valid.replace("define void @f() addrspace(1)", "define void @f()");
+        let error = parse_module(&invalid).expect_err("mismatched forward call address space");
+        assert!(error.message.contains("address space"), "{error:?}");
     }
 
     #[test]
