@@ -186,6 +186,7 @@ MC, object, X86, and codegen are still out of scope.
 cargo fmt --check
 cargo test --workspace
 cargo build --release --workspace
+cargo build --profile dist --workspace   # release-candidate measurements
 ```
 
 Use a separate target directory when comparing build profiles:
@@ -604,6 +605,18 @@ corpus, output to `/dev/null`) measured `llvm-as` at 70.71 ms / 60.07 MiB versus
 59.08 ms / 57.61 MiB versus `llvm-dis-rust` at 21.61 ms / 14.12 MiB. That is
 2.82x and 2.73x faster with 4.25x and 4.08x lower peak RSS; normalizing the
 C++ and Rust bitcode through C++ `llvm-dis` produced identical text.
+
+The new `dist` profile (fat LTO, one codegen unit, stripped) adds about 1.5% on
+the in-process paths and shrinks `llvm-as-rust` from 8.3 MiB to 1.0 MiB. On a
+regenerated 770,555-byte corpus (1200 functions with scalar and vector
+arithmetic, vector select, alloca/load/store, GEP, and an attributed call),
+15 interleaved runs plus one warmup on `taskset -c 0` measured C++ `llvm-as` at
+49.91 ms / 57.46 MiB versus `llvm-as-rust` at 15.92 ms / 14.38 MiB, and C++
+`llvm-dis` at 41.50 ms / 54.99 MiB versus `llvm-dis-rust` at 14.89 ms /
+14.38 MiB. The `dist` build is 3.13x and 2.79x faster with 4.00x and 3.83x
+lower peak RSS; the daily thin-LTO release build was 17.01 ms and 15.12 ms.
+Rust bitcode was 223,792 bytes versus 284,908 bytes for C++ (21.5% smaller),
+and both disassembled to identical text.
 
 A clean release build of the two Rust tools, using a separate target
 directory, took 9.6 s wall, 31.4 s user, and 2.0 s system time. This is a
