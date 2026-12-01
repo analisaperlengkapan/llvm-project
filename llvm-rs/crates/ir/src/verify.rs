@@ -789,6 +789,7 @@ fn verify_instruction(
                 ..
             } = &**data;
             check_operand(module, function, *callee, errors, "call callee");
+            check_callee_pointer(module, *callee, errors, "call callee");
             for arg in args {
                 check_operand(module, function, *arg, errors, "call argument");
             }
@@ -838,6 +839,7 @@ fn verify_instruction(
                 ..
             } = &**data;
             check_operand(module, function, *callee, errors, "callbr callee");
+            check_callee_pointer(module, *callee, errors, "callbr callee");
             for arg in args {
                 check_operand(module, function, *arg, errors, "callbr argument");
             }
@@ -934,6 +936,7 @@ fn verify_instruction(
                 ..
             } = &**data;
             check_operand(module, function, *callee, errors, "invoke callee");
+            check_callee_pointer(module, *callee, errors, "invoke callee");
             for arg in args {
                 check_operand(module, function, *arg, errors, "invoke argument");
             }
@@ -1479,6 +1482,23 @@ fn check_const_operand(
         OperandKind::Metadata(_) => {
             errors.push(Error::verify(format!("{what} is metadata")));
         }
+    }
+}
+
+fn check_callee_pointer(
+    module: &Module,
+    callee: Operand,
+    errors: &mut Vec<VerifyError>,
+    what: &str,
+) {
+    let ty = match callee.kind {
+        // Symbol operands carry their value type; the operand itself is an
+        // address, so only local and constant callees need a pointer check.
+        OperandKind::Function(_) | OperandKind::Global(_) => return,
+        _ => callee.ty,
+    };
+    if module.types.is_valid(ty) && !matches!(module.types.get(ty), Type::Pointer(_)) {
+        errors.push(Error::verify(format!("{what} must have pointer type")));
     }
 }
 

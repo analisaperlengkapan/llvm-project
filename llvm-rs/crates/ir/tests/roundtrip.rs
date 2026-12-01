@@ -1,5 +1,6 @@
 use llvm_rust_ir::{
-    Metadata, ParseOptions, parse_module, parse_module_with_options, print_module, verify_module,
+    InstKind, Metadata, Operand, ParseOptions, Type, parse_module, parse_module_with_options,
+    print_module, verify_module,
 };
 
 fn roundtrip(source: &str) -> String {
@@ -17,6 +18,81 @@ fn roundtrip(source: &str) -> String {
     let printed_again = print_module(&reparsed);
     assert_eq!(printed, printed_again, "printer is not idempotent");
     printed
+}
+
+#[test]
+fn verifier_rejects_nonpointer_call_callee() {
+    let mut module = parse_module(
+        r#"
+define void @f() {
+entry:
+  call void @f()
+  ret void
+}
+"#,
+    )
+    .expect("parse call module");
+    let i32_ty = module.types.intern(Type::Int(32));
+    let constant = module.const_int(i32_ty, 0);
+    let mut rewrote = false;
+    for function in module.functions.values_mut() {
+        for instruction in function.insts.values_mut() {
+            if let InstKind::Call { data, .. } = &mut instruction.kind {
+                data.callee = Operand::constant(i32_ty, constant);
+                rewrote = true;
+            }
+        }
+    }
+    assert!(rewrote, "expected a call instruction");
+    let errors = verify_module(&module).expect_err("non-pointer call callee");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.message.contains("callee") && error.message.contains("pointer")),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn verifier_rejects_nonpointer_invoke_callee() {
+    let mut module = parse_module(
+        r#"
+declare i32 @may_throw()
+declare i32 @__gxx_personality_v0(...)
+
+define i32 @f() personality ptr @__gxx_personality_v0 {
+entry:
+  %r = invoke i32 @may_throw() to label %normal unwind label %lpad
+
+normal:
+  ret i32 %r
+
+lpad:
+  %lp = landingpad { ptr, i32 } cleanup catch ptr null filter [0 x ptr] zeroinitializer
+  resume { ptr, i32 } %lp
+}
+"#,
+    )
+    .expect("parse invoke module");
+    let i32_ty = module.types.intern(Type::Int(32));
+    let constant = module.const_int(i32_ty, 0);
+    let mut rewrote = false;
+    for function in module.functions.values_mut() {
+        for instruction in function.insts.values_mut() {
+            if let InstKind::Invoke { data, .. } = &mut instruction.kind {
+                data.callee = Operand::constant(i32_ty, constant);
+                rewrote = true;
+            }
+        }
+    }
+    assert!(rewrote, "expected an invoke instruction");
+    let errors = verify_module(&module).expect_err("non-pointer invoke callee");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.message.contains("callee") && error.message.contains("pointer")),
+        "{errors:?}"
+    );
 }
 
 #[test]
