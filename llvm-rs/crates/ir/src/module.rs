@@ -153,6 +153,12 @@ enum ConstantKey {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct AggregateKey {
+    ty: TypeId,
+    elements: Vec<ConstId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum MetadataValueKey {
     Scalar(ConstantKey),
     Aggregate(TypeId, Vec<MetadataValueKey>),
@@ -270,6 +276,7 @@ pub struct Module {
     pub comdats: Vec<Comdat>,
     pub interner: Interner,
     constant_keys: FastHashMap<ConstantKey, ConstId>,
+    aggregate_keys: FastHashMap<AggregateKey, ConstId>,
     last_constant: Option<(ConstantKey, ConstId)>,
     small_int32: Vec<Option<ConstId>>,
     pub named_types: Vec<TypeId>,
@@ -1464,6 +1471,18 @@ impl Module {
     /// Adds a constant to the module pool, reusing an identical scalar.
     #[inline]
     pub fn add_constant(&mut self, constant: Constant) -> ConstId {
+        if let ConstKind::Aggregate(elements) = &constant.kind {
+            let key = AggregateKey {
+                ty: constant.ty,
+                elements: elements.clone(),
+            };
+            if let Some(&id) = self.aggregate_keys.get(&key) {
+                return id;
+            }
+            let id = self.constants.alloc(constant);
+            self.aggregate_keys.insert(key, id);
+            return id;
+        }
         let Some(key) = ConstantKey::new(&constant) else {
             return self.constants.alloc(constant);
         };
@@ -1740,6 +1759,19 @@ mod tests {
         assert_eq!(module.constant(id).kind, ConstKind::Int(7));
         let null = module.const_null(i32_ty);
         assert_eq!(module.constant(null).kind, ConstKind::Null);
+    }
+
+    #[test]
+    fn reuses_aggregate_constants() {
+        let mut module = Module::new();
+        let i32_ty = module.types.int(32);
+        let vec_ty = module.types.vector(i32_ty, 2, false);
+        let one = module.const_int(i32_ty, 1);
+        let mut make =
+            || module.add_constant(Constant::new(vec_ty, ConstKind::Aggregate(vec![one, one])));
+        let first = make();
+        let second = make();
+        assert_eq!(first, second);
     }
 
     #[test]
