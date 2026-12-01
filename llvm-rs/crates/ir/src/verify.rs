@@ -203,7 +203,7 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
                 }
             }
         }
-        if let Some(comdat) = function.comdat {
+        if let Some(comdat) = function.comdat() {
             if module.comdat_named(comdat).is_none() {
                 errors.push(Error::verify(format!(
                     "function @{} uses undefined comdat `${}`",
@@ -214,7 +214,7 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
         }
         verify_function_attributes(module, function, &mut errors);
         if function.is_declaration {
-            if function.comdat.is_some() {
+            if function.comdat().is_some() {
                 errors.push(Error::verify(format!(
                     "declaration @{} may not be in a comdat",
                     module.name(function.name)
@@ -526,7 +526,7 @@ fn verify_function(
         }
     }
     if !function.is_declaration
-        && function.personality.is_none()
+        && function.personality().is_none()
         && function.insts.iter().any(|(_, inst)| {
             matches!(
                 inst.kind,

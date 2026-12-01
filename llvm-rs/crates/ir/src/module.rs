@@ -485,13 +485,13 @@ impl Module {
                     remap_operand_metadata(operand, redirects);
                 });
             }
-            if let Some(operand) = &mut self.functions[function_id].personality {
+            if let Some(operand) = self.functions[function_id].personality_mut() {
                 remap_operand_metadata(operand, redirects);
             }
-            if let Some(operand) = &mut self.functions[function_id].prefix {
+            if let Some(operand) = self.functions[function_id].prefix_mut() {
                 remap_operand_metadata(operand, redirects);
             }
-            if let Some(operand) = &mut self.functions[function_id].prologue {
+            if let Some(operand) = self.functions[function_id].prologue_mut() {
                 remap_operand_metadata(operand, redirects);
             }
         }
@@ -563,13 +563,13 @@ impl Module {
                     remap_operand_metadata(operand, &canonical);
                 });
             }
-            if let Some(operand) = &mut self.functions[function_id].personality {
+            if let Some(operand) = self.functions[function_id].personality_mut() {
                 remap_operand_metadata(operand, &canonical);
             }
-            if let Some(operand) = &mut self.functions[function_id].prefix {
+            if let Some(operand) = self.functions[function_id].prefix_mut() {
                 remap_operand_metadata(operand, &canonical);
             }
-            if let Some(operand) = &mut self.functions[function_id].prologue {
+            if let Some(operand) = self.functions[function_id].prologue_mut() {
                 remap_operand_metadata(operand, &canonical);
             }
         }
@@ -723,9 +723,9 @@ impl Module {
         let mut live = FastHashSet::default();
         for (_, function) in self.functions.iter() {
             for operand in [
-                function.personality.as_ref(),
-                function.prefix.as_ref(),
-                function.prologue.as_ref(),
+                function.personality(),
+                function.prefix(),
+                function.prologue(),
             ]
             .into_iter()
             .flatten()
@@ -919,7 +919,7 @@ impl Module {
             }
         }
         for id in self.ordered_functions() {
-            if let Some(name) = self.functions[id].comdat {
+            if let Some(name) = self.functions[id].comdat() {
                 if let Some(comdat_id) = self.comdat_id(name) {
                     if seen.insert(comdat_id) {
                         used.push(comdat_id);
@@ -1180,9 +1180,9 @@ impl Module {
         for function_id in functions {
             for slot in 0..3 {
                 let operand = match slot {
-                    0 => &mut self.functions[function_id].personality,
-                    1 => &mut self.functions[function_id].prefix,
-                    _ => &mut self.functions[function_id].prologue,
+                    0 => self.functions[function_id].personality_mut(),
+                    1 => self.functions[function_id].prefix_mut(),
+                    _ => self.functions[function_id].prologue_mut(),
                 };
                 let Some(operand) = operand else { continue };
                 match operand.kind {

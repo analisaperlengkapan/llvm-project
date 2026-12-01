@@ -179,7 +179,7 @@ fn print_module_into(
     }
     for id in module.ordered_functions() {
         let function = &module.functions[id];
-        if function.attr_group.is_none() {
+        if function.attr_group().is_none() {
             let text = inline_group_text(function);
             if !text.is_empty() {
                 let group = match group_texts.iter().position(|existing| *existing == text) {
@@ -420,7 +420,7 @@ fn parse_group_ref(text: &str) -> Option<u32> {
 }
 
 fn function_attr_text(module: &Module, function: &Function) -> Option<String> {
-    if let Some(group) = function.attr_group {
+    if let Some(group) = function.attr_group() {
         let (_, text) = module.attr_groups.iter().find(|(id, _)| *id == group)?;
         return Some(text.clone());
     }
@@ -901,7 +901,7 @@ fn print_function(
         out.push(')');
     }
     let group = function
-        .attr_group
+        .attr_group()
         .and_then(|group| group_map.get(&group).copied())
         .or(inline_group);
     if let Some(group) = group {
@@ -919,11 +919,11 @@ fn print_function(
             out.push_str(&attr.0);
         }
     }
-    if let Some(section) = &function.section {
+    if let Some(section) = function.section() {
         out.push_str(" section ");
         write_quoted_bytes(out, section.as_bytes());
     }
-    if let Some(comdat) = function.comdat {
+    if let Some(comdat) = function.comdat() {
         out.push_str(" comdat");
         if module.name(comdat) != module.name(function.name) {
             out.push_str("($");
@@ -931,23 +931,23 @@ fn print_function(
             out.push(')');
         }
     }
-    if let Some(align) = function.align {
+    if let Some(align) = function.align() {
         out.push_str(" align ");
         write_i128(out, i128::from(align));
     }
-    if let Some(gc) = &function.gc {
+    if let Some(gc) = function.gc() {
         out.push_str(" gc ");
         write_quoted_bytes(out, gc.as_bytes());
     }
-    if let Some(prefix) = function.prefix {
+    if let Some(prefix) = function.prefix() {
         out.push_str(" prefix ");
         write_operand(module, function, prefix, metadata_ids, out);
     }
-    if let Some(prologue) = function.prologue {
+    if let Some(prologue) = function.prologue() {
         out.push_str(" prologue ");
         write_operand(module, function, prologue, metadata_ids, out);
     }
-    if let Some(personality) = function.personality {
+    if let Some(personality) = function.personality() {
         out.push_str(" personality ");
         write_operand(module, function, personality, metadata_ids, out);
     }

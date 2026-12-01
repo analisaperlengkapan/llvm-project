@@ -102,6 +102,33 @@ pub struct Block {
     pub insts: Vec<InstId>,
 }
 
+/// Rare function fields kept out of the hot `Function` layout.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct FunctionExtras {
+    align: Option<u64>,
+    comdat: Option<Symbol>,
+    section: Option<Rc<str>>,
+    gc: Option<String>,
+    attr_group: Option<u32>,
+    personality: Option<Operand>,
+    prefix: Option<Operand>,
+    prologue: Option<Operand>,
+}
+
+impl FunctionExtras {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.align.is_none()
+            && self.comdat.is_none()
+            && self.section.is_none()
+            && self.gc.is_none()
+            && self.attr_group.is_none()
+            && self.personality.is_none()
+            && self.prefix.is_none()
+            && self.prologue.is_none()
+    }
+}
+
 /// One LLVM function or declaration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Function {
@@ -112,10 +139,6 @@ pub struct Function {
     pub dso_local: bool,
     pub unnamed_addr: bool,
     pub local_unnamed_addr: bool,
-    pub align: Option<u64>,
-    pub comdat: Option<Symbol>,
-    pub section: Option<Rc<str>>,
-    pub gc: Option<String>,
     pub calling_conv: u32,
     pub addrspace: u32,
     pub is_declaration: bool,
@@ -123,10 +146,7 @@ pub struct Function {
     pub is_placeholder: bool,
     pub ret_attrs: Arc<Vec<Attribute>>,
     pub attrs: Arc<Vec<Attribute>>,
-    pub attr_group: Option<u32>,
-    pub personality: Option<Operand>,
-    pub prefix: Option<Operand>,
-    pub prologue: Option<Operand>,
+    extras: Option<Box<FunctionExtras>>,
     pub params: Vec<Param>,
     pub locals: Vec<Local>,
     pub blocks: Arena<Block>,
@@ -154,6 +174,160 @@ pub fn into_attributes(attrs: Vec<Attribute>) -> Arc<Vec<Attribute>> {
 }
 
 impl Function {
+    #[inline]
+    fn extras_mut(&mut self) -> &mut FunctionExtras {
+        self.extras
+            .get_or_insert_with(|| Box::new(FunctionExtras::default()))
+    }
+
+    #[inline]
+    fn drop_empty_extras(&mut self) {
+        if self.extras.as_ref().is_some_and(|extras| extras.is_empty()) {
+            self.extras = None;
+        }
+    }
+
+    #[inline]
+    fn extra<T: Copy>(&self, slot: impl FnOnce(&FunctionExtras) -> Option<T>) -> Option<T> {
+        self.extras.as_deref().and_then(slot)
+    }
+
+    #[inline]
+    fn set_extra<T>(
+        &mut self,
+        value: Option<T>,
+        slot: impl FnOnce(&mut FunctionExtras) -> &mut Option<T>,
+    ) {
+        if let Some(value) = value {
+            *slot(self.extras_mut()) = Some(value);
+        } else if let Some(extras) = self.extras.as_mut() {
+            *slot(extras) = None;
+            self.drop_empty_extras();
+        }
+    }
+
+    /// Returns the function alignment.
+    #[inline]
+    pub fn align(&self) -> Option<u64> {
+        self.extra(|extras| extras.align)
+    }
+
+    /// Sets the function alignment.
+    #[inline]
+    pub fn set_align(&mut self, align: Option<u64>) {
+        self.set_extra(align, |extras| &mut extras.align);
+    }
+
+    /// Returns the COMDAT symbol.
+    #[inline]
+    pub fn comdat(&self) -> Option<Symbol> {
+        self.extra(|extras| extras.comdat)
+    }
+
+    /// Sets the COMDAT symbol.
+    #[inline]
+    pub fn set_comdat(&mut self, comdat: Option<Symbol>) {
+        self.set_extra(comdat, |extras| &mut extras.comdat);
+    }
+
+    /// Returns the section name.
+    #[inline]
+    pub fn section(&self) -> Option<&Rc<str>> {
+        self.extras
+            .as_ref()
+            .and_then(|extras| extras.section.as_ref())
+    }
+
+    /// Sets the section name.
+    #[inline]
+    pub fn set_section(&mut self, section: Option<Rc<str>>) {
+        self.set_extra(section, |extras| &mut extras.section);
+    }
+
+    /// Returns the GC name.
+    #[inline]
+    pub fn gc(&self) -> Option<&String> {
+        self.extras.as_ref().and_then(|extras| extras.gc.as_ref())
+    }
+
+    /// Sets the GC name.
+    #[inline]
+    pub fn set_gc(&mut self, gc: Option<String>) {
+        self.set_extra(gc, |extras| &mut extras.gc);
+    }
+
+    /// Returns the attribute group number.
+    #[inline]
+    pub fn attr_group(&self) -> Option<u32> {
+        self.extra(|extras| extras.attr_group)
+    }
+
+    /// Sets the attribute group number.
+    #[inline]
+    pub fn set_attr_group(&mut self, attr_group: Option<u32>) {
+        self.set_extra(attr_group, |extras| &mut extras.attr_group);
+    }
+
+    /// Returns the personality operand.
+    #[inline]
+    pub fn personality(&self) -> Option<Operand> {
+        self.extra(|extras| extras.personality)
+    }
+
+    /// Returns mutable access to the personality operand.
+    #[inline]
+    pub fn personality_mut(&mut self) -> Option<&mut Operand> {
+        self.extras
+            .as_mut()
+            .and_then(|extras| extras.personality.as_mut())
+    }
+
+    /// Sets the personality operand.
+    #[inline]
+    pub fn set_personality(&mut self, personality: Option<Operand>) {
+        self.set_extra(personality, |extras| &mut extras.personality);
+    }
+
+    /// Returns the prefix operand.
+    #[inline]
+    pub fn prefix(&self) -> Option<Operand> {
+        self.extra(|extras| extras.prefix)
+    }
+
+    /// Returns mutable access to the prefix operand.
+    #[inline]
+    pub fn prefix_mut(&mut self) -> Option<&mut Operand> {
+        self.extras
+            .as_mut()
+            .and_then(|extras| extras.prefix.as_mut())
+    }
+
+    /// Sets the prefix operand.
+    #[inline]
+    pub fn set_prefix(&mut self, prefix: Option<Operand>) {
+        self.set_extra(prefix, |extras| &mut extras.prefix);
+    }
+
+    /// Returns the prologue operand.
+    #[inline]
+    pub fn prologue(&self) -> Option<Operand> {
+        self.extra(|extras| extras.prologue)
+    }
+
+    /// Returns mutable access to the prologue operand.
+    #[inline]
+    pub fn prologue_mut(&mut self) -> Option<&mut Operand> {
+        self.extras
+            .as_mut()
+            .and_then(|extras| extras.prologue.as_mut())
+    }
+
+    /// Sets the prologue operand.
+    #[inline]
+    pub fn set_prologue(&mut self, prologue: Option<Operand>) {
+        self.set_extra(prologue, |extras| &mut extras.prologue);
+    }
+
     /// Creates an empty function with room for a typical body.
     pub fn with_capacity(
         name: Symbol,
@@ -201,20 +375,13 @@ impl Function {
             dso_local: false,
             unnamed_addr: false,
             local_unnamed_addr: false,
-            align: None,
-            comdat: None,
-            section: None,
-            gc: None,
             calling_conv: 0,
             addrspace: 0,
             is_declaration: true,
             is_placeholder: false,
             ret_attrs: empty_attributes(),
             attrs: empty_attributes(),
-            attr_group: None,
-            personality: None,
-            prefix: None,
-            prologue: None,
+            extras: None,
             params: Vec::new(),
             locals: Vec::new(),
             blocks: Arena::new(),
@@ -403,6 +570,18 @@ impl Function {
 mod tests {
     use super::*;
     use crate::inst::InstKind;
+
+    #[test]
+    fn rare_function_fields_allocate_lazily() {
+        let mut function = Function::new(Symbol::default(), 0);
+        assert!(function.extras.is_none());
+        function.set_align(Some(16));
+        assert_eq!(function.align(), Some(16));
+        assert!(function.extras.is_some());
+        function.set_align(None);
+        assert_eq!(function.align(), None);
+        assert!(function.extras.is_none());
+    }
 
     #[test]
     fn locals_and_blocks_are_stable() {

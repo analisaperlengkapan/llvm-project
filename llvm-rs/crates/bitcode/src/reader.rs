@@ -787,14 +787,22 @@ impl Reader {
         let mut function = Function::new(symbol, ty);
         function.is_declaration = is_declaration;
         function.linkage = linkage;
-        function.align = align;
+        if align.is_some() {
+            function.set_align(align);
+        }
         function.visibility = visibility;
         function.unnamed_addr = unnamed_addr;
         function.local_unnamed_addr = local_unnamed_addr;
         function.dso_local = dso_local;
-        function.comdat = comdat;
-        function.section = section;
-        function.gc = gc;
+        if comdat.is_some() {
+            function.set_comdat(comdat);
+        }
+        if section.is_some() {
+            function.set_section(section);
+        }
+        if gc.is_some() {
+            function.set_gc(gc);
+        }
         function.calling_conv = calling_conv;
         function.addrspace = u32::try_from(record.operands.get(18).copied().unwrap_or(0))
             .map_err(|_| Error::bitcode("function address space is out of range"))?;
@@ -810,7 +818,7 @@ impl Reader {
                 u32::MAX => {
                     function.attrs = attrs.clone();
                     if !attrs.is_empty() {
-                        function.attr_group = Some(self.attribute_group(attrs)?);
+                        function.set_attr_group(Some(self.attribute_group(attrs)?));
                     }
                 }
                 _ => {
@@ -1626,17 +1634,17 @@ impl Reader {
         let pending = core::mem::take(&mut self.pending_personalities);
         for (function, value) in pending {
             let personality = self.resolve_module_operand(value)?;
-            self.module.functions[function].personality = Some(personality);
+            self.module.functions[function].set_personality(Some(personality));
         }
         let pending = core::mem::take(&mut self.pending_prefixes);
         for (function, value) in pending {
             let prefix = self.resolve_module_operand(value)?;
-            self.module.functions[function].prefix = Some(prefix);
+            self.module.functions[function].set_prefix(Some(prefix));
         }
         let pending = core::mem::take(&mut self.pending_prologues);
         for (function, value) in pending {
             let prologue = self.resolve_module_operand(value)?;
-            self.module.functions[function].prologue = Some(prologue);
+            self.module.functions[function].set_prologue(Some(prologue));
         }
         Ok(())
     }

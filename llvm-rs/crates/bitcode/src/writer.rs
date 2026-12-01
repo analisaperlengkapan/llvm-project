@@ -481,7 +481,7 @@ impl<'a> Writer<'a> {
         }
         for &id in &function_ids {
             let function = &module.functions[id];
-            if let Some(section) = &function.section {
+            if let Some(section) = function.section() {
                 intern_section(&mut sections, &mut section_ids, Rc::clone(section));
             }
         }
@@ -659,7 +659,7 @@ impl<'a> Writer<'a> {
         let mut seen: Vec<String> = Vec::new();
         for index in 0..self.function_ids.len() {
             let id = self.function_ids[index];
-            if let Some(gc) = &self.module.functions[id].gc
+            if let Some(gc) = self.module.functions[id].gc()
                 && !seen.contains(gc)
             {
                 seen.push(gc.clone());
@@ -673,10 +673,10 @@ impl<'a> Writer<'a> {
         let mut seen: Vec<&str> = Vec::new();
         for index in 0..self.function_ids.len() {
             let id = self.function_ids[index];
-            if let Some(name) = &self.module.functions[id].gc
+            if let Some(name) = self.module.functions[id].gc()
                 && !seen.contains(&name.as_str())
             {
-                seen.push(name);
+                seen.push(name.as_str());
             }
         }
         seen.iter()
@@ -1212,8 +1212,7 @@ impl<'a> Writer<'a> {
         for index in 0..self.function_ids.len() {
             let function_id = self.function_ids[index];
             let gc_id = self.module.functions[function_id]
-                .gc
-                .as_deref()
+                .gc()
                 .map(|gc| self.gc_index(gc))
                 .unwrap_or(0);
             let function = self.take_function(function_id);
@@ -1239,19 +1238,19 @@ impl<'a> Writer<'a> {
             .get(&function_id)
             .copied()
             .unwrap_or(0) as u64;
-        let personality = match function.personality {
+        let personality = match function.personality() {
             Some(personality) => self.operand_value_id(&personality)? as u64 + 1,
             None => 0,
         };
-        let prefix = match function.prefix {
+        let prefix = match function.prefix() {
             Some(prefix) => self.operand_value_id(&prefix)? as u64 + 1,
             None => 0,
         };
-        let prologue = match function.prologue {
+        let prologue = match function.prologue() {
             Some(prologue) => self.operand_value_id(&prologue)? as u64 + 1,
             None => 0,
         };
-        let section = match &function.section {
+        let section = match function.section() {
             Some(section) => self
                 .section_ids
                 .get(section.as_ref())
@@ -1273,7 +1272,7 @@ impl<'a> Writer<'a> {
                 self.function_aligns
                     .get(&function_id)
                     .copied()
-                    .or(function.align),
+                    .or(function.align()),
             ) as u64,
             section,
             visibility_code(function.visibility) as u64,
@@ -1281,7 +1280,7 @@ impl<'a> Writer<'a> {
             unnamed_addr_code(function.unnamed_addr, function.local_unnamed_addr),
             prologue,
             0,
-            self.comdat_bitcode_id(function.comdat),
+            self.comdat_bitcode_id(function.comdat()),
             prefix,
             personality,
             function.dso_local as u64,

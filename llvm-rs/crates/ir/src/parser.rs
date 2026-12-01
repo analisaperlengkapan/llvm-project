@@ -191,35 +191,38 @@ fn normalize_function_aligns(module: &mut crate::module::Module) {
             .retain(|(id, _)| !empty_groups.contains(id));
     }
     for function in module.functions.values_mut() {
-        let attrs = Arc::make_mut(&mut function.attrs);
+        let attr_group = function.attr_group();
         let mut align = None;
-        attrs.retain(|attr| {
-            let text = attr.0.trim();
-            if let Some(group) = text.strip_prefix('#').and_then(|id| id.parse().ok())
-                && empty_groups.contains(&group)
-            {
-                if let Some((_, value)) = group_aligns.iter().find(|(id, _)| *id == group) {
-                    align = Some(*value);
+        {
+            let attrs = Arc::make_mut(&mut function.attrs);
+            attrs.retain(|attr| {
+                let text = attr.0.trim();
+                if let Some(group) = text.strip_prefix('#').and_then(|id| id.parse().ok())
+                    && empty_groups.contains(&group)
+                {
+                    if let Some((_, value)) = group_aligns.iter().find(|(id, _)| *id == group) {
+                        align = Some(*value);
+                    }
+                    return false;
                 }
-                return false;
-            }
-            if let Some(value) = text.strip_prefix("align ")
-                && let Ok(value) = value.trim().parse()
-            {
-                align = Some(value);
-                return false;
-            }
-            true
-        });
-        if let Some(group) = function.attr_group
+                if let Some(value) = text.strip_prefix("align ")
+                    && let Ok(value) = value.trim().parse()
+                {
+                    align = Some(value);
+                    return false;
+                }
+                true
+            });
+        }
+        if let Some(group) = attr_group
             && empty_groups.contains(&group)
         {
             if let Some((_, value)) = group_aligns.iter().find(|(id, _)| *id == group) {
                 align = Some(*value);
             }
-            function.attr_group = None;
+            function.set_attr_group(None);
         }
-        for attr in attrs.iter() {
+        for attr in function.attrs.iter() {
             let Some(group) = attr
                 .0
                 .trim()
@@ -232,13 +235,13 @@ fn normalize_function_aligns(module: &mut crate::module::Module) {
                 align = Some(*value);
             }
         }
-        if let Some(group) = function.attr_group
+        if let Some(group) = function.attr_group()
             && let Some((_, value)) = group_aligns.iter().find(|(id, _)| *id == group)
         {
             align = Some(*value);
         }
         if align.is_some() {
-            function.align = align;
+            function.set_align(align);
         }
     }
 }
@@ -2138,7 +2141,9 @@ impl<'a> Parser<'a> {
                 true
             }
         });
-        function.align = align;
+        if align.is_some() {
+            function.set_align(align);
+        }
         function.attrs = into_attributes(function_attrs);
         if is_declaration {
             if self.at_eol() {
@@ -2251,29 +2256,31 @@ impl<'a> Parser<'a> {
                                 } else {
                                     self.parse_value(function, ty)?
                                 };
-                                function.personality = Some(value);
+                                function.set_personality(Some(value));
                             }
                             "section" => {
                                 self.advance();
-                                function.section = Some(self.expect_rc_string()?);
+                                function.set_section(Some(self.expect_rc_string()?));
                             }
                             "gc" => {
                                 self.advance();
-                                function.gc = Some(self.expect_string()?);
+                                function.set_gc(Some(self.expect_string()?));
                             }
                             "prefix" => {
                                 self.advance();
                                 let ty = self.parse_type()?;
-                                function.prefix = Some(self.parse_value(function, ty)?);
+                                let value = self.parse_value(function, ty)?;
+                                function.set_prefix(Some(value));
                             }
                             "prologue" => {
                                 self.advance();
                                 let ty = self.parse_type()?;
-                                function.prologue = Some(self.parse_value(function, ty)?);
+                                let value = self.parse_value(function, ty)?;
+                                function.set_prologue(Some(value));
                             }
                             "align" => {
                                 let value = self.expect_int()?;
-                                function.align = Some(value as u64);
+                                function.set_align(Some(value as u64));
                             }
                             "addrspace" => {
                                 self.advance();
@@ -2294,9 +2301,9 @@ impl<'a> Parser<'a> {
                                 if self.eat_punct('(') {
                                     let (name, _) = self.expect_comdat()?;
                                     self.expect_punct(')')?;
-                                    function.comdat = Some(self.module.intern(&name));
+                                    function.set_comdat(Some(self.module.intern(&name)));
                                 } else {
-                                    function.comdat = Some(function.name);
+                                    function.set_comdat(Some(function.name));
                                 }
                             }
                             other => {
@@ -6137,7 +6144,7 @@ entry:
             "{printed}"
         );
         let id = module.ordered_functions()[0];
-        assert_eq!(module.functions[id].align, Some(16));
+        assert_eq!(module.functions[id].align(), Some(16));
         let reparsed = parse_module(&printed).expect("reparse");
         assert_eq!(print_module(&reparsed), printed);
     }
