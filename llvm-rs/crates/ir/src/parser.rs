@@ -5637,6 +5637,33 @@ entry:
     }
 
     #[test]
+    fn forward_calls_bind_to_ifuncs() {
+        let source = r#"
+define void @caller() {
+entry:
+  call void @foo()
+  ret void
+}
+
+@foo = ifunc void (), ptr @resolver
+
+define ptr @resolver() {
+entry:
+  ret ptr @foo
+}
+"#;
+        let module = parse_module(source).expect("parse forward ifunc call");
+        let printed = print_module(&module);
+        assert!(
+            printed.contains("@foo = ifunc void (), ptr @resolver"),
+            "{printed}"
+        );
+        assert!(printed.contains("call void @foo()"), "{printed}");
+        assert!(!printed.contains("declare void @foo()"), "{printed}");
+        parse_module(&printed).expect("reparse forward ifunc call");
+    }
+
+    #[test]
     fn forward_prefix_and_prologue_bind_to_functions() {
         let source = r#"
 define void @f() prefix ptr @later prologue ptr @later {
