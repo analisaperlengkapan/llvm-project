@@ -3809,20 +3809,29 @@ impl<'a> Parser<'a> {
                     ));
                     return Ok(id);
                 }
-                if &*text == "no_cfi" {
+                if &*text == "no_cfi" || &*text == "dso_local_equivalent" {
                     let value = self.parse_constant(ty)?;
                     if !matches!(
                         self.module.constant(value).kind,
                         ConstKind::Function(_) | ConstKind::Global(_)
                     ) {
-                        return Err(Error::parse_at("no_cfi requires a global value", span));
+                        return Err(Error::parse_at(
+                            format!("{text} requires a global value"),
+                            span,
+                        ));
                     }
-                    return Ok(self.module.add_constant(Constant::new(
-                        ty,
-                        ConstKind::Expr(ConstExpr::NoCfi {
+                    let expr = if &*text == "no_cfi" {
+                        ConstExpr::NoCfi {
                             value: Operand::constant(ty, value),
-                        }),
-                    )));
+                        }
+                    } else {
+                        ConstExpr::DsoLocalEquivalent {
+                            value: Operand::constant(ty, value),
+                        }
+                    };
+                    return Ok(self
+                        .module
+                        .add_constant(Constant::new(ty, ConstKind::Expr(expr))));
                 }
                 if let Some(op) = CastOp::parse(&text) {
                     return self.parse_const_cast(ty, op, span);
