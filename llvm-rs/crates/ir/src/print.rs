@@ -431,6 +431,16 @@ fn write_debug_string(
     write_debug_ref(module, value, ids, out);
 }
 
+fn write_debug_required_string(module: &Module, value: Option<MetadataId>, out: &mut String) {
+    if let Some(id) = value
+        && let Metadata::String(text) = module.metadata(id)
+    {
+        write_quoted_bytes(out, text);
+        return;
+    }
+    out.push_str("\"\"");
+}
+
 fn write_debug_int_or_meta(
     module: &Module,
     value: Option<MetadataId>,
@@ -449,6 +459,19 @@ fn write_debug_int_or_meta(
         return;
     }
     write_debug_ref(module, Some(id), ids, out);
+}
+
+fn debug_int_or_meta_is_zero(module: &Module, value: Option<MetadataId>) -> bool {
+    let Some(id) = value else {
+        return true;
+    };
+    if let Metadata::Value { ty, value } = module.metadata(id)
+        && matches!(module.types.get(*ty), Type::Int(64))
+        && let ConstKind::Int(number) = module.constant(*value).kind
+    {
+        return number == 0;
+    }
+    false
 }
 
 fn write_debug_signed_or_meta(
@@ -603,9 +626,9 @@ fn write_debug_node(
             source,
         } => {
             debug_field(out, &mut first, "filename");
-            write_debug_string(module, *filename, ids, out);
+            write_debug_required_string(module, *filename, out);
             debug_field(out, &mut first, "directory");
-            write_debug_string(module, *directory, ids, out);
+            write_debug_required_string(module, *directory, out);
             if *checksum_kind != 0 && checksum.is_some() {
                 debug_field(out, &mut first, "checksumkind");
                 write_debug_enum(
@@ -659,7 +682,7 @@ fn write_debug_node(
                 debug_field(out, &mut first, "line");
                 write_u64(out, u64::from(*line));
             }
-            if size.is_some() {
+            if !debug_int_or_meta_is_zero(module, *size) {
                 debug_field(out, &mut first, "size");
                 write_debug_int_or_meta(module, *size, ids, out);
             }
@@ -923,17 +946,17 @@ fn write_debug_node(
             }
             debug_field(out, &mut first, "baseType");
             write_debug_ref(module, *base_type, ids, out);
-            if *size != 0 {
+            if !debug_int_or_meta_is_zero(module, *size) {
                 debug_field(out, &mut first, "size");
-                write_u64(out, *size);
+                write_debug_int_or_meta(module, *size, ids, out);
             }
             if *align != 0 {
                 debug_field(out, &mut first, "align");
                 write_u64(out, u64::from(*align));
             }
-            if *offset != 0 {
+            if !debug_int_or_meta_is_zero(module, *offset) {
                 debug_field(out, &mut first, "offset");
-                write_u64(out, *offset);
+                write_debug_int_or_meta(module, *offset, ids, out);
             }
             if *flags != 0 {
                 debug_field(out, &mut first, "flags");
@@ -1065,17 +1088,17 @@ fn write_debug_node(
                 debug_field(out, &mut first, "baseType");
                 write_debug_ref(module, *base_type, ids, out);
             }
-            if *size != 0 {
+            if !debug_int_or_meta_is_zero(module, *size) {
                 debug_field(out, &mut first, "size");
-                write_u64(out, *size);
+                write_debug_int_or_meta(module, *size, ids, out);
             }
             if *align != 0 {
                 debug_field(out, &mut first, "align");
                 write_u64(out, u64::from(*align));
             }
-            if *offset != 0 {
+            if !debug_int_or_meta_is_zero(module, *offset) {
                 debug_field(out, &mut first, "offset");
-                write_u64(out, *offset);
+                write_debug_int_or_meta(module, *offset, ids, out);
             }
             if *flags != 0 {
                 debug_field(out, &mut first, "flags");
@@ -1170,8 +1193,17 @@ fn write_debug_node(
             source_language_version,
             dialect,
         } => {
-            debug_field(out, &mut first, "language");
-            write_debug_enum(out, *language, debug::language_name(*language));
+            if *language & (1u64 << 63) != 0 {
+                debug_field(out, &mut first, "sourceLanguageName");
+                write_debug_enum(
+                    out,
+                    *language & !(1u64 << 63),
+                    debug::language_name_name(*language & !(1u64 << 63)),
+                );
+            } else {
+                debug_field(out, &mut first, "language");
+                write_debug_enum(out, *language, debug::language_name(*language));
+            }
             debug_field(out, &mut first, "file");
             write_debug_ref(module, *file, ids, out);
             if producer.is_some() {
@@ -1240,13 +1272,17 @@ fn write_debug_node(
                 debug_field(out, &mut first, "sdk");
                 write_debug_string(module, *sdk, ids, out);
             }
-            if *source_language_version != 0 {
+            if *source_language_version != 0 && *language & (1u64 << 63) != 0 {
                 debug_field(out, &mut first, "sourceLanguageVersion");
                 write_u64(out, u64::from(*source_language_version));
             }
             if *dialect != 0 {
                 debug_field(out, &mut first, "dialect");
-                write_u64(out, u64::from(*dialect));
+                write_debug_enum(
+                    out,
+                    u64::from(*dialect),
+                    debug::language_dialect_name(u64::from(*dialect)),
+                );
             }
         }
         DebugKind::Subprogram {
@@ -1474,6 +1510,9 @@ fn write_debug_node(
             name,
             file,
             line,
+            column,
+            is_artificial,
+            coro_suspend_idx,
         } => {
             debug_field(out, &mut first, "scope");
             write_debug_ref(module, *scope, ids, out);
@@ -1485,9 +1524,19 @@ fn write_debug_node(
                 debug_field(out, &mut first, "file");
                 write_debug_ref(module, *file, ids, out);
             }
-            if *line != 0 {
-                debug_field(out, &mut first, "line");
-                write_u64(out, u64::from(*line));
+            debug_field(out, &mut first, "line");
+            write_u64(out, u64::from(*line));
+            if *column != 0 {
+                debug_field(out, &mut first, "column");
+                write_u64(out, u64::from(*column));
+            }
+            if *is_artificial {
+                debug_field(out, &mut first, "isArtificial");
+                out.push_str("true");
+            }
+            if let Some(index) = coro_suspend_idx {
+                debug_field(out, &mut first, "coroSuspendIdx");
+                write_u64(out, u64::from(*index));
             }
         }
         DebugKind::AssignId => {}

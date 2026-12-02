@@ -2297,6 +2297,14 @@ fn derived_type_roundtrip() {
         ),
         "{printed}"
     );
+    assert!(
+        printed.contains(
+            "!DIDerivedType(tag: DW_TAG_member, name: \"dyn\", baseType: !0, \
+             size: !DIExpression(DW_OP_plus_uconst, 4), align: 8, \
+             offset: !DIExpression(DW_OP_plus_uconst, 4))"
+        ),
+        "{printed}"
+    );
     let bytes = write_bitcode(&mut module).expect("write derived type fixture");
     let read = read_bitcode(&bytes).expect("read derived type fixture");
     verify_module(&read).expect("verify derived type bitcode");
@@ -2313,6 +2321,7 @@ fn reads_cpp_derived_type() {
     let printed = print_module(&module);
     assert!(
         printed.contains("tag: DW_TAG_pointer_type")
+            && printed.contains("size: 64")
             && printed.contains("dwarfAddressSpace: 3")
             && printed.contains("extraData: !DIExpression(DW_OP_plus_uconst, 4)"),
         "{printed}"

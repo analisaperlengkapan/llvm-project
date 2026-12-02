@@ -1051,6 +1051,19 @@ impl Reader {
         }
     }
 
+    fn debug_metadata_or_int(
+        &mut self,
+        encoded: u64,
+        is_metadata: bool,
+    ) -> Result<Option<MetadataId>> {
+        if is_metadata {
+            return self.debug_metadata_opt(encoded);
+        }
+        let ty = self.module.types.int(64);
+        let value = self.module.const_int(ty, u128::from(encoded));
+        Ok(Some(self.module.add_metadata_value(ty, value)))
+    }
+
     fn debug_u32(value: u64) -> u32 {
         value as u32
     }
@@ -1070,7 +1083,13 @@ impl Reader {
         let distinct = record.operands[0] & 1 != 0;
         let line = Self::debug_u32(record.operands[1]);
         let column = Self::debug_u32(record.operands[2]);
-        let scope = Some(self.metadata_slot(record.operands[3] + 1)?);
+        let scope = Some(
+            self.metadata_slot(
+                record.operands[3]
+                    .checked_add(1)
+                    .ok_or_else(|| Error::bitcode("DILocation scope id overflow"))?,
+            )?,
+        );
         let inlined_at = self.debug_metadata_opt(record.operands[4])?;
         let implicit_code = record.operands.len() >= 6 && record.operands[5] != 0;
         let atom_group = if record.operands.len() >= 8 {
@@ -1095,23 +1114,25 @@ impl Reader {
                 atom_rank,
             },
         )?;
-        self.location_ids.insert(
-            (
-                line,
-                column,
-                scope,
-                inlined_at,
-                implicit_code,
-                atom_group,
-                atom_rank,
-            ),
-            id,
-        );
+        if !distinct {
+            self.location_ids.insert(
+                (
+                    line,
+                    column,
+                    scope,
+                    inlined_at,
+                    implicit_code,
+                    atom_group,
+                    atom_rank,
+                ),
+                id,
+            );
+        }
         Ok(())
     }
 
     fn read_debug_file(&mut self, record: &Record) -> Result<()> {
-        if record.operands.len() < 3 {
+        if record.operands.len() != 3 && record.operands.len() != 5 && record.operands.len() != 6 {
             return Err(Error::bitcode("invalid DIFile record"));
         }
         let distinct = record.operands[0] != 0;
@@ -1253,7 +1274,7 @@ impl Reader {
     }
 
     fn read_debug_imported_entity(&mut self, record: &Record) -> Result<()> {
-        if record.operands.len() < 6 {
+        if record.operands.len() < 6 || record.operands.len() > 8 {
             return Err(Error::bitcode("invalid DIImportedEntity record"));
         }
         let operands = &record.operands;
@@ -1261,10 +1282,23 @@ impl Reader {
         let tag = Self::debug_u32(operands[1]);
         let scope = self.debug_metadata_opt(operands[2])?;
         let entity = self.debug_metadata_opt(operands[3])?;
-        let line = Self::debug_u32(operands[4]);
+        let has_file = operands.len() >= 7;
+        let line = if has_file {
+            Self::debug_u32(operands[4])
+        } else {
+            0
+        };
         let name = self.debug_metadata_opt(operands[5])?;
-        let file = self.debug_metadata_opt(operands.get(6).copied().unwrap_or(0))?;
-        let elements = self.debug_metadata_opt(operands.get(7).copied().unwrap_or(0))?;
+        let file = if has_file {
+            self.debug_metadata_opt(operands[6])?
+        } else {
+            None
+        };
+        let elements = if operands.len() >= 8 {
+            self.debug_metadata_opt(operands[7])?
+        } else {
+            None
+        };
         self.push_debug(
             distinct,
             DebugKind::ImportedEntity {
@@ -1280,7 +1314,7 @@ impl Reader {
     }
 
     fn read_debug_global_variable(&mut self, record: &Record) -> Result<()> {
-        if record.operands.len() < 11 {
+        if record.operands.len() < 12 {
             return Err(Error::bitcode("invalid DIGlobalVariable record"));
         }
         let operands = &record.operands;
@@ -1336,20 +1370,21 @@ impl Reader {
     }
 
     fn read_debug_derived_type(&mut self, record: &Record) -> Result<()> {
-        if record.operands.len() < 12 {
+        if record.operands.len() < 12 || record.operands.len() > 15 {
             return Err(Error::bitcode("invalid DIDerivedType record"));
         }
         let operands = &record.operands;
-        let distinct = operands[0] != 0;
+        let distinct = operands[0] & 1 != 0;
+        let size_is_metadata = operands[0] & 2 != 0;
         let tag = Self::debug_u32(operands[1]);
         let name = self.debug_metadata_opt(operands[2])?;
         let file = self.debug_metadata_opt(operands[3])?;
         let line = Self::debug_u32(operands[4]);
         let scope = self.debug_metadata_opt(operands[5])?;
         let base_type = self.debug_metadata_opt(operands[6])?;
-        let size = operands[7];
+        let size = self.debug_metadata_or_int(operands[7], size_is_metadata)?;
         let align = Self::debug_u32(operands[8]);
-        let offset = operands[9];
+        let offset = self.debug_metadata_or_int(operands[9], size_is_metadata)?;
         let flags = Self::debug_u32(operands[10]);
         let extra_data = self.debug_metadata_opt(operands[11])?;
         let address_space = operands
@@ -1388,21 +1423,17 @@ impl Reader {
         let is_unsigned = record.operands[0] & 2 != 0;
         let is_big_int = record.operands[0] & 4 != 0;
         let (bit_width, name_index, value_index) = if is_big_int {
+            if record.operands.len() < 4 {
+                return Err(Error::bitcode("invalid DIEnumerator record"));
+            }
             (Self::debug_u32(record.operands[1]), 2, 3)
         } else {
             (64, 2, 1)
         };
-        if bit_width > 64 {
-            return Err(Error::bitcode("DIEnumerator wider than 64 bits"));
+        if bit_width == 0 || bit_width > 64 {
+            return Err(Error::bitcode("DIEnumerator width is not in 1..=64"));
         }
-        let rotated = record.operands[value_index];
-        let decoded = if rotated & 1 == 0 {
-            rotated >> 1
-        } else if rotated == 1 {
-            1u64 << 63
-        } else {
-            (-(rotated as i64 >> 1)) as u64
-        };
+        let decoded = decode_signed(record.operands[value_index]) as u64;
         let value = if bit_width >= 64 {
             decoded
         } else {
@@ -1426,7 +1457,7 @@ impl Reader {
     }
 
     fn read_debug_subrange(&mut self, record: &Record) -> Result<()> {
-        if record.operands.len() < 3 {
+        if record.operands.len() < 5 {
             return Err(Error::bitcode("invalid DISubrange record"));
         }
         let version = record.operands[0] >> 1;
@@ -1450,20 +1481,21 @@ impl Reader {
     }
 
     fn read_debug_composite_type(&mut self, record: &Record) -> Result<()> {
-        if record.operands.len() < 16 {
+        if record.operands.len() < 16 || record.operands.len() > 26 {
             return Err(Error::bitcode("invalid DICompositeType record"));
         }
         let operands = &record.operands;
         let distinct = operands[0] & 1 != 0;
+        let size_is_metadata = operands[0] & 4 != 0;
         let tag = Self::debug_u32(operands[1]);
         let name = self.debug_metadata_opt(operands[2])?;
         let file = self.debug_metadata_opt(operands[3])?;
         let line = Self::debug_u32(operands[4]);
         let scope = self.debug_metadata_opt(operands[5])?;
         let base_type = self.debug_metadata_opt(operands[6])?;
-        let size = operands[7];
+        let size = self.debug_metadata_or_int(operands[7], size_is_metadata)?;
         let align = Self::debug_u32(operands[8]);
-        let offset = operands[9];
+        let offset = self.debug_metadata_or_int(operands[9], size_is_metadata)?;
         let flags = Self::debug_u32(operands[10]);
         let elements = self.debug_metadata_opt(operands[11])?;
         let runtime_lang = Self::debug_u32(operands[12]);
@@ -1580,7 +1612,7 @@ impl Reader {
     }
 
     fn read_debug_compile_unit(&mut self, record: &Record) -> Result<()> {
-        if record.operands.len() < 14 {
+        if record.operands.len() < 14 || record.operands.len() > 24 {
             return Err(Error::bitcode("invalid DICompileUnit record"));
         }
         let operands = &record.operands;
@@ -1620,12 +1652,15 @@ impl Reader {
         } else {
             None
         };
-        let source_language_version = if operands.len() > 22 {
+        let source_language_version = if operands.len() > 22 && language & (1u64 << 63) != 0 {
             Self::debug_u32(operands[22])
         } else {
             0
         };
         let dialect = if operands.len() > 23 {
+            if operands[23] > 2 {
+                return Err(Error::bitcode("invalid DICompileUnit dialect value"));
+            }
             operands[23] as u16
         } else {
             0
@@ -1838,7 +1873,8 @@ impl Reader {
             return Err(Error::bitcode("invalid DIExpression record"));
         }
         let distinct = record.operands[0] & 1 != 0;
-        let elements = record.operands[1..].to_vec();
+        let version = record.operands[0] >> 1;
+        let elements = upgrade_debug_expression(version, &record.operands[1..])?;
         self.push_debug(distinct, DebugKind::Expression { elements })
     }
 
@@ -1851,26 +1887,55 @@ impl Reader {
             let bc_id = operand
                 .checked_add(1)
                 .ok_or_else(|| Error::bitcode("DIArgList metadata id overflow"))?;
-            values.push(self.metadata_slot(bc_id)?);
+            let id = self.metadata_slot(bc_id)?;
+            if !matches!(
+                self.module.metadata(id),
+                Metadata::Placeholder | Metadata::Value { .. } | Metadata::LocalValue { .. }
+            ) {
+                return Err(Error::bitcode("DIArgList operand is not a value"));
+            }
+            values.push(id);
         }
         self.push_debug(false, DebugKind::ArgList { values })
     }
 
     fn read_debug_label(&mut self, record: &Record) -> Result<()> {
-        if record.operands.len() < 5 {
+        if record.operands.len() < 5 || record.operands.len() > 7 {
             return Err(Error::bitcode("invalid DILabel record"));
         }
-        let distinct = record.operands[0] != 0;
+        let distinct = record.operands[0] & 1 != 0;
+        let is_artificial = record.operands[0] & 2 != 0;
         let scope = self.debug_metadata_opt(record.operands[1])?;
         let name = self.debug_metadata_opt(record.operands[2])?;
         let file = self.debug_metadata_opt(record.operands[3])?;
+        let line = Self::debug_u32(record.operands[4]);
+        let column = if record.operands.len() > 5 {
+            Self::debug_u32(record.operands[5])
+        } else {
+            0
+        };
+        let coro_suspend_idx = if record.operands.len() > 6 {
+            let raw = record.operands[6];
+            if raw == u64::MAX {
+                None
+            } else if raw > u64::from(u32::MAX) {
+                return Err(Error::bitcode("DILabel coroSuspendIdx is too large"));
+            } else {
+                Some(raw as u32)
+            }
+        } else {
+            None
+        };
         self.push_debug(
             distinct,
             DebugKind::Label {
                 scope,
                 name,
                 file,
-                line: Self::debug_u32(record.operands[4]),
+                line,
+                column,
+                is_artificial,
+                coro_suspend_idx,
             },
         )
     }
@@ -1917,9 +1982,23 @@ impl Reader {
                                 local,
                             },
                             OperandKind::Const(value) => Metadata::Value { ty, value },
-                            _ => {
+                            OperandKind::Global(id) => Metadata::Value {
+                                ty,
+                                value: self.module.add_constant(Constant {
+                                    ty,
+                                    kind: ConstKind::Global(id),
+                                }),
+                            },
+                            OperandKind::Function(id) => Metadata::Value {
+                                ty,
+                                value: self.module.add_constant(Constant {
+                                    ty,
+                                    kind: ConstKind::Function(id),
+                                }),
+                            },
+                            OperandKind::Metadata(_) => {
                                 return Err(Error::bitcode(
-                                    "function metadata value is not a local or constant",
+                                    "function metadata value cannot be metadata",
                                 ));
                             }
                         }
@@ -2216,6 +2295,22 @@ impl Reader {
             .any(|metadata| matches!(metadata, Metadata::Placeholder))
         {
             return Err(Error::bitcode("unresolved metadata forward reference"));
+        }
+        for metadata in self.module.metadata.values() {
+            let Metadata::Debug(node) = metadata else {
+                continue;
+            };
+            let DebugKind::ArgList { values } = &node.kind else {
+                continue;
+            };
+            for value in values {
+                if !matches!(
+                    self.module.metadata(*value),
+                    Metadata::Value { .. } | Metadata::LocalValue { .. }
+                ) {
+                    return Err(Error::bitcode("DIArgList operand is not a value"));
+                }
+            }
         }
         for (name, nodes) in &self.module.named_metadata {
             for id in nodes {
@@ -3361,7 +3456,25 @@ impl Reader {
             let line = Self::debug_u32(record.operands[0]);
             let column = Self::debug_u32(record.operands[1]);
             let implicit_code = record.operands.len() > 4 && record.operands[4] != 0;
-            let key = (line, column, Some(scope), inlined_at, implicit_code, 0, 0);
+            let atom_group = if record.operands.len() == 7 {
+                record.operands[5]
+            } else {
+                0
+            };
+            let atom_rank = if record.operands.len() == 7 {
+                record.operands[6] as u8
+            } else {
+                0
+            };
+            let key = (
+                line,
+                column,
+                Some(scope),
+                inlined_at,
+                implicit_code,
+                atom_group,
+                atom_rank,
+            );
             let node = match self.location_ids.get(&key) {
                 Some(id) => *id,
                 None => {
@@ -3373,8 +3486,8 @@ impl Reader {
                             scope: Some(scope),
                             inlined_at,
                             implicit_code,
-                            atom_group: 0,
-                            atom_rank: 0,
+                            atom_group,
+                            atom_rank,
                         },
                     })))?;
                     self.location_ids.insert(key, id);
@@ -3496,7 +3609,13 @@ impl Reader {
         if bc_id == 0 {
             Ok(None)
         } else {
-            Ok(Some(self.metadata_slot(bc_id + 1)?))
+            Ok(Some(
+                self.metadata_slot(
+                    bc_id
+                        .checked_add(1)
+                        .ok_or_else(|| Error::bitcode("debug record metadata id overflow"))?,
+                )?,
+            ))
         }
     }
 
@@ -4920,6 +5039,70 @@ fn decode_fastmath(bits: u64) -> FastMath {
     flags
 }
 
+fn upgrade_debug_expression(version: u64, elements: &[u64]) -> Result<Vec<u64>> {
+    const DW_OP_DEREF: u64 = 0x06;
+    const DW_OP_CONSTU: u64 = 0x10;
+    const DW_OP_MINUS: u64 = 0x1c;
+    const DW_OP_PLUS: u64 = 0x22;
+    const DW_OP_PLUS_UCONST: u64 = 0x23;
+    const DW_OP_BIT_PIECE: u64 = 0x9d;
+    const DW_OP_LLVM_FRAGMENT: u64 = 0x1000;
+
+    let mut expr = match version {
+        3 => return Ok(elements.to_vec()),
+        0..=2 => elements.to_vec(),
+        _ => return Err(Error::bitcode("unsupported DIExpression version")),
+    };
+    if version == 0 && expr.len() >= 3 {
+        let index = expr.len() - 3;
+        if expr[index] == DW_OP_BIT_PIECE {
+            expr[index] = DW_OP_LLVM_FRAGMENT;
+        }
+    }
+    if version <= 1 && expr.first() == Some(&DW_OP_DEREF) {
+        let end = if expr.len() >= 3 && expr[expr.len() - 3] == DW_OP_LLVM_FRAGMENT {
+            expr.len() - 3
+        } else {
+            expr.len()
+        };
+        let deref = expr[0];
+        expr.copy_within(1..end, 0);
+        expr[end - 1] = deref;
+    }
+    if version <= 2 {
+        let mut upgraded = Vec::with_capacity(expr.len() + 2);
+        let mut index = 0;
+        while index < expr.len() {
+            let op = expr[index];
+            let size = match op {
+                DW_OP_CONSTU | DW_OP_MINUS | DW_OP_PLUS => 2,
+                DW_OP_LLVM_FRAGMENT => 3,
+                _ => 1,
+            };
+            let size = size.min(expr.len() - index);
+            let args = &expr[index + 1..index + size];
+            match op {
+                DW_OP_PLUS => {
+                    upgraded.push(DW_OP_PLUS_UCONST);
+                    upgraded.extend_from_slice(args);
+                }
+                DW_OP_MINUS => {
+                    upgraded.push(DW_OP_CONSTU);
+                    upgraded.extend_from_slice(args);
+                    upgraded.push(DW_OP_MINUS);
+                }
+                _ => {
+                    upgraded.push(op);
+                    upgraded.extend_from_slice(args);
+                }
+            }
+            index += size;
+        }
+        expr = upgraded;
+    }
+    Ok(expr)
+}
+
 fn decode_signed(value: u64) -> i64 {
     if value & 1 == 0 {
         (value >> 1) as i64
@@ -5594,6 +5777,32 @@ mod tests {
             .expect("second function metadata");
         assert_ne!(first, second);
         assert_eq!(reader.metadata_slot(1).expect("second slot"), second);
+    }
+
+    #[test]
+    fn upgrades_old_debug_expression_versions() {
+        assert_eq!(
+            upgrade_debug_expression(2, &[0x22, 4]).expect("version 2 plus"),
+            vec![0x23, 4]
+        );
+        assert_eq!(
+            upgrade_debug_expression(2, &[0x1c, 4]).expect("version 2 minus"),
+            vec![0x10, 4, 0x1c]
+        );
+        assert_eq!(
+            upgrade_debug_expression(1, &[0x06, 0x22, 4]).expect("version 1 deref"),
+            vec![0x23, 4, 0x06]
+        );
+        assert_eq!(
+            upgrade_debug_expression(1, &[0x06, 0x10, 8, 0x1000, 0, 32])
+                .expect("version 1 deref before fragment"),
+            vec![0x10, 8, 0x06, 0x1000, 0, 32]
+        );
+        assert_eq!(
+            upgrade_debug_expression(0, &[0x06, 0x9d, 0, 32]).expect("version 0 fragment"),
+            vec![0x06, 0x1000, 0, 32]
+        );
+        assert!(upgrade_debug_expression(4, &[]).is_err());
     }
 
     #[test]

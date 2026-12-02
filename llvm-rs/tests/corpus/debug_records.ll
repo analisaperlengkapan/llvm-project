@@ -24,4 +24,4 @@ entry:
 !8 = !DILocalVariable(name: "x", arg: 1, scope: !4, file: !1, line: 1, type: !7)
 !9 = !DILocation(line: 1, column: 1, scope: !4)
 !10 = distinct !DIAssignID()
-!11 = !DILabel(scope: !4, name: "l", file: !1, line: 1)
+!11 = !DILabel(scope: !4, name: "l", file: !1, line: 1, column: 4, isArtificial: true, coroSuspendIdx: 7)

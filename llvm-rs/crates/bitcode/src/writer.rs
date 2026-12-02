@@ -1707,30 +1707,30 @@ impl<'a> Writer<'a> {
             DebugKind::BasicType {
                 tag,
                 name,
+                scope,
+                file,
+                line,
                 size,
                 align,
+                data_size,
                 encoding,
+                extra_inhabitants,
                 flags,
-                ..
             } => {
-                let size = match size {
-                    Some(id) => match self.module.metadata(*id) {
-                        Metadata::Value { value, .. } => match self.module.constant(*value).kind {
-                            ConstKind::Int(value) => value as u64,
-                            _ => 0,
-                        },
-                        _ => 0,
-                    },
-                    None => 0,
-                };
+                let size_is_metadata = u64::from(size.is_some()) << 1;
                 let record = [
-                    u64::from(node.distinct),
+                    size_is_metadata | u64::from(node.distinct),
                     u64::from(*tag),
                     self.debug_opt_id(*name)?,
-                    size,
+                    self.debug_opt_id(*size)?,
                     u64::from(*align),
                     u64::from(*encoding),
                     u64::from(*flags),
+                    u64::from(*extra_inhabitants),
+                    u64::from(*data_size),
+                    self.debug_opt_id(*file)?,
+                    u64::from(*line),
+                    self.debug_opt_id(*scope)?,
                 ];
                 self.stream.emit_record(METADATA_BASIC_TYPE, &record);
             }
@@ -1869,16 +1869,16 @@ impl<'a> Writer<'a> {
                 annotations,
                 ptr_auth,
             } => {
-                record.push(u64::from(node.distinct));
+                record.push(u64::from(node.distinct) | 2);
                 record.push(u64::from(*tag));
                 record.push(self.debug_opt_id(*name)?);
                 record.push(self.debug_opt_id(*file)?);
                 record.push(u64::from(*line));
                 record.push(self.debug_opt_id(*scope)?);
                 record.push(self.debug_opt_id(*base_type)?);
-                record.push(*size);
+                record.push(self.debug_opt_id(*size)?);
                 record.push(u64::from(*align));
-                record.push(*offset);
+                record.push(self.debug_opt_id(*offset)?);
                 record.push(u64::from(*flags));
                 record.push(self.debug_opt_id(*extra_data)?);
                 record.push(address_space.map_or(0, |space| u64::from(space) + 1));
@@ -1944,16 +1944,16 @@ impl<'a> Writer<'a> {
                 rank,
                 annotations,
             } => {
-                record.push(u64::from(node.distinct) | 2);
+                record.push(u64::from(node.distinct) | 2 | 4);
                 record.push(u64::from(*tag));
                 record.push(self.debug_opt_id(*name)?);
                 record.push(self.debug_opt_id(*file)?);
                 record.push(u64::from(*line));
                 record.push(self.debug_opt_id(*scope)?);
                 record.push(self.debug_opt_id(*base_type)?);
-                record.push(*size);
+                record.push(self.debug_opt_id(*size)?);
                 record.push(u64::from(*align));
-                record.push(*offset);
+                record.push(self.debug_opt_id(*offset)?);
                 record.push(u64::from(*flags));
                 record.push(self.debug_opt_id(*elements)?);
                 record.push(u64::from(*runtime_lang));
@@ -1996,7 +1996,8 @@ impl<'a> Writer<'a> {
                 ranges_base_address,
                 sysroot,
                 sdk,
-                ..
+                source_language_version,
+                dialect,
             } => {
                 record.push(1);
                 record.push(*language);
@@ -2020,6 +2021,16 @@ impl<'a> Writer<'a> {
                 record.push(u64::from(*ranges_base_address));
                 record.push(self.debug_opt_id(*sysroot)?);
                 record.push(self.debug_opt_id(*sdk)?);
+                if *dialect > 2 {
+                    return Err(Error::bitcode("DICompileUnit dialect is out of range"));
+                }
+                if *source_language_version != 0 && *language & (1u64 << 63) == 0 {
+                    return Err(Error::bitcode(
+                        "DICompileUnit sourceLanguageVersion requires a versioned language",
+                    ));
+                }
+                record.push(u64::from(*source_language_version));
+                record.push(u64::from(*dialect));
                 self.stream.emit_record(METADATA_COMPILE_UNIT, &record);
             }
             DebugKind::Subprogram {
@@ -2042,7 +2053,7 @@ impl<'a> Writer<'a> {
                 thrown_types,
                 annotations,
                 target_func_name,
-                ..
+                key_instructions,
             } => {
                 record.push(u64::from(node.distinct) | 2 | 4);
                 record.push(self.debug_opt_id(*scope)?);
@@ -2064,6 +2075,7 @@ impl<'a> Writer<'a> {
                 record.push(self.debug_opt_id(*thrown_types)?);
                 record.push(self.debug_opt_id(*annotations)?);
                 record.push(self.debug_opt_id(*target_func_name)?);
+                record.push(u64::from(*key_instructions));
                 self.stream.emit_record(METADATA_SUBPROGRAM, &record);
             }
             DebugKind::Location {
@@ -2072,7 +2084,8 @@ impl<'a> Writer<'a> {
                 scope,
                 inlined_at,
                 implicit_code,
-                ..
+                atom_group,
+                atom_rank,
             } => {
                 record.push(u64::from(node.distinct));
                 record.push(u64::from(*line));
@@ -2081,6 +2094,8 @@ impl<'a> Writer<'a> {
                 record.push(self.debug_metadata_id(scope)? - 1);
                 record.push(self.debug_opt_id(*inlined_at)?);
                 record.push(u64::from(*implicit_code));
+                record.push(*atom_group);
+                record.push(u64::from(*atom_rank));
                 self.stream.emit_record(METADATA_LOCATION, &record);
             }
             DebugKind::LocalVariable {
@@ -2147,12 +2162,17 @@ impl<'a> Writer<'a> {
                 name,
                 file,
                 line,
+                column,
+                is_artificial,
+                coro_suspend_idx,
             } => {
-                record.push(u64::from(node.distinct));
+                record.push(u64::from(node.distinct) | (u64::from(*is_artificial) << 1));
                 record.push(self.debug_opt_id(*scope)?);
                 record.push(self.debug_opt_id(*name)?);
                 record.push(self.debug_opt_id(*file)?);
                 record.push(u64::from(*line));
+                record.push(u64::from(*column));
+                record.push(coro_suspend_idx.map_or(u64::MAX, u64::from));
                 self.stream.emit_record(METADATA_LABEL, &record);
             }
             DebugKind::AssignId => {
