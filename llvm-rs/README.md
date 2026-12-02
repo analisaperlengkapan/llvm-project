@@ -858,7 +858,7 @@ against 62.1/138.7 MiB for C++. `tests/bench.py --attr-groups` and
 `tests/bench.py --attr-refs` generate the two shapes, and
 `tests/corpus/unique_attr_groups.ll` covers inline groups in the differential
 suite, and `tests/corpus/duplicate_attr_groups.ll` covers repeated ids. That
-suite now reports 72 pass, 0 fail; `cargo test --workspace` reports 323
+suite now reports 75 pass, 0 fail; `cargo test --workspace` reports 326
 passing tests.
 
 ### Numbered local slots
@@ -866,13 +866,21 @@ passing tests.
 LLVM treats `%0` as a numbered slot and `%"0"` as a quoted name; they are
 distinct values. The lexer marks numbered tokens, and the parser keeps a
 slot-indexed table separate from the quoted-name map, so both spellings
-resolve distinctly. Numbered symbols carry a private `LOCAL_SLOT_PREFIX`
-marker internally, which keeps `%0` and `%"0"` apart in the printer and the
-bitcode value symbol table. `tests/corpus/numeric_slots.ll` covers numbered
-parameters, a phi, and a forward reference. `tests/corpus/quoted_numeric_slots.ll`
-covers both spellings in one function, and `tests/corpus/quoted_numeric_params.ll`
-checks quoted names such as `%"+0"` and `%"+00"`. All three are part of the
-72-input differential suite.
+resolve distinctly. Each `Local` also carries a separate slot flag, and the
+printer and bitcode value symbol table use that flag instead of inferring from
+the text. A quoted name that begins with byte `0x01` therefore keeps its name
+even though its bytes can match the internal numbered-slot spelling.
+
+Forward numeric references do not advance the implicit result counter. A phi
+may reference a later call result that has no explicit assignment, and that
+call still receives the next number. `tests/corpus/numeric_slots.ll` covers
+numbered parameters, a phi, and a forward reference.
+`tests/corpus/forward_phi_slot.ll` covers the implicit call result case.
+`tests/corpus/quoted_numeric_slots.ll` and
+`tests/corpus/quoted_control_slot.ll` cover quoted spellings in the same
+function as a numbered slot, and `tests/corpus/quoted_numeric_params.ll`
+checks names such as `%"+0"` and `%"+00"`. All five are part of the 75-input
+differential suite.
 
 The slot table is primarily a namespace-correctness fix. Against a build that
 sent both spellings through one string map, `dist` assembly measured 12.95 ms

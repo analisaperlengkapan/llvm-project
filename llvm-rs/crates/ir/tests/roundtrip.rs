@@ -2649,6 +2649,29 @@ fn self_referencing_tuple_with_operands_is_distinct() {
 }
 
 #[test]
+fn forward_phi_reference_does_not_consume_implicit_slot() {
+    let source = r#"
+declare i32 @g()
+
+define i32 @f(i1 %c) {
+entry:
+  br label %loop
+loop:
+  %0 = phi i32 [ 0, %entry ], [ %1, %loop ]
+  call i32 @g()
+  br label %loop
+}
+"#;
+    let module = parse_module(source).expect("parse forward phi reference");
+    assert!(verify_module(&module).is_ok());
+    let printed = print_module(&module);
+    assert!(printed.contains("%1 = call i32 @g()"), "{printed}");
+    let reparsed = parse_module(&printed).expect("reparse printed module");
+    assert!(verify_module(&reparsed).is_ok());
+    assert_eq!(printed, print_module(&reparsed));
+}
+
+#[test]
 fn numbered_metadata_strings_are_uniqued() {
     let source = r#"
 !named = !{!0}

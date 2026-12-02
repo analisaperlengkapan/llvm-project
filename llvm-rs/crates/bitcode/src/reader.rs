@@ -1920,6 +1920,7 @@ impl Reader {
                 let symbol = self.slot_symbol(slot, false);
                 let function = &mut self.module.functions[id];
                 function.set_local_name(index as u32, Some(symbol));
+                function.set_local_name_is_slot(index as u32, true);
                 slot = slot
                     .checked_add(1)
                     .ok_or_else(|| Error::bitcode("too many unnamed values"))?;
@@ -1949,6 +1950,7 @@ impl Reader {
                 if self.module.functions[id].local_name(local).is_none() {
                     let symbol = self.slot_symbol(slot, false);
                     self.module.functions[id].set_local_name(local, Some(symbol));
+                    self.module.functions[id].set_local_name_is_slot(local, true);
                     slot = slot
                         .checked_add(1)
                         .ok_or_else(|| Error::bitcode("too many unnamed values"))?;
@@ -1989,9 +1991,7 @@ impl Reader {
                             let symbol = self.intern_value_name(&record.operands[1..])?;
                             let function = &mut self.module.functions[state.id];
                             function.set_local_name(local, Some(symbol));
-                            if (local as usize) < function.param_count() {
-                                function.set_local_name(local, Some(symbol));
-                            }
+                            function.set_local_name_is_slot(local, false);
                         }
                     }
                 }
@@ -3906,6 +3906,20 @@ mod tests {
             reader.attr_groups[&1].1.as_ref(),
             &[attr("memory(inaccessiblemem: read)")]
         );
+    }
+
+    #[test]
+    fn identical_decoded_groups_share_one_printed_group() {
+        let mut reader = test_reader(vec![
+            (1, u32::MAX, vec![attr("nounwind")]),
+            (2, u32::MAX, vec![attr("nounwind")]),
+        ]);
+        let first = Arc::clone(&reader.attr_groups[&1].1);
+        let second = Arc::clone(&reader.attr_groups[&2].1);
+        let first_group = reader.attribute_group(&first).expect("first group");
+        let second_group = reader.attribute_group(&second).expect("second group");
+        assert_eq!(first_group, second_group);
+        assert_eq!(reader.module.attr_groups().len(), 1);
     }
 
     #[test]

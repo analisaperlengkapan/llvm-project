@@ -3,7 +3,7 @@
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
-use llvm_rust_support::{Arena, FastHashMap, Idx, Symbol};
+use llvm_rust_support::{Arena, FastHashMap, FastHashSet, Idx, Symbol};
 
 use crate::inst::{Attribute, InstId, Instruction};
 use crate::linkage::{Linkage, Visibility};
@@ -195,6 +195,7 @@ impl Block {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct FunctionExtras {
     local_overflow: FastHashMap<LocalId, (Option<Symbol>, TypeId)>,
+    local_slots: FastHashSet<LocalId>,
     param_attrs: FastHashMap<LocalId, Arc<Vec<Attribute>>>,
     inst_result_overflow: FastHashMap<InstId, LocalId>,
     block_order: Vec<BlockId>,
@@ -212,6 +213,7 @@ impl FunctionExtras {
     #[inline]
     fn is_empty(&self) -> bool {
         self.local_overflow.is_empty()
+            && self.local_slots.is_empty()
             && self.param_attrs.is_empty()
             && self.block_order.is_empty()
             && self.align.is_none()
@@ -698,6 +700,27 @@ impl Function {
             .get(&id)
             .expect("missing overflow local")
             .1
+    }
+
+    /// Returns true when a local is an unnamed numbered slot.
+    #[inline]
+    pub fn local_name_is_slot(&self, id: LocalId) -> bool {
+        self.extras
+            .as_ref()
+            .is_some_and(|extras| extras.local_slots.contains(&id))
+    }
+
+    /// Marks a local as an unnamed numbered slot, independently of its text.
+    #[inline]
+    pub fn set_local_name_is_slot(&mut self, id: LocalId, is_slot: bool) {
+        if is_slot {
+            self.extras_mut().local_slots.insert(id);
+            return;
+        }
+        if let Some(extras) = self.extras.as_mut() {
+            extras.local_slots.remove(&id);
+        }
+        self.drop_empty_extras();
     }
 
     /// Returns the name of a local slot.

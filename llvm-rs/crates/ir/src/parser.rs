@@ -2186,6 +2186,9 @@ impl<'a> Parser<'a> {
                 };
                 let local_id = function.add_param(local_symbol, ty, param_attrs);
                 if let Some((name, numeric)) = local_key {
+                    if numeric {
+                        function.set_local_name_is_slot(local_id, true);
+                    }
                     self.local_bind(name, numeric, local_id);
                 }
                 param_types.push(ty);
@@ -2584,7 +2587,8 @@ impl<'a> Parser<'a> {
 
     fn local_reference_symbol(&mut self, name: &str, numeric: bool) -> Symbol {
         if numeric && let Ok(value) = name.parse::<u32>() {
-            self.next_value = self.next_value.max(value.saturating_add(1));
+            // A reference does not define a value, so it must not consume an
+            // implicit result number.
             self.slot_symbol(value)
         } else {
             self.module.intern(name)
@@ -2757,6 +2761,9 @@ impl<'a> Parser<'a> {
                         }
                     }
                 };
+                if numeric {
+                    function.set_local_name_is_slot(local, true);
+                }
                 function.set_inst_result(inst_id, Some(local));
             }
             if self.at_eol() {
@@ -3552,6 +3559,9 @@ impl<'a> Parser<'a> {
                     local
                 }
             };
+            if numeric {
+                function.set_local_name_is_slot(local, true);
+            }
             let local_ty = function.local_type(local);
             let local_ty = if local_ty == INVALID_TYPE {
                 function.set_local_type(local, ty);
@@ -3577,6 +3587,9 @@ impl<'a> Parser<'a> {
                     local
                 }
             };
+            if numeric {
+                function.set_local_name_is_slot(local, true);
+            }
             return Ok(Operand::local(function.local_type(local), local));
         }
         self.parse_value(function, ty)
@@ -3824,6 +3837,9 @@ impl<'a> Parser<'a> {
                         local
                     }
                 };
+                if numeric {
+                    function.set_local_name_is_slot(local, true);
+                }
                 Ok(Operand::local(function.local_type(local), local))
             }
             _ => {
@@ -6542,6 +6558,8 @@ entry:
         assert_ne!(slot, quoted);
         assert_eq!(module.name(slot), "\u{1}0");
         assert_eq!(module.name(quoted), "0");
+        assert!(function.local_name_is_slot(0));
+        assert!(!function.local_name_is_slot(1));
 
         let printed = print_module(&module);
         assert!(printed.contains("i32 %0, i32 %\"0\""), "{printed}");
@@ -6553,6 +6571,31 @@ entry:
             function.local_name(0).expect("numbered parameter"),
             function.local_name(1).expect("quoted parameter")
         );
+        assert!(function.local_name_is_slot(0));
+        assert!(!function.local_name_is_slot(1));
+    }
+
+    #[test]
+    fn keeps_control_prefixed_quoted_name_distinct_from_slot() {
+        let source = r#"
+define i32 @f(i32 %0, i32 %"\010") {
+entry:
+  ret i32 %0
+}
+"#;
+        let module = parse_module(source).expect("parse control-prefixed parameter");
+        let id = module.ordered_functions()[0];
+        let function = &module.functions[id];
+        assert!(function.local_name_is_slot(0));
+        assert!(!function.local_name_is_slot(1));
+
+        let printed = print_module(&module);
+        assert!(printed.contains(r#"i32 %0, i32 %"\010""#), "{printed}");
+        let reparsed = parse_module(&printed).expect("reparse printed module");
+        let id = reparsed.ordered_functions()[0];
+        let function = &reparsed.functions[id];
+        assert!(function.local_name_is_slot(0));
+        assert!(!function.local_name_is_slot(1));
     }
 
     #[test]

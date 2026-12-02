@@ -1766,11 +1766,12 @@ impl<'a> Writer<'a> {
     }
 
     fn write_function_vst(&mut self, function: &Function) -> Result<()> {
-        let has_names = (0..function.locals.len())
-            .any(|local| function.local_name(local as u32).is_some())
-            || function
-                .blocks_in_order()
-                .any(|(_, block)| block.name().is_some() && !block.name_is_slot());
+        let has_names = (0..function.locals.len()).any(|local| {
+            function.local_name(local as u32).is_some()
+                && !function.local_name_is_slot(local as u32)
+        }) || function
+            .blocks_in_order()
+            .any(|(_, block)| block.name().is_some() && !block.name_is_slot());
         if !has_names {
             return Ok(());
         }
@@ -1779,11 +1780,11 @@ impl<'a> Writer<'a> {
         let entry_abbrev = FIRST_APPLICATION_ABBREV;
         let bb_abbrev = FIRST_APPLICATION_ABBREV + 1;
         for (local_id, _local) in function.locals.iter().enumerate() {
+            if function.local_name_is_slot(local_id as u32) {
+                continue;
+            }
             if let Some(name) = function.local_name(local_id as u32) {
                 let name = self.module.name(name);
-                if is_unnamed_slot(name) {
-                    continue;
-                }
                 let value = self
                     .local_values
                     .get(local_id)
@@ -2597,10 +2598,6 @@ fn unnamed_addr_code(unnamed: bool, local: bool) -> u64 {
     } else {
         0
     }
-}
-
-fn is_unnamed_slot(name: &str) -> bool {
-    name.starts_with(llvm_rust_ir::LOCAL_SLOT_PREFIX)
 }
 
 fn parse_type_attribute(text: &str) -> Option<(&str, Option<&str>)> {

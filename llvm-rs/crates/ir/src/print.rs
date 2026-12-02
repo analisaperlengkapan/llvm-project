@@ -898,9 +898,9 @@ fn print_function(
             out.push(' ');
             out.push_str(&attr.0);
         }
-        if let Some(name) = function.local_name(index as u32) {
+        if function.local_name(index as u32).is_some() {
             out.push_str(" %");
-            write_local_name(out, module, Some(name));
+            write_local_name(out, module, function, index as u32);
         }
     }
     if varargs {
@@ -977,7 +977,7 @@ fn print_function(
     }
     out.push_str(" {\n");
     let predecessors = block_predecessors(function);
-    let block_positions = block_slot_numbers(module, function);
+    let block_positions = block_slot_numbers(function);
     for (index, (block_id, block)) in function.blocks_in_order().enumerate() {
         if index > 0 {
             out.push('\n');
@@ -1020,7 +1020,7 @@ fn print_function(
             let inst = &function.insts[inst_id];
             if let Some(result) = function.inst_result(inst_id) {
                 out.push('%');
-                write_local_name(out, module, function.local_name(result));
+                write_local_name(out, module, function, result);
                 out.push_str(" = ");
             }
             write_instruction(
@@ -1038,14 +1038,14 @@ fn print_function(
     out.push_str("}\n");
 }
 
-fn write_local_name(out: &mut String, module: &Module, name: Option<llvm_rust_support::Symbol>) {
-    let Some(name) = name else {
+fn write_local_name(out: &mut String, module: &Module, function: &Function, id: LocalId) {
+    let Some(name) = function.local_name(id) else {
         out.push('0');
         return;
     };
     let text = module.name(name);
-    if let Some(slot) = text.strip_prefix(LOCAL_SLOT_PREFIX) {
-        let _ = write_name(out, slot);
+    if function.local_name_is_slot(id) {
+        let _ = write_name(out, text.strip_prefix(LOCAL_SLOT_PREFIX).unwrap_or(text));
     } else if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) {
         out.push('"');
         out.push_str(text);
@@ -1055,14 +1055,13 @@ fn write_local_name(out: &mut String, module: &Module, name: Option<llvm_rust_su
     }
 }
 
-fn block_slot_numbers(module: &Module, function: &Function) -> Vec<Option<usize>> {
+fn block_slot_numbers(function: &Function) -> Vec<Option<usize>> {
     let mut slots = vec![None; function.blocks.len()];
     let mut next = 0;
-    let unnamed = |name: Option<llvm_rust_support::Symbol>| {
-        name.is_none_or(|name| module.name(name).starts_with(LOCAL_SLOT_PREFIX))
-    };
+    let unnamed =
+        |id: LocalId| function.local_name(id).is_none() || function.local_name_is_slot(id);
     for index in 0..function.param_count() {
-        if unnamed(function.local_name(index as u32)) {
+        if unnamed(index as u32) {
             next += 1;
         }
     }
@@ -1073,7 +1072,7 @@ fn block_slot_numbers(module: &Module, function: &Function) -> Vec<Option<usize>
         }
         for inst_id in &block.insts {
             if let Some(result) = function.inst_result(*inst_id)
-                && unnamed(function.local_name(result))
+                && unnamed(result)
             {
                 next += 1;
             }
@@ -1955,7 +1954,7 @@ fn write_callee(
         }
         OperandKind::Local(id) => {
             out.push('%');
-            write_local_name(out, module, function.local_name(id));
+            write_local_name(out, module, function, id);
         }
         OperandKind::Const(id) => write_constant(module, id, out),
         OperandKind::Metadata(id) => write_metadata_operand(module, id, metadata_ids, out),
@@ -2047,7 +2046,7 @@ fn write_value(
     match operand.kind() {
         OperandKind::Local(id) => {
             out.push('%');
-            write_local_name(out, module, function.local_name(id));
+            write_local_name(out, module, function, id);
         }
         OperandKind::Const(id) => write_constant(module, id, out),
         OperandKind::Global(id) => {
@@ -2129,7 +2128,7 @@ fn write_constant_cached(
             {
                 let positions = block_slot_cache
                     .entry(*function)
-                    .or_insert_with(|| block_slot_numbers(module, target));
+                    .or_insert_with(|| block_slot_numbers(target));
                 write_block_label(out, module, target, *block, positions);
             } else {
                 out.push_str("<invalid-block>");
