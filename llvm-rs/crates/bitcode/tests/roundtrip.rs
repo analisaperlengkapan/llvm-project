@@ -2148,6 +2148,49 @@ fn reads_cpp_debug_arg_list_from_function_records() {
 }
 
 #[test]
+fn legacy_debug_intrinsics_upgrade_to_debug_records() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_intrinsics.ll");
+    let source = fs::read_to_string(path).expect("read debug intrinsic fixture");
+    let mut module = parse_module(&source).expect("parse debug intrinsic fixture");
+    verify_module(&module).expect("verify debug intrinsic fixture");
+    let printed = print_module(&module);
+    for record in [
+        "#dbg_declare(ptr %p",
+        "#dbg_value(i32 %x",
+        "#dbg_value(ptr %p, !8, !DIExpression(DW_OP_deref)",
+        "#dbg_assign(i32 %x",
+        "#dbg_label(",
+    ] {
+        assert!(printed.contains(record), "missing {record}: {printed}");
+    }
+    assert!(!printed.contains("declare void @llvm.dbg."), "{printed}");
+    let bytes = write_bitcode(&mut module).expect("write debug intrinsic fixture");
+    let read = read_bitcode(&bytes).expect("read debug intrinsic fixture");
+    verify_module(&read).expect("verify debug intrinsic bitcode");
+    assert_eq!(printed, print_module(&read));
+}
+
+#[test]
+fn reads_cpp_legacy_debug_intrinsics() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_intrinsics.bc");
+    let bytes = fs::read(path).expect("read C++ debug intrinsic fixture");
+    let module = read_bitcode(&bytes).expect("read C++ debug intrinsic fixture");
+    verify_module(&module).expect("verify C++ debug intrinsic fixture");
+    let printed = print_module(&module);
+    assert!(
+        printed
+            .contains("#dbg_assign(i32 %x, !8, !DIExpression(), !10, ptr %p, !DIExpression(), !9)"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("#dbg_value(ptr %p, !8, !DIExpression(DW_OP_deref), !9)"),
+        "{printed}"
+    );
+}
+
+#[test]
 fn reads_cpp_debug_records_from_function_records() {
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_records.bc");

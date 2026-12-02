@@ -128,6 +128,11 @@ def main():
         help="generate functions with DIArgList debug value records",
     )
     mode.add_argument(
+        "--debug-intrinsics",
+        action="store_true",
+        help="generate functions with legacy llvm.dbg intrinsics",
+    )
+    mode.add_argument(
         "--object-attachments",
         action="store_true",
         help="generate globals and functions with object metadata attachments",
@@ -228,6 +233,7 @@ def main():
             or args.local_metadata
             or args.debug_records
             or args.debug_arglist
+            or args.debug_intrinsics
         ):
             with open(source, "w", encoding="utf-8") as out:
                 out.write("declare void @use(ptr align 8, i32 noundef)\n")
@@ -386,6 +392,89 @@ def main():
                     out.write(
                         f"!{base + 5} = !DILocation(line: 1, column: 1, "
                         f"scope: !{base})\n"
+                    )
+
+        if args.debug_intrinsics:
+            with open(source, "w", encoding="utf-8") as out:
+                out.write(
+                    "declare void @llvm.dbg.declare(metadata, metadata, metadata)\n"
+                )
+                out.write("declare void @llvm.dbg.value(metadata, metadata, metadata)\n")
+                out.write("declare void @llvm.dbg.addr(metadata, metadata, metadata)\n")
+                out.write(
+                    "declare void @llvm.dbg.assign(metadata, metadata, metadata, "
+                    "metadata, metadata, metadata)\n"
+                )
+                out.write("declare void @llvm.dbg.label(metadata)\n\n")
+                for index in range(args.functions):
+                    base = 4 + index * 8
+                    out.write(
+                        f"define i32 @f{index}(i32 %x) !dbg !{base} {{\nentry:\n"
+                    )
+                    out.write("  %p = alloca i32, align 4\n")
+                    out.write(
+                        f"  call void @llvm.dbg.declare(metadata ptr %p, "
+                        f"metadata !{base + 4}, metadata !DIExpression()), "
+                        f"!dbg !{base + 5}\n"
+                    )
+                    out.write(
+                        f"  call void @llvm.dbg.value(metadata i32 %x, "
+                        f"metadata !{base + 4}, metadata !DIExpression()), "
+                        f"!dbg !{base + 5}\n"
+                    )
+                    out.write(
+                        f"  call void @llvm.dbg.addr(metadata ptr %p, "
+                        f"metadata !{base + 4}, metadata !DIExpression()), "
+                        f"!dbg !{base + 5}\n"
+                    )
+                    out.write(
+                        f"  call void @llvm.dbg.assign(metadata i32 %x, "
+                        f"metadata !{base + 4}, metadata !DIExpression(), "
+                        f"metadata !{base + 6}, metadata ptr %p, "
+                        f"metadata !DIExpression()), !dbg !{base + 5}\n"
+                    )
+                    out.write(
+                        f"  call void @llvm.dbg.label(metadata !{base + 7}), "
+                        f"!dbg !{base + 5}\n"
+                    )
+                    out.write(f"  ret i32 %x, !dbg !{base + 5}\n}}\n\n")
+                out.write("!llvm.dbg.cu = !{!0}\n")
+                out.write("!llvm.module.flags = !{!2, !3}\n\n")
+                out.write(
+                    '!0 = distinct !DICompileUnit(language: DW_LANG_C, file: !1, '
+                    'producer: "bench", isOptimized: false, runtimeVersion: 0, '
+                    "emissionKind: FullDebug)\n"
+                )
+                out.write('!1 = !DIFile(filename: "bench.c", directory: "/")\n')
+                out.write('!2 = !{i32 7, !"Dwarf Version", i32 5}\n')
+                out.write('!3 = !{i32 2, !"Debug Info Version", i32 3}\n')
+                for index in range(args.functions):
+                    base = 4 + index * 8
+                    out.write(
+                        f'!{base} = distinct !DISubprogram(name: "f{index}", '
+                        f"scope: !1, file: !1, line: 1, type: !{base + 1}, "
+                        f"scopeLine: 1, spFlags: DISPFlagDefinition, unit: !0)\n"
+                    )
+                    out.write(
+                        f"!{base + 1} = !DISubroutineType(types: !{base + 2})\n"
+                    )
+                    out.write(f"!{base + 2} = !{{null, !{base + 3}}}\n")
+                    out.write(
+                        f'!{base + 3} = !DIBasicType(name: "int", size: 32, '
+                        "encoding: DW_ATE_signed)\n"
+                    )
+                    out.write(
+                        f'!{base + 4} = !DILocalVariable(name: "x", arg: 1, '
+                        f"scope: !{base}, file: !1, line: 1, type: !{base + 3})\n"
+                    )
+                    out.write(
+                        f"!{base + 5} = !DILocation(line: 1, column: 1, "
+                        f"scope: !{base})\n"
+                    )
+                    out.write(f"!{base + 6} = distinct !DIAssignID()\n")
+                    out.write(
+                        f'!{base + 7} = !DILabel(scope: !{base}, name: "l{index}", '
+                        "file: !1, line: 1)\n"
                     )
 
         if args.attachments:
@@ -607,6 +696,8 @@ def main():
             if args.local_metadata
             else "debug-arglist"
             if args.debug_arglist
+            else "debug-intrinsics"
+            if args.debug_intrinsics
             else "attachments"
             if args.attachments
             else "object-attachments"
@@ -628,6 +719,8 @@ def main():
             if args.local_metadata
             else "DIArgList functions"
             if args.debug_arglist
+            else "legacy debug functions"
+            if args.debug_intrinsics
             else "allockind functions"
             if args.allockind
             else "global-property globals"

@@ -236,12 +236,13 @@ triple, data layout, and symbol names must be valid UTF-8 in bitcode and are
 rejected otherwise instead of being lossily rewritten.
 
 Debug-info records and function-local metadata are covered for the node kinds
-listed above, including `DIArgList` value lists. Legacy `llvm.dbg.*` intrinsics
-are not yet upgraded to debug records, and the remaining specialized debug
-nodes (for example imported entities and macro nodes) are still gaps. LLVM 19
-removed `select`, `icmp`, and `fcmp` constant expressions; the parser rejects
-them instead of silently accepting a legacy form. MC, object, X86, and codegen
-are still out of scope.
+listed above, including `DIArgList` value lists. Legacy
+`llvm.dbg.declare/value/addr/assign/label` intrinsics are upgraded to debug
+records and their declarations are dropped, matching LLVM 19. The remaining
+specialized debug nodes (for example imported entities and macro nodes) are
+still gaps. LLVM 19 removed `select`, `icmp`, and `fcmp` constant expressions;
+the parser rejects them instead of silently accepting a legacy form. MC,
+object, X86, and codegen are still out of scope.
 
 ## Commands
 
@@ -631,6 +632,11 @@ A 127,894-byte corpus with 200 functions and two `DIArgList` value records per
 function measured 26.7 ms versus 6.0 ms assembly (4.5x faster), 18.4 ms versus
 3.3 ms disassembly (5.6x faster), and 53.6 MiB versus 15.8 MiB peak RSS (3.4x
 lower). `tests/bench.py --debug-arglist` regenerates it.
+
+A 221,463-byte corpus with 200 functions and five legacy `llvm.dbg.*`
+intrinsics per function measured 25.4 ms versus 7.4 ms assembly (3.4x faster),
+19.5 ms versus 3.9 ms disassembly (5.0x faster), and 54.0 MiB versus 16.1 MiB
+peak RSS (3.4x lower). `tests/bench.py --debug-intrinsics` regenerates it.
 
 The `--allockind` corpus puts `allockind("alloc,zeroed,aligned")` on 2000
 declarations and `allockind("realloc,aligned")` plus `allocsize(0)` on every

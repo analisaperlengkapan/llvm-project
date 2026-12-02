@@ -2268,6 +2268,19 @@ impl Module {
         ids
     }
 
+    fn is_debug_intrinsic_declaration(&self, id: FuncId) -> bool {
+        let function = &self.functions[id];
+        function.is_declaration
+            && matches!(
+                self.name(function.name),
+                "llvm.dbg.declare"
+                    | "llvm.dbg.value"
+                    | "llvm.dbg.addr"
+                    | "llvm.dbg.assign"
+                    | "llvm.dbg.label"
+            )
+    }
+
     /// Functions in definition order, skipping unresolved placeholders.
     pub fn ordered_functions(&self) -> Vec<FuncId> {
         let mut ids = Vec::with_capacity(self.functions.len());
@@ -2275,7 +2288,9 @@ impl Module {
             self.functions
                 .iter()
                 .filter(|(id, function)| {
-                    self.types.is_valid(function.ty) && !self.is_forward_function_placeholder(*id)
+                    self.types.is_valid(function.ty)
+                        && !self.is_forward_function_placeholder(*id)
+                        && !self.is_debug_intrinsic_declaration(*id)
                 })
                 .map(|(id, _)| id),
         );

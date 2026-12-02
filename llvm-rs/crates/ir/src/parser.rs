@@ -2447,6 +2447,123 @@ impl<'a> Parser<'a> {
         Ok(values)
     }
 
+    fn upgrade_debug_intrinsic(
+        &mut self,
+        kind: &InstKind,
+        attachments: &[MetadataAttachment],
+    ) -> Result<Option<DebugRecord>> {
+        let InstKind::Call { data, .. } = kind else {
+            return Ok(None);
+        };
+        let OperandKind::Function(callee) = data.callee.kind() else {
+            return Ok(None);
+        };
+        let suffix = {
+            let function = self
+                .module
+                .functions
+                .try_get(callee)
+                .ok_or_else(|| self.error("debug intrinsic callee is missing"))?;
+            let name = self.module.name(function.name);
+            let Some(suffix) = name.strip_prefix("llvm.dbg.") else {
+                return Ok(None);
+            };
+            suffix.to_owned()
+        };
+        // LLVM ignores legacy debug intrinsics without a location.
+        let Some(debug_loc) = attachments
+            .iter()
+            .find(|attachment| attachment.kind == "dbg")
+            .map(|attachment| attachment.node)
+        else {
+            return Ok(None);
+        };
+        let arg = |index: usize| match data.args.get(index).map(|operand| operand.kind()) {
+            Some(OperandKind::Metadata(id)) => Some(id),
+            _ => None,
+        };
+        let mut record = DebugRecord::new(DebugRecordKind::Value);
+        record.debug_loc = Some(debug_loc);
+        match suffix.as_str() {
+            "declare" | "value" => {
+                record.kind = if suffix == "declare" {
+                    DebugRecordKind::Declare
+                } else {
+                    DebugRecordKind::Value
+                };
+                record.location = arg(0);
+                record.variable = arg(1);
+                record.expression = arg(2);
+                if record.location.is_none()
+                    || record.variable.is_none()
+                    || record.expression.is_none()
+                {
+                    return Err(self.error("malformed llvm.dbg value intrinsic"));
+                }
+            }
+            "label" => {
+                record.kind = DebugRecordKind::Label;
+                record.label = arg(0);
+                if record.label.is_none() {
+                    return Err(self.error("malformed llvm.dbg.label intrinsic"));
+                }
+            }
+            "assign" => {
+                record.kind = DebugRecordKind::Assign;
+                record.location = arg(0);
+                record.variable = arg(1);
+                record.expression = arg(2);
+                record.assign_id = arg(3);
+                record.address = arg(4);
+                record.address_expression = arg(5);
+                if record.location.is_none()
+                    || record.variable.is_none()
+                    || record.expression.is_none()
+                    || record.assign_id.is_none()
+                    || record.address.is_none()
+                    || record.address_expression.is_none()
+                {
+                    return Err(self.error("malformed llvm.dbg.assign intrinsic"));
+                }
+            }
+            "addr" => {
+                record.kind = DebugRecordKind::Value;
+                record.location = arg(0);
+                record.variable = arg(1);
+                let Some(expression) = arg(2) else {
+                    return Err(self.error("malformed llvm.dbg.addr intrinsic"));
+                };
+                record.expression = Some(self.deref_expression(expression)?);
+            }
+            _ => return Ok(None),
+        }
+        Ok(Some(record))
+    }
+
+    fn deref_expression(&mut self, expression: MetadataId) -> Result<MetadataId> {
+        let mut elements = match self.module.metadata(expression) {
+            Metadata::Debug(node) => match &node.kind {
+                DebugKind::Expression { elements } => elements.clone(),
+                _ => return Err(self.error("llvm.dbg.addr expression is not a DIExpression")),
+            },
+            Metadata::Placeholder => {
+                return Err(
+                    self.error("llvm.dbg.addr expression must be defined before the intrinsic")
+                );
+            }
+            _ => return Err(self.error("llvm.dbg.addr expression is not a DIExpression")),
+        };
+        elements.push(6); // DW_OP_deref
+        let id = self
+            .module
+            .add_metadata(Metadata::Debug(Box::new(DebugNode {
+                distinct: false,
+                kind: DebugKind::Expression { elements },
+            })));
+        self.mark_metadata_resolved(id);
+        Ok(id)
+    }
+
     fn parse_debug_record(&mut self, function: &mut Function, name: &str) -> Result<DebugRecord> {
         let Some(kind) = name.strip_prefix("dbg_").and_then(DebugRecordKind::parse) else {
             return Err(self.error(format!("unsupported debug record `#{name}`")));
@@ -3893,6 +4010,9 @@ impl<'a> Parser<'a> {
             if is_debug_intrinsic(&self.module, &kind) {
                 if result_name.is_some() {
                     return Err(self.error("debug intrinsic unexpectedly produced a value"));
+                }
+                if let Some(record) = self.upgrade_debug_intrinsic(&kind, &attachments)? {
+                    pending_debug_records.push(record);
                 }
                 continue;
             }
