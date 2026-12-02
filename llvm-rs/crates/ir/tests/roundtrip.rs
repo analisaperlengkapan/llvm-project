@@ -3405,6 +3405,46 @@ fn forward_wrappers_share_the_distinct_cycle() {
 }
 
 #[test]
+fn late_substitution_does_not_merge_a_separate_wrapper() {
+    let source = r#"
+!n = !{!0, !1, !2, !3}
+!0 = !{}
+!1 = !{!0, !2}
+!2 = !{!3, !2}
+!3 = !{}
+"#;
+    let module = parse_module(source).expect("parse late metadata substitution");
+    let roots = &module.named_metadata[0].1;
+    assert_eq!(roots[0], roots[3], "late empty tuple should share");
+    assert_ne!(
+        roots[1], roots[2],
+        "wrapper must stay separate from the cycle"
+    );
+    assert!(
+        matches!(
+            module.metadata(roots[1]),
+            Metadata::Node {
+                distinct: false,
+                ..
+            }
+        ),
+        "{:?}",
+        module.metadata(roots[1])
+    );
+    assert!(
+        matches!(
+            module.metadata(roots[2]),
+            Metadata::Node { distinct: true, .. }
+        ),
+        "{:?}",
+        module.metadata(roots[2])
+    );
+    let printed = print_module(&module);
+    assert!(printed.contains("!n = !{!0, !1, !2, !0}"), "{printed}");
+    assert!(printed.contains("!2 = distinct !{!0, !2}"), "{printed}");
+}
+
+#[test]
 fn repeated_global_and_function_attachments_are_preserved() {
     let source = r#"
 @v = constant i8 0, !type !0, !type !1
