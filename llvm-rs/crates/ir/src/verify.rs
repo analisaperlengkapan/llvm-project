@@ -412,10 +412,7 @@ fn verify_attribute_slot(
     let mut texts = Vec::new();
     collect_effective_attribute_texts(module, attrs, 0, &mut texts);
     for text in texts {
-        let name = text
-            .split(|ch: char| ch == '(' || ch == ' ' || ch == '=')
-            .next()
-            .unwrap_or("");
+        let name = text.split(['(', ' ', '=']).next().unwrap_or("");
         let parameter = matches!(slot, AttrSlot::Param);
         match name {
             "writable" if !parameter => errors.push(Error::verify(format!(
@@ -513,7 +510,7 @@ fn collect_effective_attribute_texts(
 fn range_attribute_bitwidth(text: &str) -> Option<u32> {
     text.trim()
         .strip_prefix("range(i")?
-        .split(|ch: char| ch == ' ' || ch == ',')
+        .split([' ', ','])
         .next()?
         .parse()
         .ok()
