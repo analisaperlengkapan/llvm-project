@@ -858,7 +858,7 @@ against 62.1/138.7 MiB for C++. `tests/bench.py --attr-groups` and
 `tests/bench.py --attr-refs` generate the two shapes, and
 `tests/corpus/unique_attr_groups.ll` covers inline groups in the differential
 suite, and `tests/corpus/duplicate_attr_groups.ll` covers repeated ids. That
-suite now reports 75 pass, 0 fail; `cargo test --workspace` reports 328
+suite now reports 75 pass, 0 fail; `cargo test --workspace` reports 329
 passing tests.
 
 ### Numbered local slots
@@ -869,7 +869,15 @@ slot-indexed table separate from the quoted-name map, so both spellings
 resolve distinctly. Each `Local` also carries a separate slot flag, and the
 printer and bitcode value symbol table use that flag instead of inferring from
 the text. A quoted name that begins with byte `0x01` therefore keeps its name
-even though its bytes can match the internal numbered-slot spelling.
+even though its bytes can match the internal numbered-slot spelling. The slot
+flag shares the packed definition word with the parameter flag and instruction
+index, so `Local` stays 8 bytes and numbered locals do not allocate a
+per-function side set. On the 1,000-function numeric corpus, that moved
+assembly from 12.7 ms to 12.0 ms and disassembly from 9.5 ms to 8.5 ms, with
+peak RSS at 15.4 MiB (11 runs, 3 warmups, CPU 0). At 10,000 functions the same
+corpus measured 94.4 ms Rust against 251.1 ms C++ for assembly and 67.2 ms
+against 187.0 ms for disassembly, with 19.8 MiB against 95.4 MiB peak RSS
+(7 runs, 2 warmups, CPU 0).
 
 Forward numeric references do not advance the implicit result counter. A phi
 may reference a later call result that has no explicit assignment, and that

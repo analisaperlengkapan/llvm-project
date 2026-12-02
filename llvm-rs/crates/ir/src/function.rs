@@ -3,7 +3,7 @@
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
-use llvm_rust_support::{Arena, FastHashMap, FastHashSet, Idx, Symbol};
+use llvm_rust_support::{Arena, FastHashMap, Idx, Symbol};
 
 use crate::inst::{Attribute, InstId, Instruction};
 use crate::linkage::{Linkage, Visibility};
@@ -31,8 +31,11 @@ pub struct Local {
     name_and_ty: u32,
 }
 
+// def_and_param packs the parameter flag, the slot flag, and the def index.
 const PARAM_FLAG: u32 = 1 << 31;
-const NO_DEF: u32 = PARAM_FLAG - 1;
+const LOCAL_SLOT_FLAG: u32 = 1 << 30;
+const LOCAL_FLAGS: u32 = PARAM_FLAG | LOCAL_SLOT_FLAG;
+const NO_DEF: u32 = LOCAL_SLOT_FLAG - 1;
 const NO_RESULT: u16 = u16::MAX;
 const NO_ENTRY: u32 = u32::MAX;
 
@@ -105,7 +108,7 @@ impl Local {
     /// Returns the instruction defining this local, if any.
     #[inline]
     pub fn def(&self) -> Option<InstId> {
-        let def = self.def_and_param & !PARAM_FLAG;
+        let def = self.def_and_param & !LOCAL_FLAGS;
         (def != NO_DEF).then(|| InstId::from_raw(def))
     }
 
@@ -117,13 +120,29 @@ impl Local {
     pub fn set_def(&mut self, def: Option<InstId>) {
         let def = def.map_or(NO_DEF, InstId::raw);
         debug_assert!(def < NO_DEF, "instruction index collides with the sentinel");
-        self.def_and_param = (self.def_and_param & PARAM_FLAG) | def;
+        self.def_and_param = (self.def_and_param & LOCAL_FLAGS) | def;
     }
 
     /// Returns true for function parameters.
     #[inline]
     pub fn is_param(&self) -> bool {
         self.def_and_param & PARAM_FLAG != 0
+    }
+
+    /// Returns true when the local is an unnamed numbered slot.
+    #[inline]
+    pub fn name_is_slot(&self) -> bool {
+        self.def_and_param & LOCAL_SLOT_FLAG != 0
+    }
+
+    /// Marks the local as an unnamed numbered slot.
+    #[inline]
+    pub fn set_name_is_slot(&mut self, is_slot: bool) {
+        if is_slot {
+            self.def_and_param |= LOCAL_SLOT_FLAG;
+        } else {
+            self.def_and_param &= !LOCAL_SLOT_FLAG;
+        }
     }
 
     fn mark_param(&mut self) {
@@ -195,7 +214,6 @@ impl Block {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct FunctionExtras {
     local_overflow: FastHashMap<LocalId, (Option<Symbol>, TypeId)>,
-    local_slots: FastHashSet<LocalId>,
     param_attrs: FastHashMap<LocalId, Arc<Vec<Attribute>>>,
     inst_result_overflow: FastHashMap<InstId, LocalId>,
     block_order: Vec<BlockId>,
@@ -213,7 +231,6 @@ impl FunctionExtras {
     #[inline]
     fn is_empty(&self) -> bool {
         self.local_overflow.is_empty()
-            && self.local_slots.is_empty()
             && self.param_attrs.is_empty()
             && self.inst_result_overflow.is_empty()
             && self.block_order.is_empty()
@@ -706,22 +723,13 @@ impl Function {
     /// Returns true when a local is an unnamed numbered slot.
     #[inline]
     pub fn local_name_is_slot(&self, id: LocalId) -> bool {
-        self.extras
-            .as_ref()
-            .is_some_and(|extras| extras.local_slots.contains(&id))
+        self.locals[id as usize].name_is_slot()
     }
 
     /// Marks a local as an unnamed numbered slot, independently of its text.
     #[inline]
     pub fn set_local_name_is_slot(&mut self, id: LocalId, is_slot: bool) {
-        if is_slot {
-            self.extras_mut().local_slots.insert(id);
-            return;
-        }
-        if let Some(extras) = self.extras.as_mut() {
-            extras.local_slots.remove(&id);
-        }
-        self.drop_empty_extras();
+        self.locals[id as usize].set_name_is_slot(is_slot);
     }
 
     /// Returns the name of a local slot.
@@ -1015,13 +1023,40 @@ mod tests {
                 kind: InstKind::Unreachable,
             },
         );
+        let local = function.add_local(None, 2, inst);
         let overflow = u32::from(u16::MAX);
         function.set_inst_result(inst, Some(overflow));
         assert_eq!(function.inst_result(inst), Some(overflow));
 
-        function.set_local_name_is_slot(overflow, false);
+        function.set_local_name_is_slot(local, false);
         assert_eq!(function.inst_result(inst), Some(overflow));
         assert!(function.extras.is_some());
+    }
+
+    #[test]
+    fn local_slot_flag_shares_the_def_word() {
+        let mut function = Function::new(Symbol::default(), 0);
+        let entry = function.add_block(None);
+        let inst = function.add_inst(
+            entry,
+            Instruction {
+                kind: InstKind::Unreachable,
+            },
+        );
+        let local = function.add_local(None, 2, inst);
+        function.set_local_name_is_slot(local, true);
+        assert!(function.local_name_is_slot(local));
+        assert_eq!(function.local(local).def(), Some(inst));
+        assert!(!function.local(local).is_param());
+
+        let param = function.add_param(None, 1, Vec::new());
+        function.set_local_name_is_slot(param, true);
+        assert!(function.local_name_is_slot(param));
+        assert!(function.local(param).is_param());
+        assert_eq!(function.local(param).def(), None);
+        function.set_local_name_is_slot(param, false);
+        assert!(!function.local_name_is_slot(param));
+        assert!(function.local(param).is_param());
     }
 
     #[test]
