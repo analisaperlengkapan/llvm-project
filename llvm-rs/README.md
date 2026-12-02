@@ -622,6 +622,20 @@ section, `code_model "large"`, `no_sanitize_address`, `sanitize_memtag`, and
 Rust is 2.3x faster at assembly and 3.7x faster at disassembly with 3.4x lower
 peak RSS. `tests/bench.py --global-props` regenerates this corpus.
 
+The `--llvm19-attrs` corpus emits 5000 declarations with `dead_on_unwind
+writable sret`, `range(i32 ...)`, `initializes(...)`, and `range(i128 ...)`
+parameter attributes. At 779,543 bytes:
+
+| Tool | Median | Min-max | Peak RSS |
+| --- | ---: | ---: | ---: |
+| `llvm-as` (C++) | 54.8 ms | 54.1-56.8 ms | 58.2 MiB |
+| `llvm-as-rust` | 38.8 ms | 38.3-44.4 ms | 19.1 MiB |
+| `llvm-dis` (C++) on C++ bitcode | 53.2 ms | 52.4-71.8 ms | 57.9 MiB |
+| `llvm-dis-rust` on C++ bitcode | 19.9 ms | 19.7-21.0 ms | 15.5 MiB |
+
+Rust is 1.4x faster at assembly and 2.7x faster at disassembly with 3.0x lower
+peak RSS. `tests/bench.py --llvm19-attrs` regenerates this corpus.
+
 A scaling check with the `release` profile confirms that the lead holds
 beyond the 1.31 MB corpus. On the same machine and LLVM 19.1.7 oracle,
 `taskset -c 0 python3 tests/bench.py --rust-bin=<release-bin> --functions N`

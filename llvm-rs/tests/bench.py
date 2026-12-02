@@ -93,6 +93,11 @@ def main():
         help="generate globals with partition, code model, and sanitizer properties",
     )
     mode.add_argument(
+        "--llvm19-attrs",
+        action="store_true",
+        help="generate declarations with writable, range, and initializes attributes",
+    )
+    mode.add_argument(
         "--metadata",
         action="store_true",
         help="generate a module-level metadata-heavy corpus instead of functions",
@@ -203,6 +208,7 @@ def main():
             or args.intattrs
             or args.allockind
             or args.global_props
+            or args.llvm19_attrs
             or args.metadata_call
         ):
             with open(source, "w", encoding="utf-8") as out:
@@ -305,6 +311,17 @@ def main():
                         f"@g{index} = global i32 {index}, section \"data\", "
                         f'partition "part{index}", code_model "large", '
                         "no_sanitize_address, sanitize_memtag, align 16\n"
+                    )
+
+        if args.llvm19_attrs:
+            with open(source, "w", encoding="utf-8") as out:
+                for index in range(args.functions):
+                    out.write(
+                        f"declare void @f{index}("
+                        "ptr dead_on_unwind writable sret(i32) align 4, "
+                        f"i32 range(i32 0, {index + 10}), "
+                        f"ptr initializes((0, 4), (8, {index + 12})), "
+                        f"i128 range(i128 {-index}, {index + 10}))\n"
                     )
 
         if args.metadata_call:
@@ -437,6 +454,8 @@ def main():
             if args.allockind
             else "global-props"
             if args.global_props
+            else "llvm19-attrs"
+            if args.llvm19_attrs
             else "metadata"
             if args.metadata
             else "metadata-call"
@@ -462,6 +481,8 @@ def main():
             if args.allockind
             else "global-property globals"
             if args.global_props
+            else "LLVM 19 attribute declarations"
+            if args.llvm19_attrs
             else "attachment functions"
             if args.attachments
             else "object-attachment functions"
