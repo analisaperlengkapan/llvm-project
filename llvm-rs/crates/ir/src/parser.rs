@@ -2176,7 +2176,7 @@ impl<'a> Parser<'a> {
                 expression: self.debug_meta(fields, "expr"),
             },
             "DIDerivedType" => {
-                let ptr_auth_key = debug_int(fields, "ptrAuthKey").unwrap_or(0) as u64;
+                let ptr_auth_key = debug_int(fields, "ptrAuthKey").unwrap_or(0);
                 let ptr_auth = (ptr_auth_key & 0xf)
                     | (u64::from(
                         debug_bool(fields, "ptrAuthIsAddressDiscriminated").unwrap_or(false),

@@ -714,10 +714,7 @@ pub fn enumerator_bit_width(value: u64, is_unsigned: bool) -> u32 {
     }
     let signed = value as i64;
     if signed >= 0 {
-        (64 - value.leading_zeros())
-            .saturating_add(1)
-            .min(64)
-            .max(1)
+        (64 - value.leading_zeros()).saturating_add(1).clamp(1, 64)
     } else {
         let magnitude = signed.wrapping_neg() as u64 - 1;
         (64 - magnitude.leading_zeros()).saturating_add(1).max(1)
