@@ -1,0 +1,14 @@
+!llvm.dbg.cu = !{!0}
+!llvm.module.flags = !{!9}
+!named = !{!5, !8}
+!0 = distinct !DICompileUnit(language: DW_LANG_C, file: !1, producer: "test", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug, macros: !2)
+!1 = !DIFile(filename: "a.c", directory: "/")
+!2 = !{!3}
+!3 = !DIMacroFile(line: 0, file: !1, nodes: !4)
+!4 = !{!6, !10}
+!5 = !DITemplateTypeParameter(name: "T", type: !7)
+!6 = !DIMacro(type: DW_MACINFO_define, line: 1, name: "FOO", value: "1")
+!7 = !DIBasicType(name: "int", size: 32, align: 32, encoding: DW_ATE_signed)
+!8 = !DITemplateValueParameter(name: "N", type: !7, defaulted: true, value: i32 4)
+!9 = !{i32 2, !"Debug Info Version", i32 3}
+!10 = !DIMacro(type: DW_MACINFO_undef, line: 2, name: "BAR")

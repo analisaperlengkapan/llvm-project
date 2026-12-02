@@ -47,6 +47,10 @@ const METADATA_NAMED_NODE: u64 = 10;
 const METADATA_SUBRANGE: u64 = 13;
 const METADATA_DERIVED_TYPE: u64 = 17;
 const METADATA_NAMESPACE: u64 = 24;
+const METADATA_TEMPLATE_TYPE: u64 = 25;
+const METADATA_TEMPLATE_VALUE: u64 = 26;
+const METADATA_MACRO: u64 = 33;
+const METADATA_MACRO_FILE: u64 = 34;
 const METADATA_GLOBAL_VAR: u64 = 27;
 const METADATA_IMPORTED_ENTITY: u64 = 31;
 const METADATA_GLOBAL_VAR_EXPR: u64 = 37;
@@ -1139,6 +1143,92 @@ impl Reader {
         )
     }
 
+    fn read_debug_macro(&mut self, record: &Record) -> Result<()> {
+        if record.operands.len() != 5 {
+            return Err(Error::bitcode("invalid DIMacro record"));
+        }
+        let distinct = record.operands[0] != 0;
+        let macinfo = Self::debug_u32(record.operands[1]);
+        let line = Self::debug_u32(record.operands[2]);
+        let name = self.debug_metadata_opt(record.operands[3])?;
+        let value = self.debug_metadata_opt(record.operands[4])?;
+        self.push_debug(
+            distinct,
+            DebugKind::Macro {
+                macinfo,
+                line,
+                name,
+                value,
+            },
+        )
+    }
+
+    fn read_debug_macro_file(&mut self, record: &Record) -> Result<()> {
+        if record.operands.len() != 5 {
+            return Err(Error::bitcode("invalid DIMacroFile record"));
+        }
+        let distinct = record.operands[0] != 0;
+        let macinfo = Self::debug_u32(record.operands[1]);
+        let line = Self::debug_u32(record.operands[2]);
+        let file = self.debug_metadata_opt(record.operands[3])?;
+        let nodes = self.debug_metadata_opt(record.operands[4])?;
+        self.push_debug(
+            distinct,
+            DebugKind::MacroFile {
+                macinfo,
+                line,
+                file,
+                nodes,
+            },
+        )
+    }
+
+    fn read_debug_template_type_parameter(&mut self, record: &Record) -> Result<()> {
+        if record.operands.len() < 3 {
+            return Err(Error::bitcode("invalid DITemplateTypeParameter record"));
+        }
+        let distinct = record.operands[0] != 0;
+        let name = self.debug_metadata_opt(record.operands[1])?;
+        let ty = self.debug_metadata_opt(record.operands[2])?;
+        let defaulted = record.operands.get(3).copied().unwrap_or(0) != 0;
+        self.push_debug(
+            distinct,
+            DebugKind::TemplateTypeParameter {
+                name,
+                ty,
+                defaulted,
+            },
+        )
+    }
+
+    fn read_debug_template_value_parameter(&mut self, record: &Record) -> Result<()> {
+        if record.operands.len() < 5 {
+            return Err(Error::bitcode("invalid DITemplateValueParameter record"));
+        }
+        let distinct = record.operands[0] != 0;
+        let tag = Self::debug_u32(record.operands[1]);
+        let name = self.debug_metadata_opt(record.operands[2])?;
+        let ty = self.debug_metadata_opt(record.operands[3])?;
+        let (defaulted, value) = if record.operands.len() == 6 {
+            (
+                record.operands[4] != 0,
+                self.debug_metadata_opt(record.operands[5])?,
+            )
+        } else {
+            (false, self.debug_metadata_opt(record.operands[4])?)
+        };
+        self.push_debug(
+            distinct,
+            DebugKind::TemplateValueParameter {
+                tag,
+                name,
+                ty,
+                defaulted,
+                value,
+            },
+        )
+    }
+
     fn read_debug_namespace(&mut self, record: &Record) -> Result<()> {
         if record.operands.len() < 3 {
             return Err(Error::bitcode("invalid DINamespace record"));
@@ -1890,6 +1980,10 @@ impl Reader {
                 METADATA_ENUMERATOR => self.read_debug_enumerator(record)?,
                 METADATA_DERIVED_TYPE => self.read_debug_derived_type(record)?,
                 METADATA_NAMESPACE => self.read_debug_namespace(record)?,
+                METADATA_TEMPLATE_TYPE => self.read_debug_template_type_parameter(record)?,
+                METADATA_TEMPLATE_VALUE => self.read_debug_template_value_parameter(record)?,
+                METADATA_MACRO => self.read_debug_macro(record)?,
+                METADATA_MACRO_FILE => self.read_debug_macro_file(record)?,
                 METADATA_GLOBAL_VAR => self.read_debug_global_variable(record)?,
                 METADATA_IMPORTED_ENTITY => self.read_debug_imported_entity(record)?,
                 METADATA_GLOBAL_VAR_EXPR => self.read_debug_global_variable_expression(record)?,

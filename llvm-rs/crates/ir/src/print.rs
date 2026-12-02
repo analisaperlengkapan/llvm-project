@@ -688,6 +688,85 @@ fn write_debug_node(
                 write_di_flags(out, u64::from(*flags));
             }
         }
+        DebugKind::Macro {
+            macinfo,
+            line,
+            name,
+            value,
+        } => {
+            debug_field(out, &mut first, "type");
+            write_debug_enum(
+                out,
+                u64::from(*macinfo),
+                debug::macinfo_name(u64::from(*macinfo)),
+            );
+            if *line != 0 {
+                debug_field(out, &mut first, "line");
+                write_u64(out, u64::from(*line));
+            }
+            debug_field(out, &mut first, "name");
+            write_debug_string(module, *name, ids, out);
+            if value.is_some() {
+                debug_field(out, &mut first, "value");
+                write_debug_string(module, *value, ids, out);
+            }
+        }
+        DebugKind::MacroFile {
+            line, file, nodes, ..
+        } => {
+            if *line != 0 {
+                debug_field(out, &mut first, "line");
+                write_u64(out, u64::from(*line));
+            }
+            debug_field(out, &mut first, "file");
+            write_debug_ref(module, *file, ids, out);
+            if nodes.is_some() {
+                debug_field(out, &mut first, "nodes");
+                write_debug_ref(module, *nodes, ids, out);
+            }
+        }
+        DebugKind::TemplateTypeParameter {
+            name,
+            ty,
+            defaulted,
+        } => {
+            if name.is_some() {
+                debug_field(out, &mut first, "name");
+                write_debug_string(module, *name, ids, out);
+            }
+            debug_field(out, &mut first, "type");
+            write_debug_ref(module, *ty, ids, out);
+            if *defaulted {
+                debug_field(out, &mut first, "defaulted");
+                out.push_str("true");
+            }
+        }
+        DebugKind::TemplateValueParameter {
+            tag,
+            name,
+            ty,
+            defaulted,
+            value,
+        } => {
+            if *tag != 0x30 {
+                debug_field(out, &mut first, "tag");
+                write_debug_enum(out, u64::from(*tag), debug::tag_name(u64::from(*tag)));
+            }
+            if name.is_some() {
+                debug_field(out, &mut first, "name");
+                write_debug_string(module, *name, ids, out);
+            }
+            if ty.is_some() {
+                debug_field(out, &mut first, "type");
+                write_debug_ref(module, *ty, ids, out);
+            }
+            if *defaulted {
+                debug_field(out, &mut first, "defaulted");
+                out.push_str("true");
+            }
+            debug_field(out, &mut first, "value");
+            write_debug_ref(module, *value, ids, out);
+        }
         DebugKind::Namespace {
             scope,
             name,

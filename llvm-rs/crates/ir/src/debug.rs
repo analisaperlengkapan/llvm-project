@@ -132,6 +132,30 @@ pub enum DebugKind {
         file: Option<MetadataId>,
         line: u32,
     },
+    Macro {
+        macinfo: u32,
+        line: u32,
+        name: Option<MetadataId>,
+        value: Option<MetadataId>,
+    },
+    MacroFile {
+        macinfo: u32,
+        line: u32,
+        file: Option<MetadataId>,
+        nodes: Option<MetadataId>,
+    },
+    TemplateTypeParameter {
+        name: Option<MetadataId>,
+        ty: Option<MetadataId>,
+        defaulted: bool,
+    },
+    TemplateValueParameter {
+        tag: u32,
+        name: Option<MetadataId>,
+        ty: Option<MetadataId>,
+        defaulted: bool,
+        value: Option<MetadataId>,
+    },
     Namespace {
         scope: Option<MetadataId>,
         name: Option<MetadataId>,
@@ -326,6 +350,10 @@ pub fn is_tag(name: &str) -> bool {
             | "DIGlobalVariableExpression"
             | "DINamespace"
             | "DIImportedEntity"
+            | "DIMacro"
+            | "DIMacroFile"
+            | "DITemplateTypeParameter"
+            | "DITemplateValueParameter"
     )
 }
 
@@ -345,6 +373,10 @@ impl DebugNode {
             DebugKind::Expression { .. } => "DIExpression",
             DebugKind::ArgList { .. } => "DIArgList",
             DebugKind::Label { .. } => "DILabel",
+            DebugKind::Macro { .. } => "DIMacro",
+            DebugKind::MacroFile { .. } => "DIMacroFile",
+            DebugKind::TemplateTypeParameter { .. } => "DITemplateTypeParameter",
+            DebugKind::TemplateValueParameter { .. } => "DITemplateValueParameter",
             DebugKind::Namespace { .. } => "DINamespace",
             DebugKind::ImportedEntity { .. } => "DIImportedEntity",
             DebugKind::GlobalVariable { .. } => "DIGlobalVariable",
@@ -493,6 +525,25 @@ impl DebugNode {
                 push(*name);
                 push(*file);
             }
+            DebugKind::Macro { name, value, .. } => {
+                push(*name);
+                push(*value);
+            }
+            DebugKind::MacroFile { file, nodes, .. } => {
+                push(*file);
+                push(*nodes);
+            }
+            DebugKind::TemplateTypeParameter { name, ty, .. } => {
+                push(*name);
+                push(*ty);
+            }
+            DebugKind::TemplateValueParameter {
+                name, ty, value, ..
+            } => {
+                push(*name);
+                push(*ty);
+                push(*value);
+            }
             DebugKind::Namespace { scope, name, .. } => {
                 push(*scope);
                 push(*name);
@@ -626,6 +677,32 @@ pub fn parse_tag(name: &str) -> Option<u64> {
         "DW_TAG_imported_module" => 0x3a,
         "DW_TAG_imported_declaration" => 0x08,
         "DW_TAG_imported_unit" => 0x3d,
+        "DW_TAG_template_type_parameter" => 0x2f,
+        "DW_TAG_template_value_parameter" => 0x30,
+        _ => return None,
+    })
+}
+
+/// Parses a `DW_MACINFO_*` spelling into its record type.
+pub fn parse_macinfo(name: &str) -> Option<u64> {
+    Some(match name {
+        "DW_MACINFO_define" => 1,
+        "DW_MACINFO_undef" => 2,
+        "DW_MACINFO_start_file" => 3,
+        "DW_MACINFO_end_file" => 4,
+        "DW_MACINFO_vendor_ext" => 5,
+        _ => return None,
+    })
+}
+
+/// Formats a `DW_MACINFO_*` record type.
+pub fn macinfo_name(value: u64) -> Option<&'static str> {
+    Some(match value {
+        1 => "DW_MACINFO_define",
+        2 => "DW_MACINFO_undef",
+        3 => "DW_MACINFO_start_file",
+        4 => "DW_MACINFO_end_file",
+        5 => "DW_MACINFO_vendor_ext",
         _ => return None,
     })
 }
@@ -671,6 +748,8 @@ pub fn tag_name(value: u64) -> Option<&'static str> {
         0x3a => "DW_TAG_imported_module",
         0x08 => "DW_TAG_imported_declaration",
         0x3d => "DW_TAG_imported_unit",
+        0x2f => "DW_TAG_template_type_parameter",
+        0x30 => "DW_TAG_template_value_parameter",
         _ => return None,
     })
 }

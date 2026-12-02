@@ -2148,6 +2148,52 @@ fn reads_cpp_debug_arg_list_from_function_records() {
 }
 
 #[test]
+fn macro_and_template_parameter_roundtrip() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_macro.ll");
+    let source = fs::read_to_string(path).expect("read macro fixture");
+    let mut module = parse_module(&source).expect("parse macro fixture");
+    verify_module(&module).expect("verify macro fixture");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("!DIMacro(type: DW_MACINFO_define, line: 1, name: \"FOO\", value: \"1\")"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("!DIMacroFile(file: !1, nodes: !4)"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("!DITemplateTypeParameter(name: \"T\", type: !9)"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains(
+            "!DITemplateValueParameter(name: \"N\", type: !9, defaulted: true, value: i32 4)"
+        ),
+        "{printed}"
+    );
+    let bytes = write_bitcode(&mut module).expect("write macro fixture");
+    let read = read_bitcode(&bytes).expect("read macro fixture");
+    verify_module(&read).expect("verify macro bitcode");
+    assert_eq!(printed, print_module(&read));
+}
+
+#[test]
+fn reads_cpp_macro_and_template_parameters() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_macro.bc");
+    let bytes = fs::read(path).expect("read C++ macro fixture");
+    let module = read_bitcode(&bytes).expect("read C++ macro fixture");
+    verify_module(&module).expect("verify C++ macro fixture");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("type: DW_MACINFO_define")
+            && printed.contains("!DITemplateTypeParameter(name: \"T\"")
+            && printed.contains("value: i32 4"),
+        "{printed}"
+    );
+}
+
+#[test]
 fn namespace_and_imported_entity_roundtrip() {
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_namespace.ll");

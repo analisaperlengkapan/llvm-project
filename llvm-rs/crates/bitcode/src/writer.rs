@@ -43,6 +43,10 @@ const METADATA_NAMED_NODE: u32 = 10;
 const METADATA_SUBRANGE: u32 = 13;
 const METADATA_DERIVED_TYPE: u32 = 17;
 const METADATA_NAMESPACE: u32 = 24;
+const METADATA_TEMPLATE_TYPE: u32 = 25;
+const METADATA_TEMPLATE_VALUE: u32 = 26;
+const METADATA_MACRO: u32 = 33;
+const METADATA_MACRO_FILE: u32 = 34;
 const METADATA_GLOBAL_VAR: u32 = 27;
 const METADATA_IMPORTED_ENTITY: u32 = 31;
 const METADATA_GLOBAL_VAR_EXPR: u32 = 37;
@@ -1729,6 +1733,58 @@ impl<'a> Writer<'a> {
                     u64::from(*flags),
                 ];
                 self.stream.emit_record(METADATA_BASIC_TYPE, &record);
+            }
+            DebugKind::Macro {
+                macinfo,
+                line,
+                name,
+                value,
+            } => {
+                record.push(u64::from(node.distinct));
+                record.push(u64::from(*macinfo));
+                record.push(u64::from(*line));
+                record.push(self.debug_opt_id(*name)?);
+                record.push(self.debug_opt_id(*value)?);
+                self.stream.emit_record(METADATA_MACRO, &record);
+            }
+            DebugKind::MacroFile {
+                macinfo,
+                line,
+                file,
+                nodes,
+            } => {
+                record.push(u64::from(node.distinct));
+                record.push(u64::from(*macinfo));
+                record.push(u64::from(*line));
+                record.push(self.debug_opt_id(*file)?);
+                record.push(self.debug_opt_id(*nodes)?);
+                self.stream.emit_record(METADATA_MACRO_FILE, &record);
+            }
+            DebugKind::TemplateTypeParameter {
+                name,
+                ty,
+                defaulted,
+            } => {
+                record.push(u64::from(node.distinct));
+                record.push(self.debug_opt_id(*name)?);
+                record.push(self.debug_opt_id(*ty)?);
+                record.push(u64::from(*defaulted));
+                self.stream.emit_record(METADATA_TEMPLATE_TYPE, &record);
+            }
+            DebugKind::TemplateValueParameter {
+                tag,
+                name,
+                ty,
+                defaulted,
+                value,
+            } => {
+                record.push(u64::from(node.distinct));
+                record.push(u64::from(*tag));
+                record.push(self.debug_opt_id(*name)?);
+                record.push(self.debug_opt_id(*ty)?);
+                record.push(u64::from(*defaulted));
+                record.push(self.debug_opt_id(*value)?);
+                self.stream.emit_record(METADATA_TEMPLATE_VALUE, &record);
             }
             DebugKind::Namespace {
                 scope,

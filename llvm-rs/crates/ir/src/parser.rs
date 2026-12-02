@@ -2023,16 +2023,38 @@ impl<'a> Parser<'a> {
             return Err(self.error("expected an integer after '-'"));
         }
         if matches!(self.peek_kind(), TokenKind::Ident(_)) {
-            let mut names = Vec::new();
-            loop {
+            let token = self.take();
+            let TokenKind::Ident(first) = token.kind else {
+                unreachable!("debug field name token changed");
+            };
+            let first = first.into_owned();
+            if let Some(bits) = first.strip_prefix('i').and_then(|d| d.parse::<u16>().ok()) {
+                let negative = self.eat_punct('-');
+                if let TokenKind::Int(value) = self.peek_kind() {
+                    let value = *value;
+                    self.advance();
+                    let ty = self.module.types.int(bits.into());
+                    let value = if negative {
+                        (value as i128).wrapping_neg() as u128
+                    } else {
+                        value
+                    };
+                    let constant = self.module.const_int(ty, value);
+                    return Ok(DebugFieldValue::Meta(
+                        self.module.add_metadata_value(ty, constant),
+                    ));
+                }
+                if negative {
+                    return Err(self.error("expected an integer after '-'"));
+                }
+            }
+            let mut names = vec![first];
+            while self.eat_punct('|') {
                 let token = self.take();
                 let TokenKind::Ident(name) = token.kind else {
                     unreachable!("debug field name token changed");
                 };
                 names.push(name.into_owned());
-                if !self.eat_punct('|') {
-                    break;
-                }
             }
             return Ok(DebugFieldValue::Names(names));
         }
@@ -2096,6 +2118,30 @@ impl<'a> Parser<'a> {
                     .unwrap_or(0) as u32,
                 extra_inhabitants: debug_int(fields, "num_extra_inhabitants").unwrap_or(0) as u32,
                 flags: debug_flags(fields, "flags", debug::parse_di_flag).unwrap_or(0) as u32,
+            },
+            "DIMacro" => DebugKind::Macro {
+                macinfo: debug_enum(fields, "type", debug::parse_macinfo).unwrap_or(0) as u32,
+                line: debug_int(fields, "line").unwrap_or(0) as u32,
+                name: self.debug_string(fields, "name"),
+                value: self.debug_string(fields, "value"),
+            },
+            "DIMacroFile" => DebugKind::MacroFile {
+                macinfo: debug_enum(fields, "type", debug::parse_macinfo).unwrap_or(3) as u32,
+                line: debug_int(fields, "line").unwrap_or(0) as u32,
+                file: self.debug_meta(fields, "file"),
+                nodes: self.debug_meta(fields, "nodes"),
+            },
+            "DITemplateTypeParameter" => DebugKind::TemplateTypeParameter {
+                name: self.debug_string(fields, "name"),
+                ty: self.debug_meta(fields, "type"),
+                defaulted: debug_bool(fields, "defaulted").unwrap_or(false),
+            },
+            "DITemplateValueParameter" => DebugKind::TemplateValueParameter {
+                tag: debug_enum(fields, "tag", debug::parse_tag).unwrap_or(0x30) as u32,
+                name: self.debug_string(fields, "name"),
+                ty: self.debug_meta(fields, "type"),
+                defaulted: debug_bool(fields, "defaulted").unwrap_or(false),
+                value: self.debug_meta(fields, "value"),
             },
             "DINamespace" => DebugKind::Namespace {
                 scope: self.debug_meta(fields, "scope"),
