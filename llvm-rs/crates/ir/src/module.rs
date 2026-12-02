@@ -1206,7 +1206,10 @@ impl Module {
                             let mut target = match nodes.get(&original_key).copied() {
                                 Some(existing) => {
                                     if existing != id {
-                                        merge_valid_order = Some(creation_order);
+                                        merge_valid_order = Some(
+                                            creation_order
+                                                .max(order.get(&existing).copied().unwrap_or(0)),
+                                        );
                                     }
                                     existing
                                 }
