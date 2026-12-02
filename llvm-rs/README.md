@@ -53,7 +53,7 @@ tests/
 
 ## Status: M1 vertical slice
 
-The M1 spike is implemented and differential-tested against LLVM 19.1.7.
+The M1 spike is implemented and differential-tested against LLVM 23.1.8 and LLVM 19.1.7.
 
 - `support`: arena, error, diagnostics.
 - `ir`: textual parser, printer, verifier; module/globals/functions; integer,
@@ -268,20 +268,20 @@ Differential check against the C++ oracle (uses an installed LLVM, never
 builds LLVM):
 
 ```sh
+# Default: prefer LLVM 23+ automatically, fall back to LLVM 19 only for
+# fixtures the newer oracle rejects.
 ./tests/differential.sh
-# or: LLVM_BIN=/path/to/llvm/bin ./tests/differential.sh
-# custom LLVM 19 install without a default /usr/lib/llvm-19:
-LLVM_BIN=/path/to/llvm-19/bin ./tests/differential.sh
 
-# Full corpus against LLVM 23 (long-term oracle), with LLVM 19 kept for
-# legacy fixtures:
+# Force a specific preferred oracle:
+LLVM_BIN=/usr/lib/llvm-23/bin ./tests/differential.sh
+# Legacy-only run (version-2 fixtures still use LLVM 23):
+LLVM_BIN=/usr/lib/llvm-19/bin ./tests/differential.sh
+
+# Explicit full corpus:
 LLVM_BIN=/usr/lib/llvm-23/bin \
 LLVM19_BIN=/usr/lib/llvm-19/bin \
 LLVM_V2_BIN=/usr/lib/llvm-23/bin \
 ./tests/differential.sh
-
-# Version-2 AArch64 memory comparison (LLVM 23 or newer)
-LLVM_V2_BIN=/usr/lib/llvm-23/bin ./tests/differential.sh
 ```
 
 Install a prebuilt LLVM 23 oracle from `apt.llvm.org`; do not build LLVM for
@@ -301,19 +301,18 @@ When `LLVM_V2_BIN` is set explicitly, the directory must contain `llvm-as`,
 instead of being skipped. Auto-discovery only accepts a complete oracle, so
 an incomplete LLVM 24 install does not mask a usable LLVM 23.
 
-The base corpus runs against `LLVM_BIN` in the default target-aware mode.
-Its textual comparison ignores `target_mem` spelling because Rust still
-emits the LLVM 19 three-location encoding. Fixtures that use syntax only one
-oracle accepts live under `tests/corpus/llvm19/` or `tests/corpus/v2/`, so
-both oracle runs are clean. The AArch64 fixture is checked separately against
-`LLVM19_BIN` with `--llvm19`, which omits target clauses and accepts legacy
-AArch64 memory text. Relative oracle paths are resolved
-from this `llvm-rust/` directory. If `LLVM19_BIN` is unset, the harness uses
-`LLVM_BIN` when it reports LLVM 19, then scans standard locations for a
-complete install where both `llvm-as` and `llvm-dis` report LLVM 19;
-incomplete or mixed-version candidates are skipped. The harness fails if no
-LLVM 19 oracle is available, so legacy coverage cannot be skipped
-accidentally. The version-2 fixture keeps target-aware output.
+The harness prefers LLVM 23 or newer. When both oracles accept a fixture, the
+LLVM 23 result is authoritative; LLVM 19 is used only for fixtures that the
+preferred oracle rejects (currently `spirv_literal.ll`). Rust follows the
+selected oracle: default target-aware mode for LLVM 23+, `--llvm19` only for
+the LLVM 19 fallback. The AArch64 memory fixture therefore runs against LLVM
+23 with version-2 target memory, while its explicit legacy coverage remains in
+the LLVM 19 run. Fixtures that use syntax only one oracle accepts live under
+`tests/corpus/llvm19/` or `tests/corpus/v2/`, so both runs are clean.
+Relative oracle paths are resolved from this `llvm-rust/` directory. If
+`LLVM19_BIN` is unset, the harness scans standard locations for a complete
+LLVM 19 install. Incomplete or mixed-version candidates are skipped. The
+version-2 fixtures always use an LLVM 23+ oracle.
 
 Reproducible benchmark (11 runs, 3 warmups, `taskset -c 0`, median and
 min/max):
@@ -336,18 +335,16 @@ object-level attachments.
 ## M1 results
 
 Differential harness: all corpus inputs in `tests/corpus/` match the selected
-C++ oracle in both directions after normalizing `source_filename`, `ModuleID`,
-and target-memory spelling. Both the LLVM 23.1.8 and LLVM 19.1.7 runs report
-138 PASS, 0 FAIL, and 0 SKIP. The metadata writer and reader paths in
+C++ oracle in both directions after normalizing `source_filename` and
+`ModuleID`. The default LLVM 23.1.8 run and the explicit LLVM 19.1.7 run both
+report 138 PASS, 0 FAIL, and 0 SKIP. The metadata writer and reader paths in
 `metadata`, `metadata_call`, `metadata_edge`, `metadata_attachments`,
 `metadata_attachments_more`, `object_metadata_attachments`, and
-`duplicate_attrs` are covered. The
-`tests/corpus/aarch64_memory.ll` fixture is checked separately against
-LLVM 19 with `--llvm19`, covering legacy AArch64 memory with differing
-default and inaccessible access. A separate
-`tests/corpus/v2/aarch64_memory.ll` fixture is checked against an LLVM 23+
-oracle when `LLVM_V2_BIN` is set, covering version-2 target memory and the
-AArch64 downgrade path. The corpus covers TLS models,
+`duplicate_attrs` are covered. The `tests/corpus/aarch64_memory.ll` fixture
+runs against the preferred oracle, covering implicit version-2 target memory,
+and the same fixture in the LLVM 19 run covers the legacy three-location
+encoding. A separate `tests/corpus/v2/aarch64_memory.ll` fixture covers
+explicit version-2 target memory and the AArch64 downgrade path. The corpus covers TLS models,
 sections, opaque types, `i128` constants, hexadecimal floats and
 subnormal/signaling-NaN cases, float and double `CST_DATA` arrays, function
 and multiple-group alignment, type attributes with quoted names, packed
@@ -1100,7 +1097,7 @@ suite, `tests/corpus/llvm19/duplicate_attr_groups.ll` covers LLVM 19 last-body
 semantics, and `tests/corpus/v2/duplicate_attr_groups_last_wins.ll` covers
 LLVM 23 last-body semantics. The differential suite reports 138 PASS against
 both LLVM 23 and LLVM 19, with 0 failures;
-`cargo test --workspace` reports 448 passing tests.
+`cargo test --workspace` reports 449 passing tests.
 
 ### Numbered local slots
 

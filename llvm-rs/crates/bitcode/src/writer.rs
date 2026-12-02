@@ -1564,26 +1564,22 @@ impl<'a> Writer<'a> {
 
     /// Returns true when an instruction `dbg` attachment is represented by a
     /// `DEBUG_LOC` record instead of a metadata attachment.
-    fn debug_loc_is_inlined(
-        module: &Module,
-        attachment: &MetadataAttachment,
-        llvm19_compat: bool,
-    ) -> bool {
+    fn debug_loc_uses_record(module: &Module, attachment: &MetadataAttachment) -> bool {
         if attachment.kind != "dbg" {
             return false;
         }
-        match module.metadata(attachment.node) {
-            Metadata::Debug(node) => !node.distinct || llvm19_compat,
-            _ => false,
-        }
+        matches!(
+            module.metadata(attachment.node),
+            Metadata::Debug(node) if matches!(node.kind, llvm_rust_ir::DebugKind::Location { .. })
+        )
     }
 
     fn write_function_metadata_attachments(&mut self, function: &Function) -> Result<()> {
         let has_attachments = !function.metadata().is_empty()
             || function.insts.iter().any(|(_, inst)| {
-                inst.metadata().iter().any(|attachment| {
-                    !Self::debug_loc_is_inlined(self.module, attachment, self.llvm19_compat)
-                })
+                inst.metadata()
+                    .iter()
+                    .any(|attachment| !Self::debug_loc_uses_record(self.module, attachment))
             });
         if !has_attachments {
             return Ok(());
@@ -1601,16 +1597,17 @@ impl<'a> Writer<'a> {
         for (_, block) in function.blocks_in_order() {
             for inst_id in &block.insts {
                 let inst = function.insts.get(*inst_id);
-                let has_kept_attachment = inst.metadata().iter().any(|attachment| {
-                    !Self::debug_loc_is_inlined(self.module, attachment, self.llvm19_compat)
-                });
+                let has_kept_attachment = inst
+                    .metadata()
+                    .iter()
+                    .any(|attachment| !Self::debug_loc_uses_record(self.module, attachment));
                 if !has_kept_attachment {
                     ordinal += 1;
                     continue;
                 }
                 record.push(ordinal);
                 for attachment in inst.metadata() {
-                    if Self::debug_loc_is_inlined(self.module, attachment, self.llvm19_compat) {
+                    if Self::debug_loc_uses_record(self.module, attachment) {
                         continue;
                     }
                     self.push_attachment_pair(&mut record, attachment)?;
@@ -2992,9 +2989,6 @@ impl<'a> Writer<'a> {
         else {
             return Err(Error::bitcode("dbg attachment is not a debug location"));
         };
-        if node.distinct && !self.llvm19_compat {
-            return Ok(());
-        }
         if self.llvm19_compat && (*atom_group != 0 || *atom_rank != 0) {
             return Err(Error::bitcode(
                 "LLVM 19 bitcode cannot represent DILocation atom group or atom rank",

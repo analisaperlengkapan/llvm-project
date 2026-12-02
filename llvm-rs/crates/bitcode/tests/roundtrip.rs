@@ -2116,7 +2116,7 @@ fn reads_cpp_debug_locations_from_function_records() {
 }
 
 #[test]
-fn native_bitcode_preserves_distinct_instruction_debug_location_identity() {
+fn distinct_instruction_debug_location_uses_shared_record() {
     fn check(module: &llvm_rust_ir::Module) {
         let (_, keep) = module
             .named_metadata
@@ -2131,22 +2131,24 @@ fn native_bitcode_preserves_distinct_instruction_debug_location_identity() {
             .iter()
             .find(|attachment| attachment.kind == "dbg")
             .expect("dbg attachment");
-        assert_eq!(attachment.node, kept);
+        assert_ne!(attachment.node, kept);
         let Metadata::Debug(node) = module.metadata(attachment.node) else {
             panic!("dbg attachment is not a debug node");
         };
-        assert!(node.distinct);
+        assert!(!node.distinct);
+        let Metadata::Debug(distinct) = module.metadata(kept) else {
+            panic!("kept metadata is not a debug node");
+        };
+        assert!(distinct.distinct);
     }
 
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/corpus/llvm19/distinct_location.ll");
     let source = fs::read_to_string(path).expect("read distinct location source");
-    let mut module = parse_module(&source).expect("parse distinct location source");
-    check(&module);
 
+    let mut module = parse_module(&source).expect("parse distinct location source");
     let bytes = write_bitcode(&mut module).expect("write native distinct location");
-    let module = read_bitcode(&bytes).expect("read native distinct location");
-    check(&module);
+    check(&read_bitcode(&bytes).expect("read native distinct location"));
 
     let mut module = parse_module(&source).expect("parse distinct location source again");
     let bytes = write_bitcode_with_options(
@@ -2156,24 +2158,7 @@ fn native_bitcode_preserves_distinct_instruction_debug_location_identity() {
         },
     )
     .expect("write LLVM 19-compatible distinct location");
-    let module = read_bitcode(&bytes).expect("read LLVM 19-compatible distinct location");
-    let (_, keep) = module
-        .named_metadata
-        .iter()
-        .find(|(name, _)| module.name(*name) == "keep")
-        .expect("keep named metadata");
-    let function = module.functions.iter().next().expect("function").1;
-    let inst = function.insts.iter().next().expect("instruction").1;
-    let attachment = inst
-        .metadata()
-        .iter()
-        .find(|attachment| attachment.kind == "dbg")
-        .expect("dbg attachment");
-    assert_ne!(attachment.node, keep[0]);
-    let Metadata::Debug(node) = module.metadata(attachment.node) else {
-        panic!("dbg attachment is not a debug node");
-    };
-    assert!(!node.distinct);
+    check(&read_bitcode(&bytes).expect("read LLVM 19-compatible distinct location"));
 }
 
 #[test]

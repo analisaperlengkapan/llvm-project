@@ -5462,7 +5462,7 @@ mod tests {
         reader.read_module(block).expect("read module");
         assert_eq!(
             reader.attr_groups[&1].1.as_ref(),
-            &[attr("memory(inaccessiblemem: read)")]
+            &[attr("memory(inaccessiblemem: read, target_mem: read)")]
         );
     }
 
