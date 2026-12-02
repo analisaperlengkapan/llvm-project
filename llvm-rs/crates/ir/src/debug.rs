@@ -123,6 +123,96 @@ pub enum DebugKind {
     Expression {
         elements: Vec<u64>,
     },
+    Label {
+        scope: Option<MetadataId>,
+        name: Option<MetadataId>,
+        file: Option<MetadataId>,
+        line: u32,
+    },
+    AssignId,
+}
+
+/// A non-instruction debug record attached to an instruction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DebugRecordKind {
+    Value,
+    Declare,
+    DeclareValue,
+    Assign,
+    Label,
+}
+
+impl DebugRecordKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Value => "value",
+            Self::Declare => "declare",
+            Self::DeclareValue => "declare_value",
+            Self::Assign => "assign",
+            Self::Label => "label",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Some(match name {
+            "value" => Self::Value,
+            "declare" => Self::Declare,
+            "declare_value" => Self::DeclareValue,
+            "assign" => Self::Assign,
+            "label" => Self::Label,
+            _ => return None,
+        })
+    }
+}
+
+/// One `#dbg_*` record attached to the instruction that follows it in text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DebugRecord {
+    pub kind: DebugRecordKind,
+    /// Raw location for variable records: a value or `DIArgList` metadata node.
+    pub location: Option<MetadataId>,
+    pub variable: Option<MetadataId>,
+    pub expression: Option<MetadataId>,
+    pub assign_id: Option<MetadataId>,
+    pub address: Option<MetadataId>,
+    pub address_expression: Option<MetadataId>,
+    pub label: Option<MetadataId>,
+    pub debug_loc: Option<MetadataId>,
+}
+
+impl DebugRecord {
+    pub fn new(kind: DebugRecordKind) -> Self {
+        Self {
+            kind,
+            location: None,
+            variable: None,
+            expression: None,
+            assign_id: None,
+            address: None,
+            address_expression: None,
+            label: None,
+            debug_loc: None,
+        }
+    }
+
+    /// Appends every metadata operand to `out`.
+    pub fn push_metadata_refs(&self, out: &mut Vec<MetadataId>) {
+        for id in [
+            self.location,
+            self.variable,
+            self.expression,
+            self.assign_id,
+            self.address,
+            self.address_expression,
+            self.label,
+            self.debug_loc,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            out.push(id);
+        }
+    }
 }
 
 /// Returns true for a supported specialized debug tag.
@@ -138,6 +228,8 @@ pub fn is_tag(name: &str) -> bool {
             | "DILocalVariable"
             | "DILexicalBlock"
             | "DILexicalBlockFile"
+            | "DILabel"
+            | "DIAssignID"
             | "DIExpression"
     )
 }
@@ -156,6 +248,8 @@ impl DebugNode {
             DebugKind::LexicalBlock { .. } => "DILexicalBlock",
             DebugKind::LexicalBlockFile { .. } => "DILexicalBlockFile",
             DebugKind::Expression { .. } => "DIExpression",
+            DebugKind::Label { .. } => "DILabel",
+            DebugKind::AssignId => "DIAssignID",
         }
     }
 
@@ -280,7 +374,14 @@ impl DebugNode {
                 push(*scope);
                 push(*file);
             }
-            DebugKind::Expression { .. } => {}
+            DebugKind::Expression { .. } | DebugKind::AssignId => {}
+            DebugKind::Label {
+                scope, name, file, ..
+            } => {
+                push(*scope);
+                push(*name);
+                push(*file);
+            }
         }
     }
 }

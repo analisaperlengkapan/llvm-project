@@ -344,6 +344,21 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
         }
         for (_, instruction) in function.insts.iter() {
             verify_attachments(module, instruction.metadata(), errors);
+            for record in instruction.debug_records() {
+                let mut refs = Vec::new();
+                record.push_metadata_refs(&mut refs);
+                for id in refs {
+                    match module.metadata.try_get(id) {
+                        Some(Metadata::Placeholder) => errors.push(Error::verify(
+                            "debug record references an unresolved definition",
+                        )),
+                        Some(_) => {}
+                        None => errors.push(Error::verify(
+                            "debug record references an unknown metadata entry",
+                        )),
+                    }
+                }
+            }
         }
     }
     for (_, global) in module.globals.iter() {

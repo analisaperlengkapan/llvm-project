@@ -1443,6 +1443,9 @@ impl Module {
                 for attachment in inst.metadata() {
                     stack.push(attachment.node);
                 }
+                for record in inst.debug_records() {
+                    record.push_metadata_refs(&mut stack);
+                }
                 let data = match &inst.kind {
                     InstKind::Call { data, .. }
                     | InstKind::Invoke { data, .. }
@@ -1565,6 +1568,15 @@ impl Module {
                 }
             }
             for (_, inst) in function.insts.iter() {
+                for record in inst.debug_records() {
+                    let mut refs = Vec::new();
+                    record.push_metadata_refs(&mut refs);
+                    for id in refs {
+                        if self.is_printable_metadata(id) {
+                            attachment_roots.push(id);
+                        }
+                    }
+                }
                 for attachment in inst.metadata() {
                     if self.is_printable_metadata(attachment.node) {
                         attachment_roots.push(attachment.node);

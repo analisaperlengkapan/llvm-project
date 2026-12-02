@@ -12,7 +12,7 @@ use std::sync::Arc;
 use llvm_rust_support::{Error, FastHashMap, FastHashSet, Result, Span, Symbol};
 
 use crate::constant::{ConstExpr, ConstId, ConstKind, Constant, GepExpr, InlineAsmData};
-use crate::debug::{self, DebugKind, DebugNode};
+use crate::debug::{self, DebugKind, DebugNode, DebugRecord, DebugRecordKind};
 use crate::function::{BlockId, FuncId, Function, LocalId, empty_attributes, into_attributes};
 use crate::inst::{
     Alignment, AtomicOrdering, AtomicRmwOp, Attribute, BinOp, CallData, CastOp, CmpXchgData,
@@ -299,6 +299,7 @@ enum TokenKind<'a> {
     Meta(Cow<'a, str>),
     MetaStr(Cow<'a, [u8]>),
     AttrGroup(u32),
+    DbgRecord(Cow<'a, str>),
     Ident(Cow<'a, str>),
     Int(u128),
     Float(Cow<'a, str>),
@@ -387,6 +388,13 @@ impl<'a> Lexer<'a> {
                 }
                 b'#' => {
                     self.pos += 1;
+                    if self
+                        .peek_byte()
+                        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+                    {
+                        let name = Cow::Borrowed(self.read_while(is_ident_char));
+                        return Ok(Some(self.token(TokenKind::DbgRecord(name), start)));
+                    }
                     let digits = self.read_while(|b| b.is_ascii_digit());
                     let value = digits.parse::<u32>().map_err(|_| {
                         Error::parse_at(
@@ -1100,6 +1108,7 @@ fn token_text(kind: &TokenKind<'_>) -> String {
         TokenKind::Meta(name) => format!("!{name}"),
         TokenKind::MetaStr(bytes) => format!("!{}", quote_bytes(bytes)),
         TokenKind::AttrGroup(value) => format!("#{value}"),
+        TokenKind::DbgRecord(name) => format!("#{name}"),
         TokenKind::Ident(text) => text.to_string(),
         TokenKind::Int(value) => value.to_string(),
         TokenKind::Float(text) => text.to_string(),
@@ -2201,6 +2210,13 @@ impl<'a> Parser<'a> {
                 file: self.debug_meta(fields, "file"),
                 discriminator: debug_int(fields, "discriminator").unwrap_or(0) as u32,
             },
+            "DILabel" => DebugKind::Label {
+                scope: self.debug_meta(fields, "scope"),
+                name: self.debug_string(fields, "name"),
+                file: self.debug_meta(fields, "file"),
+                line: debug_int(fields, "line").unwrap_or(0) as u32,
+            },
+            "DIAssignID" => DebugKind::AssignId,
             _ => return Err(self.error(format!("unsupported debug metadata `{tag}`"))),
         };
         Ok(kind)
@@ -2392,6 +2408,56 @@ impl<'a> Parser<'a> {
         let id = self.module.add_metadata(Metadata::Value { ty, value });
         self.mark_metadata_resolved(id);
         Ok(MetadataOperand::Inline(id))
+    }
+
+    fn parse_debug_record(&mut self, function: &mut Function, name: &str) -> Result<DebugRecord> {
+        let Some(kind) = name.strip_prefix("dbg_").and_then(DebugRecordKind::parse) else {
+            return Err(self.error(format!("unsupported debug record `#{name}`")));
+        };
+        let mut record = DebugRecord::new(kind);
+        self.expect_punct('(')?;
+        if kind == DebugRecordKind::Label {
+            record.label = Self::metadata_operand_id(self.parse_metadata_operand(None)?);
+            self.expect_debug_comma()?;
+            record.debug_loc = Self::metadata_operand_id(self.parse_metadata_operand(None)?);
+        } else {
+            record.location =
+                Self::metadata_operand_id(self.parse_metadata_operand(Some(function))?);
+            self.expect_debug_comma()?;
+            record.variable = Self::metadata_operand_id(self.parse_metadata_operand(None)?);
+            self.expect_debug_comma()?;
+            record.expression = Self::metadata_operand_id(self.parse_metadata_operand(None)?);
+            self.expect_debug_comma()?;
+            if kind == DebugRecordKind::Assign {
+                record.assign_id = Self::metadata_operand_id(self.parse_metadata_operand(None)?);
+                self.expect_debug_comma()?;
+                record.address =
+                    Self::metadata_operand_id(self.parse_metadata_operand(Some(function))?);
+                self.expect_debug_comma()?;
+                record.address_expression =
+                    Self::metadata_operand_id(self.parse_metadata_operand(None)?);
+                self.expect_debug_comma()?;
+            }
+            record.debug_loc = Self::metadata_operand_id(self.parse_metadata_operand(None)?);
+        }
+        self.expect_punct(')')?;
+        Ok(record)
+    }
+
+    fn metadata_operand_id(operand: MetadataOperand) -> Option<MetadataId> {
+        match operand {
+            MetadataOperand::Null => None,
+            MetadataOperand::Inline(id) | MetadataOperand::Node(id) => Some(id),
+        }
+    }
+
+    fn expect_debug_comma(&mut self) -> Result<()> {
+        if self.at_punct(',') {
+            self.advance();
+            Ok(())
+        } else {
+            Err(self.error("expected `,` in debug record"))
+        }
     }
 
     fn eat_metadata_comma(&mut self) -> bool {
@@ -3707,9 +3773,13 @@ impl<'a> Parser<'a> {
     fn parse_body(&mut self, function: &mut Function) -> Result<()> {
         let mut current: Option<BlockId> = None;
         let mut current_terminated = false;
+        let mut pending_debug_records = Vec::new();
         loop {
             self.skip_eol();
             if self.eat_punct('}') {
+                if !pending_debug_records.is_empty() {
+                    return Err(self.error("debug record without a following instruction"));
+                }
                 return Ok(());
             }
             if self.at_eof() {
@@ -3718,6 +3788,12 @@ impl<'a> Parser<'a> {
             if matches!(self.peek_kind(), TokenKind::Ident(text) if &**text == "uselistorder" || &**text == "uselistorder_bb")
             {
                 self.skip_line();
+                continue;
+            }
+            if let TokenKind::DbgRecord(name) = self.peek_kind() {
+                let name = name.clone();
+                self.advance();
+                pending_debug_records.push(self.parse_debug_record(function, &name)?);
                 continue;
             }
             if self.is_label_start() {
@@ -3786,6 +3862,7 @@ impl<'a> Parser<'a> {
             let terminated = kind.is_terminator();
             let mut instruction = Instruction::new(kind);
             instruction.set_metadata(attachments);
+            instruction.set_debug_records(core::mem::take(&mut pending_debug_records));
             let inst_id = function.add_inst(block, instruction);
             current_terminated = terminated;
             if result_name.is_some() && result_ty.is_none() {

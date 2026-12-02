@@ -599,6 +599,28 @@ lower peak RSS. A 5000-function version of the same corpus (1.15 MB) measured
 disassembly (2.3x), with 3.7x lower peak RSS on both sides.
 `tests/bench.py --object-attachments` regenerates this corpus.
 
+Debug records (`#dbg_declare`, `#dbg_value`, `#dbg_assign`, `#dbg_label`) are
+modeled as per-instruction metadata, printed before their instruction, and
+written after it in bitcode, matching LLVM 19. The reader, writer, parser, and
+printer cover `DILabel` and `DIAssignID` as well, and the C++ and Rust tools
+produce equivalent instruction and metadata text (modulo `source_filename` and
+renumbered metadata IDs) on `tests/corpus/debug_records.ll` and
+`tests/corpus/debug_records.bc` in both directions. On a 164,029-byte corpus
+with 200 functions and all four record kinds:
+
+| Tool | Median | Min-max | Peak RSS |
+| --- | ---: | ---: | ---: |
+| `llvm-as` (C++) | 21.6 ms | 21.4-27.7 ms | 54.0 MiB |
+| `llvm-as-rust` | 6.4 ms | 6.3-7.0 ms | 15.5 MiB |
+| `llvm-dis` (C++) on C++ bitcode | 19.2 ms | 19.0-19.5 ms | 53.1 MiB |
+| `llvm-dis-rust` on C++ bitcode | 4.0 ms | 3.8-4.4 ms | 15.5 MiB |
+
+Rust assembly was 3.4x faster and disassembly 4.8x faster, with 3.5x lower
+peak RSS. `tests/bench.py --debug-records` regenerates this corpus. A
+500-function mixed corpus stayed at 12.8 ms versus 43.2 ms assembly and 9.3 ms
+versus 38.5 ms disassembly (7 runs, 3 warmups), so the new record path did not
+regress the existing corpus.
+
 The `--allockind` corpus puts `allockind("alloc,zeroed,aligned")` on 2000
 declarations and `allockind("realloc,aligned")` plus `allocsize(0)` on every
 call. At 402,671 bytes:

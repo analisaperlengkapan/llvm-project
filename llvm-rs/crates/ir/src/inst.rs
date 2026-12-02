@@ -5,6 +5,7 @@ use core::num::NonZeroU64;
 use std::sync::Arc;
 
 use crate::constant::ConstId;
+use crate::debug::DebugRecord;
 use crate::function::BlockId;
 use crate::module::MetadataId;
 use crate::ty::TypeId;
@@ -756,6 +757,8 @@ pub struct Instruction {
     pub kind: InstKind,
     /// Attachments are rare, so keep the per-instruction payload compact.
     pub metadata: Option<Box<Vec<MetadataAttachment>>>,
+    /// Debug records are printed before this instruction and written after it.
+    pub debug_records: Option<Box<Vec<DebugRecord>>>,
 }
 
 impl Instruction {
@@ -763,6 +766,7 @@ impl Instruction {
         Self {
             kind,
             metadata: None,
+            debug_records: None,
         }
     }
 
@@ -772,6 +776,17 @@ impl Instruction {
 
     pub fn set_metadata(&mut self, attachments: Vec<MetadataAttachment>) {
         self.metadata = (!attachments.is_empty()).then(|| Box::new(attachments));
+    }
+
+    pub fn debug_records(&self) -> &[DebugRecord] {
+        self.debug_records
+            .as_deref()
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn set_debug_records(&mut self, records: Vec<DebugRecord>) {
+        self.debug_records = (!records.is_empty()).then(|| Box::new(records));
     }
 }
 

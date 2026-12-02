@@ -1028,6 +1028,7 @@ mod tests {
             Instruction {
                 kind: InstKind::Unreachable,
                 metadata: None,
+                debug_records: None,
             },
         );
         let local = function.add_local(None, 2, inst);
@@ -1048,6 +1049,7 @@ mod tests {
             Instruction {
                 kind: InstKind::Unreachable,
                 metadata: None,
+                debug_records: None,
             },
         );
         let local = function.add_local(None, 2, inst);
@@ -1069,6 +1071,7 @@ mod tests {
             Instruction {
                 kind: InstKind::Unreachable,
                 metadata: None,
+                debug_records: None,
             },
         );
         let local = function.forward_local(Symbol::from_raw(7), 2);
@@ -1090,6 +1093,7 @@ mod tests {
             Instruction {
                 kind: InstKind::Unreachable,
                 metadata: None,
+                debug_records: None,
             },
         );
         let local = function.add_local(None, 2, inst);
@@ -1119,6 +1123,7 @@ mod tests {
             Instruction {
                 kind: InstKind::Unreachable,
                 metadata: None,
+                debug_records: None,
             },
         );
         let local = function.add_local(None, 2, inst);
@@ -1238,6 +1243,7 @@ mod tests {
             Instruction {
                 kind: InstKind::Unreachable,
                 metadata: None,
+                debug_records: None,
             },
         );
         let local = function.add_local(None, 2, inst);

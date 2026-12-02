@@ -2084,3 +2084,43 @@ fn reads_cpp_debug_locations_from_function_records() {
     assert!(printed.contains("!DILexicalBlockFile("), "{printed}");
     assert!(printed.contains("!dbg"), "{printed}");
 }
+
+#[test]
+fn debug_records_survive_text_and_bitcode_roundtrip() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_records.ll");
+    let source = fs::read_to_string(path).expect("read debug record fixture");
+    let mut module = parse_module(&source).expect("parse debug record fixture");
+    verify_module(&module).expect("verify debug record fixture");
+    let printed = print_module(&module);
+    for record in [
+        "#dbg_declare(",
+        "#dbg_value(",
+        "#dbg_assign(",
+        "#dbg_label(",
+    ] {
+        assert!(printed.contains(record), "missing {record}: {printed}");
+    }
+    let bytes = write_bitcode(&mut module).expect("write debug record fixture");
+    let read = read_bitcode(&bytes).expect("read debug record fixture");
+    verify_module(&read).expect("verify debug record bitcode");
+    assert_eq!(printed, print_module(&read));
+}
+
+#[test]
+fn reads_cpp_debug_records_from_function_records() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_records.bc");
+    let bytes = fs::read(path).expect("read C++ debug record fixture");
+    let module = read_bitcode(&bytes).expect("read C++ debug record fixture");
+    verify_module(&module).expect("verify C++ debug record fixture");
+    let printed = print_module(&module);
+    assert!(printed.contains("#dbg_declare(ptr %p"), "{printed}");
+    assert!(printed.contains("#dbg_value(i32 %x"), "{printed}");
+    assert!(
+        printed
+            .contains("#dbg_assign(i32 %x, !8, !DIExpression(), !10, ptr %p, !DIExpression(), !9)"),
+        "{printed}"
+    );
+    assert!(printed.contains("#dbg_label(!11, !9)"), "{printed}");
+}

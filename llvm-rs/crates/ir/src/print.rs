@@ -7,7 +7,7 @@ use llvm_rust_support::{FastHashMap, FastHashSet};
 use std::sync::Arc;
 
 use crate::constant::{ConstExpr, ConstId, ConstKind, Constant, GepExpr, InlineAsmData};
-use crate::debug::{self, DebugKind, DebugNode};
+use crate::debug::{self, DebugKind, DebugNode, DebugRecord, DebugRecordKind};
 use crate::function::{BlockId, FuncId, Function, LOCAL_SLOT_PREFIX, LocalId};
 use crate::inst::{
     Attribute, BinOp, CallData, CastOp, CmpXchgData, FastMath, InsertValueData, InstKind,
@@ -531,6 +531,39 @@ fn write_di_flags(out: &mut String, value: u64) {
     }
 }
 
+fn write_debug_record(
+    module: &Module,
+    record: &DebugRecord,
+    ids: &FastHashMap<MetadataId, u32>,
+    out: &mut String,
+) {
+    out.push_str("#dbg_");
+    out.push_str(record.kind.as_str());
+    out.push('(');
+    if record.kind == DebugRecordKind::Label {
+        write_debug_ref(module, record.label, ids, out);
+        out.push_str(", ");
+        write_debug_ref(module, record.debug_loc, ids, out);
+    } else {
+        write_debug_ref(module, record.location, ids, out);
+        out.push_str(", ");
+        write_debug_ref(module, record.variable, ids, out);
+        out.push_str(", ");
+        write_debug_ref(module, record.expression, ids, out);
+        out.push_str(", ");
+        if record.kind == DebugRecordKind::Assign {
+            write_debug_ref(module, record.assign_id, ids, out);
+            out.push_str(", ");
+            write_debug_ref(module, record.address, ids, out);
+            out.push_str(", ");
+            write_debug_ref(module, record.address_expression, ids, out);
+            out.push_str(", ");
+        }
+        write_debug_ref(module, record.debug_loc, ids, out);
+    }
+    out.push(')');
+}
+
 fn write_debug_node(
     module: &Module,
     node: &DebugNode,
@@ -966,6 +999,28 @@ fn write_debug_node(
                 write_debug_enum(out, *element, debug::expression_op_name(*element));
             }
         }
+        DebugKind::Label {
+            scope,
+            name,
+            file,
+            line,
+        } => {
+            debug_field(out, &mut first, "scope");
+            write_debug_ref(module, *scope, ids, out);
+            if name.is_some() {
+                debug_field(out, &mut first, "name");
+                write_debug_string(module, *name, ids, out);
+            }
+            if file.is_some() {
+                debug_field(out, &mut first, "file");
+                write_debug_ref(module, *file, ids, out);
+            }
+            if *line != 0 {
+                debug_field(out, &mut first, "line");
+                write_u64(out, u64::from(*line));
+            }
+        }
+        DebugKind::AssignId => {}
     }
     out.push(')');
 }
@@ -1739,8 +1794,13 @@ fn print_function(
             out.push('\n');
         }
         for &inst_id in &block.insts {
-            out.push_str("  ");
             let inst = &function.insts[inst_id];
+            for record in inst.debug_records() {
+                out.push_str("    ");
+                write_debug_record(module, record, metadata_ids, out);
+                out.push('\n');
+            }
+            out.push_str("  ");
             if let Some(result) = function.inst_result(inst_id) {
                 out.push('%');
                 write_local_name(out, module, function, result);

@@ -26,6 +26,7 @@ pub use attrs::{
     parse_memory_attribute_parts, parse_modref,
 };
 pub use constant::{ConstExpr, ConstId, ConstKind, Constant, GepExpr, InlineAsmData};
+pub use debug::{DebugKind, DebugNode, DebugRecord, DebugRecordKind};
 pub use function::{Block, BlockId, FuncId, Function, LOCAL_SLOT_PREFIX, Local, LocalId};
 pub use function::{calling_conv_name, parse_calling_conv};
 pub use inst::{

@@ -1,13 +1,13 @@
 //! LLVM bitcode writer for the Track B IR subset.
 
-use llvm_rust_ir::debug::{DebugKind, DebugNode};
+use llvm_rust_ir::debug::{DebugKind, DebugNode, DebugRecord, DebugRecordKind};
 use llvm_rust_ir::inst::alignment_value;
 use llvm_rust_ir::ty::write_type;
 use llvm_rust_ir::{
     Attribute, BinOp, BlockId, CallData, CastOp, CmpXchgData, ConstExpr, ConstId, ConstKind,
     FastMath, FcmpPred, FuncId, Function, GepExpr, GlobalId, GlobalKind, IcmpPred, InlineAsmData,
-    InsertValueData, InstId, InstKind, IntFlags, Linkage, Metadata, MetadataId, MetadataOperand,
-    Module, Operand, OperandKind, TailKind, Type, TypeId, Visibility,
+    InsertValueData, InstId, InstKind, Instruction, IntFlags, Linkage, Metadata, MetadataId,
+    MetadataOperand, Module, Operand, OperandKind, TailKind, Type, TypeId, Visibility,
 };
 use llvm_rust_support::{Error, FastHashMap, FastHashSet, Result, Symbol};
 use std::fs::File;
@@ -49,6 +49,8 @@ const METADATA_LEXICAL_BLOCK: u32 = 22;
 const METADATA_LEXICAL_BLOCK_FILE: u32 = 23;
 const METADATA_LOCAL_VAR: u32 = 28;
 const METADATA_EXPRESSION: u32 = 29;
+const METADATA_LABEL: u32 = 40;
+const METADATA_ASSIGN_ID: u32 = 47;
 const METADATA_ATTACHMENT: u32 = 11;
 const METADATA_KIND: u32 = 6;
 const METADATA_GLOBAL_DECL_ATTACHMENT: u32 = 36;
@@ -152,6 +154,11 @@ const FUNC_INST_STORE: u32 = 44;
 const FUNC_INST_STOREATOMIC: u32 = 45;
 const FUNC_INST_CMPXCHG: u32 = 46;
 const FUNC_INST_ATOMICRMW: u32 = 59;
+const FUNC_DEBUG_RECORD_VALUE: u32 = 61;
+const FUNC_DEBUG_RECORD_DECLARE: u32 = 62;
+const FUNC_DEBUG_RECORD_ASSIGN: u32 = 63;
+const FUNC_DEBUG_RECORD_LABEL: u32 = 65;
+const FUNC_DEBUG_RECORD_DECLARE_VALUE: u32 = 66;
 const FUNC_INST_UNOP: u32 = 56;
 const FUNC_INST_EXTRACTELT: u32 = 6;
 const FUNC_INST_INSERTELT: u32 = 7;
@@ -1881,6 +1888,23 @@ impl<'a> Writer<'a> {
                 record.extend(elements.iter().copied());
                 self.stream.emit_record(METADATA_EXPRESSION, &record);
             }
+            DebugKind::Label {
+                scope,
+                name,
+                file,
+                line,
+            } => {
+                record.push(u64::from(node.distinct));
+                record.push(self.debug_opt_id(*scope)?);
+                record.push(self.debug_opt_id(*name)?);
+                record.push(self.debug_opt_id(*file)?);
+                record.push(u64::from(*line));
+                self.stream.emit_record(METADATA_LABEL, &record);
+            }
+            DebugKind::AssignId => {
+                record.push(u64::from(node.distinct));
+                self.stream.emit_record(METADATA_ASSIGN_ID, &record);
+            }
         }
         Ok(())
     }
@@ -2330,7 +2354,15 @@ impl<'a> Writer<'a> {
         self.local_metadata_order.clear();
         for (_, block) in function.blocks_in_order() {
             for inst_id in &block.insts {
-                let data = match &function.insts.get(*inst_id).kind {
+                let inst = function.insts.get(*inst_id);
+                for record in inst.debug_records() {
+                    let mut refs = Vec::new();
+                    record.push_metadata_refs(&mut refs);
+                    for id in refs {
+                        self.note_local_metadata_id(id)?;
+                    }
+                }
+                let data = match &inst.kind {
                     InstKind::Call { data, .. }
                     | InstKind::Invoke { data, .. }
                     | InstKind::CallBr { data, .. } => data,
@@ -2353,6 +2385,10 @@ impl<'a> Writer<'a> {
         let OperandKind::Metadata(id) = operand.kind() else {
             return Ok(());
         };
+        self.note_local_metadata_id(id)
+    }
+
+    fn note_local_metadata_id(&mut self, id: MetadataId) -> Result<()> {
         if !matches!(self.module.metadata(id), Metadata::LocalValue { .. })
             || self.local_metadata_ids.contains_key(&id)
         {
@@ -2432,6 +2468,7 @@ impl<'a> Writer<'a> {
                 let inst = function.insts.get(*inst_id);
                 let inst_value = self.base_local + next_local;
                 self.write_instruction(function_id, function, inst, *inst_id, inst_value)?;
+                self.write_debug_records(inst)?;
                 if function.has_inst_result(*inst_id) {
                     next_local += 1;
                 }
@@ -2502,6 +2539,64 @@ impl<'a> Writer<'a> {
             }
         }
         self.stream.exit_block();
+        Ok(())
+    }
+
+    fn write_debug_records(&mut self, inst: &Instruction) -> Result<()> {
+        for record in inst.debug_records() {
+            self.write_dbg_record(record)?;
+        }
+        Ok(())
+    }
+
+    fn write_dbg_record(&mut self, record: &DebugRecord) -> Result<()> {
+        let debug_loc = record
+            .debug_loc
+            .ok_or_else(|| Error::bitcode("debug record is missing its location"))?;
+        let mut values = Vec::with_capacity(8);
+        values.push(u64::from(self.metadata_value_id(debug_loc)?));
+        if record.kind == DebugRecordKind::Label {
+            let label = record
+                .label
+                .ok_or_else(|| Error::bitcode("debug label record is missing its label"))?;
+            values.push(u64::from(self.metadata_value_id(label)?));
+            self.stream.emit_record(FUNC_DEBUG_RECORD_LABEL, &values);
+            return Ok(());
+        }
+        let location = record
+            .location
+            .ok_or_else(|| Error::bitcode("debug record is missing its value"))?;
+        let variable = record
+            .variable
+            .ok_or_else(|| Error::bitcode("debug record is missing its variable"))?;
+        let expression = record
+            .expression
+            .ok_or_else(|| Error::bitcode("debug record is missing its expression"))?;
+        values.push(u64::from(self.metadata_value_id(variable)?));
+        values.push(u64::from(self.metadata_value_id(expression)?));
+        values.push(u64::from(self.metadata_value_id(location)?));
+        let code = match record.kind {
+            DebugRecordKind::Value => FUNC_DEBUG_RECORD_VALUE,
+            DebugRecordKind::Declare => FUNC_DEBUG_RECORD_DECLARE,
+            DebugRecordKind::DeclareValue => FUNC_DEBUG_RECORD_DECLARE_VALUE,
+            DebugRecordKind::Assign => {
+                let assign_id = record
+                    .assign_id
+                    .ok_or_else(|| Error::bitcode("debug assign record is missing its id"))?;
+                let address = record
+                    .address
+                    .ok_or_else(|| Error::bitcode("debug assign record is missing its address"))?;
+                let address_expression = record.address_expression.ok_or_else(|| {
+                    Error::bitcode("debug assign record is missing its address expression")
+                })?;
+                values.push(u64::from(self.metadata_value_id(assign_id)?));
+                values.push(u64::from(self.metadata_value_id(address_expression)?));
+                values.push(u64::from(self.metadata_value_id(address)?));
+                FUNC_DEBUG_RECORD_ASSIGN
+            }
+            DebugRecordKind::Label => unreachable!("label records return above"),
+        };
+        self.stream.emit_record(code, &values);
         Ok(())
     }
 

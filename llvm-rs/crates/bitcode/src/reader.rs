@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use llvm_rust_ir::debug::{DebugKind, DebugNode};
+use llvm_rust_ir::debug::{DebugKind, DebugNode, DebugRecord, DebugRecordKind};
 use llvm_rust_ir::inst::alignment;
 use llvm_rust_ir::ty::INVALID_TYPE;
 use llvm_rust_ir::{
@@ -53,12 +53,24 @@ const METADATA_LEXICAL_BLOCK: u64 = 22;
 const METADATA_LEXICAL_BLOCK_FILE: u64 = 23;
 const METADATA_LOCAL_VAR: u64 = 28;
 const METADATA_EXPRESSION: u64 = 29;
+const METADATA_LABEL: u64 = 40;
+const METADATA_ASSIGN_ID: u64 = 47;
 const METADATA_ATTACHMENT: u64 = 11;
 const METADATA_KIND: u64 = 6;
 const METADATA_STRINGS: u64 = 35;
 const METADATA_GLOBAL_DECL_ATTACHMENT: u64 = 36;
 const METADATA_INDEX_OFFSET: u64 = 38;
 const METADATA_INDEX: u64 = 39;
+
+type LocationKey = (
+    u32,
+    u32,
+    Option<MetadataId>,
+    Option<MetadataId>,
+    bool,
+    u64,
+    u8,
+);
 
 const MODULE_VERSION: u64 = 1;
 const MODULE_TRIPLE: u64 = 2;
@@ -125,6 +137,12 @@ const FUNC_DECLAREBLOCKS: u64 = 1;
 const FUNC_DEBUG_LOC_AGAIN: u64 = 33;
 const FUNC_DEBUG_LOC: u64 = 35;
 const FUNC_BLOCKADDR_USERS: u64 = 60;
+const FUNC_DEBUG_RECORD_VALUE: u64 = 61;
+const FUNC_DEBUG_RECORD_DECLARE: u64 = 62;
+const FUNC_DEBUG_RECORD_ASSIGN: u64 = 63;
+const FUNC_DEBUG_RECORD_VALUE_SIMPLE: u64 = 64;
+const FUNC_DEBUG_RECORD_LABEL: u64 = 65;
+const FUNC_DEBUG_RECORD_DECLARE_VALUE: u64 = 66;
 const FUNC_INST_BINOP: u64 = 2;
 const FUNC_INST_CAST: u64 = 3;
 const FUNC_INST_SELECT_OLD: u64 = 5;
@@ -268,6 +286,7 @@ pub fn read_bitcode_with_release(
         operand_bundle_tags: Vec::new(),
         sync_scope_names: Vec::new(),
         metadata_ids: Vec::new(),
+        location_ids: FastHashMap::default(),
         metadata_kinds: FastHashMap::default(),
         next_metadata_id: 0,
         next_unnamed: 0,
@@ -320,6 +339,7 @@ struct Reader {
     operand_bundle_tags: Vec<String>,
     sync_scope_names: Vec<String>,
     metadata_ids: Vec<Option<MetadataId>>,
+    location_ids: FastHashMap<LocationKey, MetadataId>,
     metadata_kinds: FastHashMap<u64, String>,
     next_metadata_id: u64,
     next_unnamed: u32,
@@ -1023,8 +1043,11 @@ impl Reader {
     }
 
     fn push_debug(&mut self, distinct: bool, kind: DebugKind) -> Result<()> {
-        self.push_metadata(Metadata::Debug(Box::new(DebugNode { distinct, kind })))?;
-        Ok(())
+        self.push_debug_id(distinct, kind).map(|_| ())
+    }
+
+    fn push_debug_id(&mut self, distinct: bool, kind: DebugKind) -> Result<MetadataId> {
+        self.push_metadata(Metadata::Debug(Box::new(DebugNode { distinct, kind })))
     }
 
     fn read_debug_location(&mut self, record: &Record) -> Result<()> {
@@ -1047,7 +1070,7 @@ impl Reader {
         } else {
             0
         };
-        self.push_debug(
+        let id = self.push_debug_id(
             distinct,
             DebugKind::Location {
                 line,
@@ -1058,7 +1081,20 @@ impl Reader {
                 atom_group,
                 atom_rank,
             },
-        )
+        )?;
+        self.location_ids.insert(
+            (
+                line,
+                column,
+                scope,
+                inlined_at,
+                implicit_code,
+                atom_group,
+                atom_rank,
+            ),
+            id,
+        );
+        Ok(())
     }
 
     fn read_debug_file(&mut self, record: &Record) -> Result<()> {
@@ -1431,6 +1467,32 @@ impl Reader {
         self.push_debug(distinct, DebugKind::Expression { elements })
     }
 
+    fn read_debug_label(&mut self, record: &Record) -> Result<()> {
+        if record.operands.len() < 5 {
+            return Err(Error::bitcode("invalid DILabel record"));
+        }
+        let distinct = record.operands[0] != 0;
+        let scope = self.debug_metadata_opt(record.operands[1])?;
+        let name = self.debug_metadata_opt(record.operands[2])?;
+        let file = self.debug_metadata_opt(record.operands[3])?;
+        self.push_debug(
+            distinct,
+            DebugKind::Label {
+                scope,
+                name,
+                file,
+                line: Self::debug_u32(record.operands[4]),
+            },
+        )
+    }
+
+    fn read_debug_assign_id(&mut self, record: &Record) -> Result<()> {
+        if record.operands.is_empty() {
+            return Err(Error::bitcode("invalid DIAssignID record"));
+        }
+        self.push_debug(record.operands[0] != 0, DebugKind::AssignId)
+    }
+
     fn read_metadata_block(
         &mut self,
         block: &Block,
@@ -1531,6 +1593,8 @@ impl Reader {
                 METADATA_LEXICAL_BLOCK => self.read_debug_lexical_block(record)?,
                 METADATA_LEXICAL_BLOCK_FILE => self.read_debug_lexical_block_file(record)?,
                 METADATA_EXPRESSION => self.read_debug_expression(record)?,
+                METADATA_LABEL => self.read_debug_label(record)?,
+                METADATA_ASSIGN_ID => self.read_debug_assign_id(record)?,
                 METADATA_GLOBAL_DECL_ATTACHMENT => self.read_global_decl_attachment(record)?,
                 METADATA_INDEX_OFFSET | METADATA_INDEX => {}
                 6 => {}
@@ -2892,24 +2956,35 @@ impl Reader {
             }
             let scope = self.metadata_slot(record.operands[2])?;
             let inlined_at = self.debug_metadata_opt(record.operands[3])?;
-            let node = self.push_metadata(Metadata::Debug(Box::new(DebugNode {
-                distinct: false,
-                kind: DebugKind::Location {
-                    line: Self::debug_u32(record.operands[0]),
-                    column: Self::debug_u32(record.operands[1]),
-                    scope: Some(scope),
-                    inlined_at,
-                    implicit_code: record.operands.len() > 4 && record.operands[4] != 0,
-                    atom_group: 0,
-                    atom_rank: 0,
-                },
-            })))?;
+            let line = Self::debug_u32(record.operands[0]);
+            let column = Self::debug_u32(record.operands[1]);
+            let implicit_code = record.operands.len() > 4 && record.operands[4] != 0;
+            let key = (line, column, Some(scope), inlined_at, implicit_code, 0, 0);
+            let node = match self.location_ids.get(&key) {
+                Some(id) => *id,
+                None => {
+                    let id = self.push_metadata(Metadata::Debug(Box::new(DebugNode {
+                        distinct: false,
+                        kind: DebugKind::Location {
+                            line,
+                            column,
+                            scope: Some(scope),
+                            inlined_at,
+                            implicit_code,
+                            atom_group: 0,
+                            atom_rank: 0,
+                        },
+                    })))?;
+                    self.location_ids.insert(key, id);
+                    id
+                }
+            };
             state.last_debug_loc = Some(node);
             self.attach_debug_loc(state, node)?;
             return Ok(());
         }
-        if matches!(record.code, 61..=65) {
-            return Ok(());
+        if matches!(record.code, 61..=66) {
+            return self.read_debug_record(record, state);
         }
         if record.code == FUNC_INST_OPERAND_BUNDLE {
             let tag_id = record
@@ -2972,6 +3047,7 @@ impl Reader {
                 llvm_rust_ir::Instruction {
                     kind: InstKind::Unreachable,
                     metadata: None,
+                    debug_records: None,
                 },
             );
             function.set_inst_result(inst, Some(local));
@@ -3011,6 +3087,100 @@ impl Reader {
         if is_terminator {
             state.current_block += 1;
         }
+        Ok(())
+    }
+
+    fn debug_record_metadata(&mut self, bc_id: u64) -> Result<Option<MetadataId>> {
+        if bc_id == 0 {
+            Ok(None)
+        } else {
+            Ok(Some(self.metadata_slot(bc_id + 1)?))
+        }
+    }
+
+    fn metadata_for_operand(&mut self, state: &FuncState, operand: Operand) -> Result<MetadataId> {
+        let metadata = match operand.kind() {
+            OperandKind::Local(local) => Metadata::LocalValue {
+                function: state.id,
+                ty: operand.ty,
+                local,
+            },
+            OperandKind::Const(value) => Metadata::Value {
+                ty: operand.ty,
+                value,
+            },
+            OperandKind::Global(id) => Metadata::Value {
+                ty: operand.ty,
+                value: self.module.add_constant(Constant {
+                    ty: operand.ty,
+                    kind: ConstKind::Global(id),
+                }),
+            },
+            OperandKind::Function(id) => Metadata::Value {
+                ty: operand.ty,
+                value: self.module.add_constant(Constant {
+                    ty: operand.ty,
+                    kind: ConstKind::Function(id),
+                }),
+            },
+            OperandKind::Metadata(id) => return Ok(id),
+        };
+        Ok(self.module.add_metadata(metadata))
+    }
+
+    fn read_debug_record(&mut self, record: &Record, state: &mut FuncState) -> Result<()> {
+        let operands = &record.operands;
+        if record.code == FUNC_DEBUG_RECORD_LABEL {
+            if operands.len() < 2 {
+                return Err(Error::bitcode("invalid dbg_label record"));
+            }
+            let mut out = DebugRecord::new(DebugRecordKind::Label);
+            out.debug_loc = self.debug_record_metadata(operands[0])?;
+            out.label = self.debug_record_metadata(operands[1])?;
+            return self.attach_debug_record(state, out);
+        }
+        if operands.len() < 4 {
+            return Err(Error::bitcode("invalid debug record"));
+        }
+        let kind = match record.code {
+            FUNC_DEBUG_RECORD_VALUE | FUNC_DEBUG_RECORD_VALUE_SIMPLE => DebugRecordKind::Value,
+            FUNC_DEBUG_RECORD_DECLARE => DebugRecordKind::Declare,
+            FUNC_DEBUG_RECORD_DECLARE_VALUE => DebugRecordKind::DeclareValue,
+            FUNC_DEBUG_RECORD_ASSIGN => DebugRecordKind::Assign,
+            _ => return Err(Error::bitcode("unknown debug record code")),
+        };
+        let mut out = DebugRecord::new(kind);
+        out.debug_loc = self.debug_record_metadata(operands[0])?;
+        out.variable = self.debug_record_metadata(operands[1])?;
+        out.expression = self.debug_record_metadata(operands[2])?;
+        if record.code == FUNC_DEBUG_RECORD_VALUE_SIMPLE {
+            let next_value = state.next_value;
+            let (operand, _) = self.decode_typed_value(record, 3, next_value, state)?;
+            out.location = Some(self.metadata_for_operand(state, operand)?);
+        } else {
+            out.location = self.debug_record_metadata(operands[3])?;
+        }
+        if record.code == FUNC_DEBUG_RECORD_ASSIGN {
+            if operands.len() < 7 {
+                return Err(Error::bitcode("invalid dbg_assign record"));
+            }
+            out.assign_id = self.debug_record_metadata(operands[4])?;
+            out.address_expression = self.debug_record_metadata(operands[5])?;
+            out.address = self.debug_record_metadata(operands[6])?;
+        }
+        self.attach_debug_record(state, out)
+    }
+
+    fn attach_debug_record(&mut self, state: &FuncState, record: DebugRecord) -> Result<()> {
+        let inst = *state
+            .instructions
+            .last()
+            .ok_or_else(|| Error::bitcode("debug record without an instruction"))?;
+        let mut records = self.module.functions[state.id].insts[inst]
+            .debug_records()
+            .to_vec();
+        records.push(record);
+        self.module.functions[state.id].insts[inst].set_debug_records(records);
         Ok(())
     }
 
@@ -4529,6 +4699,7 @@ mod tests {
             operand_bundle_tags: Vec::new(),
             sync_scope_names: Vec::new(),
             metadata_ids: Vec::new(),
+            location_ids: FastHashMap::default(),
             metadata_kinds: FastHashMap::default(),
             next_metadata_id: 0,
             next_unnamed: 0,
