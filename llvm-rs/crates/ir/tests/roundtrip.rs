@@ -860,25 +860,25 @@ fn extractelement_constants_fold_like_llvm() {
 }
 
 #[test]
-fn scalable_extractelement_only_folds_guaranteed_lanes() {
+fn scalable_extractelement_folds_undef_and_guaranteed_lanes() {
     let source = r#"
 @a = global i32 extractelement (<vscale x 2 x i32> zeroinitializer, i32 1)
 @b = global i32 extractelement (<vscale x 2 x i32> poison, i32 2)
+@c = global i32 extractelement (<vscale x 2 x i32> undef, i32 2)
+@d = global i32 extractelement (<2 x i32> undef, i32 7)
 "#;
     let printed = roundtrip(source);
     assert!(printed.contains("@a = global i32 0"), "{printed}");
     assert!(printed.contains("@b = global i32 poison"), "{printed}");
+    assert!(printed.contains("@c = global i32 undef"), "{printed}");
+    assert!(printed.contains("@d = global i32 undef"), "{printed}");
 
-    for source in [
-        "@c = global i32 extractelement (<vscale x 2 x i32> zeroinitializer, i32 2)",
-        "@d = global i32 extractelement (<vscale x 2 x i32> undef, i32 2)",
-    ] {
-        let error = parse_module(source).expect_err("unguaranteed scalable lane must not fold");
-        assert!(
-            error.message.contains("scalable extractelement"),
-            "unexpected error: {error}"
-        );
-    }
+    let source = "@e = global i32 extractelement (<vscale x 2 x i32> zeroinitializer, i32 2)";
+    let error = parse_module(source).expect_err("unguaranteed scalable zero lane must not fold");
+    assert!(
+        error.message.contains("scalable extractelement"),
+        "unexpected error: {error}"
+    );
 }
 
 #[test]

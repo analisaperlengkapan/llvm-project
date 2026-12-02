@@ -4135,7 +4135,12 @@ impl<'a> Parser<'a> {
             }
         };
         let in_range = index < u128::from(len);
-        if scalable && !in_range && !matches!(self.module.constant(vector).kind, ConstKind::Poison)
+        if scalable
+            && !in_range
+            && !matches!(
+                self.module.constant(vector).kind,
+                ConstKind::Undef | ConstKind::Poison
+            )
         {
             return Err(Error::parse_at(
                 "scalable extractelement index is not known to exist",
@@ -4150,8 +4155,7 @@ impl<'a> Parser<'a> {
             ConstKind::Aggregate(_) => self.module.const_poison(elem),
             ConstKind::ZeroInitializer if in_range => self.const_scalar_zero(elem),
             ConstKind::ZeroInitializer => self.module.const_poison(elem),
-            ConstKind::Undef if in_range => self.module.const_undef(elem),
-            ConstKind::Undef => self.module.const_poison(elem),
+            ConstKind::Undef => self.module.const_undef(elem),
             ConstKind::Poison => self.module.const_poison(elem),
             _ => {
                 return Err(Error::parse_at(
