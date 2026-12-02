@@ -235,10 +235,13 @@ pointer type rather than the function signature. Section, source filename,
 triple, data layout, and symbol names must be valid UTF-8 in bitcode and are
 rejected otherwise instead of being lossily rewritten.
 
-This slice deliberately does not cover debug-info records or function-local
-metadata. LLVM 19 removed `select`, `icmp`, and `fcmp` constant expressions;
-the parser rejects them instead of silently accepting a legacy form. MC,
-object, X86, and codegen are still out of scope.
+Debug-info records and function-local metadata are covered for the node kinds
+listed above, including `DIArgList` value lists. Legacy `llvm.dbg.*` intrinsics
+are not yet upgraded to debug records, and the remaining specialized debug
+nodes (for example imported entities and macro nodes) are still gaps. LLVM 19
+removed `select`, `icmp`, and `fcmp` constant expressions; the parser rejects
+them instead of silently accepting a legacy form. MC, object, X86, and codegen
+are still out of scope.
 
 ## Commands
 
@@ -602,10 +605,13 @@ disassembly (2.3x), with 3.7x lower peak RSS on both sides.
 Debug records (`#dbg_declare`, `#dbg_value`, `#dbg_assign`, `#dbg_label`) are
 modeled as per-instruction metadata, printed before their instruction, and
 written after it in bitcode, matching LLVM 19. The reader, writer, parser, and
-printer cover `DILabel` and `DIAssignID` as well, and the C++ and Rust tools
-produce equivalent instruction and metadata text (modulo `source_filename` and
-renumbered metadata IDs) on `tests/corpus/debug_records.ll` and
-`tests/corpus/debug_records.bc` in both directions. On a 164,029-byte corpus
+printer cover `DILabel`, `DIAssignID`, and `DIArgList` as well. `DIArgList`
+values are function-local metadata, are printed inline, and use LLVM's
+zero-based `ARG_LIST` operand encoding. The C++ and Rust tools produce
+equivalent instruction and metadata text (modulo `source_filename` and
+renumbered metadata IDs) on `tests/corpus/debug_records.ll`,
+`tests/corpus/debug_records.bc`, `tests/corpus/debug_arglist.ll`, and
+`tests/corpus/debug_arglist.bc` in both directions. On a 164,029-byte corpus
 with 200 functions and all four record kinds:
 
 | Tool | Median | Min-max | Peak RSS |
@@ -620,6 +626,11 @@ peak RSS. `tests/bench.py --debug-records` regenerates this corpus. A
 500-function mixed corpus stayed at 12.8 ms versus 43.2 ms assembly and 9.3 ms
 versus 38.5 ms disassembly (7 runs, 3 warmups), so the new record path did not
 regress the existing corpus.
+
+A 127,894-byte corpus with 200 functions and two `DIArgList` value records per
+function measured 26.7 ms versus 6.0 ms assembly (4.5x faster), 18.4 ms versus
+3.3 ms disassembly (5.6x faster), and 53.6 MiB versus 15.8 MiB peak RSS (3.4x
+lower). `tests/bench.py --debug-arglist` regenerates it.
 
 The `--allockind` corpus puts `allockind("alloc,zeroed,aligned")` on 2000
 declarations and `allockind("realloc,aligned")` plus `allocsize(0)` on every

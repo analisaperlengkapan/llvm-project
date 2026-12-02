@@ -49,6 +49,7 @@ const METADATA_LEXICAL_BLOCK: u32 = 22;
 const METADATA_LEXICAL_BLOCK_FILE: u32 = 23;
 const METADATA_LOCAL_VAR: u32 = 28;
 const METADATA_EXPRESSION: u32 = 29;
+const METADATA_ARG_LIST: u32 = 46;
 const METADATA_LABEL: u32 = 40;
 const METADATA_ASSIGN_ID: u32 = 47;
 const METADATA_ATTACHMENT: u32 = 11;
@@ -343,6 +344,7 @@ fn enumerate_metadata_ids(module: &Module) -> (Vec<u64>, Vec<MetadataId>) {
             Metadata::Node {
                 distinct: false, ..
             } => nodes.push(*id),
+            Metadata::Debug(node) if node.is_arg_list() => {}
             Metadata::Debug(node) if node.distinct => distinct.push(*id),
             Metadata::Debug(_) => nodes.push(*id),
             Metadata::Placeholder => nodes.push(*id),
@@ -1888,6 +1890,12 @@ impl<'a> Writer<'a> {
                 record.extend(elements.iter().copied());
                 self.stream.emit_record(METADATA_EXPRESSION, &record);
             }
+            DebugKind::ArgList { values } => {
+                for value in values {
+                    record.push(u64::from(self.metadata_value_id(*value)?));
+                }
+                self.stream.emit_record(METADATA_ARG_LIST, &record);
+            }
             DebugKind::Label {
                 scope,
                 name,
@@ -2389,10 +2397,22 @@ impl<'a> Writer<'a> {
     }
 
     fn note_local_metadata_id(&mut self, id: MetadataId) -> Result<()> {
-        if !matches!(self.module.metadata(id), Metadata::LocalValue { .. })
-            || self.local_metadata_ids.contains_key(&id)
-        {
+        if self.local_metadata_ids.contains_key(&id) {
             return Ok(());
+        }
+        let children = match self.module.metadata(id) {
+            Metadata::LocalValue { .. } => None,
+            Metadata::Debug(node) if node.is_arg_list() => {
+                let mut refs = Vec::new();
+                node.push_metadata_refs(&mut refs);
+                Some(refs)
+            }
+            _ => return Ok(()),
+        };
+        if let Some(children) = children {
+            for child in children {
+                self.note_local_metadata_id(child)?;
+            }
         }
         let index = self.metadata_order.len() + self.local_metadata_order.len();
         let bc_id = u32::try_from(index + 1)
@@ -2409,6 +2429,21 @@ impl<'a> Writer<'a> {
         self.stream.enter_subblock(METADATA_BLOCK, 3);
         for index in 0..self.local_metadata_order.len() {
             let id = self.local_metadata_order[index];
+            let arg_values = match self.module.metadata(id) {
+                Metadata::Debug(node) if node.is_arg_list() => match &node.kind {
+                    DebugKind::ArgList { values } => Some(values.clone()),
+                    _ => unreachable!("arg-list check and kind disagree"),
+                },
+                _ => None,
+            };
+            if let Some(values) = arg_values {
+                let mut operands = Vec::with_capacity(values.len());
+                for value in values {
+                    operands.push(u64::from(self.metadata_value_id(value)?));
+                }
+                self.stream.emit_record(METADATA_ARG_LIST, &operands);
+                continue;
+            }
             let (ty, local) = match self.module.metadata(id) {
                 Metadata::LocalValue { ty, local, .. } => (*ty, *local),
                 _ => {

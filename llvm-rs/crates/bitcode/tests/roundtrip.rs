@@ -2108,6 +2108,46 @@ fn debug_records_survive_text_and_bitcode_roundtrip() {
 }
 
 #[test]
+fn debug_arg_list_survives_text_and_bitcode_roundtrip() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_arglist.ll");
+    let source = fs::read_to_string(path).expect("read debug arg-list fixture");
+    let mut module = parse_module(&source).expect("parse debug arg-list fixture");
+    verify_module(&module).expect("verify debug arg-list fixture");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("#dbg_value(!DIArgList(i32 %a, i32 %b, i32 7),"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("#dbg_value(!DIArgList(i64 %w),"),
+        "{printed}"
+    );
+    let bytes = write_bitcode(&mut module).expect("write debug arg-list fixture");
+    let read = read_bitcode(&bytes).expect("read debug arg-list fixture");
+    verify_module(&read).expect("verify debug arg-list bitcode");
+    assert_eq!(printed, print_module(&read));
+}
+
+#[test]
+fn reads_cpp_debug_arg_list_from_function_records() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_arglist.bc");
+    let bytes = fs::read(path).expect("read C++ debug arg-list fixture");
+    let module = read_bitcode(&bytes).expect("read C++ debug arg-list fixture");
+    verify_module(&module).expect("verify C++ debug arg-list fixture");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("#dbg_value(!DIArgList(i32 %a, i32 %b, i32 7),"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("#dbg_value(!DIArgList(i64 %w),"),
+        "{printed}"
+    );
+}
+
+#[test]
 fn reads_cpp_debug_records_from_function_records() {
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_records.bc");

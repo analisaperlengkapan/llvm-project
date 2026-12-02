@@ -123,6 +123,9 @@ pub enum DebugKind {
     Expression {
         elements: Vec<u64>,
     },
+    ArgList {
+        values: Vec<MetadataId>,
+    },
     Label {
         scope: Option<MetadataId>,
         name: Option<MetadataId>,
@@ -231,6 +234,7 @@ pub fn is_tag(name: &str) -> bool {
             | "DILabel"
             | "DIAssignID"
             | "DIExpression"
+            | "DIArgList"
     )
 }
 
@@ -248,16 +252,23 @@ impl DebugNode {
             DebugKind::LexicalBlock { .. } => "DILexicalBlock",
             DebugKind::LexicalBlockFile { .. } => "DILexicalBlockFile",
             DebugKind::Expression { .. } => "DIExpression",
+            DebugKind::ArgList { .. } => "DIArgList",
             DebugKind::Label { .. } => "DILabel",
             DebugKind::AssignId => "DIAssignID",
         }
     }
 
-    /// Returns true when the node is a `DIExpression`.
-    ///
-    /// LLVM prints expressions inline and never gives them a numbered slot.
-    pub const fn is_expression(&self) -> bool {
-        matches!(self.kind, DebugKind::Expression { .. })
+    /// Returns true when LLVM prints the node inline instead of numbering it.
+    pub const fn is_inline(&self) -> bool {
+        matches!(
+            self.kind,
+            DebugKind::Expression { .. } | DebugKind::ArgList { .. }
+        )
+    }
+
+    /// Returns true for `DIArgList`, which is emitted in function metadata.
+    pub const fn is_arg_list(&self) -> bool {
+        matches!(self.kind, DebugKind::ArgList { .. })
     }
 
     /// Appends every metadata operand to `out`.
@@ -375,6 +386,7 @@ impl DebugNode {
                 push(*file);
             }
             DebugKind::Expression { .. } | DebugKind::AssignId => {}
+            DebugKind::ArgList { values } => out.extend(values.iter().copied()),
             DebugKind::Label {
                 scope, name, file, ..
             } => {

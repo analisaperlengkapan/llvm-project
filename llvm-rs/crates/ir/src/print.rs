@@ -999,6 +999,14 @@ fn write_debug_node(
                 write_debug_enum(out, *element, debug::expression_op_name(*element));
             }
         }
+        DebugKind::ArgList { values } => {
+            for (index, value) in values.iter().enumerate() {
+                if index != 0 {
+                    out.push_str(", ");
+                }
+                write_debug_ref(module, Some(*value), ids, out);
+            }
+        }
         DebugKind::Label {
             scope,
             name,

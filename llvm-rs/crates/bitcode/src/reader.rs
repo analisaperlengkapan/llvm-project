@@ -53,6 +53,7 @@ const METADATA_LEXICAL_BLOCK: u64 = 22;
 const METADATA_LEXICAL_BLOCK_FILE: u64 = 23;
 const METADATA_LOCAL_VAR: u64 = 28;
 const METADATA_EXPRESSION: u64 = 29;
+const METADATA_ARG_LIST: u64 = 46;
 const METADATA_LABEL: u64 = 40;
 const METADATA_ASSIGN_ID: u64 = 47;
 const METADATA_ATTACHMENT: u64 = 11;
@@ -1467,6 +1468,20 @@ impl Reader {
         self.push_debug(distinct, DebugKind::Expression { elements })
     }
 
+    fn read_debug_arg_list(&mut self, record: &Record) -> Result<()> {
+        let mut values = Vec::with_capacity(record.operands.len());
+        for operand in &record.operands {
+            if *operand == 0 {
+                return Err(Error::bitcode("DIArgList value cannot be null"));
+            }
+            let bc_id = operand
+                .checked_add(1)
+                .ok_or_else(|| Error::bitcode("DIArgList metadata id overflow"))?;
+            values.push(self.metadata_slot(bc_id)?);
+        }
+        self.push_debug(false, DebugKind::ArgList { values })
+    }
+
     fn read_debug_label(&mut self, record: &Record) -> Result<()> {
         if record.operands.len() < 5 {
             return Err(Error::bitcode("invalid DILabel record"));
@@ -1593,6 +1608,7 @@ impl Reader {
                 METADATA_LEXICAL_BLOCK => self.read_debug_lexical_block(record)?,
                 METADATA_LEXICAL_BLOCK_FILE => self.read_debug_lexical_block_file(record)?,
                 METADATA_EXPRESSION => self.read_debug_expression(record)?,
+                METADATA_ARG_LIST => self.read_debug_arg_list(record)?,
                 METADATA_LABEL => self.read_debug_label(record)?,
                 METADATA_ASSIGN_ID => self.read_debug_assign_id(record)?,
                 METADATA_GLOBAL_DECL_ATTACHMENT => self.read_global_decl_attachment(record)?,

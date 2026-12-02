@@ -2335,7 +2335,7 @@ impl<'a> Parser<'a> {
 
     fn parse_metadata_operand(
         &mut self,
-        function: Option<&mut Function>,
+        mut function: Option<&mut Function>,
     ) -> Result<MetadataOperand> {
         if self.eat_ident("null") {
             return Ok(MetadataOperand::Null);
@@ -2360,6 +2360,23 @@ impl<'a> Parser<'a> {
                 unreachable!("metadata token changed");
             };
             if !numeric {
+                if &*name == "DIArgList" {
+                    if function.is_none() {
+                        return Err(
+                            self.error("DIArgList is only valid in function-local metadata")
+                        );
+                    }
+                    self.expect_punct('(')?;
+                    let values = self.parse_debug_arg_list(function.as_deref_mut())?;
+                    let id = self
+                        .module
+                        .add_metadata(Metadata::Debug(Box::new(DebugNode {
+                            distinct: false,
+                            kind: DebugKind::ArgList { values },
+                        })));
+                    self.mark_metadata_resolved(id);
+                    return Ok(MetadataOperand::Inline(id));
+                }
                 if debug::is_tag(&name) {
                     let (node, _) = self.parse_debug_node(&name, false)?;
                     let id = self.module.add_metadata(node);
@@ -2408,6 +2425,26 @@ impl<'a> Parser<'a> {
         let id = self.module.add_metadata(Metadata::Value { ty, value });
         self.mark_metadata_resolved(id);
         Ok(MetadataOperand::Inline(id))
+    }
+
+    fn parse_debug_arg_list(
+        &mut self,
+        mut function: Option<&mut Function>,
+    ) -> Result<Vec<MetadataId>> {
+        let mut values = Vec::new();
+        while !self.at_punct(')') {
+            let operand = self.parse_metadata_operand(function.as_deref_mut())?;
+            let (MetadataOperand::Inline(id) | MetadataOperand::Node(id)) = operand else {
+                return Err(self.error("DIArgList values cannot be null"));
+            };
+            values.push(id);
+            if !self.eat_punct(',') {
+                break;
+            }
+            self.skip_eol();
+        }
+        self.expect_punct(')')?;
+        Ok(values)
     }
 
     fn parse_debug_record(&mut self, function: &mut Function, name: &str) -> Result<DebugRecord> {

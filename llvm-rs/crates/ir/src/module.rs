@@ -1502,7 +1502,7 @@ impl Module {
     fn is_printable_metadata(&self, id: MetadataId) -> bool {
         match self.metadata(id) {
             Metadata::Node { .. } => true,
-            Metadata::Debug(node) => !node.is_expression(),
+            Metadata::Debug(node) => !node.is_inline(),
             _ => false,
         }
     }
