@@ -466,6 +466,33 @@ fn disassemble_assemble_preserves_unnamed_slots() {
 }
 
 #[test]
+fn empty_parameter_name_is_unnamed_through_bitcode() {
+    let source = r#"
+define void @f(i32 %"") {
+  br label %2
+
+2:
+  ret void
+}
+"#;
+    let mut module = parse_module(source).expect("parse empty parameter name");
+    let text = print_module(&module);
+    assert!(text.contains("define void @f(i32 %0)"), "{text}");
+    assert!(text.contains("br label %2"), "{text}");
+    assert!(text.contains("2:"), "{text}");
+    assert!(!text.contains("%\"\""), "{text}");
+
+    let bytes = write_bitcode(&mut module).expect("write empty parameter name");
+    let read = read_bitcode(&bytes).expect("read empty parameter name");
+    assert_eq!(text, print_module(&read));
+
+    let mut reparsed = parse_module(&print_module(&read)).expect("reparse disassembly");
+    let second = write_bitcode(&mut reparsed).expect("rewrite disassembly");
+    let second_read = read_bitcode(&second).expect("reread disassembly");
+    assert_eq!(text, print_module(&second_read));
+}
+
+#[test]
 fn explicit_numeric_names_stay_quoted() {
     let source = "declare void @\"0\"()\n";
     let module = parse_module(source).expect("parse quoted numeric name");

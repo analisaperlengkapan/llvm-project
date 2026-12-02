@@ -165,8 +165,10 @@ The M1 spike is implemented and differential-tested against LLVM 19.1.7.
   local metadata slot. Numbered strings, equivalent inline and numbered
   children, one-operand self-references, cyclic tuples, and identical
   aggregate metadata values are canonicalized without collapsing distinct
-  identities. Named struct definitions referenced only by metadata are
-  printed. The reader accepts LLVM 19 bulk
+  identities. Equivalent tuples that reference the same forward node share
+  before substitution; if the result is self-referential it becomes one
+  distinct node, matching LLVM. Named struct definitions referenced only by
+  metadata are printed. The reader accepts LLVM 19 bulk
   `METADATA_STRINGS`, `METADATA_VALUE`,
   `METADATA_NODE`, `METADATA_DISTINCT_NODE`, `METADATA_NAME`, and
   `METADATA_NAMED_NODE` records, resolves forward node references, rejects
@@ -257,10 +259,10 @@ functions with two identical metadata call arguments each.
 
 ## M1 results
 
-Differential harness: all 60 generic corpus inputs in `tests/corpus/` (59 text
+Differential harness: all 75 generic corpus inputs in `tests/corpus/` (74 text
 modules plus the checked-in bitcode fixture) match the selected C++ oracle in
 both directions after normalizing `source_filename`, `ModuleID`, and
-target-memory spelling. The latest run against LLVM 19.1.7 (62 PASS, 0 FAIL,
+target-memory spelling. The latest run against LLVM 19.1.7 (77 PASS, 0 FAIL,
 v2 SKIP) covers the metadata writer and reader paths in `metadata`,
 `metadata_call`, `metadata_edge`, and `duplicate_attrs`. The
 `tests/corpus/aarch64_memory.ll` fixture is checked separately against
@@ -815,8 +817,10 @@ to the previous binary.
 Group ids and bodies come from untrusted textual IR or bitcode, so those maps
 use the standard library's randomized hasher. The hot compiler-internal maps
 keep the fixed-seed `FastHash` types; the untrusted attribute maps must not let
-an input pick colliding keys. Duplicate `attributes #N` definitions keep the
-first position and the last body, matching LLVM.
+an input pick colliding keys. Repeated `attributes #N` definitions keep the
+first position. Target-aware parsing merges them by attribute key, retaining
+earlier keys and replacing values for keys that recur; the `--llvm19` path
+keeps the last body, matching LLVM 19.
 
 Measurements use the release tools, `taskset -c 0`, eleven timed runs after
 three warmups, and the installed LLVM 19.1.7 `llvm-as`/`llvm-dis`. Inline
@@ -857,9 +861,10 @@ functions, and 3.2x/3.7x at 10,000 functions, with peak RSS at 15.4/32.9 MiB
 against 62.1/138.7 MiB for C++. `tests/bench.py --attr-groups` and
 `tests/bench.py --attr-refs` generate the two shapes, and
 `tests/corpus/unique_attr_groups.ll` covers inline groups in the differential
-suite, and `tests/corpus/duplicate_attr_groups.ll` covers repeated ids. That
-suite now reports 75 pass, 0 fail; `cargo test --workspace` reports 329
-passing tests.
+suite, `tests/corpus/llvm19/duplicate_attr_groups.ll` covers LLVM 19 last-body
+semantics, and `tests/corpus/v2/duplicate_attr_groups_merge.ll` covers
+target-aware key merging. That suite now reports 77 pass, 0 fail;
+`cargo test --workspace` reports 332 passing tests.
 
 ### Numbered local slots
 
@@ -869,14 +874,16 @@ slot-indexed table separate from the quoted-name map, so both spellings
 resolve distinctly. Each `Local` also carries a separate slot flag, and the
 printer and bitcode value symbol table use that flag instead of inferring from
 the text. A quoted name that begins with byte `0x01` therefore keeps its name
-even though its bytes can match the internal numbered-slot spelling. The slot
-flag shares the packed definition word with the parameter flag and instruction
-index, so `Local` stays 8 bytes and numbered locals do not allocate a
-per-function side set. On the 1,000-function numeric corpus, that moved
+even though its bytes can match the internal numbered-slot spelling. Empty
+local names are normalized to unnamed slots in the parser, reader, and writer,
+so `%""` does not consume a named value slot or produce an empty VST record.
+The slot flag shares the packed definition word with the parameter flag and
+instruction index, so `Local` stays 8 bytes and numbered locals do not allocate
+a per-function side set. On the 1,000-function numeric corpus, that moved
 assembly from 12.7 ms to 12.0 ms and disassembly from 9.5 ms to 8.5 ms, with
 peak RSS at 15.4 MiB (11 runs, 3 warmups, CPU 0). At 10,000 functions the same
-corpus measured 94.4 ms Rust against 251.1 ms C++ for assembly and 67.2 ms
-against 187.0 ms for disassembly, with 19.8 MiB against 95.4 MiB peak RSS
+corpus measured 94.4 ms Rust against 261.6 ms C++ for assembly and 62.9 ms
+against 188.0 ms for disassembly, with 19.9 MiB against 95.8 MiB peak RSS
 (7 runs, 2 warmups, CPU 0).
 
 Forward numeric references do not advance the implicit result counter. A phi

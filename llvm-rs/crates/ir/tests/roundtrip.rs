@@ -929,6 +929,60 @@ attributes #1 = { allocsize(1) }
 }
 
 #[test]
+fn duplicate_attribute_groups_merge_by_key() {
+    let source = r#"
+define void @f() #0 {
+entry:
+  ret void
+}
+
+attributes #0 = { null_pointer_is_valid }
+attributes #0 = { nounwind "custom"="one" }
+attributes #0 = { nounwind "custom"="two" cold }
+"#;
+    let module = parse_module(source).expect("parse merged groups");
+    assert_eq!(
+        module.attr_group_text(0),
+        Some(r#"null_pointer_is_valid nounwind "custom"="two" cold"#)
+    );
+    let printed = print_module(&module);
+    assert!(printed.contains("null_pointer_is_valid"), "{printed}");
+    assert!(printed.contains("nounwind"), "{printed}");
+    assert!(printed.contains(r#""custom"="two""#), "{printed}");
+    assert!(printed.contains("cold"), "{printed}");
+
+    let legacy = parse_module_with_options(
+        source,
+        ParseOptions {
+            llvm19_compat: true,
+        },
+    )
+    .expect("parse LLVM 19 duplicate groups");
+    assert_eq!(
+        legacy.attr_group_text(0),
+        Some(r#"nounwind "custom"="two" cold"#)
+    );
+
+    let quoted = r#"
+define void @g() #0 {
+entry:
+  ret void
+}
+
+attributes #0 = { "custom"="keep align 16 here" }
+attributes #0 = { align=16 }
+"#;
+    let module = parse_module(quoted).expect("parse quoted merged group");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains(r#""custom"="keep align 16 here""#),
+        "{printed}"
+    );
+    let id = module.ordered_functions()[0];
+    assert_eq!(module.functions[id].align(), Some(16));
+}
+
+#[test]
 fn zero_vscale_group_does_not_replace_a_range() {
     let source = r#"
 declare void @f() #0 #1
@@ -2596,11 +2650,39 @@ fn cyclic_metadata_keeps_shared_and_separate_nodes() {
 "#;
     let module = parse_module(source).expect("parse cyclic metadata");
     let roots = &module.named_metadata[0].1;
-    assert_ne!(
+    assert_eq!(
         roots[0], roots[2],
-        "self-referential nodes must stay separate"
+        "equivalent self-referential tuples share one distinct node"
     );
     assert_ne!(roots[0], roots[1], "the middle root must stay separate");
+    assert!(
+        matches!(
+            module.metadata(roots[0]),
+            Metadata::Node { distinct: true, .. }
+        ),
+        "shared self-referential node must be distinct"
+    );
+}
+
+#[test]
+fn shared_cyclic_metadata_with_extra_operands_is_distinct() {
+    let source = r#"
+!n = !{!1, !2}
+!1 = !{i32 1, !2}
+!2 = !{i32 1, !2}
+"#;
+    let module = parse_module(source).expect("parse shared cyclic metadata");
+    let roots = &module.named_metadata[0].1;
+    assert_eq!(roots[0], roots[1]);
+    assert!(
+        matches!(
+            module.metadata(roots[0]),
+            Metadata::Node { distinct: true, .. }
+        ),
+        "shared self-referential node must be distinct"
+    );
+    let printed = print_module(&module);
+    assert!(printed.contains("distinct !{i32 1"), "{printed}");
 }
 
 #[test]

@@ -1767,11 +1767,16 @@ impl<'a> Writer<'a> {
 
     fn write_function_vst(&mut self, function: &Function) -> Result<()> {
         let has_names = (0..function.locals.len()).any(|local| {
-            function.local_name(local as u32).is_some()
-                && !function.local_name_is_slot(local as u32)
-        }) || function
-            .blocks_in_order()
-            .any(|(_, block)| block.name().is_some() && !block.name_is_slot());
+            !function.local_name_is_slot(local as u32)
+                && function
+                    .local_name(local as u32)
+                    .is_some_and(|name| !self.module.name(name).is_empty())
+        }) || function.blocks_in_order().any(|(_, block)| {
+            !block.name_is_slot()
+                && block
+                    .name()
+                    .is_some_and(|name| !self.module.name(name).is_empty())
+        });
         if !has_names {
             return Ok(());
         }
@@ -1785,6 +1790,9 @@ impl<'a> Writer<'a> {
             }
             if let Some(name) = function.local_name(local_id as u32) {
                 let name = self.module.name(name);
+                if name.is_empty() {
+                    continue;
+                }
                 let value = self
                     .local_values
                     .get(local_id)
@@ -1808,6 +1816,9 @@ impl<'a> Writer<'a> {
             }
             if let Some(name) = block.name() {
                 let name = self.module.name(name);
+                if name.is_empty() {
+                    continue;
+                }
                 write_vst_record(&mut self.stream, bb_abbrev, VST_BBENTRY, index as u64, name);
             }
         }

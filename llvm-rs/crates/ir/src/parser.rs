@@ -878,6 +878,81 @@ fn normalize_group_attribute(attr: Attribute) -> Attribute {
     Attribute(text)
 }
 
+fn split_attribute_body(text: &str) -> Vec<&str> {
+    let mut attrs = Vec::new();
+    let mut start = 0;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (offset, ch) in text.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            _ if ch.is_whitespace() && depth == 0 => {
+                let attr = text[start..offset].trim();
+                if !attr.is_empty() {
+                    attrs.push(attr);
+                }
+                start = offset + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    let attr = text[start..].trim();
+    if !attr.is_empty() {
+        attrs.push(attr);
+    }
+    attrs
+}
+
+fn attribute_key(text: &str) -> &str {
+    let text = text.trim();
+    if let Some(rest) = text.strip_prefix('"') {
+        let mut escaped = false;
+        for (offset, ch) in rest.char_indices() {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                return &text[..offset + 2];
+            }
+        }
+        return text;
+    }
+    let end = text
+        .find(|ch: char| ch == '(' || ch == '=' || ch.is_whitespace())
+        .unwrap_or(text.len());
+    &text[..end]
+}
+
+fn merge_attribute_group(existing: &str, incoming: &[Attribute]) -> String {
+    let mut merged: Vec<String> = split_attribute_body(existing)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    for attr in incoming {
+        let key = attribute_key(&attr.0);
+        if let Some(entry) = merged.iter_mut().find(|entry| attribute_key(entry) == key) {
+            *entry = attr.0.clone();
+        } else {
+            merged.push(attr.0.clone());
+        }
+    }
+    merged.join(" ")
+}
+
 fn token_text(kind: &TokenKind<'_>) -> String {
     match kind {
         TokenKind::Local(name) => format!("%{name}"),
@@ -1819,11 +1894,21 @@ impl<'a> Parser<'a> {
             };
             attrs.push(normalize_group_attribute(attr));
         }
-        let text = attrs
-            .into_iter()
-            .map(|attr| attr.0)
-            .collect::<Vec<_>>()
-            .join(" ");
+        let text = if self.module.llvm19_compat {
+            attrs
+                .into_iter()
+                .map(|attr| attr.0)
+                .collect::<Vec<_>>()
+                .join(" ")
+        } else if let Some(existing) = self.module.attr_group_text(group).map(str::to_owned) {
+            merge_attribute_group(&existing, &attrs)
+        } else {
+            attrs
+                .into_iter()
+                .map(|attr| attr.0)
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
         self.module.push_attr_group(group, text);
         self.expect_eol()
     }
@@ -2621,6 +2706,13 @@ impl<'a> Parser<'a> {
     ) -> Result<(Symbol, Cow<'a, str>, bool)> {
         match name {
             Some((name, numeric)) => {
+                if name.is_empty() {
+                    let value = self.next_value;
+                    self.next_value += 1;
+                    let name = Cow::Owned(value.to_string());
+                    let symbol = self.slot_symbol(value);
+                    return Ok((symbol, name, true));
+                }
                 if numeric && let Ok(value) = name.parse::<u32>() {
                     self.next_value = self.next_value.max(value.saturating_add(1));
                     let symbol = self.slot_symbol(value);
@@ -2790,6 +2882,12 @@ impl<'a> Parser<'a> {
             _ => return Err(Error::parse_at("expected a basic block label", token.span)),
         };
         self.expect_punct(':')?;
+        if name.is_empty() {
+            let value = self.next_value;
+            self.next_value += 1;
+            let symbol = self.block_symbol(&value.to_string(), true);
+            return Ok((symbol, true));
+        }
         let is_slot = !quoted && name.bytes().all(|byte| byte.is_ascii_digit());
         if is_slot && let Ok(value) = name.parse::<u32>() {
             self.next_value = self.next_value.max(value.saturating_add(1));
