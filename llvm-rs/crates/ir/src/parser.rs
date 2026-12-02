@@ -204,6 +204,7 @@ fn normalize_function_aligns(module: &mut crate::module::Module) {
         module
             .attr_groups
             .retain(|(id, _)| !empty_groups.contains(id));
+        module.rebuild_attr_group_index();
     }
     for function in module.functions.values_mut() {
         let attr_group = function.attr_group();
@@ -1824,7 +1825,7 @@ impl<'a> Parser<'a> {
             .map(|attr| attr.0)
             .collect::<Vec<_>>()
             .join(" ");
-        self.module.attr_groups.push((group, text));
+        self.module.push_attr_group(group, text);
         self.expect_eol()
     }
 

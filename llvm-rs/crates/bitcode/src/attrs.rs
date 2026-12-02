@@ -51,10 +51,10 @@ fn expand_attribute(
     let number = number
         .parse::<u32>()
         .map_err(|_| Error::bitcode(format!("invalid attribute group `{text}`")))?;
-    let Some(group) = module.attr_groups.iter().find(|(id, _)| *id == number) else {
+    let Some(group) = module.attr_group_text(number) else {
         return Ok(());
     };
-    for part in split_attributes(&group.1)? {
+    for part in split_attributes(group)? {
         expand_attribute(module, &Attribute(part), depth + 1, out)?;
     }
     Ok(())

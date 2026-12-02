@@ -793,13 +793,73 @@ Set `LLVM_LIBDIR` if `libLLVM-19.so` is not under
 `/usr/lib/x86_64-linux-gnu`. The wrapper supplies the `llvm-as INPUT -o FILE`
 and `llvm-dis INPUT -o FILE` interface that `tests/bench.py` expects.
 
+### Unique attribute groups
+
+Attribute groups used to be resolved by scanning `module.attr_groups` for every
+function, call site, and group reference. A module with one unique group per
+function therefore did quadratic string and id work: the reader compared the
+new group text against every existing group, the printer searched by id, and
+the writer and verifier expanded `#N` references by scanning the whole vector.
+At 10,000 unique inline groups the old `llvm-dis-rust` took 183.9 ms against
+75.2 ms for C++ LLVM 19, so Rust lost this shape despite winning the mixed
+corpus.
+
+The reader now keeps a text-to-id map while it builds the module. `Module`
+keeps an id-to-index map that `push_attr_group` maintains and
+`rebuild_attr_group_index` refreshes after in-place edits. The printer uses
+id-to-index and text-to-index maps, and the writer and verifier call
+`Module::attr_group_text` instead of scanning. The group text and numbering
+are unchanged; 10,000-group outputs are byte-identical to the previous binary.
+
+Measurements use the release tools, `taskset -c 0`, eleven timed runs after
+three warmups, and the installed LLVM 19.1.7 `llvm-as`/`llvm-dis`. Inline
+groups are function string attributes; referenced groups are
+`attributes #N = { ... }` definitions used by `define ... #N`. Peak RSS is the
+maximum observed. Disassembly reads C++-produced bitcode.
+
+| Corpus | N | Tool | C++ LLVM 19 | Rust | Speedup | C++ RSS | Rust RSS |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| inline groups | 1,000 | `llvm-as` | 26.8 [21.5-31.3] ms | 6.0 [5.9-6.1] ms | 4.5x | 55.0 MiB | 15.4 MiB |
+| inline groups | 1,000 | `llvm-dis` | 21.1 [20.2-23.0] ms | 5.3 [5.2-5.9] ms | 4.0x | 54.4 MiB | 15.4 MiB |
+| inline groups | 5,000 | `llvm-as` | 52.0 [50.0-73.2] ms | 19.5 [19.0-19.8] ms | 2.7x | 64.7 MiB | 15.5 MiB |
+| inline groups | 5,000 | `llvm-dis` | 44.7 [44.0-47.7] ms | 16.5 [16.3-19.2] ms | 2.7x | 63.9 MiB | 15.5 MiB |
+| inline groups | 10,000 | `llvm-as` | 88.7 [87.6-97.6] ms | 36.8 [36.5-39.5] ms | 2.4x | 78.7 MiB | 17.5 MiB |
+| inline groups | 10,000 | `llvm-dis` | 75.2 [74.4-76.9] ms | 31.9 [31.7-32.3] ms | 2.4x | 75.8 MiB | 17.0 MiB |
+| referenced groups | 1,000 | `llvm-as` | 21.3 [21.2-23.3] ms | 6.7 [6.6-7.4] ms | 3.2x | 54.8 MiB | 15.4 MiB |
+| referenced groups | 1,000 | `llvm-dis` | 20.2 [19.8-20.7] ms | 5.3 [5.2-5.5] ms | 3.8x | 54.0 MiB | 15.4 MiB |
+| referenced groups | 5,000 | `llvm-as` | 50.1 [48.8-51.9] ms | 22.8 [22.7-24.8] ms | 2.2x | 65.4 MiB | 15.5 MiB |
+| referenced groups | 5,000 | `llvm-dis` | 43.8 [43.4-45.4] ms | 16.6 [16.3-24.7] ms | 2.6x | 63.7 MiB | 15.5 MiB |
+| referenced groups | 10,000 | `llvm-as` | 86.7 [86.0-105.1] ms | 46.0 [45.1-53.2] ms | 1.9x | 80.4 MiB | 19.4 MiB |
+| referenced groups | 10,000 | `llvm-dis` | 76.4 [75.2-98.6] ms | 32.4 [31.7-36.9] ms | 2.4x | 75.8 MiB | 17.0 MiB |
+
+The old and new Rust binaries were also compared directly (nine timed runs
+after three warmups). The referenced-group assembly drop is the `Module` index
+removing writer and verifier scans; the disassembly drop is the reader and
+printer maps.
+
+| Corpus | N | Tool | Before | After | Change |
+| --- | ---: | --- | ---: | ---: | ---: |
+| inline groups | 5,000 | `llvm-dis` | 48.9 ms | 18.6 ms | 2.6x faster |
+| inline groups | 10,000 | `llvm-dis` | 183.9 ms | 35.8 ms | 5.1x faster |
+| referenced groups | 5,000 | `llvm-as` | 35.6 ms | 23.5 ms | 1.5x faster |
+| referenced groups | 10,000 | `llvm-as` | 95.3 ms | 45.4 ms | 2.1x faster |
+| referenced groups | 10,000 | `llvm-dis` | 184.3 ms | 35.8 ms | 5.1x faster |
+
+The mixed corpus stayed at 3.1x assembly and 3.7x disassembly at 1,000
+functions, and 3.2x/3.7x at 10,000 functions, with peak RSS at 15.4/32.9 MiB
+against 62.1/138.7 MiB for C++. `tests/bench.py --attr-groups` and
+`tests/bench.py --attr-refs` generate the two shapes, and
+`tests/corpus/unique_attr_groups.ll` covers inline groups in the differential
+suite. That suite now reports 69 pass, 0 fail; `cargo test --workspace`
+reports 320 passing tests.
+
 ### Numbered local slots
 
 LLVM treats `%0` as a numbered slot and `%"0"` as a quoted name; they are
 distinct values. The lexer marks numbered tokens, and the parser keeps a
 slot-indexed table separate from the quoted-name map, so both spellings
 resolve distinctly. `tests/corpus/numeric_slots.ll` covers numbered
-parameters, a phi, and a forward reference; it is part of the 68-input
+parameters, a phi, and a forward reference; it is part of the 69-input
 differential suite. `tests/corpus/quoted_numeric_params.ll` checks that quoted
 names such as `%"+0"` and `%"+00"` stay distinct through bitcode and the
 printer; quoted spellings are never treated as numbered slots.

@@ -238,6 +238,7 @@ pub fn read_bitcode_with_release(
         defined_functions: Vec::with_capacity((bytes.len() / 512).clamp(4, 1 << 20)),
         next_body: 0,
         attr_groups: FastHashMap::default(),
+        attr_group_texts: FastHashMap::default(),
         attr_lists: Vec::new(),
         attr_budget: bytes.len().saturating_mul(8).saturating_add(4096),
         metadata_budget: bytes.len().saturating_mul(8).saturating_add(4096),
@@ -284,6 +285,7 @@ struct Reader {
     defined_functions: Vec<FuncId>,
     next_body: usize,
     attr_groups: FastHashMap<u64, (u32, Arc<Vec<Attribute>>)>,
+    attr_group_texts: FastHashMap<String, u32>,
     attr_lists: Vec<Arc<Vec<(u32, Arc<Vec<Attribute>>)>>>,
     attr_budget: usize,
     metadata_budget: usize,
@@ -452,17 +454,13 @@ impl Reader {
             .map(|attr| attr.0.trim())
             .collect::<Vec<_>>()
             .join(" ");
-        if let Some((group, _)) = self
-            .module
-            .attr_groups
-            .iter()
-            .find(|(_, existing)| *existing == text)
-        {
+        if let Some(group) = self.attr_group_texts.get(&text) {
             return Ok(*group);
         }
         let group = u32::try_from(self.module.attr_groups.len())
             .map_err(|_| Error::bitcode("too many attribute groups"))?;
-        self.module.attr_groups.push((group, text));
+        self.module.push_attr_group(group, text.clone());
+        self.attr_group_texts.insert(text, group);
         Ok(group)
     }
 
@@ -3735,6 +3733,7 @@ mod tests {
             defined_functions: Vec::new(),
             next_body: 0,
             attr_groups,
+            attr_group_texts: FastHashMap::default(),
             attr_lists: Vec::new(),
             attr_budget: 4096,
             metadata_budget: 4096,

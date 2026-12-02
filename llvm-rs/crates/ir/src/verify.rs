@@ -413,7 +413,7 @@ fn expand_effective_group(
     else {
         return;
     };
-    let Some((_, group)) = module.attr_groups.iter().find(|(id, _)| *id == number) else {
+    let Some(group) = module.attr_group_text(number) else {
         return;
     };
     for part in split_attribute_text(group) {

@@ -1164,6 +1164,22 @@ declare void @aligned() alignstack(16)
 }
 
 #[test]
+fn unique_function_attribute_groups_roundtrip() {
+    let mut source = String::new();
+    for index in 0..8 {
+        source.push_str(&format!(
+            "define void @f{index}() \"rust.attr.{index}\" {{\nentry:\n  ret void\n}}\n"
+        ));
+    }
+    let mut module = parse_module(&source).expect("parse unique attribute groups");
+    let before = print_module(&module);
+    let bytes = write_bitcode(&mut module).expect("write bitcode");
+    let read = read_bitcode(&bytes).expect("read bitcode");
+    assert_eq!(read.attr_groups.len(), 8);
+    assert_eq!(before, print_module(&read));
+}
+
+#[test]
 fn module_metadata_bitcode_roundtrip() {
     let source = r#"
 !llvm.module.flags = !{!0, !1}

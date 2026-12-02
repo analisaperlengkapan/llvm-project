@@ -97,6 +97,16 @@ def main():
         action="store_true",
         help="generate functions whose locals use numbered slots instead of names",
     )
+    mode.add_argument(
+        "--attr-groups",
+        action="store_true",
+        help="generate functions with a unique inline string attribute group each",
+    )
+    mode.add_argument(
+        "--attr-refs",
+        action="store_true",
+        help="generate unique numbered attribute groups and reference them",
+    )
     args = parser.parse_args()
     if args.emit_only and not args.emit:
         parser.error("--emit-only requires --emit")
@@ -147,6 +157,24 @@ def main():
                     out.write("  %18 = add i64 %14, %17\n")
                     out.write("  ret i64 %18\n")
                     out.write("}\n\n")
+        elif args.attr_groups:
+            with open(source, "w", encoding="utf-8") as out:
+                out.write("declare void @use()\n\n")
+                for index in range(args.functions):
+                    out.write(
+                        f'define void @f{index}() "rust.attr.{index}" {{\n'
+                        "entry:\n  ret void\n}\n\n"
+                    )
+        elif args.attr_refs:
+            with open(source, "w", encoding="utf-8") as out:
+                out.write("declare void @use()\n\n")
+                for index in range(args.functions):
+                    out.write(
+                        f"define void @f{index}() #{index} {{\n"
+                        "entry:\n  ret void\n}\n\n"
+                    )
+                for index in range(args.functions):
+                    out.write(f'attributes #{index} = {{ "rust.attr.{index}" }}\n')
         elif not (
             args.eh
             or args.wineh
@@ -333,6 +361,10 @@ def main():
             if args.metadata_call
             else "numeric"
             if args.numeric
+            else "attr-groups"
+            if args.attr_groups
+            else "attr-refs"
+            if args.attr_refs
             else "mixed"
         )
         unit = (

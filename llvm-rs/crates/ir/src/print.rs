@@ -173,20 +173,26 @@ fn print_module_into(
     let mut group_map = FastHashMap::default();
     let mut inline_groups: FastHashMap<FuncId, u32> = FastHashMap::default();
     let mut group_texts: Vec<String> = Vec::with_capacity(module.attr_groups.len());
+    let mut group_positions: FastHashMap<String, u32> =
+        FastHashMap::with_capacity_and_hasher(module.attr_groups.len(), Default::default());
     for (index, (raw, text)) in module.attr_groups.iter().enumerate() {
         group_map.insert(*raw, index as u32);
-        group_texts.push(group_body_text(text));
+        let text = group_body_text(text);
+        group_positions.insert(text.clone(), index as u32);
+        group_texts.push(text);
     }
     for id in module.ordered_functions() {
         let function = &module.functions[id];
         if function.attr_group().is_none() {
             let text = inline_group_text(function);
             if !text.is_empty() {
-                let group = match group_texts.iter().position(|existing| *existing == text) {
-                    Some(position) => position as u32,
+                let group = match group_positions.get(&text) {
+                    Some(group) => *group,
                     None => {
+                        let group = group_texts.len() as u32;
+                        group_positions.insert(text.clone(), group);
                         group_texts.push(text);
-                        (group_texts.len() - 1) as u32
+                        group
                     }
                 };
                 inline_groups.insert(id, group);
@@ -202,7 +208,7 @@ fn print_module_into(
             out.push('\n');
         }
         first_function = false;
-        if let Some(text) = function_attr_text(module, function) {
+        if let Some(text) = function_attr_text(module, function, &group_map) {
             let _ = writeln!(out, "; Function Attrs: {text}");
         }
         print_function(
@@ -426,10 +432,14 @@ fn parse_group_ref(text: &str) -> Option<u32> {
     text.trim().strip_prefix('#')?.parse().ok()
 }
 
-fn function_attr_text(module: &Module, function: &Function) -> Option<String> {
+fn function_attr_text(
+    module: &Module,
+    function: &Function,
+    group_map: &FastHashMap<u32, u32>,
+) -> Option<String> {
     if let Some(group) = function.attr_group() {
-        let (_, text) = module.attr_groups.iter().find(|(id, _)| *id == group)?;
-        return Some(text.clone());
+        let index = *group_map.get(&group)? as usize;
+        return Some(module.attr_groups[index].1.clone());
     }
     let text = inline_group_text(function);
     let has_group = function
@@ -442,8 +452,8 @@ fn function_attr_text(module: &Module, function: &Function) -> Option<String> {
     let mut parts = Vec::new();
     for attr in function.attrs.iter() {
         if let Some(group) = parse_group_ref(&attr.0) {
-            let (_, text) = module.attr_groups.iter().find(|(id, _)| *id == group)?;
-            parts.push(text.clone());
+            let index = *group_map.get(&group)? as usize;
+            parts.push(module.attr_groups[index].1.clone());
         } else if is_group_attribute(&attr.0) {
             parts.push(attr.0.trim().to_string());
         }

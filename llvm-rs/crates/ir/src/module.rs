@@ -282,6 +282,7 @@ pub struct Module {
     pub named_types: Vec<TypeId>,
     type_aliases: FastHashMap<Symbol, TypeId>,
     pub attr_groups: Vec<(u32, String)>,
+    attr_group_index: FastHashMap<u32, usize>,
     global_names: FastHashMap<Symbol, GlobalId>,
     function_names: FastHashMap<Symbol, FuncId>,
     comdat_names: FastHashMap<Symbol, u32>,
@@ -323,6 +324,28 @@ impl Module {
     /// Resolves a named type alias.
     pub fn type_alias(&self, name: Symbol) -> Option<TypeId> {
         self.type_aliases.get(&name).copied()
+    }
+
+    /// Appends an attribute group and indexes its first definition.
+    pub fn push_attr_group(&mut self, id: u32, text: String) {
+        self.attr_group_index
+            .entry(id)
+            .or_insert(self.attr_groups.len());
+        self.attr_groups.push((id, text));
+    }
+
+    /// Rebuilds the attribute-group index after in-place edits.
+    pub fn rebuild_attr_group_index(&mut self) {
+        self.attr_group_index.clear();
+        for (index, (id, _)) in self.attr_groups.iter().enumerate() {
+            self.attr_group_index.entry(*id).or_insert(index);
+        }
+    }
+
+    /// Returns the text of the first attribute group with `id`.
+    pub fn attr_group_text(&self, id: u32) -> Option<&str> {
+        let index = *self.attr_group_index.get(&id)?;
+        self.attr_groups.get(index).map(|(_, text)| text.as_str())
     }
 
     /// Interns a name.
@@ -1698,6 +1721,20 @@ mod tests {
         assert_ne!(module.const_int(i64_ty, 7), first);
         let wide = module.const_int(i32_ty, 300);
         assert_eq!(module.const_int(i32_ty, 300), wide);
+    }
+
+    #[test]
+    fn indexes_attribute_groups_by_first_definition() {
+        let mut module = Module::new();
+        module.push_attr_group(3, "align=16".to_string());
+        module.push_attr_group(1, "nounwind".to_string());
+        module.push_attr_group(3, "align=32".to_string());
+        assert_eq!(module.attr_group_text(3), Some("align=16"));
+        assert_eq!(module.attr_group_text(1), Some("nounwind"));
+        assert_eq!(module.attr_group_text(2), None);
+        module.attr_groups.remove(0);
+        module.rebuild_attr_group_index();
+        assert_eq!(module.attr_group_text(3), Some("align=32"));
     }
 
     #[test]
