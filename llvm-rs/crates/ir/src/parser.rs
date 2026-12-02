@@ -13,10 +13,10 @@ use std::sync::Arc;
 use llvm_rust_support::{Error, FastHashMap, FastHashSet, Result, Span, Symbol};
 
 use crate::constant::{ConstExpr, ConstId, ConstKind, Constant, GepExpr, InlineAsmData};
-use crate::function::{BlockId, Function, LocalId, empty_attributes, into_attributes};
+use crate::function::{BlockId, FuncId, Function, LocalId, empty_attributes, into_attributes};
 use crate::inst::{
-    AtomicOrdering, AtomicRmwOp, Attribute, BinOp, CallData, CastOp, CmpXchgData, FastMath,
-    FcmpPred, GepIndex, IcmpPred, InsertValueData, InstKind, Instruction, IntFlags,
+    Alignment, AtomicOrdering, AtomicRmwOp, Attribute, BinOp, CallData, CastOp, CmpXchgData,
+    FastMath, FcmpPred, GepIndex, IcmpPred, InsertValueData, InstKind, Instruction, IntFlags,
     LandingPadClause, OperandBundle, SyncScope, TailKind, alignment,
 };
 use crate::linkage::{Linkage, Visibility};
@@ -83,6 +83,7 @@ pub fn parse_module_with_release<'a>(
     if let Some(error) = parser.lex_error {
         return Err(error);
     }
+    parser.resolve_block_addresses()?;
     parser.finish_metadata()?;
     parser.module.uniquify_metadata();
     parser.module.resolve_forward_references();
@@ -1111,6 +1112,7 @@ struct Parser<'a> {
     explicit_function_addrspaces: FastHashSet<Symbol>,
     pending_callee_addrspaces: Vec<PendingCalleeAddrspace>,
     pending_local_callee_addrspaces: Vec<PendingLocalCalleeAddrspace>,
+    pending_block_addresses: Vec<(ConstId, FuncId, Symbol)>,
     release: Option<Box<dyn FnMut(usize) + 'a>>,
     // Once an operand names a local before its definition, definitions must
     // reuse the placeholder; before that they can skip the name lookup.
@@ -1144,6 +1146,7 @@ impl<'a> Parser<'a> {
             explicit_function_addrspaces: FastHashSet::default(),
             pending_callee_addrspaces: Vec::new(),
             pending_local_callee_addrspaces: Vec::new(),
+            pending_block_addresses: Vec::new(),
             release: None,
             saw_forward_local: false,
         }
@@ -1675,6 +1678,28 @@ impl<'a> Parser<'a> {
         let id = self.module.add_metadata(Metadata::Placeholder);
         self.metadata_slots.set(number, id);
         Ok(id)
+    }
+
+    fn resolve_block_addresses(&mut self) -> Result<()> {
+        let pending = core::mem::take(&mut self.pending_block_addresses);
+        for (constant, function, name) in pending {
+            let block = self
+                .module
+                .functions
+                .try_get_mut(function)
+                .map(|function| {
+                    function
+                        .block_named(name)
+                        .unwrap_or_else(|| function.block_or_insert(name))
+                })
+                .ok_or_else(|| Error::parse("blockaddress function is undefined"))?;
+            if let ConstKind::BlockAddress { block: slot, .. } =
+                &mut self.module.constants[constant].kind
+            {
+                *slot = block;
+            }
+        }
+        Ok(())
     }
 
     fn finish_metadata(&mut self) -> Result<()> {
@@ -3240,12 +3265,18 @@ impl<'a> Parser<'a> {
             }
             _ => return Err(Error::parse_at("expected a block label", token.span)),
         };
-        let block = self.block_symbol(&block_name, slot);
+        let block_name = self.block_symbol(&block_name, slot);
         self.expect_punct(')')?;
-        Ok(self.module.add_constant(Constant::new(
+        let constant = self.module.add_constant(Constant::new(
             result_ty,
-            ConstKind::BlockAddress { function, block },
-        )))
+            ConstKind::BlockAddress {
+                function,
+                block: BlockId::from_raw(0),
+            },
+        ));
+        self.pending_block_addresses
+            .push((constant, function, block_name));
+        Ok(constant)
     }
 
     fn parse_gep_flags(&mut self) -> u32 {
@@ -3956,7 +3987,7 @@ impl<'a> Parser<'a> {
                     InstKind::Alloca {
                         elem_ty,
                         count,
-                        align: alignment(align),
+                        align: self.checked_alignment(align)?,
                         inalloca,
                         addrspace,
                     },
@@ -3995,7 +4026,7 @@ impl<'a> Parser<'a> {
                     InstKind::Load {
                         ty,
                         ptr,
-                        align: alignment(align),
+                        align: self.checked_alignment(align)?,
                         volatile,
                         ordering,
                         syncscope,
@@ -4036,7 +4067,7 @@ impl<'a> Parser<'a> {
                     InstKind::Store {
                         value,
                         ptr,
-                        align: alignment(align),
+                        align: self.checked_alignment(align)?,
                         volatile,
                         ordering,
                         syncscope,
@@ -4064,16 +4095,15 @@ impl<'a> Parser<'a> {
                 if !ordering.is_rmw_valid() {
                     return Err(self.error("invalid atomicrmw ordering"));
                 }
-                let align = Some(
-                    self.parse_optional_align()?
-                        .unwrap_or_else(|| self.module.type_store_size(ty)),
-                );
+                let explicit_align = self.parse_optional_align()?;
+                let align =
+                    self.checked_atomic_alignment(explicit_align, self.module.type_store_size(ty))?;
                 Ok((
                     InstKind::AtomicRmw {
                         op,
                         ptr,
                         value,
-                        align: alignment(align),
+                        align,
                         volatile,
                         ordering,
                         syncscope,
@@ -4110,10 +4140,9 @@ impl<'a> Parser<'a> {
                 if !failure.is_cmpxchg_failure_valid() {
                     return Err(self.error("invalid cmpxchg failure ordering"));
                 }
-                let align = Some(
-                    self.parse_optional_align()?
-                        .unwrap_or_else(|| self.module.type_store_size(ty)),
-                );
+                let explicit_align = self.parse_optional_align()?;
+                let align =
+                    self.checked_atomic_alignment(explicit_align, self.module.type_store_size(ty))?;
                 let i1 = self.module.types.int(1);
                 let result_ty = self.module.types.intern(Type::Struct {
                     name: None,
@@ -4126,7 +4155,7 @@ impl<'a> Parser<'a> {
                             ptr,
                             cmp,
                             new,
-                            align: alignment(align),
+                            align,
                             volatile,
                             success,
                             failure,
@@ -5181,6 +5210,28 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn checked_alignment(&self, align: Option<u64>) -> Result<Alignment> {
+        match align {
+            Some(0) => Err(self.error("alignment must be non-zero")),
+            Some(value) if !value.is_power_of_two() => {
+                Err(self.error("alignment is not a power of two"))
+            }
+            Some(value) => Ok(alignment(Some(value))),
+            None => Ok(None),
+        }
+    }
+
+    fn checked_atomic_alignment(&self, explicit: Option<u64>, inferred: u64) -> Result<Alignment> {
+        let align = explicit.unwrap_or(inferred);
+        if align == 0 {
+            return Err(self.error("alignment must be non-zero"));
+        }
+        if explicit.is_some() && !align.is_power_of_two() {
+            return Err(self.error("alignment is not a power of two"));
+        }
+        Ok(alignment(Some(align)))
+    }
+
     fn parse_optional_align(&mut self) -> Result<Option<u64>> {
         if !self.eat_punct(',') {
             return Ok(None);
@@ -5588,6 +5639,30 @@ fn mask_int(value: u128, bits: u32) -> u128 {
 mod tests {
     use super::*;
     use crate::{print_module, verify_module};
+
+    #[test]
+    fn rejects_zero_alloca_alignment() {
+        let source = "define void @f() {\nentry:\n  %p = alloca i32, align 0\n  ret void\n}\n";
+        let error = parse_module(source).expect_err("zero alignment must fail");
+        assert!(
+            error.message.contains("alignment must be non-zero"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_zero_inferred_alloca_alignment() {
+        let source = "target datalayout = \"i32:0\"\ndefine void @f() {\nentry:\n  %p = alloca i32\n  ret void\n}\n";
+        let error = parse_module(source).expect_err("zero inferred alignment must fail");
+        assert!(error.message.contains("alignment"), "{error:?}");
+    }
+
+    #[test]
+    fn rejects_zero_inferred_atomic_alignment() {
+        let source = "define void @f(ptr %p) {\nentry:\n  atomicrmw xchg ptr %p, [0 x i8] zeroinitializer seq_cst\n  ret void\n}\n";
+        let error = parse_module(source).expect_err("zero atomic alignment must fail");
+        assert!(error.message.contains("alignment"), "{error:?}");
+    }
 
     #[test]
     fn lexes_attribute_groups() {

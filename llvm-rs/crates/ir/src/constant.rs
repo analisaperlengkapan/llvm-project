@@ -1,8 +1,8 @@
 //! Constants and the module-level constant pool.
 
-use llvm_rust_support::{Arena, Idx, Symbol};
+use llvm_rust_support::{Arena, Idx};
 
-use crate::function::FuncId;
+use crate::function::{BlockId, FuncId};
 use crate::inst::{BinOp, CastOp, GepIndex};
 use crate::module::GlobalId;
 use crate::ty::TypeId;
@@ -43,7 +43,7 @@ pub enum ConstKind {
     /// `blockaddress(@function, %block)`.
     BlockAddress {
         function: FuncId,
-        block: Symbol,
+        block: BlockId,
     },
     /// `asm [sideeffect] [alignstack] [inteldialect] [unwind] "...", "..."`.
     InlineAsm(Box<InlineAsmData>),

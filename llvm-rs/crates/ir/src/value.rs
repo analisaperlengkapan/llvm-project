@@ -28,6 +28,9 @@ pub enum OperandKind {
 
 /// A typed operand. The type is kept next to the handle so the printer and
 /// verifier do not need to chase every reference.
+///
+/// Handles pack a three-bit tag with the ID, so constructors and
+/// [`Operand::set_kind`] panic for IDs at or above `2^29`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Operand {
     pub ty: TypeId,

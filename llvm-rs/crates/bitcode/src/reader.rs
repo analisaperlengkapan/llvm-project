@@ -181,10 +181,10 @@ pub struct ReadOptions {
     pub llvm19_compat: bool,
 }
 
-fn unwrap_bitcode_wrapper(bytes: &[u8]) -> Result<&[u8]> {
+fn unwrap_bitcode_wrapper(bytes: &[u8]) -> Result<(usize, &[u8])> {
     const WRAPPER_MAGIC: [u8; 4] = [0xde, 0xc0, 0x17, 0x0b];
     if bytes.len() < 20 || bytes[..4] != WRAPPER_MAGIC {
-        return Ok(bytes);
+        return Ok((0, bytes));
     }
     let word = |offset: usize| {
         u32::from_le_bytes([
@@ -200,7 +200,7 @@ fn unwrap_bitcode_wrapper(bytes: &[u8]) -> Result<&[u8]> {
         return Err(Error::bitcode("invalid bitcode wrapper offset"));
     }
     let end = offset.saturating_add(size).min(bytes.len());
-    Ok(&bytes[offset..end])
+    Ok((offset, &bytes[offset..end]))
 }
 
 /// Reads a bitcode file into a module.
@@ -220,7 +220,7 @@ pub fn read_bitcode_with_release(
     options: ReadOptions,
     mut release: impl FnMut(usize),
 ) -> Result<Module> {
-    let bytes = unwrap_bitcode_wrapper(bytes)?;
+    let (wrapper_offset, bytes) = unwrap_bitcode_wrapper(bytes)?;
     let mut stream = ModuleStream::open(bytes)?;
     let target_triple = stream.target_triple().map(<[u8]>::to_vec);
     let mut reader = Reader {
@@ -258,7 +258,7 @@ pub fn read_bitcode_with_release(
         );
     }
     stream.for_each_item(&mut |item| reader.read_module_item(item), &mut |position| {
-        release(position.saturating_sub(64 * 1024));
+        release(wrapper_offset + position.saturating_sub(64 * 1024));
     })?;
     reader.finish_metadata()?;
     reader.validate_constant_cycles()?;
@@ -1324,7 +1324,7 @@ impl Reader {
                 pending = Some((record.operands[1] as u32, record.operands[2] as u32));
                 ConstKind::BlockAddress {
                     function: FuncId::from_raw(0),
-                    block: Symbol::default(),
+                    block: BlockId::from_raw(0),
                 }
             }
             CST_INTEGER => {
@@ -1628,14 +1628,9 @@ impl Reader {
                     .functions
                     .try_get(function)
                     .ok_or_else(|| Error::bitcode("blockaddress function is undefined"))?;
-                let block = function_ref
-                    .block_at(block_index as usize)
-                    .ok_or_else(|| Error::bitcode("blockaddress block index is out of range"))?;
                 function_ref
-                    .blocks
-                    .get(block)
-                    .name()
-                    .ok_or_else(|| Error::bitcode("blockaddress target block has no name"))?
+                    .block_at(block_index as usize)
+                    .ok_or_else(|| Error::bitcode("blockaddress block index is out of range"))?
             };
             self.module.constants[constant].kind = ConstKind::BlockAddress { function, block };
         }
@@ -2602,8 +2597,9 @@ impl Reader {
                 ))
             }
             FUNC_INST_GEP => {
-                let flags = u8::try_from(record.operands.first().copied().unwrap_or(0))
-                    .map_err(|_| Error::bitcode("GEP flags are out of range"))?;
+                // LLVM ignores unknown GEP flag bits; only the three defined
+                // bits participate in the no-wrap semantics.
+                let flags = (record.operands.first().copied().unwrap_or(0) & 0b111) as u8;
                 let source_ty = self.type_at(record.operands[1])?;
                 let (ptr, mut index) = self.decode_typed_value(record, 2, inst_id, state)?;
                 let mut indices = Vec::new();

@@ -1595,10 +1595,10 @@ impl<'a> Writer<'a> {
                         .try_get(function)
                         .ok_or_else(|| Error::bitcode("unknown blockaddress function"))?;
                     let function_ty = function_ref.ty;
-                    let block_id = function_ref
-                        .block_named(block)
-                        .ok_or_else(|| Error::bitcode("unknown blockaddress block"))?;
-                    let block_index = block_index(function_ref, block_id)?;
+                    if function_ref.blocks.try_get(block).is_none() {
+                        return Err(Error::bitcode("unknown blockaddress block"));
+                    }
+                    let block_index = block_index(function_ref, block)?;
                     let function_value = self
                         .functions
                         .get(function.index())

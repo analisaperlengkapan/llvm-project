@@ -1,7 +1,7 @@
 use std::env;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::exit;
 
 use llvm_rust_bitcode::{WriteOptions, write_bitcode_to_file, write_bitcode_with_options};
@@ -14,6 +14,48 @@ fn main() {
         eprintln!("{error}");
         exit(1);
     }
+}
+
+fn is_regular_file(path: &str) -> bool {
+    fs::metadata(path)
+        .map(|metadata| metadata.file_type().is_file())
+        .unwrap_or(true)
+}
+
+fn write_regular_output(path: &Path, write: impl FnOnce(File) -> Result<()>) -> Result<()> {
+    let (temporary, file) = create_temporary_sibling(path)?;
+    let result = write(file).and_then(|()| {
+        fs::rename(&temporary, path)?;
+        Ok(())
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+fn create_temporary_sibling(path: &Path) -> Result<(PathBuf, File)> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| Error::io("output path has no file name"))?;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    for attempt in 0..100 {
+        let temporary = parent.join(format!(
+            ".{}.tmp.{}.{attempt}",
+            name.to_string_lossy(),
+            std::process::id()
+        ));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+        {
+            Ok(file) => return Ok((temporary, file)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(Error::io("could not create a temporary output file"))
 }
 
 fn run() -> Result<()> {
@@ -85,13 +127,24 @@ fn run() -> Result<()> {
         llvm19_compat: llvm19,
     };
     match output.as_deref() {
-        Some(path) if path != "-" && stream_output => {
-            let file = fs::File::create(path)?;
-            write_bitcode_to_file(&mut module, options, file)?;
+        Some(path) if path != "-" && is_regular_file(path) => {
+            write_regular_output(Path::new(path), |file| {
+                if stream_output {
+                    write_bitcode_to_file(&mut module, options, file)
+                } else {
+                    let bytes = write_bitcode_with_options(&mut module, options)?;
+                    let mut file = file;
+                    file.write_all(&bytes)?;
+                    file.flush()?;
+                    Ok(())
+                }
+            })?;
         }
         Some(path) if path != "-" => {
             let bytes = write_bitcode_with_options(&mut module, options)?;
-            fs::write(path, &bytes)?;
+            let mut file = OpenOptions::new().write(true).open(path)?;
+            file.write_all(&bytes)?;
+            file.flush()?;
         }
         _ => {
             let bytes = write_bitcode_with_options(&mut module, options)?;
@@ -102,4 +155,63 @@ fn run() -> Result<()> {
     // The process is exiting; let the kernel reclaim the module and output
     // allocations instead of walking hundreds of thousands of arena entries.
     std::process::exit(0);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "llvm-rust-as-{}-{:?}-{name}",
+            std::process::id(),
+            std::thread::current().id()
+        ))
+    }
+
+    #[test]
+    fn failed_output_write_preserves_existing_file() {
+        let path = temp_path("preserve");
+        fs::write(&path, b"old bitcode").unwrap();
+        let result = write_regular_output(&path, |mut file| {
+            file.write_all(b"partial").unwrap();
+            Err(Error::io("simulated encoder failure"))
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"old bitcode");
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn writer_error_preserves_existing_file() {
+        let path = temp_path("encoding");
+        fs::write(&path, b"old bitcode").unwrap();
+        let mut source = String::from("declare ptr @allocate(i64 allocalign)\n");
+        for index in 0..2000 {
+            source.push_str(&format!(
+                "define void @f{index}() {{\nentry:\n  ret void\n}}\n"
+            ));
+        }
+        let mut module = llvm_rust_ir::parse_module(&source).expect("parse module");
+        let result = write_regular_output(&path, |file| {
+            write_bitcode_to_file(&mut module, WriteOptions::default(), file)
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"old bitcode");
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn successful_output_replaces_existing_file() {
+        let path = temp_path("replace");
+        fs::write(&path, b"old").unwrap();
+        write_regular_output(&path, |mut file| {
+            file.write_all(b"new")?;
+            file.flush()?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        fs::remove_file(path).unwrap();
+    }
 }

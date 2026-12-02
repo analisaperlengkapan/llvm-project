@@ -121,6 +121,11 @@ impl<T> Arena<T> {
         self.items.get(idx.index())
     }
 
+    /// Returns mutable access to the value at `idx`, if it exists.
+    pub fn try_get_mut(&mut self, idx: Idx<T>) -> Option<&mut T> {
+        self.items.get_mut(idx.index())
+    }
+
     /// Returns the number of stored values.
     pub fn len(&self) -> usize {
         self.items.len()

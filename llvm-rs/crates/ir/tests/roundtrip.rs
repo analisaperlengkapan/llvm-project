@@ -2770,3 +2770,22 @@ fn small_function_does_not_keep_a_large_body_arena() {
         small.insts.capacity()
     );
 }
+
+#[test]
+fn separates_function_and_module_metadata_without_attribute_groups() {
+    let source = r#"
+define void @f() {
+entry:
+  ret void
+}
+
+!llvm.ident = !{!0}
+!0 = !{!"example"}
+"#;
+    let module = parse_module(source).expect("parse metadata module");
+    let text = print_module(&module);
+    assert!(
+        text.contains("}\n\n!llvm.ident = !{!0}"),
+        "missing blank line before metadata: {text}"
+    );
+}

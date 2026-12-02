@@ -6,7 +6,7 @@ use llvm_rust_bitcode::{
     ReadOptions, WriteOptions, read_bitcode, read_bitcode_with_options, write_bitcode,
     write_bitcode_with_options,
 };
-use llvm_rust_ir::{Metadata, parse_module, print_module, verify_module};
+use llvm_rust_ir::{ConstKind, InstKind, Metadata, parse_module, print_module, verify_module};
 
 fn corpus() -> Vec<PathBuf> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus");
@@ -669,6 +669,83 @@ entry:
         "{text}"
     );
     assert!(text.contains("indirectbr ptr %target, []"), "{text}");
+}
+
+#[test]
+fn ignores_unknown_gep_flag_bits() {
+    let source = r#"
+define ptr @f(ptr %p) {
+entry:
+  %q = getelementptr i8, ptr %p, i64 1
+  ret ptr %q
+}
+"#;
+    let mut module = parse_module(source).expect("parse gep");
+    let name = module.intern("f");
+    let function = module.function_named(name).expect("function");
+    let block = module.functions[function]
+        .blocks_in_order()
+        .next()
+        .expect("entry block")
+        .1;
+    let instruction = block.insts[0];
+    match &mut module.functions[function].insts[instruction].kind {
+        InstKind::Gep { flags, .. } => *flags = 0b1000,
+        other => panic!("expected gep, found {other:?}"),
+    }
+
+    let bytes = write_bitcode(&mut module).expect("write gep");
+    let read = read_bitcode(&bytes).expect("read gep");
+    let text = print_module(&read);
+    assert!(text.contains("getelementptr i8, ptr %p, i64 1"), "{text}");
+    assert!(!text.contains("inbounds"), "{text}");
+    assert!(!text.contains("nusw"), "{text}");
+    assert!(!text.contains("nuw"), "{text}");
+}
+
+#[test]
+fn blockaddress_keeps_the_decoded_block_identity() {
+    let source = r#"
+define void @f() {
+entry:
+  ret void
+}
+@a = global ptr blockaddress(@f, %entry)
+"#;
+    let mut module = parse_module(source).expect("parse blockaddress");
+    let function_name = module.intern("f");
+    let function = module.function_named(function_name).expect("function");
+    let symbol = module.intern("\u{1}0");
+    let entry = module.functions[function]
+        .blocks_in_order()
+        .next()
+        .expect("entry block")
+        .0;
+    module.functions[function].set_block_name(entry, symbol);
+    module.functions[function].blocks[entry].set_name_is_slot(false);
+    let unnamed = module.functions[function].add_block(Some(symbol));
+    module.functions[function].blocks[unnamed].set_name_is_slot(true);
+    let global_name = module.intern("a");
+    let global = module.global_named(global_name).expect("global");
+    let initializer = module.globals[global].init.expect("initializer");
+    module.constants[initializer].kind = ConstKind::BlockAddress {
+        function,
+        block: unnamed,
+    };
+
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("blockaddress(@f, %0)"),
+        "text printer lost the block identity: {printed}"
+    );
+
+    let bytes = write_bitcode(&mut module).expect("write blockaddress");
+    let read = read_bitcode(&bytes).expect("read blockaddress");
+    let text = print_module(&read);
+    assert!(
+        text.contains("blockaddress(@f, %0)"),
+        "bitcode round trip lost the block identity: {text}"
+    );
 }
 
 #[test]

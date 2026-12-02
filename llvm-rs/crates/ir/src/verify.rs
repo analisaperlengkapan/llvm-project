@@ -927,8 +927,8 @@ fn verify_instruction(
                     ));
                     continue;
                 }
-                match function.block_named(*block) {
-                    Some(destination) if indirect_dests.contains(&destination) => {}
+                match function.blocks.try_get(*block) {
+                    Some(_) if indirect_dests.contains(block) => {}
                     _ => errors.push(Error::verify(
                         "callbr label argument does not match an indirect destination",
                     )),
@@ -1675,7 +1675,7 @@ fn verify_block_address(
     module: &Module,
     ty: crate::ty::TypeId,
     function_id: crate::function::FuncId,
-    block: llvm_rust_support::Symbol,
+    block: crate::function::BlockId,
     errors: &mut Vec<VerifyError>,
 ) {
     if !matches!(module.types.get(ty), Type::Pointer(_)) {
@@ -1685,11 +1685,11 @@ fn verify_block_address(
         errors.push(Error::verify("blockaddress function is undefined"));
         return;
     };
-    let Some(block_id) = function.block_named(block) else {
+    if function.blocks.try_get(block).is_none() {
         errors.push(Error::verify("blockaddress block is undefined"));
         return;
-    };
-    if !function.is_block_defined(block_id) {
+    }
+    if !function.is_block_defined(block) {
         errors.push(Error::verify("blockaddress block is not defined"));
     }
 }

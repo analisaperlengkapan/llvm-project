@@ -226,7 +226,13 @@ fn print_module_into(
             let _ = writeln!(out, "attributes #{group} = {{ {text} }}");
         }
     }
-    print_metadata(module, &ordered_metadata, &metadata_ids, out);
+    print_metadata(
+        module,
+        &ordered_metadata,
+        &metadata_ids,
+        !first_function || !group_texts.is_empty(),
+        out,
+    );
     if !out.is_empty() {
         emit(out)?;
         out.clear();
@@ -247,12 +253,13 @@ fn print_metadata(
     module: &Module,
     ordered: &[MetadataId],
     ids: &FastHashMap<MetadataId, u32>,
+    has_previous: bool,
     out: &mut String,
 ) {
     if module.named_metadata.is_empty() && ordered.is_empty() {
         return;
     }
-    if !out.is_empty() && !out.ends_with("\n\n") {
+    if (has_previous || !out.is_empty()) && !out.ends_with("\n\n") {
         out.push('\n');
     }
     for (name, nodes) in &module.named_metadata {
@@ -2103,14 +2110,14 @@ fn write_constant_cached(
             write_function_name(out, module, *function);
             out.push_str(", %");
             if let Some(target) = module.functions.try_get(*function)
-                && let Some(block) = target.block_named(*block)
+                && target.blocks.try_get(*block).is_some()
             {
                 let positions = block_slot_cache
                     .entry(*function)
                     .or_insert_with(|| block_slot_numbers(module, target));
-                write_block_label(out, module, target, block, positions);
+                write_block_label(out, module, target, *block, positions);
             } else {
-                let _ = write_name(out, module.name(*block));
+                out.push_str("<invalid-block>");
             }
             out.push(')');
         }

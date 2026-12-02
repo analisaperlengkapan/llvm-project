@@ -174,10 +174,9 @@ impl BitWriter {
                         let index = relative as usize;
                         buffer[index..index + 4].copy_from_slice(&bytes);
                     } else {
-                        let end = *flushed + buffer.len() as u64;
                         file.seek(SeekFrom::Start(offset as u64))?;
                         file.write_all(&bytes)?;
-                        file.seek(SeekFrom::Start(end))?;
+                        file.seek(SeekFrom::Start(*flushed))?;
                     }
                 }
             }
@@ -1458,6 +1457,34 @@ fn vbr_bits(mut value: u64, width: u32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_patch_after_flush_preserves_pending_bytes() {
+        fn build(writer: &mut BitWriter) {
+            writer.enter_subblock(8, 2);
+            for _ in 0..6000 {
+                writer.emit_bytes_record(1, &[0u8, 1, 2, 3, 4, 5, 6, 7]);
+            }
+            writer.exit_block();
+        }
+
+        let mut memory_writer = BitWriter::new();
+        build(&mut memory_writer);
+        let memory = memory_writer.finish();
+
+        let path = std::env::temp_dir().join(format!(
+            "llvm-rust-flush-patch-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let file = std::fs::File::create(&path).expect("create file writer");
+        let mut file_writer = BitWriter::new_file(file);
+        build(&mut file_writer);
+        file_writer.finish_file().expect("finish file writer");
+        let disk = std::fs::read(&path).expect("read file writer output");
+        std::fs::remove_file(path).expect("remove file writer output");
+        assert_eq!(memory, disk);
+    }
 
     #[test]
     fn zero_width_fields_decode_as_zero() {

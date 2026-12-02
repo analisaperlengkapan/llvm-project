@@ -6,7 +6,7 @@
 use core::hash::{BuildHasherDefault, Hasher};
 use std::collections::{HashMap, HashSet};
 
-/// FNV-1a hasher.
+/// Rotate-and-multiply hasher for compiler-internal integer keys.
 #[derive(Clone, Copy, Debug)]
 pub struct FastHasher(u64);
 
