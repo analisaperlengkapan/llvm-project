@@ -1017,28 +1017,36 @@ impl Module {
         order: &FastHashMap<MetadataId, usize>,
     ) -> MetadataId {
         let mut current = child;
-        for _ in 0..=redirects.len() + 2 {
+        loop {
+            // Redirects and group membership both assert identity at `time`.
+            // Choose the earliest-defined equivalent instead of following
+            // them as competing edges, which can alternate between twins.
+            let current_order = order.get(&current).copied().unwrap_or(current.index());
+            let mut representative = current;
+            let mut representative_order = current_order;
             if let Some(&(next, valid_order)) = redirects.get(&current)
                 && valid_order < time
                 && next != current
             {
-                current = next;
-                continue;
+                let next_order = order.get(&next).copied().unwrap_or(next.index());
+                if next_order < representative_order {
+                    representative = next;
+                    representative_order = next_order;
+                }
             }
-            if order
-                .get(&current)
-                .is_some_and(|&current_order| current_order < time)
+            if current_order < time
                 && let Some(members) = historical_groups.get(&current)
-                && let Some(&representative) = members.first()
-                && order
-                    .get(&representative)
-                    .is_some_and(|&representative_order| representative_order < time)
-                && representative != current
+                && let Some(&earliest) = members.first()
             {
-                current = representative;
-                continue;
+                let earliest_order = order.get(&earliest).copied().unwrap_or(earliest.index());
+                if earliest_order < representative_order {
+                    representative = earliest;
+                }
             }
-            break;
+            if representative == current {
+                break;
+            }
+            current = representative;
         }
         current
     }
