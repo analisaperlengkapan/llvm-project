@@ -2359,6 +2359,73 @@ declare void @g()
 }
 
 #[test]
+fn object_metadata_attachments_roundtrip() {
+    let source = r#"
+@g = global i32 0, !custom !0, !other !1
+
+define i32 @f() !function !2 {
+entry:
+  %x = load i32, ptr @g, !inst !2
+  ret i32 %x, !ret !1
+}
+
+!0 = !{!"g"}
+!1 = !{!"one"}
+!2 = !{!"two"}
+"#;
+    let module = parse_module(source).expect("parse object attachments");
+    verify_module(&module).expect("verify object attachments");
+    let global_kinds: Vec<_> = module
+        .globals
+        .iter()
+        .flat_map(|(_, global)| {
+            global
+                .metadata()
+                .iter()
+                .map(|attachment| attachment.kind.as_str())
+        })
+        .collect();
+    assert_eq!(global_kinds, ["custom", "other"]);
+    let function = module
+        .functions
+        .iter()
+        .find(|(_, function)| !function.is_declaration)
+        .map(|(_, function)| function)
+        .expect("function");
+    let function_kinds: Vec<_> = function
+        .metadata()
+        .iter()
+        .map(|attachment| attachment.kind.as_str())
+        .collect();
+    assert_eq!(function_kinds, ["function"]);
+
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains("@g = global i32 0, !custom !0, !other !1"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("define i32 @f() !function !2"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("load i32, ptr @g, align 4, !inst !2"),
+        "{printed}"
+    );
+    assert!(printed.contains("ret i32 %x, !ret !1"), "{printed}");
+}
+
+#[test]
+fn declaration_metadata_must_follow_declare() {
+    let source = "declare void @h() !foo !0\n!0 = !{!\"h\"}\n";
+    let error = parse_module(source).expect_err("trailing declaration attachment must fail");
+    assert!(
+        error.to_string().contains("must follow `declare`"),
+        "{error}"
+    );
+}
+
+#[test]
 fn metadata_forward_reference_and_distinct_node() {
     let source = r#"
 !rust.metadata = !{!0, !1}

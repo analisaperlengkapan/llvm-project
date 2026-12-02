@@ -44,6 +44,7 @@ const METADATA_NAMED_NODE: u64 = 10;
 const METADATA_ATTACHMENT: u64 = 11;
 const METADATA_KIND: u64 = 6;
 const METADATA_STRINGS: u64 = 35;
+const METADATA_GLOBAL_DECL_ATTACHMENT: u64 = 36;
 const METADATA_INDEX_OFFSET: u64 = 38;
 const METADATA_INDEX: u64 = 39;
 
@@ -704,6 +705,7 @@ impl Reader {
                 align,
                 section,
                 comdat,
+                metadata: None,
             },
         );
         if unnamed {
@@ -775,6 +777,7 @@ impl Reader {
                 align: None,
                 section: None,
                 comdat: None,
+                metadata: None,
             },
         );
         if unnamed {
@@ -1020,9 +1023,10 @@ impl Reader {
                     }
                     index += 1;
                 }
+                METADATA_GLOBAL_DECL_ATTACHMENT => self.read_global_decl_attachment(record)?,
                 METADATA_INDEX_OFFSET | METADATA_INDEX => {}
                 6 => {}
-                11 | 36 => {
+                11 => {
                     return Err(Error::bitcode(
                         "metadata attachments are not supported in this slice",
                     ));
@@ -1038,6 +1042,68 @@ impl Reader {
         Ok(())
     }
 
+    fn decode_attachment_pairs(&mut self, operands: &[u64]) -> Result<Vec<MetadataAttachment>> {
+        if !operands.len().is_multiple_of(2) {
+            return Err(Error::bitcode("invalid metadata attachment record"));
+        }
+        let mut attachments = Vec::with_capacity(operands.len() / 2);
+        for pair in operands.chunks(2) {
+            let kind_id = usize::try_from(pair[0])
+                .map_err(|_| Error::bitcode("metadata kind index overflow"))?;
+            let kind = self
+                .metadata_kinds
+                .get(kind_id)
+                .filter(|name| !name.is_empty())
+                .cloned()
+                .ok_or_else(|| Error::bitcode("unknown metadata attachment kind"))?;
+            let raw = pair[1]
+                .checked_add(1)
+                .ok_or_else(|| Error::bitcode("metadata attachment id overflow"))?;
+            let node = self.metadata_slot(raw)?;
+            if !matches!(
+                self.module.metadata(node),
+                Metadata::Node { .. } | Metadata::Placeholder
+            ) {
+                return Err(Error::bitcode(
+                    "metadata attachment must reference a metadata node",
+                ));
+            }
+            attachments.push(MetadataAttachment { kind, node });
+        }
+        Ok(attachments)
+    }
+
+    fn read_global_decl_attachment(&mut self, record: &Record) -> Result<()> {
+        if record.operands.is_empty() || record.operands.len().is_multiple_of(2) {
+            return Err(Error::bitcode("invalid global metadata attachment record"));
+        }
+        let value = usize::try_from(record.operands[0])
+            .map_err(|_| Error::bitcode("global metadata attachment value is out of range"))?;
+        let target =
+            self.values.get(value).copied().ok_or_else(|| {
+                Error::bitcode("global metadata attachment value is out of range")
+            })?;
+        let attachments = self.decode_attachment_pairs(&record.operands[1..])?;
+        match target {
+            ValueRef::Global(id) => {
+                let mut all = self.module.globals[id].metadata().to_vec();
+                all.extend(attachments);
+                self.module.globals[id].set_metadata(all);
+            }
+            ValueRef::Function(id) => {
+                let mut all = self.module.functions[id].metadata().to_vec();
+                all.extend(attachments);
+                self.module.functions[id].set_metadata(all);
+            }
+            ValueRef::Constant(_) => {
+                return Err(Error::bitcode(
+                    "metadata attachment target is not a global object",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn read_metadata_attachments(&mut self, block: &Block, state: &mut FuncState) -> Result<()> {
         for record in block.records() {
             if record.code != METADATA_ATTACHMENT {
@@ -1046,10 +1112,12 @@ impl Reader {
             if record.operands.is_empty() {
                 return Err(Error::bitcode("empty metadata attachment record"));
             }
-            if record.operands.len() % 2 == 0 {
-                return Err(Error::bitcode(
-                    "function metadata attachments are not supported in this slice",
-                ));
+            if record.operands.len().is_multiple_of(2) {
+                let attachments = self.decode_attachment_pairs(&record.operands)?;
+                let mut all = self.module.functions[state.id].metadata().to_vec();
+                all.extend(attachments);
+                self.module.functions[state.id].set_metadata(all);
+                continue;
             }
             let ordinal = usize::try_from(record.operands[0])
                 .map_err(|_| Error::bitcode("metadata attachment instruction overflow"))?;
@@ -1057,35 +1125,12 @@ impl Reader {
                 .instructions
                 .get(ordinal)
                 .ok_or_else(|| Error::bitcode("metadata attachment instruction is out of range"))?;
-            let mut attachments = self.module.functions[state.id].insts[inst]
+            let attachments = self.decode_attachment_pairs(&record.operands[1..])?;
+            let mut all = self.module.functions[state.id].insts[inst]
                 .metadata()
                 .to_vec();
-            let mut index = 1;
-            while index + 1 < record.operands.len() {
-                let kind_id = usize::try_from(record.operands[index])
-                    .map_err(|_| Error::bitcode("metadata kind index overflow"))?;
-                let kind = self
-                    .metadata_kinds
-                    .get(kind_id)
-                    .filter(|name| !name.is_empty())
-                    .cloned()
-                    .ok_or_else(|| Error::bitcode("unknown metadata attachment kind"))?;
-                let raw = record.operands[index + 1]
-                    .checked_add(1)
-                    .ok_or_else(|| Error::bitcode("metadata attachment id overflow"))?;
-                let node = self.metadata_slot(raw)?;
-                if !matches!(
-                    self.module.metadata(node),
-                    Metadata::Node { .. } | Metadata::Placeholder
-                ) {
-                    return Err(Error::bitcode(
-                        "metadata attachment must reference a metadata node",
-                    ));
-                }
-                attachments.push(MetadataAttachment { kind, node });
-                index += 2;
-            }
-            self.module.functions[state.id].insts[inst].set_metadata(attachments);
+            all.extend(attachments);
+            self.module.functions[state.id].insts[inst].set_metadata(all);
         }
         Ok(())
     }

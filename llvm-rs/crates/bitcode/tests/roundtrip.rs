@@ -1303,6 +1303,33 @@ declare void @g()
 }
 
 #[test]
+fn object_metadata_attachments_survive_bitcode() {
+    let source = r#"
+@g = global i32 0, !custom !0, !other !1
+
+declare !decl !3 void @h()
+
+define i32 @f() !function !2 {
+entry:
+  %x = load i32, ptr @g, !inst !2
+  ret i32 %x, !ret !1
+}
+
+!0 = !{!"g"}
+!1 = !{!"one"}
+!2 = !{!"two"}
+!3 = !{!"decl"}
+"#;
+    let mut module = parse_module(source).expect("parse object attachments");
+    verify_module(&module).expect("verify object attachments");
+    let before = print_module(&module);
+    let bytes = write_bitcode(&mut module).expect("write object attachment bitcode");
+    let read = read_bitcode(&bytes).expect("read object attachment bitcode");
+    verify_module(&read).expect("verify read object attachments");
+    assert_eq!(before, print_module(&read));
+}
+
+#[test]
 fn distinct_metadata_bitcode_roundtrip() {
     let source = r#"
 !rust.metadata = !{!0, !1}

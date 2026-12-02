@@ -8,7 +8,7 @@ use llvm_rust_support::{Arena, Error, FastHashMap, Idx, Interner, Result, Symbol
 
 use crate::constant::{ConstExpr, ConstId, ConstKind, Constant, ConstantPool};
 use crate::function::{FuncId, Function};
-use crate::inst::{InstKind, Instruction};
+use crate::inst::{InstKind, Instruction, MetadataAttachment};
 use crate::linkage::{Linkage, Visibility};
 use crate::ty::{FloatKind, INVALID_TYPE, Type, TypeId, TypeTable};
 use crate::value::{Operand, OperandKind};
@@ -53,6 +53,21 @@ pub struct Global {
     pub align: Option<u64>,
     pub section: Option<Rc<str>>,
     pub comdat: Option<Symbol>,
+    pub metadata: Option<Box<Vec<MetadataAttachment>>>,
+}
+
+impl Global {
+    /// Returns metadata attachments on this global object.
+    #[inline]
+    pub fn metadata(&self) -> &[MetadataAttachment] {
+        self.metadata.as_deref().map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// Replaces metadata attachments on this global object.
+    #[inline]
+    pub fn set_metadata(&mut self, attachments: Vec<MetadataAttachment>) {
+        self.metadata = (!attachments.is_empty()).then(|| Box::new(attachments));
+    }
 }
 
 /// COMDAT selection kind.
@@ -558,6 +573,13 @@ impl Module {
         }
         let function_ids: Vec<FuncId> = self.functions.iter().map(|(id, _)| id).collect();
         for function_id in function_ids {
+            let mut attachments = self.functions[function_id].metadata().to_vec();
+            if !attachments.is_empty() {
+                remap_attachment_list(&mut attachments, |id| {
+                    redirects.get(&id).copied().unwrap_or(id)
+                });
+                self.functions[function_id].set_metadata(attachments);
+            }
             let inst_ids: Vec<_> = self.functions[function_id]
                 .insts
                 .iter()
@@ -578,6 +600,16 @@ impl Module {
             }
             if let Some(operand) = self.functions[function_id].prologue_mut() {
                 remap_operand_metadata(operand, redirects);
+            }
+        }
+        let global_ids: Vec<GlobalId> = self.globals.iter().map(|(id, _)| id).collect();
+        for global_id in global_ids {
+            let mut attachments = self.globals[global_id].metadata().to_vec();
+            if !attachments.is_empty() {
+                remap_attachment_list(&mut attachments, |id| {
+                    redirects.get(&id).copied().unwrap_or(id)
+                });
+                self.globals[global_id].set_metadata(attachments);
             }
         }
     }
@@ -642,6 +674,11 @@ impl Module {
 
         let function_ids: Vec<FuncId> = self.functions.iter().map(|(id, _)| id).collect();
         for function_id in function_ids {
+            let mut attachments = self.functions[function_id].metadata().to_vec();
+            if !attachments.is_empty() {
+                remap_attachment_list(&mut attachments, |id| resolved_metadata_id(&canonical, id));
+                self.functions[function_id].set_metadata(attachments);
+            }
             let inst_ids: Vec<_> = self.functions[function_id]
                 .insts
                 .iter()
@@ -662,6 +699,14 @@ impl Module {
             }
             if let Some(operand) = self.functions[function_id].prologue_mut() {
                 remap_operand_metadata(operand, &canonical);
+            }
+        }
+        let global_ids: Vec<GlobalId> = self.globals.iter().map(|(id, _)| id).collect();
+        for global_id in global_ids {
+            let mut attachments = self.globals[global_id].metadata().to_vec();
+            if !attachments.is_empty() {
+                remap_attachment_list(&mut attachments, |id| resolved_metadata_id(&canonical, id));
+                self.globals[global_id].set_metadata(attachments);
             }
         }
     }
@@ -951,7 +996,15 @@ impl Module {
 
     fn live_metadata_with_order(&self, mut stack: Vec<MetadataId>) -> FastHashSet<MetadataId> {
         let mut live = FastHashSet::default();
+        for (_, global) in self.globals.iter() {
+            for attachment in global.metadata() {
+                stack.push(attachment.node);
+            }
+        }
         for (_, function) in self.functions.iter() {
+            for attachment in function.metadata() {
+                stack.push(attachment.node);
+            }
             for operand in [
                 function.personality(),
                 function.prefix(),
@@ -1040,7 +1093,19 @@ impl Module {
             }
         }
         let mut attachment_roots = Vec::new();
+        for (_, global) in self.globals.iter() {
+            for attachment in global.metadata() {
+                if matches!(self.metadata(attachment.node), Metadata::Node { .. }) {
+                    attachment_roots.push(attachment.node);
+                }
+            }
+        }
         for (_, function) in self.functions.iter() {
+            for attachment in function.metadata() {
+                if matches!(self.metadata(attachment.node), Metadata::Node { .. }) {
+                    attachment_roots.push(attachment.node);
+                }
+            }
             for (_, inst) in function.insts.iter() {
                 for attachment in inst.metadata() {
                     if matches!(self.metadata(attachment.node), Metadata::Node { .. }) {
@@ -1226,6 +1291,7 @@ impl Module {
             align: None,
             section: None,
             comdat: None,
+            metadata: None,
         });
         self.global_names.insert(name, id);
         id
@@ -2026,6 +2092,7 @@ mod tests {
             align: None,
             section: None,
             comdat: None,
+            metadata: None,
         };
         let global_id = module.add_global(global);
         module.mark_unnamed_global(global_id);
@@ -2052,6 +2119,7 @@ mod tests {
             align: None,
             section: None,
             comdat: None,
+            metadata: None,
         };
         module.add_global(named);
         assert!(!module.unnamed_function_slots.is_empty());
@@ -2443,6 +2511,15 @@ fn remap_inst_metadata(inst: &mut Instruction, mut remap: impl FnMut(MetadataId)
         for attachment in attachments.iter_mut() {
             attachment.node = remap(attachment.node);
         }
+    }
+}
+
+fn remap_attachment_list(
+    attachments: &mut [MetadataAttachment],
+    mut remap: impl FnMut(MetadataId) -> MetadataId,
+) {
+    for attachment in attachments {
+        attachment.node = remap(attachment.node);
     }
 }
 

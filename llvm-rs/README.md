@@ -194,9 +194,11 @@ The M1 spike is implemented and differential-tested against LLVM 19.1.7.
   print, and round-trip through text and bitcode. Attachment records use
   LLVM's zero-based metadata IDs even though numbered operands inside metadata
   nodes are one-based, and attachment nodes are numbered before unrooted
-  definitions so Rust and C++ disassembly agree. Function and global metadata
-  attachments, plus debug-info records, remain out of scope and are rejected
-  rather than dropped.
+  definitions so Rust and C++ disassembly agree. Function definitions and
+  global variables also carry metadata attachments through text and bitcode;
+  declaration attachments use LLVM's `METADATA_GLOBAL_DECL_ATTACHMENT`
+  records. Debug-info records remain out of scope and are rejected rather than
+  dropped.
 - `constants`: `getelementptr` and cast constant expressions, including
   `inbounds` GEPs, pointer-to-integer and integer-to-pointer casts, nested
   expressions, and forward global references. The bitcode reader and writer
@@ -278,19 +280,21 @@ Add `--eh` to replace the mixed corpus with 1000 `invoke`/`landingpad`/`resume`
 functions, `--wineh` for 1000 functions using
 `catchswitch`/`catchpad`/`cleanuppad`, `--metadata` for 1000 named
 metadata entries and 1000 metadata nodes, `--metadata-call` for 1000
-functions with two identical metadata call arguments each, or `--attachments`
+functions with two identical metadata call arguments each, `--attachments`
 for 1000 functions with `!range` plus custom attachments on a load, call, and
-return.
+return, or `--object-attachments` for 1000 globals and functions with
+object-level attachments.
 
 ## M1 results
 
-Differential harness: all 80 generic corpus inputs in `tests/corpus/` (78 text
+Differential harness: all 81 generic corpus inputs in `tests/corpus/` (79 text
 modules plus two checked-in bitcode fixtures) match the selected C++ oracle in
 both directions after normalizing `source_filename`, `ModuleID`, and
-target-memory spelling. The latest run against LLVM 19.1.7 (82 PASS, 0 FAIL,
+target-memory spelling. The latest run against LLVM 19.1.7 (83 PASS, 0 FAIL,
 v2 SKIP) covers the metadata writer and reader paths in `metadata`,
 `metadata_call`, `metadata_edge`, `metadata_attachments`,
-`metadata_attachments_more`, and `duplicate_attrs`. The
+`metadata_attachments_more`, `object_metadata_attachments`, and
+`duplicate_attrs`. The
 `tests/corpus/aarch64_memory.ll` fixture is checked separately against
 LLVM 19 with `--llvm19`, covering legacy AArch64 memory with differing
 default and inaccessible access. A separate
@@ -559,6 +563,23 @@ measured:
 
 Rust assembly was 2.4x faster and disassembly 3.3x faster, with 3.8x and 3.6x
 lower peak RSS. `tests/bench.py --attachments` regenerates this corpus.
+
+On a 452,705-byte corpus with 2000 globals and 2000 functions, each carrying
+one object-level attachment plus attachments on a load, call, and return, the
+same setup measured:
+
+| Tool | Median | Min-max | Peak RSS |
+| --- | ---: | ---: | ---: |
+| `llvm-as` (C++) | 51.4 ms | 49.4-57.6 ms | 59.5 MiB |
+| `llvm-as-rust` | 21.7 ms | 21.3-24.4 ms | 15.4 MiB |
+| `llvm-dis` (C++) on C++ bitcode | 38.9 ms | 37.9-45.1 ms | 54.9 MiB |
+| `llvm-dis-rust` on C++ bitcode | 13.8 ms | 13.5-14.2 ms | 15.4 MiB |
+
+Rust assembly was 2.3x faster and disassembly 2.8x faster, with 3.8x and 3.5x
+lower peak RSS. A 5000-function version of the same corpus (1.15 MB) measured
+166.1 ms versus 53.5 ms for assembly (3.1x) and 78.5 ms versus 33.5 ms for
+disassembly (2.3x), with 3.7x lower peak RSS on both sides.
+`tests/bench.py --object-attachments` regenerates this corpus.
 
 A scaling check with the `release` profile confirms that the lead holds
 beyond the 1.31 MB corpus. On the same machine and LLVM 19.1.7 oracle,

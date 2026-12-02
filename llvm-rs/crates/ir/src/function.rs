@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock};
 
 use llvm_rust_support::{Arena, FastHashMap, Idx, Symbol};
 
-use crate::inst::{Attribute, InstId, Instruction};
+use crate::inst::{Attribute, InstId, Instruction, MetadataAttachment};
 use crate::linkage::{Linkage, Visibility};
 use crate::ty::{INVALID_TYPE, TypeId};
 use crate::value::Operand;
@@ -225,6 +225,7 @@ struct FunctionExtras {
     personality: Option<Operand>,
     prefix: Option<Operand>,
     prologue: Option<Operand>,
+    metadata: Option<Vec<MetadataAttachment>>,
 }
 
 impl FunctionExtras {
@@ -242,6 +243,7 @@ impl FunctionExtras {
             && self.personality.is_none()
             && self.prefix.is_none()
             && self.prologue.is_none()
+            && self.metadata.is_none()
     }
 }
 
@@ -458,6 +460,22 @@ impl Function {
     #[inline]
     pub fn set_prologue(&mut self, prologue: Option<Operand>) {
         self.set_extra(prologue, |extras| &mut extras.prologue);
+    }
+
+    /// Returns metadata attachments on this function.
+    #[inline]
+    pub fn metadata(&self) -> &[MetadataAttachment] {
+        self.extras
+            .as_deref()
+            .and_then(|extras| extras.metadata.as_deref())
+            .unwrap_or(&[])
+    }
+
+    /// Replaces metadata attachments on this function.
+    #[inline]
+    pub fn set_metadata(&mut self, attachments: Vec<MetadataAttachment>) {
+        let attachments = (!attachments.is_empty()).then_some(attachments);
+        self.set_extra(attachments, |extras| &mut extras.metadata);
     }
 
     /// Creates an empty function with room for a typical body.

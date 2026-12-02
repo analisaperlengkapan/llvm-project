@@ -98,6 +98,11 @@ def main():
         help="generate functions with instruction metadata attachments",
     )
     mode.add_argument(
+        "--object-attachments",
+        action="store_true",
+        help="generate globals and functions with object metadata attachments",
+    )
+    mode.add_argument(
         "--numeric",
         action="store_true",
         help="generate functions whose locals use numbered slots instead of names",
@@ -249,6 +254,22 @@ def main():
                 for index in range(args.functions):
                     out.write(f'!{index} = !{{i32 {index}, !"attachment {index}"}}\n')
 
+        if args.object_attachments:
+            with open(source, "w", encoding="utf-8") as out:
+                out.write("declare void @use(i32)\n\n")
+                for index in range(args.functions):
+                    out.write(f"@g{index} = global i32 {index}, !g !{index}\n")
+                out.write("\n")
+                for index in range(args.functions):
+                    out.write(f"define i32 @f{index}(i32 %a) !function !{index} {{\nentry:\n")
+                    out.write(
+                        f"  %x = load i32, ptr @g{index}, !inst !{index}\n"
+                    )
+                    out.write(f"  call void @use(i32 %x), !call !{index}\n")
+                    out.write(f"  ret i32 %x, !ret !{index}\n}}\n\n")
+                for index in range(args.functions):
+                    out.write(f'!{index} = !{{i32 {index}, !"attachment {index}"}}\n')
+
         if args.metadata_call:
             with open(source, "w", encoding="utf-8") as out:
                 out.write("declare i1 @llvm.type.test(ptr, metadata)\n\n")
@@ -381,6 +402,8 @@ def main():
             if args.metadata_call
             else "attachments"
             if args.attachments
+            else "object-attachments"
+            if args.object_attachments
             else "numeric"
             if args.numeric
             else "attr-groups"
@@ -396,6 +419,8 @@ def main():
             if args.metadata_call
             else "attachment functions"
             if args.attachments
+            else "object-attachment functions"
+            if args.object_attachments
             else "globals"
             if args.constants
             else "functions"

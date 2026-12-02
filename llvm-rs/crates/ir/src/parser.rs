@@ -2130,6 +2130,7 @@ impl<'a> Parser<'a> {
         };
         let mut align = None;
         let mut section = None;
+        let mut metadata = Vec::new();
         loop {
             if self.at_eol() || self.at_eof() {
                 break;
@@ -2137,16 +2138,15 @@ impl<'a> Parser<'a> {
             if self.at_punct(',') {
                 self.advance();
                 if matches!(self.peek_kind(), TokenKind::Meta(_)) {
-                    self.skip_metadata_attachment();
+                    metadata.push(self.parse_metadata_attachment()?);
                 }
                 continue;
             }
             if matches!(self.peek_kind(), TokenKind::Meta(_)) {
-                self.skip_metadata_attachment();
+                metadata.push(self.parse_metadata_attachment()?);
                 continue;
             }
             match self.peek_kind().clone() {
-                TokenKind::Meta(_) => self.skip_metadata_attachment(),
                 TokenKind::Str(_) | TokenKind::AttrGroup(_) => {
                     let _ = self.parse_attribute_token()?;
                 }
@@ -2227,6 +2227,7 @@ impl<'a> Parser<'a> {
             align,
             section,
             comdat,
+            metadata: (!metadata.is_empty()).then(|| Box::new(metadata)),
         };
         let id = self.module.global_or_insert(symbol);
         self.module.define_global(id, global);
@@ -2245,6 +2246,12 @@ impl<'a> Parser<'a> {
         self.pending_local_callee_addrspaces.clear();
         self.saw_forward_local = false;
         self.next_value = 0;
+        let mut declaration_metadata = Vec::new();
+        if is_declaration {
+            while matches!(self.peek_kind(), TokenKind::Meta(_)) {
+                declaration_metadata.push(self.parse_metadata_attachment()?);
+            }
+        }
         let mut linkage = Linkage::External;
         let mut visibility = Visibility::Default;
         let mut dso_local = false;
@@ -2260,8 +2267,9 @@ impl<'a> Parser<'a> {
                     continue;
                 }
                 TokenKind::Meta(_) => {
-                    self.skip_metadata_attachment();
-                    continue;
+                    return Err(
+                        self.error("metadata attachments on a declaration must follow `declare`")
+                    );
                 }
                 _ => break,
             };
@@ -2330,6 +2338,7 @@ impl<'a> Parser<'a> {
         function.calling_conv = calling_conv;
         function.is_declaration = is_declaration;
         function.ret_attrs = into_attributes(attrs);
+        function.set_metadata(declaration_metadata);
         self.expect_punct('(')?;
         let mut param_types = Vec::new();
         let mut varargs = false;
@@ -2569,7 +2578,28 @@ impl<'a> Parser<'a> {
                         }
                     }
                 }
-                TokenKind::Punct('!') | TokenKind::Meta(_) => self.skip_metadata_attachment(),
+                TokenKind::Punct(',') if matches!(self.peek_kind_at(1), TokenKind::Meta(_)) => {
+                    if function.is_declaration {
+                        return Err(self
+                            .error("metadata attachments on a declaration must follow `declare`"));
+                    }
+                    self.advance();
+                    let attachment = self.parse_metadata_attachment()?;
+                    let mut metadata = function.metadata().to_vec();
+                    metadata.push(attachment);
+                    function.set_metadata(metadata);
+                }
+                TokenKind::Meta(_) => {
+                    if function.is_declaration {
+                        return Err(self
+                            .error("metadata attachments on a declaration must follow `declare`"));
+                    }
+                    let attachment = self.parse_metadata_attachment()?;
+                    let mut metadata = function.metadata().to_vec();
+                    metadata.push(attachment);
+                    function.set_metadata(metadata);
+                }
+                TokenKind::Punct('!') => self.skip_metadata_attachment(),
                 other => {
                     return Err(self.error(format!("unexpected token {other:?} in attributes")));
                 }

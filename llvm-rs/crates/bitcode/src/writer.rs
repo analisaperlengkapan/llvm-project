@@ -38,6 +38,7 @@ const METADATA_DISTINCT_NODE: u32 = 5;
 const METADATA_NAMED_NODE: u32 = 10;
 const METADATA_ATTACHMENT: u32 = 11;
 const METADATA_KIND: u32 = 6;
+const METADATA_GLOBAL_DECL_ATTACHMENT: u32 = 36;
 const STRTAB_BLOCK: u32 = 23;
 
 const DEFERRED_GLOBALS: u32 = 1;
@@ -546,14 +547,40 @@ impl<'a> Writer<'a> {
         let (metadata_ids, metadata_order) = enumerate_metadata_ids(module);
         let mut metadata_kinds = Vec::new();
         let mut metadata_kind_ids = FastHashMap::default();
-        for function_id in &function_ids {
-            for (_, inst) in module.functions[*function_id].insts.iter() {
+        for &id in &global_ids {
+            for attachment in module.globals[id].metadata() {
+                intern_metadata_kind(
+                    &attachment.kind,
+                    &mut metadata_kinds,
+                    &mut metadata_kind_ids,
+                );
+            }
+        }
+        for &id in &ifunc_ids {
+            for attachment in module.globals[id].metadata() {
+                intern_metadata_kind(
+                    &attachment.kind,
+                    &mut metadata_kinds,
+                    &mut metadata_kind_ids,
+                );
+            }
+        }
+        for &id in &function_ids {
+            let function = &module.functions[id];
+            for attachment in function.metadata() {
+                intern_metadata_kind(
+                    &attachment.kind,
+                    &mut metadata_kinds,
+                    &mut metadata_kind_ids,
+                );
+            }
+            for (_, inst) in function.insts.iter() {
                 for attachment in inst.metadata() {
-                    if !metadata_kind_ids.contains_key(&attachment.kind) {
-                        let id = metadata_kinds.len() as u32;
-                        metadata_kinds.push(attachment.kind.clone());
-                        metadata_kind_ids.insert(attachment.kind.clone(), id);
-                    }
+                    intern_metadata_kind(
+                        &attachment.kind,
+                        &mut metadata_kinds,
+                        &mut metadata_kind_ids,
+                    );
                 }
             }
         }
@@ -1344,14 +1371,22 @@ impl<'a> Writer<'a> {
     }
 
     fn write_function_metadata_attachments(&mut self, function: &Function) -> Result<()> {
-        if !function
-            .insts
-            .iter()
-            .any(|(_, inst)| !inst.metadata().is_empty())
-        {
+        let has_attachments = !function.metadata().is_empty()
+            || function
+                .insts
+                .iter()
+                .any(|(_, inst)| !inst.metadata().is_empty());
+        if !has_attachments {
             return Ok(());
         }
         self.stream.enter_subblock(METADATA_ATTACHMENT_BLOCK, 3);
+        if !function.metadata().is_empty() {
+            let mut record = Vec::with_capacity(function.metadata().len() * 2);
+            for attachment in function.metadata() {
+                self.push_attachment_pair(&mut record, attachment)?;
+            }
+            self.stream.emit_record(METADATA_ATTACHMENT, &record);
+        }
         let mut record = Vec::new();
         let mut ordinal = 0u64;
         for (_, block) in function.blocks_in_order() {
@@ -1363,23 +1398,7 @@ impl<'a> Writer<'a> {
                 }
                 record.push(ordinal);
                 for attachment in inst.metadata() {
-                    let kind = self
-                        .metadata_kind_ids
-                        .get(&attachment.kind)
-                        .copied()
-                        .ok_or_else(|| Error::bitcode("metadata attachment kind is missing"))?;
-                    let metadata = self
-                        .metadata_ids
-                        .get(attachment.node.index())
-                        .copied()
-                        .unwrap_or(0);
-                    if metadata == 0 {
-                        return Err(Error::bitcode("metadata attachment node is not emitted"));
-                    }
-                    record.push(u64::from(kind));
-                    // Attachment records index the metadata list directly;
-                    // node operands use a one-based encoding.
-                    record.push(metadata - 1);
+                    self.push_attachment_pair(&mut record, attachment)?;
                 }
                 self.stream.emit_record(METADATA_ATTACHMENT, &record);
                 record.clear();
@@ -1387,6 +1406,77 @@ impl<'a> Writer<'a> {
             }
         }
         self.stream.exit_block();
+        Ok(())
+    }
+
+    fn push_attachment_pair(
+        &mut self,
+        record: &mut Vec<u64>,
+        attachment: &llvm_rust_ir::MetadataAttachment,
+    ) -> Result<()> {
+        let kind = self
+            .metadata_kind_ids
+            .get(&attachment.kind)
+            .copied()
+            .ok_or_else(|| Error::bitcode("metadata attachment kind is missing"))?;
+        let metadata = self
+            .metadata_ids
+            .get(attachment.node.index())
+            .copied()
+            .unwrap_or(0);
+        if metadata == 0 {
+            return Err(Error::bitcode("metadata attachment node is not emitted"));
+        }
+        record.push(u64::from(kind));
+        // Attachment records index the metadata list directly; node operands
+        // use a one-based encoding.
+        record.push(metadata - 1);
+        Ok(())
+    }
+
+    fn write_global_decl_attachment(
+        &mut self,
+        value: u32,
+        attachments: &[llvm_rust_ir::MetadataAttachment],
+    ) -> Result<()> {
+        let mut record = Vec::with_capacity(1 + attachments.len() * 2);
+        record.push(u64::from(value));
+        for attachment in attachments {
+            self.push_attachment_pair(&mut record, attachment)?;
+        }
+        self.stream
+            .emit_record(METADATA_GLOBAL_DECL_ATTACHMENT, &record);
+        Ok(())
+    }
+
+    fn write_global_decl_attachments(&mut self) -> Result<()> {
+        for index in 0..self.function_ids.len() {
+            let id = self.function_ids[index];
+            if !self.module.functions[id].is_declaration {
+                continue;
+            }
+            let attachments = self.module.functions[id].metadata().to_vec();
+            if !attachments.is_empty() {
+                let value = self.functions[id.index()];
+                self.write_global_decl_attachment(value, &attachments)?;
+            }
+        }
+        for index in 0..self.ifunc_ids.len() {
+            let id = self.ifunc_ids[index];
+            let attachments = self.module.globals[id].metadata().to_vec();
+            if !attachments.is_empty() {
+                let value = self.globals[id.index()];
+                self.write_global_decl_attachment(value, &attachments)?;
+            }
+        }
+        for index in 0..self.global_ids.len() {
+            let id = self.global_ids[index];
+            let attachments = self.module.globals[id].metadata().to_vec();
+            if !attachments.is_empty() {
+                let value = self.globals[id.index()];
+                self.write_global_decl_attachment(value, &attachments)?;
+            }
+        }
         Ok(())
     }
 
@@ -1454,6 +1544,7 @@ impl<'a> Writer<'a> {
             }
             self.stream.emit_record(METADATA_NAMED_NODE, &record);
         }
+        self.write_global_decl_attachments()?;
         self.stream.end_deferred_records();
         self.stream.exit_block();
         Ok(())
@@ -2942,6 +3033,15 @@ fn write_vst_record(stream: &mut BitWriter, abbrev: u32, code: u32, value: u64, 
         operands.extend(name.bytes().map(u64::from));
         stream.emit_record(code, &operands);
     }
+}
+
+fn intern_metadata_kind(name: &str, kinds: &mut Vec<String>, ids: &mut FastHashMap<String, u32>) {
+    if ids.contains_key(name) {
+        return;
+    }
+    let id = kinds.len() as u32;
+    kinds.push(name.to_string());
+    ids.insert(name.to_string(), id);
 }
 
 #[cfg(test)]

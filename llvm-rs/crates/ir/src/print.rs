@@ -126,6 +126,7 @@ fn print_module_into(
         out.push('\n');
     }
 
+    let (ordered_metadata, metadata_ids) = metadata_numbering(module);
     let mut block_slot_cache = FastHashMap::default();
     let globals = module.ordered_globals();
     for id in &globals {
@@ -133,6 +134,7 @@ fn print_module_into(
             module,
             *id,
             &module.globals[*id],
+            &metadata_ids,
             out,
             &mut block_slot_cache,
         );
@@ -147,6 +149,7 @@ fn print_module_into(
             module,
             *id,
             &module.globals[*id],
+            &metadata_ids,
             out,
             &mut block_slot_cache,
         );
@@ -159,6 +162,7 @@ fn print_module_into(
             module,
             *id,
             &module.globals[*id],
+            &metadata_ids,
             out,
             &mut block_slot_cache,
         );
@@ -203,7 +207,6 @@ fn print_module_into(
         }
     }
 
-    let (ordered_metadata, metadata_ids) = metadata_numbering(module);
     let mut first_function = true;
     for id in module.ordered_functions() {
         let function = &module.functions[id];
@@ -750,6 +753,7 @@ fn print_global(
     module: &Module,
     id: GlobalId,
     global: &Global,
+    metadata_ids: &FastHashMap<MetadataId, u32>,
     out: &mut String,
     block_slot_cache: &mut FastHashMap<FuncId, Vec<Option<usize>>>,
 ) {
@@ -835,6 +839,12 @@ fn print_global(
         out.push_str(", align ");
         write_i128(out, i128::from(align));
     }
+    for attachment in global.metadata() {
+        out.push_str(", !");
+        out.push_str(&attachment.kind);
+        out.push(' ');
+        write_metadata_operand(module, attachment.node, metadata_ids, out);
+    }
     out.push('\n');
 }
 
@@ -855,6 +865,15 @@ fn print_function(
     } else {
         "define "
     });
+    if function.is_declaration {
+        for attachment in function.metadata() {
+            out.push('!');
+            out.push_str(&attachment.kind);
+            out.push(' ');
+            write_metadata_operand(module, attachment.node, metadata_ids, out);
+            out.push(' ');
+        }
+    }
     if function.linkage != Linkage::External {
         out.push_str(function.linkage.as_str());
         out.push(' ');
@@ -974,6 +993,12 @@ fn print_function(
     if function.is_declaration {
         out.push('\n');
         return;
+    }
+    for attachment in function.metadata() {
+        out.push_str(" !");
+        out.push_str(&attachment.kind);
+        out.push(' ');
+        write_metadata_operand(module, attachment.node, metadata_ids, out);
     }
     out.push_str(" {\n");
     let predecessors = block_predecessors(function);
