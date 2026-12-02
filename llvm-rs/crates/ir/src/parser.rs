@@ -2293,7 +2293,7 @@ impl<'a> Parser<'a> {
                 TokenKind::Ident(key) => match &*key {
                     "align" => {
                         self.advance();
-                        align = Some(self.expect_int()? as u64);
+                        align = Some(self.expect_u64("alignment")?);
                     }
                     "section" => {
                         self.advance();
@@ -2740,8 +2740,8 @@ impl<'a> Parser<'a> {
                                 function.set_prologue(Some(value));
                             }
                             "align" => {
-                                let value = self.expect_int()?;
-                                function.set_align(Some(value as u64));
+                                let value = self.expect_u64("alignment")?;
+                                function.set_align(Some(value));
                             }
                             "addrspace" => {
                                 self.advance();
@@ -3006,24 +3006,24 @@ impl<'a> Parser<'a> {
         }
         if self.at_punct('=') {
             self.advance();
-            let value = self.expect_int()?;
+            let value = self.expect_u64(name.as_ref())?;
             let mut text = String::with_capacity(name.len() + 24);
             if name.as_ref() == "align" {
                 text.push_str("align ");
-                write_u64(&mut text, value as u64);
+                write_u64(&mut text, value);
             } else {
                 text.push_str(&name);
                 text.push('(');
-                write_u64(&mut text, value as u64);
+                write_u64(&mut text, value);
                 text.push(')');
             }
             return Ok(Attribute(text));
         }
         if name.as_ref() == "align" {
-            let value = self.expect_int()?;
+            let value = self.expect_u64("alignment")?;
             let mut text = String::with_capacity(24);
             text.push_str("align ");
-            write_u64(&mut text, value as u64);
+            write_u64(&mut text, value);
             return Ok(Attribute(text));
         }
         Ok(Attribute(name.into_owned()))
@@ -4878,7 +4878,7 @@ impl<'a> Parser<'a> {
                         break;
                     }
                     if self.eat_ident("align") {
-                        align = Some(self.expect_int()? as u64);
+                        align = Some(self.expect_u64("alignment")?);
                     } else if self.eat_ident("addrspace") {
                         self.expect_punct('(')?;
                         addrspace = u32::try_from(self.expect_int()?)
@@ -6179,7 +6179,7 @@ impl<'a> Parser<'a> {
             return Ok(None);
         }
         self.expect_ident_is("align")?;
-        let align = self.expect_int()? as u64;
+        let align = self.expect_u64("alignment")?;
         if align == 0 || !align.is_power_of_two() {
             return Err(self.error("alignment is not a power of two"));
         }
@@ -6390,6 +6390,18 @@ impl<'a> Parser<'a> {
         let token = self.take();
         match token.kind {
             TokenKind::Int(value) => Ok(value),
+            other => Err(Error::parse_at(
+                format!("expected an integer, found {other:?}"),
+                token.span,
+            )),
+        }
+    }
+
+    fn expect_u64(&mut self, what: &str) -> Result<u64> {
+        let token = self.take();
+        match token.kind {
+            TokenKind::Int(value) => u64::try_from(value)
+                .map_err(|_| Error::parse_at(format!("{what} is out of range"), token.span)),
             other => Err(Error::parse_at(
                 format!("expected an integer, found {other:?}"),
                 token.span,

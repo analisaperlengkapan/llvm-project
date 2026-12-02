@@ -1403,6 +1403,27 @@ fn wide_float_constants_survive_bitcode() {
 }
 
 #[test]
+fn aggregate_type_attribute_with_quoted_name_roundtrips() {
+    let source = r#"
+%"with space" = type { i8 }
+declare void @f(ptr byval({ {}, %"with space" }))
+"#;
+    let mut module = parse_module(source).expect("parse aggregate type attribute");
+    verify_module(&module).expect("verify aggregate type attribute");
+    let bytes = write_bitcode(&mut module).expect("write aggregate type attribute");
+    let mut read = read_bitcode(&bytes).expect("read aggregate type attribute");
+    verify_module(&read).expect("verify read aggregate type attribute");
+    let printed = print_module(&read);
+    assert!(
+        printed.contains(r#"byval({ {}, %"with space" })"#),
+        "{printed}"
+    );
+    let bytes = write_bitcode(&mut read).expect("rewrite aggregate type attribute");
+    let reread = read_bitcode(&bytes).expect("reread aggregate type attribute");
+    assert_eq!(printed, print_module(&reread));
+}
+
+#[test]
 fn llvm19_range_and_initializes_attributes_survive_bitcode() {
     let source = r#"
 declare void @writeback(ptr dead_on_unwind writable sret(i32) align 4)

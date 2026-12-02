@@ -3297,6 +3297,29 @@ loop:
 }
 
 #[test]
+fn oversized_alignment_is_rejected() {
+    let source = "declare void @f(ptr align 18446744073709551624)\n";
+    let error = parse_module(source).expect_err("alignment above u64::MAX must fail");
+    assert!(
+        error.to_string().contains("alignment is out of range"),
+        "{error}"
+    );
+}
+
+#[test]
+fn string_only_forward_and_inline_metadata_tuples_share() {
+    let source = r#"
+define void @f() {
+  ret void, !a !0, !b !{!"same"}
+}
+!0 = !{!"same"}
+"#;
+    let module = parse_module(source).expect("parse string-only metadata tuples");
+    let printed = print_module(&module);
+    assert!(printed.contains("!a !0, !b !0"), "{printed}");
+}
+
+#[test]
 fn numbered_metadata_strings_are_uniqued() {
     let source = r#"
 !named = !{!0}

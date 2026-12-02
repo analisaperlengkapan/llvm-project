@@ -306,14 +306,19 @@ impl MetadataNodeKey {
         canonical: &FastHashMap<MetadataId, MetadataId>,
         order: &FastHashMap<MetadataId, usize>,
         id: MetadataId,
+        metadata: &Arena<Metadata>,
     ) -> Self {
         let current_order = order.get(&id).copied().unwrap_or(id.index());
         let operand_key = |operand: &MetadataOperand| match operand {
             MetadataOperand::Null => MetadataOperandKey::Null,
             MetadataOperand::Inline(child) | MetadataOperand::Node(child) => {
                 let child = resolved_metadata_id(canonical, *child);
+                let scalar = matches!(
+                    metadata.try_get(child),
+                    Some(Metadata::String(_) | Metadata::Value { .. })
+                );
                 let child_order = order.get(&child).copied().unwrap_or(child.index());
-                if child == id || child_order > current_order {
+                if !scalar && (child == id || child_order > current_order) {
                     MetadataOperandKey::Forward(child)
                 } else {
                     MetadataOperandKey::Node(child)
@@ -1062,7 +1067,13 @@ impl Module {
                         let target = if distinct {
                             id
                         } else {
-                            let key = MetadataNodeKey::new(&operands, canonical, order, id);
+                            let key = MetadataNodeKey::new(
+                                &operands,
+                                canonical,
+                                order,
+                                id,
+                                &self.metadata,
+                            );
                             match nodes.get(&key).copied() {
                                 Some(existing) => existing,
                                 None => {

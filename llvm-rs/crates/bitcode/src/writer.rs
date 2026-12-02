@@ -1,6 +1,7 @@
 //! LLVM bitcode writer for the Track B IR subset.
 
 use llvm_rust_ir::inst::alignment_value;
+use llvm_rust_ir::ty::write_type;
 use llvm_rust_ir::{
     Attribute, BinOp, BlockId, CallData, CastOp, CmpXchgData, ConstExpr, ConstId, ConstKind,
     FastMath, FcmpPred, FuncId, Function, GepExpr, GlobalId, GlobalKind, IcmpPred, InlineAsmData,
@@ -1033,6 +1034,15 @@ impl<'a> Writer<'a> {
         }
         for (id, _) in self.module.types.iter() {
             if self.module.types.display(id).to_string() == needle {
+                let index = self.type_index(id)?;
+                self.type_text_cache
+                    .borrow_mut()
+                    .insert(needle.to_string(), index);
+                return Ok(index);
+            }
+            let mut canonical = String::new();
+            write_type(&mut canonical, &self.module.types, id);
+            if canonical == needle {
                 let index = self.type_index(id)?;
                 self.type_text_cache
                     .borrow_mut()
