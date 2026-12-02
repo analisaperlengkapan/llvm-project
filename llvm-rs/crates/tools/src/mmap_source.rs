@@ -79,14 +79,18 @@ mod imp {
             })
         }
 
-        /// Returns the mapped bytes as UTF-8 text.
-        pub fn as_str(&self) -> Result<&str, core::str::Utf8Error> {
+        /// Returns the mapped bytes.
+        pub fn as_bytes(&self) -> &[u8] {
             if self.len == 0 {
-                return Ok("");
+                return &[];
             }
             // SAFETY: `ptr` is a live read-only mapping of `len` bytes.
-            let bytes = unsafe { slice::from_raw_parts(self.ptr, self.len) };
-            core::str::from_utf8(bytes)
+            unsafe { slice::from_raw_parts(self.ptr, self.len) }
+        }
+
+        /// Returns the mapped bytes as UTF-8 text.
+        pub fn as_str(&self) -> Result<&str, core::str::Utf8Error> {
+            core::str::from_utf8(self.as_bytes())
         }
 
         /// Releases mapped pages below `upto` back to the kernel.
@@ -141,6 +145,10 @@ mod fallback {
             Ok(Self {
                 text: std::fs::read_to_string(path)?,
             })
+        }
+
+        pub fn as_bytes(&self) -> &[u8] {
+            self.text.as_bytes()
         }
 
         pub fn as_str(&self) -> Result<&str, core::str::Utf8Error> {

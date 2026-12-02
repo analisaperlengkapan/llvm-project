@@ -810,7 +810,11 @@ impl<'a> ModuleStream<'a> {
         self.target_triple.as_deref()
     }
 
-    pub fn for_each_item(&mut self, visit: &mut dyn FnMut(Item) -> Result<()>) -> Result<()> {
+    pub fn for_each_item(
+        &mut self,
+        visit: &mut dyn FnMut(Item) -> Result<()>,
+        release: &mut dyn FnMut(usize),
+    ) -> Result<()> {
         self.reader.seek(self.module_start)?;
         if self.reader.read_bits(2)? != 1 {
             return Err(Error::bitcode("invalid module block"));
@@ -852,6 +856,7 @@ impl<'a> ModuleStream<'a> {
                     visit(Item::Record(read_abbreviated(&mut self.reader, abbrev)?))?;
                 }
             }
+            release(self.reader.position() / 8);
         }
         Ok(())
     }

@@ -210,6 +210,16 @@ pub fn read_bitcode(bytes: &[u8]) -> Result<Module> {
 
 /// Reads a bitcode file with explicit options.
 pub fn read_bitcode_with_options(bytes: &[u8], options: ReadOptions) -> Result<Module> {
+    read_bitcode_with_release(bytes, options, |_| {})
+}
+
+/// Decodes a module and reports the byte offset reached while replaying the
+/// module block. A memory-mapped caller can release pages behind the reader.
+pub fn read_bitcode_with_release(
+    bytes: &[u8],
+    options: ReadOptions,
+    mut release: impl FnMut(usize),
+) -> Result<Module> {
     let bytes = unwrap_bitcode_wrapper(bytes)?;
     let mut stream = ModuleStream::open(bytes)?;
     let target_triple = stream.target_triple().map(<[u8]>::to_vec);
@@ -247,7 +257,9 @@ pub fn read_bitcode_with_options(bytes: &[u8], options: ReadOptions) -> Result<M
                 .map_err(|_| Error::bitcode("target triple is not valid UTF-8"))?,
         );
     }
-    stream.for_each_item(&mut |item| reader.read_module_item(item))?;
+    stream.for_each_item(&mut |item| reader.read_module_item(item), &mut |position| {
+        release(position.saturating_sub(64 * 1024));
+    })?;
     reader.finish_metadata()?;
     reader.validate_constant_cycles()?;
     reader.resolve_personalities()?;
@@ -4207,6 +4219,18 @@ mod tests {
             .expect("second function metadata");
         assert_ne!(first, second);
         assert_eq!(reader.metadata_slot(1).expect("second slot"), second);
+    }
+
+    #[test]
+    fn release_callback_runs_during_decode() {
+        let source = "define i32 @f() {\nentry:\n  ret i32 0\n}\n";
+        let mut module = llvm_rust_ir::parse_module(source).expect("parse");
+        let bytes = crate::write_bitcode(&mut module).expect("write");
+        let mut calls = 0;
+        let decoded = read_bitcode_with_release(&bytes, ReadOptions::default(), |_| calls += 1)
+            .expect("decode");
+        assert!(calls > 0);
+        assert_eq!(decoded.functions.len(), 1);
     }
 }
 
