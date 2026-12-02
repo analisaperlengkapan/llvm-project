@@ -860,6 +860,28 @@ fn extractelement_constants_fold_like_llvm() {
 }
 
 #[test]
+fn scalable_extractelement_only_folds_guaranteed_lanes() {
+    let source = r#"
+@a = global i32 extractelement (<vscale x 2 x i32> zeroinitializer, i32 1)
+@b = global i32 extractelement (<vscale x 2 x i32> poison, i32 2)
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("@a = global i32 0"), "{printed}");
+    assert!(printed.contains("@b = global i32 poison"), "{printed}");
+
+    for source in [
+        "@c = global i32 extractelement (<vscale x 2 x i32> zeroinitializer, i32 2)",
+        "@d = global i32 extractelement (<vscale x 2 x i32> undef, i32 2)",
+    ] {
+        let error = parse_module(source).expect_err("unguaranteed scalable lane must not fold");
+        assert!(
+            error.message.contains("scalable extractelement"),
+            "unexpected error: {error}"
+        );
+    }
+}
+
+#[test]
 fn empty_module_with_header_has_no_blank_line() {
     let module = parse_module(r#"source_filename = "empty.ll""#).expect("parse empty module");
     assert_eq!(print_module(&module), "source_filename = \"empty.ll\"\n");
@@ -3720,6 +3742,21 @@ attributes #0 = { "custom"="keep align 16 here" }
         Some(r#""custom"="keep align 16 here""#)
     );
     roundtrip(source);
+
+    let combined = r#"
+define void @g() #0 {
+  ret void
+}
+attributes #0 = { "custom"="keep align 16 here" align 16 }
+"#;
+    let module = parse_module(combined).expect("parse quoted text with real alignment");
+    assert_eq!(
+        module.attr_group_text(0),
+        Some(r#""custom"="keep align 16 here""#)
+    );
+    let id = module.ordered_functions()[0];
+    assert_eq!(module.functions[id].align(), Some(16));
+    roundtrip(combined);
 }
 
 #[test]

@@ -4102,8 +4102,12 @@ impl<'a> Parser<'a> {
         let index_ty = self.parse_type()?;
         let index = self.parse_constant(index_ty)?;
         self.expect_punct(')')?;
-        let (len, elem) = match self.module.types.get(vector_ty) {
-            Type::Vector { len, elem, .. } => (*len, *elem),
+        let (len, elem, scalable) = match self.module.types.get(vector_ty) {
+            Type::Vector {
+                len,
+                elem,
+                scalable,
+            } => (*len, *elem, *scalable),
             _ => {
                 return Err(Error::parse_at(
                     "extractelement requires a vector operand",
@@ -4131,6 +4135,13 @@ impl<'a> Parser<'a> {
             }
         };
         let in_range = index < u128::from(len);
+        if scalable && !in_range && !matches!(self.module.constant(vector).kind, ConstKind::Poison)
+        {
+            return Err(Error::parse_at(
+                "scalable extractelement index is not known to exist",
+                span,
+            ));
+        }
         let folded = match self.module.constant(vector).kind.clone() {
             ConstKind::Aggregate(elems) if in_range => elems
                 .get(index as usize)

@@ -1095,11 +1095,22 @@ define void @g() addrspace(0) {
 entry:
   ret void
 }
+
+declare void @d()
+declare void @e() addrspace(0)
 "#;
     let mut module = parse_module(source).expect("parse program address space");
     let before = print_module(&module);
     assert!(before.contains("define void @f() addrspace(1)"), "{before}");
     assert!(before.contains("define void @g() addrspace(0)"), "{before}");
+    assert!(
+        before.contains("declare void @d() addrspace(1)"),
+        "{before}"
+    );
+    assert!(
+        before.contains("declare void @e() addrspace(0)"),
+        "{before}"
+    );
     let bytes = write_bitcode(&mut module).expect("write address space bitcode");
     let read = read_bitcode(&bytes).expect("read address space bitcode");
     assert_eq!(before, print_module(&read));
@@ -1301,6 +1312,38 @@ declare void @g()
     let bytes = write_bitcode(&mut module).expect("write attachment bitcode");
     let read = read_bitcode(&bytes).expect("read attachment bitcode");
     verify_module(&read).expect("verify read attachments");
+    assert_eq!(before, print_module(&read));
+}
+
+#[test]
+fn attachments_after_phi_and_void_instructions_keep_ordinals() {
+    let source = r#"
+define i32 @f(i1 %c) {
+entry:
+  br i1 %c, label %a, label %b
+a:
+  br label %join
+b:
+  br label %join
+join:
+  %x = phi i32 [ 1, %a ], [ 2, %b ], !phi !0
+  call void @g()
+  call void @g(), !void !1
+  ret i32 %x, !ret !2
+}
+
+declare void @g()
+
+!0 = !{!"phi"}
+!1 = !{!"void"}
+!2 = !{!"ret"}
+"#;
+    let mut module = parse_module(source).expect("parse phi and void attachments");
+    verify_module(&module).expect("verify phi and void attachments");
+    let before = print_module(&module);
+    let bytes = write_bitcode(&mut module).expect("write phi and void attachment bitcode");
+    let read = read_bitcode(&bytes).expect("read phi and void attachment bitcode");
+    verify_module(&read).expect("verify read phi and void attachments");
     assert_eq!(before, print_module(&read));
 }
 
