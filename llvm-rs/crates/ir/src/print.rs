@@ -18,7 +18,7 @@ use crate::names::{
     encode_name_bytes, quote_name, unescape_name, write_metadata_identifier, write_name,
     write_quoted_bytes,
 };
-use crate::ty::{FloatKind, Type, TypeId, write_type, write_u64};
+use crate::ty::{FloatKind, Type, TypeId, write_i128, write_type, write_u64};
 use crate::value::{Operand, OperandKind};
 
 /// Prints a module in canonical textual form.
@@ -2442,26 +2442,6 @@ fn write_const_value(
             write_metadata_inline(module, id, &FastHashMap::default(), out)
         }
     }
-}
-
-fn write_i128(out: &mut String, value: i128) {
-    let negative = value < 0;
-    let mut magnitude = value.unsigned_abs();
-    let mut buffer = [0u8; 40];
-    let mut cursor = buffer.len();
-    loop {
-        cursor -= 1;
-        buffer[cursor] = b'0' + (magnitude % 10) as u8;
-        magnitude /= 10;
-        if magnitude == 0 {
-            break;
-        }
-    }
-    if negative {
-        cursor -= 1;
-        buffer[cursor] = b'-';
-    }
-    out.push_str(core::str::from_utf8(&buffer[cursor..]).expect("decimal digits"));
 }
 
 fn write_float(module: &Module, ty: TypeId, bits: u64, out: &mut String) {

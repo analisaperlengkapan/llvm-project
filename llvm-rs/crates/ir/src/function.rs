@@ -214,7 +214,7 @@ impl Block {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct FunctionExtras {
     local_overflow: FastHashMap<LocalId, (Option<Symbol>, TypeId)>,
-    param_attrs: FastHashMap<LocalId, Arc<Vec<Attribute>>>,
+    param_attrs: Vec<Option<Arc<Vec<Attribute>>>>,
     inst_result_overflow: FastHashMap<InstId, LocalId>,
     block_order: Vec<BlockId>,
     align: Option<u64>,
@@ -562,10 +562,12 @@ impl Function {
         self.param_count += 1;
         let attrs = attrs.into();
         if !attrs.is_empty() {
-            self.extras
-                .get_or_insert_with(Default::default)
-                .param_attrs
-                .insert(id, attrs);
+            let param_attrs = &mut self.extras.get_or_insert_with(Default::default).param_attrs;
+            let index = id as usize;
+            if param_attrs.len() <= index {
+                param_attrs.resize_with(index + 1, || None);
+            }
+            param_attrs[index] = Some(attrs);
         }
         id
     }
@@ -586,7 +588,8 @@ impl Function {
         let index = u32::try_from(index).ok()?;
         self.extras
             .as_ref()
-            .and_then(|extras| extras.param_attrs.get(&index))
+            .and_then(|extras| extras.param_attrs.get(index as usize))
+            .and_then(Option::as_ref)
     }
 
     /// Replaces the attributes of parameter `index`.
@@ -594,15 +597,19 @@ impl Function {
         let index = u32::try_from(index).expect("parameter index exceeds u32");
         assert!(index < self.param_count, "parameter index out of range");
         if attrs.is_empty() {
-            if let Some(extras) = &mut self.extras {
-                extras.param_attrs.remove(&index);
+            if let Some(extras) = &mut self.extras
+                && let Some(slot) = extras.param_attrs.get_mut(index as usize)
+            {
+                *slot = None;
             }
             return;
         }
-        self.extras
-            .get_or_insert_with(Default::default)
-            .param_attrs
-            .insert(index, attrs);
+        let param_attrs = &mut self.extras.get_or_insert_with(Default::default).param_attrs;
+        let position = index as usize;
+        if param_attrs.len() <= position {
+            param_attrs.resize_with(position + 1, || None);
+        }
+        param_attrs[position] = Some(attrs);
     }
 
     /// Adds an instruction result slot.

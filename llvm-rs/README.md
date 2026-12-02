@@ -639,6 +639,30 @@ writer reuses its record and attribute-list scratch buffers, short repeated
 spellings share one encoded operand cache, and duplicate lists deduplicate
 through `Arc` keys. `tests/bench.py --llvm19-attrs` regenerates this corpus.
 
+A later hot-path pass replaced the parser's `VecDeque` token buffer with a
+fixed two-slot ring, stored parameter attributes in a dense vector instead of
+a hash map, wrote integer and type attributes directly into their destination
+strings in both the printer and the bitcode decoder, added an `i64` fast path
+to `i128` decimal formatting, and skipped the acyclic metadata pass when no
+node has a node child. On the 2000-function corpora with 7 timed runs and 3
+warmups (`taskset -c 0`):
+
+| Corpus | Tool | C++ | Rust | Speedup | C++ RSS | Rust RSS |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Mixed, 2.62 MB | `llvm-as` | 133.6 ms | 44.5 ms | 3.00x | 73.7 MiB | 15.6 MiB |
+| Mixed, 2.62 MB | `llvm-dis` | 104.5 ms | 30.8 ms | 3.39x | 68.0 MiB | 15.6 MiB |
+| `--llvm19-attrs`, 309 KB | `llvm-as` | 31.1 ms | 13.7 ms | 2.27x | 54.9 MiB | 15.8 MiB |
+| `--llvm19-attrs`, 309 KB | `llvm-dis` | 29.8 ms | 9.3 ms | 3.20x | 54.4 MiB | 15.8 MiB |
+| `--attachments`, 408 KB | `llvm-as` | 45.9 ms | 18.9 ms | 2.43x | 59.0 MiB | 15.6 MiB |
+| `--attachments`, 408 KB | `llvm-dis` | 34.5 ms | 12.2 ms | 2.83x | 55.1 MiB | 15.6 MiB |
+
+In-process core timings (50 iterations, no process startup) on the same two
+synthetic corpora show Rust ahead on every path: parse 1.73x, bitcode write
+2.80x, bitcode read 1.69x, and print 24.8x on `--llvm19-attrs`; parse 1.73x,
+bitcode write 3.58x, bitcode read 1.92x, and print 17.3x on `--attachments`.
+The C++ side used `tests/cpp-core-bench.c` with LLVM 19.1.7. Peak RSS is
+3.5-4.7x lower at process level.
+
 A scaling check with the `release` profile confirms that the lead holds
 beyond the 1.31 MB corpus. On the same machine and LLVM 19.1.7 oracle,
 `taskset -c 0 python3 tests/bench.py --rust-bin=<release-bin> --functions N`

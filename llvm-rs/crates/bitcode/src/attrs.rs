@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use llvm_rust_ir::names::{quote_bytes, unescape_bytes};
+use llvm_rust_ir::ty::{write_i128, write_type, write_u64};
 use llvm_rust_ir::{Attribute, Module, TypeId, TypeTable};
 use llvm_rust_support::{Error, FastHashMap, Result};
 
@@ -212,7 +213,11 @@ fn type_attribute_code(text: &str) -> Option<u64> {
         ("byref", 69),
         ("elementtype", 77),
     ] {
-        if text == name || text.starts_with(&format!("{name}(")) {
+        if text == name
+            || text
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.starts_with('('))
+        {
             return Some(code);
         }
     }
@@ -1285,7 +1290,15 @@ pub(crate) fn decode_attribute_group(
                         "the range should not represent the full or empty set!",
                     ));
                 }
-                attrs.push(Attribute(format!("range(i{bitwidth} {lower}, {upper})")));
+                let mut text = String::with_capacity(32);
+                text.push_str("range(i");
+                write_u64(&mut text, u64::from(bitwidth));
+                text.push(' ');
+                write_i128(&mut text, lower);
+                text.push_str(", ");
+                write_i128(&mut text, upper);
+                text.push(')');
+                attrs.push(Attribute(text));
             }
             8 => {
                 let code = *record
@@ -1334,12 +1347,20 @@ pub(crate) fn decode_attribute_group(
                     cursor += 2;
                 }
                 validate_ordered_ranges(&ranges)?;
-                let ranges = ranges
-                    .iter()
-                    .map(|(lower, upper)| format!("({lower}, {upper})"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                attrs.push(Attribute(format!("initializes({ranges})")));
+                let mut text = String::with_capacity(ranges.len() * 12 + 16);
+                text.push_str("initializes(");
+                for (index, (lower, upper)) in ranges.iter().enumerate() {
+                    if index != 0 {
+                        text.push_str(", ");
+                    }
+                    text.push('(');
+                    write_i128(&mut text, i128::from(*lower));
+                    text.push_str(", ");
+                    write_i128(&mut text, i128::from(*upper));
+                    text.push(')');
+                }
+                text.push(')');
+                attrs.push(Attribute(text));
             }
             5 | 6 => {
                 let has_type = record.operands[cursor] == 6;
@@ -1358,7 +1379,12 @@ pub(crate) fn decode_attribute_group(
                     let ty = *type_ids.get(id as usize).ok_or_else(|| {
                         Error::bitcode("type attribute references an unknown type")
                     })?;
-                    attrs.push(Attribute(format!("{name}({})", types.display(ty))));
+                    let mut text = String::with_capacity(name.len() + 16);
+                    text.push_str(name);
+                    text.push('(');
+                    write_type(&mut text, types, ty);
+                    text.push(')');
+                    attrs.push(Attribute(text));
                 } else {
                     attrs.push(Attribute(name.to_string()));
                 }
@@ -1471,43 +1497,69 @@ fn fpclass_names(mask: u64) -> String {
 }
 
 fn decode_int_attribute(code: u64, value: u64) -> Result<Attribute> {
-    Ok(Attribute(match code {
-        1 => format!("align {value}"),
-        25 => format!("alignstack({value})"),
+    let mut text = String::with_capacity(32);
+    match code {
+        1 => {
+            text.push_str("align ");
+            write_u64(&mut text, value);
+        }
+        25 => {
+            text.push_str("alignstack(");
+            write_u64(&mut text, value);
+            text.push(')');
+        }
         51 => {
             let count = value & 0xffff_ffff;
-            if count == u64::from(u32::MAX) {
-                format!("allocsize({})", value >> 32)
-            } else {
-                format!("allocsize({},{})", value >> 32, count)
+            text.push_str("allocsize(");
+            write_u64(&mut text, value >> 32);
+            if count != u64::from(u32::MAX) {
+                text.push(',');
+                write_u64(&mut text, count);
             }
+            text.push(')');
         }
-        74 => format!("vscale_range({},{})", value >> 32, value & 0xffff_ffff),
-        33 => {
-            if value == 1 {
-                "uwtable(sync)".to_string()
-            } else {
-                "uwtable".to_string()
-            }
+        74 => {
+            text.push_str("vscale_range(");
+            write_u64(&mut text, value >> 32);
+            text.push(',');
+            write_u64(&mut text, value & 0xffff_ffff);
+            text.push(')');
         }
-        87 => format!("nofpclass({})", fpclass_names(value)),
+        33 => text.push_str(if value == 1 {
+            "uwtable(sync)"
+        } else {
+            "uwtable"
+        }),
+        87 => {
+            text.push_str("nofpclass(");
+            text.push_str(&fpclass_names(value));
+            text.push(')');
+        }
         82 => {
-            let text = llvm_rust_ir::allockind_text(value);
+            text = llvm_rust_ir::allockind_text(value);
             if value & !0x3f != 0 || llvm_rust_ir::parse_allockind(&text).is_none() {
                 return Err(Error::bitcode(format!(
                     "unsupported allockind value {value}"
                 )));
             }
-            text
         }
-        41 => format!("dereferenceable({value})"),
-        42 => format!("dereferenceable_or_null({value})"),
+        41 => {
+            text.push_str("dereferenceable(");
+            write_u64(&mut text, value);
+            text.push(')');
+        }
+        42 => {
+            text.push_str("dereferenceable_or_null(");
+            write_u64(&mut text, value);
+            text.push(')');
+        }
         _ => {
             return Err(Error::bitcode(format!(
                 "unsupported integer attribute code {code}"
             )));
         }
-    }))
+    }
+    Ok(Attribute(text))
 }
 
 /// The index used for function-level attributes in a PARAMATTR list.

@@ -824,6 +824,23 @@ impl Module {
         ids: &[MetadataId],
         canonical: &mut FastHashMap<MetadataId, MetadataId>,
     ) {
+        let has_node_children = ids.iter().any(|&id| {
+            let target = resolved_metadata_id(canonical, id);
+            let Metadata::Node { operands, .. } = self.metadata(target) else {
+                return false;
+            };
+            operands.iter().any(|operand| match operand {
+                MetadataOperand::Node(_) => true,
+                MetadataOperand::Inline(child) => matches!(
+                    self.metadata(resolved_metadata_id(canonical, *child)),
+                    Metadata::Node { .. }
+                ),
+                MetadataOperand::Null => false,
+            })
+        });
+        if !has_node_children {
+            return;
+        }
         let mut rank = FastHashMap::default();
         for (index, &id) in ids.iter().enumerate() {
             rank.entry(id).or_insert(index);

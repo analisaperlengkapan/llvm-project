@@ -659,7 +659,33 @@ pub fn write_type(out: &mut String, table: &TypeTable, id: TypeId) {
     }
 }
 
-pub(crate) fn write_u64(out: &mut String, mut value: u64) {
+pub fn write_i128(out: &mut String, value: i128) {
+    if let Ok(value) = i64::try_from(value) {
+        if value < 0 {
+            out.push('-');
+        }
+        write_u64(out, value.unsigned_abs());
+        return;
+    }
+    let mut magnitude = value.unsigned_abs();
+    let mut buffer = [0u8; 40];
+    let mut cursor = buffer.len();
+    loop {
+        cursor -= 1;
+        buffer[cursor] = b'0' + (magnitude % 10) as u8;
+        magnitude /= 10;
+        if magnitude == 0 {
+            break;
+        }
+    }
+    if value < 0 {
+        cursor -= 1;
+        buffer[cursor] = b'-';
+    }
+    out.push_str(core::str::from_utf8(&buffer[cursor..]).expect("decimal digits"));
+}
+
+pub fn write_u64(out: &mut String, mut value: u64) {
     let mut buffer = [0u8; 20];
     let mut cursor = buffer.len();
     loop {

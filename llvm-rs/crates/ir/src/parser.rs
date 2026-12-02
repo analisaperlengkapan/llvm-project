@@ -6,8 +6,6 @@
 //! metadata attachments are later milestones.
 
 use std::borrow::Cow;
-use std::collections::VecDeque;
-use std::fmt::Write as _;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -27,7 +25,7 @@ use crate::module::{
     ThreadLocal,
 };
 use crate::names::{decode_name_bytes, quote_bytes, unescape_lexed_name};
-use crate::ty::{FloatKind, INVALID_TYPE, Type, TypeId};
+use crate::ty::{FloatKind, INVALID_TYPE, Type, TypeId, write_i128, write_type, write_u64};
 use crate::value::{Operand, OperandKind};
 
 /// Parser error. Kept as an alias so callers can use the shared error type.
@@ -1288,9 +1286,75 @@ struct PendingLocalCalleeAddrspace {
     span: Span,
 }
 
+/// Two-token lookahead without a heap allocation.
+///
+/// The parser only ever needs the current token and one token after it, so a
+/// fixed window avoids the per-token `VecDeque` bookkeeping on the hot path.
+struct TokenWindow<'a> {
+    slots: [Option<Token<'a>>; 2],
+    head: usize,
+    len: usize,
+}
+
+impl<'a> TokenWindow<'a> {
+    fn new() -> Self {
+        Self {
+            slots: [None, None],
+            head: 0,
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.slots[0] = None;
+        self.slots[1] = None;
+        self.head = 0;
+        self.len = 0;
+    }
+
+    #[inline]
+    fn push(&mut self, token: Token<'a>) {
+        debug_assert!(self.len < 2);
+        let index = (self.head + self.len) & 1;
+        self.slots[index] = Some(token);
+        self.len += 1;
+    }
+
+    #[inline]
+    fn front(&self) -> &Token<'a> {
+        self.slots[self.head]
+            .as_ref()
+            .expect("parser always keeps a token")
+    }
+
+    #[inline]
+    fn get(&self, offset: usize) -> &Token<'a> {
+        let offset = offset.min(self.len.saturating_sub(1));
+        self.slots[(self.head + offset) & 1]
+            .as_ref()
+            .expect("parser always keeps a token")
+    }
+
+    #[inline]
+    fn pop_front(&mut self) -> Token<'a> {
+        let token = self.slots[self.head]
+            .take()
+            .expect("parser always keeps a token");
+        self.head = (self.head + 1) & 1;
+        self.len -= 1;
+        token
+    }
+}
+
 struct Parser<'a> {
     lexer: Lexer<'a>,
-    tokens: VecDeque<Token<'a>>,
+    tokens: TokenWindow<'a>,
     lex_error: Option<Error>,
     finished: bool,
     module: Module,
@@ -1324,7 +1388,7 @@ impl<'a> Parser<'a> {
     fn new(lexer: Lexer<'a>) -> Self {
         Self {
             lexer,
-            tokens: VecDeque::with_capacity(8),
+            tokens: TokenWindow::new(),
             lex_error: None,
             finished: false,
             module: Module::new(),
@@ -1353,17 +1417,18 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[inline]
     fn ensure(&mut self, lookahead: usize) {
         while self.tokens.len() < lookahead && !self.finished {
             match self.lexer.next_token() {
-                Ok(Some(token)) => self.tokens.push_back(token),
+                Ok(Some(token)) => self.tokens.push(token),
                 Ok(None) => {
-                    self.tokens.push_back(self.lexer.eof_token());
+                    self.tokens.push(self.lexer.eof_token());
                     self.finished = true;
                 }
                 Err(error) => {
                     self.lex_error = Some(error);
-                    self.tokens.push_back(self.lexer.eof_token());
+                    self.tokens.push(self.lexer.eof_token());
                     self.finished = true;
                 }
             }
@@ -2568,6 +2633,14 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_param_attrs(&mut self) -> Result<Vec<Attribute>> {
+        let starts_attribute = match self.peek_kind() {
+            TokenKind::Ident(text) => is_value_attr_keyword(text),
+            TokenKind::AttrGroup(_) | TokenKind::Str(_) => true,
+            _ => false,
+        };
+        if !starts_attribute {
+            return Ok(Vec::new());
+        }
         let mut attrs = Vec::with_capacity(4);
         loop {
             match self.peek_kind() {
@@ -2767,18 +2840,27 @@ impl<'a> Parser<'a> {
         self.advance();
         if matches!(name.as_ref(), "allocsize" | "vscale_range") && self.at_punct('(') {
             let (first, second) = self.parse_attribute_pair(name.as_ref())?;
+            let mut text = String::with_capacity(24);
             if name == "allocsize" {
                 let second = second.filter(|value| *value != u32::MAX);
                 if second == Some(first) {
                     return Err(self.error("'allocsize' indices can't refer to the same parameter"));
                 }
-                return Ok(Attribute(match second {
-                    Some(second) => format!("allocsize({first},{second})"),
-                    None => format!("allocsize({first})"),
-                }));
+                text.push_str("allocsize(");
+                write_u64(&mut text, u64::from(first));
+                if let Some(second) = second {
+                    text.push(',');
+                    write_u64(&mut text, u64::from(second));
+                }
+            } else {
+                let second = second.unwrap_or(first);
+                text.push_str("vscale_range(");
+                write_u64(&mut text, u64::from(first));
+                text.push(',');
+                write_u64(&mut text, u64::from(second));
             }
-            let second = second.unwrap_or(first);
-            return Ok(Attribute(format!("vscale_range({first},{second})")));
+            text.push(')');
+            return Ok(Attribute(text));
         }
         if name.as_ref() == "range" {
             self.expect_punct('(')?;
@@ -2826,7 +2908,13 @@ impl<'a> Parser<'a> {
                 ));
             }
             let mut text = String::with_capacity(32);
-            write!(text, "range(i{bitwidth} {lower}, {upper})").unwrap();
+            text.push_str("range(i");
+            write_u64(&mut text, u64::from(bitwidth));
+            text.push(' ');
+            write_i128(&mut text, lower);
+            text.push_str(", ");
+            write_i128(&mut text, upper);
+            text.push(')');
             return Ok(Attribute(text));
         }
         if name.as_ref() == "initializes" {
@@ -2858,7 +2946,11 @@ impl<'a> Parser<'a> {
                 if !first {
                     text.push_str(", ");
                 }
-                write!(text, "({lower}, {upper})").unwrap();
+                text.push('(');
+                write_i128(&mut text, i128::from(lower));
+                text.push_str(", ");
+                write_i128(&mut text, i128::from(upper));
+                text.push(')');
                 first = false;
                 self.skip_eol();
                 if !self.eat_punct(',') {
@@ -2900,7 +2992,10 @@ impl<'a> Parser<'a> {
             let ty = self.parse_type()?;
             self.expect_punct(')')?;
             let mut text = String::with_capacity(name.len() + 16);
-            write!(text, "{name}({})", self.module.types.display(ty)).unwrap();
+            text.push_str(&name);
+            text.push('(');
+            write_type(&mut text, &self.module.types, ty);
+            text.push(')');
             return Ok(Attribute(text));
         }
         if self.at_punct('(') {
@@ -2914,16 +3009,21 @@ impl<'a> Parser<'a> {
             let value = self.expect_int()?;
             let mut text = String::with_capacity(name.len() + 24);
             if name.as_ref() == "align" {
-                write!(text, "align {value}").unwrap();
+                text.push_str("align ");
+                write_u64(&mut text, value as u64);
             } else {
-                write!(text, "{name}({value})").unwrap();
+                text.push_str(&name);
+                text.push('(');
+                write_u64(&mut text, value as u64);
+                text.push(')');
             }
             return Ok(Attribute(text));
         }
         if name.as_ref() == "align" {
             let value = self.expect_int()?;
             let mut text = String::with_capacity(24);
-            write!(text, "align {value}").unwrap();
+            text.push_str("align ");
+            write_u64(&mut text, value as u64);
             return Ok(Attribute(text));
         }
         Ok(Attribute(name.into_owned()))
@@ -6088,7 +6188,7 @@ impl<'a> Parser<'a> {
 
     #[inline]
     fn peek(&self) -> &Token<'a> {
-        self.tokens.front().expect("parser always keeps a token")
+        self.tokens.front()
     }
 
     #[inline]
@@ -6096,17 +6196,9 @@ impl<'a> Parser<'a> {
         &self.peek().kind
     }
 
+    #[inline]
     fn peek_kind_at(&self, offset: usize) -> &TokenKind<'a> {
-        match self.tokens.get(offset) {
-            Some(token) => &token.kind,
-            None => {
-                &self
-                    .tokens
-                    .back()
-                    .expect("parser always keeps a token")
-                    .kind
-            }
-        }
+        &self.tokens.get(offset).kind
     }
 
     #[inline]
@@ -6117,12 +6209,10 @@ impl<'a> Parser<'a> {
         self.ensure(2);
     }
 
+    #[inline]
     fn take(&mut self) -> Token<'a> {
         if self.tokens.len() > 1 {
-            let token = self
-                .tokens
-                .pop_front()
-                .expect("parser always keeps a token");
+            let token = self.tokens.pop_front();
             self.ensure(2);
             token
         } else {
