@@ -19,6 +19,11 @@ pub type BlockId = Idx<Block>;
 /// Index into [`Function::locals`].
 pub type LocalId = u32;
 
+/// Marks a local symbol as an unnamed numbered slot rather than a quoted name.
+///
+/// LLVM distinguishes `%0` from `%"0"`; both intern as the text `0` otherwise.
+pub const LOCAL_SLOT_PREFIX: char = '\u{1}';
+
 /// A parameter or instruction result.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Local {

@@ -18,7 +18,7 @@ pub mod value;
 pub mod verify;
 
 pub use constant::{ConstExpr, ConstId, ConstKind, Constant, GepExpr, InlineAsmData};
-pub use function::{Block, BlockId, FuncId, Function, Local, LocalId};
+pub use function::{Block, BlockId, FuncId, Function, LOCAL_SLOT_PREFIX, Local, LocalId};
 pub use function::{calling_conv_name, parse_calling_conv};
 pub use inst::{
     AtomicOrdering, AtomicRmwOp, Attribute, BinOp, CallData, CastOp, CatchSwitchData, CmpXchgData,

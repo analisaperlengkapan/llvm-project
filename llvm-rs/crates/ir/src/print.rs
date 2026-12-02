@@ -1,12 +1,13 @@
 //! Deterministic textual LLVM IR printer.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use llvm_rust_support::{FastHashMap, FastHashSet};
 use std::sync::Arc;
 
 use crate::constant::{ConstExpr, ConstId, ConstKind, Constant, GepExpr, InlineAsmData};
-use crate::function::{BlockId, FuncId, Function, LocalId};
+use crate::function::{BlockId, FuncId, Function, LOCAL_SLOT_PREFIX, LocalId};
 use crate::inst::{
     Attribute, BinOp, CallData, CastOp, CmpXchgData, FastMath, InsertValueData, InstKind,
     Instruction, IntFlags, LandingPadClause, OperandBundle, SyncScope, TailKind,
@@ -172,13 +173,15 @@ fn print_module_into(
 
     let mut group_map = FastHashMap::default();
     let mut inline_groups: FastHashMap<FuncId, u32> = FastHashMap::default();
-    let mut group_texts: Vec<String> = Vec::with_capacity(module.attr_groups.len());
-    let mut group_positions: FastHashMap<String, u32> =
-        FastHashMap::with_capacity_and_hasher(module.attr_groups.len(), Default::default());
-    for (index, (raw, text)) in module.attr_groups.iter().enumerate() {
+    let groups = module.attr_groups();
+    let mut group_texts: Vec<String> = Vec::with_capacity(groups.len());
+    // Attribute text comes from untrusted IR. RandomState prevents an input
+    // from choosing colliding bodies for every group.
+    let mut group_positions: HashMap<String, u32> = HashMap::with_capacity(groups.len());
+    for (index, (raw, text)) in groups.iter().enumerate() {
         group_map.insert(*raw, index as u32);
         let text = group_body_text(text);
-        group_positions.insert(text.clone(), index as u32);
+        group_positions.entry(text.clone()).or_insert(index as u32);
         group_texts.push(text);
     }
     for id in module.ordered_functions() {
@@ -439,7 +442,7 @@ fn function_attr_text(
 ) -> Option<String> {
     if let Some(group) = function.attr_group() {
         let index = *group_map.get(&group)? as usize;
-        return Some(module.attr_groups[index].1.clone());
+        return Some(module.attr_groups()[index].1.clone());
     }
     let text = inline_group_text(function);
     let has_group = function
@@ -453,7 +456,7 @@ fn function_attr_text(
     for attr in function.attrs.iter() {
         if let Some(group) = parse_group_ref(&attr.0) {
             let index = *group_map.get(&group)? as usize;
-            parts.push(module.attr_groups[index].1.clone());
+            parts.push(module.attr_groups()[index].1.clone());
         } else if is_group_attribute(&attr.0) {
             parts.push(attr.0.trim().to_string());
         }
@@ -897,7 +900,7 @@ fn print_function(
         }
         if let Some(name) = function.local_name(index as u32) {
             out.push_str(" %");
-            let _ = write_name(out, module.name(name));
+            write_local_name(out, module, Some(name));
         }
     }
     if varargs {
@@ -1016,12 +1019,8 @@ fn print_function(
             out.push_str("  ");
             let inst = &function.insts[inst_id];
             if let Some(result) = function.inst_result(inst_id) {
-                let name = function
-                    .local_name(result)
-                    .map(|name| module.name(name))
-                    .unwrap_or("0");
                 out.push('%');
-                let _ = write_name(out, name);
+                write_local_name(out, module, function.local_name(result));
                 out.push_str(" = ");
             }
             write_instruction(
@@ -1040,11 +1039,28 @@ fn print_function(
     out.push_str("}\n");
 }
 
+fn write_local_name(out: &mut String, module: &Module, name: Option<llvm_rust_support::Symbol>) {
+    let Some(name) = name else {
+        out.push('0');
+        return;
+    };
+    let text = module.name(name);
+    if let Some(slot) = text.strip_prefix(LOCAL_SLOT_PREFIX) {
+        let _ = write_name(out, slot);
+    } else if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) {
+        out.push('"');
+        out.push_str(text);
+        out.push('"');
+    } else {
+        let _ = write_name(out, text);
+    }
+}
+
 fn block_slot_numbers(module: &Module, function: &Function) -> Vec<Option<usize>> {
     let mut slots = vec![None; function.blocks.len()];
     let mut next = 0;
     let unnamed = |name: Option<llvm_rust_support::Symbol>| {
-        name.is_none_or(|name| module.name(name).bytes().all(|byte| byte.is_ascii_digit()))
+        name.is_none_or(|name| module.name(name).starts_with(LOCAL_SLOT_PREFIX))
     };
     for index in 0..function.param_count() {
         if unnamed(function.local_name(index as u32)) {
@@ -1941,12 +1957,8 @@ fn write_callee(
             write_global_name(out, module, id);
         }
         OperandKind::Local(id) => {
-            let name = function
-                .local_name(id)
-                .map(|name| module.name(name))
-                .unwrap_or("0");
             out.push('%');
-            let _ = write_name(out, name);
+            write_local_name(out, module, function.local_name(id));
         }
         OperandKind::Const(id) => write_constant(module, id, out),
         OperandKind::Metadata(id) => write_metadata_operand(module, id, metadata_ids, out),
@@ -2037,12 +2049,8 @@ fn write_value(
 ) {
     match operand.kind() {
         OperandKind::Local(id) => {
-            let name = function
-                .local_name(id)
-                .map(|name| module.name(name))
-                .unwrap_or("0");
             out.push('%');
-            let _ = write_name(out, name);
+            write_local_name(out, module, function.local_name(id));
         }
         OperandKind::Const(id) => write_constant(module, id, out),
         OperandKind::Global(id) => {

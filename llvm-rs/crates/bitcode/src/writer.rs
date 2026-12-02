@@ -2602,7 +2602,7 @@ fn unnamed_addr_code(unnamed: bool, local: bool) -> u64 {
 }
 
 fn is_unnamed_slot(name: &str) -> bool {
-    !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit())
+    name.starts_with(llvm_rust_ir::LOCAL_SLOT_PREFIX)
 }
 
 fn parse_type_attribute(text: &str) -> Option<(&str, Option<&str>)> {

@@ -52,6 +52,12 @@ fn replacement_permissions(metadata: &fs::Metadata) -> fs::Permissions {
     metadata.permissions()
 }
 
+fn ensure_existing_writable(path: &Path) -> Result<()> {
+    let file = OpenOptions::new().write(true).open(path)?;
+    drop(file);
+    Ok(())
+}
+
 fn write_through_existing(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = OpenOptions::new()
         .write(true)
@@ -123,6 +129,11 @@ fn write_output(
     if preserve_inode {
         let bytes = encode_output(module, options)?;
         return write_through_existing(path, &bytes);
+    }
+    if metadata.as_ref().is_some_and(fs::Metadata::is_file) {
+        // Renaming over a read-only file succeeds when the directory is
+        // writable, so check the destination itself before staging.
+        ensure_existing_writable(path)?;
     }
 
     match create_temporary_sibling(path) {
@@ -386,6 +397,31 @@ mod tests {
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o640);
         fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_output_is_not_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = temp_path("read-only-file");
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("out.bc");
+        fs::write(&path, b"old bitcode").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        if OpenOptions::new().write(true).open(&path).is_ok() {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+            fs::remove_dir_all(directory).unwrap();
+            return;
+        }
+
+        let result = write_output(&path, &mut valid_module(), WriteOptions::default(), false);
+
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"old bitcode");
+        assert_no_staging_files(&directory);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[cfg(unix)]

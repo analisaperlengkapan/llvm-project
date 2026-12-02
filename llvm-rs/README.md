@@ -805,11 +805,18 @@ At 10,000 unique inline groups the old `llvm-dis-rust` took 183.9 ms against
 corpus.
 
 The reader now keeps a text-to-id map while it builds the module. `Module`
-keeps an id-to-index map that `push_attr_group` maintains and
-`rebuild_attr_group_index` refreshes after in-place edits. The printer uses
-id-to-index and text-to-index maps, and the writer and verifier call
-`Module::attr_group_text` instead of scanning. The group text and numbering
-are unchanged; 10,000-group outputs are byte-identical to the previous binary.
+keeps a private id-to-index map that `push_attr_group` maintains and
+`update_attr_groups` refreshes after in-place edits, so callers cannot leave
+the index stale. The printer uses id-to-index and text-to-index maps, and the
+writer and verifier call `Module::attr_group_text` instead of scanning. The
+group text and numbering are unchanged; 10,000-group outputs are byte-identical
+to the previous binary.
+
+Group ids and bodies come from untrusted textual IR or bitcode, so those maps
+use the standard library's randomized hasher. The hot compiler-internal maps
+keep the fixed-seed `FastHash` types; the untrusted attribute maps must not let
+an input pick colliding keys. Duplicate `attributes #N` definitions keep the
+first position and the last body, matching LLVM.
 
 Measurements use the release tools, `taskset -c 0`, eleven timed runs after
 three warmups, and the installed LLVM 19.1.7 `llvm-as`/`llvm-dis`. Inline
@@ -850,19 +857,22 @@ functions, and 3.2x/3.7x at 10,000 functions, with peak RSS at 15.4/32.9 MiB
 against 62.1/138.7 MiB for C++. `tests/bench.py --attr-groups` and
 `tests/bench.py --attr-refs` generate the two shapes, and
 `tests/corpus/unique_attr_groups.ll` covers inline groups in the differential
-suite. That suite now reports 69 pass, 0 fail; `cargo test --workspace`
-reports 320 passing tests.
+suite, and `tests/corpus/duplicate_attr_groups.ll` covers repeated ids. That
+suite now reports 72 pass, 0 fail; `cargo test --workspace` reports 323
+passing tests.
 
 ### Numbered local slots
 
 LLVM treats `%0` as a numbered slot and `%"0"` as a quoted name; they are
 distinct values. The lexer marks numbered tokens, and the parser keeps a
 slot-indexed table separate from the quoted-name map, so both spellings
-resolve distinctly. `tests/corpus/numeric_slots.ll` covers numbered
-parameters, a phi, and a forward reference; it is part of the 69-input
-differential suite. `tests/corpus/quoted_numeric_params.ll` checks that quoted
-names such as `%"+0"` and `%"+00"` stay distinct through bitcode and the
-printer; quoted spellings are never treated as numbered slots.
+resolve distinctly. Numbered symbols carry a private `LOCAL_SLOT_PREFIX`
+marker internally, which keeps `%0` and `%"0"` apart in the printer and the
+bitcode value symbol table. `tests/corpus/numeric_slots.ll` covers numbered
+parameters, a phi, and a forward reference. `tests/corpus/quoted_numeric_slots.ll`
+covers both spellings in one function, and `tests/corpus/quoted_numeric_params.ll`
+checks quoted names such as `%"+0"` and `%"+00"`. All three are part of the
+72-input differential suite.
 
 The slot table is primarily a namespace-correctness fix. Against a build that
 sent both spellings through one string map, `dist` assembly measured 12.95 ms

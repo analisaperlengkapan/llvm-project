@@ -1,6 +1,7 @@
 //! The IR module: types, globals, functions, and constants.
 
 use llvm_rust_support::FastHashSet;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use llvm_rust_support::{Arena, Error, FastHashMap, Idx, Interner, Result, Symbol};
@@ -281,8 +282,10 @@ pub struct Module {
     small_int32: Vec<Option<ConstId>>,
     pub named_types: Vec<TypeId>,
     type_aliases: FastHashMap<Symbol, TypeId>,
-    pub attr_groups: Vec<(u32, String)>,
-    attr_group_index: FastHashMap<u32, usize>,
+    attr_groups: Vec<(u32, String)>,
+    /// Group ids come from untrusted textual IR. RandomState prevents an input
+    /// from choosing colliding ids for every group.
+    attr_group_index: HashMap<u32, usize>,
     global_names: FastHashMap<Symbol, GlobalId>,
     function_names: FastHashMap<Symbol, FuncId>,
     comdat_names: FastHashMap<Symbol, u32>,
@@ -326,16 +329,35 @@ impl Module {
         self.type_aliases.get(&name).copied()
     }
 
-    /// Appends an attribute group and indexes its first definition.
+    /// Returns the attribute groups in definition order.
+    pub fn attr_groups(&self) -> &[(u32, String)] {
+        &self.attr_groups
+    }
+
+    /// Adds an attribute group, keeping the first position and the last body.
+    ///
+    /// LLVM accepts duplicate `attributes #N` definitions; the last one wins
+    /// but the group keeps its original position.
     pub fn push_attr_group(&mut self, id: u32, text: String) {
-        self.attr_group_index
-            .entry(id)
-            .or_insert(self.attr_groups.len());
+        if let Some(index) = self.attr_group_index.get(&id).copied() {
+            self.attr_groups[index].1 = text;
+            return;
+        }
+        self.attr_group_index.insert(id, self.attr_groups.len());
         self.attr_groups.push((id, text));
     }
 
-    /// Rebuilds the attribute-group index after in-place edits.
-    pub fn rebuild_attr_group_index(&mut self) {
+    /// Edits the attribute groups and refreshes their id index.
+    pub fn update_attr_groups<R>(
+        &mut self,
+        update: impl FnOnce(&mut Vec<(u32, String)>) -> R,
+    ) -> R {
+        let result = update(&mut self.attr_groups);
+        self.rebuild_attr_group_index();
+        result
+    }
+
+    fn rebuild_attr_group_index(&mut self) {
         self.attr_group_index.clear();
         for (index, (id, _)) in self.attr_groups.iter().enumerate() {
             self.attr_group_index.entry(*id).or_insert(index);
@@ -698,15 +720,14 @@ impl Module {
                             *child = resolved_metadata_id(canonical, *child);
                         }
                         let distinct = distinct
-                            || (operands.len() == 1
-                                && operands.iter().any(|operand| {
-                                    matches!(
-                                        operand,
-                                        MetadataOperand::Inline(child)
-                                            | MetadataOperand::Node(child)
-                                            if *child == id
-                                    )
-                                }));
+                            || operands.iter().any(|operand| {
+                                matches!(
+                                    operand,
+                                    MetadataOperand::Inline(child)
+                                        | MetadataOperand::Node(child)
+                                        if *child == id
+                                )
+                            });
                         let target = if distinct {
                             id
                         } else {
@@ -1724,17 +1745,27 @@ mod tests {
     }
 
     #[test]
-    fn indexes_attribute_groups_by_first_definition() {
+    fn indexes_attribute_groups_by_first_position_and_last_body() {
         let mut module = Module::new();
         module.push_attr_group(3, "align=16".to_string());
         module.push_attr_group(1, "nounwind".to_string());
         module.push_attr_group(3, "align=32".to_string());
-        assert_eq!(module.attr_group_text(3), Some("align=16"));
+        assert_eq!(module.attr_group_text(3), Some("align=32"));
         assert_eq!(module.attr_group_text(1), Some("nounwind"));
         assert_eq!(module.attr_group_text(2), None);
-        module.attr_groups.remove(0);
-        module.rebuild_attr_group_index();
+        assert_eq!(
+            module
+                .attr_groups()
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            vec![3, 1]
+        );
+        module.update_attr_groups(|groups| {
+            groups.retain(|(id, _)| *id != 1);
+        });
         assert_eq!(module.attr_group_text(3), Some("align=32"));
+        assert_eq!(module.attr_group_text(1), None);
     }
 
     #[test]

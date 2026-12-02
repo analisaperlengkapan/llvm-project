@@ -1175,7 +1175,7 @@ fn unique_function_attribute_groups_roundtrip() {
     let before = print_module(&module);
     let bytes = write_bitcode(&mut module).expect("write bitcode");
     let read = read_bitcode(&bytes).expect("read bitcode");
-    assert_eq!(read.attr_groups.len(), 8);
+    assert_eq!(read.attr_groups().len(), 8);
     assert_eq!(before, print_module(&read));
 }
 

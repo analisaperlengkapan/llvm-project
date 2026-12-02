@@ -191,21 +191,20 @@ fn take_align(text: &mut String) -> Option<u64> {
 fn normalize_function_aligns(module: &mut crate::module::Module) {
     let mut group_aligns = Vec::new();
     let mut empty_groups = Vec::new();
-    for (id, text) in module.attr_groups.iter_mut() {
-        if let Some(align) = take_align(text) {
-            group_aligns.push((*id, align));
+    module.update_attr_groups(|groups| {
+        for (id, text) in groups.iter_mut() {
+            if let Some(align) = take_align(text) {
+                group_aligns.push((*id, align));
+            }
+            *text = text.trim().to_string();
+            if text.is_empty() {
+                empty_groups.push(*id);
+            }
         }
-        *text = text.trim().to_string();
-        if text.is_empty() {
-            empty_groups.push(*id);
+        if !empty_groups.is_empty() {
+            groups.retain(|(id, _)| !empty_groups.contains(id));
         }
-    }
-    if !empty_groups.is_empty() {
-        module
-            .attr_groups
-            .retain(|(id, _)| !empty_groups.contains(id));
-        module.rebuild_attr_group_index();
-    }
+    });
     for function in module.functions.values_mut() {
         let attr_group = function.attr_group();
         let mut align = None;
@@ -2586,10 +2585,21 @@ impl<'a> Parser<'a> {
         self.local_names.insert(name, local)
     }
 
-    fn slot_symbol(&mut self, slot: u32, name: &str) -> Symbol {
+    fn local_reference_symbol(&mut self, name: &str, numeric: bool) -> Symbol {
+        if numeric && let Ok(value) = name.parse::<u32>() {
+            self.next_value = self.next_value.max(value.saturating_add(1));
+            self.slot_symbol(value)
+        } else {
+            self.module.intern(name)
+        }
+    }
+
+    fn slot_symbol(&mut self, slot: u32) -> Symbol {
         let index = slot as usize;
         if index >= SLOT_LOCAL_LIMIT {
-            return self.module.intern(name);
+            return self
+                .module
+                .intern(&format!("{}{slot}", crate::function::LOCAL_SLOT_PREFIX));
         }
         if self.slot_symbols.len() <= index {
             self.slot_symbols.resize(index + 1, None);
@@ -2597,7 +2607,9 @@ impl<'a> Parser<'a> {
         if let Some(symbol) = self.slot_symbols[index] {
             return symbol;
         }
-        let symbol = self.module.intern(name);
+        let symbol = self
+            .module
+            .intern(&format!("{}{slot}", crate::function::LOCAL_SLOT_PREFIX));
         self.slot_symbols[index] = Some(symbol);
         symbol
     }
@@ -2610,7 +2622,7 @@ impl<'a> Parser<'a> {
             Some((name, numeric)) => {
                 if numeric && let Ok(value) = name.parse::<u32>() {
                     self.next_value = self.next_value.max(value.saturating_add(1));
-                    let symbol = self.slot_symbol(value, &name);
+                    let symbol = self.slot_symbol(value);
                     return Ok((symbol, name, numeric));
                 }
                 let symbol = self.module.intern(&name);
@@ -2620,7 +2632,7 @@ impl<'a> Parser<'a> {
                 let value = self.next_value;
                 self.next_value += 1;
                 let name = Cow::Owned(value.to_string());
-                let symbol = self.slot_symbol(value, &name);
+                let symbol = self.slot_symbol(value);
                 Ok((symbol, name, true))
             }
         }
@@ -3536,7 +3548,7 @@ impl<'a> Parser<'a> {
             let local = match self.local_lookup(&name, numeric) {
                 Some(local) => local,
                 None => {
-                    let symbol = self.module.intern(&name);
+                    let symbol = self.local_reference_symbol(&name, numeric);
                     let local = function.forward_local(symbol, ty);
                     self.local_bind(name, numeric, local);
                     self.saw_forward_local = true;
@@ -3561,7 +3573,7 @@ impl<'a> Parser<'a> {
             let local = match self.local_lookup(&name, numeric) {
                 Some(local) => local,
                 None => {
-                    let symbol = self.module.intern(&name);
+                    let symbol = self.local_reference_symbol(&name, numeric);
                     let local = function.forward_local(symbol, ty);
                     self.local_bind(name, numeric, local);
                     self.saw_forward_local = true;
@@ -3808,7 +3820,7 @@ impl<'a> Parser<'a> {
                 let local = match self.local_lookup(&name, numeric) {
                     Some(local) => local,
                     None => {
-                        let symbol = self.module.intern(&name);
+                        let symbol = self.local_reference_symbol(&name, numeric);
                         let local = function.forward_local(symbol, INVALID_TYPE);
                         self.local_bind(name, numeric, local);
                         self.saw_forward_local = true;
@@ -6519,6 +6531,35 @@ entry:
             other => panic!("unexpected reparsed terminator: {other:?}"),
         }
     }
+    #[test]
+    fn keeps_quoted_digit_names_distinct_from_numbered_slots() {
+        let source = r#"
+define i32 @f(i32 %0, i32 %"0") {
+entry:
+  ret i32 %"0"
+}
+"#;
+        let module = parse_module(source).expect("parse quoted digit parameter");
+        let id = module.ordered_functions()[0];
+        let function = &module.functions[id];
+        let slot = function.local_name(0).expect("numbered parameter");
+        let quoted = function.local_name(1).expect("quoted parameter");
+        assert_ne!(slot, quoted);
+        assert_eq!(module.name(slot), "\u{1}0");
+        assert_eq!(module.name(quoted), "0");
+
+        let printed = print_module(&module);
+        assert!(printed.contains("i32 %0, i32 %\"0\""), "{printed}");
+        assert!(printed.contains("ret i32 %\"0\""), "{printed}");
+        let reparsed = parse_module(&printed).expect("reparse printed module");
+        let id = reparsed.ordered_functions()[0];
+        let function = &reparsed.functions[id];
+        assert_ne!(
+            function.local_name(0).expect("numbered parameter"),
+            function.local_name(1).expect("quoted parameter")
+        );
+    }
+
     #[test]
     fn release_callback_reports_consumed_source() {
         let source = "define i32 @f() {\nentry:\n  ret i32 0\n}\n";
