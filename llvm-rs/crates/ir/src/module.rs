@@ -1013,16 +1013,32 @@ impl Module {
         child: MetadataId,
         time: usize,
         redirects: &FastHashMap<MetadataId, (MetadataId, usize)>,
+        historical_groups: &FastHashMap<MetadataId, Rc<[MetadataId]>>,
+        order: &FastHashMap<MetadataId, usize>,
     ) -> MetadataId {
         let mut current = child;
-        for _ in 0..=redirects.len() {
-            let Some(&(next, valid_order)) = redirects.get(&current) else {
-                break;
-            };
-            if valid_order >= time || next == current {
-                break;
+        for _ in 0..=redirects.len() + 2 {
+            if let Some(&(next, valid_order)) = redirects.get(&current)
+                && valid_order < time
+                && next != current
+            {
+                current = next;
+                continue;
             }
-            current = next;
+            if order
+                .get(&current)
+                .is_some_and(|&current_order| current_order < time)
+                && let Some(members) = historical_groups.get(&current)
+                && let Some(&representative) = members.first()
+                && order
+                    .get(&representative)
+                    .is_some_and(|&representative_order| representative_order < time)
+                && representative != current
+            {
+                current = representative;
+                continue;
+            }
+            break;
         }
         current
     }
@@ -1031,15 +1047,29 @@ impl Module {
         raw: &[MetadataOperand],
         time: usize,
         redirects: &FastHashMap<MetadataId, (MetadataId, usize)>,
+        historical_groups: &FastHashMap<MetadataId, Rc<[MetadataId]>>,
+        order: &FastHashMap<MetadataId, usize>,
     ) -> Vec<MetadataOperand> {
         raw.iter()
             .map(|operand| match operand {
                 MetadataOperand::Null => MetadataOperand::Null,
-                MetadataOperand::Inline(child) => MetadataOperand::Inline(
-                    Self::metadata_operand_at_order(*child, time, redirects),
-                ),
+                MetadataOperand::Inline(child) => {
+                    MetadataOperand::Inline(Self::metadata_operand_at_order(
+                        *child,
+                        time,
+                        redirects,
+                        historical_groups,
+                        order,
+                    ))
+                }
                 MetadataOperand::Node(child) => {
-                    MetadataOperand::Node(Self::metadata_operand_at_order(*child, time, redirects))
+                    MetadataOperand::Node(Self::metadata_operand_at_order(
+                        *child,
+                        time,
+                        redirects,
+                        historical_groups,
+                        order,
+                    ))
                 }
             })
             .collect()
@@ -1070,6 +1100,29 @@ impl Module {
                 _ => None,
             })
             .collect();
+        // Final canonicalization may pick a later twin as the arena
+        // representative. Historical projection instead uses the earliest
+        // defined member of each creation-key group, so an unvisited or
+        // later-defined twin cannot delay sharing between earlier twins.
+        let mut groups: FastHashMap<MetadataNodeKey, Vec<MetadataId>> = FastHashMap::default();
+        for (&id, raw) in &raw_operands {
+            groups
+                .entry(MetadataNodeKey::unresolved(raw, order, id, &self.metadata))
+                .or_default()
+                .push(id);
+        }
+        let mut historical_groups: FastHashMap<MetadataId, Rc<[MetadataId]>> =
+            FastHashMap::default();
+        for members in groups.values_mut() {
+            if members.len() < 2 {
+                continue;
+            }
+            members.sort_unstable_by_key(|id| order.get(id).copied().unwrap_or(id.index()));
+            let members: Rc<[MetadataId]> = members.clone().into();
+            for &id in members.iter() {
+                historical_groups.insert(id, members.clone());
+            }
+        }
         // Projecting an operand to an earlier definition order must not see a
         // merge that only became valid later. Parser redirects become valid at
         // the definition that caused them; interned tuple merges become valid
@@ -1172,6 +1225,8 @@ impl Module {
                                     raw,
                                     creation_order,
                                     &redirect_times,
+                                    &historical_groups,
+                                    order,
                                 )
                             })
                             .unwrap_or_else(|| operands.clone());
@@ -1264,6 +1319,8 @@ impl Module {
                                                     raw,
                                                     creation_order,
                                                     &redirect_times,
+                                                    &historical_groups,
+                                                    order,
                                                 );
                                                 (projected == creation_operands).then_some(other)
                                             })

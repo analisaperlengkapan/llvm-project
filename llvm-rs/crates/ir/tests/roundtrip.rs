@@ -3513,6 +3513,41 @@ fn out_of_order_traversal_keeps_separate_wrapper() {
 }
 
 #[test]
+fn three_forward_twins_share_before_the_last_is_defined() {
+    let source = r#"
+!n = !{!4, !0, !1, !2, !3, !5}
+!0 = !{!5}
+!1 = !{!5}
+!2 = !{!0, !3}
+!3 = !{!1, !3}
+!4 = !{!5}
+!5 = !{}
+"#;
+    let module = parse_module(source).expect("parse three forward twins");
+    let roots = &module.named_metadata[0].1;
+    assert_eq!(roots[0], roots[1], "first two twins should share");
+    assert_eq!(
+        roots[0], roots[2],
+        "the last twin should share the same node"
+    );
+    assert_eq!(roots[3], roots[4], "cycle should reuse the wrapper");
+    assert!(
+        matches!(
+            module.metadata(roots[3]),
+            Metadata::Node { distinct: true, .. }
+        ),
+        "{:?}",
+        module.metadata(roots[3])
+    );
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("!n = !{!0, !0, !0, !2, !2, !1}"),
+        "{printed}"
+    );
+    assert!(printed.contains("!2 = distinct !{!0, !2}"), "{printed}");
+}
+
+#[test]
 fn repeated_global_and_function_attachments_are_preserved() {
     let source = r#"
 @v = constant i8 0, !type !0, !type !1
