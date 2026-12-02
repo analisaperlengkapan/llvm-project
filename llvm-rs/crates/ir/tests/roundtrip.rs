@@ -3320,6 +3320,88 @@ define void @f() {
 }
 
 #[test]
+fn self_referential_tuple_stays_separate_from_forward_twin() {
+    let source = r#"
+!n = !{!1, !2, !3, !4}
+!1 = !{!4, !2}
+!2 = !{!3, !2}
+!3 = !{}
+!4 = !{}
+"#;
+    let module = parse_module(source).expect("parse self-referential metadata");
+    let roots = &module.named_metadata[0].1;
+    assert_ne!(roots[0], roots[1], "self-referential tuple was merged");
+    assert_eq!(roots[2], roots[3], "identical empty tuples should share");
+    assert!(
+        matches!(
+            module.metadata(roots[1]),
+            Metadata::Node { distinct: true, .. }
+        ),
+        "{:?}",
+        module.metadata(roots[1])
+    );
+    let printed = print_module(&module);
+    assert!(printed.contains("!n = !{!0, !2, !1, !1}"), "{printed}");
+}
+
+#[test]
+fn repeated_global_and_function_attachments_are_preserved() {
+    let source = r#"
+@v = constant i8 0, !type !0, !type !1
+define void @f() !type !0 !type !1 {
+  ret void
+}
+declare !type !0 !type !1 void @g()
+!0 = !{i32 1}
+!1 = !{i32 2}
+"#;
+    let module = parse_module(source).expect("parse repeated attachments");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("@v = constant i8 0, !type !0, !type !1"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("define void @f() !type !0 !type !1"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("declare !type !0 !type !1 void @g()"),
+        "{printed}"
+    );
+    roundtrip(source);
+}
+
+#[test]
+fn repeated_attribute_group_collapses_stale_keys() {
+    let source = r#"
+declare ptr @alloc(i64) #0
+attributes #0 = { allocsize(0) allocsize(1) }
+attributes #0 = { allocsize(0) }
+"#;
+    let module = parse_module(source).expect("parse repeated attribute group");
+    assert_eq!(module.attr_group_text(0), Some("allocsize(0)"));
+    verify_module(&module).expect("verify repeated attribute group");
+    roundtrip(source);
+}
+
+#[test]
+fn quoted_attribute_value_keeps_alignment_text() {
+    let source = r#"
+define void @f() #0 {
+  ret void
+}
+attributes #0 = { "custom"="keep align 16 here" }
+"#;
+    let module = parse_module(source).expect("parse quoted alignment text");
+    assert_eq!(
+        module.attr_group_text(0),
+        Some(r#""custom"="keep align 16 here""#)
+    );
+    roundtrip(source);
+}
+
+#[test]
 fn numbered_metadata_strings_are_uniqued() {
     let source = r#"
 !named = !{!0}

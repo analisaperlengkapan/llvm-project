@@ -460,7 +460,8 @@ fn function_attr_text(
 ) -> Option<String> {
     if let Some(group) = function.attr_group() {
         let index = *group_map.get(&group)? as usize;
-        return Some(module.attr_groups()[index].1.clone());
+        let text = comment_attribute_text(&module.attr_groups()[index].1);
+        return (!text.is_empty()).then_some(text);
     }
     let text = inline_group_text(function);
     let has_group = function
@@ -479,7 +480,16 @@ fn function_attr_text(
             parts.push(attr.0.trim().to_string());
         }
     }
-    Some(parts.join(" "))
+    let text = comment_attribute_text(&parts.join(" "));
+    (!text.is_empty()).then_some(text)
+}
+
+fn comment_attribute_text(text: &str) -> String {
+    crate::parser::split_attribute_body(text)
+        .into_iter()
+        .filter(|attr| !attr.starts_with('"'))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn is_group_attribute(text: &str) -> bool {

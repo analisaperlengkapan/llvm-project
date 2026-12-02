@@ -333,6 +333,37 @@ impl MetadataNodeKey {
         }
     }
 
+    fn unresolved(
+        operands: &[MetadataOperand],
+        order: &FastHashMap<MetadataId, usize>,
+        id: MetadataId,
+        metadata: &Arena<Metadata>,
+    ) -> Self {
+        let current_order = order.get(&id).copied().unwrap_or(id.index());
+        let operand_key = |operand: &MetadataOperand| match operand {
+            MetadataOperand::Null => MetadataOperandKey::Null,
+            MetadataOperand::Inline(child) | MetadataOperand::Node(child) => {
+                let child = *child;
+                let scalar = matches!(
+                    metadata.try_get(child),
+                    Some(Metadata::String(_) | Metadata::Value { .. })
+                );
+                let child_order = order.get(&child).copied().unwrap_or(child.index());
+                if !scalar && (child == id || child_order > current_order) {
+                    MetadataOperandKey::Forward(child)
+                } else {
+                    MetadataOperandKey::Node(child)
+                }
+            }
+        };
+        match operands {
+            [] => Self::Empty,
+            [operand] => Self::One(operand_key(operand)),
+            [first, second] => Self::Two(operand_key(first), operand_key(second)),
+            _ => Self::Many(operands.iter().map(operand_key).collect()),
+        }
+    }
+
     fn resolved(
         operands: &[MetadataOperand],
         canonical: &FastHashMap<MetadataId, MetadataId>,
@@ -653,24 +684,8 @@ impl Module {
         }
         self.metadata_nodes = ordered;
 
-        let ids: Vec<MetadataId> = self.metadata.iter().map(|(id, _)| id).collect();
-        for id in ids {
-            if redirects.contains_key(&id) {
-                continue;
-            }
-            if let Metadata::Node { operands, .. } = self.metadata.get_mut(id) {
-                for operand in operands {
-                    match operand {
-                        MetadataOperand::Inline(child) | MetadataOperand::Node(child) => {
-                            if let Some(&new) = redirects.get(child) {
-                                *child = new;
-                            }
-                        }
-                        MetadataOperand::Null => {}
-                    }
-                }
-            }
-        }
+        // Keep operand slots unresolved until uniquification so tuples can
+        // distinguish references that were redirected before substitution.
         for (_, roots) in &mut self.named_metadata {
             for root in roots {
                 if let Some(&new) = redirects.get(root) {
@@ -745,6 +760,7 @@ impl Module {
             order.entry(*id).or_insert(index);
         }
         self.canonicalize_metadata(&ids, &mut canonical, &mut nodes, &mut values, &order);
+        self.mark_self_referential_metadata_distinct(&canonical);
         self.uniquify_acyclic_metadata_nodes(&ids, &mut canonical);
         if canonical.iter().all(|(id, target)| id == target) {
             return;
@@ -956,6 +972,34 @@ impl Module {
         );
     }
 
+    /// LLVM makes a tuple distinct as soon as substitution creates a self
+    /// reference. Redirects can expose that self reference only after the
+    /// first canonicalization pass, so mark it before acyclic sharing runs.
+    fn mark_self_referential_metadata_distinct(
+        &mut self,
+        canonical: &FastHashMap<MetadataId, MetadataId>,
+    ) {
+        let ids: Vec<MetadataId> = self.metadata.iter().map(|(id, _)| id).collect();
+        for id in ids {
+            if resolved_metadata_id(canonical, id) != id {
+                continue;
+            }
+            let self_referential = match self.metadata(id) {
+                Metadata::Node { operands, .. } => operands.iter().any(|operand| {
+                    matches!(
+                        operand,
+                        MetadataOperand::Inline(child) | MetadataOperand::Node(child)
+                            if resolved_metadata_id(canonical, *child) == id
+                    )
+                }),
+                _ => false,
+            };
+            if self_referential && let Metadata::Node { distinct, .. } = self.metadata.get_mut(id) {
+                *distinct = true;
+            }
+        }
+    }
+
     fn canonicalize_metadata(
         &mut self,
         ids: &[MetadataId],
@@ -970,6 +1014,7 @@ impl Module {
         }
         let mut visiting = vec![false; self.metadata.len()];
         let mut constant_visiting = vec![false; self.constants.len()];
+        let mut self_ref_nodes: FastHashMap<MetadataNodeKey, MetadataId> = FastHashMap::default();
         let mut stack = Vec::new();
         for &root in ids {
             stack.push(Frame::Enter(root));
@@ -1048,6 +1093,16 @@ impl Module {
                     }
                     Frame::Finish(id, distinct, mut operands) => {
                         visiting[id.index()] = false;
+                        let original_key =
+                            MetadataNodeKey::unresolved(&operands, order, id, &self.metadata);
+                        let originally_self_referential = operands.iter().any(|operand| {
+                            matches!(
+                                operand,
+                                MetadataOperand::Inline(child)
+                                    | MetadataOperand::Node(child)
+                                    if *child == id
+                            )
+                        });
                         for operand in &mut operands {
                             let (MetadataOperand::Inline(child) | MetadataOperand::Node(child)) =
                                 operand
@@ -1067,37 +1122,43 @@ impl Module {
                         let target = if distinct {
                             id
                         } else {
-                            let key = MetadataNodeKey::new(
-                                &operands,
-                                canonical,
-                                order,
-                                id,
-                                &self.metadata,
-                            );
-                            match nodes.get(&key).copied() {
+                            let mut target = match nodes.get(&original_key).copied() {
                                 Some(existing) => existing,
                                 None => {
-                                    nodes.insert(key, id);
+                                    nodes.insert(original_key.clone(), id);
                                     id
                                 }
+                            };
+                            if originally_self_referential || self_referential {
+                                let key = MetadataNodeKey::new(
+                                    &operands,
+                                    canonical,
+                                    order,
+                                    id,
+                                    &self.metadata,
+                                );
+                                match self_ref_nodes.get(&key).copied() {
+                                    Some(existing) => {
+                                        target = existing;
+                                        if let Some(entry) = nodes.get_mut(&original_key) {
+                                            *entry = existing;
+                                        }
+                                    }
+                                    None => {
+                                        self_ref_nodes.insert(key, target);
+                                    }
+                                }
+                                if target != id
+                                    && let Metadata::Node { distinct, .. } =
+                                        self.metadata.get_mut(target)
+                                {
+                                    *distinct = true;
+                                }
                             }
+                            target
                         };
-                        let target_self_referential = target != id
-                            && operands.iter().any(|operand| {
-                                matches!(
-                                    operand,
-                                    MetadataOperand::Inline(child)
-                                        | MetadataOperand::Node(child)
-                                        if *child == target
-                                )
-                            });
-                        if (self_referential || target_self_referential)
-                            && target != id
-                            && let Metadata::Node { distinct, .. } = self.metadata.get_mut(target)
-                        {
-                            *distinct = true;
-                        }
-                        let node_distinct = distinct || self_referential || target_self_referential;
+                        let node_distinct =
+                            distinct || originally_self_referential || self_referential;
                         canonical.insert(id, target);
                         *self.metadata.get_mut(id) = Metadata::Node {
                             distinct: node_distinct,

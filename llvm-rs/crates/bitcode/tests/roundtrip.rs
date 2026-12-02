@@ -1431,6 +1431,7 @@ declare void @bounded(i32 range(i32 0, 10))
 declare void @initialized(ptr initializes((0, 4), (8, 12)))
 declare range(i32 -5, 5) i32 @ret_bounded()
 declare void @wide_range(i128 range(i128 0, 10))
+declare void @wide_high(i128 range(i128 0, 9223372036854775808))
 declare void @wide_negative(i128 range(i128 -5, 5))
 declare void @narrow(i8 range(i8 128, 130))
 declare void @signed_hex(i32 range(i32 0, s0xF))
@@ -1448,6 +1449,7 @@ declare void @signed_hex_init(ptr initializes((s0x0, u0x4)))
         "ptr initializes((0, 4), (8, 12))",
         "declare range(i32 -5, 5) i32 @ret_bounded()",
         "i128 range(i128 0, 10)",
+        "i128 range(i128 0, 9223372036854775808)",
         "i128 range(i128 -5, 5)",
         "i8 range(i8 -128, -126)",
         "i32 range(i32 0, -1)",
@@ -1455,6 +1457,53 @@ declare void @signed_hex_init(ptr initializes((s0x0, u0x4)))
     ] {
         assert!(printed.contains(expected), "{printed}");
     }
+}
+
+#[test]
+fn repeated_global_and_function_attachments_survive_bitcode() {
+    let source = r#"
+@v = constant i8 0, !type !0, !type !1
+define void @f() !type !0 !type !1 {
+  ret void
+}
+declare !type !0 !type !1 void @g()
+!0 = !{i32 1}
+!1 = !{i32 2}
+"#;
+    let mut module = parse_module(source).expect("parse repeated attachments");
+    verify_module(&module).expect("verify repeated attachments");
+    let bytes = write_bitcode(&mut module).expect("write repeated attachments");
+    let read = read_bitcode(&bytes).expect("read repeated attachments");
+    verify_module(&read).expect("verify read repeated attachments");
+    let printed = print_module(&read);
+    assert!(
+        printed.contains("@v = constant i8 0, !type !0, !type !1"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("define void @f() !type !0 !type !1"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("declare !type !0 !type !1 void @g()"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn repeated_group_keeps_target_memory_for_validation() {
+    let source = r#"
+target triple = "x86_64-unknown-linux-gnu"
+declare void @f() #0
+attributes #0 = { nounwind }
+attributes #0 = { readonly memory(target_mem: read) }
+"#;
+    let mut module = parse_module(source).expect("parse repeated memory group");
+    let error = write_bitcode(&mut module).expect_err("target memory needs AArch64");
+    assert!(
+        error.to_string().contains("require an AArch64 target"),
+        "{error}"
+    );
 }
 
 #[test]

@@ -17,7 +17,7 @@ use crate::inst::{
     Alignment, AtomicOrdering, AtomicRmwOp, Attribute, BinOp, CallData, CastOp, CmpXchgData,
     FastMath, FcmpPred, GepIndex, IcmpPred, InsertValueData, InstKind, Instruction, IntFlags,
     LandingPadClause, MetadataAttachment, OperandBundle, SyncScope, TailKind, alignment,
-    set_metadata_attachment,
+    append_metadata_attachment, set_metadata_attachment,
 };
 use crate::linkage::{Linkage, Visibility};
 use crate::module::{
@@ -914,7 +914,7 @@ fn normalize_group_attribute(attr: Attribute) -> Attribute {
     Attribute(text)
 }
 
-fn split_attribute_body(text: &str) -> Vec<&str> {
+pub(crate) fn split_attribute_body(text: &str) -> Vec<&str> {
     let mut attrs = Vec::new();
     let mut start = 0;
     let mut depth = 0usize;
@@ -1034,27 +1034,41 @@ fn canonical_memory_attribute(attrs: &[Attribute]) -> Option<String> {
             modern = Some(text.split_whitespace().collect::<Vec<_>>().join(" "));
         }
     }
-    legacy.map(memory_effects_text).or(modern)
+    let legacy = legacy.map(memory_effects_text);
+    match (modern, legacy) {
+        // Keep the modern spelling so target-specific validation still sees it;
+        // the legacy flag remains last so it keeps precedence during encoding.
+        (Some(modern), Some(legacy)) if modern != legacy => Some(format!("{modern} {legacy}")),
+        (Some(modern), _) => Some(modern),
+        (None, Some(legacy)) => Some(legacy),
+        (None, None) => None,
+    }
 }
 
 fn merge_attribute_group(existing: &str, incoming: &[Attribute]) -> String {
     let incoming_memory = canonical_memory_attribute(incoming);
-    let mut merged = Vec::new();
-    let mut memory_written = false;
+    let mut merged: Vec<String> = Vec::new();
+    let mut memory_index = None;
     for entry in split_attribute_body(existing) {
         if crate::attrs::is_absent_vscale_range(entry) {
             continue;
         }
-        if is_memory_attribute(entry)
-            && let Some(memory) = &incoming_memory
-        {
-            if !memory_written {
-                merged.push(memory.clone());
-                memory_written = true;
+        if is_memory_attribute(entry) {
+            memory_index.get_or_insert(merged.len());
+            if incoming_memory.is_none() {
+                merged.push(entry.to_string());
             }
             continue;
         }
-        merged.push(entry.to_string());
+        let key = attribute_key(entry);
+        if let Some(index) = merged
+            .iter()
+            .position(|existing| attribute_key(existing) == key)
+        {
+            merged[index] = entry.to_string();
+        } else {
+            merged.push(entry.to_string());
+        }
     }
     for attr in incoming {
         let text = attr.0.trim();
@@ -1068,10 +1082,11 @@ fn merge_attribute_group(existing: &str, incoming: &[Attribute]) -> String {
             merged.push(attr.0.clone());
         }
     }
-    if let Some(memory) = incoming_memory
-        && !memory_written
-    {
-        merged.push(memory);
+    if let Some(memory) = incoming_memory {
+        match memory_index {
+            Some(index) => merged.insert(index, memory),
+            None => merged.push(memory),
+        }
     }
     merged.join(" ")
 }
@@ -2277,13 +2292,13 @@ impl<'a> Parser<'a> {
                 self.advance();
                 if matches!(self.peek_kind(), TokenKind::Meta(_)) {
                     let attachment = self.parse_metadata_attachment()?;
-                    set_metadata_attachment(&mut metadata, attachment);
+                    append_metadata_attachment(&mut metadata, attachment);
                 }
                 continue;
             }
             if matches!(self.peek_kind(), TokenKind::Meta(_)) {
                 let attachment = self.parse_metadata_attachment()?;
-                set_metadata_attachment(&mut metadata, attachment);
+                append_metadata_attachment(&mut metadata, attachment);
                 continue;
             }
             match self.peek_kind().clone() {
@@ -2435,7 +2450,7 @@ impl<'a> Parser<'a> {
         if is_declaration {
             while matches!(self.peek_kind(), TokenKind::Meta(_)) {
                 let attachment = self.parse_metadata_attachment()?;
-                set_metadata_attachment(&mut declaration_metadata, attachment);
+                append_metadata_attachment(&mut declaration_metadata, attachment);
             }
         }
         let mut linkage = Linkage::External;
@@ -2783,7 +2798,7 @@ impl<'a> Parser<'a> {
                     self.advance();
                     let attachment = self.parse_metadata_attachment()?;
                     let mut metadata = function.metadata().to_vec();
-                    set_metadata_attachment(&mut metadata, attachment);
+                    append_metadata_attachment(&mut metadata, attachment);
                     function.set_metadata(metadata);
                 }
                 TokenKind::Meta(_) => {
@@ -2793,7 +2808,7 @@ impl<'a> Parser<'a> {
                     }
                     let attachment = self.parse_metadata_attachment()?;
                     let mut metadata = function.metadata().to_vec();
-                    set_metadata_attachment(&mut metadata, attachment);
+                    append_metadata_attachment(&mut metadata, attachment);
                     function.set_metadata(metadata);
                 }
                 TokenKind::Punct('!') => self.skip_metadata_attachment(),

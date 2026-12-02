@@ -13,7 +13,7 @@ use llvm_rust_ir::{
     IcmpPred, InlineAsmData, InsertValueData, InstId, InstKind, IntFlags, LandingPadClause,
     Linkage, Metadata, MetadataAttachment, MetadataId, MetadataOperand, Module, Operand,
     OperandBundle, OperandKind, SyncScope, TailKind, ThreadLocal, Type, TypeId, Visibility,
-    decode_name_bytes, merge_metadata_attachments,
+    append_metadata_attachment, decode_name_bytes, merge_metadata_attachments,
 };
 use llvm_rust_support::{Error, FastHashMap, Result, Symbol};
 
@@ -1103,10 +1103,7 @@ impl Reader {
                     "metadata attachment must reference a metadata node",
                 ));
             }
-            llvm_rust_ir::set_metadata_attachment(
-                &mut attachments,
-                MetadataAttachment { kind, node },
-            );
+            append_metadata_attachment(&mut attachments, MetadataAttachment { kind, node });
         }
         Ok(attachments)
     }
@@ -1125,12 +1122,16 @@ impl Reader {
         match target {
             ValueRef::Global(id) => {
                 let mut all = self.module.globals[id].metadata().to_vec();
-                merge_metadata_attachments(&mut all, attachments);
+                for attachment in attachments {
+                    append_metadata_attachment(&mut all, attachment);
+                }
                 self.module.globals[id].set_metadata(all);
             }
             ValueRef::Function(id) => {
                 let mut all = self.module.functions[id].metadata().to_vec();
-                merge_metadata_attachments(&mut all, attachments);
+                for attachment in attachments {
+                    append_metadata_attachment(&mut all, attachment);
+                }
                 self.module.functions[id].set_metadata(all);
             }
             ValueRef::Constant(_) => {
@@ -1153,7 +1154,9 @@ impl Reader {
             if record.operands.len().is_multiple_of(2) {
                 let attachments = self.decode_attachment_pairs(&record.operands)?;
                 let mut all = self.module.functions[state.id].metadata().to_vec();
-                merge_metadata_attachments(&mut all, attachments);
+                for attachment in attachments {
+                    append_metadata_attachment(&mut all, attachment);
+                }
                 self.module.functions[state.id].set_metadata(all);
                 continue;
             }

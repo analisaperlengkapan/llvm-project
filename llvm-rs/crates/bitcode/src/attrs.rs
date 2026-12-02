@@ -552,9 +552,7 @@ fn read_wide_range(
         bits |= (word as u64 as u128) << (64 * index);
         *cursor += 1;
     }
-    if words == 1 && bitwidth > 64 && bits as u64 & (1u64 << 63) != 0 {
-        bits |= u128::MAX << 64;
-    }
+    // Omitted high words are zero, even when the low word has bit 63 set.
     if bitwidth >= 128 {
         Ok(bits as i128)
     } else {
