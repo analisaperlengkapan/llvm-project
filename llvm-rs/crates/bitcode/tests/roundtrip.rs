@@ -681,6 +681,21 @@ def:
 }
 
 #[test]
+fn round_trips_scalable_extractelement_constant_expression() {
+    let source = r#"
+@e = global i32 extractelement (<vscale x 2 x i32> zeroinitializer, i32 2)
+"#;
+    let mut module = parse_module(source).expect("parse scalable extractelement expression");
+    let bytes = write_bitcode(&mut module).expect("write scalable extractelement expression");
+    let read = read_bitcode(&bytes).expect("read scalable extractelement expression");
+    let text = print_module(&read);
+    assert!(
+        text.contains("@e = global i32 extractelement (<vscale x 2 x i32> zeroinitializer, i32 2)"),
+        "{text}"
+    );
+}
+
+#[test]
 fn round_trips_short_form_forward_indirect_call() {
     let source = r#"
 define void @caller() {

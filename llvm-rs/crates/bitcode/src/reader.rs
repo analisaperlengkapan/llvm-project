@@ -101,6 +101,7 @@ const CST_INLINEASM: u64 = 30;
 const CST_CE_BINOP: u64 = 10;
 const CST_DSO_LOCAL_EQUIVALENT: u64 = 27;
 const CST_CE_CAST: u64 = 11;
+const CST_CE_EXTRACTELT: u64 = 14;
 const CST_CE_INSERTELT: u64 = 15;
 const CST_CE_SHUFFLEVEC: u64 = 16;
 const CST_PTRAUTH: u64 = 33;
@@ -1341,6 +1342,7 @@ impl Reader {
             CST_AGGREGATE
                 | CST_CE_BINOP
                 | CST_CE_CAST
+                | CST_CE_EXTRACTELT
                 | CST_CE_INSERTELT
                 | CST_CE_SHUFFLEVEC
                 | CST_PTRAUTH
@@ -1583,6 +1585,28 @@ impl Reader {
                 ConstKind::Expr(ConstExpr::Cast {
                     op,
                     value: Operand::constant(operand_ty, value),
+                })
+            }
+            CST_CE_EXTRACTELT => {
+                if record.operands.len() < 3 {
+                    return Err(Error::bitcode("invalid extractelement constant expression"));
+                }
+                let vector_ty = self.type_at(record.operands[0])?;
+                let vector =
+                    self.resolve_const_in(record.operands[1] as u32, locals, local_base)?;
+                let (index_ty, index) = if record.operands.len() >= 4 {
+                    let index_ty = self.type_at(record.operands[2])?;
+                    let index =
+                        self.resolve_const_in(record.operands[3] as u32, locals, local_base)?;
+                    (index_ty, index)
+                } else {
+                    let index =
+                        self.resolve_const_in(record.operands[2] as u32, locals, local_base)?;
+                    (self.module.constant(index).ty, index)
+                };
+                ConstKind::Expr(ConstExpr::ExtractElement {
+                    vector: Operand::constant(vector_ty, vector),
+                    index: Operand::constant(index_ty, index),
                 })
             }
             CST_CE_INSERTELT => {
@@ -3866,6 +3890,10 @@ fn constant_refs(kind: &ConstKind) -> Vec<ConstId> {
             } => {
                 push_operand(vector, &mut out);
                 push_operand(value, &mut out);
+                push_operand(index, &mut out);
+            }
+            ConstExpr::ExtractElement { vector, index } => {
+                push_operand(vector, &mut out);
                 push_operand(index, &mut out);
             }
             ConstExpr::ShuffleVector { lhs, rhs, mask } => {

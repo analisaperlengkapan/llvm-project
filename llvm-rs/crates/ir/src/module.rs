@@ -1839,6 +1839,17 @@ impl Module {
                                 &global_to_function,
                             )
                         }
+                        ConstExpr::ExtractElement { vector, index } => {
+                            rewrite_forward_operand(
+                                vector,
+                                &function_to_global,
+                                &global_to_function,
+                            ) | rewrite_forward_operand(
+                                index,
+                                &function_to_global,
+                                &global_to_function,
+                            )
+                        }
                         ConstExpr::ShuffleVector { lhs, rhs, mask } => {
                             rewrite_forward_operand(lhs, &function_to_global, &global_to_function)
                                 | rewrite_forward_operand(

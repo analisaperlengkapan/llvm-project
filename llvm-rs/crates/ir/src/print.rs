@@ -601,6 +601,10 @@ fn collect_constant_types(
             collect_operand_types(module, *value, seen, ordered);
             collect_operand_types(module, *index, seen, ordered);
         }
+        ConstKind::Expr(ConstExpr::ExtractElement { vector, index }) => {
+            collect_operand_types(module, *vector, seen, ordered);
+            collect_operand_types(module, *index, seen, ordered);
+        }
         ConstKind::Expr(ConstExpr::ShuffleVector { lhs, rhs, mask }) => {
             collect_operand_types(module, *lhs, seen, ordered);
             collect_operand_types(module, *rhs, seen, ordered);
@@ -2365,6 +2369,13 @@ fn write_const_expr(
             write_const_operand(module, *vector, out, block_slot_cache);
             out.push_str(", ");
             write_const_operand(module, *value, out, block_slot_cache);
+            out.push_str(", ");
+            write_const_operand(module, *index, out, block_slot_cache);
+            out.push(')');
+        }
+        ConstExpr::ExtractElement { vector, index } => {
+            out.push_str("extractelement (");
+            write_const_operand(module, *vector, out, block_slot_cache);
             out.push_str(", ");
             write_const_operand(module, *index, out, block_slot_cache);
             out.push(')');

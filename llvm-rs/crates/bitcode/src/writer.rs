@@ -100,6 +100,7 @@ const CST_FLOAT: u32 = 6;
 const CST_AGGREGATE: u32 = 7;
 const CST_STRING: u32 = 8;
 const CST_CE_BINOP: u32 = 10;
+const CST_CE_EXTRACTELT: u32 = 14;
 const CST_CE_INSERTELT: u32 = 15;
 const CST_CE_SHUFFLEVEC: u32 = 16;
 const CST_PTRAUTH: u32 = 33;
@@ -1892,6 +1893,15 @@ impl<'a> Writer<'a> {
                             self.operand_value_id(&index)? as u64,
                         ];
                         self.stream.emit_record(CST_CE_INSERTELT, &operands);
+                    }
+                    ConstExpr::ExtractElement { vector, index } => {
+                        let operands = [
+                            self.type_index(vector.ty)? as u64,
+                            self.operand_value_id(&vector)? as u64,
+                            self.type_index(index.ty)? as u64,
+                            self.operand_value_id(&index)? as u64,
+                        ];
+                        self.stream.emit_record(CST_CE_EXTRACTELT, &operands);
                     }
                     ConstExpr::ShuffleVector { lhs, rhs, mask } => {
                         let operands = [

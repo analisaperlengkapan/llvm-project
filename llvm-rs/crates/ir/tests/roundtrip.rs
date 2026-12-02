@@ -866,18 +866,17 @@ fn scalable_extractelement_folds_undef_and_guaranteed_lanes() {
 @b = global i32 extractelement (<vscale x 2 x i32> poison, i32 2)
 @c = global i32 extractelement (<vscale x 2 x i32> undef, i32 2)
 @d = global i32 extractelement (<2 x i32> undef, i32 7)
+@e = global i32 extractelement (<vscale x 2 x i32> zeroinitializer, i32 2)
 "#;
     let printed = roundtrip(source);
     assert!(printed.contains("@a = global i32 0"), "{printed}");
     assert!(printed.contains("@b = global i32 poison"), "{printed}");
     assert!(printed.contains("@c = global i32 undef"), "{printed}");
     assert!(printed.contains("@d = global i32 undef"), "{printed}");
-
-    let source = "@e = global i32 extractelement (<vscale x 2 x i32> zeroinitializer, i32 2)";
-    let error = parse_module(source).expect_err("unguaranteed scalable zero lane must not fold");
     assert!(
-        error.message.contains("scalable extractelement"),
-        "unexpected error: {error}"
+        printed
+            .contains("@e = global i32 extractelement (<vscale x 2 x i32> zeroinitializer, i32 2)"),
+        "{printed}"
     );
 }
 

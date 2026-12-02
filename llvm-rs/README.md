@@ -216,7 +216,10 @@ The M1 spike is implemented and differential-tested against LLVM 19.1.7.
   elements, `zeroinitializer` produces the scalar zero for integer,
   floating-point, and pointer elements, `undef` and `poison` propagate lane by
   lane, and an out-of-range or undefined insertion/extraction index produces
-  poison. A `shufflevector` mask that selects outside the concatenated input
+  poison. An extraction that LLVM cannot fold, such as an out-of-range lane of
+  a scalable `zeroinitializer`, is preserved as an `extractelement` constant
+  expression through text and the LLVM 19 `CE_EXTRACTELT` record. A
+  `shufflevector` mask that selects outside the concatenated input
   is rejected, matching LLVM's verifier. Wide floating-point constants
   (`fp128`, `x86_fp80`, and `ppc_fp128`) parse from their `0xL`, `0xK`, and
   `0xM` hexadecimal forms and round-trip through text and bitcode.

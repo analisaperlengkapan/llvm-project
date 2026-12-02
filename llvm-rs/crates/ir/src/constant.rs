@@ -97,6 +97,10 @@ pub enum ConstExpr {
         value: Operand,
         index: Operand,
     },
+    ExtractElement {
+        vector: Operand,
+        index: Operand,
+    },
     ShuffleVector {
         lhs: Operand,
         rhs: Operand,

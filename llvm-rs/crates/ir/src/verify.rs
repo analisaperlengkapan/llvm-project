@@ -1601,6 +1601,24 @@ fn verify_const_expr(
         ConstExpr::InsertElement { .. }
         | ConstExpr::ShuffleVector { .. }
         | ConstExpr::Ptrauth { .. } => {}
+        ConstExpr::ExtractElement { vector, index } => {
+            if !module.types.is_valid(result_ty) {
+                errors.push(Error::verify(
+                    "extractelement constant expression has an invalid result type",
+                ));
+            } else if module.types.vector_element(vector.ty) != Some(result_ty) {
+                errors.push(Error::verify(
+                    "extractelement constant expression result type does not match the vector element",
+                ));
+            }
+            if !matches!(module.types.get(index.ty), Type::Int(_)) {
+                errors.push(Error::verify(
+                    "extractelement constant expression index is not an integer",
+                ));
+            }
+            check_const_operand(module, *vector, errors, "extractelement constant vector");
+            check_const_operand(module, *index, errors, "extractelement constant index");
+        }
         ConstExpr::Gep(gep) => {
             let source_ty = gep.source_ty;
             let ptr = gep.ptr;

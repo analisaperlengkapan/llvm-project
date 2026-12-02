@@ -4100,7 +4100,7 @@ impl<'a> Parser<'a> {
         let vector = self.parse_constant(vector_ty)?;
         self.expect_punct(',')?;
         let index_ty = self.parse_type()?;
-        let index = self.parse_constant(index_ty)?;
+        let index_id = self.parse_constant(index_ty)?;
         self.expect_punct(')')?;
         let (len, elem, scalable) = match self.module.types.get(vector_ty) {
             Type::Vector {
@@ -4121,18 +4121,28 @@ impl<'a> Parser<'a> {
                 span,
             ));
         }
-        let index = match self.module.constant(index).kind.clone() {
+        if !matches!(self.module.types.get(index_ty), Type::Int(_)) {
+            return Err(Error::parse_at(
+                "extractelement index is not an integer",
+                span,
+            ));
+        }
+        let expr = |parser: &mut Self| {
+            parser.module.add_constant(Constant::new(
+                elem,
+                ConstKind::Expr(ConstExpr::ExtractElement {
+                    vector: Operand::constant(vector_ty, vector),
+                    index: Operand::constant(index_ty, index_id),
+                }),
+            ))
+        };
+        let index = match self.module.constant(index_id).kind.clone() {
             ConstKind::Int(index) => index,
             ConstKind::ZeroInitializer => 0,
             ConstKind::Undef | ConstKind::Poison => {
                 return Ok(self.module.const_poison(elem));
             }
-            _ => {
-                return Err(Error::parse_at(
-                    "extractelement index is not a constant integer",
-                    span,
-                ));
-            }
+            _ => return Ok(expr(self)),
         };
         let in_range = index < u128::from(len);
         if scalable
@@ -4142,10 +4152,7 @@ impl<'a> Parser<'a> {
                 ConstKind::Undef | ConstKind::Poison
             )
         {
-            return Err(Error::parse_at(
-                "scalable extractelement index is not known to exist",
-                span,
-            ));
+            return Ok(expr(self));
         }
         let folded = match self.module.constant(vector).kind.clone() {
             ConstKind::Aggregate(elems) if in_range => elems
@@ -4157,12 +4164,7 @@ impl<'a> Parser<'a> {
             ConstKind::ZeroInitializer => self.module.const_poison(elem),
             ConstKind::Undef => self.module.const_undef(elem),
             ConstKind::Poison => self.module.const_poison(elem),
-            _ => {
-                return Err(Error::parse_at(
-                    "unsupported extractelement constant vector",
-                    span,
-                ));
-            }
+            _ => expr(self),
         };
         Ok(folded)
     }
