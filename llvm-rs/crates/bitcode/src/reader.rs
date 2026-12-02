@@ -44,6 +44,7 @@ const METADATA_NAME: u64 = 4;
 const METADATA_DISTINCT_NODE: u64 = 5;
 const METADATA_LOCATION: u64 = 7;
 const METADATA_NAMED_NODE: u64 = 10;
+const METADATA_SUBRANGE: u64 = 13;
 const METADATA_BASIC_TYPE: u64 = 15;
 const METADATA_COMPOSITE_TYPE: u64 = 18;
 const METADATA_FILE: u64 = 16;
@@ -1132,6 +1133,30 @@ impl Reader {
         )
     }
 
+    fn read_debug_subrange(&mut self, record: &Record) -> Result<()> {
+        if record.operands.len() < 3 {
+            return Err(Error::bitcode("invalid DISubrange record"));
+        }
+        let version = record.operands[0] >> 1;
+        let distinct = record.operands[0] & 1 != 0;
+        if version != 2 {
+            return Err(Error::bitcode("unsupported DISubrange version"));
+        }
+        let count = self.debug_metadata_opt(record.operands[1])?;
+        let lower_bound = self.debug_metadata_opt(record.operands[2])?;
+        let upper_bound = self.debug_metadata_opt(record.operands[3])?;
+        let stride = self.debug_metadata_opt(record.operands[4])?;
+        self.push_debug(
+            distinct,
+            DebugKind::Subrange {
+                count,
+                lower_bound,
+                upper_bound,
+                stride,
+            },
+        )
+    }
+
     fn read_debug_composite_type(&mut self, record: &Record) -> Result<()> {
         if record.operands.len() < 16 {
             return Err(Error::bitcode("invalid DICompositeType record"));
@@ -1659,6 +1684,7 @@ impl Reader {
                 METADATA_FILE => self.read_debug_file(record)?,
                 METADATA_BASIC_TYPE => self.read_debug_basic_type(record)?,
                 METADATA_COMPOSITE_TYPE => self.read_debug_composite_type(record)?,
+                METADATA_SUBRANGE => self.read_debug_subrange(record)?,
                 METADATA_SUBROUTINE_TYPE => self.read_debug_subroutine_type(record)?,
                 METADATA_COMPILE_UNIT => self.read_debug_compile_unit(record)?,
                 METADATA_SUBPROGRAM => self.read_debug_subprogram(record)?,

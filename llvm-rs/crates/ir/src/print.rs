@@ -688,6 +688,29 @@ fn write_debug_node(
                 write_di_flags(out, u64::from(*flags));
             }
         }
+        DebugKind::Subrange {
+            count,
+            lower_bound,
+            upper_bound,
+            stride,
+        } => {
+            if count.is_some() {
+                debug_field(out, &mut first, "count");
+                write_debug_signed_or_meta(module, *count, ids, out);
+            }
+            if lower_bound.is_some() {
+                debug_field(out, &mut first, "lowerBound");
+                write_debug_signed_or_meta(module, *lower_bound, ids, out);
+            }
+            if upper_bound.is_some() {
+                debug_field(out, &mut first, "upperBound");
+                write_debug_signed_or_meta(module, *upper_bound, ids, out);
+            }
+            if stride.is_some() {
+                debug_field(out, &mut first, "stride");
+                write_debug_signed_or_meta(module, *stride, ids, out);
+            }
+        }
         DebugKind::CompositeType {
             tag,
             name,

@@ -2097,6 +2097,12 @@ impl<'a> Parser<'a> {
                 extra_inhabitants: debug_int(fields, "num_extra_inhabitants").unwrap_or(0) as u32,
                 flags: debug_flags(fields, "flags", debug::parse_di_flag).unwrap_or(0) as u32,
             },
+            "DISubrange" => DebugKind::Subrange {
+                count: self.debug_meta_or_int(fields, "count"),
+                lower_bound: self.debug_meta_or_int(fields, "lowerBound"),
+                upper_bound: self.debug_meta_or_int(fields, "upperBound"),
+                stride: self.debug_meta_or_int(fields, "stride"),
+            },
             "DICompositeType" => DebugKind::CompositeType {
                 tag: debug_enum(fields, "tag", debug::parse_tag).unwrap_or(0) as u32,
                 name: self.debug_string(fields, "name"),

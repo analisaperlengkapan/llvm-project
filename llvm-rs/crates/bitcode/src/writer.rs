@@ -40,6 +40,7 @@ const METADATA_NAME: u32 = 4;
 const METADATA_DISTINCT_NODE: u32 = 5;
 const METADATA_LOCATION: u32 = 7;
 const METADATA_NAMED_NODE: u32 = 10;
+const METADATA_SUBRANGE: u32 = 13;
 const METADATA_BASIC_TYPE: u32 = 15;
 const METADATA_COMPOSITE_TYPE: u32 = 18;
 const METADATA_FILE: u32 = 16;
@@ -1722,6 +1723,19 @@ impl<'a> Writer<'a> {
                     u64::from(*flags),
                 ];
                 self.stream.emit_record(METADATA_BASIC_TYPE, &record);
+            }
+            DebugKind::Subrange {
+                count,
+                lower_bound,
+                upper_bound,
+                stride,
+            } => {
+                record.push(u64::from(node.distinct) | 4);
+                record.push(self.debug_opt_id(*count)?);
+                record.push(self.debug_opt_id(*lower_bound)?);
+                record.push(self.debug_opt_id(*upper_bound)?);
+                record.push(self.debug_opt_id(*stride)?);
+                self.stream.emit_record(METADATA_SUBRANGE, &record);
             }
             DebugKind::CompositeType {
                 tag,

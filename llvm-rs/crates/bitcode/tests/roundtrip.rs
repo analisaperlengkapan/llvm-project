@@ -2148,6 +2148,44 @@ fn reads_cpp_debug_arg_list_from_function_records() {
 }
 
 #[test]
+fn subrange_and_array_type_roundtrip() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_subrange.ll");
+    let source = fs::read_to_string(path).expect("read subrange fixture");
+    let mut module = parse_module(&source).expect("parse subrange fixture");
+    verify_module(&module).expect("verify subrange fixture");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("!DISubrange(count: 4, lowerBound: 1)"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("!DISubrange(lowerBound: 0, upperBound: 5, stride: 2)"),
+        "{printed}"
+    );
+    assert!(printed.contains("tag: DW_TAG_array_type"), "{printed}");
+    let bytes = write_bitcode(&mut module).expect("write subrange fixture");
+    let read = read_bitcode(&bytes).expect("read subrange fixture");
+    verify_module(&read).expect("verify subrange bitcode");
+    assert_eq!(printed, print_module(&read));
+}
+
+#[test]
+fn reads_cpp_subrange_and_array_type() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_subrange.bc");
+    let bytes = fs::read(path).expect("read C++ subrange fixture");
+    let module = read_bitcode(&bytes).expect("read C++ subrange fixture");
+    verify_module(&module).expect("verify C++ subrange fixture");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("!DISubrange(count: 4, lowerBound: 1)")
+            && printed.contains("!DISubrange(lowerBound: 0, upperBound: 5, stride: 2)"),
+        "{printed}"
+    );
+}
+
+#[test]
 fn composite_type_survives_text_and_bitcode_roundtrip() {
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_composite.ll");

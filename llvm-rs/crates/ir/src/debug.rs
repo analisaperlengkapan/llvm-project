@@ -132,6 +132,12 @@ pub enum DebugKind {
         file: Option<MetadataId>,
         line: u32,
     },
+    Subrange {
+        count: Option<MetadataId>,
+        lower_bound: Option<MetadataId>,
+        upper_bound: Option<MetadataId>,
+        stride: Option<MetadataId>,
+    },
     CompositeType {
         tag: u32,
         name: Option<MetadataId>,
@@ -259,6 +265,7 @@ pub fn is_tag(name: &str) -> bool {
             | "DIExpression"
             | "DIArgList"
             | "DICompositeType"
+            | "DISubrange"
     )
 }
 
@@ -278,6 +285,7 @@ impl DebugNode {
             DebugKind::Expression { .. } => "DIExpression",
             DebugKind::ArgList { .. } => "DIArgList",
             DebugKind::Label { .. } => "DILabel",
+            DebugKind::Subrange { .. } => "DISubrange",
             DebugKind::CompositeType { .. } => "DICompositeType",
             DebugKind::AssignId => "DIAssignID",
         }
@@ -418,6 +426,17 @@ impl DebugNode {
                 push(*scope);
                 push(*name);
                 push(*file);
+            }
+            DebugKind::Subrange {
+                count,
+                lower_bound,
+                upper_bound,
+                stride,
+            } => {
+                push(*count);
+                push(*lower_bound);
+                push(*upper_bound);
+                push(*stride);
             }
             DebugKind::CompositeType {
                 name,
