@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
 
@@ -1430,4 +1431,21 @@ fn identical_aggregate_metadata_values_survive_bitcode() {
     let bytes = write_bitcode(&mut module).expect("write aggregate metadata values");
     let read = read_bitcode(&bytes).expect("read aggregate metadata values");
     assert_eq!(before, print_module(&read));
+}
+
+#[test]
+fn keeps_named_result_after_overflow_result_map() {
+    let mut source = String::with_capacity(2_000_000);
+    source.push_str("define i32 @f() {\nentry:\n");
+    for index in 0..u32::from(u16::MAX) {
+        writeln!(source, "  %{index} = add i32 0, 1").expect("format instruction");
+    }
+    source.push_str("  %last = add i32 0, 1\n  ret i32 %last\n}\n");
+
+    let mut module = parse_module(&source).expect("parse overflow result function");
+    let bytes = write_bitcode(&mut module).expect("write overflow result function");
+    let read = read_bitcode(&bytes).expect("read overflow result function");
+    let printed = print_module(&read);
+    assert!(printed.contains("%last = add i32 0, 1"), "{printed}");
+    assert!(printed.contains("ret i32 %last"), "{printed}");
 }

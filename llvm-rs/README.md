@@ -858,7 +858,7 @@ against 62.1/138.7 MiB for C++. `tests/bench.py --attr-groups` and
 `tests/bench.py --attr-refs` generate the two shapes, and
 `tests/corpus/unique_attr_groups.ll` covers inline groups in the differential
 suite, and `tests/corpus/duplicate_attr_groups.ll` covers repeated ids. That
-suite now reports 75 pass, 0 fail; `cargo test --workspace` reports 326
+suite now reports 75 pass, 0 fail; `cargo test --workspace` reports 328
 passing tests.
 
 ### Numbered local slots

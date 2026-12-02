@@ -215,6 +215,7 @@ impl FunctionExtras {
         self.local_overflow.is_empty()
             && self.local_slots.is_empty()
             && self.param_attrs.is_empty()
+            && self.inst_result_overflow.is_empty()
             && self.block_order.is_empty()
             && self.align.is_none()
             && self.comdat.is_none()
@@ -1004,6 +1005,25 @@ mod tests {
         function.set_inst_result(inst, None);
         assert_eq!(function.inst_result(inst), None);
     }
+    #[test]
+    fn clearing_a_slot_flag_keeps_overflow_result_mappings() {
+        let mut function = Function::new(Symbol::default(), 0);
+        let entry = function.add_block(None);
+        let inst = function.add_inst(
+            entry,
+            Instruction {
+                kind: InstKind::Unreachable,
+            },
+        );
+        let overflow = u32::from(u16::MAX);
+        function.set_inst_result(inst, Some(overflow));
+        assert_eq!(function.inst_result(inst), Some(overflow));
+
+        function.set_local_name_is_slot(overflow, false);
+        assert_eq!(function.inst_result(inst), Some(overflow));
+        assert!(function.extras.is_some());
+    }
+
     #[test]
     fn locals_and_blocks_are_stable() {
         let mut function = Function::new(Symbol::default(), 0);
