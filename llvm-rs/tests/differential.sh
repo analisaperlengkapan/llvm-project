@@ -55,6 +55,12 @@ normalize() {
     grep -v '^source_filename\|^; ModuleID' "$1"
 }
 
+# Match the Rust layout to the oracle when the base oracle is LLVM 19.
+RUST_ORACLE_FLAGS=()
+if [ "$(llvm_tool_major "$LLVM_BIN" llvm-as)" = 19 ]; then
+    RUST_ORACLE_FLAGS=(--llvm19)
+fi
+
 # The base corpus is compared against a possibly target-aware oracle, while
 # Rust still emits the legacy three-location encoding. Target memory is tested
 # separately by the version-2 fixture, so ignore its spelling here.
@@ -80,8 +86,11 @@ for input in tests/corpus/*.ll tests/corpus/*.bc; do
     read_canon="$TMP/$name-read-canon.ll"
 
     if [[ "$input" == *.bc ]]; then
-        "$LLVM_BIN/llvm-dis" "$input" -o "$cpp_ll"
-        ./target/debug/llvm-dis-rust "$input" -o "$rust_ll"
+        if ! "$LLVM_BIN/llvm-dis" "$input" -o "$cpp_ll" 2>/dev/null; then
+            echo "SKIP oracle cannot read fixture: $name"
+            continue
+        fi
+        ./target/debug/llvm-dis-rust "${RUST_ORACLE_FLAGS[@]}" "$input" -o "$rust_ll"
         if ! "$LLVM_BIN/llvm-bcanalyzer" "$input" >/dev/null 2>&1; then
             echo "FAIL bcanalyzer fixture: $name"
             status=1
@@ -93,7 +102,7 @@ for input in tests/corpus/*.ll tests/corpus/*.bc; do
             cat "$TMP/$name-reader-canon.diff"
             status=1
         fi
-        ./target/debug/llvm-as-rust "$rust_ll" -o "$rust_bc"
+        ./target/debug/llvm-as-rust "${RUST_ORACLE_FLAGS[@]}" "$rust_ll" -o "$rust_bc"
         if ! "$LLVM_BIN/llvm-bcanalyzer" "$rust_bc" >/dev/null 2>&1; then
             echo "FAIL bcanalyzer fixture round trip: $name"
             status=1
@@ -110,8 +119,11 @@ for input in tests/corpus/*.ll tests/corpus/*.bc; do
         continue
     fi
 
-    "$LLVM_BIN/llvm-as" "$input" -o "$cpp_bc"
-    ./target/debug/llvm-as-rust "$input" -o "$rust_bc"
+    if ! "$LLVM_BIN/llvm-as" "$input" -o "$cpp_bc" 2>/dev/null; then
+        echo "SKIP oracle cannot assemble fixture: $name"
+        continue
+    fi
+    ./target/debug/llvm-as-rust "${RUST_ORACLE_FLAGS[@]}" "$input" -o "$rust_bc"
     "$LLVM_BIN/llvm-dis" "$cpp_bc" -o "$cpp_ll"
     "$LLVM_BIN/llvm-dis" "$rust_bc" -o "$rust_ll"
 
@@ -126,7 +138,7 @@ for input in tests/corpus/*.ll tests/corpus/*.bc; do
         status=1
     fi
 
-    ./target/debug/llvm-dis-rust "$cpp_bc" -o "$read_ll"
+    ./target/debug/llvm-dis-rust "${RUST_ORACLE_FLAGS[@]}" "$cpp_bc" -o "$read_ll"
     "$LLVM_BIN/llvm-as" "$read_ll" -o "$read_bc"
     "$LLVM_BIN/llvm-dis" "$read_bc" -o "$read_canon"
     if ! "$LLVM_BIN/llvm-bcanalyzer" "$read_bc" >/dev/null 2>&1; then

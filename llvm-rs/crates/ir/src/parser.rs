@@ -614,6 +614,7 @@ impl<'a> Lexer<'a> {
                     | b':'
                     | b';'
                     | b'!'
+                    | b'|'
             )
         });
         let kind = if is_float_literal(text) {
@@ -1382,7 +1383,9 @@ enum DebugFieldValue {
     Meta(MetadataId),
     Str(Vec<u8>),
     Int(u64),
+    WideInt(u128),
     Signed(i64),
+    WideSigned(i128),
     Names(Vec<DebugName>),
 }
 
@@ -1471,6 +1474,37 @@ fn parse_checksum_kind(name: &str) -> Option<u64> {
     })
 }
 
+fn expression_op_size(op: u64) -> usize {
+    if (0x70..=0x8f).contains(&op) {
+        return 2;
+    }
+    match op {
+        0x1001 | 0x1000 | 0x1006 | 0x1007 | 0x92 => 3,
+        0x10 | 0x11 | 0x55 | 0x23 | 0x1002 | 0x1003 | 0x1005 | 0x90 => 2,
+        _ => 1,
+    }
+}
+
+fn append_deref_expression(elements: &mut Vec<u64>) {
+    let mut result = Vec::with_capacity(elements.len() + 1);
+    let mut inserted = false;
+    let mut index = 0;
+    while index < elements.len() {
+        let op = elements[index];
+        let size = expression_op_size(op).min(elements.len() - index);
+        if !inserted && (op == 0x9f || op == 0x1000) {
+            result.push(0x06);
+            inserted = true;
+        }
+        result.extend_from_slice(&elements[index..index + size]);
+        index += size;
+    }
+    if !inserted {
+        result.push(0x06);
+    }
+    *elements = result;
+}
+
 struct Parser<'a> {
     lexer: Lexer<'a>,
     tokens: TokenWindow<'a>,
@@ -1499,6 +1533,7 @@ struct Parser<'a> {
     pending_callee_addrspaces: Vec<PendingCalleeAddrspace>,
     pending_local_callee_addrspaces: Vec<PendingLocalCalleeAddrspace>,
     pending_block_addresses: Vec<(ConstId, FuncId, Symbol)>,
+    pending_deref_expressions: Vec<(MetadataId, MetadataId)>,
     release: Option<Box<dyn FnMut(usize) + 'a>>,
     // Once an operand names a local before its definition, definitions must
     // reuse the placeholder; before that they can skip the name lookup.
@@ -1535,6 +1570,7 @@ impl<'a> Parser<'a> {
             pending_callee_addrspaces: Vec::new(),
             pending_local_callee_addrspaces: Vec::new(),
             pending_block_addresses: Vec::new(),
+            pending_deref_expressions: Vec::new(),
             release: None,
             saw_forward_local: false,
         }
@@ -2034,20 +2070,33 @@ impl<'a> Parser<'a> {
             let value = *value;
             self.advance();
             if negative {
-                if value > (1u128 << 63) {
+                if value > (1u128 << 127) {
                     return Err(self.error("negative debug metadata value is out of range"));
                 }
-                return Ok(DebugFieldValue::Signed(-(value as i64)));
+                let signed = if value == 1u128 << 127 {
+                    i128::MIN
+                } else {
+                    -(value as i128)
+                };
+                if signed < i64::MIN as i128 {
+                    return Ok(DebugFieldValue::WideSigned(signed));
+                }
+                return Ok(DebugFieldValue::Signed(signed as i64));
             }
             let signed_value = value as i128;
             if signed_value < 0 {
                 if signed_value < i64::MIN as i128 {
-                    return Err(self.error("negative debug metadata value is out of range"));
+                    return Ok(DebugFieldValue::WideSigned(signed_value));
                 }
                 return Ok(DebugFieldValue::Signed(signed_value as i64));
             }
-            let value = u64::try_from(value)
-                .map_err(|_| self.error("debug metadata value is out of range"))?;
+            let value = u64::try_from(value).ok();
+            let Some(value) = value else {
+                if self.at_punct('|') {
+                    return Err(self.error("debug metadata flag value is out of range"));
+                }
+                return Ok(DebugFieldValue::WideInt(signed_value as u128));
+            };
             if self.at_punct('|') {
                 let mut names = vec![DebugName::Number(value)];
                 while self.eat_punct('|') {
@@ -2236,16 +2285,18 @@ impl<'a> Parser<'a> {
             }
             "DIEnumerator" => {
                 let (value, signed_literal) = match debug_field(fields, "value") {
-                    Some(DebugFieldValue::Signed(value)) => (*value as u64, true),
-                    Some(DebugFieldValue::Int(value)) => (*value, false),
+                    Some(DebugFieldValue::Signed(value)) => (*value as i128 as u128, true),
+                    Some(DebugFieldValue::WideSigned(value)) => (*value as u128, true),
+                    Some(DebugFieldValue::Int(value)) => (*value as u128, false),
+                    Some(DebugFieldValue::WideInt(value)) => (*value, false),
                     _ => (0, false),
                 };
                 let is_unsigned = debug_bool(fields, "isUnsigned").unwrap_or(false);
                 if is_unsigned && signed_literal {
                     return Err(self.error("unsigned enumerator with negative value"));
                 }
-                if !is_unsigned && !signed_literal && value > i64::MAX as u64 {
-                    return Err(self.error("signed DIEnumerator value does not fit in 64 bits"));
+                if !is_unsigned && !signed_literal && value > i128::MAX as u128 {
+                    return Err(self.error("signed DIEnumerator value does not fit in 128 bits"));
                 }
                 DebugKind::Enumerator {
                     name: self.debug_string(fields, "name"),
@@ -2491,6 +2542,16 @@ impl<'a> Parser<'a> {
             }
             DebugFieldValue::Signed(value) => {
                 let ty = self.module.types.int(64);
+                let constant = self.module.const_int(ty, *value as u128);
+                Some(self.module.add_metadata_value(ty, constant))
+            }
+            DebugFieldValue::WideInt(value) => {
+                let ty = self.module.types.int(128);
+                let constant = self.module.const_int(ty, *value);
+                Some(self.module.add_metadata_value(ty, constant))
+            }
+            DebugFieldValue::WideSigned(value) => {
+                let ty = self.module.types.int(128);
                 let constant = self.module.const_int(ty, *value as u128);
                 Some(self.module.add_metadata_value(ty, constant))
             }
@@ -2776,19 +2837,23 @@ impl<'a> Parser<'a> {
     }
 
     fn deref_expression(&mut self, expression: MetadataId) -> Result<MetadataId> {
-        let mut elements = match self.module.metadata(expression) {
+        let elements = match self.module.metadata(expression) {
             Metadata::Debug(node) => match &node.kind {
                 DebugKind::Expression { elements } => elements.clone(),
                 _ => return Err(self.error("llvm.dbg.addr expression is not a DIExpression")),
             },
             Metadata::Placeholder => {
-                return Err(
-                    self.error("llvm.dbg.addr expression must be defined before the intrinsic")
-                );
+                let id = self.module.add_metadata(Metadata::Placeholder);
+                self.pending_deref_expressions.push((id, expression));
+                return Ok(id);
             }
             _ => return Err(self.error("llvm.dbg.addr expression is not a DIExpression")),
         };
-        elements.push(6); // DW_OP_deref
+        Ok(self.add_deref_expression(elements))
+    }
+
+    fn add_deref_expression(&mut self, mut elements: Vec<u64>) -> MetadataId {
+        append_deref_expression(&mut elements);
         let id = self
             .module
             .add_metadata(Metadata::Debug(Box::new(DebugNode {
@@ -2796,7 +2861,32 @@ impl<'a> Parser<'a> {
                 kind: DebugKind::Expression { elements },
             })));
         self.mark_metadata_resolved(id);
-        Ok(id)
+        id
+    }
+
+    fn finish_pending_deref_expressions(
+        &mut self,
+        redirects: &FastHashMap<MetadataId, MetadataId>,
+    ) -> Result<()> {
+        let pending = std::mem::take(&mut self.pending_deref_expressions);
+        for (target, source) in pending {
+            let source = redirects.get(&source).copied().unwrap_or(source);
+            let mut elements = match self.module.metadata(source) {
+                Metadata::Debug(node) => match &node.kind {
+                    DebugKind::Expression { elements } => elements.clone(),
+                    _ => return Err(self.error("llvm.dbg.addr expression is not a DIExpression")),
+                },
+                _ => return Err(self.error("llvm.dbg.addr expression is not a DIExpression")),
+            };
+            append_deref_expression(&mut elements);
+            *self.module.metadata.get_mut(target) = Metadata::Debug(Box::new(DebugNode {
+                distinct: false,
+                kind: DebugKind::Expression { elements },
+            }));
+            self.module.metadata_nodes.push(target);
+            self.mark_metadata_resolved(target);
+        }
+        Ok(())
     }
 
     fn parse_debug_record(&mut self, function: &mut Function, name: &str) -> Result<DebugRecord> {
@@ -2892,6 +2982,7 @@ impl<'a> Parser<'a> {
     fn finish_metadata(&mut self) -> Result<()> {
         let redirects = std::mem::take(&mut self.metadata_redirects);
         self.module.apply_metadata_redirects(&redirects);
+        self.finish_pending_deref_expressions(&redirects)?;
         for (number, id) in self.metadata_slots.iter() {
             if matches!(self.module.metadata(id), Metadata::Placeholder) {
                 return Err(Error::parse(format!(
@@ -4864,9 +4955,9 @@ impl<'a> Parser<'a> {
                 ));
             }
         };
-        if scalable {
+        if self.module.types.is_valid(result_ty) && result_ty != vector_ty {
             return Err(Error::parse_at(
-                "scalable insertelement constants are not folded",
+                "insertelement result type does not match the vector",
                 span,
             ));
         }
@@ -4882,11 +4973,15 @@ impl<'a> Parser<'a> {
                 span,
             ));
         }
-        if self.module.types.is_valid(result_ty) && result_ty != vector_ty {
-            return Err(Error::parse_at(
-                "insertelement result type does not match the vector",
-                span,
-            ));
+        if scalable {
+            return Ok(self.module.add_constant(Constant::new(
+                vector_ty,
+                ConstKind::Expr(ConstExpr::InsertElement {
+                    vector: Operand::constant(vector_ty, vector),
+                    value: Operand::constant(value_ty, value),
+                    index: Operand::constant(index_ty, index),
+                }),
+            )));
         }
         let mut lanes = self.const_vector_lanes(vector, len, elem, span)?;
         let index = match self.module.constant(index).kind.clone() {
@@ -4984,10 +5079,14 @@ impl<'a> Parser<'a> {
             if matches!(self.module.constant(lhs).kind, ConstKind::ZeroInitializer) && zero_mask {
                 return Ok(self.module.const_zero(result_ty_actual));
             }
-            return Err(Error::parse_at(
-                "scalable shufflevector constants are not folded",
-                span,
-            ));
+            return Ok(self.module.add_constant(Constant::new(
+                result_ty_actual,
+                ConstKind::Expr(ConstExpr::ShuffleVector {
+                    lhs: Operand::constant(lhs_ty, lhs),
+                    rhs: Operand::constant(rhs_ty, rhs),
+                    mask: Operand::constant(mask_ty, mask),
+                }),
+            )));
         }
         let lhs_lanes = self.const_vector_lanes(lhs, len, elem, span)?;
         let rhs_lanes = self.const_vector_lanes(rhs, len, elem, span)?;
@@ -5632,7 +5731,7 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn parse_callee(&mut self, function: &mut Function) -> Result<Operand> {
+    fn parse_callee(&mut self, function: &mut Function, addrspace: Option<u32>) -> Result<Operand> {
         match self.peek_kind().clone() {
             TokenKind::Ident(text) if &*text == "asm" => {
                 let constant = self.parse_inline_asm(INVALID_TYPE)?;
@@ -5641,7 +5740,8 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Ident(text) if &*text == "dso_local_equivalent" => {
                 self.advance();
-                let (ty, value) = self.parse_global_value_operand("dso_local_equivalent")?;
+                let (ty, value) =
+                    self.parse_global_value_operand("dso_local_equivalent", addrspace)?;
                 let constant = self.module.add_constant(Constant::new(
                     ty,
                     ConstKind::Expr(ConstExpr::DsoLocalEquivalent { value }),
@@ -5650,7 +5750,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Ident(text) if &*text == "no_cfi" => {
                 self.advance();
-                let (ty, value) = self.parse_global_value_operand("no_cfi")?;
+                let (ty, value) = self.parse_global_value_operand("no_cfi", addrspace)?;
                 let constant = self.module.add_constant(Constant::new(
                     ty,
                     ConstKind::Expr(ConstExpr::NoCfi { value }),
@@ -5701,7 +5801,11 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_global_value_operand(&mut self, what: &str) -> Result<(TypeId, Operand)> {
+    fn parse_global_value_operand(
+        &mut self,
+        what: &str,
+        expected_addrspace: Option<u32>,
+    ) -> Result<(TypeId, Operand)> {
         let token = self.take();
         let (name, quoted, span) = match token.kind {
             TokenKind::Global(name) => (name, token.quoted, token.span),
@@ -5727,7 +5831,9 @@ impl<'a> Parser<'a> {
             Ok((ty, Operand::global(ty, id)))
         } else {
             let id = self.module.function_or_insert(symbol);
-            let ty = self.module.types.pointer();
+            let addrspace =
+                expected_addrspace.unwrap_or_else(|| self.module.program_address_space());
+            let ty = self.module.types.pointer_in(addrspace);
             Ok((ty, Operand::function(ty, id)))
         }
     }
@@ -6933,7 +7039,7 @@ impl<'a> Parser<'a> {
             Type::Function { ret, .. } => *ret,
             _ => ty,
         };
-        let callee = self.parse_callee(function)?;
+        let callee = self.parse_callee(function, callee_addrspace)?;
         self.queue_callee_addrspace(callee, callee_addrspace, self.peek().span)?;
         self.expect_punct('(')?;
         self.skip_eol();
@@ -7769,7 +7875,7 @@ define <vscale x 4 x i32> @sp() {
             "{text}"
         );
         assert!(
-            text.contains("ret <vscale x 4 x i32> shufflevector ("),
+            text.contains("ret <vscale x 4 x i32> splat (i32 5)"),
             "{text}"
         );
         assert!(text.contains("ret <vscale x 4 x i32> undef"), "{text}");
@@ -7915,6 +8021,35 @@ entry:
         assert!(verify_module(&module).is_ok());
         let printed = print_module(&module);
         assert!(printed.contains("ret ptr @f"), "{printed}");
+    }
+
+    #[test]
+    fn forward_dso_initializer_uses_function_address_space() {
+        let source = r#"
+target datalayout = "P1"
+@d = global ptr addrspace(1) dso_local_equivalent @f
+
+define void @f() addrspace(1) {
+entry:
+  ret void
+}
+"#;
+        let module = parse_module(source).expect("parse forward dso initializer");
+        assert!(verify_module(&module).is_ok());
+        let d = module
+            .globals
+            .iter()
+            .find_map(|(_, global)| (module.name(global.name) == "d").then_some(global))
+            .expect("d global");
+        let init = module.constant(d.init.expect("d initializer"));
+        assert!(matches!(module.types.get(init.ty), Type::Pointer(1)));
+        let ConstKind::Expr(ConstExpr::DsoLocalEquivalent { value }) = init.kind else {
+            panic!("d should use dso_local_equivalent");
+        };
+        assert!(matches!(module.types.get(value.ty), Type::Pointer(1)));
+        assert!(
+            print_module(&module).contains("@d = global ptr addrspace(1) dso_local_equivalent @f")
+        );
     }
 
     #[test]

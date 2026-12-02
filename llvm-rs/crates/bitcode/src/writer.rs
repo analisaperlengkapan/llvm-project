@@ -1684,6 +1684,21 @@ impl<'a> Writer<'a> {
         }
     }
 
+    fn debug_int_literal(&self, field: &str, id: Option<MetadataId>) -> Result<u64> {
+        let Some(id) = id else {
+            return Ok(0);
+        };
+        if let Metadata::Value { ty, value } = self.module.metadata(id)
+            && matches!(self.module.types.get(*ty), Type::Int(_))
+            && let ConstKind::Int(value) = self.module.constant(*value).kind
+        {
+            return Ok(value as u64);
+        }
+        Err(Error::bitcode(format!(
+            "LLVM 19 bitcode cannot represent a non-constant {field}"
+        )))
+    }
+
     fn write_debug_record(&mut self, node: &DebugNode) -> Result<()> {
         let mut record = Vec::new();
         match &node.kind {
@@ -1717,22 +1732,45 @@ impl<'a> Writer<'a> {
                 extra_inhabitants,
                 flags,
             } => {
-                let size_is_metadata = u64::from(size.is_some()) << 1;
-                let record = [
-                    size_is_metadata | u64::from(node.distinct),
-                    u64::from(*tag),
-                    self.debug_opt_id(*name)?,
-                    self.debug_opt_id(*size)?,
-                    u64::from(*align),
-                    u64::from(*encoding),
-                    u64::from(*flags),
-                    u64::from(*extra_inhabitants),
-                    u64::from(*data_size),
-                    self.debug_opt_id(*file)?,
-                    u64::from(*line),
-                    self.debug_opt_id(*scope)?,
-                ];
-                self.stream.emit_record(METADATA_BASIC_TYPE, &record);
+                if self.llvm19_compat {
+                    if *extra_inhabitants != 0 || *data_size != 0 {
+                        return Err(Error::bitcode(
+                            "LLVM 19 bitcode cannot represent DIBasicType extra inhabitants or data size",
+                        ));
+                    }
+                    if file.is_some() || *line != 0 || scope.is_some() {
+                        return Err(Error::bitcode(
+                            "LLVM 19 bitcode cannot represent DIBasicType file, line, or scope",
+                        ));
+                    }
+                    let record = [
+                        u64::from(node.distinct),
+                        u64::from(*tag),
+                        self.debug_opt_id(*name)?,
+                        self.debug_int_literal("DIBasicType size", *size)?,
+                        u64::from(*align),
+                        u64::from(*encoding),
+                        u64::from(*flags),
+                    ];
+                    self.stream.emit_record(METADATA_BASIC_TYPE, &record);
+                } else {
+                    let size_is_metadata = u64::from(size.is_some()) << 1;
+                    let record = [
+                        size_is_metadata | u64::from(node.distinct),
+                        u64::from(*tag),
+                        self.debug_opt_id(*name)?,
+                        self.debug_opt_id(*size)?,
+                        u64::from(*align),
+                        u64::from(*encoding),
+                        u64::from(*flags),
+                        u64::from(*extra_inhabitants),
+                        u64::from(*data_size),
+                        self.debug_opt_id(*file)?,
+                        u64::from(*line),
+                        self.debug_opt_id(*scope)?,
+                    ];
+                    self.stream.emit_record(METADATA_BASIC_TYPE, &record);
+                }
             }
             DebugKind::Macro {
                 macinfo,
@@ -1869,16 +1907,29 @@ impl<'a> Writer<'a> {
                 annotations,
                 ptr_auth,
             } => {
-                record.push(u64::from(node.distinct) | 2);
+                let (flags_word, size, offset) = if self.llvm19_compat {
+                    (
+                        u64::from(node.distinct),
+                        self.debug_int_literal("DIDerivedType size", *size)?,
+                        self.debug_int_literal("DIDerivedType offset", *offset)?,
+                    )
+                } else {
+                    (
+                        u64::from(node.distinct) | 2,
+                        self.debug_opt_id(*size)?,
+                        self.debug_opt_id(*offset)?,
+                    )
+                };
+                record.push(flags_word);
                 record.push(u64::from(*tag));
                 record.push(self.debug_opt_id(*name)?);
                 record.push(self.debug_opt_id(*file)?);
                 record.push(u64::from(*line));
                 record.push(self.debug_opt_id(*scope)?);
                 record.push(self.debug_opt_id(*base_type)?);
-                record.push(self.debug_opt_id(*size)?);
+                record.push(size);
                 record.push(u64::from(*align));
-                record.push(self.debug_opt_id(*offset)?);
+                record.push(offset);
                 record.push(u64::from(*flags));
                 record.push(self.debug_opt_id(*extra_data)?);
                 record.push(address_space.map_or(0, |space| u64::from(space) + 1));
@@ -1895,17 +1946,21 @@ impl<'a> Writer<'a> {
                 record.push(u64::from(node.distinct) | (u64::from(*is_unsigned) << 1) | 4);
                 record.push(u64::from(*bit_width));
                 record.push(self.debug_opt_id(*name)?);
-                let raw = if *bit_width >= 64 {
-                    *value
-                } else {
-                    *value & ((1u64 << *bit_width) - 1)
-                };
-                let rotated = if (raw as i64) >= 0 {
-                    raw << 1
-                } else {
-                    raw.wrapping_neg() << 1 | 1
-                };
-                record.push(rotated);
+                let word_count = bit_width.div_ceil(64).max(1);
+                for index in 0..word_count {
+                    let shift = index * 64;
+                    let raw = if shift >= 128 {
+                        0
+                    } else {
+                        (*value >> shift) as u64
+                    };
+                    let rotated = if (raw as i64) >= 0 {
+                        raw << 1
+                    } else {
+                        raw.wrapping_neg() << 1 | 1
+                    };
+                    record.push(rotated);
+                }
                 self.stream.emit_record(METADATA_ENUMERATOR, &record);
             }
             DebugKind::Subrange {
@@ -1944,16 +1999,29 @@ impl<'a> Writer<'a> {
                 rank,
                 annotations,
             } => {
-                record.push(u64::from(node.distinct) | 2 | 4);
+                let (flags_word, size, offset) = if self.llvm19_compat {
+                    (
+                        u64::from(node.distinct) | 2,
+                        self.debug_int_literal("DICompositeType size", *size)?,
+                        self.debug_int_literal("DICompositeType offset", *offset)?,
+                    )
+                } else {
+                    (
+                        u64::from(node.distinct) | 2 | 4,
+                        self.debug_opt_id(*size)?,
+                        self.debug_opt_id(*offset)?,
+                    )
+                };
+                record.push(flags_word);
                 record.push(u64::from(*tag));
                 record.push(self.debug_opt_id(*name)?);
                 record.push(self.debug_opt_id(*file)?);
                 record.push(u64::from(*line));
                 record.push(self.debug_opt_id(*scope)?);
                 record.push(self.debug_opt_id(*base_type)?);
-                record.push(self.debug_opt_id(*size)?);
+                record.push(size);
                 record.push(u64::from(*align));
-                record.push(self.debug_opt_id(*offset)?);
+                record.push(offset);
                 record.push(u64::from(*flags));
                 record.push(self.debug_opt_id(*elements)?);
                 record.push(u64::from(*runtime_lang));
@@ -2021,17 +2089,29 @@ impl<'a> Writer<'a> {
                 record.push(u64::from(*ranges_base_address));
                 record.push(self.debug_opt_id(*sysroot)?);
                 record.push(self.debug_opt_id(*sdk)?);
-                if *dialect > 2 {
-                    return Err(Error::bitcode("DICompileUnit dialect is out of range"));
+                if self.llvm19_compat {
+                    if *language & (1u64 << 63) != 0
+                        || *source_language_version != 0
+                        || *dialect != 0
+                    {
+                        return Err(Error::bitcode(
+                            "LLVM 19 bitcode cannot represent DICompileUnit source language version or dialect",
+                        ));
+                    }
+                    self.stream.emit_record(METADATA_COMPILE_UNIT, &record);
+                } else {
+                    if *dialect > 2 {
+                        return Err(Error::bitcode("DICompileUnit dialect is out of range"));
+                    }
+                    if *source_language_version != 0 && *language & (1u64 << 63) == 0 {
+                        return Err(Error::bitcode(
+                            "DICompileUnit sourceLanguageVersion requires a versioned language",
+                        ));
+                    }
+                    record.push(u64::from(*source_language_version));
+                    record.push(u64::from(*dialect));
+                    self.stream.emit_record(METADATA_COMPILE_UNIT, &record);
                 }
-                if *source_language_version != 0 && *language & (1u64 << 63) == 0 {
-                    return Err(Error::bitcode(
-                        "DICompileUnit sourceLanguageVersion requires a versioned language",
-                    ));
-                }
-                record.push(u64::from(*source_language_version));
-                record.push(u64::from(*dialect));
-                self.stream.emit_record(METADATA_COMPILE_UNIT, &record);
             }
             DebugKind::Subprogram {
                 scope,
@@ -2087,6 +2167,11 @@ impl<'a> Writer<'a> {
                 atom_group,
                 atom_rank,
             } => {
+                if self.llvm19_compat && (*atom_group != 0 || *atom_rank != 0) {
+                    return Err(Error::bitcode(
+                        "LLVM 19 bitcode cannot represent DILocation atom group or atom rank",
+                    ));
+                }
                 record.push(u64::from(node.distinct));
                 record.push(u64::from(*line));
                 record.push(u64::from(*column));
@@ -2094,8 +2179,10 @@ impl<'a> Writer<'a> {
                 record.push(self.debug_metadata_id(scope)? - 1);
                 record.push(self.debug_opt_id(*inlined_at)?);
                 record.push(u64::from(*implicit_code));
-                record.push(*atom_group);
-                record.push(u64::from(*atom_rank));
+                if !self.llvm19_compat {
+                    record.push(*atom_group);
+                    record.push(u64::from(*atom_rank));
+                }
                 self.stream.emit_record(METADATA_LOCATION, &record);
             }
             DebugKind::LocalVariable {
@@ -2166,13 +2253,20 @@ impl<'a> Writer<'a> {
                 is_artificial,
                 coro_suspend_idx,
             } => {
+                if self.llvm19_compat && (*column != 0 || coro_suspend_idx.is_some()) {
+                    return Err(Error::bitcode(
+                        "LLVM 19 bitcode cannot represent DILabel column or coroutine suspend index",
+                    ));
+                }
                 record.push(u64::from(node.distinct) | (u64::from(*is_artificial) << 1));
                 record.push(self.debug_opt_id(*scope)?);
                 record.push(self.debug_opt_id(*name)?);
                 record.push(self.debug_opt_id(*file)?);
                 record.push(u64::from(*line));
-                record.push(u64::from(*column));
-                record.push(coro_suspend_idx.map_or(u64::MAX, u64::from));
+                if !self.llvm19_compat {
+                    record.push(u64::from(*column));
+                    record.push(coro_suspend_idx.map_or(u64::MAX, u64::from));
+                }
                 self.stream.emit_record(METADATA_LABEL, &record);
             }
             DebugKind::AssignId => {

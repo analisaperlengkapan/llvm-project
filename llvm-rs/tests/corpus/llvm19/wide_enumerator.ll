@@ -1,0 +1,17 @@
+source_filename = "wide_enumerator.c"
+@e = global i32 0, !dbg !8
+!llvm.dbg.cu = !{!0}
+!llvm.module.flags = !{!2}
+!0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !1, producer: "x", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug, globals: !9)
+!1 = !DIFile(filename: "a.c", directory: "/")
+!2 = !{i32 2, !"Debug Info Version", i32 3}
+!3 = distinct !DICompositeType(tag: DW_TAG_enumeration_type, name: "E", file: !1, line: 1, baseType: !4, size: 128, elements: !5)
+!4 = !DIBasicType(name: "unsigned __int128", size: 128, encoding: DW_ATE_unsigned)
+!5 = !{!6, !7, !12}
+!6 = !DIEnumerator(name: "big", value: 18446744073709551616, isUnsigned: true)
+!7 = !DIEnumerator(name: "small", value: 3, isUnsigned: true)
+!8 = !DIGlobalVariableExpression(var: !10, expr: !11)
+!9 = !{!8}
+!10 = distinct !DIGlobalVariable(name: "e", scope: !0, file: !1, line: 1, type: !3, isLocal: false, isDefinition: true)
+!11 = !DIExpression()
+!12 = !DIEnumerator(name: "neg", value: -9223372036854775809)

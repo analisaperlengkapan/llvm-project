@@ -1430,16 +1430,31 @@ impl Reader {
         } else {
             (64, 2, 1)
         };
-        if bit_width == 0 || bit_width > 64 {
-            return Err(Error::bitcode("DIEnumerator width is not in 1..=64"));
+        if bit_width == 0 || bit_width > 128 {
+            return Err(Error::bitcode("DIEnumerator width is not in 1..=128"));
         }
-        let decoded = decode_signed(record.operands[value_index]) as u64;
-        let value = if bit_width >= 64 {
+        let word_count = if is_big_int {
+            usize::try_from(bit_width.div_ceil(64))
+                .map_err(|_| Error::bitcode("invalid DIEnumerator width"))?
+        } else {
+            1
+        };
+        if record.operands.len() < value_index + word_count {
+            return Err(Error::bitcode("invalid DIEnumerator record"));
+        }
+        let mut decoded = 0u128;
+        for (index, word) in record.operands[value_index..value_index + word_count]
+            .iter()
+            .enumerate()
+        {
+            decoded |= (decode_signed(*word) as u64 as u128) << (index * 64);
+        }
+        let value = if bit_width >= 128 {
             decoded
         } else {
-            let mask = (1u64 << bit_width) - 1;
+            let mask = (1u128 << bit_width) - 1;
             let mut value = decoded & mask;
-            if !is_unsigned && value & (1u64 << (bit_width - 1)) != 0 {
+            if !is_unsigned && value & (1u128 << (bit_width - 1)) != 0 {
                 value |= !mask;
             }
             value

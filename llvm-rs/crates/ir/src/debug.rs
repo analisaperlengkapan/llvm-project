@@ -208,7 +208,7 @@ pub enum DebugKind {
         ptr_auth: u64,
     },
     Enumerator {
-        value: u64,
+        value: u128,
         bit_width: u32,
         is_unsigned: bool,
         name: Option<MetadataId>,
@@ -735,16 +735,18 @@ pub fn macinfo_name(value: u64) -> Option<&'static str> {
 }
 
 /// Returns the APInt bit width LLVM assigns to a `DIEnumerator` value.
-pub fn enumerator_bit_width(value: u64, is_unsigned: bool) -> u32 {
+pub fn enumerator_bit_width(value: u128, is_unsigned: bool) -> u32 {
     if is_unsigned {
-        return 64u32.saturating_sub(value.leading_zeros()).max(1);
+        return (128u32 - value.leading_zeros()).max(1);
     }
-    let signed = value as i64;
+    let signed = value as i128;
     if signed >= 0 {
-        (64 - value.leading_zeros()).saturating_add(1).clamp(1, 64)
+        (128 - value.leading_zeros())
+            .saturating_add(1)
+            .clamp(1, 128)
     } else {
-        let magnitude = signed.wrapping_neg() as u64 - 1;
-        (64 - magnitude.leading_zeros()).saturating_add(1).max(1)
+        let magnitude = signed.wrapping_neg() as u128 - 1;
+        (128 - magnitude.leading_zeros()).saturating_add(1).max(1)
     }
 }
 
@@ -825,6 +827,24 @@ pub fn parse_language(name: &str) -> Option<u64> {
         "DW_LANG_Swift" => 0x001e,
         "DW_LANG_Julia" => 0x001f,
         "DW_LANG_Zig" => 0x0027,
+        "DW_LANG_Crystal" => 0x0028,
+        "DW_LANG_Fortran18" => 0x002d,
+        "DW_LANG_Ada2005" => 0x002e,
+        "DW_LANG_Ada2012" => 0x002f,
+        "DW_LANG_HIP" => 0x0030,
+        "DW_LANG_Assembly" => 0x0031,
+        "DW_LANG_C_sharp" => 0x0032,
+        "DW_LANG_Mojo" => 0x0033,
+        "DW_LANG_GLSL" => 0x0034,
+        "DW_LANG_GLSL_ES" => 0x0035,
+        "DW_LANG_HLSL" => 0x0036,
+        "DW_LANG_OpenCL_CPP" => 0x0037,
+        "DW_LANG_CPP_for_OpenCL" => 0x0038,
+        "DW_LANG_SYCL" => 0x0039,
+        "DW_LANG_Metal" => 0x003d,
+        "DW_LANG_Ruby" => 0x0040,
+        "DW_LANG_Move" => 0x0041,
+        "DW_LANG_Hylo" => 0x0042,
         _ => return None,
     })
 }
@@ -860,6 +880,24 @@ pub fn language_name(value: u64) -> Option<&'static str> {
         0x001e => "DW_LANG_Swift",
         0x001f => "DW_LANG_Julia",
         0x0027 => "DW_LANG_Zig",
+        0x0028 => "DW_LANG_Crystal",
+        0x002d => "DW_LANG_Fortran18",
+        0x002e => "DW_LANG_Ada2005",
+        0x002f => "DW_LANG_Ada2012",
+        0x0030 => "DW_LANG_HIP",
+        0x0031 => "DW_LANG_Assembly",
+        0x0032 => "DW_LANG_C_sharp",
+        0x0033 => "DW_LANG_Mojo",
+        0x0034 => "DW_LANG_GLSL",
+        0x0035 => "DW_LANG_GLSL_ES",
+        0x0036 => "DW_LANG_HLSL",
+        0x0037 => "DW_LANG_OpenCL_CPP",
+        0x0038 => "DW_LANG_CPP_for_OpenCL",
+        0x0039 => "DW_LANG_SYCL",
+        0x003d => "DW_LANG_Metal",
+        0x0040 => "DW_LANG_Ruby",
+        0x0041 => "DW_LANG_Move",
+        0x0042 => "DW_LANG_Hylo",
         _ => return None,
     })
 }
@@ -905,6 +943,10 @@ pub fn parse_language_name(name: &str) -> Option<u64> {
         "DW_LNAME_CPP_for_OpenCL" => 0x0024,
         "DW_LNAME_SYCL" => 0x0025,
         "DW_LNAME_Ruby" => 0x0026,
+        "DW_LNAME_Move" => 0x0027,
+        "DW_LNAME_Hylo" => 0x0028,
+        "DW_LNAME_HIP" => 0x0029,
+        "DW_LNAME_Metal" => 0x002c,
         _ => return None,
     })
 }
@@ -950,6 +992,10 @@ pub fn language_name_name(value: u64) -> Option<&'static str> {
         0x0024 => "DW_LNAME_CPP_for_OpenCL",
         0x0025 => "DW_LNAME_SYCL",
         0x0026 => "DW_LNAME_Ruby",
+        0x0027 => "DW_LNAME_Move",
+        0x0028 => "DW_LNAME_Hylo",
+        0x0029 => "DW_LNAME_HIP",
+        0x002c => "DW_LNAME_Metal",
         _ => return None,
     })
 }
@@ -1155,13 +1201,13 @@ pub fn parse_di_flag(name: &str) -> Option<u64> {
         "DIFlagTypePassByValue" => 1 << 22,
         "DIFlagTypePassByReference" => 1 << 23,
         "DIFlagEnumClass" => 1 << 24,
-        "DIFlagFixedEnum" => 1 << 25,
-        "DIFlagThunk" => 1 << 26,
-        "DIFlagNonTrivial" => 1 << 27,
-        "DIFlagBigEndian" => 1 << 28,
-        "DIFlagLittleEndian" => 1 << 29,
+        "DIFlagThunk" => 1 << 25,
+        "DIFlagNonTrivial" => 1 << 26,
+        "DIFlagBigEndian" => 1 << 27,
+        "DIFlagLittleEndian" => 1 << 28,
+        "DIFlagAllCallsDescribed" => 1 << 29,
+        "DIFlagNameIsSimplified" => 1 << 30,
         "DIFlagIndirectVirtualBase" => (1 << 2) | (1 << 5),
-        "DIFlagAllCallsDescribed" => 1 << 30,
         _ => return None,
     })
 }
@@ -1195,12 +1241,12 @@ pub fn di_flag_name(bit: u64) -> Option<&'static str> {
         4194304 => "DIFlagTypePassByValue",
         8388608 => "DIFlagTypePassByReference",
         16777216 => "DIFlagEnumClass",
-        33554432 => "DIFlagFixedEnum",
-        67108864 => "DIFlagThunk",
-        134217728 => "DIFlagNonTrivial",
-        268435456 => "DIFlagBigEndian",
-        536870912 => "DIFlagLittleEndian",
-        1073741824 => "DIFlagAllCallsDescribed",
+        33554432 => "DIFlagThunk",
+        67108864 => "DIFlagNonTrivial",
+        134217728 => "DIFlagBigEndian",
+        268435456 => "DIFlagLittleEndian",
+        536870912 => "DIFlagAllCallsDescribed",
+        1073741824 => "DIFlagNameIsSimplified",
         _ => return None,
     })
 }
@@ -1215,13 +1261,14 @@ pub fn parse_expression_op(name: &str) -> Option<u64> {
         "DW_OP_drop" => 0x13,
         "DW_OP_over" => 0x14,
         "DW_OP_swap" => 0x16,
-        "DW_OP_LLVM_fragment" => 0x1003,
-        "DW_OP_LLVM_arg" => 0x1000,
+        "DW_OP_LLVM_fragment" => 0x1000,
         "DW_OP_LLVM_convert" => 0x1001,
         "DW_OP_LLVM_tag_offset" => 0x1002,
-        "DW_OP_LLVM_entry_value" => 0x1004,
-        "DW_OP_LLVM_extract_bits_sext" => 0x1005,
-        "DW_OP_LLVM_extract_bits_zext" => 0x1006,
+        "DW_OP_LLVM_entry_value" => 0x1003,
+        "DW_OP_LLVM_implicit_pointer" => 0x1004,
+        "DW_OP_LLVM_arg" => 0x1005,
+        "DW_OP_LLVM_extract_bits_sext" => 0x1006,
+        "DW_OP_LLVM_extract_bits_zext" => 0x1007,
         _ => return None,
     })
 }
@@ -1236,13 +1283,76 @@ pub fn expression_op_name(value: u64) -> Option<&'static str> {
         0x13 => "DW_OP_drop",
         0x14 => "DW_OP_over",
         0x16 => "DW_OP_swap",
-        0x1003 => "DW_OP_LLVM_fragment",
-        0x1000 => "DW_OP_LLVM_arg",
+        0x1000 => "DW_OP_LLVM_fragment",
         0x1001 => "DW_OP_LLVM_convert",
         0x1002 => "DW_OP_LLVM_tag_offset",
-        0x1004 => "DW_OP_LLVM_entry_value",
-        0x1005 => "DW_OP_LLVM_extract_bits_sext",
-        0x1006 => "DW_OP_LLVM_extract_bits_zext",
+        0x1003 => "DW_OP_LLVM_entry_value",
+        0x1004 => "DW_OP_LLVM_implicit_pointer",
+        0x1005 => "DW_OP_LLVM_arg",
+        0x1006 => "DW_OP_LLVM_extract_bits_sext",
+        0x1007 => "DW_OP_LLVM_extract_bits_zext",
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn di_flags_match_llvm_bit_assignments() {
+        assert_eq!(parse_di_flag("DIFlagEnumClass"), Some(1 << 24));
+        assert_eq!(parse_di_flag("DIFlagThunk"), Some(1 << 25));
+        assert_eq!(parse_di_flag("DIFlagNonTrivial"), Some(1 << 26));
+        assert_eq!(parse_di_flag("DIFlagBigEndian"), Some(1 << 27));
+        assert_eq!(parse_di_flag("DIFlagLittleEndian"), Some(1 << 28));
+        assert_eq!(parse_di_flag("DIFlagAllCallsDescribed"), Some(1 << 29));
+        assert_eq!(parse_di_flag("DIFlagNameIsSimplified"), Some(1 << 30));
+        assert_eq!(parse_di_flag("DIFlagFixedEnum"), None);
+        assert_eq!(di_flag_name(1 << 25), Some("DIFlagThunk"));
+        assert_eq!(di_flag_name(1 << 30), Some("DIFlagNameIsSimplified"));
+    }
+
+    #[test]
+    fn llvm_expression_opcodes_match_llvm() {
+        assert_eq!(parse_expression_op("DW_OP_LLVM_fragment"), Some(0x1000));
+        assert_eq!(parse_expression_op("DW_OP_LLVM_convert"), Some(0x1001));
+        assert_eq!(parse_expression_op("DW_OP_LLVM_tag_offset"), Some(0x1002));
+        assert_eq!(parse_expression_op("DW_OP_LLVM_entry_value"), Some(0x1003));
+        assert_eq!(
+            parse_expression_op("DW_OP_LLVM_implicit_pointer"),
+            Some(0x1004)
+        );
+        assert_eq!(parse_expression_op("DW_OP_LLVM_arg"), Some(0x1005));
+        assert_eq!(
+            parse_expression_op("DW_OP_LLVM_extract_bits_sext"),
+            Some(0x1006)
+        );
+        assert_eq!(
+            parse_expression_op("DW_OP_LLVM_extract_bits_zext"),
+            Some(0x1007)
+        );
+    }
+
+    #[test]
+    fn language_names_cover_current_dwarf_tables() {
+        for (name, value) in [
+            ("DW_LANG_Fortran18", 0x002d),
+            ("DW_LANG_HIP", 0x0030),
+            ("DW_LANG_Metal", 0x003d),
+            ("DW_LANG_Hylo", 0x0042),
+        ] {
+            assert_eq!(parse_language(name), Some(value));
+            assert_eq!(language_name(value), Some(name));
+        }
+        for (name, value) in [
+            ("DW_LNAME_Move", 0x0027),
+            ("DW_LNAME_Hylo", 0x0028),
+            ("DW_LNAME_HIP", 0x0029),
+            ("DW_LNAME_Metal", 0x002c),
+        ] {
+            assert_eq!(parse_language_name(name), Some(value));
+            assert_eq!(language_name_name(value), Some(name));
+        }
+    }
 }

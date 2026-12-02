@@ -2108,6 +2108,30 @@ fn debug_records_survive_text_and_bitcode_roundtrip() {
 }
 
 #[test]
+fn wide_di_enumerator_survives_text_and_bitcode_roundtrip() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/corpus/llvm19/wide_enumerator.ll");
+    let source = fs::read_to_string(path).expect("read wide enumerator fixture");
+    let mut module = parse_module(&source).expect("parse wide enumerator fixture");
+    verify_module(&module).expect("verify wide enumerator fixture");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains(
+            "!DIEnumerator(name: \"big\", value: 18446744073709551616, isUnsigned: true)"
+        ),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("!DIEnumerator(name: \"neg\", value: -9223372036854775809)"),
+        "{printed}"
+    );
+    let bytes = write_bitcode(&mut module).expect("write wide enumerator fixture");
+    let read = read_bitcode(&bytes).expect("read wide enumerator fixture");
+    verify_module(&read).expect("verify wide enumerator bitcode");
+    assert_eq!(printed, print_module(&read));
+}
+
+#[test]
 fn debug_arg_list_survives_text_and_bitcode_roundtrip() {
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_arglist.ll");

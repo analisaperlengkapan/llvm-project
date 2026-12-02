@@ -1009,9 +1009,9 @@ fn write_debug_node(
             write_debug_string(module, *name, ids, out);
             debug_field(out, &mut first, "value");
             if *is_unsigned {
-                write_u64(out, *value);
+                let _ = write!(out, "{value}");
             } else {
-                let _ = write!(out, "{}", *value as i64);
+                let _ = write!(out, "{}", *value as i128);
             }
             if *is_unsigned {
                 debug_field(out, &mut first, "isUnsigned");
@@ -3525,6 +3525,70 @@ fn operand_is_null(module: &Module, operand: Operand) -> bool {
     )
 }
 
+fn scalable_splat_value(
+    module: &Module,
+    result_ty: TypeId,
+    lhs: Operand,
+    rhs: Operand,
+    mask: Operand,
+) -> Option<(TypeId, ConstId)> {
+    if !matches!(
+        module.types.get(result_ty),
+        Type::Vector { scalable: true, .. }
+    ) {
+        return None;
+    }
+    let OperandKind::Const(lhs_id) = lhs.kind() else {
+        return None;
+    };
+    let (vector, value, index) = match &module.constant(lhs_id).kind {
+        ConstKind::Expr(ConstExpr::InsertElement {
+            vector,
+            value,
+            index,
+        }) => (*vector, *value, *index),
+        _ => return None,
+    };
+    let OperandKind::Const(vector_id) = vector.kind() else {
+        return None;
+    };
+    if !matches!(module.constant(vector_id).kind, ConstKind::Poison) {
+        return None;
+    }
+    let OperandKind::Const(index_id) = index.kind() else {
+        return None;
+    };
+    if !matches!(
+        module.constant(index_id).kind,
+        ConstKind::Int(0) | ConstKind::ZeroInitializer
+    ) {
+        return None;
+    }
+    let OperandKind::Const(rhs_id) = rhs.kind() else {
+        return None;
+    };
+    if !matches!(module.constant(rhs_id).kind, ConstKind::Poison) {
+        return None;
+    }
+    let OperandKind::Const(mask_id) = mask.kind() else {
+        return None;
+    };
+    let mask_is_zero = match &module.constant(mask_id).kind {
+        ConstKind::ZeroInitializer => true,
+        ConstKind::Aggregate(elements) => elements
+            .iter()
+            .all(|element| matches!(module.constant(*element).kind, ConstKind::Int(0))),
+        _ => false,
+    };
+    if !mask_is_zero {
+        return None;
+    }
+    let OperandKind::Const(value_id) = value.kind() else {
+        return None;
+    };
+    Some((module.constant(value_id).ty, value_id))
+}
+
 fn write_const_expr(
     module: &Module,
     result_ty: TypeId,
@@ -3599,6 +3663,16 @@ fn write_const_expr(
             out.push(')');
         }
         ConstExpr::ShuffleVector { lhs, rhs, mask } => {
+            if let Some((value_ty, value)) =
+                scalable_splat_value(module, result_ty, *lhs, *rhs, *mask)
+            {
+                out.push_str("splat (");
+                write_type(out, &module.types, value_ty);
+                out.push(' ');
+                write_constant_cached(module, value, out, block_slot_cache);
+                out.push(')');
+                return;
+            }
             out.push_str("shufflevector (");
             write_const_operand(module, *lhs, out, block_slot_cache);
             out.push_str(", ");

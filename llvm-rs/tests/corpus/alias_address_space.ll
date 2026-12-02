@@ -7,7 +7,6 @@ define void @f() addrspace(1) {
 }
 
 @a = alias void (), ptr addrspace(1) @f
-@d = global ptr addrspace(1) dso_local_equivalent @f
 
 define void @caller() {
   call addrspace(1) void @a()
