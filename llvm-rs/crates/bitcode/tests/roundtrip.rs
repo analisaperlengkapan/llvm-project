@@ -1278,6 +1278,31 @@ fn module_metadata_bitcode_roundtrip() {
 }
 
 #[test]
+fn instruction_metadata_attachments_survive_bitcode() {
+    let source = r#"
+define i32 @f(i32 %a) {
+entry:
+  %x = load i32, ptr null, !range !{i32 0, i32 10}, !custom !0
+  call void @g(), !foo !1
+  ret i32 %x, !bar !2
+}
+
+declare void @g()
+
+!0 = !{!"custom"}
+!1 = !{!"foo"}
+!2 = !{!"bar"}
+"#;
+    let mut module = parse_module(source).expect("parse attachments");
+    verify_module(&module).expect("verify attachments");
+    let before = print_module(&module);
+    let bytes = write_bitcode(&mut module).expect("write attachment bitcode");
+    let read = read_bitcode(&bytes).expect("read attachment bitcode");
+    verify_module(&read).expect("verify read attachments");
+    assert_eq!(before, print_module(&read));
+}
+
+#[test]
 fn distinct_metadata_bitcode_roundtrip() {
     let source = r#"
 !rust.metadata = !{!0, !1}

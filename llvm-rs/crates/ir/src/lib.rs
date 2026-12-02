@@ -28,7 +28,7 @@ pub use function::{calling_conv_name, parse_calling_conv};
 pub use inst::{
     AtomicOrdering, AtomicRmwOp, Attribute, BinOp, CallData, CastOp, CatchSwitchData, CmpXchgData,
     FastMath, FcmpPred, GepIndex, IcmpPred, InsertValueData, InstId, InstKind, Instruction,
-    IntFlags, LandingPadClause, OperandBundle, SyncScope, TailKind, UnOp,
+    IntFlags, LandingPadClause, MetadataAttachment, OperandBundle, SyncScope, TailKind, UnOp,
 };
 pub use linkage::{Linkage, Visibility};
 pub use module::{

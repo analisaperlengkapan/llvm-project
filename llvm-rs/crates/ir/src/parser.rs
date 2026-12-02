@@ -17,7 +17,7 @@ use crate::function::{BlockId, FuncId, Function, LocalId, empty_attributes, into
 use crate::inst::{
     Alignment, AtomicOrdering, AtomicRmwOp, Attribute, BinOp, CallData, CastOp, CmpXchgData,
     FastMath, FcmpPred, GepIndex, IcmpPred, InsertValueData, InstKind, Instruction, IntFlags,
-    LandingPadClause, OperandBundle, SyncScope, TailKind, alignment,
+    LandingPadClause, MetadataAttachment, OperandBundle, SyncScope, TailKind, alignment,
 };
 use crate::linkage::{Linkage, Visibility};
 use crate::module::{
@@ -2888,12 +2888,13 @@ impl<'a> Parser<'a> {
                 None
             };
             let (kind, result_ty) = self.parse_instruction(function)?;
+            let mut attachments = Vec::new();
             loop {
                 if self.at_punct(',') && matches!(self.peek_kind_at(1), TokenKind::Meta(_)) {
                     self.advance();
-                    self.skip_metadata_attachment();
+                    attachments.push(self.parse_metadata_attachment()?);
                 } else if matches!(self.peek_kind(), TokenKind::Meta(_)) {
-                    self.skip_metadata_attachment();
+                    attachments.push(self.parse_metadata_attachment()?);
                 } else {
                     break;
                 }
@@ -2905,7 +2906,9 @@ impl<'a> Parser<'a> {
                 continue;
             }
             let terminated = kind.is_terminator();
-            let inst_id = function.add_inst(block, Instruction { kind });
+            let mut instruction = Instruction::new(kind);
+            instruction.set_metadata(attachments);
+            let inst_id = function.add_inst(block, instruction);
             current_terminated = terminated;
             if result_name.is_some() && result_ty.is_none() {
                 return Err(self.error("instruction does not produce a value"));
@@ -5378,8 +5381,11 @@ impl<'a> Parser<'a> {
                 TokenKind::Ident(text) if is_attr_keyword(&text) => {
                     attrs.push(self.parse_attribute()?);
                 }
+                TokenKind::Punct(',') if matches!(self.peek_kind_at(1), TokenKind::Meta(_)) => {
+                    return Ok(());
+                }
                 TokenKind::Punct(',') => self.advance(),
-                TokenKind::Meta(_) => self.skip_metadata_attachment(),
+                TokenKind::Meta(_) => return Ok(()),
                 TokenKind::Punct('!') => self.skip_line(),
                 _ => return Ok(()),
             }
@@ -5555,8 +5561,6 @@ impl<'a> Parser<'a> {
     fn eat_punct(&mut self, ch: char) -> bool {
         if self.at_punct(ch) {
             if ch == ',' && matches!(self.peek_kind_at(1), TokenKind::Meta(_)) {
-                self.advance();
-                self.skip_metadata_attachment();
                 return false;
             }
             self.advance();
@@ -5803,6 +5807,45 @@ impl<'a> Parser<'a> {
             }
             self.advance();
         }
+    }
+
+    fn parse_metadata_attachment(&mut self) -> Result<MetadataAttachment> {
+        let token = self.take();
+        let TokenKind::Meta(kind) = token.kind else {
+            return Err(Error::parse_at(
+                "expected a metadata attachment kind",
+                token.span,
+            ));
+        };
+        if token.numeric {
+            return Err(Error::parse_at(
+                "metadata attachment kind must be a name",
+                token.span,
+            ));
+        }
+        let operand = self.parse_metadata_operand()?;
+        let node = match operand {
+            MetadataOperand::Inline(id) | MetadataOperand::Node(id) => id,
+            MetadataOperand::Null => {
+                return Err(Error::parse_at(
+                    "metadata attachment must be a metadata node",
+                    token.span,
+                ));
+            }
+        };
+        if !matches!(
+            self.module.metadata(node),
+            Metadata::Node { .. } | Metadata::Placeholder
+        ) {
+            return Err(Error::parse_at(
+                "metadata attachment must be a metadata node",
+                token.span,
+            ));
+        }
+        Ok(MetadataAttachment {
+            kind: kind.into_owned(),
+            node,
+        })
     }
 
     fn skip_metadata_attachment(&mut self) {

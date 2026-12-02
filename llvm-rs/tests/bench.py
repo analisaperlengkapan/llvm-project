@@ -93,6 +93,11 @@ def main():
         help="generate functions with repeated metadata call arguments",
     )
     mode.add_argument(
+        "--attachments",
+        action="store_true",
+        help="generate functions with instruction metadata attachments",
+    )
+    mode.add_argument(
         "--numeric",
         action="store_true",
         help="generate functions whose locals use numbered slots instead of names",
@@ -229,6 +234,21 @@ def main():
                     out.write("done:\n")
                     out.write("  ret i32 %sum5\n}\n\n")
 
+        if args.attachments:
+            with open(source, "w", encoding="utf-8") as out:
+                out.write("declare void @use(i32)\n")
+                out.write("@slot = global i32 0\n\n")
+                for index in range(args.functions):
+                    out.write(f"define i32 @f{index}(i32 %a) {{\nentry:\n")
+                    out.write(
+                        "  %x = load i32, ptr @slot, "
+                        f"!range !{{i32 0, i32 100}}, !custom !{index}\n"
+                    )
+                    out.write(f"  call void @use(i32 %x), !foo !{index}\n")
+                    out.write(f"  ret i32 %x, !bar !{index}\n}}\n\n")
+                for index in range(args.functions):
+                    out.write(f'!{index} = !{{i32 {index}, !"attachment {index}"}}\n')
+
         if args.metadata_call:
             with open(source, "w", encoding="utf-8") as out:
                 out.write("declare i1 @llvm.type.test(ptr, metadata)\n\n")
@@ -359,6 +379,8 @@ def main():
             if args.metadata
             else "metadata-call"
             if args.metadata_call
+            else "attachments"
+            if args.attachments
             else "numeric"
             if args.numeric
             else "attr-groups"
@@ -372,6 +394,8 @@ def main():
             if args.metadata
             else "metadata calls"
             if args.metadata_call
+            else "attachment functions"
+            if args.attachments
             else "globals"
             if args.constants
             else "functions"

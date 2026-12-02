@@ -190,8 +190,13 @@ The M1 spike is implemented and differential-tested against LLVM 19.1.7.
   `METADATA_NODE`, `METADATA_DISTINCT_NODE`, `METADATA_NAME`, and
   `METADATA_NAMED_NODE` records, resolves forward node references, rejects
   corrupt string-count tables, and numbers nodes depth-first from named
-  roots like `CreateMetadataSlot`. Metadata attachments and debug-info
-  records remain out of scope and are rejected rather than dropped.
+  roots like `CreateMetadataSlot`. Instruction metadata attachments parse,
+  print, and round-trip through text and bitcode. Attachment records use
+  LLVM's zero-based metadata IDs even though numbered operands inside metadata
+  nodes are one-based, and attachment nodes are numbered before unrooted
+  definitions so Rust and C++ disassembly agree. Function and global metadata
+  attachments, plus debug-info records, remain out of scope and are rejected
+  rather than dropped.
 - `constants`: `getelementptr` and cast constant expressions, including
   `inbounds` GEPs, pointer-to-integer and integer-to-pointer casts, nested
   expressions, and forward global references. The bitcode reader and writer
@@ -207,8 +212,9 @@ pointer type rather than the function signature. Section, source filename,
 triple, data layout, and symbol names must be valid UTF-8 in bitcode and are
 rejected otherwise instead of being lossily rewritten.
 
-This slice deliberately does not cover metadata attachments or debug info,
-other integer attributes such as `allockind`, other constant expressions
+This slice deliberately does not cover function or global metadata
+attachments, debug-info records, other integer attributes such as `allockind`,
+other constant expressions
 (GEPs, casts, and `blockaddress` are supported), scalable vector shuffles,
 sync scopes beyond system and single-thread, or
 `fp128`/`x86_fp80`/`ppc_fp128` constants (wide float records are rejected).
@@ -271,17 +277,20 @@ python3 tests/bench.py --runs 11 --warmup 3
 Add `--eh` to replace the mixed corpus with 1000 `invoke`/`landingpad`/`resume`
 functions, `--wineh` for 1000 functions using
 `catchswitch`/`catchpad`/`cleanuppad`, `--metadata` for 1000 named
-metadata entries and 1000 metadata nodes, or `--metadata-call` for 1000
-functions with two identical metadata call arguments each.
+metadata entries and 1000 metadata nodes, `--metadata-call` for 1000
+functions with two identical metadata call arguments each, or `--attachments`
+for 1000 functions with `!range` plus custom attachments on a load, call, and
+return.
 
 ## M1 results
 
-Differential harness: all 78 generic corpus inputs in `tests/corpus/` (76 text
+Differential harness: all 80 generic corpus inputs in `tests/corpus/` (78 text
 modules plus two checked-in bitcode fixtures) match the selected C++ oracle in
 both directions after normalizing `source_filename`, `ModuleID`, and
-target-memory spelling. The latest run against LLVM 19.1.7 (80 PASS, 0 FAIL,
+target-memory spelling. The latest run against LLVM 19.1.7 (82 PASS, 0 FAIL,
 v2 SKIP) covers the metadata writer and reader paths in `metadata`,
-`metadata_call`, `metadata_edge`, and `duplicate_attrs`. The
+`metadata_call`, `metadata_edge`, `metadata_attachments`,
+`metadata_attachments_more`, and `duplicate_attrs`. The
 `tests/corpus/aarch64_memory.ll` fixture is checked separately against
 LLVM 19 with `--llvm19`, covering legacy AArch64 memory with differing
 default and inaccessible access. A separate
@@ -349,14 +358,14 @@ select, shufflevector, one atomic load, one atomic store, one `va_arg`, one
 
 | Tool | Median | Min-max | Peak RSS |
 | --- | ---: | ---: | ---: |
-| `llvm-as` (C++) | 67.9 ms | 65.4-71.9 ms | 59.8 MiB |
-| `llvm-as-rust` | 28.4 ms | 27.5-30.2 ms | 14.9 MiB |
-| `llvm-dis` (C++) on C++ bitcode | 67.6 ms | 62.7-74.1 ms | 58.7 MiB |
-| `llvm-dis-rust` on C++ bitcode | 25.0 ms | 23.4-25.8 ms | 14.9 MiB |
+| `llvm-as` (C++) | 75.3 ms | 71.1-83.5 ms | 61.9 MiB |
+| `llvm-as-rust` | 25.0 ms | 24.5-33.0 ms | 15.4 MiB |
+| `llvm-dis` (C++) on C++ bitcode | 61.0 ms | 59.7-64.4 ms | 59.4 MiB |
+| `llvm-dis-rust` on C++ bitcode | 16.9 ms | 16.7-18.3 ms | 15.4 MiB |
 
 Both disassemblers read the same C++-produced bitcode, so the comparison
 isolates decoder work from writer record layout. On this parser/printer/bitcode
-corpus, Rust throughput was about 2.4x the C++ assembler and 2.7x the C++
+corpus, Rust throughput was about 3.0x the C++ assembler and 3.6x the C++
 disassembler, and peak RSS was about 4.0x and 3.9x lower respectively. The
 `blockaddress`/`indirectbr` arm adds a dispatch block per function, so absolute
 times rose with the larger corpus while Rust kept a clear lead. A same-corpus
@@ -536,6 +545,20 @@ for the C++ oracle. The C++ harness reads its input inside the timed loop while
 the Rust benchmark preloads it, but these page-cached reads are below 0.1 ms on
 these inputs. These are parser/printer/bitcode throughput and memory numbers,
 not generated-code quality.
+
+On a separate 408,275-byte corpus with 2000 functions, one `!range` plus three
+custom attachments per function, and 2000 metadata nodes, the same setup
+measured:
+
+| Tool | Median | Min-max | Peak RSS |
+| --- | ---: | ---: | ---: |
+| `llvm-as` (C++) | 48.7 ms | 46.9-65.8 ms | 59.2 MiB |
+| `llvm-as-rust` | 20.2 ms | 19.8-20.9 ms | 15.4 MiB |
+| `llvm-dis` (C++) on C++ bitcode | 37.1 ms | 35.1-50.7 ms | 55.3 MiB |
+| `llvm-dis-rust` on C++ bitcode | 11.4 ms | 11.2-12.1 ms | 15.4 MiB |
+
+Rust assembly was 2.4x faster and disassembly 3.3x faster, with 3.8x and 3.6x
+lower peak RSS. `tests/bench.py --attachments` regenerates this corpus.
 
 A scaling check with the `release` profile confirms that the lead holds
 beyond the 1.31 MB corpus. On the same machine and LLVM 19.1.7 oracle,

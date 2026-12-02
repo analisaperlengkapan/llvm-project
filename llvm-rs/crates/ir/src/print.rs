@@ -1787,6 +1787,12 @@ fn write_instruction(
         }
         InstKind::Unreachable => out.push_str("unreachable"),
     }
+    for attachment in inst.metadata() {
+        out.push_str(", !");
+        out.push_str(&attachment.kind);
+        out.push(' ');
+        write_metadata_operand(module, attachment.node, metadata_ids, out);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

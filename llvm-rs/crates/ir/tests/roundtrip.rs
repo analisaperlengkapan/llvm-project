@@ -2319,6 +2319,46 @@ fn module_metadata_roundtrip() {
 }
 
 #[test]
+fn instruction_metadata_attachments_roundtrip() {
+    let source = r#"
+define i32 @f(i32 %a) {
+entry:
+  %x = load i32, ptr null, !range !{i32 0, i32 10}, !custom !0
+  call void @g(), !foo !1
+  ret i32 %x, !bar !2
+}
+
+declare void @g()
+
+!0 = !{!"custom"}
+!1 = !{!"foo"}
+!2 = !{!"bar"}
+"#;
+    let module = parse_module(source).expect("parse attachments");
+    verify_module(&module).expect("verify attachments");
+    let kinds: Vec<_> = module
+        .functions
+        .iter()
+        .filter(|(_, function)| !function.is_declaration)
+        .flat_map(|(_, function)| function.insts.iter())
+        .flat_map(|(_, inst)| {
+            inst.metadata()
+                .iter()
+                .map(|attachment| attachment.kind.as_str())
+        })
+        .collect();
+    assert_eq!(kinds, ["range", "custom", "foo", "bar"]);
+
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains("!range !0, !custom !1"),
+        "range and custom attachments must print in order\n{printed}"
+    );
+    assert!(printed.contains("call void @g(), !foo !2"), "{printed}");
+    assert!(printed.contains("ret i32 %x, !bar !3"), "{printed}");
+}
+
+#[test]
 fn metadata_forward_reference_and_distinct_node() {
     let source = r#"
 !rust.metadata = !{!0, !1}

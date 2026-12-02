@@ -8,7 +8,7 @@ use llvm_rust_support::{Arena, Error, FastHashMap, Idx, Interner, Result, Symbol
 
 use crate::constant::{ConstExpr, ConstId, ConstKind, Constant, ConstantPool};
 use crate::function::{FuncId, Function};
-use crate::inst::InstKind;
+use crate::inst::{InstKind, Instruction};
 use crate::linkage::{Linkage, Visibility};
 use crate::ty::{FloatKind, INVALID_TYPE, Type, TypeId, TypeTable};
 use crate::value::{Operand, OperandKind};
@@ -568,6 +568,7 @@ impl Module {
                 for_each_operand_mut(&mut inst.kind, |operand| {
                     remap_operand_metadata(operand, redirects);
                 });
+                remap_inst_metadata(inst, |id| redirects.get(&id).copied().unwrap_or(id));
             }
             if let Some(operand) = self.functions[function_id].personality_mut() {
                 remap_operand_metadata(operand, redirects);
@@ -651,6 +652,7 @@ impl Module {
                 for_each_operand_mut(&mut inst.kind, |operand| {
                     remap_operand_metadata(operand, &canonical);
                 });
+                remap_inst_metadata(inst, |id| resolved_metadata_id(&canonical, id));
             }
             if let Some(operand) = self.functions[function_id].personality_mut() {
                 remap_operand_metadata(operand, &canonical);
@@ -963,6 +965,9 @@ impl Module {
                 }
             }
             for (_, inst) in function.insts.iter() {
+                for attachment in inst.metadata() {
+                    stack.push(attachment.node);
+                }
                 let data = match &inst.kind {
                     InstKind::Call { data, .. }
                     | InstKind::Invoke { data, .. }
@@ -1031,6 +1036,35 @@ impl Module {
                     if matches!(self.metadata(*child), Metadata::Node { .. }) {
                         stack.push(*child);
                     }
+                }
+            }
+        }
+        let mut attachment_roots = Vec::new();
+        for (_, function) in self.functions.iter() {
+            for (_, inst) in function.insts.iter() {
+                for attachment in inst.metadata() {
+                    if matches!(self.metadata(attachment.node), Metadata::Node { .. }) {
+                        attachment_roots.push(attachment.node);
+                    }
+                }
+            }
+        }
+        stack.extend(attachment_roots.into_iter().rev());
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            ordered.push(id);
+            let Metadata::Node { operands, .. } = self.metadata(id) else {
+                continue;
+            };
+            for operand in operands.iter().rev() {
+                let (MetadataOperand::Node(child) | MetadataOperand::Inline(child)) = operand
+                else {
+                    continue;
+                };
+                if matches!(self.metadata(*child), Metadata::Node { .. }) {
+                    stack.push(*child);
                 }
             }
         }
@@ -2401,6 +2435,14 @@ pub(crate) fn resolve_local_operand_types(function: &mut Function, types: &TypeT
                 }
             }
         });
+    }
+}
+
+fn remap_inst_metadata(inst: &mut Instruction, mut remap: impl FnMut(MetadataId) -> MetadataId) {
+    if let Some(attachments) = inst.metadata.as_mut() {
+        for attachment in attachments.iter_mut() {
+            attachment.node = remap(attachment.node);
+        }
     }
 }
 
