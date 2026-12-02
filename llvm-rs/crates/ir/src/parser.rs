@@ -1061,7 +1061,7 @@ fn token_text(kind: &TokenKind<'_>) -> String {
 }
 
 fn is_function_only_attr(text: &str) -> bool {
-    matches!(text, "allocsize" | "vscale_range")
+    matches!(text, "allocsize" | "vscale_range" | "allockind")
 }
 
 fn is_value_attr_keyword(text: &str) -> bool {
@@ -1127,6 +1127,7 @@ fn is_attr_keyword(text: &str) -> bool {
             | "align"
             | "alignstack"
             | "allocsize"
+            | "allockind"
             | "vscale_range"
             | "dereferenceable"
             | "dereferenceable_or_null"
@@ -2652,6 +2653,18 @@ impl<'a> Parser<'a> {
             }
             let second = second.unwrap_or(first);
             return Ok(Attribute(format!("vscale_range({first},{second})")));
+        }
+        if name == "allockind" {
+            if !self.at_punct('(') {
+                return Err(self.error("expected '(' after `allockind`"));
+            }
+            self.expect_punct('(')?;
+            let names = self.expect_string()?;
+            self.expect_punct(')')?;
+            let spelling = format!("allockind(\"{names}\")");
+            let mask = crate::attrs::parse_allockind(&spelling)
+                .ok_or_else(|| self.error(format!("invalid allocation kind `{names}`")))?;
+            return Ok(Attribute(crate::attrs::allockind_text(mask)));
         }
         if name == "memory" {
             if !self.at_punct('(') {

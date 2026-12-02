@@ -21,6 +21,83 @@ pub fn parse_u32_pair(text: &str, name: &str) -> Option<(u32, Option<u32>)> {
     Some((first, second))
 }
 
+/// Bit for `allockind("alloc")`.
+pub const ALLOCKIND_ALLOC: u64 = 1;
+/// Bit for `allockind("realloc")`.
+pub const ALLOCKIND_REALLOC: u64 = 2;
+/// Bit for `allockind("free")`.
+pub const ALLOCKIND_FREE: u64 = 4;
+/// Bit for `allockind("uninitialized")`.
+pub const ALLOCKIND_UNINITIALIZED: u64 = 8;
+/// Bit for `allockind("zeroed")`.
+pub const ALLOCKIND_ZEROED: u64 = 16;
+/// Bit for `allockind("aligned")`.
+pub const ALLOCKIND_ALIGNED: u64 = 32;
+
+/// Parses an `allockind("...")` spelling into LLVM's allocation-kind mask.
+///
+/// Returns `None` for unknown names or for combinations rejected by LLVM 19:
+/// exactly one of alloc, realloc, and free is required; free cannot carry a
+/// modifier; and zeroed and uninitialized are mutually exclusive.
+pub fn parse_allockind(text: &str) -> Option<u64> {
+    let inner = text
+        .trim()
+        .strip_prefix("allockind(")?
+        .strip_suffix(')')?
+        .trim();
+    let inner = inner.strip_prefix('"')?.strip_suffix('"')?;
+    let mut mask = 0u64;
+    for name in inner.split(',') {
+        let bit = match name.trim() {
+            "alloc" => ALLOCKIND_ALLOC,
+            "realloc" => ALLOCKIND_REALLOC,
+            "free" => ALLOCKIND_FREE,
+            "uninitialized" => ALLOCKIND_UNINITIALIZED,
+            "zeroed" => ALLOCKIND_ZEROED,
+            "aligned" => ALLOCKIND_ALIGNED,
+            _ => return None,
+        };
+        if mask & bit != 0 {
+            return None;
+        }
+        mask |= bit;
+    }
+    let primary = mask & (ALLOCKIND_ALLOC | ALLOCKIND_REALLOC | ALLOCKIND_FREE);
+    if !matches!(
+        primary,
+        ALLOCKIND_ALLOC | ALLOCKIND_REALLOC | ALLOCKIND_FREE
+    ) {
+        return None;
+    }
+    if mask & ALLOCKIND_FREE != 0
+        && mask & (ALLOCKIND_UNINITIALIZED | ALLOCKIND_ZEROED | ALLOCKIND_ALIGNED) != 0
+    {
+        return None;
+    }
+    if mask & ALLOCKIND_UNINITIALIZED != 0 && mask & ALLOCKIND_ZEROED != 0 {
+        return None;
+    }
+    Some(mask)
+}
+
+/// Formats an allocation-kind mask as LLVM's canonical `allockind("...")`.
+pub fn allockind_text(mask: u64) -> String {
+    let mut names = Vec::new();
+    for (bit, name) in [
+        (ALLOCKIND_ALLOC, "alloc"),
+        (ALLOCKIND_REALLOC, "realloc"),
+        (ALLOCKIND_FREE, "free"),
+        (ALLOCKIND_UNINITIALIZED, "uninitialized"),
+        (ALLOCKIND_ZEROED, "zeroed"),
+        (ALLOCKIND_ALIGNED, "aligned"),
+    ] {
+        if mask & bit != 0 {
+            names.push(name);
+        }
+    }
+    format!("allockind(\"{}\")", names.join(","))
+}
+
 /// Returns true for `vscale_range(0)` and `vscale_range(0, 0)`, which LLVM
 /// treats as if the attribute were absent.
 pub fn is_absent_vscale_range(text: &str) -> bool {
@@ -136,8 +213,26 @@ pub fn parse_memory_attribute_parts(text: &str) -> Option<ParsedMemory> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ParsedMemory, is_absent_vscale_range, parse_memory_attribute_parts, parse_u32_pair,
+        ParsedMemory, allockind_text, is_absent_vscale_range, parse_allockind,
+        parse_memory_attribute_parts, parse_u32_pair,
     };
+
+    #[test]
+    fn allockind_round_trips_and_rejects_invalid_combinations() {
+        assert_eq!(parse_allockind("allockind(\"alloc,zeroed\")"), Some(17));
+        assert_eq!(
+            parse_allockind("allockind(\"aligned,alloc,zeroed\")"),
+            Some(49)
+        );
+        assert_eq!(allockind_text(49), "allockind(\"alloc,zeroed,aligned\")");
+        assert_eq!(parse_allockind("allockind(\"alloc,free\")"), None);
+        assert_eq!(parse_allockind("allockind(\"free,zeroed\")"), None);
+        assert_eq!(
+            parse_allockind("allockind(\"alloc,zeroed,uninitialized\")"),
+            None
+        );
+        assert_eq!(parse_allockind("allockind(\"bogus\")"), None);
+    }
 
     #[test]
     fn zero_vscale_range_is_absent() {

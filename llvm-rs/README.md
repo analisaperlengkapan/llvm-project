@@ -102,8 +102,8 @@ The M1 spike is implemented and differential-tested against LLVM 19.1.7.
   `nounwind`, `noreturn`, `willreturn`, `nofree`, `nosync`, `norecurse`,
   `cold`, `hot`, `optnone`, `alwaysinline`, `noinline`, `inlinehint`, and the
   rest of the legacy enum table); integer attributes (`align`, `alignstack`,
-  `allocsize`, `vscale_range`, `dereferenceable`, `dereferenceable_or_null`);
-  type attributes (`byval`,
+  `allocsize`, `allockind`, `allocalign`, `allocptr`, `vscale_range`,
+  `dereferenceable`, `dereferenceable_or_null`); type attributes (`byval`,
   `byref`, `sret`, `inalloca`, `preallocated`, `elementtype`); string
   attributes such as `"frame-pointer"="all"` with raw non-UTF-8 bytes; and
   `memory(none|read|write)` plus the legacy
@@ -214,13 +214,10 @@ pointer type rather than the function signature. Section, source filename,
 triple, data layout, and symbol names must be valid UTF-8 in bitcode and are
 rejected otherwise instead of being lossily rewritten.
 
-This slice deliberately does not cover function or global metadata
-attachments, debug-info records, other integer attributes such as `allockind`,
-other constant expressions
-(GEPs, casts, and `blockaddress` are supported), scalable vector shuffles,
-sync scopes beyond system and single-thread, or
-`fp128`/`x86_fp80`/`ppc_fp128` constants (wide float records are rejected).
-MC, object, X86, and codegen are still out of scope.
+This slice deliberately does not cover debug-info records, function-local
+metadata, `select`/`icmp`/`fcmp`/`extractelement` constant expressions, or
+`fp128`/`x86_fp80`/`ppc_fp128` constants (wide float records are rejected). MC, object, X86, and codegen are
+still out of scope.
 
 ## Commands
 
@@ -580,6 +577,20 @@ lower peak RSS. A 5000-function version of the same corpus (1.15 MB) measured
 166.1 ms versus 53.5 ms for assembly (3.1x) and 78.5 ms versus 33.5 ms for
 disassembly (2.3x), with 3.7x lower peak RSS on both sides.
 `tests/bench.py --object-attachments` regenerates this corpus.
+
+The `--allockind` corpus puts `allockind("alloc,zeroed,aligned")` on 2000
+declarations and `allockind("realloc,aligned")` plus `allocsize(0)` on every
+call. At 402,671 bytes:
+
+| Tool | Median | Min-max | Peak RSS |
+| --- | ---: | ---: | ---: |
+| `llvm-as` (C++) | 36.4 ms | 35.5-37.1 ms | 55.4 MiB |
+| `llvm-as-rust` | 17.6 ms | 17.4-20.0 ms | 15.6 MiB |
+| `llvm-dis` (C++) on C++ bitcode | 30.8 ms | 30.0-44.3 ms | 53.0 MiB |
+| `llvm-dis-rust` on C++ bitcode | 9.3 ms | 9.2-10.6 ms | 15.7 MiB |
+
+Rust is 2.1x faster at assembly and 3.3x faster at disassembly with 3.5x lower
+peak RSS. `tests/bench.py --allockind` regenerates this corpus.
 
 A scaling check with the `release` profile confirms that the lead holds
 beyond the 1.31 MB corpus. On the same machine and LLVM 19.1.7 oracle,

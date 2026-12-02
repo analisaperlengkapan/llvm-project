@@ -1330,6 +1330,60 @@ entry:
 }
 
 #[test]
+fn allocation_parameter_attributes_survive_bitcode() {
+    let source = r#"
+declare ptr @alloc(i64 allocalign, ptr allocptr)
+
+define ptr @f(i64 %n, ptr %p) {
+entry:
+  %r = call ptr @alloc(i64 %n, ptr %p)
+  ret ptr %r
+}
+"#;
+    let mut module = parse_module(source).expect("parse allocation parameter attributes");
+    verify_module(&module).expect("verify allocation parameter attributes");
+    let bytes = write_bitcode(&mut module).expect("write allocation parameter bitcode");
+    let read = read_bitcode(&bytes).expect("read allocation parameter bitcode");
+    verify_module(&read).expect("verify read allocation parameter attributes");
+    let printed = print_module(&read);
+    assert!(printed.contains("i64 allocalign"), "{printed}");
+    assert!(printed.contains("ptr allocptr"), "{printed}");
+}
+
+#[test]
+fn allockind_survives_bitcode() {
+    let source = r#"
+declare ptr @alloc(i64) allockind("alloc,zeroed,aligned")
+
+define ptr @f(i64 %n) {
+entry:
+  %p = call ptr @alloc(i64 %n) allockind("realloc,aligned")
+  ret ptr %p
+}
+"#;
+    let mut module = parse_module(source).expect("parse allockind");
+    verify_module(&module).expect("verify allockind");
+    let before = print_module(&module);
+    let bytes = write_bitcode(&mut module).expect("write allockind bitcode");
+    let read = read_bitcode(&bytes).expect("read allockind bitcode");
+    verify_module(&read).expect("verify read allockind");
+    let after = print_module(&read);
+    assert!(
+        before.contains(r#"allockind("alloc,zeroed,aligned")"#),
+        "{before}"
+    );
+    assert!(
+        before.contains(r#"allockind("realloc,aligned")"#),
+        "{before}"
+    );
+    assert!(
+        after.contains(r#"allockind("alloc,zeroed,aligned")"#),
+        "{after}"
+    );
+    assert!(after.contains(r#"allockind("realloc,aligned")"#), "{after}");
+}
+
+#[test]
 fn distinct_metadata_bitcode_roundtrip() {
     let source = r#"
 !rust.metadata = !{!0, !1}

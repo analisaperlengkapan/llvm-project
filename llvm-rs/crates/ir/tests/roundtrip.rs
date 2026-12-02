@@ -836,6 +836,43 @@ fn function_only_attributes_are_rejected_in_value_slots() {
 }
 
 #[test]
+fn allockind_roundtrips_with_canonical_order() {
+    let source = r#"
+declare ptr @alloc(i64) allockind("zeroed,alloc")
+
+define ptr @f(i64 %n) {
+entry:
+  %p = call ptr @alloc(i64 %n) allockind("aligned,realloc")
+  ret ptr %p
+}
+"#;
+    let module = parse_module(source).expect("parse allockind");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains(r#"allockind("alloc,zeroed")"#),
+        "{printed}"
+    );
+    assert!(
+        printed.contains(r#"allockind("realloc,aligned")"#),
+        "{printed}"
+    );
+    assert!(!printed.contains("zeroed,alloc"), "{printed}");
+}
+
+#[test]
+fn invalid_allockind_is_rejected() {
+    for source in [
+        "declare ptr @a(i64) allockind(\"alloc,free\")",
+        "declare ptr @a(i64) allockind(\"free,zeroed\")",
+        "declare ptr @a(i64) allockind(\"alloc,zeroed,uninitialized\")",
+        "declare ptr @a(i64) allockind(\"bogus\")",
+        "declare ptr @a(i64) allockind",
+    ] {
+        assert!(parse_module(source).is_err(), "{source}");
+    }
+}
+
+#[test]
 fn allocsize_and_vscale_are_verified() {
     assert!(
         parse_module("declare ptr @c(i64, i64) allocsize(0,0)").is_err(),

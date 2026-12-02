@@ -19,8 +19,10 @@ pub mod value;
 pub mod verify;
 
 pub use attrs::{
-    MEMORY_EFFECT_ARG, MEMORY_EFFECT_INACCESSIBLE, MEMORY_EFFECT_OTHER, ParsedMemory,
-    is_absent_vscale_range, parse_memory_attribute_parts, parse_modref,
+    ALLOCKIND_ALIGNED, ALLOCKIND_ALLOC, ALLOCKIND_FREE, ALLOCKIND_REALLOC, ALLOCKIND_UNINITIALIZED,
+    ALLOCKIND_ZEROED, MEMORY_EFFECT_ARG, MEMORY_EFFECT_INACCESSIBLE, MEMORY_EFFECT_OTHER,
+    ParsedMemory, allockind_text, is_absent_vscale_range, parse_allockind,
+    parse_memory_attribute_parts, parse_modref,
 };
 pub use constant::{ConstExpr, ConstId, ConstKind, Constant, GepExpr, InlineAsmData};
 pub use function::{Block, BlockId, FuncId, Function, LOCAL_SLOT_PREFIX, Local, LocalId};

@@ -282,7 +282,7 @@ mod tests {
     }
 
     fn invalid_module() -> Module {
-        let mut source = String::from("declare ptr @allocate(i64 allocalign)\n");
+        let mut source = String::from("declare void @allocate() writable\n");
         for index in 0..2000 {
             source.push_str(&format!(
                 "define void @f{index}() {{\nentry:\n  ret void\n}}\n"

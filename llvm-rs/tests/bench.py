@@ -83,6 +83,11 @@ def main():
         help="generate functions with allocsize and vscale_range attributes",
     )
     mode.add_argument(
+        "--allockind",
+        action="store_true",
+        help="generate declarations and calls with allockind attributes",
+    )
+    mode.add_argument(
         "--metadata",
         action="store_true",
         help="generate a module-level metadata-heavy corpus instead of functions",
@@ -191,6 +196,7 @@ def main():
             or args.constants
             or args.scalars
             or args.intattrs
+            or args.allockind
             or args.metadata_call
         ):
             with open(source, "w", encoding="utf-8") as out:
@@ -269,6 +275,22 @@ def main():
                     out.write(f"  ret i32 %x, !ret !{index}\n}}\n\n")
                 for index in range(args.functions):
                     out.write(f'!{index} = !{{i32 {index}, !"attachment {index}"}}\n')
+
+        if args.allockind:
+            with open(source, "w", encoding="utf-8") as out:
+                for index in range(args.functions):
+                    out.write(
+                        f"declare ptr @alloc{index}(i64) "
+                        'allockind("alloc,zeroed,aligned") allocsize(0)\n'
+                    )
+                out.write("\n")
+                for index in range(args.functions):
+                    out.write(f"define ptr @f{index}(i64 %n) {{\nentry:\n")
+                    out.write(
+                        f"  %p = call ptr @alloc{index}(i64 %n) "
+                        'allockind("realloc,aligned") allocsize(0)\n'
+                    )
+                    out.write("  ret ptr %p\n}\n\n")
 
         if args.metadata_call:
             with open(source, "w", encoding="utf-8") as out:
@@ -396,6 +418,8 @@ def main():
             if args.wineh
             else "intattrs"
             if args.intattrs
+            else "allockind"
+            if args.allockind
             else "metadata"
             if args.metadata
             else "metadata-call"
@@ -417,6 +441,8 @@ def main():
             if args.metadata
             else "metadata calls"
             if args.metadata_call
+            else "allockind functions"
+            if args.allockind
             else "attachment functions"
             if args.attachments
             else "object-attachment functions"

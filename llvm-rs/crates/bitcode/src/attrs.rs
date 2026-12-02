@@ -176,6 +176,8 @@ fn int_attribute_code(text: &str) -> Option<u64> {
         Some(33)
     } else if text.starts_with("nofpclass(") {
         Some(87)
+    } else if text.starts_with("allockind(") {
+        Some(82)
     } else {
         None
     }
@@ -323,6 +325,11 @@ pub(crate) fn encode_attribute(attr: &Attribute) -> Result<Vec<u64>> {
         .and_then(|value| value.strip_suffix(')'))
     {
         return Ok(vec![1, 87, parse_fpclass(value)?]);
+    }
+    if text.starts_with("allockind(") {
+        let mask = llvm_rust_ir::parse_allockind(text)
+            .ok_or_else(|| Error::bitcode(format!("invalid allockind attribute `{text}`")))?;
+        return Ok(vec![1, 82, mask]);
     }
     if text.starts_with("memory(") {
         let effects = parse_memory_attribute(text)
@@ -490,6 +497,8 @@ const ENUM_ATTRIBUTES: &[(&str, u64)] = &[
     ("nosanitize_coverage", 76),
     ("disable_sanitizer_instrumentation", 78),
     ("nosanitize_bounds", 79),
+    ("allocalign", 80),
+    ("allocptr", 81),
     ("presplitcoroutine", 83),
     ("fnretthunk_extern", 84),
     ("skipprofile", 85),
@@ -1066,6 +1075,15 @@ fn decode_int_attribute(code: u64, value: u64) -> Result<Attribute> {
             }
         }
         87 => format!("nofpclass({})", fpclass_names(value)),
+        82 => {
+            let text = llvm_rust_ir::allockind_text(value);
+            if value & !0x3f != 0 || llvm_rust_ir::parse_allockind(&text).is_none() {
+                return Err(Error::bitcode(format!(
+                    "unsupported allockind value {value}"
+                )));
+            }
+            text
+        }
         41 => format!("dereferenceable({value})"),
         42 => format!("dereferenceable_or_null({value})"),
         _ => {
