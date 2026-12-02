@@ -303,9 +303,11 @@ an incomplete LLVM 24 install does not mask a usable LLVM 23.
 
 The harness prefers LLVM 23 or newer. When both oracles accept a fixture, the
 LLVM 23 result is authoritative; LLVM 19 is used only for fixtures that the
-preferred oracle rejects (currently `spirv_literal.ll`). Rust follows the
-selected oracle: default target-aware mode for LLVM 23+, `--llvm19` only for
-the LLVM 19 fallback. The AArch64 memory fixture therefore runs against LLVM
+preferred oracle rejects (currently `spirv_literal.ll`). The default Rust
+mode rejects the same unsized `spirv.Literal` alloca, so the fixture is
+retained only to exercise `--llvm19`. Rust follows the selected oracle:
+default target-aware mode for LLVM 23+, `--llvm19` only for the LLVM 19
+fallback. The AArch64 memory fixture therefore runs against LLVM
 23 with version-2 target memory, while its explicit legacy coverage remains in
 the LLVM 19 run. Fixtures that use syntax only one oracle accepts live under
 `tests/corpus/llvm19/` or `tests/corpus/v2/`, so both runs are clean.

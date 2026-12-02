@@ -224,6 +224,8 @@ for input in tests/corpus/*.ll tests/corpus/*.bc; do
     fi
 done
 
+# LLVM 23 rejects the unsized `spirv.Literal` alloca; default Rust rejects it
+# too. The fixture remains here to exercise the explicit `--llvm19` path.
 for input in tests/corpus/llvm19/*.ll; do
     [ -e "$input" ] || continue
     if [ "$PREFERRED_MAJOR" != 19 ] && oracle_accepts_text "$PREFERRED_BIN" "$input" legacy-check; then
