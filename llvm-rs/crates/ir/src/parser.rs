@@ -260,6 +260,34 @@ fn normalize_function_aligns(module: &mut crate::module::Module) {
     }
 }
 
+const LOCAL_CACHE_LEN: usize = 256;
+
+#[derive(Clone, Copy, Default)]
+struct LocalCacheEntry {
+    key: u64,
+    local: u32,
+    generation: u32,
+}
+
+#[inline]
+fn short_name_key(name: &str) -> Option<u64> {
+    let bytes = name.as_bytes();
+    if bytes.len() > 7 {
+        return None;
+    }
+    let mut key = (bytes.len() as u64) << 56;
+    for (index, &byte) in bytes.iter().enumerate() {
+        key |= u64::from(byte) << (index * 8);
+    }
+    Some(key)
+}
+
+#[inline]
+fn local_cache_index(key: u64) -> usize {
+    let mixed = key.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(23);
+    (mixed as usize) & (LOCAL_CACHE_LEN - 1)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum TokenKind<'a> {
     Local(Cow<'a, str>),
@@ -1065,6 +1093,8 @@ struct Parser<'a> {
     finished: bool,
     module: Module,
     local_names: FastHashMap<Cow<'a, str>, LocalId>,
+    local_cache: [LocalCacheEntry; LOCAL_CACHE_LEN],
+    local_generation: u32,
     slot_locals: Vec<Option<LocalId>>,
     large_slot_locals: FastHashMap<Cow<'a, str>, LocalId>,
     slot_symbols: Vec<Option<Symbol>>,
@@ -1096,6 +1126,8 @@ impl<'a> Parser<'a> {
             finished: false,
             module: Module::new(),
             local_names: FastHashMap::with_capacity_and_hasher(64, Default::default()),
+            local_cache: [LocalCacheEntry::default(); LOCAL_CACHE_LEN],
+            local_generation: 1,
             slot_locals: Vec::new(),
             large_slot_locals: FastHashMap::default(),
             slot_symbols: Vec::new(),
@@ -2013,6 +2045,7 @@ impl<'a> Parser<'a> {
     fn parse_function(&mut self, is_declaration: bool) -> Result<()> {
         self.advance();
         self.local_names.clear();
+        self.local_generation = self.local_generation.wrapping_add(1);
         self.slot_locals.clear();
         self.large_slot_locals.clear();
         self.pending_local_callee_addrspaces.clear();
@@ -2497,6 +2530,12 @@ impl<'a> Parser<'a> {
             }
             return self.large_slot_locals.get(name).copied();
         }
+        if let Some(key) = short_name_key(name) {
+            let entry = self.local_cache[local_cache_index(key)];
+            if entry.generation == self.local_generation && entry.key == key {
+                return Some(entry.local);
+            }
+        }
         self.local_names.get(name).copied()
     }
 
@@ -2510,6 +2549,13 @@ impl<'a> Parser<'a> {
                 return self.slot_locals[index].replace(local);
             }
             return self.large_slot_locals.insert(name, local);
+        }
+        if let Some(key) = short_name_key(&name) {
+            self.local_cache[local_cache_index(key)] = LocalCacheEntry {
+                key,
+                local,
+                generation: self.local_generation,
+            };
         }
         self.local_names.insert(name, local)
     }
@@ -2886,11 +2932,13 @@ impl<'a> Parser<'a> {
         };
         let mut base = base;
         loop {
-            if self.eat_punct('*') {
+            if matches!(self.peek_kind(), TokenKind::Punct('*')) {
+                self.advance();
                 base = self.module.types.pointer();
                 continue;
             }
-            if self.eat_ident("addrspace") {
+            if matches!(self.peek_kind(), TokenKind::Ident(text) if &**text == "addrspace") {
+                self.advance();
                 self.expect_punct('(')?;
                 let addrspace = self.expect_int()?;
                 self.expect_punct(')')?;
@@ -2902,7 +2950,7 @@ impl<'a> Parser<'a> {
             }
             break;
         }
-        if self.at_punct('(') {
+        if matches!(self.peek_kind(), TokenKind::Punct('(')) {
             self.advance();
             let mut params = Vec::new();
             let mut varargs = false;
@@ -3463,10 +3511,14 @@ impl<'a> Parser<'a> {
                     local
                 }
             };
-            if function.local_type(local) == INVALID_TYPE {
+            let local_ty = function.local_type(local);
+            let local_ty = if local_ty == INVALID_TYPE {
                 function.set_local_type(local, ty);
-            }
-            return Ok(Operand::local(function.local_type(local), local));
+                ty
+            } else {
+                local_ty
+            };
+            return Ok(Operand::local(local_ty, local));
         }
         self.parse_value(function, ty)
     }
@@ -3798,25 +3850,17 @@ impl<'a> Parser<'a> {
                 fastmath = self.parse_fastmath()?;
             } else {
                 loop {
-                    match self.peek_kind() {
-                        TokenKind::Ident(text) if &**text == "nsw" => {
-                            flags.nsw = true;
-                            self.advance();
-                        }
-                        TokenKind::Ident(text) if &**text == "nuw" => {
-                            flags.nuw = true;
-                            self.advance();
-                        }
-                        TokenKind::Ident(text) if &**text == "exact" => {
-                            flags.exact = true;
-                            self.advance();
-                        }
-                        TokenKind::Ident(text) if &**text == "disjoint" => {
-                            flags.disjoint = true;
-                            self.advance();
-                        }
+                    let TokenKind::Ident(text) = self.peek_kind() else {
+                        break;
+                    };
+                    match &**text {
+                        "nsw" => flags.nsw = true,
+                        "nuw" => flags.nuw = true,
+                        "exact" => flags.exact = true,
+                        "disjoint" => flags.disjoint = true,
                         _ => break,
                     }
+                    self.advance();
                 }
             }
             let ty = self.parse_type()?;

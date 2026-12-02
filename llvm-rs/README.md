@@ -851,3 +851,37 @@ Rust also takes roughly 4-6x fewer minor page faults in these runs (about
 at 10000), with no major faults on either side. This confirms the lead is not
 only lower wall time but lower CPU time and lower memory pressure on identical
 inputs.
+
+### Reader buffer reuse, parser name caches, and compact blobs
+
+The module stream now recycles decoded block item vectors. A function block no
+longer allocates and frees an item vector for every function; nested blocks draw
+from a small pool, the visitor borrows the item, and the vectors return to the
+pool after the reader finishes the function. The function-body pre-scan also
+computes the value limit and instruction reserve in one pass instead of two.
+Records store blobs as boxed slices rather than `Vec`, shrinking each transient
+record.
+
+The parser keeps a 256-entry direct-mapped cache for short local names, keyed
+exactly by length and up to seven bytes and invalidated by a per-function
+generation. The symbol interner has the same short-name cache, so repeated
+local names, block labels, and globals skip hashing and probing after the first
+occurrence. Type suffix checks now peek once instead of testing three token
+kinds, the binary-flag loop uses one match, and a forward local reads its type
+once instead of twice.
+
+Randomized A/B on the 10000-function mixed corpus (`taskset -c 0`) measured
+in-process parse 123.7 ms versus 126.4 ms (-2.1%), assembly 176.4 ms versus
+177.9 ms (-0.8%), and bitcode read 77.6 ms versus 79.3 ms (-2.1%). End-to-end
+against the previous commit, `llvm-dis-rust` fell from 169.0 ms to 159.2 ms
+(-5.8%) and `llvm-as-rust` from 193.8 ms to 190.8 ms (-1.5%). Against the C++
+oracle on the same input, Rust assembly is 190.8 ms versus 691.4 ms (3.63x) and
+disassembly is 159.2 ms versus 538.7 ms (3.38x), with peak RSS 35.0 MiB versus
+159.2 MiB and 29.1 MiB versus 138.7 MiB. The differential suite still reports
+68 pass and 0 fail.
+
+Two experiments were measured and reverted. A single-byte fast path in the bit
+reader slowed stream decoding by 11.8% because the extra branch cost more than
+the narrower load. Raising inline record operands from eight to sixteen slowed
+stream decoding by 32% from the larger transient records, so eight remains the
+best cache-local size.

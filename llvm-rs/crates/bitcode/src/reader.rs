@@ -315,14 +315,14 @@ impl Reader {
                 }
             }
         }
-        for item in block.items {
+        for item in &block.items {
             self.read_module_item(item)?;
         }
         Ok(())
     }
 
-    fn read_module_item(&mut self, item: Item) -> Result<()> {
-        match &item {
+    fn read_module_item(&mut self, item: &Item) -> Result<()> {
+        match item {
             Item::Record(record) => match record.code {
                 MODULE_VERSION => {}
                 MODULE_TRIPLE => {
@@ -1785,14 +1785,22 @@ impl Reader {
             .checked_add(param_count)
             .and_then(|value| value.checked_add(1))
             .ok_or_else(|| Error::bitcode("too many function values"))?;
+        let mut inst_count = 0usize;
         for item in &block.items {
             value_limit = value_limit
                 .checked_add(1)
                 .ok_or_else(|| Error::bitcode("too many function values"))?;
-            if let Item::Block(child) = item {
-                value_limit = value_limit
-                    .checked_add(child.items.len() as u32)
-                    .ok_or_else(|| Error::bitcode("too many function values"))?;
+            match item {
+                Item::Record(record) => {
+                    if record.code != FUNC_DECLAREBLOCKS && record.code != FUNC_BLOCKADDR_USERS {
+                        inst_count += 1;
+                    }
+                }
+                Item::Block(child) => {
+                    value_limit = value_limit
+                        .checked_add(child.items.len() as u32)
+                        .ok_or_else(|| Error::bitcode("too many function values"))?;
+                }
             }
         }
         let mut locals = Vec::with_capacity((value_limit - base) as usize);
@@ -1808,16 +1816,6 @@ impl Reader {
             deferred_phis: Vec::new(),
             pending_bundles: Vec::new(),
         };
-        let inst_count = block
-            .items
-            .iter()
-            .filter(|item| match item {
-                Item::Record(record) => {
-                    record.code != FUNC_DECLAREBLOCKS && record.code != FUNC_BLOCKADDR_USERS
-                }
-                Item::Block(_) => false,
-            })
-            .count();
         self.module.functions[id].reserve_insts(inst_count);
         let mut saw_declare_blocks = false;
         for item in &block.items {
@@ -4142,7 +4140,7 @@ mod tests {
         let record = Record {
             code: METADATA_STRINGS,
             operands: vec![1000, 0].into(),
-            blob: Some(Vec::new()),
+            blob: Some(Vec::new().into_boxed_slice()),
         };
         let error = reader
             .read_metadata_strings(&record)
@@ -4156,7 +4154,7 @@ mod tests {
         let record = Record {
             code: METADATA_STRINGS,
             operands: vec![1, 1].into(),
-            blob: Some(vec![0x01, 0xff]),
+            blob: Some(vec![0x01, 0xff].into_boxed_slice()),
         };
         reader
             .read_metadata_strings(&record)

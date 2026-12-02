@@ -818,7 +818,7 @@ impl From<Vec<u64>> for Operands {
 pub struct Record {
     pub code: u64,
     pub operands: Operands,
-    pub blob: Option<Vec<u8>>,
+    pub blob: Option<Box<[u8]>>,
 }
 
 /// A block item in stream order.
@@ -940,7 +940,7 @@ impl<'a> ModuleStream<'a> {
                 .find(|record| record.code == STRTAB_BLOB_CODE)
             {
                 if let Some(blob) = &record.blob {
-                    strtab = blob.clone();
+                    strtab = blob.to_vec();
                 }
             }
         }
@@ -964,7 +964,7 @@ impl<'a> ModuleStream<'a> {
 
     pub fn for_each_item(
         &mut self,
-        visit: &mut dyn FnMut(Item) -> Result<()>,
+        visit: &mut dyn FnMut(&Item) -> Result<()>,
         release: &mut dyn FnMut(usize),
     ) -> Result<()> {
         self.reader.seek(self.module_start)?;
@@ -976,6 +976,7 @@ impl<'a> ModuleStream<'a> {
             return Err(Error::bitcode("bitcode has no module block"));
         }
         let abbrevs = self.module_abbrevs.clone();
+        let mut item_pool: Vec<Vec<Item>> = Vec::new();
         loop {
             let abbrev = self.reader.read_bits(header.code_len)?;
             match abbrev {
@@ -990,14 +991,24 @@ impl<'a> ModuleStream<'a> {
                         // it twice would duplicate every abbreviation.
                         skip_block(&mut self.reader, child.size)?;
                     } else {
-                        let block = parse_block_body(&mut self.reader, &mut self.blockinfo, child)?;
-                        visit(Item::Block(block))?;
+                        let block = parse_block_body_with_items(
+                            &mut self.reader,
+                            &mut self.blockinfo,
+                            child,
+                            item_pool.pop().unwrap_or_default(),
+                            &mut item_pool,
+                        )?;
+                        let item = Item::Block(block);
+                        visit(&item)?;
+                        if let Item::Block(mut block) = item {
+                            recycle_block_items(&mut block, &mut item_pool);
+                        }
                     }
                 }
                 2 => {
                     let _ = read_abbrev(&mut self.reader)?;
                 }
-                3 => visit(Item::Record(read_unabbreviated(&mut self.reader)?))?,
+                3 => visit(&Item::Record(read_unabbreviated(&mut self.reader)?))?,
                 other => {
                     let index = (other as usize)
                         .checked_sub(FIRST_APPLICATION_ABBREV as usize)
@@ -1005,7 +1016,7 @@ impl<'a> ModuleStream<'a> {
                     let abbrev = abbrevs
                         .get(index)
                         .ok_or_else(|| Error::bitcode("unknown abbreviation"))?;
-                    visit(Item::Record(read_abbreviated(&mut self.reader, abbrev)?))?;
+                    visit(&Item::Record(read_abbreviated(&mut self.reader, abbrev)?))?;
                 }
             }
             release(self.reader.position() / 8);
@@ -1119,6 +1130,28 @@ fn parse_block_body(
     blockinfo: &mut FastHashMap<u32, Arc<Vec<Abbrev>>>,
     header: BlockHeader,
 ) -> Result<Block> {
+    let mut item_pool = Vec::new();
+    parse_block_body_with_items(reader, blockinfo, header, Vec::new(), &mut item_pool)
+}
+
+fn recycle_block_items(block: &mut Block, pool: &mut Vec<Vec<Item>>) {
+    for item in &mut block.items {
+        if let Item::Block(child) = item {
+            recycle_block_items(child, pool);
+        }
+    }
+    let mut items = core::mem::take(&mut block.items);
+    items.clear();
+    pool.push(items);
+}
+
+fn parse_block_body_with_items(
+    reader: &mut BitReader<'_>,
+    blockinfo: &mut FastHashMap<u32, Arc<Vec<Abbrev>>>,
+    header: BlockHeader,
+    mut items: Vec<Item>,
+    item_pool: &mut Vec<Vec<Item>>,
+) -> Result<Block> {
     let id = header.id;
     let is_blockinfo = id == 0;
     let code_len = header.code_len;
@@ -1128,7 +1161,8 @@ fn parse_block_body(
     } else {
         blockinfo.get(&id).cloned().unwrap_or_default()
     };
-    let mut items = Vec::with_capacity((size as usize / 2).clamp(4, 4096));
+    items.clear();
+    items.reserve((size as usize / 2).clamp(4, 4096));
     let mut current_blockinfo_id = None;
     loop {
         let abbrev = reader.read_bits(code_len)?;
@@ -1138,7 +1172,14 @@ fn parse_block_body(
                 break;
             }
             1 => {
-                let child = parse_block(reader, blockinfo)?;
+                let header = read_block_header(reader)?;
+                let child = parse_block_body_with_items(
+                    reader,
+                    blockinfo,
+                    header,
+                    item_pool.pop().unwrap_or_default(),
+                    item_pool,
+                )?;
                 items.push(Item::Block(child));
             }
             2 => {
@@ -1266,7 +1307,7 @@ fn read_abbreviated(reader: &mut BitReader<'_>, abbrev: &Abbrev) -> Result<Recor
                 reader.align32();
                 let bytes = reader.read_aligned_bytes(len)?.to_vec();
                 reader.align32();
-                blob = Some(bytes);
+                blob = Some(bytes.into_boxed_slice());
             }
             other => operands.push(decode_field(reader, other)?),
         }

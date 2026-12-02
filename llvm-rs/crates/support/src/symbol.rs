@@ -28,12 +28,45 @@ impl Symbol {
 ///
 /// The open-addressed table stores symbol indices rather than owned keys, so
 /// interning a name allocates only when the arena grows.
-#[derive(Default)]
 pub struct Interner {
     storage: String,
     names: Vec<(u32, u32)>,
     buckets: Vec<u32>,
     shared: RefCell<FastHashMap<Symbol, Rc<str>>>,
+    short_cache: [Option<(u64, Symbol)>; SHORT_CACHE_LEN],
+}
+
+const SHORT_CACHE_LEN: usize = 256;
+
+impl Default for Interner {
+    fn default() -> Self {
+        Self {
+            storage: String::new(),
+            names: Vec::new(),
+            buckets: Vec::new(),
+            shared: RefCell::new(FastHashMap::default()),
+            short_cache: [None; SHORT_CACHE_LEN],
+        }
+    }
+}
+
+#[inline]
+fn short_name_key(name: &str) -> Option<u64> {
+    let bytes = name.as_bytes();
+    if bytes.len() > 7 {
+        return None;
+    }
+    let mut key = (bytes.len() as u64) << 56;
+    for (index, &byte) in bytes.iter().enumerate() {
+        key |= u64::from(byte) << (index * 8);
+    }
+    Some(key)
+}
+
+#[inline]
+fn short_cache_index(key: u64) -> usize {
+    let mixed = key.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(23);
+    (mixed as usize) & (SHORT_CACHE_LEN - 1)
 }
 
 const HASH_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -58,9 +91,20 @@ impl Interner {
     /// Interns `name` and returns its handle.
     #[inline]
     pub fn intern(&mut self, name: &str) -> Symbol {
+        let short = short_name_key(name);
+        if let Some(key) = short {
+            if let Some((cached_key, symbol)) = self.short_cache[short_cache_index(key)] {
+                if cached_key == key {
+                    return symbol;
+                }
+            }
+        }
         self.ensure_capacity();
         let hash = hash_name(name);
         if let Some(symbol) = self.find(name, hash) {
+            if let Some(key) = short {
+                self.short_cache[short_cache_index(key)] = Some((key, symbol));
+            }
             return symbol;
         }
         let offset = u32::try_from(self.storage.len()).expect("symbol storage exceeds 4 GiB");
@@ -69,6 +113,9 @@ impl Interner {
         let symbol = Symbol(u32::try_from(self.names.len()).expect("too many interned symbols"));
         self.names.push((offset, len));
         self.insert(symbol, hash);
+        if let Some(key) = short {
+            self.short_cache[short_cache_index(key)] = Some((key, symbol));
+        }
         symbol
     }
 
@@ -108,6 +155,7 @@ impl Interner {
         self.names.clear();
         self.buckets.clear();
         self.shared.get_mut().clear();
+        self.short_cache = [None; SHORT_CACHE_LEN];
     }
 
     fn ensure_capacity(&mut self) {
