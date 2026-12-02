@@ -4,6 +4,8 @@ use core::cell::RefCell;
 use core::fmt;
 use std::rc::Rc;
 
+use crate::FastHashMap;
+
 /// A handle to an interned string.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Symbol(u32);
@@ -29,9 +31,9 @@ impl Symbol {
 #[derive(Default)]
 pub struct Interner {
     storage: String,
-    names: Vec<(usize, usize)>,
+    names: Vec<(u32, u32)>,
     buckets: Vec<u32>,
-    shared: RefCell<Vec<Option<Rc<str>>>>,
+    shared: RefCell<FastHashMap<Symbol, Rc<str>>>,
 }
 
 const HASH_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -61,11 +63,11 @@ impl Interner {
         if let Some(symbol) = self.find(name, hash) {
             return symbol;
         }
-        let offset = self.storage.len();
+        let offset = u32::try_from(self.storage.len()).expect("symbol storage exceeds 4 GiB");
+        let len = u32::try_from(name.len()).expect("symbol exceeds 4 GiB");
         self.storage.push_str(name);
         let symbol = Symbol(u32::try_from(self.names.len()).expect("too many interned symbols"));
-        self.names.push((offset, name.len()));
-        self.shared.get_mut().push(None);
+        self.names.push((offset, len));
         self.insert(symbol, hash);
         symbol
     }
@@ -74,22 +76,19 @@ impl Interner {
     #[inline]
     pub fn resolve(&self, symbol: Symbol) -> &str {
         let (offset, len) = self.names[symbol.0 as usize];
-        &self.storage[offset..offset + len]
+        let offset = offset as usize;
+        &self.storage[offset..offset + len as usize]
     }
 
     /// Resolves a handle into a shared string allocation.
     ///
     /// The allocation is created on the first lookup and reused afterwards.
     pub fn resolve_shared(&self, symbol: Symbol) -> Rc<str> {
-        let index = symbol.0 as usize;
-        {
-            let shared = self.shared.borrow();
-            if let Some(shared) = shared[index].as_ref() {
-                return Rc::clone(shared);
-            }
+        if let Some(shared) = self.shared.borrow().get(&symbol) {
+            return Rc::clone(shared);
         }
         let shared: Rc<str> = Rc::from(self.resolve(symbol));
-        self.shared.borrow_mut()[index] = Some(Rc::clone(&shared));
+        self.shared.borrow_mut().insert(symbol, Rc::clone(&shared));
         shared
     }
 
@@ -160,11 +159,10 @@ impl Interner {
 impl fmt::Debug for Interner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list()
-            .entries(
-                self.names
-                    .iter()
-                    .map(|&(offset, len)| &self.storage[offset..offset + len]),
-            )
+            .entries(self.names.iter().map(|&(offset, len)| {
+                let offset = offset as usize;
+                &self.storage[offset..offset + len as usize]
+            }))
             .finish()
     }
 }
@@ -203,6 +201,14 @@ mod tests {
         assert!(Rc::ptr_eq(&first, &second));
     }
 
+    #[test]
+    fn shared_names_are_stored_lazily() {
+        let mut interner = Interner::new();
+        let symbol = interner.intern("lazy");
+        assert!(interner.shared.borrow().is_empty());
+        let _ = interner.resolve_shared(symbol);
+        assert_eq!(interner.shared.borrow().len(), 1);
+    }
     #[test]
     fn grows_across_rehashes() {
         let mut interner = Interner::new();
