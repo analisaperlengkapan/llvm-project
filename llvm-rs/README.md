@@ -181,6 +181,10 @@ The M1 spike is implemented and differential-tested against LLVM 19.1.7.
   surround the same shared child point at one node. This pass starts from every
   candidate node and requeues only parents whose canonical child changes, so
   parent-first chains do not rescan the whole metadata arena once per layer.
+  Rekeying a tuple removes its previous key from the lookup index, and merging
+  a child moves its parent dependencies to the surviving representative so a
+  later redirect still requeues them. Both maps therefore keep one key per live
+  representative, even when a wide tuple is rekeyed once per chain layer.
   Named struct definitions referenced only by metadata are printed. The reader accepts LLVM 19 bulk
   `METADATA_STRINGS`, `METADATA_VALUE`,
   `METADATA_NODE`, `METADATA_DISTINCT_NODE`, `METADATA_NAME`, and
@@ -879,7 +883,7 @@ against 62.1/138.7 MiB for C++. `tests/bench.py --attr-groups` and
 suite, `tests/corpus/llvm19/duplicate_attr_groups.ll` covers LLVM 19 last-body
 semantics, and `tests/corpus/v2/duplicate_attr_groups_merge.ll` covers
 target-aware key merging. That suite now reports 80 pass, 0 fail;
-`cargo test --workspace` reports 348 passing tests.
+`cargo test --workspace` reports 350 passing tests.
 
 ### Numbered local slots
 
@@ -897,8 +901,8 @@ instruction index, so `Local` stays 8 bytes and numbered locals do not allocate
 a per-function side set. On the 1,000-function numeric corpus, that moved
 assembly from 12.7 ms to 12.0 ms and disassembly from 9.5 ms to 8.5 ms, with
 peak RSS at 15.4 MiB (11 runs, 3 warmups, CPU 0). At 10,000 functions the same
-corpus measured 95.8 ms Rust against 251.3 ms C++ for assembly and 62.7 ms
-against 188.3 ms for disassembly, with 19.9 MiB against 95.8 MiB peak RSS
+corpus measured 95.0 ms Rust against 253.0 ms C++ for assembly and 65.0 ms
+against 187.5 ms for disassembly, with 19.9 MiB against 95.7 MiB peak RSS
 (11 runs, 3 warmups, CPU 0).
 
 Forward numeric references do not advance the implicit result counter. A phi

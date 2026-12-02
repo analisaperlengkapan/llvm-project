@@ -730,6 +730,11 @@ impl Module {
             if keys.get(&target) == Some(&key) && nodes.get(&key) == Some(&target) {
                 continue;
             }
+            if let Some(old_key) = keys.remove(&target)
+                && nodes.get(&old_key) == Some(&target)
+            {
+                nodes.remove(&old_key);
+            }
             let Some(existing) = nodes.get(&key).copied() else {
                 nodes.insert(key.clone(), target);
                 keys.insert(target, key);
@@ -737,6 +742,7 @@ impl Module {
             };
             let existing = resolved_metadata_id(canonical, existing);
             if existing == target {
+                nodes.insert(key.clone(), target);
                 keys.insert(target, key);
                 continue;
             }
@@ -748,22 +754,35 @@ impl Module {
                 (existing, target)
             };
             canonical.insert(drop, keep);
-            if let Some(old_key) = keys.remove(&drop)
-                && nodes.get(&old_key) == Some(&drop)
-            {
-                nodes.remove(&old_key);
+            for id in [drop, keep] {
+                if let Some(old_key) = keys.remove(&id)
+                    && nodes.get(&old_key) == Some(&id)
+                {
+                    nodes.remove(&old_key);
+                }
             }
             nodes.insert(key.clone(), keep);
             keys.insert(keep, key);
-            if let Some(parents) = parents.get(&drop) {
-                for &parent in parents {
+            if let Some(moving) = parents.remove(&drop) {
+                let keep_parents = parents.entry(keep).or_default();
+                for &parent in &moving {
                     let parent = resolved_metadata_id(canonical, parent);
+                    keep_parents.insert(parent);
                     if queued.insert(parent) {
                         queue.push(parent);
                     }
                 }
             }
         }
+        debug_assert!(
+            nodes
+                .iter()
+                .all(|(key, target)| keys.get(target) == Some(key))
+        );
+        debug_assert!(
+            keys.iter()
+                .all(|(target, key)| nodes.get(key) == Some(target))
+        );
     }
 
     fn canonicalize_metadata(
