@@ -3575,6 +3575,38 @@ fn redirect_and_historical_group_agree_on_the_cycle_representative() {
 }
 
 #[test]
+fn equal_definition_and_inline_orders_share_the_cycle() {
+    let source = r#"
+!0 = !{!{!6}}
+!1 = distinct !{}
+!2 = !{!6}
+!3 = !{!6}
+!4 = !{!2, !5}
+!5 = !{!3, !5}
+!6 = !{}
+!n = !{!0, !1, !2, !3, !4, !5, !6}
+"#;
+    let module = parse_module(source).expect("parse equal metadata orders");
+    let roots = &module.named_metadata[0].1;
+    assert_eq!(roots[2], roots[3], "forward twins should share");
+    assert_eq!(roots[4], roots[5], "cyclic aliases should share");
+    assert!(
+        matches!(
+            module.metadata(roots[4]),
+            Metadata::Node { distinct: true, .. }
+        ),
+        "{:?}",
+        module.metadata(roots[4])
+    );
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("!n = !{!0, !3, !1, !1, !4, !4, !2}"),
+        "{printed}"
+    );
+    assert!(printed.contains("!4 = distinct !{!1, !4}"), "{printed}");
+}
+
+#[test]
 fn repeated_global_and_function_attachments_are_preserved() {
     let source = r#"
 @v = constant i8 0, !type !0, !type !1

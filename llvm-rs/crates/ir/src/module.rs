@@ -1016,39 +1016,48 @@ impl Module {
         historical_groups: &FastHashMap<MetadataId, Rc<[MetadataId]>>,
         order: &FastHashMap<MetadataId, usize>,
     ) -> MetadataId {
-        let mut current = child;
-        loop {
-            // Redirects and group membership both assert identity at `time`.
-            // Choose the earliest-defined equivalent instead of following
-            // them as competing edges, which can alternate between twins.
-            let current_order = order.get(&current).copied().unwrap_or(current.index());
-            let mut representative = current;
-            let mut representative_order = current_order;
+        let key = |id: MetadataId| (order.get(&id).copied().unwrap_or(id.index()), id.index());
+        if !redirects.contains_key(&child) && !historical_groups.contains_key(&child) {
+            return child;
+        }
+        // Redirects and group membership both assert identity at `time`.
+        // Collect the whole equivalence class and pick one representative by
+        // (definition order, arena index), so equal orders still agree.
+        let mut representative = child;
+        let mut representative_key = key(child);
+        let mut visited = FastHashSet::default();
+        visited.insert(child);
+        let mut pending = vec![child];
+        while let Some(current) = pending.pop() {
+            let current_key = key(current);
+            if current_key < representative_key {
+                representative = current;
+                representative_key = current_key;
+            }
             if let Some(&(next, valid_order)) = redirects.get(&current)
                 && valid_order < time
                 && next != current
+                && visited.insert(next)
             {
-                let next_order = order.get(&next).copied().unwrap_or(next.index());
-                if next_order < representative_order {
-                    representative = next;
-                    representative_order = next_order;
-                }
+                pending.push(next);
             }
-            if current_order < time
+            if order
+                .get(&current)
+                .is_some_and(|&current_order| current_order < time)
                 && let Some(members) = historical_groups.get(&current)
-                && let Some(&earliest) = members.first()
             {
-                let earliest_order = order.get(&earliest).copied().unwrap_or(earliest.index());
-                if earliest_order < representative_order {
-                    representative = earliest;
+                for &member in members.iter() {
+                    if order
+                        .get(&member)
+                        .is_some_and(|&member_order| member_order < time)
+                        && visited.insert(member)
+                    {
+                        pending.push(member);
+                    }
                 }
             }
-            if representative == current {
-                break;
-            }
-            current = representative;
         }
-        current
+        representative
     }
 
     fn metadata_operands_at_order(
