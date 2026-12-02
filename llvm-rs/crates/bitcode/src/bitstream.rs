@@ -50,7 +50,7 @@ struct BlockFrame {
 /// Bit-level writer producing a complete bitcode stream.
 #[derive(Debug)]
 pub struct BitWriter {
-    words: Vec<u32>,
+    bytes: Vec<u8>,
     cur: u32,
     bit: u32,
     code_len: u32,
@@ -65,7 +65,7 @@ pub struct BitWriter {
 impl BitWriter {
     pub fn new() -> Self {
         Self {
-            words: vec![MAGIC],
+            bytes: MAGIC.to_le_bytes().to_vec(),
             cur: 0,
             bit: 0,
             code_len: 2,
@@ -88,7 +88,7 @@ impl BitWriter {
         let value = (value as u32) & mask;
         self.cur |= value << self.bit;
         if self.bit + bits >= 32 {
-            self.words.push(self.cur);
+            self.bytes.extend_from_slice(&self.cur.to_le_bytes());
             self.cur = if self.bit == 0 {
                 0
             } else {
@@ -102,7 +102,7 @@ impl BitWriter {
 
     pub fn align32(&mut self) {
         if self.bit != 0 {
-            self.words.push(self.cur);
+            self.bytes.extend_from_slice(&self.cur.to_le_bytes());
             self.cur = 0;
             self.bit = 0;
         }
@@ -141,8 +141,8 @@ impl BitWriter {
         self.write_vbr(block_id as u64, BLOCK_ID_WIDTH);
         self.write_vbr(code_len as u64, CODE_LEN_WIDTH);
         self.align32();
-        let size_word = self.words.len();
-        self.words.push(0);
+        let size_word = self.bytes.len() / 4;
+        self.bytes.extend_from_slice(&[0; 4]);
         let prev_code_len = self.code_len;
         let prev_abbrevs = core::mem::take(&mut self.abbrevs);
         self.blocks.push(BlockFrame {
@@ -157,8 +157,9 @@ impl BitWriter {
         self.write_code(END_BLOCK);
         self.align32();
         let frame = self.blocks.pop().expect("unbalanced bitstream blocks");
-        let size = (self.words.len() - frame.size_word - 1) as u32;
-        self.words[frame.size_word] = size;
+        let size = (self.bytes.len() / 4 - frame.size_word - 1) as u32;
+        let offset = frame.size_word * 4;
+        self.bytes[offset..offset + 4].copy_from_slice(&size.to_le_bytes());
         self.code_len = frame.prev_code_len;
         self.abbrevs = frame.prev_abbrevs;
     }
@@ -401,11 +402,7 @@ impl BitWriter {
     pub fn finish(mut self) -> Vec<u8> {
         self.align32();
         debug_assert!(self.blocks.is_empty());
-        let mut bytes = Vec::with_capacity(self.words.len() * 4);
-        for word in self.words {
-            bytes.extend_from_slice(&word.to_le_bytes());
-        }
-        bytes
+        self.bytes
     }
 }
 

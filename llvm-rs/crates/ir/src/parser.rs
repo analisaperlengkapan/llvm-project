@@ -54,7 +54,21 @@ pub fn parse_module_with_options(
     source: &str,
     options: ParseOptions,
 ) -> core::result::Result<Module, ParseError> {
+    parse_module_with_release(source, options, |_| {})
+}
+
+/// Parses a module and reports how much of the source has been consumed.
+///
+/// The callback runs after each top-level construct. It lets a memory-mapped
+/// caller release pages that the parser can no longer read on the success
+/// path. Diagnostics still re-fault released pages when needed.
+pub fn parse_module_with_release<'a>(
+    source: &'a str,
+    options: ParseOptions,
+    release: impl FnMut(usize) + 'a,
+) -> core::result::Result<Module, ParseError> {
     let mut parser = Parser::new(Lexer::new(source));
+    parser.release = Some(Box::new(release));
     parser.module.llvm19_compat = options.llvm19_compat;
     parser
         .module
@@ -1067,6 +1081,7 @@ struct Parser<'a> {
     explicit_function_addrspaces: FastHashSet<Symbol>,
     pending_callee_addrspaces: Vec<PendingCalleeAddrspace>,
     pending_local_callee_addrspaces: Vec<PendingLocalCalleeAddrspace>,
+    release: Option<Box<dyn FnMut(usize) + 'a>>,
     // Once an operand names a local before its definition, definitions must
     // reuse the placeholder; before that they can skip the name lookup.
     saw_forward_local: bool,
@@ -1097,6 +1112,7 @@ impl<'a> Parser<'a> {
             explicit_function_addrspaces: FastHashSet::default(),
             pending_callee_addrspaces: Vec::new(),
             pending_local_callee_addrspaces: Vec::new(),
+            release: None,
             saw_forward_local: false,
         }
     }
@@ -1116,6 +1132,14 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+    }
+
+    fn release_consumed(&mut self) {
+        let Some(release) = &mut self.release else {
+            return;
+        };
+        // Keep a window behind the lexer for diagnostics and token slices.
+        release(self.lexer.pos.saturating_sub(64 * 1024));
     }
 
     fn parse_top_level(&mut self) -> Result<()> {
@@ -1180,6 +1204,7 @@ impl<'a> Parser<'a> {
                     return Err(self.error(format!("unexpected token {other:?} at top level")));
                 }
             }
+            self.release_consumed();
         }
     }
 
@@ -6325,5 +6350,16 @@ entry:
             InstKind::Ret { value: Some(value) } => assert_eq!(value.kind(), OperandKind::Local(0)),
             other => panic!("unexpected reparsed terminator: {other:?}"),
         }
+    }
+    #[test]
+    fn release_callback_reports_consumed_source() {
+        let source = "define i32 @f() {\nentry:\n  ret i32 0\n}\n";
+        let mut calls = 0;
+        let module = parse_module_with_release(source, ParseOptions::default(), |_| {
+            calls += 1;
+        })
+        .expect("parse with release callback");
+        assert!(calls > 0);
+        assert_eq!(module.functions.len(), 1);
     }
 }

@@ -1,11 +1,13 @@
 use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
+use std::path::Path;
 use std::process::exit;
 
 use llvm_rust_bitcode::{WriteOptions, write_bitcode_with_options};
-use llvm_rust_ir::{ParseOptions, parse_module_with_options, verify_module};
+use llvm_rust_ir::{ParseOptions, parse_module_with_release, verify_module};
 use llvm_rust_support::{Error, Result};
+use llvm_rust_tools::mmap_source::MappedSource;
 
 fn main() {
     if let Err(error) = run() {
@@ -39,29 +41,44 @@ fn run() -> Result<()> {
         }
     }
 
-    let (path, source) = match input {
-        Some(path) => (path.clone(), fs::read_to_string(&path)?),
+    let (path, owned_source, mapped) = match input {
+        Some(path) => {
+            let mapped = MappedSource::open(Path::new(&path))?;
+            (path, None, Some(mapped))
+        }
         None => {
             let mut source = String::new();
             io::stdin().read_to_string(&mut source)?;
-            ("<stdin>".to_string(), source)
+            ("<stdin>".to_string(), Some(source), None)
         }
     };
+    let source = match &mapped {
+        Some(mapped) => mapped
+            .as_str()
+            .map_err(|_| Error::io("source is not valid UTF-8"))?,
+        None => owned_source.as_deref().expect("stdin source"),
+    };
 
-    let mut module = parse_module_with_options(
-        &source,
+    let mut module = parse_module_with_release(
+        source,
         ParseOptions {
             llvm19_compat: llvm19,
         },
+        |consumed| {
+            if let Some(mapped) = &mapped {
+                mapped.release(consumed);
+            }
+        },
     )
-    .map_err(|error| Error::parse(error.render(&path, &source)))?;
+    .map_err(|error| Error::parse(error.render(&path, source)))?;
+    drop(mapped);
+    drop(owned_source);
     if let Err(errors) = verify_module(&module) {
         for error in &errors {
             eprintln!("{}: {}", path, error.message);
         }
         return Err(Error::verify("module failed verification"));
     }
-    drop(source);
     let bytes = write_bitcode_with_options(
         &mut module,
         WriteOptions {

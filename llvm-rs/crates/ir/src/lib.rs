@@ -31,7 +31,10 @@ pub use module::{
     Module, ThreadLocal, canonicalize_data_layout,
 };
 pub use names::{decode_name_bytes, encode_name_bytes};
-pub use parser::{ParseError, ParseOptions, lex_count, parse_module, parse_module_with_options};
+pub use parser::{
+    ParseError, ParseOptions, lex_count, parse_module, parse_module_with_options,
+    parse_module_with_release,
+};
 pub use print::{print_module, print_module_chunks};
 pub use ty::{FloatKind, Type, TypeId, TypeTable};
 pub use value::{Operand, OperandKind};
