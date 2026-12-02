@@ -42,21 +42,8 @@ pub fn lex_count(source: &str) -> core::result::Result<usize, ParseError> {
     Ok(count)
 }
 
-/// Parser options that affect type layout rules.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ParseOptions {
-    pub llvm19_compat: bool,
-}
-
 pub fn parse_module(source: &str) -> core::result::Result<Module, ParseError> {
-    parse_module_with_options(source, ParseOptions::default())
-}
-
-pub fn parse_module_with_options(
-    source: &str,
-    options: ParseOptions,
-) -> core::result::Result<Module, ParseError> {
-    parse_module_with_release(source, options, |_| {})
+    parse_module_with_release(source, |_| {})
 }
 
 /// Parses a module and reports how much of the source has been consumed.
@@ -66,12 +53,10 @@ pub fn parse_module_with_options(
 /// path. Diagnostics still re-fault released pages when needed.
 pub fn parse_module_with_release<'a>(
     source: &'a str,
-    options: ParseOptions,
     release: impl FnMut(usize) + 'a,
 ) -> core::result::Result<Module, ParseError> {
     let mut parser = Parser::new(Lexer::new(source));
     parser.release = Some(Box::new(release));
-    parser.module.llvm19_compat = options.llvm19_compat;
     parser
         .module
         .functions
@@ -4744,11 +4729,7 @@ impl<'a> Parser<'a> {
                         return Ok(self.module.const_zero(ty));
                     }
                     if matches!(self.module.constant(value).kind, ConstKind::Poison) {
-                        return Ok(if scalable && self.module.llvm19_compat {
-                            self.module.const_undef(ty)
-                        } else {
-                            self.module.const_poison(ty)
-                        });
+                        return Ok(self.module.const_poison(ty));
                     }
                     if matches!(self.module.constant(value).kind, ConstKind::Undef) {
                         return Ok(self.module.const_undef(ty));
@@ -7863,16 +7844,6 @@ define <vscale x 4 x i32> @sp() {
             "{text}"
         );
         assert!(text.contains("ret <vscale x 4 x i32> poison"), "{text}");
-
-        let module = parse_module_with_options(
-            source,
-            ParseOptions {
-                llvm19_compat: true,
-            },
-        )
-        .expect("parse LLVM 19 splats");
-        let text = print_module(&module);
-        assert!(text.contains("ret <vscale x 4 x i32> undef"), "{text}");
     }
 
     #[test]
@@ -8754,7 +8725,7 @@ entry:
     fn release_callback_reports_consumed_source() {
         let source = "define i32 @f() {\nentry:\n  ret i32 0\n}\n";
         let mut calls = 0;
-        let module = parse_module_with_release(source, ParseOptions::default(), |_| {
+        let module = parse_module_with_release(source, |_| {
             calls += 1;
         })
         .expect("parse with release callback");

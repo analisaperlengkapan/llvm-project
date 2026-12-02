@@ -7,43 +7,28 @@ fn temp_path(name: &str) -> PathBuf {
 }
 
 #[test]
-fn llvm19_mode_selects_target_extension_layout_before_parsing() {
+fn unsized_target_extension_alloca_is_rejected() {
     let input = temp_path("spirv-literal.ll");
-    let llvm19_output = temp_path("spirv-literal-19.bc");
-    let default_output = temp_path("spirv-literal-default.bc");
+    let output = temp_path("spirv-literal.bc");
     fs::write(
         &input,
         "define void @f() {\nentry:\n  %p = alloca target(\"spirv.Literal\"), align 8\n  ret void\n}\n",
     )
     .expect("write input");
 
-    let llvm19 = Command::new(env!("CARGO_BIN_EXE_llvm-as-rust"))
-        .arg("--llvm19")
+    let result = Command::new(env!("CARGO_BIN_EXE_llvm-as-rust"))
         .arg(&input)
         .arg("-o")
-        .arg(&llvm19_output)
-        .output()
-        .expect("run llvm-as-rust --llvm19");
-    assert!(
-        llvm19.status.success(),
-        "{}",
-        String::from_utf8_lossy(&llvm19.stderr)
-    );
-
-    let default = Command::new(env!("CARGO_BIN_EXE_llvm-as-rust"))
-        .arg(&input)
-        .arg("-o")
-        .arg(&default_output)
+        .arg(&output)
         .output()
         .expect("run llvm-as-rust");
     assert!(
-        !default.status.success(),
-        "default layout policy must reject spirv.Literal"
+        !result.status.success(),
+        "target extension layout must reject spirv.Literal"
     );
 
     let _ = fs::remove_file(input);
-    let _ = fs::remove_file(llvm19_output);
-    let _ = fs::remove_file(default_output);
+    let _ = fs::remove_file(output);
 }
 
 #[test]

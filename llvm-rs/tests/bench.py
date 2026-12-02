@@ -42,7 +42,7 @@ def measure(name, cmd, runs, warmup):
 def main():
     parser = argparse.ArgumentParser()
     mode = parser.add_mutually_exclusive_group()
-    parser.add_argument("--llvm-bin", default="/usr/lib/llvm-19/bin")
+    parser.add_argument("--llvm-bin", default="/usr/lib/llvm-23/bin")
     parser.add_argument("--rust-bin", default="/tmp/llvm-rust-target/release")
     parser.add_argument("--functions", type=int, default=1000)
     parser.add_argument("--runs", type=int, default=11)
@@ -93,7 +93,7 @@ def main():
         help="generate globals with partition, code model, and sanitizer properties",
     )
     mode.add_argument(
-        "--llvm19-attrs",
+        "--legacy-attrs",
         action="store_true",
         help="generate declarations with writable, range, and initializes attributes",
     )
@@ -233,7 +233,7 @@ def main():
             or args.intattrs
             or args.allockind
             or args.global_props
-            or args.llvm19_attrs
+            or args.legacy_attrs
             or args.metadata_call
             or args.local_metadata
             or args.debug_records
@@ -561,7 +561,7 @@ def main():
                         "no_sanitize_address, sanitize_memtag, align 16\n"
                     )
 
-        if args.llvm19_attrs:
+        if args.legacy_attrs:
             with open(source, "w", encoding="utf-8") as out:
                 for index in range(args.functions):
                     out.write(
@@ -714,8 +714,8 @@ def main():
             if args.allockind
             else "global-props"
             if args.global_props
-            else "llvm19-attrs"
-            if args.llvm19_attrs
+            else "legacy-attrs"
+            if args.legacy_attrs
             else "metadata"
             if args.metadata
             else "metadata-call"
@@ -757,8 +757,8 @@ def main():
             if args.allockind
             else "global-property globals"
             if args.global_props
-            else "LLVM 19 attribute declarations"
-            if args.llvm19_attrs
+            else "legacy attribute declarations"
+            if args.legacy_attrs
             else "attachment functions"
             if args.attachments
             else "object-attachment functions"

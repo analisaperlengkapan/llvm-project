@@ -4,7 +4,7 @@ use std::io::{self, BufWriter, Read, Write};
 use std::path::Path;
 use std::process::exit;
 
-use llvm_rust_bitcode::{ReadOptions, read_bitcode_with_release};
+use llvm_rust_bitcode::read_bitcode_with_release;
 use llvm_rust_ir::print_module_chunks;
 use llvm_rust_support::{Error, Result};
 use llvm_rust_tools::mmap_source::MappedSource;
@@ -19,7 +19,6 @@ fn main() {
 fn run() -> Result<()> {
     let mut input = None;
     let mut output = None;
-    let mut llvm19 = false;
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -29,9 +28,8 @@ fn run() -> Result<()> {
                         .ok_or_else(|| Error::io("missing argument to -o"))?,
                 );
             }
-            "--llvm19" => llvm19 = true,
             "-h" | "--help" => {
-                println!("usage: llvm-dis-rust [--llvm19] [input.bc] [-o output.ll]");
+                println!("usage: llvm-dis-rust [input.bc] [-o output.ll]");
                 return Ok(());
             }
             other if other.starts_with('-') => {
@@ -53,17 +51,11 @@ fn run() -> Result<()> {
         Some(mapped) => mapped.as_bytes(),
         None => owned.as_deref().expect("stdin bytes"),
     };
-    let module = read_bitcode_with_release(
-        bytes,
-        ReadOptions {
-            llvm19_compat: llvm19,
-        },
-        |consumed| {
-            if let Some(mapped) = &mapped {
-                mapped.release(consumed);
-            }
-        },
-    )?;
+    let module = read_bitcode_with_release(bytes, |consumed| {
+        if let Some(mapped) = &mapped {
+            mapped.release(consumed);
+        }
+    })?;
     drop(mapped);
     drop(owned);
     let mut writer: BufWriter<Box<dyn Write>> = BufWriter::new(match output.as_deref() {

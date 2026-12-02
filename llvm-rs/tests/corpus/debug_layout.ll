@@ -1,4 +1,4 @@
-; LLVM 19 debug metadata layouts. Keep every field representable by 19.1.
+; Debug metadata layouts representable by LLVM 23.
 define void @f() !dbg !5 {
   call void @llvm.dbg.label(metadata !7), !dbg !10
   ret void, !dbg !10

@@ -14,21 +14,6 @@ llvm_complete() {
         [ -x "$1/llvm-bcanalyzer" ]
 }
 
-llvm19_complete() {
-    llvm_complete "$1" &&
-        [ "$(llvm_tool_major "$1" llvm-as)" = 19 ] &&
-        [ "$(llvm_tool_major "$1" llvm-dis)" = 19 ]
-}
-
-find_llvm19() {
-    for candidate in ${LLVM19_BIN:-} /usr/lib/llvm-19/bin /usr/local/llvm-19/bin /opt/llvm-19/bin; do
-        if llvm19_complete "$candidate"; then
-            echo "$candidate"
-            return
-        fi
-    done
-}
-
 find_preferred() {
     for candidate in ${LLVM_BIN:-} /usr/lib/llvm-25/bin /usr/lib/llvm-24/bin /usr/lib/llvm-23/bin; do
         if llvm_complete "$candidate" && [ "$(llvm_tool_major "$candidate" llvm-as)" -ge 23 ] 2>/dev/null; then
@@ -38,34 +23,18 @@ find_preferred() {
     done
 }
 
-LLVM19_BIN=${LLVM19_BIN:-$(find_llvm19)}
 PREFERRED_BIN=${LLVM_BIN:-$(find_preferred)}
 if [ -z "$PREFERRED_BIN" ]; then
-    PREFERRED_BIN=$LLVM19_BIN
-fi
-if [ -z "$PREFERRED_BIN" ]; then
-    echo "FAIL no LLVM oracle found (set LLVM_BIN or LLVM19_BIN)"
+    echo "FAIL no LLVM 23+ oracle found (set LLVM_BIN)"
     exit 1
 fi
 PREFERRED_MAJOR=$(llvm_tool_major "$PREFERRED_BIN" llvm-as)
-if [ "$PREFERRED_MAJOR" = 19 ] && [ -z "$LLVM19_BIN" ]; then
-    LLVM19_BIN=$PREFERRED_BIN
+if [ -z "$PREFERRED_MAJOR" ] || [ "$PREFERRED_MAJOR" -lt 23 ]; then
+    echo "FAIL oracle must be LLVM 23 or newer: $PREFERRED_BIN"
+    exit 1
 fi
 
-V2_BIN=${LLVM_V2_BIN:-}
-V2_REQUIRED=0
-if [ -n "$V2_BIN" ]; then
-    V2_REQUIRED=1
-elif [ -n "$PREFERRED_MAJOR" ] && [ "$PREFERRED_MAJOR" -ge 23 ]; then
-    V2_BIN=$PREFERRED_BIN
-else
-    for candidate in /usr/lib/llvm-25/bin /usr/lib/llvm-24/bin /usr/lib/llvm-23/bin; do
-        if llvm_complete "$candidate"; then
-            V2_BIN=$candidate
-            break
-        fi
-    done
-fi
+V2_BIN=${LLVM_V2_BIN:-$PREFERRED_BIN}
 
 CARGO=${CARGO:-cargo}
 TMP=$(mktemp -d)
@@ -198,12 +167,7 @@ run_case() {
     fi
 }
 
-# The preferred oracle is LLVM 23 or newer. LLVM 19 is only a fallback for
-# fixtures that the preferred oracle rejects.
-BASE_FLAGS=""
-if [ "$PREFERRED_MAJOR" = 19 ]; then
-    BASE_FLAGS="--llvm19"
-fi
+# LLVM 23 or newer is the only differential oracle.
 for input in tests/corpus/*.ll tests/corpus/*.bc; do
     [ -e "$input" ] || continue
     accepted=1
@@ -213,49 +177,22 @@ for input in tests/corpus/*.ll tests/corpus/*.bc; do
         oracle_accepts_bitcode "$PREFERRED_BIN" "$input" base-check || accepted=0
     fi
     if [ "$accepted" -eq 0 ]; then
-        if llvm19_complete "$LLVM19_BIN"; then
-            run_case "$input" "$LLVM19_BIN" "--llvm19" "(LLVM 19)"
-        else
-            echo "SKIP $input: no oracle accepts fixture"
-            SKIP=$((SKIP + 1))
-        fi
+        note_fail "oracle rejects fixture: $input"
     else
-        run_case "$input" "$PREFERRED_BIN" "$BASE_FLAGS" ""
-    fi
-done
-
-# LLVM 23 rejects the unsized `spirv.Literal` alloca; default Rust rejects it
-# too. The fixture remains here to exercise the explicit `--llvm19` path.
-for input in tests/corpus/llvm19/*.ll; do
-    [ -e "$input" ] || continue
-    if [ "$PREFERRED_MAJOR" != 19 ] && oracle_accepts_text "$PREFERRED_BIN" "$input" legacy-check; then
         run_case "$input" "$PREFERRED_BIN" "" ""
-    elif llvm19_complete "$LLVM19_BIN"; then
-        run_case "$input" "$LLVM19_BIN" "--llvm19" "(LLVM 19)"
-    else
-        echo "SKIP $input: no oracle accepts fixture"
-        SKIP=$((SKIP + 1))
     fi
 done
 
-v2_ready=0
-if llvm_complete "$V2_BIN"; then
-    v2_ready=1
-fi
-if [ "$V2_REQUIRED" -eq 1 ] && [ "$v2_ready" -ne 1 ]; then
+if ! llvm_complete "$V2_BIN"; then
     echo "FAIL v2 oracle: LLVM_V2_BIN must contain llvm-as, llvm-dis, and llvm-bcanalyzer: $V2_BIN"
     FAIL=$((FAIL + 1))
-fi
-
-if [ "$v2_ready" -eq 1 ]; then
+else
     for input in tests/corpus/v2/*.ll; do
         [ -e "$input" ] || continue
         run_case "$input" "$V2_BIN" "" "(v2)"
     done
-elif [ "$V2_REQUIRED" -eq 0 ]; then
-    echo "SKIP v2 oracle (set LLVM_V2_BIN to an LLVM 23+ bin directory)"
 fi
 
-echo "SUMMARY preferred=$PREFERRED_BIN ($PREFERRED_MAJOR) llvm19=${LLVM19_BIN:-none} v2=${V2_BIN:-none}"
+echo "SUMMARY oracle=$PREFERRED_BIN ($PREFERRED_MAJOR) v2=${V2_BIN:-none}"
 echo "SUMMARY PASS=$PASS FAIL=$FAIL SKIP=$SKIP"
 [ "$FAIL" -eq 0 ]

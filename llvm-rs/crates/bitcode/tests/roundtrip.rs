@@ -3,10 +3,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::PathBuf;
 
-use llvm_rust_bitcode::{
-    ReadOptions, WriteOptions, read_bitcode, read_bitcode_with_options, write_bitcode,
-    write_bitcode_with_options,
-};
+use llvm_rust_bitcode::{read_bitcode, write_bitcode};
 use llvm_rust_ir::{
     ConstKind, DebugKind, InstKind, Metadata, MetadataAttachment, parse_module, print_module,
     verify_module,
@@ -202,10 +199,19 @@ fn rust_bitcode_round_trip_matches_text() {
     let files = corpus();
     assert!(!files.is_empty(), "corpus is empty");
     for path in files {
-        // Repeated memory effects are canonicalized, and the AArch64 fixture
-        // uses LLVM 19 semantics covered by the mode-specific test below.
+        // Repeated memory effects and AArch64 target clauses are
+        // canonicalized. Distinct locations share a DEBUG_LOC record, so their
+        // textual identity changes by design.
         if path.file_name().is_some_and(|name| {
-            name == "memory_effects.ll" || name == "memory_groups.ll" || name == "aarch64_memory.ll"
+            matches!(
+                name.to_str(),
+                Some(
+                    "memory_effects.ll"
+                        | "memory_groups.ll"
+                        | "aarch64_memory.ll"
+                        | "distinct_location.ll"
+                )
+            )
         }) {
             continue;
         }
@@ -390,59 +396,6 @@ entry:
     let second = write_bitcode(&mut reparsed).expect("rewrite AArch64 memory");
     let second_read = read_bitcode(&second).expect("reread AArch64 memory");
     assert_eq!(text, print_module(&second_read));
-}
-
-#[test]
-fn llvm19_mode_omits_aarch64_target_clauses() {
-    let source = r#"target triple = "aarch64-unknown-linux-gnu"
-declare void @callee()
-declare void @read_default_write_inaccessible() memory(read, inaccessiblemem: write)
-
-define void @caller() {
-entry:
-  call void @callee() memory(read, inaccessiblemem: write)
-  ret void
-}
-"#;
-    let mut module = parse_module(source).expect("parse LLVM 19 AArch64 memory");
-    let bytes = write_bitcode_with_options(
-        &mut module,
-        WriteOptions {
-            llvm19_compat: true,
-        },
-    )
-    .expect("write LLVM 19 AArch64 memory");
-    let llvm19 = print_module(
-        &read_bitcode_with_options(
-            &bytes,
-            ReadOptions {
-                llvm19_compat: true,
-            },
-        )
-        .expect("read LLVM 19 AArch64 memory"),
-    );
-    assert!(!llvm19.contains("target_mem"), "{llvm19}");
-    assert!(
-        llvm19.contains("declare void @read_default_write_inaccessible() #0"),
-        "{llvm19}"
-    );
-    assert!(
-        llvm19.contains("attributes #0 = { memory(read, inaccessiblemem: write) }"),
-        "{llvm19}"
-    );
-    assert!(llvm19.contains("call void @callee() #0"), "{llvm19}");
-
-    let target_aware = print_module(&read_bitcode(&bytes).expect("read target-aware"));
-    assert!(target_aware.contains("target_mem: write"), "{target_aware}");
-
-    let mut reparsed = parse_module(&llvm19).expect("reparse LLVM 19 disassembly");
-    write_bitcode_with_options(
-        &mut reparsed,
-        WriteOptions {
-            llvm19_compat: true,
-        },
-    )
-    .expect("reassemble LLVM 19 disassembly");
 }
 
 #[test]
@@ -1561,7 +1514,7 @@ declare void @f(ptr byval({ {}, %"with space" }))
 }
 
 #[test]
-fn llvm19_range_and_initializes_attributes_survive_bitcode() {
+fn legacy_range_and_initializes_attributes_survive_bitcode() {
     let source = r#"
 declare void @writeback(ptr dead_on_unwind writable sret(i32) align 4)
 declare void @bounded(i32 range(i32 0, 10))
@@ -1574,11 +1527,11 @@ declare void @narrow(i8 range(i8 128, 130))
 declare void @signed_hex(i32 range(i32 0, s0xF))
 declare void @signed_hex_init(ptr initializes((s0x0, u0x4)))
 "#;
-    let mut module = parse_module(source).expect("parse LLVM 19 attributes");
-    verify_module(&module).expect("verify LLVM 19 attributes");
-    let bytes = write_bitcode(&mut module).expect("write LLVM 19 attribute bitcode");
-    let read = read_bitcode(&bytes).expect("read LLVM 19 attribute bitcode");
-    verify_module(&read).expect("verify read LLVM 19 attributes");
+    let mut module = parse_module(source).expect("parse legacy attributes");
+    verify_module(&module).expect("verify legacy attributes");
+    let bytes = write_bitcode(&mut module).expect("write legacy attribute bitcode");
+    let read = read_bitcode(&bytes).expect("read legacy attribute bitcode");
+    verify_module(&read).expect("verify read legacy attributes");
     let printed = print_module(&read);
     for expected in [
         "ptr dead_on_unwind writable sret(i32) align 4",
@@ -2142,23 +2095,13 @@ fn distinct_instruction_debug_location_uses_shared_record() {
         assert!(distinct.distinct);
     }
 
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/corpus/llvm19/distinct_location.ll");
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/distinct_location.ll");
     let source = fs::read_to_string(path).expect("read distinct location source");
 
     let mut module = parse_module(&source).expect("parse distinct location source");
     let bytes = write_bitcode(&mut module).expect("write native distinct location");
     check(&read_bitcode(&bytes).expect("read native distinct location"));
-
-    let mut module = parse_module(&source).expect("parse distinct location source again");
-    let bytes = write_bitcode_with_options(
-        &mut module,
-        WriteOptions {
-            llvm19_compat: true,
-        },
-    )
-    .expect("write LLVM 19-compatible distinct location");
-    check(&read_bitcode(&bytes).expect("read LLVM 19-compatible distinct location"));
 }
 
 #[test]
@@ -2238,8 +2181,8 @@ fn debug_records_survive_text_and_bitcode_roundtrip() {
 
 #[test]
 fn wide_di_enumerator_survives_text_and_bitcode_roundtrip() {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/corpus/llvm19/wide_enumerator.ll");
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/wide_enumerator.ll");
     let source = fs::read_to_string(path).expect("read wide enumerator fixture");
     let mut module = parse_module(&source).expect("parse wide enumerator fixture");
     verify_module(&module).expect("verify wide enumerator fixture");

@@ -4,8 +4,8 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::exit;
 
-use llvm_rust_bitcode::{WriteOptions, write_bitcode_to_file, write_bitcode_with_options};
-use llvm_rust_ir::{Module, ParseOptions, parse_module_with_release, verify_module};
+use llvm_rust_bitcode::{write_bitcode, write_bitcode_to_file};
+use llvm_rust_ir::{Module, parse_module_with_release, verify_module};
 use llvm_rust_support::{Error, Result};
 use llvm_rust_tools::mmap_source::MappedSource;
 
@@ -72,8 +72,8 @@ fn write_through_existing(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn encode_output(module: &mut Module, options: WriteOptions) -> Result<Vec<u8>> {
-    write_bitcode_with_options(module, options)
+fn encode_output(module: &mut Module) -> Result<Vec<u8>> {
+    write_bitcode(module)
 }
 
 fn write_atomic_output(
@@ -81,7 +81,6 @@ fn write_atomic_output(
     temporary: PathBuf,
     file: File,
     module: &mut Module,
-    options: WriteOptions,
     stream_output: bool,
     existing: Option<&fs::Metadata>,
 ) -> Result<()> {
@@ -92,9 +91,9 @@ fn write_atomic_output(
         return Err(error.into());
     }
     let result = if stream_output {
-        write_bitcode_to_file(module, options, file)
+        write_bitcode_to_file(module, file)
     } else {
-        encode_output(module, options).and_then(|bytes| {
+        encode_output(module).and_then(|bytes| {
             let mut file = file;
             file.write_all(&bytes)?;
             file.flush()?;
@@ -111,12 +110,7 @@ fn write_atomic_output(
     result
 }
 
-fn write_output(
-    path: &Path,
-    module: &mut Module,
-    options: WriteOptions,
-    stream_output: bool,
-) -> Result<()> {
+fn write_output(path: &Path, module: &mut Module, stream_output: bool) -> Result<()> {
     let metadata = fs::metadata(path).ok();
     let symlink = fs::symlink_metadata(path)
         .map(|metadata| metadata.file_type().is_symlink())
@@ -127,7 +121,7 @@ fn write_output(
             .as_ref()
             .is_some_and(|metadata| !metadata.is_file() || has_multiple_links(metadata));
     if preserve_inode {
-        let bytes = encode_output(module, options)?;
+        let bytes = encode_output(module)?;
         return write_through_existing(path, &bytes);
     }
     if metadata.as_ref().is_some_and(fs::Metadata::is_file) {
@@ -142,13 +136,12 @@ fn write_output(
             temporary,
             file,
             module,
-            options,
             stream_output,
             metadata.as_ref(),
         ),
         Err(staging_error) => {
             if metadata.as_ref().is_some_and(fs::Metadata::is_file) {
-                let bytes = encode_output(module, options)?;
+                let bytes = encode_output(module)?;
                 write_through_existing(path, &bytes)
             } else {
                 Err(staging_error)
@@ -184,7 +177,6 @@ fn create_temporary_sibling(path: &Path) -> Result<(PathBuf, File)> {
 fn run() -> Result<()> {
     let mut input = None;
     let mut output = None;
-    let mut llvm19 = false;
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -194,9 +186,8 @@ fn run() -> Result<()> {
                         .ok_or_else(|| Error::io("missing argument to -o"))?,
                 );
             }
-            "--llvm19" => llvm19 = true,
             "-h" | "--help" => {
-                println!("usage: llvm-as-rust [--llvm19] [input.ll] [-o output.bc]");
+                println!("usage: llvm-as-rust [input.ll] [-o output.bc]");
                 return Ok(());
             }
             other if other.starts_with('-') => {
@@ -224,17 +215,11 @@ fn run() -> Result<()> {
         None => owned_source.as_deref().expect("stdin source"),
     };
 
-    let mut module = parse_module_with_release(
-        source,
-        ParseOptions {
-            llvm19_compat: llvm19,
-        },
-        |consumed| {
-            if let Some(mapped) = &mapped {
-                mapped.release(consumed);
-            }
-        },
-    )
+    let mut module = parse_module_with_release(source, |consumed| {
+        if let Some(mapped) = &mapped {
+            mapped.release(consumed);
+        }
+    })
     .map_err(|error| Error::parse(error.render(&path, source)))?;
     // Streaming pays a seek per block-size patch; keep small outputs in memory.
     let stream_output = source.len() >= 2 * 1024 * 1024;
@@ -246,15 +231,12 @@ fn run() -> Result<()> {
         }
         return Err(Error::verify("module failed verification"));
     }
-    let options = WriteOptions {
-        llvm19_compat: llvm19,
-    };
     match output.as_deref() {
         Some(path) if path != "-" => {
-            write_output(Path::new(path), &mut module, options, stream_output)?;
+            write_output(Path::new(path), &mut module, stream_output)?;
         }
         _ => {
-            let bytes = write_bitcode_with_options(&mut module, options)?;
+            let bytes = write_bitcode(&mut module)?;
             io::stdout().write_all(&bytes)?;
         }
     }
@@ -308,12 +290,7 @@ mod tests {
         fs::create_dir(&directory).unwrap();
         let path = directory.join("out.bc");
         fs::write(&path, b"old bitcode").unwrap();
-        let result = write_output(
-            &path,
-            &mut invalid_module(),
-            WriteOptions::default(),
-            stream_output,
-        );
+        let result = write_output(&path, &mut invalid_module(), stream_output);
         assert!(result.is_err());
         assert_eq!(fs::read(&path).unwrap(), b"old bitcode");
         assert_no_staging_files(&directory);
@@ -334,7 +311,7 @@ mod tests {
     fn successful_output_replaces_existing_file() {
         let path = temp_path("replace");
         fs::write(&path, b"old").unwrap();
-        write_output(&path, &mut valid_module(), WriteOptions::default(), false).unwrap();
+        write_output(&path, &mut valid_module(), false).unwrap();
         assert!(fs::read(&path).unwrap().starts_with(b"BC\xc0\xde"));
         fs::remove_file(path).unwrap();
     }
@@ -351,8 +328,7 @@ mod tests {
         fs::write(&target, b"old").unwrap();
         symlink("target.bc", &link).unwrap();
 
-        write_output(&link, &mut valid_module(), WriteOptions::default(), false)
-            .expect("write through symlink");
+        write_output(&link, &mut valid_module(), false).expect("write through symlink");
 
         assert!(
             fs::symlink_metadata(&link)
@@ -375,8 +351,7 @@ mod tests {
         fs::write(&first, b"old").unwrap();
         fs::hard_link(&first, &second).unwrap();
 
-        write_output(&first, &mut valid_module(), WriteOptions::default(), false)
-            .expect("write through hard link");
+        write_output(&first, &mut valid_module(), false).expect("write through hard link");
 
         assert_eq!(fs::read(&first).unwrap(), fs::read(&second).unwrap());
         assert!(fs::read(&second).unwrap().starts_with(b"BC\xc0\xde"));
@@ -392,7 +367,7 @@ mod tests {
         fs::write(&path, b"old").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
 
-        write_output(&path, &mut valid_module(), WriteOptions::default(), false).unwrap();
+        write_output(&path, &mut valid_module(), false).unwrap();
 
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o640);
@@ -415,7 +390,7 @@ mod tests {
             return;
         }
 
-        let result = write_output(&path, &mut valid_module(), WriteOptions::default(), false);
+        let result = write_output(&path, &mut valid_module(), false);
 
         assert!(result.is_err());
         assert_eq!(fs::read(&path).unwrap(), b"old bitcode");
@@ -435,7 +410,7 @@ mod tests {
         fs::write(&path, b"old").unwrap();
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o555)).unwrap();
 
-        let result = write_output(&path, &mut valid_module(), WriteOptions::default(), false);
+        let result = write_output(&path, &mut valid_module(), false);
 
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
         result.expect("fallback write must update the existing file");

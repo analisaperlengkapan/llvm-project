@@ -5,9 +5,9 @@
  * Rust core. It links the installed libLLVM so parse/print/assemble/read work
  * can be compared without process startup or file I/O.
  *
- * Build (LLVM 19, no development headers required):
+ * Build (LLVM 23, no development headers required):
  *   cc -O2 -o /tmp/llvm-c-api-bench tests/cpp-core-bench.c \
- *      -L/usr/lib/x86_64-linux-gnu -lLLVM-19 -Wl,-rpath,/usr/lib/x86_64-linux-gnu
+ *      -L/usr/lib/x86_64-linux-gnu -lLLVM-23 -Wl,-rpath,/usr/lib/x86_64-linux-gnu
  *
  * Run:
  *   /tmp/llvm-c-api-bench <input.ll> <iterations> parse|print|assemble|read

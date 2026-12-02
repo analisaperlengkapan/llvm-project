@@ -1,7 +1,4 @@
-use llvm_rust_ir::{
-    InstKind, Metadata, Operand, ParseOptions, Type, parse_module, parse_module_with_options,
-    print_module, verify_module,
-};
+use llvm_rust_ir::{InstKind, Metadata, Operand, Type, parse_module, print_module, verify_module};
 
 fn roundtrip(source: &str) -> String {
     let module = parse_module(source)
@@ -1040,7 +1037,7 @@ entry:
 }
 
 #[test]
-fn llvm19_constant_range_attributes_keep_spacing() {
+fn legacy_constant_range_attributes_keep_spacing() {
     let source = r#"
 declare void @writeback(ptr dead_on_unwind writable sret(i32) align 4)
 declare void @bounded(i32 range(i32 0, 10))
@@ -1049,7 +1046,7 @@ declare range(i32 -5, 5) i32 @ret_bounded()
 declare void @wide_range(i128 range(i128 0, 10))
 declare void @wide_negative(i128 range(i128 -5, 5))
 "#;
-    let module = parse_module(source).expect("parse LLVM 19 attributes");
+    let module = parse_module(source).expect("parse legacy attributes");
     let printed = print_module(&module);
     for expected in [
         "ptr dead_on_unwind writable sret(i32) align 4",
@@ -1305,18 +1302,6 @@ attributes #0 = { nounwind "custom"="two" cold }
     assert!(printed.contains("nounwind"), "{printed}");
     assert!(printed.contains(r#""custom"="two""#), "{printed}");
     assert!(printed.contains("cold"), "{printed}");
-
-    let legacy = parse_module_with_options(
-        source,
-        ParseOptions {
-            llvm19_compat: true,
-        },
-    )
-    .expect("parse LLVM 19 duplicate groups");
-    assert_eq!(
-        legacy.attr_group_text(0),
-        Some(r#"nounwind "custom"="two" cold"#)
-    );
 
     let quoted = r#"
 define void @g() #0 {
@@ -2448,7 +2433,7 @@ entry:
 }
 
 #[test]
-fn llvm19_target_extension_layout_policy() {
+fn unsized_target_extension_alloca_is_rejected() {
     let source = r#"
 define void @f() {
 entry:
@@ -2456,16 +2441,7 @@ entry:
   ret void
 }
 "#;
-    assert!(parse_module(source).is_err(), "newer policy must reject");
-    let module = parse_module_with_options(
-        source,
-        ParseOptions {
-            llvm19_compat: true,
-        },
-    )
-    .expect("LLVM 19 policy should accept spirv.Literal");
-    verify_module(&module).expect("LLVM 19 alloca should verify");
-    assert!(print_module(&module).contains(r#"alloca target("spirv.Literal"), align 8"#));
+    assert!(parse_module(source).is_err());
 }
 
 #[test]

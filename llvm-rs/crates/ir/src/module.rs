@@ -129,7 +129,7 @@ pub const GLOBAL_SANITIZE_NO_HWADDRESS: u8 = 2;
 pub const GLOBAL_SANITIZE_MEMTAG: u8 = 4;
 /// Bit for `sanitize_address_dyninit`.
 pub const GLOBAL_SANITIZE_ADDRESS_DYNINIT: u8 = 8;
-/// All global sanitizer bits understood by LLVM 19.
+/// All legacy global sanitizer bits.
 pub const GLOBAL_SANITIZE_ALL: u8 = GLOBAL_SANITIZE_NO_ADDRESS
     | GLOBAL_SANITIZE_NO_HWADDRESS
     | GLOBAL_SANITIZE_MEMTAG
@@ -461,8 +461,6 @@ pub struct Module {
     pub source_filename: Option<String>,
     pub target_triple: Option<String>,
     pub data_layout: Option<String>,
-    /// Selects LLVM 19's target-extension layout rules while parsing.
-    pub llvm19_compat: bool,
     pub module_asm: Vec<String>,
     pub metadata: Arena<Metadata>,
     pub metadata_nodes: Vec<MetadataId>,
@@ -2761,19 +2759,11 @@ mod tests {
         assert_eq!(module.abi_alignment(image), 4);
         assert_eq!(module.preferred_alignment(image), 4);
 
-        module.llvm19_compat = true;
-        assert!(module.is_sized_type(literal));
-        assert_eq!(module.type_store_size(literal), 4);
-        assert_eq!(module.abi_alignment(literal), 4);
-
         let padding = module.types.intern(Type::Target {
             name: "spirv.Padding".into(),
             types: Vec::new(),
             ints: vec![7],
         });
-        assert_eq!(module.type_store_size(padding), 4);
-        assert_eq!(module.abi_alignment(padding), 4);
-        module.llvm19_compat = false;
         assert_eq!(module.type_store_size(padding), 7);
         assert_eq!(module.abi_alignment(padding), 1);
 
@@ -3154,7 +3144,7 @@ fn for_each_operand_mut(kind: &mut InstKind, mut visit: impl FnMut(&mut Operand)
     }
 }
 
-/// Adds the LLVM 19 default layout entries that the assembly writer always
+/// Adds the default layout entries that the assembly writer always
 /// prints, so textual and bitcode round trips agree with `llvm-dis`.
 impl Module {
     /// Returns the data layout's default program address space.
@@ -3540,9 +3530,6 @@ impl Module {
     }
 
     fn target_layout(&self, name: &str, types: &[TypeId], ints: &[u32]) -> TargetLayout {
-        if self.llvm19_compat && name.starts_with("spirv.") {
-            return TargetLayout::Pointer(0);
-        }
         match name {
             "spirv.Image" | "spirv.SignedImage" => TargetLayout::Pointer(0),
             "spirv.IntegralConstant" | "spirv.Literal" => TargetLayout::Void,

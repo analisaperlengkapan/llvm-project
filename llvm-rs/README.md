@@ -32,10 +32,9 @@ binaries over the same parser, verifier, printer, and bitcode crates:
 - `llvm-rust-bench` drives lex, parse, print, assemble, and bitcode modes for
   local measurements.
 
-Both file tools accept an input path or stdin, `-o PATH` (or `-o -`/no `-o`
-for stdout), and `--llvm19` for the LLVM 19 compatibility path. `llvm-as-rust`
-runs the verifier before writing, so the executable compatibility surface is
-part of the M1 slice rather than a later add-on.
+Both file tools accept an input path or stdin and `-o PATH` (or `-o -`/no `-o`
+for stdout). `llvm-as-rust` runs the verifier before writing, so the executable
+compatibility surface is part of the M1 slice rather than a later add-on.
 
 ## Planned layout
 
@@ -53,7 +52,7 @@ tests/
 
 ## Status: M1 vertical slice
 
-The M1 spike is implemented and differential-tested against LLVM 23.1.8 and LLVM 19.1.7.
+The M1 spike is implemented and differential-tested against LLVM 23.1.8.
 
 - `support`: arena, error, diagnostics.
 - `ir`: textual parser, printer, verifier; module/globals/functions; integer,
@@ -264,22 +263,18 @@ Use a separate target directory when comparing build profiles:
 CARGO_TARGET_DIR=/tmp/llvm-rust-target cargo build --release
 ```
 
-Differential check against the C++ oracle (uses an installed LLVM, never
+Differential check against the C++ oracle (uses an installed LLVM 23+, never
 builds LLVM):
 
 ```sh
-# Default: prefer LLVM 23+ automatically, fall back to LLVM 19 only for
-# fixtures the newer oracle rejects.
+# Auto-detect a complete LLVM 23+ oracle.
 ./tests/differential.sh
 
-# Force a specific preferred oracle:
+# Force a specific oracle:
 LLVM_BIN=/usr/lib/llvm-23/bin ./tests/differential.sh
-# Legacy-only run (version-2 fixtures still use LLVM 23):
-LLVM_BIN=/usr/lib/llvm-19/bin ./tests/differential.sh
 
-# Explicit full corpus:
+# Explicit version-2 oracle (must also be LLVM 23+):
 LLVM_BIN=/usr/lib/llvm-23/bin \
-LLVM19_BIN=/usr/lib/llvm-19/bin \
 LLVM_V2_BIN=/usr/lib/llvm-23/bin \
 ./tests/differential.sh
 ```
@@ -301,20 +296,14 @@ When `LLVM_V2_BIN` is set explicitly, the directory must contain `llvm-as`,
 instead of being skipped. Auto-discovery only accepts a complete oracle, so
 an incomplete LLVM 24 install does not mask a usable LLVM 23.
 
-The harness prefers LLVM 23 or newer. When both oracles accept a fixture, the
-LLVM 23 result is authoritative; LLVM 19 is used only for fixtures that the
-preferred oracle rejects (currently `spirv_literal.ll`). The default Rust
-mode rejects the same unsized `spirv.Literal` alloca, so the fixture is
-retained only to exercise `--llvm19`. Rust follows the selected oracle:
-default target-aware mode for LLVM 23+, `--llvm19` only for the LLVM 19
-fallback. The AArch64 memory fixture therefore runs against LLVM
-23 with version-2 target memory, while its explicit legacy coverage remains in
-the LLVM 19 run. Fixtures that use syntax only one oracle accepts live under
-`tests/corpus/llvm19/` or `tests/corpus/v2/`, so both runs are clean.
-Relative oracle paths are resolved from this `llvm-rust/` directory. If
-`LLVM19_BIN` is unset, the harness scans standard locations for a complete
-LLVM 19 install. Incomplete or mixed-version candidates are skipped. The
-version-2 fixtures always use an LLVM 23+ oracle.
+The harness requires LLVM 23 or newer and exits if `LLVM_BIN` points at an
+older release. There is no LLVM 19 fallback. `LLVM_V2_BIN` defaults to the
+preferred oracle and must also be LLVM 23+. Every fixture under
+`tests/corpus/` and `tests/corpus/v2/` is accepted by LLVM 23, so a rejected
+fixture fails the run instead of selecting an older oracle. Relative oracle
+paths are resolved from this `llvm-rust/` directory. Auto-discovery only
+accepts a complete oracle, so an incomplete install does not mask a usable
+one.
 
 Reproducible benchmark (11 runs, 3 warmups, `taskset -c 0`, median and
 min/max):
@@ -336,17 +325,15 @@ object-level attachments.
 
 ## M1 results
 
-Differential harness: all corpus inputs in `tests/corpus/` match the selected
-C++ oracle in both directions after normalizing `source_filename` and
-`ModuleID`. The default LLVM 23.1.8 run and the explicit LLVM 19.1.7 run both
-report 138 PASS, 0 FAIL, and 0 SKIP. The metadata writer and reader paths in
-`metadata`, `metadata_call`, `metadata_edge`, `metadata_attachments`,
-`metadata_attachments_more`, `object_metadata_attachments`, and
-`duplicate_attrs` are covered. The `tests/corpus/aarch64_memory.ll` fixture
-runs against the preferred oracle, covering implicit version-2 target memory,
-and the same fixture in the LLVM 19 run covers the legacy three-location
-encoding. A separate `tests/corpus/v2/aarch64_memory.ll` fixture covers
-explicit version-2 target memory and the AArch64 downgrade path. The corpus covers TLS models,
+Differential harness: all corpus inputs in `tests/corpus/` match the LLVM
+23.1.8 oracle in both directions after normalizing `source_filename` and
+`ModuleID`, reporting 137 PASS, 0 FAIL, and 0 SKIP. The metadata writer and
+reader paths in `metadata`, `metadata_call`, `metadata_edge`,
+`metadata_attachments`, `metadata_attachments_more`,
+`object_metadata_attachments`, and `duplicate_attrs` are covered. The
+`tests/corpus/aarch64_memory.ll` fixture covers implicit version-2 target
+memory. A separate `tests/corpus/v2/aarch64_memory.ll` fixture covers explicit
+version-2 target memory and the AArch64 downgrade path. The corpus covers TLS models,
 sections, opaque types, `i128` constants, hexadecimal floats and
 subnormal/signaling-NaN cases, float and double `CST_DATA` arrays, function
 and multiple-group alignment, type attributes with quoted names, packed
@@ -404,27 +391,19 @@ Benchmark on a synthetic corpus of 1000 functions, 10 arithmetic instructions,
 four aggregate/vector element operations, vector arithmetic, comparison,
 select, shufflevector, one atomic load, one atomic store, one `va_arg`, one
 `blockaddress`/`indirectbr` dispatch block, and one attributed call each
-(1,308,925 bytes), LLVM 19.1.7, `taskset -c 0`, 11 runs after 3 warmups:
+(1,308,925 bytes), LLVM 23.1.8, `taskset -c 0`, 11 runs after 3 warmups:
 
 | Tool | Median | Min-max | Peak RSS |
 | --- | ---: | ---: | ---: |
-| `llvm-as` (C++) | 75.3 ms | 71.1-83.5 ms | 61.9 MiB |
-| `llvm-as-rust` | 25.0 ms | 24.5-33.0 ms | 15.4 MiB |
-| `llvm-dis` (C++) on C++ bitcode | 61.0 ms | 59.7-64.4 ms | 59.4 MiB |
-| `llvm-dis-rust` on C++ bitcode | 16.9 ms | 16.7-18.3 ms | 15.4 MiB |
-
-A separate run of the same corpus against the LLVM 23.1.8 oracle, with the
-same pinning and 11 runs after 3 warmups:
-
-| Tool | LLVM 23 | Rust | Speedup | C++ RSS | Rust RSS |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `llvm-as` | 73.5 [70.9-82.6] ms | 25.1 [23.8-33.9] ms | 2.9x | 64.3 MiB | 16.3 MiB |
-| `llvm-dis` | 52.5 [49.9-66.2] ms | 16.6 [16.4-17.2] ms | 3.2x | 60.9 MiB | 16.3 MiB |
+| `llvm-as` (C++) | 75.5 ms | 72.1-106.1 ms | 64.3 MiB |
+| `llvm-as-rust` | 24.4 ms | 23.2-28.3 ms | 16.3 MiB |
+| `llvm-dis` (C++) on C++ bitcode | 52.5 ms | 49.6-74.7 ms | 61.1 MiB |
+| `llvm-dis-rust` on C++ bitcode | 16.9 ms | 16.4-17.9 ms | 16.3 MiB |
 
 Both disassemblers read the same C++-produced bitcode, so the comparison
 isolates decoder work from writer record layout. On this parser/printer/bitcode
-corpus, Rust throughput was about 3.0x the C++ assembler and 3.6x the C++
-disassembler, and peak RSS was about 4.0x and 3.9x lower respectively. The
+corpus, Rust throughput was about 3.1x the C++ assembler and 3.1x the C++
+disassembler, and peak RSS was about 3.9x and 3.7x lower respectively. The
 `blockaddress`/`indirectbr` arm adds a dispatch block per function, so absolute
 times rose with the larger corpus while Rust kept a clear lead. A same-corpus
 A/B against the pre-blockaddress commit (1,170,987 bytes) measured assembly
@@ -441,7 +420,7 @@ rescanning the previous instruction and skips cloning shuffle masks that
 contain no `undef`. These are throughput and memory measurements, not a
 generated-code performance claim. The Rust binaries are 8.3 MiB
 (`llvm-as-rust`) and 6.3 MiB (`llvm-dis-rust`); the C++ tools need the 124 MiB
-`libLLVM.so.19.1`.
+`libLLVM.so.23.1`.
 
 The `callbr`/inline-asm slice keeps the same corpus at 73.3 ms C++ / 32.6 ms
 Rust assembly and 62.0 ms / 34.6 ms disassembly (11 runs, 3 warmups). On a
@@ -710,7 +689,7 @@ section, `code_model "large"`, `no_sanitize_address`, `sanitize_memtag`, and
 Rust is 2.5x faster at assembly and 3.7x faster at disassembly with 3.4x lower
 peak RSS. `tests/bench.py --global-props` regenerates this corpus.
 
-The `--llvm19-attrs` corpus emits 5000 declarations with `dead_on_unwind
+The `--legacy-attrs` corpus emits 5000 declarations with `dead_on_unwind
 writable sret`, `range(i32 ...)`, `initializes(...)`, and `range(i128 ...)`
 parameter attributes. At 779,543 bytes:
 
@@ -725,7 +704,7 @@ Rust is 1.95x faster at assembly and 2.7x faster at disassembly with 3.7x lower
 peak RSS. Attribute parsing writes directly into the destination string, the
 writer reuses its record and attribute-list scratch buffers, short repeated
 spellings share one encoded operand cache, and duplicate lists deduplicate
-through `Arc` keys. `tests/bench.py --llvm19-attrs` regenerates this corpus.
+through `Arc` keys. `tests/bench.py --legacy-attrs` regenerates this corpus.
 
 A later hot-path pass replaced the parser's `VecDeque` token buffer with a
 fixed two-slot ring, stored parameter attributes in a dense vector instead of
@@ -739,14 +718,14 @@ warmups (`taskset -c 0`):
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | Mixed, 2.62 MB | `llvm-as` | 133.6 ms | 44.5 ms | 3.00x | 73.7 MiB | 15.6 MiB |
 | Mixed, 2.62 MB | `llvm-dis` | 104.5 ms | 30.8 ms | 3.39x | 68.0 MiB | 15.6 MiB |
-| `--llvm19-attrs`, 309 KB | `llvm-as` | 31.1 ms | 13.7 ms | 2.27x | 54.9 MiB | 15.8 MiB |
-| `--llvm19-attrs`, 309 KB | `llvm-dis` | 29.8 ms | 9.3 ms | 3.20x | 54.4 MiB | 15.8 MiB |
+| `--legacy-attrs`, 309 KB | `llvm-as` | 31.1 ms | 13.7 ms | 2.27x | 54.9 MiB | 15.8 MiB |
+| `--legacy-attrs`, 309 KB | `llvm-dis` | 29.8 ms | 9.3 ms | 3.20x | 54.4 MiB | 15.8 MiB |
 | `--attachments`, 408 KB | `llvm-as` | 45.9 ms | 18.9 ms | 2.43x | 59.0 MiB | 15.6 MiB |
 | `--attachments`, 408 KB | `llvm-dis` | 34.5 ms | 12.2 ms | 2.83x | 55.1 MiB | 15.6 MiB |
 
 In-process core timings (50 iterations, no process startup) on the same two
 synthetic corpora show Rust ahead on every path: parse 1.73x, bitcode write
-2.80x, bitcode read 1.69x, and print 24.8x on `--llvm19-attrs`; parse 1.73x,
+2.80x, bitcode read 1.69x, and print 24.8x on `--legacy-attrs`; parse 1.73x,
 bitcode write 3.58x, bitcode read 1.92x, and print 17.3x on `--attachments`.
 The C++ side used `tests/cpp-core-bench.c` with LLVM 19.1.7. Peak RSS is
 3.5-4.7x lower at process level.
@@ -899,21 +878,22 @@ tools also exit without walking their arenas at process teardown.
 ### In-process C++ vs Rust core
 
 Process-level timings include dynamic-loader and startup costs. To isolate the
-core work, `tests/cpp-core-bench.c` links the installed LLVM 19 C API and
+core work, `tests/cpp-core-bench.c` links the installed LLVM 23 C API and
 reuses one context, preloads the input, and parses, prints, or writes bitcode
 to memory inside the timed loop. It needs no LLVM development headers and does
 not build LLVM:
 
 ```sh
 cc -O2 -o /tmp/llvm-c-api-bench tests/cpp-core-bench.c \
-   -L/usr/lib/x86_64-linux-gnu -lLLVM-19 \
+   -L/usr/lib/x86_64-linux-gnu -lLLVM-23 \
    -Wl,-rpath,/usr/lib/x86_64-linux-gnu
 /tmp/llvm-c-api-bench /tmp/mixed.ll 50 parse
 /tmp/llvm-rust-fix-target/release/llvm-rust-bench -n 50 --parse-only /tmp/mixed.ll
 ```
 
-Medians of five runs on the 1.31 MB mixed corpus, 50 iterations per run,
-`taskset -c 0`:
+The measurements below are a historical LLVM 19.1.7 baseline; current runs
+default to LLVM 23. Medians of five runs on the 1.31 MB mixed corpus, 50
+iterations per run, `taskset -c 0`:
 
 | Path | C++ | Rust | Ratio | C++ RSS | Rust RSS |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -1095,11 +1075,10 @@ functions, and 3.2x/3.7x at 10,000 functions, with peak RSS at 15.4/32.9 MiB
 against 62.1/138.7 MiB for C++. `tests/bench.py --attr-groups` and
 `tests/bench.py --attr-refs` generate the two shapes, and
 `tests/corpus/unique_attr_groups.ll` covers inline groups in the differential
-suite, `tests/corpus/llvm19/duplicate_attr_groups.ll` covers LLVM 19 last-body
-semantics, and `tests/corpus/v2/duplicate_attr_groups_last_wins.ll` covers
-LLVM 23 last-body semantics. The differential suite reports 138 PASS against
-both LLVM 23 and LLVM 19, with 0 failures;
-`cargo test --workspace` reports 449 passing tests.
+suite, `tests/corpus/duplicate_attr_groups.ll` covers last-body semantics, and
+`tests/corpus/v2/duplicate_attr_groups_last_wins.ll` covers the version-2
+encoding. The differential suite reports 137 PASS against LLVM 23, with 0
+failures; `cargo test --workspace` reports 447 passing tests.
 
 ### Numbered local slots
 
@@ -1207,7 +1186,7 @@ against the previous commit, `llvm-dis-rust` fell from 169.0 ms to 159.2 ms
 oracle on the same input, Rust assembly is 190.8 ms versus 691.4 ms (3.63x) and
 disassembly is 159.2 ms versus 538.7 ms (3.38x), with peak RSS 35.0 MiB versus
 159.2 MiB and 29.1 MiB versus 138.7 MiB. The differential suite still reports
-68 pass and 0 fail.
+137 pass and 0 fail.
 
 Two experiments were measured and reverted. A single-byte fast path in the bit
 reader slowed stream decoding by 11.8% because the extra branch cost more than

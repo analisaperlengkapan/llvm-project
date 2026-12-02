@@ -36,7 +36,7 @@ pub const ALLOCKIND_ALIGNED: u64 = 32;
 
 /// Parses an `allockind("...")` spelling into LLVM's allocation-kind mask.
 ///
-/// Returns `None` for unknown names or for combinations rejected by LLVM 19:
+/// Returns `None` for unknown names or for invalid combinations:
 /// exactly one of alloc, realloc, and free is required; free cannot carry a
 /// modifier; and zeroed and uninitialized are mutually exclusive.
 pub fn parse_allockind(text: &str) -> Option<u64> {
@@ -113,7 +113,7 @@ pub const MEMORY_EFFECT_OTHER: u8 = 4;
 
 /// Parsed syntax of one `memory(...)` clause.
 ///
-/// The bit layout matches the two-bit-per-location mask used by the LLVM 19
+/// The bit layout matches the two-bit-per-location mask used by the legacy
 /// bitcode encoder. Keeping the syntax here lets the text parser reject typos
 /// before the bitcode layer applies format-specific checks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

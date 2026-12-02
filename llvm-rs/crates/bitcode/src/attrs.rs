@@ -1115,7 +1115,6 @@ fn is_aarch64_triple(triple: Option<&str>) -> bool {
 fn resolve_function_attributes(
     attrs: Vec<Attribute>,
     target_triple: Option<&str>,
-    target_memory: bool,
 ) -> Result<Vec<Attribute>> {
     let mut resolved = Vec::new();
     let mut legacy_memory = MemoryEffects::unknown();
@@ -1134,31 +1133,22 @@ fn resolve_function_attributes(
                     "errno memory effect in `{text}` cannot be represented"
                 )));
             }
-            if !target_memory {
-                if parsed.target_explicit {
-                    return Err(Error::bitcode(format!(
-                        "target memory effects in `{text}` are not supported in LLVM 19 mode"
-                    )));
-                }
-                modern_memory = Some(parsed.effects);
-            } else {
-                if parsed.target_explicit && !is_aarch64 {
-                    return Err(Error::bitcode(format!(
-                        "target memory effects in `{text}` require an AArch64 target"
-                    )));
-                }
-                let mut effects = parsed.effects;
-                if parsed.target_explicit {
-                    effects.target0 = parsed.target0;
-                    effects.target1 = parsed.target1;
-                } else {
-                    let other = effects.get(MEM_OTHER);
-                    effects.target0 = other;
-                    effects.target1 = other;
-                }
-                effects.target_explicit = true;
-                modern_memory = Some(effects);
+            if parsed.target_explicit && !is_aarch64 {
+                return Err(Error::bitcode(format!(
+                    "target memory effects in `{text}` require an AArch64 target"
+                )));
             }
+            let mut effects = parsed.effects;
+            if parsed.target_explicit {
+                effects.target0 = parsed.target0;
+                effects.target1 = parsed.target1;
+            } else {
+                let other = effects.get(MEM_OTHER);
+                effects.target0 = other;
+                effects.target1 = other;
+            }
+            effects.target_explicit = true;
+            modern_memory = Some(effects);
         } else if let Some(effect) = legacy_memory_effect_name(text) {
             legacy_memory = legacy_memory.intersect(effect);
             legacy_memory_seen = true;
@@ -1168,21 +1158,14 @@ fn resolve_function_attributes(
     }
     if legacy_memory_seen {
         let mut effects = legacy_memory;
-        if target_memory {
-            let other = effects.get(MEM_OTHER);
-            effects.target0 = other;
-            effects.target1 = other;
-            effects.target_explicit = true;
-        }
+        let other = effects.get(MEM_OTHER);
+        effects.target0 = other;
+        effects.target1 = other;
+        effects.target_explicit = true;
         modern_memory = Some(effects);
     }
     if let Some(effects) = modern_memory {
-        let text = if target_memory {
-            effects.text_for_encoding()
-        } else {
-            effects.text()
-        };
-        insert_memory_attribute(&mut resolved, Attribute(text));
+        insert_memory_attribute(&mut resolved, Attribute(effects.text_for_encoding()));
     }
     Ok(resolved)
 }
@@ -1193,7 +1176,6 @@ fn resolve_function_attributes(
 pub(crate) fn expand_function_attributes(
     module: &Module,
     attrs: &[Attribute],
-    target_memory: bool,
 ) -> Result<Vec<Attribute>> {
     let mut expanded = Vec::new();
     let inline: Vec<Attribute> = attrs
@@ -1202,8 +1184,7 @@ pub(crate) fn expand_function_attributes(
         .map(|attr| Attribute(attr.0.trim().to_string()))
         .collect();
     if !inline.is_empty() {
-        let resolved =
-            resolve_function_attributes(inline, module.target_triple.as_deref(), target_memory)?;
+        let resolved = resolve_function_attributes(inline, module.target_triple.as_deref())?;
         merge_attributes(&mut expanded, &resolved);
     }
     for attr in attrs {
@@ -1212,11 +1193,7 @@ pub(crate) fn expand_function_attributes(
         }
         let mut group_attrs = Vec::new();
         expand_attribute(module, attr, 0, &mut group_attrs)?;
-        let resolved = resolve_function_attributes(
-            group_attrs,
-            module.target_triple.as_deref(),
-            target_memory,
-        )?;
+        let resolved = resolve_function_attributes(group_attrs, module.target_triple.as_deref())?;
         merge_attributes(&mut expanded, &resolved);
     }
     Ok(expanded)
@@ -1228,7 +1205,6 @@ pub(crate) fn decode_attribute_group(
     types: &TypeTable,
     type_ids: &[TypeId],
     target_triple: Option<&str>,
-    emit_aarch64_target: bool,
 ) -> Result<(u64, u32, Vec<Attribute>)> {
     if record.operands.len() < 3 {
         return Err(Error::bitcode("invalid parameter attribute group"));
@@ -1270,18 +1246,7 @@ pub(crate) fn decode_attribute_group(
                     .get(cursor + 2)
                     .ok_or_else(|| Error::bitcode("truncated integer attribute"))?;
                 if code == 86 {
-                    // Target validation is independent of the output mode:
-                    // legacy AArch64 re-encoding reconstructs target access
-                    // from inaccessible memory.
                     let effects = MemoryEffects::from_int(value, is_aarch64)?;
-                    if !emit_aarch64_target && effects.target_explicit {
-                        let inaccessible = effects.get(MEM_INACCESSIBLE);
-                        if effects.target0 != inaccessible || effects.target1 != inaccessible {
-                            return Err(Error::bitcode(
-                                "target memory effects cannot survive LLVM 19 encoding",
-                            ));
-                        }
-                    }
                     if index == FUNCTION_INDEX {
                         modern_memory = Some(effects);
                     } else {
@@ -1477,7 +1442,7 @@ pub(crate) fn decode_attribute_group(
         modern_memory = Some(legacy_memory);
     }
     if let Some(effects) = modern_memory {
-        let text = if is_aarch64 && emit_aarch64_target && index == FUNCTION_INDEX {
+        let text = if is_aarch64 && index == FUNCTION_INDEX {
             effects.text_for_aarch64()
         } else {
             effects.text()
@@ -1755,13 +1720,13 @@ mod tests {
             blob: None,
         };
         let (_, index, attrs) =
-            decode_attribute_group(&record, &TypeTable::new(), &[], None, true).expect("decode");
+            decode_attribute_group(&record, &TypeTable::new(), &[], None).expect("decode");
         assert_eq!(index, u32::MAX);
         assert_eq!(attrs, vec![Attribute("memory(none)".to_string())]);
     }
 
     #[test]
-    fn llvm19_memory_encoding_uses_three_locations() {
+    fn legacy_memory_encoding_uses_three_locations() {
         let encode = |text: &str| encode_attribute(&Attribute(text.to_string())).unwrap();
         assert_eq!(encode("memory(read)"), vec![1, 86, 21]);
         assert_eq!(encode("memory(write)"), vec![1, 86, 42]);
@@ -1832,14 +1797,9 @@ mod tests {
             operands: vec![1, u64::from(u32::MAX), 1, 86, value].into(),
             blob: None,
         };
-        let (_, _, attrs) = decode_attribute_group(
-            &record((2u64 << 56) | 0x555),
-            &TypeTable::new(),
-            &[],
-            None,
-            true,
-        )
-        .expect("version 2 read");
+        let (_, _, attrs) =
+            decode_attribute_group(&record((2u64 << 56) | 0x555), &TypeTable::new(), &[], None)
+                .expect("version 2 read");
         assert_eq!(attrs, vec![Attribute("memory(read)".to_string())]);
         assert!(
             decode_attribute_group(
@@ -1847,7 +1807,6 @@ mod tests {
                 &TypeTable::new(),
                 &[],
                 None,
-                true,
             )
             .is_err()
         );
@@ -1856,9 +1815,8 @@ mod tests {
     #[test]
     fn aarch64_resolves_target_memory_per_llvm_23() {
         let aarch64 = Some("aarch64-unknown-linux-gnu");
-        let resolve = |text: &str| {
-            resolve_function_attributes(vec![Attribute(text.to_string())], aarch64, true)
-        };
+        let resolve =
+            |text: &str| resolve_function_attributes(vec![Attribute(text.to_string())], aarch64);
         assert_eq!(
             resolve("memory(write, inaccessiblemem: none, errnomem: write)").unwrap(),
             vec![Attribute(
@@ -1900,61 +1858,45 @@ mod tests {
                         .to_string()
                 )],
                 Some("x86_64-unknown-linux-gnu"),
-                true,
             )
             .is_err()
         );
     }
 
     #[test]
-    fn llvm19_decode_keeps_target_validation() {
+    fn aarch64_decodes_explicit_target_memory() {
         let record = |value: u64| Record {
             code: PARAMATTR_GRP_CODE_ENTRY,
             operands: vec![1, u64::from(u32::MAX), 1, 86, value].into(),
             blob: None,
         };
-        // arg=read, inaccessible=write, other=read, target0/1=write. Legacy
-        // AArch64 encoding reconstructs the same target writes.
+        // arg=read, inaccessible=write, other=read, target0/1=write.
         let (_, _, attrs) = decode_attribute_group(
             &record((2u64 << 56) | 0xA49),
             &TypeTable::new(),
             &[],
             Some("aarch64-unknown-linux-gnu"),
-            false,
         )
-        .expect("LLVM 19 decode");
+        .expect("AArch64 target memory decode");
         assert_eq!(
             attrs,
             vec![Attribute(
-                "memory(read, inaccessiblemem: write)".to_string()
+                "memory(read, inaccessiblemem: write, target_mem: write)".to_string()
             )]
         );
-        // target0/1=read would reassemble as target writes, not reads.
-        assert!(
-            decode_attribute_group(
-                &record((2u64 << 56) | 0x549),
-                &TypeTable::new(),
-                &[],
-                Some("aarch64-unknown-linux-gnu"),
-                false,
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn llvm19_mode_accepts_legacy_aarch64_memory() {
-        let aarch64 = Some("aarch64-unknown-linux-gnu");
-        let resolve = |text: &str| {
-            resolve_function_attributes(vec![Attribute(text.to_string())], aarch64, false)
-        };
+        let (_, _, attrs) = decode_attribute_group(
+            &record((2u64 << 56) | 0x549),
+            &TypeTable::new(),
+            &[],
+            Some("aarch64-unknown-linux-gnu"),
+        )
+        .expect("AArch64 target read decode");
         assert_eq!(
-            resolve("memory(read, inaccessiblemem: write)").unwrap(),
+            attrs,
             vec![Attribute(
-                "memory(read, inaccessiblemem: write)".to_string()
+                "memory(read, inaccessiblemem: write, target_mem: read)".to_string()
             )]
         );
-        assert!(resolve("memory(read, inaccessiblemem: write, target_mem: write)").is_err());
     }
 
     #[test]
@@ -1977,7 +1919,6 @@ mod tests {
             &TypeTable::new(),
             &[],
             Some("aarch64-unknown-linux-gnu"),
-            true,
         )
         .expect("aarch64 target memory");
         assert_eq!(

@@ -196,30 +196,18 @@ const STRTAB_BLOB: u32 = 1;
 
 /// Serializes a module to LLVM bitcode.
 pub fn write_bitcode(module: &mut Module) -> Result<Vec<u8>> {
-    write_bitcode_with_options(module, WriteOptions::default())
-}
-
-/// Options controlling textual memory-effect compatibility while writing.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct WriteOptions {
-    /// Accept LLVM 19-compatible memory text without target-memory effects.
-    pub llvm19_compat: bool,
-}
-
-/// Writes a module with explicit options.
-pub fn write_bitcode_with_options(module: &mut Module, options: WriteOptions) -> Result<Vec<u8>> {
     ensure_implicit_alloca(module);
     ensure_token_none(module);
-    let mut writer = Writer::new(module, options.llvm19_compat);
+    let mut writer = Writer::new(module);
     writer.write()?;
     Ok(writer.finish())
 }
 
 /// Writes bitcode directly to a file, flushing completed chunks as it goes.
-pub fn write_bitcode_to_file(module: &mut Module, options: WriteOptions, file: File) -> Result<()> {
+pub fn write_bitcode_to_file(module: &mut Module, file: File) -> Result<()> {
     ensure_implicit_alloca(module);
     ensure_token_none(module);
-    let mut writer = Writer::new_file(module, options.llvm19_compat, file);
+    let mut writer = Writer::new_file(module, file);
     writer.write()?;
     writer.finish_file()
 }
@@ -414,7 +402,7 @@ struct Writer<'a> {
     comdat_ids: Vec<u64>,
     function_attr_lists: FastHashMap<FuncId, u32>,
     function_aligns: FastHashMap<FuncId, u64>,
-    group_attr_lists: FastHashMap<(u32, bool), (u32, Option<u64>)>,
+    group_attr_lists: FastHashMap<u32, (u32, Option<u64>)>,
     call_attr_lists: FastHashMap<(FuncId, InstId), u32>,
     type_text_cache: std::cell::RefCell<FastHashMap<String, u32>>,
     encoded_attr_cache: std::cell::RefCell<FastHashMap<String, Vec<u64>>>,
@@ -426,21 +414,20 @@ struct Writer<'a> {
     paramattr_list_ids: FastHashMap<Arc<[u64]>, u32>,
     local_values: Vec<u32>,
     function_blockinfo_count: Option<usize>,
-    llvm19_compat: bool,
     #[cfg(test)]
     split_attr_slots: bool,
 }
 
 impl<'a> Writer<'a> {
-    fn new(module: &'a mut Module, llvm19_compat: bool) -> Self {
-        Self::with_stream(module, llvm19_compat, BitWriter::new())
+    fn new(module: &'a mut Module) -> Self {
+        Self::with_stream(module, BitWriter::new())
     }
 
-    fn new_file(module: &'a mut Module, llvm19_compat: bool, file: File) -> Self {
-        Self::with_stream(module, llvm19_compat, BitWriter::new_file(file))
+    fn new_file(module: &'a mut Module, file: File) -> Self {
+        Self::with_stream(module, BitWriter::new_file(file))
     }
 
-    fn with_stream(module: &'a mut Module, llvm19_compat: bool, stream: BitWriter) -> Self {
+    fn with_stream(module: &'a mut Module, stream: BitWriter) -> Self {
         let type_order = enumerate_type_order(module);
         let mut type_ids = vec![u32::MAX; module.types.len()];
         for (index, id) in type_order.iter().enumerate() {
@@ -710,7 +697,6 @@ impl<'a> Writer<'a> {
             paramattr_list_ids: FastHashMap::default(),
             local_values: Vec::new(),
             function_blockinfo_count: None,
-            llvm19_compat,
             #[cfg(test)]
             split_attr_slots: false,
         }
@@ -1200,11 +1186,9 @@ impl<'a> Writer<'a> {
         } else {
             None
         };
-        let target_memory = !self.llvm19_compat;
         let mut entries = std::mem::take(&mut self.attr_entries);
         entries.clear();
-        let cached = group_key
-            .and_then(|number| self.group_attr_lists.get(&(number, target_memory)).copied());
+        let cached = group_key.and_then(|number| self.group_attr_lists.get(&number).copied());
         if let Some((list, function_align)) = cached {
             if let Some(value) = function_align {
                 self.function_aligns.insert(function_id, value);
@@ -1226,8 +1210,7 @@ impl<'a> Writer<'a> {
                     }
                 }
             }
-            let mut function_attrs =
-                expand_function_attributes(self.module, &function.attrs, target_memory)?;
+            let mut function_attrs = expand_function_attributes(self.module, &function.attrs)?;
             let mut function_align = None;
             function_attrs.retain(|attr| {
                 if let Some(value) = parse_align_attribute(&attr.0) {
@@ -1248,8 +1231,7 @@ impl<'a> Writer<'a> {
                 self.function_attr_lists.insert(function_id, list);
             }
             if let Some(number) = group_key {
-                self.group_attr_lists
-                    .insert((number, target_memory), (list, function_align));
+                self.group_attr_lists.insert(number, (list, function_align));
             }
         }
 
@@ -1271,7 +1253,7 @@ impl<'a> Writer<'a> {
                     entries.push((index as u32 + 1, attrs));
                 }
             }
-            let attrs = expand_function_attributes(self.module, attrs, !self.llvm19_compat)?;
+            let attrs = expand_function_attributes(self.module, attrs)?;
             if !attrs.is_empty() {
                 entries.push((function_attr_index(), Arc::new(attrs)));
             }
@@ -1707,21 +1689,6 @@ impl<'a> Writer<'a> {
         }
     }
 
-    fn debug_int_literal(&self, field: &str, id: Option<MetadataId>) -> Result<u64> {
-        let Some(id) = id else {
-            return Ok(0);
-        };
-        if let Metadata::Value { ty, value } = self.module.metadata(id)
-            && matches!(self.module.types.get(*ty), Type::Int(_))
-            && let ConstKind::Int(value) = self.module.constant(*value).kind
-        {
-            return Ok(value as u64);
-        }
-        Err(Error::bitcode(format!(
-            "LLVM 19 bitcode cannot represent a non-constant {field}"
-        )))
-    }
-
     fn write_debug_record(&mut self, node: &DebugNode) -> Result<()> {
         let mut record = Vec::new();
         match &node.kind {
@@ -1755,45 +1722,22 @@ impl<'a> Writer<'a> {
                 extra_inhabitants,
                 flags,
             } => {
-                if self.llvm19_compat {
-                    if *extra_inhabitants != 0 || *data_size != 0 {
-                        return Err(Error::bitcode(
-                            "LLVM 19 bitcode cannot represent DIBasicType extra inhabitants or data size",
-                        ));
-                    }
-                    if file.is_some() || *line != 0 || scope.is_some() {
-                        return Err(Error::bitcode(
-                            "LLVM 19 bitcode cannot represent DIBasicType file, line, or scope",
-                        ));
-                    }
-                    let record = [
-                        u64::from(node.distinct),
-                        u64::from(*tag),
-                        self.debug_opt_id(*name)?,
-                        self.debug_int_literal("DIBasicType size", *size)?,
-                        u64::from(*align),
-                        u64::from(*encoding),
-                        u64::from(*flags),
-                    ];
-                    self.stream.emit_record(METADATA_BASIC_TYPE, &record);
-                } else {
-                    let size_is_metadata = u64::from(size.is_some()) << 1;
-                    let record = [
-                        size_is_metadata | u64::from(node.distinct),
-                        u64::from(*tag),
-                        self.debug_opt_id(*name)?,
-                        self.debug_opt_id(*size)?,
-                        u64::from(*align),
-                        u64::from(*encoding),
-                        u64::from(*flags),
-                        u64::from(*extra_inhabitants),
-                        u64::from(*data_size),
-                        self.debug_opt_id(*file)?,
-                        u64::from(*line),
-                        self.debug_opt_id(*scope)?,
-                    ];
-                    self.stream.emit_record(METADATA_BASIC_TYPE, &record);
-                }
+                let size_is_metadata = u64::from(size.is_some()) << 1;
+                let record = [
+                    size_is_metadata | u64::from(node.distinct),
+                    u64::from(*tag),
+                    self.debug_opt_id(*name)?,
+                    self.debug_opt_id(*size)?,
+                    u64::from(*align),
+                    u64::from(*encoding),
+                    u64::from(*flags),
+                    u64::from(*extra_inhabitants),
+                    u64::from(*data_size),
+                    self.debug_opt_id(*file)?,
+                    u64::from(*line),
+                    self.debug_opt_id(*scope)?,
+                ];
+                self.stream.emit_record(METADATA_BASIC_TYPE, &record);
             }
             DebugKind::Macro {
                 macinfo,
@@ -1930,19 +1874,11 @@ impl<'a> Writer<'a> {
                 annotations,
                 ptr_auth,
             } => {
-                let (flags_word, size, offset) = if self.llvm19_compat {
-                    (
-                        u64::from(node.distinct),
-                        self.debug_int_literal("DIDerivedType size", *size)?,
-                        self.debug_int_literal("DIDerivedType offset", *offset)?,
-                    )
-                } else {
-                    (
-                        u64::from(node.distinct) | 2,
-                        self.debug_opt_id(*size)?,
-                        self.debug_opt_id(*offset)?,
-                    )
-                };
+                let (flags_word, size, offset) = (
+                    u64::from(node.distinct) | 2,
+                    self.debug_opt_id(*size)?,
+                    self.debug_opt_id(*offset)?,
+                );
                 record.push(flags_word);
                 record.push(u64::from(*tag));
                 record.push(self.debug_opt_id(*name)?);
@@ -2022,19 +1958,11 @@ impl<'a> Writer<'a> {
                 rank,
                 annotations,
             } => {
-                let (flags_word, size, offset) = if self.llvm19_compat {
-                    (
-                        u64::from(node.distinct) | 2,
-                        self.debug_int_literal("DICompositeType size", *size)?,
-                        self.debug_int_literal("DICompositeType offset", *offset)?,
-                    )
-                } else {
-                    (
-                        u64::from(node.distinct) | 2 | 4,
-                        self.debug_opt_id(*size)?,
-                        self.debug_opt_id(*offset)?,
-                    )
-                };
+                let (flags_word, size, offset) = (
+                    u64::from(node.distinct) | 2 | 4,
+                    self.debug_opt_id(*size)?,
+                    self.debug_opt_id(*offset)?,
+                );
                 record.push(flags_word);
                 record.push(u64::from(*tag));
                 record.push(self.debug_opt_id(*name)?);
@@ -2112,29 +2040,17 @@ impl<'a> Writer<'a> {
                 record.push(u64::from(*ranges_base_address));
                 record.push(self.debug_opt_id(*sysroot)?);
                 record.push(self.debug_opt_id(*sdk)?);
-                if self.llvm19_compat {
-                    if *language & (1u64 << 63) != 0
-                        || *source_language_version != 0
-                        || *dialect != 0
-                    {
-                        return Err(Error::bitcode(
-                            "LLVM 19 bitcode cannot represent DICompileUnit source language version or dialect",
-                        ));
-                    }
-                    self.stream.emit_record(METADATA_COMPILE_UNIT, &record);
-                } else {
-                    if *dialect > 2 {
-                        return Err(Error::bitcode("DICompileUnit dialect is out of range"));
-                    }
-                    if *source_language_version != 0 && *language & (1u64 << 63) == 0 {
-                        return Err(Error::bitcode(
-                            "DICompileUnit sourceLanguageVersion requires a versioned language",
-                        ));
-                    }
-                    record.push(u64::from(*source_language_version));
-                    record.push(u64::from(*dialect));
-                    self.stream.emit_record(METADATA_COMPILE_UNIT, &record);
+                if *dialect > 2 {
+                    return Err(Error::bitcode("DICompileUnit dialect is out of range"));
                 }
+                if *source_language_version != 0 && *language & (1u64 << 63) == 0 {
+                    return Err(Error::bitcode(
+                        "DICompileUnit sourceLanguageVersion requires a versioned language",
+                    ));
+                }
+                record.push(u64::from(*source_language_version));
+                record.push(u64::from(*dialect));
+                self.stream.emit_record(METADATA_COMPILE_UNIT, &record);
             }
             DebugKind::Subprogram {
                 scope,
@@ -2190,11 +2106,6 @@ impl<'a> Writer<'a> {
                 atom_group,
                 atom_rank,
             } => {
-                if self.llvm19_compat && (*atom_group != 0 || *atom_rank != 0) {
-                    return Err(Error::bitcode(
-                        "LLVM 19 bitcode cannot represent DILocation atom group or atom rank",
-                    ));
-                }
                 record.push(u64::from(node.distinct));
                 record.push(u64::from(*line));
                 record.push(u64::from(*column));
@@ -2202,10 +2113,8 @@ impl<'a> Writer<'a> {
                 record.push(self.debug_metadata_id(scope)? - 1);
                 record.push(self.debug_opt_id(*inlined_at)?);
                 record.push(u64::from(*implicit_code));
-                if !self.llvm19_compat {
-                    record.push(*atom_group);
-                    record.push(u64::from(*atom_rank));
-                }
+                record.push(*atom_group);
+                record.push(u64::from(*atom_rank));
                 self.stream.emit_record(METADATA_LOCATION, &record);
             }
             DebugKind::LocalVariable {
@@ -2276,20 +2185,13 @@ impl<'a> Writer<'a> {
                 is_artificial,
                 coro_suspend_idx,
             } => {
-                if self.llvm19_compat && (*column != 0 || coro_suspend_idx.is_some()) {
-                    return Err(Error::bitcode(
-                        "LLVM 19 bitcode cannot represent DILabel column or coroutine suspend index",
-                    ));
-                }
                 record.push(u64::from(node.distinct) | (u64::from(*is_artificial) << 1));
                 record.push(self.debug_opt_id(*scope)?);
                 record.push(self.debug_opt_id(*name)?);
                 record.push(self.debug_opt_id(*file)?);
                 record.push(u64::from(*line));
-                if !self.llvm19_compat {
-                    record.push(u64::from(*column));
-                    record.push(coro_suspend_idx.map_or(u64::MAX, u64::from));
-                }
+                record.push(u64::from(*column));
+                record.push(coro_suspend_idx.map_or(u64::MAX, u64::from));
                 self.stream.emit_record(METADATA_LABEL, &record);
             }
             DebugKind::AssignId => {
@@ -2989,11 +2891,6 @@ impl<'a> Writer<'a> {
         else {
             return Err(Error::bitcode("dbg attachment is not a debug location"));
         };
-        if self.llvm19_compat && (*atom_group != 0 || *atom_rank != 0) {
-            return Err(Error::bitcode(
-                "LLVM 19 bitcode cannot represent DILocation atom group or atom rank",
-            ));
-        }
         let scope = scope.ok_or_else(|| Error::bitcode("DILocation has no scope"))?;
         let mut record = Vec::with_capacity(7);
         record.push(u64::from(*line));
@@ -3001,7 +2898,7 @@ impl<'a> Writer<'a> {
         record.push(self.debug_metadata_id(scope)?);
         record.push(self.debug_opt_id(*inlined_at)?);
         record.push(u64::from(*implicit_code));
-        if !self.llvm19_compat && (*atom_group != 0 || *atom_rank != 0) {
+        if *atom_group != 0 || *atom_rank != 0 {
             record.push(*atom_group);
             record.push(u64::from(*atom_rank));
         }
@@ -4160,7 +4057,7 @@ mod tests {
         let dup2 = module.function_named(dup2_name).expect("dup2");
         module.functions[dup2].set_param_attrs(0, attrs);
 
-        let mut writer = Writer::new(&mut module, false);
+        let mut writer = Writer::new(&mut module);
         writer.split_attr_slots = true;
         writer.write().expect("write");
         let bytes = writer.finish();
@@ -4207,7 +4104,7 @@ mod tests {
             .collect();
         assert_eq!(ids.len(), 2);
         let ty = module.types.intern(Type::Metadata);
-        let writer = Writer::new(&mut module, false);
+        let writer = Writer::new(&mut module);
         assert_eq!(
             writer
                 .operand_value_id(&Operand::metadata(ty, ids[0]))
@@ -4224,9 +4121,8 @@ mod tests {
     #[test]
     fn file_writer_matches_memory_writer() {
         let source = "define i32 @f() {\nentry:\n  ret i32 0\n}\n";
-        let options = WriteOptions::default();
         let mut memory_module = llvm_rust_ir::parse_module(source).expect("parse memory");
-        let memory = write_bitcode_with_options(&mut memory_module, options).expect("write memory");
+        let memory = write_bitcode(&mut memory_module).expect("write memory");
         let path = std::env::temp_dir().join(format!(
             "llvm-rust-file-writer-{}-{:?}",
             std::process::id(),
@@ -4234,7 +4130,7 @@ mod tests {
         ));
         let file = File::create(&path).expect("create bitcode");
         let mut file_module = llvm_rust_ir::parse_module(source).expect("parse file");
-        write_bitcode_to_file(&mut file_module, options, file).expect("write file");
+        write_bitcode_to_file(&mut file_module, file).expect("write file");
         let disk = std::fs::read(&path).expect("read bitcode");
         std::fs::remove_file(path).expect("remove bitcode");
         assert_eq!(memory, disk);

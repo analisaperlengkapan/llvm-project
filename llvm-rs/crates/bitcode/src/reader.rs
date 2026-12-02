@@ -229,13 +229,6 @@ struct FuncState {
     last_debug_loc: Option<MetadataId>,
 }
 
-/// Options controlling textual memory-effect compatibility while reading.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ReadOptions {
-    /// Emit LLVM 19-compatible memory text, which has no target-memory clause.
-    pub llvm19_compat: bool,
-}
-
 fn unwrap_bitcode_wrapper(bytes: &[u8]) -> Result<(usize, &[u8])> {
     const WRAPPER_MAGIC: [u8; 4] = [0xde, 0xc0, 0x17, 0x0b];
     if bytes.len() < 20 || bytes[..4] != WRAPPER_MAGIC {
@@ -260,21 +253,12 @@ fn unwrap_bitcode_wrapper(bytes: &[u8]) -> Result<(usize, &[u8])> {
 
 /// Reads a bitcode file into a module.
 pub fn read_bitcode(bytes: &[u8]) -> Result<Module> {
-    read_bitcode_with_options(bytes, ReadOptions::default())
-}
-
-/// Reads a bitcode file with explicit options.
-pub fn read_bitcode_with_options(bytes: &[u8], options: ReadOptions) -> Result<Module> {
-    read_bitcode_with_release(bytes, options, |_| {})
+    read_bitcode_with_release(bytes, |_| {})
 }
 
 /// Decodes a module and reports the byte offset reached while replaying the
 /// module block. A memory-mapped caller can release pages behind the reader.
-pub fn read_bitcode_with_release(
-    bytes: &[u8],
-    options: ReadOptions,
-    mut release: impl FnMut(usize),
-) -> Result<Module> {
+pub fn read_bitcode_with_release(bytes: &[u8], mut release: impl FnMut(usize)) -> Result<Module> {
     let (wrapper_offset, bytes) = unwrap_bitcode_wrapper(bytes)?;
     let mut stream = ModuleStream::open(bytes)?;
     let target_triple = stream.target_triple().map(<[u8]>::to_vec);
@@ -306,9 +290,7 @@ pub fn read_bitcode_with_release(
         next_unnamed: 0,
         slot_symbols: Vec::new(),
         block_slot_symbols: Vec::new(),
-        llvm19_compat: options.llvm19_compat,
     };
-    reader.module.llvm19_compat = options.llvm19_compat;
     if let Some(triple) = target_triple {
         reader.module.target_triple = Some(
             String::from_utf8(triple)
@@ -359,7 +341,6 @@ struct Reader {
     next_unnamed: u32,
     slot_symbols: Vec<Option<Symbol>>,
     block_slot_symbols: Vec<Option<Symbol>>,
-    llvm19_compat: bool,
 }
 
 impl Reader {
@@ -460,7 +441,6 @@ impl Reader {
                 &self.module.types,
                 &self.types,
                 self.module.target_triple.as_deref(),
-                !self.llvm19_compat,
             )?;
             deduplicate_attributes(&mut attrs);
             self.attr_budget = self
@@ -5330,7 +5310,6 @@ mod tests {
             next_unnamed: 0,
             slot_symbols: Vec::new(),
             block_slot_symbols: Vec::new(),
-            llvm19_compat: false,
         }
     }
 
@@ -5885,8 +5864,7 @@ mod tests {
         let mut module = llvm_rust_ir::parse_module(source).expect("parse");
         let bytes = crate::write_bitcode(&mut module).expect("write");
         let mut calls = 0;
-        let decoded = read_bitcode_with_release(&bytes, ReadOptions::default(), |_| calls += 1)
-            .expect("decode");
+        let decoded = read_bitcode_with_release(&bytes, |_| calls += 1).expect("decode");
         assert!(calls > 0);
         assert_eq!(decoded.functions.len(), 1);
     }
