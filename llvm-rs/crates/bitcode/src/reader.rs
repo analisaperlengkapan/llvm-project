@@ -100,6 +100,7 @@ const CST_BLOCKADDRESS: u64 = 21;
 const CST_INLINEASM: u64 = 30;
 const CST_CE_BINOP: u64 = 10;
 const CST_DSO_LOCAL_EQUIVALENT: u64 = 27;
+const CST_NO_CFI_VALUE: u64 = 29;
 const CST_CE_CAST: u64 = 11;
 const CST_CE_EXTRACTELT: u64 = 14;
 const CST_CE_INSERTELT: u64 = 15;
@@ -1347,6 +1348,7 @@ impl Reader {
                 | CST_CE_SHUFFLEVEC
                 | CST_PTRAUTH
                 | CST_DSO_LOCAL_EQUIVALENT
+                | CST_NO_CFI_VALUE
                 | CST_CE_GEP_WITH_INRANGE
                 | CST_CE_GEP
         )
@@ -1555,6 +1557,16 @@ impl Reader {
                 let value_ty = self.type_at(record.operands[0])?;
                 let value = self.resolve_const_in(record.operands[1] as u32, locals, local_base)?;
                 ConstKind::Expr(ConstExpr::DsoLocalEquivalent {
+                    value: Operand::constant(value_ty, value),
+                })
+            }
+            CST_NO_CFI_VALUE => {
+                if record.operands.len() < 2 {
+                    return Err(Error::bitcode("invalid no_cfi record"));
+                }
+                let value_ty = self.type_at(record.operands[0])?;
+                let value = self.resolve_const_in(record.operands[1] as u32, locals, local_base)?;
+                ConstKind::Expr(ConstExpr::NoCfi {
                     value: Operand::constant(value_ty, value),
                 })
             }
@@ -3876,7 +3888,9 @@ fn constant_refs(kind: &ConstKind) -> Vec<ConstId> {
                     push_operand(&index.value, &mut out);
                 }
             }
-            ConstExpr::Cast { value, .. } | ConstExpr::DsoLocalEquivalent { value } => {
+            ConstExpr::Cast { value, .. }
+            | ConstExpr::DsoLocalEquivalent { value }
+            | ConstExpr::NoCfi { value } => {
                 push_operand(value, &mut out);
             }
             ConstExpr::Binary { lhs, rhs, .. } => {

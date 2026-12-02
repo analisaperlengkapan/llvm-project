@@ -105,6 +105,7 @@ const CST_CE_INSERTELT: u32 = 15;
 const CST_CE_SHUFFLEVEC: u32 = 16;
 const CST_PTRAUTH: u32 = 33;
 const CST_DSO_LOCAL_EQUIVALENT: u32 = 27;
+const CST_NO_CFI_VALUE: u32 = 29;
 const CST_CE_CAST: u32 = 11;
 const CST_CE_GEP_WITH_INRANGE: u32 = 31;
 const CST_CE_GEP: u32 = 32;
@@ -1865,6 +1866,13 @@ impl<'a> Writer<'a> {
                             self.operand_value_id(&value)? as u64,
                         ];
                         self.stream.emit_record(CST_DSO_LOCAL_EQUIVALENT, &operands);
+                    }
+                    ConstExpr::NoCfi { value } => {
+                        let operands = [
+                            self.type_index(value.ty)? as u64,
+                            self.operand_value_id(&value)? as u64,
+                        ];
+                        self.stream.emit_record(CST_NO_CFI_VALUE, &operands);
                     }
                     ConstExpr::Binary {
                         op,

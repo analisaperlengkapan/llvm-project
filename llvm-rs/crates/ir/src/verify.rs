@@ -1679,6 +1679,20 @@ fn verify_const_expr(
         ConstExpr::DsoLocalEquivalent { value } => {
             check_const_operand(module, *value, errors, "dso_local_equivalent operand");
         }
+        ConstExpr::NoCfi { value } => {
+            check_const_operand(module, *value, errors, "no_cfi operand");
+            let is_global_value = match value.kind() {
+                OperandKind::Function(_) | OperandKind::Global(_) => true,
+                OperandKind::Const(id) => matches!(
+                    module.constant(id).kind,
+                    ConstKind::Function(_) | ConstKind::Global(_)
+                ),
+                _ => false,
+            };
+            if !is_global_value {
+                errors.push(Error::verify("no_cfi operand is not a global value"));
+            }
+        }
         ConstExpr::Binary { lhs, rhs, .. } => {
             if !module.types.is_valid(result_ty) {
                 errors.push(Error::verify(

@@ -1809,7 +1809,7 @@ impl Module {
                         ConstExpr::Cast { value, .. } => {
                             rewrite_forward_operand(value, &function_to_global, &global_to_function)
                         }
-                        ConstExpr::DsoLocalEquivalent { value } => {
+                        ConstExpr::DsoLocalEquivalent { value } | ConstExpr::NoCfi { value } => {
                             rewrite_forward_operand(value, &function_to_global, &global_to_function)
                         }
                         ConstExpr::Binary { lhs, rhs, .. } => {

@@ -3809,6 +3809,21 @@ impl<'a> Parser<'a> {
                     ));
                     return Ok(id);
                 }
+                if &*text == "no_cfi" {
+                    let value = self.parse_constant(ty)?;
+                    if !matches!(
+                        self.module.constant(value).kind,
+                        ConstKind::Function(_) | ConstKind::Global(_)
+                    ) {
+                        return Err(Error::parse_at("no_cfi requires a global value", span));
+                    }
+                    return Ok(self.module.add_constant(Constant::new(
+                        ty,
+                        ConstKind::Expr(ConstExpr::NoCfi {
+                            value: Operand::constant(ty, value),
+                        }),
+                    )));
+                }
                 if let Some(op) = CastOp::parse(&text) {
                     return self.parse_const_cast(ty, op, span);
                 }
@@ -4692,45 +4707,19 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Ident(text) if &*text == "dso_local_equivalent" => {
                 self.advance();
-                let token = self.take();
-                let (name, quoted, span) = match token.kind {
-                    TokenKind::Global(name) => (name, token.quoted, token.span),
-                    other => {
-                        return Err(Error::parse_at(
-                            format!(
-                                "expected a global after dso_local_equivalent, found {other:?}"
-                            ),
-                            token.span,
-                        ));
-                    }
-                };
-                let symbol = self.reference_symbol(&name, quoted, span)?;
-                let (ty, value) = if let Some(id) = self.module.function_named(symbol) {
-                    (
-                        self.module
-                            .types
-                            .pointer_in(self.module.functions[id].addrspace),
-                        Operand::function(
-                            self.module
-                                .types
-                                .pointer_in(self.module.functions[id].addrspace),
-                            id,
-                        ),
-                    )
-                } else if let Some(id) = self.module.global_named(symbol) {
-                    let ty = self
-                        .module
-                        .types
-                        .pointer_in(self.module.globals[id].addrspace);
-                    (ty, Operand::global(ty, id))
-                } else {
-                    let id = self.module.function_or_insert(symbol);
-                    let ty = self.module.types.pointer();
-                    (ty, Operand::function(ty, id))
-                };
+                let (ty, value) = self.parse_global_value_operand("dso_local_equivalent")?;
                 let constant = self.module.add_constant(Constant::new(
                     ty,
                     ConstKind::Expr(ConstExpr::DsoLocalEquivalent { value }),
+                ));
+                Ok(Operand::constant(ty, constant))
+            }
+            TokenKind::Ident(text) if &*text == "no_cfi" => {
+                self.advance();
+                let (ty, value) = self.parse_global_value_operand("no_cfi")?;
+                let constant = self.module.add_constant(Constant::new(
+                    ty,
+                    ConstKind::Expr(ConstExpr::NoCfi { value }),
                 ));
                 Ok(Operand::constant(ty, constant))
             }
@@ -4775,6 +4764,37 @@ impl<'a> Parser<'a> {
                 let ty = self.parse_type()?;
                 self.parse_value(function, ty)
             }
+        }
+    }
+
+    fn parse_global_value_operand(&mut self, what: &str) -> Result<(TypeId, Operand)> {
+        let token = self.take();
+        let (name, quoted, span) = match token.kind {
+            TokenKind::Global(name) => (name, token.quoted, token.span),
+            other => {
+                return Err(Error::parse_at(
+                    format!("expected a global after {what}, found {other:?}"),
+                    token.span,
+                ));
+            }
+        };
+        let symbol = self.reference_symbol(&name, quoted, span)?;
+        if let Some(id) = self.module.function_named(symbol) {
+            let ty = self
+                .module
+                .types
+                .pointer_in(self.module.functions[id].addrspace);
+            Ok((ty, Operand::function(ty, id)))
+        } else if let Some(id) = self.module.global_named(symbol) {
+            let ty = self
+                .module
+                .types
+                .pointer_in(self.module.globals[id].addrspace);
+            Ok((ty, Operand::global(ty, id)))
+        } else {
+            let id = self.module.function_or_insert(symbol);
+            let ty = self.module.types.pointer();
+            Ok((ty, Operand::function(ty, id)))
         }
     }
 

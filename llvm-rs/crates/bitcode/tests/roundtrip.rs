@@ -696,6 +696,26 @@ fn round_trips_scalable_extractelement_constant_expression() {
 }
 
 #[test]
+fn round_trips_no_cfi_constant_expression() {
+    let source = r#"
+@a = global ptr no_cfi @f
+define void @g() {
+entry:
+  call void no_cfi @f()
+  ret void
+}
+declare void @f()
+"#;
+    let mut module = parse_module(source).expect("parse no_cfi expression");
+    let bytes = write_bitcode(&mut module).expect("write no_cfi expression");
+    let read = read_bitcode(&bytes).expect("read no_cfi expression");
+    let text = print_module(&read);
+    assert!(text.contains("@a = global ptr no_cfi @f"), "{text}");
+    assert!(text.contains("call void no_cfi @f()"), "{text}");
+    assert!(text.contains("declare void @f()"), "{text}");
+}
+
+#[test]
 fn round_trips_short_form_forward_indirect_call() {
     let source = r#"
 define void @caller() {

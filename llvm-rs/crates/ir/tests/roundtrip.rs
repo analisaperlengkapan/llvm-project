@@ -881,6 +881,23 @@ fn scalable_extractelement_folds_undef_and_guaranteed_lanes() {
 }
 
 #[test]
+fn no_cfi_constant_expression_roundtrips() {
+    let source = r#"
+@a = global ptr no_cfi @f
+define void @g() {
+entry:
+  call void no_cfi @f()
+  ret void
+}
+declare void @f()
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("@a = global ptr no_cfi @f"), "{printed}");
+    assert!(printed.contains("call void no_cfi @f()"), "{printed}");
+    assert!(printed.contains("declare void @f()"), "{printed}");
+}
+
+#[test]
 fn empty_module_with_header_has_no_blank_line() {
     let module = parse_module(r#"source_filename = "empty.ll""#).expect("parse empty module");
     assert_eq!(print_module(&module), "source_filename = \"empty.ll\"\n");

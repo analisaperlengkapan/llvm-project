@@ -589,7 +589,8 @@ fn collect_constant_types(
             collect_operand_types(module, *lhs, seen, ordered);
             collect_operand_types(module, *rhs, seen, ordered);
         }
-        ConstKind::Expr(ConstExpr::DsoLocalEquivalent { value }) => {
+        ConstKind::Expr(ConstExpr::DsoLocalEquivalent { value })
+        | ConstKind::Expr(ConstExpr::NoCfi { value }) => {
             collect_operand_types(module, *value, seen, ordered);
         }
         ConstKind::Expr(ConstExpr::InsertElement {
@@ -2358,6 +2359,10 @@ fn write_const_expr(
         }
         ConstExpr::DsoLocalEquivalent { value } => {
             out.push_str("dso_local_equivalent ");
+            write_const_value(module, *value, out, block_slot_cache);
+        }
+        ConstExpr::NoCfi { value } => {
+            out.push_str("no_cfi ");
             write_const_value(module, *value, out, block_slot_cache);
         }
         ConstExpr::InsertElement {

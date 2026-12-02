@@ -209,7 +209,9 @@ The M1 spike is implemented and differential-tested against LLVM 19.1.7.
   dropped.
 - `constants`: `getelementptr` and cast constant expressions, including
   `inbounds` GEPs, pointer-to-integer and integer-to-pointer casts, nested
-  expressions, and forward global references. The bitcode reader and writer
+  expressions, and forward global references. `no_cfi` and
+  `dso_local_equivalent` are represented and carried through the LLVM 19
+  `NO_CFI` and `DSO_LOCAL_EQUIVALENT` records. The bitcode reader and writer
   use LLVM 19 `CE_GEP` and `CE_CAST` records and preserve the GEP `inbounds`
   flag. `extractelement`, `insertelement`, and `shufflevector` constants fold
   during parsing exactly as LLVM 19 folds them: literal lanes select or replace

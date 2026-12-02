@@ -85,6 +85,10 @@ pub enum ConstExpr {
     DsoLocalEquivalent {
         value: Operand,
     },
+    /// `no_cfi` over a global function value.
+    NoCfi {
+        value: Operand,
+    },
     /// A binary operation over constant operands.
     Binary {
         op: BinOp,
