@@ -688,6 +688,97 @@ fn write_debug_node(
                 write_di_flags(out, u64::from(*flags));
             }
         }
+        DebugKind::DerivedType {
+            tag,
+            name,
+            scope,
+            file,
+            line,
+            base_type,
+            size,
+            align,
+            offset,
+            flags,
+            extra_data,
+            address_space,
+            annotations,
+            ptr_auth,
+        } => {
+            if *tag != 0 {
+                debug_field(out, &mut first, "tag");
+                write_debug_enum(out, u64::from(*tag), debug::tag_name(u64::from(*tag)));
+            }
+            if name.is_some() {
+                debug_field(out, &mut first, "name");
+                write_debug_string(module, *name, ids, out);
+            }
+            if scope.is_some() {
+                debug_field(out, &mut first, "scope");
+                write_debug_ref(module, *scope, ids, out);
+            }
+            if file.is_some() {
+                debug_field(out, &mut first, "file");
+                write_debug_ref(module, *file, ids, out);
+            }
+            if *line != 0 {
+                debug_field(out, &mut first, "line");
+                write_u64(out, u64::from(*line));
+            }
+            debug_field(out, &mut first, "baseType");
+            write_debug_ref(module, *base_type, ids, out);
+            if *size != 0 {
+                debug_field(out, &mut first, "size");
+                write_u64(out, *size);
+            }
+            if *align != 0 {
+                debug_field(out, &mut first, "align");
+                write_u64(out, u64::from(*align));
+            }
+            if *offset != 0 {
+                debug_field(out, &mut first, "offset");
+                write_u64(out, *offset);
+            }
+            if *flags != 0 {
+                debug_field(out, &mut first, "flags");
+                write_di_flags(out, u64::from(*flags));
+            }
+            if extra_data.is_some() {
+                debug_field(out, &mut first, "extraData");
+                write_debug_ref(module, *extra_data, ids, out);
+            }
+            if let Some(space) = address_space {
+                debug_field(out, &mut first, "dwarfAddressSpace");
+                write_u64(out, u64::from(*space));
+            }
+            if annotations.is_some() {
+                debug_field(out, &mut first, "annotations");
+                write_debug_ref(module, *annotations, ids, out);
+            }
+            if *ptr_auth != 0 {
+                debug_field(out, &mut first, "ptrAuthKey");
+                write_u64(out, *ptr_auth & 0xf);
+                debug_field(out, &mut first, "ptrAuthIsAddressDiscriminated");
+                out.push_str(if *ptr_auth & (1 << 4) != 0 {
+                    "true"
+                } else {
+                    "false"
+                });
+                debug_field(out, &mut first, "ptrAuthExtraDiscriminator");
+                write_u64(out, (*ptr_auth >> 5) & 0xffff);
+                debug_field(out, &mut first, "ptrAuthIsaPointer");
+                out.push_str(if *ptr_auth & (1 << 21) != 0 {
+                    "true"
+                } else {
+                    "false"
+                });
+                debug_field(out, &mut first, "ptrAuthAuthenticatesNullValues");
+                out.push_str(if *ptr_auth & (1 << 22) != 0 {
+                    "true"
+                } else {
+                    "false"
+                });
+            }
+        }
         DebugKind::Enumerator {
             value,
             is_unsigned,

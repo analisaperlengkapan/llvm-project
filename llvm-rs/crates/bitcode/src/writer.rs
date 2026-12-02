@@ -41,6 +41,7 @@ const METADATA_DISTINCT_NODE: u32 = 5;
 const METADATA_LOCATION: u32 = 7;
 const METADATA_NAMED_NODE: u32 = 10;
 const METADATA_SUBRANGE: u32 = 13;
+const METADATA_DERIVED_TYPE: u32 = 17;
 const METADATA_ENUMERATOR: u32 = 14;
 const METADATA_BASIC_TYPE: u32 = 15;
 const METADATA_COMPOSITE_TYPE: u32 = 18;
@@ -1724,6 +1725,39 @@ impl<'a> Writer<'a> {
                     u64::from(*flags),
                 ];
                 self.stream.emit_record(METADATA_BASIC_TYPE, &record);
+            }
+            DebugKind::DerivedType {
+                tag,
+                name,
+                scope,
+                file,
+                line,
+                base_type,
+                size,
+                align,
+                offset,
+                flags,
+                extra_data,
+                address_space,
+                annotations,
+                ptr_auth,
+            } => {
+                record.push(u64::from(node.distinct));
+                record.push(u64::from(*tag));
+                record.push(self.debug_opt_id(*name)?);
+                record.push(self.debug_opt_id(*file)?);
+                record.push(u64::from(*line));
+                record.push(self.debug_opt_id(*scope)?);
+                record.push(self.debug_opt_id(*base_type)?);
+                record.push(*size);
+                record.push(u64::from(*align));
+                record.push(*offset);
+                record.push(u64::from(*flags));
+                record.push(self.debug_opt_id(*extra_data)?);
+                record.push(address_space.map_or(0, |space| u64::from(space) + 1));
+                record.push(self.debug_opt_id(*annotations)?);
+                record.push(*ptr_auth);
+                self.stream.emit_record(METADATA_DERIVED_TYPE, &record);
             }
             DebugKind::Enumerator {
                 value,

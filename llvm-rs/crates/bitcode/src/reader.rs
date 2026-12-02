@@ -45,6 +45,7 @@ const METADATA_DISTINCT_NODE: u64 = 5;
 const METADATA_LOCATION: u64 = 7;
 const METADATA_NAMED_NODE: u64 = 10;
 const METADATA_SUBRANGE: u64 = 13;
+const METADATA_DERIVED_TYPE: u64 = 17;
 const METADATA_ENUMERATOR: u64 = 14;
 const METADATA_BASIC_TYPE: u64 = 15;
 const METADATA_COMPOSITE_TYPE: u64 = 18;
@@ -1134,6 +1135,51 @@ impl Reader {
         )
     }
 
+    fn read_debug_derived_type(&mut self, record: &Record) -> Result<()> {
+        if record.operands.len() < 12 {
+            return Err(Error::bitcode("invalid DIDerivedType record"));
+        }
+        let operands = &record.operands;
+        let distinct = operands[0] != 0;
+        let tag = Self::debug_u32(operands[1]);
+        let name = self.debug_metadata_opt(operands[2])?;
+        let file = self.debug_metadata_opt(operands[3])?;
+        let line = Self::debug_u32(operands[4]);
+        let scope = self.debug_metadata_opt(operands[5])?;
+        let base_type = self.debug_metadata_opt(operands[6])?;
+        let size = operands[7];
+        let align = Self::debug_u32(operands[8]);
+        let offset = operands[9];
+        let flags = Self::debug_u32(operands[10]);
+        let extra_data = self.debug_metadata_opt(operands[11])?;
+        let address_space = operands
+            .get(12)
+            .copied()
+            .filter(|v| *v != 0)
+            .map(|v| v as u32 - 1);
+        let annotations = self.debug_metadata_opt(operands.get(13).copied().unwrap_or(0))?;
+        let ptr_auth = operands.get(14).copied().unwrap_or(0);
+        self.push_debug(
+            distinct,
+            DebugKind::DerivedType {
+                tag,
+                name,
+                file,
+                line,
+                scope,
+                base_type,
+                size,
+                align,
+                offset,
+                flags,
+                extra_data,
+                address_space,
+                annotations,
+                ptr_auth,
+            },
+        )
+    }
+
     fn read_debug_enumerator(&mut self, record: &Record) -> Result<()> {
         if record.operands.len() < 3 {
             return Err(Error::bitcode("invalid DIEnumerator record"));
@@ -1732,6 +1778,7 @@ impl Reader {
                 METADATA_COMPOSITE_TYPE => self.read_debug_composite_type(record)?,
                 METADATA_SUBRANGE => self.read_debug_subrange(record)?,
                 METADATA_ENUMERATOR => self.read_debug_enumerator(record)?,
+                METADATA_DERIVED_TYPE => self.read_debug_derived_type(record)?,
                 METADATA_SUBROUTINE_TYPE => self.read_debug_subroutine_type(record)?,
                 METADATA_COMPILE_UNIT => self.read_debug_compile_unit(record)?,
                 METADATA_SUBPROGRAM => self.read_debug_subprogram(record)?,

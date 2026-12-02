@@ -132,6 +132,22 @@ pub enum DebugKind {
         file: Option<MetadataId>,
         line: u32,
     },
+    DerivedType {
+        tag: u32,
+        name: Option<MetadataId>,
+        scope: Option<MetadataId>,
+        file: Option<MetadataId>,
+        line: u32,
+        base_type: Option<MetadataId>,
+        size: u64,
+        align: u32,
+        offset: u64,
+        flags: u32,
+        extra_data: Option<MetadataId>,
+        address_space: Option<u32>,
+        annotations: Option<MetadataId>,
+        ptr_auth: u64,
+    },
     Enumerator {
         value: u64,
         bit_width: u32,
@@ -273,6 +289,7 @@ pub fn is_tag(name: &str) -> bool {
             | "DICompositeType"
             | "DISubrange"
             | "DIEnumerator"
+            | "DIDerivedType"
     )
 }
 
@@ -292,6 +309,7 @@ impl DebugNode {
             DebugKind::Expression { .. } => "DIExpression",
             DebugKind::ArgList { .. } => "DIArgList",
             DebugKind::Label { .. } => "DILabel",
+            DebugKind::DerivedType { .. } => "DIDerivedType",
             DebugKind::Enumerator { .. } => "DIEnumerator",
             DebugKind::Subrange { .. } => "DISubrange",
             DebugKind::CompositeType { .. } => "DICompositeType",
@@ -434,6 +452,22 @@ impl DebugNode {
                 push(*scope);
                 push(*name);
                 push(*file);
+            }
+            DebugKind::DerivedType {
+                name,
+                scope,
+                file,
+                base_type,
+                extra_data,
+                annotations,
+                ..
+            } => {
+                push(*name);
+                push(*scope);
+                push(*file);
+                push(*base_type);
+                push(*extra_data);
+                push(*annotations);
             }
             DebugKind::Enumerator { name, .. } => push(*name),
             DebugKind::Subrange {

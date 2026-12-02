@@ -2097,6 +2097,34 @@ impl<'a> Parser<'a> {
                 extra_inhabitants: debug_int(fields, "num_extra_inhabitants").unwrap_or(0) as u32,
                 flags: debug_flags(fields, "flags", debug::parse_di_flag).unwrap_or(0) as u32,
             },
+            "DIDerivedType" => {
+                let ptr_auth_key = debug_int(fields, "ptrAuthKey").unwrap_or(0) as u64;
+                let ptr_auth = (ptr_auth_key & 0xf)
+                    | (u64::from(
+                        debug_bool(fields, "ptrAuthIsAddressDiscriminated").unwrap_or(false),
+                    ) << 4)
+                    | ((debug_int(fields, "ptrAuthExtraDiscriminator").unwrap_or(0) & 0xffff) << 5)
+                    | (u64::from(debug_bool(fields, "ptrAuthIsaPointer").unwrap_or(false)) << 21)
+                    | (u64::from(
+                        debug_bool(fields, "ptrAuthAuthenticatesNullValues").unwrap_or(false),
+                    ) << 22);
+                DebugKind::DerivedType {
+                    tag: debug_enum(fields, "tag", debug::parse_tag).unwrap_or(0) as u32,
+                    name: self.debug_string(fields, "name"),
+                    scope: self.debug_meta(fields, "scope"),
+                    file: self.debug_meta(fields, "file"),
+                    line: debug_int(fields, "line").unwrap_or(0) as u32,
+                    base_type: self.debug_meta(fields, "baseType"),
+                    size: debug_int(fields, "size").unwrap_or(0),
+                    align: debug_int(fields, "align").unwrap_or(0) as u32,
+                    offset: debug_int(fields, "offset").unwrap_or(0),
+                    flags: debug_flags(fields, "flags", debug::parse_di_flag).unwrap_or(0) as u32,
+                    extra_data: self.debug_meta(fields, "extraData"),
+                    address_space: debug_int(fields, "dwarfAddressSpace").map(|value| value as u32),
+                    annotations: self.debug_meta(fields, "annotations"),
+                    ptr_auth,
+                }
+            }
             "DIEnumerator" => {
                 let value = debug_int(fields, "value").unwrap_or(0);
                 let is_unsigned = debug_bool(fields, "isUnsigned").unwrap_or(false);

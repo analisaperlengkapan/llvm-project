@@ -2148,6 +2148,52 @@ fn reads_cpp_debug_arg_list_from_function_records() {
 }
 
 #[test]
+fn derived_type_roundtrip() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_derived_type.ll");
+    let source = fs::read_to_string(path).expect("read derived type fixture");
+    let mut module = parse_module(&source).expect("parse derived type fixture");
+    verify_module(&module).expect("verify derived type fixture");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains(
+            "!DIDerivedType(tag: DW_TAG_pointer_type, name: \"ptr\", scope: !2, \
+             file: !2, line: 1, baseType: !0, size: 64, align: 64, \
+             dwarfAddressSpace: 3)"
+        ),
+        "{printed}"
+    );
+    assert!(
+        printed.contains(
+            "!DIDerivedType(tag: DW_TAG_member, name: \"m\", baseType: !0, \
+             size: 32, align: 32, offset: 8, flags: DIFlagPublic, \
+             extraData: !DIExpression(DW_OP_plus_uconst, 4))"
+        ),
+        "{printed}"
+    );
+    let bytes = write_bitcode(&mut module).expect("write derived type fixture");
+    let read = read_bitcode(&bytes).expect("read derived type fixture");
+    verify_module(&read).expect("verify derived type bitcode");
+    assert_eq!(printed, print_module(&read));
+}
+
+#[test]
+fn reads_cpp_derived_type() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_derived_type.bc");
+    let bytes = fs::read(path).expect("read C++ derived type fixture");
+    let module = read_bitcode(&bytes).expect("read C++ derived type fixture");
+    verify_module(&module).expect("verify C++ derived type fixture");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("tag: DW_TAG_pointer_type")
+            && printed.contains("dwarfAddressSpace: 3")
+            && printed.contains("extraData: !DIExpression(DW_OP_plus_uconst, 4)"),
+        "{printed}"
+    );
+}
+
+#[test]
 fn enumerator_roundtrip_preserves_signed_and_unsigned_values() {
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_enumerator.ll");
