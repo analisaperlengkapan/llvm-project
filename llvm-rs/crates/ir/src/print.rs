@@ -331,6 +331,13 @@ fn print_metadata(
                 out.push(' ');
                 write_constant(module, *value, out);
             }
+            Metadata::LocalValue {
+                function,
+                ty,
+                local,
+            } => {
+                write_metadata_local_value(module, *function, *ty, *local, out);
+            }
             Metadata::Placeholder => out.push_str("null"),
         }
         out.push('\n');
@@ -384,6 +391,13 @@ fn write_metadata_inline(
             out.push(' ');
             write_constant(module, *value, out);
         }
+        Metadata::LocalValue {
+            function,
+            ty,
+            local,
+        } => {
+            write_metadata_local_value(module, *function, *ty, *local, out);
+        }
         Metadata::Node { distinct, .. } => {
             if *distinct {
                 out.push_str("distinct ");
@@ -392,6 +406,19 @@ fn write_metadata_inline(
         }
         Metadata::Placeholder => out.push_str("null"),
     }
+}
+
+fn write_metadata_local_value(
+    module: &Module,
+    function: FuncId,
+    ty: TypeId,
+    local: LocalId,
+    out: &mut String,
+) {
+    write_type(out, &module.types, ty);
+    out.push(' ');
+    out.push('%');
+    write_local_name(out, module, &module.functions[function], local);
 }
 
 fn group_body_text(text: &str) -> String {
@@ -547,9 +574,15 @@ fn ordered_named_types(module: &Module) -> Vec<TypeId> {
         }
     }
     for (_, metadata) in module.metadata.iter() {
-        if let Metadata::Value { ty, value } = metadata {
-            collect_type_order(module, *ty, &mut seen, &mut ordered);
-            collect_constant_types(module, *value, &mut seen, &mut ordered);
+        match metadata {
+            Metadata::Value { ty, value } => {
+                collect_type_order(module, *ty, &mut seen, &mut ordered);
+                collect_constant_types(module, *value, &mut seen, &mut ordered);
+            }
+            Metadata::LocalValue { ty, .. } => {
+                collect_type_order(module, *ty, &mut seen, &mut ordered);
+            }
+            _ => {}
         }
     }
     ordered

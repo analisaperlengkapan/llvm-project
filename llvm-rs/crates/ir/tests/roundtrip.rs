@@ -3109,20 +3109,21 @@ entry:
 }
 
 #[test]
-fn function_local_metadata_call_argument_is_rejected() {
+fn function_local_metadata_call_argument_round_trips() {
     let source = r#"
-declare void @g(metadata)
+declare i64 @llvm.read_register.i64(metadata)
 
-define void @f(i32 %x) {
+define i64 @f(i64 %x) {
 entry:
-  call void @g(metadata i32 %x)
-  ret void
+  %a = add i64 %x, 1
+  %r = call i64 @llvm.read_register.i64(metadata i64 %a)
+  ret i64 %r
 }
 "#;
-    let error = parse_module(source).expect_err("local metadata argument must fail");
+    let printed = roundtrip(source);
     assert!(
-        error.to_string().contains("function-local metadata"),
-        "{error}"
+        printed.contains("call i64 @llvm.read_register.i64(metadata i64 %a)"),
+        "{printed}"
     );
 }
 

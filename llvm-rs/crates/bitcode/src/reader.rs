@@ -131,6 +131,7 @@ const FUNC_INST_CATCHSWITCH: u64 = 52;
 const FUNC_INST_PHI: u64 = 16;
 const FUNC_INST_ALLOCA: u64 = 19;
 const FUNC_INST_OPERAND_BUNDLE: u64 = 55;
+const OB_METADATA: u64 = 0x8000_0000;
 const FUNC_INST_LOAD: u64 = 20;
 const FUNC_INST_LOADATOMIC: u64 = 41;
 const FUNC_INST_CMP2: u64 = 28;
@@ -392,7 +393,7 @@ impl Reader {
                 }
                 OPERAND_BUNDLE_TAGS_BLOCK => self.read_operand_bundle_tags(child)?,
                 SYNC_SCOPE_NAMES_BLOCK => self.read_sync_scope_names(child)?,
-                METADATA_BLOCK => self.read_metadata_block(child)?,
+                METADATA_BLOCK => self.read_metadata_block(child, None)?,
                 METADATA_KIND_BLOCK => self.read_metadata_kinds(child)?,
                 FUNCTION_BLOCK => self.read_body(child)?,
                 _ => {}
@@ -995,7 +996,11 @@ impl Reader {
         Ok(())
     }
 
-    fn read_metadata_block(&mut self, block: &Block) -> Result<()> {
+    fn read_metadata_block(
+        &mut self,
+        block: &Block,
+        mut function: Option<&mut FuncState>,
+    ) -> Result<()> {
         let records: Vec<&Record> = block.records().collect();
         let mut index = 0;
         while index < records.len() {
@@ -1015,11 +1020,30 @@ impl Reader {
                         return Err(Error::bitcode("invalid metadata value record"));
                     }
                     let ty = self.type_at(record.operands[0])?;
-                    let value = self.resolve_const(
-                        u32::try_from(record.operands[1])
-                            .map_err(|_| Error::bitcode("metadata value id is out of range"))?,
-                    )?;
-                    self.push_metadata(Metadata::Value { ty, value })?;
+                    let value_id = u32::try_from(record.operands[1])
+                        .map_err(|_| Error::bitcode("metadata value id is out of range"))?;
+                    let metadata = if let Some(state) = function.as_deref_mut() {
+                        let operand = self.resolve_value(state, value_id)?;
+                        match operand.kind() {
+                            OperandKind::Local(local) => Metadata::LocalValue {
+                                function: state.id,
+                                ty,
+                                local,
+                            },
+                            OperandKind::Const(value) => Metadata::Value { ty, value },
+                            _ => {
+                                return Err(Error::bitcode(
+                                    "function metadata value is not a local or constant",
+                                ));
+                            }
+                        }
+                    } else {
+                        Metadata::Value {
+                            ty,
+                            value: self.resolve_const(value_id)?,
+                        }
+                    };
+                    self.push_metadata(metadata)?;
                 }
                 METADATA_NODE | METADATA_DISTINCT_NODE => {
                     let distinct = record.code == METADATA_DISTINCT_NODE;
@@ -2072,7 +2096,7 @@ impl Reader {
                     }
                     VALUE_SYMTAB_BLOCK => self.read_vst(child, &mut state)?,
                     // LLVM 22 may nest the metadata block in a function block.
-                    METADATA_BLOCK => self.read_metadata_block(child)?,
+                    METADATA_BLOCK => self.read_metadata_block(child, Some(&mut state))?,
                     METADATA_ATTACHMENT_BLOCK => {
                         self.read_metadata_attachments(child, &mut state)?;
                     }
@@ -2423,8 +2447,11 @@ impl Reader {
             let mut inputs = Vec::new();
             let mut index = 1;
             while index < record.operands.len() {
-                let (input, next) =
-                    self.decode_typed_value(record, index, state.next_value, state)?;
+                let (input, next) = if record.operands[index] == OB_METADATA {
+                    self.decode_metadata_value(record, index + 1, state.next_value)?
+                } else {
+                    self.decode_typed_value(record, index, state.next_value, state)?
+                };
                 inputs.push(input);
                 index = next;
             }

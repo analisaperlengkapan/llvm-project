@@ -108,6 +108,11 @@ def main():
         help="generate functions with repeated metadata call arguments",
     )
     mode.add_argument(
+        "--local-metadata",
+        action="store_true",
+        help="generate functions with function-local metadata call arguments",
+    )
+    mode.add_argument(
         "--attachments",
         action="store_true",
         help="generate functions with instruction metadata attachments",
@@ -210,6 +215,7 @@ def main():
             or args.global_props
             or args.llvm19_attrs
             or args.metadata_call
+            or args.local_metadata
         ):
             with open(source, "w", encoding="utf-8") as out:
                 out.write("declare void @use(ptr align 8, i32 noundef)\n")
@@ -337,6 +343,18 @@ def main():
                     )
                     out.write("  %c = and i1 %a, %b\n  ret i1 %c\n}\n\n")
 
+        if args.local_metadata:
+            with open(source, "w", encoding="utf-8") as out:
+                out.write("declare i64 @llvm.read_register.i64(metadata)\n\n")
+                for index in range(args.functions):
+                    out.write(f"define i64 @f{index}(i64 %x) {{\nentry:\n")
+                    out.write(f"  %a = add i64 %x, {index}\n")
+                    out.write(
+                        "  %r = call i64 @llvm.read_register.i64"
+                        "(metadata i64 %a)\n"
+                    )
+                    out.write("  ret i64 %r\n}\n\n")
+
         if args.constants:
             with open(source, "w", encoding="utf-8") as out:
                 for index in range(args.functions):
@@ -460,6 +478,8 @@ def main():
             if args.metadata
             else "metadata-call"
             if args.metadata_call
+            else "local-metadata"
+            if args.local_metadata
             else "attachments"
             if args.attachments
             else "object-attachments"
@@ -475,8 +495,10 @@ def main():
         unit = (
             "metadata nodes"
             if args.metadata
-            else "metadata calls"
+            else             "metadata calls"
             if args.metadata_call
+            else "local metadata calls"
+            if args.local_metadata
             else "allockind functions"
             if args.allockind
             else "global-property globals"

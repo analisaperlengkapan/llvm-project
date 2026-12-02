@@ -257,6 +257,29 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
                     ));
                 }
             }
+            Metadata::LocalValue {
+                function,
+                ty,
+                local,
+            } => {
+                if !module.types.is_valid(*ty) {
+                    errors.push(Error::verify("metadata local value type is invalid"));
+                } else if let Some(function) = module.functions.try_get(*function) {
+                    if (*local as usize) >= function.locals.len() {
+                        errors.push(Error::verify(
+                            "metadata local value references an unknown local",
+                        ));
+                    } else if function.local_type(*local) != *ty {
+                        errors.push(Error::verify(
+                            "metadata local value type does not match its local",
+                        ));
+                    }
+                } else {
+                    errors.push(Error::verify(
+                        "metadata local value references an unknown function",
+                    ));
+                }
+            }
             Metadata::Node { operands, .. } => {
                 for operand in operands {
                     let referenced = match operand {

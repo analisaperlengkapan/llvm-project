@@ -152,6 +152,7 @@ const FUNC_INST_INDIRECTBR: u32 = 31;
 const FUNC_INST_EXTRACTVAL: u32 = 26;
 const FUNC_INST_INSERTVAL: u32 = 27;
 const FUNC_INST_OPERAND_BUNDLE: u32 = 55;
+const OB_METADATA: u64 = 0x8000_0000;
 
 const VST_ENTRY: u32 = 1;
 const VST_BBENTRY: u32 = 2;
@@ -325,6 +326,7 @@ fn enumerate_metadata_ids(module: &Module) -> (Vec<u64>, Vec<MetadataId>) {
                 distinct: false, ..
             } => nodes.push(*id),
             Metadata::Placeholder => nodes.push(*id),
+            Metadata::LocalValue { .. } => {}
         }
     }
     let mut order = Vec::with_capacity(live.len());
@@ -348,6 +350,8 @@ struct Writer<'a> {
     type_ids: Vec<u32>,
     metadata_ids: Vec<u64>,
     metadata_order: Vec<MetadataId>,
+    local_metadata_ids: FastHashMap<MetadataId, u32>,
+    local_metadata_order: Vec<MetadataId>,
     metadata_kinds: Vec<String>,
     metadata_kind_ids: FastHashMap<String, u32>,
     constants: Vec<ConstId>,
@@ -630,6 +634,8 @@ impl<'a> Writer<'a> {
             type_ids,
             metadata_ids,
             metadata_order,
+            local_metadata_ids: FastHashMap::default(),
+            local_metadata_order: Vec::new(),
             metadata_kinds,
             metadata_kind_ids,
             constants,
@@ -1653,6 +1659,11 @@ impl<'a> Writer<'a> {
                     ];
                     self.stream.emit_record(METADATA_VALUE, &operands);
                 }
+                Metadata::LocalValue { .. } => {
+                    return Err(Error::bitcode(
+                        "function-local metadata cannot be emitted in the module block",
+                    ));
+                }
                 Metadata::Node { distinct, operands } => {
                     let mut record = Vec::with_capacity(operands.len());
                     for operand in &operands {
@@ -1755,7 +1766,13 @@ impl<'a> Writer<'a> {
             let mut operands = Operands::new();
             operands.push(u64::from(tag));
             for input in &bundle.inputs {
-                self.push_value_and_type(&mut operands, input, inst_id)?;
+                if let OperandKind::Metadata(id) = input.kind() {
+                    operands.push(OB_METADATA);
+                    let value_id = self.metadata_value_id(id)?;
+                    operands.push(inst_id.wrapping_sub(value_id) as u64);
+                } else {
+                    self.push_value_and_type(&mut operands, input, inst_id)?;
+                }
             }
             self.stream.emit_record(FUNC_INST_OPERAND_BUNDLE, &operands);
         }
@@ -2057,6 +2074,75 @@ impl<'a> Writer<'a> {
         self.function_blockinfo_count = Some(count);
     }
 
+    fn collect_local_metadata(&mut self, function: &Function) -> Result<()> {
+        self.local_metadata_ids.clear();
+        self.local_metadata_order.clear();
+        for (_, block) in function.blocks_in_order() {
+            for inst_id in &block.insts {
+                let data = match &function.insts.get(*inst_id).kind {
+                    InstKind::Call { data, .. }
+                    | InstKind::Invoke { data, .. }
+                    | InstKind::CallBr { data, .. } => data,
+                    _ => continue,
+                };
+                for arg in &data.args {
+                    self.note_local_metadata(arg)?;
+                }
+                for bundle in &data.operand_bundles {
+                    for input in &bundle.inputs {
+                        self.note_local_metadata(input)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn note_local_metadata(&mut self, operand: &Operand) -> Result<()> {
+        let OperandKind::Metadata(id) = operand.kind() else {
+            return Ok(());
+        };
+        if !matches!(self.module.metadata(id), Metadata::LocalValue { .. })
+            || self.local_metadata_ids.contains_key(&id)
+        {
+            return Ok(());
+        }
+        let index = self.metadata_order.len() + self.local_metadata_order.len();
+        let bc_id = u32::try_from(index + 1)
+            .map_err(|_| Error::bitcode("too many function metadata values"))?;
+        self.local_metadata_ids.insert(id, bc_id);
+        self.local_metadata_order.push(id);
+        Ok(())
+    }
+
+    fn write_function_metadata(&mut self) -> Result<()> {
+        if self.local_metadata_order.is_empty() {
+            return Ok(());
+        }
+        self.stream.enter_subblock(METADATA_BLOCK, 3);
+        for index in 0..self.local_metadata_order.len() {
+            let id = self.local_metadata_order[index];
+            let (ty, local) = match self.module.metadata(id) {
+                Metadata::LocalValue { ty, local, .. } => (*ty, *local),
+                _ => {
+                    return Err(Error::bitcode(
+                        "function metadata block contains a non-local value",
+                    ));
+                }
+            };
+            let value = self
+                .local_values
+                .get(local as usize)
+                .copied()
+                .filter(|value| *value != u32::MAX)
+                .ok_or_else(|| Error::bitcode("function metadata local is not emitted"))?;
+            let operands = [self.type_index(ty)? as u64, u64::from(value)];
+            self.stream.emit_record(METADATA_VALUE, &operands);
+        }
+        self.stream.exit_block();
+        Ok(())
+    }
+
     fn write_body(
         &mut self,
         function_id: FuncId,
@@ -2070,11 +2156,11 @@ impl<'a> Writer<'a> {
             }
             _ => self.stream.enter_subblock(FUNCTION_BLOCK, 4),
         }
-        self.stream.begin_deferred_records(DEFERRED_FUNCTION_BODY);
         self.stream
             .emit_record(FUNC_DECLAREBLOCKS, &[function.blocks.len() as u64]);
         self.local_values.clear();
         self.local_values.resize(function.locals.len(), u32::MAX);
+        self.collect_local_metadata(function)?;
         let mut next_local = function.param_count() as u32;
         for index in 0..function.param_count() {
             self.local_values[index] = self.base_local + index as u32;
@@ -2087,6 +2173,8 @@ impl<'a> Writer<'a> {
                 }
             }
         }
+        self.write_function_metadata()?;
+        self.stream.begin_deferred_records(DEFERRED_FUNCTION_BODY);
         let mut next_local = function.param_count() as u32;
         for (_, block) in function.blocks_in_order() {
             for inst_id in &block.insts {
@@ -2812,6 +2900,18 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
+    fn metadata_value_id(&self, id: MetadataId) -> Result<u32> {
+        if let Some(index) = self.local_metadata_ids.get(&id) {
+            return Ok(index - 1);
+        }
+        self.metadata_ids
+            .get(id.index())
+            .copied()
+            .filter(|index| *index != 0)
+            .and_then(|index| u32::try_from(index - 1).ok())
+            .ok_or_else(|| Error::bitcode("metadata operand is not emitted"))
+    }
+
     fn operand_value_id(&self, value: &Operand) -> Result<u32> {
         match value.kind() {
             OperandKind::Local(id) => self
@@ -2839,13 +2939,7 @@ impl<'a> Writer<'a> {
                         self.functions.len()
                     ))
                 }),
-            OperandKind::Metadata(id) => self
-                .metadata_ids
-                .get(id.index())
-                .copied()
-                .filter(|index| *index != 0)
-                .and_then(|index| u32::try_from(index - 1).ok())
-                .ok_or_else(|| Error::bitcode("metadata operand is not emitted")),
+            OperandKind::Metadata(id) => self.metadata_value_id(id),
         }
     }
 

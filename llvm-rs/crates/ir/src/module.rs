@@ -7,7 +7,7 @@ use std::rc::Rc;
 use llvm_rust_support::{Arena, Error, FastHashMap, Idx, Interner, Result, Symbol};
 
 use crate::constant::{ConstExpr, ConstId, ConstKind, Constant, ConstantPool};
-use crate::function::{FuncId, Function};
+use crate::function::{FuncId, Function, LocalId};
 use crate::inst::{InstKind, Instruction, MetadataAttachment};
 use crate::linkage::{Linkage, Visibility};
 use crate::ty::{FloatKind, INVALID_TYPE, Type, TypeId, TypeTable};
@@ -245,6 +245,12 @@ pub enum Metadata {
     String(Rc<[u8]>),
     /// A typed constant wrapped as metadata, spelled `i32 3`.
     Value { ty: TypeId, value: ConstId },
+    /// A function-local value wrapped as metadata, spelled `i32 %x`.
+    LocalValue {
+        function: FuncId,
+        ty: TypeId,
+        local: LocalId,
+    },
     /// A generic metadata node, spelled `!{...}`.
     Node {
         distinct: bool,
@@ -1166,7 +1172,9 @@ impl Module {
                         }
                         if !matches!(self.metadata(id), Metadata::Node { .. }) {
                             match self.metadata(id) {
-                                Metadata::Placeholder | Metadata::String(_) => {
+                                Metadata::Placeholder
+                                | Metadata::String(_)
+                                | Metadata::LocalValue { .. } => {
                                     canonical.insert(id, id);
                                 }
                                 Metadata::Value { value, .. } => {
@@ -1453,6 +1461,9 @@ impl Module {
             }
         }
         while let Some(id) = stack.pop() {
+            if matches!(self.metadata(id), Metadata::LocalValue { .. }) {
+                continue;
+            }
             if !live.insert(id) {
                 continue;
             }

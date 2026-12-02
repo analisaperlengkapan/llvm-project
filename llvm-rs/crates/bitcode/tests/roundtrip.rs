@@ -1326,6 +1326,33 @@ fn module_metadata_bitcode_roundtrip() {
 }
 
 #[test]
+fn function_local_metadata_bitcode_roundtrip() {
+    let source = r#"
+declare i64 @llvm.read_register.i64(metadata)
+
+define i64 @f(i64 %x) {
+entry:
+  %a = add i64 %x, 1
+  %r = call i64 @llvm.read_register.i64(metadata i64 %a)
+  ret i64 %r
+}
+
+define i64 @g(i64 %y) {
+entry:
+  %r = call i64 @llvm.read_register.i64(metadata i64 %y)
+  ret i64 %r
+}
+"#;
+    let mut module = parse_module(source).expect("parse local metadata");
+    verify_module(&module).expect("verify local metadata");
+    let before = print_module(&module);
+    let bytes = write_bitcode(&mut module).expect("write local metadata bitcode");
+    let read = read_bitcode(&bytes).expect("read local metadata bitcode");
+    verify_module(&read).expect("verify read local metadata");
+    assert_eq!(before, print_module(&read));
+}
+
+#[test]
 fn instruction_metadata_attachments_survive_bitcode() {
     let source = r#"
 define i32 @f(i32 %a) {

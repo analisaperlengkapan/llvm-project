@@ -1390,6 +1390,7 @@ struct Parser<'a> {
     metadata_resolved: Vec<bool>,
     next_metadata_order: u32,
     function_shape: Option<(usize, usize, usize, usize)>,
+    current_function: Option<FuncId>,
     explicit_function_addrspaces: FastHashSet<Symbol>,
     pending_callee_addrspaces: Vec<PendingCalleeAddrspace>,
     pending_local_callee_addrspaces: Vec<PendingLocalCalleeAddrspace>,
@@ -1425,6 +1426,7 @@ impl<'a> Parser<'a> {
             metadata_resolved: Vec::new(),
             next_metadata_order: 0,
             function_shape: None,
+            current_function: None,
             explicit_function_addrspaces: FastHashSet::default(),
             pending_callee_addrspaces: Vec::new(),
             pending_local_callee_addrspaces: Vec::new(),
@@ -1885,7 +1887,7 @@ impl<'a> Parser<'a> {
             return Ok(());
         }
         loop {
-            operands.push(self.parse_metadata_operand()?);
+            operands.push(self.parse_metadata_operand(None)?);
             self.skip_eol();
             if self.eat_metadata_comma() {
                 self.skip_eol();
@@ -1900,7 +1902,10 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn parse_metadata_operand(&mut self) -> Result<MetadataOperand> {
+    fn parse_metadata_operand(
+        &mut self,
+        function: Option<&mut Function>,
+    ) -> Result<MetadataOperand> {
         if self.eat_ident("null") {
             return Ok(MetadataOperand::Null);
         }
@@ -1944,9 +1949,23 @@ impl<'a> Parser<'a> {
         }
         let ty = self.parse_type()?;
         if matches!(self.peek_kind(), TokenKind::Local(_)) {
-            return Err(
-                self.error("function-local metadata operands are not supported in this slice")
-            );
+            let Some(function) = function else {
+                return Err(self.error("function-local metadata requires a function body"));
+            };
+            let operand = self.parse_value_forward(function, ty)?;
+            let OperandKind::Local(local) = operand.kind() else {
+                unreachable!("local metadata parser produced a non-local operand");
+            };
+            let function = self
+                .current_function
+                .ok_or_else(|| self.error("function-local metadata requires a function body"))?;
+            let id = self.module.add_metadata(Metadata::LocalValue {
+                function,
+                ty,
+                local,
+            });
+            self.mark_metadata_resolved(id);
+            return Ok(MetadataOperand::Inline(id));
         }
         let value = self.parse_constant(ty)?;
         let id = self.module.add_metadata(Metadata::Value { ty, value });
@@ -2624,13 +2643,17 @@ impl<'a> Parser<'a> {
             function.set_align(align);
         }
         function.attrs = into_attributes(function_attrs);
+        let function_id = self.module.function_or_insert(symbol);
         if is_declaration {
             if self.at_eol() {
                 self.advance();
             }
         } else {
             self.expect_punct('{')?;
-            self.parse_body(&mut function)?;
+            self.current_function = Some(function_id);
+            let result = self.parse_body(&mut function);
+            self.current_function = None;
+            result?;
         }
         if self.saw_forward_local {
             crate::module::resolve_local_operand_types(&mut function, &self.module.types);
@@ -2638,7 +2661,7 @@ impl<'a> Parser<'a> {
         if !self.pending_local_callee_addrspaces.is_empty() {
             self.check_pending_local_callee_addrspaces(&function)?;
         }
-        let id = self.module.function_or_insert(symbol);
+        let id = function_id;
         if !self.module.functions[id].is_declaration {
             return Err(self.error(format!("redefinition of function @{name}")));
         }
@@ -6021,7 +6044,7 @@ impl<'a> Parser<'a> {
                 }
                 let arg_ty = self.parse_type()?;
                 if matches!(self.module.types.get(arg_ty), Type::Metadata) {
-                    let metadata = self.parse_metadata_operand()?;
+                    let metadata = self.parse_metadata_operand(Some(function))?;
                     let id = match metadata {
                         MetadataOperand::Inline(id) | MetadataOperand::Node(id) => id,
                         MetadataOperand::Null => {
@@ -6595,7 +6618,7 @@ impl<'a> Parser<'a> {
                 ));
             }
         };
-        let operand = self.parse_metadata_operand()?;
+        let operand = self.parse_metadata_operand(None)?;
         let node = match operand {
             MetadataOperand::Inline(id) | MetadataOperand::Node(id) => id,
             MetadataOperand::Null => {
