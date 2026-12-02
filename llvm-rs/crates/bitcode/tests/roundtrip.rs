@@ -1409,6 +1409,8 @@ declare void @writeback(ptr dead_on_unwind writable sret(i32) align 4)
 declare void @bounded(i32 range(i32 0, 10))
 declare void @initialized(ptr initializes((0, 4), (8, 12)))
 declare range(i32 -5, 5) i32 @ret_bounded()
+declare void @wide_range(i128 range(i128 0, 10))
+declare void @wide_negative(i128 range(i128 -5, 5))
 "#;
     let mut module = parse_module(source).expect("parse LLVM 19 attributes");
     verify_module(&module).expect("verify LLVM 19 attributes");
@@ -1421,6 +1423,8 @@ declare range(i32 -5, 5) i32 @ret_bounded()
         "i32 range(i32 0, 10)",
         "ptr initializes((0, 4), (8, 12))",
         "declare range(i32 -5, 5) i32 @ret_bounded()",
+        "i128 range(i128 0, 10)",
+        "i128 range(i128 -5, 5)",
     ] {
         assert!(printed.contains(expected), "{printed}");
     }

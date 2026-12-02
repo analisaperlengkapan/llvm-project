@@ -2714,15 +2714,15 @@ impl<'a> Parser<'a> {
             let bitwidth = ty
                 .strip_prefix('i')
                 .and_then(|value| value.parse::<u32>().ok())
-                .filter(|value| (1..=64).contains(value))
+                .filter(|value| (1..=128).contains(value))
                 .ok_or_else(|| {
                     self.error(format!(
-                        "constant range attributes wider than 64 bits are not supported in `{ty}`"
+                        "constant range attributes wider than 128 bits are not supported in `{ty}`"
                     ))
                 })?;
-            let lower = self.expect_signed_attr_int()?;
+            let lower = self.expect_signed_attr_int128()?;
             self.expect_punct(',')?;
-            let upper = self.expect_signed_attr_int()?;
+            let upper = self.expect_signed_attr_int128()?;
             self.expect_punct(')')?;
             return Ok(Attribute(format!("range(i{bitwidth} {lower}, {upper})")));
         }
@@ -2840,6 +2840,10 @@ impl<'a> Parser<'a> {
             ));
         }
         Ok(value as u64 as i64)
+    }
+
+    fn expect_signed_attr_int128(&mut self) -> Result<i128> {
+        Ok(self.expect_attr_int()? as i128)
     }
 
     fn consume_balanced_text(&mut self, out: &mut String) -> Result<()> {

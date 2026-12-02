@@ -340,13 +340,27 @@ pub(crate) fn encode_attribute(attr: &Attribute) -> Result<Vec<u64>> {
         return Ok(vec![1, 82, mask]);
     }
     if let Some((bitwidth, lower, upper)) = parse_range_attribute(text)? {
-        return Ok(vec![
+        if bitwidth <= 64 {
+            return Ok(vec![
+                7,
+                92,
+                u64::from(bitwidth),
+                encode_signed(lower as i64),
+                encode_signed(upper as i64),
+            ]);
+        }
+        let lower_words = wide_range_words(lower, bitwidth);
+        let upper_words = wide_range_words(upper, bitwidth);
+        let mut operands = vec![
             7,
             92,
             u64::from(bitwidth),
-            encode_signed(lower),
-            encode_signed(upper),
-        ]);
+            lower_words.len() as u64 | ((upper_words.len() as u64) << 32),
+        ];
+        for word in lower_words.iter().chain(upper_words.iter()) {
+            operands.push(encode_signed(*word as i64));
+        }
+        return Ok(operands);
     }
     if let Some(ranges) = parse_initializes_attribute(text)? {
         let mut operands = vec![8, 94, ranges.len() as u64, 64];
@@ -370,7 +384,7 @@ pub(crate) fn encode_attribute(attr: &Attribute) -> Result<Vec<u64>> {
     )))
 }
 
-fn parse_range_attribute(text: &str) -> Result<Option<(u32, i64, i64)>> {
+fn parse_range_attribute(text: &str) -> Result<Option<(u32, i128, i128)>> {
     let Some(inner) = text
         .strip_prefix("range(")
         .and_then(|value| value.strip_suffix(')'))
@@ -389,24 +403,81 @@ fn parse_range_attribute(text: &str) -> Result<Option<(u32, i64, i64)>> {
     let bitwidth = ty
         .strip_prefix('i')
         .and_then(|value| value.parse::<u32>().ok())
-        .filter(|value| (1..=64).contains(value))
+        .filter(|value| (1..=128).contains(value))
         .ok_or_else(|| {
             Error::bitcode(format!(
-                "constant range attributes wider than 64 bits are not supported in `{text}`"
+                "constant range attributes wider than 128 bits are not supported in `{text}`"
             ))
         })?;
     let (lower, upper) = bounds
         .split_once(',')
         .ok_or_else(|| Error::bitcode(format!("invalid range attribute `{text}`")))?;
-    let lower = lower
-        .trim()
-        .parse::<i64>()
-        .map_err(|_| Error::bitcode(format!("invalid range lower bound in `{text}`")))?;
-    let upper = upper
-        .trim()
-        .parse::<i64>()
-        .map_err(|_| Error::bitcode(format!("invalid range upper bound in `{text}`")))?;
+    let lower = parse_signed_i128(lower.trim())
+        .ok_or_else(|| Error::bitcode(format!("invalid range lower bound in `{text}`")))?;
+    let upper = parse_signed_i128(upper.trim())
+        .ok_or_else(|| Error::bitcode(format!("invalid range upper bound in `{text}`")))?;
     Ok(Some((bitwidth, lower, upper)))
+}
+
+fn parse_signed_i128(text: &str) -> Option<i128> {
+    if let Some(rest) = text.strip_prefix('-') {
+        let value = rest.parse::<u128>().ok()?;
+        Some(value.wrapping_neg() as i128)
+    } else {
+        Some(text.parse::<u128>().ok()? as i128)
+    }
+}
+
+fn wide_range_words(value: i128, bitwidth: u32) -> Vec<u64> {
+    let mask = if bitwidth >= 128 {
+        u128::MAX
+    } else {
+        (1u128 << bitwidth) - 1
+    };
+    let bits = (value as u128) & mask;
+    let active_bits = if bits == 0 {
+        0
+    } else {
+        128 - bits.leading_zeros()
+    };
+    let words = if active_bits == 0 {
+        1
+    } else {
+        ((active_bits - 1) / 64 + 1) as usize
+    };
+    (0..words)
+        .map(|index| (bits >> (64 * index)) as u64)
+        .collect()
+}
+
+fn read_wide_range(
+    operands: &[u64],
+    cursor: &mut usize,
+    words: u32,
+    bitwidth: u32,
+) -> Result<i128> {
+    if words == 0 || words > 2 {
+        return Err(Error::bitcode("invalid range word count"));
+    }
+    let mut bits = 0u128;
+    for index in 0..words {
+        let word = decode_signed(
+            *operands
+                .get(*cursor)
+                .ok_or_else(|| Error::bitcode("truncated range attribute"))?,
+        );
+        bits |= (word as u64 as u128) << (64 * index);
+        *cursor += 1;
+    }
+    if words == 1 && bitwidth > 64 && bits as u64 & (1u64 << 63) != 0 {
+        bits |= u128::MAX << 64;
+    }
+    if bitwidth >= 128 {
+        Ok(bits as i128)
+    } else {
+        let shift = 128 - bitwidth;
+        Ok(((bits << shift) as i128) >> shift)
+    }
 }
 
 fn parse_initializes_attribute(text: &str) -> Result<Option<Vec<(i64, i64)>>> {
@@ -1091,25 +1162,45 @@ pub(crate) fn decode_attribute_group(
                     .operands
                     .get(cursor + 2)
                     .ok_or_else(|| Error::bitcode("truncated range attribute"))?;
-                if bitwidth == 0 || bitwidth > 64 {
+                if bitwidth == 0 || bitwidth > 128 {
                     return Err(Error::bitcode(
-                        "constant range attributes wider than 64 bits are not supported",
+                        "constant range attributes wider than 128 bits are not supported",
                     ));
                 }
-                let lower = decode_signed(
-                    *record
+                let bitwidth = u32::try_from(bitwidth)
+                    .map_err(|_| Error::bitcode("range bit width overflow"))?;
+                let (lower, upper) = if bitwidth <= 64 {
+                    let lower = decode_signed(
+                        *record
+                            .operands
+                            .get(cursor + 3)
+                            .ok_or_else(|| Error::bitcode("truncated range attribute"))?,
+                    ) as i128;
+                    let upper = decode_signed(
+                        *record
+                            .operands
+                            .get(cursor + 4)
+                            .ok_or_else(|| Error::bitcode("truncated range attribute"))?,
+                    ) as i128;
+                    cursor += 5;
+                    (lower, upper)
+                } else {
+                    let packed = *record
                         .operands
                         .get(cursor + 3)
-                        .ok_or_else(|| Error::bitcode("truncated range attribute"))?,
-                );
-                let upper = decode_signed(
-                    *record
-                        .operands
-                        .get(cursor + 4)
-                        .ok_or_else(|| Error::bitcode("truncated range attribute"))?,
-                );
+                        .ok_or_else(|| Error::bitcode("truncated range attribute"))?;
+                    let lower_words = u32::try_from(packed & 0xffff_ffff)
+                        .map_err(|_| Error::bitcode("range word count overflow"))?;
+                    let upper_words = u32::try_from(packed >> 32)
+                        .map_err(|_| Error::bitcode("range word count overflow"))?;
+                    cursor += 4;
+                    let lower =
+                        read_wide_range(&record.operands, &mut cursor, lower_words, bitwidth)?;
+                    let upper =
+                        read_wide_range(&record.operands, &mut cursor, upper_words, bitwidth)?;
+                    (lower, upper)
+                };
                 attrs.push(Attribute(format!("range(i{bitwidth} {lower}, {upper})")));
-                cursor += 5;
             }
             8 => {
                 let code = *record

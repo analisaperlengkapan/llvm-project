@@ -110,7 +110,7 @@ The M1 spike is implemented and differential-tested against LLVM 19.1.7.
   `allocsize`, `allockind`, `allocalign`, `allocptr`, `vscale_range`,
   `dereferenceable`, `dereferenceable_or_null`); type attributes (`byval`,
   `byref`, `sret`, `inalloca`, `preallocated`, `elementtype`); LLVM 19
-  `writable`, constant-range `range(iN lo, hi)` up to 64 bits, and
+  `writable`, constant-range `range(iN lo, hi)` up to 128 bits, and
   constant-range-list `initializes((lo, hi), ...)` parameter attributes;
   string
   attributes such as `"frame-pointer"="all"` with raw non-UTF-8 bytes; and
@@ -230,11 +230,10 @@ pointer type rather than the function signature. Section, source filename,
 triple, data layout, and symbol names must be valid UTF-8 in bitcode and are
 rejected otherwise instead of being lossily rewritten.
 
-This slice deliberately does not cover debug-info records, function-local
-metadata, or `range` attributes wider than 64 bits. LLVM 19 removed `select`,
-`icmp`, and `fcmp` constant expressions; the parser rejects them instead of
-silently accepting a legacy form. MC, object, X86, and codegen are still out
-of scope.
+This slice deliberately does not cover debug-info records or function-local
+metadata. LLVM 19 removed `select`, `icmp`, and `fcmp` constant expressions;
+the parser rejects them instead of silently accepting a legacy form. MC,
+object, X86, and codegen are still out of scope.
 
 ## Commands
 
