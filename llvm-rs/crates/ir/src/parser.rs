@@ -4096,8 +4096,11 @@ impl<'a> Parser<'a> {
                     return Err(self.error("invalid atomicrmw ordering"));
                 }
                 let explicit_align = self.parse_optional_align()?;
-                let align =
-                    self.checked_atomic_alignment(explicit_align, self.module.type_store_size(ty))?;
+                let inferred = explicit_align
+                    .is_none()
+                    .then(|| self.atomic_implicit_alignment(ty))
+                    .flatten();
+                let align = self.checked_atomic_alignment(explicit_align, inferred)?;
                 Ok((
                     InstKind::AtomicRmw {
                         op,
@@ -4141,8 +4144,11 @@ impl<'a> Parser<'a> {
                     return Err(self.error("invalid cmpxchg failure ordering"));
                 }
                 let explicit_align = self.parse_optional_align()?;
-                let align =
-                    self.checked_atomic_alignment(explicit_align, self.module.type_store_size(ty))?;
+                let inferred = explicit_align
+                    .is_none()
+                    .then(|| self.atomic_implicit_alignment(ty))
+                    .flatten();
+                let align = self.checked_atomic_alignment(explicit_align, inferred)?;
                 let i1 = self.module.types.int(1);
                 let result_ty = self.module.types.intern(Type::Struct {
                     name: None,
@@ -5221,8 +5227,31 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn checked_atomic_alignment(&self, explicit: Option<u64>, inferred: u64) -> Result<Alignment> {
-        let align = explicit.unwrap_or(inferred);
+    fn atomic_implicit_alignment(&self, ty: TypeId) -> Option<u64> {
+        let scalar = match self.module.types.get(ty) {
+            Type::Vector { elem, .. } => *elem,
+            _ => ty,
+        };
+        if !matches!(
+            self.module.types.get(scalar),
+            Type::Int(_) | Type::Float(_) | Type::Pointer(_)
+        ) {
+            return None;
+        }
+        self.module.type_bit_width(ty).map(|bits| bits.div_ceil(8))
+    }
+
+    fn checked_atomic_alignment(
+        &self,
+        explicit: Option<u64>,
+        inferred: Option<u64>,
+    ) -> Result<Alignment> {
+        let align = match explicit {
+            Some(value) => value,
+            None => inferred.ok_or_else(|| {
+                self.error("atomic alignment cannot be inferred for this operand type")
+            })?,
+        };
         if align == 0 {
             return Err(self.error("alignment must be non-zero"));
         }
@@ -5639,6 +5668,25 @@ fn mask_int(value: u128, bits: u32) -> u128 {
 mod tests {
     use super::*;
     use crate::{print_module, verify_module};
+
+    #[test]
+    fn atomic_explicit_alignment_skips_struct_layout() {
+        let source = r#"
+target datalayout = "i32:0"
+define void @rmw(ptr %p) {
+entry:
+  %a = atomicrmw xchg ptr %p, { i32 } zeroinitializer seq_cst, align 4
+  ret void
+}
+define void @cmpxchg_fn(ptr %p) {
+entry:
+  %r = cmpxchg ptr %p, { i32 } zeroinitializer, { i32 } zeroinitializer seq_cst seq_cst, align 4
+  ret void
+}
+"#;
+        let module = parse_module(source).expect("explicit alignment skips struct layout");
+        verify_module(&module).expect_err("struct atomics must fail verification");
+    }
 
     #[test]
     fn rejects_zero_alloca_alignment() {

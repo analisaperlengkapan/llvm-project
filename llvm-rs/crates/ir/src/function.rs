@@ -105,10 +105,13 @@ impl Local {
     }
 
     /// Sets the defining instruction.
+    ///
+    /// Instruction indices at or above [`NO_DEF`] cannot be represented and
+    /// would read back as parameters or as a missing definition.
     #[inline]
     pub fn set_def(&mut self, def: Option<InstId>) {
         let def = def.map_or(NO_DEF, InstId::raw);
-        debug_assert!(def < PARAM_FLAG, "instruction index is too large");
+        debug_assert!(def < NO_DEF, "instruction index collides with the sentinel");
         self.def_and_param = (self.def_and_param & PARAM_FLAG) | def;
     }
 

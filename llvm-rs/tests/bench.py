@@ -16,7 +16,11 @@ def run(cmd):
     _, status, usage = os.wait4(process.pid, 0)
     if status != 0:
         raise SystemExit(f"command failed: {' '.join(cmd)}")
-    return time.perf_counter() - start, usage.ru_maxrss
+    return (
+        time.perf_counter() - start,
+        usage.ru_maxrss,
+        usage.ru_utime + usage.ru_stime,
+    )
 
 
 def measure(name, cmd, runs, warmup):
@@ -24,10 +28,13 @@ def measure(name, cmd, runs, warmup):
         run(cmd)
     samples = [run(cmd) for _ in range(runs)]
     times = [sample[0] for sample in samples]
+    cpus = [sample[2] for sample in samples]
     rss = max(sample[1] for sample in samples)
     print(
         f"{name:34s} median={statistics.median(times) * 1000:7.1f}ms "
         f"min={min(times) * 1000:7.1f}ms max={max(times) * 1000:7.1f}ms "
+        f"cpu_median={statistics.median(cpus) * 1000:7.1f}ms "
+        f"cpu_min={min(cpus) * 1000:7.1f}ms cpu_max={max(cpus) * 1000:7.1f}ms "
         f"peak_rss={rss / 1024:6.1f}MiB"
     )
 

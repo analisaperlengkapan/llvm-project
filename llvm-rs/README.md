@@ -516,30 +516,30 @@ the Rust benchmark preloads it, but these page-cached reads are below 0.1 ms on
 these inputs. These are parser/printer/bitcode throughput and memory numbers,
 not generated-code quality.
 
-A scaling check with the packaged `dist` profile confirms that the lead holds
+A scaling check with the `release` profile confirms that the lead holds
 beyond the 1.31 MB corpus. On the same machine and LLVM 19.1.7 oracle,
-`taskset -c 0 python3 tests/bench.py --rust-bin=<dist-bin> --functions N`
-measured 15 timed runs after 4 warmups at 1000 functions, 9 after 3 at 5000,
-and 5 after 2 at 10000:
+`taskset -c 0 python3 tests/bench.py --rust-bin=<release-bin> --functions N`
+measured 11 timed runs after 3 warmups at each size; values are medians with
+min-max ranges in brackets:
 
-| Functions | Tool | C++ | Rust (`dist`) | Speedup | C++ RSS | Rust RSS |
+| Functions | Tool | C++ | Rust (`release`) | Speedup | C++ RSS | Rust RSS |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| 1000 | `llvm-as` | 71.6 ms | 21.0 ms | 3.41x | 62.1 MiB | 15.4 MiB |
-| 1000 | `llvm-dis` | 58.5 ms | 15.5 ms | 3.77x | 59.4 MiB | 15.4 MiB |
-| 5000 | `llvm-as` | 337.3 ms | 97.1 ms | 3.47x | 104.4 MiB | 19.1 MiB |
-| 5000 | `llvm-dis` | 254.2 ms | 71.1 ms | 3.58x | 94.2 MiB | 15.8 MiB |
-| 10000 | `llvm-as` | 681.3 ms | 194.5 ms | 3.50x | 159.1 MiB | 35.6 MiB |
-| 10000 | `llvm-dis` | 519.1 ms | 143.5 ms | 3.62x | 138.5 MiB | 29.2 MiB |
+| 1000 | `llvm-as` | 71.2 [69.6-84.0] ms | 23.2 [23.0-24.5] ms | 3.07x | 62.0 MiB | 15.5 MiB |
+| 1000 | `llvm-dis` | 59.0 [57.4-66.5] ms | 15.7 [15.7-16.8] ms | 3.76x | 59.4 MiB | 15.5 MiB |
+| 5000 | `llvm-as` | 336.6 [330.3-355.5] ms | 105.6 [104.2-112.0] ms | 3.19x | 104.8 MiB | 22.9 MiB |
+| 5000 | `llvm-dis` | 253.0 [249.7-267.0] ms | 69.9 [68.8-72.5] ms | 3.62x | 94.2 MiB | 17.5 MiB |
+| 10000 | `llvm-as` | 683.8 [673.1-735.1] ms | 211.7 [208.6-226.5] ms | 3.23x | 159.1 MiB | 43.0 MiB |
+| 10000 | `llvm-dis` | 510.8 [506.6-540.7] ms | 138.7 [137.0-154.8] ms | 3.68x | 138.8 MiB | 32.9 MiB |
 
 The 5000-function assembler still keeps the whole module live, but the chunked
 disassembler holds only one function of output at a time. Rust's memory
-advantage is about 3.8-6.0x across these cases, with throughput 3.4-3.8x higher.
+advantage is about 3.7-5.4x across these cases, with throughput 3.1-3.8x higher.
 At 10000 functions the doubling function and constant arenas raise Rust's
-disassembler peak to 29.2 MiB, still 4.7x below C++ and with 3.62x the
-throughput. The assembler peaks at 35.6 MiB, 4.5x below C++ and 3.50x faster.
-Fat LTO with one codegen unit (`--profile dist`) is 3-8% faster than the daily
-`release` profile on assembly and neutral on disassembly; the ratio table uses
-that profile so the comparison is not inflated by the daily build settings.
+disassembler peak to 32.9 MiB, still 4.2x below C++ and with 3.68x the
+throughput. The assembler peaks at 43.0 MiB, 3.7x below C++ and 3.23x faster.
+Fat LTO with one codegen unit (`--profile dist`) is 3-8% faster than this
+`release` profile on assembly and neutral on disassembly, so the table does not
+depend on the more expensive build settings.
 
 The bitstream reader now caches the stream end offset, drops a dead 64-bit mask
 branch, precomputes the VBR continuation masks, and inlines the hot read paths.
@@ -799,7 +799,7 @@ LLVM treats `%0` as a numbered slot and `%"0"` as a quoted name; they are
 distinct values. The lexer marks numbered tokens, and the parser keeps a
 slot-indexed table separate from the quoted-name map, so both spellings
 resolve distinctly. `tests/corpus/numeric_slots.ll` covers numbered
-parameters, a phi, and a forward reference; it is part of the 63-input
+parameters, a phi, and a forward reference; it is part of the 68-input
 differential suite. `tests/corpus/quoted_numeric_params.ll` checks that quoted
 names such as `%"+0"` and `%"+00"` stay distinct through bitcode and the
 printer; quoted spellings are never treated as numbered slots.
@@ -834,23 +834,24 @@ End-to-end `llvm-as-rust` improved 0.5% at 1000 functions and 2.0% at 10000
 (13 pairs), and peak RSS fell from 35.6 to 35.0 MiB at 10000 functions. The
 differential suite still reports 68 pass, 0 fail.
 
-A process-level CPU accounting pass adds `user+sys` time and page-fault data to
-the same comparison. Both tools were pinned with `taskset -c 0`; values are
-medians of 9 timed runs after 2 warmups, and peak RSS is the maximum over those
-runs. `llvm-dis` reads the same C++-produced bitcode on both sides.
+A process-level CPU accounting pass adds `user+sys` time to the same
+comparison. Both tools were pinned with `taskset -c 0`; values are medians of
+11 timed runs after 3 warmups with min-max ranges in brackets, and peak RSS is
+the maximum over those runs. `llvm-dis` reads the same C++-produced bitcode on
+both sides.
 
 | Functions | Tool | C++ CPU | Rust CPU | CPU advantage | C++ RSS | Rust RSS |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| 1000 | `llvm-as` | 72.0 ms | 21.1 ms | 3.41x | 61.9 MiB | 13.6 MiB |
-| 10000 | `llvm-as` | 689.6 ms | 190.8 ms | 3.61x | 159.2 MiB | 35.0 MiB |
-| 1000 | `llvm-dis` | 57.9 ms | 16.8 ms | 3.46x | 59.4 MiB | 13.6 MiB |
-| 10000 | `llvm-dis` | 535.9 ms | 164.4 ms | 3.26x | 138.5 MiB | 29.3 MiB |
+| 1000 | `llvm-as` | 70.8 [69.2-83.6] ms | 22.9 [22.7-24.2] ms | 3.09x | 62.0 MiB | 15.5 MiB |
+| 10000 | `llvm-as` | 683.2 [672.6-734.6] ms | 211.2 [208.2-226.1] ms | 3.23x | 159.1 MiB | 43.0 MiB |
+| 1000 | `llvm-dis` | 58.6 [57.0-66.1] ms | 15.5 [15.4-16.5] ms | 3.78x | 59.4 MiB | 15.5 MiB |
+| 10000 | `llvm-dis` | 510.3 [506.2-540.2] ms | 138.3 [136.7-154.4] ms | 3.69x | 138.8 MiB | 32.9 MiB |
 
-Rust also takes roughly 4-6x fewer minor page faults in these runs (about
-0.9k-1.1k versus 5.1k-6.3k at 1000 functions and 7.0k-9.0k versus 26.8k-39.6k
-at 10000), with no major faults on either side. This confirms the lead is not
-only lower wall time but lower CPU time and lower memory pressure on identical
-inputs.
+An earlier CPU accounting pass also measured roughly 4-6x fewer minor page
+faults for Rust (about 0.9k-1.1k versus 5.1k-6.3k at 1000 functions and
+7.0k-9.0k versus 26.8k-39.6k at 10000), with no major faults on either side.
+This confirms the lead is not only lower wall time but lower CPU time and lower
+memory pressure on identical inputs.
 
 ### Reader buffer reuse, parser name caches, and compact blobs
 

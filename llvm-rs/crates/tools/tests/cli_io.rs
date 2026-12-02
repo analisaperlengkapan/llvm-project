@@ -83,6 +83,30 @@ fn disassembles_piped_bitcode_pathname() {
 }
 
 #[test]
+fn output_dev_stdout_redirected_to_regular_file() {
+    let input_path = temp_path("dev-stdout.ll");
+    let output_path = temp_path("dev-stdout.bc");
+    std::fs::write(&input_path, b"define i32 @f() {\nentry:\n  ret i32 7\n}\n").unwrap();
+    let stdout = std::fs::File::create(&output_path).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_llvm-as-rust"))
+        .arg(&input_path)
+        .arg("-o")
+        .arg("/dev/stdout")
+        .stdout(Stdio::from(stdout))
+        .output()
+        .expect("assemble through /dev/stdout");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let bytes = std::fs::read(&output_path).expect("read redirected output");
+    assert!(bytes.starts_with(b"BC\xc0\xde"));
+    std::fs::remove_file(input_path).unwrap();
+    std::fs::remove_file(output_path).unwrap();
+}
+
+#[test]
 fn large_output_to_pipe_stdout_does_not_seek() {
     let input_path = temp_path("large.ll");
     let mut source = String::new();

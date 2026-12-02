@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::exit;
 
 use llvm_rust_bitcode::{WriteOptions, write_bitcode_to_file, write_bitcode_with_options};
-use llvm_rust_ir::{ParseOptions, parse_module_with_release, verify_module};
+use llvm_rust_ir::{Module, ParseOptions, parse_module_with_release, verify_module};
 use llvm_rust_support::{Error, Result};
 use llvm_rust_tools::mmap_source::MappedSource;
 
@@ -16,15 +16,85 @@ fn main() {
     }
 }
 
-fn is_regular_file(path: &str) -> bool {
-    fs::metadata(path)
-        .map(|metadata| metadata.file_type().is_file())
-        .unwrap_or(true)
+fn is_descriptor_path(path: &Path) -> bool {
+    let path = path.to_string_lossy();
+    matches!(
+        path.as_ref(),
+        "/dev/stdout"
+            | "/dev/stderr"
+            | "/dev/fd/1"
+            | "/dev/fd/2"
+            | "/proc/self/fd/1"
+            | "/proc/self/fd/2"
+    ) || path.starts_with("/dev/fd/")
+        || path.starts_with("/proc/self/fd/")
 }
 
-fn write_regular_output(path: &Path, write: impl FnOnce(File) -> Result<()>) -> Result<()> {
-    let (temporary, file) = create_temporary_sibling(path)?;
-    let result = write(file).and_then(|()| {
+#[cfg(unix)]
+fn has_multiple_links(metadata: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    metadata.nlink() > 1
+}
+
+#[cfg(not(unix))]
+fn has_multiple_links(_metadata: &fs::Metadata) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn replacement_permissions(metadata: &fs::Metadata) -> fs::Permissions {
+    use std::os::unix::fs::PermissionsExt;
+    fs::Permissions::from_mode(metadata.permissions().mode() & 0o777)
+}
+
+#[cfg(not(unix))]
+fn replacement_permissions(metadata: &fs::Metadata) -> fs::Permissions {
+    metadata.permissions()
+}
+
+fn write_through_existing(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    if file.metadata()?.is_file() {
+        file.set_len(0)?;
+    }
+    file.write_all(bytes)?;
+    file.flush()?;
+    Ok(())
+}
+
+fn encode_output(module: &mut Module, options: WriteOptions) -> Result<Vec<u8>> {
+    write_bitcode_with_options(module, options)
+}
+
+fn write_atomic_output(
+    path: &Path,
+    temporary: PathBuf,
+    file: File,
+    module: &mut Module,
+    options: WriteOptions,
+    stream_output: bool,
+    existing: Option<&fs::Metadata>,
+) -> Result<()> {
+    if let Some(metadata) = existing
+        && let Err(error) = fs::set_permissions(&temporary, replacement_permissions(metadata))
+    {
+        let _ = fs::remove_file(&temporary);
+        return Err(error.into());
+    }
+    let result = if stream_output {
+        write_bitcode_to_file(module, options, file)
+    } else {
+        let bytes = encode_output(module, options)?;
+        let mut file = file;
+        file.write_all(&bytes)?;
+        file.flush()?;
+        Ok(())
+    }
+    .and_then(|()| {
         fs::rename(&temporary, path)?;
         Ok(())
     });
@@ -32,6 +102,47 @@ fn write_regular_output(path: &Path, write: impl FnOnce(File) -> Result<()>) -> 
         let _ = fs::remove_file(&temporary);
     }
     result
+}
+
+fn write_output(
+    path: &Path,
+    module: &mut Module,
+    options: WriteOptions,
+    stream_output: bool,
+) -> Result<()> {
+    let metadata = fs::metadata(path).ok();
+    let symlink = fs::symlink_metadata(path)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false);
+    let preserve_inode = is_descriptor_path(path)
+        || symlink
+        || metadata
+            .as_ref()
+            .is_some_and(|metadata| !metadata.is_file() || has_multiple_links(metadata));
+    if preserve_inode {
+        let bytes = encode_output(module, options)?;
+        return write_through_existing(path, &bytes);
+    }
+
+    match create_temporary_sibling(path) {
+        Ok((temporary, file)) => write_atomic_output(
+            path,
+            temporary,
+            file,
+            module,
+            options,
+            stream_output,
+            metadata.as_ref(),
+        ),
+        Err(staging_error) => {
+            if metadata.as_ref().is_some_and(fs::Metadata::is_file) {
+                let bytes = encode_output(module, options)?;
+                write_through_existing(path, &bytes)
+            } else {
+                Err(staging_error)
+            }
+        }
+    }
 }
 
 fn create_temporary_sibling(path: &Path) -> Result<(PathBuf, File)> {
@@ -127,24 +238,8 @@ fn run() -> Result<()> {
         llvm19_compat: llvm19,
     };
     match output.as_deref() {
-        Some(path) if path != "-" && is_regular_file(path) => {
-            write_regular_output(Path::new(path), |file| {
-                if stream_output {
-                    write_bitcode_to_file(&mut module, options, file)
-                } else {
-                    let bytes = write_bitcode_with_options(&mut module, options)?;
-                    let mut file = file;
-                    file.write_all(&bytes)?;
-                    file.flush()?;
-                    Ok(())
-                }
-            })?;
-        }
         Some(path) if path != "-" => {
-            let bytes = write_bitcode_with_options(&mut module, options)?;
-            let mut file = OpenOptions::new().write(true).open(path)?;
-            file.write_all(&bytes)?;
-            file.flush()?;
+            write_output(Path::new(path), &mut module, options, stream_output)?;
         }
         _ => {
             let bytes = write_bitcode_with_options(&mut module, options)?;
@@ -169,33 +264,36 @@ mod tests {
         ))
     }
 
-    #[test]
-    fn failed_output_write_preserves_existing_file() {
-        let path = temp_path("preserve");
-        fs::write(&path, b"old bitcode").unwrap();
-        let result = write_regular_output(&path, |mut file| {
-            file.write_all(b"partial").unwrap();
-            Err(Error::io("simulated encoder failure"))
-        });
-        assert!(result.is_err());
-        assert_eq!(fs::read(&path).unwrap(), b"old bitcode");
-        fs::remove_file(path).unwrap();
+    fn valid_module() -> Module {
+        llvm_rust_ir::parse_module("define void @f() {\nentry:\n  ret void\n}\n")
+            .expect("parse module")
     }
 
-    #[test]
-    fn writer_error_preserves_existing_file() {
-        let path = temp_path("encoding");
-        fs::write(&path, b"old bitcode").unwrap();
+    fn invalid_module() -> Module {
         let mut source = String::from("declare ptr @allocate(i64 allocalign)\n");
         for index in 0..2000 {
             source.push_str(&format!(
                 "define void @f{index}() {{\nentry:\n  ret void\n}}\n"
             ));
         }
-        let mut module = llvm_rust_ir::parse_module(&source).expect("parse module");
-        let result = write_regular_output(&path, |file| {
-            write_bitcode_to_file(&mut module, WriteOptions::default(), file)
-        });
+        llvm_rust_ir::parse_module(&source).expect("parse module")
+    }
+
+    #[test]
+    fn writer_error_preserves_existing_file() {
+        let path = temp_path("encoding");
+        fs::write(&path, b"old bitcode").unwrap();
+        let result = write_output(&path, &mut invalid_module(), WriteOptions::default(), false);
+        assert!(result.is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"old bitcode");
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn streaming_writer_error_preserves_existing_file() {
+        let path = temp_path("streaming-encoding");
+        fs::write(&path, b"old bitcode").unwrap();
+        let result = write_output(&path, &mut invalid_module(), WriteOptions::default(), true);
         assert!(result.is_err());
         assert_eq!(fs::read(&path).unwrap(), b"old bitcode");
         fs::remove_file(path).unwrap();
@@ -205,13 +303,87 @@ mod tests {
     fn successful_output_replaces_existing_file() {
         let path = temp_path("replace");
         fs::write(&path, b"old").unwrap();
-        write_regular_output(&path, |mut file| {
-            file.write_all(b"new")?;
-            file.flush()?;
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(fs::read(&path).unwrap(), b"new");
+        write_output(&path, &mut valid_module(), WriteOptions::default(), false).unwrap();
+        assert!(fs::read(&path).unwrap().starts_with(b"BC\xc0\xde"));
         fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_output_updates_target_and_keeps_link() {
+        use std::os::unix::fs::symlink;
+
+        let directory = temp_path("symlink-dir");
+        fs::create_dir(&directory).unwrap();
+        let target = directory.join("target.bc");
+        let link = directory.join("current.bc");
+        fs::write(&target, b"old").unwrap();
+        symlink("target.bc", &link).unwrap();
+
+        write_output(&link, &mut valid_module(), WriteOptions::default(), false)
+            .expect("write through symlink");
+
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(fs::read(&target).unwrap().starts_with(b"BC\xc0\xde"));
+        assert_eq!(fs::read(&link).unwrap(), fs::read(&target).unwrap());
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hard_link_output_updates_all_names() {
+        let directory = temp_path("hardlink-dir");
+        fs::create_dir(&directory).unwrap();
+        let first = directory.join("first.bc");
+        let second = directory.join("second.bc");
+        fs::write(&first, b"old").unwrap();
+        fs::hard_link(&first, &second).unwrap();
+
+        write_output(&first, &mut valid_module(), WriteOptions::default(), false)
+            .expect("write through hard link");
+
+        assert_eq!(fs::read(&first).unwrap(), fs::read(&second).unwrap());
+        assert!(fs::read(&second).unwrap().starts_with(b"BC\xc0\xde"));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_output_preserves_existing_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = temp_path("permissions");
+        fs::write(&path, b"old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+
+        write_output(&path, &mut valid_module(), WriteOptions::default(), false).unwrap();
+
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_file_in_read_only_directory_is_updated() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = temp_path("protected-dir");
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("out.bc");
+        fs::write(&path, b"old").unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let result = write_output(&path, &mut valid_module(), WriteOptions::default(), false);
+
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o755)).unwrap();
+        result.expect("fallback write must update the existing file");
+        assert!(fs::read(&path).unwrap().starts_with(b"BC\xc0\xde"));
+        fs::remove_dir_all(directory).unwrap();
     }
 }

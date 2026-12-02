@@ -1462,7 +1462,7 @@ mod tests {
     fn file_patch_after_flush_preserves_pending_bytes() {
         fn build(writer: &mut BitWriter) {
             writer.enter_subblock(8, 2);
-            for _ in 0..6000 {
+            for _ in 0..50_000 {
                 writer.emit_bytes_record(1, &[0u8, 1, 2, 3, 4, 5, 6, 7]);
             }
             writer.exit_block();
