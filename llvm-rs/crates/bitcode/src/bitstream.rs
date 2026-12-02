@@ -73,6 +73,7 @@ pub struct BitWriter {
     blocks: Vec<BlockFrame>,
     abbrevs: Vec<Vec<AbbrevOp>>,
     deferred: Option<(u32, Vec<(u32, Operands)>)>,
+    deferred_scratch: Option<Vec<(u32, Operands)>>,
     plan_cache: Vec<(u32, u32, Arc<RecordPlan>)>,
     last_plan: Option<Arc<RecordPlan>>,
     function_blockinfo_plan: Option<Arc<RecordPlan>>,
@@ -90,6 +91,7 @@ impl BitWriter {
             blocks: Vec::new(),
             abbrevs: Vec::new(),
             deferred: None,
+            deferred_scratch: None,
             plan_cache: Vec::new(),
             last_plan: None,
             function_blockinfo_plan: None,
@@ -112,6 +114,7 @@ impl BitWriter {
             blocks: Vec::new(),
             abbrevs: Vec::new(),
             deferred: None,
+            deferred_scratch: None,
             plan_cache: Vec::new(),
             last_plan: None,
             function_blockinfo_plan: None,
@@ -354,7 +357,9 @@ impl BitWriter {
 
     pub fn emit_record(&mut self, code: u32, operands: &[u64]) {
         if let Some((_, deferred)) = &mut self.deferred {
-            deferred.push((code, operands.iter().copied().collect()));
+            let mut record = Operands::with_capacity(operands.len());
+            record.extend(operands.iter().copied());
+            deferred.push((code, record));
             return;
         }
         self.emit_raw_record(code, operands);
@@ -395,17 +400,21 @@ impl BitWriter {
     /// buffer is flushed.
     pub fn begin_deferred_records(&mut self, key: u32) {
         debug_assert!(self.deferred.is_none());
-        self.deferred = Some((key, Vec::new()));
+        let mut records = self.deferred_scratch.take().unwrap_or_default();
+        records.clear();
+        self.deferred = Some((key, records));
     }
 
     /// Emits buffered records, choosing fixed-width abbreviations for the
     /// record shapes with the largest net bit savings.
     pub fn end_deferred_records(&mut self) {
-        let (key, records) = self
+        let (key, mut records) = self
             .deferred
             .take()
             .expect("deferred records were not started");
         self.emit_records_with_abbrevs(&records, key);
+        records.clear();
+        self.deferred_scratch = Some(records);
     }
 
     fn emit_records_with_abbrevs(&mut self, records: &[(u32, Operands)], key: u32) {

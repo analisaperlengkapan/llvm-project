@@ -823,3 +823,31 @@ generated-code quality, which is not measured because M1 has no codegen.
 These numbers are a slice result, not an LLVM parity claim. The upstream
 `llvm/test` suite is still required before any parity gate, and the synthetic
 corpus does not exercise the unsupported features listed above.
+
+A final writer-buffer pass reuses the deferred record vector across blocks and
+sizes each deferred record's operand storage exactly. The 22-operand function
+record no longer grows a 32-slot heap, and the per-body record vector is cleared
+in place instead of being reallocated for every function. Randomized A/B medians
+(80 iterations per process, 11 process pairs, `taskset -c 0`) cut in-process
+`--bitcode-write` from 3.77 to 3.68 ms on the mixed 1000-function corpus.
+End-to-end `llvm-as-rust` improved 0.5% at 1000 functions and 2.0% at 10000
+(13 pairs), and peak RSS fell from 35.6 to 35.0 MiB at 10000 functions. The
+differential suite still reports 68 pass, 0 fail.
+
+A process-level CPU accounting pass adds `user+sys` time and page-fault data to
+the same comparison. Both tools were pinned with `taskset -c 0`; values are
+medians of 9 timed runs after 2 warmups, and peak RSS is the maximum over those
+runs. `llvm-dis` reads the same C++-produced bitcode on both sides.
+
+| Functions | Tool | C++ CPU | Rust CPU | CPU advantage | C++ RSS | Rust RSS |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1000 | `llvm-as` | 72.0 ms | 21.1 ms | 3.41x | 61.9 MiB | 13.6 MiB |
+| 10000 | `llvm-as` | 689.6 ms | 190.8 ms | 3.61x | 159.2 MiB | 35.0 MiB |
+| 1000 | `llvm-dis` | 57.9 ms | 16.8 ms | 3.46x | 59.4 MiB | 13.6 MiB |
+| 10000 | `llvm-dis` | 535.9 ms | 164.4 ms | 3.26x | 138.5 MiB | 29.3 MiB |
+
+Rust also takes roughly 4-6x fewer minor page faults in these runs (about
+0.9k-1.1k versus 5.1k-6.3k at 1000 functions and 7.0k-9.0k versus 26.8k-39.6k
+at 10000), with no major faults on either side. This confirms the lead is not
+only lower wall time but lower CPU time and lower memory pressure on identical
+inputs.
