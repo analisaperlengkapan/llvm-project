@@ -8,11 +8,12 @@ use llvm_rust_ir::inst::alignment;
 use llvm_rust_ir::ty::INVALID_TYPE;
 use llvm_rust_ir::{
     AtomicOrdering, AtomicRmwOp, Attribute, BinOp, BlockId, CallData, CastOp, CmpXchgData,
-    ComdatSelection, ConstExpr, ConstId, ConstKind, Constant, FastMath, FcmpPred, FuncId, Function,
-    GepExpr, GepIndex, Global, GlobalId, GlobalKind, IcmpPred, InlineAsmData, InsertValueData,
-    InstId, InstKind, IntFlags, LandingPadClause, Linkage, Metadata, MetadataAttachment,
-    MetadataId, MetadataOperand, Module, Operand, OperandBundle, OperandKind, SyncScope, TailKind,
-    ThreadLocal, Type, TypeId, Visibility, decode_name_bytes,
+    CodeModel, ComdatSelection, ConstExpr, ConstId, ConstKind, Constant, FastMath, FcmpPred,
+    FuncId, Function, GLOBAL_SANITIZE_ALL, GepExpr, GepIndex, Global, GlobalId, GlobalKind,
+    IcmpPred, InlineAsmData, InsertValueData, InstId, InstKind, IntFlags, LandingPadClause,
+    Linkage, Metadata, MetadataAttachment, MetadataId, MetadataOperand, Module, Operand,
+    OperandBundle, OperandKind, SyncScope, TailKind, ThreadLocal, Type, TypeId, Visibility,
+    decode_name_bytes,
 };
 use llvm_rust_support::{Error, FastHashMap, Result, Symbol};
 
@@ -684,6 +685,18 @@ impl Reader {
         let externally_initialized = record.operands.get(11).copied().unwrap_or(0) != 0;
         let dso_local = record.operands.get(15).copied().unwrap_or(0) != 0;
         let comdat = self.comdat_ref(record.operands.get(13).copied().unwrap_or(0))?;
+        let partition = self.partition_at(
+            record.operands.get(16).copied().unwrap_or(0),
+            record.operands.get(17).copied().unwrap_or(0),
+        )?;
+        let sanitizer = record.operands.get(18).copied().unwrap_or(0);
+        if sanitizer & !u64::from(GLOBAL_SANITIZE_ALL) != 0 {
+            return Err(Error::bitcode(format!(
+                "unsupported global sanitizer mask {sanitizer}"
+            )));
+        }
+        let code_model = CodeModel::from_bitcode(record.operands.get(19).copied().unwrap_or(0))
+            .ok_or_else(|| Error::bitcode("unsupported global code model"))?;
         let symbol = self.module.intern(&name);
         let id = self.module.global_or_insert(symbol);
         self.module.define_global(
@@ -704,6 +717,12 @@ impl Reader {
                 addrspace,
                 align,
                 section,
+                partition,
+                code_model,
+                no_sanitize_address: sanitizer & 1 != 0,
+                no_sanitize_hwaddress: sanitizer & 2 != 0,
+                sanitize_memtag: sanitizer & 4 != 0,
+                sanitize_address_dyninit: sanitizer & 8 != 0,
                 comdat,
                 metadata: None,
             },
@@ -752,6 +771,18 @@ impl Reader {
             .copied()
             .unwrap_or(0)
             != 0;
+        let partition = self.partition_at(
+            record
+                .operands
+                .get(if ifunc { 8 } else { 11 })
+                .copied()
+                .unwrap_or(0),
+            record
+                .operands
+                .get(if ifunc { 9 } else { 12 })
+                .copied()
+                .unwrap_or(0),
+        )?;
         let symbol = self.module.intern(&name);
         let id = self.module.global_or_insert(symbol);
         self.module.define_global(
@@ -776,6 +807,12 @@ impl Reader {
                 addrspace,
                 align: None,
                 section: None,
+                partition,
+                code_model: CodeModel::None,
+                no_sanitize_address: false,
+                no_sanitize_hwaddress: false,
+                sanitize_memtag: false,
+                sanitize_address_dyninit: false,
                 comdat: None,
                 metadata: None,
             },
@@ -1884,6 +1921,14 @@ impl Reader {
             return None;
         }
         self.sections.get((index - 1) as usize).cloned()
+    }
+
+    fn partition_at(&self, offset: u64, size: u64) -> Result<Option<Rc<str>>> {
+        if offset == 0 && size == 0 {
+            return Ok(None);
+        }
+        let text = self.name_from(offset, size)?;
+        Ok((!text.is_empty()).then(|| Rc::from(text.as_str())))
     }
 
     fn gc_at(&self, index: u64) -> Option<String> {

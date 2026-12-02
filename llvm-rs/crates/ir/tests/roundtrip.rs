@@ -836,6 +836,107 @@ fn function_only_attributes_are_rejected_in_value_slots() {
 }
 
 #[test]
+fn extractelement_constants_fold_like_llvm() {
+    let source = r#"
+@a = global i32 extractelement (<4 x i32> <i32 10, i32 20, i32 30, i32 40>, i32 2)
+@b = global i32 extractelement (<4 x i32> zeroinitializer, i32 2)
+@c = global i32 extractelement (<4 x i32> undef, i32 2)
+@d = global i32 extractelement (<4 x i32> poison, i32 2)
+@e = global i32 extractelement (<4 x i32> <i32 1, i32 2, i32 3, i32 4>, i32 7)
+@f = global i32 extractelement (<4 x i32> <i32 1, i32 2, i32 3, i32 4>, i32 undef)
+"#;
+    let module = parse_module(source).expect("parse extractelement constants");
+    let printed = print_module(&module);
+    for expected in [
+        "@a = global i32 30",
+        "@b = global i32 0",
+        "@c = global i32 undef",
+        "@d = global i32 poison",
+        "@e = global i32 poison",
+        "@f = global i32 poison",
+    ] {
+        assert!(printed.contains(expected), "{printed}");
+    }
+}
+
+#[test]
+fn vector_constants_fold_like_llvm() {
+    let source = r#"
+@a = global <4 x i32> insertelement (<4 x i32> <i32 1, i32 2, i32 3, i32 4>, i32 7, i32 2)
+@b = global i32 extractelement (<4 x i32> insertelement (<4 x i32> <i32 1, i32 2, i32 3, i32 4>, i32 7, i32 2), i32 2)
+@c = global <4 x i32> shufflevector (<4 x i32> <i32 1, i32 2, i32 3, i32 4>, <4 x i32> <i32 5, i32 6, i32 7, i32 8>, <4 x i32> <i32 0, i32 5, i32 2, i32 7>)
+@d = global i32 extractelement (<4 x i32> shufflevector (<4 x i32> <i32 1, i32 2, i32 3, i32 4>, <4 x i32> <i32 5, i32 6, i32 7, i32 8>, <4 x i32> <i32 0, i32 5, i32 2, i32 7>), i32 1)
+@e = global <4 x i32> insertelement (<4 x i32> zeroinitializer, i32 7, i32 2)
+@f = global <4 x i32> insertelement (<4 x i32> undef, i32 7, i32 2)
+@g = global <4 x i32> insertelement (<4 x i32> poison, i32 7, i32 2)
+@h = global <4 x i32> insertelement (<4 x i32> <i32 1, i32 2, i32 3, i32 4>, i32 7, i32 7)
+@i = global <4 x i32> shufflevector (<4 x i32> undef, <4 x i32> <i32 5, i32 6, i32 7, i32 8>, <4 x i32> <i32 0, i32 5, i32 2, i32 7>)
+@j = global <4 x i32> shufflevector (<4 x i32> <i32 1, i32 2, i32 3, i32 4>, <4 x i32> <i32 5, i32 6, i32 7, i32 8>, <4 x i32> undef)
+"#;
+    let module = parse_module(source).expect("parse vector constants");
+    let printed = print_module(&module);
+    for expected in [
+        "@a = global <4 x i32> <i32 1, i32 2, i32 7, i32 4>",
+        "@b = global i32 7",
+        "@c = global <4 x i32> <i32 1, i32 6, i32 3, i32 8>",
+        "@d = global i32 6",
+        "@e = global <4 x i32> <i32 0, i32 0, i32 7, i32 0>",
+        "@f = global <4 x i32> <i32 undef, i32 undef, i32 7, i32 undef>",
+        "@g = global <4 x i32> <i32 poison, i32 poison, i32 7, i32 poison>",
+        "@h = global <4 x i32> poison",
+        "@i = global <4 x i32> <i32 undef, i32 6, i32 undef, i32 8>",
+        "@j = global <4 x i32> poison",
+    ] {
+        assert!(printed.contains(expected), "{printed}");
+    }
+}
+
+#[test]
+fn global_properties_roundtrip_in_canonical_order() {
+    let source = r#"
+@g = global i32 0, align 8, sanitize_memtag, code_model "large", no_sanitize_hwaddress, partition "p", section "s", no_sanitize_address, sanitize_address_dyninit
+"#;
+    let module = parse_module(source).expect("parse global properties");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains(
+            r#"@g = global i32 0, section "s", partition "p", code_model "large", no_sanitize_address, no_sanitize_hwaddress, sanitize_memtag, sanitize_address_dyninit, align 8"#
+        ),
+        "{printed}"
+    );
+    let reparsed = parse_module(&printed).expect("reparse global properties");
+    assert_eq!(print_module(&reparsed), printed);
+}
+
+#[test]
+fn alias_partition_roundtrips() {
+    let source = r#"
+@g = global i32 0
+@a = alias i32, ptr @g, partition "p"
+"#;
+    let module = parse_module(source).expect("parse alias partition");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains(r#"@a = alias i32, ptr @g, partition "p""#),
+        "{printed}"
+    );
+}
+
+#[test]
+fn global_property_errors_match_llvm() {
+    for source in [
+        "@g = global i32 0, code_model \"bogus\"",
+        "@g = global i32 0, no_sanitize_memory",
+        "@g = global i32 0, no_sanitize_thread",
+        "@a = alias i32, ptr @g, code_model \"large\"",
+        "@a = alias i32, ptr @g, sanitize_memtag",
+        "@f = ifunc i32 (), ptr @g, partition \"p\"",
+    ] {
+        assert!(parse_module(source).is_err(), "{source}");
+    }
+}
+
+#[test]
 fn allockind_roundtrips_with_canonical_order() {
     let source = r#"
 declare ptr @alloc(i64) allockind("zeroed,alloc")

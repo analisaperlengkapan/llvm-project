@@ -82,8 +82,13 @@ The M1 spike is implemented and differential-tested against LLVM 19.1.7.
   Empty and unquoted numeric symbol names are canonicalized to LLVM
   unnamed slots (`@0`, `@1`, ...); quoted numeric names such as `@"0"` stay
   named, and slots are renumbered in the printer's global-then-function
-  emission order. Nonzero global and pointer address spaces are rejected
-  explicitly instead of being dropped. Half and bfloat literals round
+  emission order. Global variables and aliases preserve `partition` strings;
+  variables also preserve `code_model` and the LLVM 19 global sanitizer flags
+  (`no_sanitize_address`, `no_sanitize_hwaddress`, `sanitize_memtag`, and
+  `sanitize_address_dyninit`). These properties print in LLVM's canonical
+  section, partition, code model, sanitizer, comdat, then align order. Nonzero
+  global and pointer address spaces are rejected explicitly instead of being
+  dropped. Half and bfloat literals round
   directly from binary64 without narrowing through `f32`; tiny half inputs
   return signed zero instead of shifting by more than 63 bits.
 - `bitcode`: LLVM bitstream writer and reader covering the module, type,
@@ -203,7 +208,13 @@ The M1 spike is implemented and differential-tested against LLVM 19.1.7.
   `inbounds` GEPs, pointer-to-integer and integer-to-pointer casts, nested
   expressions, and forward global references. The bitcode reader and writer
   use LLVM 19 `CE_GEP` and `CE_CAST` records and preserve the GEP `inbounds`
-  flag.
+  flag. `extractelement`, `insertelement`, and `shufflevector` constants fold
+  during parsing exactly as LLVM 19 folds them: literal lanes select or replace
+  elements, `zeroinitializer` produces the scalar zero for integer,
+  floating-point, and pointer elements, `undef` and `poison` propagate lane by
+  lane, and an out-of-range or undefined insertion/extraction index produces
+  poison. A `shufflevector` mask that selects outside the concatenated input
+  is rejected, matching LLVM's verifier.
 - `tools`: `llvm-as-rust`, `llvm-dis-rust`, and `llvm-rust-bench`.
 
 Half and bfloat conversion handles subnormals, infinities, quiet NaNs, and
@@ -215,9 +226,10 @@ triple, data layout, and symbol names must be valid UTF-8 in bitcode and are
 rejected otherwise instead of being lossily rewritten.
 
 This slice deliberately does not cover debug-info records, function-local
-metadata, `select`/`icmp`/`fcmp`/`extractelement` constant expressions, or
-`fp128`/`x86_fp80`/`ppc_fp128` constants (wide float records are rejected). MC, object, X86, and codegen are
-still out of scope.
+metadata, or `fp128`/`x86_fp80`/`ppc_fp128` constants (wide float records are
+rejected). LLVM 19 removed `select`, `icmp`, and `fcmp` constant expressions;
+the parser rejects them instead of silently accepting a legacy form. MC,
+object, X86, and codegen are still out of scope.
 
 ## Commands
 
@@ -591,6 +603,20 @@ call. At 402,671 bytes:
 
 Rust is 2.1x faster at assembly and 3.3x faster at disassembly with 3.5x lower
 peak RSS. `tests/bench.py --allockind` regenerates this corpus.
+
+The `--global-props` corpus emits 5000 globals with a unique partition, a
+section, `code_model "large"`, `no_sanitize_address`, `sanitize_memtag`, and
+`align 16`. At 651,670 bytes:
+
+| Tool | Median | Min-max | Peak RSS |
+| --- | ---: | ---: | ---: |
+| `llvm-as` (C++) | 29.0 ms | 28.5-31.7 ms | 53.8 MiB |
+| `llvm-as-rust` | 12.3 ms | 12.2-12.4 ms | 15.6 MiB |
+| `llvm-dis` (C++) on C++ bitcode | 28.4 ms | 28.1-29.7 ms | 53.1 MiB |
+| `llvm-dis-rust` on C++ bitcode | 7.6 ms | 7.5-7.7 ms | 15.6 MiB |
+
+Rust is 2.4x faster at assembly and 3.7x faster at disassembly with 3.4x lower
+peak RSS. `tests/bench.py --global-props` regenerates this corpus.
 
 A scaling check with the `release` profile confirms that the lead holds
 beyond the 1.31 MB corpus. On the same machine and LLVM 19.1.7 oracle,

@@ -1330,6 +1330,31 @@ entry:
 }
 
 #[test]
+fn global_properties_survive_bitcode() {
+    let source = r#"
+$g = comdat any
+@g = global i32 0, section "s", partition "p", code_model "large", no_sanitize_address, no_sanitize_hwaddress, sanitize_memtag, sanitize_address_dyninit, comdat, align 8
+@a = alias i32, ptr @g, partition "alias-part"
+"#;
+    let mut module = parse_module(source).expect("parse global properties");
+    verify_module(&module).expect("verify global properties");
+    let bytes = write_bitcode(&mut module).expect("write global property bitcode");
+    let read = read_bitcode(&bytes).expect("read global property bitcode");
+    verify_module(&read).expect("verify read global properties");
+    let printed = print_module(&read);
+    assert!(
+        printed.contains(
+            r#"@g = global i32 0, section "s", partition "p", code_model "large", no_sanitize_address, no_sanitize_hwaddress, sanitize_memtag, sanitize_address_dyninit, comdat, align 8"#
+        ),
+        "{printed}"
+    );
+    assert!(
+        printed.contains(r#"@a = alias i32, ptr @g, partition "alias-part""#),
+        "{printed}"
+    );
+}
+
+#[test]
 fn allocation_parameter_attributes_survive_bitcode() {
     let source = r#"
 declare ptr @alloc(i64 allocalign, ptr allocptr)

@@ -52,8 +52,110 @@ pub struct Global {
     pub addrspace: u32,
     pub align: Option<u64>,
     pub section: Option<Rc<str>>,
+    pub partition: Option<Rc<str>>,
+    pub code_model: CodeModel,
+    pub no_sanitize_address: bool,
+    pub no_sanitize_hwaddress: bool,
+    pub sanitize_memtag: bool,
+    pub sanitize_address_dyninit: bool,
     pub comdat: Option<Symbol>,
     pub metadata: Option<Box<Vec<MetadataAttachment>>>,
+}
+
+/// LLVM global-variable code model.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CodeModel {
+    #[default]
+    None,
+    Tiny,
+    Small,
+    Kernel,
+    Medium,
+    Large,
+}
+
+impl CodeModel {
+    pub const fn as_str(self) -> Option<&'static str> {
+        Some(match self {
+            Self::None => return None,
+            Self::Tiny => "tiny",
+            Self::Small => "small",
+            Self::Kernel => "kernel",
+            Self::Medium => "medium",
+            Self::Large => "large",
+        })
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        Some(match text {
+            "tiny" => Self::Tiny,
+            "small" => Self::Small,
+            "kernel" => Self::Kernel,
+            "medium" => Self::Medium,
+            "large" => Self::Large,
+            _ => return None,
+        })
+    }
+
+    pub const fn bitcode_code(self) -> u64 {
+        match self {
+            Self::None => 0,
+            Self::Tiny => 1,
+            Self::Small => 2,
+            Self::Kernel => 3,
+            Self::Medium => 4,
+            Self::Large => 5,
+        }
+    }
+
+    pub const fn from_bitcode(code: u64) -> Option<Self> {
+        Some(match code {
+            0 => Self::None,
+            1 => Self::Tiny,
+            2 => Self::Small,
+            3 => Self::Kernel,
+            4 => Self::Medium,
+            5 => Self::Large,
+            _ => return None,
+        })
+    }
+}
+
+/// Bit for `no_sanitize_address` in the bitcode global sanitizer mask.
+pub const GLOBAL_SANITIZE_NO_ADDRESS: u8 = 1;
+/// Bit for `no_sanitize_hwaddress`.
+pub const GLOBAL_SANITIZE_NO_HWADDRESS: u8 = 2;
+/// Bit for `sanitize_memtag`.
+pub const GLOBAL_SANITIZE_MEMTAG: u8 = 4;
+/// Bit for `sanitize_address_dyninit`.
+pub const GLOBAL_SANITIZE_ADDRESS_DYNINIT: u8 = 8;
+/// All global sanitizer bits understood by LLVM 19.
+pub const GLOBAL_SANITIZE_ALL: u8 = GLOBAL_SANITIZE_NO_ADDRESS
+    | GLOBAL_SANITIZE_NO_HWADDRESS
+    | GLOBAL_SANITIZE_MEMTAG
+    | GLOBAL_SANITIZE_ADDRESS_DYNINIT;
+
+impl Global {
+    /// Packs the global sanitizer flags into LLVM's bitcode mask.
+    pub const fn sanitizer_mask(&self) -> u8 {
+        (if self.no_sanitize_address {
+            GLOBAL_SANITIZE_NO_ADDRESS
+        } else {
+            0
+        }) | (if self.no_sanitize_hwaddress {
+            GLOBAL_SANITIZE_NO_HWADDRESS
+        } else {
+            0
+        }) | (if self.sanitize_memtag {
+            GLOBAL_SANITIZE_MEMTAG
+        } else {
+            0
+        }) | (if self.sanitize_address_dyninit {
+            GLOBAL_SANITIZE_ADDRESS_DYNINIT
+        } else {
+            0
+        })
+    }
 }
 
 impl Global {
@@ -1290,6 +1392,12 @@ impl Module {
             addrspace: 0,
             align: None,
             section: None,
+            partition: None,
+            code_model: CodeModel::None,
+            no_sanitize_address: false,
+            no_sanitize_hwaddress: false,
+            sanitize_memtag: false,
+            sanitize_address_dyninit: false,
             comdat: None,
             metadata: None,
         });
@@ -2091,6 +2199,12 @@ mod tests {
             addrspace: 0,
             align: None,
             section: None,
+            partition: None,
+            code_model: CodeModel::None,
+            no_sanitize_address: false,
+            no_sanitize_hwaddress: false,
+            sanitize_memtag: false,
+            sanitize_address_dyninit: false,
             comdat: None,
             metadata: None,
         };
@@ -2118,6 +2232,12 @@ mod tests {
             addrspace: 0,
             align: None,
             section: None,
+            partition: None,
+            code_model: CodeModel::None,
+            no_sanitize_address: false,
+            no_sanitize_hwaddress: false,
+            sanitize_memtag: false,
+            sanitize_address_dyninit: false,
             comdat: None,
             metadata: None,
         };

@@ -34,8 +34,10 @@ pub use inst::{
 };
 pub use linkage::{Linkage, Visibility};
 pub use module::{
-    Comdat, ComdatSelection, Global, GlobalId, GlobalKind, Metadata, MetadataId, MetadataOperand,
-    Module, ThreadLocal, canonicalize_data_layout,
+    CodeModel, Comdat, ComdatSelection, GLOBAL_SANITIZE_ADDRESS_DYNINIT, GLOBAL_SANITIZE_ALL,
+    GLOBAL_SANITIZE_MEMTAG, GLOBAL_SANITIZE_NO_ADDRESS, GLOBAL_SANITIZE_NO_HWADDRESS, Global,
+    GlobalId, GlobalKind, Metadata, MetadataId, MetadataOperand, Module, ThreadLocal,
+    canonicalize_data_layout,
 };
 pub use names::{decode_name_bytes, encode_name_bytes};
 pub use parser::{

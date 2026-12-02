@@ -506,6 +506,21 @@ impl<'a> Writer<'a> {
                 intern_section(&mut sections, &mut section_ids, Rc::clone(section));
             }
         }
+        for &id in &global_ids {
+            if let Some(partition) = &module.globals[id].partition {
+                intern_shared(&mut strtab, &mut str_offsets, Rc::clone(partition));
+            }
+        }
+        for &id in &alias_ids {
+            if let Some(partition) = &module.globals[id].partition {
+                intern_shared(&mut strtab, &mut str_offsets, Rc::clone(partition));
+            }
+        }
+        for &id in &ifunc_ids {
+            if let Some(partition) = &module.globals[id].partition {
+                intern_shared(&mut strtab, &mut str_offsets, Rc::clone(partition));
+            }
+        }
         let mut sync_scope_names = vec!["singlethread".to_string(), String::new()];
         let mut operand_bundle_tags = Vec::new();
         let mut operand_bundle_ids = FastHashMap::default();
@@ -1150,6 +1165,10 @@ impl<'a> Writer<'a> {
                 externally_initialized,
                 comdat,
                 dso_local,
+                partition_offset,
+                partition_len,
+                sanitizer_mask,
+                code_model,
             ) = {
                 let global = &self.module.globals[global_id];
                 let (name_offset, name_len) = self.interned_name(global.name, unnamed)?;
@@ -1161,6 +1180,16 @@ impl<'a> Writer<'a> {
                         .ok_or_else(|| Error::bitcode("global section was not interned"))?
                         as u64,
                     None => 0,
+                };
+                let (partition_offset, partition_len) = match global.partition.as_deref() {
+                    Some(partition) => {
+                        let offset =
+                            self.str_offsets.get(partition).copied().ok_or_else(|| {
+                                Error::bitcode("global partition was not interned")
+                            })?;
+                        (u64::from(offset), partition.len() as u64)
+                    }
+                    None => (0, 0),
                 };
                 (
                     name_offset,
@@ -1178,6 +1207,10 @@ impl<'a> Writer<'a> {
                     global.externally_initialized,
                     global.comdat,
                     global.dso_local,
+                    partition_offset,
+                    partition_len,
+                    global.sanitizer_mask(),
+                    global.code_model.bitcode_code(),
                 )
             };
             let type_id = self.type_index(ty)? as u64;
@@ -1202,10 +1235,10 @@ impl<'a> Writer<'a> {
                 self.comdat_bitcode_id(comdat),
                 0,
                 dso_local as u64,
-                0,
-                0,
-                0,
-                0,
+                partition_offset,
+                partition_len,
+                u64::from(sanitizer_mask),
+                code_model,
             ];
             self.stream.emit_record(MODULE_GLOBALVAR, &operands);
         }
@@ -1242,6 +1275,17 @@ impl<'a> Writer<'a> {
             llvm_rust_ir::Type::Pointer(addrspace) => *addrspace,
             _ => alias.addrspace,
         };
+        let (partition_offset, partition_len) = match alias.partition.as_deref() {
+            Some(partition) => {
+                let offset = self
+                    .str_offsets
+                    .get(partition)
+                    .copied()
+                    .ok_or_else(|| Error::bitcode("alias partition was not interned"))?;
+                (u64::from(offset), partition.len() as u64)
+            }
+            None => (0, 0),
+        };
         let ifunc = alias.kind == GlobalKind::IFunc;
         let mut operands = vec![
             name_offset,
@@ -1254,15 +1298,15 @@ impl<'a> Writer<'a> {
         ];
         if ifunc {
             operands.push(alias.dso_local as u64);
-            operands.extend([0, 0]);
+            operands.extend([partition_offset, partition_len]);
         } else {
             operands.extend([
                 0,
                 alias.tls_model.bitcode_code(),
                 unnamed_addr_code(alias.unnamed_addr, alias.local_unnamed_addr),
                 alias.dso_local as u64,
-                0,
-                0,
+                partition_offset,
+                partition_len,
             ]);
         }
         let code = if ifunc { MODULE_IFUNC } else { MODULE_ALIAS };

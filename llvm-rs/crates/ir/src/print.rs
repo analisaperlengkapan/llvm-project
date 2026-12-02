@@ -802,6 +802,10 @@ fn print_global(
             }
             write_constant_cached(module, init, out, block_slot_cache);
         }
+        if let Some(partition) = &global.partition {
+            out.push_str(", partition ");
+            write_quoted_bytes(out, partition.as_bytes());
+        }
         out.push('\n');
         return;
     }
@@ -826,6 +830,26 @@ fn print_global(
     if let Some(section) = &global.section {
         out.push_str(", section ");
         write_quoted_bytes(out, section.as_bytes());
+    }
+    if let Some(partition) = &global.partition {
+        out.push_str(", partition ");
+        write_quoted_bytes(out, partition.as_bytes());
+    }
+    if let Some(model) = global.code_model.as_str() {
+        out.push_str(", code_model ");
+        write_quoted_bytes(out, model.as_bytes());
+    }
+    if global.no_sanitize_address {
+        out.push_str(", no_sanitize_address");
+    }
+    if global.no_sanitize_hwaddress {
+        out.push_str(", no_sanitize_hwaddress");
+    }
+    if global.sanitize_memtag {
+        out.push_str(", sanitize_memtag");
+    }
+    if global.sanitize_address_dyninit {
+        out.push_str(", sanitize_address_dyninit");
     }
     if let Some(comdat) = global.comdat {
         out.push_str(", comdat");

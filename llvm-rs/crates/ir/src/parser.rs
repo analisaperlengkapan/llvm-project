@@ -21,7 +21,8 @@ use crate::inst::{
 };
 use crate::linkage::{Linkage, Visibility};
 use crate::module::{
-    ComdatSelection, Global, GlobalKind, Metadata, MetadataId, MetadataOperand, Module, ThreadLocal,
+    CodeModel, ComdatSelection, Global, GlobalKind, Metadata, MetadataId, MetadataOperand, Module,
+    ThreadLocal,
 };
 use crate::names::{decode_name_bytes, quote_bytes, unescape_lexed_name};
 use crate::ty::{FloatKind, INVALID_TYPE, Type, TypeId};
@@ -2131,6 +2132,12 @@ impl<'a> Parser<'a> {
         };
         let mut align = None;
         let mut section = None;
+        let mut partition = None;
+        let mut code_model = CodeModel::None;
+        let mut no_sanitize_address = false;
+        let mut no_sanitize_hwaddress = false;
+        let mut sanitize_memtag = false;
+        let mut sanitize_address_dyninit = false;
         let mut metadata = Vec::new();
         loop {
             if self.at_eol() || self.at_eof() {
@@ -2160,6 +2167,59 @@ impl<'a> Parser<'a> {
                         self.advance();
                         section = Some(self.expect_rc_string()?);
                     }
+                    "partition" => {
+                        if kind == GlobalKind::IFunc {
+                            return Err(self.error("ifunc may not have a partition"));
+                        }
+                        self.advance();
+                        partition = Some(self.expect_rc_string()?);
+                    }
+                    "code_model" => {
+                        if kind.is_alias() {
+                            return Err(self.error("alias and ifunc may not have a code model"));
+                        }
+                        self.advance();
+                        let model = self.expect_string()?;
+                        code_model = CodeModel::parse(&model).ok_or_else(|| {
+                            self.error(format!("unsupported global code model `{model}`"))
+                        })?;
+                    }
+                    "no_sanitize_address" => {
+                        if kind.is_alias() {
+                            return Err(
+                                self.error("alias and ifunc may not have sanitizer metadata")
+                            );
+                        }
+                        no_sanitize_address = true;
+                        self.advance();
+                    }
+                    "no_sanitize_hwaddress" => {
+                        if kind.is_alias() {
+                            return Err(
+                                self.error("alias and ifunc may not have sanitizer metadata")
+                            );
+                        }
+                        no_sanitize_hwaddress = true;
+                        self.advance();
+                    }
+                    "sanitize_memtag" => {
+                        if kind.is_alias() {
+                            return Err(
+                                self.error("alias and ifunc may not have sanitizer metadata")
+                            );
+                        }
+                        sanitize_memtag = true;
+                        self.advance();
+                    }
+                    "sanitize_address_dyninit" => {
+                        if kind.is_alias() {
+                            return Err(
+                                self.error("alias and ifunc may not have sanitizer metadata")
+                            );
+                        }
+                        sanitize_address_dyninit = true;
+                        self.advance();
+                    }
                     "comdat" => {
                         if kind.is_alias() {
                             return Err(self.error("alias and ifunc may not be in a comdat"));
@@ -2171,18 +2231,6 @@ impl<'a> Parser<'a> {
                             comdat = Some(self.module.intern(&name));
                         } else {
                             comdat = Some(symbol);
-                        }
-                    }
-                    "code_model"
-                    | "no_sanitize_address"
-                    | "no_sanitize_hwaddress"
-                    | "sanitize_address_dyninit"
-                    | "sanitize_memtag"
-                    | "no_sanitize_memory"
-                    | "no_sanitize_thread" => {
-                        self.advance();
-                        if matches!(self.peek_kind(), TokenKind::Str(_)) {
-                            self.advance();
                         }
                     }
                     other => {
@@ -2227,6 +2275,12 @@ impl<'a> Parser<'a> {
             addrspace,
             align,
             section,
+            partition,
+            code_model,
+            no_sanitize_address,
+            no_sanitize_hwaddress,
+            sanitize_memtag,
+            sanitize_address_dyninit,
             comdat,
             metadata: (!metadata.is_empty()).then(|| Box::new(metadata)),
         };
@@ -3333,6 +3387,15 @@ impl<'a> Parser<'a> {
                 if &*text == "getelementptr" {
                     return self.parse_const_gep(ty, span);
                 }
+                if &*text == "extractelement" {
+                    return self.parse_const_extractelement(ty, span);
+                }
+                if &*text == "insertelement" {
+                    return self.parse_const_insertelement(ty, span);
+                }
+                if &*text == "shufflevector" {
+                    return self.parse_const_shufflevector(ty, span);
+                }
                 if &*text == "blockaddress" {
                     return self.parse_const_blockaddress(ty, span);
                 }
@@ -3500,6 +3563,249 @@ impl<'a> Parser<'a> {
                 format!("expected a constant, found {other:?}"),
                 span,
             )),
+        }
+    }
+
+    fn parse_const_insertelement(&mut self, result_ty: TypeId, span: Span) -> Result<ConstId> {
+        self.expect_punct('(')?;
+        let vector_ty = self.parse_type()?;
+        let vector = self.parse_constant(vector_ty)?;
+        self.expect_punct(',')?;
+        let value_ty = self.parse_type()?;
+        let value = self.parse_constant(value_ty)?;
+        self.expect_punct(',')?;
+        let index_ty = self.parse_type()?;
+        let index = self.parse_constant(index_ty)?;
+        self.expect_punct(')')?;
+        let (len, elem, scalable) = match self.module.types.get(vector_ty) {
+            Type::Vector {
+                len,
+                elem,
+                scalable,
+            } => (*len, *elem, *scalable),
+            _ => {
+                return Err(Error::parse_at(
+                    "insertelement requires a vector operand",
+                    span,
+                ));
+            }
+        };
+        if scalable {
+            return Err(Error::parse_at(
+                "scalable insertelement constants are not folded",
+                span,
+            ));
+        }
+        if value_ty != elem {
+            return Err(Error::parse_at(
+                "insertelement value type does not match the vector element",
+                span,
+            ));
+        }
+        if !matches!(self.module.types.get(index_ty), Type::Int(_)) {
+            return Err(Error::parse_at(
+                "insertelement index is not an integer",
+                span,
+            ));
+        }
+        if self.module.types.is_valid(result_ty) && result_ty != vector_ty {
+            return Err(Error::parse_at(
+                "insertelement result type does not match the vector",
+                span,
+            ));
+        }
+        let mut lanes = self.const_vector_lanes(vector, len, elem, span)?;
+        match self.module.constant(index).kind.clone() {
+            ConstKind::Int(index) if index < u128::from(len) => {
+                lanes[index as usize] = value;
+            }
+            ConstKind::Int(_) | ConstKind::Undef | ConstKind::Poison => {
+                return Ok(self.module.const_poison(vector_ty));
+            }
+            _ => {
+                return Err(Error::parse_at(
+                    "insertelement index is not a constant integer",
+                    span,
+                ));
+            }
+        }
+        Ok(self.const_aggregate(vector_ty, lanes))
+    }
+
+    fn parse_const_shufflevector(&mut self, result_ty: TypeId, span: Span) -> Result<ConstId> {
+        self.expect_punct('(')?;
+        let lhs_ty = self.parse_type()?;
+        let lhs = self.parse_constant(lhs_ty)?;
+        self.expect_punct(',')?;
+        let rhs_ty = self.parse_type()?;
+        let rhs = self.parse_constant(rhs_ty)?;
+        self.expect_punct(',')?;
+        let mask_ty = self.parse_type()?;
+        let mask = self.parse_constant(mask_ty)?;
+        self.expect_punct(')')?;
+        if lhs_ty != rhs_ty {
+            return Err(Error::parse_at(
+                "shufflevector operands must have the same type",
+                span,
+            ));
+        }
+        let (len, elem, scalable) = match self.module.types.get(lhs_ty) {
+            Type::Vector {
+                len,
+                elem,
+                scalable,
+            } => (*len, *elem, *scalable),
+            _ => {
+                return Err(Error::parse_at(
+                    "shufflevector requires vector operands",
+                    span,
+                ));
+            }
+        };
+        let (mask_len, mask_elem, mask_scalable) = match self.module.types.get(mask_ty) {
+            Type::Vector {
+                len,
+                elem,
+                scalable,
+            } => (*len, *elem, *scalable),
+            _ => {
+                return Err(Error::parse_at("shufflevector mask is not a vector", span));
+            }
+        };
+        if scalable || mask_scalable {
+            return Err(Error::parse_at(
+                "scalable shufflevector constants are not folded",
+                span,
+            ));
+        }
+        if !matches!(self.module.types.get(mask_elem), Type::Int(32)) {
+            return Err(Error::parse_at(
+                "shufflevector mask element type must be i32",
+                span,
+            ));
+        }
+        let result_ty_actual = self.module.types.vector(elem, mask_len, false);
+        if self.module.types.is_valid(result_ty) && result_ty != result_ty_actual {
+            return Err(Error::parse_at(
+                "shufflevector result type does not match the mask length",
+                span,
+            ));
+        }
+        let lhs_lanes = self.const_vector_lanes(lhs, len, elem, span)?;
+        let rhs_lanes = self.const_vector_lanes(rhs, len, elem, span)?;
+        let mask_lanes = self.const_vector_lanes(mask, mask_len, mask_elem, span)?;
+        let mut lanes = Vec::with_capacity(mask_len as usize);
+        for mask_lane in mask_lanes {
+            let lane = match self.module.constant(mask_lane).kind {
+                ConstKind::Int(index) => {
+                    let index = usize::try_from(index).unwrap_or(usize::MAX);
+                    if index >= 2 * len as usize {
+                        return Err(Error::parse_at(
+                            "shufflevector mask index is out of range",
+                            span,
+                        ));
+                    }
+                    if index < len as usize {
+                        lhs_lanes[index]
+                    } else {
+                        rhs_lanes[index - len as usize]
+                    }
+                }
+                ConstKind::Undef | ConstKind::Poison => {
+                    return Ok(self.module.const_poison(result_ty_actual));
+                }
+                _ => {
+                    return Err(Error::parse_at(
+                        "shufflevector mask is not a constant integer vector",
+                        span,
+                    ));
+                }
+            };
+            lanes.push(lane);
+        }
+        Ok(self.const_aggregate(result_ty_actual, lanes))
+    }
+
+    fn const_vector_lanes(
+        &mut self,
+        vector: ConstId,
+        len: u32,
+        elem: TypeId,
+        span: Span,
+    ) -> Result<Vec<ConstId>> {
+        match self.module.constant(vector).kind.clone() {
+            ConstKind::Aggregate(elems) if elems.len() == len as usize => Ok(elems),
+            ConstKind::ZeroInitializer => Ok(vec![self.const_scalar_zero(elem); len as usize]),
+            ConstKind::Undef => Ok(vec![self.module.const_undef(elem); len as usize]),
+            ConstKind::Poison => Ok(vec![self.module.const_poison(elem); len as usize]),
+            _ => Err(Error::parse_at(
+                "unsupported vector constant in a constant expression",
+                span,
+            )),
+        }
+    }
+
+    fn parse_const_extractelement(&mut self, result_ty: TypeId, span: Span) -> Result<ConstId> {
+        self.expect_punct('(')?;
+        let vector_ty = self.parse_type()?;
+        let vector = self.parse_constant(vector_ty)?;
+        self.expect_punct(',')?;
+        let index_ty = self.parse_type()?;
+        let index = self.parse_constant(index_ty)?;
+        self.expect_punct(')')?;
+        let (len, elem) = match self.module.types.get(vector_ty) {
+            Type::Vector { len, elem, .. } => (*len, *elem),
+            _ => {
+                return Err(Error::parse_at(
+                    "extractelement requires a vector operand",
+                    span,
+                ));
+            }
+        };
+        if self.module.types.is_valid(result_ty) && result_ty != elem {
+            return Err(Error::parse_at(
+                "extractelement result type does not match the vector element",
+                span,
+            ));
+        }
+        let folded = match self.module.constant(vector).kind.clone() {
+            ConstKind::Aggregate(elems) => match self.module.constant(index).kind.clone() {
+                ConstKind::Int(index) if index < u128::from(len) => elems
+                    .get(index as usize)
+                    .copied()
+                    .unwrap_or_else(|| self.module.const_poison(elem)),
+                ConstKind::Int(_) | ConstKind::Undef | ConstKind::Poison => {
+                    self.module.const_poison(elem)
+                }
+                _ => {
+                    return Err(Error::parse_at(
+                        "extractelement index is not a constant integer",
+                        span,
+                    ));
+                }
+            },
+            ConstKind::ZeroInitializer => self.const_scalar_zero(elem),
+            ConstKind::Undef => self.module.const_undef(elem),
+            ConstKind::Poison => self.module.const_poison(elem),
+            _ => {
+                return Err(Error::parse_at(
+                    "unsupported extractelement constant vector",
+                    span,
+                ));
+            }
+        };
+        Ok(folded)
+    }
+
+    fn const_scalar_zero(&mut self, ty: TypeId) -> ConstId {
+        match self.module.types.get(ty) {
+            Type::Int(_) => self.module.const_int(ty, 0),
+            Type::Float(FloatKind::Fp128 | FloatKind::PpcFp128) => {
+                self.module.const_float128(ty, 0)
+            }
+            Type::Float(_) => self.module.const_float_bits(ty, 0),
+            Type::Pointer(_) => self.module.const_null(ty),
+            _ => self.module.const_zero(ty),
         }
     }
 

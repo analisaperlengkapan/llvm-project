@@ -88,6 +88,11 @@ def main():
         help="generate declarations and calls with allockind attributes",
     )
     mode.add_argument(
+        "--global-props",
+        action="store_true",
+        help="generate globals with partition, code model, and sanitizer properties",
+    )
+    mode.add_argument(
         "--metadata",
         action="store_true",
         help="generate a module-level metadata-heavy corpus instead of functions",
@@ -197,6 +202,7 @@ def main():
             or args.scalars
             or args.intattrs
             or args.allockind
+            or args.global_props
             or args.metadata_call
         ):
             with open(source, "w", encoding="utf-8") as out:
@@ -291,6 +297,15 @@ def main():
                         'allockind("realloc,aligned") allocsize(0)\n'
                     )
                     out.write("  ret ptr %p\n}\n\n")
+
+        if args.global_props:
+            with open(source, "w", encoding="utf-8") as out:
+                for index in range(args.functions):
+                    out.write(
+                        f"@g{index} = global i32 {index}, section \"data\", "
+                        f'partition "part{index}", code_model "large", '
+                        "no_sanitize_address, sanitize_memtag, align 16\n"
+                    )
 
         if args.metadata_call:
             with open(source, "w", encoding="utf-8") as out:
@@ -420,6 +435,8 @@ def main():
             if args.intattrs
             else "allockind"
             if args.allockind
+            else "global-props"
+            if args.global_props
             else "metadata"
             if args.metadata
             else "metadata-call"
@@ -443,6 +460,8 @@ def main():
             if args.metadata_call
             else "allockind functions"
             if args.allockind
+            else "global-property globals"
+            if args.global_props
             else "attachment functions"
             if args.attachments
             else "object-attachment functions"
