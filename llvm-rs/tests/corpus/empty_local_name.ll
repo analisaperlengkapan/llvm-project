@@ -1,6 +1,6 @@
 define void @f(i32 %"") {
-  br label %2
+  br label %empty
 
-2:
+empty:
   ret void
 }

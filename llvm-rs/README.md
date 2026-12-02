@@ -273,8 +273,27 @@ builds LLVM):
 # custom LLVM 19 install without a default /usr/lib/llvm-19:
 LLVM_BIN=/path/to/llvm-19/bin ./tests/differential.sh
 
+# Full corpus against LLVM 23 (long-term oracle), with LLVM 19 kept for
+# legacy fixtures:
+LLVM_BIN=/usr/lib/llvm-23/bin \
+LLVM19_BIN=/usr/lib/llvm-19/bin \
+LLVM_V2_BIN=/usr/lib/llvm-23/bin \
+./tests/differential.sh
+
 # Version-2 AArch64 memory comparison (LLVM 23 or newer)
 LLVM_V2_BIN=/usr/lib/llvm-23/bin ./tests/differential.sh
+```
+
+Install a prebuilt LLVM 23 oracle from `apt.llvm.org`; do not build LLVM for
+this harness. On Debian/Ubuntu:
+
+```sh
+curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key |
+  sudo gpg --dearmor -o /etc/apt/keyrings/llvm.gpg
+echo 'deb [signed-by=/etc/apt/keyrings/llvm.gpg] https://apt.llvm.org/trixie/ llvm-toolchain-trixie-23 main' |
+  sudo tee /etc/apt/sources.list.d/llvm-23.list
+sudo apt-get update
+sudo apt-get install -y --no-install-recommends llvm-23
 ```
 
 When `LLVM_V2_BIN` is set explicitly, the directory must contain `llvm-as`,
@@ -284,9 +303,11 @@ an incomplete LLVM 24 install does not mask a usable LLVM 23.
 
 The base corpus runs against `LLVM_BIN` in the default target-aware mode.
 Its textual comparison ignores `target_mem` spelling because Rust still
-emits the LLVM 19 three-location encoding. The AArch64 fixture is checked
-separately against `LLVM19_BIN` with `--llvm19`, which omits target clauses
-and accepts legacy AArch64 memory text. Relative oracle paths are resolved
+emits the LLVM 19 three-location encoding. Fixtures that use syntax only one
+oracle accepts live under `tests/corpus/llvm19/` or `tests/corpus/v2/`, so
+both oracle runs are clean. The AArch64 fixture is checked separately against
+`LLVM19_BIN` with `--llvm19`, which omits target clauses and accepts legacy
+AArch64 memory text. Relative oracle paths are resolved
 from this `llvm-rust/` directory. If `LLVM19_BIN` is unset, the harness uses
 `LLVM_BIN` when it reports LLVM 19, then scans standard locations for a
 complete install where both `llvm-as` and `llvm-dis` report LLVM 19;
@@ -314,14 +335,13 @@ object-level attachments.
 
 ## M1 results
 
-Differential harness: all 81 generic corpus inputs in `tests/corpus/` (79 text
-modules plus two checked-in bitcode fixtures) match the selected C++ oracle in
-both directions after normalizing `source_filename`, `ModuleID`, and
-target-memory spelling. The latest run against LLVM 19.1.7 (83 PASS, 0 FAIL,
-v2 SKIP) covers the metadata writer and reader paths in `metadata`,
-`metadata_call`, `metadata_edge`, `metadata_attachments`,
+Differential harness: all corpus inputs in `tests/corpus/` match the selected
+C++ oracle in both directions after normalizing `source_filename`, `ModuleID`,
+and target-memory spelling. Both the LLVM 23.1.8 and LLVM 19.1.7 runs report
+138 PASS, 0 FAIL, and 0 SKIP. The metadata writer and reader paths in
+`metadata`, `metadata_call`, `metadata_edge`, `metadata_attachments`,
 `metadata_attachments_more`, `object_metadata_attachments`, and
-`duplicate_attrs`. The
+`duplicate_attrs` are covered. The
 `tests/corpus/aarch64_memory.ll` fixture is checked separately against
 LLVM 19 with `--llvm19`, covering legacy AArch64 memory with differing
 default and inaccessible access. A separate
@@ -393,6 +413,14 @@ select, shufflevector, one atomic load, one atomic store, one `va_arg`, one
 | `llvm-as-rust` | 25.0 ms | 24.5-33.0 ms | 15.4 MiB |
 | `llvm-dis` (C++) on C++ bitcode | 61.0 ms | 59.7-64.4 ms | 59.4 MiB |
 | `llvm-dis-rust` on C++ bitcode | 16.9 ms | 16.7-18.3 ms | 15.4 MiB |
+
+A separate run of the same corpus against the LLVM 23.1.8 oracle, with the
+same pinning and 11 runs after 3 warmups:
+
+| Tool | LLVM 23 | Rust | Speedup | C++ RSS | Rust RSS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `llvm-as` | 73.5 [70.9-82.6] ms | 25.1 [23.8-33.9] ms | 2.9x | 64.3 MiB | 16.3 MiB |
+| `llvm-dis` | 52.5 [49.9-66.2] ms | 16.6 [16.4-17.2] ms | 3.2x | 60.9 MiB | 16.3 MiB |
 
 Both disassemblers read the same C++-produced bitcode, so the comparison
 isolates decoder work from writer record layout. On this parser/printer/bitcode
@@ -615,7 +643,7 @@ printer cover `DILabel`, `DIAssignID`, and `DIArgList` as well. `DIArgList`
 values are function-local metadata, are printed inline, and use LLVM's
 zero-based `ARG_LIST` operand encoding. The C++ and Rust tools produce
 equivalent instruction and metadata text (modulo `source_filename` and
-renumbered metadata IDs) on `tests/corpus/debug_records.ll`,
+renumbered metadata IDs) on `tests/corpus/v2/debug_records.ll`,
 `tests/corpus/debug_records.bc`, `tests/corpus/debug_arglist.ll`, and
 `tests/corpus/debug_arglist.bc` in both directions. On a 164,029-byte corpus
 with 200 functions and all four record kinds:
@@ -1024,9 +1052,10 @@ Group ids and bodies come from untrusted textual IR or bitcode, so those maps
 use the standard library's randomized hasher. The hot compiler-internal maps
 keep the fixed-seed `FastHash` types; the untrusted attribute maps must not let
 an input pick colliding keys. Repeated `attributes #N` definitions keep the
-first position. Target-aware parsing merges them by attribute key, retaining
-earlier keys and replacing values for keys that recur; the `--llvm19` path
-keeps the last body, matching LLVM 19.
+first position and the last body, matching LLVM 19 and LLVM 23. Attributes
+inside one body are canonicalized: legacy memory flags become `memory(...)`,
+absent `vscale_range(0)` entries are dropped, and duplicate keys keep the last
+value.
 
 Measurements use the release tools, `taskset -c 0`, eleven timed runs after
 three warmups, and the installed LLVM 19.1.7 `llvm-as`/`llvm-dis`. Inline
@@ -1068,9 +1097,10 @@ against 62.1/138.7 MiB for C++. `tests/bench.py --attr-groups` and
 `tests/bench.py --attr-refs` generate the two shapes, and
 `tests/corpus/unique_attr_groups.ll` covers inline groups in the differential
 suite, `tests/corpus/llvm19/duplicate_attr_groups.ll` covers LLVM 19 last-body
-semantics, and `tests/corpus/v2/duplicate_attr_groups_merge.ll` covers
-target-aware key merging. That suite now reports 80 pass, 0 fail;
-`cargo test --workspace` reports 350 passing tests.
+semantics, and `tests/corpus/v2/duplicate_attr_groups_last_wins.ll` covers
+LLVM 23 last-body semantics. The differential suite reports 138 PASS against
+both LLVM 23 and LLVM 19, with 0 failures;
+`cargo test --workspace` reports 448 passing tests.
 
 ### Numbered local slots
 

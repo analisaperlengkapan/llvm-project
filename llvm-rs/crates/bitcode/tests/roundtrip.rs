@@ -2232,7 +2232,7 @@ fn distinct_debug_location_keeps_separate_identity() {
 #[test]
 fn debug_records_survive_text_and_bitcode_roundtrip() {
     let path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_records.ll");
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/v2/debug_records.ll");
     let source = fs::read_to_string(path).expect("read debug record fixture");
     let mut module = parse_module(&source).expect("parse debug record fixture");
     verify_module(&module).expect("verify debug record fixture");
@@ -2444,7 +2444,7 @@ fn reads_cpp_global_variable_debug_info() {
 #[test]
 fn derived_type_roundtrip() {
     let path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_derived_type.ll");
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/debug_derived_type.ll");
     let source = fs::read_to_string(path).expect("read derived type fixture");
     let mut module = parse_module(&source).expect("parse derived type fixture");
     verify_module(&module).expect("verify derived type fixture");
@@ -2482,7 +2482,7 @@ fn derived_type_roundtrip() {
 #[test]
 fn reads_cpp_derived_type() {
     let path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_derived_type.bc");
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/debug_derived_type.bc");
     let bytes = fs::read(path).expect("read C++ derived type fixture");
     let module = read_bitcode(&bytes).expect("read C++ derived type fixture");
     verify_module(&module).expect("verify C++ derived type fixture");

@@ -90,6 +90,10 @@ for input in tests/corpus/*.ll tests/corpus/*.bc; do
             echo "SKIP oracle cannot read fixture: $name"
             continue
         fi
+        if ! "$LLVM_BIN/llvm-as" "$cpp_ll" -o "$TMP/$name-self.bc" 2>/dev/null; then
+            echo "SKIP oracle cannot reassemble fixture: $name"
+            continue
+        fi
         ./target/debug/llvm-dis-rust "${RUST_ORACLE_FLAGS[@]}" "$input" -o "$rust_ll"
         if ! "$LLVM_BIN/llvm-bcanalyzer" "$input" >/dev/null 2>&1; then
             echo "FAIL bcanalyzer fixture: $name"

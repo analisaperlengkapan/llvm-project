@@ -1284,7 +1284,7 @@ attributes #1 = { allocsize(1) }
 }
 
 #[test]
-fn duplicate_attribute_groups_merge_by_key() {
+fn duplicate_attribute_groups_keep_last_definition() {
     let source = r#"
 define void @f() #0 {
 entry:
@@ -1295,13 +1295,13 @@ attributes #0 = { null_pointer_is_valid }
 attributes #0 = { nounwind "custom"="one" }
 attributes #0 = { nounwind "custom"="two" cold }
 "#;
-    let module = parse_module(source).expect("parse merged groups");
+    let module = parse_module(source).expect("parse duplicate groups");
     assert_eq!(
         module.attr_group_text(0),
-        Some(r#"null_pointer_is_valid nounwind "custom"="two" cold"#)
+        Some(r#"nounwind "custom"="two" cold"#)
     );
     let printed = print_module(&module);
-    assert!(printed.contains("null_pointer_is_valid"), "{printed}");
+    assert!(!printed.contains("null_pointer_is_valid"), "{printed}");
     assert!(printed.contains("nounwind"), "{printed}");
     assert!(printed.contains(r#""custom"="two""#), "{printed}");
     assert!(printed.contains("cold"), "{printed}");
@@ -1327,10 +1327,10 @@ entry:
 attributes #0 = { "custom"="keep align 16 here" }
 attributes #0 = { align=16 }
 "#;
-    let module = parse_module(quoted).expect("parse quoted merged group");
+    let module = parse_module(quoted).expect("parse quoted duplicate group");
     let printed = print_module(&module);
     assert!(
-        printed.contains(r#""custom"="keep align 16 here""#),
+        !printed.contains(r#""custom"="keep align 16 here""#),
         "{printed}"
     );
     let id = module.ordered_functions()[0];
@@ -1350,7 +1350,7 @@ attributes #0 = { memory(read) }
 }
 
 #[test]
-fn repeated_group_legacy_memory_is_intersected_before_replacement() {
+fn repeated_group_legacy_memory_is_replaced_by_later_group() {
     let source = r#"
 declare void @f() #0
 
@@ -1408,7 +1408,7 @@ attributes #0 = { readonly memory(raed) }
 }
 
 #[test]
-fn repeated_group_ignores_absent_vscale_range() {
+fn repeated_group_keeps_absent_vscale_range_out_of_later_group() {
     let source = r#"
 declare void @f() #0
 
@@ -1416,15 +1416,12 @@ attributes #0 = { nounwind }
 attributes #0 = { vscale_range(2) vscale_range(0) }
 "#;
     let module = parse_module(source).expect("parse vscale groups");
-    assert_eq!(
-        module.attr_group_text(0),
-        Some("nounwind vscale_range(2,2)")
-    );
+    assert_eq!(module.attr_group_text(0), Some("vscale_range(2,2)"));
 
     let zero_first = r#"
 declare void @g() #0
 
-attributes #0 = { vscale_range(0) }
+attributes #0 = { vscale_range(0) nounwind }
 attributes #0 = { vscale_range(2) }
 "#;
     let module = parse_module(zero_first).expect("parse zero-first vscale groups");

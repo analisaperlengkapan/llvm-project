@@ -1058,8 +1058,6 @@ fn canonical_memory_attribute(attrs: &[Attribute]) -> Option<String> {
     }
     let legacy = legacy.map(memory_effects_text);
     match (modern, legacy) {
-        // Keep the modern spelling so target-specific validation still sees it;
-        // the legacy flag remains last so it keeps precedence during encoding.
         (Some(modern), Some(legacy)) if modern != legacy => Some(format!("{modern} {legacy}")),
         (Some(modern), _) => Some(modern),
         (None, Some(legacy)) => Some(legacy),
@@ -1067,50 +1065,33 @@ fn canonical_memory_attribute(attrs: &[Attribute]) -> Option<String> {
     }
 }
 
-fn merge_attribute_group(existing: &str, incoming: &[Attribute]) -> String {
-    let incoming_memory = canonical_memory_attribute(incoming);
-    let mut merged: Vec<String> = Vec::new();
+fn canonicalize_attribute_group(attrs: &[Attribute]) -> String {
+    let memory = canonical_memory_attribute(attrs);
+    let mut entries: Vec<String> = Vec::new();
     let mut memory_index = None;
-    for entry in split_attribute_body(existing) {
-        if crate::attrs::is_absent_vscale_range(entry) {
-            continue;
-        }
-        if is_memory_attribute(entry) {
-            memory_index.get_or_insert(merged.len());
-            if incoming_memory.is_none() {
-                merged.push(entry.to_string());
-            }
-            continue;
-        }
-        let key = attribute_key(entry);
-        if let Some(index) = merged
-            .iter()
-            .position(|existing| attribute_key(existing) == key)
-        {
-            merged[index] = entry.to_string();
-        } else {
-            merged.push(entry.to_string());
-        }
-    }
-    for attr in incoming {
+    for attr in attrs {
         let text = attr.0.trim();
-        if is_memory_attribute(text) || crate::attrs::is_absent_vscale_range(text) {
+        if is_memory_attribute(text) {
+            memory_index.get_or_insert(entries.len());
+            continue;
+        }
+        if crate::attrs::is_absent_vscale_range(text) {
             continue;
         }
         let key = attribute_key(text);
-        if let Some(entry) = merged.iter_mut().find(|entry| attribute_key(entry) == key) {
+        if let Some(entry) = entries.iter_mut().find(|entry| attribute_key(entry) == key) {
             *entry = attr.0.clone();
         } else {
-            merged.push(attr.0.clone());
+            entries.push(attr.0.clone());
         }
     }
-    if let Some(memory) = incoming_memory {
+    if let Some(memory) = memory {
         match memory_index {
-            Some(index) => merged.insert(index, memory),
-            None => merged.push(memory),
+            Some(index) => entries.insert(index, memory),
+            None => entries.push(memory),
         }
     }
-    merged.join(" ")
+    entries.join(" ")
 }
 
 fn token_text(kind: &TokenKind<'_>) -> String {
@@ -3151,21 +3132,10 @@ impl<'a> Parser<'a> {
             };
             attrs.push(normalize_group_attribute(attr));
         }
-        let text = if self.module.llvm19_compat {
-            attrs
-                .into_iter()
-                .map(|attr| attr.0)
-                .collect::<Vec<_>>()
-                .join(" ")
-        } else if let Some(existing) = self.module.attr_group_text(group).map(str::to_owned) {
-            merge_attribute_group(&existing, &attrs)
-        } else {
-            attrs
-                .into_iter()
-                .map(|attr| attr.0)
-                .collect::<Vec<_>>()
-                .join(" ")
-        };
+        let text = canonicalize_attribute_group(&attrs);
+        if text.is_empty() {
+            return Err(self.error("attribute group has no attributes"));
+        }
         self.module.push_attr_group(group, text);
         self.expect_eol()
     }
@@ -4774,7 +4744,7 @@ impl<'a> Parser<'a> {
                         return Ok(self.module.const_zero(ty));
                     }
                     if matches!(self.module.constant(value).kind, ConstKind::Poison) {
-                        return Ok(if scalable {
+                        return Ok(if scalable && self.module.llvm19_compat {
                             self.module.const_undef(ty)
                         } else {
                             self.module.const_poison(ty)
@@ -7892,6 +7862,16 @@ define <vscale x 4 x i32> @sp() {
             text.contains("ret <vscale x 4 x i32> splat (i32 5)"),
             "{text}"
         );
+        assert!(text.contains("ret <vscale x 4 x i32> poison"), "{text}");
+
+        let module = parse_module_with_options(
+            source,
+            ParseOptions {
+                llvm19_compat: true,
+            },
+        )
+        .expect("parse LLVM 19 splats");
+        let text = print_module(&module);
         assert!(text.contains("ret <vscale x 4 x i32> undef"), "{text}");
     }
 
