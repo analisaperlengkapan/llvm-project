@@ -290,6 +290,20 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
     }
     for (_, function) in module.functions.iter() {
         verify_attachments(module, function.metadata(), errors);
+        if !function.is_declaration {
+            for kind in ["prof", "kcfi_type"] {
+                let count = function
+                    .metadata()
+                    .iter()
+                    .filter(|attachment| attachment.kind == kind)
+                    .count();
+                if count > 1 {
+                    errors.push(Error::verify(format!(
+                        "function must have a single !{kind} attachment"
+                    )));
+                }
+            }
+        }
         for (_, instruction) in function.insts.iter() {
             verify_attachments(module, instruction.metadata(), errors);
         }

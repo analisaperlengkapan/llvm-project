@@ -1388,6 +1388,7 @@ struct Parser<'a> {
     metadata_line_cache: FastHashMap<&'a str, MetadataId>,
     metadata_redirects: FastHashMap<MetadataId, MetadataId>,
     metadata_resolved: Vec<bool>,
+    next_metadata_order: u32,
     function_shape: Option<(usize, usize, usize, usize)>,
     explicit_function_addrspaces: FastHashSet<Symbol>,
     pending_callee_addrspaces: Vec<PendingCalleeAddrspace>,
@@ -1422,6 +1423,7 @@ impl<'a> Parser<'a> {
             metadata_line_cache: FastHashMap::default(),
             metadata_redirects: FastHashMap::default(),
             metadata_resolved: Vec::new(),
+            next_metadata_order: 0,
             function_shape: None,
             explicit_function_addrspaces: FastHashSet::default(),
             pending_callee_addrspaces: Vec::new(),
@@ -1558,6 +1560,7 @@ impl<'a> Parser<'a> {
             {
                 self.check_metadata_redefinition(number, token.span)?;
                 let id = self.metadata_ref(number)?;
+                self.note_metadata_definition(id);
                 self.metadata_redirects.insert(id, cached);
                 self.metadata_slots.set(number, cached);
                 *self.module.metadata.get_mut(id) = Metadata::Node {
@@ -1696,6 +1699,7 @@ impl<'a> Parser<'a> {
             }
             self.check_metadata_redefinition(number, Span::new(cursor, line_end))?;
             let id = self.metadata_ref(number)?;
+            self.note_metadata_definition(id);
             self.metadata_redirects.insert(id, cached);
             self.metadata_slots.set(number, cached);
             *self.module.metadata.get_mut(id) = Metadata::Node {
@@ -1720,9 +1724,16 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    fn note_metadata_definition(&mut self, id: MetadataId) {
+        self.module
+            .note_metadata_definition(id, self.next_metadata_order);
+        self.next_metadata_order += 1;
+    }
+
     fn parse_metadata_definition(&mut self, number: u32, span: Span) -> Result<()> {
         self.check_metadata_redefinition(number, span)?;
         let id = self.metadata_ref(number)?;
+        self.note_metadata_definition(id);
         if !self.at_ident("distinct")
             && !matches!(self.peek_kind(), TokenKind::MetaStr(_))
             && self.at_punct('!')

@@ -739,7 +739,8 @@ pub fn set_metadata_attachment(
     }
 }
 
-/// Merges attachments with last-wins semantics for repeated kinds.
+/// Merges attachments with last-wins semantics for repeated kinds, matching
+/// `Instruction::setMetadata` in LLVM.
 pub fn merge_metadata_attachments(
     attachments: &mut Vec<MetadataAttachment>,
     new: impl IntoIterator<Item = MetadataAttachment>,

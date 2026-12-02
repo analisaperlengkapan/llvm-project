@@ -3345,6 +3345,66 @@ fn self_referential_tuple_stays_separate_from_forward_twin() {
 }
 
 #[test]
+fn shared_cyclic_metadata_survives_earlier_substitution() {
+    let source = r#"
+!n = !{!0, !1, !2, !3}
+!0 = !{}
+!1 = !{!2, !3}
+!2 = !{}
+!3 = !{!2, !3}
+"#;
+    let module = parse_module(source).expect("parse shared cyclic metadata");
+    let roots = &module.named_metadata[0].1;
+    assert_eq!(roots[0], roots[2], "empty tuples should share");
+    assert_eq!(
+        roots[1], roots[3],
+        "tuple should share across an earlier substitution"
+    );
+    assert!(
+        matches!(
+            module.metadata(roots[1]),
+            Metadata::Node { distinct: true, .. }
+        ),
+        "{:?}",
+        module.metadata(roots[1])
+    );
+    let printed = print_module(&module);
+    assert!(printed.contains("!n = !{!0, !1, !0, !1}"), "{printed}");
+    assert!(printed.contains("!1 = distinct !{!0, !1}"), "{printed}");
+}
+
+#[test]
+fn forward_wrappers_share_the_distinct_cycle() {
+    let source = r#"
+!n = !{!0, !1, !2}
+!0 = !{!2}
+!1 = !{!2}
+!2 = !{!2}
+"#;
+    let module = parse_module(source).expect("parse forward wrappers around a cycle");
+    let roots = &module.named_metadata[0].1;
+    assert_eq!(
+        roots[0], roots[1],
+        "identical forward wrappers should share"
+    );
+    assert_eq!(
+        roots[0], roots[2],
+        "the cycle should reuse the first wrapper"
+    );
+    assert!(
+        matches!(
+            module.metadata(roots[0]),
+            Metadata::Node { distinct: true, .. }
+        ),
+        "{:?}",
+        module.metadata(roots[0])
+    );
+    let printed = print_module(&module);
+    assert!(printed.contains("!n = !{!0, !0, !0}"), "{printed}");
+    assert!(printed.contains("!0 = distinct !{!0}"), "{printed}");
+}
+
+#[test]
 fn repeated_global_and_function_attachments_are_preserved() {
     let source = r#"
 @v = constant i8 0, !type !0, !type !1
@@ -3370,6 +3430,41 @@ declare !type !0 !type !1 void @g()
         "{printed}"
     );
     roundtrip(source);
+}
+
+#[test]
+fn duplicate_function_singleton_metadata_is_rejected() {
+    for kind in ["prof", "kcfi_type"] {
+        let source = format!(
+            r#"
+define void @f() !{kind} !0 !{kind} !1 {{
+  ret void
+}}
+!0 = !{{i32 1}}
+!1 = !{{i32 2}}
+"#
+        );
+        let module = parse_module(&source).expect("parse duplicate singleton attachment");
+        let errors = verify_module(&module).expect_err("duplicate singleton must fail");
+        assert!(
+            errors.iter().any(|error| format!("{error}")
+                .contains(&format!("function must have a single !{kind} attachment"))),
+            "{errors:?}"
+        );
+    }
+}
+
+#[test]
+fn repeated_type_metadata_on_function_stays_valid() {
+    let source = r#"
+define void @f() !type !0 !type !1 {
+  ret void
+}
+!0 = !{i32 1}
+!1 = !{i32 2}
+"#;
+    let module = parse_module(source).expect("parse repeated !type attachments");
+    verify_module(&module).expect("repeated !type attachments are allowed");
 }
 
 #[test]

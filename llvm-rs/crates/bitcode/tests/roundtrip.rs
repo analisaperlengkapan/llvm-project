@@ -7,7 +7,9 @@ use llvm_rust_bitcode::{
     ReadOptions, WriteOptions, read_bitcode, read_bitcode_with_options, write_bitcode,
     write_bitcode_with_options,
 };
-use llvm_rust_ir::{ConstKind, InstKind, Metadata, parse_module, print_module, verify_module};
+use llvm_rust_ir::{
+    ConstKind, InstKind, Metadata, MetadataAttachment, parse_module, print_module, verify_module,
+};
 
 fn corpus() -> Vec<PathBuf> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus");
@@ -1487,6 +1489,74 @@ declare !type !0 !type !1 void @g()
     assert!(
         printed.contains("declare !type !0 !type !1 void @g()"),
         "{printed}"
+    );
+}
+
+#[test]
+fn instruction_metadata_uses_last_attachment_like_llvm() {
+    let source = r#"
+define i32 @f(ptr %p) {
+  %x = load i32, ptr %p, !foo !0
+  ret i32 %x
+}
+!n = !{!0, !1}
+!0 = !{i32 1}
+!1 = !{i32 2}
+"#;
+    let mut module = parse_module(source).expect("parse instruction attachment");
+    let (function_id, instruction_id) = module
+        .functions
+        .iter()
+        .find_map(|(function_id, function)| {
+            function
+                .insts
+                .iter()
+                .find(|(_, instruction)| !instruction.metadata().is_empty())
+                .map(|(instruction_id, _)| (function_id, instruction_id))
+        })
+        .expect("instruction with metadata");
+    let last_node = module.named_metadata[0].1[1];
+    let instruction = &mut module.functions[function_id].insts[instruction_id];
+    let mut attachments = instruction.metadata().to_vec();
+    attachments.push(MetadataAttachment {
+        kind: "foo".to_string(),
+        node: last_node,
+    });
+    instruction.set_metadata(attachments);
+
+    let bytes = write_bitcode(&mut module).expect("write duplicate instruction attachments");
+    let read = read_bitcode(&bytes).expect("read duplicate instruction attachments");
+    let (_, function) = read.functions.iter().next().expect("function");
+    let (_, instruction) = function.insts.iter().next().expect("instruction");
+    assert_eq!(
+        instruction.metadata().len(),
+        1,
+        "{:?}",
+        instruction.metadata()
+    );
+    assert_eq!(instruction.metadata()[0].kind, "foo");
+    assert_eq!(instruction.metadata()[0].node, read.named_metadata[0].1[1]);
+}
+
+#[test]
+fn duplicate_function_singleton_attachments_fail_after_read() {
+    let source = r#"
+define void @f() !prof !0 !prof !1 {
+  ret void
+}
+!0 = !{!"function_entry_count", i64 1}
+!1 = !{!"function_entry_count", i64 2}
+"#;
+    let mut module = parse_module(source).expect("parse duplicate !prof attachments");
+    verify_module(&module).expect_err("duplicate !prof must fail before writing");
+    let bytes = write_bitcode(&mut module).expect("write duplicate !prof attachments");
+    let read = read_bitcode(&bytes).expect("read duplicate !prof attachments");
+    let errors = verify_module(&read).expect_err("duplicate !prof must fail after reading");
+    assert!(
+        errors.iter().any(
+            |error| format!("{error}").contains("function must have a single !prof attachment")
+        ),
+        "{errors:?}"
     );
 }
 

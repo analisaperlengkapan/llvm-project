@@ -462,6 +462,7 @@ pub struct Module {
     metadata_strings: FastHashMap<Rc<[u8]>, MetadataId>,
     metadata_values: FastHashMap<(TypeId, ConstId), MetadataId>,
     metadata_redirects: FastHashMap<MetadataId, MetadataId>,
+    metadata_definition_order: FastHashMap<MetadataId, u32>,
     pub types: TypeTable,
     pub constants: ConstantPool,
     pub globals: Arena<Global>,
@@ -664,6 +665,10 @@ impl Module {
         id
     }
 
+    pub(crate) fn note_metadata_definition(&mut self, id: MetadataId, order: u32) {
+        self.metadata_definition_order.insert(id, order);
+    }
+
     /// Rewrites references to metadata slots that were merged during parsing.
     pub fn apply_metadata_redirects(&mut self, redirects: &FastHashMap<MetadataId, MetadataId>) {
         if redirects.is_empty() {
@@ -755,7 +760,11 @@ impl Module {
         let mut canonical = std::mem::take(&mut self.metadata_redirects);
         let mut nodes: FastHashMap<MetadataNodeKey, MetadataId> = FastHashMap::default();
         let mut values: FastHashMap<MetadataValueKey, MetadataId> = FastHashMap::default();
-        let mut order = FastHashMap::default();
+        let mut order: FastHashMap<MetadataId, usize> = self
+            .metadata_definition_order
+            .iter()
+            .map(|(&id, &sequence)| (id, sequence as usize))
+            .collect();
         for (index, id) in self.metadata_nodes.iter().enumerate() {
             order.entry(*id).or_insert(index);
         }
@@ -1000,6 +1009,18 @@ impl Module {
         }
     }
 
+    fn metadata_operand_at_order(
+        child: MetadataId,
+        time: usize,
+        canonical: &FastHashMap<MetadataId, MetadataId>,
+        order: &FastHashMap<MetadataId, usize>,
+    ) -> MetadataId {
+        match order.get(&child).copied() {
+            Some(child_order) if child_order < time => resolved_metadata_id(canonical, child),
+            _ => child,
+        }
+    }
+
     fn canonicalize_metadata(
         &mut self,
         ids: &[MetadataId],
@@ -1015,6 +1036,21 @@ impl Module {
         let mut visiting = vec![false; self.metadata.len()];
         let mut constant_visiting = vec![false; self.constants.len()];
         let mut self_ref_nodes: FastHashMap<MetadataNodeKey, MetadataId> = FastHashMap::default();
+        let raw_operands: FastHashMap<MetadataId, Vec<MetadataOperand>> = ids
+            .iter()
+            .filter_map(|&id| match self.metadata(id) {
+                Metadata::Node {
+                    distinct: false,
+                    operands,
+                } => Some((id, operands.clone())),
+                _ => None,
+            })
+            .collect();
+        let mut distinct_nodes: FastHashSet<MetadataId> = ids
+            .iter()
+            .filter(|&&id| matches!(self.metadata(id), Metadata::Node { distinct: true, .. }))
+            .copied()
+            .collect();
         let mut stack = Vec::new();
         for &root in ids {
             stack.push(Frame::Enter(root));
@@ -1093,8 +1129,10 @@ impl Module {
                     }
                     Frame::Finish(id, distinct, mut operands) => {
                         visiting[id.index()] = false;
+                        let distinct = distinct || distinct_nodes.contains(&id);
                         let original_key =
                             MetadataNodeKey::unresolved(&operands, order, id, &self.metadata);
+                        let creation_order = order.get(&id).copied().unwrap_or(id.index());
                         let originally_self_referential = operands.iter().any(|operand| {
                             matches!(
                                 operand,
@@ -1145,14 +1183,84 @@ impl Module {
                                         }
                                     }
                                     None => {
+                                        // A shared tuple may have been created before
+                                        // one of its operand slots was substituted.
+                                        // Project earlier raw operands to this node's
+                                        // creation time before comparing identities.
+                                        if let Some(candidate) = raw_operands
+                                            .iter()
+                                            .filter_map(|(&other, raw)| {
+                                                let other = resolved_metadata_id(canonical, other);
+                                                if other == id
+                                                    || order.get(&other).is_none_or(
+                                                        |&candidate_order| {
+                                                            candidate_order >= creation_order
+                                                        },
+                                                    )
+                                                    || distinct_nodes.contains(&other)
+                                                    || raw.iter().any(|operand| {
+                                                        matches!(
+                                                            operand,
+                                                            MetadataOperand::Inline(child)
+                                                                | MetadataOperand::Node(child)
+                                                                if *child == other
+                                                        )
+                                                    })
+                                                {
+                                                    return None;
+                                                }
+                                                let projected: Vec<_> = raw
+                                                    .iter()
+                                                    .map(|operand| match operand {
+                                                        MetadataOperand::Null => {
+                                                            MetadataOperand::Null
+                                                        }
+                                                        MetadataOperand::Inline(child) => {
+                                                            MetadataOperand::Inline(
+                                                                Self::metadata_operand_at_order(
+                                                                    *child,
+                                                                    creation_order,
+                                                                    canonical,
+                                                                    order,
+                                                                ),
+                                                            )
+                                                        }
+                                                        MetadataOperand::Node(child) => {
+                                                            MetadataOperand::Node(
+                                                                Self::metadata_operand_at_order(
+                                                                    *child,
+                                                                    creation_order,
+                                                                    canonical,
+                                                                    order,
+                                                                ),
+                                                            )
+                                                        }
+                                                    })
+                                                    .collect();
+                                                (projected == operands).then_some(other)
+                                            })
+                                            .min_by_key(|other| {
+                                                order.get(other).copied().unwrap_or(usize::MAX)
+                                            })
+                                        {
+                                            target = candidate;
+                                            for value in nodes.values_mut() {
+                                                if *value == id {
+                                                    *value = candidate;
+                                                }
+                                            }
+                                            nodes.insert(original_key.clone(), candidate);
+                                        }
                                         self_ref_nodes.insert(key, target);
                                     }
                                 }
-                                if target != id
-                                    && let Metadata::Node { distinct, .. } =
+                                if target != id {
+                                    if let Metadata::Node { distinct, .. } =
                                         self.metadata.get_mut(target)
-                                {
-                                    *distinct = true;
+                                    {
+                                        *distinct = true;
+                                    }
+                                    distinct_nodes.insert(target);
                                 }
                             }
                             target
