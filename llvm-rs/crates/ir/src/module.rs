@@ -1027,6 +1027,7 @@ impl Module {
         let mut representative_key = key(child);
         let mut visited = FastHashSet::default();
         visited.insert(child);
+        let mut expanded_groups = FastHashSet::default();
         let mut pending = vec![child];
         while let Some(current) = pending.pop() {
             let current_key = key(current);
@@ -1045,6 +1046,7 @@ impl Module {
                 .get(&current)
                 .is_some_and(|&current_order| current_order < time)
                 && let Some(members) = historical_groups.get(&current)
+                && expanded_groups.insert(members[0])
             {
                 for &member in members.iter() {
                     if order
@@ -1235,18 +1237,6 @@ impl Module {
                         let original_key =
                             MetadataNodeKey::unresolved(&operands, order, id, &self.metadata);
                         let creation_order = order.get(&id).copied().unwrap_or(id.index());
-                        let creation_operands = raw_operands
-                            .get(&id)
-                            .map(|raw| {
-                                Self::metadata_operands_at_order(
-                                    raw,
-                                    creation_order,
-                                    &redirect_times,
-                                    &historical_groups,
-                                    order,
-                                )
-                            })
-                            .unwrap_or_else(|| operands.clone());
                         let originally_self_referential = operands.iter().any(|operand| {
                             matches!(
                                 operand,
@@ -1310,40 +1300,54 @@ impl Module {
                                         // one of its operand slots was substituted.
                                         // Project earlier raw operands to this node's
                                         // creation time before comparing identities.
-                                        if let Some(candidate) = raw_operands
-                                            .iter()
-                                            .filter_map(|(&other, raw)| {
-                                                let other = resolved_metadata_id(canonical, other);
-                                                if other == id
-                                                    || order.get(&other).is_none_or(
-                                                        |&candidate_order| {
-                                                            candidate_order >= creation_order
-                                                        },
-                                                    )
-                                                    || distinct_nodes.contains(&other)
-                                                    || raw.iter().any(|operand| {
-                                                        matches!(
-                                                            operand,
-                                                            MetadataOperand::Inline(child)
-                                                                | MetadataOperand::Node(child)
-                                                                if *child == other
-                                                        )
-                                                    })
-                                                {
-                                                    return None;
-                                                }
-                                                let projected = Self::metadata_operands_at_order(
+                                        // Acyclic wrappers skip this projection entirely.
+                                        if let Some(creation_operands) =
+                                            raw_operands.get(&id).map(|raw| {
+                                                Self::metadata_operands_at_order(
                                                     raw,
                                                     creation_order,
                                                     &redirect_times,
                                                     &historical_groups,
                                                     order,
-                                                );
-                                                (projected == creation_operands).then_some(other)
+                                                )
                                             })
-                                            .min_by_key(|other| {
-                                                order.get(other).copied().unwrap_or(usize::MAX)
-                                            })
+                                            && let Some(candidate) = raw_operands
+                                                .iter()
+                                                .filter_map(|(&other, raw)| {
+                                                    let other =
+                                                        resolved_metadata_id(canonical, other);
+                                                    if other == id
+                                                        || order.get(&other).is_none_or(
+                                                            |&candidate_order| {
+                                                                candidate_order >= creation_order
+                                                            },
+                                                        )
+                                                        || distinct_nodes.contains(&other)
+                                                        || raw.iter().any(|operand| {
+                                                            matches!(
+                                                                operand,
+                                                                MetadataOperand::Inline(child)
+                                                                    | MetadataOperand::Node(child)
+                                                                    if *child == other
+                                                            )
+                                                        })
+                                                    {
+                                                        return None;
+                                                    }
+                                                    let projected =
+                                                        Self::metadata_operands_at_order(
+                                                            raw,
+                                                            creation_order,
+                                                            &redirect_times,
+                                                            &historical_groups,
+                                                            order,
+                                                        );
+                                                    (projected == creation_operands)
+                                                        .then_some(other)
+                                                })
+                                                .min_by_key(|other| {
+                                                    order.get(other).copied().unwrap_or(usize::MAX)
+                                                })
                                         {
                                             target = candidate;
                                             merge_valid_order = Some(creation_order);

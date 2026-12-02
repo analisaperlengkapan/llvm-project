@@ -3607,6 +3607,30 @@ fn equal_definition_and_inline_orders_share_the_cycle() {
 }
 
 #[test]
+fn large_forward_metadata_group_parses() {
+    const N: usize = 1000;
+    let mut source = String::new();
+    for i in 0..N {
+        source.push_str(&format!("!{i} = !{{!{}}}\n", 2 * N));
+    }
+    for i in 0..N {
+        source.push_str(&format!("!{} = !{{!{i}, i32 {i}}}\n", N + i));
+    }
+    source.push_str(&format!("!{} = !{{}}\n", 2 * N));
+    source.push_str("!n = !{");
+    for i in 0..N {
+        if i != 0 {
+            source.push_str(", ");
+        }
+        source.push_str(&format!("!{}", N + i));
+    }
+    source.push_str("}\n");
+
+    let module = parse_module(&source).expect("parse large forward metadata group");
+    assert_eq!(module.named_metadata[0].1.len(), N);
+}
+
+#[test]
 fn repeated_global_and_function_attachments_are_preserved() {
     let source = r#"
 @v = constant i8 0, !type !0, !type !1
