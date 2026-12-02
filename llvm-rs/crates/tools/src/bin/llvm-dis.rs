@@ -42,7 +42,7 @@ fn run() -> Result<()> {
     }
 
     let (owned, mapped) = match input {
-        Some(path) => (None, Some(MappedSource::open(Path::new(&path))?)),
+        Some(ref path) => (None, Some(MappedSource::open(Path::new(path))?)),
         None => {
             let mut bytes = Vec::new();
             io::stdin().read_to_end(&mut bytes)?;
@@ -70,6 +70,8 @@ fn run() -> Result<()> {
         Some("-") | None => Box::new(io::stdout()),
         Some(path) => Box::new(fs::File::create(path)?),
     });
+    let module_id = input.as_deref().unwrap_or("<stdin>");
+    writeln!(writer, "; ModuleID = '{module_id}'")?;
     if module.source_filename.is_none()
         && module.data_layout.is_none()
         && module.target_triple.is_none()

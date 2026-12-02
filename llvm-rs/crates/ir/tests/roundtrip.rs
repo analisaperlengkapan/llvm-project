@@ -860,6 +860,12 @@ fn extractelement_constants_fold_like_llvm() {
 }
 
 #[test]
+fn empty_module_with_header_has_no_blank_line() {
+    let module = parse_module(r#"source_filename = "empty.ll""#).expect("parse empty module");
+    assert_eq!(print_module(&module), "source_filename = \"empty.ll\"\n");
+}
+
+#[test]
 fn narrow_range_bounds_are_sign_extended() {
     let source = r#"
 declare void @f(i8 range(i8 128, 130), i8 range(i8 -128, -126))

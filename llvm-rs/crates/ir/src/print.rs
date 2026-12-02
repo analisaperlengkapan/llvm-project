@@ -56,6 +56,20 @@ pub fn print_module_chunks(
     print_module_into(module, &mut chunk, emit)
 }
 
+fn module_has_body(module: &Module) -> bool {
+    !module.module_asm.is_empty()
+        || module
+            .named_types
+            .iter()
+            .any(|&id| module.types.is_defined(id))
+        || !module.globals.is_empty()
+        || !module.functions.is_empty()
+        || !module.comdats.is_empty()
+        || !module.attr_groups().is_empty()
+        || !module.metadata_nodes.is_empty()
+        || !module.named_metadata.is_empty()
+}
+
 fn print_module_into(
     module: &Module,
     out: &mut String,
@@ -76,9 +90,10 @@ fn print_module_into(
         write_quoted_bytes(out, value.as_bytes());
         out.push('\n');
     }
-    if module.source_filename.is_some()
+    if (module.source_filename.is_some()
         || module.data_layout.is_some()
-        || module.target_triple.is_some()
+        || module.target_triple.is_some())
+        && module_has_body(module)
     {
         out.push('\n');
     }
