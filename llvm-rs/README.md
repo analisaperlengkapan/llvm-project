@@ -244,8 +244,8 @@ preprocessor records, and `DITemplateTypeParameter`/`DITemplateValueParameter`
 template nodes. Legacy
 `llvm.dbg.declare/value/addr/assign/label` intrinsics are upgraded to debug
 records and their declarations are dropped, matching LLVM 19. The remaining
-specialized debug nodes (for example Objective-C property nodes and local
-variable nodes) are still gaps. LLVM 19 removed `select`, `icmp`, and `fcmp` constant expressions;
+specialized debug nodes (for example Objective-C property, common-block,
+module, and string-type nodes) are still gaps. LLVM 19 removed `select`, `icmp`, and `fcmp` constant expressions;
 the parser rejects them instead of silently accepting a legacy form. MC,
 object, X86, and codegen are still out of scope.
 
@@ -643,10 +643,17 @@ intrinsics per function measured 25.4 ms versus 7.4 ms assembly (3.4x faster),
 19.5 ms versus 3.9 ms disassembly (5.0x faster), and 54.0 MiB versus 16.1 MiB
 peak RSS (3.4x lower). `tests/bench.py --debug-intrinsics` regenerates it.
 
-A 56,177-byte corpus with 200 `DICompositeType` nodes measured 15.9 ms versus
-3.6 ms assembly (4.4x faster), 15.1 ms versus 2.4 ms disassembly (6.3x faster),
-and 52.6 MiB versus 16.1 MiB peak RSS (3.3x lower).
+A 56,177-byte corpus with 200 `DICompositeType` nodes measured 17.2 ms versus
+3.6 ms assembly (4.8x faster), 15.8 ms versus 2.5 ms disassembly (6.3x faster),
+and 52.6 MiB versus 16.3 MiB peak RSS (3.2x lower).
 `tests/bench.py --debug-composite` regenerates it.
+
+`DISubrange`, `DIEnumerator`, `DIDerivedType`, `DIGlobalVariable`,
+`DIGlobalVariableExpression`, `DINamespace`, `DIImportedEntity`, `DIMacro`,
+`DIMacroFile`, `DITemplateTypeParameter`, and `DITemplateValueParameter` have
+dedicated C++/Rust differential corpora under `tests/corpus/`. Each corpus
+round-trips through text and bitcode, and the C++ tools read the Rust bitcode
+and the Rust tools read the C++ bitcode with equivalent output.
 
 The `--allockind` corpus puts `allockind("alloc,zeroed,aligned")` on 2000
 declarations and `allockind("realloc,aligned")` plus `allocsize(0)` on every
