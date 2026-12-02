@@ -132,6 +132,24 @@ pub enum DebugKind {
         file: Option<MetadataId>,
         line: u32,
     },
+    GlobalVariable {
+        name: Option<MetadataId>,
+        linkage_name: Option<MetadataId>,
+        scope: Option<MetadataId>,
+        file: Option<MetadataId>,
+        line: u32,
+        ty: Option<MetadataId>,
+        is_local: bool,
+        is_definition: bool,
+        declaration: Option<MetadataId>,
+        template_params: Option<MetadataId>,
+        align: u32,
+        annotations: Option<MetadataId>,
+    },
+    GlobalVariableExpression {
+        variable: Option<MetadataId>,
+        expression: Option<MetadataId>,
+    },
     DerivedType {
         tag: u32,
         name: Option<MetadataId>,
@@ -290,6 +308,8 @@ pub fn is_tag(name: &str) -> bool {
             | "DISubrange"
             | "DIEnumerator"
             | "DIDerivedType"
+            | "DIGlobalVariable"
+            | "DIGlobalVariableExpression"
     )
 }
 
@@ -309,6 +329,8 @@ impl DebugNode {
             DebugKind::Expression { .. } => "DIExpression",
             DebugKind::ArgList { .. } => "DIArgList",
             DebugKind::Label { .. } => "DILabel",
+            DebugKind::GlobalVariable { .. } => "DIGlobalVariable",
+            DebugKind::GlobalVariableExpression { .. } => "DIGlobalVariableExpression",
             DebugKind::DerivedType { .. } => "DIDerivedType",
             DebugKind::Enumerator { .. } => "DIEnumerator",
             DebugKind::Subrange { .. } => "DISubrange",
@@ -452,6 +474,33 @@ impl DebugNode {
                 push(*scope);
                 push(*name);
                 push(*file);
+            }
+            DebugKind::GlobalVariable {
+                name,
+                linkage_name,
+                scope,
+                file,
+                ty,
+                declaration,
+                template_params,
+                annotations,
+                ..
+            } => {
+                push(*name);
+                push(*linkage_name);
+                push(*scope);
+                push(*file);
+                push(*ty);
+                push(*declaration);
+                push(*template_params);
+                push(*annotations);
+            }
+            DebugKind::GlobalVariableExpression {
+                variable,
+                expression,
+            } => {
+                push(*variable);
+                push(*expression);
             }
             DebugKind::DerivedType {
                 name,

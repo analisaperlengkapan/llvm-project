@@ -237,12 +237,12 @@ rejected otherwise instead of being lossily rewritten.
 Debug-info records and function-local metadata are covered for the node kinds
 listed above, including `DIArgList` value lists, `DICompositeType` class,
 structure, union, and enumeration nodes, `DISubrange` array bounds,
-`DIEnumerator` values, and `DIDerivedType` pointer, typedef, qualifier, and
-member nodes. Legacy
+`DIEnumerator` values, `DIDerivedType` pointer, typedef, qualifier, and member
+nodes, and `DIGlobalVariable`/`DIGlobalVariableExpression` global records. Legacy
 `llvm.dbg.declare/value/addr/assign/label` intrinsics are upgraded to debug
 records and their declarations are dropped, matching LLVM 19. The remaining
 specialized debug nodes (for example imported entities, macro nodes, and
-global-variable nodes) are still gaps. LLVM 19 removed `select`, `icmp`, and `fcmp` constant expressions;
+namespace nodes) are still gaps. LLVM 19 removed `select`, `icmp`, and `fcmp` constant expressions;
 the parser rejects them instead of silently accepting a legacy form. MC,
 object, X86, and codegen are still out of scope.
 

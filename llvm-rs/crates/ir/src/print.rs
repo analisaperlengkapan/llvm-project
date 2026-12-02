@@ -688,6 +688,72 @@ fn write_debug_node(
                 write_di_flags(out, u64::from(*flags));
             }
         }
+        DebugKind::GlobalVariable {
+            name,
+            linkage_name,
+            scope,
+            file,
+            line,
+            ty,
+            is_local,
+            is_definition,
+            declaration,
+            template_params,
+            align,
+            annotations,
+        } => {
+            if name.is_some() {
+                debug_field(out, &mut first, "name");
+                write_debug_string(module, *name, ids, out);
+            }
+            if linkage_name.is_some() {
+                debug_field(out, &mut first, "linkageName");
+                write_debug_string(module, *linkage_name, ids, out);
+            }
+            debug_field(out, &mut first, "scope");
+            write_debug_ref(module, *scope, ids, out);
+            if file.is_some() {
+                debug_field(out, &mut first, "file");
+                write_debug_ref(module, *file, ids, out);
+            }
+            if *line != 0 {
+                debug_field(out, &mut first, "line");
+                write_u64(out, u64::from(*line));
+            }
+            if ty.is_some() {
+                debug_field(out, &mut first, "type");
+                write_debug_ref(module, *ty, ids, out);
+            }
+            debug_field(out, &mut first, "isLocal");
+            out.push_str(if *is_local { "true" } else { "false" });
+            debug_field(out, &mut first, "isDefinition");
+            out.push_str(if *is_definition { "true" } else { "false" });
+            if declaration.is_some() {
+                debug_field(out, &mut first, "declaration");
+                write_debug_ref(module, *declaration, ids, out);
+            }
+            if template_params.is_some() {
+                debug_field(out, &mut first, "templateParams");
+                write_debug_ref(module, *template_params, ids, out);
+            }
+            if *align != 0 {
+                debug_field(out, &mut first, "align");
+                write_u64(out, u64::from(*align));
+            }
+            if annotations.is_some() {
+                debug_field(out, &mut first, "annotations");
+                write_debug_ref(module, *annotations, ids, out);
+            }
+        }
+        DebugKind::GlobalVariableExpression {
+            variable,
+            expression,
+        } => {
+            debug_field(out, &mut first, "var");
+            write_debug_ref(module, *variable, ids, out);
+            debug_field(out, &mut first, "expr");
+            write_debug_ref(module, *expression, ids, out);
+        }
         DebugKind::DerivedType {
             tag,
             name,

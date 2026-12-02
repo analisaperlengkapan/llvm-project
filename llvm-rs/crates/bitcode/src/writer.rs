@@ -42,6 +42,8 @@ const METADATA_LOCATION: u32 = 7;
 const METADATA_NAMED_NODE: u32 = 10;
 const METADATA_SUBRANGE: u32 = 13;
 const METADATA_DERIVED_TYPE: u32 = 17;
+const METADATA_GLOBAL_VAR: u32 = 27;
+const METADATA_GLOBAL_VAR_EXPR: u32 = 37;
 const METADATA_ENUMERATOR: u32 = 14;
 const METADATA_BASIC_TYPE: u32 = 15;
 const METADATA_COMPOSITE_TYPE: u32 = 18;
@@ -1725,6 +1727,44 @@ impl<'a> Writer<'a> {
                     u64::from(*flags),
                 ];
                 self.stream.emit_record(METADATA_BASIC_TYPE, &record);
+            }
+            DebugKind::GlobalVariable {
+                name,
+                linkage_name,
+                scope,
+                file,
+                line,
+                ty,
+                is_local,
+                is_definition,
+                declaration,
+                template_params,
+                align,
+                annotations,
+            } => {
+                record.push(u64::from(node.distinct) | 4);
+                record.push(self.debug_opt_id(*scope)?);
+                record.push(self.debug_opt_id(*name)?);
+                record.push(self.debug_opt_id(*linkage_name)?);
+                record.push(self.debug_opt_id(*file)?);
+                record.push(u64::from(*line));
+                record.push(self.debug_opt_id(*ty)?);
+                record.push(u64::from(*is_local));
+                record.push(u64::from(*is_definition));
+                record.push(self.debug_opt_id(*declaration)?);
+                record.push(self.debug_opt_id(*template_params)?);
+                record.push(u64::from(*align));
+                record.push(self.debug_opt_id(*annotations)?);
+                self.stream.emit_record(METADATA_GLOBAL_VAR, &record);
+            }
+            DebugKind::GlobalVariableExpression {
+                variable,
+                expression,
+            } => {
+                record.push(u64::from(node.distinct));
+                record.push(self.debug_opt_id(*variable)?);
+                record.push(self.debug_opt_id(*expression)?);
+                self.stream.emit_record(METADATA_GLOBAL_VAR_EXPR, &record);
             }
             DebugKind::DerivedType {
                 tag,

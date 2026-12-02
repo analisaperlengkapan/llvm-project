@@ -2148,6 +2148,45 @@ fn reads_cpp_debug_arg_list_from_function_records() {
 }
 
 #[test]
+fn global_variable_debug_info_roundtrip() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_global.ll");
+    let source = fs::read_to_string(path).expect("read global debug fixture");
+    let mut module = parse_module(&source).expect("parse global debug fixture");
+    verify_module(&module).expect("verify global debug fixture");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains(
+            "!DIGlobalVariable(name: \"g\", linkageName: \"g\", scope: !0, file: !1, \
+             line: 1, type: !5, isLocal: false, isDefinition: true, align: 32)"
+        ),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("!DIGlobalVariableExpression(var: !4, expr: !DIExpression())"),
+        "{printed}"
+    );
+    let bytes = write_bitcode(&mut module).expect("write global debug fixture");
+    let read = read_bitcode(&bytes).expect("read global debug fixture");
+    verify_module(&read).expect("verify global debug bitcode");
+    assert_eq!(printed, print_module(&read));
+}
+
+#[test]
+fn reads_cpp_global_variable_debug_info() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_global.bc");
+    let bytes = fs::read(path).expect("read C++ global debug fixture");
+    let module = read_bitcode(&bytes).expect("read C++ global debug fixture");
+    verify_module(&module).expect("verify C++ global debug fixture");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("!DIGlobalVariable(name: \"g\"")
+            && printed.contains("!DIGlobalVariableExpression(var:")
+            && printed.contains("globals: !"),
+        "{printed}"
+    );
+}
+
+#[test]
 fn derived_type_roundtrip() {
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_derived_type.ll");

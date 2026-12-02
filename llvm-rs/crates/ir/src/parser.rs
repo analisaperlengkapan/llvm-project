@@ -2097,6 +2097,24 @@ impl<'a> Parser<'a> {
                 extra_inhabitants: debug_int(fields, "num_extra_inhabitants").unwrap_or(0) as u32,
                 flags: debug_flags(fields, "flags", debug::parse_di_flag).unwrap_or(0) as u32,
             },
+            "DIGlobalVariable" => DebugKind::GlobalVariable {
+                name: self.debug_string(fields, "name"),
+                linkage_name: self.debug_string(fields, "linkageName"),
+                scope: self.debug_meta(fields, "scope"),
+                file: self.debug_meta(fields, "file"),
+                line: debug_int(fields, "line").unwrap_or(0) as u32,
+                ty: self.debug_meta(fields, "type"),
+                is_local: debug_bool(fields, "isLocal").unwrap_or(false),
+                is_definition: debug_bool(fields, "isDefinition").unwrap_or(true),
+                declaration: self.debug_meta(fields, "declaration"),
+                template_params: self.debug_meta(fields, "templateParams"),
+                align: debug_int(fields, "align").unwrap_or(0) as u32,
+                annotations: self.debug_meta(fields, "annotations"),
+            },
+            "DIGlobalVariableExpression" => DebugKind::GlobalVariableExpression {
+                variable: self.debug_meta(fields, "var"),
+                expression: self.debug_meta(fields, "expr"),
+            },
             "DIDerivedType" => {
                 let ptr_auth_key = debug_int(fields, "ptrAuthKey").unwrap_or(0) as u64;
                 let ptr_auth = (ptr_auth_key & 0xf)

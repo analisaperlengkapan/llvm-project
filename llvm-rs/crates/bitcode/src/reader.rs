@@ -46,6 +46,8 @@ const METADATA_LOCATION: u64 = 7;
 const METADATA_NAMED_NODE: u64 = 10;
 const METADATA_SUBRANGE: u64 = 13;
 const METADATA_DERIVED_TYPE: u64 = 17;
+const METADATA_GLOBAL_VAR: u64 = 27;
+const METADATA_GLOBAL_VAR_EXPR: u64 = 37;
 const METADATA_ENUMERATOR: u64 = 14;
 const METADATA_BASIC_TYPE: u64 = 15;
 const METADATA_COMPOSITE_TYPE: u64 = 18;
@@ -1135,6 +1137,62 @@ impl Reader {
         )
     }
 
+    fn read_debug_global_variable(&mut self, record: &Record) -> Result<()> {
+        if record.operands.len() < 11 {
+            return Err(Error::bitcode("invalid DIGlobalVariable record"));
+        }
+        let operands = &record.operands;
+        let distinct = operands[0] & 1 != 0;
+        if operands[0] >> 1 != 2 {
+            return Err(Error::bitcode("unsupported DIGlobalVariable version"));
+        }
+        let scope = self.debug_metadata_opt(operands[1])?;
+        let name = self.debug_metadata_opt(operands[2])?;
+        let linkage_name = self.debug_metadata_opt(operands[3])?;
+        let file = self.debug_metadata_opt(operands[4])?;
+        let line = Self::debug_u32(operands[5]);
+        let ty = self.debug_metadata_opt(operands[6])?;
+        let is_local = operands[7] != 0;
+        let is_definition = operands[8] != 0;
+        let declaration = self.debug_metadata_opt(operands[9])?;
+        let template_params = self.debug_metadata_opt(operands[10])?;
+        let align = Self::debug_u32(operands[11]);
+        let annotations = self.debug_metadata_opt(operands.get(12).copied().unwrap_or(0))?;
+        self.push_debug(
+            distinct,
+            DebugKind::GlobalVariable {
+                name,
+                linkage_name,
+                scope,
+                file,
+                line,
+                ty,
+                is_local,
+                is_definition,
+                declaration,
+                template_params,
+                align,
+                annotations,
+            },
+        )
+    }
+
+    fn read_debug_global_variable_expression(&mut self, record: &Record) -> Result<()> {
+        if record.operands.len() != 3 {
+            return Err(Error::bitcode("invalid DIGlobalVariableExpression record"));
+        }
+        let distinct = record.operands[0] != 0;
+        let variable = self.debug_metadata_opt(record.operands[1])?;
+        let expression = self.debug_metadata_opt(record.operands[2])?;
+        self.push_debug(
+            distinct,
+            DebugKind::GlobalVariableExpression {
+                variable,
+                expression,
+            },
+        )
+    }
+
     fn read_debug_derived_type(&mut self, record: &Record) -> Result<()> {
         if record.operands.len() < 12 {
             return Err(Error::bitcode("invalid DIDerivedType record"));
@@ -1779,6 +1837,8 @@ impl Reader {
                 METADATA_SUBRANGE => self.read_debug_subrange(record)?,
                 METADATA_ENUMERATOR => self.read_debug_enumerator(record)?,
                 METADATA_DERIVED_TYPE => self.read_debug_derived_type(record)?,
+                METADATA_GLOBAL_VAR => self.read_debug_global_variable(record)?,
+                METADATA_GLOBAL_VAR_EXPR => self.read_debug_global_variable_expression(record)?,
                 METADATA_SUBROUTINE_TYPE => self.read_debug_subroutine_type(record)?,
                 METADATA_COMPILE_UNIT => self.read_debug_compile_unit(record)?,
                 METADATA_SUBPROGRAM => self.read_debug_subprogram(record)?,
