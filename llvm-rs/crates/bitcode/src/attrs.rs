@@ -122,6 +122,8 @@ enum AttributeKey {
     Type(u64),
     String(Vec<u8>),
     Memory,
+    Range,
+    RangeList,
     Raw(String),
 }
 
@@ -135,6 +137,12 @@ fn attribute_key(attr: &Attribute) -> AttributeKey {
     }
     if text.starts_with("memory(") {
         return AttributeKey::Memory;
+    }
+    if text.starts_with("range(") {
+        return AttributeKey::Range;
+    }
+    if text.starts_with("initializes(") {
+        return AttributeKey::RangeList;
     }
     if let Some(code) = int_attribute_code(text) {
         return AttributeKey::Int(code);
@@ -331,6 +339,23 @@ pub(crate) fn encode_attribute(attr: &Attribute) -> Result<Vec<u64>> {
             .ok_or_else(|| Error::bitcode(format!("invalid allockind attribute `{text}`")))?;
         return Ok(vec![1, 82, mask]);
     }
+    if let Some((bitwidth, lower, upper)) = parse_range_attribute(text)? {
+        return Ok(vec![
+            7,
+            92,
+            u64::from(bitwidth),
+            encode_signed(lower),
+            encode_signed(upper),
+        ]);
+    }
+    if let Some(ranges) = parse_initializes_attribute(text)? {
+        let mut operands = vec![8, 94, ranges.len() as u64, 64];
+        for (lower, upper) in ranges {
+            operands.push(encode_signed(lower));
+            operands.push(encode_signed(upper));
+        }
+        return Ok(operands);
+    }
     if text.starts_with("memory(") {
         let effects = parse_memory_attribute(text)
             .ok_or_else(|| Error::bitcode(format!("unsupported memory attribute `{text}`")))?;
@@ -343,6 +368,132 @@ pub(crate) fn encode_attribute(attr: &Attribute) -> Result<Vec<u64>> {
     Err(Error::bitcode(format!(
         "unsupported attribute in bitcode writer: `{text}`"
     )))
+}
+
+fn parse_range_attribute(text: &str) -> Result<Option<(u32, i64, i64)>> {
+    let Some(inner) = text
+        .strip_prefix("range(")
+        .and_then(|value| value.strip_suffix(')'))
+    else {
+        return Ok(None);
+    };
+    let mut parts = inner.splitn(2, char::is_whitespace);
+    let ty = parts
+        .next()
+        .ok_or_else(|| Error::bitcode("range attribute is missing its integer type"))?
+        .trim();
+    let bounds = parts
+        .next()
+        .ok_or_else(|| Error::bitcode("range attribute is missing its bounds"))?
+        .trim();
+    let bitwidth = ty
+        .strip_prefix('i')
+        .and_then(|value| value.parse::<u32>().ok())
+        .filter(|value| (1..=64).contains(value))
+        .ok_or_else(|| {
+            Error::bitcode(format!(
+                "constant range attributes wider than 64 bits are not supported in `{text}`"
+            ))
+        })?;
+    let (lower, upper) = bounds
+        .split_once(',')
+        .ok_or_else(|| Error::bitcode(format!("invalid range attribute `{text}`")))?;
+    let lower = lower
+        .trim()
+        .parse::<i64>()
+        .map_err(|_| Error::bitcode(format!("invalid range lower bound in `{text}`")))?;
+    let upper = upper
+        .trim()
+        .parse::<i64>()
+        .map_err(|_| Error::bitcode(format!("invalid range upper bound in `{text}`")))?;
+    Ok(Some((bitwidth, lower, upper)))
+}
+
+fn parse_initializes_attribute(text: &str) -> Result<Option<Vec<(i64, i64)>>> {
+    let Some(inner) = text
+        .strip_prefix("initializes(")
+        .and_then(|value| value.strip_suffix(')'))
+    else {
+        return Ok(None);
+    };
+    let mut rest = inner.trim();
+    let mut ranges = Vec::new();
+    while !rest.is_empty() {
+        let Some(after_open) = rest.strip_prefix('(') else {
+            return Err(Error::bitcode(format!(
+                "invalid initializes attribute `{text}`"
+            )));
+        };
+        let Some(close) = after_open.find(')') else {
+            return Err(Error::bitcode(format!(
+                "invalid initializes attribute `{text}`"
+            )));
+        };
+        let bounds = &after_open[..close];
+        rest = after_open[close + 1..].trim_start();
+        if let Some(after_comma) = rest.strip_prefix(',') {
+            rest = after_comma.trim_start();
+        } else if !rest.is_empty() {
+            return Err(Error::bitcode(format!(
+                "invalid initializes attribute `{text}`"
+            )));
+        }
+        let (lower, upper) = bounds
+            .split_once(',')
+            .ok_or_else(|| Error::bitcode(format!("invalid initializes range `{bounds}`")))?;
+        let lower = lower
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| Error::bitcode(format!("invalid initializes lower bound `{lower}`")))?;
+        let upper = upper
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| Error::bitcode(format!("invalid initializes upper bound `{upper}`")))?;
+        ranges.push((lower, upper));
+    }
+    if ranges.is_empty() {
+        return Err(Error::bitcode("initializes requires at least one range"));
+    }
+    validate_ordered_ranges(&ranges)?;
+    Ok(Some(ranges))
+}
+
+fn validate_ordered_ranges(ranges: &[(i64, i64)]) -> Result<()> {
+    let mut previous_upper = None;
+    for &(lower, upper) in ranges {
+        if lower >= upper {
+            return Err(Error::bitcode(
+                "initializes ranges must be non-empty and ordered",
+            ));
+        }
+        if let Some(previous) = previous_upper
+            && lower < previous
+        {
+            return Err(Error::bitcode(
+                "initializes ranges must be ordered and non-overlapping",
+            ));
+        }
+        previous_upper = Some(upper);
+    }
+    Ok(())
+}
+
+fn encode_signed(value: i64) -> u64 {
+    if value >= 0 {
+        (value as u64) << 1
+    } else {
+        (((-(value as i128)) as u64) << 1) | 1
+    }
+}
+
+fn decode_signed(value: u64) -> i64 {
+    if value & 1 == 0 {
+        (value >> 1) as i64
+    } else if value == 1 {
+        i64::MIN
+    } else {
+        -((value >> 1) as i64)
+    }
 }
 
 fn parse_u32_pair(text: &str, name: &str) -> Option<(u32, Option<u32>)> {
@@ -503,6 +654,7 @@ const ENUM_ATTRIBUTES: &[(&str, u64)] = &[
     ("fnretthunk_extern", 84),
     ("skipprofile", 85),
     ("optdebug", 88),
+    ("writable", 89),
     ("coro_only_destroy_when_complete", 90),
     ("dead_on_unwind", 91),
     ("sanitize_numerical_stability", 93),
@@ -924,6 +1076,91 @@ pub(crate) fn decode_attribute_group(
                     Some(value) => format!("{kind}={}", quote_bytes(&value)),
                     None => kind,
                 }));
+            }
+            7 => {
+                let code = *record
+                    .operands
+                    .get(cursor + 1)
+                    .ok_or_else(|| Error::bitcode("truncated range attribute"))?;
+                if code != 92 {
+                    return Err(Error::bitcode(format!(
+                        "unsupported constant range attribute code {code}"
+                    )));
+                }
+                let bitwidth = *record
+                    .operands
+                    .get(cursor + 2)
+                    .ok_or_else(|| Error::bitcode("truncated range attribute"))?;
+                if bitwidth == 0 || bitwidth > 64 {
+                    return Err(Error::bitcode(
+                        "constant range attributes wider than 64 bits are not supported",
+                    ));
+                }
+                let lower = decode_signed(
+                    *record
+                        .operands
+                        .get(cursor + 3)
+                        .ok_or_else(|| Error::bitcode("truncated range attribute"))?,
+                );
+                let upper = decode_signed(
+                    *record
+                        .operands
+                        .get(cursor + 4)
+                        .ok_or_else(|| Error::bitcode("truncated range attribute"))?,
+                );
+                attrs.push(Attribute(format!("range(i{bitwidth} {lower}, {upper})")));
+                cursor += 5;
+            }
+            8 => {
+                let code = *record
+                    .operands
+                    .get(cursor + 1)
+                    .ok_or_else(|| Error::bitcode("truncated range list attribute"))?;
+                if code != 94 {
+                    return Err(Error::bitcode(format!(
+                        "unsupported constant range list attribute code {code}"
+                    )));
+                }
+                let count = *record
+                    .operands
+                    .get(cursor + 2)
+                    .ok_or_else(|| Error::bitcode("truncated range list attribute"))?;
+                let bitwidth = *record
+                    .operands
+                    .get(cursor + 3)
+                    .ok_or_else(|| Error::bitcode("truncated range list attribute"))?;
+                if bitwidth == 0 || bitwidth > 64 {
+                    return Err(Error::bitcode(
+                        "constant range list attributes wider than 64 bits are not supported",
+                    ));
+                }
+                cursor += 4;
+                let count = usize::try_from(count)
+                    .map_err(|_| Error::bitcode("range list length overflow"))?;
+                let mut ranges = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let lower = decode_signed(
+                        *record
+                            .operands
+                            .get(cursor)
+                            .ok_or_else(|| Error::bitcode("truncated range list attribute"))?,
+                    );
+                    let upper = decode_signed(
+                        *record
+                            .operands
+                            .get(cursor + 1)
+                            .ok_or_else(|| Error::bitcode("truncated range list attribute"))?,
+                    );
+                    ranges.push((lower, upper));
+                    cursor += 2;
+                }
+                validate_ordered_ranges(&ranges)?;
+                let ranges = ranges
+                    .iter()
+                    .map(|(lower, upper)| format!("({lower}, {upper})"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                attrs.push(Attribute(format!("initializes({ranges})")));
             }
             5 | 6 => {
                 let has_type = record.operands[cursor] == 6;

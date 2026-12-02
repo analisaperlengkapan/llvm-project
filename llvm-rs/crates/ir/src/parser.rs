@@ -2708,6 +2708,46 @@ impl<'a> Parser<'a> {
             let second = second.unwrap_or(first);
             return Ok(Attribute(format!("vscale_range({first},{second})")));
         }
+        if name == "range" {
+            self.expect_punct('(')?;
+            let ty = self.expect_ident()?;
+            let bitwidth = ty
+                .strip_prefix('i')
+                .and_then(|value| value.parse::<u32>().ok())
+                .filter(|value| (1..=64).contains(value))
+                .ok_or_else(|| {
+                    self.error(format!(
+                        "constant range attributes wider than 64 bits are not supported in `{ty}`"
+                    ))
+                })?;
+            let lower = self.expect_signed_attr_int()?;
+            self.expect_punct(',')?;
+            let upper = self.expect_signed_attr_int()?;
+            self.expect_punct(')')?;
+            return Ok(Attribute(format!("range(i{bitwidth} {lower}, {upper})")));
+        }
+        if name == "initializes" {
+            self.expect_punct('(')?;
+            let mut ranges = Vec::new();
+            loop {
+                self.expect_punct('(')?;
+                let lower = self.expect_signed_attr_int()?;
+                self.expect_punct(',')?;
+                let upper = self.expect_signed_attr_int()?;
+                self.expect_punct(')')?;
+                ranges.push((lower, upper));
+                if !self.eat_punct(',') {
+                    break;
+                }
+            }
+            self.expect_punct(')')?;
+            let ranges = ranges
+                .iter()
+                .map(|(lower, upper)| format!("({lower}, {upper})"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Ok(Attribute(format!("initializes({ranges})")));
+        }
         if name == "allockind" {
             if !self.at_punct('(') {
                 return Err(self.error("expected '(' after `allockind`"));
@@ -2790,11 +2830,23 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn expect_signed_attr_int(&mut self) -> Result<i64> {
+        let token = self.peek().span;
+        let value = self.expect_attr_int()?;
+        if value > u128::from(u64::MAX) && value < (1u128 << 127) {
+            return Err(Error::parse_at(
+                "attribute integer does not fit in 64 bits",
+                token,
+            ));
+        }
+        Ok(value as u64 as i64)
+    }
+
     fn consume_balanced_text(&mut self, out: &mut String) -> Result<()> {
         self.expect_punct('(')?;
         out.push('(');
         let mut depth = 1usize;
-        let mut first = true;
+        let mut previous_was_punct = true;
         while depth > 0 {
             if self.at_eof() {
                 return Err(self.error("unterminated attribute argument list"));
@@ -2804,23 +2856,31 @@ impl<'a> Parser<'a> {
                 TokenKind::Punct('(') => {
                     depth += 1;
                     out.push('(');
+                    previous_was_punct = true;
                 }
                 TokenKind::Punct(')') => {
                     depth -= 1;
                     if depth > 0 {
                         out.push(')');
                     }
+                    previous_was_punct = true;
                 }
-                TokenKind::Punct(',') => out.push_str(", "),
-                TokenKind::Punct(':') => out.push_str(": "),
+                TokenKind::Punct(',') => {
+                    out.push_str(", ");
+                    previous_was_punct = true;
+                }
+                TokenKind::Punct(':') => {
+                    out.push_str(": ");
+                    previous_was_punct = true;
+                }
                 other => {
-                    if !first && matches!(other, TokenKind::Ident(_)) {
+                    if !previous_was_punct {
                         out.push(' ');
                     }
                     out.push_str(&token_text(&other));
+                    previous_was_punct = false;
                 }
             }
-            first = false;
         }
         out.push(')');
         Ok(())

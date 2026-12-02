@@ -109,7 +109,10 @@ The M1 spike is implemented and differential-tested against LLVM 19.1.7.
   rest of the legacy enum table); integer attributes (`align`, `alignstack`,
   `allocsize`, `allockind`, `allocalign`, `allocptr`, `vscale_range`,
   `dereferenceable`, `dereferenceable_or_null`); type attributes (`byval`,
-  `byref`, `sret`, `inalloca`, `preallocated`, `elementtype`); string
+  `byref`, `sret`, `inalloca`, `preallocated`, `elementtype`); LLVM 19
+  `writable`, constant-range `range(iN lo, hi)` up to 64 bits, and
+  constant-range-list `initializes((lo, hi), ...)` parameter attributes;
+  string
   attributes such as `"frame-pointer"="all"` with raw non-UTF-8 bytes; and
   `memory(none|read|write)` plus the legacy
   `readnone`/`readonly`/`writeonly` spellings. Type attributes are parsed as
@@ -214,7 +217,9 @@ The M1 spike is implemented and differential-tested against LLVM 19.1.7.
   floating-point, and pointer elements, `undef` and `poison` propagate lane by
   lane, and an out-of-range or undefined insertion/extraction index produces
   poison. A `shufflevector` mask that selects outside the concatenated input
-  is rejected, matching LLVM's verifier.
+  is rejected, matching LLVM's verifier. Wide floating-point constants
+  (`fp128`, `x86_fp80`, and `ppc_fp128`) parse from their `0xL`, `0xK`, and
+  `0xM` hexadecimal forms and round-trip through text and bitcode.
 - `tools`: `llvm-as-rust`, `llvm-dis-rust`, and `llvm-rust-bench`.
 
 Half and bfloat conversion handles subnormals, infinities, quiet NaNs, and
@@ -226,10 +231,10 @@ triple, data layout, and symbol names must be valid UTF-8 in bitcode and are
 rejected otherwise instead of being lossily rewritten.
 
 This slice deliberately does not cover debug-info records, function-local
-metadata, or `fp128`/`x86_fp80`/`ppc_fp128` constants (wide float records are
-rejected). LLVM 19 removed `select`, `icmp`, and `fcmp` constant expressions;
-the parser rejects them instead of silently accepting a legacy form. MC,
-object, X86, and codegen are still out of scope.
+metadata, or `range` attributes wider than 64 bits. LLVM 19 removed `select`,
+`icmp`, and `fcmp` constant expressions; the parser rejects them instead of
+silently accepting a legacy form. MC, object, X86, and codegen are still out
+of scope.
 
 ## Commands
 
@@ -610,12 +615,12 @@ section, `code_model "large"`, `no_sanitize_address`, `sanitize_memtag`, and
 
 | Tool | Median | Min-max | Peak RSS |
 | --- | ---: | ---: | ---: |
-| `llvm-as` (C++) | 29.0 ms | 28.5-31.7 ms | 53.8 MiB |
-| `llvm-as-rust` | 12.3 ms | 12.2-12.4 ms | 15.6 MiB |
-| `llvm-dis` (C++) on C++ bitcode | 28.4 ms | 28.1-29.7 ms | 53.1 MiB |
-| `llvm-dis-rust` on C++ bitcode | 7.6 ms | 7.5-7.7 ms | 15.6 MiB |
+| `llvm-as` (C++) | 29.0 ms | 28.8-30.2 ms | 53.8 MiB |
+| `llvm-as-rust` | 12.5 ms | 12.3-13.3 ms | 15.9 MiB |
+| `llvm-dis` (C++) on C++ bitcode | 28.5 ms | 28.2-30.4 ms | 53.1 MiB |
+| `llvm-dis-rust` on C++ bitcode | 7.7 ms | 7.6-8.1 ms | 15.9 MiB |
 
-Rust is 2.4x faster at assembly and 3.7x faster at disassembly with 3.4x lower
+Rust is 2.3x faster at assembly and 3.7x faster at disassembly with 3.4x lower
 peak RSS. `tests/bench.py --global-props` regenerates this corpus.
 
 A scaling check with the `release` profile confirms that the lead holds

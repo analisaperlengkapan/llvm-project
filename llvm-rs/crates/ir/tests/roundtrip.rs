@@ -860,6 +860,26 @@ fn extractelement_constants_fold_like_llvm() {
 }
 
 #[test]
+fn llvm19_constant_range_attributes_keep_spacing() {
+    let source = r#"
+declare void @writeback(ptr dead_on_unwind writable sret(i32) align 4)
+declare void @bounded(i32 range(i32 0, 10))
+declare void @initialized(ptr initializes((0, 4), (8, 12)))
+declare range(i32 -5, 5) i32 @ret_bounded()
+"#;
+    let module = parse_module(source).expect("parse LLVM 19 attributes");
+    let printed = print_module(&module);
+    for expected in [
+        "ptr dead_on_unwind writable sret(i32) align 4",
+        "i32 range(i32 0, 10)",
+        "ptr initializes((0, 4), (8, 12))",
+        "declare range(i32 -5, 5) i32 @ret_bounded()",
+    ] {
+        assert!(printed.contains(expected), "{printed}");
+    }
+}
+
+#[test]
 fn vector_constants_fold_like_llvm() {
     let source = r#"
 @a = global <4 x i32> insertelement (<4 x i32> <i32 1, i32 2, i32 3, i32 4>, i32 7, i32 2)

@@ -1376,6 +1376,57 @@ entry:
 }
 
 #[test]
+fn wide_float_constants_survive_bitcode() {
+    let source = r#"
+@fp128_zero = global fp128 0xL00000000000000000000000000000000
+@fp128_one = global fp128 0xL00000000000000003FFF000000000000
+@x86_zero = global x86_fp80 0xK00000000000000000000
+@x86_one = global x86_fp80 0xK3FFF8000000000000000
+@ppc_zero = global ppc_fp128 0xM00000000000000000000000000000000
+@ppc_one = global ppc_fp128 0xM3FF00000000000000000000000000000
+"#;
+    let mut module = parse_module(source).expect("parse wide floats");
+    verify_module(&module).expect("verify wide floats");
+    let before = print_module(&module);
+    let bytes = write_bitcode(&mut module).expect("write wide float bitcode");
+    let read = read_bitcode(&bytes).expect("read wide float bitcode");
+    verify_module(&read).expect("verify read wide floats");
+    let after = print_module(&read);
+    assert_eq!(before, after);
+    for expected in [
+        "@fp128_one = global fp128 0xL00000000000000003FFF000000000000",
+        "@x86_one = global x86_fp80 0xK3FFF8000000000000000",
+        "@ppc_one = global ppc_fp128 0xM3FF00000000000000000000000000000",
+    ] {
+        assert!(after.contains(expected), "{after}");
+    }
+}
+
+#[test]
+fn llvm19_range_and_initializes_attributes_survive_bitcode() {
+    let source = r#"
+declare void @writeback(ptr dead_on_unwind writable sret(i32) align 4)
+declare void @bounded(i32 range(i32 0, 10))
+declare void @initialized(ptr initializes((0, 4), (8, 12)))
+declare range(i32 -5, 5) i32 @ret_bounded()
+"#;
+    let mut module = parse_module(source).expect("parse LLVM 19 attributes");
+    verify_module(&module).expect("verify LLVM 19 attributes");
+    let bytes = write_bitcode(&mut module).expect("write LLVM 19 attribute bitcode");
+    let read = read_bitcode(&bytes).expect("read LLVM 19 attribute bitcode");
+    verify_module(&read).expect("verify read LLVM 19 attributes");
+    let printed = print_module(&read);
+    for expected in [
+        "ptr dead_on_unwind writable sret(i32) align 4",
+        "i32 range(i32 0, 10)",
+        "ptr initializes((0, 4), (8, 12))",
+        "declare range(i32 -5, 5) i32 @ret_bounded()",
+    ] {
+        assert!(printed.contains(expected), "{printed}");
+    }
+}
+
+#[test]
 fn allockind_survives_bitcode() {
     let source = r#"
 declare ptr @alloc(i64) allockind("alloc,zeroed,aligned")
