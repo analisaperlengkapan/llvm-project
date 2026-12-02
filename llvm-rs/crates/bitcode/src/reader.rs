@@ -141,6 +141,7 @@ const CST_CE_CAST: u64 = 11;
 const CST_CE_EXTRACTELT: u64 = 14;
 const CST_CE_INSERTELT: u64 = 15;
 const CST_CE_SHUFFLEVEC: u64 = 16;
+const CST_CE_SHUFVEC_EX: u64 = 19;
 const CST_PTRAUTH: u64 = 33;
 const CST_CE_GEP_WITH_INRANGE: u64 = 31;
 const CST_CE_GEP: u64 = 32;
@@ -1433,13 +1434,22 @@ impl Reader {
         if bit_width == 0 || bit_width > 128 {
             return Err(Error::bitcode("DIEnumerator width is not in 1..=128"));
         }
-        let word_count = if is_big_int {
+        let declared_words = if is_big_int {
             usize::try_from(bit_width.div_ceil(64))
                 .map_err(|_| Error::bitcode("invalid DIEnumerator width"))?
         } else {
             1
         };
-        if record.operands.len() < value_index + word_count {
+        let word_count = if is_big_int {
+            record
+                .operands
+                .len()
+                .checked_sub(value_index)
+                .ok_or_else(|| Error::bitcode("invalid DIEnumerator record"))?
+        } else {
+            1
+        };
+        if word_count > declared_words || word_count > 2 {
             return Err(Error::bitcode("invalid DIEnumerator record"));
         }
         let mut decoded = 0u128;
@@ -2394,6 +2404,7 @@ impl Reader {
                 | CST_CE_EXTRACTELT
                 | CST_CE_INSERTELT
                 | CST_CE_SHUFFLEVEC
+                | CST_CE_SHUFVEC_EX
                 | CST_PTRAUTH
                 | CST_DSO_LOCAL_EQUIVALENT
                 | CST_NO_CFI_VALUE
@@ -2715,6 +2726,20 @@ impl Reader {
                     lhs: values[0],
                     rhs: values[1],
                     mask: values[2],
+                })
+            }
+            CST_CE_SHUFVEC_EX => {
+                if record.operands.len() < 4 {
+                    return Err(Error::bitcode("invalid shufflevector constant expression"));
+                }
+                let input_ty = self.type_at(record.operands[0])?;
+                let lhs = self.resolve_const_in(record.operands[1] as u32, locals, local_base)?;
+                let rhs = self.resolve_const_in(record.operands[2] as u32, locals, local_base)?;
+                let mask = self.resolve_const_in(record.operands[3] as u32, locals, local_base)?;
+                ConstKind::Expr(ConstExpr::ShuffleVector {
+                    lhs: Operand::constant(input_ty, lhs),
+                    rhs: Operand::constant(input_ty, rhs),
+                    mask: Operand::constant(self.module.constant(mask).ty, mask),
                 })
             }
             CST_PTRAUTH => {

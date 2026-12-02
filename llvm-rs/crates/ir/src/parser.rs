@@ -317,6 +317,7 @@ struct Token<'a> {
     span: Span,
     quoted: bool,
     numeric: bool,
+    negative: bool,
 }
 
 struct Lexer<'a> {
@@ -447,6 +448,7 @@ impl<'a> Lexer<'a> {
             span: Span::new(start, self.pos),
             quoted: false,
             numeric: false,
+            negative: false,
         }
     }
 
@@ -464,6 +466,7 @@ impl<'a> Lexer<'a> {
             span: Span::new(start, self.pos),
             quoted,
             numeric,
+            negative: false,
         }
     }
 
@@ -478,6 +481,7 @@ impl<'a> Lexer<'a> {
             span: Span::new(start, self.pos),
             quoted,
             numeric,
+            negative: false,
         }
     }
 
@@ -487,6 +491,7 @@ impl<'a> Lexer<'a> {
             span: Span::point(self.bytes.len()),
             quoted: false,
             numeric: false,
+            negative: false,
         }
     }
 
@@ -625,7 +630,14 @@ impl<'a> Lexer<'a> {
                 None => TokenKind::Ident(Cow::Borrowed(text)),
             }
         };
-        Ok(self.token(kind, start))
+        let negative = text.starts_with('-')
+            || (matches!(kind, TokenKind::Int(value) if value > i128::MAX as u128)
+                && text
+                    .strip_prefix(['s', 'S'])
+                    .is_some_and(|rest| rest.starts_with("0x") || rest.starts_with("0X")));
+        let mut token = self.token(kind, start);
+        token.negative = negative;
+        Ok(token)
     }
 }
 
@@ -2065,37 +2077,39 @@ impl<'a> Parser<'a> {
                 }
             });
         }
-        let negative = self.eat_punct('-');
+        let explicit_negative = self.eat_punct('-');
+        let negative = explicit_negative || self.peek().negative;
         if let TokenKind::Int(value) = self.peek_kind() {
-            let value = *value;
+            let raw_value = *value;
             self.advance();
             if negative {
-                if value > (1u128 << 127) {
-                    return Err(self.error("negative debug metadata value is out of range"));
-                }
-                let signed = if value == 1u128 << 127 {
-                    i128::MIN
+                let signed = if explicit_negative {
+                    if raw_value > (1u128 << 127) {
+                        return Err(self.error("negative debug metadata value is out of range"));
+                    }
+                    if raw_value == 1u128 << 127 {
+                        i128::MIN
+                    } else {
+                        -(raw_value as i128)
+                    }
                 } else {
-                    -(value as i128)
+                    let signed = raw_value as i128;
+                    if raw_value != 0 && signed >= 0 {
+                        return Err(self.error("negative debug metadata value is out of range"));
+                    }
+                    signed
                 };
                 if signed < i64::MIN as i128 {
                     return Ok(DebugFieldValue::WideSigned(signed));
                 }
                 return Ok(DebugFieldValue::Signed(signed as i64));
             }
-            let signed_value = value as i128;
-            if signed_value < 0 {
-                if signed_value < i64::MIN as i128 {
-                    return Ok(DebugFieldValue::WideSigned(signed_value));
-                }
-                return Ok(DebugFieldValue::Signed(signed_value as i64));
-            }
-            let value = u64::try_from(value).ok();
+            let value = u64::try_from(raw_value).ok();
             let Some(value) = value else {
                 if self.at_punct('|') {
                     return Err(self.error("debug metadata flag value is out of range"));
                 }
-                return Ok(DebugFieldValue::WideInt(signed_value as u128));
+                return Ok(DebugFieldValue::WideInt(raw_value));
             };
             if self.at_punct('|') {
                 let mut names = vec![DebugName::Number(value)];
@@ -8705,6 +8719,55 @@ entry:
         let function = &reparsed.functions[id];
         assert!(function.local_name_is_slot(0));
         assert!(!function.local_name_is_slot(1));
+    }
+
+    #[test]
+    fn debug_enumerator_keeps_positive_wide_literals() {
+        let source = r#"
+!0 = !DIEnumerator(name: "large", value: 170141183460469231731687303715884105728, isUnsigned: true)
+!1 = !DIEnumerator(name: "max", value: 340282366920938463463374607431768211455, isUnsigned: true)
+"#;
+        let module = parse_module(source).expect("parse unsigned wide enumerators");
+        let printed = print_module(&module);
+        assert!(
+            printed.contains(
+                "!DIEnumerator(name: \"large\", value: 170141183460469231731687303715884105728, isUnsigned: true)"
+            ),
+            "{printed}"
+        );
+        assert!(
+            printed.contains(
+                "!DIEnumerator(name: \"max\", value: 340282366920938463463374607431768211455, isUnsigned: true)"
+            ),
+            "{printed}"
+        );
+    }
+
+    #[test]
+    fn debug_enumerator_rejects_positive_signed_wide_literal() {
+        let source = r#"
+!0 = !DIEnumerator(name: "large", value: 170141183460469231731687303715884105728)
+"#;
+        let error = parse_module(source).expect_err("positive signed literal exceeds i128");
+        assert!(
+            error.to_string().contains("does not fit in 128 bits"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn debug_enumerator_accepts_i128_minimum() {
+        let source = r#"
+!0 = !DIEnumerator(name: "min", value: -170141183460469231731687303715884105728)
+"#;
+        let module = parse_module(source).expect("parse i128 minimum enumerator");
+        let printed = print_module(&module);
+        assert!(
+            printed.contains(
+                "!DIEnumerator(name: \"min\", value: -170141183460469231731687303715884105728)"
+            ),
+            "{printed}"
+        );
     }
 
     #[test]

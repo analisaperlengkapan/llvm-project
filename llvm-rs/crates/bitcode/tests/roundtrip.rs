@@ -8,7 +8,8 @@ use llvm_rust_bitcode::{
     write_bitcode_with_options,
 };
 use llvm_rust_ir::{
-    ConstKind, InstKind, Metadata, MetadataAttachment, parse_module, print_module, verify_module,
+    ConstKind, DebugKind, InstKind, Metadata, MetadataAttachment, parse_module, print_module,
+    verify_module,
 };
 
 fn corpus() -> Vec<PathBuf> {
@@ -691,6 +692,35 @@ fn round_trips_scalable_extractelement_constant_expression() {
     let text = print_module(&read);
     assert!(
         text.contains("@e = global i32 extractelement (<vscale x 2 x i32> zeroinitializer, i32 2)"),
+        "{text}"
+    );
+}
+
+#[test]
+fn round_trips_extended_scalable_shuffle_constant_expression() {
+    let source = r#"
+define <vscale x 8 x i32> @widen() {
+  ret <vscale x 8 x i32> shufflevector (<vscale x 4 x i32> insertelement (<vscale x 4 x i32> poison, i32 5, i32 1), <vscale x 4 x i32> poison, <vscale x 8 x i32> zeroinitializer)
+}
+
+define <vscale x 2 x i32> @narrow() {
+  ret <vscale x 2 x i32> shufflevector (<vscale x 4 x i32> insertelement (<vscale x 4 x i32> poison, i32 5, i32 1), <vscale x 4 x i32> poison, <vscale x 2 x i32> zeroinitializer)
+}
+"#;
+    let mut module = parse_module(source).expect("parse extended scalable shuffles");
+    let bytes = write_bitcode(&mut module).expect("write extended scalable shuffles");
+    let read = read_bitcode(&bytes).expect("read extended scalable shuffles");
+    let text = print_module(&read);
+    assert!(
+        text.contains(
+            "ret <vscale x 8 x i32> shufflevector (<vscale x 4 x i32> insertelement (<vscale x 4 x i32> poison, i32 5, i32 1), <vscale x 4 x i32> poison, <vscale x 8 x i32> zeroinitializer)"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "ret <vscale x 2 x i32> shufflevector (<vscale x 4 x i32> insertelement (<vscale x 4 x i32> poison, i32 5, i32 1), <vscale x 4 x i32> poison, <vscale x 2 x i32> zeroinitializer)"
+        ),
         "{text}"
     );
 }
@@ -2083,6 +2113,59 @@ fn reads_cpp_debug_locations_from_function_records() {
     );
     assert!(printed.contains("!DILexicalBlockFile("), "{printed}");
     assert!(printed.contains("!dbg"), "{printed}");
+}
+
+#[test]
+fn distinct_debug_location_keeps_separate_identity() {
+    fn check(module: &llvm_rust_ir::Module) {
+        let function = module.functions.iter().next().expect("function").1;
+        let inst = function.insts.iter().next().expect("instruction").1;
+        let attachment = inst
+            .metadata()
+            .iter()
+            .find(|attachment| attachment.kind == "dbg")
+            .expect("dbg attachment");
+        let Metadata::Debug(node) = module.metadata(attachment.node) else {
+            panic!("dbg attachment is not a debug node");
+        };
+        assert!(
+            !node.distinct,
+            "inline location must not borrow the distinct metadata node"
+        );
+        let mut distinct = 0;
+        let mut shared = 0;
+        for (_, metadata) in module.metadata.iter() {
+            let Metadata::Debug(node) = metadata else {
+                continue;
+            };
+            if matches!(
+                node.kind,
+                DebugKind::Location {
+                    line: 1,
+                    column: 1,
+                    ..
+                }
+            ) {
+                if node.distinct {
+                    distinct += 1;
+                } else {
+                    shared += 1;
+                }
+            }
+        }
+        assert_eq!((distinct, shared), (1, 1));
+    }
+
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/distinct_location.bc");
+    let bytes = fs::read(path).expect("read distinct location fixture");
+    let mut module = read_bitcode(&bytes).expect("read distinct location fixture");
+    verify_module(&module).expect("verify distinct location fixture");
+    check(&module);
+
+    let bytes = write_bitcode(&mut module).expect("write distinct location fixture");
+    let module = read_bitcode(&bytes).expect("read written distinct location fixture");
+    check(&module);
 }
 
 #[test]

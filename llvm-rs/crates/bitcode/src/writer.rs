@@ -129,6 +129,7 @@ const CST_CE_BINOP: u32 = 10;
 const CST_CE_EXTRACTELT: u32 = 14;
 const CST_CE_INSERTELT: u32 = 15;
 const CST_CE_SHUFFLEVEC: u32 = 16;
+const CST_CE_SHUFVEC_EX: u32 = 19;
 const CST_PTRAUTH: u32 = 33;
 const CST_DSO_LOCAL_EQUIVALENT: u32 = 27;
 const CST_NO_CFI_VALUE: u32 = 29;
@@ -140,6 +141,7 @@ const CST_BLOCKADDRESS: u32 = 21;
 const CST_INLINEASM: u32 = 30;
 
 const FUNC_DECLAREBLOCKS: u32 = 1;
+const FUNC_DEBUG_LOC: u32 = 35;
 const FUNC_INST_BINOP: u32 = 2;
 const FUNC_INST_CAST: u32 = 3;
 const FUNC_INST_RET: u32 = 10;
@@ -1561,10 +1563,11 @@ impl<'a> Writer<'a> {
 
     fn write_function_metadata_attachments(&mut self, function: &Function) -> Result<()> {
         let has_attachments = !function.metadata().is_empty()
-            || function
-                .insts
-                .iter()
-                .any(|(_, inst)| !inst.metadata().is_empty());
+            || function.insts.iter().any(|(_, inst)| {
+                inst.metadata()
+                    .iter()
+                    .any(|attachment| attachment.kind != "dbg")
+            });
         if !has_attachments {
             return Ok(());
         }
@@ -1581,12 +1584,20 @@ impl<'a> Writer<'a> {
         for (_, block) in function.blocks_in_order() {
             for inst_id in &block.insts {
                 let inst = function.insts.get(*inst_id);
-                if inst.metadata().is_empty() {
+                if inst
+                    .metadata()
+                    .iter()
+                    .all(|attachment| attachment.kind == "dbg")
+                {
                     ordinal += 1;
                     continue;
                 }
                 record.push(ordinal);
-                for attachment in inst.metadata() {
+                for attachment in inst
+                    .metadata()
+                    .iter()
+                    .filter(|attachment| attachment.kind != "dbg")
+                {
                     self.push_attachment_pair(&mut record, attachment)?;
                 }
                 self.stream.emit_record(METADATA_ATTACHMENT, &record);
@@ -2572,12 +2583,17 @@ impl<'a> Writer<'a> {
                         self.stream.emit_record(CST_CE_EXTRACTELT, &operands);
                     }
                     ConstExpr::ShuffleVector { lhs, rhs, mask } => {
-                        let operands = [
-                            self.operand_value_id(&lhs)? as u64,
-                            self.operand_value_id(&rhs)? as u64,
-                            self.operand_value_id(&mask)? as u64,
-                        ];
-                        self.stream.emit_record(CST_CE_SHUFFLEVEC, &operands);
+                        let mut operands = Vec::with_capacity(4);
+                        let code = if lhs.ty == constant.ty {
+                            CST_CE_SHUFFLEVEC
+                        } else {
+                            operands.push(self.type_index(lhs.ty)? as u64);
+                            CST_CE_SHUFVEC_EX
+                        };
+                        operands.push(self.operand_value_id(&lhs)? as u64);
+                        operands.push(self.operand_value_id(&rhs)? as u64);
+                        operands.push(self.operand_value_id(&mask)? as u64);
+                        self.stream.emit_record(code, &operands);
                     }
                     ConstExpr::Ptrauth { operands } => {
                         let mut values = Vec::with_capacity(operands.len());
@@ -2863,6 +2879,7 @@ impl<'a> Writer<'a> {
                 let inst = function.insts.get(*inst_id);
                 let inst_value = self.base_local + next_local;
                 self.write_instruction(function_id, function, inst, *inst_id, inst_value)?;
+                self.write_debug_loc(inst)?;
                 self.write_debug_records(inst)?;
                 if function.has_inst_result(*inst_id) {
                     next_local += 1;
@@ -2934,6 +2951,49 @@ impl<'a> Writer<'a> {
             }
         }
         self.stream.exit_block();
+        Ok(())
+    }
+
+    fn write_debug_loc(&mut self, inst: &Instruction) -> Result<()> {
+        let Some(attachment) = inst
+            .metadata()
+            .iter()
+            .find(|attachment| attachment.kind == "dbg")
+        else {
+            return Ok(());
+        };
+        let Metadata::Debug(node) = self.module.metadata(attachment.node) else {
+            return Err(Error::bitcode("dbg attachment is not a debug location"));
+        };
+        let DebugKind::Location {
+            line,
+            column,
+            scope,
+            inlined_at,
+            implicit_code,
+            atom_group,
+            atom_rank,
+        } = &node.kind
+        else {
+            return Err(Error::bitcode("dbg attachment is not a debug location"));
+        };
+        if self.llvm19_compat && (*atom_group != 0 || *atom_rank != 0) {
+            return Err(Error::bitcode(
+                "LLVM 19 bitcode cannot represent DILocation atom group or atom rank",
+            ));
+        }
+        let scope = scope.ok_or_else(|| Error::bitcode("DILocation has no scope"))?;
+        let mut record = Vec::with_capacity(7);
+        record.push(u64::from(*line));
+        record.push(u64::from(*column));
+        record.push(self.debug_metadata_id(scope)?);
+        record.push(self.debug_opt_id(*inlined_at)?);
+        record.push(u64::from(*implicit_code));
+        if !self.llvm19_compat && (*atom_group != 0 || *atom_rank != 0) {
+            record.push(*atom_group);
+            record.push(u64::from(*atom_rank));
+        }
+        self.stream.emit_record(FUNC_DEBUG_LOC, &record);
         Ok(())
     }
 
