@@ -937,10 +937,9 @@ impl<'a> ModuleStream<'a> {
             if let Some(record) = block
                 .records()
                 .find(|record| record.code == STRTAB_BLOB_CODE)
+                && let Some(blob) = &record.blob
             {
-                if let Some(blob) = &record.blob {
-                    strtab = blob.to_vec();
-                }
+                strtab = blob.to_vec();
             }
         }
         Ok(Self {

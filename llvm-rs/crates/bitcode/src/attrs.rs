@@ -393,7 +393,9 @@ fn parse_fpclass(text: &str) -> Result<u64> {
     Ok(mask)
 }
 
-fn parse_string_attribute(text: &str) -> Result<Option<(Vec<u8>, Option<Vec<u8>>)>> {
+type ParsedStringAttribute = Option<(Vec<u8>, Option<Vec<u8>>)>;
+
+fn parse_string_attribute(text: &str) -> Result<ParsedStringAttribute> {
     if !text.starts_with('"') {
         return Ok(None);
     }
@@ -769,10 +771,10 @@ fn parse_memory_attribute(text: &str) -> Option<MemoryEffects> {
     if parsed.target_explicit {
         return None;
     }
-    if let Some(errno) = parsed.errno {
-        if errno != parsed.effects.get(MEM_OTHER) {
-            return None;
-        }
+    if let Some(errno) = parsed.errno
+        && errno != parsed.effects.get(MEM_OTHER)
+    {
+        return None;
     }
     Some(parsed.effects)
 }
@@ -801,12 +803,12 @@ fn resolve_function_attributes(
         if text.starts_with("memory(") {
             let parsed = parse_memory_attribute_parts(text)
                 .ok_or_else(|| Error::bitcode(format!("unsupported memory attribute `{text}`")))?;
-            if let Some(errno) = parsed.errno {
-                if errno != parsed.effects.get(MEM_OTHER) {
-                    return Err(Error::bitcode(format!(
-                        "errno memory effect in `{text}` cannot be represented"
-                    )));
-                }
+            if let Some(errno) = parsed.errno
+                && errno != parsed.effects.get(MEM_OTHER)
+            {
+                return Err(Error::bitcode(format!(
+                    "errno memory effect in `{text}` cannot be represented"
+                )));
             }
             let inaccessible = parsed.effects.get(MEM_INACCESSIBLE);
             if !target_memory {
@@ -826,14 +828,14 @@ fn resolve_function_attributes(
                         "target memory effects in `{text}` cannot survive LLVM 19 encoding"
                     )));
                 }
-            } else if is_aarch64 {
-                if let Some(default) = parsed.default_modref {
-                    if default != 0 && default != inaccessible {
-                        return Err(Error::bitcode(format!(
-                            "target memory effects in `{text}` cannot survive LLVM 19 encoding"
-                        )));
-                    }
-                }
+            } else if is_aarch64
+                && let Some(default) = parsed.default_modref
+                && default != 0
+                && default != inaccessible
+            {
+                return Err(Error::bitcode(format!(
+                    "target memory effects in `{text}` cannot survive LLVM 19 encoding"
+                )));
             }
             modern_memory = Some(parsed.effects);
         } else if let Some(effect) = legacy_memory_effect_name(text) {
@@ -914,13 +916,13 @@ pub(crate) fn decode_attribute_group(
                     .operands
                     .get(cursor + 1)
                     .ok_or_else(|| Error::bitcode("truncated enum attribute"))?;
-                if index == FUNCTION_INDEX {
-                    if let Some(effect) = legacy_memory_effect(code) {
-                        legacy_memory = legacy_memory.intersect(effect);
-                        legacy_memory_seen = true;
-                        cursor += 2;
-                        continue;
-                    }
+                if index == FUNCTION_INDEX
+                    && let Some(effect) = legacy_memory_effect(code)
+                {
+                    legacy_memory = legacy_memory.intersect(effect);
+                    legacy_memory_seen = true;
+                    cursor += 2;
+                    continue;
                 }
                 attrs.push(Attribute(decode_enum_attribute(code, index)?.to_string()));
                 cursor += 2;

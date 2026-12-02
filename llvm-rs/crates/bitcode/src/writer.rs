@@ -1663,9 +1663,7 @@ impl<'a> Writer<'a> {
             Type::Float(llvm_rust_ir::FloatKind::Float) => Ok(vec![bits & 0xffff_ffff]),
             Type::Float(llvm_rust_ir::FloatKind::Double) => Ok(vec![bits]),
             Type::Float(llvm_rust_ir::FloatKind::Fp128)
-            | Type::Float(llvm_rust_ir::FloatKind::PpcFp128) => {
-                Ok(vec![bits & 0xffff_ffff_ffff_ffff, 0])
-            }
+            | Type::Float(llvm_rust_ir::FloatKind::PpcFp128) => Ok(vec![bits, 0]),
             Type::Float(llvm_rust_ir::FloatKind::X86Fp80) => Ok(vec![bits]),
             _ => Err(Error::bitcode("float constant with a non-float type")),
         }
@@ -2618,10 +2616,10 @@ fn parse_type_attribute(text: &str) -> Option<(&str, Option<&str>)> {
         if text == name {
             return Some((name, None));
         }
-        if let Some(rest) = text.strip_prefix(name) {
-            if let Some(inner) = rest.strip_prefix('(').and_then(|v| v.strip_suffix(')')) {
-                return Some((name, Some(inner)));
-            }
+        if let Some(rest) = text.strip_prefix(name)
+            && let Some(inner) = rest.strip_prefix('(').and_then(|v| v.strip_suffix(')'))
+        {
+            return Some((name, Some(inner)));
         }
     }
     None

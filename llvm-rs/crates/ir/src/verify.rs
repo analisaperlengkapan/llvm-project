@@ -24,12 +24,11 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
         if let Type::Struct {
             name: Some(name), ..
         } = ty
+            && !module.types.is_defined(id)
         {
-            if !module.types.is_defined(id) {
-                errors.push(Error::verify(format!(
-                    "type %{name} is referenced but never defined"
-                )));
-            }
+            errors.push(Error::verify(format!(
+                "type %{name} is referenced but never defined"
+            )));
         }
     }
 
@@ -64,14 +63,14 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
             )));
             continue;
         }
-        if let Some(comdat) = global.comdat {
-            if module.comdat_named(comdat).is_none() {
-                errors.push(Error::verify(format!(
-                    "global @{} uses undefined comdat `${}`",
-                    module.name(global.name),
-                    module.name(comdat)
-                )));
-            }
+        if let Some(comdat) = global.comdat
+            && module.comdat_named(comdat).is_none()
+        {
+            errors.push(Error::verify(format!(
+                "global @{} uses undefined comdat `${}`",
+                module.name(global.name),
+                module.name(comdat)
+            )));
         }
         if global.kind.is_alias() {
             if global.comdat.is_some() {
@@ -203,14 +202,14 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
                 }
             }
         }
-        if let Some(comdat) = function.comdat() {
-            if module.comdat_named(comdat).is_none() {
-                errors.push(Error::verify(format!(
-                    "function @{} uses undefined comdat `${}`",
-                    module.name(function.name),
-                    module.name(comdat)
-                )));
-            }
+        if let Some(comdat) = function.comdat()
+            && module.comdat_named(comdat).is_none()
+        {
+            errors.push(Error::verify(format!(
+                "function @{} uses undefined comdat `${}`",
+                module.name(function.name),
+                module.name(comdat)
+            )));
         }
         verify_function_attributes(module, function, &mut errors);
         if function.is_declaration {
@@ -694,13 +693,11 @@ fn verify_instruction(
             op,
             ptr,
             value,
-            align,
             ordering,
             ..
         } => {
             check_operand(module, function, *ptr, errors, "atomicrmw pointer");
             check_operand(module, function, *value, errors, "atomicrmw value");
-            if align.is_none() {}
             if !ordering.is_rmw_valid() {
                 errors.push(Error::verify("invalid atomicrmw ordering"));
             }
@@ -823,19 +820,17 @@ fn verify_instruction(
                     );
                 }
             }
-            if let OperandKind::Function(id) = callee.kind() {
-                if let Some(function_ref) = module.functions.try_get(id) {
-                    if module.types.is_valid(function_ref.ty) {
-                        if let Some((_, params, varargs)) = module.function_type(id) {
-                            if !varargs && params.len() != args.len() {
-                                errors.push(Error::verify(format!(
-                                    "call to @{} has the wrong number of arguments",
-                                    module.name(function_ref.name)
-                                )));
-                            }
-                        }
-                    }
-                }
+            if let OperandKind::Function(id) = callee.kind()
+                && let Some(function_ref) = module.functions.try_get(id)
+                && module.types.is_valid(function_ref.ty)
+                && let Some((_, params, varargs)) = module.function_type(id)
+                && !varargs
+                && params.len() != args.len()
+            {
+                errors.push(Error::verify(format!(
+                    "call to @{} has the wrong number of arguments",
+                    module.name(function_ref.name)
+                )));
             }
         }
         InstKind::CallBr {
@@ -1075,12 +1070,12 @@ fn verify_instruction(
             for (value, block) in incoming {
                 check_operand(module, function, *value, errors, "phi value");
                 check_block(function, *block, errors, "phi predecessor");
-                if let Some(expected) = expected {
-                    if value.ty != expected {
-                        errors.push(Error::verify(
-                            "phi value type does not match the result type",
-                        ));
-                    }
+                if let Some(expected) = expected
+                    && value.ty != expected
+                {
+                    errors.push(Error::verify(
+                        "phi value type does not match the result type",
+                    ));
                 }
             }
         }

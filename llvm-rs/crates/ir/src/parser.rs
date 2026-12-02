@@ -1845,11 +1845,8 @@ impl<'a> Parser<'a> {
         let mut kind = GlobalKind::Variable;
         let mut saw_kind = false;
         let mut comdat = None;
-        loop {
-            let text = match self.peek_kind() {
-                TokenKind::Ident(text) => text.clone(),
-                _ => break,
-            };
+        while let TokenKind::Ident(text) = self.peek_kind() {
+            let text = text.clone();
             if let Some(parsed) = Linkage::parse(&text) {
                 linkage = parsed;
                 self.advance();
@@ -3893,11 +3890,9 @@ impl<'a> Parser<'a> {
             if op.is_float() {
                 fastmath = self.parse_fastmath()?;
             } else {
-                loop {
-                    let TokenKind::Ident(text) = self.peek_kind() else {
-                        break;
-                    };
-                    match &**text {
+                while let TokenKind::Ident(text) = self.peek_kind() {
+                    let text = text.clone();
+                    match &*text {
                         "nsw" => flags.nsw = true,
                         "nuw" => flags.nuw = true,
                         "exact" => flags.exact = true,
@@ -5131,10 +5126,10 @@ impl<'a> Parser<'a> {
             let params: Vec<TypeId> = args.iter().map(|arg| arg.ty).collect();
             self.module.types.function(ret_ty, params, false)
         };
-        if let OperandKind::Const(id) = callee.kind() {
-            if let ConstKind::InlineAsm(data) = &mut self.module.constants[id].kind {
-                data.fn_ty = fn_ty;
-            }
+        if let OperandKind::Const(id) = callee.kind()
+            && let ConstKind::InlineAsm(data) = &mut self.module.constants[id].kind
+        {
+            data.fn_ty = fn_ty;
         }
         if let OperandKind::Function(id) = callee.kind() {
             let name = self.module.name(self.module.functions[id].name);

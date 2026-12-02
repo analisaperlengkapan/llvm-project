@@ -92,12 +92,11 @@ impl Interner {
     #[inline]
     pub fn intern(&mut self, name: &str) -> Symbol {
         let short = short_name_key(name);
-        if let Some(key) = short {
-            if let Some((cached_key, symbol)) = self.short_cache[short_cache_index(key)] {
-                if cached_key == key {
-                    return symbol;
-                }
-            }
+        if let Some(key) = short
+            && let Some((cached_key, symbol)) = self.short_cache[short_cache_index(key)]
+            && cached_key == key
+        {
+            return symbol;
         }
         self.ensure_capacity();
         let hash = hash_name(name);

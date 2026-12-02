@@ -954,21 +954,19 @@ impl Module {
         let mut seen = FastHashSet::default();
         let mut used = Vec::new();
         for id in self.ordered_globals() {
-            if let Some(name) = self.globals[id].comdat {
-                if let Some(comdat_id) = self.comdat_id(name) {
-                    if seen.insert(comdat_id) {
-                        used.push(comdat_id);
-                    }
-                }
+            if let Some(name) = self.globals[id].comdat
+                && let Some(comdat_id) = self.comdat_id(name)
+                && seen.insert(comdat_id)
+            {
+                used.push(comdat_id);
             }
         }
         for id in self.ordered_functions() {
-            if let Some(name) = self.functions[id].comdat() {
-                if let Some(comdat_id) = self.comdat_id(name) {
-                    if seen.insert(comdat_id) {
-                        used.push(comdat_id);
-                    }
-                }
+            if let Some(name) = self.functions[id].comdat()
+                && let Some(comdat_id) = self.comdat_id(name)
+                && seen.insert(comdat_id)
+            {
+                used.push(comdat_id);
             }
         }
         used

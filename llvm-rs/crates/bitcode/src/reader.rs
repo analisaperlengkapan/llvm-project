@@ -270,6 +270,8 @@ pub fn read_bitcode_with_release(
     Ok(reader.module)
 }
 
+type AttributeList = Arc<Vec<(u32, Arc<Vec<Attribute>>)>>;
+
 struct Reader {
     module: Module,
     strtab: Vec<u8>,
@@ -288,7 +290,7 @@ struct Reader {
     /// Attribute text comes from untrusted bitcode. RandomState prevents an
     /// input from choosing colliding bodies for every group.
     attr_group_texts: HashMap<String, u32>,
-    attr_lists: Vec<Arc<Vec<(u32, Arc<Vec<Attribute>>)>>>,
+    attr_lists: Vec<AttributeList>,
     attr_budget: usize,
     metadata_budget: usize,
     operand_bundle_tags: Vec<String>,
@@ -308,14 +310,14 @@ impl Reader {
         // so AArch64 memory-target upgrades are decoded correctly.
         if self.module.target_triple.is_none() {
             for item in &block.items {
-                if let Item::Record(record) = item {
-                    if record.code == MODULE_TRIPLE {
-                        self.module.target_triple =
-                            Some(bytes_to_utf8(&record.operands).ok_or_else(|| {
-                                Error::bitcode("target triple is not valid UTF-8")
-                            })?);
-                        break;
-                    }
+                if let Item::Record(record) = item
+                    && record.code == MODULE_TRIPLE
+                {
+                    self.module.target_triple = Some(
+                        bytes_to_utf8(&record.operands)
+                            .ok_or_else(|| Error::bitcode("target triple is not valid UTF-8"))?,
+                    );
+                    break;
                 }
             }
         }
@@ -466,7 +468,7 @@ impl Reader {
         Ok(group)
     }
 
-    fn attribute_list(&self, id: u64) -> Result<Arc<Vec<(u32, Arc<Vec<Attribute>>)>>> {
+    fn attribute_list(&self, id: u64) -> Result<AttributeList> {
         if id == 0 {
             return Ok(Arc::new(Vec::new()));
         }
@@ -2687,7 +2689,8 @@ impl Reader {
                 } else {
                     Some(self.attribute_group(&call_attrs)?)
                 };
-                let mut arg_attrs = vec![Arc::new(Vec::new()); args.len()];
+                let empty_attrs = Arc::new(Vec::new());
+                let mut arg_attrs = vec![empty_attrs; args.len()];
                 for (index, attrs) in arg_attr_entries {
                     let slot = index
                         .checked_sub(1)
@@ -2824,7 +2827,8 @@ impl Reader {
                 } else {
                     Some(self.attribute_group(&call_attrs)?)
                 };
-                let mut arg_attrs = vec![Arc::new(Vec::new()); args.len()];
+                let empty_attrs = Arc::new(Vec::new());
+                let mut arg_attrs = vec![empty_attrs; args.len()];
                 for (index, attrs) in arg_attr_entries {
                     let slot = index
                         .checked_sub(1)
@@ -2941,7 +2945,8 @@ impl Reader {
                 } else {
                     Some(self.attribute_group(&call_attrs)?)
                 };
-                let mut arg_attrs = vec![Arc::new(Vec::new()); args.len()];
+                let empty_attrs = Arc::new(Vec::new());
+                let mut arg_attrs = vec![empty_attrs; args.len()];
                 for (index, attrs) in arg_attr_entries {
                     let slot = index
                         .checked_sub(1)
@@ -3707,6 +3712,31 @@ fn decode_cast_op(code: u64) -> Option<CastOp> {
     })
 }
 
+fn read_vbr6(bytes: &[u8], bit: &mut usize) -> Result<u64> {
+    let mut value = 0u64;
+    let mut shift = 0;
+    loop {
+        if *bit + 6 > bytes.len() * 8 {
+            return Err(Error::bitcode("truncated VBR value"));
+        }
+        let mut chunk = 0u64;
+        for index in 0..6 {
+            let byte = bytes[*bit / 8];
+            let bit_value = (byte >> (*bit % 8)) & 1;
+            chunk |= u64::from(bit_value) << index;
+            *bit += 1;
+        }
+        if shift >= 64 {
+            return Err(Error::bitcode("VBR value is too large"));
+        }
+        value |= (chunk & 0x1f) << shift;
+        if chunk & 0x20 == 0 {
+            return Ok(value);
+        }
+        shift += 5;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4222,30 +4252,5 @@ mod tests {
             .expect("decode");
         assert!(calls > 0);
         assert_eq!(decoded.functions.len(), 1);
-    }
-}
-
-fn read_vbr6(bytes: &[u8], bit: &mut usize) -> Result<u64> {
-    let mut value = 0u64;
-    let mut shift = 0;
-    loop {
-        if *bit + 6 > bytes.len() * 8 {
-            return Err(Error::bitcode("truncated VBR value"));
-        }
-        let mut chunk = 0u64;
-        for index in 0..6 {
-            let byte = bytes[*bit / 8];
-            let bit_value = (byte >> (*bit % 8)) & 1;
-            chunk |= u64::from(bit_value) << index;
-            *bit += 1;
-        }
-        if shift >= 64 {
-            return Err(Error::bitcode("VBR value is too large"));
-        }
-        value |= (chunk & 0x1f) << shift;
-        if chunk & 0x20 == 0 {
-            return Ok(value);
-        }
-        shift += 5;
     }
 }

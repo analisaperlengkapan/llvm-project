@@ -284,7 +284,7 @@ fn print_metadata(
                     out.push('!');
                     write_u64(out, u64::from(*number));
                 }
-                None => write_metadata_inline(module, *id, &ids, out),
+                None => write_metadata_inline(module, *id, ids, out),
             }
         }
         out.push_str("}\n");
@@ -302,7 +302,7 @@ fn print_metadata(
                 if *distinct {
                     out.push_str("distinct ");
                 }
-                write_metadata_node(module, *id, &ids, out);
+                write_metadata_node(module, *id, ids, out);
             }
             Metadata::String(text) => {
                 out.push('!');
@@ -1028,7 +1028,6 @@ fn print_function(
                 function,
                 inst,
                 function.inst_result(inst_id),
-                block_id,
                 &block_positions,
                 metadata_ids,
                 out,
@@ -1180,11 +1179,10 @@ fn block_predecessors(function: &Function) -> Vec<Vec<BlockId>> {
                     }
                 }
                 InstKind::CatchRet { successor, .. } => add(*successor),
-                InstKind::CleanupRet { unwind_dest, .. } => {
-                    if let Some(dest) = unwind_dest {
-                        add(*dest);
-                    }
-                }
+                InstKind::CleanupRet {
+                    unwind_dest: Some(dest),
+                    ..
+                } => add(*dest),
                 _ => {}
             }
         }
@@ -1200,7 +1198,6 @@ fn write_instruction(
     function: &Function,
     inst: &Instruction,
     result: Option<LocalId>,
-    _block: BlockId,
     positions: &[Option<usize>],
     metadata_ids: &FastHashMap<MetadataId, u32>,
     out: &mut String,
@@ -2238,7 +2235,7 @@ fn write_const_expr(
                 indices,
             } = &**gep;
             out.push_str("getelementptr ");
-            write_gep_flags(u32::from(*flags), out);
+            write_gep_flags(*flags, out);
             if let Some((lower, upper)) = inrange {
                 out.push_str("inrange(");
                 write_i128(out, *lower);
