@@ -2148,6 +2148,48 @@ fn reads_cpp_debug_arg_list_from_function_records() {
 }
 
 #[test]
+fn enumerator_roundtrip_preserves_signed_and_unsigned_values() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_enumerator.ll");
+    let source = fs::read_to_string(path).expect("read enumerator fixture");
+    let mut module = parse_module(&source).expect("parse enumerator fixture");
+    verify_module(&module).expect("verify enumerator fixture");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("!DIEnumerator(name: \"A\", value: 0)"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("!DIEnumerator(name: \"B\", value: -1)"),
+        "{printed}"
+    );
+    assert!(
+        printed
+            .contains("!DIEnumerator(name: \"C\", value: 18446744073709551615, isUnsigned: true)"),
+        "{printed}"
+    );
+    let bytes = write_bitcode(&mut module).expect("write enumerator fixture");
+    let read = read_bitcode(&bytes).expect("read enumerator fixture");
+    verify_module(&read).expect("verify enumerator bitcode");
+    assert_eq!(printed, print_module(&read));
+}
+
+#[test]
+fn reads_cpp_enumerator() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_enumerator.bc");
+    let bytes = fs::read(path).expect("read C++ enumerator fixture");
+    let module = read_bitcode(&bytes).expect("read C++ enumerator fixture");
+    verify_module(&module).expect("verify C++ enumerator fixture");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("!DIEnumerator(name: \"B\", value: -1)")
+            && printed.contains("value: 18446744073709551615, isUnsigned: true"),
+        "{printed}"
+    );
+}
+
+#[test]
 fn subrange_and_array_type_roundtrip() {
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_subrange.ll");

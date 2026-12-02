@@ -45,6 +45,7 @@ const METADATA_DISTINCT_NODE: u64 = 5;
 const METADATA_LOCATION: u64 = 7;
 const METADATA_NAMED_NODE: u64 = 10;
 const METADATA_SUBRANGE: u64 = 13;
+const METADATA_ENUMERATOR: u64 = 14;
 const METADATA_BASIC_TYPE: u64 = 15;
 const METADATA_COMPOSITE_TYPE: u64 = 18;
 const METADATA_FILE: u64 = 16;
@@ -1133,6 +1134,51 @@ impl Reader {
         )
     }
 
+    fn read_debug_enumerator(&mut self, record: &Record) -> Result<()> {
+        if record.operands.len() < 3 {
+            return Err(Error::bitcode("invalid DIEnumerator record"));
+        }
+        let distinct = record.operands[0] & 1 != 0;
+        let is_unsigned = record.operands[0] & 2 != 0;
+        let is_big_int = record.operands[0] & 4 != 0;
+        let (bit_width, name_index, value_index) = if is_big_int {
+            (Self::debug_u32(record.operands[1]), 2, 3)
+        } else {
+            (64, 2, 1)
+        };
+        if bit_width > 64 {
+            return Err(Error::bitcode("DIEnumerator wider than 64 bits"));
+        }
+        let rotated = record.operands[value_index];
+        let decoded = if rotated & 1 == 0 {
+            rotated >> 1
+        } else if rotated == 1 {
+            1u64 << 63
+        } else {
+            (-(rotated as i64 >> 1)) as u64
+        };
+        let value = if bit_width >= 64 {
+            decoded
+        } else {
+            let mask = (1u64 << bit_width) - 1;
+            let mut value = decoded & mask;
+            if !is_unsigned && value & (1u64 << (bit_width - 1)) != 0 {
+                value |= !mask;
+            }
+            value
+        };
+        let name = self.debug_metadata_opt(record.operands[name_index])?;
+        self.push_debug(
+            distinct,
+            DebugKind::Enumerator {
+                value,
+                bit_width,
+                is_unsigned,
+                name,
+            },
+        )
+    }
+
     fn read_debug_subrange(&mut self, record: &Record) -> Result<()> {
         if record.operands.len() < 3 {
             return Err(Error::bitcode("invalid DISubrange record"));
@@ -1685,6 +1731,7 @@ impl Reader {
                 METADATA_BASIC_TYPE => self.read_debug_basic_type(record)?,
                 METADATA_COMPOSITE_TYPE => self.read_debug_composite_type(record)?,
                 METADATA_SUBRANGE => self.read_debug_subrange(record)?,
+                METADATA_ENUMERATOR => self.read_debug_enumerator(record)?,
                 METADATA_SUBROUTINE_TYPE => self.read_debug_subroutine_type(record)?,
                 METADATA_COMPILE_UNIT => self.read_debug_compile_unit(record)?,
                 METADATA_SUBPROGRAM => self.read_debug_subprogram(record)?,

@@ -132,6 +132,12 @@ pub enum DebugKind {
         file: Option<MetadataId>,
         line: u32,
     },
+    Enumerator {
+        value: u64,
+        bit_width: u32,
+        is_unsigned: bool,
+        name: Option<MetadataId>,
+    },
     Subrange {
         count: Option<MetadataId>,
         lower_bound: Option<MetadataId>,
@@ -266,6 +272,7 @@ pub fn is_tag(name: &str) -> bool {
             | "DIArgList"
             | "DICompositeType"
             | "DISubrange"
+            | "DIEnumerator"
     )
 }
 
@@ -285,6 +292,7 @@ impl DebugNode {
             DebugKind::Expression { .. } => "DIExpression",
             DebugKind::ArgList { .. } => "DIArgList",
             DebugKind::Label { .. } => "DILabel",
+            DebugKind::Enumerator { .. } => "DIEnumerator",
             DebugKind::Subrange { .. } => "DISubrange",
             DebugKind::CompositeType { .. } => "DICompositeType",
             DebugKind::AssignId => "DIAssignID",
@@ -427,6 +435,7 @@ impl DebugNode {
                 push(*name);
                 push(*file);
             }
+            DebugKind::Enumerator { name, .. } => push(*name),
             DebugKind::Subrange {
                 count,
                 lower_bound,
@@ -495,6 +504,23 @@ pub fn parse_tag(name: &str) -> Option<u64> {
         "DW_TAG_unspecified_parameters" => 0x18,
         _ => return None,
     })
+}
+
+/// Returns the APInt bit width LLVM assigns to a `DIEnumerator` value.
+pub fn enumerator_bit_width(value: u64, is_unsigned: bool) -> u32 {
+    if is_unsigned {
+        return 64u32.saturating_sub(value.leading_zeros()).max(1);
+    }
+    let signed = value as i64;
+    if signed >= 0 {
+        (64 - value.leading_zeros())
+            .saturating_add(1)
+            .min(64)
+            .max(1)
+    } else {
+        let magnitude = signed.wrapping_neg() as u64 - 1;
+        (64 - magnitude.leading_zeros()).saturating_add(1).max(1)
+    }
 }
 
 /// Formats a `DW_TAG_*` value.

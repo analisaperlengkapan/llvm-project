@@ -2097,6 +2097,16 @@ impl<'a> Parser<'a> {
                 extra_inhabitants: debug_int(fields, "num_extra_inhabitants").unwrap_or(0) as u32,
                 flags: debug_flags(fields, "flags", debug::parse_di_flag).unwrap_or(0) as u32,
             },
+            "DIEnumerator" => {
+                let value = debug_int(fields, "value").unwrap_or(0);
+                let is_unsigned = debug_bool(fields, "isUnsigned").unwrap_or(false);
+                DebugKind::Enumerator {
+                    name: self.debug_string(fields, "name"),
+                    value,
+                    bit_width: debug::enumerator_bit_width(value, is_unsigned),
+                    is_unsigned,
+                }
+            }
             "DISubrange" => DebugKind::Subrange {
                 count: self.debug_meta_or_int(fields, "count"),
                 lower_bound: self.debug_meta_or_int(fields, "lowerBound"),

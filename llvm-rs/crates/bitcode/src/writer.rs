@@ -41,6 +41,7 @@ const METADATA_DISTINCT_NODE: u32 = 5;
 const METADATA_LOCATION: u32 = 7;
 const METADATA_NAMED_NODE: u32 = 10;
 const METADATA_SUBRANGE: u32 = 13;
+const METADATA_ENUMERATOR: u32 = 14;
 const METADATA_BASIC_TYPE: u32 = 15;
 const METADATA_COMPOSITE_TYPE: u32 = 18;
 const METADATA_FILE: u32 = 16;
@@ -1723,6 +1724,28 @@ impl<'a> Writer<'a> {
                     u64::from(*flags),
                 ];
                 self.stream.emit_record(METADATA_BASIC_TYPE, &record);
+            }
+            DebugKind::Enumerator {
+                value,
+                bit_width,
+                is_unsigned,
+                name,
+            } => {
+                record.push(u64::from(node.distinct) | (u64::from(*is_unsigned) << 1) | 4);
+                record.push(u64::from(*bit_width));
+                record.push(self.debug_opt_id(*name)?);
+                let raw = if *bit_width >= 64 {
+                    *value
+                } else {
+                    *value & ((1u64 << *bit_width) - 1)
+                };
+                let rotated = if (raw as i64) >= 0 {
+                    raw << 1
+                } else {
+                    raw.wrapping_neg() << 1 | 1
+                };
+                record.push(rotated);
+                self.stream.emit_record(METADATA_ENUMERATOR, &record);
             }
             DebugKind::Subrange {
                 count,

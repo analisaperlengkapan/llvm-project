@@ -688,6 +688,25 @@ fn write_debug_node(
                 write_di_flags(out, u64::from(*flags));
             }
         }
+        DebugKind::Enumerator {
+            value,
+            is_unsigned,
+            name,
+            ..
+        } => {
+            debug_field(out, &mut first, "name");
+            write_debug_string(module, *name, ids, out);
+            debug_field(out, &mut first, "value");
+            if *is_unsigned {
+                write_u64(out, *value);
+            } else {
+                let _ = write!(out, "{}", *value as i64);
+            }
+            if *is_unsigned {
+                debug_field(out, &mut first, "isUnsigned");
+                out.push_str("true");
+            }
+        }
         DebugKind::Subrange {
             count,
             lower_bound,
