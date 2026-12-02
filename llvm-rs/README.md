@@ -524,19 +524,19 @@ and 5 after 2 at 10000:
 
 | Functions | Tool | C++ | Rust (`dist`) | Speedup | C++ RSS | Rust RSS |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| 1000 | `llvm-as` | 71.4 ms | 20.7 ms | 3.45x | 62.1 MiB | 15.5 MiB |
-| 1000 | `llvm-dis` | 58.3 ms | 15.5 ms | 3.76x | 59.4 MiB | 15.5 MiB |
-| 5000 | `llvm-as` | 338.2 ms | 95.5 ms | 3.54x | 104.9 MiB | 20.6 MiB |
-| 5000 | `llvm-dis` | 256.0 ms | 70.6 ms | 3.63x | 94.3 MiB | 15.6 MiB |
-| 10000 | `llvm-as` | 682.7 ms | 190.7 ms | 3.58x | 159.1 MiB | 38.3 MiB |
-| 10000 | `llvm-dis` | 518.2 ms | 144.0 ms | 3.60x | 138.4 MiB | 29.2 MiB |
+| 1000 | `llvm-as` | 71.6 ms | 21.0 ms | 3.41x | 62.1 MiB | 15.4 MiB |
+| 1000 | `llvm-dis` | 58.5 ms | 15.5 ms | 3.77x | 59.4 MiB | 15.4 MiB |
+| 5000 | `llvm-as` | 337.3 ms | 97.1 ms | 3.47x | 104.4 MiB | 19.1 MiB |
+| 5000 | `llvm-dis` | 254.2 ms | 71.1 ms | 3.58x | 94.2 MiB | 15.8 MiB |
+| 10000 | `llvm-as` | 681.3 ms | 194.5 ms | 3.50x | 159.1 MiB | 35.6 MiB |
+| 10000 | `llvm-dis` | 519.1 ms | 143.5 ms | 3.62x | 138.5 MiB | 29.2 MiB |
 
 The 5000-function assembler still keeps the whole module live, but the chunked
 disassembler holds only one function of output at a time. Rust's memory
 advantage is about 3.8-6.0x across these cases, with throughput 3.4-3.8x higher.
 At 10000 functions the doubling function and constant arenas raise Rust's
-disassembler peak to 29.2 MiB, still 4.7x below C++ and with 3.60x the
-throughput.
+disassembler peak to 29.2 MiB, still 4.7x below C++ and with 3.62x the
+throughput. The assembler peaks at 35.6 MiB, 4.5x below C++ and 3.50x faster.
 Fat LTO with one codegen unit (`--profile dist`) is 3-8% faster than the daily
 `release` profile on assembly and neutral on disassembly; the ratio table uses
 that profile so the comparison is not inflated by the daily build settings.
@@ -592,8 +592,12 @@ fell to 38.2 MiB, end-to-end assembly improved by 0.7-2.2%, and in-process
 assembly improved by 3.4%. Disassembly then memory-mapped its bitcode input and
 released pages behind the reader. Its peak RSS fell from 33.0 to 29.2 MiB at
 10000 functions and from 17.5 to 15.6 MiB at 5000, with end-to-end disassembly
-about 0.6% faster. The differential suite still reports byte-identical output
-for every corpus (68 pass, 0 fail).
+about 0.6% faster. Large assembly outputs then streamed directly to the output
+file in 256 KiB chunks, patching block sizes with seeks; small outputs stay in
+memory. Assembly peak RSS fell from 38.3 to 35.6 MiB at 10000 functions and from
+20.6 to 19.1 MiB at 5000, with assembly time within about 1% of the memory
+writer. The differential suite still reports byte-identical output for every
+corpus (68 pass, 0 fail).
 
 
 ### Writer layout and abbreviations

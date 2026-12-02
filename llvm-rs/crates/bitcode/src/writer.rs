@@ -8,6 +8,7 @@ use llvm_rust_ir::{
     Module, Operand, OperandKind, TailKind, Type, TypeId, Visibility,
 };
 use llvm_rust_support::{Error, FastHashMap, FastHashSet, Result, Symbol};
+use std::fs::File;
 use std::rc::Rc;
 
 use crate::attrs::{
@@ -168,6 +169,15 @@ pub fn write_bitcode_with_options(module: &mut Module, options: WriteOptions) ->
     let mut writer = Writer::new(module, options.llvm19_compat);
     writer.write()?;
     Ok(writer.finish())
+}
+
+/// Writes bitcode directly to a file, flushing completed chunks as it goes.
+pub fn write_bitcode_to_file(module: &mut Module, options: WriteOptions, file: File) -> Result<()> {
+    ensure_implicit_alloca(module);
+    ensure_token_none(module);
+    let mut writer = Writer::new_file(module, options.llvm19_compat, file);
+    writer.write()?;
+    writer.finish_file()
 }
 
 fn ensure_implicit_alloca(module: &mut Module) {
@@ -351,6 +361,14 @@ struct Writer<'a> {
 
 impl<'a> Writer<'a> {
     fn new(module: &'a mut Module, llvm19_compat: bool) -> Self {
+        Self::with_stream(module, llvm19_compat, BitWriter::new())
+    }
+
+    fn new_file(module: &'a mut Module, llvm19_compat: bool, file: File) -> Self {
+        Self::with_stream(module, llvm19_compat, BitWriter::new_file(file))
+    }
+
+    fn with_stream(module: &'a mut Module, llvm19_compat: bool, stream: BitWriter) -> Self {
         let type_order = enumerate_type_order(module);
         let mut type_ids = vec![u32::MAX; module.types.len()];
         for (index, id) in type_order.iter().enumerate() {
@@ -522,7 +540,7 @@ impl<'a> Writer<'a> {
         let (metadata_ids, metadata_order) = enumerate_metadata_ids(module);
         Self {
             module,
-            stream: BitWriter::new(),
+            stream,
             type_ids,
             metadata_ids,
             metadata_order,
@@ -2525,6 +2543,12 @@ impl<'a> Writer<'a> {
     fn finish(self) -> Vec<u8> {
         self.stream.finish()
     }
+
+    fn finish_file(self) -> Result<()> {
+        self.stream
+            .finish_file()
+            .map_err(|error| Error::io(error.to_string()))
+    }
 }
 
 fn enumerate_type_order(module: &Module) -> Vec<TypeId> {
@@ -2934,5 +2958,23 @@ mod tests {
                 .expect("second metadata id"),
             1
         );
+    }
+    #[test]
+    fn file_writer_matches_memory_writer() {
+        let source = "define i32 @f() {\nentry:\n  ret i32 0\n}\n";
+        let options = WriteOptions::default();
+        let mut memory_module = llvm_rust_ir::parse_module(source).expect("parse memory");
+        let memory = write_bitcode_with_options(&mut memory_module, options).expect("write memory");
+        let path = std::env::temp_dir().join(format!(
+            "llvm-rust-file-writer-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let file = File::create(&path).expect("create bitcode");
+        let mut file_module = llvm_rust_ir::parse_module(source).expect("parse file");
+        write_bitcode_to_file(&mut file_module, options, file).expect("write file");
+        let disk = std::fs::read(&path).expect("read bitcode");
+        std::fs::remove_file(path).expect("remove bitcode");
+        assert_eq!(memory, disk);
     }
 }

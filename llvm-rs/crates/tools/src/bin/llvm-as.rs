@@ -4,7 +4,7 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::exit;
 
-use llvm_rust_bitcode::{WriteOptions, write_bitcode_with_options};
+use llvm_rust_bitcode::{WriteOptions, write_bitcode_to_file, write_bitcode_with_options};
 use llvm_rust_ir::{ParseOptions, parse_module_with_release, verify_module};
 use llvm_rust_support::{Error, Result};
 use llvm_rust_tools::mmap_source::MappedSource;
@@ -71,6 +71,8 @@ fn run() -> Result<()> {
         },
     )
     .map_err(|error| Error::parse(error.render(&path, source)))?;
+    // Streaming pays a seek per block-size patch; keep small outputs in memory.
+    let stream_output = source.len() >= 2 * 1024 * 1024;
     drop(mapped);
     drop(owned_source);
     if let Err(errors) = verify_module(&module) {
@@ -79,16 +81,22 @@ fn run() -> Result<()> {
         }
         return Err(Error::verify("module failed verification"));
     }
-    let bytes = write_bitcode_with_options(
-        &mut module,
-        WriteOptions {
-            llvm19_compat: llvm19,
-        },
-    )?;
-
+    let options = WriteOptions {
+        llvm19_compat: llvm19,
+    };
     match output.as_deref() {
-        Some("-") | None => io::stdout().write_all(&bytes)?,
-        Some(path) => fs::write(path, &bytes)?,
+        Some(path) if path != "-" && stream_output => {
+            let file = fs::File::create(path)?;
+            write_bitcode_to_file(&mut module, options, file)?;
+        }
+        Some(path) if path != "-" => {
+            let bytes = write_bitcode_with_options(&mut module, options)?;
+            fs::write(path, &bytes)?;
+        }
+        _ => {
+            let bytes = write_bitcode_with_options(&mut module, options)?;
+            io::stdout().write_all(&bytes)?;
+        }
     }
     io::stdout().flush()?;
     // The process is exiting; let the kernel reclaim the module and output

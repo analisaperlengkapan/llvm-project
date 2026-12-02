@@ -4,6 +4,8 @@
 //! significant bit first. Records are either unabbreviated (a fixed layout) or
 //! described by a per-block abbreviation.
 
+use std::fs::File;
+use std::io::{self, Seek, SeekFrom, Write};
 use std::sync::Arc;
 
 use llvm_rust_support::{Error, FastHashMap, Result};
@@ -47,10 +49,24 @@ struct BlockFrame {
     prev_abbrevs: Vec<Vec<AbbrevOp>>,
 }
 
+const FILE_FLUSH_BYTES: usize = 1 << 18;
+
+#[derive(Debug)]
+enum BitOutput {
+    Memory(Vec<u8>),
+    File {
+        file: File,
+        buffer: Vec<u8>,
+        flushed: u64,
+    },
+}
+
 /// Bit-level writer producing a complete bitcode stream.
 #[derive(Debug)]
 pub struct BitWriter {
-    bytes: Vec<u8>,
+    output: BitOutput,
+    len: usize,
+    error: Option<io::Error>,
     cur: u32,
     bit: u32,
     code_len: u32,
@@ -65,7 +81,9 @@ pub struct BitWriter {
 impl BitWriter {
     pub fn new() -> Self {
         Self {
-            bytes: MAGIC.to_le_bytes().to_vec(),
+            output: BitOutput::Memory(MAGIC.to_le_bytes().to_vec()),
+            len: 4,
+            error: None,
             cur: 0,
             bit: 0,
             code_len: 2,
@@ -78,6 +96,113 @@ impl BitWriter {
         }
     }
 
+    /// Creates a writer that streams completed output to `file`.
+    pub fn new_file(file: File) -> Self {
+        let mut writer = Self {
+            output: BitOutput::File {
+                file,
+                buffer: Vec::with_capacity(FILE_FLUSH_BYTES),
+                flushed: 0,
+            },
+            len: 0,
+            error: None,
+            cur: 0,
+            bit: 0,
+            code_len: 2,
+            blocks: Vec::new(),
+            abbrevs: Vec::new(),
+            deferred: None,
+            plan_cache: Vec::new(),
+            last_plan: None,
+            function_blockinfo_plan: None,
+        };
+        writer.push_bytes(&MAGIC.to_le_bytes());
+        writer
+    }
+
+    #[inline]
+    fn push_word(&mut self, word: u32) {
+        self.push_bytes(&word.to_le_bytes());
+    }
+
+    #[inline]
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        self.len += bytes.len();
+        let result = match &mut self.output {
+            BitOutput::Memory(buffer) => {
+                buffer.extend_from_slice(bytes);
+                Ok(())
+            }
+            BitOutput::File {
+                file,
+                buffer,
+                flushed,
+            } => {
+                buffer.extend_from_slice(bytes);
+                if buffer.len() >= FILE_FLUSH_BYTES {
+                    flush_file(file, buffer, flushed)
+                } else {
+                    Ok(())
+                }
+            }
+        };
+        if let Err(error) = result
+            && self.error.is_none()
+        {
+            self.error = Some(error);
+        }
+    }
+
+    fn patch_word(&mut self, word: usize, value: u32) {
+        let offset = word * 4;
+        let bytes = value.to_le_bytes();
+        let result = (|| -> io::Result<()> {
+            match &mut self.output {
+                BitOutput::Memory(buffer) => {
+                    buffer[offset..offset + 4].copy_from_slice(&bytes);
+                }
+                BitOutput::File {
+                    file,
+                    buffer,
+                    flushed,
+                } => {
+                    if offset as u64 >= *flushed {
+                        let relative = offset as u64 - *flushed;
+                        let index = relative as usize;
+                        buffer[index..index + 4].copy_from_slice(&bytes);
+                    } else {
+                        let end = *flushed + buffer.len() as u64;
+                        file.seek(SeekFrom::Start(offset as u64))?;
+                        file.write_all(&bytes)?;
+                        file.seek(SeekFrom::Start(end))?;
+                    }
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = result
+            && self.error.is_none()
+        {
+            self.error = Some(error);
+        }
+    }
+
+    fn flush_output(&mut self) -> io::Result<()> {
+        if let Some(error) = self.error.take() {
+            return Err(error);
+        }
+        if let BitOutput::File {
+            file,
+            buffer,
+            flushed,
+        } = &mut self.output
+        {
+            flush_file(file, buffer, flushed)?;
+            file.flush()?;
+        }
+        Ok(())
+    }
+
     pub fn write_bits(&mut self, value: u64, bits: u32) {
         debug_assert!(bits > 0 && bits <= 32);
         let mask = if bits == 32 {
@@ -88,7 +213,7 @@ impl BitWriter {
         let value = (value as u32) & mask;
         self.cur |= value << self.bit;
         if self.bit + bits >= 32 {
-            self.bytes.extend_from_slice(&self.cur.to_le_bytes());
+            self.push_word(self.cur);
             self.cur = if self.bit == 0 {
                 0
             } else {
@@ -102,7 +227,7 @@ impl BitWriter {
 
     pub fn align32(&mut self) {
         if self.bit != 0 {
-            self.bytes.extend_from_slice(&self.cur.to_le_bytes());
+            self.push_word(self.cur);
             self.cur = 0;
             self.bit = 0;
         }
@@ -141,8 +266,8 @@ impl BitWriter {
         self.write_vbr(block_id as u64, BLOCK_ID_WIDTH);
         self.write_vbr(code_len as u64, CODE_LEN_WIDTH);
         self.align32();
-        let size_word = self.bytes.len() / 4;
-        self.bytes.extend_from_slice(&[0; 4]);
+        let size_word = self.len / 4;
+        self.push_word(0);
         let prev_code_len = self.code_len;
         let prev_abbrevs = core::mem::take(&mut self.abbrevs);
         self.blocks.push(BlockFrame {
@@ -157,9 +282,8 @@ impl BitWriter {
         self.write_code(END_BLOCK);
         self.align32();
         let frame = self.blocks.pop().expect("unbalanced bitstream blocks");
-        let size = (self.bytes.len() / 4 - frame.size_word - 1) as u32;
-        let offset = frame.size_word * 4;
-        self.bytes[offset..offset + 4].copy_from_slice(&size.to_le_bytes());
+        let size = (self.len / 4 - frame.size_word - 1) as u32;
+        self.patch_word(frame.size_word, size);
         self.code_len = frame.prev_code_len;
         self.abbrevs = frame.prev_abbrevs;
     }
@@ -402,8 +526,27 @@ impl BitWriter {
     pub fn finish(mut self) -> Vec<u8> {
         self.align32();
         debug_assert!(self.blocks.is_empty());
-        self.bytes
+        match self.output {
+            BitOutput::Memory(bytes) => bytes,
+            BitOutput::File { .. } => panic!("bitcode writer was opened on a file"),
+        }
     }
+
+    /// Flushes a file-backed writer and reports any write error.
+    pub fn finish_file(mut self) -> io::Result<()> {
+        self.align32();
+        debug_assert!(self.blocks.is_empty());
+        self.flush_output()
+    }
+}
+
+fn flush_file(file: &mut File, buffer: &mut Vec<u8>, flushed: &mut u64) -> io::Result<()> {
+    if !buffer.is_empty() {
+        file.write_all(buffer)?;
+        *flushed += buffer.len() as u64;
+        buffer.clear();
+    }
+    Ok(())
 }
 
 impl Default for BitWriter {
