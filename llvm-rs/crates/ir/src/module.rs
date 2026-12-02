@@ -1012,18 +1012,14 @@ impl Module {
     fn metadata_operand_at_order(
         child: MetadataId,
         time: usize,
-        redirects: &FastHashMap<MetadataId, MetadataId>,
-        order: &FastHashMap<MetadataId, usize>,
+        redirects: &FastHashMap<MetadataId, (MetadataId, usize)>,
     ) -> MetadataId {
         let mut current = child;
         for _ in 0..=redirects.len() {
-            let Some(&next) = redirects.get(&current) else {
+            let Some(&(next, valid_order)) = redirects.get(&current) else {
                 break;
             };
-            let Some(&source_order) = order.get(&current) else {
-                break;
-            };
-            if source_order >= time || next == current {
+            if valid_order >= time || next == current {
                 break;
             }
             current = next;
@@ -1034,18 +1030,17 @@ impl Module {
     fn metadata_operands_at_order(
         raw: &[MetadataOperand],
         time: usize,
-        redirects: &FastHashMap<MetadataId, MetadataId>,
-        order: &FastHashMap<MetadataId, usize>,
+        redirects: &FastHashMap<MetadataId, (MetadataId, usize)>,
     ) -> Vec<MetadataOperand> {
         raw.iter()
             .map(|operand| match operand {
                 MetadataOperand::Null => MetadataOperand::Null,
                 MetadataOperand::Inline(child) => MetadataOperand::Inline(
-                    Self::metadata_operand_at_order(*child, time, redirects, order),
+                    Self::metadata_operand_at_order(*child, time, redirects),
                 ),
-                MetadataOperand::Node(child) => MetadataOperand::Node(
-                    Self::metadata_operand_at_order(*child, time, redirects, order),
-                ),
+                MetadataOperand::Node(child) => {
+                    MetadataOperand::Node(Self::metadata_operand_at_order(*child, time, redirects))
+                }
             })
             .collect()
     }
@@ -1075,7 +1070,14 @@ impl Module {
                 _ => None,
             })
             .collect();
-        let definition_redirects = canonical.clone();
+        // Projecting an operand to an earlier definition order must not see a
+        // merge that only became valid later. Parser redirects become valid at
+        // the definition that caused them; interned tuple merges become valid
+        // at the later tuple's creation order.
+        let mut redirect_times: FastHashMap<MetadataId, (MetadataId, usize)> = canonical
+            .iter()
+            .map(|(&from, &to)| (from, (to, order.get(&from).copied().unwrap_or(usize::MAX))))
+            .collect();
         let mut distinct_nodes: FastHashSet<MetadataId> = ids
             .iter()
             .filter(|&&id| matches!(self.metadata(id), Metadata::Node { distinct: true, .. }))
@@ -1169,8 +1171,7 @@ impl Module {
                                 Self::metadata_operands_at_order(
                                     raw,
                                     creation_order,
-                                    &definition_redirects,
-                                    order,
+                                    &redirect_times,
                                 )
                             })
                             .unwrap_or_else(|| operands.clone());
@@ -1198,11 +1199,17 @@ impl Module {
                                     if *child == id
                             )
                         });
+                        let mut merge_valid_order = None;
                         let target = if distinct {
                             id
                         } else {
                             let mut target = match nodes.get(&original_key).copied() {
-                                Some(existing) => existing,
+                                Some(existing) => {
+                                    if existing != id {
+                                        merge_valid_order = Some(creation_order);
+                                    }
+                                    existing
+                                }
                                 None => {
                                     nodes.insert(original_key.clone(), id);
                                     id
@@ -1253,8 +1260,7 @@ impl Module {
                                                 let projected = Self::metadata_operands_at_order(
                                                     raw,
                                                     creation_order,
-                                                    &definition_redirects,
-                                                    order,
+                                                    &redirect_times,
                                                 );
                                                 (projected == creation_operands).then_some(other)
                                             })
@@ -1263,6 +1269,7 @@ impl Module {
                                             })
                                         {
                                             target = candidate;
+                                            merge_valid_order = Some(creation_order);
                                             for value in nodes.values_mut() {
                                                 if *value == id {
                                                     *value = candidate;
@@ -1284,6 +1291,11 @@ impl Module {
                             }
                             target
                         };
+                        if target != id
+                            && let Some(valid_order) = merge_valid_order
+                        {
+                            redirect_times.entry(id).or_insert((target, valid_order));
+                        }
                         let node_distinct =
                             distinct || originally_self_referential || self_referential;
                         canonical.insert(id, target);
