@@ -7,6 +7,7 @@
 
 pub mod attrs;
 pub mod constant;
+pub mod debug;
 pub mod function;
 pub mod inst;
 pub mod linkage;

@@ -2069,3 +2069,18 @@ fn keeps_named_result_after_overflow_result_map() {
     assert!(printed.contains("%last = add i32 0, 1"), "{printed}");
     assert!(printed.contains("ret i32 %last"), "{printed}");
 }
+
+#[test]
+fn reads_cpp_debug_locations_from_function_records() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_info.bc");
+    let bytes = fs::read(path).expect("read debug bitcode fixture");
+    let module = read_bitcode(&bytes).expect("read debug bitcode fixture");
+    verify_module(&module).expect("verify debug bitcode fixture");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("!DILocation(line: 2, column: 3"),
+        "{printed}"
+    );
+    assert!(printed.contains("!DILexicalBlockFile("), "{printed}");
+    assert!(printed.contains("!dbg"), "{printed}");
+}

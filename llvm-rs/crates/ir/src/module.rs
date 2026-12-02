@@ -256,6 +256,8 @@ pub enum Metadata {
         distinct: bool,
         operands: Vec<MetadataOperand>,
     },
+    /// A specialized debug-info node, spelled `!DIFile(...)` and friends.
+    Debug(Box<crate::debug::DebugNode>),
 }
 
 /// Key for the scalar constant cache.
@@ -1174,7 +1176,8 @@ impl Module {
                             match self.metadata(id) {
                                 Metadata::Placeholder
                                 | Metadata::String(_)
-                                | Metadata::LocalValue { .. } => {
+                                | Metadata::LocalValue { .. }
+                                | Metadata::Debug(_) => {
                                     canonical.insert(id, id);
                                 }
                                 Metadata::Value { value, .. } => {
@@ -1467,12 +1470,22 @@ impl Module {
             if !live.insert(id) {
                 continue;
             }
-            if let Metadata::Node { operands, .. } = self.metadata(id) {
-                for operand in operands {
-                    if let MetadataOperand::Inline(child) | MetadataOperand::Node(child) = operand {
-                        stack.push(*child);
+            match self.metadata(id) {
+                Metadata::Node { operands, .. } => {
+                    for operand in operands {
+                        if let MetadataOperand::Inline(child) | MetadataOperand::Node(child) =
+                            operand
+                        {
+                            stack.push(*child);
+                        }
                     }
                 }
+                Metadata::Debug(node) => {
+                    let mut refs = Vec::new();
+                    node.push_metadata_refs(&mut refs);
+                    stack.extend(refs);
+                }
+                _ => {}
             }
         }
         live
@@ -1483,6 +1496,40 @@ impl Module {
         self.metadata.get(id)
     }
 
+    fn is_printable_metadata(&self, id: MetadataId) -> bool {
+        match self.metadata(id) {
+            Metadata::Node { .. } => true,
+            Metadata::Debug(node) => !node.is_expression(),
+            _ => false,
+        }
+    }
+
+    fn push_printable_metadata_children(&self, id: MetadataId, stack: &mut Vec<MetadataId>) {
+        match self.metadata(id) {
+            Metadata::Node { operands, .. } => {
+                for operand in operands.iter().rev() {
+                    let (MetadataOperand::Node(child) | MetadataOperand::Inline(child)) = operand
+                    else {
+                        continue;
+                    };
+                    if self.is_printable_metadata(*child) {
+                        stack.push(*child);
+                    }
+                }
+            }
+            Metadata::Debug(node) => {
+                let mut refs = Vec::new();
+                node.push_metadata_refs(&mut refs);
+                for child in refs.into_iter().rev() {
+                    if self.is_printable_metadata(child) {
+                        stack.push(child);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Metadata nodes in LLVM's printer order: depth-first from named roots,
     /// then remaining definitions in record order.
     pub fn ordered_metadata(&self) -> Vec<MetadataId> {
@@ -1491,7 +1538,7 @@ impl Module {
         let mut stack = Vec::new();
         for (_, roots) in &self.named_metadata {
             for root in roots.iter().rev() {
-                if matches!(self.metadata(*root), Metadata::Node { .. }) {
+                if self.is_printable_metadata(*root) {
                     stack.push(*root);
                 }
             }
@@ -1500,37 +1547,26 @@ impl Module {
                     continue;
                 }
                 ordered.push(id);
-                let Metadata::Node { operands, .. } = self.metadata(id) else {
-                    continue;
-                };
-                for operand in operands.iter().rev() {
-                    let (MetadataOperand::Node(child) | MetadataOperand::Inline(child)) = operand
-                    else {
-                        continue;
-                    };
-                    if matches!(self.metadata(*child), Metadata::Node { .. }) {
-                        stack.push(*child);
-                    }
-                }
+                self.push_printable_metadata_children(id, &mut stack);
             }
         }
         let mut attachment_roots = Vec::new();
         for (_, global) in self.globals.iter() {
             for attachment in global.metadata() {
-                if matches!(self.metadata(attachment.node), Metadata::Node { .. }) {
+                if self.is_printable_metadata(attachment.node) {
                     attachment_roots.push(attachment.node);
                 }
             }
         }
         for (_, function) in self.functions.iter() {
             for attachment in function.metadata() {
-                if matches!(self.metadata(attachment.node), Metadata::Node { .. }) {
+                if self.is_printable_metadata(attachment.node) {
                     attachment_roots.push(attachment.node);
                 }
             }
             for (_, inst) in function.insts.iter() {
                 for attachment in inst.metadata() {
-                    if matches!(self.metadata(attachment.node), Metadata::Node { .. }) {
+                    if self.is_printable_metadata(attachment.node) {
                         attachment_roots.push(attachment.node);
                     }
                 }
@@ -1542,21 +1578,16 @@ impl Module {
                 continue;
             }
             ordered.push(id);
-            let Metadata::Node { operands, .. } = self.metadata(id) else {
-                continue;
-            };
-            for operand in operands.iter().rev() {
-                let (MetadataOperand::Node(child) | MetadataOperand::Inline(child)) = operand
-                else {
-                    continue;
-                };
-                if matches!(self.metadata(*child), Metadata::Node { .. }) {
-                    stack.push(*child);
-                }
-            }
+            self.push_printable_metadata_children(id, &mut stack);
         }
         for id in &self.metadata_nodes {
-            if seen.insert(*id) {
+            if seen.insert(*id)
+                && (self.is_printable_metadata(*id)
+                    || matches!(
+                        self.metadata(*id),
+                        Metadata::String(_) | Metadata::Value { .. }
+                    ))
+            {
                 ordered.push(*id);
             }
         }
@@ -1569,7 +1600,7 @@ impl Module {
             };
             for operand in operands.iter().rev() {
                 if let MetadataOperand::Inline(child) = operand
-                    && matches!(self.metadata(*child), Metadata::Node { .. })
+                    && self.is_printable_metadata(*child)
                 {
                     inline.push(*child);
                 }
@@ -1580,16 +1611,7 @@ impl Module {
                 continue;
             }
             ordered.push(id);
-            let Metadata::Node { operands, .. } = self.metadata(id) else {
-                continue;
-            };
-            for operand in operands.iter().rev() {
-                if let MetadataOperand::Inline(child) = operand
-                    && matches!(self.metadata(*child), Metadata::Node { .. })
-                {
-                    inline.push(*child);
-                }
-            }
+            self.push_printable_metadata_children(id, &mut inline);
         }
         ordered
     }

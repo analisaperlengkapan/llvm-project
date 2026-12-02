@@ -1,5 +1,6 @@
 //! LLVM bitcode writer for the Track B IR subset.
 
+use llvm_rust_ir::debug::{DebugKind, DebugNode};
 use llvm_rust_ir::inst::alignment_value;
 use llvm_rust_ir::ty::write_type;
 use llvm_rust_ir::{
@@ -37,7 +38,17 @@ const METADATA_VALUE: u32 = 2;
 const METADATA_NODE: u32 = 3;
 const METADATA_NAME: u32 = 4;
 const METADATA_DISTINCT_NODE: u32 = 5;
+const METADATA_LOCATION: u32 = 7;
 const METADATA_NAMED_NODE: u32 = 10;
+const METADATA_BASIC_TYPE: u32 = 15;
+const METADATA_FILE: u32 = 16;
+const METADATA_SUBROUTINE_TYPE: u32 = 19;
+const METADATA_COMPILE_UNIT: u32 = 20;
+const METADATA_SUBPROGRAM: u32 = 21;
+const METADATA_LEXICAL_BLOCK: u32 = 22;
+const METADATA_LEXICAL_BLOCK_FILE: u32 = 23;
+const METADATA_LOCAL_VAR: u32 = 28;
+const METADATA_EXPRESSION: u32 = 29;
 const METADATA_ATTACHMENT: u32 = 11;
 const METADATA_KIND: u32 = 6;
 const METADATA_GLOBAL_DECL_ATTACHMENT: u32 = 36;
@@ -325,6 +336,8 @@ fn enumerate_metadata_ids(module: &Module) -> (Vec<u64>, Vec<MetadataId>) {
             Metadata::Node {
                 distinct: false, ..
             } => nodes.push(*id),
+            Metadata::Debug(node) if node.distinct => distinct.push(*id),
+            Metadata::Debug(_) => nodes.push(*id),
             Metadata::Placeholder => nodes.push(*id),
             Metadata::LocalValue { .. } => {}
         }
@@ -1635,6 +1648,243 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
+    fn debug_metadata_id(&self, id: MetadataId) -> Result<u64> {
+        self.metadata_ids
+            .get(id.index())
+            .copied()
+            .filter(|value| *value != 0)
+            .ok_or_else(|| Error::bitcode("debug metadata operand is not emitted"))
+    }
+
+    fn debug_opt_id(&self, id: Option<MetadataId>) -> Result<u64> {
+        match id {
+            Some(id) => self.debug_metadata_id(id),
+            None => Ok(0),
+        }
+    }
+
+    fn write_debug_record(&mut self, node: &DebugNode) -> Result<()> {
+        let mut record = Vec::new();
+        match &node.kind {
+            DebugKind::File {
+                filename,
+                directory,
+                checksum_kind,
+                checksum,
+                source,
+            } => {
+                record.push(u64::from(node.distinct));
+                record.push(self.debug_opt_id(*filename)?);
+                record.push(self.debug_opt_id(*directory)?);
+                record.push(u64::from(*checksum_kind));
+                record.push(self.debug_opt_id(*checksum)?);
+                if let Some(source) = source {
+                    record.push(self.debug_opt_id(Some(*source))?);
+                }
+                self.stream.emit_record(METADATA_FILE, &record);
+            }
+            DebugKind::BasicType {
+                tag,
+                name,
+                size,
+                align,
+                encoding,
+                flags,
+                ..
+            } => {
+                let size = match size {
+                    Some(id) => match self.module.metadata(*id) {
+                        Metadata::Value { value, .. } => match self.module.constant(*value).kind {
+                            ConstKind::Int(value) => value as u64,
+                            _ => 0,
+                        },
+                        _ => 0,
+                    },
+                    None => 0,
+                };
+                let record = [
+                    u64::from(node.distinct),
+                    u64::from(*tag),
+                    self.debug_opt_id(*name)?,
+                    size,
+                    u64::from(*align),
+                    u64::from(*encoding),
+                    u64::from(*flags),
+                ];
+                self.stream.emit_record(METADATA_BASIC_TYPE, &record);
+            }
+            DebugKind::SubroutineType { flags, cc, types } => {
+                record.push(u64::from(node.distinct) | 2);
+                record.push(u64::from(*flags));
+                record.push(self.debug_opt_id(*types)?);
+                record.push(u64::from(*cc));
+                self.stream.emit_record(METADATA_SUBROUTINE_TYPE, &record);
+            }
+            DebugKind::CompileUnit {
+                language,
+                file,
+                producer,
+                is_optimized,
+                flags,
+                runtime_version,
+                split_debug_filename,
+                emission_kind,
+                enums,
+                retained_types,
+                globals,
+                imports,
+                macros,
+                dwo_id,
+                split_debug_inlining,
+                debug_info_for_profiling,
+                name_table_kind,
+                ranges_base_address,
+                sysroot,
+                sdk,
+                ..
+            } => {
+                record.push(1);
+                record.push(*language);
+                record.push(self.debug_opt_id(*file)?);
+                record.push(self.debug_opt_id(*producer)?);
+                record.push(u64::from(*is_optimized));
+                record.push(self.debug_opt_id(*flags)?);
+                record.push(u64::from(*runtime_version));
+                record.push(self.debug_opt_id(*split_debug_filename)?);
+                record.push(u64::from(*emission_kind));
+                record.push(self.debug_opt_id(*enums)?);
+                record.push(self.debug_opt_id(*retained_types)?);
+                record.push(0);
+                record.push(self.debug_opt_id(*globals)?);
+                record.push(self.debug_opt_id(*imports)?);
+                record.push(*dwo_id);
+                record.push(self.debug_opt_id(*macros)?);
+                record.push(u64::from(*split_debug_inlining));
+                record.push(u64::from(*debug_info_for_profiling));
+                record.push(u64::from(*name_table_kind));
+                record.push(u64::from(*ranges_base_address));
+                record.push(self.debug_opt_id(*sysroot)?);
+                record.push(self.debug_opt_id(*sdk)?);
+                self.stream.emit_record(METADATA_COMPILE_UNIT, &record);
+            }
+            DebugKind::Subprogram {
+                scope,
+                name,
+                linkage_name,
+                file,
+                line,
+                ty,
+                scope_line,
+                containing_type,
+                virtual_index,
+                this_adjustment,
+                flags,
+                sp_flags,
+                unit,
+                template_params,
+                declaration,
+                retained_nodes,
+                thrown_types,
+                annotations,
+                target_func_name,
+                ..
+            } => {
+                record.push(u64::from(node.distinct) | 2 | 4);
+                record.push(self.debug_opt_id(*scope)?);
+                record.push(self.debug_opt_id(*name)?);
+                record.push(self.debug_opt_id(*linkage_name)?);
+                record.push(self.debug_opt_id(*file)?);
+                record.push(u64::from(*line));
+                record.push(self.debug_opt_id(*ty)?);
+                record.push(u64::from(*scope_line));
+                record.push(self.debug_opt_id(*containing_type)?);
+                record.push(u64::from(*sp_flags));
+                record.push(u64::from(*virtual_index));
+                record.push(u64::from(*flags));
+                record.push(self.debug_opt_id(*unit)?);
+                record.push(self.debug_opt_id(*template_params)?);
+                record.push(self.debug_opt_id(*declaration)?);
+                record.push(self.debug_opt_id(*retained_nodes)?);
+                record.push(*this_adjustment as u64);
+                record.push(self.debug_opt_id(*thrown_types)?);
+                record.push(self.debug_opt_id(*annotations)?);
+                record.push(self.debug_opt_id(*target_func_name)?);
+                self.stream.emit_record(METADATA_SUBPROGRAM, &record);
+            }
+            DebugKind::Location {
+                line,
+                column,
+                scope,
+                inlined_at,
+                implicit_code,
+                ..
+            } => {
+                record.push(u64::from(node.distinct));
+                record.push(u64::from(*line));
+                record.push(u64::from(*column));
+                let scope = scope.ok_or_else(|| Error::bitcode("DILocation has no scope"))?;
+                record.push(self.debug_metadata_id(scope)? - 1);
+                record.push(self.debug_opt_id(*inlined_at)?);
+                record.push(u64::from(*implicit_code));
+                self.stream.emit_record(METADATA_LOCATION, &record);
+            }
+            DebugKind::LocalVariable {
+                scope,
+                name,
+                file,
+                line,
+                ty,
+                arg,
+                flags,
+                align,
+                annotations,
+            } => {
+                record.push(u64::from(node.distinct) | 2);
+                record.push(self.debug_opt_id(*scope)?);
+                record.push(self.debug_opt_id(*name)?);
+                record.push(self.debug_opt_id(*file)?);
+                record.push(u64::from(*line));
+                record.push(self.debug_opt_id(*ty)?);
+                record.push(u64::from(*arg));
+                record.push(u64::from(*flags));
+                record.push(u64::from(*align));
+                record.push(self.debug_opt_id(*annotations)?);
+                self.stream.emit_record(METADATA_LOCAL_VAR, &record);
+            }
+            DebugKind::LexicalBlock {
+                scope,
+                file,
+                line,
+                column,
+            } => {
+                record.push(u64::from(node.distinct));
+                record.push(self.debug_opt_id(*scope)?);
+                record.push(self.debug_opt_id(*file)?);
+                record.push(u64::from(*line));
+                record.push(u64::from(*column));
+                self.stream.emit_record(METADATA_LEXICAL_BLOCK, &record);
+            }
+            DebugKind::LexicalBlockFile {
+                scope,
+                file,
+                discriminator,
+            } => {
+                record.push(u64::from(node.distinct));
+                record.push(self.debug_opt_id(*scope)?);
+                record.push(self.debug_opt_id(*file)?);
+                record.push(u64::from(*discriminator));
+                self.stream
+                    .emit_record(METADATA_LEXICAL_BLOCK_FILE, &record);
+            }
+            DebugKind::Expression { elements } => {
+                record.push(u64::from(node.distinct) | (3 << 1));
+                record.extend(elements.iter().copied());
+                self.stream.emit_record(METADATA_EXPRESSION, &record);
+            }
+        }
+        Ok(())
+    }
+
     fn write_metadata(&mut self) -> Result<()> {
         if self.module.metadata.is_empty() && self.module.named_metadata.is_empty() {
             return Ok(());
@@ -1664,6 +1914,7 @@ impl<'a> Writer<'a> {
                         "function-local metadata cannot be emitted in the module block",
                     ));
                 }
+                Metadata::Debug(node) => self.write_debug_record(&node)?,
                 Metadata::Node { distinct, operands } => {
                     let mut record = Vec::with_capacity(operands.len());
                     for operand in &operands {

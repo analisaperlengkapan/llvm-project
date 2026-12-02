@@ -12,6 +12,7 @@ use std::sync::Arc;
 use llvm_rust_support::{Error, FastHashMap, FastHashSet, Result, Span, Symbol};
 
 use crate::constant::{ConstExpr, ConstId, ConstKind, Constant, GepExpr, InlineAsmData};
+use crate::debug::{self, DebugKind, DebugNode};
 use crate::function::{BlockId, FuncId, Function, LocalId, empty_attributes, into_attributes};
 use crate::inst::{
     Alignment, AtomicOrdering, AtomicRmwOp, Attribute, BinOp, CallData, CastOp, CmpXchgData,
@@ -1367,6 +1368,89 @@ impl<'a> TokenWindow<'a> {
     }
 }
 
+enum DebugFieldValue {
+    Null,
+    Meta(MetadataId),
+    Str(Vec<u8>),
+    Int(u64),
+    Signed(i64),
+    Names(Vec<String>),
+}
+
+fn debug_field<'a>(
+    fields: &'a [(String, DebugFieldValue)],
+    name: &str,
+) -> Option<&'a DebugFieldValue> {
+    fields
+        .iter()
+        .find_map(|(field, value)| (field == name).then_some(value))
+}
+
+fn debug_int(fields: &[(String, DebugFieldValue)], name: &str) -> Option<u64> {
+    match debug_field(fields, name)? {
+        DebugFieldValue::Int(value) => Some(*value),
+        DebugFieldValue::Signed(value) => Some(*value as u64),
+        _ => None,
+    }
+}
+
+fn debug_signed(fields: &[(String, DebugFieldValue)], name: &str) -> Option<i64> {
+    match debug_field(fields, name)? {
+        DebugFieldValue::Int(value) => Some(*value as i64),
+        DebugFieldValue::Signed(value) => Some(*value),
+        _ => None,
+    }
+}
+
+fn debug_bool(fields: &[(String, DebugFieldValue)], name: &str) -> Option<bool> {
+    match debug_field(fields, name)? {
+        DebugFieldValue::Int(value) => Some(*value != 0),
+        DebugFieldValue::Signed(value) => Some(*value != 0),
+        _ => None,
+    }
+}
+
+fn debug_enum(
+    fields: &[(String, DebugFieldValue)],
+    name: &str,
+    parse: fn(&str) -> Option<u64>,
+) -> Option<u64> {
+    match debug_field(fields, name)? {
+        DebugFieldValue::Int(value) => Some(*value),
+        DebugFieldValue::Signed(value) => Some(*value as u64),
+        DebugFieldValue::Names(names) => parse(names.first()?),
+        _ => None,
+    }
+}
+
+fn debug_flags(
+    fields: &[(String, DebugFieldValue)],
+    name: &str,
+    parse: fn(&str) -> Option<u64>,
+) -> Option<u64> {
+    match debug_field(fields, name)? {
+        DebugFieldValue::Int(value) => Some(*value),
+        DebugFieldValue::Signed(value) => Some(*value as u64),
+        DebugFieldValue::Names(names) => {
+            let mut flags = 0;
+            for name in names {
+                flags |= parse(name)?;
+            }
+            Some(flags)
+        }
+        _ => None,
+    }
+}
+
+fn parse_checksum_kind(name: &str) -> Option<u64> {
+    Some(match name {
+        "CSK_MD5" => 1,
+        "CSK_SHA1" => 2,
+        "CSK_SHA256" => 3,
+        _ => return None,
+    })
+}
+
 struct Parser<'a> {
     lexer: Lexer<'a>,
     tokens: TokenWindow<'a>,
@@ -1739,6 +1823,7 @@ impl<'a> Parser<'a> {
         if !self.at_ident("distinct")
             && !matches!(self.peek_kind(), TokenKind::MetaStr(_))
             && self.at_punct('!')
+            && !self.at_debug_tag()
         {
             let mut operands = std::mem::take(&mut self.metadata_operand_scratch);
             if let Err(error) = self.parse_metadata_node_operands(&mut operands) {
@@ -1800,6 +1885,9 @@ impl<'a> Parser<'a> {
                 self.module.metadata_nodes.push(id);
             }
             return Ok(());
+        } else if self.at_debug_tag() {
+            let (metadata, _) = self.parse_metadata_node_with_resolution(false)?;
+            metadata
         } else {
             return Err(self.error("expected a metadata node or string"));
         };
@@ -1848,9 +1936,329 @@ impl<'a> Parser<'a> {
         Ok(nodes)
     }
 
+    fn parse_debug_node(&mut self, tag: &str, distinct: bool) -> Result<(Metadata, bool)> {
+        self.expect_punct('(')?;
+        self.skip_eol();
+        if tag == "DIExpression" {
+            let elements = self.parse_debug_expression_elements()?;
+            return Ok((
+                Metadata::Debug(Box::new(DebugNode {
+                    distinct,
+                    kind: DebugKind::Expression { elements },
+                })),
+                true,
+            ));
+        }
+        let mut fields: Vec<(String, DebugFieldValue)> = Vec::new();
+        while !self.at_punct(')') {
+            let token = self.take();
+            let TokenKind::Ident(name) = token.kind else {
+                return Err(Error::parse_at(
+                    "expected a debug metadata field name",
+                    token.span,
+                ));
+            };
+            self.expect_punct(':')?;
+            let value = self.parse_debug_field_value()?;
+            fields.push((name.into_owned(), value));
+            self.skip_eol();
+            if self.eat_punct(',') {
+                self.skip_eol();
+                continue;
+            }
+            break;
+        }
+        self.expect_punct(')')?;
+        let kind = self.build_debug_kind(tag, &fields)?;
+        Ok((
+            Metadata::Debug(Box::new(DebugNode { distinct, kind })),
+            true,
+        ))
+    }
+
+    fn parse_debug_field_value(&mut self) -> Result<DebugFieldValue> {
+        if self.eat_ident("null") {
+            return Ok(DebugFieldValue::Null);
+        }
+        if self.at_punct('!') || matches!(self.peek_kind(), TokenKind::Meta(_)) {
+            let operand = self.parse_metadata_operand(None)?;
+            return Ok(match operand {
+                MetadataOperand::Null => DebugFieldValue::Null,
+                MetadataOperand::Inline(id) | MetadataOperand::Node(id) => {
+                    DebugFieldValue::Meta(id)
+                }
+            });
+        }
+        if let TokenKind::Str(bytes) = self.peek_kind() {
+            let bytes = bytes.clone().into_owned();
+            self.advance();
+            return Ok(DebugFieldValue::Str(bytes));
+        }
+        if self.eat_ident("true") {
+            return Ok(DebugFieldValue::Int(1));
+        }
+        if self.eat_ident("false") {
+            return Ok(DebugFieldValue::Int(0));
+        }
+        let negative = self.eat_punct('-');
+        if let TokenKind::Int(value) = self.peek_kind() {
+            let value = *value;
+            self.advance();
+            return Ok(if negative {
+                DebugFieldValue::Signed(-(value as i64))
+            } else {
+                DebugFieldValue::Int(value as u64)
+            });
+        }
+        if negative {
+            return Err(self.error("expected an integer after '-'"));
+        }
+        if matches!(self.peek_kind(), TokenKind::Ident(_)) {
+            let mut names = Vec::new();
+            loop {
+                let token = self.take();
+                let TokenKind::Ident(name) = token.kind else {
+                    unreachable!("debug field name token changed");
+                };
+                names.push(name.into_owned());
+                if !self.eat_punct('|') {
+                    break;
+                }
+            }
+            return Ok(DebugFieldValue::Names(names));
+        }
+        Err(self.error("expected a debug metadata field value"))
+    }
+
+    fn parse_debug_expression_elements(&mut self) -> Result<Vec<u64>> {
+        let mut elements = Vec::new();
+        while !self.at_punct(')') {
+            if self.eat_punct(',') {
+                self.skip_eol();
+                continue;
+            }
+            if let TokenKind::Int(value) = self.peek_kind() {
+                elements.push(*value as u64);
+                self.advance();
+            } else if let TokenKind::Ident(name) = self.peek_kind() {
+                let name = name.clone().into_owned();
+                self.advance();
+                let value = debug::parse_expression_op(&name)
+                    .or_else(|| debug::parse_attribute_encoding(&name))
+                    .ok_or_else(|| self.error(format!("unknown DIExpression element `{name}`")))?;
+                elements.push(value);
+            } else {
+                return Err(self.error("expected a DIExpression element"));
+            }
+            self.skip_eol();
+            if self.at_punct(',') {
+                self.advance();
+                self.skip_eol();
+            }
+        }
+        self.expect_punct(')')?;
+        Ok(elements)
+    }
+
+    fn build_debug_kind(
+        &mut self,
+        tag: &str,
+        fields: &[(String, DebugFieldValue)],
+    ) -> Result<DebugKind> {
+        let kind = match tag {
+            "DIFile" => DebugKind::File {
+                filename: self.debug_string(fields, "filename"),
+                directory: self.debug_string(fields, "directory"),
+                checksum_kind: debug_enum(fields, "checksumkind", parse_checksum_kind).unwrap_or(0)
+                    as u32,
+                checksum: self.debug_string(fields, "checksum"),
+                source: self.debug_string(fields, "source"),
+            },
+            "DIBasicType" => DebugKind::BasicType {
+                tag: debug_enum(fields, "tag", debug::parse_tag).unwrap_or(0x24) as u32,
+                name: self.debug_string(fields, "name"),
+                scope: self.debug_meta(fields, "scope"),
+                file: self.debug_meta(fields, "file"),
+                line: debug_int(fields, "line").unwrap_or(0) as u32,
+                size: self.debug_meta_or_int(fields, "size"),
+                align: debug_int(fields, "align").unwrap_or(0) as u32,
+                data_size: debug_int(fields, "dataSize").unwrap_or(0) as u32,
+                encoding: debug_enum(fields, "encoding", debug::parse_attribute_encoding)
+                    .unwrap_or(0) as u32,
+                extra_inhabitants: debug_int(fields, "num_extra_inhabitants").unwrap_or(0) as u32,
+                flags: debug_flags(fields, "flags", debug::parse_di_flag).unwrap_or(0) as u32,
+            },
+            "DISubroutineType" => DebugKind::SubroutineType {
+                flags: debug_flags(fields, "flags", debug::parse_di_flag).unwrap_or(0) as u32,
+                cc: debug_enum(fields, "cc", debug::parse_calling_convention).unwrap_or(0) as u32,
+                types: self.debug_meta(fields, "types"),
+            },
+            "DICompileUnit" => {
+                let language = debug_enum(fields, "language", debug::parse_language)
+                    .or_else(|| {
+                        debug_enum(fields, "sourceLanguageName", debug::parse_language)
+                            .map(|value| value | (1u64 << 63))
+                    })
+                    .unwrap_or(0);
+                DebugKind::CompileUnit {
+                    language,
+                    file: self.debug_meta(fields, "file"),
+                    producer: self.debug_string(fields, "producer"),
+                    is_optimized: debug_bool(fields, "isOptimized").unwrap_or(false),
+                    flags: self.debug_string(fields, "flags"),
+                    runtime_version: debug_int(fields, "runtimeVersion").unwrap_or(0) as u32,
+                    split_debug_filename: self.debug_string(fields, "splitDebugFilename"),
+                    emission_kind: debug_enum(fields, "emissionKind", debug::parse_emission_kind)
+                        .unwrap_or(1) as u32,
+                    enums: self.debug_meta(fields, "enums"),
+                    retained_types: self.debug_meta(fields, "retainedTypes"),
+                    globals: self.debug_meta(fields, "globals"),
+                    imports: self.debug_meta(fields, "imports"),
+                    macros: self.debug_meta(fields, "macros"),
+                    dwo_id: debug_int(fields, "dwoId").unwrap_or(0),
+                    split_debug_inlining: debug_bool(fields, "splitDebugInlining").unwrap_or(true),
+                    debug_info_for_profiling: debug_bool(fields, "debugInfoForProfiling")
+                        .unwrap_or(false),
+                    name_table_kind: debug_enum(
+                        fields,
+                        "nameTableKind",
+                        debug::parse_name_table_kind,
+                    )
+                    .unwrap_or(0) as u32,
+                    ranges_base_address: debug_bool(fields, "rangesBaseAddress").unwrap_or(false),
+                    sysroot: self.debug_string(fields, "sysroot"),
+                    sdk: self.debug_string(fields, "sdk"),
+                    source_language_version: debug_int(fields, "sourceLanguageVersion").unwrap_or(0)
+                        as u32,
+                    dialect: debug_int(fields, "dialect").unwrap_or(0) as u16,
+                }
+            }
+            "DISubprogram" => {
+                let mut sp_flags =
+                    debug_flags(fields, "spFlags", debug::parse_subprogram_flag).unwrap_or(0);
+                if !fields.iter().any(|(name, _)| name == "spFlags") {
+                    if debug_bool(fields, "isDefinition").unwrap_or(false) {
+                        sp_flags |= 8;
+                    }
+                    if debug_bool(fields, "isOptimized").unwrap_or(false) {
+                        sp_flags |= 16;
+                    }
+                    if debug_bool(fields, "isLocalToUnit").unwrap_or(false) {
+                        sp_flags |= 4;
+                    }
+                }
+                DebugKind::Subprogram {
+                    scope: self.debug_meta(fields, "scope"),
+                    name: self.debug_string(fields, "name"),
+                    linkage_name: self.debug_string(fields, "linkageName"),
+                    file: self.debug_meta(fields, "file"),
+                    line: debug_int(fields, "line").unwrap_or(0) as u32,
+                    ty: self.debug_meta(fields, "type"),
+                    scope_line: debug_int(fields, "scopeLine").unwrap_or(0) as u32,
+                    containing_type: self.debug_meta(fields, "containingType"),
+                    virtual_index: debug_int(fields, "virtualIndex").unwrap_or(0) as u32,
+                    this_adjustment: debug_signed(fields, "thisAdjustment").unwrap_or(0),
+                    flags: debug_flags(fields, "flags", debug::parse_di_flag).unwrap_or(0) as u32,
+                    sp_flags: sp_flags as u32,
+                    unit: self.debug_meta(fields, "unit"),
+                    template_params: self.debug_meta(fields, "templateParams"),
+                    declaration: self.debug_meta(fields, "declaration"),
+                    retained_nodes: self.debug_meta(fields, "retainedNodes"),
+                    thrown_types: self.debug_meta(fields, "thrownTypes"),
+                    annotations: self.debug_meta(fields, "annotations"),
+                    target_func_name: self.debug_string(fields, "targetFuncName"),
+                    key_instructions: debug_bool(fields, "keyInstructions").unwrap_or(false),
+                }
+            }
+            "DILocation" => DebugKind::Location {
+                line: debug_int(fields, "line").unwrap_or(0) as u32,
+                column: debug_int(fields, "column").unwrap_or(0) as u32,
+                scope: self.debug_meta(fields, "scope"),
+                inlined_at: self.debug_meta(fields, "inlinedAt"),
+                implicit_code: debug_bool(fields, "isImplicitCode").unwrap_or(false),
+                atom_group: debug_int(fields, "atomGroup").unwrap_or(0),
+                atom_rank: debug_int(fields, "atomRank").unwrap_or(0) as u8,
+            },
+            "DILocalVariable" => DebugKind::LocalVariable {
+                scope: self.debug_meta(fields, "scope"),
+                name: self.debug_string(fields, "name"),
+                file: self.debug_meta(fields, "file"),
+                line: debug_int(fields, "line").unwrap_or(0) as u32,
+                ty: self.debug_meta(fields, "type"),
+                arg: debug_int(fields, "arg").unwrap_or(0) as u32,
+                flags: debug_flags(fields, "flags", debug::parse_di_flag).unwrap_or(0) as u32,
+                align: debug_int(fields, "align").unwrap_or(0) as u32,
+                annotations: self.debug_meta(fields, "annotations"),
+            },
+            "DILexicalBlock" => DebugKind::LexicalBlock {
+                scope: self.debug_meta(fields, "scope"),
+                file: self.debug_meta(fields, "file"),
+                line: debug_int(fields, "line").unwrap_or(0) as u32,
+                column: debug_int(fields, "column").unwrap_or(0) as u32,
+            },
+            "DILexicalBlockFile" => DebugKind::LexicalBlockFile {
+                scope: self.debug_meta(fields, "scope"),
+                file: self.debug_meta(fields, "file"),
+                discriminator: debug_int(fields, "discriminator").unwrap_or(0) as u32,
+            },
+            _ => return Err(self.error(format!("unsupported debug metadata `{tag}`"))),
+        };
+        Ok(kind)
+    }
+
+    fn debug_meta(&self, fields: &[(String, DebugFieldValue)], name: &str) -> Option<MetadataId> {
+        match debug_field(fields, name)? {
+            DebugFieldValue::Meta(id) => Some(*id),
+            DebugFieldValue::Null => None,
+            _ => None,
+        }
+    }
+
+    fn debug_string(
+        &mut self,
+        fields: &[(String, DebugFieldValue)],
+        name: &str,
+    ) -> Option<MetadataId> {
+        match debug_field(fields, name)? {
+            DebugFieldValue::Str(bytes) => Some(self.module.add_metadata_string(bytes.clone())),
+            DebugFieldValue::Meta(id) => Some(*id),
+            _ => None,
+        }
+    }
+
+    fn debug_meta_or_int(
+        &mut self,
+        fields: &[(String, DebugFieldValue)],
+        name: &str,
+    ) -> Option<MetadataId> {
+        match debug_field(fields, name)? {
+            DebugFieldValue::Meta(id) => Some(*id),
+            DebugFieldValue::Int(value) => {
+                let ty = self.module.types.int(64);
+                let constant = self.module.const_int(ty, u128::from(*value));
+                Some(self.module.add_metadata_value(ty, constant))
+            }
+            DebugFieldValue::Signed(value) => {
+                let ty = self.module.types.int(64);
+                let constant = self.module.const_int(ty, *value as u128);
+                Some(self.module.add_metadata_value(ty, constant))
+            }
+            _ => None,
+        }
+    }
+
     fn parse_metadata_node_with_resolution(&mut self, distinct: bool) -> Result<(Metadata, bool)> {
+        if let TokenKind::Meta(name) = self.peek_kind()
+            && !self.peek().numeric
+            && debug::is_tag(name)
+        {
+            let tag = name.to_string();
+            self.advance();
+            return self.parse_debug_node(&tag, distinct);
+        }
+        self.expect_punct('!')?;
         let mut operands = Vec::new();
-        self.parse_metadata_node_operands(&mut operands)?;
+        self.parse_metadata_tuple_after_bang(&mut operands)?;
         let resolved = self.metadata_operands_resolved(&operands);
         Ok((Metadata::Node { distinct, operands }, resolved))
     }
@@ -1880,6 +2288,13 @@ impl<'a> Parser<'a> {
 
     fn parse_metadata_node_operands(&mut self, operands: &mut Vec<MetadataOperand>) -> Result<()> {
         self.expect_punct('!')?;
+        self.parse_metadata_tuple_after_bang(operands)
+    }
+
+    fn parse_metadata_tuple_after_bang(
+        &mut self,
+        operands: &mut Vec<MetadataOperand>,
+    ) -> Result<()> {
         self.expect_punct('{')?;
         self.skip_eol();
         operands.clear();
@@ -1929,6 +2344,12 @@ impl<'a> Parser<'a> {
                 unreachable!("metadata token changed");
             };
             if !numeric {
+                if debug::is_tag(&name) {
+                    let (node, _) = self.parse_debug_node(&name, false)?;
+                    let id = self.module.add_metadata(node);
+                    self.mark_metadata_resolved(id);
+                    return Ok(MetadataOperand::Inline(id));
+                }
                 return Err(Error::parse_at(
                     "metadata node operands must be numbered references",
                     span,
@@ -2025,7 +2446,10 @@ impl<'a> Parser<'a> {
         }
         for (name, nodes) in &self.module.named_metadata {
             for id in nodes {
-                if !matches!(self.module.metadata(*id), Metadata::Node { .. }) {
+                if !matches!(
+                    self.module.metadata(*id),
+                    Metadata::Node { .. } | Metadata::Debug(_)
+                ) {
                     return Err(Error::parse(format!(
                         "named metadata `!{}` references a non-node entry",
                         self.module.name(*name)
@@ -2036,7 +2460,10 @@ impl<'a> Parser<'a> {
 
         for (_, function) in self.module.functions.iter() {
             for attachment in function.metadata() {
-                if !matches!(self.module.metadata(attachment.node), Metadata::Node { .. }) {
+                if !matches!(
+                    self.module.metadata(attachment.node),
+                    Metadata::Node { .. } | Metadata::Debug(_)
+                ) {
                     return Err(Error::parse(
                         "metadata attachment references a non-node entry",
                     ));
@@ -2044,7 +2471,10 @@ impl<'a> Parser<'a> {
             }
             for (_, instruction) in function.insts.iter() {
                 for attachment in instruction.metadata() {
-                    if !matches!(self.module.metadata(attachment.node), Metadata::Node { .. }) {
+                    if !matches!(
+                        self.module.metadata(attachment.node),
+                        Metadata::Node { .. } | Metadata::Debug(_)
+                    ) {
                         return Err(Error::parse(
                             "metadata attachment references a non-node entry",
                         ));
@@ -2054,7 +2484,10 @@ impl<'a> Parser<'a> {
         }
         for (_, global) in self.module.globals.iter() {
             for attachment in global.metadata() {
-                if !matches!(self.module.metadata(attachment.node), Metadata::Node { .. }) {
+                if !matches!(
+                    self.module.metadata(attachment.node),
+                    Metadata::Node { .. } | Metadata::Debug(_)
+                ) {
                     return Err(Error::parse(
                         "metadata attachment references a non-node entry",
                     ));
@@ -6329,6 +6762,10 @@ impl<'a> Parser<'a> {
 
     fn at_ident(&self, text: &str) -> bool {
         matches!(self.peek_kind(), TokenKind::Ident(found) if &**found == text)
+    }
+
+    fn at_debug_tag(&self) -> bool {
+        matches!(self.peek_kind(), TokenKind::Meta(name) if !self.peek().numeric && debug::is_tag(name))
     }
 
     fn eat_punct(&mut self, ch: char) -> bool {

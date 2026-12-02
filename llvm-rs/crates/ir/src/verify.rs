@@ -297,13 +297,28 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
                     }
                 }
             }
+            Metadata::Debug(node) => {
+                let mut refs = Vec::new();
+                node.push_metadata_refs(&mut refs);
+                for referenced in refs {
+                    match module.metadata.try_get(referenced) {
+                        Some(Metadata::Placeholder) => errors.push(Error::verify(
+                            "debug metadata references an unresolved definition",
+                        )),
+                        Some(_) => {}
+                        None => {
+                            errors.push(Error::verify("debug metadata references an unknown entry"))
+                        }
+                    }
+                }
+            }
             Metadata::String(_) => {}
         }
     }
     for (name, nodes) in &module.named_metadata {
         for id in nodes {
             match module.metadata.try_get(*id) {
-                Some(Metadata::Node { .. }) => {}
+                Some(Metadata::Node { .. } | Metadata::Debug(_)) => {}
                 _ => errors.push(Error::verify(format!(
                     "named metadata `!{}` references a non-node entry",
                     module.name(*name)
@@ -342,7 +357,10 @@ fn verify_attachments(
     errors: &mut Vec<VerifyError>,
 ) {
     for attachment in attachments {
-        if !matches!(module.metadata(attachment.node), Metadata::Node { .. }) {
+        if !matches!(
+            module.metadata(attachment.node),
+            Metadata::Node { .. } | Metadata::Debug(_)
+        ) {
             errors.push(Error::verify(
                 "metadata attachment references a non-node entry",
             ));
