@@ -688,6 +688,58 @@ fn write_debug_node(
                 write_di_flags(out, u64::from(*flags));
             }
         }
+        DebugKind::Namespace {
+            scope,
+            name,
+            export_symbols,
+        } => {
+            if name.is_some() {
+                debug_field(out, &mut first, "name");
+                write_debug_string(module, *name, ids, out);
+            }
+            debug_field(out, &mut first, "scope");
+            write_debug_ref(module, *scope, ids, out);
+            if *export_symbols {
+                debug_field(out, &mut first, "exportSymbols");
+                out.push_str("true");
+            }
+        }
+        DebugKind::ImportedEntity {
+            tag,
+            name,
+            scope,
+            entity,
+            file,
+            line,
+            elements,
+        } => {
+            if *tag != 0 {
+                debug_field(out, &mut first, "tag");
+                write_debug_enum(out, u64::from(*tag), debug::tag_name(u64::from(*tag)));
+            }
+            if name.is_some() {
+                debug_field(out, &mut first, "name");
+                write_debug_string(module, *name, ids, out);
+            }
+            debug_field(out, &mut first, "scope");
+            write_debug_ref(module, *scope, ids, out);
+            if entity.is_some() {
+                debug_field(out, &mut first, "entity");
+                write_debug_ref(module, *entity, ids, out);
+            }
+            if file.is_some() {
+                debug_field(out, &mut first, "file");
+                write_debug_ref(module, *file, ids, out);
+            }
+            if *line != 0 {
+                debug_field(out, &mut first, "line");
+                write_u64(out, u64::from(*line));
+            }
+            if elements.is_some() {
+                debug_field(out, &mut first, "elements");
+                write_debug_ref(module, *elements, ids, out);
+            }
+        }
         DebugKind::GlobalVariable {
             name,
             linkage_name,

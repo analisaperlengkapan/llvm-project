@@ -132,6 +132,20 @@ pub enum DebugKind {
         file: Option<MetadataId>,
         line: u32,
     },
+    Namespace {
+        scope: Option<MetadataId>,
+        name: Option<MetadataId>,
+        export_symbols: bool,
+    },
+    ImportedEntity {
+        tag: u32,
+        name: Option<MetadataId>,
+        scope: Option<MetadataId>,
+        entity: Option<MetadataId>,
+        file: Option<MetadataId>,
+        line: u32,
+        elements: Option<MetadataId>,
+    },
     GlobalVariable {
         name: Option<MetadataId>,
         linkage_name: Option<MetadataId>,
@@ -310,6 +324,8 @@ pub fn is_tag(name: &str) -> bool {
             | "DIDerivedType"
             | "DIGlobalVariable"
             | "DIGlobalVariableExpression"
+            | "DINamespace"
+            | "DIImportedEntity"
     )
 }
 
@@ -329,6 +345,8 @@ impl DebugNode {
             DebugKind::Expression { .. } => "DIExpression",
             DebugKind::ArgList { .. } => "DIArgList",
             DebugKind::Label { .. } => "DILabel",
+            DebugKind::Namespace { .. } => "DINamespace",
+            DebugKind::ImportedEntity { .. } => "DIImportedEntity",
             DebugKind::GlobalVariable { .. } => "DIGlobalVariable",
             DebugKind::GlobalVariableExpression { .. } => "DIGlobalVariableExpression",
             DebugKind::DerivedType { .. } => "DIDerivedType",
@@ -475,6 +493,24 @@ impl DebugNode {
                 push(*name);
                 push(*file);
             }
+            DebugKind::Namespace { scope, name, .. } => {
+                push(*scope);
+                push(*name);
+            }
+            DebugKind::ImportedEntity {
+                name,
+                scope,
+                entity,
+                file,
+                elements,
+                ..
+            } => {
+                push(*name);
+                push(*scope);
+                push(*entity);
+                push(*file);
+                push(*elements);
+            }
             DebugKind::GlobalVariable {
                 name,
                 linkage_name,
@@ -585,6 +621,11 @@ pub fn parse_tag(name: &str) -> Option<u64> {
         "DW_TAG_variable" => 0x34,
         "DW_TAG_formal_parameter" => 0x05,
         "DW_TAG_unspecified_parameters" => 0x18,
+        "DW_TAG_namespace" => 0x39,
+        "DW_TAG_module" => 0x1e,
+        "DW_TAG_imported_module" => 0x3a,
+        "DW_TAG_imported_declaration" => 0x08,
+        "DW_TAG_imported_unit" => 0x3d,
         _ => return None,
     })
 }
@@ -625,6 +666,11 @@ pub fn tag_name(value: u64) -> Option<&'static str> {
         0x34 => "DW_TAG_variable",
         0x05 => "DW_TAG_formal_parameter",
         0x18 => "DW_TAG_unspecified_parameters",
+        0x39 => "DW_TAG_namespace",
+        0x1e => "DW_TAG_module",
+        0x3a => "DW_TAG_imported_module",
+        0x08 => "DW_TAG_imported_declaration",
+        0x3d => "DW_TAG_imported_unit",
         _ => return None,
     })
 }

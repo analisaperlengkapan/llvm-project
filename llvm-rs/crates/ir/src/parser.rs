@@ -2097,6 +2097,20 @@ impl<'a> Parser<'a> {
                 extra_inhabitants: debug_int(fields, "num_extra_inhabitants").unwrap_or(0) as u32,
                 flags: debug_flags(fields, "flags", debug::parse_di_flag).unwrap_or(0) as u32,
             },
+            "DINamespace" => DebugKind::Namespace {
+                scope: self.debug_meta(fields, "scope"),
+                name: self.debug_string(fields, "name"),
+                export_symbols: debug_bool(fields, "exportSymbols").unwrap_or(false),
+            },
+            "DIImportedEntity" => DebugKind::ImportedEntity {
+                tag: debug_enum(fields, "tag", debug::parse_tag).unwrap_or(0) as u32,
+                name: self.debug_string(fields, "name"),
+                scope: self.debug_meta(fields, "scope"),
+                entity: self.debug_meta(fields, "entity"),
+                file: self.debug_meta(fields, "file"),
+                line: debug_int(fields, "line").unwrap_or(0) as u32,
+                elements: self.debug_meta(fields, "elements"),
+            },
             "DIGlobalVariable" => DebugKind::GlobalVariable {
                 name: self.debug_string(fields, "name"),
                 linkage_name: self.debug_string(fields, "linkageName"),

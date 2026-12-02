@@ -42,7 +42,9 @@ const METADATA_LOCATION: u32 = 7;
 const METADATA_NAMED_NODE: u32 = 10;
 const METADATA_SUBRANGE: u32 = 13;
 const METADATA_DERIVED_TYPE: u32 = 17;
+const METADATA_NAMESPACE: u32 = 24;
 const METADATA_GLOBAL_VAR: u32 = 27;
+const METADATA_IMPORTED_ENTITY: u32 = 31;
 const METADATA_GLOBAL_VAR_EXPR: u32 = 37;
 const METADATA_ENUMERATOR: u32 = 14;
 const METADATA_BASIC_TYPE: u32 = 15;
@@ -1727,6 +1729,35 @@ impl<'a> Writer<'a> {
                     u64::from(*flags),
                 ];
                 self.stream.emit_record(METADATA_BASIC_TYPE, &record);
+            }
+            DebugKind::Namespace {
+                scope,
+                name,
+                export_symbols,
+            } => {
+                record.push(u64::from(node.distinct) | (u64::from(*export_symbols) << 1));
+                record.push(self.debug_opt_id(*scope)?);
+                record.push(self.debug_opt_id(*name)?);
+                self.stream.emit_record(METADATA_NAMESPACE, &record);
+            }
+            DebugKind::ImportedEntity {
+                tag,
+                name,
+                scope,
+                entity,
+                file,
+                line,
+                elements,
+            } => {
+                record.push(u64::from(node.distinct));
+                record.push(u64::from(*tag));
+                record.push(self.debug_opt_id(*scope)?);
+                record.push(self.debug_opt_id(*entity)?);
+                record.push(u64::from(*line));
+                record.push(self.debug_opt_id(*name)?);
+                record.push(self.debug_opt_id(*file)?);
+                record.push(self.debug_opt_id(*elements)?);
+                self.stream.emit_record(METADATA_IMPORTED_ENTITY, &record);
             }
             DebugKind::GlobalVariable {
                 name,

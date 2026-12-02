@@ -2148,6 +2148,47 @@ fn reads_cpp_debug_arg_list_from_function_records() {
 }
 
 #[test]
+fn namespace_and_imported_entity_roundtrip() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_namespace.ll");
+    let source = fs::read_to_string(path).expect("read namespace fixture");
+    let mut module = parse_module(&source).expect("parse namespace fixture");
+    verify_module(&module).expect("verify namespace fixture");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("!DINamespace(name: \"ns\", scope: !0, exportSymbols: true)"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains(
+            "!DIImportedEntity(tag: DW_TAG_imported_module, name: \"ns\", scope: !0, \
+             entity: !4, file: !1, line: 3, elements: !5)"
+        ),
+        "{printed}"
+    );
+    let bytes = write_bitcode(&mut module).expect("write namespace fixture");
+    let read = read_bitcode(&bytes).expect("read namespace fixture");
+    verify_module(&read).expect("verify namespace bitcode");
+    assert_eq!(printed, print_module(&read));
+}
+
+#[test]
+fn reads_cpp_namespace_and_imported_entity() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_namespace.bc");
+    let bytes = fs::read(path).expect("read C++ namespace fixture");
+    let module = read_bitcode(&bytes).expect("read C++ namespace fixture");
+    verify_module(&module).expect("verify C++ namespace fixture");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("!DINamespace(name: \"ns\"")
+            && printed.contains("tag: DW_TAG_imported_module")
+            && printed.contains("exportSymbols: true"),
+        "{printed}"
+    );
+}
+
+#[test]
 fn global_variable_debug_info_roundtrip() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_global.ll");
     let source = fs::read_to_string(path).expect("read global debug fixture");

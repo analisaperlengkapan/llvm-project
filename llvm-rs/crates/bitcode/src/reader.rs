@@ -46,7 +46,9 @@ const METADATA_LOCATION: u64 = 7;
 const METADATA_NAMED_NODE: u64 = 10;
 const METADATA_SUBRANGE: u64 = 13;
 const METADATA_DERIVED_TYPE: u64 = 17;
+const METADATA_NAMESPACE: u64 = 24;
 const METADATA_GLOBAL_VAR: u64 = 27;
+const METADATA_IMPORTED_ENTITY: u64 = 31;
 const METADATA_GLOBAL_VAR_EXPR: u64 = 37;
 const METADATA_ENUMERATOR: u64 = 14;
 const METADATA_BASIC_TYPE: u64 = 15;
@@ -1137,6 +1139,56 @@ impl Reader {
         )
     }
 
+    fn read_debug_namespace(&mut self, record: &Record) -> Result<()> {
+        if record.operands.len() < 3 {
+            return Err(Error::bitcode("invalid DINamespace record"));
+        }
+        let distinct = record.operands[0] & 1 != 0;
+        let export_symbols = record.operands[0] & 2 != 0;
+        let (scope, name) = if record.operands.len() == 3 {
+            (record.operands[1], record.operands[2])
+        } else {
+            (record.operands[1], record.operands[3])
+        };
+        let scope = self.debug_metadata_opt(scope)?;
+        let name = self.debug_metadata_opt(name)?;
+        self.push_debug(
+            distinct,
+            DebugKind::Namespace {
+                scope,
+                name,
+                export_symbols,
+            },
+        )
+    }
+
+    fn read_debug_imported_entity(&mut self, record: &Record) -> Result<()> {
+        if record.operands.len() < 6 {
+            return Err(Error::bitcode("invalid DIImportedEntity record"));
+        }
+        let operands = &record.operands;
+        let distinct = operands[0] != 0;
+        let tag = Self::debug_u32(operands[1]);
+        let scope = self.debug_metadata_opt(operands[2])?;
+        let entity = self.debug_metadata_opt(operands[3])?;
+        let line = Self::debug_u32(operands[4]);
+        let name = self.debug_metadata_opt(operands[5])?;
+        let file = self.debug_metadata_opt(operands.get(6).copied().unwrap_or(0))?;
+        let elements = self.debug_metadata_opt(operands.get(7).copied().unwrap_or(0))?;
+        self.push_debug(
+            distinct,
+            DebugKind::ImportedEntity {
+                tag,
+                name,
+                scope,
+                entity,
+                file,
+                line,
+                elements,
+            },
+        )
+    }
+
     fn read_debug_global_variable(&mut self, record: &Record) -> Result<()> {
         if record.operands.len() < 11 {
             return Err(Error::bitcode("invalid DIGlobalVariable record"));
@@ -1837,7 +1889,9 @@ impl Reader {
                 METADATA_SUBRANGE => self.read_debug_subrange(record)?,
                 METADATA_ENUMERATOR => self.read_debug_enumerator(record)?,
                 METADATA_DERIVED_TYPE => self.read_debug_derived_type(record)?,
+                METADATA_NAMESPACE => self.read_debug_namespace(record)?,
                 METADATA_GLOBAL_VAR => self.read_debug_global_variable(record)?,
+                METADATA_IMPORTED_ENTITY => self.read_debug_imported_entity(record)?,
                 METADATA_GLOBAL_VAR_EXPR => self.read_debug_global_variable_expression(record)?,
                 METADATA_SUBROUTINE_TYPE => self.read_debug_subroutine_type(record)?,
                 METADATA_COMPILE_UNIT => self.read_debug_compile_unit(record)?,
