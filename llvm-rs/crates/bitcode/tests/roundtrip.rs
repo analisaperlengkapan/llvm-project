@@ -466,6 +466,57 @@ fn disassemble_assemble_preserves_unnamed_slots() {
 }
 
 #[test]
+fn mixed_named_and_unnamed_slots_match_ir_order() {
+    let source = r#"
+define i32 @f(i32 %named, i32) {
+named_block:
+  %x = add i32 %0, 1
+  br label %next
+next:
+  %2 = add i32 %x, 2
+  %y = add i32 %2, 3
+  ret i32 %y
+}
+"#;
+    let mut module = parse_module(source).expect("parse mixed slots");
+    let before = print_module(&module);
+    assert!(before.contains("i32 %named, i32 %0"), "{before}");
+    assert!(before.contains("%2 = add i32 %x, 2"), "{before}");
+
+    let bytes = write_bitcode(&mut module).expect("write mixed slots");
+    let read = read_bitcode(&bytes).expect("read mixed slots");
+    let after = print_module(&read);
+    assert!(after.contains("i32 %named, i32 %0"), "{after}");
+    assert!(after.contains("%1 = add i32 %x, 2"), "{after}");
+    assert!(!after.contains("%2 = add i32 %x, 2"), "{after}");
+}
+
+#[test]
+fn repeated_group_memory_and_vscale_survive_bitcode() {
+    let source = r#"
+declare i32 @load(ptr) #0
+declare void @f() #1
+
+attributes #0 = { readnone }
+attributes #0 = { memory(read) }
+attributes #1 = { nounwind }
+attributes #1 = { vscale_range(2) vscale_range(0) }
+"#;
+    let mut module = parse_module(source).expect("parse repeated groups");
+    let before = print_module(&module);
+    assert!(before.contains("memory(read)"), "{before}");
+    assert!(!before.contains("memory(none)"), "{before}");
+    assert!(before.contains("vscale_range(2,2)"), "{before}");
+
+    let bytes = write_bitcode(&mut module).expect("write repeated groups");
+    let read = read_bitcode(&bytes).expect("read repeated groups");
+    let after = print_module(&read);
+    assert!(after.contains("memory(read)"), "{after}");
+    assert!(!after.contains("memory(none)"), "{after}");
+    assert!(after.contains("vscale_range(2,2)"), "{after}");
+}
+
+#[test]
 fn empty_parameter_name_is_unnamed_through_bitcode() {
     let source = r#"
 define void @f(i32 %"") {
@@ -1395,6 +1446,22 @@ fn unrooted_metadata_order_survives_bitcode() {
     let read = read_bitcode(&bytes).expect("read unrooted metadata");
     let after = print_module(&read);
     assert_eq!(before, after, "bitcode roundtrip reordered metadata");
+}
+
+#[test]
+fn shared_acyclic_metadata_is_one_node_in_bitcode() {
+    let source = r#"
+!n = !{!0, !2}
+!0 = !{!1}
+!1 = !{}
+!2 = !{!1}
+"#;
+    let mut module = parse_module(source).expect("parse shared acyclic metadata");
+    let bytes = write_bitcode(&mut module).expect("write shared acyclic metadata");
+    let read = read_bitcode(&bytes).expect("read shared acyclic metadata");
+    let printed = print_module(&read);
+    assert!(printed.contains("!n = !{!0, !0}"), "{printed}");
+    assert!(!printed.contains("!2 ="), "{printed}");
 }
 
 #[test]

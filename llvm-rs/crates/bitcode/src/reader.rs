@@ -1903,6 +1903,8 @@ impl Reader {
         symbol
     }
 
+    /// Numbers unnamed parameters, blocks, and results in IR order, matching
+    /// LLVM's `SlotTracker`. VST entries only carry explicit names.
     fn assign_unnamed_slots(&mut self, id: FuncId) -> Result<()> {
         let function = &self.module.functions[id];
         if (0..function.param_count()).all(|param| function.local_name(param as u32).is_some())

@@ -1034,6 +1034,26 @@ mod tests {
     }
 
     #[test]
+    fn numeric_forward_slot_survives_definition() {
+        let mut function = Function::new(Symbol::default(), 0);
+        let entry = function.add_block(None);
+        let inst = function.add_inst(
+            entry,
+            Instruction {
+                kind: InstKind::Unreachable,
+            },
+        );
+        let local = function.forward_local(Symbol::from_raw(7), 2);
+        function.set_local_name_is_slot(local, true);
+        assert!(function.local_name_is_slot(local));
+        assert_eq!(function.local(local).def(), None);
+        function.define_local(local, 2, inst);
+        assert!(function.local_name_is_slot(local));
+        assert_eq!(function.local(local).def(), Some(inst));
+        assert_eq!(function.local_name(local), Some(Symbol::from_raw(7)));
+    }
+
+    #[test]
     fn local_slot_flag_shares_the_def_word() {
         let mut function = Function::new(Symbol::default(), 0);
         let entry = function.add_block(None);

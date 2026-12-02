@@ -983,6 +983,78 @@ attributes #0 = { align=16 }
 }
 
 #[test]
+fn repeated_group_memory_effects_replace_legacy_spelling() {
+    let source = r#"
+declare i32 @load(ptr) #0
+
+attributes #0 = { readnone }
+attributes #0 = { memory(read) }
+"#;
+    let module = parse_module(source).expect("parse repeated memory groups");
+    assert_eq!(module.attr_group_text(0), Some("memory(read)"));
+}
+
+#[test]
+fn repeated_group_legacy_memory_is_intersected_before_replacement() {
+    let source = r#"
+declare void @f() #0
+
+attributes #0 = { readonly argmemonly }
+attributes #0 = { memory(readwrite) }
+"#;
+    let module = parse_module(source).expect("parse legacy memory groups");
+    assert_eq!(module.attr_group_text(0), Some("memory(readwrite)"));
+
+    let intersection = r#"
+declare void @g() #0
+
+attributes #0 = { readnone }
+attributes #0 = { readonly argmemonly }
+"#;
+    let module = parse_module(intersection).expect("parse legacy memory intersection");
+    assert_eq!(module.attr_group_text(0), Some("memory(argmem: read)"));
+}
+
+#[test]
+fn repeated_group_preserves_target_memory_from_later_definition() {
+    let source = r#"
+declare void @f() #0
+
+attributes #0 = { readnone }
+attributes #0 = { memory(argmem: read, target_mem0: read) }
+"#;
+    let module = parse_module(source).expect("parse target memory groups");
+    assert_eq!(
+        module.attr_group_text(0),
+        Some("memory(argmem: read, target_mem0: read)")
+    );
+}
+
+#[test]
+fn repeated_group_ignores_absent_vscale_range() {
+    let source = r#"
+declare void @f() #0
+
+attributes #0 = { nounwind }
+attributes #0 = { vscale_range(2) vscale_range(0) }
+"#;
+    let module = parse_module(source).expect("parse vscale groups");
+    assert_eq!(
+        module.attr_group_text(0),
+        Some("nounwind vscale_range(2,2)")
+    );
+
+    let zero_first = r#"
+declare void @g() #0
+
+attributes #0 = { vscale_range(0) }
+attributes #0 = { vscale_range(2) }
+"#;
+    let module = parse_module(zero_first).expect("parse zero-first vscale groups");
+    assert_eq!(module.attr_group_text(0), Some("vscale_range(2,2)"));
+}
+
+#[test]
 fn zero_vscale_group_does_not_replace_a_range() {
     let source = r#"
 declare void @f() #0 #1
@@ -2662,6 +2734,31 @@ fn cyclic_metadata_keeps_shared_and_separate_nodes() {
         ),
         "shared self-referential node must be distinct"
     );
+}
+
+#[test]
+fn shared_acyclic_metadata_around_forward_child() {
+    let source = r#"
+!n = !{!0, !2}
+!0 = !{!1}
+!1 = !{}
+!2 = !{!1}
+"#;
+    let module = parse_module(source).expect("parse shared acyclic metadata");
+    let roots = &module.named_metadata[0].1;
+    assert_eq!(roots[0], roots[1]);
+    assert!(
+        matches!(
+            module.metadata(roots[0]),
+            Metadata::Node {
+                distinct: false,
+                ..
+            }
+        ),
+        "shared acyclic tuple must stay non-distinct"
+    );
+    let printed = print_module(&module);
+    assert!(printed.contains("!n = !{!0, !0}"), "{printed}");
 }
 
 #[test]

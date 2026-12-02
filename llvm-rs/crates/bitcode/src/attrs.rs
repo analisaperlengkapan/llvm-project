@@ -221,11 +221,7 @@ pub(crate) fn merge_attributes(existing: &mut Vec<Attribute>, incoming: &[Attrib
 }
 
 fn is_absent_attribute(attr: &Attribute) -> bool {
-    let text = attr.0.trim();
-    if let Some((0, max)) = parse_u32_pair(text, "vscale_range") {
-        return max.unwrap_or(0) == 0;
-    }
-    false
+    llvm_rust_ir::is_absent_vscale_range(&attr.0)
 }
 
 /// Collapses duplicate attributes in one decoded group, keeping the last value

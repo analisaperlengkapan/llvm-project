@@ -210,6 +210,24 @@ impl MetadataNodeKey {
             _ => Self::Many(operands.iter().map(operand_key).collect()),
         }
     }
+
+    fn resolved(
+        operands: &[MetadataOperand],
+        canonical: &FastHashMap<MetadataId, MetadataId>,
+    ) -> Self {
+        let operand_key = |operand: &MetadataOperand| match operand {
+            MetadataOperand::Null => MetadataOperandKey::Null,
+            MetadataOperand::Inline(child) | MetadataOperand::Node(child) => {
+                MetadataOperandKey::Node(resolved_metadata_id(canonical, *child))
+            }
+        };
+        match operands {
+            [] => Self::Empty,
+            [operand] => Self::One(operand_key(operand)),
+            [first, second] => Self::Two(operand_key(first), operand_key(second)),
+            _ => Self::Many(operands.iter().map(operand_key).collect()),
+        }
+    }
 }
 
 impl ConstantKey {
@@ -587,6 +605,7 @@ impl Module {
             order.entry(*id).or_insert(index);
         }
         self.canonicalize_metadata(&ids, &mut canonical, &mut nodes, &mut values, &order);
+        self.uniquify_acyclic_metadata_nodes(&ids, &mut canonical);
         if canonical.iter().all(|(id, target)| id == target) {
             return;
         }
@@ -641,6 +660,47 @@ impl Module {
             }
             if let Some(operand) = self.functions[function_id].prologue_mut() {
                 remap_operand_metadata(operand, &canonical);
+            }
+        }
+    }
+
+    /// Merges non-distinct acyclic nodes by their resolved operands.
+    ///
+    /// The first pass keeps forward placeholders apart so cyclic tuples can
+    /// share before substitution. Once children are resolved, tuples that only
+    /// differed by whether an operand was written before or after its
+    /// definition must collapse to one identity.
+    fn uniquify_acyclic_metadata_nodes(
+        &mut self,
+        ids: &[MetadataId],
+        canonical: &mut FastHashMap<MetadataId, MetadataId>,
+    ) {
+        loop {
+            let mut nodes: FastHashMap<MetadataNodeKey, MetadataId> = FastHashMap::default();
+            let mut changed = false;
+            for &id in ids {
+                let target = resolved_metadata_id(canonical, id);
+                let key = match self.metadata(target) {
+                    Metadata::Node {
+                        distinct: false,
+                        operands,
+                    } => MetadataNodeKey::resolved(operands, canonical),
+                    _ => continue,
+                };
+                match nodes.get(&key).copied() {
+                    Some(existing) if existing != target => {
+                        canonical.insert(target, existing);
+                        canonical.insert(id, existing);
+                        changed = true;
+                    }
+                    Some(_) => {}
+                    None => {
+                        nodes.insert(key, target);
+                    }
+                }
+            }
+            if !changed {
+                break;
             }
         }
     }

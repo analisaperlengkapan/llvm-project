@@ -937,18 +937,105 @@ fn attribute_key(text: &str) -> &str {
     &text[..end]
 }
 
+fn legacy_memory_mask(text: &str) -> Option<u8> {
+    Some(match text {
+        "readnone" => 0,
+        "readonly" => 0x15,
+        "writeonly" => 0x2a,
+        "argmemonly" => 0x03,
+        "inaccessiblememonly" => 0x0c,
+        "inaccessiblemem_or_argmemonly" => 0x0f,
+        _ => return None,
+    })
+}
+
+fn is_memory_attribute(text: &str) -> bool {
+    legacy_memory_mask(text.trim()).is_some() || text.trim_start().starts_with("memory(")
+}
+
+fn memory_modref_name(value: u8) -> &'static str {
+    match value {
+        0 => "none",
+        1 => "read",
+        2 => "write",
+        _ => "readwrite",
+    }
+}
+
+fn memory_effects_text(mask: u8) -> String {
+    let arg = mask & 3;
+    let inaccessible = (mask >> 2) & 3;
+    let other = (mask >> 4) & 3;
+    if arg == inaccessible && inaccessible == other {
+        return format!("memory({})", memory_modref_name(arg));
+    }
+    let mut parts = Vec::new();
+    if arg != 0 {
+        parts.push(format!("argmem: {}", memory_modref_name(arg)));
+    }
+    if inaccessible != 0 {
+        parts.push(format!(
+            "inaccessiblemem: {}",
+            memory_modref_name(inaccessible)
+        ));
+    }
+    if other != 0 {
+        // Legacy intersections only leave "other" set when every location has
+        // the same effect, which the branch above already handles.
+        return "memory(readwrite)".to_string();
+    }
+    format!("memory({})", parts.join(", "))
+}
+
+fn canonical_memory_attribute(attrs: &[Attribute]) -> Option<String> {
+    let mut legacy = None;
+    let mut modern = None;
+    for attr in attrs {
+        let text = attr.0.trim();
+        if let Some(mask) = legacy_memory_mask(text) {
+            legacy = Some(legacy.map_or(mask, |current: u8| current & mask));
+        } else if text.starts_with("memory(") {
+            modern = Some(text.split_whitespace().collect::<Vec<_>>().join(" "));
+        }
+    }
+    legacy.map(memory_effects_text).or(modern)
+}
+
 fn merge_attribute_group(existing: &str, incoming: &[Attribute]) -> String {
-    let mut merged: Vec<String> = split_attribute_body(existing)
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
+    let incoming_memory = canonical_memory_attribute(incoming);
+    let mut merged = Vec::new();
+    let mut memory_written = false;
+    for entry in split_attribute_body(existing) {
+        if crate::attrs::is_absent_vscale_range(entry) {
+            continue;
+        }
+        if is_memory_attribute(entry)
+            && let Some(memory) = &incoming_memory
+        {
+            if !memory_written {
+                merged.push(memory.clone());
+                memory_written = true;
+            }
+            continue;
+        }
+        merged.push(entry.to_string());
+    }
     for attr in incoming {
-        let key = attribute_key(&attr.0);
+        let text = attr.0.trim();
+        if is_memory_attribute(text) || crate::attrs::is_absent_vscale_range(text) {
+            continue;
+        }
+        let key = attribute_key(text);
         if let Some(entry) = merged.iter_mut().find(|entry| attribute_key(entry) == key) {
             *entry = attr.0.clone();
         } else {
             merged.push(attr.0.clone());
         }
+    }
+    if let Some(memory) = incoming_memory
+        && !memory_written
+    {
+        merged.push(memory);
     }
     merged.join(" ")
 }

@@ -2,6 +2,7 @@
 
 use llvm_rust_support::Error;
 
+use crate::attrs::{is_absent_vscale_range, parse_u32_pair};
 use crate::constant::{ConstExpr, ConstKind};
 use crate::function::{Function, LocalId};
 use crate::inst::{
@@ -318,7 +319,7 @@ fn verify_attribute_set(
         None => format!("@{}", module.name(function.name)),
     };
     if let Some(text) = allocsize
-        && let Some((element, count)) = parse_attr_pair(&text, "allocsize")
+        && let Some((element, count)) = parse_u32_pair(&text, "allocsize")
     {
         if element as usize >= param_count {
             errors.push(Error::verify(format!(
@@ -339,7 +340,7 @@ fn verify_attribute_set(
         }
     }
     if let Some(text) = vscale
-        && let Some((min, max)) = parse_attr_pair(&text, "vscale_range")
+        && let Some((min, max)) = parse_u32_pair(&text, "vscale_range")
     {
         let max = max.unwrap_or(min);
         if min == 0 && max != 0 {
@@ -437,10 +438,7 @@ fn apply_effective_attribute(attr: &Attribute, name: &str, current: &mut Option<
     if !rest.starts_with('(') {
         return;
     }
-    if name == "vscale_range"
-        && let Some((0, max)) = parse_attr_pair(text, name)
-        && max.unwrap_or(0) == 0
-    {
+    if name == "vscale_range" && is_absent_vscale_range(text) {
         return;
     }
     *current = Some(text.to_string());
@@ -487,24 +485,6 @@ fn split_attribute_text(text: &str) -> Vec<String> {
         parts.push(current);
     }
     parts
-}
-
-fn parse_attr_pair(text: &str, name: &str) -> Option<(u32, Option<u32>)> {
-    let inner = text
-        .strip_prefix(name)?
-        .strip_prefix('(')?
-        .strip_suffix(')')?;
-    let mut parts = inner.split(',');
-    let first = parts.next()?.trim().parse().ok()?;
-    let second = parts
-        .next()
-        .map(|value| value.trim().parse())
-        .transpose()
-        .ok()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    Some((first, second))
 }
 
 fn verify_function(
