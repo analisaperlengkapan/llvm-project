@@ -6,8 +6,9 @@ use llvm_rust_ir::ty::write_type;
 use llvm_rust_ir::{
     Attribute, BinOp, BlockId, CallData, CastOp, CmpXchgData, ConstExpr, ConstId, ConstKind,
     FastMath, FcmpPred, FuncId, Function, GepExpr, GlobalId, GlobalKind, IcmpPred, InlineAsmData,
-    InsertValueData, InstId, InstKind, Instruction, IntFlags, Linkage, Metadata, MetadataId,
-    MetadataOperand, Module, Operand, OperandKind, TailKind, Type, TypeId, Visibility,
+    InsertValueData, InstId, InstKind, Instruction, IntFlags, Linkage, Metadata,
+    MetadataAttachment, MetadataId, MetadataOperand, Module, Operand, OperandKind, TailKind, Type,
+    TypeId, Visibility,
 };
 use llvm_rust_support::{Error, FastHashMap, FastHashSet, Result, Symbol};
 use std::fs::File;
@@ -1561,12 +1562,28 @@ impl<'a> Writer<'a> {
         self.stream.exit_block();
     }
 
+    /// Returns true when an instruction `dbg` attachment is represented by a
+    /// `DEBUG_LOC` record instead of a metadata attachment.
+    fn debug_loc_is_inlined(
+        module: &Module,
+        attachment: &MetadataAttachment,
+        llvm19_compat: bool,
+    ) -> bool {
+        if attachment.kind != "dbg" {
+            return false;
+        }
+        match module.metadata(attachment.node) {
+            Metadata::Debug(node) => !node.distinct || llvm19_compat,
+            _ => false,
+        }
+    }
+
     fn write_function_metadata_attachments(&mut self, function: &Function) -> Result<()> {
         let has_attachments = !function.metadata().is_empty()
             || function.insts.iter().any(|(_, inst)| {
-                inst.metadata()
-                    .iter()
-                    .any(|attachment| attachment.kind != "dbg")
+                inst.metadata().iter().any(|attachment| {
+                    !Self::debug_loc_is_inlined(self.module, attachment, self.llvm19_compat)
+                })
             });
         if !has_attachments {
             return Ok(());
@@ -1584,20 +1601,18 @@ impl<'a> Writer<'a> {
         for (_, block) in function.blocks_in_order() {
             for inst_id in &block.insts {
                 let inst = function.insts.get(*inst_id);
-                if inst
-                    .metadata()
-                    .iter()
-                    .all(|attachment| attachment.kind == "dbg")
-                {
+                let has_kept_attachment = inst.metadata().iter().any(|attachment| {
+                    !Self::debug_loc_is_inlined(self.module, attachment, self.llvm19_compat)
+                });
+                if !has_kept_attachment {
                     ordinal += 1;
                     continue;
                 }
                 record.push(ordinal);
-                for attachment in inst
-                    .metadata()
-                    .iter()
-                    .filter(|attachment| attachment.kind != "dbg")
-                {
+                for attachment in inst.metadata() {
+                    if Self::debug_loc_is_inlined(self.module, attachment, self.llvm19_compat) {
+                        continue;
+                    }
                     self.push_attachment_pair(&mut record, attachment)?;
                 }
                 self.stream.emit_record(METADATA_ATTACHMENT, &record);
@@ -2977,6 +2992,9 @@ impl<'a> Writer<'a> {
         else {
             return Err(Error::bitcode("dbg attachment is not a debug location"));
         };
+        if node.distinct && !self.llvm19_compat {
+            return Ok(());
+        }
         if self.llvm19_compat && (*atom_group != 0 || *atom_rank != 0) {
             return Err(Error::bitcode(
                 "LLVM 19 bitcode cannot represent DILocation atom group or atom rank",

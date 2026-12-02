@@ -5516,6 +5516,40 @@ mod tests {
     }
 
     #[test]
+    fn extended_shuffle_accepts_forward_mask_slot() {
+        let mut reader = test_reader(Vec::new());
+        let i32_ty = reader.module.types.int(32);
+        let input_ty = reader.module.types.vector(i32_ty, 4, true);
+        let result_ty = reader.module.types.vector(i32_ty, 8, true);
+        let lhs = reader.module.add_constant_slot(input_ty);
+        let rhs = reader.module.add_constant_slot(input_ty);
+        let mask = reader.module.add_constant_slot(result_ty);
+        reader.types.push(input_ty);
+
+        let record = Record {
+            code: CST_CE_SHUFVEC_EX,
+            operands: vec![0, 100, 101, 102].into(),
+            blob: None,
+        };
+        let (kind, pending) = reader
+            .read_constant_kind_with_locals(
+                CST_CE_SHUFVEC_EX,
+                result_ty,
+                &record,
+                Some(&[lhs, rhs, mask]),
+                100,
+            )
+            .expect("read extended shuffle with forward mask");
+        assert!(pending.is_none());
+        let ConstKind::Expr(ConstExpr::ShuffleVector { lhs, rhs, mask }) = kind else {
+            panic!("expected shufflevector constant expression");
+        };
+        assert_eq!(lhs.ty, input_ty);
+        assert_eq!(rhs.ty, input_ty);
+        assert_eq!(mask.ty, result_ty);
+    }
+
+    #[test]
     fn malformed_constant_expression_records_return_errors() {
         let mut reader = test_reader(Vec::new());
         let ptr = reader.module.types.pointer();
