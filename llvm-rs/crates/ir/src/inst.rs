@@ -716,6 +716,31 @@ pub struct MetadataAttachment {
     pub node: MetadataId,
 }
 
+/// Inserts an attachment, replacing an earlier node for the same kind.
+pub fn set_metadata_attachment(
+    attachments: &mut Vec<MetadataAttachment>,
+    attachment: MetadataAttachment,
+) {
+    if let Some(existing) = attachments
+        .iter_mut()
+        .find(|existing| existing.kind == attachment.kind)
+    {
+        *existing = attachment;
+    } else {
+        attachments.push(attachment);
+    }
+}
+
+/// Merges attachments with last-wins semantics for repeated kinds.
+pub fn merge_metadata_attachments(
+    attachments: &mut Vec<MetadataAttachment>,
+    new: impl IntoIterator<Item = MetadataAttachment>,
+) {
+    for attachment in new {
+        set_metadata_attachment(attachments, attachment);
+    }
+}
+
 /// One instruction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Instruction {

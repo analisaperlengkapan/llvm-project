@@ -447,16 +447,54 @@ fn parse_range_attribute(text: &str) -> Result<Option<(u32, i128, i128)>> {
         .ok_or_else(|| Error::bitcode(format!("invalid range lower bound in `{text}`")))?;
     let upper = parse_signed_i128(upper.trim())
         .ok_or_else(|| Error::bitcode(format!("invalid range upper bound in `{text}`")))?;
+    let lower = canonical_range_bound(bitwidth, lower, text)?;
+    let upper = canonical_range_bound(bitwidth, upper, text)?;
+    if lower == upper {
+        return Err(Error::bitcode(
+            "the range should not represent the full or empty set!",
+        ));
+    }
     Ok(Some((bitwidth, lower, upper)))
 }
 
 fn parse_signed_i128(text: &str) -> Option<i128> {
     if let Some(rest) = text.strip_prefix('-') {
         let value = rest.parse::<u128>().ok()?;
+        if value > i128::MAX as u128 + 1 {
+            return None;
+        }
         Some(value.wrapping_neg() as i128)
     } else {
-        Some(text.parse::<u128>().ok()? as i128)
+        let value = text.parse::<u128>().ok()?;
+        if value > i128::MAX as u128 {
+            return None;
+        }
+        Some(value as i128)
     }
+}
+
+fn canonical_range_bound(bitwidth: u32, value: i128, text: &str) -> Result<i128> {
+    if bitwidth == 0 {
+        return Err(Error::bitcode(format!(
+            "invalid zero-width range attribute in `{text}`"
+        )));
+    }
+    if bitwidth >= 128 {
+        return Ok(value);
+    }
+    let modulus = 1i128 << bitwidth;
+    let signed_min = -(1i128 << (bitwidth - 1));
+    if value < signed_min || value >= modulus {
+        return Err(Error::bitcode(format!(
+            "integer is too large for the bit width of specified type in `{text}`"
+        )));
+    }
+    let masked = (value as u128) & (modulus as u128 - 1);
+    Ok(if masked & (1u128 << (bitwidth - 1)) != 0 {
+        masked as i128 - modulus
+    } else {
+        masked as i128
+    })
 }
 
 fn wide_range_word_count(value: i128, bitwidth: u32) -> usize {
@@ -578,10 +616,10 @@ fn validate_ordered_ranges(ranges: &[(i64, i64)]) -> Result<()> {
             ));
         }
         if let Some(previous) = previous_upper
-            && lower < previous
+            && lower <= previous
         {
             return Err(Error::bitcode(
-                "initializes ranges must be ordered and non-overlapping",
+                "initializes ranges must be ordered, non-overlapping, and non-adjacent",
             ));
         }
         previous_upper = Some(upper);
@@ -1240,6 +1278,13 @@ pub(crate) fn decode_attribute_group(
                         read_wide_range(&record.operands, &mut cursor, upper_words, bitwidth)?;
                     (lower, upper)
                 };
+                let lower = canonical_range_bound(bitwidth, lower, "range attribute")?;
+                let upper = canonical_range_bound(bitwidth, upper, "range attribute")?;
+                if lower == upper {
+                    return Err(Error::bitcode(
+                        "the range should not represent the full or empty set!",
+                    ));
+                }
                 attrs.push(Attribute(format!("range(i{bitwidth} {lower}, {upper})")));
             }
             8 => {
@@ -1268,6 +1313,9 @@ pub(crate) fn decode_attribute_group(
                 cursor += 4;
                 let count = usize::try_from(count)
                     .map_err(|_| Error::bitcode("range list length overflow"))?;
+                if count == 0 || count > record.operands.len().saturating_sub(cursor) / 2 {
+                    return Err(Error::bitcode("truncated range list attribute"));
+                }
                 let mut ranges = Vec::with_capacity(count);
                 for _ in 0..count {
                     let lower = decode_signed(

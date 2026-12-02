@@ -804,8 +804,9 @@ fn print_global(
         }
         if let Some(partition) = &global.partition {
             out.push_str(", partition ");
-            write_quoted_bytes(out, partition.as_bytes());
+            write_quoted_bytes(out, &encode_name_bytes(partition));
         }
+        write_global_attachments(module, global, metadata_ids, out);
         out.push('\n');
         return;
     }
@@ -833,7 +834,7 @@ fn print_global(
     }
     if let Some(partition) = &global.partition {
         out.push_str(", partition ");
-        write_quoted_bytes(out, partition.as_bytes());
+        write_quoted_bytes(out, &encode_name_bytes(partition));
     }
     if let Some(model) = global.code_model.as_str() {
         out.push_str(", code_model ");
@@ -863,13 +864,22 @@ fn print_global(
         out.push_str(", align ");
         write_i128(out, i128::from(align));
     }
+    write_global_attachments(module, global, metadata_ids, out);
+    out.push('\n');
+}
+
+fn write_global_attachments(
+    module: &Module,
+    global: &Global,
+    metadata_ids: &FastHashMap<MetadataId, u32>,
+    out: &mut String,
+) {
     for attachment in global.metadata() {
         out.push_str(", !");
-        out.push_str(&attachment.kind);
+        write_metadata_identifier(out, &attachment.kind);
         out.push(' ');
         write_metadata_operand(module, attachment.node, metadata_ids, out);
     }
-    out.push('\n');
 }
 
 fn print_function(
@@ -892,7 +902,7 @@ fn print_function(
     if function.is_declaration {
         for attachment in function.metadata() {
             out.push('!');
-            out.push_str(&attachment.kind);
+            write_metadata_identifier(out, &attachment.kind);
             out.push(' ');
             write_metadata_operand(module, attachment.node, metadata_ids, out);
             out.push(' ');
@@ -1020,7 +1030,7 @@ fn print_function(
     }
     for attachment in function.metadata() {
         out.push_str(" !");
-        out.push_str(&attachment.kind);
+        write_metadata_identifier(out, &attachment.kind);
         out.push(' ');
         write_metadata_operand(module, attachment.node, metadata_ids, out);
     }
@@ -1838,7 +1848,7 @@ fn write_instruction(
     }
     for attachment in inst.metadata() {
         out.push_str(", !");
-        out.push_str(&attachment.kind);
+        write_metadata_identifier(out, &attachment.kind);
         out.push(' ');
         write_metadata_operand(module, attachment.node, metadata_ids, out);
     }

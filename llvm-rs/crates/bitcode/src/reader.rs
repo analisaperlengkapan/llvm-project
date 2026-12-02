@@ -13,7 +13,7 @@ use llvm_rust_ir::{
     IcmpPred, InlineAsmData, InsertValueData, InstId, InstKind, IntFlags, LandingPadClause,
     Linkage, Metadata, MetadataAttachment, MetadataId, MetadataOperand, Module, Operand,
     OperandBundle, OperandKind, SyncScope, TailKind, ThreadLocal, Type, TypeId, Visibility,
-    decode_name_bytes,
+    decode_name_bytes, merge_metadata_attachments,
 };
 use llvm_rust_support::{Error, FastHashMap, Result, Symbol};
 
@@ -251,7 +251,7 @@ pub fn read_bitcode_with_release(
         operand_bundle_tags: Vec::new(),
         sync_scope_names: Vec::new(),
         metadata_ids: Vec::new(),
-        metadata_kinds: Vec::new(),
+        metadata_kinds: FastHashMap::default(),
         next_metadata_id: 0,
         next_unnamed: 0,
         slot_symbols: Vec::new(),
@@ -303,7 +303,7 @@ struct Reader {
     operand_bundle_tags: Vec<String>,
     sync_scope_names: Vec<String>,
     metadata_ids: Vec<Option<MetadataId>>,
-    metadata_kinds: Vec<String>,
+    metadata_kinds: FastHashMap<u64, String>,
     next_metadata_id: u64,
     next_unnamed: u32,
     slot_symbols: Vec<Option<Symbol>>,
@@ -1085,11 +1085,9 @@ impl Reader {
         }
         let mut attachments = Vec::with_capacity(operands.len() / 2);
         for pair in operands.chunks(2) {
-            let kind_id = usize::try_from(pair[0])
-                .map_err(|_| Error::bitcode("metadata kind index overflow"))?;
             let kind = self
                 .metadata_kinds
-                .get(kind_id)
+                .get(&pair[0])
                 .filter(|name| !name.is_empty())
                 .cloned()
                 .ok_or_else(|| Error::bitcode("unknown metadata attachment kind"))?;
@@ -1105,7 +1103,10 @@ impl Reader {
                     "metadata attachment must reference a metadata node",
                 ));
             }
-            attachments.push(MetadataAttachment { kind, node });
+            llvm_rust_ir::set_metadata_attachment(
+                &mut attachments,
+                MetadataAttachment { kind, node },
+            );
         }
         Ok(attachments)
     }
@@ -1124,12 +1125,12 @@ impl Reader {
         match target {
             ValueRef::Global(id) => {
                 let mut all = self.module.globals[id].metadata().to_vec();
-                all.extend(attachments);
+                merge_metadata_attachments(&mut all, attachments);
                 self.module.globals[id].set_metadata(all);
             }
             ValueRef::Function(id) => {
                 let mut all = self.module.functions[id].metadata().to_vec();
-                all.extend(attachments);
+                merge_metadata_attachments(&mut all, attachments);
                 self.module.functions[id].set_metadata(all);
             }
             ValueRef::Constant(_) => {
@@ -1152,7 +1153,7 @@ impl Reader {
             if record.operands.len().is_multiple_of(2) {
                 let attachments = self.decode_attachment_pairs(&record.operands)?;
                 let mut all = self.module.functions[state.id].metadata().to_vec();
-                all.extend(attachments);
+                merge_metadata_attachments(&mut all, attachments);
                 self.module.functions[state.id].set_metadata(all);
                 continue;
             }
@@ -1166,7 +1167,7 @@ impl Reader {
             let mut all = self.module.functions[state.id].insts[inst]
                 .metadata()
                 .to_vec();
-            all.extend(attachments);
+            merge_metadata_attachments(&mut all, attachments);
             self.module.functions[state.id].insts[inst].set_metadata(all);
         }
         Ok(())
@@ -1180,14 +1181,13 @@ impl Reader {
             if record.operands.len() < 2 {
                 return Err(Error::bitcode("invalid metadata kind record"));
             }
-            let id = usize::try_from(record.operands[0])
-                .map_err(|_| Error::bitcode("metadata kind index overflow"))?;
-            let name = bytes_to_utf8(&record.operands[1..])
-                .ok_or_else(|| Error::bitcode("metadata kind name is not valid UTF-8"))?;
-            if self.metadata_kinds.len() <= id {
-                self.metadata_kinds.resize(id + 1, String::new());
+            let id = record.operands[0];
+            let mut bytes = Vec::with_capacity(record.operands.len() - 1);
+            for &operand in &record.operands[1..] {
+                bytes.push(operand as u8);
             }
-            self.metadata_kinds[id] = name;
+            let name = decode_name_bytes(&bytes);
+            self.metadata_kinds.insert(id, name);
         }
         Ok(())
     }
@@ -1927,8 +1927,24 @@ impl Reader {
         if offset == 0 && size == 0 {
             return Ok(None);
         }
-        let text = self.name_from(offset, size)?;
-        Ok((!text.is_empty()).then(|| Rc::from(text.as_str())))
+        let start =
+            usize::try_from(offset).map_err(|_| Error::bitcode("string table offset overflow"))?;
+        let size =
+            usize::try_from(size).map_err(|_| Error::bitcode("string table size overflow"))?;
+        let end = start
+            .checked_add(size)
+            .ok_or_else(|| Error::bitcode("string table range overflow"))?;
+        if end > self.strtab.len() {
+            return Err(Error::bitcode(
+                "partition name is out of bounds in the string table",
+            ));
+        }
+        if start == end {
+            return Ok(None);
+        }
+        Ok(Some(Rc::from(
+            decode_name_bytes(&self.strtab[start..end]).as_str(),
+        )))
     }
 
     fn gc_at(&self, index: u64) -> Option<String> {
@@ -3949,7 +3965,7 @@ mod tests {
             operand_bundle_tags: Vec::new(),
             sync_scope_names: Vec::new(),
             metadata_ids: Vec::new(),
-            metadata_kinds: Vec::new(),
+            metadata_kinds: FastHashMap::default(),
             next_metadata_id: 0,
             next_unnamed: 0,
             slot_symbols: Vec::new(),

@@ -19,6 +19,7 @@ use crate::inst::{
     Alignment, AtomicOrdering, AtomicRmwOp, Attribute, BinOp, CallData, CastOp, CmpXchgData,
     FastMath, FcmpPred, GepIndex, IcmpPred, InsertValueData, InstKind, Instruction, IntFlags,
     LandingPadClause, MetadataAttachment, OperandBundle, SyncScope, TailKind, alignment,
+    set_metadata_attachment,
 };
 use crate::linkage::{Linkage, Visibility};
 use crate::module::{
@@ -676,21 +677,56 @@ fn alloca_address_space(module: &Module) -> u32 {
         .unwrap_or(0)
 }
 
+fn canonical_range_bound(bitwidth: u32, value: i128) -> Option<i128> {
+    if bitwidth == 0 {
+        return None;
+    }
+    if bitwidth >= 128 {
+        return Some(value);
+    }
+    let modulus = 1i128 << bitwidth;
+    let signed_min = -(1i128 << (bitwidth - 1));
+    if value < signed_min || value >= modulus {
+        return None;
+    }
+    let masked = (value as u128) & (modulus as u128 - 1);
+    Some(if masked & (1u128 << (bitwidth - 1)) != 0 {
+        masked as i128 - modulus
+    } else {
+        masked as i128
+    })
+}
+
 fn parse_int_literal(text: &str) -> Option<u128> {
     let (negative, rest) = match text.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, text),
     };
-    let value = if let Some(hex) = rest
-        .strip_prefix("u0x")
-        .or_else(|| rest.strip_prefix("s0x"))
-        .or_else(|| rest.strip_prefix("U0x"))
+    let (signed_hex, hex) = if let Some(hex) = rest
+        .strip_prefix("s0x")
         .or_else(|| rest.strip_prefix("S0x"))
     {
+        (true, Some(hex))
+    } else if let Some(hex) = rest
+        .strip_prefix("u0x")
+        .or_else(|| rest.strip_prefix("U0x"))
+    {
+        (false, Some(hex))
+    } else {
+        (false, None)
+    };
+    let mut value = if let Some(hex) = hex {
         u128::from_str_radix(hex, 16).ok()?
     } else {
         rest.parse::<u128>().ok()?
     };
+    if signed_hex {
+        // LLVM's `s0x` literals are signed at their significant bit width.
+        let bits = (128 - value.leading_zeros()).max(1);
+        if bits < 128 && value & (1u128 << (bits - 1)) != 0 {
+            value = value.wrapping_sub(1u128 << bits);
+        }
+    }
     Some(if negative {
         (!value).wrapping_add(1)
     } else {
@@ -1887,6 +1923,34 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+
+        for (_, function) in self.module.functions.iter() {
+            for attachment in function.metadata() {
+                if !matches!(self.module.metadata(attachment.node), Metadata::Node { .. }) {
+                    return Err(Error::parse(
+                        "metadata attachment references a non-node entry",
+                    ));
+                }
+            }
+            for (_, instruction) in function.insts.iter() {
+                for attachment in instruction.metadata() {
+                    if !matches!(self.module.metadata(attachment.node), Metadata::Node { .. }) {
+                        return Err(Error::parse(
+                            "metadata attachment references a non-node entry",
+                        ));
+                    }
+                }
+            }
+        }
+        for (_, global) in self.module.globals.iter() {
+            for attachment in global.metadata() {
+                if !matches!(self.module.metadata(attachment.node), Metadata::Node { .. }) {
+                    return Err(Error::parse(
+                        "metadata attachment references a non-node entry",
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -2147,12 +2211,14 @@ impl<'a> Parser<'a> {
             if self.at_punct(',') {
                 self.advance();
                 if matches!(self.peek_kind(), TokenKind::Meta(_)) {
-                    metadata.push(self.parse_metadata_attachment()?);
+                    let attachment = self.parse_metadata_attachment()?;
+                    set_metadata_attachment(&mut metadata, attachment);
                 }
                 continue;
             }
             if matches!(self.peek_kind(), TokenKind::Meta(_)) {
-                metadata.push(self.parse_metadata_attachment()?);
+                let attachment = self.parse_metadata_attachment()?;
+                set_metadata_attachment(&mut metadata, attachment);
                 continue;
             }
             match self.peek_kind().clone() {
@@ -2169,11 +2235,9 @@ impl<'a> Parser<'a> {
                         section = Some(self.expect_rc_string()?);
                     }
                     "partition" => {
-                        if kind == GlobalKind::IFunc {
-                            return Err(self.error("ifunc may not have a partition"));
-                        }
                         self.advance();
-                        partition = Some(self.expect_rc_string()?);
+                        let bytes = self.expect_string_bytes()?;
+                        partition = Some(Rc::from(decode_name_bytes(&bytes).as_str()));
                     }
                     "code_model" => {
                         if kind.is_alias() {
@@ -2305,7 +2369,8 @@ impl<'a> Parser<'a> {
         let mut declaration_metadata = Vec::new();
         if is_declaration {
             while matches!(self.peek_kind(), TokenKind::Meta(_)) {
-                declaration_metadata.push(self.parse_metadata_attachment()?);
+                let attachment = self.parse_metadata_attachment()?;
+                set_metadata_attachment(&mut declaration_metadata, attachment);
             }
         }
         let mut linkage = Linkage::External;
@@ -2396,6 +2461,7 @@ impl<'a> Parser<'a> {
         function.ret_attrs = into_attributes(attrs);
         function.set_metadata(declaration_metadata);
         self.expect_punct('(')?;
+        self.skip_eol();
         let mut param_types = Vec::new();
         let mut varargs = false;
         if !self.at_punct(')') {
@@ -2432,8 +2498,10 @@ impl<'a> Parser<'a> {
                 if !self.eat_punct(',') {
                     break;
                 }
+                self.skip_eol();
             }
         }
+        self.skip_eol();
         self.expect_punct(')')?;
         function.ty = self.module.types.function(ret_ty, param_types, varargs);
         let mut function_attrs = Vec::new();
@@ -2642,7 +2710,7 @@ impl<'a> Parser<'a> {
                     self.advance();
                     let attachment = self.parse_metadata_attachment()?;
                     let mut metadata = function.metadata().to_vec();
-                    metadata.push(attachment);
+                    set_metadata_attachment(&mut metadata, attachment);
                     function.set_metadata(metadata);
                 }
                 TokenKind::Meta(_) => {
@@ -2652,7 +2720,7 @@ impl<'a> Parser<'a> {
                     }
                     let attachment = self.parse_metadata_attachment()?;
                     let mut metadata = function.metadata().to_vec();
-                    metadata.push(attachment);
+                    set_metadata_attachment(&mut metadata, attachment);
                     function.set_metadata(metadata);
                 }
                 TokenKind::Punct('!') => self.skip_metadata_attachment(),
@@ -2714,6 +2782,7 @@ impl<'a> Parser<'a> {
         }
         if name.as_ref() == "range" {
             self.expect_punct('(')?;
+            self.skip_eol();
             let token = self.take();
             let TokenKind::Ident(ty) = token.kind else {
                 return Err(Error::parse_at(
@@ -2730,43 +2799,74 @@ impl<'a> Parser<'a> {
                         "constant range attributes wider than 128 bits are not supported in `{ty}`"
                     ))
                 })?;
+            self.skip_eol();
             let lower = self.expect_signed_attr_int128()?;
+            self.skip_eol();
             self.expect_punct(',')?;
+            self.skip_eol();
             let upper = self.expect_signed_attr_int128()?;
+            self.skip_eol();
             self.expect_punct(')')?;
-            let mut text = String::with_capacity(32);
-            if bitwidth <= 64 && i64::try_from(lower).is_ok() && i64::try_from(upper).is_ok() {
-                write!(
-                    text,
-                    "range(i{bitwidth} {}, {})",
-                    lower as i64, upper as i64
+            let lower = canonical_range_bound(bitwidth, lower).ok_or_else(|| {
+                Error::parse_at(
+                    "integer is too large for the bit width of specified type",
+                    token.span,
                 )
-                .unwrap();
-            } else {
-                write!(text, "range(i{bitwidth} {lower}, {upper})").unwrap();
+            })?;
+            let upper = canonical_range_bound(bitwidth, upper).ok_or_else(|| {
+                Error::parse_at(
+                    "integer is too large for the bit width of specified type",
+                    token.span,
+                )
+            })?;
+            if lower == upper {
+                return Err(Error::parse_at(
+                    "the range should not represent the full or empty set!",
+                    token.span,
+                ));
             }
+            let mut text = String::with_capacity(32);
+            write!(text, "range(i{bitwidth} {lower}, {upper})").unwrap();
             return Ok(Attribute(text));
         }
         if name.as_ref() == "initializes" {
             self.expect_punct('(')?;
+            self.skip_eol();
             let mut text = String::with_capacity(48);
             text.push_str("initializes(");
             let mut first = true;
+            let mut previous_upper: Option<i64> = None;
             loop {
                 self.expect_punct('(')?;
+                self.skip_eol();
                 let lower = self.expect_signed_attr_int()?;
+                self.skip_eol();
                 self.expect_punct(',')?;
+                self.skip_eol();
                 let upper = self.expect_signed_attr_int()?;
+                self.skip_eol();
                 self.expect_punct(')')?;
+                if lower >= upper {
+                    return Err(self.error("initializes ranges must be non-empty and ordered"));
+                }
+                if previous_upper.is_some_and(|previous| lower <= previous) {
+                    return Err(self.error(
+                        "initializes ranges must be ordered, non-overlapping, and non-adjacent",
+                    ));
+                }
+                previous_upper = Some(upper);
                 if !first {
                     text.push_str(", ");
                 }
                 write!(text, "({lower}, {upper})").unwrap();
                 first = false;
+                self.skip_eol();
                 if !self.eat_punct(',') {
                     break;
                 }
+                self.skip_eol();
             }
+            self.skip_eol();
             self.expect_punct(')')?;
             text.push(')');
             return Ok(Attribute(text));
@@ -3086,9 +3186,11 @@ impl<'a> Parser<'a> {
             loop {
                 if self.at_punct(',') && matches!(self.peek_kind_at(1), TokenKind::Meta(_)) {
                     self.advance();
-                    attachments.push(self.parse_metadata_attachment()?);
+                    let attachment = self.parse_metadata_attachment()?;
+                    set_metadata_attachment(&mut attachments, attachment);
                 } else if matches!(self.peek_kind(), TokenKind::Meta(_)) {
-                    attachments.push(self.parse_metadata_attachment()?);
+                    let attachment = self.parse_metadata_attachment()?;
+                    set_metadata_attachment(&mut attachments, attachment);
                 } else {
                     break;
                 }
@@ -3712,11 +3814,10 @@ impl<'a> Parser<'a> {
             ));
         }
         let mut lanes = self.const_vector_lanes(vector, len, elem, span)?;
-        match self.module.constant(index).kind.clone() {
-            ConstKind::Int(index) if index < u128::from(len) => {
-                lanes[index as usize] = value;
-            }
-            ConstKind::Int(_) | ConstKind::Undef | ConstKind::Poison => {
+        let index = match self.module.constant(index).kind.clone() {
+            ConstKind::Int(index) => index,
+            ConstKind::ZeroInitializer => 0,
+            ConstKind::Undef | ConstKind::Poison => {
                 return Ok(self.module.const_poison(vector_ty));
             }
             _ => {
@@ -3725,7 +3826,16 @@ impl<'a> Parser<'a> {
                     span,
                 ));
             }
+        };
+        let zero_value = self.const_is_zero(value);
+        let zero_vector = lanes.iter().all(|lane| self.const_is_zero(*lane));
+        if index >= u128::from(len) {
+            return Ok(self.module.const_poison(vector_ty));
         }
+        if zero_value && zero_vector {
+            return Ok(vector);
+        }
+        lanes[index as usize] = value;
         Ok(self.const_aggregate(vector_ty, lanes))
     }
 
@@ -3769,28 +3879,46 @@ impl<'a> Parser<'a> {
                 return Err(Error::parse_at("shufflevector mask is not a vector", span));
             }
         };
-        if scalable || mask_scalable {
-            return Err(Error::parse_at(
-                "scalable shufflevector constants are not folded",
-                span,
-            ));
-        }
         if !matches!(self.module.types.get(mask_elem), Type::Int(32)) {
             return Err(Error::parse_at(
                 "shufflevector mask element type must be i32",
                 span,
             ));
         }
-        let result_ty_actual = self.module.types.vector(elem, mask_len, false);
+        let result_ty_actual = self.module.types.vector(elem, mask_len, mask_scalable);
         if self.module.types.is_valid(result_ty) && result_ty != result_ty_actual {
             return Err(Error::parse_at(
                 "shufflevector result type does not match the mask length",
                 span,
             ));
         }
+        let mask_lanes = self.const_vector_lanes(mask, mask_len, mask_elem, span)?;
+        let all_undefined = mask_lanes.iter().all(|lane| {
+            matches!(
+                self.module.constant(*lane).kind,
+                ConstKind::Undef | ConstKind::Poison
+            )
+        });
+        if scalable || mask_scalable {
+            if all_undefined {
+                return Ok(self.module.const_poison(result_ty_actual));
+            }
+            let zero_mask = mask_lanes
+                .iter()
+                .all(|lane| matches!(self.module.constant(*lane).kind, ConstKind::Int(0)));
+            if matches!(self.module.constant(lhs).kind, ConstKind::ZeroInitializer) && zero_mask {
+                return Ok(self.module.const_zero(result_ty_actual));
+            }
+            return Err(Error::parse_at(
+                "scalable shufflevector constants are not folded",
+                span,
+            ));
+        }
         let lhs_lanes = self.const_vector_lanes(lhs, len, elem, span)?;
         let rhs_lanes = self.const_vector_lanes(rhs, len, elem, span)?;
-        let mask_lanes = self.const_vector_lanes(mask, mask_len, mask_elem, span)?;
+        if all_undefined {
+            return Ok(self.module.const_poison(result_ty_actual));
+        }
         let mut lanes = Vec::with_capacity(mask_len as usize);
         for mask_lane in mask_lanes {
             let lane = match self.module.constant(mask_lane).kind {
@@ -3808,9 +3936,7 @@ impl<'a> Parser<'a> {
                         rhs_lanes[index - len as usize]
                     }
                 }
-                ConstKind::Undef | ConstKind::Poison => {
-                    return Ok(self.module.const_poison(result_ty_actual));
-                }
+                ConstKind::Undef | ConstKind::Poison => self.module.const_undef(elem),
                 _ => {
                     return Err(Error::parse_at(
                         "shufflevector mask is not a constant integer vector",
@@ -3865,24 +3991,30 @@ impl<'a> Parser<'a> {
                 span,
             ));
         }
+        let index = match self.module.constant(index).kind.clone() {
+            ConstKind::Int(index) => index,
+            ConstKind::ZeroInitializer => 0,
+            ConstKind::Undef | ConstKind::Poison => {
+                return Ok(self.module.const_poison(elem));
+            }
+            _ => {
+                return Err(Error::parse_at(
+                    "extractelement index is not a constant integer",
+                    span,
+                ));
+            }
+        };
+        let in_range = index < u128::from(len);
         let folded = match self.module.constant(vector).kind.clone() {
-            ConstKind::Aggregate(elems) => match self.module.constant(index).kind.clone() {
-                ConstKind::Int(index) if index < u128::from(len) => elems
-                    .get(index as usize)
-                    .copied()
-                    .unwrap_or_else(|| self.module.const_poison(elem)),
-                ConstKind::Int(_) | ConstKind::Undef | ConstKind::Poison => {
-                    self.module.const_poison(elem)
-                }
-                _ => {
-                    return Err(Error::parse_at(
-                        "extractelement index is not a constant integer",
-                        span,
-                    ));
-                }
-            },
-            ConstKind::ZeroInitializer => self.const_scalar_zero(elem),
-            ConstKind::Undef => self.module.const_undef(elem),
+            ConstKind::Aggregate(elems) if in_range => elems
+                .get(index as usize)
+                .copied()
+                .unwrap_or_else(|| self.module.const_poison(elem)),
+            ConstKind::Aggregate(_) => self.module.const_poison(elem),
+            ConstKind::ZeroInitializer if in_range => self.const_scalar_zero(elem),
+            ConstKind::ZeroInitializer => self.module.const_poison(elem),
+            ConstKind::Undef if in_range => self.module.const_undef(elem),
+            ConstKind::Undef => self.module.const_poison(elem),
             ConstKind::Poison => self.module.const_poison(elem),
             _ => {
                 return Err(Error::parse_at(
@@ -3892,6 +4024,16 @@ impl<'a> Parser<'a> {
             }
         };
         Ok(folded)
+    }
+
+    fn const_is_zero(&self, id: ConstId) -> bool {
+        match self.module.constant(id).kind {
+            ConstKind::Int(0) | ConstKind::ZeroInitializer => true,
+            ConstKind::Float(bits) => bits == 0,
+            ConstKind::Float128(bits) => bits == 0,
+            ConstKind::Null => true,
+            _ => false,
+        }
     }
 
     fn const_scalar_zero(&mut self, ty: TypeId) -> ConstId {
@@ -6257,18 +6399,28 @@ impl<'a> Parser<'a> {
 
     fn parse_metadata_attachment(&mut self) -> Result<MetadataAttachment> {
         let token = self.take();
-        let TokenKind::Meta(kind) = token.kind else {
-            return Err(Error::parse_at(
-                "expected a metadata attachment kind",
-                token.span,
-            ));
+        let kind = match token.kind {
+            TokenKind::Meta(kind) => {
+                if token.numeric {
+                    return Err(Error::parse_at(
+                        "metadata attachment kind must be a name",
+                        token.span,
+                    ));
+                }
+                if token.quoted {
+                    decode_name_bytes(kind.as_bytes())
+                } else {
+                    unescape_lexed_name(&kind)
+                }
+            }
+            TokenKind::MetaStr(bytes) => decode_name_bytes(&bytes),
+            _ => {
+                return Err(Error::parse_at(
+                    "expected a metadata attachment kind",
+                    token.span,
+                ));
+            }
         };
-        if token.numeric {
-            return Err(Error::parse_at(
-                "metadata attachment kind must be a name",
-                token.span,
-            ));
-        }
         let operand = self.parse_metadata_operand()?;
         let node = match operand {
             MetadataOperand::Inline(id) | MetadataOperand::Node(id) => id,
@@ -6288,10 +6440,7 @@ impl<'a> Parser<'a> {
                 token.span,
             ));
         }
-        Ok(MetadataAttachment {
-            kind: kind.into_owned(),
-            node,
-        })
+        Ok(MetadataAttachment { kind, node })
     }
 
     fn skip_metadata_attachment(&mut self) {

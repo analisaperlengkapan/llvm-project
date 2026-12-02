@@ -860,6 +860,142 @@ fn extractelement_constants_fold_like_llvm() {
 }
 
 #[test]
+fn narrow_range_bounds_are_sign_extended() {
+    let source = r#"
+declare void @f(i8 range(i8 128, 130), i8 range(i8 -128, -126))
+declare void @g(i32 range(i32 0, s0xF))
+declare void @h(ptr initializes((s0x0, u0x4)))
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("i8 range(i8 -128, -126)"), "{printed}");
+    assert!(printed.contains("i32 range(i32 0, -1)"), "{printed}");
+    assert!(printed.contains("initializes((0, 4))"), "{printed}");
+}
+
+#[test]
+fn invalid_range_and_initializes_bounds_are_rejected() {
+    for source in [
+        "declare void @f(i8 range(i8 0, 256))",
+        "declare void @f(i8 range(i8 -129, 0))",
+        "declare void @f(i8 range(i8 0, 0))",
+        "declare void @f(ptr initializes((0, 4), (4, 8)))",
+        "declare void @f(ptr initializes((0, 8), (4, 12)))",
+        "declare void @f(ptr initializes((4, 4)))",
+    ] {
+        assert!(parse_module(source).is_err(), "{source}");
+    }
+}
+
+#[test]
+fn constant_vector_index_edges_fold_like_llvm() {
+    let source = r#"
+@a = global i32 extractelement (<2 x i32> zeroinitializer, i32 0)
+@b = global i32 extractelement (<2 x i32> zeroinitializer, i32 2)
+@c = global <2 x i32> insertelement (<2 x i32> zeroinitializer, i32 0, i32 0)
+@d = global <2 x i32> insertelement (<2 x i32> zeroinitializer, i32 0, i32 2)
+@e = global <2 x i32> shufflevector (<2 x i32> <i32 1, i32 2>, <2 x i32> <i32 3, i32 4>, <2 x i32> <i32 undef, i32 1>)
+"#;
+    let printed = roundtrip(source);
+    for expected in [
+        "@a = global i32 0",
+        "@b = global i32 poison",
+        "@c = global <2 x i32> zeroinitializer",
+        "@d = global <2 x i32> poison",
+        "@e = global <2 x i32> <i32 undef, i32 2>",
+    ] {
+        assert!(printed.contains(expected), "{printed}");
+    }
+}
+
+#[test]
+fn metadata_attachment_kinds_are_unescaped_and_deduplicated() {
+    let source = r#"
+define void @f(ptr %p) {
+entry:
+  %v = load i32, ptr %p, !r\61nge !0, !with\20space !1, !foo !0, !foo !1
+  ret void
+}
+!0 = !{i32 0, i32 10}
+!1 = !{i32 1}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("!range !0"), "{printed}");
+    assert!(printed.contains(r#"!with\20space !1"#), "{printed}");
+    assert_eq!(printed.matches("!foo").count(), 1, "{printed}");
+}
+
+#[test]
+fn ifunc_partition_and_attachment_print() {
+    let source = r#"
+define ptr @resolver() {
+entry:
+  ret ptr null
+}
+@f = ifunc i32 (), ptr @resolver, partition "p", !custom !0
+!0 = !{i32 1}
+"#;
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains(r#"@f = ifunc i32 (), ptr @resolver, partition "p", !custom !0"#),
+        "{printed}"
+    );
+}
+
+#[test]
+fn partition_names_preserve_arbitrary_bytes() {
+    let source = r#"
+@g = global i32 0, partition "p\FF"
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains(r#"partition "p\FF""#), "{printed}");
+}
+
+#[test]
+fn allockind_repeated_flags_are_idempotent() {
+    let source = r#"
+declare ptr @alloc(i64) allockind("alloc,alloc,zeroed")
+"#;
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains(r#"allockind("alloc,zeroed")"#),
+        "{printed}"
+    );
+}
+
+#[test]
+fn attribute_slots_and_types_are_verified() {
+    for (source, expected) in [
+        ("declare void @f() writable", "writable"),
+        ("declare void @f(i32 range(i16 0, 10))", "range"),
+        ("declare void @f(ptr allocalign)", "allocalign"),
+        ("declare void @f(i64 allocptr)", "allocptr"),
+        ("declare void @f(i32 initializes((0, 4)))", "initializes"),
+        ("declare range(i32 0, 10) void @f()", "range"),
+    ] {
+        let module = parse_module(source).expect("parse invalid attribute placement");
+        let errors = verify_module(&module).expect_err("attribute placement must be rejected");
+        assert!(
+            errors
+                .iter()
+                .any(|error| format!("{error}").contains(expected)),
+            "{source}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn forward_metadata_attachment_is_rejected() {
+    let source = r#"
+define void @f() {
+entry:
+  ret void, !custom !0
+}
+!0 = !"text"
+"#;
+    assert!(parse_module(source).is_err(), "{source}");
+}
+
+#[test]
 fn llvm19_constant_range_attributes_keep_spacing() {
     let source = r#"
 declare void @writeback(ptr dead_on_unwind writable sret(i32) align 4)
@@ -947,6 +1083,20 @@ fn alias_partition_roundtrips() {
 }
 
 #[test]
+fn ifunc_partition_roundtrips() {
+    let source = r#"
+@g = global i32 0
+@f = ifunc i32 (), ptr @g, partition "p"
+"#;
+    let module = parse_module(source).expect("parse ifunc partition");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains(r#"@f = ifunc i32 (), ptr @g, partition "p""#),
+        "{printed}"
+    );
+}
+
+#[test]
 fn global_property_errors_match_llvm() {
     for source in [
         "@g = global i32 0, code_model \"bogus\"",
@@ -954,7 +1104,6 @@ fn global_property_errors_match_llvm() {
         "@g = global i32 0, no_sanitize_thread",
         "@a = alias i32, ptr @g, code_model \"large\"",
         "@a = alias i32, ptr @g, sanitize_memtag",
-        "@f = ifunc i32 (), ptr @g, partition \"p\"",
     ] {
         assert!(parse_module(source).is_err(), "{source}");
     }

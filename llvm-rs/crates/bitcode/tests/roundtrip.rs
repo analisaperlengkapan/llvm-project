@@ -1411,6 +1411,9 @@ declare void @initialized(ptr initializes((0, 4), (8, 12)))
 declare range(i32 -5, 5) i32 @ret_bounded()
 declare void @wide_range(i128 range(i128 0, 10))
 declare void @wide_negative(i128 range(i128 -5, 5))
+declare void @narrow(i8 range(i8 128, 130))
+declare void @signed_hex(i32 range(i32 0, s0xF))
+declare void @signed_hex_init(ptr initializes((s0x0, u0x4)))
 "#;
     let mut module = parse_module(source).expect("parse LLVM 19 attributes");
     verify_module(&module).expect("verify LLVM 19 attributes");
@@ -1425,9 +1428,101 @@ declare void @wide_negative(i128 range(i128 -5, 5))
         "declare range(i32 -5, 5) i32 @ret_bounded()",
         "i128 range(i128 0, 10)",
         "i128 range(i128 -5, 5)",
+        "i8 range(i8 -128, -126)",
+        "i32 range(i32 0, -1)",
+        "initializes((0, 4))",
     ] {
         assert!(printed.contains(expected), "{printed}");
     }
+}
+
+#[test]
+fn metadata_attachment_kind_bytes_survive_bitcode() {
+    let source = r#"
+define void @f(ptr %p) {
+entry:
+  %v = load i32, ptr %p, !r\61nge !0, !with\20space !1, !x\FF !2
+  ret void
+}
+!0 = !{i32 0, i32 10}
+!1 = !{i32 1}
+!2 = !{i32 2}
+"#;
+    let mut module = parse_module(source).expect("parse metadata kind bytes");
+    verify_module(&module).expect("verify metadata kind bytes");
+    let bytes = write_bitcode(&mut module).expect("write metadata kind bytes");
+    let read = read_bitcode(&bytes).expect("read metadata kind bytes");
+    verify_module(&read).expect("verify read metadata kind bytes");
+    let printed = print_module(&read);
+    assert!(printed.contains("!range"), "{printed}");
+    assert!(printed.contains(r#"!with\20space"#), "{printed}");
+    assert!(printed.contains(r#"!x\FF"#), "{printed}");
+}
+
+#[test]
+fn duplicate_metadata_attachments_keep_last() {
+    let source = r#"
+define void @f() {
+entry:
+  ret void, !foo !0, !foo !1
+}
+!0 = !{i32 0}
+!1 = !{i32 1}
+"#;
+    let mut module = parse_module(source).expect("parse duplicate attachments");
+    let bytes = write_bitcode(&mut module).expect("write duplicate attachments");
+    let read = read_bitcode(&bytes).expect("read duplicate attachments");
+    let printed = print_module(&read);
+    assert_eq!(printed.matches("!foo").count(), 1, "{printed}");
+}
+
+#[test]
+fn ifunc_partition_and_attachment_survive_bitcode() {
+    let source = r#"
+define ptr @resolver() {
+entry:
+  ret ptr null
+}
+@f = ifunc i32 (), ptr @resolver, partition "p", !custom !0
+!0 = !{i32 1}
+"#;
+    let mut module = parse_module(source).expect("parse ifunc properties");
+    verify_module(&module).expect("verify ifunc properties");
+    let bytes = write_bitcode(&mut module).expect("write ifunc properties");
+    let read = read_bitcode(&bytes).expect("read ifunc properties");
+    verify_module(&read).expect("verify read ifunc properties");
+    let printed = print_module(&read);
+    assert!(
+        printed.contains(r#"@f = ifunc i32 (), ptr @resolver, partition "p", !custom !0"#),
+        "{printed}"
+    );
+}
+
+#[test]
+fn partition_names_preserve_bytes_in_bitcode() {
+    let source = r#"
+@g = global i32 0, partition "p\FF"
+"#;
+    let mut module = parse_module(source).expect("parse partition bytes");
+    let bytes = write_bitcode(&mut module).expect("write partition bytes");
+    let read = read_bitcode(&bytes).expect("read partition bytes");
+    let printed = print_module(&read);
+    assert!(printed.contains(r#"partition "p\FF""#), "{printed}");
+}
+
+#[test]
+fn allockind_repeated_flags_survive_bitcode() {
+    let source = r#"
+declare ptr @alloc(i64) allockind("alloc,alloc,zeroed")
+"#;
+    let mut module = parse_module(source).expect("parse repeated allockind");
+    let bytes = write_bitcode(&mut module).expect("write repeated allockind");
+    let read = read_bitcode(&bytes).expect("read repeated allockind");
+    let printed = print_module(&read);
+    assert!(
+        printed.contains(r#"allockind("alloc,zeroed")"#),
+        "{printed}"
+    );
 }
 
 #[test]

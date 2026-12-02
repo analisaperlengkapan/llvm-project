@@ -7,7 +7,7 @@ use crate::constant::{ConstExpr, ConstKind};
 use crate::function::{Function, LocalId};
 use crate::inst::{
     AtomicRmwOp, Attribute, CallData, CmpXchgData, InsertValueData, InstKind, Instruction,
-    LandingPadClause,
+    LandingPadClause, MetadataAttachment,
 };
 use crate::linkage::Linkage;
 use crate::module::{Global, GlobalKind, Metadata, MetadataOperand, Module};
@@ -212,7 +212,7 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
                 module.name(comdat)
             )));
         }
-        verify_function_attributes(module, function, &mut errors);
+        verify_function_attributes(module, function, ret, &params, &mut errors);
         if function.is_declaration {
             if function.comdat().is_some() {
                 errors.push(Error::verify(format!(
@@ -288,9 +288,45 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
             }
         }
     }
+    for (_, function) in module.functions.iter() {
+        verify_attachments(module, function.metadata(), errors);
+        for (_, instruction) in function.insts.iter() {
+            verify_attachments(module, instruction.metadata(), errors);
+        }
+    }
+    for (_, global) in module.globals.iter() {
+        verify_attachments(module, global.metadata(), errors);
+    }
 }
 
-fn verify_function_attributes(module: &Module, function: &Function, errors: &mut Vec<VerifyError>) {
+fn verify_attachments(
+    module: &Module,
+    attachments: &[MetadataAttachment],
+    errors: &mut Vec<VerifyError>,
+) {
+    for attachment in attachments {
+        if !matches!(module.metadata(attachment.node), Metadata::Node { .. }) {
+            errors.push(Error::verify(
+                "metadata attachment references a non-node entry",
+            ));
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum AttrSlot {
+    Function,
+    Return,
+    Param,
+}
+
+fn verify_function_attributes(
+    module: &Module,
+    function: &Function,
+    ret: TypeId,
+    params: &[TypeId],
+    errors: &mut Vec<VerifyError>,
+) {
     verify_attribute_set(
         module,
         &function.attrs,
@@ -299,6 +335,199 @@ fn verify_function_attributes(module: &Module, function: &Function, errors: &mut
         None,
         errors,
     );
+    let context = format!("@{}", module.name(function.name));
+    verify_attribute_slot(
+        module,
+        &function.attrs,
+        AttrSlot::Function,
+        None,
+        &context,
+        errors,
+    );
+    verify_attribute_slot(
+        module,
+        &function.ret_attrs,
+        AttrSlot::Return,
+        Some(ret),
+        &context,
+        errors,
+    );
+    for (index, ty) in params.iter().enumerate() {
+        verify_attribute_slot(
+            module,
+            function.param_attrs(index),
+            AttrSlot::Param,
+            Some(*ty),
+            &context,
+            errors,
+        );
+    }
+}
+
+fn verify_call_attributes(
+    module: &Module,
+    data: &CallData,
+    context: &str,
+    errors: &mut Vec<VerifyError>,
+) {
+    verify_attribute_slot(
+        module,
+        &data.attrs,
+        AttrSlot::Function,
+        None,
+        context,
+        errors,
+    );
+    verify_attribute_slot(
+        module,
+        &data.ret_attrs,
+        AttrSlot::Return,
+        Some(data.ret_ty),
+        context,
+        errors,
+    );
+    for (index, arg) in data.args.iter().enumerate() {
+        let Some(attrs) = data.arg_attrs.get(index) else {
+            continue;
+        };
+        verify_attribute_slot(
+            module,
+            attrs,
+            AttrSlot::Param,
+            Some(arg.ty),
+            context,
+            errors,
+        );
+    }
+}
+
+fn verify_attribute_slot(
+    module: &Module,
+    attrs: &[Attribute],
+    slot: AttrSlot,
+    ty: Option<TypeId>,
+    context: &str,
+    errors: &mut Vec<VerifyError>,
+) {
+    let mut texts = Vec::new();
+    collect_effective_attribute_texts(module, attrs, 0, &mut texts);
+    for text in texts {
+        let name = text
+            .split(|ch: char| ch == '(' || ch == ' ' || ch == '=')
+            .next()
+            .unwrap_or("");
+        let parameter = matches!(slot, AttrSlot::Param);
+        match name {
+            "writable" if !parameter => errors.push(Error::verify(format!(
+                "'writable' is only valid on parameters in {context}"
+            ))),
+            "initializes" => {
+                if !parameter {
+                    errors.push(Error::verify(format!(
+                        "'initializes' is only valid on parameters in {context}"
+                    )));
+                } else if !ty.is_some_and(|ty| matches!(module.types.get(ty), Type::Pointer(_))) {
+                    errors.push(Error::verify(format!(
+                        "'initializes' requires a pointer parameter in {context}"
+                    )));
+                }
+            }
+            "allocalign" => {
+                if !parameter {
+                    errors.push(Error::verify(format!(
+                        "'allocalign' is only valid on parameters in {context}"
+                    )));
+                } else if !ty.is_some_and(|ty| matches!(module.types.get(ty), Type::Int(_))) {
+                    errors.push(Error::verify(format!(
+                        "'allocalign' requires an integer parameter in {context}"
+                    )));
+                }
+            }
+            "allocptr" => {
+                if !parameter {
+                    errors.push(Error::verify(format!(
+                        "'allocptr' is only valid on parameters in {context}"
+                    )));
+                } else if !ty.is_some_and(|ty| matches!(module.types.get(ty), Type::Pointer(_))) {
+                    errors.push(Error::verify(format!(
+                        "'allocptr' requires a pointer parameter in {context}"
+                    )));
+                }
+            }
+            "range" => {
+                if matches!(slot, AttrSlot::Function) {
+                    errors.push(Error::verify(format!(
+                        "'range' is only valid on parameters and returns in {context}"
+                    )));
+                } else if let Some(bitwidth) = range_attribute_bitwidth(&text) {
+                    let actual = ty.and_then(|ty| integer_or_vector_element_bits(module, ty));
+                    if actual != Some(bitwidth) {
+                        errors.push(Error::verify(format!(
+                            "'range' width i{bitwidth} does not match the annotated type in {context}"
+                        )));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_effective_attribute_texts(
+    module: &Module,
+    attrs: &[Attribute],
+    depth: usize,
+    out: &mut Vec<String>,
+) {
+    if depth > 8 {
+        return;
+    }
+    for attr in attrs {
+        if !is_group_ref(attr) {
+            out.push(attr.0.trim().to_string());
+        }
+    }
+    for attr in attrs {
+        if !is_group_ref(attr) {
+            continue;
+        }
+        let Some(number) = attr
+            .0
+            .trim()
+            .strip_prefix('#')
+            .and_then(|value| value.parse().ok())
+        else {
+            continue;
+        };
+        let Some(group) = module.attr_group_text(number) else {
+            continue;
+        };
+        let parts = split_attribute_text(group)
+            .into_iter()
+            .map(Attribute)
+            .collect::<Vec<_>>();
+        collect_effective_attribute_texts(module, &parts, depth + 1, out);
+    }
+}
+
+fn range_attribute_bitwidth(text: &str) -> Option<u32> {
+    text.trim()
+        .strip_prefix("range(i")?
+        .split(|ch: char| ch == ' ' || ch == ',')
+        .next()?
+        .parse()
+        .ok()
+}
+
+fn integer_or_vector_element_bits(module: &Module, ty: TypeId) -> Option<u32> {
+    match module.types.get(ty) {
+        Type::Int(bits) => Some(*bits),
+        Type::Vector { elem, .. } => match module.types.get(*elem) {
+            Type::Int(bits) => Some(*bits),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn verify_attribute_set(
@@ -789,6 +1018,7 @@ fn verify_instruction(
                 Some("a call"),
                 errors,
             );
+            verify_call_attributes(module, data, "a call", errors);
             for bundle in operand_bundles {
                 for input in &bundle.inputs {
                     check_operand(
@@ -837,6 +1067,7 @@ fn verify_instruction(
                 Some("a callbr"),
                 errors,
             );
+            verify_call_attributes(module, data, "a callbr", errors);
             for bundle in operand_bundles {
                 for input in &bundle.inputs {
                     check_operand(
@@ -926,6 +1157,7 @@ fn verify_instruction(
             for arg in args {
                 check_operand(module, function, *arg, errors, "invoke argument");
             }
+            verify_call_attributes(module, data, "an invoke", errors);
             for bundle in operand_bundles {
                 for input in &bundle.inputs {
                     check_operand(

@@ -247,6 +247,21 @@ fn intern_shared(
     offset
 }
 
+fn intern_shared_bytes(
+    strtab: &mut Vec<u8>,
+    offsets: &mut FastHashMap<Rc<str>, u32>,
+    text: Rc<str>,
+) -> u32 {
+    if let Some(offset) = offsets.get(&*text) {
+        return *offset;
+    }
+    let offset = strtab.len() as u32;
+    strtab.extend_from_slice(&llvm_rust_ir::encode_name_bytes(&text));
+    strtab.push(0);
+    offsets.insert(text, offset);
+    offset
+}
+
 fn intern_section(
     sections: &mut Vec<Rc<str>>,
     section_ids: &mut FastHashMap<Rc<str>, u32>,
@@ -343,6 +358,7 @@ struct Writer<'a> {
     base_local: u32,
     strtab: Vec<u8>,
     str_offsets: FastHashMap<Rc<str>, u32>,
+    partition_offsets: FastHashMap<Rc<str>, u32>,
     i32_one: Option<ConstId>,
     token_none: Option<ConstId>,
     sections: Vec<Rc<str>>,
@@ -448,6 +464,7 @@ impl<'a> Writer<'a> {
         });
         let mut strtab = Vec::new();
         let mut str_offsets = FastHashMap::default();
+        let mut partition_offsets = FastHashMap::default();
         for id in &used_comdats {
             if let Some(comdat) = module.comdat_at(*id) {
                 intern_shared(
@@ -513,17 +530,17 @@ impl<'a> Writer<'a> {
         }
         for &id in &global_ids {
             if let Some(partition) = &module.globals[id].partition {
-                intern_shared(&mut strtab, &mut str_offsets, Rc::clone(partition));
+                intern_shared_bytes(&mut strtab, &mut partition_offsets, Rc::clone(partition));
             }
         }
         for &id in &alias_ids {
             if let Some(partition) = &module.globals[id].partition {
-                intern_shared(&mut strtab, &mut str_offsets, Rc::clone(partition));
+                intern_shared_bytes(&mut strtab, &mut partition_offsets, Rc::clone(partition));
             }
         }
         for &id in &ifunc_ids {
             if let Some(partition) = &module.globals[id].partition {
-                intern_shared(&mut strtab, &mut str_offsets, Rc::clone(partition));
+                intern_shared_bytes(&mut strtab, &mut partition_offsets, Rc::clone(partition));
             }
         }
         let mut sync_scope_names = vec!["singlethread".to_string(), String::new()];
@@ -623,6 +640,7 @@ impl<'a> Writer<'a> {
             base_local,
             strtab,
             str_offsets,
+            partition_offsets,
             i32_one,
             token_none,
             sections,
@@ -1250,11 +1268,15 @@ impl<'a> Writer<'a> {
                 };
                 let (partition_offset, partition_len) = match global.partition.as_deref() {
                     Some(partition) => {
-                        let offset =
-                            self.str_offsets.get(partition).copied().ok_or_else(|| {
-                                Error::bitcode("global partition was not interned")
-                            })?;
-                        (u64::from(offset), partition.len() as u64)
+                        let offset = self
+                            .partition_offsets
+                            .get(partition)
+                            .copied()
+                            .ok_or_else(|| Error::bitcode("global partition was not interned"))?;
+                        (
+                            u64::from(offset),
+                            llvm_rust_ir::encode_name_bytes(partition).len() as u64,
+                        )
                     }
                     None => (0, 0),
                 };
@@ -1345,11 +1367,14 @@ impl<'a> Writer<'a> {
         let (partition_offset, partition_len) = match alias.partition.as_deref() {
             Some(partition) => {
                 let offset = self
-                    .str_offsets
+                    .partition_offsets
                     .get(partition)
                     .copied()
                     .ok_or_else(|| Error::bitcode("alias partition was not interned"))?;
-                (u64::from(offset), partition.len() as u64)
+                (
+                    u64::from(offset),
+                    llvm_rust_ir::encode_name_bytes(partition).len() as u64,
+                )
             }
             None => (0, 0),
         };
@@ -1473,9 +1498,10 @@ impl<'a> Writer<'a> {
         }
         self.stream.enter_subblock(METADATA_KIND_BLOCK, 3);
         for (id, name) in self.metadata_kinds.iter().enumerate() {
+            let name = llvm_rust_ir::encode_name_bytes(name);
             let mut operands = Vec::with_capacity(name.len() + 1);
             operands.push(id as u64);
-            operands.extend(name.bytes().map(u64::from));
+            operands.extend(name.into_iter().map(u64::from));
             self.stream.emit_record(METADATA_KIND, &operands);
         }
         self.stream.exit_block();

@@ -57,9 +57,6 @@ pub fn parse_allockind(text: &str) -> Option<u64> {
             "aligned" => ALLOCKIND_ALIGNED,
             _ => return None,
         };
-        if mask & bit != 0 {
-            return None;
-        }
         mask |= bit;
     }
     let primary = mask & (ALLOCKIND_ALLOC | ALLOCKIND_REALLOC | ALLOCKIND_FREE);
