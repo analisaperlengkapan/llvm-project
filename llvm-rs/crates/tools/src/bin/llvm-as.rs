@@ -88,11 +88,12 @@ fn write_atomic_output(
     let result = if stream_output {
         write_bitcode_to_file(module, options, file)
     } else {
-        let bytes = encode_output(module, options)?;
-        let mut file = file;
-        file.write_all(&bytes)?;
-        file.flush()?;
-        Ok(())
+        encode_output(module, options).and_then(|bytes| {
+            let mut file = file;
+            file.write_all(&bytes)?;
+            file.flush()?;
+            Ok(())
+        })
     }
     .and_then(|()| {
         fs::rename(&temporary, path)?;
@@ -279,24 +280,43 @@ mod tests {
         llvm_rust_ir::parse_module(&source).expect("parse module")
     }
 
-    #[test]
-    fn writer_error_preserves_existing_file() {
-        let path = temp_path("encoding");
+    fn assert_no_staging_files(directory: &Path) {
+        let entries: Vec<_> = fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            entries,
+            vec![std::ffi::OsString::from("out.bc")],
+            "{entries:?}"
+        );
+    }
+
+    fn failed_write_preserves_output(stream_output: bool) {
+        let directory = temp_path("encoding-dir");
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("out.bc");
         fs::write(&path, b"old bitcode").unwrap();
-        let result = write_output(&path, &mut invalid_module(), WriteOptions::default(), false);
+        let result = write_output(
+            &path,
+            &mut invalid_module(),
+            WriteOptions::default(),
+            stream_output,
+        );
         assert!(result.is_err());
         assert_eq!(fs::read(&path).unwrap(), b"old bitcode");
-        fs::remove_file(path).unwrap();
+        assert_no_staging_files(&directory);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn writer_error_preserves_existing_file() {
+        failed_write_preserves_output(false);
     }
 
     #[test]
     fn streaming_writer_error_preserves_existing_file() {
-        let path = temp_path("streaming-encoding");
-        fs::write(&path, b"old bitcode").unwrap();
-        let result = write_output(&path, &mut invalid_module(), WriteOptions::default(), true);
-        assert!(result.is_err());
-        assert_eq!(fs::read(&path).unwrap(), b"old bitcode");
-        fs::remove_file(path).unwrap();
+        failed_write_preserves_output(true);
     }
 
     #[test]
