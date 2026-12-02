@@ -30,9 +30,114 @@ pub fn is_absent_vscale_range(text: &str) -> bool {
     )
 }
 
+/// Bit position of the argument-memory effect in [`ParsedMemory::effects`].
+pub const MEMORY_EFFECT_ARG: u8 = 0;
+/// Bit position of the inaccessible-memory effect.
+pub const MEMORY_EFFECT_INACCESSIBLE: u8 = 2;
+/// Bit position of the other-memory effect.
+pub const MEMORY_EFFECT_OTHER: u8 = 4;
+
+/// Parsed syntax of one `memory(...)` clause.
+///
+/// The bit layout matches the two-bit-per-location mask used by the LLVM 19
+/// bitcode encoder. Keeping the syntax here lets the text parser reject typos
+/// before the bitcode layer applies format-specific checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParsedMemory {
+    pub effects: u8,
+    pub errno: Option<u8>,
+    pub default_modref: Option<u8>,
+    pub target0: u8,
+    pub target1: u8,
+    pub target_explicit: bool,
+}
+
+/// Parses `none`, `read`, `write`, or `readwrite`.
+pub fn parse_modref(text: &str) -> Option<u8> {
+    match text {
+        "none" => Some(0),
+        "read" => Some(1),
+        "write" => Some(2),
+        "readwrite" => Some(3),
+        _ => None,
+    }
+}
+
+fn all_memory_effects(modref: u8) -> u8 {
+    let modref = modref & 3;
+    let mut effects = 0;
+    for location in [
+        MEMORY_EFFECT_ARG,
+        MEMORY_EFFECT_INACCESSIBLE,
+        MEMORY_EFFECT_OTHER,
+    ] {
+        effects |= modref << location;
+    }
+    effects
+}
+
+fn set_memory_effect(effects: &mut u8, location: u8, modref: u8) {
+    *effects = (*effects & !(3 << location)) | ((modref & 3) << location);
+}
+
+/// Parses the complete `memory(...)` spelling, including locations that the
+/// selected bitcode format may not be able to encode.
+pub fn parse_memory_attribute_parts(text: &str) -> Option<ParsedMemory> {
+    let inner = text.strip_prefix("memory(")?.strip_suffix(')')?;
+    let mut parsed = ParsedMemory {
+        effects: 0,
+        errno: None,
+        default_modref: None,
+        target0: 0,
+        target1: 0,
+        target_explicit: false,
+    };
+    let mut seen_location = false;
+    for part in inner.split(',') {
+        let part = part.trim();
+        if let Some((location, modref)) = part.split_once(':') {
+            let modref = parse_modref(modref.trim())?;
+            match location.trim() {
+                "argmem" => set_memory_effect(&mut parsed.effects, MEMORY_EFFECT_ARG, modref),
+                "inaccessiblemem" => {
+                    set_memory_effect(&mut parsed.effects, MEMORY_EFFECT_INACCESSIBLE, modref);
+                }
+                "errnomem" => parsed.errno = Some(modref),
+                "target_mem0" => {
+                    parsed.target0 = modref;
+                    parsed.target_explicit = true;
+                }
+                "target_mem1" => {
+                    parsed.target1 = modref;
+                    parsed.target_explicit = true;
+                }
+                "target_mem" => {
+                    parsed.target0 = modref;
+                    parsed.target1 = modref;
+                    parsed.target_explicit = true;
+                }
+                _ => return None,
+            }
+            seen_location = true;
+        } else {
+            if seen_location {
+                return None;
+            }
+            let modref = parse_modref(part)?;
+            parsed.effects = all_memory_effects(modref);
+            parsed.default_modref = Some(modref);
+            parsed.target0 = modref;
+            parsed.target1 = modref;
+        }
+    }
+    Some(parsed)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{is_absent_vscale_range, parse_u32_pair};
+    use super::{
+        ParsedMemory, is_absent_vscale_range, parse_memory_attribute_parts, parse_u32_pair,
+    };
 
     #[test]
     fn zero_vscale_range_is_absent() {
@@ -54,5 +159,41 @@ mod tests {
             Some((1, Some(16)))
         );
         assert_eq!(parse_u32_pair("vscale_range(1,2,3)", "vscale_range"), None);
+    }
+
+    #[test]
+    fn parses_memory_syntax() {
+        assert_eq!(
+            parse_memory_attribute_parts("memory(read)"),
+            Some(ParsedMemory {
+                effects: 0x15,
+                errno: None,
+                default_modref: Some(1),
+                target0: 1,
+                target1: 1,
+                target_explicit: false,
+            })
+        );
+        assert_eq!(
+            parse_memory_attribute_parts("memory(argmem: read, target_mem0: write)")
+                .map(|parsed| (parsed.effects, parsed.target0, parsed.target1)),
+            Some((1, 2, 0))
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_memory_syntax() {
+        for text in [
+            "memory(raed)",
+            "memory(argmem: raed)",
+            "memory(argmem read)",
+            "memory(foo: read)",
+            "memory(argmem: read, read)",
+            "memory(read,)",
+            "memory()",
+            "memory(read",
+        ] {
+            assert_eq!(parse_memory_attribute_parts(text), None, "{text}");
+        }
     }
 }

@@ -1031,6 +1031,28 @@ attributes #0 = { memory(argmem: read, target_mem0: read) }
 }
 
 #[test]
+fn malformed_memory_clause_is_rejected_before_legacy_merge() {
+    let cases = [
+        r#"
+declare void @f() #0
+attributes #0 = { memory(raed) }
+"#,
+        r#"
+declare void @f() #0
+attributes #0 = { nounwind }
+attributes #0 = { readonly memory(raed) }
+"#,
+    ];
+    for source in cases {
+        let error = parse_module(source).expect_err("malformed memory must fail");
+        assert!(
+            error.message.contains("memory"),
+            "unexpected error: {error}"
+        );
+    }
+}
+
+#[test]
 fn repeated_group_ignores_absent_vscale_range() {
     let source = r#"
 declare void @f() #0
@@ -2916,6 +2938,47 @@ fn escaped_string_does_not_reserve_the_rest_of_the_file() {
         "escaped string capacity {} reserves the file tail",
         bytes.capacity()
     );
+}
+
+#[test]
+fn forward_and_backward_metadata_children_share_after_resolution() {
+    let source = r#"
+!n = !{!1, !3}
+!0 = !{}
+!1 = !{!4}
+!2 = !{!0}
+!3 = !{!2}
+!4 = !{!0}
+"#;
+    let module = parse_module(source).expect("parse forward/backward metadata");
+    let roots = &module.named_metadata[0].1;
+    assert_eq!(roots[0], roots[1]);
+    let printed = print_module(&module);
+    assert!(printed.contains("!n = !{!0, !0}"), "{printed}");
+}
+
+#[test]
+fn parent_first_metadata_chain_merges_without_rescanning() {
+    let layers = 10_000;
+    let mut source = String::from("!n = !{!0, !1}\n");
+    for layer in 0..layers {
+        let first = layer * 2;
+        let second = first + 1;
+        let child = first + 2;
+        let second_child = if child < layers * 2 {
+            child + 1
+        } else {
+            layers * 2
+        };
+        source.push_str(&format!("!{first} = !{{!{child}}}\n"));
+        source.push_str(&format!("!{second} = !{{!{second_child}}}\n"));
+    }
+    source.push_str(&format!("!{} = !{{}}\n", layers * 2));
+    let module = parse_module(&source).expect("parse parent-first metadata chain");
+    let roots = &module.named_metadata[0].1;
+    assert_eq!(roots[0], roots[1]);
+    let printed = print_module(&module);
+    assert!(printed.contains("!n = !{!0, !0}"), "roots were not shared");
 }
 
 #[test]

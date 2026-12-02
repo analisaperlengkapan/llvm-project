@@ -675,32 +675,93 @@ impl Module {
         ids: &[MetadataId],
         canonical: &mut FastHashMap<MetadataId, MetadataId>,
     ) {
-        loop {
-            let mut nodes: FastHashMap<MetadataNodeKey, MetadataId> = FastHashMap::default();
-            let mut changed = false;
-            for &id in ids {
-                let target = resolved_metadata_id(canonical, id);
-                let key = match self.metadata(target) {
-                    Metadata::Node {
-                        distinct: false,
-                        operands,
-                    } => MetadataNodeKey::resolved(operands, canonical),
-                    _ => continue,
+        let mut rank = FastHashMap::default();
+        for (index, &id) in ids.iter().enumerate() {
+            rank.entry(id).or_insert(index);
+        }
+
+        let mut parents: FastHashMap<MetadataId, FastHashSet<MetadataId>> = FastHashMap::default();
+        let mut queue = Vec::new();
+        let mut queued = FastHashSet::default();
+        for &id in ids {
+            let target = resolved_metadata_id(canonical, id);
+            if target != id {
+                continue;
+            }
+            let Metadata::Node {
+                distinct: false,
+                operands,
+            } = self.metadata(target)
+            else {
+                continue;
+            };
+            if queued.insert(target) {
+                queue.push(target);
+            }
+            for operand in operands {
+                let (MetadataOperand::Inline(child) | MetadataOperand::Node(child)) = operand
+                else {
+                    continue;
                 };
-                match nodes.get(&key).copied() {
-                    Some(existing) if existing != target => {
-                        canonical.insert(target, existing);
-                        canonical.insert(id, existing);
-                        changed = true;
-                    }
-                    Some(_) => {}
-                    None => {
-                        nodes.insert(key, target);
+                let child = resolved_metadata_id(canonical, *child);
+                parents.entry(child).or_default().insert(target);
+            }
+        }
+
+        let mut keys: FastHashMap<MetadataId, MetadataNodeKey> = FastHashMap::default();
+        let mut nodes: FastHashMap<MetadataNodeKey, MetadataId> = FastHashMap::default();
+        let mut cursor = 0;
+        while cursor < queue.len() {
+            let id = queue[cursor];
+            cursor += 1;
+            queued.remove(&id);
+            let target = resolved_metadata_id(canonical, id);
+            if target != id {
+                continue;
+            }
+            let Metadata::Node {
+                distinct: false,
+                operands,
+            } = self.metadata(target)
+            else {
+                continue;
+            };
+            let key = MetadataNodeKey::resolved(operands, canonical);
+            if keys.get(&target) == Some(&key) && nodes.get(&key) == Some(&target) {
+                continue;
+            }
+            let Some(existing) = nodes.get(&key).copied() else {
+                nodes.insert(key.clone(), target);
+                keys.insert(target, key);
+                continue;
+            };
+            let existing = resolved_metadata_id(canonical, existing);
+            if existing == target {
+                keys.insert(target, key);
+                continue;
+            }
+            let target_rank = rank.get(&target).copied().unwrap_or(target.index());
+            let existing_rank = rank.get(&existing).copied().unwrap_or(existing.index());
+            let (keep, drop) = if target_rank <= existing_rank {
+                (target, existing)
+            } else {
+                (existing, target)
+            };
+            canonical.insert(drop, keep);
+            if let Some(old_key) = keys.remove(&drop)
+                && nodes.get(&old_key) == Some(&drop)
+            {
+                nodes.remove(&old_key);
+            }
+            nodes.insert(key.clone(), keep);
+            keys.insert(keep, key);
+            if let Some(parents) = parents.get(&drop) {
+                for &parent in parents {
+                    let parent = resolved_metadata_id(canonical, parent);
+                    if queued.insert(parent) {
+                        queue.push(parent);
                     }
                 }
-            }
-            if !changed {
-                break;
             }
         }
     }

@@ -2623,6 +2623,16 @@ impl<'a> Parser<'a> {
             let second = second.unwrap_or(first);
             return Ok(Attribute(format!("vscale_range({first},{second})")));
         }
+        if name == "memory" {
+            if !self.at_punct('(') {
+                return Err(self.error("expected '(' after `memory`"));
+            }
+            self.consume_balanced_text(&mut text)?;
+            if crate::attrs::parse_memory_attribute_parts(&text).is_none() {
+                return Err(self.error(format!("invalid memory attribute `{text}`")));
+            }
+            return Ok(Attribute(text));
+        }
         if is_type_attribute(&name) && self.at_punct('(') {
             self.expect_punct('(')?;
             let ty = self.parse_type()?;

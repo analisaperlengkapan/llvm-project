@@ -694,16 +694,6 @@ fn legacy_memory_effect_name(text: &str) -> Option<MemoryEffects> {
     legacy_memory_effect(code)
 }
 
-fn parse_modref(text: &str) -> Option<u8> {
-    match text {
-        "none" => Some(0),
-        "read" => Some(1),
-        "write" => Some(2),
-        "readwrite" => Some(3),
-        _ => None,
-    }
-}
-
 struct ParsedMemory {
     effects: MemoryEffects,
     errno: Option<u8>,
@@ -714,52 +704,15 @@ struct ParsedMemory {
 }
 
 fn parse_memory_attribute_parts(text: &str) -> Option<ParsedMemory> {
-    let inner = text.strip_prefix("memory(")?.strip_suffix(')')?;
-    let mut parsed = ParsedMemory {
-        effects: MemoryEffects::none(),
-        errno: None,
-        default_modref: None,
-        target0: 0,
-        target1: 0,
-        target_explicit: false,
-    };
-    let mut seen_location = false;
-    for part in inner.split(',') {
-        let part = part.trim();
-        if let Some((location, modref)) = part.split_once(':') {
-            let modref = parse_modref(modref.trim())?;
-            match location.trim() {
-                "argmem" => parsed.effects.set(MEM_ARG, modref),
-                "inaccessiblemem" => parsed.effects.set(MEM_INACCESSIBLE, modref),
-                "errnomem" => parsed.errno = Some(modref),
-                "target_mem0" => {
-                    parsed.target0 = modref;
-                    parsed.target_explicit = true;
-                }
-                "target_mem1" => {
-                    parsed.target1 = modref;
-                    parsed.target_explicit = true;
-                }
-                "target_mem" => {
-                    parsed.target0 = modref;
-                    parsed.target1 = modref;
-                    parsed.target_explicit = true;
-                }
-                _ => return None,
-            }
-            seen_location = true;
-        } else {
-            if seen_location {
-                return None;
-            }
-            let modref = parse_modref(part)?;
-            parsed.effects = MemoryEffects::all(modref);
-            parsed.default_modref = Some(modref);
-            parsed.target0 = modref;
-            parsed.target1 = modref;
-        }
-    }
-    Some(parsed)
+    let parsed = llvm_rust_ir::parse_memory_attribute_parts(text)?;
+    Some(ParsedMemory {
+        effects: MemoryEffects(parsed.effects),
+        errno: parsed.errno,
+        default_modref: parsed.default_modref,
+        target0: parsed.target0,
+        target1: parsed.target1,
+        target_explicit: parsed.target_explicit,
+    })
 }
 
 fn parse_memory_attribute(text: &str) -> Option<MemoryEffects> {
