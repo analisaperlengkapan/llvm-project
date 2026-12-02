@@ -2148,6 +2148,50 @@ fn reads_cpp_debug_arg_list_from_function_records() {
 }
 
 #[test]
+fn composite_type_survives_text_and_bitcode_roundtrip() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_composite.ll");
+    let source = fs::read_to_string(path).expect("read composite type fixture");
+    let mut module = parse_module(&source).expect("parse composite type fixture");
+    verify_module(&module).expect("verify composite type fixture");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains(
+            "!DICompositeType(tag: DW_TAG_class_type, name: \"C\", scope: !1, file: !1, \
+             line: 3, size: 64, align: 64, offset: 8, flags: DIFlagTypePassByValue, \
+             elements: !2, runtimeLang: DW_LANG_C_plus_plus, identifier: \"C\", \
+             annotations: !2)"
+        ),
+        "{printed}"
+    );
+    assert!(
+        printed.contains(
+            "!DICompositeType(tag: DW_TAG_structure_type, name: \"C\", scope: !1, file: !1, \
+             line: 3, flags: DIFlagFwdDecl, identifier: \"C\")"
+        ),
+        "{printed}"
+    );
+    let bytes = write_bitcode(&mut module).expect("write composite type fixture");
+    let read = read_bitcode(&bytes).expect("read composite type fixture");
+    verify_module(&read).expect("verify composite type bitcode");
+    assert_eq!(printed, print_module(&read));
+}
+
+#[test]
+fn reads_cpp_composite_type() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_composite.bc");
+    let bytes = fs::read(path).expect("read C++ composite type fixture");
+    let module = read_bitcode(&bytes).expect("read C++ composite type fixture");
+    verify_module(&module).expect("verify C++ composite type fixture");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("tag: DW_TAG_class_type") && printed.contains("size: 64"),
+        "{printed}"
+    );
+}
+
+#[test]
 fn legacy_debug_intrinsics_upgrade_to_debug_records() {
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_intrinsics.ll");

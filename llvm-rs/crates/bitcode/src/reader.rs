@@ -45,6 +45,7 @@ const METADATA_DISTINCT_NODE: u64 = 5;
 const METADATA_LOCATION: u64 = 7;
 const METADATA_NAMED_NODE: u64 = 10;
 const METADATA_BASIC_TYPE: u64 = 15;
+const METADATA_COMPOSITE_TYPE: u64 = 18;
 const METADATA_FILE: u64 = 16;
 const METADATA_SUBROUTINE_TYPE: u64 = 19;
 const METADATA_COMPILE_UNIT: u64 = 20;
@@ -1131,6 +1132,62 @@ impl Reader {
         )
     }
 
+    fn read_debug_composite_type(&mut self, record: &Record) -> Result<()> {
+        if record.operands.len() < 16 {
+            return Err(Error::bitcode("invalid DICompositeType record"));
+        }
+        let operands = &record.operands;
+        let distinct = operands[0] & 1 != 0;
+        let tag = Self::debug_u32(operands[1]);
+        let name = self.debug_metadata_opt(operands[2])?;
+        let file = self.debug_metadata_opt(operands[3])?;
+        let line = Self::debug_u32(operands[4]);
+        let scope = self.debug_metadata_opt(operands[5])?;
+        let base_type = self.debug_metadata_opt(operands[6])?;
+        let size = operands[7];
+        let align = Self::debug_u32(operands[8]);
+        let offset = operands[9];
+        let flags = Self::debug_u32(operands[10]);
+        let elements = self.debug_metadata_opt(operands[11])?;
+        let runtime_lang = Self::debug_u32(operands[12]);
+        let vtable_holder = self.debug_metadata_opt(operands[13])?;
+        let template_params = self.debug_metadata_opt(operands[14])?;
+        let identifier = self.debug_metadata_opt(operands[15])?;
+        let opt = |index: usize| operands.get(index).copied().unwrap_or(0);
+        let discriminator = self.debug_metadata_opt(opt(16))?;
+        let data_location = self.debug_metadata_opt(opt(17))?;
+        let associated = self.debug_metadata_opt(opt(18))?;
+        let allocated = self.debug_metadata_opt(opt(19))?;
+        let rank = self.debug_metadata_opt(opt(20))?;
+        let annotations = self.debug_metadata_opt(opt(21))?;
+        self.push_debug(
+            distinct,
+            DebugKind::CompositeType {
+                tag,
+                name,
+                file,
+                line,
+                scope,
+                base_type,
+                size,
+                align,
+                offset,
+                flags,
+                elements,
+                runtime_lang,
+                vtable_holder,
+                template_params,
+                identifier,
+                discriminator,
+                data_location,
+                associated,
+                allocated,
+                rank,
+                annotations,
+            },
+        )
+    }
+
     fn read_debug_basic_type(&mut self, record: &Record) -> Result<()> {
         if record.operands.len() < 6 {
             return Err(Error::bitcode("invalid DIBasicType record"));
@@ -1601,6 +1658,7 @@ impl Reader {
                 METADATA_LOCATION => self.read_debug_location(record)?,
                 METADATA_FILE => self.read_debug_file(record)?,
                 METADATA_BASIC_TYPE => self.read_debug_basic_type(record)?,
+                METADATA_COMPOSITE_TYPE => self.read_debug_composite_type(record)?,
                 METADATA_SUBROUTINE_TYPE => self.read_debug_subroutine_type(record)?,
                 METADATA_COMPILE_UNIT => self.read_debug_compile_unit(record)?,
                 METADATA_SUBPROGRAM => self.read_debug_subprogram(record)?,

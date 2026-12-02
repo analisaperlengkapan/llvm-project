@@ -133,6 +133,11 @@ def main():
         help="generate functions with legacy llvm.dbg intrinsics",
     )
     mode.add_argument(
+        "--debug-composite",
+        action="store_true",
+        help="generate module metadata with DICompositeType nodes",
+    )
+    mode.add_argument(
         "--object-attachments",
         action="store_true",
         help="generate globals and functions with object metadata attachments",
@@ -234,6 +239,7 @@ def main():
             or args.debug_records
             or args.debug_arglist
             or args.debug_intrinsics
+            or args.debug_composite
         ):
             with open(source, "w", encoding="utf-8") as out:
                 out.write("declare void @use(ptr align 8, i32 noundef)\n")
@@ -393,6 +399,28 @@ def main():
                         f"!{base + 5} = !DILocation(line: 1, column: 1, "
                         f"scope: !{base})\n"
                     )
+
+        if args.debug_composite:
+            with open(source, "w", encoding="utf-8") as out:
+                out.write("!named = !{")
+                for index in range(args.functions):
+                    if index:
+                        out.write(", ")
+                    out.write(f"!{2 + index * 3}")
+                out.write("}\n")
+                for index in range(args.functions):
+                    base = 2 + index * 3
+                    out.write(
+                        f'!{base} = !DICompositeType(tag: DW_TAG_class_type, '
+                        f'name: "C{index}", scope: !1, file: !1, line: {index + 1}, '
+                        f"size: 64, align: 64, offset: 8, "
+                        f"flags: DIFlagTypePassByValue, elements: !{base + 1}, "
+                        f"runtimeLang: DW_LANG_C_plus_plus, identifier: \"C{index}\", "
+                        f"annotations: !{base + 1})\n"
+                    )
+                    out.write(f"!{base + 1} = !{{!{base + 2}}}\n")
+                    out.write(f"!{base + 2} = !{{i32 {index}}}\n")
+                out.write('!1 = !DIFile(filename: "bench.cpp", directory: "/")\n')
 
         if args.debug_intrinsics:
             with open(source, "w", encoding="utf-8") as out:
@@ -698,6 +726,8 @@ def main():
             if args.debug_arglist
             else "debug-intrinsics"
             if args.debug_intrinsics
+            else "debug-composite"
+            if args.debug_composite
             else "attachments"
             if args.attachments
             else "object-attachments"
@@ -721,6 +751,8 @@ def main():
             if args.debug_arglist
             else "legacy debug functions"
             if args.debug_intrinsics
+            else "composite type nodes"
+            if args.debug_composite
             else "allockind functions"
             if args.allockind
             else "global-property globals"

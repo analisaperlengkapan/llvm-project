@@ -205,8 +205,7 @@ The M1 spike is implemented and differential-tested against LLVM 19.1.7.
   definitions so Rust and C++ disassembly agree. Function definitions and
   global variables also carry metadata attachments through text and bitcode;
   declaration attachments use LLVM's `METADATA_GLOBAL_DECL_ATTACHMENT`
-  records. Debug-info records remain out of scope and are rejected rather than
-  dropped.
+  records. Debug-info records are covered separately below.
 - `constants`: `getelementptr` and cast constant expressions, including
   `inbounds` GEPs, pointer-to-integer and integer-to-pointer casts, nested
   expressions, and forward global references. `no_cfi` and
@@ -236,11 +235,12 @@ triple, data layout, and symbol names must be valid UTF-8 in bitcode and are
 rejected otherwise instead of being lossily rewritten.
 
 Debug-info records and function-local metadata are covered for the node kinds
-listed above, including `DIArgList` value lists. Legacy
+listed above, including `DIArgList` value lists and `DICompositeType` class,
+structure, union, and enumeration nodes. Legacy
 `llvm.dbg.declare/value/addr/assign/label` intrinsics are upgraded to debug
 records and their declarations are dropped, matching LLVM 19. The remaining
-specialized debug nodes (for example imported entities and macro nodes) are
-still gaps. LLVM 19 removed `select`, `icmp`, and `fcmp` constant expressions;
+specialized debug nodes (for example imported entities, macro nodes, and
+subrange nodes) are still gaps. LLVM 19 removed `select`, `icmp`, and `fcmp` constant expressions;
 the parser rejects them instead of silently accepting a legacy form. MC,
 object, X86, and codegen are still out of scope.
 
@@ -637,6 +637,11 @@ A 221,463-byte corpus with 200 functions and five legacy `llvm.dbg.*`
 intrinsics per function measured 25.4 ms versus 7.4 ms assembly (3.4x faster),
 19.5 ms versus 3.9 ms disassembly (5.0x faster), and 54.0 MiB versus 16.1 MiB
 peak RSS (3.4x lower). `tests/bench.py --debug-intrinsics` regenerates it.
+
+A 56,177-byte corpus with 200 `DICompositeType` nodes measured 15.9 ms versus
+3.6 ms assembly (4.4x faster), 15.1 ms versus 2.4 ms disassembly (6.3x faster),
+and 52.6 MiB versus 16.1 MiB peak RSS (3.3x lower).
+`tests/bench.py --debug-composite` regenerates it.
 
 The `--allockind` corpus puts `allockind("alloc,zeroed,aligned")` on 2000
 declarations and `allockind("realloc,aligned")` plus `allocsize(0)` on every

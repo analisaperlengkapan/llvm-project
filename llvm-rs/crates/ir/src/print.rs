@@ -451,6 +451,26 @@ fn write_debug_int_or_meta(
     write_debug_ref(module, Some(id), ids, out);
 }
 
+fn write_debug_signed_or_meta(
+    module: &Module,
+    value: Option<MetadataId>,
+    ids: &FastHashMap<MetadataId, u32>,
+    out: &mut String,
+) {
+    let Some(id) = value else {
+        out.push_str("null");
+        return;
+    };
+    if let Metadata::Value { ty, value } = module.metadata(id)
+        && matches!(module.types.get(*ty), Type::Int(64))
+        && let ConstKind::Int(number) = module.constant(*value).kind
+    {
+        let _ = write!(out, "{}", number as i64);
+        return;
+    }
+    write_debug_ref(module, Some(id), ids, out);
+}
+
 fn write_debug_enum(out: &mut String, value: u64, name: Option<&'static str>) {
     match name {
         Some(name) => out.push_str(name),
@@ -666,6 +686,118 @@ fn write_debug_node(
             if *flags != 0 {
                 debug_field(out, &mut first, "flags");
                 write_di_flags(out, u64::from(*flags));
+            }
+        }
+        DebugKind::CompositeType {
+            tag,
+            name,
+            scope,
+            file,
+            line,
+            base_type,
+            size,
+            align,
+            offset,
+            flags,
+            elements,
+            runtime_lang,
+            vtable_holder,
+            template_params,
+            identifier,
+            discriminator,
+            data_location,
+            associated,
+            allocated,
+            rank,
+            annotations,
+        } => {
+            if *tag != 0 {
+                debug_field(out, &mut first, "tag");
+                write_debug_enum(out, u64::from(*tag), debug::tag_name(u64::from(*tag)));
+            }
+            if name.is_some() {
+                debug_field(out, &mut first, "name");
+                write_debug_string(module, *name, ids, out);
+            }
+            if scope.is_some() {
+                debug_field(out, &mut first, "scope");
+                write_debug_ref(module, *scope, ids, out);
+            }
+            if file.is_some() {
+                debug_field(out, &mut first, "file");
+                write_debug_ref(module, *file, ids, out);
+            }
+            if *line != 0 {
+                debug_field(out, &mut first, "line");
+                write_u64(out, u64::from(*line));
+            }
+            if base_type.is_some() {
+                debug_field(out, &mut first, "baseType");
+                write_debug_ref(module, *base_type, ids, out);
+            }
+            if *size != 0 {
+                debug_field(out, &mut first, "size");
+                write_u64(out, *size);
+            }
+            if *align != 0 {
+                debug_field(out, &mut first, "align");
+                write_u64(out, u64::from(*align));
+            }
+            if *offset != 0 {
+                debug_field(out, &mut first, "offset");
+                write_u64(out, *offset);
+            }
+            if *flags != 0 {
+                debug_field(out, &mut first, "flags");
+                write_di_flags(out, u64::from(*flags));
+            }
+            if elements.is_some() {
+                debug_field(out, &mut first, "elements");
+                write_debug_ref(module, *elements, ids, out);
+            }
+            if *runtime_lang != 0 {
+                debug_field(out, &mut first, "runtimeLang");
+                write_debug_enum(
+                    out,
+                    u64::from(*runtime_lang),
+                    debug::language_name(u64::from(*runtime_lang)),
+                );
+            }
+            if vtable_holder.is_some() {
+                debug_field(out, &mut first, "vtableHolder");
+                write_debug_ref(module, *vtable_holder, ids, out);
+            }
+            if template_params.is_some() {
+                debug_field(out, &mut first, "templateParams");
+                write_debug_ref(module, *template_params, ids, out);
+            }
+            if identifier.is_some() {
+                debug_field(out, &mut first, "identifier");
+                write_debug_string(module, *identifier, ids, out);
+            }
+            if discriminator.is_some() {
+                debug_field(out, &mut first, "discriminator");
+                write_debug_ref(module, *discriminator, ids, out);
+            }
+            if data_location.is_some() {
+                debug_field(out, &mut first, "dataLocation");
+                write_debug_ref(module, *data_location, ids, out);
+            }
+            if associated.is_some() {
+                debug_field(out, &mut first, "associated");
+                write_debug_ref(module, *associated, ids, out);
+            }
+            if allocated.is_some() {
+                debug_field(out, &mut first, "allocated");
+                write_debug_ref(module, *allocated, ids, out);
+            }
+            if rank.is_some() {
+                debug_field(out, &mut first, "rank");
+                write_debug_signed_or_meta(module, *rank, ids, out);
+            }
+            if annotations.is_some() {
+                debug_field(out, &mut first, "annotations");
+                write_debug_ref(module, *annotations, ids, out);
             }
         }
         DebugKind::SubroutineType { flags, cc, types } => {

@@ -41,6 +41,7 @@ const METADATA_DISTINCT_NODE: u32 = 5;
 const METADATA_LOCATION: u32 = 7;
 const METADATA_NAMED_NODE: u32 = 10;
 const METADATA_BASIC_TYPE: u32 = 15;
+const METADATA_COMPOSITE_TYPE: u32 = 18;
 const METADATA_FILE: u32 = 16;
 const METADATA_SUBROUTINE_TYPE: u32 = 19;
 const METADATA_COMPILE_UNIT: u32 = 20;
@@ -1721,6 +1722,53 @@ impl<'a> Writer<'a> {
                     u64::from(*flags),
                 ];
                 self.stream.emit_record(METADATA_BASIC_TYPE, &record);
+            }
+            DebugKind::CompositeType {
+                tag,
+                name,
+                scope,
+                file,
+                line,
+                base_type,
+                size,
+                align,
+                offset,
+                flags,
+                elements,
+                runtime_lang,
+                vtable_holder,
+                template_params,
+                identifier,
+                discriminator,
+                data_location,
+                associated,
+                allocated,
+                rank,
+                annotations,
+            } => {
+                record.push(u64::from(node.distinct) | 2);
+                record.push(u64::from(*tag));
+                record.push(self.debug_opt_id(*name)?);
+                record.push(self.debug_opt_id(*file)?);
+                record.push(u64::from(*line));
+                record.push(self.debug_opt_id(*scope)?);
+                record.push(self.debug_opt_id(*base_type)?);
+                record.push(*size);
+                record.push(u64::from(*align));
+                record.push(*offset);
+                record.push(u64::from(*flags));
+                record.push(self.debug_opt_id(*elements)?);
+                record.push(u64::from(*runtime_lang));
+                record.push(self.debug_opt_id(*vtable_holder)?);
+                record.push(self.debug_opt_id(*template_params)?);
+                record.push(self.debug_opt_id(*identifier)?);
+                record.push(self.debug_opt_id(*discriminator)?);
+                record.push(self.debug_opt_id(*data_location)?);
+                record.push(self.debug_opt_id(*associated)?);
+                record.push(self.debug_opt_id(*allocated)?);
+                record.push(self.debug_opt_id(*rank)?);
+                record.push(self.debug_opt_id(*annotations)?);
+                self.stream.emit_record(METADATA_COMPOSITE_TYPE, &record);
             }
             DebugKind::SubroutineType { flags, cc, types } => {
                 record.push(u64::from(node.distinct) | 2);

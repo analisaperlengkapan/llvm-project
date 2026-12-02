@@ -132,6 +132,29 @@ pub enum DebugKind {
         file: Option<MetadataId>,
         line: u32,
     },
+    CompositeType {
+        tag: u32,
+        name: Option<MetadataId>,
+        scope: Option<MetadataId>,
+        file: Option<MetadataId>,
+        line: u32,
+        base_type: Option<MetadataId>,
+        size: u64,
+        align: u32,
+        offset: u64,
+        flags: u32,
+        elements: Option<MetadataId>,
+        runtime_lang: u32,
+        vtable_holder: Option<MetadataId>,
+        template_params: Option<MetadataId>,
+        identifier: Option<MetadataId>,
+        discriminator: Option<MetadataId>,
+        data_location: Option<MetadataId>,
+        associated: Option<MetadataId>,
+        allocated: Option<MetadataId>,
+        rank: Option<MetadataId>,
+        annotations: Option<MetadataId>,
+    },
     AssignId,
 }
 
@@ -235,6 +258,7 @@ pub fn is_tag(name: &str) -> bool {
             | "DIAssignID"
             | "DIExpression"
             | "DIArgList"
+            | "DICompositeType"
     )
 }
 
@@ -254,6 +278,7 @@ impl DebugNode {
             DebugKind::Expression { .. } => "DIExpression",
             DebugKind::ArgList { .. } => "DIArgList",
             DebugKind::Label { .. } => "DILabel",
+            DebugKind::CompositeType { .. } => "DICompositeType",
             DebugKind::AssignId => "DIAssignID",
         }
     }
@@ -394,6 +419,38 @@ impl DebugNode {
                 push(*name);
                 push(*file);
             }
+            DebugKind::CompositeType {
+                name,
+                scope,
+                file,
+                base_type,
+                elements,
+                vtable_holder,
+                template_params,
+                identifier,
+                discriminator,
+                data_location,
+                associated,
+                allocated,
+                rank,
+                annotations,
+                ..
+            } => {
+                push(*name);
+                push(*scope);
+                push(*file);
+                push(*base_type);
+                push(*elements);
+                push(*vtable_holder);
+                push(*template_params);
+                push(*identifier);
+                push(*discriminator);
+                push(*data_location);
+                push(*associated);
+                push(*allocated);
+                push(*rank);
+                push(*annotations);
+            }
         }
     }
 }
@@ -417,6 +474,29 @@ pub fn parse_tag(name: &str) -> Option<u64> {
         "DW_TAG_variable" => 0x34,
         "DW_TAG_formal_parameter" => 0x05,
         "DW_TAG_unspecified_parameters" => 0x18,
+        _ => return None,
+    })
+}
+
+/// Formats a `DW_TAG_*` value.
+pub fn tag_name(value: u64) -> Option<&'static str> {
+    Some(match value {
+        0x24 => "DW_TAG_base_type",
+        0x0f => "DW_TAG_pointer_type",
+        0x10 => "DW_TAG_reference_type",
+        0x26 => "DW_TAG_const_type",
+        0x35 => "DW_TAG_volatile_type",
+        0x16 => "DW_TAG_typedef",
+        0x13 => "DW_TAG_structure_type",
+        0x02 => "DW_TAG_class_type",
+        0x17 => "DW_TAG_union_type",
+        0x04 => "DW_TAG_enumeration_type",
+        0x15 => "DW_TAG_subroutine_type",
+        0x01 => "DW_TAG_array_type",
+        0x0d => "DW_TAG_member",
+        0x34 => "DW_TAG_variable",
+        0x05 => "DW_TAG_formal_parameter",
+        0x18 => "DW_TAG_unspecified_parameters",
         _ => return None,
     })
 }
