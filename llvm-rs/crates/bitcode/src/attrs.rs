@@ -3,6 +3,8 @@
 //! The IR keeps attributes as their textual spelling.  This module translates
 //! the spellings we support to and from the PARAMATTR records used by LLVM.
 
+use std::sync::Arc;
+
 use llvm_rust_ir::names::{quote_bytes, unescape_bytes};
 use llvm_rust_ir::{Attribute, Module, TypeId, TypeTable};
 use llvm_rust_support::{Error, FastHashMap, Result};
@@ -18,10 +20,20 @@ const FUNCTION_INDEX: u32 = u32::MAX;
 ///
 /// LLVM applies numbered groups after inline attributes, so a group wins over
 /// an earlier inline value for the same string key.
-pub(crate) fn expand_attributes(module: &Module, attrs: &[Attribute]) -> Result<Vec<Attribute>> {
-    let mut expanded = Vec::new();
+pub(crate) fn expand_attributes(
+    module: &Module,
+    attrs: &Arc<Vec<Attribute>>,
+) -> Result<Arc<Vec<Attribute>>> {
+    if attrs.is_empty()
+        || attrs
+            .iter()
+            .all(|attr| !attr.0.trim_start().starts_with('#') && attr.0.trim() == attr.0)
+    {
+        return Ok(Arc::clone(attrs));
+    }
+    let mut expanded = Vec::with_capacity(attrs.len());
     let mut groups = Vec::new();
-    for attr in attrs {
+    for attr in attrs.iter() {
         if attr.0.trim_start().starts_with('#') {
             groups.push(attr);
         } else {
@@ -31,7 +43,7 @@ pub(crate) fn expand_attributes(module: &Module, attrs: &[Attribute]) -> Result<
     for attr in groups {
         expand_attribute(module, attr, 0, &mut expanded)?;
     }
-    Ok(expanded)
+    Ok(Arc::new(expanded))
 }
 
 fn expand_attribute(
@@ -258,24 +270,32 @@ pub(crate) fn deduplicate_attributes(attrs: &mut Vec<Attribute>) {
 }
 
 /// Encodes one attribute as the operands of a PARAMATTR group entry.
+#[cfg(test)]
 pub(crate) fn encode_attribute(attr: &Attribute) -> Result<Vec<u64>> {
+    let mut operands = Vec::with_capacity(8);
+    encode_attribute_into(attr, &mut operands)?;
+    Ok(operands)
+}
+
+/// Appends one encoded attribute to `operands`.
+pub(crate) fn encode_attribute_into(attr: &Attribute, operands: &mut Vec<u64>) -> Result<()> {
     let text = attr.0.trim();
     if let Some((kind, value)) = parse_string_attribute(text)? {
-        let mut operands = vec![if value.is_some() { 4 } else { 3 }];
+        operands.push(if value.is_some() { 4 } else { 3 });
         operands.extend(kind.into_iter().map(u64::from));
         operands.push(0);
         if let Some(value) = value {
             operands.extend(value.into_iter().map(u64::from));
             operands.push(0);
         }
-        return Ok(operands);
+        return Ok(());
     }
-
     if let Some(value) = text.strip_prefix("align ").or_else(|| {
         text.strip_prefix("align(")
             .and_then(|value| value.strip_suffix(')'))
     }) {
-        return Ok(vec![1, 1, parse_u64(value.trim(), "align")?]);
+        operands.extend_from_slice(&[1, 1, parse_u64(value.trim(), "align")?]);
+        return Ok(());
     }
     if let Some(value) = text
         .strip_prefix("alignstack ")
@@ -285,7 +305,8 @@ pub(crate) fn encode_attribute(attr: &Attribute) -> Result<Vec<u64>> {
         })
         .or_else(|| text.strip_prefix("alignstack="))
     {
-        return Ok(vec![1, 25, parse_u64(value.trim(), "alignstack")?]);
+        operands.extend_from_slice(&[1, 25, parse_u64(value.trim(), "alignstack")?]);
+        return Ok(());
     }
     if let Some((first, second)) = parse_u32_pair(text, "allocsize") {
         let second = second.filter(|value| *value != u32::MAX);
@@ -294,90 +315,100 @@ pub(crate) fn encode_attribute(attr: &Attribute) -> Result<Vec<u64>> {
                 "'allocsize' indices can't refer to the same parameter",
             ));
         }
-        return Ok(vec![
+        operands.extend_from_slice(&[
             1,
             51,
             (u64::from(first) << 32) | u64::from(second.unwrap_or(u32::MAX)),
         ]);
+        return Ok(());
     }
     if let Some((first, second)) = parse_u32_pair(text, "vscale_range") {
-        return Ok(vec![
+        operands.extend_from_slice(&[
             1,
             74,
             (u64::from(first) << 32) | u64::from(second.unwrap_or(first)),
         ]);
+        return Ok(());
     }
     if let Some(value) = text
         .strip_prefix("dereferenceable(")
         .and_then(|value| value.strip_suffix(')'))
     {
-        return Ok(vec![1, 41, parse_u64(value, "dereferenceable")?]);
+        operands.extend_from_slice(&[1, 41, parse_u64(value, "dereferenceable")?]);
+        return Ok(());
     }
     if let Some(value) = text
         .strip_prefix("dereferenceable_or_null(")
         .and_then(|value| value.strip_suffix(')'))
     {
-        return Ok(vec![1, 42, parse_u64(value, "dereferenceable_or_null")?]);
+        operands.extend_from_slice(&[1, 42, parse_u64(value, "dereferenceable_or_null")?]);
+        return Ok(());
     }
     if text == "uwtable" {
-        return Ok(vec![1, 33, 2]);
+        operands.extend_from_slice(&[1, 33, 2]);
+        return Ok(());
     }
     if text == "uwtable(sync)" {
-        return Ok(vec![1, 33, 1]);
+        operands.extend_from_slice(&[1, 33, 1]);
+        return Ok(());
     }
     if text == "uwtable(async)" {
-        return Ok(vec![1, 33, 2]);
+        operands.extend_from_slice(&[1, 33, 2]);
+        return Ok(());
     }
     if let Some(value) = text
         .strip_prefix("nofpclass(")
         .and_then(|value| value.strip_suffix(')'))
     {
-        return Ok(vec![1, 87, parse_fpclass(value)?]);
+        operands.extend_from_slice(&[1, 87, parse_fpclass(value)?]);
+        return Ok(());
     }
     if text.starts_with("allockind(") {
         let mask = llvm_rust_ir::parse_allockind(text)
             .ok_or_else(|| Error::bitcode(format!("invalid allockind attribute `{text}`")))?;
-        return Ok(vec![1, 82, mask]);
+        operands.extend_from_slice(&[1, 82, mask]);
+        return Ok(());
     }
     if let Some((bitwidth, lower, upper)) = parse_range_attribute(text)? {
         if bitwidth <= 64 {
-            return Ok(vec![
+            operands.extend_from_slice(&[
                 7,
                 92,
                 u64::from(bitwidth),
                 encode_signed(lower as i64),
                 encode_signed(upper as i64),
             ]);
+        } else {
+            let lower_len = wide_range_word_count(lower, bitwidth);
+            let upper_len = wide_range_word_count(upper, bitwidth);
+            operands.extend_from_slice(&[
+                7,
+                92,
+                u64::from(bitwidth),
+                lower_len as u64 | ((upper_len as u64) << 32),
+            ]);
+            push_wide_range_words(lower, bitwidth, operands);
+            push_wide_range_words(upper, bitwidth, operands);
         }
-        let lower_words = wide_range_words(lower, bitwidth);
-        let upper_words = wide_range_words(upper, bitwidth);
-        let mut operands = vec![
-            7,
-            92,
-            u64::from(bitwidth),
-            lower_words.len() as u64 | ((upper_words.len() as u64) << 32),
-        ];
-        for word in lower_words.iter().chain(upper_words.iter()) {
-            operands.push(encode_signed(*word as i64));
-        }
-        return Ok(operands);
+        return Ok(());
     }
     if let Some(ranges) = parse_initializes_attribute(text)? {
-        let mut operands = vec![8, 94, ranges.len() as u64, 64];
+        operands.extend_from_slice(&[8, 94, ranges.len() as u64, 64]);
         for (lower, upper) in ranges {
             operands.push(encode_signed(lower));
             operands.push(encode_signed(upper));
         }
-        return Ok(operands);
+        return Ok(());
     }
     if text.starts_with("memory(") {
         let effects = parse_memory_attribute(text)
             .ok_or_else(|| Error::bitcode(format!("unsupported memory attribute `{text}`")))?;
-        return Ok(vec![1, 86, u64::from(effects.0)]);
+        operands.extend_from_slice(&[1, 86, u64::from(effects.0)]);
+        return Ok(());
     }
-
     if let Some(code) = enum_attribute_code(text) {
-        return Ok(vec![0, code]);
+        operands.extend_from_slice(&[0, code]);
+        return Ok(());
     }
     Err(Error::bitcode(format!(
         "unsupported attribute in bitcode writer: `{text}`"
@@ -428,7 +459,7 @@ fn parse_signed_i128(text: &str) -> Option<i128> {
     }
 }
 
-fn wide_range_words(value: i128, bitwidth: u32) -> Vec<u64> {
+fn wide_range_word_count(value: i128, bitwidth: u32) -> usize {
     let mask = if bitwidth >= 128 {
         u128::MAX
     } else {
@@ -440,14 +471,23 @@ fn wide_range_words(value: i128, bitwidth: u32) -> Vec<u64> {
     } else {
         128 - bits.leading_zeros()
     };
-    let words = if active_bits == 0 {
+    if active_bits == 0 {
         1
     } else {
         ((active_bits - 1) / 64 + 1) as usize
+    }
+}
+
+fn push_wide_range_words(value: i128, bitwidth: u32, out: &mut Vec<u64>) {
+    let mask = if bitwidth >= 128 {
+        u128::MAX
+    } else {
+        (1u128 << bitwidth) - 1
     };
-    (0..words)
-        .map(|index| (bits >> (64 * index)) as u64)
-        .collect()
+    let bits = (value as u128) & mask;
+    for index in 0..wide_range_word_count(value, bitwidth) {
+        out.push(encode_signed((bits >> (64 * index)) as u64 as i64));
+    }
 }
 
 fn read_wide_range(
@@ -488,7 +528,7 @@ fn parse_initializes_attribute(text: &str) -> Result<Option<Vec<(i64, i64)>>> {
         return Ok(None);
     };
     let mut rest = inner.trim();
-    let mut ranges = Vec::new();
+    let mut ranges = Vec::with_capacity(2);
     while !rest.is_empty() {
         let Some(after_open) = rest.strip_prefix('(') else {
             return Err(Error::bitcode(format!(

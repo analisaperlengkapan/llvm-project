@@ -600,12 +600,12 @@ call. At 402,671 bytes:
 
 | Tool | Median | Min-max | Peak RSS |
 | --- | ---: | ---: | ---: |
-| `llvm-as` (C++) | 36.4 ms | 35.5-37.1 ms | 55.4 MiB |
-| `llvm-as-rust` | 17.6 ms | 17.4-20.0 ms | 15.6 MiB |
-| `llvm-dis` (C++) on C++ bitcode | 30.8 ms | 30.0-44.3 ms | 53.0 MiB |
-| `llvm-dis-rust` on C++ bitcode | 9.3 ms | 9.2-10.6 ms | 15.7 MiB |
+| `llvm-as` (C++) | 37.5 ms | 36.7-38.8 ms | 55.5 MiB |
+| `llvm-as-rust` | 17.1 ms | 16.9-17.7 ms | 15.8 MiB |
+| `llvm-dis` (C++) on C++ bitcode | 31.3 ms | 30.8-32.3 ms | 52.9 MiB |
+| `llvm-dis-rust` on C++ bitcode | 9.7 ms | 9.5-9.9 ms | 15.8 MiB |
 
-Rust is 2.1x faster at assembly and 3.3x faster at disassembly with 3.5x lower
+Rust is 2.2x faster at assembly and 3.2x faster at disassembly with 3.5x lower
 peak RSS. `tests/bench.py --allockind` regenerates this corpus.
 
 The `--global-props` corpus emits 5000 globals with a unique partition, a
@@ -614,12 +614,12 @@ section, `code_model "large"`, `no_sanitize_address`, `sanitize_memtag`, and
 
 | Tool | Median | Min-max | Peak RSS |
 | --- | ---: | ---: | ---: |
-| `llvm-as` (C++) | 29.0 ms | 28.8-30.2 ms | 53.8 MiB |
-| `llvm-as-rust` | 12.5 ms | 12.3-13.3 ms | 15.9 MiB |
-| `llvm-dis` (C++) on C++ bitcode | 28.5 ms | 28.2-30.4 ms | 53.1 MiB |
-| `llvm-dis-rust` on C++ bitcode | 7.7 ms | 7.6-8.1 ms | 15.9 MiB |
+| `llvm-as` (C++) | 29.7 ms | 29.4-30.6 ms | 53.7 MiB |
+| `llvm-as-rust` | 11.9 ms | 11.8-13.0 ms | 15.8 MiB |
+| `llvm-dis` (C++) on C++ bitcode | 29.4 ms | 28.6-30.6 ms | 52.9 MiB |
+| `llvm-dis-rust` on C++ bitcode | 7.9 ms | 7.7-11.6 ms | 15.8 MiB |
 
-Rust is 2.3x faster at assembly and 3.7x faster at disassembly with 3.4x lower
+Rust is 2.5x faster at assembly and 3.7x faster at disassembly with 3.4x lower
 peak RSS. `tests/bench.py --global-props` regenerates this corpus.
 
 The `--llvm19-attrs` corpus emits 5000 declarations with `dead_on_unwind
@@ -628,13 +628,16 @@ parameter attributes. At 779,543 bytes:
 
 | Tool | Median | Min-max | Peak RSS |
 | --- | ---: | ---: | ---: |
-| `llvm-as` (C++) | 54.8 ms | 54.1-56.8 ms | 58.2 MiB |
-| `llvm-as-rust` | 38.8 ms | 38.3-44.4 ms | 19.1 MiB |
-| `llvm-dis` (C++) on C++ bitcode | 53.2 ms | 52.4-71.8 ms | 57.9 MiB |
-| `llvm-dis-rust` on C++ bitcode | 19.9 ms | 19.7-21.0 ms | 15.5 MiB |
+| `llvm-as` (C++) | 55.8 ms | 54.6-58.0 ms | 58.5 MiB |
+| `llvm-as-rust` | 28.6 ms | 27.9-32.8 ms | 15.6 MiB |
+| `llvm-dis` (C++) on C++ bitcode | 53.8 ms | 52.8-61.8 ms | 57.7 MiB |
+| `llvm-dis-rust` on C++ bitcode | 19.6 ms | 19.4-20.3 ms | 15.6 MiB |
 
-Rust is 1.4x faster at assembly and 2.7x faster at disassembly with 3.0x lower
-peak RSS. `tests/bench.py --llvm19-attrs` regenerates this corpus.
+Rust is 1.95x faster at assembly and 2.7x faster at disassembly with 3.7x lower
+peak RSS. Attribute parsing writes directly into the destination string, the
+writer reuses its record and attribute-list scratch buffers, short repeated
+spellings share one encoded operand cache, and duplicate lists deduplicate
+through `Arc` keys. `tests/bench.py --llvm19-attrs` regenerates this corpus.
 
 A scaling check with the `release` profile confirms that the lead holds
 beyond the 1.31 MB corpus. On the same machine and LLVM 19.1.7 oracle,

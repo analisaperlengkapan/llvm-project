@@ -10,9 +10,10 @@ use llvm_rust_ir::{
 use llvm_rust_support::{Error, FastHashMap, FastHashSet, Result, Symbol};
 use std::fs::File;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::attrs::{
-    PARAMATTR_CODE_ENTRY, PARAMATTR_GRP_CODE_ENTRY, encode_attribute, expand_attributes,
+    PARAMATTR_CODE_ENTRY, PARAMATTR_GRP_CODE_ENTRY, encode_attribute_into, expand_attributes,
     expand_function_attributes, function_attr_index,
 };
 use crate::bitstream::{AbbrevOp, BitWriter, FIRST_APPLICATION_ABBREV, Operands};
@@ -355,10 +356,14 @@ struct Writer<'a> {
     function_aligns: FastHashMap<FuncId, u64>,
     group_attr_lists: FastHashMap<(u32, bool), (u32, Option<u64>)>,
     call_attr_lists: FastHashMap<(FuncId, InstId), u32>,
-    paramattr_groups: Vec<(u32, Vec<Attribute>)>,
-    paramattr_group_ids: FastHashMap<(u32, Vec<Attribute>), u64>,
-    paramattr_lists: Vec<Vec<u64>>,
-    paramattr_list_ids: FastHashMap<Vec<u64>, u32>,
+    type_text_cache: std::cell::RefCell<FastHashMap<String, u32>>,
+    encoded_attr_cache: std::cell::RefCell<FastHashMap<String, Vec<u64>>>,
+    attr_entries: Vec<(u32, Arc<Vec<Attribute>>)>,
+    attr_groups: Vec<u64>,
+    paramattr_groups: Vec<(u32, Arc<Vec<Attribute>>)>,
+    paramattr_group_ids: FastHashMap<(u32, Arc<Vec<Attribute>>), u64>,
+    paramattr_lists: Vec<Arc<[u64]>>,
+    paramattr_list_ids: FastHashMap<Arc<[u64]>, u32>,
     local_values: Vec<u32>,
     function_blockinfo_count: Option<usize>,
     llvm19_compat: bool,
@@ -631,6 +636,10 @@ impl<'a> Writer<'a> {
             function_aligns: FastHashMap::default(),
             group_attr_lists: FastHashMap::default(),
             call_attr_lists: FastHashMap::default(),
+            type_text_cache: std::cell::RefCell::new(FastHashMap::default()),
+            encoded_attr_cache: std::cell::RefCell::new(FastHashMap::default()),
+            attr_entries: Vec::new(),
+            attr_groups: Vec::new(),
             paramattr_groups: Vec::new(),
             paramattr_group_ids: FastHashMap::default(),
             paramattr_lists: Vec::new(),
@@ -913,6 +922,12 @@ impl<'a> Writer<'a> {
 
     fn write_attributes(&mut self) -> Result<()> {
         let functions: Vec<FuncId> = self.module.functions.iter().map(|(id, _)| id).collect();
+        let group_hint = functions.len().saturating_mul(4).min(262_144);
+        self.paramattr_groups.reserve(group_hint);
+        self.paramattr_group_ids.reserve(group_hint);
+        let list_hint = functions.len().min(262_144);
+        self.paramattr_lists.reserve(list_hint);
+        self.paramattr_list_ids.reserve(list_hint);
         for function_id in functions {
             if !self
                 .module
@@ -932,10 +947,16 @@ impl<'a> Writer<'a> {
         }
 
         self.stream.enter_subblock(PARAMATTR_GROUP_BLOCK, 3);
+        let mut encoded = Vec::with_capacity(16);
+        let mut operands = Vec::with_capacity(16);
         for (index, (attr_index, attrs)) in self.paramattr_groups.iter().enumerate() {
-            let mut operands = vec![(index + 1) as u64, *attr_index as u64];
-            for attr in attrs {
-                operands.extend(self.encode_attribute(attr)?);
+            operands.clear();
+            operands.push((index + 1) as u64);
+            operands.push(*attr_index as u64);
+            for attr in attrs.iter() {
+                encoded.clear();
+                self.push_attribute(attr, &mut encoded)?;
+                operands.extend_from_slice(&encoded);
             }
             self.stream
                 .emit_record(PARAMATTR_GRP_CODE_ENTRY as u32, &operands);
@@ -944,28 +965,61 @@ impl<'a> Writer<'a> {
 
         self.stream.enter_subblock(PARAMATTR_BLOCK, 3);
         for groups in &self.paramattr_lists {
-            self.stream.emit_record(PARAMATTR_CODE_ENTRY as u32, groups);
+            self.stream
+                .emit_record(PARAMATTR_CODE_ENTRY as u32, groups.as_ref());
         }
         self.stream.exit_block();
         Ok(())
     }
 
-    fn encode_attribute(&self, attr: &Attribute) -> Result<Vec<u64>> {
+    fn push_attribute(&self, attr: &Attribute, operands: &mut Vec<u64>) -> Result<()> {
+        let text = attr.0.trim();
+        let cacheable = text.len() <= 16;
+        if cacheable && let Some(cached) = self.encoded_attr_cache.borrow().get(text) {
+            operands.extend_from_slice(cached);
+            return Ok(());
+        }
+        let start = operands.len();
+        self.encode_attribute_uncached(attr, operands)?;
+        if cacheable {
+            let mut cache = self.encoded_attr_cache.borrow_mut();
+            if cache.len() < 1024 {
+                cache.insert(text.to_string(), operands[start..].to_vec());
+            }
+        }
+        Ok(())
+    }
+
+    fn encode_attribute_uncached(&self, attr: &Attribute, operands: &mut Vec<u64>) -> Result<()> {
         if let Some((name, ty_text)) = parse_type_attribute(&attr.0) {
             let code = type_attribute_code(name)?;
-            return match ty_text {
-                Some(text) => Ok(vec![6, code, self.resolve_type_text(text)? as u64]),
-                None => Ok(vec![5, code]),
-            };
+            match ty_text {
+                Some(text) => {
+                    operands.extend_from_slice(&[
+                        6,
+                        code,
+                        u64::from(self.resolve_type_text(text)?),
+                    ]);
+                }
+                None => operands.extend_from_slice(&[5, code]),
+            }
+            return Ok(());
         }
-        encode_attribute(attr)
+        encode_attribute_into(attr, operands)
     }
 
     fn resolve_type_text(&self, text: &str) -> Result<u32> {
         let needle = text.trim();
+        if let Some(id) = self.type_text_cache.borrow().get(needle) {
+            return Ok(*id);
+        }
         for (id, _) in self.module.types.iter() {
             if self.module.types.display(id).to_string() == needle {
-                return self.type_index(id);
+                let index = self.type_index(id)?;
+                self.type_text_cache
+                    .borrow_mut()
+                    .insert(needle.to_string(), index);
+                return Ok(index);
             }
         }
         if !needle.contains('"') {
@@ -980,7 +1034,11 @@ impl<'a> Writer<'a> {
                     .filter(|ch| !ch.is_whitespace())
                     .collect();
                 if candidate == compact {
-                    return self.type_index(id);
+                    let index = self.type_index(id)?;
+                    self.type_text_cache
+                        .borrow_mut()
+                        .insert(needle.to_string(), index);
+                    return Ok(index);
                 }
             }
         }
@@ -989,26 +1047,27 @@ impl<'a> Writer<'a> {
         )))
     }
 
-    #[allow(unused_mut)]
-    fn add_attr_list(&mut self, mut entries: Vec<(u32, Vec<Attribute>)>) -> u32 {
+    fn add_attr_list(&mut self, entries: &mut Vec<(u32, Arc<Vec<Attribute>>)>) -> u32 {
         #[cfg(test)]
         if self.split_attr_slots {
             let mut split = Vec::new();
-            for (index, attrs) in entries {
+            for (index, attrs) in entries.drain(..) {
                 if index != function_attr_index() && attrs.len() > 1 {
-                    for attr in attrs {
-                        split.push((index, vec![attr]));
+                    for attr in attrs.iter() {
+                        split.push((index, Arc::new(vec![attr.clone()])));
                     }
                 } else {
                     split.push((index, attrs));
                 }
             }
-            entries = split;
+            *entries = split;
         }
-        let mut groups = Vec::new();
+        let mut groups = std::mem::take(&mut self.attr_groups);
+        groups.clear();
+        groups.reserve(entries.len());
         #[cfg(test)]
         let mut function_group = None;
-        for (index, attrs) in entries {
+        for (index, attrs) in entries.drain(..) {
             if attrs.is_empty() {
                 continue;
             }
@@ -1016,9 +1075,9 @@ impl<'a> Writer<'a> {
             let group = if let Some(id) = self.paramattr_group_ids.get(&key) {
                 *id
             } else {
-                self.paramattr_groups.push(key.clone());
-                let id = self.paramattr_groups.len() as u64;
-                self.paramattr_group_ids.insert(key, id);
+                let id = self.paramattr_groups.len() as u64 + 1;
+                self.paramattr_group_ids.insert(key.clone(), id);
+                self.paramattr_groups.push(key);
                 id
             };
             #[cfg(test)]
@@ -1034,14 +1093,17 @@ impl<'a> Writer<'a> {
             groups.push(group);
         }
         if groups.is_empty() {
+            self.attr_groups = groups;
             return 0;
         }
-        if let Some(id) = self.paramattr_list_ids.get(&groups) {
+        let list: Arc<[u64]> = Arc::from(groups.as_slice());
+        self.attr_groups = groups;
+        if let Some(id) = self.paramattr_list_ids.get(&list) {
             return *id;
         }
-        self.paramattr_lists.push(groups.clone());
-        let id = self.paramattr_lists.len() as u32;
-        self.paramattr_list_ids.insert(groups, id);
+        let id = self.paramattr_lists.len() as u32 + 1;
+        self.paramattr_list_ids.insert(Arc::clone(&list), id);
+        self.paramattr_lists.push(list);
         id
     }
 
@@ -1066,6 +1128,8 @@ impl<'a> Writer<'a> {
             None
         };
         let target_memory = !self.llvm19_compat;
+        let mut entries = std::mem::take(&mut self.attr_entries);
+        entries.clear();
         let cached = group_key
             .and_then(|number| self.group_attr_lists.get(&(number, target_memory)).copied());
         if let Some((list, function_align)) = cached {
@@ -1076,15 +1140,17 @@ impl<'a> Writer<'a> {
                 self.function_attr_lists.insert(function_id, list);
             }
         } else {
-            let mut entries = Vec::new();
+            entries.reserve(6);
             let ret_attrs = expand_attributes(self.module, &function.ret_attrs)?;
             if !ret_attrs.is_empty() {
                 entries.push((0, ret_attrs));
             }
             for index in 0..function.param_count() {
-                let attrs = expand_attributes(self.module, function.param_attrs(index))?;
-                if !attrs.is_empty() {
-                    entries.push((index as u32 + 1, attrs));
+                if let Some(attrs) = function.param_attrs_arc(index) {
+                    let attrs = expand_attributes(self.module, attrs)?;
+                    if !attrs.is_empty() {
+                        entries.push((index as u32 + 1, attrs));
+                    }
                 }
             }
             let mut function_attrs =
@@ -1102,9 +1168,9 @@ impl<'a> Writer<'a> {
                 self.function_aligns.insert(function_id, value);
             }
             if !function_attrs.is_empty() {
-                entries.push((function_attr_index(), function_attrs));
+                entries.push((function_attr_index(), Arc::new(function_attrs)));
             }
-            let list = self.add_attr_list(entries);
+            let list = self.add_attr_list(&mut entries);
             if list != 0 {
                 self.function_attr_lists.insert(function_id, list);
             }
@@ -1121,7 +1187,7 @@ impl<'a> Writer<'a> {
                 | InstKind::Invoke { data, .. } => (&data.ret_attrs, &data.attrs, &data.arg_attrs),
                 _ => continue,
             };
-            let mut entries = Vec::new();
+            entries.clear();
             let ret_attrs = expand_attributes(self.module, ret_attrs)?;
             if !ret_attrs.is_empty() {
                 entries.push((0, ret_attrs));
@@ -1134,13 +1200,14 @@ impl<'a> Writer<'a> {
             }
             let attrs = expand_function_attributes(self.module, attrs, !self.llvm19_compat)?;
             if !attrs.is_empty() {
-                entries.push((function_attr_index(), attrs));
+                entries.push((function_attr_index(), Arc::new(attrs)));
             }
-            let list = self.add_attr_list(entries);
+            let list = self.add_attr_list(&mut entries);
             if list != 0 {
                 self.call_attr_lists.insert((function_id, inst_id), list);
             }
         }
+        self.attr_entries = entries;
         Ok(())
     }
 

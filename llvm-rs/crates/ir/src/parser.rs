@@ -7,6 +7,7 @@
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -2499,7 +2500,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_param_attrs(&mut self) -> Result<Vec<Attribute>> {
-        let mut attrs = Vec::new();
+        let mut attrs = Vec::with_capacity(4);
         loop {
             match self.peek_kind() {
                 TokenKind::Ident(text) if is_value_attr_keyword(text) => {
@@ -2691,10 +2692,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_attribute(&mut self) -> Result<Attribute> {
-        let name = self.expect_ident()?;
-        let mut text = name.clone();
-        if matches!(name.as_str(), "allocsize" | "vscale_range") && self.at_punct('(') {
-            let (first, second) = self.parse_attribute_pair(&name)?;
+        let name = match self.peek_kind() {
+            TokenKind::Ident(text) => text.clone(),
+            other => return Err(self.error(format!("expected an identifier, found {other:?}"))),
+        };
+        self.advance();
+        if matches!(name.as_ref(), "allocsize" | "vscale_range") && self.at_punct('(') {
+            let (first, second) = self.parse_attribute_pair(name.as_ref())?;
             if name == "allocsize" {
                 let second = second.filter(|value| *value != u32::MAX);
                 if second == Some(first) {
@@ -2708,9 +2712,15 @@ impl<'a> Parser<'a> {
             let second = second.unwrap_or(first);
             return Ok(Attribute(format!("vscale_range({first},{second})")));
         }
-        if name == "range" {
+        if name.as_ref() == "range" {
             self.expect_punct('(')?;
-            let ty = self.expect_ident()?;
+            let token = self.take();
+            let TokenKind::Ident(ty) = token.kind else {
+                return Err(Error::parse_at(
+                    format!("expected a type, found {:?}", token.kind),
+                    token.span,
+                ));
+            };
             let bitwidth = ty
                 .strip_prefix('i')
                 .and_then(|value| value.parse::<u32>().ok())
@@ -2724,31 +2734,44 @@ impl<'a> Parser<'a> {
             self.expect_punct(',')?;
             let upper = self.expect_signed_attr_int128()?;
             self.expect_punct(')')?;
-            return Ok(Attribute(format!("range(i{bitwidth} {lower}, {upper})")));
+            let mut text = String::with_capacity(32);
+            if bitwidth <= 64 && i64::try_from(lower).is_ok() && i64::try_from(upper).is_ok() {
+                write!(
+                    text,
+                    "range(i{bitwidth} {}, {})",
+                    lower as i64, upper as i64
+                )
+                .unwrap();
+            } else {
+                write!(text, "range(i{bitwidth} {lower}, {upper})").unwrap();
+            }
+            return Ok(Attribute(text));
         }
-        if name == "initializes" {
+        if name.as_ref() == "initializes" {
             self.expect_punct('(')?;
-            let mut ranges = Vec::new();
+            let mut text = String::with_capacity(48);
+            text.push_str("initializes(");
+            let mut first = true;
             loop {
                 self.expect_punct('(')?;
                 let lower = self.expect_signed_attr_int()?;
                 self.expect_punct(',')?;
                 let upper = self.expect_signed_attr_int()?;
                 self.expect_punct(')')?;
-                ranges.push((lower, upper));
+                if !first {
+                    text.push_str(", ");
+                }
+                write!(text, "({lower}, {upper})").unwrap();
+                first = false;
                 if !self.eat_punct(',') {
                     break;
                 }
             }
             self.expect_punct(')')?;
-            let ranges = ranges
-                .iter()
-                .map(|(lower, upper)| format!("({lower}, {upper})"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Ok(Attribute(format!("initializes({ranges})")));
+            text.push(')');
+            return Ok(Attribute(text));
         }
-        if name == "allockind" {
+        if name.as_ref() == "allockind" {
             if !self.at_punct('(') {
                 return Err(self.error("expected '(' after `allockind`"));
             }
@@ -2760,40 +2783,50 @@ impl<'a> Parser<'a> {
                 .ok_or_else(|| self.error(format!("invalid allocation kind `{names}`")))?;
             return Ok(Attribute(crate::attrs::allockind_text(mask)));
         }
-        if name == "memory" {
+        if name.as_ref() == "memory" {
             if !self.at_punct('(') {
                 return Err(self.error("expected '(' after `memory`"));
             }
+            let mut text = String::with_capacity(name.len() + 16);
+            text.push_str(&name);
             self.consume_balanced_text(&mut text)?;
             if crate::attrs::parse_memory_attribute_parts(&text).is_none() {
                 return Err(self.error(format!("invalid memory attribute `{text}`")));
             }
             return Ok(Attribute(text));
         }
-        if is_type_attribute(&name) && self.at_punct('(') {
+        if is_type_attribute(name.as_ref()) && self.at_punct('(') {
             self.expect_punct('(')?;
             let ty = self.parse_type()?;
             self.expect_punct(')')?;
-            return Ok(Attribute(format!(
-                "{name}({})",
-                self.module.types.display(ty)
-            )));
+            let mut text = String::with_capacity(name.len() + 16);
+            write!(text, "{name}({})", self.module.types.display(ty)).unwrap();
+            return Ok(Attribute(text));
         }
         if self.at_punct('(') {
+            let mut text = String::with_capacity(name.len() + 16);
+            text.push_str(&name);
             self.consume_balanced_text(&mut text)?;
-        } else if self.at_punct('=') {
+            return Ok(Attribute(text));
+        }
+        if self.at_punct('=') {
             self.advance();
             let value = self.expect_int()?;
-            text = if name == "align" {
-                format!("align {value}")
+            let mut text = String::with_capacity(name.len() + 24);
+            if name.as_ref() == "align" {
+                write!(text, "align {value}").unwrap();
             } else {
-                format!("{name}({value})")
-            };
-        } else if name == "align" {
-            let value = self.expect_int()?;
-            text.push_str(&format!(" {value}"));
+                write!(text, "{name}({value})").unwrap();
+            }
+            return Ok(Attribute(text));
         }
-        Ok(Attribute(text))
+        if name.as_ref() == "align" {
+            let value = self.expect_int()?;
+            let mut text = String::with_capacity(24);
+            write!(text, "align {value}").unwrap();
+            return Ok(Attribute(text));
+        }
+        Ok(Attribute(name.into_owned()))
     }
 
     fn parse_attribute_pair(&mut self, name: &str) -> Result<(u32, Option<u32>)> {
