@@ -577,11 +577,102 @@ fn verify_debug_node(module: &Module, node: &DebugNode, errors: &mut Vec<VerifyE
                 errors.push(Error::verify("'name' cannot be empty on !DIGlobalVariable"));
             }
         }
+        DebugKind::Expression { elements } => {
+            if !valid_di_expression(elements) {
+                errors.push(Error::verify("invalid expression"));
+            }
+        }
         DebugKind::Generic { tag, .. } if *tag == 0 || *tag > 0xffff => {
             errors.push(Error::verify("invalid or missing 'tag' on !GenericDINode"));
         }
         _ => {}
     }
+}
+
+fn di_expression_op_size(op: u64) -> usize {
+    match op {
+        0x70..=0x8f => 2,
+        0x1001 | 0x1000 | 0x1006 | 0x1007 | 0x92 => 3,
+        0x10 | 0x11 | 0x23 | 0x94 | 0x1002 | 0x1003 | 0x1005 | 0x90 => 2,
+        _ => 1,
+    }
+}
+
+fn valid_di_expression(elements: &[u64]) -> bool {
+    let mut index = 0usize;
+    while index < elements.len() {
+        let op = elements[index];
+        let size = di_expression_op_size(op);
+        if index + size > elements.len() {
+            return false;
+        }
+        match op {
+            0x50..=0x8f => return true,
+            0x1000 => return index + size == elements.len(),
+            0x9f => {
+                if index + size != elements.len() && elements[index + size] != 0x1000 {
+                    return false;
+                }
+            }
+            0x16 => {
+                if elements.len() == 1 {
+                    return false;
+                }
+            }
+            0x1003 => {
+                let first_op = if elements.len() >= 2 && elements[0] == 0x1005 && elements[1] == 0 {
+                    2
+                } else {
+                    0
+                };
+                if index != first_op || elements[index + 1] != 1 {
+                    return false;
+                }
+            }
+            0x06
+            | 0x10
+            | 0x11
+            | 0x12
+            | 0x14
+            | 0x17
+            | 0x18
+            | 0x19
+            | 0x1a
+            | 0x1b
+            | 0x1c
+            | 0x1d
+            | 0x1e
+            | 0x1f
+            | 0x20
+            | 0x21
+            | 0x22
+            | 0x23
+            | 0x24
+            | 0x25
+            | 0x26
+            | 0x27
+            | 0x29
+            | 0x2a
+            | 0x2b
+            | 0x2c
+            | 0x2d
+            | 0x2e
+            | 0x30..=0x4f
+            | 0x90
+            | 0x92
+            | 0x94
+            | 0x97
+            | 0x1001
+            | 0x1002
+            | 0x1004
+            | 0x1005
+            | 0x1006
+            | 0x1007 => {}
+            _ => return false,
+        }
+        index += size;
+    }
+    true
 }
 
 fn is_fp_scalar_or_vector(module: &Module, ty: TypeId) -> bool {

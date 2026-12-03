@@ -742,7 +742,8 @@ definition. ThinLTO summary entries validate their type label, parentheses, and
 must reference defined `gv` entries. Known intrinsic declarations are checked
 for arity and type consistency: unary math, integer min/max, floating-point
 vector reduction, and vector deinterleave. Instruction `!dbg` attachments and
-debug record locations must point to `!DILocation` nodes.
+debug record locations must point to `!DILocation` nodes. `!DIExpression`
+operands are checked against LLVM's opcode and operand-size rules.
 
 `uselistorder` directives are parsed instead of skipped. Value directives check
 the referenced type, use count, index range, duplicate indexes, and no-op
