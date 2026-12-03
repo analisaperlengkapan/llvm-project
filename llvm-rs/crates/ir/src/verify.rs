@@ -388,7 +388,29 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
         }
         for (_, instruction) in function.insts.iter() {
             verify_attachments(module, instruction.metadata(), errors);
+            for attachment in instruction.metadata() {
+                if attachment.kind == "dbg"
+                    && !matches!(
+                        module.metadata(attachment.node),
+                        Metadata::Debug(node) if matches!(node.kind, DebugKind::Location { .. })
+                    )
+                {
+                    errors.push(Error::verify(
+                        "invalid !dbg attachment: expected DILocation",
+                    ));
+                }
+            }
             for record in instruction.debug_records() {
+                if let Some(id) = record.debug_loc
+                    && !matches!(
+                        module.metadata(id),
+                        Metadata::Debug(node) if matches!(node.kind, DebugKind::Location { .. })
+                    )
+                {
+                    errors.push(Error::verify(
+                        "invalid !dbg metadata for debug record: expected DILocation",
+                    ));
+                }
                 let mut refs = Vec::new();
                 record.push_metadata_refs(&mut refs);
                 for id in refs {

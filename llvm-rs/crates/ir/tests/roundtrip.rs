@@ -4742,7 +4742,7 @@ fn rejects_trailing_commas_and_reordered_alloca_options() {
     }
     roundtrip("define void @f() {\n  %p = alloca i32, align 4, addrspace(1)\n  ret void\n}\n");
     roundtrip(
-        "define void @f() {\n  %p = alloca i32, i32 4, align 4, addrspace(1), !dbg !0\n  ret void\n}\n!0 = !{}\n",
+        "define void @f() {\n  %p = alloca i32, i32 4, align 4, addrspace(1), !dbg !0\n  ret void\n}\n!0 = !DILocation(line: 1, scope: !1)\n!1 = !{}\n",
     );
 }
 
@@ -4845,7 +4845,7 @@ fn validates_debug_record_fields_and_intrinsic_mixing() {
         );
     }
     roundtrip(
-        "define void @f() {\n  #dbg_value(i32 0, !0, !DIExpression(), !1)\n  ret void\n}\n!0 = !{}\n!1 = !{}\n",
+        "define void @f() {\n  #dbg_value(i32 0, !0, !DIExpression(), !1)\n  ret void\n}\n!0 = !{}\n!1 = !DILocation(line: 1, scope: !0)\n",
     );
 }
 
@@ -4909,4 +4909,17 @@ fn validates_known_intrinsic_signatures() {
     let source = "declare i8 @llvm.umax.i8(i8, i8)\ndeclare float @llvm.ceil.f32(float)\ndeclare float @llvm.vector.reduce.fadd.f32.v2f32(float, <2 x float>)\ndeclare { <vscale x 2 x i32>, <vscale x 2 x i32>, <vscale x 2 x i32> } @llvm.vector.deinterleave3.nxv6i32(<vscale x 6 x i32>)\n";
     let module = parse_module(source).expect("parse valid intrinsics");
     verify_module(&module).expect("verify valid intrinsics");
+}
+
+#[test]
+fn validates_debug_attachment_locations() {
+    for source in [
+        "define void @f() {\n  %p = alloca i32, !dbg !0\n  ret void\n}\n!0 = !{}\n",
+        "define void @f() {\n  #dbg_value(i32 0, !0, !DIExpression(), !1)\n  ret void\n}\n!0 = !{}\n!1 = !{}\n",
+    ] {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
 }
