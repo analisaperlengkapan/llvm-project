@@ -1193,3 +1193,36 @@ reader slowed stream decoding by 11.8% because the extra branch cost more than
 the narrower load. Raising inline record operands from eight to sixteen slowed
 stream decoding by 32% from the larger transient records, so eight remains the
 best cache-local size.
+
+### Forced inlining on token and bitstream hot paths
+
+The parser token-window accessors, `ensure`, lexer byte/name/number helpers, and
+punctuation/line helpers are now `#[inline(always)]`, and `read_while` keeps its
+cursor in a local. On the bitstream side, `read_bits`, `read_vbr`,
+`Operands::push`, `decode_field`, and `write_bits` are forced inline. Callgrind
+showed these primitives dominated record decode and encode but were being
+emitted as separate calls.
+
+On the 1,000-function mixed corpus (`taskset -c 0`, 30 iterations per process,
+15 process runs, medians in microseconds):
+
+| Mode | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| lex-only | 4,821.2 | 4,703.1 | -2.4% |
+| parse-only | 12,971.8 | 11,671.6 | -10.0% |
+| bitcode-write | 4,287.1 | 4,303.6 | +0.4% (noise) |
+| bitcode-read | 7,964.5 | 7,269.2 | -8.7% |
+| disassemble | 11,239.0 | 10,657.0 | -5.2% |
+
+Process-level medians after the change (11 runs, 3 warmups, CPU 0) are 71.2 ms
+C++ versus 23.3 ms Rust for assembly (3.06x) and 50.5 ms versus 15.9 ms for
+disassembly (3.18x), with peak RSS 64.3/61.2 MiB versus 17.6 MiB. The
+release-candidate `dist` profile with PGO trained on `tests/corpus/*.ll` reaches
+18.2 ms assembly and 13.4 ms disassembly against 70.4/49.3 ms C++, or 3.87x and
+3.68x, at the same 17.6 MiB peak RSS.
+
+Several alternatives measured slower and were reverted: a two-slot token array
+without `Option`, an eight-slot token ring, a chunked token vector, forced
+inlining of `write_vbr`/`emit_record`, and forced inlining of `parse_type`.
+`cargo test --workspace` reports 447 passing tests, and the LLVM 23 differential
+suite reports 137 PASS, 0 FAIL, 0 SKIP.

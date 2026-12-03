@@ -480,22 +480,29 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    #[inline(always)]
     fn peek_byte(&self) -> Option<u8> {
         self.bytes.get(self.pos).copied()
     }
 
+    #[inline(always)]
     fn peek_byte_at(&self, offset: usize) -> Option<u8> {
         self.bytes.get(self.pos + offset).copied()
     }
 
+    #[inline(always)]
     fn read_while(&mut self, predicate: impl Fn(u8) -> bool) -> &'a str {
         let start = self.pos;
-        while self.pos < self.bytes.len() && predicate(self.bytes[self.pos]) {
-            self.pos += 1;
+        let bytes = self.bytes;
+        let mut pos = start;
+        while pos < bytes.len() && predicate(bytes[pos]) {
+            pos += 1;
         }
-        &self.source[start..self.pos]
+        self.pos = pos;
+        &self.source[start..pos]
     }
 
+    #[inline(always)]
     fn read_sigil_name(&mut self, start: usize) -> Result<Cow<'a, str>> {
         if self.peek_byte() == Some(b'"') {
             let bytes = self.read_quoted(start)?;
@@ -584,6 +591,7 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    #[inline(always)]
     fn read_number(&mut self, start: usize) -> Result<Token<'a>> {
         let text = self.read_while(|byte| {
             !matches!(
@@ -1309,12 +1317,12 @@ impl<'a> TokenWindow<'a> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn len(&self) -> usize {
         self.len
     }
 
-    #[inline]
+    #[inline(always)]
     fn clear(&mut self) {
         self.slots[0] = None;
         self.slots[1] = None;
@@ -1322,7 +1330,7 @@ impl<'a> TokenWindow<'a> {
         self.len = 0;
     }
 
-    #[inline]
+    #[inline(always)]
     fn push(&mut self, token: Token<'a>) {
         debug_assert!(self.len < 2);
         let index = (self.head + self.len) & 1;
@@ -1330,14 +1338,14 @@ impl<'a> TokenWindow<'a> {
         self.len += 1;
     }
 
-    #[inline]
+    #[inline(always)]
     fn front(&self) -> &Token<'a> {
         self.slots[self.head]
             .as_ref()
             .expect("parser always keeps a token")
     }
 
-    #[inline]
+    #[inline(always)]
     fn get(&self, offset: usize) -> &Token<'a> {
         let offset = offset.min(self.len.saturating_sub(1));
         self.slots[(self.head + offset) & 1]
@@ -1345,7 +1353,7 @@ impl<'a> TokenWindow<'a> {
             .expect("parser always keeps a token")
     }
 
-    #[inline]
+    #[inline(always)]
     fn pop_front(&mut self) -> Token<'a> {
         let token = self.slots[self.head]
             .take()
@@ -1554,7 +1562,9 @@ impl<'a> Parser<'a> {
         }
     }
 
-    #[inline]
+    // Keep the lexer call in the caller's frame; a second call per token
+    // costs more than the inlined copy.
+    #[inline(always)]
     fn ensure(&mut self, lookahead: usize) {
         while self.tokens.len() < lookahead && !self.finished {
             match self.lexer.next_token() {
@@ -7267,22 +7277,22 @@ impl<'a> Parser<'a> {
         Ok(Some(align))
     }
 
-    #[inline]
+    #[inline(always)]
     fn peek(&self) -> &Token<'a> {
         self.tokens.front()
     }
 
-    #[inline]
+    #[inline(always)]
     fn peek_kind(&self) -> &TokenKind<'a> {
         &self.peek().kind
     }
 
-    #[inline]
+    #[inline(always)]
     fn peek_kind_at(&self, offset: usize) -> &TokenKind<'a> {
         &self.tokens.get(offset).kind
     }
 
-    #[inline]
+    #[inline(always)]
     fn advance(&mut self) {
         if self.tokens.len() > 1 {
             self.tokens.pop_front();
@@ -7290,7 +7300,7 @@ impl<'a> Parser<'a> {
         self.ensure(2);
     }
 
-    #[inline]
+    #[inline(always)]
     fn take(&mut self) -> Token<'a> {
         if self.tokens.len() > 1 {
             let token = self.tokens.pop_front();
@@ -7301,18 +7311,22 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[inline(always)]
     fn at_eol(&self) -> bool {
         matches!(self.peek_kind(), TokenKind::Eol)
     }
 
+    #[inline(always)]
     fn at_eof(&self) -> bool {
         matches!(self.peek_kind(), TokenKind::Eof)
     }
 
+    #[inline(always)]
     fn at_punct(&self, ch: char) -> bool {
         matches!(self.peek_kind(), TokenKind::Punct(found) if *found == ch)
     }
 
+    #[inline(always)]
     fn at_ident(&self, text: &str) -> bool {
         matches!(self.peek_kind(), TokenKind::Ident(found) if &**found == text)
     }
@@ -7321,6 +7335,7 @@ impl<'a> Parser<'a> {
         matches!(self.peek_kind(), TokenKind::Meta(name) if !self.peek().numeric && debug::is_tag(name))
     }
 
+    #[inline(always)]
     fn eat_punct(&mut self, ch: char) -> bool {
         if self.at_punct(ch) {
             if ch == ',' && matches!(self.peek_kind_at(1), TokenKind::Meta(_)) {
@@ -7556,6 +7571,7 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[inline(always)]
     fn skip_eol(&mut self) {
         while self.at_eol() {
             self.advance();

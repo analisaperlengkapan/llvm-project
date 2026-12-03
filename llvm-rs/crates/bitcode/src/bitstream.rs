@@ -205,6 +205,9 @@ impl BitWriter {
         Ok(())
     }
 
+    // These bit primitives are a handful of instructions but run once per
+    // record field; call overhead dominates when they stay out of line.
+    #[inline(always)]
     pub fn write_bits(&mut self, value: u64, bits: u32) {
         debug_assert!(bits > 0 && bits <= 32);
         let mask = if bits == 32 {
@@ -614,7 +617,8 @@ impl<'a> BitReader<'a> {
         self.seek(end)
     }
 
-    #[inline]
+    // See `write_bits`: record decoding calls this for every fixed field.
+    #[inline(always)]
     pub fn read_bits(&mut self, bits: u32) -> Result<u64> {
         if bits > 32 {
             return Err(Error::bitcode("invalid bit width"));
@@ -661,7 +665,7 @@ impl<'a> BitReader<'a> {
         Ok(bytes)
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn read_vbr(&mut self, chunk_bits: u32) -> Result<u64> {
         let data_bits = chunk_bits - 1;
         let data_mask = (1u64 << data_bits) - 1;
@@ -734,6 +738,7 @@ impl Operands {
         self.heap.clear();
     }
 
+    #[inline(always)]
     pub fn push(&mut self, value: u64) {
         if self.heap.capacity() == 0 {
             if self.len < INLINE_OPERANDS {
@@ -1317,6 +1322,7 @@ fn read_abbreviated(reader: &mut BitReader<'_>, abbrev: &Abbrev) -> Result<Recor
     })
 }
 
+#[inline(always)]
 fn decode_field(reader: &mut BitReader<'_>, op: &AbbrevOp) -> Result<u64> {
     match op {
         AbbrevOp::Literal(value) => Ok(*value),
