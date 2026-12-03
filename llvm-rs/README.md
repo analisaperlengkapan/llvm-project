@@ -1381,3 +1381,13 @@ Against `4724b49` in-process (`taskset -c 0`, 61 interleaved runs): print-only
 2,955 -> 2,703 us (-8.5%); disassemble -2.8%; assemble flat. PGO (fat LTO)
 against LLVM 23: assemble 4.30x, disassemble 3.70x, peak RSS 7.8/63.5 MiB and
 6.6/60.5 MiB.
+
+### Fast-path small slot numbers
+
+Slot labels and operand numbers dominate decimal printing. `write_u64` now emits
+values below 100 directly instead of running the divide loop and revalidating
+the result as UTF-8.
+
+Against `dae6730` in-process (`taskset -c 0`, 61 interleaved runs): print-only
+2,626 -> 2,444 us (-7.0%); disassemble -2.3%; assemble flat. The PGO build is
+neutral, so this mainly improves the daily non-PGO profile.

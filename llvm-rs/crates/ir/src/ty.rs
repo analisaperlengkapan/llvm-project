@@ -702,6 +702,15 @@ pub fn write_i128(out: &mut String, value: i128) {
 }
 
 pub fn write_u64(out: &mut String, mut value: u64) {
+    if value < 10 {
+        out.push(char::from(b'0' + value as u8));
+        return;
+    }
+    if value < 100 {
+        out.push(char::from(b'0' + (value / 10) as u8));
+        out.push(char::from(b'0' + (value % 10) as u8));
+        return;
+    }
     let mut buffer = [0u8; 20];
     let mut cursor = buffer.len();
     loop {
