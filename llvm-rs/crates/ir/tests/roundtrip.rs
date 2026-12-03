@@ -4119,6 +4119,8 @@ fn ppc_float_split_aligns_residual_after_high_carry() {
 @below_one = global ppc_fp128 0.99999999999999999
 @below_one_negative = global ppc_fp128 -0.99999999999999999
 @tiny = global ppc_fp128 9.0e-324
+@subnormal_below_midpoint = global ppc_fp128 7.4109846876186975e-324
+@subnormal_below_midpoint_negative = global ppc_fp128 -7.4109846876186975e-324
 "#;
     let printed = roundtrip(source);
     assert!(
@@ -4141,6 +4143,14 @@ fn ppc_float_split_aligns_residual_after_high_carry() {
     );
     assert!(
         printed.contains("@tiny = global ppc_fp128 9.881310e-324"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("@subnormal_below_midpoint = global ppc_fp128 4.940660e-324"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("@subnormal_below_midpoint_negative = global ppc_fp128 -4.940660e-324"),
         "{printed}"
     );
 }

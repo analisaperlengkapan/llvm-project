@@ -1497,6 +1497,32 @@ fn wide_float_constants_survive_bitcode() {
 }
 
 #[test]
+fn ppc_subnormal_midpoint_preserves_both_words() {
+    let source = r#"
+@x = global ppc_fp128 7.4109846876186975e-324
+@y = global ppc_fp128 -7.4109846876186975e-324
+"#;
+    for bits_after_roundtrip in [false, true] {
+        let mut module = parse_module(source).expect("parse ppc subnormal midpoint");
+        if bits_after_roundtrip {
+            let bytes = write_bitcode(&mut module).expect("write ppc subnormal midpoint");
+            assert!(!bytes.is_empty());
+            module = read_bitcode(&bytes).expect("read ppc subnormal midpoint");
+        }
+        for (name, high) in [("x", 0x1u64), ("y", 0x8000_0000_0000_0001)] {
+            let symbol = module.intern(name);
+            let global = module.global_named(symbol).expect("global");
+            let initializer = module.globals[global].init.expect("initializer");
+            let ConstKind::Float128(bits) = module.constants[initializer].kind else {
+                panic!("expected ppc_fp128 constant");
+            };
+            assert_eq!(bits >> 64, u128::from(high), "{name} high word");
+            assert_eq!(bits as u64, 0, "{name} low word");
+        }
+    }
+}
+
+#[test]
 fn ppc_special_payloads_survive_bitcode() {
     let source = r#"
 @signaling = global ppc_fp128 f0x00000000000000007ff0000000000001

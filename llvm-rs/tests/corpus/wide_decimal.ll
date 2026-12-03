@@ -13,3 +13,5 @@
 @ppc_below_one = global ppc_fp128 0.99999999999999999
 @ppc_below_one_negative = global ppc_fp128 -0.99999999999999999
 @ppc_tiny = global ppc_fp128 9.0e-324
+@ppc_subnormal_below_midpoint = global ppc_fp128 7.4109846876186975e-324
+@ppc_subnormal_below_midpoint_negative = global ppc_fp128 -7.4109846876186975e-324

@@ -1365,7 +1365,13 @@ fn decimal_layout(kind: FloatKind) -> Option<(u32, i32, i32)> {
     } else {
         layout.frac_bits + 1
     };
-    let min_exp = 1 - layout.bias;
+    // Legacy PowerPC double-double has 106 bits with minExponent -969, making
+    // its smallest quantum 2^-1074, the same as binary64.
+    let min_exp = if kind == FloatKind::PpcFp128 {
+        -969
+    } else {
+        1 - layout.bias
+    };
     Some((precision, layout.bias, min_exp))
 }
 
