@@ -1435,3 +1435,29 @@ it once and passes it through the function, instruction, and call printers.
 Against `3ac6216` in-process (`taskset -c 0`, 81 interleaved runs, 50
 iterations each): print-only 986.5 -> 793.5 us (-19.6%), disassemble
 3,490.6 -> 3,315.0 us (-5.0%). Parse and assemble were flat.
+
+### Cut bitcode reader allocations
+
+`read_body` kept a second `Vec<InstId>` just to translate metadata attachment
+ordinals. The function instruction arena is append-only and the ordinal is its
+index, so the reader now validates and indexes the arena directly. Function
+value and block buffers are reused across functions, and non-phi instruction
+results skip a redundant local type/definition store.
+
+Against `bcb3bd1` in-process (`taskset -c 0`, 101 interleaved runs, 20
+iterations each): bitcode-read 2,500.4 -> 2,433.9 us (-2.7%); disassemble
+3,325.4 -> 3,266.3 us (-1.8%).
+
+### Cache bitcode value names
+
+VST records repeat the same local and block names in every function. The reader
+now caches resolved symbols: short names use an exact packed key, longer names
+use a hash plus byte verification so a collision cannot return the wrong
+symbol. This skips UTF-8 conversion and the interner lookup on repeated names.
+
+Against the allocation change above: bitcode-read -4.1%; disassemble -3.4%.
+On a corpus with long function and local names, the reader is 6.9% faster and
+disassembly 5.2% faster than before either reader change.
+
+Cumulative against `2b6810b`: parse-only -12.3%, print-only -18.7%, assemble
+-9.4%, bitcode-read -5.2%, disassemble -9.3%. Lex-only is flat.

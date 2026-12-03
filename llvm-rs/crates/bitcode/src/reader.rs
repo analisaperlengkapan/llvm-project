@@ -225,7 +225,6 @@ struct FuncState {
     current_block: usize,
     deferred_phis: Vec<(InstId, Record, u32, TypeId)>,
     pending_bundles: Vec<OperandBundle>,
-    instructions: Vec<InstId>,
     last_debug_loc: Option<MetadataId>,
 }
 
@@ -290,6 +289,10 @@ pub fn read_bitcode_with_release(bytes: &[u8], mut release: impl FnMut(usize)) -
         next_unnamed: 0,
         slot_symbols: Vec::new(),
         block_slot_symbols: Vec::new(),
+        locals_scratch: Vec::new(),
+        blocks_scratch: Vec::new(),
+        value_name_cache: [None; 256],
+        long_value_name_cache: [None; 128],
     };
     if let Some(triple) = target_triple {
         reader.module.target_triple = Some(
@@ -341,6 +344,11 @@ struct Reader {
     next_unnamed: u32,
     slot_symbols: Vec<Option<Symbol>>,
     block_slot_symbols: Vec<Option<Symbol>>,
+    locals_scratch: Vec<LocalRef>,
+    blocks_scratch: Vec<BlockId>,
+    // Short names are keyed exactly; longer names are hashed and verified.
+    value_name_cache: [Option<(u64, Symbol)>; 256],
+    long_value_name_cache: [Option<(u64, Symbol)>; 128],
 }
 
 impl Reader {
@@ -2183,9 +2191,12 @@ impl Reader {
             }
             let ordinal = usize::try_from(record.operands[0])
                 .map_err(|_| Error::bitcode("metadata attachment instruction overflow"))?;
-            let inst = *state
-                .instructions
-                .get(ordinal)
+            let ordinal = u32::try_from(ordinal)
+                .map_err(|_| Error::bitcode("metadata attachment instruction overflow"))?;
+            let inst = llvm_rust_ir::InstId::from_raw(ordinal);
+            self.module.functions[state.id]
+                .insts
+                .try_get(inst)
                 .ok_or_else(|| Error::bitcode("metadata attachment instruction is out of range"))?;
             let attachments = self.decode_attachment_pairs(&record.operands[1..])?;
             let mut all = self.module.functions[state.id].insts[inst]
@@ -3077,19 +3088,22 @@ impl Reader {
                 }
             }
         }
-        let mut locals = Vec::with_capacity((value_limit - base) as usize);
+        let mut locals = std::mem::take(&mut self.locals_scratch);
+        locals.clear();
+        locals.reserve((value_limit - base) as usize);
         locals.extend((0..param_count).map(LocalRef::Local));
+        let mut blocks = std::mem::take(&mut self.blocks_scratch);
+        blocks.clear();
         let mut state = FuncState {
             id,
             base,
             next_value: base + param_count,
             value_limit,
             locals,
-            blocks: Vec::with_capacity(4),
+            blocks,
             current_block: 0,
             deferred_phis: Vec::new(),
             pending_bundles: Vec::new(),
-            instructions: Vec::new(),
             last_debug_loc: None,
         };
         self.module.functions[id].reserve_insts(inst_count);
@@ -3146,6 +3160,8 @@ impl Reader {
             self.assign_unnamed_slots(state.id)?;
         }
         self.reset_function_metadata(metadata_base);
+        self.locals_scratch = state.locals;
+        self.blocks_scratch = state.blocks;
         Ok(())
     }
 
@@ -3243,19 +3259,54 @@ impl Reader {
     }
 
     fn intern_value_name(&mut self, bytes: &[u64]) -> Result<Symbol> {
+        let short = short_value_name_key(bytes);
+        if let Some(key) = short {
+            let slot = name_cache_index(key);
+            if let Some((cached, symbol)) = self.value_name_cache[slot]
+                && cached == key
+            {
+                return Ok(symbol);
+            }
+        }
+        let long = short.is_none().then(|| long_value_name_hash(bytes));
+        if let Some(hash) = long {
+            let slot = long_name_cache_index(hash);
+            if let Some((cached, symbol)) = self.long_value_name_cache[slot]
+                && cached == hash
+                && self.value_name_matches(symbol, bytes)
+            {
+                return Ok(symbol);
+            }
+        }
         const STACK_NAME: usize = 64;
-        if bytes.len() <= STACK_NAME {
+        let symbol = if bytes.len() <= STACK_NAME {
             let mut buf = [0u8; STACK_NAME];
             for (out, value) in buf.iter_mut().zip(bytes) {
                 *out = *value as u8;
             }
             let name = core::str::from_utf8(&buf[..bytes.len()])
                 .map_err(|_| Error::bitcode("value name is not valid UTF-8"))?;
-            return Ok(self.module.intern(name));
+            self.module.intern(name)
+        } else {
+            let name = bytes_to_utf8(bytes)
+                .ok_or_else(|| Error::bitcode("value name is not valid UTF-8"))?;
+            self.module.intern(&name)
+        };
+        if let Some(key) = short {
+            self.value_name_cache[name_cache_index(key)] = Some((key, symbol));
+        } else if let Some(hash) = long {
+            self.long_value_name_cache[long_name_cache_index(hash)] = Some((hash, symbol));
         }
-        let name =
-            bytes_to_utf8(bytes).ok_or_else(|| Error::bitcode("value name is not valid UTF-8"))?;
-        Ok(self.module.intern(&name))
+        Ok(symbol)
+    }
+
+    fn value_name_matches(&self, symbol: Symbol, bytes: &[u64]) -> bool {
+        let name = self.module.name(symbol).as_bytes();
+        name.len() == bytes.len()
+            && name
+                .iter()
+                .zip(bytes)
+                .all(|(&name, &value)| name == value as u8)
     }
 
     fn read_vst(&mut self, block: &Block, state: &mut FuncState) -> Result<()> {
@@ -3586,7 +3637,6 @@ impl Reader {
             );
             function.set_inst_result(inst, Some(local));
             function.define_local(local, ty, inst);
-            state.instructions.push(inst);
             state
                 .deferred_phis
                 .push((inst, record.clone(), inst_id, ty));
@@ -3596,22 +3646,23 @@ impl Reader {
         let is_terminator = kind.is_terminator();
         let function = &mut self.module.functions[state.id];
         let inst = function.add_inst(block, llvm_rust_ir::Instruction::new(kind));
-        state.instructions.push(inst);
         if let Some(ty) = result_ty {
             let index = (inst_id - state.base) as usize;
-            let local = match state.locals.get(index).copied() {
-                Some(LocalRef::Local(local)) => local,
+            let (local, defined) = match state.locals.get(index).copied() {
+                Some(LocalRef::Local(local)) => (local, false),
                 Some(LocalRef::Constant(_)) => {
                     return Err(Error::bitcode("instruction result slot is a constant"));
                 }
                 None if index == state.locals.len() => {
                     let local = function.add_local(None, ty, inst);
                     state.locals.push(LocalRef::Local(local));
-                    local
+                    (local, true)
                 }
                 None => return Err(Error::bitcode("instruction result slot is out of range")),
             };
-            function.define_local(local, ty, inst);
+            if !defined {
+                function.define_local(local, ty, inst);
+            }
             function.set_inst_result(inst, Some(local));
             state.next_value = state
                 .next_value
@@ -3711,11 +3762,17 @@ impl Reader {
         self.attach_debug_record(state, out)
     }
 
-    fn attach_debug_record(&mut self, state: &FuncState, record: DebugRecord) -> Result<()> {
-        let inst = *state
-            .instructions
-            .last()
+    fn last_instruction(&self, state: &FuncState) -> Result<InstId> {
+        let index = self.module.functions[state.id]
+            .insts
+            .len()
+            .checked_sub(1)
             .ok_or_else(|| Error::bitcode("debug record without an instruction"))?;
+        Ok(InstId::from_raw(index as u32))
+    }
+
+    fn attach_debug_record(&mut self, state: &FuncState, record: DebugRecord) -> Result<()> {
+        let inst = self.last_instruction(state)?;
         let mut records = self.module.functions[state.id].insts[inst]
             .debug_records()
             .to_vec();
@@ -3725,10 +3782,7 @@ impl Reader {
     }
 
     fn attach_debug_loc(&mut self, state: &FuncState, node: MetadataId) -> Result<()> {
-        let inst = *state
-            .instructions
-            .last()
-            .ok_or_else(|| Error::bitcode("debug location without an instruction"))?;
+        let inst = self.last_instruction(state)?;
         let kind = "dbg".to_string();
         let mut all = self.module.functions[state.id].insts[inst]
             .metadata()
@@ -5223,6 +5277,38 @@ fn bytes_to_name(bytes: &[u64]) -> String {
     llvm_rust_ir::decode_name_bytes(&bytes.iter().map(|byte| *byte as u8).collect::<Vec<_>>())
 }
 
+#[inline]
+fn short_value_name_key(bytes: &[u64]) -> Option<u64> {
+    if bytes.len() > 7 {
+        return None;
+    }
+    let mut key = (bytes.len() as u64) << 56;
+    for (index, &value) in bytes.iter().enumerate() {
+        key |= u64::from(value as u8) << (index * 8);
+    }
+    Some(key)
+}
+
+#[inline]
+fn name_cache_index(key: u64) -> usize {
+    (key.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(23) as usize) & 255
+}
+
+#[inline]
+fn long_value_name_hash(bytes: &[u64]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &value in bytes {
+        hash ^= u64::from(value as u8);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+#[inline]
+fn long_name_cache_index(hash: u64) -> usize {
+    (hash.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(23) as usize) & 127
+}
+
 fn bytes_to_utf8(bytes: &[u64]) -> Option<String> {
     let raw: Vec<u8> = bytes.iter().map(|b| *b as u8).collect();
     String::from_utf8(raw).ok()
@@ -5309,6 +5395,10 @@ mod tests {
             next_unnamed: 0,
             slot_symbols: Vec::new(),
             block_slot_symbols: Vec::new(),
+            locals_scratch: Vec::new(),
+            blocks_scratch: Vec::new(),
+            value_name_cache: [None; 256],
+            long_value_name_cache: [None; 128],
         }
     }
 
@@ -5591,7 +5681,6 @@ mod tests {
             current_block: 0,
             deferred_phis: Vec::new(),
             pending_bundles: Vec::new(),
-            instructions: Vec::new(),
             last_debug_loc: None,
         };
         let error = reader
@@ -5618,7 +5707,6 @@ mod tests {
             current_block: 0,
             deferred_phis: Vec::new(),
             pending_bundles: Vec::new(),
-            instructions: Vec::new(),
             last_debug_loc: None,
         };
         let record = Record {
@@ -5645,7 +5733,6 @@ mod tests {
             current_block: 0,
             deferred_phis: Vec::new(),
             pending_bundles: Vec::new(),
-            instructions: Vec::new(),
             last_debug_loc: None,
         };
         for code in [
