@@ -4083,3 +4083,64 @@ fn composite_debug_fields_roundtrip() {
     );
     assert!(printed.contains("bitStride: !DIExpression()"), "{printed}");
 }
+
+#[test]
+fn decimal_midpoint_and_subnormal_crossings_round_exactly() {
+    let source = r#"
+@double_long = global double 1.00000000000000011102230246251565404239
+@fp128_long = global fp128 1.0000000000000000000000000000000000962965
+@half_below_midpoint = global half 8.9406967e-8
+@half_at_midpoint = global half 8.9406967163085938e-8
+"#;
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains("@double_long = global double f0x3FF0000000000001"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("@fp128_long = global fp128 f0x3FFF0000000000000000000000000001"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("@half_below_midpoint = global half 5.960460e-08"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("@half_at_midpoint = global half 1.192090e-07"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn ppc_float_split_aligns_residual_after_high_carry() {
+    let source = r#"
+@below_two = global ppc_fp128 1.9999999999999999
+@below_two_negative = global ppc_fp128 -1.9999999999999999
+@below_one = global ppc_fp128 0.99999999999999999
+@below_one_negative = global ppc_fp128 -0.99999999999999999
+@tiny = global ppc_fp128 9.0e-324
+"#;
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains("@below_two = global ppc_fp128 f0xBC9CD2B297D889BC4000000000000000"),
+        "{printed}"
+    );
+    assert!(
+        printed
+            .contains("@below_two_negative = global ppc_fp128 f0x3C9CD2B297D889BCC000000000000000"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("@below_one = global ppc_fp128 f0xBC670EF54646D4983FF0000000000000"),
+        "{printed}"
+    );
+    assert!(
+        printed
+            .contains("@below_one_negative = global ppc_fp128 f0x3C670EF54646D498BFF0000000000000"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("@tiny = global ppc_fp128 9.881310e-324"),
+        "{printed}"
+    );
+}

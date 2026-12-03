@@ -970,11 +970,10 @@ fn encode_binary(sign: bool, sig: u128, exp2: i32, sticky: bool, kind: FloatKind
             significand >>= 1;
             exponent += 1;
         }
-        let mut high_significand = round_shift_sticky(significand, 53, false);
-        if high_significand >> 53 != 0 {
-            high_significand >>= 1;
-            exponent += 1;
-        }
+        // Keep the residual in the 106-bit exponent's units. The double encoder
+        // normalizes a high-word carry itself; adjusting `exponent` here would
+        // subtract significands at different scales.
+        let high_significand = round_shift_sticky(significand, 53, false);
         let high = encode_binary(
             sign,
             high_significand,
@@ -993,6 +992,9 @@ fn encode_binary(sign: bool, sig: u128, exp2: i32, sticky: bool, kind: FloatKind
             false,
             FloatKind::Double,
         ) as u64;
+        if low & ((1u64 << 63) - 1) == 0 {
+            return u128::from(high) << 64;
+        }
         return (u128::from(high) << 64) | u128::from(low);
     }
     let layout = match binary_layout(kind) {
@@ -1105,14 +1107,16 @@ fn encode_f64_nan(sign: bool, bits: u64, kind: FloatKind) -> u128 {
     }
 }
 
-const DECIMAL_SIGNIFICAND_DIGITS: usize = 38;
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct BigUint {
     limbs: Vec<u32>,
 }
 
 impl BigUint {
+    fn zero() -> Self {
+        Self { limbs: Vec::new() }
+    }
+
     fn from_u128(mut value: u128) -> Self {
         let mut limbs = Vec::new();
         while value != 0 {
@@ -1155,7 +1159,11 @@ impl BigUint {
     }
 
     fn mul_small(&mut self, factor: u32) {
-        let mut carry = 0u64;
+        self.mul_small_add(factor, 0);
+    }
+
+    fn mul_small_add(&mut self, factor: u32, add: u32) {
+        let mut carry = u64::from(add);
         for limb in &mut self.limbs {
             let value = u64::from(*limb) * u64::from(factor) + carry;
             *limb = value as u32;
@@ -1164,6 +1172,18 @@ impl BigUint {
         if carry != 0 {
             self.limbs.push(carry as u32);
         }
+    }
+
+    fn log2(&self) -> f64 {
+        if self.is_zero() {
+            return f64::NEG_INFINITY;
+        }
+        let bits = self.bit_len();
+        if bits <= 64 {
+            return (self.to_u128() as f64).log2();
+        }
+        let shift = bits - 64;
+        shift as f64 + (self.shr_u128(shift) as f64).log2()
     }
 
     fn shl(&self, bits: usize) -> Self {
@@ -1266,18 +1286,18 @@ fn div_rem(num: &BigUint, den: &BigUint) -> (u128, BigUint) {
     (quotient, remainder)
 }
 
-fn round_shifted(quotient: u128, guard: bool, lower: bool, sticky: bool) -> u128 {
-    if guard && (lower || sticky || quotient & 1 == 1) {
+fn round_shifted(quotient: u128, guard: bool, lower: bool) -> u128 {
+    if guard && (lower || quotient & 1 == 1) {
         quotient + 1
     } else {
         quotient
     }
 }
 
-fn round_divided(quotient: u128, remainder: &BigUint, denominator: &BigUint, sticky: bool) -> u128 {
+fn round_divided(quotient: u128, remainder: &BigUint, denominator: &BigUint) -> u128 {
     match remainder.shl(1).cmp(denominator) {
         Ordering::Greater => quotient + 1,
-        Ordering::Equal if sticky || quotient & 1 == 1 => quotient + 1,
+        Ordering::Equal if quotient & 1 == 1 => quotient + 1,
         _ => quotient,
     }
 }
@@ -1302,7 +1322,7 @@ fn parse_decimal_exponent(text: &str) -> Option<i64> {
     Some(if negative { -value } else { value })
 }
 
-fn parse_decimal_parts(text: &str) -> Option<(u128, i64, bool)> {
+fn parse_decimal_parts(text: &str) -> Option<(BigUint, i64)> {
     let (mantissa, exponent) = match text.split_once(['e', 'E']) {
         Some((mantissa, exponent)) => (mantissa, parse_decimal_exponent(exponent)?),
         None => (text, 0),
@@ -1314,7 +1334,6 @@ fn parse_decimal_parts(text: &str) -> Option<(u128, i64, bool)> {
     if integer.is_empty() && fraction.is_empty() {
         return None;
     }
-    let total_digits = integer.len() + fraction.len();
     let mut first_nonzero = None;
     for (index, byte) in integer.bytes().chain(fraction.bytes()).enumerate() {
         if !byte.is_ascii_digit() {
@@ -1325,25 +1344,14 @@ fn parse_decimal_parts(text: &str) -> Option<(u128, i64, bool)> {
         }
     }
     let Some(first_nonzero) = first_nonzero else {
-        return Some((0, 0, false));
+        return Some((BigUint::zero(), 0));
     };
-    let mut significand = 0u128;
-    let mut kept = 0usize;
-    let mut sticky = false;
+    let mut significand = BigUint::zero();
     for byte in integer.bytes().chain(fraction.bytes()).skip(first_nonzero) {
-        let digit = u128::from(byte - b'0');
-        if kept < DECIMAL_SIGNIFICAND_DIGITS {
-            significand = significand * 10 + digit;
-            kept += 1;
-        } else if digit != 0 {
-            sticky = true;
-        }
+        significand.mul_small_add(10, u32::from(byte - b'0'));
     }
-    let dropped = total_digits - first_nonzero - kept;
-    let exp10 = exponent
-        .saturating_sub(fraction.len() as i64)
-        .saturating_add(dropped as i64);
-    Some((significand, exp10, sticky))
+    let exp10 = exponent.saturating_sub(fraction.len() as i64);
+    Some((significand, exp10))
 }
 
 fn decimal_layout(kind: FloatKind) -> Option<(u32, i32, i32)> {
@@ -1363,16 +1371,15 @@ fn decimal_layout(kind: FloatKind) -> Option<(u32, i32, i32)> {
 
 fn parse_decimal_bits(
     negative: bool,
-    significand: u128,
+    significand: BigUint,
     exp10: i64,
-    sticky: bool,
     kind: FloatKind,
 ) -> Option<u128> {
-    if significand == 0 {
+    if significand.is_zero() {
         return Some(encode_binary(negative, 0, 0, false, kind));
     }
     let (precision, bias, min_exp) = decimal_layout(kind)?;
-    let approx = (significand as f64).log2() + exp10 as f64 * std::f64::consts::LOG2_10;
+    let approx = significand.log2() + exp10 as f64 * std::f64::consts::LOG2_10;
     if approx > f64::from(bias) + 4.0 {
         return None;
     }
@@ -1381,7 +1388,7 @@ fn parse_decimal_bits(
         return None;
     }
     let (quotient, mut exponent, residual) = if exp10 >= 0 {
-        let mut integer = BigUint::from_u128(significand);
+        let mut integer = significand;
         for _ in 0..usize::try_from(exp10).ok()? {
             integer.mul_small(5);
         }
@@ -1392,24 +1399,21 @@ fn parse_decimal_bits(
             let quotient = integer.shr_u128(shift);
             let guard = integer.bit(shift - 1);
             let lower = integer.any_bits_below(shift - 1);
-            let rounded = round_shifted(quotient, guard, lower, sticky);
+            let rounded = round_shifted(quotient, guard, lower);
             let rounded_up = rounded != quotient;
-            (
-                rounded,
-                exponent,
-                if rounded_up { false } else { lower || sticky },
-            )
+            (rounded, exponent, if rounded_up { false } else { lower })
         } else {
             (
                 integer.to_u128() << (precision as usize - bits),
                 exponent,
-                sticky,
+                false,
             )
         }
     } else {
         let exponent10 = usize::try_from(exp10.unsigned_abs()).ok()?;
+        let exponent10_i64 = i64::try_from(exponent10).ok()?;
         let denominator = pow5(exponent10);
-        let numerator = BigUint::from_u128(significand);
+        let numerator = significand;
         let mut fraction_exponent = numerator.bit_len() as i64 - denominator.bit_len() as i64;
         let ordered = if fraction_exponent >= 0 {
             numerator.cmp(&denominator.shl(fraction_exponent as usize))
@@ -1421,23 +1425,34 @@ fn parse_decimal_bits(
         if ordered == Ordering::Less {
             fraction_exponent -= 1;
         }
-        let exponent = fraction_exponent - exponent10 as i64;
-        let scale = i64::from(precision) - 1 - fraction_exponent;
+        let exponent = fraction_exponent - exponent10_i64;
+        // Subnormals have a fixed quantum, so round once at that scale instead
+        // of rounding to normal precision and letting encode_binary round again.
+        let subnormal = exponent < i64::from(min_exp);
+        let scale = if subnormal {
+            -i64::from(min_exp) + i64::from(precision) - 1 - exponent10_i64
+        } else {
+            i64::from(precision) - 1 - fraction_exponent
+        };
         let (scaled_numerator, scaled_denominator) = if scale >= 0 {
             (numerator.shl(scale as usize), denominator)
         } else {
             (numerator, denominator.shl(scale.unsigned_abs() as usize))
         };
         let (quotient, remainder) = div_rem(&scaled_numerator, &scaled_denominator);
-        let rounded = round_divided(quotient, &remainder, &scaled_denominator, sticky);
+        let rounded = round_divided(quotient, &remainder, &scaled_denominator);
         let rounded_up = rounded != quotient;
         (
             rounded,
-            exponent,
+            if subnormal {
+                i64::from(min_exp)
+            } else {
+                exponent
+            },
             if rounded_up {
                 false
             } else {
-                !remainder.is_zero() || sticky
+                !remainder.is_zero()
             },
         )
     };
@@ -1534,8 +1549,8 @@ pub(crate) fn parse_float_bits(text: &str, kind: FloatKind) -> Option<u128> {
             _ => encode_f64(f64::from_bits(bits as u64), kind),
         });
     }
-    let (significand, exp10, sticky) = parse_decimal_parts(unsigned)?;
-    parse_decimal_bits(negative, significand, exp10, sticky, kind)
+    let (significand, exp10) = parse_decimal_parts(unsigned)?;
+    parse_decimal_bits(negative, significand, exp10, kind)
 }
 
 fn round_shift(value: u64, shift: u32) -> u64 {
@@ -5685,10 +5700,16 @@ impl<'a> Parser<'a> {
                     return self.parse_const_binary(ty, op, span);
                 }
                 let kind = match &*text {
-                    "true" if matches!(self.module.types.get(ty), Type::Int(1)) => {
+                    "true"
+                        if self.module.types.is_valid(ty)
+                            && matches!(self.module.types.get(ty), Type::Int(1)) =>
+                    {
                         ConstKind::Int(1)
                     }
-                    "false" if matches!(self.module.types.get(ty), Type::Int(1)) => {
+                    "false"
+                        if self.module.types.is_valid(ty)
+                            && matches!(self.module.types.get(ty), Type::Int(1)) =>
+                    {
                         ConstKind::Int(0)
                     }
                     "null" => ConstKind::Null,
@@ -9133,6 +9154,19 @@ indirect:
 "#;
         let error = parse_module(source).expect_err("callbr address space modifier");
         assert!(error.message.contains("callbr"), "{error:?}");
+    }
+
+    #[test]
+    fn rejects_untyped_boolean_alias_target_without_panicking() {
+        for source in [
+            "@a = alias i1, true",
+            "@a = alias i1, false",
+            "@a = ifunc i1, true",
+            "@a = ifunc i1, false",
+        ] {
+            let error = parse_module(source).expect_err("untyped boolean target");
+            assert!(error.message.contains("unsupported constant"), "{error:?}");
+        }
     }
 
     #[test]
