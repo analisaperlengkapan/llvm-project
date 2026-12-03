@@ -4190,3 +4190,104 @@ fn common_block_module_objc_and_generic_debug_nodes_roundtrip() {
         "{printed}"
     );
 }
+
+fn rejects_or_fails_verification(source: &str) -> bool {
+    match parse_module(source) {
+        Err(_) => true,
+        Ok(module) => verify_module(&module).is_err(),
+    }
+}
+
+#[test]
+fn rejects_invalid_debug_metadata_fields() {
+    let cases = [
+        r#"!0 = !DIFile(filename: "file")"#,
+        r#"!0 = !DIFile(directory: "dir")"#,
+        r#"!0 = !DIDerivedType(tag: DW_TAG_pointer_type)"#,
+        r#"!0 = !DIDerivedType(baseType: !{})"#,
+        r#"!0 = !DICompositeType(name: "Type")"#,
+        r#"!0 = !DIEnumerator(value: 7)"#,
+        r#"!0 = !DIEnumerator(name: "name")"#,
+        r#"!0 = !DIImportedEntity(tag: DW_TAG_imported_module)"#,
+        r#"!0 = !DILexicalBlock(line: 7)"#,
+        r#"!0 = !DILexicalBlock(scope: null)"#,
+        r#"!0 = !DILexicalBlockFile(scope: !{})"#,
+        r#"!0 = !DILocalVariable()"#,
+        r#"!0 = !DILocalVariable(scope: null)"#,
+        r#"!0 = !DILocalVariable(scope: !{}, arg: 65536)"#,
+        r#"!0 = !DILocalVariable(scope: !{}, arg: -1)"#,
+        r#"!0 = !DILocation(line: 7)"#,
+        r#"!0 = !DILocation(column: 65536, scope: !{})"#,
+        r#"!0 = !DILocation(line: 3, scope: !{}, line: 3)"#,
+        r#"!0 = !DINamespace(name: "Namespace")"#,
+        r#"!0 = !DISubroutineType(flags: DIFlagPublic | DIFlagStaticMember)"#,
+        r#"!0 = !DITemplateTypeParameter(name: "param")"#,
+        r#"!0 = !DITemplateValueParameter(tag: DW_TAG_template_value_parameter, type: !{})"#,
+        r#"!0 = !DISubrange(count: null)"#,
+        r#"!0 = !GenericDINode(header: "header")"#,
+        r#"!0 = !GenericDINode(tag: 65536)"#,
+        r#"!0 = !GenericDINode(tag: "string")"#,
+        r#"!0 = !GenericDINode(tag: DW_TAG_badtag)"#,
+        r#"!0 = !DIGlobalVariable(name: "")"#,
+        r#"!0 = !DISubprogram(flags: DIFlagUnknown, type: !1)
+!1 = !DISubroutineType(types: null)"#,
+        r#"!0 = distinct !DICompileUnit(language: 65536, file: !1)
+!1 = !DIFile(filename: "a", directory: "b")"#,
+        r#"!0 = distinct !DICompileUnit(language: DW_LANG_C99, emissionKind: 99, file: !1)
+!1 = !DIFile(filename: "a", directory: "b")"#,
+        r#"!0 = !DICompileUnit(language: DW_LANG_C99, file: !1)
+!1 = !DIFile(filename: "a", directory: "b")"#,
+        r#"!0 = !DISubprogram(isDefinition: true, type: !1)
+!1 = !DISubroutineType(types: null)"#,
+    ];
+    for source in cases {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+}
+
+#[test]
+fn rejects_local_linkage_with_nondefault_visibility() {
+    let cases = [
+        "define internal hidden void @f() {\nentry:\n  ret void\n}",
+        "define private protected void @f() {\nentry:\n  ret void\n}",
+        "@var = internal hidden global i32 0",
+        "@var = private protected global i32 0",
+        "@global = global i32 0\n@alias = internal hidden alias i32, ptr @global",
+        "@global = global i32 0\n@alias = private protected alias i32, ptr @global",
+    ];
+    for source in cases {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+}
+
+#[test]
+fn allows_valid_null_debug_operands_and_variant_part() {
+    let source = r#"
+!named = !{!0, !1, !2}
+!0 = !DISubroutineType(types: null)
+!1 = !DIDerivedType(tag: DW_TAG_pointer_type, baseType: null)
+!2 = !DICompositeType(tag: DW_TAG_variant_part, scope: !3, size: 64, discriminator: !4)
+!3 = !DICompositeType(tag: DW_TAG_structure_type, name: "S")
+!4 = !DIDerivedType(tag: DW_TAG_member, name: "d", baseType: !5, flags: DIFlagArtificial)
+!5 = !DIBasicType(name: "unsigned", size: 64, encoding: DW_ATE_unsigned)
+"#;
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains("!DISubroutineType(types: null)"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("!DIDerivedType(tag: DW_TAG_pointer_type, baseType: null)"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("!DICompositeType(tag: DW_TAG_variant_part"),
+        "{printed}"
+    );
+}

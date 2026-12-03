@@ -697,6 +697,12 @@ dedicated C++/Rust differential corpora under `tests/corpus/`. Each corpus
 round-trips through text and bitcode, and the C++ tools read the Rust bitcode
 and the Rust tools read the C++ bitcode with equivalent output.
 
+The verifier rejects missing required debug fields, invalid tags and flags,
+duplicate debug fields, out-of-range line, column, argument, tag, language, and
+emission-kind values, non-distinct compile units and definitions, and local
+linkage with hidden or protected visibility. Null `DISubroutineType` `types`
+and `DIDerivedType` `baseType` operands stay valid, matching LLVM.
+
 The `--allockind` corpus puts `allockind("alloc,zeroed,aligned")` on 2000
 declarations and `allockind("realloc,aligned")` plus `allocsize(0)` on every
 call. At 402,671 bytes:

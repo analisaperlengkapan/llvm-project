@@ -1,15 +1,16 @@
 //! Structural verifier for the first Track B IR slice.
 
-use llvm_rust_support::Error;
+use llvm_rust_support::{Error, Symbol};
 
 use crate::attrs::{is_absent_vscale_range, parse_u32_pair};
 use crate::constant::{ConstExpr, ConstKind};
+use crate::debug::{DebugKind, DebugNode};
 use crate::function::{Function, LocalId};
 use crate::inst::{
     AtomicOrdering, AtomicRmwOp, Attribute, CallData, CmpXchgData, InsertValueData, InstKind,
     Instruction, LandingPadClause, MetadataAttachment,
 };
-use crate::linkage::Linkage;
+use crate::linkage::{Linkage, Visibility};
 use crate::module::{Global, GlobalKind, Metadata, MetadataOperand, Module};
 use crate::ty::{Type, TypeId};
 use crate::value::{Operand, OperandKind};
@@ -64,6 +65,18 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
             )));
             continue;
         }
+        verify_symbol_visibility(
+            module,
+            if global.kind.is_alias() {
+                "alias"
+            } else {
+                "global"
+            },
+            global.name,
+            global.linkage,
+            global.visibility,
+            &mut errors,
+        );
         if let Some(comdat) = global.comdat
             && module.comdat_named(comdat).is_none()
         {
@@ -188,6 +201,14 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
             )));
             continue;
         };
+        verify_symbol_visibility(
+            module,
+            "function",
+            function.name,
+            function.linkage,
+            function.visibility,
+            &mut errors,
+        );
         if params.len() != function.param_count() {
             errors.push(Error::verify(format!(
                 "function @{} parameter count does not match its type",
@@ -298,6 +319,7 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
                 }
             }
             Metadata::Debug(node) => {
+                verify_debug_node(module, node, errors);
                 let mut refs = Vec::new();
                 node.push_metadata_refs(&mut refs);
                 for referenced in refs {
@@ -363,6 +385,158 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
     }
     for (_, global) in module.globals.iter() {
         verify_attachments(module, global.metadata(), errors);
+    }
+}
+
+fn verify_symbol_visibility(
+    module: &Module,
+    kind: &str,
+    name: Symbol,
+    linkage: Linkage,
+    visibility: Visibility,
+    errors: &mut Vec<VerifyError>,
+) {
+    if matches!(linkage, Linkage::Private | Linkage::Internal) && visibility != Visibility::Default
+    {
+        errors.push(Error::verify(format!(
+            "{kind} @{} with local linkage must have default visibility",
+            module.name(name)
+        )));
+    }
+}
+
+fn verify_debug_node(module: &Module, node: &DebugNode, errors: &mut Vec<VerifyError>) {
+    let what = node.tag();
+    match &node.kind {
+        DebugKind::File {
+            filename,
+            directory,
+            ..
+        } => {
+            if filename.is_none() {
+                errors.push(Error::verify(format!(
+                    "{what} is missing required field 'filename'"
+                )));
+            }
+            if directory.is_none() {
+                errors.push(Error::verify(format!(
+                    "{what} is missing required field 'directory'"
+                )));
+            }
+        }
+        DebugKind::CompileUnit {
+            language,
+            file,
+            emission_kind,
+            ..
+        } => {
+            if !node.distinct {
+                errors.push(Error::verify(
+                    "missing 'distinct', required for !DICompileUnit",
+                ));
+            }
+            if file.is_none() {
+                errors.push(Error::verify("'file' cannot be null on !DICompileUnit"));
+            }
+            if language & (1u64 << 63) == 0 && *language > 0xffff {
+                errors.push(Error::verify(
+                    "value for 'language' too large, limit is 65535",
+                ));
+            }
+            if *emission_kind > 3 {
+                errors.push(Error::verify("value for 'emissionKind' too large"));
+            }
+        }
+        DebugKind::Subprogram { ty, sp_flags, .. } => {
+            if ty.is_none() {
+                errors.push(Error::verify("'type' cannot be null on !DISubprogram"));
+            }
+            if *sp_flags & (1 << 3) != 0 && !node.distinct {
+                errors.push(Error::verify(
+                    "missing 'distinct', required for !DISubprogram that is a Definition",
+                ));
+            }
+        }
+        DebugKind::DerivedType { tag, .. } => {
+            if *tag == 0 || *tag > 0xffff {
+                errors.push(Error::verify("invalid or missing 'tag' on !DIDerivedType"));
+            }
+        }
+        DebugKind::CompositeType { tag, .. } => {
+            if *tag == 0 || *tag > 0xffff {
+                errors.push(Error::verify(
+                    "invalid or missing 'tag' on !DICompositeType",
+                ));
+            }
+        }
+        DebugKind::Enumerator { name, .. } => {
+            if name.is_none() {
+                errors.push(Error::verify(
+                    "missing required field 'name' on !DIEnumerator",
+                ));
+            }
+        }
+        DebugKind::ImportedEntity { tag, scope, .. } => {
+            if *tag == 0 || *tag > 0xffff {
+                errors.push(Error::verify(
+                    "invalid or missing 'tag' on !DIImportedEntity",
+                ));
+            }
+            if scope.is_none() {
+                errors.push(Error::verify(
+                    "missing required field 'scope' on !DIImportedEntity",
+                ));
+            }
+        }
+        DebugKind::LexicalBlock { scope, .. } => {
+            if scope.is_none() {
+                errors.push(Error::verify(
+                    "missing required field 'scope' on !DILexicalBlock",
+                ));
+            }
+        }
+        DebugKind::LexicalBlockFile { scope, .. } => {
+            if scope.is_none() {
+                errors.push(Error::verify(
+                    "missing required field 'scope' on !DILexicalBlockFile",
+                ));
+            }
+        }
+        DebugKind::LocalVariable { scope, arg, .. } => {
+            if scope.is_none() {
+                errors.push(Error::verify(
+                    "missing required field 'scope' on !DILocalVariable",
+                ));
+            }
+            if *arg > 0xffff {
+                errors.push(Error::verify("value for 'arg' too large, limit is 65535"));
+            }
+        }
+        DebugKind::Location { scope, .. } => {
+            if scope.is_none() {
+                errors.push(Error::verify(
+                    "missing required field 'scope' on !DILocation",
+                ));
+            }
+        }
+        DebugKind::Namespace { scope, .. } => {
+            if scope.is_none() {
+                errors.push(Error::verify(
+                    "missing required field 'scope' on !DINamespace",
+                ));
+            }
+        }
+        DebugKind::GlobalVariable { name, .. } => {
+            if let Some(name) = name
+                && matches!(module.metadata(*name), Metadata::String(bytes) if bytes.is_empty())
+            {
+                errors.push(Error::verify("'name' cannot be empty on !DIGlobalVariable"));
+            }
+        }
+        DebugKind::Generic { tag, .. } if *tag == 0 || *tag > 0xffff => {
+            errors.push(Error::verify("invalid or missing 'tag' on !GenericDINode"));
+        }
+        _ => {}
     }
 }
 

@@ -2832,6 +2832,11 @@ impl<'a> Parser<'a> {
                 ));
             };
             self.expect_punct(':')?;
+            if fields.iter().any(|(field, _)| field == name.as_ref()) {
+                return Err(
+                    self.error(format!("field '{name}' cannot be specified more than once"))
+                );
+            }
             let value = self.parse_debug_field_value()?;
             fields.push((name.into_owned(), value));
             self.skip_eol();
@@ -2842,6 +2847,7 @@ impl<'a> Parser<'a> {
             break;
         }
         self.expect_punct(')')?;
+        self.validate_debug_fields(tag, &fields)?;
         let kind = self.build_debug_kind(tag, &fields)?;
         Ok((
             Metadata::Debug(Box::new(DebugNode { distinct, kind })),
@@ -3011,6 +3017,163 @@ impl<'a> Parser<'a> {
         }
         self.expect_punct(')')?;
         Ok(elements)
+    }
+
+    fn debug_required(&self, fields: &[(String, DebugFieldValue)], name: &str) -> Result<()> {
+        if debug_field(fields, name).is_none() {
+            return Err(self.error(format!("missing required field '{name}'")));
+        }
+        Ok(())
+    }
+
+    fn debug_required_nonnull(
+        &self,
+        fields: &[(String, DebugFieldValue)],
+        name: &str,
+    ) -> Result<()> {
+        match debug_field(fields, name) {
+            None => Err(self.error(format!("missing required field '{name}'"))),
+            Some(DebugFieldValue::Null) => Err(self.error(format!("'{name}' cannot be null"))),
+            Some(_) => Ok(()),
+        }
+    }
+
+    fn debug_unsigned(
+        &self,
+        fields: &[(String, DebugFieldValue)],
+        name: &str,
+        limit: u64,
+    ) -> Result<()> {
+        match debug_field(fields, name) {
+            None => Ok(()),
+            Some(DebugFieldValue::Int(value)) if *value <= limit => Ok(()),
+            Some(DebugFieldValue::Signed(value)) if *value >= 0 && (*value as u64) <= limit => {
+                Ok(())
+            }
+            Some(DebugFieldValue::Signed(value)) if *value < 0 => {
+                Err(self.error(format!("expected unsigned integer for '{name}'")))
+            }
+            Some(DebugFieldValue::Int(_) | DebugFieldValue::Signed(_)) => {
+                Err(self.error(format!("value for '{name}' too large, limit is {limit}")))
+            }
+            Some(DebugFieldValue::Names(_)) => Ok(()),
+            Some(_) => Err(self.error(format!("expected unsigned integer for '{name}'"))),
+        }
+    }
+
+    fn debug_tag(&self, fields: &[(String, DebugFieldValue)], name: &str) -> Result<()> {
+        self.debug_required_nonnull(fields, name)?;
+        match debug_field(fields, name) {
+            Some(DebugFieldValue::Names(names)) => {
+                for name in names {
+                    match name {
+                        DebugName::Ident(name) if debug::parse_tag(name).is_none() => {
+                            return Err(self.error(format!("invalid DWARF tag '{name}'")));
+                        }
+                        DebugName::Number(value) if *value > 0xffff => {
+                            return Err(self.error("value for 'tag' too large, limit is 65535"));
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(())
+            }
+            Some(DebugFieldValue::Int(value)) if *value <= 0xffff => Ok(()),
+            Some(DebugFieldValue::Signed(value)) if *value >= 0 && *value <= 0xffff => Ok(()),
+            Some(DebugFieldValue::Int(_) | DebugFieldValue::Signed(_)) => {
+                Err(self.error("value for 'tag' too large, limit is 65535"))
+            }
+            Some(_) => Err(self.error("expected DWARF tag")),
+            None => unreachable!("required field checked above"),
+        }
+    }
+
+    fn debug_flags_valid(
+        &self,
+        fields: &[(String, DebugFieldValue)],
+        name: &str,
+        parse: fn(&str) -> Option<u64>,
+    ) -> Result<()> {
+        let Some(DebugFieldValue::Names(names)) = debug_field(fields, name) else {
+            return Ok(());
+        };
+        for name in names {
+            if let DebugName::Ident(name) = name
+                && parse(name).is_none()
+            {
+                return Err(self.error(format!("invalid debug info flag '{name}'")));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_debug_fields(
+        &mut self,
+        tag: &str,
+        fields: &[(String, DebugFieldValue)],
+    ) -> Result<()> {
+        match tag {
+            "DIFile" => {
+                self.debug_required_nonnull(fields, "filename")?;
+                self.debug_required_nonnull(fields, "directory")?;
+            }
+            "DICompileUnit" => {
+                self.debug_required_nonnull(fields, "file")?;
+                self.debug_unsigned(fields, "language", 0xffff)?;
+                self.debug_unsigned(fields, "emissionKind", 3)?;
+            }
+            "DISubprogram" => {
+                self.debug_required_nonnull(fields, "type")?;
+            }
+            "DIDerivedType" => {
+                self.debug_tag(fields, "tag")?;
+                self.debug_required(fields, "baseType")?;
+            }
+            "DICompositeType" => self.debug_tag(fields, "tag")?,
+            "DIEnumerator" => {
+                self.debug_required_nonnull(fields, "name")?;
+                self.debug_required_nonnull(fields, "value")?;
+            }
+            "DIImportedEntity" => {
+                self.debug_tag(fields, "tag")?;
+                self.debug_required_nonnull(fields, "scope")?;
+            }
+            "DILexicalBlock" => self.debug_required_nonnull(fields, "scope")?,
+            "DILexicalBlockFile" => {
+                self.debug_required_nonnull(fields, "scope")?;
+                self.debug_required_nonnull(fields, "discriminator")?;
+                self.debug_unsigned(fields, "discriminator", u64::from(u32::MAX))?;
+            }
+            "DILocalVariable" => {
+                self.debug_required_nonnull(fields, "scope")?;
+                self.debug_unsigned(fields, "arg", 0xffff)?;
+            }
+            "DILocation" => {
+                self.debug_required_nonnull(fields, "scope")?;
+                self.debug_unsigned(fields, "line", u64::from(u32::MAX))?;
+                self.debug_unsigned(fields, "column", 0xffff)?;
+            }
+            "DINamespace" => self.debug_required_nonnull(fields, "scope")?,
+            "DISubroutineType" => self.debug_required(fields, "types")?,
+            "DITemplateTypeParameter" => self.debug_required(fields, "type")?,
+            "DITemplateValueParameter" => self.debug_required(fields, "value")?,
+            "DISubrange" => {
+                if matches!(debug_field(fields, "count"), Some(DebugFieldValue::Null)) {
+                    return Err(self.error("'count' cannot be null"));
+                }
+            }
+            "GenericDINode" => self.debug_tag(fields, "tag")?,
+            _ => {}
+        }
+        if let Some(DebugFieldValue::Str(bytes)) = debug_field(fields, "name")
+            && tag == "DIGlobalVariable"
+            && bytes.is_empty()
+        {
+            return Err(self.error("'name' cannot be empty"));
+        }
+        self.debug_flags_valid(fields, "flags", debug::parse_di_flag)?;
+        self.debug_flags_valid(fields, "spFlags", debug::parse_subprogram_flag)?;
+        Ok(())
     }
 
     fn build_debug_kind(
