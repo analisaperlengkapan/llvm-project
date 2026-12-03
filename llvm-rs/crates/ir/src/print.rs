@@ -1417,7 +1417,7 @@ fn write_debug_node(
                 debug_field(out, &mut first, "containingType");
                 write_debug_ref(module, *containing_type, ids, out);
             }
-            if *virtual_index != 0 {
+            if *virtual_index != 0 || *sp_flags & 3 != 0 {
                 debug_field(out, &mut first, "virtualIndex");
                 write_u64(out, u64::from(*virtual_index));
             }

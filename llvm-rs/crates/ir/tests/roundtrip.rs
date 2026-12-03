@@ -5031,6 +5031,28 @@ define i32 @f(i32 %a) {
 }
 
 #[test]
+fn prints_zero_virtual_index_for_virtual_subprograms() {
+    let source = r#"
+!0 = distinct !DISubprogram(type: !1, virtuality: DW_VIRTUALITY_pure_virtual)
+!1 = !DISubroutineType(types: null)
+!2 = distinct !DISubprogram(type: !1, virtuality: DW_VIRTUALITY_none)
+!named = !{!0, !1, !2}
+"#;
+    let module = parse_module(source).expect("virtual subprograms");
+    let printed = print_module(&module);
+    let pure = printed
+        .lines()
+        .find(|line| line.starts_with("!0 ="))
+        .expect("pure virtual subprogram");
+    assert!(pure.contains("virtualIndex: 0"));
+    let none = printed
+        .lines()
+        .find(|line| line.starts_with("!2 ="))
+        .expect("non-virtual subprogram");
+    assert!(!none.contains("virtualIndex"));
+}
+
+#[test]
 fn upgrades_legacy_lifetime_intrinsics() {
     let source = r#"
 declare void @llvm.lifetime.start.p0(i64, ptr)
