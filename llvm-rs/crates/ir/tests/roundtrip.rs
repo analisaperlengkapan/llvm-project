@@ -5285,3 +5285,61 @@ define i32 @test(i8 %x, i8 %y) {
     let i32 = position("declare i32 @llvm.umax.i32");
     assert!(assume < i16 && i16 < i8 && i8 < i32, "{printed}");
 }
+
+#[test]
+fn identical_debug_nodes_share_identity() {
+    let source = r#"
+!named = !{!0, !1}
+!0 = !DIBasicType()
+!1 = !DIBasicType()
+"#;
+    let printed = print_module(&parse_module(source).expect("parse duplicate debug nodes"));
+    assert!(printed.contains("!named = !{!0, !0}"), "{printed}");
+    assert_eq!(printed.matches("!DIBasicType()").count(), 1, "{printed}");
+}
+
+#[test]
+fn forward_references_take_their_definition_order() {
+    let source = r#"
+define void @first() {
+  call void @later()
+  ret void
+}
+define void @later() {
+  ret void
+}
+declare void @tail()
+"#;
+    let printed = print_module(&parse_module(source).expect("parse forward reference"));
+    let position = |needle: &str| {
+        printed
+            .find(needle)
+            .unwrap_or_else(|| panic!("missing {needle} in\n{printed}"))
+    };
+    assert!(
+        position("define void @first") < position("define void @later")
+            && position("define void @later") < position("declare void @tail"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn upgraded_intrinsic_declarations_follow_functions() {
+    let source = r#"
+declare i32 @llvm.ctlz.i32(i32)
+define i32 @f(i32 %x) {
+  %r = call i32 @llvm.ctlz.i32(i32 %x, i1 false)
+  ret i32 %r
+}
+"#;
+    let printed = print_module(&parse_module(source).expect("parse legacy ctlz"));
+    assert!(
+        printed.contains("declare i32 @llvm.ctlz.i32(i32, i1 immarg)"),
+        "{printed}"
+    );
+    let function = printed.find("define i32 @f").expect("function");
+    let declaration = printed
+        .find("declare i32 @llvm.ctlz.i32")
+        .expect("declaration");
+    assert!(function < declaration, "{printed}");
+}

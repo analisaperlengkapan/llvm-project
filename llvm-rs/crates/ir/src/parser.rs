@@ -123,9 +123,20 @@ pub fn parse_module_with_release<'a>(
             })
         })
         .collect();
+    let legacy_declarations = collect_legacy_intrinsic_declarations(&parser.module);
+    let original_order: FastHashMap<FuncId, u32> = parser
+        .module
+        .functions
+        .iter()
+        .map(|(id, _)| (id, parser.module.function_order_of(id)))
+        .collect();
     upgrade_ctlz_signatures(&mut parser.module);
     upgrade_lifetime_intrinsics(&mut parser.module);
     upgrade_intrinsic_declarations(&mut parser.module);
+    let legacy_targets: Vec<(FuncId, Symbol)> = legacy_declarations
+        .iter()
+        .map(|id| (*id, parser.module.functions[*id].name))
+        .collect();
     remangle_intrinsic_declarations(&mut parser.module);
     upgrade_intrinsic_declarations(&mut parser.module);
     let implicit_functions = std::mem::take(&mut parser.implicit_functions);
@@ -147,6 +158,9 @@ pub fn parse_module_with_release<'a>(
         let mut requested: Vec<Symbol> = groups.keys().copied().collect();
         requested.sort_by(|a, b| parser.module.name(*a).cmp(parser.module.name(*b)));
         for symbol in requested {
+            if is_legacy_intrinsic_name(parser.module.name(symbol)) {
+                continue;
+            }
             let mut ids = groups.remove(&symbol).expect("group exists");
             ids.sort_by_key(|id| id.index());
             for id in ids.into_iter().rev() {
@@ -154,7 +168,160 @@ pub fn parse_module_with_release<'a>(
             }
         }
     }
+    let mut legacy_ids: Vec<FuncId> = legacy_targets
+        .into_iter()
+        .filter_map(|(id, target)| {
+            parser
+                .module
+                .function_named(target)
+                .or_else(|| (!parser.module.functions[id].is_placeholder).then_some(id))
+        })
+        .collect();
+    legacy_ids.sort_by_key(|id| original_order.get(id).copied().unwrap_or(u32::MAX));
+    legacy_ids.dedup();
+    for id in legacy_ids {
+        parser.module.move_function_to_end(id);
+    }
     Ok(parser.module)
+}
+
+/// Declarations that `UpgradeIntrinsicFunction` rewrites are appended to the
+/// module after parsing. Collect them before the upgrade passes change their
+/// signatures so the writer can preserve that order.
+fn collect_legacy_intrinsic_declarations(module: &Module) -> Vec<FuncId> {
+    let mut ids: Vec<FuncId> = module
+        .functions
+        .iter()
+        .filter(|(_, function)| function.is_declaration)
+        .filter(|(_, function)| {
+            let name = module.name(function.name);
+            let params = function.param_count();
+            if (name.starts_with("llvm.ctlz.") || name.starts_with("llvm.cttz.")) && params == 1 {
+                return true;
+            }
+            if name == "llvm.coro.end" && params == 2 {
+                return true;
+            }
+            if (name.starts_with("llvm.lifetime.start") || name.starts_with("llvm.lifetime.end"))
+                && (params == 2 || name.ends_with(".i64"))
+            {
+                return true;
+            }
+            if name.starts_with("llvm.objectsize.") && matches!(params, 2 | 3) {
+                return true;
+            }
+            if name.starts_with("llvm.masked.") && params == 4 {
+                return true;
+            }
+            if name.starts_with("llvm.ptr.annotation.") && params == 4 {
+                return true;
+            }
+            if (name.starts_with("llvm.invariant.start") || name.starts_with("llvm.invariant.end"))
+                && params >= 2
+            {
+                return true;
+            }
+            if name.starts_with("llvm.experimental.gc.get.pointer.base") {
+                return true;
+            }
+            is_legacy_nvvm_intrinsic(name, params)
+        })
+        .map(|(id, _)| id)
+        .collect();
+    ids.sort_by_key(|id| id.index());
+    ids
+}
+
+fn is_legacy_intrinsic_name(name: &str) -> bool {
+    name.starts_with("llvm.wasm.laneselect")
+}
+
+fn is_legacy_nvvm_intrinsic(name: &str, params: usize) -> bool {
+    let Some(rest) = name.strip_prefix("llvm.nvvm.") else {
+        return false;
+    };
+    if params == 1 && matches!(rest, "brev32" | "brev64" | "clz.i" | "popc.i") {
+        return true;
+    }
+    if params == 2
+        && matches!(
+            rest,
+            "max.s"
+                | "max.i"
+                | "max.ll"
+                | "min.s"
+                | "min.i"
+                | "min.ll"
+                | "max.us"
+                | "max.ui"
+                | "max.ull"
+                | "min.us"
+                | "min.ui"
+                | "min.ull"
+        )
+    {
+        return true;
+    }
+    if let Some(suffix) = rest.strip_prefix("abs.") {
+        return matches!(suffix, "i" | "ll" | "bf16" | "bf16x2");
+    }
+    if let Some(suffix) = rest.strip_prefix("fabs.") {
+        return matches!(suffix, "f" | "ftz.f" | "d");
+    }
+    if let Some(suffix) = rest.strip_prefix("ex2.approx.") {
+        return matches!(suffix, "f" | "ftz.f" | "d" | "f16x2");
+    }
+    if let Some(suffix) = rest.strip_prefix("atomic.load.") {
+        return suffix.starts_with("add.f32.p")
+            || suffix.starts_with("add.f64.p")
+            || suffix.starts_with("inc.32.p")
+            || suffix.starts_with("dec.32.p");
+    }
+    if let Some(suffix) = rest.strip_prefix("atomic.") {
+        return [
+            "add.gen.",
+            "exch.gen.",
+            "max.gen.",
+            "min.gen.",
+            "inc.gen.",
+            "dec.gen.",
+            "and.gen.",
+            "or.gen.",
+            "xor.gen.",
+            "cas.gen.",
+        ]
+        .iter()
+        .any(|prefix| suffix.starts_with(prefix));
+    }
+    if let Some(suffix) = rest.strip_prefix("bitcast.") {
+        return matches!(suffix, "f2i" | "i2f" | "ll2d" | "d2ll");
+    }
+    if let Some(suffix) = rest.strip_prefix("rotate.") {
+        return matches!(suffix, "b32" | "b64" | "right.b64");
+    }
+    if rest.starts_with("ptr.gen.to.") || (rest.starts_with("ptr.") && rest.contains(".to.gen")) {
+        return true;
+    }
+    if let Some(suffix) = rest.strip_prefix("ldg.global.") {
+        return suffix.starts_with("i.") || suffix.starts_with("f.") || suffix.starts_with("p.");
+    }
+    matches!(
+        rest,
+        "barrier0"
+            | "barrier.n"
+            | "barrier.sync.cnt"
+            | "barrier.sync"
+            | "barrier"
+            | "bar.sync"
+            | "barrier0.popc"
+            | "barrier0.and"
+            | "barrier0.or"
+            | "clz.ll"
+            | "popc.ll"
+            | "h2f"
+            | "swap.lo.hi.b64"
+            | "tanh.approx.f32"
+    )
 }
 
 fn resolve_global_attr_groups(parser: &mut Parser<'_>) {
@@ -2970,6 +3137,7 @@ struct Parser<'a> {
     unnamed_symbols: FastHashMap<u32, Symbol>,
     metadata_slots: MetadataSlots,
     metadata_node_cache: FastHashMap<Vec<MetadataOperand>, MetadataId>,
+    debug_node_cache: FastHashMap<DebugNode, MetadataId>,
     metadata_operand_scratch: Vec<MetadataOperand>,
     metadata_line_cache: FastHashMap<&'a str, MetadataId>,
     metadata_redirects: FastHashMap<MetadataId, MetadataId>,
@@ -3024,6 +3192,7 @@ impl<'a> Parser<'a> {
             unnamed_symbols: FastHashMap::default(),
             metadata_slots: MetadataSlots::default(),
             metadata_node_cache: FastHashMap::default(),
+            debug_node_cache: FastHashMap::default(),
             metadata_operand_scratch: Vec::new(),
             metadata_line_cache: FastHashMap::default(),
             metadata_redirects: FastHashMap::default(),
@@ -3578,6 +3747,20 @@ impl<'a> Parser<'a> {
             return Ok(());
         } else if self.at_debug_tag() {
             let (metadata, _) = self.parse_metadata_node_with_resolution(false)?;
+            if let Metadata::Debug(node) = &metadata
+                && !node.distinct
+            {
+                if let Some(&existing) = self.debug_node_cache.get(node.as_ref()) {
+                    self.metadata_redirects.insert(id, existing);
+                    self.metadata_slots.set(number, existing);
+                    *self.module.metadata.get_mut(id) = Metadata::Node {
+                        distinct: false,
+                        operands: Vec::new(),
+                    };
+                    return Ok(());
+                }
+                self.debug_node_cache.insert((**node).clone(), id);
+            }
             metadata
         } else {
             return Err(self.error("expected a metadata node or string"));
@@ -3602,7 +3785,19 @@ impl<'a> Parser<'a> {
                     unreachable!("debug tag token changed");
                 };
                 let (node, _) = self.parse_debug_node(&name, false)?;
+                if let Metadata::Debug(debug_node) = &node
+                    && !debug_node.distinct
+                    && let Some(&existing) = self.debug_node_cache.get(debug_node.as_ref())
+                {
+                    nodes.push(existing);
+                    continue;
+                }
                 let id = self.module.add_metadata(node);
+                if let Metadata::Debug(debug_node) = &self.module.metadata(id)
+                    && !debug_node.distinct
+                {
+                    self.debug_node_cache.insert((**debug_node).clone(), id);
+                }
                 self.mark_metadata_resolved(id);
                 nodes.push(id);
             } else if self.at_punct('!') {

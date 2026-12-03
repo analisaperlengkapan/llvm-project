@@ -2092,6 +2092,14 @@ impl Module {
         self.function_names.entry(name).or_insert(id);
     }
 
+    /// Returns the source-order rank assigned to a function.
+    pub fn function_order_of(&self, id: FuncId) -> u32 {
+        self.function_order
+            .get(id.index())
+            .copied()
+            .unwrap_or(u32::MAX)
+    }
+
     /// Moves a function to the end of the source order.
     pub fn move_function_to_end(&mut self, id: FuncId) {
         if self.function_order.len() <= id.index() {
@@ -2468,7 +2476,14 @@ impl Module {
     /// Replaces a placeholder function with its definition.
     pub fn define_function(&mut self, id: FuncId, function: Function) {
         self.functions[id] = function;
-        self.record_function_order(id);
+        // A forward reference reserves a slot before the definition is parsed.
+        // LLVM places the function at its definition position, so refresh the
+        // order instead of keeping the call-site order.
+        if self.function_order.len() <= id.index() {
+            self.function_order.resize(id.index() + 1, u32::MAX);
+        }
+        self.function_order[id.index()] = self.next_order;
+        self.next_order += 1;
     }
 
     /// Marks a global that used an LLVM unnamed slot instead of a quoted name.
