@@ -68,10 +68,7 @@ fn parse_payload(text: &str) -> Option<u128> {
 pub(crate) fn parse_special(text: &str, kind: FloatKind) -> Option<u128> {
     let (negative, unsigned) = match text.strip_prefix('-') {
         Some(rest) => (true, rest),
-        None => match text.strip_prefix('+') {
-            Some(rest) => (false, rest),
-            None => return None,
-        },
+        None => (false, text.strip_prefix('+')?),
     };
     let (class, payload) = if unsigned == "inf" {
         (SpecialClass::Inf, 0)
@@ -82,13 +79,11 @@ pub(crate) fn parse_special(text: &str, kind: FloatKind) -> Option<u128> {
         .and_then(|rest| rest.strip_suffix(')'))
     {
         (SpecialClass::QuietNan, parse_payload(payload)?)
-    } else if let Some(payload) = unsigned
-        .strip_prefix("snan(")
-        .and_then(|rest| rest.strip_suffix(')'))
-    {
-        (SpecialClass::SignalingNan, parse_payload(payload)?)
     } else {
-        return None;
+        let payload = unsigned
+            .strip_prefix("snan(")
+            .and_then(|rest| rest.strip_suffix(')'))?;
+        (SpecialClass::SignalingNan, parse_payload(payload)?)
     };
     if kind == FloatKind::PpcFp128 {
         // LLVM's ppc_fp128 text parser drops NaN payloads and quiets signaling forms.

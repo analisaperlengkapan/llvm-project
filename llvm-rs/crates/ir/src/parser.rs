@@ -9337,6 +9337,20 @@ entry:
   ret <3 x b8> %v
 }
 "#,
+            r#"
+define b4 @load_b4(ptr %p) {
+entry:
+  %v = load atomic b4, ptr %p monotonic, align 1
+  ret b4 %v
+}
+"#,
+            r#"
+define <3 x b4> @load_v3b4(ptr %p) {
+entry:
+  %v = load atomic <3 x b4>, ptr %p monotonic, align 2
+  ret <3 x b4> %v
+}
+"#,
         ] {
             let module = parse_module(source).expect("parse non-power-of-two atomic");
             verify_module(&module).expect_err("non-power-of-two atomic must fail");

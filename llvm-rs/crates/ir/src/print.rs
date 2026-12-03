@@ -2126,6 +2126,7 @@ fn write_global_attachments(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn print_function(
     module: &Module,
     id: FuncId,
@@ -2508,6 +2509,7 @@ fn block_predecessors(function: &Function) -> Vec<Vec<BlockId>> {
     predecessors
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_instruction(
     module: &Module,
     function: &Function,
