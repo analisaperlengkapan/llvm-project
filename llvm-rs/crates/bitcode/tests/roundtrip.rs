@@ -1490,6 +1490,10 @@ fn wide_float_constants_survive_bitcode() {
     ] {
         assert!(after.contains(expected), "{after}");
     }
+    let mut reassembled = parse_module(&after).expect("reparse wide float text");
+    verify_module(&reassembled).expect("verify reparsed wide floats");
+    let reassembled_bytes = write_bitcode(&mut reassembled).expect("rewrite wide float bitcode");
+    assert_eq!(bytes, reassembled_bytes);
 }
 
 #[test]
@@ -1502,16 +1506,19 @@ fn ppc_special_payloads_survive_bitcode() {
     verify_module(&module).expect("verify ppc specials");
     let before = print_module(&module);
     assert!(
-        before.contains("@signaling = global ppc_fp128 +snan(0x1)"),
+        before.contains("@signaling = global ppc_fp128 f0x00000000000000007FF0000000000001"),
         "{before}"
     );
     assert!(
-        before.contains("@quiet = global ppc_fp128 +nan(0x1)"),
+        before.contains("@quiet = global ppc_fp128 f0x00000000000000007FF8000000000001"),
         "{before}"
     );
     let bytes = write_bitcode(&mut module).expect("write ppc specials");
     let read = read_bitcode(&bytes).expect("read ppc specials");
     assert_eq!(before, print_module(&read));
+    let mut reassembled = parse_module(&before).expect("reparse ppc special text");
+    let reassembled_bytes = write_bitcode(&mut reassembled).expect("rewrite ppc special bitcode");
+    assert_eq!(bytes, reassembled_bytes);
 }
 
 #[test]

@@ -148,6 +148,11 @@ def main():
         help="generate functions whose locals use numbered slots instead of names",
     )
     mode.add_argument(
+        "--locals",
+        action="store_true",
+        help="generate one function with many short named locals",
+    )
+    mode.add_argument(
         "--attr-groups",
         action="store_true",
         help="generate functions with a unique inline string attribute group each",
@@ -207,6 +212,13 @@ def main():
                     out.write("  %18 = add i64 %14, %17\n")
                     out.write("  ret i64 %18\n")
                     out.write("}\n\n")
+        elif args.locals:
+            with open(source, "w", encoding="utf-8") as out:
+                out.write("define i32 @locals() {\nentry:\n")
+                out.write("  %add0 = add i32 0, 0\n")
+                for index in range(1, args.functions):
+                    out.write(f"  %add{index} = add i32 %add{index - 1}, 1\n")
+                out.write(f"  ret i32 %add{args.functions - 1}\n}}\n")
         elif args.attr_groups:
             with open(source, "w", encoding="utf-8") as out:
                 out.write("declare void @use()\n\n")
@@ -236,6 +248,7 @@ def main():
             or args.legacy_attrs
             or args.metadata_call
             or args.local_metadata
+            or args.locals
             or args.debug_records
             or args.debug_arglist
             or args.debug_intrinsics
@@ -734,6 +747,8 @@ def main():
             if args.object_attachments
             else "numeric"
             if args.numeric
+            else "locals"
+            if args.locals
             else "attr-groups"
             if args.attr_groups
             else "attr-refs"
@@ -765,6 +780,8 @@ def main():
             if args.object_attachments
             else "globals"
             if args.constants
+            else "short locals"
+            if args.locals
             else "functions"
         )
         print(

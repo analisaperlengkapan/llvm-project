@@ -58,13 +58,14 @@ The M1 spike is implemented and differential-tested against LLVM 23.1.8.
 - `ir`: textual parser, printer, verifier; module/globals/functions; integer,
   floating-point, pointer, array, vector, struct, function, and opaque types;
   TLS models, sections, function alignment, wide integers, per-kind
-  floating-point hex and `f0x` bit-pattern literals, and IEEE/x86/PPC special
-  literals (`inf`, `qnan`, `snan(payload)`, `nan(payload)`); binary/unary,
-  vector arithmetic and vector
+  floating-point hex and width-checked `f0x` bit-pattern literals, and
+  IEEE/x86/PPC special literals (`inf`, `qnan`, `snan(payload)`,
+  `nan(payload)`); binary/unary, vector arithmetic and vector
   comparisons, `icmp`/`fcmp`, `alloca`, `load`, `store`, `getelementptr`,
   `call`, `phi`, vector `select`, `shufflevector` including scalable operands
   and masks, `splat` constants with C++ canonicalization, LLVM 23 `bN` byte
-  types, `icmp samesign`, `atomicrmw elementwise`, `captures` and
+  types with nonzero-width validation, atomic byte and byte-vector loads and
+  stores, `icmp samesign`, `atomicrmw elementwise`, `captures` and
   `denormal_fpenv` attributes, C-style comments, signed hexadecimal
   floating-point literals, `freeze`, `fence` with
   system and single-thread sync scopes, atomic `load`/`store` with orderings
@@ -92,13 +93,17 @@ The M1 spike is implemented and differential-tested against LLVM 23.1.8.
   `sanitize_address_dyninit`). These properties print in LLVM's canonical
   section, partition, code model, sanitizer, comdat, then align order. Nonzero
   global and pointer address spaces are rejected explicitly instead of being
-  dropped. Half and bfloat literals round
-  directly from binary64 without narrowing through `f32`; tiny half inputs
-  return signed zero instead of shifting by more than 63 bits. Float, half,
+  dropped. C-style block comments may touch a preceding numeric literal.
+  Half and bfloat literals round directly from binary64 without narrowing
+  through `f32`; tiny half inputs return signed zero instead of shifting by
+  more than 63 bits. Hexadecimal floats round once at the destination width,
+  decimal wide literals convert into the target format instead of storing
+  binary64 bits, and signaling payloads clear the quiet bit. Float, half,
   bfloat, and exactly representable wide constants print in LLVM's canonical
-  six-significant-digit decimal form; other bit patterns print as `f0x`
-  hex, and special values use LLVM's `+inf`, `-qnan`, `+snan(0x...)`, and
-  `+nan(0x...)` spellings.
+  six-significant-digit decimal form; other bit patterns print as `f0x` hex.
+  Special values use LLVM's `+inf`, `-qnan`, `+snan(0x...)`, and
+  `+nan(0x...)` spellings only when reparsing the spelling reproduces the
+  original bits; lossy PPC spellings fall back to `f0x`.
 - `bitcode`: LLVM bitstream writer and reader covering the module, type,
   constants, function, value-symbol-table, string-table, metadata, and
   `PARAMATTR`/`PARAMATTR_GROUP` blocks, including `ALIAS` and `IFUNC` records.
@@ -419,10 +424,22 @@ corpus, Rust throughput was about 3.1x the C++ assembler and 3.1x the C++
 disassembler, and peak RSS was about 3.9x and 3.7x lower respectively. The
 `blockaddress`/`indirectbr` arm adds a dispatch block per function, so absolute
 times rose with the larger corpus while Rust kept a clear lead. A fresh 7-run
-re-measure after the LLVM 23 special-float work kept the same corpus:
-assembly was 21.4 ms versus 79.3 ms (3.71x) and disassembly was 16.1 ms
-versus 54.9 ms (3.41x), with 16.3 MiB peak RSS versus 64.0 MiB and 61.1 MiB.
-A same-corpus
+re-measure after the float-reassembly review fixes kept the same corpus:
+assembly was 21.8 ms versus 78.0 ms (3.58x) and disassembly was 15.4 ms
+versus 55.0 ms (3.57x), with 16.4 MiB peak RSS versus 64.7 MiB and 60.8 MiB.
+A 5000-short-local single-function corpus (162,824 bytes) exercises the
+local-name hash path; `tests/bench.py --locals --functions 5000` regenerates
+it. On the same machine with 7 runs after 3 warmups:
+
+| Tool | Median | Min-max | Peak RSS |
+| --- | ---: | ---: | ---: |
+| `llvm-as` (C++) | 21.2 ms | 20.7-22.0 ms | 54.9 MiB |
+| `llvm-as-rust` | 5.2 ms | 5.1-5.3 ms | 16.6 MiB |
+| `llvm-dis` (C++) on C++ bitcode | 19.7 ms | 19.3-20.4 ms | 54.2 MiB |
+| `llvm-dis-rust` on C++ bitcode | 5.2 ms | 5.1-5.3 ms | 16.6 MiB |
+
+Packed short-local keys now mix suffix bits before map bucket selection, so
+repeated prefixes no longer collapse into one probe chain. A same-corpus
 A/B against the pre-blockaddress commit (1,170,987 bytes) measured assembly
 26.86 -> 26.95 ms (+0.3%) and disassembly stayed at about 28.2 ms, so the
 higher absolute numbers above come from corpus growth, not a code regression.

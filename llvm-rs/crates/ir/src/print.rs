@@ -3904,6 +3904,7 @@ fn write_float128(module: &Module, ty: TypeId, bits: u128, out: &mut String) {
     };
     if let Some(value) = exact
         && let Some(text) = decimal_float_text(value, |parsed| parsed.to_bits() == value.to_bits())
+        && crate::parser::parse_float_bits(&text, kind) == Some(bits)
     {
         out.push_str(&text);
         return;
@@ -3911,7 +3912,7 @@ fn write_float128(module: &Module, ty: TypeId, bits: u128, out: &mut String) {
     match kind {
         FloatKind::X86Fp80 => {
             let mut bits = bits & ((1u128 << 80) - 1);
-            if bits >> 64 == 0 && bits & (1u128 << 63) != 0 {
+            if (bits >> 64) & 0x7fff == 0 && bits & (1u128 << 63) != 0 {
                 bits |= 1u128 << 64;
             }
             let _ = write!(out, "f0x{bits:020X}");

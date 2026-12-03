@@ -2069,7 +2069,7 @@ fn atomic_memory_type_ok(module: &Module, ty: TypeId) -> bool {
     let (scalar, _) = scalar_and_scalable(module, ty);
     matches!(
         module.types.get(scalar),
-        Type::Int(_) | Type::Float(_) | Type::Pointer(_)
+        Type::Int(_) | Type::Byte(_) | Type::Float(_) | Type::Pointer(_)
     )
 }
 

@@ -43,7 +43,7 @@ fn special_bits(layout: &Layout, negative: bool, class: SpecialClass, payload: u
         SpecialClass::Inf => 0,
         SpecialClass::QuietNan => layout.quiet | (payload & layout.frac_mask & !layout.quiet),
         SpecialClass::SignalingNan => {
-            let payload = payload & layout.frac_mask;
+            let payload = payload & layout.frac_mask & !layout.quiet;
             if payload == 0 {
                 1u128 << (layout.frac_bits - 2)
             } else {
@@ -140,9 +140,10 @@ pub(crate) fn format_special(bits: u128, kind: FloatKind) -> Option<String> {
         }
         let high = (bits >> 64) as u64;
         let text = format_layout(u128::from(high), &layout(FloatKind::Double)?)?;
-        return Some(text);
+        return (parse_special(&text, kind) == Some(bits)).then_some(text);
     }
-    format_layout(bits, &layout(kind)?)
+    let text = format_layout(bits, &layout(kind)?)?;
+    (parse_special(&text, kind) == Some(bits)).then_some(text)
 }
 
 /// Converts IEEE half bits to a double.
@@ -199,11 +200,11 @@ pub(crate) fn x86_to_f64_exact(bits: u128) -> Option<f64> {
     let exp = ((bits >> 64) & 0x7fff) as i32;
     let integer = (bits >> 63) & 1;
     let frac = bits & ((1u128 << 63) - 1);
+    if exp == 0 {
+        return (integer == 0 && frac == 0).then_some(f64::from_bits(sign));
+    }
     if exp == 0x7fff || integer == 0 {
         return None;
-    }
-    if exp == 0 {
-        return (frac == 0).then_some(f64::from_bits(sign));
     }
     let unbiased = exp - 16383;
     if !(-1022..=1023).contains(&unbiased) || frac & ((1u128 << 11) - 1) != 0 {

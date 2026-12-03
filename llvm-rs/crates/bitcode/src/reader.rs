@@ -608,8 +608,20 @@ impl Reader {
             TYPE_METADATA => Type::Metadata,
             TYPE_X86_MMX => Type::X86Mmx,
             TYPE_OPAQUE => Type::Opaque,
-            TYPE_INTEGER => Type::Int(record.operands.first().copied().unwrap_or(0) as u32),
-            TYPE_BYTE => Type::Byte(record.operands.first().copied().unwrap_or(8) as u32),
+            TYPE_INTEGER => {
+                let bits = record.operands.first().copied().unwrap_or(0) as u32;
+                if !(1..=(1 << 23)).contains(&bits) {
+                    return Err(Error::bitcode(format!("invalid integer type i{bits}")));
+                }
+                Type::Int(bits)
+            }
+            TYPE_BYTE => {
+                let bits = record.operands.first().copied().unwrap_or(8) as u32;
+                if !(1..=(1 << 23)).contains(&bits) {
+                    return Err(Error::bitcode(format!("invalid byte type b{bits}")));
+                }
+                Type::Byte(bits)
+            }
             TYPE_HALF => Type::Float(llvm_rust_ir::FloatKind::Half),
             TYPE_BFLOAT => Type::Float(llvm_rust_ir::FloatKind::BFloat),
             TYPE_FLOAT => Type::Float(llvm_rust_ir::FloatKind::Float),

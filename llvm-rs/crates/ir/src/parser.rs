@@ -268,6 +268,12 @@ fn short_name_key(name: &str) -> Option<u64> {
     for (index, &byte) in bytes.iter().enumerate() {
         key |= u64::from(byte) << (index * 8);
     }
+    // The map's low hash bits must see the suffix, which lives above byte 0.
+    key ^= key >> 30;
+    key = key.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    key ^= key >> 27;
+    key = key.wrapping_mul(0x94d0_49bb_1331_11eb);
+    key ^= key >> 31;
     Some(key)
 }
 
@@ -348,22 +354,17 @@ impl<'a> Lexer<'a> {
                 }
                 b'/' if self.peek_byte_at(1) == Some(b'*') => {
                     self.pos += 2;
-                    while self.pos + 1 < self.bytes.len() {
-                        if self.bytes[self.pos] == b'*' && self.bytes[self.pos + 1] == b'/' {
-                            self.pos += 2;
-                            break;
-                        }
-                        self.pos += 1;
-                    }
-                    if self.pos + 1 >= self.bytes.len()
-                        && !(self.pos >= 2
-                            && self.bytes[self.pos - 2] == b'*'
-                            && self.bytes[self.pos - 1] == b'/')
+                    match self.bytes[self.pos..]
+                        .windows(2)
+                        .position(|window| window == b"*/")
                     {
-                        return Err(Error::parse_at(
-                            "unterminated C-style comment",
-                            Span::new(start, self.bytes.len()),
-                        ));
+                        Some(offset) => self.pos += offset + 2,
+                        None => {
+                            return Err(Error::parse_at(
+                                "unterminated C-style comment",
+                                Span::new(start, self.bytes.len()),
+                            ));
+                        }
                     }
                 }
                 b'%' | b'@' => {
@@ -629,6 +630,9 @@ impl<'a> Lexer<'a> {
         let mut value = 0u64;
         let mut decimal = true;
         while pos < bytes.len() && is_number_char(bytes[pos]) {
+            if bytes[pos] == b'/' && bytes.get(pos + 1) == Some(&b'*') {
+                break;
+            }
             let byte = bytes[pos];
             if decimal {
                 if byte.is_ascii_digit() {
@@ -827,7 +831,7 @@ fn parse_int_literal(text: &str) -> Option<u128> {
     })
 }
 
-fn parse_hex_float(rest: &str) -> Option<f64> {
+fn parse_hex_float_parts(rest: &str) -> Option<(u128, i32, bool)> {
     let (mantissa, exponent) = match rest.split_once(['p', 'P']) {
         Some((mantissa, exponent)) => (mantissa, exponent.parse::<i32>().ok()?),
         None => (rest, 0),
@@ -839,16 +843,218 @@ fn parse_hex_float(rest: &str) -> Option<f64> {
     if integer.is_empty() && fraction.is_empty() {
         return None;
     }
-    let mut value = 0.0f64;
-    for byte in integer.bytes() {
-        value = value * 16.0 + f64::from(hex_digit(byte)?);
+    let mut digits = Vec::with_capacity(integer.len() + fraction.len());
+    digits.extend_from_slice(integer.as_bytes());
+    digits.extend_from_slice(fraction.as_bytes());
+    let mut sig = 0u128;
+    let mut remaining = 0usize;
+    let mut sticky = false;
+    for (index, &byte) in digits.iter().enumerate() {
+        let digit = u128::from(hex_digit(byte)?);
+        match sig
+            .checked_mul(16)
+            .and_then(|value| value.checked_add(digit))
+        {
+            Some(value) => sig = value,
+            None => {
+                remaining = digits.len() - index;
+                sticky = digits[index..]
+                    .iter()
+                    .any(|&byte| hex_digit(byte).is_some_and(|digit| digit != 0));
+                break;
+            }
+        }
     }
-    let mut scale = 1.0 / 16.0;
-    for byte in fraction.bytes() {
-        value += f64::from(hex_digit(byte)?) * scale;
-        scale /= 16.0;
+    let frac_len = i32::try_from(fraction.len()).ok()?;
+    let remaining = i32::try_from(remaining).ok()?;
+    let exp2 = exponent
+        .saturating_sub(frac_len.saturating_mul(4))
+        .saturating_add(remaining.saturating_mul(4));
+    Some((sig, exp2, sticky))
+}
+
+struct BinaryLayout {
+    exp_bits: u32,
+    frac_bits: u32,
+    integer: bool,
+    bias: i32,
+}
+
+fn binary_layout(kind: FloatKind) -> Option<BinaryLayout> {
+    Some(match kind {
+        FloatKind::Half => BinaryLayout {
+            exp_bits: 5,
+            frac_bits: 10,
+            integer: false,
+            bias: 15,
+        },
+        FloatKind::BFloat => BinaryLayout {
+            exp_bits: 8,
+            frac_bits: 7,
+            integer: false,
+            bias: 127,
+        },
+        FloatKind::Float => BinaryLayout {
+            exp_bits: 8,
+            frac_bits: 23,
+            integer: false,
+            bias: 127,
+        },
+        FloatKind::Double => BinaryLayout {
+            exp_bits: 11,
+            frac_bits: 52,
+            integer: false,
+            bias: 1023,
+        },
+        FloatKind::X86Fp80 => BinaryLayout {
+            exp_bits: 15,
+            frac_bits: 63,
+            integer: true,
+            bias: 16383,
+        },
+        FloatKind::Fp128 => BinaryLayout {
+            exp_bits: 15,
+            frac_bits: 112,
+            integer: false,
+            bias: 16383,
+        },
+        FloatKind::PpcFp128 => return None,
+    })
+}
+
+fn round_shift_sticky(sig: u128, shift: u32, sticky: bool) -> u128 {
+    if shift == 0 {
+        return sig;
     }
-    Some(value * 2f64.powi(exponent))
+    if shift >= 128 {
+        if shift > 128 {
+            return 0;
+        }
+        let halfway = 1u128 << 127;
+        return u128::from(sig > halfway || (sig == halfway && sticky));
+    }
+    let truncated = sig >> shift;
+    let remainder = sig & ((1u128 << shift) - 1);
+    let halfway = 1u128 << (shift - 1);
+    if remainder > halfway || (remainder == halfway && (sticky || truncated & 1 == 1)) {
+        truncated + 1
+    } else {
+        truncated
+    }
+}
+
+fn encode_binary(sign: bool, sig: u128, exp2: i32, sticky: bool, kind: FloatKind) -> u128 {
+    if kind == FloatKind::PpcFp128 {
+        let high = encode_binary(sign, sig, exp2, sticky, FloatKind::Double) as u64;
+        return u128::from(high) << 64;
+    }
+    let layout = match binary_layout(kind) {
+        Some(layout) => layout,
+        None => return 0,
+    };
+    let sign_shift = layout.exp_bits + layout.frac_bits + u32::from(layout.integer);
+    let sign_bit = if sign { 1u128 << sign_shift } else { 0 };
+    let exp_shift = layout.frac_bits + u32::from(layout.integer);
+    let exp_all = (1u128 << layout.exp_bits) - 1;
+    let inf = sign_bit | (exp_all << exp_shift);
+    if sig == 0 {
+        return sign_bit;
+    }
+    let msb = 127 - sig.leading_zeros();
+    let mut exponent = exp2.saturating_add(msb as i32);
+    if exponent > layout.bias {
+        return inf;
+    }
+    let pbits = layout.frac_bits + 1;
+    let min_exp = 1 - layout.bias;
+    if exponent >= min_exp {
+        let shift = msb as i32 + 1 - pbits as i32;
+        let mut rounded = if shift > 0 {
+            round_shift_sticky(sig, shift as u32, sticky)
+        } else {
+            sig << (-shift) as u32
+        };
+        if rounded >> pbits != 0 {
+            rounded >>= 1;
+            exponent += 1;
+            if exponent > layout.bias {
+                return inf;
+            }
+        }
+        let exp_field = (exponent + layout.bias) as u128;
+        if layout.integer {
+            return sign_bit | (exp_field << exp_shift) | rounded;
+        }
+        let frac_mask = (1u128 << layout.frac_bits) - 1;
+        return sign_bit | (exp_field << exp_shift) | (rounded & frac_mask);
+    }
+    let fixed_shift = exp2
+        .saturating_add(pbits as i32)
+        .saturating_sub(1)
+        .saturating_sub(min_exp);
+    let rounded = if fixed_shift > 0 {
+        sig << fixed_shift as u32
+    } else {
+        round_shift_sticky(sig, fixed_shift.unsigned_abs(), sticky)
+    };
+    if layout.integer {
+        if rounded & (1u128 << layout.frac_bits) != 0 {
+            return sign_bit | (1u128 << exp_shift) | rounded;
+        }
+        return sign_bit | rounded;
+    }
+    if rounded & (1u128 << layout.frac_bits) != 0 {
+        return sign_bit | (1u128 << layout.frac_bits);
+    }
+    sign_bit | rounded
+}
+
+fn encode_f64(value: f64, kind: FloatKind) -> u128 {
+    let bits = value.to_bits();
+    let sign = bits >> 63 != 0;
+    let exp = ((bits >> 52) & 0x7ff) as u32;
+    let frac = bits & 0x000f_ffff_ffff_ffff;
+    if exp == 0x7ff {
+        if frac == 0 {
+            // Any exponent beyond the format's maximum selects the infinity path.
+            return encode_binary(sign, 1, 1 << 20, false, kind);
+        }
+        return encode_f64_nan(sign, bits, kind);
+    }
+    if exp == 0 {
+        return encode_binary(sign, u128::from(frac), -1074, false, kind);
+    }
+    encode_binary(
+        sign,
+        u128::from((1u64 << 52) | frac),
+        exp as i32 - 1023 - 52,
+        false,
+        kind,
+    )
+}
+
+fn encode_f64_nan(sign: bool, bits: u64, kind: FloatKind) -> u128 {
+    match kind {
+        FloatKind::Half => u128::from(f64_to_half_bits(bits)),
+        FloatKind::BFloat => u128::from(f64_to_bfloat_bits(bits)),
+        FloatKind::Float => u128::from(f64_to_f32_bits(bits)),
+        FloatKind::Double => u128::from(bits),
+        FloatKind::Fp128 => {
+            let frac = u128::from(bits & 0x000f_ffff_ffff_ffff);
+            let sign = if sign { 1u128 << 127 } else { 0 };
+            sign | (0x7fffu128 << 112) | (frac << 60)
+        }
+        FloatKind::X86Fp80 => {
+            let frac = u128::from(bits & 0x000f_ffff_ffff_ffff);
+            let sign = if sign { 1u128 << 79 } else { 0 };
+            sign | (0x7fffu128 << 64) | (1u128 << 63) | (frac << 11)
+        }
+        FloatKind::PpcFp128 => u128::from(bits) << 64,
+    }
+}
+
+fn valid_bit_width(bits: u32) -> bool {
+    (1..=(1 << 23)).contains(&bits)
 }
 
 fn hex_digit(byte: u8) -> Option<u8> {
@@ -860,19 +1066,25 @@ fn hex_digit(byte: u8) -> Option<u8> {
     }
 }
 
-fn parse_float_bits(text: &str, kind: FloatKind) -> Option<u128> {
+pub(crate) fn parse_float_bits(text: &str, kind: FloatKind) -> Option<u128> {
     if let Some(bits) = crate::float::parse_special(text, kind) {
         return Some(bits);
     }
     if let Some(rest) = text.strip_prefix("f0x") {
+        let digits = match kind {
+            FloatKind::Half | FloatKind::BFloat => 4,
+            FloatKind::Float => 8,
+            FloatKind::Double => 16,
+            FloatKind::X86Fp80 => 20,
+            FloatKind::Fp128 | FloatKind::PpcFp128 => 32,
+        };
+        if rest.len() != digits {
+            return None;
+        }
         let raw = u128::from_str_radix(rest, 16).ok()?;
         return Some(match kind {
-            FloatKind::Half | FloatKind::BFloat => raw & 0xffff,
-            FloatKind::Float => raw & 0xffff_ffff,
-            FloatKind::Double => raw,
-            FloatKind::X86Fp80 => raw & ((1u128 << 80) - 1),
-            FloatKind::Fp128 => raw,
             FloatKind::PpcFp128 => ((raw & u128::from(u64::MAX)) << 64) | (raw >> 64),
+            _ => raw,
         });
     }
     let (negative, unsigned) = match text.strip_prefix('-') {
@@ -885,11 +1097,8 @@ fn parse_float_bits(text: &str, kind: FloatKind) -> Option<u128> {
     if let Some(rest) = unsigned.strip_prefix("0x")
         && (rest.contains('.') || rest.contains('p') || rest.contains('P'))
     {
-        let mut value = parse_hex_float(rest)?;
-        if negative {
-            value = -value;
-        }
-        return Some(u128::from(float_bits_from_f64(value, kind)));
+        let (sig, exp2, sticky) = parse_hex_float_parts(rest)?;
+        return Some(encode_binary(negative, sig, exp2, sticky, kind));
     }
     if let Some(rest) = text.strip_prefix("0x") {
         let (tag, digits) = match rest.as_bytes().first() {
@@ -905,22 +1114,11 @@ fn parse_float_bits(text: &str, kind: FloatKind) -> Option<u128> {
             'K' => bits & ((1u128 << 80) - 1),
             'L' => ((bits & u128::from(u64::MAX)) << 64) | (bits >> 64),
             'M' => bits,
-            _ => u128::from(float_bits_from_f64(f64::from_bits(bits as u64), kind)),
+            _ => encode_f64(f64::from_bits(bits as u64), kind),
         });
     }
     let value = text.parse::<f64>().ok()?;
-    Some(u128::from(float_bits_from_f64(value, kind)))
-}
-
-fn float_bits_from_f64(value: f64, kind: FloatKind) -> u64 {
-    let bits = value.to_bits();
-    match kind {
-        FloatKind::Half => f64_to_half_bits(bits) as u64,
-        FloatKind::BFloat => f64_to_bfloat_bits(bits) as u64,
-        FloatKind::Float => f64_to_f32_bits(bits) as u64,
-        FloatKind::Double => bits,
-        _ => bits,
-    }
+    Some(encode_f64(value, kind))
 }
 
 fn round_shift(value: u64, shift: u32) -> u64 {
@@ -4728,16 +4926,14 @@ impl<'a> Parser<'a> {
                 "i128" => self.module.types.int(128),
                 other => {
                     if let Some(bits) = other.strip_prefix('i') {
-                        if let Ok(bits) = bits.parse::<u32>() {
-                            self.module.types.int(bits)
-                        } else {
-                            return Err(self.error(format!("invalid integer type `{other}`")));
+                        match bits.parse::<u32>() {
+                            Ok(bits) if valid_bit_width(bits) => self.module.types.int(bits),
+                            _ => return Err(self.error(format!("invalid integer type `{other}`"))),
                         }
                     } else if let Some(bits) = other.strip_prefix('b') {
-                        if let Ok(bits) = bits.parse::<u32>() {
-                            self.module.types.byte(bits)
-                        } else {
-                            return Err(self.error(format!("invalid byte type `{other}`")));
+                        match bits.parse::<u32>() {
+                            Ok(bits) if valid_bit_width(bits) => self.module.types.byte(bits),
+                            _ => return Err(self.error(format!("invalid byte type `{other}`"))),
                         }
                     } else {
                         return Err(self.error(format!("expected a type, found `{other}`")));
@@ -9007,6 +9203,121 @@ entry:
             ),
             "{printed}"
         );
+    }
+
+    #[test]
+    fn parses_wide_and_hex_float_literals_in_target_format() {
+        let source = r#"
+@fp128_hex = global fp128 +0x1.0p0
+@half_mid = global half +0x1.002p0
+@half_above = global half +0x1.0020000000000001p0
+"#;
+        let module = parse_module(source).expect("parse target-width floats");
+        let printed = print_module(&module);
+        assert!(
+            printed.contains("@fp128_hex = global fp128 1.000000e+00"),
+            "{printed}"
+        );
+        assert!(
+            printed.contains("@half_mid = global half 1.000000e+00"),
+            "{printed}"
+        );
+        assert!(
+            printed.contains("@half_above = global half 1.000980e+00"),
+            "{printed}"
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_f0x_widths() {
+        for source in [
+            "@g = global half f0x13C00",
+            "@g = global half f0x1",
+            "@g = global float f0x1234567",
+        ] {
+            parse_module(source).expect_err("f0x width must match the float type");
+        }
+        let module = parse_module("@g = global half f0x3C00").expect("valid half f0x");
+        assert!(print_module(&module).contains("@g = global half 1.000000e+00"));
+    }
+
+    #[test]
+    fn signaling_nan_payload_clears_the_quiet_bit() {
+        let module = parse_module("@g = global float +snan(0x400000)").expect("parse snan");
+        let printed = print_module(&module);
+        assert!(
+            printed.contains("@g = global float +snan(0x200000)"),
+            "{printed}"
+        );
+    }
+
+    #[test]
+    fn x87_pseudo_denormals_print_canonically() {
+        let source = r#"
+@positive = global x86_fp80 f0x00008000000000000000
+@negative = global x86_fp80 f0x80008000000000000000
+"#;
+        let module = parse_module(source).expect("parse x87 pseudo-denormals");
+        let printed = print_module(&module);
+        assert!(
+            printed.contains("@positive = global x86_fp80 f0x00018000000000000000"),
+            "{printed}"
+        );
+        assert!(
+            printed.contains("@negative = global x86_fp80 f0x80018000000000000000"),
+            "{printed}"
+        );
+    }
+
+    #[test]
+    fn comments_adjacent_to_numbers_lex_separately() {
+        let source = "@g = global i32 7/* note */\n@h = global i32 8\n";
+        let module = parse_module(source).expect("parse adjacent comment");
+        assert_eq!(module.globals.len(), 2);
+        parse_module("@g = global i32 7 /* ends at eof */").expect("comment ending at eof");
+        let error = parse_module("@g = global i32 7\n/*/\n").expect_err("unterminated comment");
+        assert!(error.message.contains("unterminated"), "{error:?}");
+    }
+
+    #[test]
+    fn rejects_zero_width_integer_and_byte_types() {
+        for source in ["@g = global b0 0", "@g = global i0 0"] {
+            let error = parse_module(source).expect_err("zero width type");
+            assert!(error.message.contains("invalid"), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn atomic_byte_loads_and_stores_verify() {
+        let source = r#"
+define b8 @load_b8(ptr %p) {
+entry:
+  %v = load atomic b8, ptr %p monotonic, align 1
+  ret b8 %v
+}
+define void @store_b8(ptr %p, b8 %v) {
+entry:
+  store atomic b8 %v, ptr %p monotonic, align 1
+  ret void
+}
+define <2 x b8> @load_v2b8(ptr %p) {
+entry:
+  %v = load atomic <2 x b8>, ptr %p monotonic, align 2
+  ret <2 x b8> %v
+}
+"#;
+        let module = parse_module(source).expect("parse atomic bytes");
+        verify_module(&module).expect("verify atomic bytes");
+    }
+
+    #[test]
+    fn short_local_keys_mix_suffix_bits() {
+        let mut buckets = std::collections::HashSet::new();
+        for index in 1..=1000 {
+            let key = short_name_key(&format!("add{index}")).expect("short key");
+            buckets.insert(key & 2047);
+        }
+        assert!(buckets.len() > 700, "only {} buckets", buckets.len());
     }
 
     #[test]
