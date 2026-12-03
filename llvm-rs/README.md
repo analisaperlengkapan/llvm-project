@@ -1601,6 +1601,25 @@ Cumulative against `2b6810b`: parse-only -16.0%, print-only -19.0%, assemble
 -14.8%. Lex-only is flat. On the long-name corpus, bitcode-read -10.2% and
 disassemble -12.5%.
 
+### Use-list order and implicit declaration ordering
+
+`uselistorder` and `uselistorder_bb` now round-trip through the module,
+`USELIST_BLOCK` records, and the reader, and block predecessor comments follow
+the recorded order. Undefined functions referenced by calls are collected and
+resolved like LLParser's `std::map`: groups are sorted by the requested name,
+same-name groups keep the use-list order, and the declarations move after the
+module's explicit definitions. On the 523-file upstream assembler corpus
+(C++ accepts 244), writer mismatches fell to 17 and reader mismatches to 3,
+with 224 exact matches. The 17 remaining writer mismatches are dominated by
+module summaries and old-declaration reordering.
+
+The release tools on the 1000-function mixed corpus (1,308,925 bytes, 11 runs
+after 3 warmups, `taskset -c 0`) measured 70.6 ms C++ / 22.9 ms Rust assembly
+(3.1x) and 50.8 ms / 15.0 ms disassembly (3.4x), with 16.4 MiB peak RSS versus
+64.1 MiB and 61.0 MiB. On the accepted upstream corpus, the Rust assembler took
+0.43 s against 2.95 s for C++ (6.8x, same 244 inputs). A stripped
+`llvm-as-rust` is 3.2 MiB; the C++ tool needs the 148 MiB `libLLVM.so.23.1`.
+
 ### Differential oracle
 
 The C++ oracle is LLVM 23 from apt.llvm.org. Installing the prebuilt package
