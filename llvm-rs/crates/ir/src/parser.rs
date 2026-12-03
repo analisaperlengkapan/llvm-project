@@ -2236,6 +2236,11 @@ enum DebugFieldValue {
     Str(Vec<u8>),
     Int(u64),
     WideInt(u128),
+    BigInt {
+        low: u128,
+        high: u64,
+        negative: bool,
+    },
     Signed(i64),
     WideSigned(i128),
     Names(Vec<DebugName>),
@@ -3156,6 +3161,22 @@ impl<'a> Parser<'a> {
         }
         let explicit_negative = self.eat_punct('-');
         let negative = explicit_negative || self.peek().negative;
+        if let TokenKind::Ident(text) = self.peek_kind()
+            && let Some(digits) = text.strip_prefix('-').or(Some(text))
+            && !digits.is_empty()
+            && digits.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            let digits = digits.to_string();
+            let negative = negative || text.starts_with('-');
+            self.advance();
+            let (low, high) = debug::parse_decimal_wide(&digits)
+                .ok_or_else(|| self.error("debug metadata value is too large"))?;
+            return Ok(DebugFieldValue::BigInt {
+                low,
+                high,
+                negative,
+            });
+        }
         if let TokenKind::Int(value) = self.peek_kind() {
             let raw_value = *value;
             self.advance();
@@ -3559,24 +3580,43 @@ impl<'a> Parser<'a> {
                 }
             }
             "DIEnumerator" => {
-                let (value, signed_literal) = match debug_field(fields, "value") {
-                    Some(DebugFieldValue::Signed(value)) => (*value as i128 as u128, true),
-                    Some(DebugFieldValue::WideSigned(value)) => (*value as u128, true),
-                    Some(DebugFieldValue::Int(value)) => (*value as u128, false),
-                    Some(DebugFieldValue::WideInt(value)) => (*value, false),
-                    _ => (0, false),
+                let (value, value_high, signed_literal) = match debug_field(fields, "value") {
+                    Some(DebugFieldValue::Signed(value)) => (
+                        *value as i128 as u128,
+                        if *value < 0 { u64::MAX } else { 0 },
+                        true,
+                    ),
+                    Some(DebugFieldValue::WideSigned(value)) => {
+                        (*value as u128, if *value < 0 { u64::MAX } else { 0 }, true)
+                    }
+                    Some(DebugFieldValue::Int(value)) => (*value as u128, 0, false),
+                    Some(DebugFieldValue::WideInt(value)) => (*value, 0, false),
+                    Some(DebugFieldValue::BigInt {
+                        low,
+                        high,
+                        negative,
+                    }) => {
+                        if *negative {
+                            let (low, high) = debug::negate_wide(*low, *high);
+                            (low, high, true)
+                        } else {
+                            (*low, *high, false)
+                        }
+                    }
+                    _ => (0, 0, false),
                 };
                 let is_unsigned = debug_bool(fields, "isUnsigned").unwrap_or(false);
                 if is_unsigned && signed_literal {
                     return Err(self.error("unsigned enumerator with negative value"));
                 }
-                if !is_unsigned && !signed_literal && value > i128::MAX as u128 {
-                    return Err(self.error("signed DIEnumerator value does not fit in 128 bits"));
+                if !is_unsigned && !signed_literal && value_high >> 63 != 0 {
+                    return Err(self.error("signed DIEnumerator value does not fit in 192 bits"));
                 }
                 DebugKind::Enumerator {
                     name: self.debug_string(fields, "name"),
                     value,
-                    bit_width: debug::enumerator_bit_width(value, is_unsigned),
+                    value_high,
+                    bit_width: debug::enumerator_bit_width(value, value_high, is_unsigned),
                     is_unsigned,
                 }
             }
@@ -10669,14 +10709,17 @@ entry:
     }
 
     #[test]
-    fn debug_enumerator_rejects_positive_signed_wide_literal() {
+    fn debug_enumerator_accepts_positive_signed_wide_literal() {
         let source = r#"
 !0 = !DIEnumerator(name: "large", value: 170141183460469231731687303715884105728)
 "#;
-        let error = parse_module(source).expect_err("positive signed literal exceeds i128");
+        let module = parse_module(source).expect("parse positive 128-bit signed enumerator");
+        let printed = print_module(&module);
         assert!(
-            error.to_string().contains("does not fit in 128 bits"),
-            "{error}"
+            printed.contains(
+                "!DIEnumerator(name: \"large\", value: 170141183460469231731687303715884105728)"
+            ),
+            "{printed}"
         );
     }
 

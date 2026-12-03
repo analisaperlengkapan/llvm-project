@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use llvm_rust_ir::debug::{DebugKind, DebugNode, DebugRecord, DebugRecordKind};
+use llvm_rust_ir::debug::{self, DebugKind, DebugNode, DebugRecord, DebugRecordKind};
 use llvm_rust_ir::inst::alignment;
 use llvm_rust_ir::ty::INVALID_TYPE;
 use llvm_rust_ir::{
@@ -1452,8 +1452,8 @@ impl Reader {
         } else {
             (64, 2, 1)
         };
-        if bit_width == 0 || bit_width > 128 {
-            return Err(Error::bitcode("DIEnumerator width is not in 1..=128"));
+        if bit_width == 0 || bit_width > 192 {
+            return Err(Error::bitcode("DIEnumerator width is not in 1..=192"));
         }
         let declared_words = if is_big_int {
             usize::try_from(bit_width.div_ceil(64))
@@ -1470,31 +1470,28 @@ impl Reader {
         } else {
             1
         };
-        if word_count > declared_words || word_count > 2 {
+        if word_count > declared_words || word_count > 3 {
             return Err(Error::bitcode("invalid DIEnumerator record"));
         }
-        let mut decoded = 0u128;
+        let mut limbs = [0u64; 3];
         for (index, word) in record.operands[value_index..value_index + word_count]
             .iter()
             .enumerate()
         {
-            decoded |= (decode_signed(*word) as u64 as u128) << (index * 64);
+            limbs[index] = decode_signed(*word) as u64;
         }
-        let value = if bit_width >= 128 {
-            decoded
-        } else {
-            let mask = (1u128 << bit_width) - 1;
-            let mut value = decoded & mask;
-            if !is_unsigned && value & (1u128 << (bit_width - 1)) != 0 {
-                value |= !mask;
-            }
-            value
-        };
+        let (value, value_high) = debug::mask_wide(
+            u128::from(limbs[0]) | (u128::from(limbs[1]) << 64),
+            limbs[2],
+            bit_width,
+            !is_unsigned,
+        );
         let name = self.debug_metadata_opt(record.operands[name_index])?;
         self.push_debug(
             distinct,
             DebugKind::Enumerator {
                 value,
+                value_high,
                 bit_width,
                 is_unsigned,
                 name,

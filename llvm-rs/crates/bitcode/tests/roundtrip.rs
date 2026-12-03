@@ -2254,6 +2254,18 @@ fn wide_di_enumerator_survives_text_and_bitcode_roundtrip() {
         printed.contains("!DIEnumerator(name: \"neg\", value: -9223372036854775809)"),
         "{printed}"
     );
+    assert!(
+        printed.contains(
+            "!DIEnumerator(name: \"unsigned_2_131\", value: 2722258935367507707706996859454145691648, isUnsigned: true)"
+        ),
+        "{printed}"
+    );
+    assert!(
+        printed.contains(
+            "!DIEnumerator(name: \"signed_2_130\", value: -1361129467683753853853498429727072845824)"
+        ),
+        "{printed}"
+    );
     let bytes = write_bitcode(&mut module).expect("write wide enumerator fixture");
     let read = read_bitcode(&bytes).expect("read wide enumerator fixture");
     verify_module(&read).expect("verify wide enumerator bitcode");

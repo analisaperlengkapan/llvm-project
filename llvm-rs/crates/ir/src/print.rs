@@ -1031,6 +1031,7 @@ fn write_debug_node(
         }
         DebugKind::Enumerator {
             value,
+            value_high,
             is_unsigned,
             name,
             ..
@@ -1041,11 +1042,11 @@ fn write_debug_node(
                 None => out.push_str("\"\""),
             }
             debug_field(out, &mut first, "value");
-            if *is_unsigned {
-                let _ = write!(out, "{value}");
-            } else {
-                let _ = write!(out, "{}", *value as i128);
-            }
+            out.push_str(&debug::format_decimal_wide(
+                *value,
+                *value_high,
+                !*is_unsigned,
+            ));
             if *is_unsigned {
                 debug_field(out, &mut first, "isUnsigned");
                 out.push_str("true");

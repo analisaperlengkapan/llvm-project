@@ -209,6 +209,7 @@ pub enum DebugKind {
     },
     Enumerator {
         value: u128,
+        value_high: u64,
         bit_width: u32,
         is_unsigned: bool,
         name: Option<MetadataId>,
@@ -1086,19 +1087,135 @@ pub fn macinfo_name(value: u64) -> Option<&'static str> {
 }
 
 /// Returns the APInt bit width LLVM assigns to a `DIEnumerator` value.
-pub fn enumerator_bit_width(value: u128, is_unsigned: bool) -> u32 {
+pub fn enumerator_bit_width(value: u128, value_high: u64, is_unsigned: bool) -> u32 {
+    let limbs = [value as u64, (value >> 64) as u64, value_high];
     if is_unsigned {
-        return (128u32 - value.leading_zeros()).max(1);
+        return wide_bit_length(limbs).max(1);
     }
-    let signed = value as i128;
-    if signed >= 0 {
-        (128 - value.leading_zeros())
-            .saturating_add(1)
-            .clamp(1, 128)
-    } else {
-        let magnitude = signed.wrapping_neg() as u128 - 1;
-        (128 - magnitude.leading_zeros()).saturating_add(1).max(1)
+    if limbs[2] & (1 << 63) == 0 {
+        return (wide_bit_length(limbs) + 1).clamp(1, 192);
     }
+    let magnitude = wide_negate(limbs);
+    let magnitude = wide_sub_one(magnitude);
+    (wide_bit_length(magnitude) + 1).max(1)
+}
+
+fn wide_bit_length(limbs: [u64; 3]) -> u32 {
+    for (index, limb) in limbs.iter().enumerate().rev() {
+        if *limb != 0 {
+            return index as u32 * 64 + (64 - limb.leading_zeros());
+        }
+    }
+    0
+}
+
+fn wide_negate(mut limbs: [u64; 3]) -> [u64; 3] {
+    let mut carry = 1u64;
+    for limb in &mut limbs {
+        let (value, overflow) = (!*limb).overflowing_add(carry);
+        *limb = value;
+        carry = u64::from(overflow);
+    }
+    limbs
+}
+
+fn wide_sub_one(mut limbs: [u64; 3]) -> [u64; 3] {
+    let mut borrow = 1u64;
+    for limb in &mut limbs {
+        let (value, overflow) = limb.overflowing_sub(borrow);
+        *limb = value;
+        borrow = u64::from(overflow);
+    }
+    limbs
+}
+
+/// Parses a decimal literal into a 192-bit unsigned magnitude.
+pub fn parse_decimal_wide(text: &str) -> Option<(u128, u64)> {
+    let mut limbs = [0u64; 3];
+    for byte in text.bytes() {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        let mut carry = u128::from(byte - b'0');
+        for limb in &mut limbs {
+            let value = u128::from(*limb) * 10 + carry;
+            *limb = value as u64;
+            carry = value >> 64;
+        }
+        if carry != 0 {
+            return None;
+        }
+    }
+    Some((
+        u128::from(limbs[0]) | (u128::from(limbs[1]) << 64),
+        limbs[2],
+    ))
+}
+
+/// Formats a 192-bit value as a signed decimal literal.
+pub fn format_decimal_wide(value: u128, value_high: u64, signed: bool) -> String {
+    let mut limbs = [value as u64, (value >> 64) as u64, value_high];
+    let negative = signed && limbs[2] & (1 << 63) != 0;
+    if negative {
+        limbs = wide_negate(limbs);
+    }
+    let mut digits = Vec::with_capacity(48);
+    if limbs.iter().all(|limb| *limb == 0) {
+        digits.push(b'0');
+    }
+    while limbs.iter().any(|limb| *limb != 0) {
+        let mut remainder = 0u128;
+        for limb in limbs.iter_mut().rev() {
+            let current = (remainder << 64) | u128::from(*limb);
+            *limb = (current / 10) as u64;
+            remainder = current % 10;
+        }
+        digits.push(b'0' + remainder as u8);
+    }
+    if negative {
+        digits.push(b'-');
+    }
+    digits.reverse();
+    String::from_utf8(digits).expect("decimal digits are ASCII")
+}
+
+/// Negates a 192-bit magnitude.
+pub fn negate_wide(value: u128, value_high: u64) -> (u128, u64) {
+    let limbs = wide_negate([value as u64, (value >> 64) as u64, value_high]);
+    (
+        u128::from(limbs[0]) | (u128::from(limbs[1]) << 64),
+        limbs[2],
+    )
+}
+
+/// Sign-extends or masks a 192-bit value to `bits` bits.
+pub fn mask_wide(value: u128, value_high: u64, bits: u32, signed: bool) -> (u128, u64) {
+    if bits >= 192 {
+        return (value, value_high);
+    }
+    let mut limbs = [value as u64, (value >> 64) as u64, value_high];
+    let fill = signed && bits > 0 && {
+        let index = (bits - 1) as usize / 64;
+        limbs[index] & (1 << ((bits - 1) % 64)) != 0
+    };
+    for (index, limb) in limbs.iter_mut().enumerate() {
+        let start = index as u32 * 64;
+        if start >= bits {
+            *limb = if fill { u64::MAX } else { 0 };
+        } else if start + 64 > bits {
+            let keep = bits - start;
+            let mask = if keep == 64 {
+                u64::MAX
+            } else {
+                (1u64 << keep) - 1
+            };
+            *limb = if fill { *limb | !mask } else { *limb & mask };
+        }
+    }
+    (
+        u128::from(limbs[0]) | (u128::from(limbs[1]) << 64),
+        limbs[2],
+    )
 }
 
 /// Formats a `DW_TAG_*` value.

@@ -1935,6 +1935,7 @@ impl<'a> Writer<'a> {
             }
             DebugKind::Enumerator {
                 value,
+                value_high,
                 bit_width,
                 is_unsigned,
                 name,
@@ -1944,11 +1945,11 @@ impl<'a> Writer<'a> {
                 record.push(self.debug_opt_id(*name)?);
                 let word_count = bit_width.div_ceil(64).max(1);
                 for index in 0..word_count {
-                    let shift = index * 64;
-                    let raw = if shift >= 128 {
-                        0
-                    } else {
-                        (*value >> shift) as u64
+                    let raw = match index {
+                        0 => *value as u64,
+                        1 => (*value >> 64) as u64,
+                        2 => *value_high,
+                        _ => 0,
                     };
                     let rotated = if (raw as i64) >= 0 {
                         raw << 1
