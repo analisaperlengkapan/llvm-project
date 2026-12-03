@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use llvm_rust_support::{FastHashMap, FastHashSet};
+use llvm_rust_support::{FastHashMap, FastHashSet, Symbol};
 use std::sync::Arc;
 
 use crate::constant::{ConstExpr, ConstId, ConstKind, Constant, GepExpr, InlineAsmData};
@@ -1950,11 +1950,14 @@ fn struct_body(module: &Module, fields: &[TypeId], packed: bool) -> String {
     out
 }
 
-fn write_declared_name(out: &mut String, name: &str) {
+fn write_declared_name(out: &mut String, module: &Module, symbol: Symbol) {
+    let name = module.name(symbol);
     if !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit()) {
         out.push('"');
         out.push_str(name);
         out.push('"');
+    } else if module.name_is_unquoted(symbol) {
+        out.push_str(name);
     } else {
         let _ = write_name(out, name);
     }
@@ -1969,7 +1972,7 @@ fn write_global_name(out: &mut String, module: &Module, id: GlobalId) {
         }
         return;
     }
-    write_declared_name(out, module.name(module.globals[id].name));
+    write_declared_name(out, module, module.globals[id].name);
 }
 
 fn write_function_name(out: &mut String, module: &Module, id: FuncId) {
@@ -1981,7 +1984,7 @@ fn write_function_name(out: &mut String, module: &Module, id: FuncId) {
         }
         return;
     }
-    write_declared_name(out, module.name(module.functions[id].name));
+    write_declared_name(out, module, module.functions[id].name);
 }
 
 fn print_global(
@@ -2344,11 +2347,15 @@ fn write_local_name(out: &mut String, module: &Module, function: &Function, id: 
     };
     let text = module.name(name);
     if function.local_name_is_slot(id) {
-        let _ = write_name(out, text.strip_prefix(LOCAL_SLOT_PREFIX).unwrap_or(text));
+        let slot = text.strip_prefix(LOCAL_SLOT_PREFIX).unwrap_or(text);
+        debug_assert!(slot.bytes().all(|byte| byte.is_ascii_digit()));
+        out.push_str(slot);
     } else if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) {
         out.push('"');
         out.push_str(text);
         out.push('"');
+    } else if module.name_is_unquoted(name) {
+        out.push_str(text);
     } else {
         let _ = write_name(out, text);
     }
@@ -2407,6 +2414,8 @@ fn write_block_label(
             out.push('"');
             out.push_str(text);
             out.push('"');
+        } else if module.name_is_unquoted(name) {
+            out.push_str(text);
         } else {
             let _ = write_name(out, text);
         }

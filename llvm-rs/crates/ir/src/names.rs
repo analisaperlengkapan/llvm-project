@@ -2,29 +2,7 @@
 
 use core::fmt;
 
-/// Returns true when `name` can be printed without quotes.
-pub fn is_unquoted_name(name: &str) -> bool {
-    if name.is_empty() {
-        return false;
-    }
-    if name.bytes().all(|byte| byte.is_ascii_digit()) {
-        return true;
-    }
-    let mut bytes = name.bytes();
-    let first = bytes.next().expect("checked non-empty");
-    if !is_name_start(first) {
-        return false;
-    }
-    bytes.all(is_name_char)
-}
-
-fn is_name_start(byte: u8) -> bool {
-    byte.is_ascii_alphabetic() || matches!(byte, b'-' | b'.' | b'_')
-}
-
-fn is_name_char(byte: u8) -> bool {
-    is_name_start(byte) || byte.is_ascii_digit()
-}
+pub use llvm_rust_support::is_unquoted_name;
 
 /// Writes `name`, adding quotes and escapes when required by LLVM syntax.
 pub fn write_name(f: &mut impl fmt::Write, name: &str) -> fmt::Result {

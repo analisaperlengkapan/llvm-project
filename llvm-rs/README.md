@@ -1368,3 +1368,16 @@ runtime chunk width on every call. It now dispatches six-bit reads to
 Against `43cc065` in-process (`taskset -c 0`, 41 interleaved runs):
 bitcode-read 6,779.6 -> 6,705.1 us (-1.1%); disassemble -1.0%; assemble was
 flat.
+
+### Cache identifier quoting and slot names
+
+The printer re-scanned every local, block, global, and function name to decide
+whether LLVM syntax requires quotes. Interning now records that decision lazily
+on the first print, and the printer writes unquoted names directly. Slot locals
+skip the check entirely because their interned form is the internal prefix plus
+decimal digits.
+
+Against `4724b49` in-process (`taskset -c 0`, 61 interleaved runs): print-only
+2,955 -> 2,703 us (-8.5%); disassemble -2.8%; assemble flat. PGO (fat LTO)
+against LLVM 23: assemble 4.30x, disassemble 3.70x, peak RSS 7.8/63.5 MiB and
+6.6/60.5 MiB.

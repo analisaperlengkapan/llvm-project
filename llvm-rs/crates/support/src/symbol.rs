@@ -1,10 +1,34 @@
 //! String interning for names that appear many times.
 
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use core::fmt;
 use std::rc::Rc;
 
 use crate::FastHashMap;
+
+/// Returns true when `name` can be printed without quotes.
+pub fn is_unquoted_name(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    if name.bytes().all(|byte| byte.is_ascii_digit()) {
+        return true;
+    }
+    let mut bytes = name.bytes();
+    let first = bytes.next().expect("checked non-empty");
+    if !is_name_start(first) {
+        return false;
+    }
+    bytes.all(is_name_char)
+}
+
+fn is_name_start(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || matches!(byte, b'-' | b'.' | b'_')
+}
+
+fn is_name_char(byte: u8) -> bool {
+    is_name_start(byte) || byte.is_ascii_digit()
+}
 
 /// A handle to an interned string.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -34,9 +58,13 @@ pub struct Interner {
     buckets: Vec<u32>,
     shared: RefCell<FastHashMap<Symbol, Rc<str>>>,
     short_cache: [Option<(u64, Symbol)>; SHORT_CACHE_LEN],
+    unquoted: Vec<Cell<u8>>,
 }
 
 const SHORT_CACHE_LEN: usize = 256;
+const UNCLASSIFIED: u8 = 0;
+const QUOTED: u8 = 1;
+const UNQUOTED: u8 = 2;
 
 impl Default for Interner {
     fn default() -> Self {
@@ -46,6 +74,7 @@ impl Default for Interner {
             buckets: Vec::new(),
             shared: RefCell::new(FastHashMap::default()),
             short_cache: [None; SHORT_CACHE_LEN],
+            unquoted: Vec::new(),
         }
     }
 }
@@ -111,11 +140,27 @@ impl Interner {
         self.storage.push_str(name);
         let symbol = Symbol(u32::try_from(self.names.len()).expect("too many interned symbols"));
         self.names.push((offset, len));
+        self.unquoted.push(Cell::new(UNCLASSIFIED));
         self.insert(symbol, hash);
         if let Some(key) = short {
             self.short_cache[short_cache_index(key)] = Some((key, symbol));
         }
         symbol
+    }
+
+    /// Returns whether the symbol prints without quotes, classifying lazily.
+    #[inline]
+    pub fn is_unquoted(&self, symbol: Symbol) -> bool {
+        let state = &self.unquoted[symbol.0 as usize];
+        match state.get() {
+            UNQUOTED => true,
+            QUOTED => false,
+            _ => {
+                let unquoted = is_unquoted_name(self.resolve(symbol));
+                state.set(if unquoted { UNQUOTED } else { QUOTED });
+                unquoted
+            }
+        }
     }
 
     /// Resolves a handle back to its string.
@@ -155,6 +200,7 @@ impl Interner {
         self.buckets.clear();
         self.shared.get_mut().clear();
         self.short_cache = [None; SHORT_CACHE_LEN];
+        self.unquoted.clear();
     }
 
     fn ensure_capacity(&mut self) {

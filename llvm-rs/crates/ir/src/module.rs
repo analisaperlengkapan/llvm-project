@@ -575,6 +575,12 @@ impl Module {
         self.interner.intern(name)
     }
 
+    /// Returns whether the symbol can be printed without quotes.
+    #[inline]
+    pub fn name_is_unquoted(&self, symbol: Symbol) -> bool {
+        self.interner.is_unquoted(symbol)
+    }
+
     /// Interns a custom synchronization scope name.
     pub fn intern_sync_scope(&mut self, name: &str) -> Option<u8> {
         let symbol = self.intern(name);
