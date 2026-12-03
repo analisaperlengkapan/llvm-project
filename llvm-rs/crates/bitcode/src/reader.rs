@@ -737,35 +737,31 @@ impl Reader {
         let code_model = CodeModel::from_bitcode(record.operands.get(19).copied().unwrap_or(0))
             .ok_or_else(|| Error::bitcode("unsupported global code model"))?;
         let symbol = self.module.intern(&name);
-        let id = self.module.global_or_insert(symbol);
-        self.module.define_global(
-            id,
-            Global {
-                name: symbol,
-                kind: GlobalKind::Variable,
-                ty,
-                init: None,
-                linkage,
-                visibility,
-                is_const,
-                tls_model,
-                unnamed_addr,
-                local_unnamed_addr,
-                dso_local,
-                externally_initialized,
-                addrspace,
-                align,
-                section,
-                partition,
-                code_model,
-                no_sanitize_address: sanitizer & 1 != 0,
-                no_sanitize_hwaddress: sanitizer & 2 != 0,
-                sanitize_memtag: sanitizer & 4 != 0,
-                sanitize_address_dyninit: sanitizer & 8 != 0,
-                comdat,
-                metadata: None,
-            },
-        );
+        let id = self.module.define_global_or_insert(Global {
+            name: symbol,
+            kind: GlobalKind::Variable,
+            ty,
+            init: None,
+            linkage,
+            visibility,
+            is_const,
+            tls_model,
+            unnamed_addr,
+            local_unnamed_addr,
+            dso_local,
+            externally_initialized,
+            addrspace,
+            align,
+            section,
+            partition,
+            code_model,
+            no_sanitize_address: sanitizer & 1 != 0,
+            no_sanitize_hwaddress: sanitizer & 2 != 0,
+            sanitize_memtag: sanitizer & 4 != 0,
+            sanitize_address_dyninit: sanitizer & 8 != 0,
+            comdat,
+            metadata: None,
+        });
         if unnamed {
             self.module.mark_unnamed_global(id);
         }
@@ -823,39 +819,35 @@ impl Reader {
                 .unwrap_or(0),
         )?;
         let symbol = self.module.intern(&name);
-        let id = self.module.global_or_insert(symbol);
-        self.module.define_global(
-            id,
-            Global {
-                name: symbol,
-                kind: if record.code == MODULE_IFUNC {
-                    GlobalKind::IFunc
-                } else {
-                    GlobalKind::Alias
-                },
-                ty,
-                init: None,
-                linkage,
-                visibility,
-                is_const: false,
-                tls_model,
-                unnamed_addr,
-                local_unnamed_addr,
-                dso_local,
-                externally_initialized: false,
-                addrspace,
-                align: None,
-                section: None,
-                partition,
-                code_model: CodeModel::None,
-                no_sanitize_address: false,
-                no_sanitize_hwaddress: false,
-                sanitize_memtag: false,
-                sanitize_address_dyninit: false,
-                comdat: None,
-                metadata: None,
+        let id = self.module.define_global_or_insert(Global {
+            name: symbol,
+            kind: if record.code == MODULE_IFUNC {
+                GlobalKind::IFunc
+            } else {
+                GlobalKind::Alias
             },
-        );
+            ty,
+            init: None,
+            linkage,
+            visibility,
+            is_const: false,
+            tls_model,
+            unnamed_addr,
+            local_unnamed_addr,
+            dso_local,
+            externally_initialized: false,
+            addrspace,
+            align: None,
+            section: None,
+            partition,
+            code_model: CodeModel::None,
+            no_sanitize_address: false,
+            no_sanitize_hwaddress: false,
+            sanitize_memtag: false,
+            sanitize_address_dyninit: false,
+            comdat: None,
+            metadata: None,
+        });
         if unnamed {
             self.module.mark_unnamed_global(id);
         }
@@ -933,8 +925,7 @@ impl Reader {
                 }
             }
         }
-        let id = self.module.function_or_insert(symbol);
-        self.module.define_function(id, function);
+        let id = self.module.define_function_or_insert(function);
         let personality = record.operands.get(16).copied().unwrap_or(0);
         if personality != 0 {
             let personality = u32::try_from(personality - 1)

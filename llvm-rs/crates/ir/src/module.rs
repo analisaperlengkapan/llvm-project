@@ -1769,6 +1769,16 @@ impl Module {
         self.record_global_order(id);
     }
 
+    /// Defines a global, reusing an existing placeholder when present.
+    pub fn define_global_or_insert(&mut self, global: Global) -> GlobalId {
+        if let Some(id) = self.global_named(global.name) {
+            self.define_global(id, global);
+            id
+        } else {
+            self.add_global(global)
+        }
+    }
+
     /// Adds a function.
     pub fn add_function(&mut self, function: Function) -> FuncId {
         let name = function.name;
@@ -1776,6 +1786,16 @@ impl Module {
         self.function_names.insert(name, id);
         self.record_function_order(id);
         id
+    }
+
+    /// Defines a function, reusing an existing placeholder when present.
+    pub fn define_function_or_insert(&mut self, function: Function) -> FuncId {
+        if let Some(id) = self.function_named(function.name) {
+            self.define_function(id, function);
+            id
+        } else {
+            self.add_function(function)
+        }
     }
 
     /// Looks up a function by name.

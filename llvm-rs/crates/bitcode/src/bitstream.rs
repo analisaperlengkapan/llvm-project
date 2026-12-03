@@ -42,6 +42,39 @@ struct RecordPlan {
     selected: Vec<(u32, usize, Vec<u32>)>,
 }
 
+#[derive(Debug, Default)]
+struct DeferredRecords {
+    records: Vec<(u32, usize, usize)>,
+    operands: Vec<u64>,
+}
+
+impl DeferredRecords {
+    fn clear(&mut self) {
+        self.records.clear();
+        self.operands.clear();
+    }
+
+    fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    fn push(&mut self, code: u32, operands: &[u64]) {
+        let start = self.operands.len();
+        self.operands.extend_from_slice(operands);
+        self.records.push((code, start, operands.len()));
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (u32, &[u64])> + '_ {
+        self.records
+            .iter()
+            .map(move |&(code, start, len)| (code, &self.operands[start..start + len]))
+    }
+}
+
 #[derive(Debug)]
 struct BlockFrame {
     prev_code_len: u32,
@@ -72,8 +105,8 @@ pub struct BitWriter {
     code_len: u32,
     blocks: Vec<BlockFrame>,
     abbrevs: Vec<Vec<AbbrevOp>>,
-    deferred: Option<(u32, Vec<(u32, Operands)>)>,
-    deferred_scratch: Option<Vec<(u32, Operands)>>,
+    deferred: Option<(u32, DeferredRecords)>,
+    deferred_scratch: Option<DeferredRecords>,
     plan_cache: Vec<(u32, u32, Arc<RecordPlan>)>,
     last_plan: Option<Arc<RecordPlan>>,
     function_blockinfo_plan: Option<Arc<RecordPlan>>,
@@ -390,9 +423,7 @@ impl BitWriter {
 
     pub fn emit_record(&mut self, code: u32, operands: &[u64]) {
         if let Some((_, deferred)) = &mut self.deferred {
-            let mut record = Operands::with_capacity(operands.len());
-            record.extend(operands.iter().copied());
-            deferred.push((code, record));
+            deferred.push(code, operands);
             return;
         }
         self.emit_raw_record(code, operands);
@@ -450,14 +481,14 @@ impl BitWriter {
         self.deferred_scratch = Some(records);
     }
 
-    fn emit_records_with_abbrevs(&mut self, records: &[(u32, Operands)], key: u32) {
+    fn emit_records_with_abbrevs(&mut self, records: &DeferredRecords, key: u32) {
         let code_len = self.code_len;
         let capacity = (1usize << code_len)
             .saturating_sub(FIRST_APPLICATION_ABBREV as usize)
             .saturating_sub(self.abbrevs.len());
         if capacity == 0 || records.is_empty() {
-            for (code, operands) in records {
-                self.emit_raw_record(*code, operands);
+            for (code, operands) in records.iter() {
+                self.emit_raw_record(code, operands);
             }
             return;
         }
@@ -494,13 +525,13 @@ impl BitWriter {
         self.emit_with_plan(records, &plan, true);
     }
 
-    fn emit_with_plan(&mut self, records: &[(u32, Operands)], plan: &RecordPlan, define: bool) {
+    fn emit_with_plan(&mut self, records: &DeferredRecords, plan: &RecordPlan, define: bool) {
         let mut abbrevs: Vec<(u32, usize, u32, &[u32])> = Vec::with_capacity(plan.selected.len());
         for (index, (code, arity, widths)) in plan.selected.iter().enumerate() {
             if define
                 && !records
                     .iter()
-                    .any(|(record_code, operands)| record_code == code && operands.len() == *arity)
+                    .any(|(record_code, operands)| record_code == *code && operands.len() == *arity)
             {
                 continue;
             }
@@ -515,10 +546,10 @@ impl BitWriter {
             abbrevs.push((*code, *arity, abbrev, widths.as_slice()));
         }
 
-        for (code, operands) in records {
+        for (code, operands) in records.iter() {
             let entry = abbrevs
                 .iter()
-                .find(|(group_code, arity, _, _)| group_code == code && *arity == operands.len());
+                .find(|(group_code, arity, _, _)| *group_code == code && *arity == operands.len());
             if let Some((_, _, abbrev, widths)) = entry
                 && operands
                     .iter()
@@ -530,7 +561,7 @@ impl BitWriter {
                     self.write_bits(*value, *width);
                 }
             } else {
-                self.emit_raw_record(*code, operands);
+                self.emit_raw_record(code, operands);
             }
         }
     }
@@ -1406,7 +1437,7 @@ fn decode_field(reader: &mut BitReader<'_>, op: &AbbrevOp) -> Result<u64> {
     }
 }
 
-fn build_record_plan(records: &[(u32, Operands)], code_len: u32, capacity: usize) -> RecordPlan {
+fn build_record_plan(records: &DeferredRecords, code_len: u32, capacity: usize) -> RecordPlan {
     struct Group {
         code: u32,
         arity: usize,
@@ -1416,15 +1447,15 @@ fn build_record_plan(records: &[(u32, Operands)], code_len: u32, capacity: usize
     }
 
     let mut groups: Vec<Group> = Vec::new();
-    for (code, operands) in records {
+    for (code, operands) in records.iter() {
         let index = match groups
             .iter()
-            .position(|group| group.code == *code && group.arity == operands.len())
+            .position(|group| group.code == code && group.arity == operands.len())
         {
             Some(index) => index,
             None => {
                 groups.push(Group {
-                    code: *code,
+                    code,
                     arity: operands.len(),
                     count: 0,
                     raw_bits: 0,
@@ -1436,7 +1467,7 @@ fn build_record_plan(records: &[(u32, Operands)], code_len: u32, capacity: usize
         let group = &mut groups[index];
         group.count += 1;
         group.raw_bits += u64::from(code_len)
-            + vbr_bits(u64::from(*code), 6)
+            + vbr_bits(u64::from(code), 6)
             + vbr_bits(operands.len() as u64, 6)
             + operands
                 .iter()
@@ -1492,18 +1523,18 @@ fn build_record_plan(records: &[(u32, Operands)], code_len: u32, capacity: usize
     RecordPlan { shapes, selected }
 }
 
-fn plan_fits(plan: &RecordPlan, records: &[(u32, Operands)]) -> bool {
+fn plan_fits(plan: &RecordPlan, records: &DeferredRecords) -> bool {
     if plan.shapes.is_empty() {
         return false;
     }
     records.iter().all(|(code, operands)| {
-        if plan.shapes.binary_search(&(*code, operands.len())).is_err() {
+        if plan.shapes.binary_search(&(code, operands.len())).is_err() {
             return false;
         }
         match plan
             .selected
             .iter()
-            .find(|(group_code, arity, _)| group_code == code && *arity == operands.len())
+            .find(|(group_code, arity, _)| *group_code == code && *arity == operands.len())
         {
             Some((_, _, widths)) => operands
                 .iter()

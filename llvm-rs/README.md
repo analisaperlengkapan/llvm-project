@@ -1459,5 +1459,25 @@ Against the allocation change above: bitcode-read -4.1%; disassemble -3.4%.
 On a corpus with long function and local names, the reader is 6.9% faster and
 disassembly 5.2% faster than before either reader change.
 
-Cumulative against `2b6810b`: parse-only -12.3%, print-only -18.7%, assemble
--9.4%, bitcode-read -5.2%, disassemble -9.3%. Lex-only is flat.
+### Define bitcode functions and globals in place
+
+`function_or_insert` created a placeholder `Function` and split the data layout
+for every new function, then `define_function` immediately overwrote it. The
+reader now appends new functions directly and only reuses an existing
+placeholder; globals and aliases follow the same path.
+
+Against the name-cache build: bitcode-read -5.0%, disassemble -3.8%.
+
+### Flatten deferred writer records
+
+The writer buffered each record as an `Operands` value, copying every operand
+into a fixed 88-byte slot before emitting the block. Deferred records now share
+one operand vector and a compact `(code, start, len)` list. This removes the
+per-record copy and keeps the plan code working on slices.
+
+Against the pre-change build: bitcode-write -8.8%, assemble -4.0%.
+
+Cumulative against `2b6810b`: parse-only -12.8%, print-only -19.0%, assemble
+-11.9%, bitcode-write -7.8%, bitcode-read -10.4%, disassemble -12.4%, verify
+-11.9%. Lex-only is flat. On the long-name corpus, bitcode-read -10.0% and
+disassemble -12.3%.
