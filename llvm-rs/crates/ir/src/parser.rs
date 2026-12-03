@@ -4839,6 +4839,9 @@ impl<'a> Parser<'a> {
         }
         function.attrs = into_attributes(function_attrs);
         let function_id = self.module.reserve_function(symbol);
+        if !self.module.functions[function_id].is_placeholder {
+            return Err(self.error(format!("invalid redefinition of function '{name}'")));
+        }
         if is_declaration {
             if self.at_eol() {
                 self.advance();
@@ -4857,9 +4860,6 @@ impl<'a> Parser<'a> {
             self.check_pending_local_callee_addrspaces(&function)?;
         }
         let id = function_id;
-        if !self.module.functions[id].is_declaration {
-            return Err(self.error(format!("redefinition of function @{name}")));
-        }
         if !function.is_declaration {
             self.function_shape = Some((
                 function.param_count(),

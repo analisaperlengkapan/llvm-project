@@ -12,7 +12,7 @@ use crate::inst::{
 };
 use crate::linkage::{Linkage, Visibility};
 use crate::module::{Global, GlobalKind, Metadata, MetadataOperand, Module};
-use crate::ty::{Type, TypeId};
+use crate::ty::{Type, TypeId, TypeTable};
 use crate::value::{Operand, OperandKind};
 
 /// Verification error type.
@@ -26,11 +26,16 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
         if let Type::Struct {
             name: Some(name), ..
         } = ty
-            && !module.types.is_defined(id)
         {
-            errors.push(Error::verify(format!(
-                "type %{name} is referenced but never defined"
-            )));
+            if !module.types.is_defined(id) {
+                errors.push(Error::verify(format!(
+                    "type %{name} is referenced but never defined"
+                )));
+            } else if type_has_direct_cycle(&module.types, id, &mut Vec::new(), &mut Vec::new()) {
+                errors.push(Error::verify(format!(
+                    "identified structure type '{name}' is recursive"
+                )));
+            }
         }
     }
 
@@ -65,7 +70,10 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
             )));
             continue;
         }
-        if global.kind == GlobalKind::Variable && !is_first_class_type(module, global.ty) {
+        if global.kind == GlobalKind::Variable
+            && (!is_first_class_type(module, global.ty)
+                || (global.init.is_some() && !module.is_sized_type(global.ty)))
+        {
             errors.push(Error::verify(format!(
                 "invalid type for global variable @{}",
                 module.name(global.name)
@@ -559,6 +567,35 @@ fn is_fp_scalar_or_vector(module: &Module, ty: TypeId) -> bool {
         Type::Vector { elem, .. } => matches!(module.types.get(*elem), Type::Float(_)),
         _ => false,
     }
+}
+
+fn type_has_direct_cycle(
+    types: &TypeTable,
+    ty: TypeId,
+    active: &mut Vec<TypeId>,
+    done: &mut Vec<TypeId>,
+) -> bool {
+    if done.contains(&ty) {
+        return false;
+    }
+    if active.contains(&ty) {
+        return true;
+    }
+    active.push(ty);
+    let cycle = match types.get(ty) {
+        Type::Array { elem, .. } | Type::Vector { elem, .. } => {
+            type_has_direct_cycle(types, *elem, active, done)
+        }
+        Type::Struct { fields, .. } => fields
+            .iter()
+            .any(|field| type_has_direct_cycle(types, *field, active, done)),
+        _ => false,
+    };
+    active.pop();
+    if !cycle {
+        done.push(ty);
+    }
+    cycle
 }
 
 fn is_first_class_type(module: &Module, ty: TypeId) -> bool {

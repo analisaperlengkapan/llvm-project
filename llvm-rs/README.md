@@ -726,7 +726,11 @@ types validate parameter order and the documented AArch64, RISC-V, and AMDGPU
 parameter counts. Instruction alignments above `2^32` are rejected.
 `mustprogress` is function-only, callsite `align` is rejected, alloca options
 must follow the accepted order with metadata after the final comma, and half or
-bfloat hex literals above 16 bits are rejected.
+bfloat hex literals above 16 bits are rejected. A function may be defined once:
+duplicate declarations or a declaration followed by a definition are rejected,
+while definitions of call-created forward references still work. Identified
+struct cycles and initialized globals of unsized types are rejected; external
+declarations of opaque globals remain valid.
 
 `uselistorder` directives are parsed instead of skipped. Value directives check
 the referenced type, use count, index range, duplicate indexes, and no-op

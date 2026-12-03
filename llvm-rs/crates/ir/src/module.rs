@@ -3443,9 +3443,12 @@ impl Module {
             Type::Array { elem, .. } | Type::Vector { elem, .. } => {
                 self.is_sized_type_inner(*elem, active, completed)
             }
-            Type::Struct { fields, .. } => fields
-                .iter()
-                .all(|field| self.is_sized_type_inner(*field, active, completed)),
+            Type::Struct { fields, .. } => {
+                !self.types.is_opaque(ty)
+                    && fields
+                        .iter()
+                        .all(|field| self.is_sized_type_inner(*field, active, completed))
+            }
             Type::Target { name, types, ints } => {
                 !matches!(self.target_layout(name, types, ints), TargetLayout::Void)
             }

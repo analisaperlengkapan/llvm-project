@@ -4760,3 +4760,36 @@ fn rejects_oversized_half_and_bfloat_hex_literals() {
     roundtrip("define half @f() {\n  ret half 0xH3C00\n}\n");
     roundtrip("define bfloat @f() {\n  ret bfloat 0xR3F80\n}\n");
 }
+
+#[test]
+fn rejects_duplicate_function_declarations_and_definitions() {
+    for source in [
+        "declare i32 @atoi(ptr) nounwind readonly\ndeclare i32 @atoi(ptr)\n",
+        "declare void @f()\ndefine void @f() {\n  ret void\n}\n",
+        "define void @f() {\n  ret void\n}\ndefine void @f() {\n  ret void\n}\n",
+    ] {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+    roundtrip(
+        "define void @g() {\n  call void @f()\n  ret void\n}\ndefine void @f() {\n  ret void\n}\n",
+    );
+}
+
+#[test]
+fn rejects_recursive_identified_structs_and_unsized_initializers() {
+    for source in [
+        "%myTy = type { %myTy }\n",
+        "%rt1 = type { i32, { i8, %rt2, i8 }, i32 }\n%rt2 = type { i64, { i6, %rt3 } }\n%rt3 = type { %rt1 }\n",
+        "%t = type opaque\n@x = global %t undef\n",
+    ] {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+    roundtrip("%node = type { ptr, i32 }\n");
+    roundtrip("%t = type opaque\n@x = external global %t\n");
+}
