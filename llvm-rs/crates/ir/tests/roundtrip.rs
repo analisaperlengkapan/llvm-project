@@ -5015,6 +5015,22 @@ define i32 @f(i32 %a) {
 }
 
 #[test]
+fn upgrades_legacy_ctlz_declaration_and_call() {
+    let source = r#"
+declare i32 @llvm.ctlz.i32(i32)
+define i32 @f(i32 %a) {
+  %r = call i32 @llvm.ctlz.i32(i32 %a)
+  ret i32 %r
+}
+"#;
+    let module = parse_module(source).expect("legacy ctlz declaration");
+    verify_module(&module).expect("legacy ctlz declaration verifies");
+    let printed = print_module(&module);
+    assert!(printed.contains("declare i32 @llvm.ctlz.i32(i32, i1 immarg)"));
+    assert!(printed.contains("call i32 @llvm.ctlz.i32(i32 %a, i1 false)"));
+}
+
+#[test]
 fn rejects_register_intrinsic_signature_mismatch() {
     let source = r#"
 declare i64 @llvm.read_register(metadata)
