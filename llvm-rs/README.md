@@ -1357,3 +1357,14 @@ with `Operands::from_heap`.
 
 Against `ee274a5` in-process (`taskset -c 0`, 41 interleaved runs):
 bitcode-read 6,947.5 -> 6,834.8 us (-2.5%); disassemble was neutral.
+
+### Specialize six-bit VBR reads
+
+Bitcode record codes, operand counts, and most operands use six-bit VBR
+chunks. `read_vbr` computed the data mask, continuation bit, and shift from a
+runtime chunk width on every call. It now dispatches six-bit reads to
+`read_vbr6`, which folds those constants.
+
+Against `43cc065` in-process (`taskset -c 0`, 41 interleaved runs):
+bitcode-read 6,779.6 -> 6,705.1 us (-1.1%); disassemble -1.0%; assemble was
+flat.

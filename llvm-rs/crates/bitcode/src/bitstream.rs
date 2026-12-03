@@ -698,6 +698,9 @@ impl<'a> BitReader<'a> {
 
     #[inline(always)]
     pub fn read_vbr(&mut self, chunk_bits: u32) -> Result<u64> {
+        if chunk_bits == 6 {
+            return self.read_vbr6();
+        }
         let data_bits = chunk_bits - 1;
         let data_mask = (1u64 << data_bits) - 1;
         let continuation = 1u64 << data_bits;
@@ -712,6 +715,23 @@ impl<'a> BitReader<'a> {
             shift += data_bits;
             if shift > 64 {
                 return Err(Error::bitcode("VBR value too large"));
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn read_vbr6(&mut self) -> Result<u64> {
+        let mut value = 0u64;
+        let mut shift = 0u32;
+        loop {
+            let chunk = self.read_bits(6)?;
+            value |= (chunk & 31) << shift;
+            if chunk & 32 == 0 {
+                return Ok(value);
+            }
+            shift += 5;
+            if shift > 64 {
+                return Err(Error::bitcode("VBR value exceeds 64 bits"));
             }
         }
     }
