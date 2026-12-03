@@ -737,7 +737,8 @@ DISubrange count and lowerBound values must fit in signed 64 bits. Debug
 records require metadata operands in their metadata slots, and a module may not
 mix `#dbg_*` records with legacy `llvm.dbg.*` intrinsics. Forward references to
 globals and functions must use the pointer address space of their eventual
-definition.
+definition. ThinLTO summary entries validate their type label, parentheses, and
+`gv` names, including value info for defined functions.
 
 `uselistorder` directives are parsed instead of skipped. Value directives check
 the referenced type, use count, index range, duplicate indexes, and no-op

@@ -2500,7 +2500,8 @@ impl<'a> Parser<'a> {
                 TokenKind::Global(_) => self.parse_global()?,
                 TokenKind::Comdat(_) => self.parse_comdat()?,
                 TokenKind::Meta(_) => self.parse_metadata_line()?,
-                TokenKind::Punct('!') | TokenKind::Punct('^') => self.skip_balanced_line(),
+                TokenKind::Punct('^') => self.parse_summary_line()?,
+                TokenKind::Punct('!') => self.skip_balanced_line(),
                 TokenKind::Eol => self.advance(),
                 other => {
                     return Err(self.error(format!("unexpected token {other:?} at top level")));
@@ -9211,6 +9212,78 @@ impl<'a> Parser<'a> {
         while !self.at_eol() && !self.at_eof() {
             self.advance();
         }
+    }
+
+    fn parse_summary_line(&mut self) -> Result<()> {
+        self.advance();
+        self.expect_int()?;
+        self.expect_punct('=')?;
+        let label = match self.peek_kind() {
+            TokenKind::Ident(text) => text.clone(),
+            _ => {
+                return Err(self.error(
+                    "expected 'gv', 'module', 'typeid', 'typeidCompatibleVTable', 'flags' or 'blockcount' at the start of summary entry",
+                ));
+            }
+        };
+        if !matches!(
+            &*label,
+            "gv" | "module" | "typeid" | "typeidCompatibleVTable" | "flags" | "blockcount"
+        ) {
+            return Err(self.error(
+                "expected 'gv', 'module', 'typeid', 'typeidCompatibleVTable', 'flags' or 'blockcount' at the start of summary entry",
+            ));
+        }
+        self.advance();
+        self.expect_punct(':')?;
+        if label == "flags" || label == "blockcount" {
+            self.expect_int()?;
+            self.skip_eol();
+            return Ok(());
+        }
+        self.expect_punct('(')?;
+        let mut depth = 1usize;
+        let mut name: Option<Vec<u8>> = None;
+        let mut has_summaries = false;
+        while depth > 0 {
+            match self.peek_kind() {
+                TokenKind::Eol | TokenKind::Eof => {
+                    return Err(self.error("found end of file while parsing summary entry"));
+                }
+                TokenKind::Punct('(') => depth += 1,
+                TokenKind::Punct(')') => depth -= 1,
+                TokenKind::Ident(text) if &**text == "summaries" => has_summaries = true,
+                TokenKind::Ident(text) if &**text == "name" => {
+                    self.advance();
+                    if self.eat_punct(':')
+                        && let TokenKind::Str(bytes) = self.peek_kind()
+                    {
+                        name = Some(bytes.to_vec());
+                        self.advance();
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            self.advance();
+        }
+        self.skip_eol();
+        if label == "gv"
+            && let Some(name) = name
+        {
+            let name = decode_name_bytes(&name);
+            let symbol = self.module.intern(&name);
+            if let Some(id) = self.module.function_named(symbol) {
+                if !self.module.functions[id].is_declaration && !has_summaries {
+                    return Err(self.error(format!(
+                        "expected function definition {name} to have an associated value info"
+                    )));
+                }
+            } else if self.module.global_named(symbol).is_none() {
+                return Err(self.error(format!("Reference to undefined global \"{name}\"")));
+            }
+        }
+        Ok(())
     }
 
     fn skip_balanced_line(&mut self) {
