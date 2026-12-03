@@ -2327,6 +2327,7 @@ struct Parser<'a> {
     pending_local_callee_addrspaces: Vec<PendingLocalCalleeAddrspace>,
     pending_block_addresses: Vec<(ConstId, FuncId, Symbol)>,
     pending_deref_expressions: Vec<(MetadataId, MetadataId)>,
+    implicit_intrinsics: FastHashMap<Symbol, Span>,
     release: Option<Box<dyn FnMut(usize) + 'a>>,
     // Once an operand names a local before its definition, definitions must
     // reuse the placeholder; before that they can skip the name lookup.
@@ -2378,6 +2379,7 @@ impl<'a> Parser<'a> {
             pending_local_callee_addrspaces: Vec::new(),
             pending_block_addresses: Vec::new(),
             pending_deref_expressions: Vec::new(),
+            implicit_intrinsics: FastHashMap::default(),
             release: None,
             saw_forward_local: false,
             saw_nonzero_addrspace: false,
@@ -2454,6 +2456,12 @@ impl<'a> Parser<'a> {
         loop {
             self.skip_eol();
             if self.at_eof() {
+                if let Some((symbol, span)) = self.implicit_intrinsics.iter().next() {
+                    let symbol = *symbol;
+                    let span = *span;
+                    let name = self.module.name(symbol).to_string();
+                    return Err(Error::parse_at(format!("unknown intrinsic '{name}'"), span));
+                }
                 return Ok(());
             }
             match self.peek_kind().clone() {
@@ -3025,7 +3033,9 @@ impl<'a> Parser<'a> {
         if self.eat_ident("null") {
             return Ok(DebugFieldValue::Null);
         }
-        if self.at_punct('!') || matches!(self.peek_kind(), TokenKind::Meta(_)) {
+        if self.at_punct('!')
+            || matches!(self.peek_kind(), TokenKind::Meta(_) | TokenKind::MetaStr(_))
+        {
             let operand = self.parse_metadata_operand(None)?;
             return Ok(match operand {
                 MetadataOperand::Null => DebugFieldValue::Null,
@@ -4047,9 +4057,23 @@ impl<'a> Parser<'a> {
                 } else {
                     DebugRecordKind::Value
                 };
+                let mut variable_index = 1;
+                let mut expression_index = 2;
+                if suffix == "value" && data.args.len() == 4 {
+                    let zero_offset = matches!(
+                        data.args.get(1).map(|operand| operand.kind()),
+                        Some(OperandKind::Const(id))
+                            if matches!(self.module.constant(id).kind, ConstKind::Int(0))
+                    );
+                    if !zero_offset {
+                        return Ok(None);
+                    }
+                    variable_index = 2;
+                    expression_index = 3;
+                }
                 record.location = arg(0);
-                record.variable = arg(1);
-                record.expression = arg(2);
+                record.variable = arg(variable_index);
+                record.expression = arg(expression_index);
                 if record.location.is_none()
                     || record.variable.is_none()
                     || record.expression.is_none()
@@ -4810,6 +4834,7 @@ impl<'a> Parser<'a> {
         let ret_ty = self.parse_type()?;
         let (name, span, quoted) = self.expect_global()?;
         let symbol = self.definition_symbol(&name, quoted, "function", span)?;
+        self.implicit_intrinsics.remove(&symbol);
         let unnamed = is_unnamed_symbol(&name, quoted);
         let mut function = if is_declaration {
             Function::new(symbol, 0)
@@ -7303,6 +7328,10 @@ impl<'a> Parser<'a> {
                     Ok(Operand::function(INVALID_TYPE, id))
                 } else {
                     let id = self.module.function_or_insert(symbol);
+                    let name = self.module.name(symbol);
+                    if name.starts_with("llvm.") && !crate::intrinsics::is_known_intrinsic(name) {
+                        self.implicit_intrinsics.entry(symbol).or_insert(span);
+                    }
                     Ok(Operand::function(INVALID_TYPE, id))
                 }
             }

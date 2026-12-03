@@ -741,9 +741,16 @@ definition. ThinLTO summary entries validate their type label, parentheses, and
 `gv` names, including value info for defined functions, and vtable summaries
 must reference defined `gv` entries. Known intrinsic declarations are checked
 for arity and type consistency: unary math, integer min/max, floating-point
-vector reduction, and vector deinterleave. Instruction `!dbg` attachments and
-debug record locations must point to `!DILocation` nodes. `!DIExpression`
-operands are checked against LLVM's opcode and operand-size rules.
+vector reduction, and vector deinterleave. Call sites must pass the declared
+number of arguments, and `llvm.read_register`/`write_register` variants must
+match their declaration exactly. An undeclared `llvm.*` callee is rejected as
+an unknown intrinsic unless a declaration for that name appears later; legacy
+`ctlz`/`cttz` calls without the `is_zero_poison` flag are accepted. Instruction
+`!dbg` attachments and debug record locations must point to `!DILocation`
+nodes. `!DIExpression` operands are checked against LLVM's opcode and
+operand-size rules. Debug metadata fields may use `!"string"` metadata values.
+The legacy four-argument `llvm.dbg.value` form with a zero offset is upgraded
+to a debug record. `callbr` accepts inline asm and `llvm.amdgcn.kill`.
 
 `uselistorder` directives are parsed instead of skipped. Value directives check
 the referenced type, use count, index range, duplicate indexes, and no-op

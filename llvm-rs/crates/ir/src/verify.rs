@@ -756,6 +756,18 @@ fn verify_intrinsic_signature(
         "llvm.log2",
         "llvm.log10",
     ];
+    if ["llvm.memset", "llvm.memcpy", "llvm.memmove"]
+        .iter()
+        .any(|base| intrinsic_base_is(name, base))
+    {
+        if params.len() != 4 {
+            errors.push(Error::verify(format!(
+                "intrinsic has incorrect number of args. Expected 4, but got {}",
+                params.len()
+            )));
+        }
+        return;
+    }
     if unary_math.iter().any(|base| intrinsic_base_is(name, base)) {
         if params.len() != 1 {
             errors.push(Error::verify(format!(
@@ -1154,6 +1166,110 @@ fn verify_function_attributes(
             &context,
             errors,
         );
+    }
+}
+
+fn verify_call_argument_count(module: &Module, data: &CallData, errors: &mut Vec<VerifyError>) {
+    let OperandKind::Function(id) = data.callee.kind() else {
+        return;
+    };
+    let Some(function) = module.functions.try_get(id) else {
+        return;
+    };
+    if !module.types.is_valid(function.ty) {
+        return;
+    }
+    let name = module.name(function.name);
+    if !name.starts_with("llvm.") {
+        return;
+    }
+    let Some((_, params, varargs)) = module.function_type(id) else {
+        return;
+    };
+    if !varargs && params.len() != data.args.len() {
+        let auto_upgrades_missing_flag = ["llvm.ctlz", "llvm.cttz"]
+            .iter()
+            .any(|base| intrinsic_base_is(name, base))
+            && params.len() == data.args.len() + 1;
+        if !auto_upgrades_missing_flag {
+            errors.push(Error::verify(format!(
+                "call to @{} has the wrong number of arguments",
+                name
+            )));
+        }
+    }
+}
+
+fn verify_register_intrinsic_signature(
+    module: &Module,
+    data: &CallData,
+    errors: &mut Vec<VerifyError>,
+) {
+    let OperandKind::Function(id) = data.callee.kind() else {
+        return;
+    };
+    let Some(function) = module.functions.try_get(id) else {
+        return;
+    };
+    let name = module.name(function.name);
+    if ![
+        "llvm.read_register",
+        "llvm.write_register",
+        "llvm.read_volatile_register",
+        "llvm.write_volatile_register",
+    ]
+    .iter()
+    .any(|base| intrinsic_base_is(name, base))
+    {
+        return;
+    }
+    let Some((ret, params, _)) = module.function_type(id) else {
+        return;
+    };
+    if data.ret_ty != ret || data.args.len() != params.len() {
+        errors.push(Error::verify(
+            "Intrinsic called with incompatible signature",
+        ));
+        return;
+    }
+    if data
+        .args
+        .iter()
+        .zip(params)
+        .any(|(arg, param)| arg.ty != param)
+    {
+        errors.push(Error::verify(
+            "Intrinsic called with incompatible signature",
+        ));
+    }
+}
+
+fn verify_masked_memory_alignment(module: &Module, data: &CallData, errors: &mut Vec<VerifyError>) {
+    let OperandKind::Function(id) = data.callee.kind() else {
+        return;
+    };
+    let Some(function) = module.functions.try_get(id) else {
+        return;
+    };
+    let name = module.name(function.name);
+    let alignment_index =
+        if name.starts_with("llvm.masked.store") || name.starts_with("llvm.masked.scatter") {
+            2
+        } else if name.starts_with("llvm.masked.load") || name.starts_with("llvm.masked.gather") {
+            1
+        } else {
+            return;
+        };
+    let Some(arg) = data.args.get(alignment_index) else {
+        return;
+    };
+    let Some(value) = signed_constant_value(module, *arg) else {
+        return;
+    };
+    if value <= 0 || !(value as u128).is_power_of_two() {
+        errors.push(Error::verify(
+            "invalid alignment argument for masked memory intrinsic",
+        ));
     }
 }
 
@@ -1928,18 +2044,9 @@ fn verify_instruction(
                     );
                 }
             }
-            if let OperandKind::Function(id) = callee.kind()
-                && let Some(function_ref) = module.functions.try_get(id)
-                && module.types.is_valid(function_ref.ty)
-                && let Some((_, params, varargs)) = module.function_type(id)
-                && !varargs
-                && params.len() != args.len()
-            {
-                errors.push(Error::verify(format!(
-                    "call to @{} has the wrong number of arguments",
-                    module.name(function_ref.name)
-                )));
-            }
+            verify_call_argument_count(module, data, errors);
+            verify_register_intrinsic_signature(module, data, errors);
+            verify_masked_memory_alignment(module, data, errors);
         }
         InstKind::CallBr {
             data,
@@ -2001,11 +2108,19 @@ fn verify_instruction(
                     errors.push(Error::verify("callbr has a duplicate indirect destination"));
                 }
             }
+            let supported_intrinsic = match callee.kind() {
+                OperandKind::Function(id) => module
+                    .functions
+                    .try_get(id)
+                    .is_some_and(|function| module.name(function.name) == "llvm.amdgcn.kill"),
+                _ => false,
+            };
             match callee.kind() {
                 OperandKind::Const(id)
                     if module.constants.try_get(id).is_some_and(|constant| {
                         matches!(constant.kind, ConstKind::InlineAsm { .. })
                     }) => {}
+                _ if supported_intrinsic => {}
                 _ => errors.push(Error::verify("callbr callee is not inline asm")),
             }
             for arg in args {
@@ -2071,6 +2186,7 @@ fn verify_instruction(
             check_block(function, *unwind_dest, errors, "invoke unwind destination");
             if let OperandKind::Function(id) = callee.kind()
                 && let Some(function_ref) = module.functions.try_get(id)
+                && module.name(function_ref.name).starts_with("llvm.")
                 && module.types.is_valid(function_ref.ty)
                 && let Some((_, params, varargs)) = module.function_type(id)
                 && !varargs

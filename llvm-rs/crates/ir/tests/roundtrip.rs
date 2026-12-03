@@ -4927,3 +4927,107 @@ fn validates_debug_attachment_locations() {
         );
     }
 }
+
+#[test]
+fn rejects_implicit_unknown_intrinsics_but_allows_declarations() {
+    let implicit = r#"
+define void @f() {
+  call i8 @llvm.foobar(i8 0, i16 1)
+  ret void
+}
+"#;
+    let error = parse_module(implicit).expect_err("implicit unknown intrinsic");
+    assert!(
+        error
+            .to_string()
+            .contains("unknown intrinsic 'llvm.foobar'"),
+        "{error}"
+    );
+
+    let declared = r#"
+declare i8 @llvm.foobar(i8, i16)
+define void @f() {
+  %r = call i8 @llvm.foobar(i8 0, i16 1)
+  ret void
+}
+"#;
+    parse_module(declared).expect("explicitly declared llvm name");
+}
+
+#[test]
+fn upgrades_legacy_dbg_value_offset_argument() {
+    let source = r#"
+define void @f() {
+  call void @llvm.dbg.value(metadata i32 0, i64 0, metadata !0, metadata !DIExpression()), !dbg !1
+  ret void
+}
+declare void @llvm.dbg.value(metadata, i64, metadata, metadata)
+!0 = !{}
+!1 = !{}
+"#;
+    let module = parse_module(source).expect("legacy dbg.value offset");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("#dbg_value(i32 0, !0, !DIExpression()"),
+        "{printed}"
+    );
+    assert!(!printed.contains("@llvm.dbg.value"), "{printed}");
+}
+
+#[test]
+fn accepts_metadata_string_debug_field_values() {
+    let source = r#"
+!0 = !DITemplateValueParameter(tag: DW_TAG_GNU_template_template_param, name: "param", value: !"template")
+"#;
+    let module = parse_module(source).expect("metadata string debug field");
+    let printed = print_module(&module);
+    assert!(printed.contains(r#"value: !"template""#), "{printed}");
+}
+
+#[test]
+fn allows_callbr_to_amdgcn_kill() {
+    let source = r#"
+define void @f(i1 %c) {
+  callbr void @llvm.amdgcn.kill(i1 %c) to label %cont [label %kill]
+kill:
+  unreachable
+cont:
+  ret void
+}
+"#;
+    let module = parse_module(source).expect("callbr amdgcn.kill");
+    verify_module(&module).expect("callbr amdgcn.kill verifies");
+}
+
+#[test]
+fn allows_ctlz_without_is_zero_poison_flag() {
+    let source = r#"
+declare i32 @llvm.ctlz.i32.p0(i32, i1 immarg)
+define i32 @f(i32 %a) {
+  %r = call i32 @llvm.ctlz.i32.p0(i32 %a)
+  ret i32 %r
+}
+"#;
+    let module = parse_module(source).expect("legacy ctlz call");
+    verify_module(&module).expect("legacy ctlz verifies");
+}
+
+#[test]
+fn rejects_register_intrinsic_signature_mismatch() {
+    let source = r#"
+declare i64 @llvm.read_register(metadata)
+define i32 @f() {
+  %r = call i32 @llvm.read_register(metadata !0)
+  ret i32 %r
+}
+!0 = !{!"rax"}
+"#;
+    let module = parse_module(source).expect("register intrinsic");
+    let errors = verify_module(&module).expect_err("signature mismatch");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.to_string().contains("incompatible signature")),
+        "{errors:?}"
+    );
+}

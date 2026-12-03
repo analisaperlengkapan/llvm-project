@@ -11,6 +11,7 @@ pub mod debug;
 mod float;
 pub mod function;
 pub mod inst;
+mod intrinsics;
 pub mod linkage;
 pub mod module;
 pub mod names;
