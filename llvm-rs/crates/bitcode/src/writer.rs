@@ -3871,10 +3871,119 @@ fn enumerate_type_order(module: &Module) -> Vec<TypeId> {
 
     let mut state = vec![0u8; module.types.len()];
     let mut order = Vec::with_capacity(module.types.len());
-    for (id, _) in module.types.iter() {
+    for (id, ty) in module.types.iter() {
+        if unused_opaque_type(module, id, ty) {
+            continue;
+        }
         visit(module, id, &mut state, &mut order);
     }
     order
+}
+
+fn unused_opaque_type(module: &Module, id: TypeId, ty: &Type) -> bool {
+    match ty {
+        Type::Opaque => !type_id_used(module, id),
+        Type::Struct { name, fields, .. } => {
+            name.is_some() && fields.is_empty() && !type_id_used(module, id)
+        }
+        _ => false,
+    }
+}
+
+fn type_id_used(module: &Module, target: TypeId) -> bool {
+    for (id, ty) in module.types.iter() {
+        if id == target || matches!(ty, Type::Opaque) {
+            continue;
+        }
+        if matches!(ty, Type::Struct { name: Some(_), fields, .. } if fields.is_empty()) {
+            continue;
+        }
+        if type_contains(module, id, target) {
+            return true;
+        }
+    }
+    for global in module.globals.values() {
+        if global.ty == target {
+            return true;
+        }
+        if let Some(init) = global.init
+            && module.constant(init).ty == target
+        {
+            return true;
+        }
+    }
+    for (_, function) in module.functions.iter() {
+        if function.ty == target {
+            return true;
+        }
+    }
+    for (_, constant) in module.constants.iter() {
+        if constant.ty == target {
+            return true;
+        }
+    }
+    let Type::Struct {
+        name: Some(name), ..
+    } = module.types.get(target)
+    else {
+        return false;
+    };
+    let needle = format!("%{name}");
+    if module
+        .attr_groups()
+        .iter()
+        .any(|(_, text)| text.contains(&needle))
+    {
+        return true;
+    }
+    let references = |attrs: &[Attribute]| attrs.iter().any(|attr| attr.0.contains(&needle));
+    for function in module.functions.values() {
+        if references(&function.ret_attrs) || references(&function.attrs) {
+            return true;
+        }
+        for index in 0..function.param_count() {
+            if references(function.param_attrs(index)) {
+                return true;
+            }
+        }
+        for inst in function.insts.values() {
+            let data = match &inst.kind {
+                InstKind::Call { data, .. }
+                | InstKind::Invoke { data, .. }
+                | InstKind::CallBr { data, .. } => data,
+                _ => continue,
+            };
+            if references(&data.ret_attrs) || references(&data.attrs) {
+                return true;
+            }
+            if data.arg_attrs.iter().any(|attrs| references(attrs)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn type_contains(module: &Module, id: TypeId, target: TypeId) -> bool {
+    if id == target {
+        return true;
+    }
+    match module.types.get(id) {
+        Type::Array { elem, .. } | Type::Vector { elem, .. } => {
+            type_contains(module, *elem, target)
+        }
+        Type::Struct { fields, .. } => fields
+            .iter()
+            .any(|field| type_contains(module, *field, target)),
+        Type::Target { types, .. } => types.iter().any(|ty| type_contains(module, *ty, target)),
+        Type::Function { ret, params, .. } => {
+            type_contains(module, *ret, target)
+                || params
+                    .iter()
+                    .any(|param| type_contains(module, *param, target))
+        }
+        _ => false,
+    }
 }
 
 fn unnamed_addr_code(unnamed: bool, local: bool) -> u64 {
@@ -4252,7 +4361,8 @@ mod tests {
 
     #[test]
     fn metadata_call_operands_use_zero_based_ids() {
-        let mut module = llvm_rust_ir::parse_module("!0 = !\"a\"\n!1 = !\"b\"\n").expect("parse");
+        let mut module =
+            llvm_rust_ir::parse_module("!named = !{!0}\n!0 = !{!\"a\", !\"b\"}\n").expect("parse");
         let ids: Vec<MetadataId> = module
             .metadata
             .iter()

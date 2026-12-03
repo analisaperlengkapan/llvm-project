@@ -89,6 +89,7 @@ fn print_module_into(
     chunked: bool,
 ) -> std::io::Result<()> {
     let program_addrspace = module.program_address_space();
+    let mut emitted_blank = false;
     if let Some(value) = &module.source_filename {
         out.push_str("source_filename = ");
         write_quoted_bytes(out, value.as_bytes());
@@ -112,8 +113,8 @@ fn print_module_into(
         out.push('\n');
     }
     if !module.module_asm.is_empty() {
+        out.push_str("module asm\n");
         for text in &module.module_asm {
-            out.push_str("module asm\n");
             let mut rest = text.as_str();
             loop {
                 let (front, next) = match rest.split_once('\n') {
@@ -216,6 +217,7 @@ fn print_module_into(
         out.push('\n');
     }
     if chunked && !out.is_empty() {
+        emitted_blank = out.ends_with("\n\n");
         emit(out)?;
         out.clear();
     }
@@ -262,6 +264,12 @@ fn print_module_into(
         if let Some(text) = function_attr_text(module, function, &group_map) {
             let _ = writeln!(out, "; Function Attrs: {text}");
         }
+        if function.is_declaration {
+            let name = module.name(function.name);
+            if name.starts_with("llvm.") && !crate::intrinsics::is_known_intrinsic(name) {
+                let _ = writeln!(out, "; Unknown intrinsic");
+            }
+        }
         print_function(
             module,
             id,
@@ -273,13 +281,23 @@ fn print_module_into(
             out,
         );
         if chunked && !out.is_empty() {
+            emitted_blank = out.ends_with("\n\n");
             emit(out)?;
             out.clear();
         }
     }
 
     if !group_texts.is_empty() {
-        out.push('\n');
+        if out.is_empty() {
+            if !emitted_blank {
+                out.push('\n');
+            }
+        } else {
+            while out.ends_with('\n') {
+                out.pop();
+            }
+            out.push_str("\n\n");
+        }
         for (group, text) in group_texts.iter().enumerate() {
             let _ = writeln!(out, "attributes #{group} = {{ {text} }}");
         }
@@ -459,6 +477,10 @@ fn write_debug_string(
         return;
     }
     write_debug_ref(module, value, ids, out);
+}
+
+fn debug_string_is_empty(module: &Module, id: MetadataId) -> bool {
+    matches!(module.metadata(id), Metadata::String(text) if text.is_empty())
 }
 
 fn write_debug_required_string(module: &Module, value: Option<MetadataId>, out: &mut String) {
@@ -1264,19 +1286,19 @@ fn write_debug_node(
             }
             debug_field(out, &mut first, "file");
             write_debug_ref(module, *file, ids, out);
-            if producer.is_some() {
+            if producer.is_some_and(|id| !debug_string_is_empty(module, id)) {
                 debug_field(out, &mut first, "producer");
                 write_debug_string(module, *producer, ids, out);
             }
             debug_field(out, &mut first, "isOptimized");
             out.push_str(if *is_optimized { "true" } else { "false" });
-            if flags.is_some() {
+            if flags.is_some_and(|id| !debug_string_is_empty(module, id)) {
                 debug_field(out, &mut first, "flags");
                 write_debug_string(module, *flags, ids, out);
             }
             debug_field(out, &mut first, "runtimeVersion");
             write_u64(out, u64::from(*runtime_version));
-            if split_debug_filename.is_some() {
+            if split_debug_filename.is_some_and(|id| !debug_string_is_empty(module, id)) {
                 debug_field(out, &mut first, "splitDebugFilename");
                 write_debug_string(module, *split_debug_filename, ids, out);
             }
@@ -1845,6 +1867,22 @@ fn group_body_text(text: &str) -> String {
         }
         out.push(ch);
         index += ch.len_utf8();
+    }
+    let attrs = crate::parser::split_attribute_body(&out);
+    if attrs.iter().any(|attr| attr.starts_with('"'))
+        && attrs.iter().any(|attr| !attr.starts_with('"'))
+    {
+        let mut enums = Vec::with_capacity(attrs.len());
+        let mut strings = Vec::new();
+        for attr in attrs {
+            if attr.starts_with('"') {
+                strings.push(attr);
+            } else {
+                enums.push(attr);
+            }
+        }
+        enums.extend(strings);
+        return enums.join(" ");
     }
     out
 }
@@ -2496,7 +2534,7 @@ fn print_function(
                 out.push_str("No predecessors!");
             } else {
                 out.push_str("preds = ");
-                for (position, pred) in preds.iter().enumerate() {
+                for (position, pred) in preds.iter().rev().enumerate() {
                     if position > 0 {
                         out.push_str(", ");
                     }
@@ -3329,6 +3367,67 @@ fn write_instruction(
     }
 }
 
+fn fpclass_mask_names(mask: u128) -> String {
+    const NAMES: [(u128, &str); 16] = [
+        (1023, "all"),
+        (3, "nan"),
+        (1, "snan"),
+        (2, "qnan"),
+        (516, "inf"),
+        (4, "ninf"),
+        (512, "pinf"),
+        (96, "zero"),
+        (32, "nzero"),
+        (64, "pzero"),
+        (144, "sub"),
+        (16, "nsub"),
+        (128, "psub"),
+        (264, "norm"),
+        (8, "nnorm"),
+        (256, "pnorm"),
+    ];
+    if mask == 0 {
+        return "none".to_string();
+    }
+    let mut remaining = mask;
+    let mut text = String::new();
+    for (bits, name) in NAMES {
+        if remaining & bits == bits {
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(name);
+            remaining &= !bits;
+        }
+    }
+    text
+}
+
+fn pretty_arg_comment(
+    module: &Module,
+    callee: Operand,
+    index: usize,
+    arg: Operand,
+) -> Option<String> {
+    if index != 1 {
+        return None;
+    }
+    let OperandKind::Function(id) = callee.kind() else {
+        return None;
+    };
+    let name = module.name(module.functions[id].name);
+    if !name.starts_with("llvm.is.fpclass.") {
+        return None;
+    }
+    let OperandKind::Const(id) = arg.kind() else {
+        return None;
+    };
+    let ConstKind::Int(mask) = module.constant(id).kind else {
+        return None;
+    };
+    Some(format!("({})", fpclass_mask_names(mask)))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_call(
     module: &Module,
@@ -3383,6 +3482,11 @@ fn write_call(
     for (index, arg) in args.iter().enumerate() {
         if index > 0 {
             out.push_str(", ");
+        }
+        if let Some(comment) = pretty_arg_comment(module, callee, index, *arg) {
+            out.push_str("/* ");
+            out.push_str(&comment);
+            out.push_str(" */ ");
         }
         write_type(out, &module.types, arg.ty);
         out.push(' ');
@@ -3701,6 +3805,18 @@ fn write_constant_cached(
             write_quoted_bytes(out, constraints);
         }
         ConstKind::Aggregate(elems) => {
+            if !elems.is_empty() && elems.iter().all(|elem| is_zero_constant(module, *elem)) {
+                out.push_str("zeroinitializer");
+                return;
+            }
+            if let Type::Array { elem, .. } = module.types.get(constant.ty)
+                && matches!(module.types.get(*elem), Type::Int(8) | Type::Byte(8))
+                && let Some(bytes) = byte_array_bytes(module, elems)
+            {
+                out.push('c');
+                write_quoted_bytes(out, &bytes);
+                return;
+            }
             if !elems.is_empty() && matches!(module.types.get(constant.ty), Type::Vector { .. }) {
                 let first = elems[0];
                 let first_kind = &module.constant(first).kind;
@@ -3708,7 +3824,18 @@ fn write_constant_cached(
                     .iter()
                     .all(|elem| module.constant(*elem).kind == *first_kind)
                 {
-                    if matches!(first_kind, ConstKind::Int(0) | ConstKind::Float(0)) {
+                    let fixed_pointer = matches!(
+                        module.types.get(constant.ty),
+                        Type::Vector {
+                            scalable: false,
+                            elem,
+                            ..
+                        } if matches!(module.types.get(*elem), Type::Pointer(_))
+                    );
+                    if fixed_pointer && !matches!(first_kind, ConstKind::Null) {
+                        // LLVM prints fixed vectors of non-null pointers as an
+                        // explicit element list rather than a splat.
+                    } else if matches!(first_kind, ConstKind::Int(0) | ConstKind::Float(0)) {
                         out.push_str("zeroinitializer");
                     } else {
                         out.push_str("splat (");
@@ -3717,7 +3844,9 @@ fn write_constant_cached(
                         write_constant_cached(module, first, out, block_slot_cache);
                         out.push(')');
                     }
-                    return;
+                    if !fixed_pointer || matches!(first_kind, ConstKind::Null) {
+                        return;
+                    }
                 }
             }
             let (open, close, padded) = match module.types.get(constant.ty) {
@@ -3775,6 +3904,13 @@ fn scalable_splat_value(
     ) {
         return None;
     }
+    let Type::Vector { elem, .. } = module.types.get(result_ty) else {
+        return None;
+    };
+    // LLVM only folds scalable splats back for non-pointer element types.
+    if matches!(module.types.get(*elem), Type::Pointer(_)) {
+        return None;
+    }
     let OperandKind::Const(lhs_id) = lhs.kind() else {
         return None;
     };
@@ -3824,6 +3960,26 @@ fn scalable_splat_value(
         return None;
     };
     Some((module.constant(value_id).ty, value_id))
+}
+
+fn is_zero_constant(module: &Module, id: ConstId) -> bool {
+    match &module.constant(id).kind {
+        ConstKind::Int(0) | ConstKind::Null | ConstKind::ZeroInitializer => true,
+        ConstKind::Float(0) | ConstKind::Float128(0) => true,
+        ConstKind::Aggregate(elems) => elems.iter().all(|elem| is_zero_constant(module, *elem)),
+        _ => false,
+    }
+}
+
+fn byte_array_bytes(module: &Module, elems: &[ConstId]) -> Option<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(elems.len());
+    for elem in elems {
+        let ConstKind::Int(value) = module.constant(*elem).kind else {
+            return None;
+        };
+        bytes.push(u8::try_from(value).ok()?);
+    }
+    Some(bytes)
 }
 
 fn write_const_expr(
@@ -4115,6 +4271,15 @@ fn write_float128(module: &Module, ty: TypeId, bits: u128, out: &mut String) {
             let low = bits as u64;
             let high = (bits >> 64) as u64;
             let _ = write!(out, "f0x{low:016X}{high:016X}");
+        }
+        FloatKind::Fp128 => {
+            if let Some(text) = crate::float::fp128_decimal_text(bits)
+                && crate::parser::parse_float_bits(&text, kind) == Some(bits)
+            {
+                out.push_str(&text);
+            } else {
+                let _ = write!(out, "f0x{bits:032X}");
+            }
         }
         _ => {
             let _ = write!(out, "f0x{bits:032X}");

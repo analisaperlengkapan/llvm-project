@@ -197,6 +197,9 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
     }
 
     for (id, function) in module.functions.iter() {
+        if function.is_placeholder && module.name(function.name).starts_with(".remangle.") {
+            continue;
+        }
         if !module.types.is_valid(function.ty) {
             if module.global_named(function.name).is_some()
                 || module.name(function.name).starts_with("llvm.")

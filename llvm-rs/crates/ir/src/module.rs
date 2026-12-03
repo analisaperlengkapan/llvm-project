@@ -9,7 +9,7 @@ use llvm_rust_support::{Arena, Error, FastHashMap, Idx, Interner, Result, Symbol
 use crate::constant::{ConstExpr, ConstId, ConstKind, Constant, ConstantPool};
 use crate::debug::DebugKind;
 use crate::function::{FuncId, Function, LocalId};
-use crate::inst::{InstKind, Instruction, MetadataAttachment};
+use crate::inst::{BinOp, CastOp, GepIndex, InstKind, Instruction, MetadataAttachment};
 use crate::linkage::{Linkage, Visibility};
 use crate::ty::{FloatKind, INVALID_TYPE, Type, TypeId, TypeTable};
 use crate::value::{Operand, OperandKind};
@@ -1541,7 +1541,7 @@ impl Module {
     /// Returns the canonical order and the live set from a single traversal.
     pub fn live_metadata_in_order(&self) -> (Vec<MetadataId>, FastHashSet<MetadataId>) {
         let ordered = self.ordered_metadata();
-        let live = self.live_metadata_with_order(ordered.clone());
+        let live = self.live_metadata_with_order(Vec::new());
         (ordered, live)
     }
 
@@ -1668,9 +1668,26 @@ impl Module {
     /// Metadata nodes in LLVM's printer order: depth-first from named roots,
     /// then remaining definitions in record order.
     pub fn ordered_metadata(&self) -> Vec<MetadataId> {
+        let live = self.live_metadata_with_order(Vec::new());
         let mut ordered = Vec::with_capacity(self.metadata_nodes.len());
         let mut seen = FastHashSet::default();
         let mut stack = Vec::new();
+        let mut global_roots = Vec::new();
+        for (_, global) in self.globals.iter() {
+            for attachment in global.metadata() {
+                if self.is_printable_metadata(attachment.node) {
+                    global_roots.push(attachment.node);
+                }
+            }
+        }
+        stack.extend(global_roots.into_iter().rev());
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            ordered.push(id);
+            self.push_printable_metadata_children(id, &mut stack);
+        }
         for (_, roots) in &self.named_metadata {
             for root in roots.iter().rev() {
                 if self.is_printable_metadata(*root) {
@@ -1685,18 +1702,11 @@ impl Module {
                 self.push_printable_metadata_children(id, &mut stack);
             }
         }
-        let mut attachment_roots = Vec::new();
-        for (_, global) in self.globals.iter() {
-            for attachment in global.metadata() {
-                if self.is_printable_metadata(attachment.node) {
-                    attachment_roots.push(attachment.node);
-                }
-            }
-        }
+        let mut function_roots = Vec::new();
         for (_, function) in self.functions.iter() {
             for attachment in function.metadata() {
                 if self.is_printable_metadata(attachment.node) {
-                    attachment_roots.push(attachment.node);
+                    function_roots.push(attachment.node);
                 }
             }
             for (_, inst) in function.insts.iter() {
@@ -1705,18 +1715,18 @@ impl Module {
                     record.push_metadata_refs(&mut refs);
                     for id in refs {
                         if self.is_printable_metadata(id) {
-                            attachment_roots.push(id);
+                            function_roots.push(id);
                         }
                     }
                 }
                 for attachment in inst.metadata() {
                     if self.is_printable_metadata(attachment.node) {
-                        attachment_roots.push(attachment.node);
+                        function_roots.push(attachment.node);
                     }
                 }
             }
         }
-        stack.extend(attachment_roots.into_iter().rev());
+        stack.extend(function_roots.into_iter().rev());
         while let Some(id) = stack.pop() {
             if !seen.insert(id) {
                 continue;
@@ -1725,7 +1735,8 @@ impl Module {
             self.push_printable_metadata_children(id, &mut stack);
         }
         for id in &self.metadata_nodes {
-            if seen.insert(*id)
+            if live.contains(id)
+                && seen.insert(*id)
                 && (self.is_printable_metadata(*id)
                     || matches!(
                         self.metadata(*id),
@@ -1744,6 +1755,7 @@ impl Module {
             };
             for operand in operands.iter().rev() {
                 if let MetadataOperand::Inline(child) = operand
+                    && live.contains(child)
                     && self.is_printable_metadata(*child)
                 {
                     inline.push(*child);
@@ -2059,6 +2071,74 @@ impl Module {
         }
         self.functions[id].name = name;
         self.function_names.entry(name).or_insert(id);
+    }
+
+    /// Moves a function to the end of the source order.
+    pub fn move_function_to_end(&mut self, id: FuncId) {
+        if self.function_order.len() <= id.index() {
+            self.function_order.resize(id.index() + 1, u32::MAX);
+        }
+        self.function_order[id.index()] = self.next_order;
+        self.next_order += 1;
+        self.invalidate_unnamed_slots();
+    }
+
+    /// Retargets every reference to `from` onto `to` and hides `from`.
+    ///
+    /// Used when an auto-upgraded intrinsic declaration collapses onto an
+    /// existing canonical declaration.
+    pub fn merge_function(&mut self, from: FuncId, to: FuncId) {
+        if from == to {
+            return;
+        }
+        if self.functions[from].param_count() > self.functions[to].param_count() {
+            let source = self.functions[from].clone();
+            self.functions[to].copy_signature_from(&source);
+        }
+        let target_ty = self.functions[to].ty;
+        let rewrite = |operand: &mut Operand| {
+            if matches!(operand.kind(), OperandKind::Function(id) if id == from) {
+                operand.ty = target_ty;
+                operand.set_kind(OperandKind::Function(to));
+            }
+        };
+        for function in self.functions.values_mut() {
+            for inst in function.insts.values_mut() {
+                for_each_operand_mut(&mut inst.kind, rewrite);
+            }
+        }
+        for constant in self.constants.values_mut() {
+            match &mut constant.kind {
+                ConstKind::Function(id) => {
+                    if *id == from {
+                        *id = to;
+                    }
+                }
+                ConstKind::BlockAddress { function, .. } => {
+                    if *function == from {
+                        *function = to;
+                    }
+                }
+                ConstKind::Expr(expr) => {
+                    for_each_const_expr_operand_mut(expr, rewrite);
+                }
+                _ => {}
+            }
+        }
+        let old_name = self.functions[from].name;
+        if self.function_names.get(&old_name).copied() == Some(from) {
+            self.function_names.remove(&old_name);
+        }
+        if let (Some(&from_order), Some(&to_order)) = (
+            self.function_order.get(from.index()),
+            self.function_order.get(to.index()),
+        ) && from_order < to_order
+            && let Some(slot) = self.function_order.get_mut(to.index())
+        {
+            *slot = from_order;
+        }
+        self.functions[from].ty = INVALID_TYPE;
+        self.functions[from].is_placeholder = true;
     }
 
     /// Returns the function with `name`, creating a placeholder when needed.
@@ -2590,6 +2670,11 @@ impl Module {
     /// Adds a constant to the module pool, reusing an identical scalar.
     #[inline]
     pub fn add_constant(&mut self, constant: Constant) -> ConstId {
+        if let ConstKind::Expr(expr) = &constant.kind
+            && let Some(folded) = self.fold_const_expr(constant.ty, expr)
+        {
+            return folded;
+        }
         if let ConstKind::Aggregate(elements) = &constant.kind {
             let key = AggregateKey {
                 ty: constant.ty,
@@ -2618,6 +2703,186 @@ impl Module {
         self.constant_keys.insert(key, id);
         self.last_constant = Some((key, id));
         id
+    }
+
+    fn fold_const_expr(&mut self, ty: TypeId, expr: &ConstExpr) -> Option<ConstId> {
+        match expr {
+            ConstExpr::Binary {
+                op,
+                lhs,
+                rhs,
+                flags: _,
+            } => {
+                let lhs = operand_const_id(*lhs)?;
+                let rhs = operand_const_id(*rhs)?;
+                let lhs_kind = self.constant(lhs).kind.clone();
+                let rhs_kind = self.constant(rhs).kind.clone();
+                if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Or | BinOp::Xor)
+                    && matches!(rhs_kind, ConstKind::Int(0))
+                {
+                    return Some(lhs);
+                }
+                if *op == BinOp::Mul && matches!(rhs_kind, ConstKind::Int(1)) {
+                    return Some(lhs);
+                }
+                let bits = self.types.get(ty).int_bits()?;
+                if bits == 0 || bits > 128 {
+                    return None;
+                }
+                let mask = int_mask(bits);
+                let lv = match lhs_kind {
+                    ConstKind::Int(value) => value & mask,
+                    _ => return None,
+                };
+                let rv = match rhs_kind {
+                    ConstKind::Int(value) => value & mask,
+                    _ => return None,
+                };
+                if *op == BinOp::And && rv == mask {
+                    return Some(lhs);
+                }
+                let value = match op {
+                    BinOp::Add => lv.wrapping_add(rv),
+                    BinOp::Sub => lv.wrapping_sub(rv),
+                    BinOp::Mul => lv.wrapping_mul(rv),
+                    BinOp::And => lv & rv,
+                    BinOp::Or => lv | rv,
+                    BinOp::Xor => lv ^ rv,
+                    BinOp::Shl | BinOp::LShr | BinOp::AShr => {
+                        if rv >= u128::from(bits) {
+                            return None;
+                        }
+                        let shift = rv as u32;
+                        match op {
+                            BinOp::Shl => lv << shift,
+                            BinOp::LShr => lv >> shift,
+                            _ => (sign_extend(lv, bits) >> shift) as u128,
+                        }
+                    }
+                    BinOp::UDiv | BinOp::URem => {
+                        if rv == 0 {
+                            return None;
+                        }
+                        if *op == BinOp::UDiv { lv / rv } else { lv % rv }
+                    }
+                    BinOp::SDiv | BinOp::SRem => {
+                        if rv == 0 {
+                            return None;
+                        }
+                        let left = sign_extend(lv, bits);
+                        let right = sign_extend(rv, bits);
+                        if *op == BinOp::SDiv {
+                            left.checked_div(right)? as u128
+                        } else {
+                            left.checked_rem(right)? as u128
+                        }
+                    }
+                    _ => return None,
+                };
+                Some(self.const_int(ty, value & mask))
+            }
+            ConstExpr::Cast { op, value } => {
+                let value = operand_const_id(*value)?;
+                let kind = self.constant(value).kind.clone();
+                match op {
+                    CastOp::Trunc | CastOp::ZExt => {
+                        let bits = self.types.get(ty).int_bits()?;
+                        if bits == 0 || bits > 128 {
+                            return None;
+                        }
+                        let ConstKind::Int(value) = kind else {
+                            return None;
+                        };
+                        Some(self.const_int(ty, value & int_mask(bits)))
+                    }
+                    CastOp::SExt => {
+                        let bits = self.types.get(ty).int_bits()?;
+                        let source_bits = self.types.get(self.constant(value).ty).int_bits()?;
+                        if bits == 0 || bits > 128 || source_bits == 0 || source_bits > 128 {
+                            return None;
+                        }
+                        let ConstKind::Int(value) = kind else {
+                            return None;
+                        };
+                        Some(self.const_int(
+                            ty,
+                            (sign_extend(value & int_mask(source_bits), source_bits) as u128)
+                                & int_mask(bits),
+                        ))
+                    }
+                    CastOp::IntToPtr if matches!(kind, ConstKind::Int(0)) => {
+                        Some(self.const_null(ty))
+                    }
+                    CastOp::PtrToInt if matches!(kind, ConstKind::Null) => {
+                        Some(self.const_int(ty, 0))
+                    }
+                    CastOp::BitCast => self.fold_vector_bitcast(ty, value),
+                    _ => None,
+                }
+            }
+            ConstExpr::Gep(gep) => {
+                let base = operand_const_id(gep.ptr)?;
+                match self.constant(base).kind {
+                    ConstKind::Undef => Some(self.const_undef(ty)),
+                    ConstKind::Poison => Some(self.const_poison(ty)),
+                    ConstKind::Null | ConstKind::ZeroInitializer
+                        if gep.indices.iter().all(|index| {
+                            operand_const_id(index.value).is_some_and(|id| {
+                                matches!(self.constant(id).kind, ConstKind::Int(0))
+                                    || is_zero_aggregate(self, id)
+                            })
+                        }) =>
+                    {
+                        Some(self.const_null(ty))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn fold_vector_bitcast(&mut self, ty: TypeId, value: ConstId) -> Option<ConstId> {
+        let Type::Vector { elem, len, .. } = self.types.get(ty) else {
+            return None;
+        };
+        let dest_elem = *elem;
+        let dest_len = *len;
+        let source_ty = self.constant(value).ty;
+        let Type::Vector { elem, .. } = self.types.get(source_ty) else {
+            return None;
+        };
+        let source_elem = *elem;
+        let (source_value, all_same) = match &self.constant(value).kind {
+            ConstKind::ZeroInitializer => (0, true),
+            ConstKind::Aggregate(elements) if !elements.is_empty() => {
+                let first = match self.constant(elements[0]).kind {
+                    ConstKind::Int(value) => value,
+                    _ => return None,
+                };
+                let all_same = elements.iter().all(|elem| {
+                    matches!(self.constant(*elem).kind, ConstKind::Int(value) if value == first)
+                });
+                (first, all_same)
+            }
+            _ => return None,
+        };
+        let source_bits = self.types.get(source_elem).int_bits()?;
+        let dest_bits = self.types.get(dest_elem).int_bits()?;
+        if source_bits == 0 || dest_bits == 0 || source_bits > 128 || dest_bits > 128 {
+            return None;
+        }
+        let source_mask = int_mask(source_bits);
+        let dest_mask = int_mask(dest_bits);
+        let source_value = source_value & source_mask;
+        if all_same && (source_value == 0 || source_value == source_mask) {
+            if source_value == 0 {
+                return Some(self.const_zero(ty));
+            }
+            let element = self.const_int(dest_elem, dest_mask);
+            return Some(self.const_aggregate(ty, vec![element; dest_len as usize]));
+        }
+        None
     }
 
     /// Reserves a constant slot without uniquing it.
@@ -2696,6 +2961,106 @@ impl Module {
     /// Creates an aggregate constant.
     pub fn const_aggregate(&mut self, ty: TypeId, elems: Vec<ConstId>) -> ConstId {
         self.add_constant(Constant::new(ty, ConstKind::Aggregate(elems)))
+    }
+
+    /// Canonicalizes constant GEP index types the way LLVM's constant folder
+    /// does: scalar indices of a vector GEP become splats, while splatted
+    /// struct-field indices become scalars.
+    pub fn normalize_gep_indices(
+        &mut self,
+        source_ty: TypeId,
+        result_ty: TypeId,
+        indices: &mut [GepIndex],
+    ) {
+        let result_vector = match self.types.get(result_ty) {
+            Type::Vector { len, scalable, .. } => Some((*len, *scalable)),
+            _ => None,
+        };
+        let mut current = source_ty;
+        for (position, index) in indices.iter_mut().enumerate() {
+            let current_ty = (current != INVALID_TYPE).then(|| self.types.get(current).clone());
+            if position > 0 && matches!(current_ty, Some(Type::Struct { .. })) {
+                if let Some((elem_ty, scalar)) = self.scalar_from_splat(index.ty, index.value) {
+                    index.ty = elem_ty;
+                    index.value = Operand::constant(elem_ty, scalar);
+                }
+            } else if position > 0 || result_vector.is_some() {
+                if let Some((len, scalable)) = result_vector
+                    && matches!(self.types.get(index.ty), Type::Int(_) | Type::Byte(_))
+                    && let OperandKind::Const(value) = index.value.kind()
+                {
+                    let vector_ty = self.types.vector(index.ty, len, scalable);
+                    let kind = if matches!(self.constant(value).kind, ConstKind::Int(0)) {
+                        ConstKind::ZeroInitializer
+                    } else {
+                        ConstKind::Aggregate(vec![value; len as usize])
+                    };
+                    index.ty = vector_ty;
+                    index.value = Operand::constant(
+                        vector_ty,
+                        self.add_constant(Constant::new(vector_ty, kind)),
+                    );
+                }
+            }
+            if position > 0 && current != INVALID_TYPE {
+                current = self.gep_index_result_type(current, index);
+            }
+        }
+    }
+
+    fn scalar_from_splat(&mut self, ty: TypeId, operand: Operand) -> Option<(TypeId, ConstId)> {
+        let elem = match self.types.get(ty) {
+            Type::Vector { elem, .. } => *elem,
+            _ => return None,
+        };
+        let OperandKind::Const(id) = operand.kind() else {
+            return None;
+        };
+        match &self.constant(id).kind {
+            ConstKind::ZeroInitializer => {
+                let scalar = if self.types.get(elem).is_integer() {
+                    self.const_int(elem, 0)
+                } else {
+                    self.const_zero(elem)
+                };
+                Some((elem, scalar))
+            }
+            ConstKind::Aggregate(elems)
+                if !elems.is_empty()
+                    && elems
+                        .iter()
+                        .all(|elem| self.constant(*elem).kind == self.constant(elems[0]).kind) =>
+            {
+                Some((elem, elems[0]))
+            }
+            _ => None,
+        }
+    }
+
+    fn gep_index_result_type(&self, current: TypeId, index: &GepIndex) -> TypeId {
+        let lane = match index.value.kind() {
+            OperandKind::Const(id) => match &self.constant(id).kind {
+                ConstKind::Int(value) => Some(*value),
+                ConstKind::ZeroInitializer => Some(0),
+                ConstKind::Aggregate(elems) => elems.first().and_then(|elem| {
+                    if let ConstKind::Int(value) = self.constant(*elem).kind {
+                        Some(value)
+                    } else {
+                        None
+                    }
+                }),
+                _ => None,
+            },
+            _ => None,
+        };
+        match self.types.get(current) {
+            Type::Array { elem, .. } | Type::Vector { elem, .. } => *elem,
+            Type::Struct { fields, .. } => lane
+                .and_then(|lane| usize::try_from(lane).ok())
+                .and_then(|lane| fields.get(lane).copied())
+                .unwrap_or(current),
+            _ => INVALID_TYPE,
+        }
     }
 
     /// Returns the type of a constant.
@@ -3296,6 +3661,47 @@ fn remap_attachment_list(
 ) {
     for attachment in attachments {
         attachment.node = remap(attachment.node);
+    }
+}
+
+fn for_each_const_expr_operand_mut(expr: &mut ConstExpr, mut visit: impl FnMut(&mut Operand)) {
+    match expr {
+        ConstExpr::Gep(gep) => {
+            visit(&mut gep.ptr);
+            for index in &mut gep.indices {
+                visit(&mut index.value);
+            }
+        }
+        ConstExpr::Cast { value, .. }
+        | ConstExpr::DsoLocalEquivalent { value }
+        | ConstExpr::NoCfi { value } => visit(value),
+        ConstExpr::Binary { lhs, rhs, .. } => {
+            visit(lhs);
+            visit(rhs);
+        }
+        ConstExpr::InsertElement {
+            vector,
+            value,
+            index,
+        } => {
+            visit(vector);
+            visit(value);
+            visit(index);
+        }
+        ConstExpr::ExtractElement { vector, index } => {
+            visit(vector);
+            visit(index);
+        }
+        ConstExpr::ShuffleVector { lhs, rhs, mask } => {
+            visit(lhs);
+            visit(rhs);
+            visit(mask);
+        }
+        ConstExpr::Ptrauth { operands } => {
+            for operand in operands {
+                visit(operand);
+            }
+        }
     }
 }
 
@@ -4076,4 +4482,40 @@ fn retarget_operand_type(types: &TypeTable, operand: &mut Operand, expected: Typ
         )));
     }
     Ok(())
+}
+
+fn operand_const_id(operand: Operand) -> Option<ConstId> {
+    match operand.kind() {
+        OperandKind::Const(id) => Some(id),
+        _ => None,
+    }
+}
+
+fn int_mask(bits: u32) -> u128 {
+    if bits >= 128 {
+        u128::MAX
+    } else {
+        (1u128 << bits) - 1
+    }
+}
+
+fn sign_extend(value: u128, bits: u32) -> i128 {
+    if bits == 0 {
+        return 0;
+    }
+    if bits >= 128 {
+        return value as i128;
+    }
+    let shift = 128 - bits;
+    ((value << shift) as i128) >> shift
+}
+
+fn is_zero_aggregate(module: &Module, id: ConstId) -> bool {
+    match &module.constant(id).kind {
+        ConstKind::ZeroInitializer => true,
+        ConstKind::Aggregate(elements) => elements
+            .iter()
+            .all(|elem| matches!(module.constant(*elem).kind, ConstKind::Int(0))),
+        _ => false,
+    }
 }

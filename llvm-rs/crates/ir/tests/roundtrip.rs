@@ -2924,19 +2924,20 @@ fn trailing_metadata_commas_are_rejected() {
 }
 
 #[test]
-fn unrooted_metadata_keeps_record_order() {
+fn rooted_metadata_follows_depth_first_order() {
     let source = r#"
+!named = !{!0, !1, !2}
 !0 = !{!2}
 !1 = distinct !{i32 1}
 !2 = distinct !{i32 2}
 "#;
     let printed = roundtrip(source);
-    let first = printed.find("!0 = !{!2}").expect("!0 definition");
+    let first = printed.find("!0 = !{!1}").expect("!0 definition");
     let second = printed
-        .find("!1 = distinct !{i32 1}")
+        .find("!1 = distinct !{i32 2}")
         .expect("!1 definition");
     let third = printed
-        .find("!2 = distinct !{i32 2}")
+        .find("!2 = distinct !{i32 1}")
         .expect("!2 definition");
     assert!(first < second && second < third, "{printed}");
 }
@@ -3039,17 +3040,18 @@ fn nested_identical_metadata_nodes_are_uniqued() {
 }
 
 #[test]
-fn unrooted_inline_metadata_tuples_are_numbered() {
+fn inline_metadata_tuples_follow_depth_first_order() {
     let source = r#"
+!named = !{!0, !1}
 !0 = !{!{i32 1}}
 !1 = distinct !{i32 2}
 "#;
     let printed = roundtrip(source);
-    let first = printed.find("!0 = !{!2}").expect("!0 definition");
-    let second = printed
-        .find("!1 = distinct !{i32 2}")
-        .expect("!1 definition");
-    let third = printed.find("!2 = !{i32 1}").expect("inline definition");
+    let first = printed.find("!0 = !{!1}").expect("!0 definition");
+    let second = printed.find("!1 = !{i32 1}").expect("inline definition");
+    let third = printed
+        .find("!2 = distinct !{i32 2}")
+        .expect("!2 definition");
     assert!(first < second && second < third, "{printed}");
 }
 
@@ -4032,7 +4034,7 @@ fn wide_decimal_literals_round_once_at_target_precision() {
         "{printed}"
     );
     assert!(
-        printed.contains("@tenth = global fp128 f0x3FFB999999999999999999999999999A"),
+        printed.contains("@tenth = global fp128 1.000000e-01"),
         "{printed}"
     );
     assert!(
@@ -4043,7 +4045,6 @@ fn wide_decimal_literals_round_once_at_target_precision() {
         printed.contains("@half_above = global half 1.000980e+00"),
         "{printed}"
     );
-    assert!(!printed.contains("1.000000e-01"), "{printed}");
 }
 
 #[test]
@@ -4977,6 +4978,7 @@ declare void @llvm.dbg.value(metadata, i64, metadata, metadata)
 #[test]
 fn accepts_metadata_string_debug_field_values() {
     let source = r#"
+!named = !{!0}
 !0 = !DITemplateValueParameter(tag: DW_TAG_GNU_template_template_param, name: "param", value: !"template")
 "#;
     let module = parse_module(source).expect("metadata string debug field");
@@ -5092,6 +5094,55 @@ define riscv_vls_cc(32) void @f() {
     );
     assert!(
         printed.contains("call riscv_vls_cc(64) void @g()"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn folds_integer_constant_expressions() {
+    let source = r#"
+@C = global i32 trunc (i64 42 to i32)
+@F = global ptr inttoptr (i32 add (i32 5, i32 -5) to ptr)
+@G = global ptr inttoptr (i32 sub (i32 5, i32 5) to ptr)
+@H = global ptr inttoptr (i8 5 to ptr)
+@I = global <2 x i32> bitcast (<4 x i16> <i16 -1, i16 -1, i16 -1, i16 -1> to <2 x i32>)
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("@C = global i32 42"), "{printed}");
+    assert!(printed.contains("@F = global ptr null"), "{printed}");
+    assert!(printed.contains("@G = global ptr null"), "{printed}");
+    assert!(
+        printed.contains("@H = global ptr inttoptr (i8 5 to ptr)"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("@I = global <2 x i32> splat (i32 -1)"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn canonicalizes_constant_gep_indices() {
+    let source = r#"
+@z = global <2 x ptr> getelementptr ([3 x { i32, i32 }], <2 x ptr> zeroinitializer, <2 x i32> <i32 1, i32 2>, <2 x i32> <i32 2, i32 3>, <2 x i32> <i32 1, i32 1>)
+@scalar_index = global <2 x ptr> getelementptr (i16, <2 x ptr> null, i32 3)
+@g = external global i8
+@struct_index = global <2 x ptr> getelementptr ({ i8 }, <2 x ptr> <ptr @g, ptr @g>, <2 x i64> <i64 1, i64 1>, <2 x i32> <i32 0, i32 0>)
+"#;
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains("getelementptr ([3 x { i32, i32 }], <2 x ptr> splat (ptr null), <2 x i32> <i32 1, i32 2>, <2 x i32> <i32 2, i32 3>, i32 1)"),
+        "{printed}"
+    );
+    assert!(
+        printed
+            .contains("getelementptr (i16, <2 x ptr> splat (ptr null), <2 x i32> splat (i32 3))"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains(
+            "getelementptr ({ i8 }, <2 x ptr> <ptr @g, ptr @g>, <2 x i64> splat (i64 1), i32 0)"
+        ),
         "{printed}"
     );
 }

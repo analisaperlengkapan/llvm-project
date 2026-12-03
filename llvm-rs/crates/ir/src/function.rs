@@ -578,6 +578,19 @@ impl Function {
         self.param_count as usize
     }
 
+    /// Replaces this function's signature with a more complete declaration's.
+    pub fn copy_signature_from(&mut self, other: &Function) {
+        self.ty = other.ty;
+        self.param_count = other.param_count;
+        self.locals = other.locals.clone();
+        self.calling_conv = other.calling_conv;
+        self.ret_attrs = Arc::clone(&other.ret_attrs);
+        self.attrs = Arc::clone(&other.attrs);
+        if let Some(other_extras) = &other.extras {
+            self.extras_mut().param_attrs = other_extras.param_attrs.clone();
+        }
+    }
+
     /// Returns the attributes of parameter `index`.
     pub fn param_attrs(&self, index: usize) -> &[Attribute] {
         self.param_attrs_arc(index).map_or(&[], |attrs| attrs)

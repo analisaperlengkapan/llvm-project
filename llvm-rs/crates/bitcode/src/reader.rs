@@ -2941,6 +2941,8 @@ impl Reader {
                     });
                     index += 2;
                 }
+                self.module
+                    .normalize_gep_indices(source_ty, ty, &mut operands);
                 let mut operands = operands.into_iter();
                 let ptr = operands
                     .next()
@@ -2993,6 +2995,8 @@ impl Reader {
                     });
                     index += 2;
                 }
+                self.module
+                    .normalize_gep_indices(source_ty, ty, &mut operands);
                 let mut operands = operands.into_iter();
                 let ptr = operands
                     .next()

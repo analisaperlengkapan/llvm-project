@@ -103,6 +103,9 @@ pub fn parse_module_with_release<'a>(
     parser.module.drop_invalid_debug_info();
     parser.module.assign_unnamed_slots();
     parser.validate_uselistorder()?;
+    upgrade_intrinsic_declarations(&mut parser.module);
+    remangle_intrinsic_declarations(&mut parser.module);
+    upgrade_intrinsic_declarations(&mut parser.module);
     Ok(parser.module)
 }
 
@@ -166,6 +169,79 @@ fn minmax_type_suffix(types: &crate::ty::TypeTable, ty: &Type) -> Option<String>
             })
         }
         _ => None,
+    }
+}
+
+fn mangle_type(types: &crate::ty::TypeTable, ty: TypeId) -> String {
+    match types.get(ty) {
+        Type::Void => "isVoid".to_string(),
+        Type::Metadata => "Metadata".to_string(),
+        Type::Int(bits) | Type::Byte(bits) => format!("i{bits}"),
+        Type::Float(kind) => match kind {
+            FloatKind::Half => "f16",
+            FloatKind::BFloat => "bf16",
+            FloatKind::Float => "f32",
+            FloatKind::Double => "f64",
+            FloatKind::X86Fp80 => "f80",
+            FloatKind::Fp128 => "f128",
+            FloatKind::PpcFp128 => "ppcf128",
+        }
+        .to_string(),
+        Type::Pointer(addrspace) => format!("p{addrspace}"),
+        Type::Array { elem, len } => format!("a{len}{}", mangle_type(types, *elem)),
+        Type::Vector {
+            elem,
+            len,
+            scalable,
+        } => format!(
+            "{}v{len}{}",
+            if *scalable { "nx" } else { "" },
+            mangle_type(types, *elem)
+        ),
+        Type::Struct {
+            name: Some(name), ..
+        } => format!("s_{name}s"),
+        Type::Struct { fields, .. } => {
+            let mut text = String::from("sl_");
+            for field in fields {
+                text.push_str(&mangle_type(types, *field));
+            }
+            text.push('s');
+            text
+        }
+        Type::Target {
+            name,
+            types: params,
+            ints,
+        } => {
+            let mut text = format!("t{name}");
+            for param in params {
+                text.push('_');
+                text.push_str(&mangle_type(types, *param));
+            }
+            for int in ints {
+                text.push('_');
+                text.push_str(&int.to_string());
+            }
+            text.push('t');
+            text
+        }
+        Type::Function {
+            ret,
+            params,
+            varargs,
+        } => {
+            let mut text = format!("f_{}", mangle_type(types, *ret));
+            for param in params {
+                text.push_str(&mangle_type(types, *param));
+            }
+            if *varargs {
+                text.push_str("vararg");
+            }
+            text.push('f');
+            text
+        }
+        Type::Label | Type::Token | Type::X86Mmx | Type::Opaque => String::new(),
     }
 }
 
@@ -1949,6 +2025,260 @@ fn canonicalize_attribute_group(attrs: &[Attribute]) -> String {
         }
     }
     entries.join(" ")
+}
+
+fn split_attr_tokens(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0usize;
+    let mut quoted = false;
+    let mut escaped = false;
+    for ch in text.chars() {
+        if quoted {
+            current.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                quoted = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                quoted = true;
+                current.push(ch);
+            }
+            '(' => {
+                depth += 1;
+                current.push(ch);
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                current.push(ch);
+            }
+            _ if ch.is_whitespace() && depth == 0 => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            _ => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = &tokens[index];
+        let key = attribute_key(token);
+        let takes_value = matches!(
+            key,
+            "align"
+                | "alignstack"
+                | "dereferenceable"
+                | "dereferenceable_or_null"
+                | "allocsize"
+                | "vscale_range"
+        );
+        if takes_value
+            && index + 1 < tokens.len()
+            && !tokens[index + 1].contains('(')
+            && !tokens[index + 1].contains('=')
+        {
+            out.push(format!("{} {}", token, tokens[index + 1]));
+            index += 2;
+        } else {
+            out.push(token.clone());
+            index += 1;
+        }
+    }
+    out
+}
+
+fn merge_intrinsic_attrs(existing: Vec<Attribute>, add: &str, is_function: bool) -> Vec<Attribute> {
+    let mut attrs: Vec<Attribute> = existing
+        .into_iter()
+        .filter(|attr| !attr.0.trim().starts_with('#'))
+        .collect();
+    for token in split_attr_tokens(add) {
+        let key = attribute_key(&token);
+        if key == "captures" {
+            attrs.retain(|attr| attribute_key(&attr.0) != "nocapture");
+        }
+        if is_function && key == "memory" {
+            attrs.retain(|attr| !is_memory_attribute(&attr.0));
+        }
+        if attrs.iter().any(|attr| attribute_key(&attr.0) == key) {
+            continue;
+        }
+        attrs.push(Attribute(token));
+    }
+    if is_function && let Some(memory) = canonical_memory_attribute(&attrs) {
+        attrs.retain(|attr| !is_memory_attribute(&attr.0));
+        attrs.push(Attribute(memory));
+    }
+    attrs.sort_by_key(|attr| crate::intrinsics::attr_rank(attribute_key(&attr.0)));
+    attrs
+}
+
+/// Adds the attributes LLVM assigns to intrinsic declarations.
+///
+/// `llvm-as` upgrades legacy intrinsic declarations while parsing. The
+/// canonical attribute sets live in `Intrinsics.td`, so the Rust reader applies
+/// the same table after the module has been parsed.
+fn upgrade_intrinsic_declarations(module: &mut Module) {
+    let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
+    for id in ids {
+        if !module.functions[id].is_declaration {
+            continue;
+        }
+        let name = module.name(module.functions[id].name).to_string();
+        let Some(info) = crate::intrinsics::attributes_for(&name) else {
+            continue;
+        };
+        let group_text = module.functions[id]
+            .attr_group()
+            .and_then(|group| module.attr_group_text(group))
+            .map(str::to_owned);
+        let function = &mut module.functions[id];
+        let mut function_attrs: Vec<Attribute> = function.attrs.iter().cloned().collect();
+        if let Some(text) = group_text {
+            function_attrs.extend(split_attr_tokens(&text).into_iter().map(Attribute));
+        }
+        function.attrs =
+            into_attributes(merge_intrinsic_attrs(function_attrs, info.fn_attrs, true));
+        function.set_attr_group(None);
+
+        for (arg_no, set) in info.args {
+            let text = crate::intrinsics::arg_attr_text(*set);
+            if text.is_empty() {
+                continue;
+            }
+            if *arg_no == 0 {
+                let attrs: Vec<Attribute> = function.ret_attrs.iter().cloned().collect();
+                function.ret_attrs = into_attributes(merge_intrinsic_attrs(attrs, text, false));
+                continue;
+            }
+            let index = *arg_no as usize - 1;
+            if index >= function.param_count() {
+                continue;
+            }
+            let attrs = function.param_attrs(index).to_vec();
+            function.set_param_attrs(
+                index,
+                into_attributes(merge_intrinsic_attrs(attrs, text, false)),
+            );
+        }
+    }
+}
+
+/// Rewrites intrinsic names whose overload suffix was omitted or spelled with
+/// a non-canonical type, matching `Intrinsic::getName`'s mangling.
+fn remangle_intrinsic_declarations(module: &mut Module) {
+    fn canonical(module: &Module, name: &str, ty: TypeId) -> Option<String> {
+        let (ret, params) = match module.types.get(ty) {
+            Type::Function { ret, params, .. } => (*ret, params.as_slice()),
+            _ => return None,
+        };
+        if name.starts_with("llvm.ssa.copy.") {
+            return Some(format!("llvm.ssa.copy.{}", mangle_type(&module.types, ret)));
+        }
+        if name == "llvm.structured.alloca" || name.starts_with("llvm.structured.alloca.") {
+            return Some(format!(
+                "llvm.structured.alloca.{}",
+                mangle_type(&module.types, ret)
+            ));
+        }
+        if name.starts_with("llvm.ptr.annotation.") && !params.is_empty() {
+            return Some(format!(
+                "llvm.ptr.annotation.{}.{}",
+                mangle_type(&module.types, ret),
+                mangle_type(&module.types, params[0])
+            ));
+        }
+        if matches!(
+            name,
+            "llvm.aarch64.thread.pointer"
+                | "llvm.arm.thread.pointer"
+                | "llvm.ppc.thread.pointer"
+                | "llvm.thread.pointer"
+        ) {
+            return Some("llvm.thread.pointer.p0".to_string());
+        }
+        if (name.starts_with("llvm.ctlz.") || name.starts_with("llvm.cttz."))
+            && let Some(stripped) = name.strip_suffix(".p0")
+        {
+            return Some(stripped.to_string());
+        }
+        if name.starts_with("llvm.amdgcn.image.") {
+            let resource = params.iter().copied().find(|param| {
+                matches!(
+                    module.types.get(*param),
+                    Type::Vector { elem, len, .. }
+                        if matches!(module.types.get(*elem), Type::Int(32))
+                            && matches!(*len, 4 | 8)
+                )
+            });
+            if let Some(resource) = resource {
+                let suffix = mangle_type(&module.types, resource);
+                if !name.ends_with(&format!(".{suffix}")) {
+                    return Some(format!("{name}.{suffix}"));
+                }
+            }
+        }
+        None
+    }
+
+    let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
+    let mut renames = Vec::new();
+    for id in ids {
+        let name = module.name(module.functions[id].name).to_string();
+        let ty = module.functions[id].ty;
+        if module.types.is_valid(ty)
+            && let Some(canonical) = canonical(module, &name, ty)
+            && canonical != name
+        {
+            renames.push((id, canonical));
+        }
+    }
+    if renames.is_empty() {
+        return;
+    }
+    let mut renames = renames;
+    renames.sort_by_key(|(id, _)| id.index());
+    let moves_to_end: Vec<bool> = renames
+        .iter()
+        .map(|(id, _)| {
+            let name = module.name(module.functions[*id].name);
+            // Target image intrinsics keep their declaration position; all
+            // other remangled intrinsics are re-inserted after auto-upgrade.
+            !name.starts_with("llvm.amdgcn.image.")
+        })
+        .collect();
+    for (id, _) in &renames {
+        let temporary = module.intern(&format!(".remangle.{}", id.index()));
+        module.rename_function(*id, temporary);
+    }
+    for ((id, canonical), move_to_end) in renames.into_iter().zip(moves_to_end) {
+        let canonical = module.intern(&canonical);
+        if let Some(existing) = module.function_named(canonical) {
+            let (survivor, victim) = if existing.index() < id.index() {
+                (existing, id)
+            } else {
+                (id, existing)
+            };
+            module.merge_function(victim, survivor);
+            module.rename_function(survivor, canonical);
+        } else {
+            module.rename_function(id, canonical);
+            if move_to_end {
+                module.move_function_to_end(id);
+            }
+        }
+    }
 }
 
 fn token_text(kind: &TokenKind<'_>) -> String {
@@ -7049,6 +7379,8 @@ impl<'a> Parser<'a> {
             }
             ty
         };
+        self.module
+            .normalize_gep_indices(source_ty, result_ty, &mut indices);
         Ok(self.module.add_constant(Constant::new(
             result_ty,
             ConstKind::Expr(ConstExpr::Gep(Box::new(GepExpr {
@@ -10689,6 +11021,7 @@ entry:
     #[test]
     fn debug_enumerator_keeps_positive_wide_literals() {
         let source = r#"
+!named = !{!0, !1}
 !0 = !DIEnumerator(name: "large", value: 170141183460469231731687303715884105728, isUnsigned: true)
 !1 = !DIEnumerator(name: "max", value: 340282366920938463463374607431768211455, isUnsigned: true)
 "#;
@@ -10711,6 +11044,7 @@ entry:
     #[test]
     fn debug_enumerator_accepts_positive_signed_wide_literal() {
         let source = r#"
+!named = !{!0}
 !0 = !DIEnumerator(name: "large", value: 170141183460469231731687303715884105728)
 "#;
         let module = parse_module(source).expect("parse positive 128-bit signed enumerator");
@@ -10726,6 +11060,7 @@ entry:
     #[test]
     fn debug_enumerator_accepts_i128_minimum() {
         let source = r#"
+!named = !{!0}
 !0 = !DIEnumerator(name: "min", value: -170141183460469231731687303715884105728)
 "#;
         let module = parse_module(source).expect("parse i128 minimum enumerator");

@@ -573,3 +573,40 @@ pub fn is_known_intrinsic(name: &str) -> bool {
         candidate = &candidate[..index];
     }
 }
+
+use crate::intrinsic_attrs::{ARG_ATTRS, ARG_LISTS, ATTR_ORDER, FN_ATTRS, INTRINSIC_ATTRS};
+
+/// Attributes LLVM assigns to an intrinsic declaration.
+pub(crate) struct IntrinsicAttrs {
+    pub fn_attrs: &'static str,
+    pub args: &'static [(u8, u16)],
+}
+
+/// Returns the canonical attribute set for an intrinsic base name.
+pub(crate) fn attributes_for(name: &str) -> Option<IntrinsicAttrs> {
+    let mut candidate = name;
+    loop {
+        if let Ok(index) = INTRINSIC_ATTRS.binary_search_by(|entry| entry.0.cmp(candidate)) {
+            let (_, fn_attrs, args) = INTRINSIC_ATTRS[index];
+            return Some(IntrinsicAttrs {
+                fn_attrs: FN_ATTRS[fn_attrs as usize],
+                args: ARG_LISTS[args as usize],
+            });
+        }
+        let index = candidate.rfind('.')?;
+        candidate = &candidate[..index];
+    }
+}
+
+/// Returns the text of an entry in an intrinsic argument attribute list.
+pub(crate) fn arg_attr_text(index: u16) -> &'static str {
+    ARG_ATTRS[index as usize]
+}
+
+/// Returns the canonical order rank for an attribute name.
+pub(crate) fn attr_rank(name: &str) -> u16 {
+    ATTR_ORDER
+        .iter()
+        .find_map(|(text, rank)| (*text == name).then_some(*rank))
+        .unwrap_or(u16::MAX)
+}
