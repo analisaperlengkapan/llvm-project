@@ -4613,3 +4613,102 @@ fn validates_immarg_attribute_placement_and_combinations() {
     let printed = roundtrip(valid);
     assert!(printed.contains("immarg"), "{printed}");
 }
+
+#[test]
+fn validates_target_extension_type_parameters() {
+    for source in [
+        "declare void @f(target(\"type\", i32, 0, void) %a)\n",
+        "declare void @f(target(\"aarch64.svcount\", i32) %a)\n",
+        "declare void @f(target(\"riscv.vector.tuple\", 99) %a)\n",
+        "declare void @f(target(\"amdgcn.named.barrier\", i32) %a)\n",
+        "declare void @f(target(\"amdgpu.stridemark\", i32) %a)\n",
+        "declare void @f(target(\"amdgpu.stridemark\", 16, 32) %a)\n",
+    ] {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+    for source in [
+        "declare void @f(target(\"atype\", i32, 0) %a)\n",
+        "declare void @f(target(\"aarch64.svcount\") %a)\n",
+        "declare void @f(target(\"riscv.vector.tuple\", <vscale x 4 x i32>, 2) %a)\n",
+        "declare void @f(target(\"amdgcn.named.barrier\", 3) %a)\n",
+    ] {
+        roundtrip(source);
+    }
+}
+
+#[test]
+fn rejects_huge_instruction_alignments() {
+    for source in [
+        "define void @f() {\n  %p = alloca i1, align 8589934592\n  ret void\n}\n",
+        "define void @f(ptr %p) {\n  load i1, ptr %p, align 8589934592\n  ret void\n}\n",
+        "define void @f(ptr %p) {\n  store i1 false, ptr %p, align 8589934592\n  ret void\n}\n",
+    ] {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+    roundtrip("define void @f() {\n  %p = alloca i1, align 4294967296\n  ret void\n}\n");
+}
+
+#[test]
+fn validates_type_attribute_syntax_and_byval_sizes() {
+    for source in [
+        "define void @f(ptr byval) {\n  ret void\n}\n",
+        "define void @f(ptr byref) {\n  ret void\n}\n",
+        "define void @f(ptr inalloca) {\n  ret void\n}\n",
+        "define void @f() byref {\n  ret void\n}\n",
+        "declare void @f(ptr byval(void))\n",
+        "declare void @f(ptr byval(void ()))\n",
+    ] {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+    roundtrip("declare void @f(ptr byval(i32), ptr byref([4 x i8]), ptr inalloca(i32))\n");
+}
+
+#[test]
+fn validates_safestack_and_builtin_positions() {
+    for source in [
+        "declare void @f(i32 safestack %x)\n",
+        "declare safestack void @f()\n",
+        "define void @f() #0 {\n  ret void\n}\nattributes #0 = { builtin }\n",
+    ] {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+    roundtrip("declare void @f() safestack\n");
+    roundtrip(
+        "declare void @f() nobuiltin\nattributes #0 = { builtin }\ndefine void @g() {\n  call void @f() #0\n  ret void\n}\n",
+    );
+}
+
+#[test]
+fn enforces_immarg_range_at_call_sites() {
+    let source = r#"declare void @f(i32 immarg range(i32 -3, 4))
+define void @g() {
+  call void @f(i32 -4)
+  ret void
+}
+"#;
+    assert!(
+        rejects_or_fails_verification(source),
+        "expected out-of-range immarg rejection"
+    );
+    roundtrip(
+        r#"declare void @f(i32 immarg range(i32 -3, 4))
+define void @g() {
+  call void @f(i32 -3)
+  call void @f(i32 3)
+  ret void
+}
+"#,
+    );
+}

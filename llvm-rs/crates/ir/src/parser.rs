@@ -1686,6 +1686,8 @@ fn f64_to_half_bits(bits: u64) -> u16 {
     }
 }
 
+const MAX_ALIGNMENT: u64 = 1 << 32;
+
 fn is_unnamed_symbol(name: &str, quoted: bool) -> bool {
     name.is_empty()
         || (!quoted && !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit()))
@@ -5227,10 +5229,21 @@ impl<'a> Parser<'a> {
             }
             return Ok(Attribute(text));
         }
-        if is_type_attribute(name.as_ref()) && self.at_punct('(') {
+        if is_type_attribute(name.as_ref()) {
+            if !self.at_punct('(') {
+                return Err(self.error(format!("expected '(' after `{name}`")));
+            }
             self.expect_punct('(')?;
             let ty = self.parse_type()?;
             self.expect_punct(')')?;
+            if name.as_ref() == "byval"
+                && matches!(
+                    self.module.types.get(ty),
+                    Type::Void | Type::Function { .. }
+                )
+            {
+                return Err(self.error("Attribute 'byval' does not support unsized types!"));
+            }
             let mut text = String::with_capacity(name.len() + 16);
             text.push_str(&name);
             text.push('(');
@@ -5733,17 +5746,39 @@ impl<'a> Parser<'a> {
         let name = self.expect_string()?;
         let mut types = Vec::new();
         let mut ints = Vec::new();
+        let mut saw_int = false;
         while self.eat_punct(',') {
             if let TokenKind::Int(value) = self.peek_kind() {
                 let value = u32::try_from(*value)
                     .map_err(|_| self.error("target type integer parameter is out of range"))?;
                 self.advance();
                 ints.push(value);
+                saw_int = true;
+            } else if saw_int {
+                return Err(self.error("expected uint32 param"));
             } else {
                 types.push(self.parse_type()?);
             }
         }
         self.expect_punct(')')?;
+        let error = match name.as_str() {
+            "aarch64.svcount" if !types.is_empty() || !ints.is_empty() => {
+                Some("target extension type aarch64.svcount should have no parameters")
+            }
+            "riscv.vector.tuple" if types.len() != 1 || ints.len() != 1 => Some(
+                "target extension type riscv.vector.tuple should have one type parameter and one integer parameter",
+            ),
+            "amdgcn.named.barrier" if !types.is_empty() || ints.len() != 1 => Some(
+                "target extension type amdgcn.named.barrier should have no type parameters and one integer parameter",
+            ),
+            "amdgpu.stridemark" if !types.is_empty() || ints.len() > 1 => Some(
+                "target extension type amdgpu.stridemark should have no type parameters and at most one integer parameter",
+            ),
+            _ => None,
+        };
+        if let Some(message) = error {
+            return Err(self.error(message));
+        }
         Ok(self.module.types.intern(Type::Target {
             name: std::rc::Rc::from(name.as_str()),
             types,
@@ -8653,6 +8688,9 @@ impl<'a> Parser<'a> {
             Some(value) if !value.is_power_of_two() => {
                 Err(self.error("alignment is not a power of two"))
             }
+            Some(value) if value > MAX_ALIGNMENT => {
+                Err(self.error("huge alignments are not supported yet"))
+            }
             Some(value) => Ok(alignment(Some(value))),
             None => Ok(None),
         }
@@ -8689,6 +8727,9 @@ impl<'a> Parser<'a> {
         if explicit.is_some() && !align.is_power_of_two() {
             return Err(self.error("alignment is not a power of two"));
         }
+        if align > MAX_ALIGNMENT {
+            return Err(self.error("huge alignments are not supported yet"));
+        }
         Ok(alignment(Some(align)))
     }
 
@@ -8700,6 +8741,9 @@ impl<'a> Parser<'a> {
         let align = self.expect_u64("alignment")?;
         if align == 0 || !align.is_power_of_two() {
             return Err(self.error("alignment is not a power of two"));
+        }
+        if align > MAX_ALIGNMENT {
+            return Err(self.error("huge alignments are not supported yet"));
         }
         Ok(Some(align))
     }

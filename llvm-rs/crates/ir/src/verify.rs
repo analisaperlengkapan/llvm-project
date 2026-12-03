@@ -821,6 +821,7 @@ fn verify_attachments(
 #[derive(Clone, Copy)]
 enum AttrSlot {
     Function,
+    Call,
     Return,
     Param,
 }
@@ -875,14 +876,7 @@ fn verify_call_attributes(
     context: &str,
     errors: &mut Vec<VerifyError>,
 ) {
-    verify_attribute_slot(
-        module,
-        &data.attrs,
-        AttrSlot::Function,
-        None,
-        context,
-        errors,
-    );
+    verify_attribute_slot(module, &data.attrs, AttrSlot::Call, None, context, errors);
     verify_attribute_slot(
         module,
         &data.ret_attrs,
@@ -904,6 +898,71 @@ fn verify_call_attributes(
             errors,
         );
     }
+    verify_immarg_ranges(module, data, context, errors);
+}
+
+fn verify_immarg_ranges(
+    module: &Module,
+    data: &CallData,
+    context: &str,
+    errors: &mut Vec<VerifyError>,
+) {
+    let OperandKind::Function(callee) = data.callee.kind() else {
+        return;
+    };
+    let function = &module.functions[callee];
+    for (index, arg) in data.args.iter().enumerate() {
+        let mut texts = Vec::new();
+        collect_effective_attribute_texts(module, function.param_attrs(index), 0, &mut texts);
+        if !texts.iter().any(|text| text == "immarg") {
+            continue;
+        }
+        let Some((_, lower, upper)) = texts.iter().find_map(|text| range_attribute_bounds(text))
+        else {
+            continue;
+        };
+        let Some(value) = signed_constant_value(module, *arg) else {
+            continue;
+        };
+        if value < lower || value >= upper {
+            errors.push(Error::verify(format!(
+                "immarg value {value} for arg {index} out of range [{lower},{upper}) in {context}"
+            )));
+        }
+    }
+}
+
+fn signed_constant_value(module: &Module, operand: Operand) -> Option<i128> {
+    let OperandKind::Const(id) = operand.kind() else {
+        return None;
+    };
+    let ConstKind::Int(value) = module.constant(id).kind else {
+        return None;
+    };
+    let bits = module.types.get(operand.ty).int_bits()?;
+    if bits == 0 || bits > 128 {
+        return None;
+    }
+    if bits == 128 {
+        return Some(value as i128);
+    }
+    let sign = 1u128 << (bits - 1);
+    if value & sign == 0 {
+        Some(value as i128)
+    } else {
+        Some((value | !((1u128 << bits) - 1)) as i128)
+    }
+}
+
+fn range_attribute_bounds(text: &str) -> Option<(u32, i128, i128)> {
+    let inner = text.trim().strip_prefix("range(i")?.strip_suffix(')')?;
+    let (bitwidth, bounds) = inner.split_once(' ')?;
+    let (lower, upper) = bounds.split_once(',')?;
+    Some((
+        bitwidth.parse().ok()?,
+        lower.trim().parse().ok()?,
+        upper.trim().parse().ok()?,
+    ))
 }
 
 fn verify_attribute_slot(
@@ -924,7 +983,24 @@ fn verify_attribute_slot(
     for text in texts {
         let name = text.split(['(', ' ', '=']).next().unwrap_or("");
         let parameter = matches!(slot, AttrSlot::Param);
+        let function_slot = matches!(slot, AttrSlot::Function | AttrSlot::Call);
         match name {
+            "builtin" => {
+                if matches!(slot, AttrSlot::Function) {
+                    errors.push(Error::verify(format!(
+                        "Attribute 'builtin' can only be applied to a callsite in {context}"
+                    )));
+                } else if !function_slot {
+                    errors.push(Error::verify(format!(
+                        "'builtin' does not apply to this attribute position in {context}"
+                    )));
+                }
+            }
+            "safestack" if !matches!(slot, AttrSlot::Function) => {
+                errors.push(Error::verify(format!(
+                    "'safestack' is only valid on functions in {context}"
+                )));
+            }
             "immarg" => {
                 if !parameter {
                     errors.push(Error::verify(format!(
@@ -974,7 +1050,7 @@ fn verify_attribute_slot(
                 }
             }
             "range" => {
-                if matches!(slot, AttrSlot::Function) {
+                if function_slot {
                     errors.push(Error::verify(format!(
                         "'range' is only valid on parameters and returns in {context}"
                     )));

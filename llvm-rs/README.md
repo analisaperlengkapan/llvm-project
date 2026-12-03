@@ -718,7 +718,12 @@ type. A `musttail` call must match the caller's varargs form, and `select`
 fast-math flags require a floating-point result. Duplicate global or alias
 definitions are rejected, and global variables must have a first-class type.
 `immarg` is accepted only on parameters, may combine only with `range`, and is
-rejected on functions and return values.
+rejected on functions and return values. Its `range` bounds are enforced for
+direct call arguments. Type attributes such as `byval`, `byref`, and `inalloca`
+require a parenthesized type, and `byval` rejects `void` and function types.
+`safestack` is function-only, while `builtin` is callsite-only. Target extension
+types validate parameter order and the documented AArch64, RISC-V, and AMDGPU
+parameter counts. Instruction alignments above `2^32` are rejected.
 
 `uselistorder` directives are parsed instead of skipped. Value directives check
 the referenced type, use count, index range, duplicate indexes, and no-op
