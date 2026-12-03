@@ -6,8 +6,8 @@ use crate::attrs::{is_absent_vscale_range, parse_u32_pair};
 use crate::constant::{ConstExpr, ConstKind};
 use crate::function::{Function, LocalId};
 use crate::inst::{
-    AtomicRmwOp, Attribute, CallData, CmpXchgData, InsertValueData, InstKind, Instruction,
-    LandingPadClause, MetadataAttachment,
+    AtomicOrdering, AtomicRmwOp, Attribute, CallData, CmpXchgData, InsertValueData, InstKind,
+    Instruction, LandingPadClause, MetadataAttachment,
 };
 use crate::linkage::Linkage;
 use crate::module::{Global, GlobalKind, Metadata, MetadataOperand, Module};
@@ -967,6 +967,7 @@ fn verify_instruction(
         }
         InstKind::AtomicRmw {
             op,
+            elementwise,
             ptr,
             value,
             ordering,
@@ -976,6 +977,16 @@ fn verify_instruction(
             check_operand(module, function, *value, errors, "atomicrmw value");
             if !ordering.is_rmw_valid() {
                 errors.push(Error::verify("invalid atomicrmw ordering"));
+            }
+            if *elementwise && !matches!(module.types.get(value.ty), Type::Vector { .. }) {
+                errors.push(Error::verify(
+                    "elementwise atomicrmw requires a vector operand",
+                ));
+            }
+            if *elementwise && *ordering == AtomicOrdering::SequentiallyConsistent {
+                errors.push(Error::verify(
+                    "atomicrmw elementwise cannot be sequentially consistent",
+                ));
             }
             let value_is_float = match module.types.get(value.ty) {
                 Type::Float(_) => true,

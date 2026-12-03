@@ -3308,7 +3308,7 @@ impl Module {
 
     pub(crate) fn type_bit_width(&self, ty: TypeId) -> Option<u64> {
         match self.types.get(ty) {
-            Type::Int(bits) => Some(u64::from(*bits)),
+            Type::Int(bits) | Type::Byte(bits) => Some(u64::from(*bits)),
             Type::Float(kind) => Some(u64::from(kind.bits())),
             Type::Pointer(addrspace) => Some(self.pointer_bits(*addrspace)),
             Type::Array { elem, len } => self.type_bit_width(*elem)?.checked_mul(*len),
@@ -3337,7 +3337,7 @@ impl Module {
     pub fn is_sized_type(&self, ty: TypeId) -> bool {
         if matches!(
             self.types.get(ty),
-            Type::Int(_) | Type::Float(_) | Type::Pointer(_) | Type::X86Mmx
+            Type::Int(_) | Type::Byte(_) | Type::Float(_) | Type::Pointer(_) | Type::X86Mmx
         ) {
             return true;
         }
@@ -3357,7 +3357,7 @@ impl Module {
             return false;
         }
         let sized = match self.types.get(ty) {
-            Type::Int(_) | Type::Float(_) | Type::Pointer(_) | Type::X86Mmx => true,
+            Type::Int(_) | Type::Byte(_) | Type::Float(_) | Type::Pointer(_) | Type::X86Mmx => true,
             Type::Array { elem, .. } | Type::Vector { elem, .. } => {
                 self.is_sized_type_inner(*elem, active, completed)
             }
@@ -3397,7 +3397,7 @@ impl Module {
             return *size;
         }
         let size = match self.types.get(ty) {
-            Type::Int(bits) => u64::from(*bits).div_ceil(8),
+            Type::Int(bits) | Type::Byte(bits) => u64::from(*bits).div_ceil(8),
             Type::Float(kind) => u64::from(kind.bits()).div_ceil(8),
             Type::Pointer(addrspace) => self.pointer_size(*addrspace),
             Type::Array { elem, len } => self
@@ -3499,7 +3499,7 @@ impl Module {
 
     fn scalar_alignment(&self, ty: TypeId, preferred: bool) -> Option<u64> {
         Some(match self.types.get(ty) {
-            Type::Int(bits) => self.integer_alignment(*bits, preferred),
+            Type::Int(bits) | Type::Byte(bits) => self.integer_alignment(*bits, preferred),
             Type::Float(kind) => {
                 let fallback = || {
                     let bytes = u64::from(kind.bits()).div_ceil(8);

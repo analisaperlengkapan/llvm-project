@@ -264,7 +264,7 @@ mod tests {
     }
 
     fn invalid_module() -> Module {
-        let mut source = String::from("declare void @allocate() captures(none)\n");
+        let mut source = String::from("declare void @allocate() captures(bogus)\n");
         for index in 0..2000 {
             source.push_str(&format!(
                 "define void @f{index}() {{\nentry:\n  ret void\n}}\n"

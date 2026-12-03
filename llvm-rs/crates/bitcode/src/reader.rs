@@ -127,6 +127,8 @@ const CST_NULL: u64 = 2;
 const CST_UNDEF: u64 = 3;
 const CST_INTEGER: u64 = 4;
 const CST_WIDE_INTEGER: u64 = 5;
+const CST_BYTE: u64 = 35;
+const CST_WIDE_BYTE: u64 = 36;
 const CST_FLOAT: u64 = 6;
 const CST_AGGREGATE: u64 = 7;
 const CST_STRING: u64 = 8;
@@ -607,7 +609,7 @@ impl Reader {
             TYPE_X86_MMX => Type::X86Mmx,
             TYPE_OPAQUE => Type::Opaque,
             TYPE_INTEGER => Type::Int(record.operands.first().copied().unwrap_or(0) as u32),
-            TYPE_BYTE => Type::Int(8),
+            TYPE_BYTE => Type::Byte(record.operands.first().copied().unwrap_or(8) as u32),
             TYPE_HALF => Type::Float(llvm_rust_ir::FloatKind::Half),
             TYPE_BFLOAT => Type::Float(llvm_rust_ir::FloatKind::BFloat),
             TYPE_FLOAT => Type::Float(llvm_rust_ir::FloatKind::Float),
@@ -2469,7 +2471,7 @@ impl Reader {
         let mut pending = None;
         let kind = match code {
             CST_NULL => match self.module.types.get(ty) {
-                Type::Int(_) => ConstKind::Int(0),
+                Type::Int(_) | Type::Byte(_) => ConstKind::Int(0),
                 Type::Float(_) => ConstKind::Float(0),
                 Type::Array { .. }
                 | Type::Struct { .. }
@@ -2538,11 +2540,11 @@ impl Reader {
                     block: BlockId::from_raw(0),
                 }
             }
-            CST_INTEGER => {
+            CST_INTEGER | CST_BYTE => {
                 let value = decode_signed(record.operands.first().copied().unwrap_or(0));
                 ConstKind::Int(value as u128)
             }
-            CST_WIDE_INTEGER => {
+            CST_WIDE_INTEGER | CST_WIDE_BYTE => {
                 if record.operands.is_empty() {
                     return Err(Error::bitcode("empty wide integer constant"));
                 }
@@ -3856,6 +3858,7 @@ impl Reader {
                 } else {
                     InstKind::ICmp {
                         pred: icmp_from_code(predicate)?,
+                        samesign: flags & 1 != 0,
                         lhs,
                         rhs,
                     }
@@ -4020,7 +4023,9 @@ impl Reader {
                 if record.operands.len() != index + 5 {
                     return Err(Error::bitcode("invalid atomicrmw record"));
                 }
-                let op = AtomicRmwOp::from_code(record.operands[index])
+                let op_code = record.operands[index];
+                let elementwise = op_code & 32 != 0;
+                let op = AtomicRmwOp::from_code(op_code & !32)
                     .ok_or_else(|| Error::bitcode("unsupported atomicrmw operation"))?;
                 index += 1;
                 let volatile = record.operands[index] != 0;
@@ -4037,6 +4042,7 @@ impl Reader {
                 Ok((
                     InstKind::AtomicRmw {
                         op,
+                        elementwise,
                         ptr,
                         value,
                         align: alignment(align),

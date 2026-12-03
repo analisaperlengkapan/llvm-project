@@ -2536,8 +2536,16 @@ fn write_instruction(
             out.push(' ');
             write_operand(module, function, *value, metadata_ids, out);
         }
-        InstKind::ICmp { pred, lhs, rhs } => {
+        InstKind::ICmp {
+            pred,
+            samesign,
+            lhs,
+            rhs,
+        } => {
             out.push_str("icmp ");
+            if *samesign {
+                out.push_str("samesign ");
+            }
             out.push_str(pred.as_str());
             out.push(' ');
             write_operand(module, function, *lhs, metadata_ids, out);
@@ -2643,6 +2651,7 @@ fn write_instruction(
         }
         InstKind::AtomicRmw {
             op,
+            elementwise,
             ptr,
             value,
             align,
@@ -2653,6 +2662,9 @@ fn write_instruction(
             out.push_str("atomicrmw ");
             if *volatile {
                 out.push_str("volatile ");
+            }
+            if *elementwise {
+                out.push_str("elementwise ");
             }
             out.push_str(op.as_str());
             out.push(' ');
@@ -3392,26 +3404,34 @@ fn write_constant_cached(
     let constant: &Constant = module.constant(id);
     match &constant.kind {
         ConstKind::Int(value) => {
-            let bits = module.types.get(constant.ty).int_bits().unwrap_or(32);
-            if bits == 1 {
-                out.push_str(if *value & 1 == 1 { "true" } else { "false" });
-            } else {
-                let masked = if bits >= 128 {
-                    *value
-                } else {
-                    *value & ((1u128 << bits) - 1)
-                };
-                let signed = if bits >= 128 {
-                    masked as i128
-                } else {
-                    let shift = 128 - bits;
-                    ((masked << shift) as i128) >> shift
-                };
-                write_i128(out, signed);
+            if let Type::Vector { elem, .. } = module.types.get(constant.ty) {
+                write_splat_scalar_int(module, *elem, *value, out);
+                return;
             }
+            write_scalar_int(module, constant.ty, *value, out);
         }
-        ConstKind::Float(bits) => write_float(module, constant.ty, *bits, out),
-        ConstKind::Float128(bits) => write_float128(module, constant.ty, *bits, out),
+        ConstKind::Float(bits) => {
+            if let Type::Vector { elem, .. } = module.types.get(constant.ty) {
+                out.push_str("splat (");
+                write_type(out, &module.types, *elem);
+                out.push(' ');
+                write_float(module, *elem, *bits, out);
+                out.push(')');
+                return;
+            }
+            write_float(module, constant.ty, *bits, out)
+        }
+        ConstKind::Float128(bits) => {
+            if let Type::Vector { elem, .. } = module.types.get(constant.ty) {
+                out.push_str("splat (");
+                write_type(out, &module.types, *elem);
+                out.push(' ');
+                write_float128(module, *elem, *bits, out);
+                out.push(')');
+                return;
+            }
+            write_float128(module, constant.ty, *bits, out)
+        }
         ConstKind::Null => out.push_str(if matches!(module.types.get(constant.ty), Type::Token) {
             "none"
         } else {
@@ -3482,16 +3502,27 @@ fn write_constant_cached(
             write_quoted_bytes(out, constraints);
         }
         ConstKind::Aggregate(elems) => {
-            if elems.len() == 1
-                && let Type::Vector { scalable: true, .. } = module.types.get(constant.ty)
-            {
-                let elem = elems[0];
-                out.push_str("splat (");
-                write_type(out, &module.types, module.constant(elem).ty);
-                out.push(' ');
-                write_constant_cached(module, elem, out, block_slot_cache);
-                out.push(')');
-                return;
+            if !elems.is_empty() && matches!(module.types.get(constant.ty), Type::Vector { .. }) {
+                let first = elems[0];
+                let first_kind = &module.constant(first).kind;
+                if elems
+                    .iter()
+                    .all(|elem| module.constant(*elem).kind == *first_kind)
+                {
+                    if matches!(
+                        first_kind,
+                        ConstKind::Int(0) | ConstKind::Float(0) | ConstKind::Null
+                    ) {
+                        out.push_str("zeroinitializer");
+                    } else {
+                        out.push_str("splat (");
+                        write_type(out, &module.types, module.constant(first).ty);
+                        out.push(' ');
+                        write_constant_cached(module, first, out, block_slot_cache);
+                        out.push(')');
+                    }
+                    return;
+                }
             }
             let (open, close, padded) = match module.types.get(constant.ty) {
                 Type::Array { .. } => ("[", "]", false),
@@ -3765,6 +3796,34 @@ fn write_const_value(
             write_metadata_inline(module, id, &FastHashMap::default(), out)
         }
     }
+}
+
+fn write_scalar_int(module: &Module, ty: TypeId, value: u128, out: &mut String) {
+    let bits = module.types.get(ty).int_bits().unwrap_or(32);
+    if bits == 1 {
+        out.push_str(if value & 1 == 1 { "true" } else { "false" });
+    } else {
+        let masked = if bits >= 128 {
+            value
+        } else {
+            value & ((1u128 << bits) - 1)
+        };
+        let signed = if bits >= 128 {
+            masked as i128
+        } else {
+            let shift = 128 - bits;
+            ((masked << shift) as i128) >> shift
+        };
+        write_i128(out, signed);
+    }
+}
+
+fn write_splat_scalar_int(module: &Module, elem: TypeId, value: u128, out: &mut String) {
+    out.push_str("splat (");
+    write_type(out, &module.types, elem);
+    out.push(' ');
+    write_scalar_int(module, elem, value, out);
+    out.push(')');
 }
 
 fn write_float(module: &Module, ty: TypeId, bits: u64, out: &mut String) {

@@ -596,6 +596,12 @@ pub enum AtomicRmwOp {
     FMin,
     UIncWrap,
     UDecWrap,
+    USubCond,
+    USubSat,
+    FMaximum,
+    FMinimum,
+    FMaximumNum,
+    FMinimumNum,
 }
 
 impl AtomicRmwOp {
@@ -619,12 +625,28 @@ impl AtomicRmwOp {
             Self::FMin => "fmin",
             Self::UIncWrap => "uinc_wrap",
             Self::UDecWrap => "udec_wrap",
+            Self::USubCond => "usub_cond",
+            Self::USubSat => "usub_sat",
+            Self::FMaximum => "fmaximum",
+            Self::FMinimum => "fminimum",
+            Self::FMaximumNum => "fmaximumnum",
+            Self::FMinimumNum => "fminimumnum",
         }
     }
 
     /// Returns true when the operation works on floating-point values.
     pub const fn is_float(self) -> bool {
-        matches!(self, Self::FAdd | Self::FSub | Self::FMax | Self::FMin)
+        matches!(
+            self,
+            Self::FAdd
+                | Self::FSub
+                | Self::FMax
+                | Self::FMin
+                | Self::FMaximum
+                | Self::FMinimum
+                | Self::FMaximumNum
+                | Self::FMinimumNum
+        )
     }
 
     /// Parses an atomicrmw operation.
@@ -647,6 +669,12 @@ impl AtomicRmwOp {
             "fmin" => Self::FMin,
             "uinc_wrap" => Self::UIncWrap,
             "udec_wrap" => Self::UDecWrap,
+            "usub_cond" => Self::USubCond,
+            "usub_sat" => Self::USubSat,
+            "fmaximum" => Self::FMaximum,
+            "fminimum" => Self::FMinimum,
+            "fmaximumnum" => Self::FMaximumNum,
+            "fminimumnum" => Self::FMinimumNum,
             _ => return None,
         })
     }
@@ -671,6 +699,12 @@ impl AtomicRmwOp {
             Self::FMin => 14,
             Self::UIncWrap => 15,
             Self::UDecWrap => 16,
+            Self::USubCond => 17,
+            Self::USubSat => 18,
+            Self::FMaximum => 19,
+            Self::FMinimum => 20,
+            Self::FMaximumNum => 21,
+            Self::FMinimumNum => 22,
         }
     }
 
@@ -694,6 +728,12 @@ impl AtomicRmwOp {
             14 => Self::FMin,
             15 => Self::UIncWrap,
             16 => Self::UDecWrap,
+            17 => Self::USubCond,
+            18 => Self::USubSat,
+            19 => Self::FMaximum,
+            20 => Self::FMinimum,
+            21 => Self::FMaximumNum,
+            22 => Self::FMinimumNum,
             _ => return None,
         })
     }
@@ -870,6 +910,7 @@ pub enum InstKind {
     },
     ICmp {
         pred: IcmpPred,
+        samesign: bool,
         lhs: Operand,
         rhs: Operand,
     },
@@ -904,6 +945,7 @@ pub enum InstKind {
     },
     AtomicRmw {
         op: AtomicRmwOp,
+        elementwise: bool,
         ptr: Operand,
         value: Operand,
         align: Alignment,

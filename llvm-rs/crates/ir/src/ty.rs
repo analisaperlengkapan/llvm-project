@@ -66,6 +66,7 @@ pub enum Type {
     X86Mmx,
     Opaque,
     Int(u32),
+    Byte(u32),
     Float(FloatKind),
     Pointer(u32),
     Array {
@@ -100,12 +101,17 @@ impl Type {
         matches!(self, Self::Void)
     }
 
-    /// Returns the integer width when this is an integer type.
+    /// Returns the integer width when this is an integer or byte type.
     pub const fn int_bits(&self) -> Option<u32> {
         match self {
-            Self::Int(bits) => Some(*bits),
+            Self::Int(bits) | Self::Byte(bits) => Some(*bits),
             _ => None,
         }
+    }
+
+    /// Returns true for integer and byte scalar types.
+    pub const fn is_integer(&self) -> bool {
+        matches!(self, Self::Int(_) | Self::Byte(_))
     }
 }
 
@@ -118,6 +124,7 @@ enum TypeKey {
     X86Mmx,
     Opaque,
     Int(u32),
+    Byte(u32),
     Float(FloatKind),
     Pointer(u32),
     Array(TypeId, u64),
@@ -138,6 +145,7 @@ impl TypeKey {
             Type::X86Mmx => Self::X86Mmx,
             Type::Opaque => Self::Opaque,
             Type::Int(bits) => Self::Int(*bits),
+            Type::Byte(bits) => Self::Byte(*bits),
             Type::Float(kind) => Self::Float(*kind),
             Type::Pointer(addrspace) => Self::Pointer(*addrspace),
             Type::Array { elem, len } => Self::Array(*elem, *len),
@@ -175,6 +183,7 @@ pub struct TypeTable {
     map: FastHashMap<TypeKey, TypeId>,
     named: FastHashMap<Rc<str>, TypeId>,
     int_cache: Vec<Option<TypeId>>,
+    byte_cache: Vec<Option<TypeId>>,
     float_cache: [Option<TypeId>; 7],
     simple_cache: [Option<TypeId>; 7],
     last_function: Option<(TypeId, Vec<TypeId>, bool, TypeId)>,
@@ -191,6 +200,7 @@ impl Default for TypeTable {
             map: FastHashMap::default(),
             named: FastHashMap::default(),
             int_cache: vec![None; 129],
+            byte_cache: vec![None; 129],
             float_cache: [None; 7],
             simple_cache: [None; 7],
             last_function: None,
@@ -204,6 +214,7 @@ impl Default for TypeTable {
 enum PrimitiveSlot {
     Simple(usize),
     Int(usize),
+    Byte(usize),
     Float(usize),
 }
 
@@ -218,6 +229,7 @@ fn primitive_slot(ty: &Type) -> Option<PrimitiveSlot> {
         Type::Pointer(0) => Some(PrimitiveSlot::Simple(6)),
         Type::Pointer(_) => None,
         Type::Int(bits) if (*bits as usize) < 129 => Some(PrimitiveSlot::Int(*bits as usize)),
+        Type::Byte(bits) if (*bits as usize) < 129 => Some(PrimitiveSlot::Byte(*bits as usize)),
         Type::Float(kind) => Some(PrimitiveSlot::Float(float_index(*kind))),
         _ => None,
     }
@@ -270,6 +282,7 @@ impl TypeTable {
         match slot {
             PrimitiveSlot::Simple(index) => self.simple_cache[index],
             PrimitiveSlot::Int(bits) => self.int_cache[bits],
+            PrimitiveSlot::Byte(bits) => self.byte_cache[bits],
             PrimitiveSlot::Float(index) => self.float_cache[index],
         }
     }
@@ -278,6 +291,7 @@ impl TypeTable {
         match slot {
             PrimitiveSlot::Simple(index) => self.simple_cache[index] = Some(id),
             PrimitiveSlot::Int(bits) => self.int_cache[bits] = Some(id),
+            PrimitiveSlot::Byte(bits) => self.byte_cache[bits] = Some(id),
             PrimitiveSlot::Float(index) => self.float_cache[index] = Some(id),
         }
     }
@@ -461,6 +475,15 @@ impl TypeTable {
         self.intern(Type::Int(bits))
     }
 
+    /// Returns `bN`.
+    #[inline]
+    pub fn byte(&mut self, bits: u32) -> TypeId {
+        if let Some(id) = self.byte_cache.get(bits as usize).copied().flatten() {
+            return id;
+        }
+        self.intern(Type::Byte(bits))
+    }
+
     /// Returns a floating-point type.
     #[inline]
     pub fn float(&mut self, kind: FloatKind) -> TypeId {
@@ -583,6 +606,10 @@ pub fn write_type(out: &mut String, table: &TypeTable, id: TypeId) {
         }
         Type::Int(bits) => {
             out.push('i');
+            write_u64(out, u64::from(*bits));
+        }
+        Type::Byte(bits) => {
+            out.push('b');
             write_u64(out, u64::from(*bits));
         }
         Type::Float(kind) => out.push_str(kind.as_str()),
@@ -740,6 +767,7 @@ impl fmt::Display for TypeDisplay<'_> {
             Type::Metadata => f.write_str("metadata"),
             Type::Opaque => f.write_str("opaque"),
             Type::Int(bits) => write!(f, "i{bits}"),
+            Type::Byte(bits) => write!(f, "b{bits}"),
             Type::Float(kind) => f.write_str(kind.as_str()),
             Type::Pointer(0) => f.write_str("ptr"),
             Type::Pointer(addrspace) => write!(f, "ptr addrspace({addrspace})"),

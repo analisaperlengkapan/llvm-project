@@ -429,6 +429,14 @@ pub(crate) fn encode_attribute_into(attr: &Attribute, operands: &mut Vec<u64>) -
         operands.extend_from_slice(&[1, 86, value]);
         return Ok(());
     }
+    if let Some(value) = parse_captures(text)? {
+        operands.extend_from_slice(&[1, 102, value]);
+        return Ok(());
+    }
+    if let Some(value) = parse_denormal_fpenv(text)? {
+        operands.extend_from_slice(&[1, 106, value]);
+        return Ok(());
+    }
     if let Some(code) = enum_attribute_code(text) {
         operands.extend_from_slice(&[0, code]);
         return Ok(());
@@ -436,6 +444,197 @@ pub(crate) fn encode_attribute_into(attr: &Attribute, operands: &mut Vec<u64>) -
     Err(Error::bitcode(format!(
         "unsupported attribute in bitcode writer: `{text}`"
     )))
+}
+
+fn parse_captures(text: &str) -> Result<Option<u64>> {
+    let Some(inner) = text
+        .strip_prefix("captures(")
+        .and_then(|value| value.strip_suffix(')'))
+    else {
+        return Ok(None);
+    };
+    let mut other = 0u8;
+    let mut ret = 0u8;
+    let mut explicit_ret = false;
+    for part in inner.split(',') {
+        let part = part.trim();
+        if let Some(rest) = part.strip_prefix("ret:") {
+            explicit_ret = true;
+            ret = parse_capture_components(rest.trim())?;
+        } else {
+            let bits = parse_capture_components(part)?;
+            if explicit_ret {
+                ret |= bits;
+            } else {
+                other |= bits;
+                ret |= bits;
+            }
+        }
+    }
+    if !explicit_ret {
+        ret = other;
+    }
+    Ok(Some((u64::from(other) << 4) | u64::from(ret)))
+}
+
+fn parse_capture_components(text: &str) -> Result<u8> {
+    let mut bits = 0u8;
+    for part in text.split(',') {
+        bits |= match part.trim() {
+            "none" | "" => 0,
+            "address_is_null" => 1,
+            "address" => 3,
+            "read_provenance" => 4,
+            "provenance" => 12,
+            other => {
+                return Err(Error::bitcode(format!(
+                    "invalid captures component `{other}`"
+                )));
+            }
+        };
+    }
+    Ok(bits)
+}
+
+fn format_captures(value: u64) -> String {
+    let other = ((value >> 4) & 0xf) as u8;
+    let ret = (value & 0xf) as u8;
+    let mut text = String::from("captures(");
+    if other == 0 && ret == 0 {
+        text.push_str("none");
+    } else {
+        let mut separator = false;
+        if other != 0 || other == ret {
+            push_capture_components(&mut text, other, &mut separator);
+        }
+        if other != ret {
+            if separator {
+                text.push_str(", ");
+            }
+            text.push_str("ret: ");
+            let mut ret_separator = false;
+            push_capture_components(&mut text, ret, &mut ret_separator);
+        }
+    }
+    text.push(')');
+    text
+}
+
+fn push_capture_components(text: &mut String, bits: u8, separator: &mut bool) {
+    if bits == 0 {
+        text.push_str("none");
+        *separator = true;
+        return;
+    }
+    if bits & 0x3 == 0x3 {
+        text.push_str("address");
+        *separator = true;
+    } else if bits & 0x1 != 0 {
+        text.push_str("address_is_null");
+        *separator = true;
+    }
+    if bits & 0xc == 0xc {
+        if *separator {
+            text.push_str(", ");
+        }
+        text.push_str("provenance");
+        *separator = true;
+    } else if bits & 0x4 != 0 {
+        if *separator {
+            text.push_str(", ");
+        }
+        text.push_str("read_provenance");
+        *separator = true;
+    }
+}
+
+fn parse_denormal_fpenv(text: &str) -> Result<Option<u64>> {
+    let Some(inner) = text
+        .strip_prefix("denormal_fpenv(")
+        .and_then(|value| value.strip_suffix(')'))
+    else {
+        return Ok(None);
+    };
+    let mut default = None;
+    let mut f32 = None;
+    for part in inner.split(',') {
+        let part = part.trim();
+        if let Some(mode) = part.strip_prefix("float:") {
+            f32 = Some(parse_denormal_mode(mode.trim())?);
+        } else {
+            default = Some(parse_denormal_mode(part)?);
+        }
+    }
+    let default = default.unwrap_or(0);
+    let f32 = f32.unwrap_or(default);
+    Ok(Some(u64::from(default) | (u64::from(f32) << 4)))
+}
+
+fn parse_denormal_mode(text: &str) -> Result<u8> {
+    let mut modes = text.split('|');
+    let output = denormal_mode_value(modes.next().unwrap_or("").trim())?;
+    let input = match modes.next() {
+        Some(input) => denormal_mode_value(input.trim())?,
+        None => output,
+    };
+    if modes.next().is_some() {
+        return Err(Error::bitcode(format!("invalid denormal mode `{text}`")));
+    }
+    Ok((input << 2) | output)
+}
+
+fn denormal_mode_value(text: &str) -> Result<u8> {
+    match text {
+        "ieee" => Ok(0),
+        "preservesign" => Ok(1),
+        "positivezero" => Ok(2),
+        "dynamic" => Ok(3),
+        _ => Err(Error::bitcode(format!("invalid denormal mode `{text}`"))),
+    }
+}
+
+fn denormal_mode_name(value: u8) -> &'static str {
+    match value {
+        0 => "ieee",
+        1 => "preservesign",
+        2 => "positivezero",
+        3 => "dynamic",
+        _ => "invalid",
+    }
+}
+
+fn format_denormal_mode(value: u8) -> String {
+    let output = value & 3;
+    let input = (value >> 2) & 3;
+    let mut text = String::from(denormal_mode_name(output));
+    if input != output {
+        text.push('|');
+        text.push_str(denormal_mode_name(input));
+    }
+    text
+}
+
+fn format_denormal_fpenv(value: u64) -> Result<String> {
+    if value & !0xff != 0 {
+        return Err(Error::bitcode(format!(
+            "unsupported denormal_fpenv value {value}"
+        )));
+    }
+    let default = (value & 0xf) as u8;
+    let f32 = ((value >> 4) & 0xf) as u8;
+    let mut text = String::from("denormal_fpenv(");
+    if default == f32 {
+        text.push_str(&format_denormal_mode(default));
+    } else if default == 0 {
+        text.push_str("float: ");
+        text.push_str(&format_denormal_mode(f32));
+    } else {
+        text.push_str(&format_denormal_mode(default));
+        text.push_str(", float: ");
+        text.push_str(&format_denormal_mode(f32));
+    }
+    text.push(')');
+    Ok(text)
 }
 
 fn parse_range_attribute(text: &str) -> Result<Option<(u32, i128, i128)>> {
@@ -1595,6 +1794,15 @@ fn decode_int_attribute(code: u64, value: u64) -> Result<Attribute> {
             write_u64(&mut text, value);
             text.push(')');
         }
+        102 => {
+            if value & !0xff != 0 {
+                return Err(Error::bitcode(format!(
+                    "unsupported captures value {value}"
+                )));
+            }
+            text = format_captures(value);
+        }
+        106 => text = format_denormal_fpenv(value)?,
         _ => {
             return Err(Error::bitcode(format!(
                 "unsupported integer attribute code {code}"
@@ -1966,6 +2174,52 @@ mod tests {
                 _ => text,
             };
             assert_eq!(decoded, Attribute(expected.to_string()));
+        }
+    }
+
+    #[test]
+    fn captures_and_denormal_attributes_round_trip() {
+        for (text, code, value, canonical) in [
+            ("captures(none)", 102, 0, "captures(none)"),
+            ("captures(address)", 102, 51, "captures(address)"),
+            (
+                "captures(ret: address, provenance)",
+                102,
+                15,
+                "captures(ret: address, provenance)",
+            ),
+            (
+                "captures(address, ret: none)",
+                102,
+                48,
+                "captures(address, ret: none)",
+            ),
+            (
+                "captures(address_is_null, ret: address, provenance)",
+                102,
+                31,
+                "captures(address_is_null, ret: address, provenance)",
+            ),
+            ("denormal_fpenv(ieee)", 106, 0, "denormal_fpenv(ieee)"),
+            (
+                "denormal_fpenv(dynamic, float: preservesign)",
+                106,
+                95,
+                "denormal_fpenv(dynamic, float: preservesign)",
+            ),
+            (
+                "denormal_fpenv(float: preservesign|ieee)",
+                106,
+                16,
+                "denormal_fpenv(float: preservesign|ieee)",
+            ),
+        ] {
+            let attr = Attribute(text.to_string());
+            assert_eq!(encode_attribute(&attr).unwrap(), vec![1, code, value]);
+            assert_eq!(
+                decode_int_attribute(code, value).unwrap(),
+                Attribute(canonical.to_string())
+            );
         }
     }
 

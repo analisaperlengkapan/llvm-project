@@ -346,6 +346,26 @@ impl<'a> Lexer<'a> {
                         self.pos += 1;
                     }
                 }
+                b'/' if self.peek_byte_at(1) == Some(b'*') => {
+                    self.pos += 2;
+                    while self.pos + 1 < self.bytes.len() {
+                        if self.bytes[self.pos] == b'*' && self.bytes[self.pos + 1] == b'/' {
+                            self.pos += 2;
+                            break;
+                        }
+                        self.pos += 1;
+                    }
+                    if self.pos + 1 >= self.bytes.len()
+                        && !(self.pos >= 2
+                            && self.bytes[self.pos - 2] == b'*'
+                            && self.bytes[self.pos - 1] == b'/')
+                    {
+                        return Err(Error::parse_at(
+                            "unterminated C-style comment",
+                            Span::new(start, self.bytes.len()),
+                        ));
+                    }
+                }
                 b'%' | b'@' => {
                     self.pos += 1;
                     let name = self.read_sigil_name(start)?;
@@ -409,7 +429,7 @@ impl<'a> Lexer<'a> {
                     self.pos += 3;
                     return Ok(Some(self.token(TokenKind::Ellipsis, start)));
                 }
-                b'-' if self.peek_byte_at(1).is_some_and(|b| b.is_ascii_digit()) => {
+                b'-' | b'+' if self.peek_byte_at(1).is_some_and(|b| b.is_ascii_digit()) => {
                     return Ok(Some(self.read_number(start)?));
                 }
                 b'0'..=b'9' => return Ok(Some(self.read_number(start)?)),
@@ -797,7 +817,56 @@ fn parse_int_literal(text: &str) -> Option<u128> {
     })
 }
 
+fn parse_hex_float(rest: &str) -> Option<f64> {
+    let (mantissa, exponent) = match rest.split_once(['p', 'P']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i32>().ok()?),
+        None => (rest, 0),
+    };
+    let (integer, fraction) = match mantissa.split_once('.') {
+        Some((integer, fraction)) => (integer, fraction),
+        None => (mantissa, ""),
+    };
+    if integer.is_empty() && fraction.is_empty() {
+        return None;
+    }
+    let mut value = 0.0f64;
+    for byte in integer.bytes() {
+        value = value * 16.0 + f64::from(hex_digit(byte)?);
+    }
+    let mut scale = 1.0 / 16.0;
+    for byte in fraction.bytes() {
+        value += f64::from(hex_digit(byte)?) * scale;
+        scale /= 16.0;
+    }
+    Some(value * 2f64.powi(exponent))
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn parse_float_bits(text: &str, kind: FloatKind) -> Option<u128> {
+    let (negative, unsigned) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => match text.strip_prefix('+') {
+            Some(rest) => (false, rest),
+            None => (false, text),
+        },
+    };
+    if let Some(rest) = unsigned.strip_prefix("0x")
+        && (rest.contains('.') || rest.contains('p') || rest.contains('P'))
+    {
+        let mut value = parse_hex_float(rest)?;
+        if negative {
+            value = -value;
+        }
+        return Some(u128::from(float_bits_from_f64(value, kind)));
+    }
     if let Some(rest) = text.strip_prefix("0x") {
         let (tag, digits) = match rest.as_bytes().first() {
             Some(b'H') | Some(b'R') | Some(b'K') | Some(b'L') | Some(b'M') => {
@@ -1240,6 +1309,7 @@ fn is_attr_keyword(text: &str) -> bool {
             | "nofpclass"
             | "range"
             | "captures"
+            | "denormal_fpenv"
             | "allocalign"
             | "allocptr"
             | "nest"
@@ -4216,6 +4286,10 @@ impl<'a> Parser<'a> {
                     out.push_str(": ");
                     previous_was_punct = true;
                 }
+                TokenKind::Punct('|') => {
+                    out.push('|');
+                    previous_was_punct = true;
+                }
                 other => {
                     if !previous_was_punct {
                         out.push(' ');
@@ -4633,6 +4707,12 @@ impl<'a> Parser<'a> {
                             self.module.types.int(bits)
                         } else {
                             return Err(self.error(format!("invalid integer type `{other}`")));
+                        }
+                    } else if let Some(bits) = other.strip_prefix('b') {
+                        if let Ok(bits) = bits.parse::<u32>() {
+                            self.module.types.byte(bits)
+                        } else {
+                            return Err(self.error(format!("invalid byte type `{other}`")));
                         }
                     } else {
                         return Err(self.error(format!("expected a type, found `{other}`")));
@@ -6013,7 +6093,12 @@ impl<'a> Parser<'a> {
             }
             "icmp" => {
                 self.advance();
-                let pred_text = self.expect_ident()?;
+                let mut samesign = false;
+                let mut pred_text = self.expect_ident()?;
+                if pred_text == "samesign" {
+                    samesign = true;
+                    pred_text = self.expect_ident()?;
+                }
                 let pred = IcmpPred::parse(&pred_text)
                     .ok_or_else(|| self.error(format!("unknown icmp predicate `{pred_text}`")))?;
                 let ty = self.parse_type()?;
@@ -6021,7 +6106,15 @@ impl<'a> Parser<'a> {
                 self.expect_punct(',')?;
                 let rhs = self.parse_value_forward(function, ty)?;
                 let result_ty = self.comparison_result_type(ty);
-                Ok((InstKind::ICmp { pred, lhs, rhs }, Some(result_ty)))
+                Ok((
+                    InstKind::ICmp {
+                        pred,
+                        samesign,
+                        lhs,
+                        rhs,
+                    },
+                    Some(result_ty),
+                ))
             }
             "fcmp" => {
                 self.advance();
@@ -6172,6 +6265,7 @@ impl<'a> Parser<'a> {
             "atomicrmw" => {
                 self.advance();
                 let volatile = self.eat_ident("volatile");
+                let elementwise = self.eat_ident("elementwise");
                 let op_text = self.expect_ident()?;
                 let op = AtomicRmwOp::parse(&op_text).ok_or_else(|| {
                     self.error(format!("unknown atomicrmw operation `{op_text}`"))
@@ -6189,6 +6283,11 @@ impl<'a> Parser<'a> {
                 if !ordering.is_rmw_valid() {
                     return Err(self.error("invalid atomicrmw ordering"));
                 }
+                if elementwise && ordering == AtomicOrdering::SequentiallyConsistent {
+                    return Err(
+                        self.error("atomicrmw elementwise cannot be sequentially consistent")
+                    );
+                }
                 let explicit_align = self.parse_optional_align()?;
                 let inferred = explicit_align
                     .is_none()
@@ -6198,6 +6297,7 @@ impl<'a> Parser<'a> {
                 Ok((
                     InstKind::AtomicRmw {
                         op,
+                        elementwise,
                         ptr,
                         value,
                         align,
@@ -7940,7 +8040,7 @@ define <vscale x 4 x i32> @sp() {
             "{text}"
         );
         assert!(
-            text.contains("@f5 = global <4 x i32> <i32 5, i32 5, i32 5, i32 5>"),
+            text.contains("@f5 = global <4 x i32> splat (i32 5)"),
             "{text}"
         );
         assert!(text.contains("@fp = global <4 x i32> poison"), "{text}");

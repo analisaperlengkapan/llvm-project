@@ -61,7 +61,10 @@ The M1 spike is implemented and differential-tested against LLVM 23.1.8.
   floating-point hex literals; binary/unary, vector arithmetic and vector
   comparisons, `icmp`/`fcmp`, `alloca`, `load`, `store`, `getelementptr`,
   `call`, `phi`, vector `select`, `shufflevector` including scalable operands
-  and masks, `splat` constants with C++ canonicalization, `freeze`, `fence` with
+  and masks, `splat` constants with C++ canonicalization, LLVM 23 `bN` byte
+  types, `icmp samesign`, `atomicrmw elementwise`, `captures` and
+  `denormal_fpenv` attributes, C-style comments, signed hexadecimal
+  floating-point literals, `freeze`, `fence` with
   system and single-thread sync scopes, atomic `load`/`store` with orderings
   and sync scopes, `atomicrmw`, `cmpxchg`, `va_arg`, `indirectbr`, inline asm
   constants, the `callbr` asm-goto terminator, `invoke`, `landingpad`,
@@ -327,13 +330,15 @@ object-level attachments.
 
 Differential harness: all corpus inputs in `tests/corpus/` match the LLVM
 23.1.8 oracle in both directions after normalizing `source_filename` and
-`ModuleID`, reporting 137 PASS, 0 FAIL, and 0 SKIP. The metadata writer and
+`ModuleID`, reporting 144 PASS, 0 FAIL, and 0 SKIP. The metadata writer and
 reader paths in `metadata`, `metadata_call`, `metadata_edge`,
 `metadata_attachments`, `metadata_attachments_more`,
 `object_metadata_attachments`, and `duplicate_attrs` are covered. The
 `tests/corpus/aarch64_memory.ll` fixture covers implicit version-2 target
 memory. A separate `tests/corpus/v2/aarch64_memory.ll` fixture covers explicit
-version-2 target memory and the AArch64 downgrade path. The corpus covers TLS models,
+version-2 target memory and the AArch64 downgrade path. LLVM 23 additions are
+covered by `byte.ll`, `captures.ll`, `denormal_fpenv.ll`, and
+`c-style-comment.ll`. The corpus covers TLS models,
 sections, opaque types, `i128` constants, hexadecimal floats and
 subnormal/signaling-NaN cases, float and double `CST_DATA` arrays, function
 and multiple-group alignment, type attributes with quoted names, packed
@@ -405,7 +410,11 @@ isolates decoder work from writer record layout. On this parser/printer/bitcode
 corpus, Rust throughput was about 3.1x the C++ assembler and 3.1x the C++
 disassembler, and peak RSS was about 3.9x and 3.7x lower respectively. The
 `blockaddress`/`indirectbr` arm adds a dispatch block per function, so absolute
-times rose with the larger corpus while Rust kept a clear lead. A same-corpus
+times rose with the larger corpus while Rust kept a clear lead. A fresh 7-run
+re-measure after the LLVM 23 byte-type and attribute work kept the same
+corpus: assembly was 21.4 ms versus 74.3 ms (3.47x) and disassembly was
+15.6 ms versus 52.9 ms (3.39x), with 16.4 MiB peak RSS versus 64.7 MiB and
+60.8 MiB. A same-corpus
 A/B against the pre-blockaddress commit (1,170,987 bytes) measured assembly
 26.86 -> 26.95 ms (+0.3%) and disassembly stayed at about 28.2 ms, so the
 higher absolute numbers above come from corpus growth, not a code regression.

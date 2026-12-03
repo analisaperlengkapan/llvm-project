@@ -101,6 +101,7 @@ const TYPE_DOUBLE: u32 = 4;
 const TYPE_LABEL: u32 = 5;
 const TYPE_OPAQUE: u32 = 6;
 const TYPE_INTEGER: u32 = 7;
+const TYPE_BYTE: u32 = 27;
 const TYPE_HALF: u32 = 10;
 const TYPE_ARRAY: u32 = 11;
 const TYPE_VECTOR: u32 = 12;
@@ -123,6 +124,8 @@ const CST_NULL: u32 = 2;
 const CST_UNDEF: u32 = 3;
 const CST_INTEGER: u32 = 4;
 const CST_WIDE_INTEGER: u32 = 5;
+const CST_BYTE: u32 = 35;
+const CST_WIDE_BYTE: u32 = 36;
 const CST_FLOAT: u32 = 6;
 const CST_AGGREGATE: u32 = 7;
 const CST_STRING: u32 = 8;
@@ -878,6 +881,7 @@ impl<'a> Writer<'a> {
             Type::Metadata => self.stream.emit_record(TYPE_METADATA, &[]),
             Type::Opaque => self.stream.emit_record(TYPE_OPAQUE, &[0]),
             Type::Int(bits) => self.stream.emit_record(TYPE_INTEGER, &[*bits as u64]),
+            Type::Byte(bits) => self.stream.emit_record(TYPE_BYTE, &[*bits as u64]),
             Type::Float(kind) => {
                 let code = match kind {
                     llvm_rust_ir::FloatKind::Half => TYPE_HALF,
@@ -2379,6 +2383,7 @@ impl<'a> Writer<'a> {
                             "integer constants wider than 128 bits are not supported (i{bits})"
                         )));
                     }
+                    let byte = matches!(self.module.types.get(constant.ty), Type::Byte(_));
                     if bits > 64 {
                         let low = value as u64;
                         let high = (value >> 64) as u64;
@@ -2386,11 +2391,16 @@ impl<'a> Writer<'a> {
                         if high != 0 {
                             operands.push(encode_signed(high as i64));
                         }
-                        self.stream.emit_record(CST_WIDE_INTEGER, &operands);
+                        let code = if byte {
+                            CST_WIDE_BYTE
+                        } else {
+                            CST_WIDE_INTEGER
+                        };
+                        self.stream.emit_record(code, &operands);
                     } else {
                         let signed = sign_extend(value, bits);
-                        self.stream
-                            .emit_record(CST_INTEGER, &[encode_signed(signed)]);
+                        let code = if byte { CST_BYTE } else { CST_INTEGER };
+                        self.stream.emit_record(code, &[encode_signed(signed)]);
                     }
                 }
                 ConstKind::Float(bits) => {
@@ -3000,11 +3010,19 @@ impl<'a> Writer<'a> {
                 }
                 self.stream.emit_record(FUNC_INST_UNOP, &operands);
             }
-            InstKind::ICmp { pred, lhs, rhs } => {
+            InstKind::ICmp {
+                pred,
+                samesign,
+                lhs,
+                rhs,
+            } => {
                 let mut operands = Operands::new();
                 self.push_value_and_type(&mut operands, lhs, inst_id)?;
                 self.push_value(&mut operands, rhs, inst_id)?;
                 operands.push(icmp_code(*pred) as u64);
+                if *samesign {
+                    operands.push(1);
+                }
                 self.stream.emit_record(FUNC_INST_CMP2, &operands);
             }
             InstKind::FCmp {
@@ -3114,6 +3132,7 @@ impl<'a> Writer<'a> {
             }
             InstKind::AtomicRmw {
                 op,
+                elementwise,
                 ptr,
                 value,
                 align,
@@ -3127,7 +3146,7 @@ impl<'a> Writer<'a> {
                 let mut operands = Operands::new();
                 self.push_value_and_type(&mut operands, ptr, inst_id)?;
                 self.push_value_and_type(&mut operands, value, inst_id)?;
-                operands.push(op.code());
+                operands.push(op.code() | if *elementwise { 32 } else { 0 });
                 operands.push(*volatile as u64);
                 operands.push(ordering.code());
                 operands.push(self.syncscope_code(syncscope)?);
