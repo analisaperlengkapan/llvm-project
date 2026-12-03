@@ -2083,6 +2083,37 @@ impl Module {
         self.invalidate_unnamed_slots();
     }
 
+    /// Gives every function without an explicit slot one, in insertion order.
+    pub fn assign_missing_function_order(&mut self) {
+        let ids: Vec<FuncId> = self.functions.iter().map(|(id, _)| id).collect();
+        for id in ids {
+            if self
+                .function_order
+                .get(id.index())
+                .copied()
+                .unwrap_or(u32::MAX)
+                == u32::MAX
+            {
+                if self.function_order.len() <= id.index() {
+                    self.function_order.resize(id.index() + 1, u32::MAX);
+                }
+                self.function_order[id.index()] = self.next_order;
+                self.next_order += 1;
+            }
+        }
+        self.invalidate_unnamed_slots();
+    }
+
+    /// Exchanges the emission slots of two functions.
+    pub fn swap_function_order(&mut self, a: FuncId, b: FuncId) {
+        let len = a.index().max(b.index()) + 1;
+        if self.function_order.len() < len {
+            self.function_order.resize(len, u32::MAX);
+        }
+        self.function_order.swap(a.index(), b.index());
+        self.invalidate_unnamed_slots();
+    }
+
     /// Retargets every reference to `from` onto `to` and hides `from`.
     ///
     /// Used when an auto-upgraded intrinsic declaration collapses onto an
@@ -2128,14 +2159,6 @@ impl Module {
         let old_name = self.functions[from].name;
         if self.function_names.get(&old_name).copied() == Some(from) {
             self.function_names.remove(&old_name);
-        }
-        if let (Some(&from_order), Some(&to_order)) = (
-            self.function_order.get(from.index()),
-            self.function_order.get(to.index()),
-        ) && from_order < to_order
-            && let Some(slot) = self.function_order.get_mut(to.index())
-        {
-            *slot = from_order;
         }
         self.functions[from].ty = INVALID_TYPE;
         self.functions[from].is_placeholder = true;

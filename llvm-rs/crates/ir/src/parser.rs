@@ -103,9 +103,20 @@ pub fn parse_module_with_release<'a>(
     parser.module.drop_invalid_debug_info();
     parser.module.assign_unnamed_slots();
     parser.validate_uselistorder()?;
+    upgrade_ctlz_signatures(&mut parser.module);
     upgrade_intrinsic_declarations(&mut parser.module);
     remangle_intrinsic_declarations(&mut parser.module);
     upgrade_intrinsic_declarations(&mut parser.module);
+    let implicit_minmax = std::mem::take(&mut parser.implicit_minmax);
+    if !implicit_minmax.is_empty() {
+        parser.module.assign_missing_function_order();
+    }
+    for i in 0..implicit_minmax.len() / 2 {
+        parser.module.swap_function_order(
+            implicit_minmax[i],
+            implicit_minmax[implicit_minmax.len() - 1 - i],
+        );
+    }
     Ok(parser.module)
 }
 
@@ -2129,6 +2140,34 @@ fn merge_intrinsic_attrs(existing: Vec<Attribute>, add: &str, is_function: bool)
 /// `llvm-as` upgrades legacy intrinsic declarations while parsing. The
 /// canonical attribute sets live in `Intrinsics.td`, so the Rust reader applies
 /// the same table after the module has been parsed.
+fn upgrade_ctlz_signatures(module: &mut Module) {
+    let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
+    for id in ids {
+        let function = &module.functions[id];
+        if !function.is_declaration || function.param_count() != 1 {
+            continue;
+        }
+        let name = module.name(function.name);
+        if !name.starts_with("llvm.ctlz.") && !name.starts_with("llvm.cttz.") {
+            continue;
+        }
+        let Type::Function { ret, params, .. } = module.types.get(function.ty) else {
+            continue;
+        };
+        if params.len() != 1 {
+            continue;
+        }
+        let ret = *ret;
+        let mut params = params.clone();
+        let i1 = module.types.int(1);
+        params.push(i1);
+        let ty = module.types.function(ret, params, false);
+        let function = &mut module.functions[id];
+        function.add_param(None, i1, empty_attributes());
+        function.ty = ty;
+    }
+}
+
 fn upgrade_intrinsic_declarations(module: &mut Module) {
     let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
     for id in ids {
@@ -2253,9 +2292,11 @@ fn remangle_intrinsic_declarations(module: &mut Module) {
         .iter()
         .map(|(id, _)| {
             let name = module.name(module.functions[*id].name);
-            // Target image intrinsics keep their declaration position; all
-            // other remangled intrinsics are re-inserted after auto-upgrade.
+            // Target image intrinsics keep their declaration position; ctlz
+            // and cttz were already re-inserted at their call sites.
             !name.starts_with("llvm.amdgcn.image.")
+                && !name.starts_with("llvm.ctlz.")
+                && !name.starts_with("llvm.cttz.")
         })
         .collect();
     for (id, _) in &renames {
@@ -2728,6 +2769,7 @@ struct Parser<'a> {
     pending_block_addresses: Vec<(ConstId, FuncId, Symbol)>,
     pending_deref_expressions: Vec<(MetadataId, MetadataId)>,
     implicit_intrinsics: FastHashMap<Symbol, Span>,
+    implicit_minmax: Vec<FuncId>,
     release: Option<Box<dyn FnMut(usize) + 'a>>,
     // Once an operand names a local before its definition, definitions must
     // reuse the placeholder; before that they can skip the name lookup.
@@ -2781,6 +2823,7 @@ impl<'a> Parser<'a> {
             pending_block_addresses: Vec::new(),
             pending_deref_expressions: Vec::new(),
             implicit_intrinsics: FastHashMap::default(),
+            implicit_minmax: Vec::new(),
             release: None,
             saw_forward_local: false,
             saw_nonzero_addrspace: false,
@@ -9219,10 +9262,20 @@ impl<'a> Parser<'a> {
                 let mangled = self.module.intern(&format!("{name}.{suffix}"));
                 if self.module.function_named(mangled).is_none() {
                     self.module.rename_function(id, mangled);
+                    self.implicit_minmax.push(id);
                 } else {
                     let existing = self.module.function_named(mangled).unwrap();
                     callee = Operand::function(self.module.functions[existing].ty, existing);
                 }
+            }
+            if name.starts_with("llvm.ctlz.") || name.starts_with("llvm.cttz.") {
+                if args.len() == 1 {
+                    let i1 = self.module.types.int(1);
+                    let zero = self.module.const_int(i1, 0);
+                    args.push(Operand::constant(i1, zero));
+                    arg_attrs.push(empty_attributes());
+                }
+                self.module.move_function_to_end(id);
             }
         }
         self.parse_call_attrs(&mut attrs)?;
