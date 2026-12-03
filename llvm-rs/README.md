@@ -1425,3 +1425,13 @@ Against `2b6810b` in-process (`taskset -c 0`, 101 interleaved runs, 20
 iterations each): parse-only 4,148.5 -> 3,637.9 us (-12.3%), assemble
 5,553.4 -> 5,048.2 us (-9.1%). Lex-only, print-only, bitcode-read, and
 disassemble were flat within 1.1%.
+
+### Hoist the program address space out of the printer
+
+`write_call` asked the module for the program address space for every call,
+which split the data layout string each time. `print_module_into` now computes
+it once and passes it through the function, instruction, and call printers.
+
+Against `3ac6216` in-process (`taskset -c 0`, 81 interleaved runs, 50
+iterations each): print-only 986.5 -> 793.5 us (-19.6%), disassemble
+3,490.6 -> 3,315.0 us (-5.0%). Parse and assemble were flat.

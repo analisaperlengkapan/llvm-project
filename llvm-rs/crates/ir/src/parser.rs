@@ -5783,7 +5783,7 @@ impl<'a> Parser<'a> {
     }
 
     fn check_pending_callee_addrspaces(&self) -> Result<()> {
-        if self.module.program_address_space() == 0 && !self.saw_nonzero_addrspace {
+        if self.program_address_space() == 0 && !self.saw_nonzero_addrspace {
             return Ok(());
         }
         for pending in &self.pending_callee_addrspaces {

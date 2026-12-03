@@ -73,6 +73,7 @@ fn print_module_into(
     emit: &mut dyn FnMut(&str) -> std::io::Result<()>,
     chunked: bool,
 ) -> std::io::Result<()> {
+    let program_addrspace = module.program_address_space();
     if let Some(value) = &module.source_filename {
         out.push_str("source_filename = ");
         write_quoted_bytes(out, value.as_bytes());
@@ -237,6 +238,7 @@ fn print_module_into(
             &group_map,
             inline_groups.get(&id).copied(),
             &metadata_ids,
+            program_addrspace,
             out,
         );
         if chunked && !out.is_empty() {
@@ -2127,6 +2129,7 @@ fn print_function(
     group_map: &FastHashMap<u32, u32>,
     inline_group: Option<u32>,
     metadata_ids: &FastHashMap<MetadataId, u32>,
+    program_addrspace: u32,
     out: &mut String,
 ) {
     let Some((ret, params, varargs)) = module.function_type(id) else {
@@ -2206,7 +2209,7 @@ fn print_function(
     } else if function.unnamed_addr {
         out.push_str(" unnamed_addr");
     }
-    if function.addrspace != 0 || program_address_space(module) != 0 {
+    if function.addrspace != 0 || program_addrspace != 0 {
         out.push_str(" addrspace(");
         write_i128(out, i128::from(function.addrspace));
         out.push(')');
@@ -2332,6 +2335,7 @@ fn print_function(
                 function.inst_result(inst_id),
                 &block_positions,
                 metadata_ids,
+                program_addrspace,
                 out,
             );
             out.push('\n');
@@ -2507,6 +2511,7 @@ fn write_instruction(
     result: Option<LocalId>,
     positions: &[Option<usize>],
     metadata_ids: &FastHashMap<MetadataId, u32>,
+    program_addrspace: u32,
     out: &mut String,
 ) {
     match &inst.kind {
@@ -2743,6 +2748,7 @@ fn write_instruction(
                 attrs,
                 *attr_group,
                 metadata_ids,
+                program_addrspace,
                 out,
             );
         }
@@ -2781,6 +2787,7 @@ fn write_instruction(
                 attrs,
                 *attr_group,
                 metadata_ids,
+                program_addrspace,
                 out,
             );
             out.push_str("\n          to label %");
@@ -2830,6 +2837,7 @@ fn write_instruction(
                 attrs,
                 *attr_group,
                 metadata_ids,
+                program_addrspace,
                 out,
             );
             out.push_str("\n          to label %");
@@ -3121,6 +3129,7 @@ fn write_call(
     attrs: &[Attribute],
     attr_group: Option<u32>,
     metadata_ids: &FastHashMap<MetadataId, u32>,
+    program_addrspace: u32,
     out: &mut String,
 ) {
     out.push_str(tail.prefix());
@@ -3151,7 +3160,6 @@ fn write_call(
             _ => 0,
         },
     };
-    let program_addrspace = program_address_space(module);
     if mnemonic != "callbr" && (callee_addrspace != 0 || program_addrspace != 0) {
         out.push_str("addrspace(");
         write_u64(out, u64::from(callee_addrspace));
@@ -3244,10 +3252,6 @@ fn write_gep_flags(flags: u32, out: &mut String) {
     if flags & 0b100 != 0 {
         out.push_str("nuw ");
     }
-}
-
-fn program_address_space(module: &Module) -> u32 {
-    module.program_address_space()
 }
 
 fn write_callee(
