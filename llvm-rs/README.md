@@ -732,7 +732,8 @@ while definitions of call-created forward references still work. Identified
 struct cycles and initialized globals of unsized types are rejected; external
 declarations of opaque globals remain valid. `ptrauth` constants validate the
 base pointer, i32 key, i64 integer discriminator, address discriminator, and
-deactivation symbol types.
+deactivation symbol types. DIExpression elements must fit in 64 bits, and
+DISubrange count and lowerBound values must fit in signed 64 bits.
 
 `uselistorder` directives are parsed instead of skipped. Value directives check
 the referenced type, use count, index range, duplicate indexes, and no-op

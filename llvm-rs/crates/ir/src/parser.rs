@@ -3147,7 +3147,9 @@ impl<'a> Parser<'a> {
                 continue;
             }
             if let TokenKind::Int(value) = self.peek_kind() {
-                elements.push(*value as u64);
+                let value = u64::try_from(*value)
+                    .map_err(|_| self.error("element too large, limit is 18446744073709551615"))?;
+                elements.push(value);
                 self.advance();
             } else if let TokenKind::Ident(name) = self.peek_kind() {
                 let name = name.clone().into_owned();
@@ -3310,6 +3312,31 @@ impl<'a> Parser<'a> {
             "DISubrange" => {
                 if matches!(debug_field(fields, "count"), Some(DebugFieldValue::Null)) {
                     return Err(self.error("'count' cannot be null"));
+                }
+                for name in ["count", "lowerBound"] {
+                    match debug_field(fields, name) {
+                        Some(DebugFieldValue::Int(value)) if *value > i64::MAX as u64 => {
+                            return Err(self.error(format!(
+                                "value for '{name}' too large, limit is 9223372036854775807"
+                            )));
+                        }
+                        Some(DebugFieldValue::WideInt(_)) => {
+                            return Err(self.error(format!(
+                                "value for '{name}' too large, limit is 9223372036854775807"
+                            )));
+                        }
+                        Some(DebugFieldValue::WideSigned(value)) if *value > i64::MAX as i128 => {
+                            return Err(self.error(format!(
+                                "value for '{name}' too large, limit is 9223372036854775807"
+                            )));
+                        }
+                        Some(DebugFieldValue::WideSigned(value)) if *value < i64::MIN as i128 => {
+                            return Err(self.error(format!(
+                                "value for '{name}' too small, limit is -9223372036854775808"
+                            )));
+                        }
+                        _ => {}
+                    }
                 }
             }
             "GenericDINode" => self.debug_tag(fields, "tag")?,

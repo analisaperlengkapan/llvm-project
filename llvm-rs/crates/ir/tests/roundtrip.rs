@@ -4813,3 +4813,20 @@ fn validates_ptrauth_constant_operand_types() {
     );
     roundtrip("@var = global i32 0\n@auth = global ptr ptrauth (ptr @var, i32 0)\n");
 }
+
+#[test]
+fn validates_debug_expression_and_subrange_numeric_limits() {
+    for source in [
+        "!0 = !DIExpression(18446744073709551616)\n",
+        "!0 = !DISubrange(count: 9223372036854775808)\n",
+        "!0 = !DISubrange(count: 30, lowerBound: 9223372036854775808)\n",
+        "!0 = !DISubrange(count: 30, lowerBound: -9223372036854775809)\n",
+    ] {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+    roundtrip("!0 = !DIExpression(18446744073709551615)\n");
+    roundtrip("!0 = !DISubrange(count: 9223372036854775807, lowerBound: -9223372036854775808)\n");
+}
