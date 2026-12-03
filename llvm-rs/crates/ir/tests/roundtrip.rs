@@ -5031,6 +5031,34 @@ define i32 @f(i32 %a) {
 }
 
 #[test]
+fn upgrades_legacy_lifetime_intrinsics() {
+    let source = r#"
+declare void @llvm.lifetime.start.p0(i64, ptr)
+declare void @llvm.lifetime.end.p0(i64, ptr)
+define void @f(ptr %p) {
+  %a = alloca i8
+  %b = bitcast ptr %a to ptr
+  call void @llvm.lifetime.start.p0(i64 1, ptr %b)
+  call void @llvm.lifetime.end(i64 1, ptr %p)
+  %c = alloca i8, addrspace(3)
+  call void @llvm.lifetime.start(i64 1, ptr addrspace(3) %c)
+  ret void
+}
+"#;
+    let module = parse_module(source).expect("legacy lifetime intrinsics");
+    verify_module(&module).expect("legacy lifetime intrinsics verify");
+    let printed = print_module(&module);
+    assert!(printed.contains("call void @llvm.lifetime.start.p0(ptr %a)"));
+    assert!(!printed.contains("call void @llvm.lifetime.end"));
+    assert!(printed.contains("call void @llvm.lifetime.start.p3(ptr addrspace(3) %c)"));
+    assert!(printed.contains("declare void @llvm.lifetime.start.p0(ptr captures(none))"));
+    assert!(printed.contains("declare void @llvm.lifetime.end.p0(ptr captures(none))"));
+    assert!(
+        printed.contains("declare void @llvm.lifetime.start.p3(ptr addrspace(3) captures(none))")
+    );
+}
+
+#[test]
 fn rejects_register_intrinsic_signature_mismatch() {
     let source = r#"
 declare i64 @llvm.read_register(metadata)

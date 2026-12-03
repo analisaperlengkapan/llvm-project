@@ -591,6 +591,19 @@ impl Function {
         }
     }
 
+    /// Replaces this function's signature and parameter locals.
+    pub fn replace_signature(&mut self, ty: TypeId, params: &[(Option<Symbol>, TypeId)]) {
+        self.ty = ty;
+        self.param_count = 0;
+        self.locals.clear();
+        if let Some(extras) = &mut self.extras {
+            extras.param_attrs.clear();
+        }
+        for (name, ty) in params {
+            self.add_param(*name, *ty, empty_attributes());
+        }
+    }
+
     /// Returns the attributes of parameter `index`.
     pub fn param_attrs(&self, index: usize) -> &[Attribute] {
         self.param_attrs_arc(index).map_or(&[], |attrs| attrs)

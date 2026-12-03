@@ -104,6 +104,7 @@ pub fn parse_module_with_release<'a>(
     parser.module.assign_unnamed_slots();
     parser.validate_uselistorder()?;
     upgrade_ctlz_signatures(&mut parser.module);
+    upgrade_lifetime_intrinsics(&mut parser.module);
     upgrade_intrinsic_declarations(&mut parser.module);
     remangle_intrinsic_declarations(&mut parser.module);
     upgrade_intrinsic_declarations(&mut parser.module);
@@ -2165,6 +2166,181 @@ fn upgrade_ctlz_signatures(module: &mut Module) {
         let function = &mut module.functions[id];
         function.add_param(None, i1, empty_attributes());
         function.ty = ty;
+    }
+}
+
+fn upgrade_lifetime_intrinsics(module: &mut Module) {
+    struct LifetimeCall {
+        function: FuncId,
+        inst: crate::inst::InstId,
+        base: &'static str,
+        ptr: Operand,
+        ptr_ty: TypeId,
+        addrspace: u32,
+    }
+
+    reconcile_lifetime_declarations(module);
+
+    let mut calls = Vec::new();
+    let mut removed = Vec::new();
+    let function_ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
+    for function_id in function_ids {
+        let function = &module.functions[function_id];
+        if function.is_declaration {
+            continue;
+        }
+        let block_ids: Vec<BlockId> = function.blocks_in_order().map(|(id, _)| id).collect();
+        for block in block_ids {
+            for &inst in &function.blocks[block].insts {
+                let InstKind::Call { data, .. } = &function.insts[inst].kind else {
+                    continue;
+                };
+                let OperandKind::Function(callee) = data.callee.kind() else {
+                    continue;
+                };
+                let name = module.name(module.functions[callee].name);
+                let base = if name.starts_with("llvm.lifetime.start") {
+                    "llvm.lifetime.start"
+                } else if name.starts_with("llvm.lifetime.end") {
+                    "llvm.lifetime.end"
+                } else {
+                    continue;
+                };
+                if data.args.len() != 2 {
+                    continue;
+                }
+                let Some(ptr) = lifetime_base_pointer(function, data.args[1]) else {
+                    removed.push((function_id, block, inst));
+                    continue;
+                };
+                let Type::Pointer(addrspace) = module.types.get(ptr.ty) else {
+                    removed.push((function_id, block, inst));
+                    continue;
+                };
+                calls.push(LifetimeCall {
+                    function: function_id,
+                    inst,
+                    base,
+                    ptr,
+                    ptr_ty: ptr.ty,
+                    addrspace: *addrspace,
+                });
+            }
+        }
+    }
+
+    for (function_id, block, inst) in removed {
+        let function = &mut module.functions[function_id];
+        if let Some(index) = function.blocks[block]
+            .insts
+            .iter()
+            .position(|id| *id == inst)
+        {
+            function.blocks[block].insts.remove(index);
+        }
+    }
+
+    for call in calls {
+        let name = format!("{}.p{}", call.base, call.addrspace);
+        let symbol = module.intern(&name);
+        let id = module.function_or_insert(symbol);
+        let ret = module.types.void();
+        let fn_ty = module.types.function(ret, vec![call.ptr_ty], false);
+        let function = &mut module.functions[id];
+        if function.is_placeholder || function.is_declaration {
+            function.is_declaration = true;
+            function.is_placeholder = false;
+            if function.param_count() != 1 || function.ty != fn_ty {
+                function.replace_signature(fn_ty, &[(None, call.ptr_ty)]);
+            }
+        }
+        let function = &mut module.functions[call.function];
+        let InstKind::Call { data, .. } = &mut function.insts[call.inst].kind else {
+            continue;
+        };
+        data.fn_ty = fn_ty;
+        data.callee = Operand::function(fn_ty, id);
+        data.args = vec![call.ptr];
+        data.arg_attrs = vec![empty_attributes()];
+    }
+}
+
+fn reconcile_lifetime_declarations(module: &mut Module) {
+    let declarations: Vec<(FuncId, String)> = module
+        .functions
+        .iter()
+        .filter(|(_, function)| function.is_declaration)
+        .filter_map(|(id, function)| {
+            let name = module.name(function.name);
+            (name.starts_with("llvm.lifetime.start") || name.starts_with("llvm.lifetime.end"))
+                .then(|| (id, name.to_string()))
+        })
+        .collect();
+    for (id, name) in declarations {
+        let (base, suffix) = if let Some(suffix) = name.strip_prefix("llvm.lifetime.start") {
+            ("llvm.lifetime.start", suffix)
+        } else if let Some(suffix) = name.strip_prefix("llvm.lifetime.end") {
+            ("llvm.lifetime.end", suffix)
+        } else {
+            continue;
+        };
+        let addrspace = if suffix.is_empty() {
+            let Type::Function { params, .. } = module.types.get(module.functions[id].ty) else {
+                continue;
+            };
+            let Some(Type::Pointer(addrspace)) = params.last().map(|ty| module.types.get(*ty))
+            else {
+                continue;
+            };
+            *addrspace
+        } else if let Some(value) = suffix.strip_prefix(".p") {
+            match value.parse() {
+                Ok(value) => value,
+                Err(_) => continue,
+            }
+        } else {
+            continue;
+        };
+        let ptr_ty = module.types.pointer_in(addrspace);
+        let ret = module.types.void();
+        let fn_ty = module.types.function(ret, vec![ptr_ty], false);
+        let target = format!("{base}.p{addrspace}");
+        let function = &mut module.functions[id];
+        function.is_declaration = true;
+        function.is_placeholder = false;
+        if function.param_count() != 1 || function.ty != fn_ty {
+            function.replace_signature(fn_ty, &[(None, ptr_ty)]);
+        }
+        if suffix.is_empty() {
+            let symbol = module.intern(&target);
+            if module.function_named(symbol).is_none() {
+                module.rename_function(id, symbol);
+            }
+        }
+    }
+}
+
+fn lifetime_base_pointer(function: &Function, operand: Operand) -> Option<Operand> {
+    let mut current = operand;
+    loop {
+        let OperandKind::Local(local) = current.kind() else {
+            return None;
+        };
+        let local = function.local(local);
+        if local.is_param() {
+            return None;
+        }
+        let inst = local.def()?;
+        match &function.insts[inst].kind {
+            InstKind::Cast {
+                op: CastOp::BitCast | CastOp::AddrSpaceCast,
+                value,
+                ..
+            } => current = *value,
+            InstKind::Gep { ptr, .. } => current = *ptr,
+            InstKind::Alloca { .. } => return Some(current),
+            _ => return None,
+        }
     }
 }
 
