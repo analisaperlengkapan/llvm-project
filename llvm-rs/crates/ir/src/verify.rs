@@ -255,6 +255,7 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
             )));
         }
         verify_function_attributes(module, function, ret, &params, &mut errors);
+        verify_intrinsic_signature(module, function, ret, &params, &mut errors);
         if function.is_declaration {
             if function.comdat().is_some() {
                 errors.push(Error::verify(format!(
@@ -596,6 +597,142 @@ fn type_has_direct_cycle(
         done.push(ty);
     }
     cycle
+}
+
+fn intrinsic_base_is(name: &str, base: &str) -> bool {
+    name == base
+        || name
+            .strip_prefix(base)
+            .is_some_and(|rest| rest.starts_with('.'))
+}
+
+fn is_int_or_int_vector(module: &Module, ty: TypeId) -> bool {
+    match module.types.get(ty) {
+        Type::Int(_) | Type::Byte(_) => true,
+        Type::Vector { elem, .. } => module.types.get(*elem).int_bits().is_some(),
+        _ => false,
+    }
+}
+
+fn verify_intrinsic_signature(
+    module: &Module,
+    function: &Function,
+    ret: TypeId,
+    params: &[TypeId],
+    errors: &mut Vec<VerifyError>,
+) {
+    let name = module.name(function.name);
+    if !name.starts_with("llvm.") {
+        return;
+    }
+    let unary_math = [
+        "llvm.ceil",
+        "llvm.floor",
+        "llvm.trunc",
+        "llvm.round",
+        "llvm.roundeven",
+        "llvm.nearbyint",
+        "llvm.rint",
+        "llvm.sqrt",
+        "llvm.fabs",
+        "llvm.sin",
+        "llvm.cos",
+        "llvm.exp",
+        "llvm.exp2",
+        "llvm.log",
+        "llvm.log2",
+        "llvm.log10",
+    ];
+    if unary_math.iter().any(|base| intrinsic_base_is(name, base)) {
+        if params.len() != 1 {
+            errors.push(Error::verify(format!(
+                "intrinsic has incorrect number of args. Expected 1, but got {}",
+                params.len()
+            )));
+        } else if ret != params[0] || !is_fp_scalar_or_vector(module, ret) {
+            errors.push(Error::verify(format!(
+                "intrinsic @{name} must take and return the same floating-point type"
+            )));
+        }
+        return;
+    }
+    if ["llvm.umax", "llvm.umin", "llvm.smax", "llvm.smin"]
+        .iter()
+        .any(|base| intrinsic_base_is(name, base))
+    {
+        if params.len() != 2 {
+            errors.push(Error::verify(format!(
+                "intrinsic @{name} expects two arguments"
+            )));
+        } else if ret != params[0] || params[0] != params[1] || !is_int_or_int_vector(module, ret) {
+            errors.push(Error::verify(format!(
+                "intrinsic @{name} must use the same integer type for its return and arguments"
+            )));
+        }
+        return;
+    }
+    if name.starts_with("llvm.vector.reduce.fadd") {
+        let valid = params.len() == 2
+            && ret == params[0]
+            && matches!(module.types.get(params[1]), Type::Vector { elem, .. } if *elem == ret)
+            && is_fp_scalar_or_vector(module, ret);
+        if !valid {
+            errors.push(Error::verify(format!(
+                "intrinsic @{name} must take a scalar accumulator and a matching vector"
+            )));
+        }
+        return;
+    }
+    if name.starts_with("llvm.vector.deinterleave3") {
+        let Type::Struct { fields, .. } = module.types.get(ret) else {
+            errors.push(Error::verify(format!(
+                "intrinsic @{name} must return a struct of three vectors"
+            )));
+            return;
+        };
+        let Some((input_elem, input_len, input_scalable)) = (params.len() == 1)
+            .then(|| {
+                if let Type::Vector {
+                    elem,
+                    len,
+                    scalable,
+                } = module.types.get(params[0])
+                {
+                    Some((*elem, *len, *scalable))
+                } else {
+                    None
+                }
+            })
+            .flatten()
+        else {
+            errors.push(Error::verify(format!(
+                "intrinsic @{name} must take one vector argument"
+            )));
+            return;
+        };
+        if fields.len() != 3 || input_len % 3 != 0 {
+            errors.push(Error::verify(format!(
+                "intrinsic @{name} requires three output vectors and an input vector length divisible by 3"
+            )));
+            return;
+        }
+        let expected_len = input_len / 3;
+        let valid = fields.iter().all(|field| {
+            matches!(
+                module.types.get(*field),
+                Type::Vector {
+                    elem,
+                    len,
+                    scalable,
+                } if *elem == input_elem && *len == expected_len && *scalable == input_scalable
+            )
+        });
+        if !valid {
+            errors.push(Error::verify(format!(
+                "intrinsic @{name} output vectors must each be one third of the input vector"
+            )));
+        }
+    }
 }
 
 fn is_first_class_type(module: &Module, ty: TypeId) -> bool {

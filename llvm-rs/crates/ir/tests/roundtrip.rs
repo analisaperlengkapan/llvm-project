@@ -4889,3 +4889,24 @@ fn validates_thinlto_summary_entries() {
             .unwrap_or_else(|error| panic!("parse failed: {error}\n--- source ---\n{source}"));
     }
 }
+
+#[test]
+fn validates_known_intrinsic_signatures() {
+    for source in [
+        "define void @test() {\n  call i8 @llvm.umax(i8 0, i16 1)\n  ret void\n}\n",
+        "define void @test(float %a) {\n  call float @llvm.ceil.f32(float %a, float %a)\n  ret void\n}\n",
+        "declare float @llvm.vector.reduce.fadd.f32.f64.v2f64(double, <2 x double>)\n",
+        "declare double @llvm.vector.reduce.fadd.f64.f32.v2f64(float, <2 x double>)\n",
+        "declare <2 x double> @llvm.vector.reduce.fadd.v2f64.f64.v2f64(double, <2 x double>)\n",
+        "declare double @llvm.vector.reduce.fadd.f64.v2f64.v2f64(<2 x double>, <2 x double>)\n",
+        "declare { <vscale x 2 x i32>, <vscale x 2 x i32>, <vscale x 2 x i32> } @llvm.vector.deinterleave3.nxv6i32(<vscale x 8 x i8>)\n",
+    ] {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+    let source = "declare i8 @llvm.umax.i8(i8, i8)\ndeclare float @llvm.ceil.f32(float)\ndeclare float @llvm.vector.reduce.fadd.f32.v2f32(float, <2 x float>)\ndeclare { <vscale x 2 x i32>, <vscale x 2 x i32>, <vscale x 2 x i32> } @llvm.vector.deinterleave3.nxv6i32(<vscale x 6 x i32>)\n";
+    let module = parse_module(source).expect("parse valid intrinsics");
+    verify_module(&module).expect("verify valid intrinsics");
+}

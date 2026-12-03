@@ -739,7 +739,9 @@ mix `#dbg_*` records with legacy `llvm.dbg.*` intrinsics. Forward references to
 globals and functions must use the pointer address space of their eventual
 definition. ThinLTO summary entries validate their type label, parentheses, and
 `gv` names, including value info for defined functions, and vtable summaries
-must reference defined `gv` entries.
+must reference defined `gv` entries. Known intrinsic declarations are checked
+for arity and type consistency: unary math, integer min/max, floating-point
+vector reduction, and vector deinterleave.
 
 `uselistorder` directives are parsed instead of skipped. Value directives check
 the referenced type, use count, index range, duplicate indexes, and no-op
