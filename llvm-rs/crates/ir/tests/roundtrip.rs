@@ -4291,3 +4291,71 @@ fn allows_valid_null_debug_operands_and_variant_part() {
         "{printed}"
     );
 }
+
+#[test]
+fn rejects_invalid_casts_and_geps() {
+    let cases = [
+        r#"define <3 x i8> @f(<4 x i64> %x) {
+  %y = trunc <4 x i64> %x to <3 x i8>
+  ret <3 x i8> %y
+}"#,
+        r#"define i8 @f(<4 x i64> %x) {
+  %y = trunc <4 x i64> %x to i8
+  ret i8 %y
+}"#,
+        r#"define <2 x ptr> @f(<4 x ptr> %x) {
+  %y = bitcast <4 x ptr> %x to <2 x ptr>
+  ret <2 x ptr> %y
+}"#,
+        r#"define ptr @f(ptr %p) {
+  %r = getelementptr {i32, i32}, ptr %p, i64 0, i64 1
+  ret ptr %r
+}"#,
+        r#"define <2 x ptr> @f(<2 x ptr> %p) {
+  %r = getelementptr [4 x i32], <2 x ptr> %p, i64 0, <3 x i32> zeroinitializer
+  ret <2 x ptr> %r
+}"#,
+        r#"define <2 x ptr> @f(<2 x ptr> %p) {
+  %r = getelementptr {i32, i32}, <2 x ptr> %p, <2 x i32> <i32 5, i32 9>, <2 x i32> <i32 0, i32 1>
+  ret <2 x ptr> %r
+}"#,
+        r#"define <vscale x 2 x ptr> @f(<vscale x 2 x ptr> %p) {
+  %r = getelementptr {i32, i32}, <vscale x 2 x ptr> %p, <vscale x 2 x i32> zeroinitializer, <vscale x 2 x i32> zeroinitializer
+  ret <vscale x 2 x ptr> %r
+}"#,
+    ];
+    for source in cases {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+}
+
+#[test]
+fn allows_valid_casts_and_geps() {
+    let cases = [
+        r#"define i64 @f(ptr %p) {
+  %r = bitcast ptr %p to i64
+  ret i64 %r
+}"#,
+        r#"define <2 x float> @f(i64 %x) {
+  %r = bitcast i64 %x to <2 x float>
+  ret <2 x float> %r
+}"#,
+        r#"define <1 x i64> @f(<2 x i32> %x) {
+  %r = bitcast <2 x i32> %x to <1 x i64>
+  ret <1 x i64> %r
+}"#,
+        r#"@g = global [3 x {i32, i32}] zeroinitializer
+@z = global <2 x ptr> getelementptr ([3 x {i32, i32}], <2 x ptr> zeroinitializer, <2 x i32> <i32 1, i32 2>, <2 x i32> <i32 2, i32 2>, <2 x i32> <i32 1, i32 1>)"#,
+        r#"define <2 x ptr> @f(<2 x ptr> %p) {
+  %r = getelementptr i32, <2 x ptr> %p, i64 1
+  ret <2 x ptr> %r
+}"#,
+    ];
+    for source in cases {
+        let printed = roundtrip(source);
+        assert!(!printed.is_empty(), "expected acceptance for:\n{source}");
+    }
+}

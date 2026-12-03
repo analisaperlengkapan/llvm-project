@@ -703,6 +703,12 @@ emission-kind values, non-distinct compile units and definitions, and local
 linkage with hidden or protected visibility. Null `DISubroutineType` `types`
 and `DIDerivedType` `baseType` operands stay valid, matching LLVM.
 
+Cast verification checks operand and result shapes for integer, floating-point,
+pointer, `bitcast`, and `addrspacecast` operations, including total bit width
+for scalar-to-vector bitcasts. GEP verification checks vector index lengths,
+i32 constant struct indices, scalable vector struct indices, aggregate field
+bounds, and the result pointer shape.
+
 The `--allockind` corpus puts `allockind("alloc,zeroed,aligned")` on 2000
 declarations and `allockind("realloc,aligned")` plus `allocsize(0)` on every
 call. At 402,671 bytes:

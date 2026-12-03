@@ -7,8 +7,8 @@ use crate::constant::{ConstExpr, ConstKind};
 use crate::debug::{DebugKind, DebugNode};
 use crate::function::{Function, LocalId};
 use crate::inst::{
-    AtomicOrdering, AtomicRmwOp, Attribute, CallData, CmpXchgData, InsertValueData, InstKind,
-    Instruction, LandingPadClause, MetadataAttachment,
+    AtomicOrdering, AtomicRmwOp, Attribute, CallData, CastOp, CmpXchgData, GepIndex,
+    InsertValueData, InstKind, Instruction, LandingPadClause, MetadataAttachment,
 };
 use crate::linkage::{Linkage, Visibility};
 use crate::module::{Global, GlobalKind, Metadata, MetadataOperand, Module};
@@ -537,6 +537,231 @@ fn verify_debug_node(module: &Module, node: &DebugNode, errors: &mut Vec<VerifyE
             errors.push(Error::verify("invalid or missing 'tag' on !GenericDINode"));
         }
         _ => {}
+    }
+}
+
+fn scalar_shape(module: &Module, ty: TypeId) -> Option<(TypeId, Option<u32>)> {
+    if !module.types.is_valid(ty) {
+        return None;
+    }
+    match module.types.get(ty) {
+        Type::Vector { elem, len, .. } => Some((*elem, Some(*len))),
+        _ => Some((ty, None)),
+    }
+}
+
+fn verify_cast(
+    module: &Module,
+    from: TypeId,
+    to: TypeId,
+    op: CastOp,
+    errors: &mut Vec<VerifyError>,
+) {
+    let Some((from_scalar, from_len)) = scalar_shape(module, from) else {
+        errors.push(Error::verify("cast source type is invalid"));
+        return;
+    };
+    let Some((to_scalar, to_len)) = scalar_shape(module, to) else {
+        errors.push(Error::verify("cast target type is invalid"));
+        return;
+    };
+    if from_len != to_len && op != CastOp::BitCast {
+        errors.push(Error::verify(format!(
+            "invalid cast opcode for cast from '{}' to '{}'",
+            module.types.display(from),
+            module.types.display(to)
+        )));
+        return;
+    }
+    let from_ty = module.types.get(from_scalar);
+    let to_ty = module.types.get(to_scalar);
+    let from_bits = module.type_bit_width(from_scalar);
+    let to_bits = module.type_bit_width(to_scalar);
+    let valid = match op {
+        CastOp::Trunc => {
+            from_ty.is_integer()
+                && to_ty.is_integer()
+                && from_bits.zip(to_bits).is_some_and(|(a, b)| a > b)
+        }
+        CastOp::ZExt | CastOp::SExt => {
+            from_ty.is_integer()
+                && to_ty.is_integer()
+                && from_bits.zip(to_bits).is_some_and(|(a, b)| a < b)
+        }
+        CastOp::FPTrunc => {
+            matches!(from_ty, Type::Float(_))
+                && matches!(to_ty, Type::Float(_))
+                && from_bits.zip(to_bits).is_some_and(|(a, b)| a > b)
+        }
+        CastOp::FPExt => {
+            matches!(from_ty, Type::Float(_))
+                && matches!(to_ty, Type::Float(_))
+                && from_bits.zip(to_bits).is_some_and(|(a, b)| a < b)
+        }
+        CastOp::FPToUI | CastOp::FPToSI => matches!(from_ty, Type::Float(_)) && to_ty.is_integer(),
+        CastOp::UIToFP | CastOp::SIToFP => from_ty.is_integer() && matches!(to_ty, Type::Float(_)),
+        CastOp::PtrToInt => matches!(from_ty, Type::Pointer(_)) && to_ty.is_integer(),
+        CastOp::IntToPtr => from_ty.is_integer() && matches!(to_ty, Type::Pointer(_)),
+        CastOp::BitCast => {
+            let first_class = |ty: &Type| {
+                matches!(
+                    ty,
+                    Type::Int(_)
+                        | Type::Byte(_)
+                        | Type::Float(_)
+                        | Type::Pointer(_)
+                        | Type::Vector { .. }
+                        | Type::X86Mmx
+                )
+            };
+            first_class(from_ty)
+                && first_class(to_ty)
+                && module
+                    .type_bit_width(from)
+                    .zip(module.type_bit_width(to))
+                    .is_some_and(|(a, b)| a == b)
+        }
+        CastOp::AddrSpaceCast => {
+            matches!(
+                (&from_ty, &to_ty),
+                (Type::Pointer(a), Type::Pointer(b)) if a != b
+            )
+        }
+    };
+    if !valid {
+        errors.push(Error::verify(format!(
+            "invalid cast opcode for cast from '{}' to '{}'",
+            module.types.display(from),
+            module.types.display(to)
+        )));
+    }
+}
+
+fn gep_struct_index(module: &Module, operand: &Operand, vector: bool) -> Option<u128> {
+    let OperandKind::Const(id) = operand.kind() else {
+        return None;
+    };
+    match &module.constant(id).kind {
+        ConstKind::Int(value) if !vector => Some(*value),
+        ConstKind::ZeroInitializer if vector => Some(0),
+        ConstKind::Aggregate(values) if vector => {
+            let mut result = None;
+            for value in values {
+                let ConstKind::Int(value) = module.constant(*value).kind else {
+                    return None;
+                };
+                if result.is_some_and(|result| result != value) {
+                    return None;
+                }
+                result = Some(value);
+            }
+            result
+        }
+        _ => None,
+    }
+}
+
+fn verify_gep(
+    module: &Module,
+    result_ty: Option<TypeId>,
+    source_ty: TypeId,
+    ptr_ty: TypeId,
+    indices: &[GepIndex],
+    errors: &mut Vec<VerifyError>,
+) {
+    if !module.types.is_valid(source_ty) {
+        errors.push(Error::verify("getelementptr source type is invalid"));
+        return;
+    }
+    if !module.types.is_valid(ptr_ty) {
+        errors.push(Error::verify("getelementptr pointer type is invalid"));
+        return;
+    }
+    let base_len = match module.types.get(ptr_ty) {
+        Type::Pointer(_) => None,
+        Type::Vector { elem, len, .. } if matches!(module.types.get(*elem), Type::Pointer(_)) => {
+            Some(*len)
+        }
+        _ => {
+            errors.push(Error::verify("getelementptr base is not a pointer"));
+            return;
+        }
+    };
+    let mut vector_len = base_len;
+    let mut current = source_ty;
+    for (position, index) in indices.iter().enumerate() {
+        if !module.types.is_valid(index.ty) {
+            errors.push(Error::verify("getelementptr index type is invalid"));
+            return;
+        }
+        let (index_scalar, index_len) = match module.types.get(index.ty) {
+            Type::Vector { elem, len, .. } => (*elem, Some(*len)),
+            _ => (index.ty, None),
+        };
+        if !module.types.get(index_scalar).is_integer() {
+            errors.push(Error::verify("getelementptr index is not an integer"));
+            return;
+        }
+        if let Some(len) = index_len {
+            if vector_len.is_some_and(|expected| expected != len) {
+                errors.push(Error::verify(
+                    "getelementptr vector index has a wrong number of elements",
+                ));
+                return;
+            }
+            vector_len = Some(len);
+        }
+        if position == 0 {
+            continue;
+        }
+        match module.types.get(current) {
+            Type::Array { elem, .. } => current = *elem,
+            Type::Vector { elem, .. } => current = *elem,
+            Type::Struct { fields, .. } => {
+                if module.types.get(index_scalar).int_bits() != Some(32)
+                    || matches!(
+                        module.types.get(index.ty),
+                        Type::Vector { scalable: true, .. }
+                    )
+                {
+                    errors.push(Error::verify("invalid getelementptr indices"));
+                    return;
+                }
+                let Some(value) = gep_struct_index(module, &index.value, index_len.is_some())
+                else {
+                    errors.push(Error::verify(
+                        "getelementptr struct index is not a constant integer",
+                    ));
+                    return;
+                };
+                let Some(field) = usize::try_from(value)
+                    .ok()
+                    .and_then(|value| fields.get(value))
+                else {
+                    errors.push(Error::verify("invalid getelementptr indices"));
+                    return;
+                };
+                current = *field;
+            }
+            _ => {
+                errors.push(Error::verify("invalid getelementptr indices"));
+                return;
+            }
+        }
+    }
+    if let Some(result_ty) = result_ty {
+        let valid = match module.types.get(result_ty) {
+            Type::Pointer(_) => vector_len.is_none(),
+            Type::Vector { elem, len, .. } => {
+                matches!(module.types.get(*elem), Type::Pointer(_)) && vector_len == Some(*len)
+            }
+            _ => false,
+        };
+        if !valid {
+            errors.push(Error::verify(
+                "getelementptr result is not a pointer of the right shape",
+            ));
+        }
     }
 }
 
@@ -1244,13 +1469,11 @@ fn verify_instruction(
             indices,
             ..
         } => {
-            if *source_ty as usize >= module.types.len() {
-                errors.push(Error::verify("getelementptr source type is out of range"));
-            }
             check_operand(module, function, *ptr, errors, "getelementptr pointer");
             for index in indices {
                 check_operand(module, function, index.value, errors, "getelementptr index");
             }
+            verify_gep(module, result_ty, *source_ty, ptr.ty, indices, errors);
         }
         InstKind::Call { data, .. } => {
             let CallData {
@@ -1560,10 +1783,15 @@ fn verify_instruction(
                 ));
             }
         }
-        InstKind::Cast { value, to, .. } => {
+        InstKind::Cast { op, value, to, .. } => {
             check_operand(module, function, *value, errors, "cast value");
             if *to as usize >= module.types.len() {
                 errors.push(Error::verify("cast target type is out of range"));
+            } else {
+                if result_ty != Some(*to) {
+                    errors.push(Error::verify("cast result type does not match its target"));
+                }
+                verify_cast(module, value.ty, *to, *op, errors);
             }
         }
         InstKind::Ret { value } => match value {
@@ -1881,41 +2109,19 @@ fn verify_const_expr(
                     "getelementptr constant expression does not produce a pointer",
                 ));
             }
-            if !module.types.is_valid(source_ty) {
-                errors.push(Error::verify(
-                    "getelementptr constant expression has an invalid source type",
-                ));
-            }
-            if !module.types.is_valid(ptr.ty) {
-                errors.push(Error::verify(
-                    "getelementptr constant expression base has an invalid type",
-                ));
-            } else if !matches!(module.types.get(ptr.ty), Type::Pointer(_))
-                && !matches!(
-                    module.types.get(ptr.ty),
-                    Type::Vector { elem, .. }
-                        if matches!(module.types.get(*elem), Type::Pointer(_))
-                )
-            {
-                errors.push(Error::verify(
-                    "getelementptr constant expression base is not a pointer",
-                ));
-            }
             check_const_operand(module, ptr, errors, "getelementptr constant base");
             for index in indices {
-                if !module.types.is_valid(index.ty) {
-                    errors.push(Error::verify(
-                        "getelementptr constant expression has an invalid index type",
-                    ));
-                }
                 check_const_operand(module, index.value, errors, "getelementptr constant index");
             }
+            verify_gep(module, Some(result_ty), source_ty, ptr.ty, indices, errors);
         }
-        ConstExpr::Cast { value, .. } => {
+        ConstExpr::Cast { op, value } => {
             if !module.types.is_valid(result_ty) {
                 errors.push(Error::verify(
                     "cast constant expression has an invalid result type",
                 ));
+            } else if module.types.is_valid(value.ty) {
+                verify_cast(module, value.ty, result_ty, *op, errors);
             }
             check_const_operand(module, *value, errors, "cast constant operand");
         }
