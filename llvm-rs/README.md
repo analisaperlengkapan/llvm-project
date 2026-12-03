@@ -341,8 +341,22 @@ object-level attachments.
 
 Differential harness: all corpus inputs in `tests/corpus/` match the LLVM
 23.1.8 oracle in both directions after normalizing `source_filename` and
-`ModuleID`, reporting 157 PASS, 0 FAIL, and 0 SKIP. The metadata writer and
-reader paths in `metadata`, `metadata_call`, `metadata_edge`,
+`ModuleID`, reporting 161 PASS, 0 FAIL, and 0 SKIP. The added
+`ptrtoaddr.ll`, `memory_locations.ll`, `riscv_vls_cc.ll`, and
+`fastmath_casts.ll` fixtures cover the latest LLVM 23 syntax.
+
+On the 1.31 MB, 1000-function mixed corpus, with `taskset -c 0`, one warmup,
+and five timed runs, the current release binaries measure:
+
+- assembly: Rust median 23.9 ms versus C++ 79.0 ms, peak RSS 16.4 MiB versus
+  63.6 MiB.
+- disassembly of C++ bitcode: Rust median 16.5 ms versus C++ 55.7 ms, peak RSS
+  16.4 MiB versus 61.1 MiB.
+
+These are parser and bitcode throughput measurements. They are not a
+generated-code-quality claim.
+
+The metadata writer and reader paths in `metadata`, `metadata_call`, `metadata_edge`,
 `metadata_attachments`, `metadata_attachments_more`,
 `object_metadata_attachments`, and `duplicate_attrs` are covered. The
 `tests/corpus/aarch64_memory.ll` fixture covers implicit version-2 target
