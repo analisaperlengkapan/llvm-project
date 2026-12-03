@@ -764,6 +764,15 @@ impl Operands {
         operands
     }
 
+    fn from_heap(heap: Vec<u64>) -> Self {
+        debug_assert!(heap.len() > INLINE_OPERANDS);
+        Self {
+            inline: [0; INLINE_OPERANDS],
+            len: 0,
+            heap,
+        }
+    }
+
     pub fn clear(&mut self) {
         self.len = 0;
         self.heap.clear();
@@ -1261,10 +1270,19 @@ fn read_unabbreviated(reader: &mut BitReader<'_>) -> Result<Record> {
             "record operand count exceeds the input size",
         ));
     }
-    let mut operands = Operands::with_capacity(count);
-    for _ in 0..count {
-        operands.push(reader.read_vbr(6)?);
-    }
+    let operands = if count > INLINE_OPERANDS {
+        let mut heap = Vec::with_capacity(count);
+        for _ in 0..count {
+            heap.push(reader.read_vbr(6)?);
+        }
+        Operands::from_heap(heap)
+    } else {
+        let mut operands = Operands::new();
+        for _ in 0..count {
+            operands.push(reader.read_vbr(6)?);
+        }
+        operands
+    };
     Ok(Record {
         code,
         operands,

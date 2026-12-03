@@ -1347,3 +1347,13 @@ bitcode-read 7,015.3 -> 6,839.8 us (-2.2%), disassemble 9,900.0 -> 9,773.0 us
 PGO `dist` from `ee274a5` (61 interleaved runs, child CPU time): `llvm-as-rust`
 16.61 ms vs LLVM 23 71.22 ms (4.29x), `llvm-dis-rust` 14.18 ms vs 52.43 ms
 (3.70x). Peak RSS 7.8/6.6 MiB vs 63.3/60.5 MiB (8.1x/9.2x lower).
+
+### Build large unabbreviated operand lists directly on the heap
+
+`read_unabbreviated` used to create an empty `Operands` and call `push` for
+every operand. For records above the seven-operand inline limit this rechecked
+the heap branch on every push. It now fills a `Vec` directly and installs it
+with `Operands::from_heap`.
+
+Against `ee274a5` in-process (`taskset -c 0`, 41 interleaved runs):
+bitcode-read 6,947.5 -> 6,834.8 us (-2.5%); disassemble was neutral.
