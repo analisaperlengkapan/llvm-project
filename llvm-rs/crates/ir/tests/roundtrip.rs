@@ -4793,3 +4793,23 @@ fn rejects_recursive_identified_structs_and_unsized_initializers() {
     roundtrip("%node = type { ptr, i32 }\n");
     roundtrip("%t = type opaque\n@x = external global %t\n");
 }
+
+#[test]
+fn validates_ptrauth_constant_operand_types() {
+    for source in [
+        "@auth = global ptr ptrauth (i32 42, i32 0)\n",
+        "@var = global i32 0\n@auth = global ptr ptrauth (ptr @var, i32 ptrtoint (ptr @var to i32))\n",
+        "@var = global i32 0\n@auth = global ptr ptrauth (ptr @var, i32 2, i64 65535, i8 0)\n",
+        "@var = global i32 0\n@auth = global ptr ptrauth (ptr @var, i32 2, ptr null, i64 ptrtoint (ptr @var to i64))\n",
+        "@var = global i32 0\n@auth = global ptr ptrauth (ptr @var, i32 0, i64 65535, ptr null, i64 0)\n",
+    ] {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+    roundtrip(
+        "@var = global i32 0\n@auth = global ptr ptrauth (ptr @var, i32 0, i64 0, ptr null, ptr null)\n",
+    );
+    roundtrip("@var = global i32 0\n@auth = global ptr ptrauth (ptr @var, i32 0)\n");
+}

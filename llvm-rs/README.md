@@ -730,7 +730,9 @@ bfloat hex literals above 16 bits are rejected. A function may be defined once:
 duplicate declarations or a declaration followed by a definition are rejected,
 while definitions of call-created forward references still work. Identified
 struct cycles and initialized globals of unsized types are rejected; external
-declarations of opaque globals remain valid.
+declarations of opaque globals remain valid. `ptrauth` constants validate the
+base pointer, i32 key, i64 integer discriminator, address discriminator, and
+deactivation symbol types.
 
 `uselistorder` directives are parsed instead of skipped. Value directives check
 the referenced type, use count, index range, duplicate indexes, and no-op

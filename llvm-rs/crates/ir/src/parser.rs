@@ -6179,6 +6179,52 @@ impl<'a> Parser<'a> {
                         }
                     }
                     self.expect_punct(')')?;
+                    if operands.len() > 5 {
+                        return Err(self.error("too many operands in constant ptrauth expression"));
+                    }
+                    if !matches!(self.module.types.get(operands[0].ty), Type::Pointer(_)) {
+                        return Err(self.error("constant ptrauth base pointer must be a pointer"));
+                    }
+                    if operands.len() > 1 {
+                        let key = operands[1];
+                        let is_i32 = matches!(self.module.types.get(key.ty), Type::Int(32));
+                        let is_int = matches!(
+                            key.kind(),
+                            OperandKind::Const(id)
+                                if matches!(self.module.constant(id).kind, ConstKind::Int(_))
+                        );
+                        if !is_i32 || !is_int {
+                            return Err(self.error("constant ptrauth key must be i32 constant"));
+                        }
+                    }
+                    if operands.len() > 2 {
+                        let disc = operands[2];
+                        let is_i64 = matches!(self.module.types.get(disc.ty), Type::Int(64));
+                        let is_int = matches!(
+                            disc.kind(),
+                            OperandKind::Const(id)
+                                if matches!(self.module.constant(id).kind, ConstKind::Int(_))
+                        );
+                        if !is_i64 || !is_int {
+                            return Err(self.error(
+                                "constant ptrauth integer discriminator must be i64 constant",
+                            ));
+                        }
+                    }
+                    if operands.len() > 3
+                        && !matches!(self.module.types.get(operands[3].ty), Type::Pointer(_))
+                    {
+                        return Err(
+                            self.error("constant ptrauth address discriminator must be a pointer")
+                        );
+                    }
+                    if operands.len() > 4
+                        && !matches!(self.module.types.get(operands[4].ty), Type::Pointer(_))
+                    {
+                        return Err(
+                            self.error("constant ptrauth deactivation symbol must be a pointer")
+                        );
+                    }
                     if operands.len() < 3 {
                         let i64_ty = self.module.types.int(64);
                         let zero = self.module.const_int(i64_ty, 0);
