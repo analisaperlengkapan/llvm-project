@@ -238,15 +238,46 @@ impl BitWriter {
         }
     }
 
-    pub fn write_vbr(&mut self, mut value: u64, chunk_bits: u32) {
+    #[inline(always)]
+    pub fn write_vbr(&mut self, value: u64, chunk_bits: u32) {
         debug_assert!(chunk_bits > 1 && chunk_bits <= 32);
+        // Six-bit chunks carry VST entries and instruction operands; keeping
+        // the mask and shifts constant avoids the generic VBR bookkeeping.
+        if chunk_bits == 6 {
+            self.write_vbr6(value);
+            return;
+        }
         let data_bits = chunk_bits - 1;
         let threshold = 1u64 << data_bits;
+        let mut value = value;
         while value >= threshold {
             self.write_bits((value & (threshold - 1)) | threshold, chunk_bits);
             value >>= data_bits;
         }
         self.write_bits(value, chunk_bits);
+    }
+
+    #[inline(always)]
+    fn write_vbr6(&mut self, mut value: u64) {
+        while value >= 32 {
+            self.write_bits6((value & 31) as u32 | 32);
+            value >>= 5;
+        }
+        self.write_bits6(value as u32);
+    }
+
+    #[inline(always)]
+    fn write_bits6(&mut self, value: u32) {
+        let value = value & 0x3f;
+        let bit = self.bit;
+        self.cur |= value << bit;
+        if bit + 6 >= 32 {
+            self.push_word(self.cur);
+            self.cur = value >> (32 - bit);
+            self.bit = bit + 6 - 32;
+        } else {
+            self.bit = bit + 6;
+        }
     }
 
     pub fn write_code(&mut self, value: u32) {
@@ -706,7 +737,7 @@ impl<'a> BitReader<'a> {
     }
 }
 
-const INLINE_OPERANDS: usize = 8;
+const INLINE_OPERANDS: usize = 7;
 
 /// Record operands, keeping small records inline to avoid a heap allocation.
 #[derive(Clone, Debug)]

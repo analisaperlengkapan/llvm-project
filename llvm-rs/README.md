@@ -1191,8 +1191,9 @@ disassembly is 159.2 ms versus 538.7 ms (3.38x), with peak RSS 35.0 MiB versus
 Two experiments were measured and reverted. A single-byte fast path in the bit
 reader slowed stream decoding by 11.8% because the extra branch cost more than
 the narrower load. Raising inline record operands from eight to sixteen slowed
-stream decoding by 32% from the larger transient records, so eight remains the
-best cache-local size.
+stream decoding by 32% from the larger transient records. A later sweep of four
+through eight put seven slightly ahead of eight on both reads and writes, so
+seven is the current cache-local size.
 
 ### Forced inlining on token and bitstream hot paths
 
@@ -1223,6 +1224,43 @@ release-candidate `dist` profile with PGO trained on `tests/corpus/*.ll` reaches
 
 Several alternatives measured slower and were reverted: a two-slot token array
 without `Option`, an eight-slot token ring, a chunked token vector, forced
-inlining of `write_vbr`/`emit_record`, and forced inlining of `parse_type`.
+inlining of `write_vbr` without specialization and of `emit_record`, and forced
+inlining of `parse_type`. `write_vbr` is now inlined together with the six-bit
+specialization below, where it measured faster.
 `cargo test --workspace` reports 447 passing tests, and the LLVM 23 differential
 suite reports 137 PASS, 0 FAIL, 0 SKIP.
+
+### Direct printing and six-bit VBR writes
+
+`print_module` now writes into the final result string instead of printing into
+a chunk buffer and appending, and `write_type` serves `i0` through `i128` from a
+static table. The bitcode writer specializes six-bit VBR chunks, which carry
+value-symbol entries and instruction operands, so masks and shifts stay
+constant. `INLINE_OPERANDS` is seven after a sweep of four through eight.
+
+In-process A/B on the 1,000-function mixed corpus (`taskset -c 0`, 30
+iterations per process, 31 interleaved process runs, medians in microseconds):
+
+| Mode | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| print-only | 3,241.5 | 2,959.4 | -8.7% |
+| bitcode-write | 4,307.4 | 3,854.3 | -10.5% |
+| bitcode-read | 7,280.3 | 7,172.7 | -1.5% |
+| disassemble | 10,525.0 | 10,115.4 | -3.9% |
+| assemble | 16,305.2 | 15,939.6 | -2.2% |
+
+Process-level medians moved from 23.17 to 22.54 ms for `llvm-as-rust` and from
+18.82 to 18.35 ms for `llvm-dis-rust` (41 interleaved runs). Against the LLVM 23
+command-line tools on the same corpus:
+
+| Build | Tool | Rust | C++ LLVM 23 | Speedup | Rust RSS | C++ RSS |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| release | `llvm-as` | 23.03 ms | 71.70 ms | 3.12x | 7.5 MiB | 64.5 MiB |
+| release | `llvm-dis` | 18.27 ms | 54.75 ms | 3.01x | 6.2 MiB | 60.6 MiB |
+| PGO `dist` | `llvm-as` | 17.73 ms | 71.70 ms | 4.05x | 7.9 MiB | 64.5 MiB |
+| PGO `dist` | `llvm-dis` | 15.60 ms | 54.75 ms | 3.47x | 6.2 MiB | 60.6 MiB |
+
+The PGO build came from `tests/pgo-build.sh /tmp/mixed.ll tests/corpus/*.ll`.
+These remain parser/printer/bitcode throughput measurements, not a
+generated-code claim. `cargo test --workspace` passes, and the LLVM 23
+differential suite reports 137 PASS, 0 FAIL, 0 SKIP.

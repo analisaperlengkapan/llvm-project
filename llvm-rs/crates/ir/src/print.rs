@@ -35,12 +35,8 @@ pub fn print_module(module: &Module) -> String {
             + module.named_types.len().saturating_mul(32)
             + 4096,
     );
-    let mut chunk = String::new();
-    print_module_into(module, &mut chunk, &mut |chunk| {
-        result.push_str(chunk);
-        Ok(())
-    })
-    .expect("writing to String cannot fail");
+    print_module_into(module, &mut result, &mut |_| Ok(()), false)
+        .expect("writing to String cannot fail");
     result
 }
 
@@ -54,7 +50,7 @@ pub fn print_module_chunks(
     emit: &mut dyn FnMut(&str) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     let mut chunk = String::new();
-    print_module_into(module, &mut chunk, emit)
+    print_module_into(module, &mut chunk, emit, true)
 }
 
 fn module_has_body(module: &Module) -> bool {
@@ -75,6 +71,7 @@ fn print_module_into(
     module: &Module,
     out: &mut String,
     emit: &mut dyn FnMut(&str) -> std::io::Result<()>,
+    chunked: bool,
 ) -> std::io::Result<()> {
     if let Some(value) = &module.source_filename {
         out.push_str("source_filename = ");
@@ -186,7 +183,7 @@ fn print_module_into(
     if !globals.is_empty() || !aliases.is_empty() || !ifuncs.is_empty() {
         out.push('\n');
     }
-    if !out.is_empty() {
+    if chunked && !out.is_empty() {
         emit(out)?;
         out.clear();
     }
@@ -242,7 +239,7 @@ fn print_module_into(
             &metadata_ids,
             out,
         );
-        if !out.is_empty() {
+        if chunked && !out.is_empty() {
             emit(out)?;
             out.clear();
         }
@@ -261,7 +258,7 @@ fn print_module_into(
         !first_function || !group_texts.is_empty(),
         out,
     );
-    if !out.is_empty() {
+    if chunked && !out.is_empty() {
         emit(out)?;
         out.clear();
     }
