@@ -733,7 +733,9 @@ struct cycles and initialized globals of unsized types are rejected; external
 declarations of opaque globals remain valid. `ptrauth` constants validate the
 base pointer, i32 key, i64 integer discriminator, address discriminator, and
 deactivation symbol types. DIExpression elements must fit in 64 bits, and
-DISubrange count and lowerBound values must fit in signed 64 bits.
+DISubrange count and lowerBound values must fit in signed 64 bits. Debug
+records require metadata operands in their metadata slots, and a module may not
+mix `#dbg_*` records with legacy `llvm.dbg.*` intrinsics.
 
 `uselistorder` directives are parsed instead of skipped. Value directives check
 the referenced type, use count, index range, duplicate indexes, and no-op

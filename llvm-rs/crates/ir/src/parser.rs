@@ -2334,6 +2334,8 @@ struct Parser<'a> {
     value_uses: FastHashMap<UseKey, u32>,
     uselistorder: Vec<UseListOrder>,
     record_uses: bool,
+    saw_debug_record: bool,
+    saw_debug_intrinsic: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -2376,6 +2378,8 @@ impl<'a> Parser<'a> {
             value_uses: FastHashMap::default(),
             uselistorder: Vec::new(),
             record_uses: true,
+            saw_debug_record: false,
+            saw_debug_intrinsic: false,
         }
     }
 
@@ -4134,37 +4138,57 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_debug_record(&mut self, function: &mut Function, name: &str) -> Result<DebugRecord> {
+        if self.saw_debug_intrinsic {
+            return Err(self.error(
+                "debug record should not appear in a module containing debug info intrinsics",
+            ));
+        }
+        self.saw_debug_record = true;
         let Some(kind) = name.strip_prefix("dbg_").and_then(DebugRecordKind::parse) else {
             return Err(self.error(format!("unsupported debug record `#{name}`")));
         };
         let mut record = DebugRecord::new(kind);
         self.expect_punct('(')?;
         if kind == DebugRecordKind::Label {
-            record.label = Self::metadata_operand_id(self.parse_metadata_operand(None)?);
+            record.label = Self::metadata_operand_id(self.parse_debug_metadata_operand(None)?);
             self.expect_debug_comma()?;
-            record.debug_loc = Self::metadata_operand_id(self.parse_metadata_operand(None)?);
+            record.debug_loc = Self::metadata_operand_id(self.parse_debug_metadata_operand(None)?);
         } else {
             record.location =
                 Self::metadata_operand_id(self.parse_metadata_operand(Some(function))?);
             self.expect_debug_comma()?;
-            record.variable = Self::metadata_operand_id(self.parse_metadata_operand(None)?);
+            record.variable = Self::metadata_operand_id(self.parse_debug_metadata_operand(None)?);
             self.expect_debug_comma()?;
-            record.expression = Self::metadata_operand_id(self.parse_metadata_operand(None)?);
+            record.expression = Self::metadata_operand_id(self.parse_debug_metadata_operand(None)?);
             self.expect_debug_comma()?;
             if kind == DebugRecordKind::Assign {
-                record.assign_id = Self::metadata_operand_id(self.parse_metadata_operand(None)?);
+                record.assign_id =
+                    Self::metadata_operand_id(self.parse_debug_metadata_operand(None)?);
                 self.expect_debug_comma()?;
                 record.address =
                     Self::metadata_operand_id(self.parse_metadata_operand(Some(function))?);
                 self.expect_debug_comma()?;
                 record.address_expression =
-                    Self::metadata_operand_id(self.parse_metadata_operand(None)?);
+                    Self::metadata_operand_id(self.parse_debug_metadata_operand(None)?);
                 self.expect_debug_comma()?;
             }
-            record.debug_loc = Self::metadata_operand_id(self.parse_metadata_operand(None)?);
+            record.debug_loc = Self::metadata_operand_id(self.parse_debug_metadata_operand(None)?);
         }
         self.expect_punct(')')?;
         Ok(record)
+    }
+
+    fn parse_debug_metadata_operand(
+        &mut self,
+        function: Option<&mut Function>,
+    ) -> Result<MetadataOperand> {
+        let is_metadata = self.at_punct('!')
+            || matches!(self.peek_kind(), TokenKind::Meta(_))
+            || matches!(self.peek_kind(), TokenKind::Ident(text) if &**text == "null");
+        if !is_metadata {
+            return Err(self.error("expected '!' here"));
+        }
+        self.parse_metadata_operand(function)
     }
 
     fn metadata_operand_id(operand: MetadataOperand) -> Option<MetadataId> {
@@ -5612,6 +5636,12 @@ impl<'a> Parser<'a> {
                 }
             }
             if is_debug_intrinsic(&self.module, &kind) {
+                if self.saw_debug_record {
+                    return Err(self.error(
+                        "llvm.dbg intrinsic should not appear in a module using non-intrinsic debug info",
+                    ));
+                }
+                self.saw_debug_intrinsic = true;
                 if result_name.is_some() {
                     return Err(self.error("debug intrinsic unexpectedly produced a value"));
                 }

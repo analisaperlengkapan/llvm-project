@@ -4830,3 +4830,21 @@ fn validates_debug_expression_and_subrange_numeric_limits() {
     roundtrip("!0 = !DIExpression(18446744073709551615)\n");
     roundtrip("!0 = !DISubrange(count: 9223372036854775807, lowerBound: -9223372036854775808)\n");
 }
+
+#[test]
+fn validates_debug_record_fields_and_intrinsic_mixing() {
+    for source in [
+        "define void @f() {\n  #dbg_value(i32 0, i32 0, !DIExpression(), !0)\n  ret void\n}\n!0 = !{}\n",
+        "define void @f() {\n  #dbg_value(i32 0, !0, !DIExpression(), i32 0)\n  ret void\n}\n!0 = !{}\n",
+        "define void @f() {\n  #dbg_value(i32 0, !0, !DIExpression(), !1)\n  call void @llvm.dbg.value(metadata i32 0, metadata !0, metadata !DIExpression()), !dbg !1\n  ret void\n}\ndeclare void @llvm.dbg.value(metadata, metadata, metadata)\n!0 = !{}\n!1 = !{}\n",
+        "define void @f() {\n  call void @llvm.dbg.value(metadata i32 0, metadata !0, metadata !DIExpression()), !dbg !1\n  #dbg_value(i32 0, !0, !DIExpression(), !1)\n  ret void\n}\ndeclare void @llvm.dbg.value(metadata, metadata, metadata)\n!0 = !{}\n!1 = !{}\n",
+    ] {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+    roundtrip(
+        "define void @f() {\n  #dbg_value(i32 0, !0, !DIExpression(), !1)\n  ret void\n}\n!0 = !{}\n!1 = !{}\n",
+    );
+}
