@@ -8,7 +8,7 @@ use llvm_rust_ir::{
     FastMath, FcmpPred, FuncId, Function, GepExpr, GlobalId, GlobalKind, IcmpPred, InlineAsmData,
     InsertValueData, InstId, InstKind, Instruction, IntFlags, Linkage, Metadata,
     MetadataAttachment, MetadataId, MetadataOperand, Module, Operand, OperandKind, TailKind, Type,
-    TypeId, Visibility,
+    TypeId, UseListOrder, UseListTarget, Visibility,
 };
 use llvm_rust_support::{Error, FastHashMap, FastHashSet, Result, Symbol};
 use std::fs::File;
@@ -73,6 +73,9 @@ const METADATA_ATTACHMENT: u32 = 11;
 const METADATA_KIND: u32 = 6;
 const METADATA_GLOBAL_DECL_ATTACHMENT: u32 = 36;
 const STRTAB_BLOCK: u32 = 23;
+const USELIST_BLOCK: u32 = 18;
+const USELIST_CODE_DEFAULT: u32 = 1;
+const USELIST_CODE_BB: u32 = 2;
 
 const DEFERRED_GLOBALS: u32 = 1;
 const DEFERRED_FUNCTIONS: u32 = 2;
@@ -756,6 +759,7 @@ impl<'a> Writer<'a> {
         self.write_constants()?;
         self.write_metadata_kinds();
         self.write_metadata()?;
+        self.write_use_list_block(None, None)?;
         self.write_operand_bundle_tags();
         self.write_sync_scope_names();
         self.write_bodies()?;
@@ -2393,6 +2397,71 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
+    fn write_use_list_block(
+        &mut self,
+        function: Option<FuncId>,
+        body: Option<&Function>,
+    ) -> Result<()> {
+        let mut records = Vec::new();
+        for order in &self.module.use_list_orders {
+            if order.function != function {
+                continue;
+            }
+            let value = self.use_list_value_id(order, body)?;
+            let mut record: Vec<u64> = order
+                .indices
+                .iter()
+                .map(|index| u64::from(*index))
+                .collect();
+            record.push(u64::from(value));
+            records.push((matches!(order.target, UseListTarget::Block(_)), record));
+        }
+        if records.is_empty() {
+            return Ok(());
+        }
+        self.stream.enter_subblock(USELIST_BLOCK, 3);
+        for (is_block, record) in records {
+            let code = if is_block {
+                USELIST_CODE_BB
+            } else {
+                USELIST_CODE_DEFAULT
+            };
+            self.stream.emit_record(code, &record);
+        }
+        self.stream.exit_block();
+        Ok(())
+    }
+
+    fn use_list_value_id(&self, order: &UseListOrder, body: Option<&Function>) -> Result<u32> {
+        match order.target {
+            UseListTarget::Local(id) => self
+                .local_values
+                .get(id as usize)
+                .copied()
+                .filter(|value| *value != u32::MAX)
+                .ok_or_else(|| Error::bitcode("use-list local is not emitted")),
+            UseListTarget::Const(id) => self.const_value_id(id),
+            UseListTarget::Global(id) => self
+                .globals
+                .get(id.index())
+                .copied()
+                .filter(|value| *value != u32::MAX)
+                .ok_or_else(|| Error::bitcode("use-list global is not emitted")),
+            UseListTarget::Function(id) => self
+                .functions
+                .get(id.index())
+                .copied()
+                .filter(|value| *value != u32::MAX)
+                .ok_or_else(|| Error::bitcode("use-list function is not emitted")),
+            UseListTarget::Block(block) => body
+                .ok_or_else(|| Error::bitcode("use-list block has no function"))?
+                .blocks_in_order()
+                .position(|(id, _)| id == block)
+                .and_then(|index| u32::try_from(index).ok())
+                .ok_or_else(|| Error::bitcode("use-list block is not emitted")),
+        }
+    }
+
     fn write_operand_bundle_tags(&mut self) {
         if self.operand_bundle_tags.is_empty() {
             return;
@@ -2926,6 +2995,7 @@ impl<'a> Writer<'a> {
         self.stream.end_deferred_records();
         self.write_function_vst(function)?;
         self.write_function_metadata_attachments(function)?;
+        self.write_use_list_block(Some(function_id), Some(function))?;
         self.stream.exit_block();
         Ok(())
     }

@@ -25,7 +25,7 @@ use crate::inst::{
 use crate::linkage::{Linkage, Visibility};
 use crate::module::{
     CodeModel, ComdatSelection, Global, GlobalId, GlobalKind, Metadata, MetadataId,
-    MetadataOperand, Module, ThreadLocal,
+    MetadataOperand, Module, ThreadLocal, UseListOrder as ModuleUseListOrder, UseListTarget,
 };
 use crate::names::{decode_name_bytes, quote_bytes, unescape_lexed_name};
 use crate::ty::{FloatKind, INVALID_TYPE, Type, TypeId, write_i128, write_type, write_u64};
@@ -103,6 +103,26 @@ pub fn parse_module_with_release<'a>(
     parser.module.drop_invalid_debug_info();
     parser.module.assign_unnamed_slots();
     parser.validate_uselistorder()?;
+    parser.module.use_list_orders = std::mem::take(&mut parser.uselistorder)
+        .into_iter()
+        .filter_map(|order| {
+            let target = if order.label {
+                UseListTarget::Block(order.block?)
+            } else {
+                match order.key? {
+                    UseKey::Local(id) => UseListTarget::Local(id),
+                    UseKey::Const(id) => UseListTarget::Const(id),
+                    UseKey::Global(id) => UseListTarget::Global(id),
+                    UseKey::Function(id) => UseListTarget::Function(id),
+                }
+            };
+            Some(ModuleUseListOrder {
+                function: order.function,
+                target,
+                indices: order.indices,
+            })
+        })
+        .collect();
     upgrade_ctlz_signatures(&mut parser.module);
     upgrade_lifetime_intrinsics(&mut parser.module);
     upgrade_intrinsic_declarations(&mut parser.module);
@@ -2912,6 +2932,8 @@ struct UseListOrder {
     key: Option<UseKey>,
     indices: Vec<u32>,
     label: bool,
+    function: Option<FuncId>,
+    block: Option<BlockId>,
 }
 
 struct Parser<'a> {
@@ -3162,11 +3184,12 @@ impl<'a> Parser<'a> {
     fn parse_uselistorder(&mut self, function: Option<&mut Function>) -> Result<()> {
         self.advance();
         let mut label = false;
+        let mut block = None;
         let key = if self.eat_ident("label") {
             let Some(function) = function else {
                 return Err(self.error("uselistorder label outside a function"));
             };
-            self.parse_phi_block(function)?;
+            block = Some(self.parse_phi_block(function)?);
             label = true;
             None
         } else {
@@ -3214,6 +3237,8 @@ impl<'a> Parser<'a> {
             key,
             indices,
             label,
+            function: self.current_function,
+            block,
         });
         Ok(())
     }

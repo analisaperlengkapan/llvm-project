@@ -13,8 +13,9 @@ use llvm_rust_ir::{
     FuncId, Function, GLOBAL_SANITIZE_ALL, GepExpr, GepIndex, Global, GlobalId, GlobalKind,
     IcmpPred, InlineAsmData, InsertValueData, InstId, InstKind, IntFlags, LandingPadClause,
     Linkage, Metadata, MetadataAttachment, MetadataId, MetadataOperand, Module, Operand,
-    OperandBundle, OperandKind, SyncScope, TailKind, ThreadLocal, Type, TypeId, Visibility,
-    append_metadata_attachment, decode_name_bytes, merge_metadata_attachments,
+    OperandBundle, OperandKind, SyncScope, TailKind, ThreadLocal, Type, TypeId, UseListOrder,
+    UseListTarget, Visibility, append_metadata_attachment, decode_name_bytes,
+    merge_metadata_attachments,
 };
 use llvm_rust_support::{Error, FastHashMap, Result, Symbol};
 
@@ -32,6 +33,7 @@ const CONSTANTS_BLOCK: u32 = 11;
 const FUNCTION_BLOCK: u32 = 12;
 const VALUE_SYMTAB_BLOCK: u32 = 14;
 const TYPE_BLOCK: u32 = 17;
+const USELIST_BLOCK: u32 = 18;
 const OPERAND_BUNDLE_TAGS_BLOCK: u32 = 21;
 const SYNC_SCOPE_NAMES_BLOCK: u32 = 26;
 const METADATA_BLOCK: u32 = 15;
@@ -442,6 +444,7 @@ impl Reader {
                 METADATA_BLOCK => self.read_metadata_block(child, None)?,
                 METADATA_KIND_BLOCK => self.read_metadata_kinds(child)?,
                 FUNCTION_BLOCK => self.read_body(child)?,
+                USELIST_BLOCK => self.read_use_lists(child, None)?,
                 _ => {}
             },
         }
@@ -3314,6 +3317,7 @@ impl Reader {
                     METADATA_ATTACHMENT_BLOCK => {
                         self.read_metadata_attachments(child, &mut state)?;
                     }
+                    USELIST_BLOCK => self.read_use_lists(child, Some(&mut state))?,
                     _ => {}
                 },
             }
@@ -3515,6 +3519,71 @@ impl Reader {
             }
         }
         Ok(())
+    }
+
+    fn read_use_lists(&mut self, block: &Block, state: Option<&mut FuncState>) -> Result<()> {
+        let mut state = state;
+        for record in block.records() {
+            if !matches!(record.code, 1 | 2) || record.operands.len() < 3 {
+                continue;
+            }
+            let (id, indices) = record.operands.split_last().expect("record has operands");
+            let indices = indices
+                .iter()
+                .map(|index| {
+                    u32::try_from(*index).map_err(|_| Error::bitcode("use-list index overflow"))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let function = state.as_deref().map(|state| state.id);
+            let target = if record.code == 2 {
+                let state = state
+                    .as_deref()
+                    .ok_or_else(|| Error::bitcode("basic-block use-list outside a function"))?;
+                let block = state
+                    .blocks
+                    .get(*id as usize)
+                    .copied()
+                    .ok_or_else(|| Error::bitcode("use-list block is out of range"))?;
+                UseListTarget::Block(block)
+            } else {
+                let value =
+                    u32::try_from(*id).map_err(|_| Error::bitcode("use-list value id overflow"))?;
+                match state.as_deref() {
+                    Some(state) => self.use_list_target(state, value)?,
+                    None => match self.values.get(value as usize).copied() {
+                        Some(ValueRef::Global(id)) => UseListTarget::Global(id),
+                        Some(ValueRef::Function(id)) => UseListTarget::Function(id),
+                        Some(ValueRef::Constant(id)) => UseListTarget::Const(id),
+                        None => continue,
+                    },
+                }
+            };
+            self.module.use_list_orders.push(UseListOrder {
+                function,
+                target,
+                indices,
+            });
+        }
+        Ok(())
+    }
+
+    fn use_list_target(&self, state: &FuncState, value: u32) -> Result<UseListTarget> {
+        if let Some(value) = self.values.get(value as usize) {
+            return Ok(match value {
+                ValueRef::Global(id) => UseListTarget::Global(*id),
+                ValueRef::Function(id) => UseListTarget::Function(*id),
+                ValueRef::Constant(id) => UseListTarget::Const(*id),
+            });
+        }
+        let index = value
+            .checked_sub(state.base)
+            .and_then(|index| usize::try_from(index).ok())
+            .ok_or_else(|| Error::bitcode("use-list value is out of range"))?;
+        match state.locals.get(index).copied() {
+            Some(LocalRef::Local(id)) => Ok(UseListTarget::Local(id)),
+            Some(LocalRef::Constant(id)) => Ok(UseListTarget::Const(id)),
+            None => Err(Error::bitcode("use-list value is out of range")),
+        }
     }
 
     fn resolve_value(&mut self, state: &mut FuncState, value: u32) -> Result<Operand> {

@@ -2778,3 +2778,50 @@ define riscv_vls_cc(32) void @f() {
     assert!(printed.contains("define riscv_vls_cc(32)"), "{printed}");
     assert!(printed.contains("call riscv_vls_cc(64)"), "{printed}");
 }
+
+#[test]
+fn round_trips_use_list_orders() {
+    let source = r#"
+define i32 @f(i32 %a, i32 %b, i32 %c, i32 %d) {
+entry:
+  br label %first
+
+0:
+  %eh = mul i32 %e, %1
+  %sum = add i32 %eh, %ef
+  br label %preexit
+
+preexit:
+  %product = phi i32 [ %ef, %first ], [ %sum, %0 ]
+  %backto0 = icmp slt i32 %product, -9
+  br i1 %backto0, label %0, label %exit
+
+exit:
+  ret i32 %product
+
+first:
+  %e = add i32 %a, 7
+  %f = add i32 %b, 7
+  %g = add i32 %c, 8
+  %1 = add i32 %d, 8
+  %ef = mul i32 %e, %f
+  %g1 = mul i32 %g, %1
+  %goto0 = icmp slt i32 %g1, -9
+  br i1 %goto0, label %0, label %preexit
+
+  uselistorder i32 7, { 1, 0 }
+  uselistorder i32 %1, { 1, 0 }
+  uselistorder i32 %e, { 1, 0 }
+  uselistorder label %0, { 1, 0 }
+  uselistorder label %preexit, { 1, 0 }
+}
+"#;
+    let mut module = parse_module(source).expect("parse use-list orders");
+    let before = print_module(&module);
+    let bytes = write_bitcode(&mut module).expect("write use-list orders");
+    let read = read_bitcode(&bytes).expect("read use-list orders");
+    let after = print_module(&read);
+    assert_eq!(before, after);
+    assert!(after.contains("; preds = %preexit, %first"), "{after}");
+    assert!(after.contains("; preds = %0, %first"), "{after}");
+}

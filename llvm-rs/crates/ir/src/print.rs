@@ -14,7 +14,9 @@ use crate::inst::{
     Instruction, IntFlags, LandingPadClause, OperandBundle, SyncScope, TailKind,
 };
 use crate::linkage::{Linkage, Visibility};
-use crate::module::{Global, GlobalId, GlobalKind, Metadata, MetadataId, MetadataOperand, Module};
+use crate::module::{
+    Global, GlobalId, GlobalKind, Metadata, MetadataId, MetadataOperand, Module, UseListTarget,
+};
 use crate::names::{
     encode_name_bytes, quote_name, unescape_name, write_metadata_identifier, write_name,
     write_quoted_bytes,
@@ -2507,7 +2509,8 @@ fn print_function(
         write_metadata_operand(module, attachment.node, metadata_ids, out);
     }
     out.push_str(" {\n");
-    let predecessors = block_predecessors(function);
+    let mut predecessors = block_predecessors(function);
+    apply_use_list_orders(module, id, &mut predecessors);
     let block_positions = block_slot_numbers(function);
     for (index, (block_id, block)) in function.blocks_in_order().enumerate() {
         if index > 0 {
@@ -2661,6 +2664,39 @@ fn write_block_label(
             .flatten()
             .unwrap_or(block.index());
         write_u64(out, index as u64);
+    }
+}
+
+fn apply_use_list_orders(module: &Module, function: FuncId, predecessors: &mut [Vec<BlockId>]) {
+    for order in &module.use_list_orders {
+        if order.function != Some(function) {
+            continue;
+        }
+        let UseListTarget::Block(block) = order.target else {
+            continue;
+        };
+        let Some(list) = predecessors.get_mut(block.index()) else {
+            continue;
+        };
+        if order.indices.len() != list.len() {
+            continue;
+        }
+        let default: Vec<BlockId> = list.iter().rev().copied().collect();
+        let mut seen = vec![false; list.len()];
+        let mut reordered = Vec::with_capacity(list.len());
+        for &index in &order.indices {
+            let Some(slot) = seen.get_mut(index as usize) else {
+                break;
+            };
+            if std::mem::replace(slot, true) {
+                break;
+            }
+            reordered.push(default[index as usize]);
+        }
+        if reordered.len() == list.len() {
+            reordered.reverse();
+            *list = reordered;
+        }
     }
 }
 

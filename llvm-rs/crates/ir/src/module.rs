@@ -8,7 +8,7 @@ use llvm_rust_support::{Arena, Error, FastHashMap, Idx, Interner, Result, Symbol
 
 use crate::constant::{ConstExpr, ConstId, ConstKind, Constant, ConstantPool};
 use crate::debug::DebugKind;
-use crate::function::{FuncId, Function, LocalId};
+use crate::function::{BlockId, FuncId, Function, LocalId};
 use crate::inst::{BinOp, CastOp, GepIndex, InstKind, Instruction, MetadataAttachment};
 use crate::linkage::{Linkage, Visibility};
 use crate::ty::{FloatKind, INVALID_TYPE, Type, TypeId, TypeTable};
@@ -457,6 +457,24 @@ impl ThreadLocal {
     }
 }
 
+/// A value whose use-list order is preserved in bitcode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UseListTarget {
+    Local(LocalId),
+    Const(ConstId),
+    Global(GlobalId),
+    Function(FuncId),
+    Block(BlockId),
+}
+
+/// One `uselistorder` directive.
+#[derive(Clone, Debug)]
+pub struct UseListOrder {
+    pub function: Option<FuncId>,
+    pub target: UseListTarget,
+    pub indices: Vec<u32>,
+}
+
 /// One LLVM module.
 #[derive(Debug, Default)]
 pub struct Module {
@@ -498,6 +516,7 @@ pub struct Module {
     unnamed_global_slots: FastHashMap<GlobalId, u32>,
     unnamed_function_slots: FastHashMap<FuncId, u32>,
     sync_scopes: Vec<Symbol>,
+    pub use_list_orders: Vec<UseListOrder>,
 }
 
 fn ids_in_order<K: Copy>(ids: &[K], order: &[u32], index: impl Fn(K) -> usize) -> bool {
