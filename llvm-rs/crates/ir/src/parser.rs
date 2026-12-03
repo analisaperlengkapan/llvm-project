@@ -6,6 +6,7 @@
 //! metadata attachments are later milestones.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -1574,6 +1575,11 @@ struct Parser<'a> {
     // Once an operand names a local before its definition, definitions must
     // reuse the placeholder; before that they can skip the name lookup.
     saw_forward_local: bool,
+    // Tracks whether any function or global can live outside address space 0.
+    // When nothing does, the deferred call-address-space check cannot fail.
+    saw_nonzero_addrspace: bool,
+    program_addrspace: Cell<Option<u32>>,
+    align_cache: Vec<Option<(u64, u64)>>,
 }
 
 impl<'a> Parser<'a> {
@@ -1610,6 +1616,9 @@ impl<'a> Parser<'a> {
             pending_deref_expressions: Vec::new(),
             release: None,
             saw_forward_local: false,
+            saw_nonzero_addrspace: false,
+            program_addrspace: Cell::new(None),
+            align_cache: Vec::new(),
         }
     }
 
@@ -1641,6 +1650,34 @@ impl<'a> Parser<'a> {
         release(self.lexer.pos.saturating_sub(64 * 1024));
     }
 
+    fn program_address_space(&self) -> u32 {
+        if let Some(addrspace) = self.program_addrspace.get() {
+            return addrspace;
+        }
+        let addrspace = self.module.program_address_space();
+        self.program_addrspace.set(Some(addrspace));
+        addrspace
+    }
+
+    fn alignment(&mut self, ty: TypeId, preferred: bool) -> u64 {
+        let index = ty as usize;
+        if self.align_cache.len() <= index {
+            self.align_cache.resize(index + 1, None);
+        }
+        let (abi, pref) = match self.align_cache[index] {
+            Some(align) => align,
+            None => {
+                let align = (
+                    self.module.abi_alignment(ty),
+                    self.module.preferred_alignment(ty),
+                );
+                self.align_cache[index] = Some(align);
+                align
+            }
+        };
+        if preferred { pref } else { abi }
+    }
+
     fn parse_top_level(&mut self) -> Result<()> {
         loop {
             self.skip_eol();
@@ -1665,6 +1702,8 @@ impl<'a> Parser<'a> {
                                 crate::module::validate_data_layout(&value)
                                     .map_err(|message| self.error(message))?;
                                 self.module.data_layout = Some(value);
+                                self.program_addrspace.set(None);
+                                self.align_cache.clear();
                             }
                             "triple" => self.module.target_triple = Some(value),
                             other => {
@@ -3021,6 +3060,9 @@ impl<'a> Parser<'a> {
     }
 
     fn finish_metadata(&mut self) -> Result<()> {
+        if self.module.metadata.is_empty() && self.module.named_metadata.is_empty() {
+            return Ok(());
+        }
         let redirects = std::mem::take(&mut self.metadata_redirects);
         self.module.apply_metadata_redirects(&redirects);
         self.finish_pending_deref_expressions(&redirects)?;
@@ -3443,6 +3485,9 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+        if addrspace != 0 {
+            self.saw_nonzero_addrspace = true;
+        }
         let global = Global {
             name: symbol,
             kind,
@@ -3570,7 +3615,7 @@ impl<'a> Parser<'a> {
                 None => Function::new(symbol, 0),
             }
         };
-        function.addrspace = self.module.program_address_space();
+        function.addrspace = self.program_address_space();
         function.linkage = linkage;
         function.visibility = visibility;
         function.dso_local = dso_local || visibility.implies_dso_local();
@@ -3810,6 +3855,9 @@ impl<'a> Parser<'a> {
                                 function.addrspace = u32::try_from(value).map_err(|_| {
                                     self.error("function address space is out of range")
                                 })?;
+                                if function.addrspace != 0 {
+                                    self.saw_nonzero_addrspace = true;
+                                }
                                 self.explicit_function_addrspaces.insert(function.name);
                             }
                             "unnamed_addr" | "local_unnamed_addr" => {
@@ -5646,6 +5694,9 @@ impl<'a> Parser<'a> {
         addrspace: Option<u32>,
         span: Span,
     ) -> Result<()> {
+        if addrspace.is_some_and(|addrspace| addrspace != 0) {
+            self.saw_nonzero_addrspace = true;
+        }
         match callee.kind() {
             OperandKind::Function(id) => {
                 self.pending_callee_addrspaces.push(PendingCalleeAddrspace {
@@ -5691,7 +5742,7 @@ impl<'a> Parser<'a> {
         addrspace: Option<u32>,
         span: Span,
     ) -> Result<()> {
-        let expected = addrspace.unwrap_or_else(|| self.module.program_address_space());
+        let expected = addrspace.unwrap_or_else(|| self.program_address_space());
         if self.module.types.is_valid(callee.ty)
             && let Type::Pointer(actual) = self.module.types.get(callee.ty)
             && *actual != expected
@@ -5718,7 +5769,7 @@ impl<'a> Parser<'a> {
             };
             let expected = pending
                 .addrspace
-                .unwrap_or_else(|| self.module.program_address_space());
+                .unwrap_or_else(|| self.program_address_space());
             if *actual != expected {
                 return Err(Error::parse_at(
                     format!(
@@ -5732,6 +5783,9 @@ impl<'a> Parser<'a> {
     }
 
     fn check_pending_callee_addrspaces(&self) -> Result<()> {
+        if self.module.program_address_space() == 0 && !self.saw_nonzero_addrspace {
+            return Ok(());
+        }
         for pending in &self.pending_callee_addrspaces {
             let actual = if let Some(global) = self.module.global_named(pending.symbol)
                 && self.module.types.is_valid(self.module.globals[global].ty)
@@ -5744,7 +5798,7 @@ impl<'a> Parser<'a> {
             };
             let expected = pending
                 .addrspace
-                .unwrap_or_else(|| self.module.program_address_space());
+                .unwrap_or_else(|| self.program_address_space());
             if let Some(actual) = actual
                 && actual != expected
             {
@@ -5860,8 +5914,7 @@ impl<'a> Parser<'a> {
             Ok((ty, Operand::global(ty, id)))
         } else {
             let id = self.module.function_or_insert(symbol);
-            let addrspace =
-                expected_addrspace.unwrap_or_else(|| self.module.program_address_space());
+            let addrspace = expected_addrspace.unwrap_or_else(|| self.program_address_space());
             let ty = self.module.types.pointer_in(addrspace);
             Ok((ty, Operand::function(ty, id)))
         }
@@ -6022,7 +6075,7 @@ impl<'a> Parser<'a> {
                     }
                 }
                 if align.is_none() {
-                    align = Some(alloca_default_alignment(&self.module, elem_ty));
+                    align = Some(self.alignment(elem_ty, true));
                 }
                 let ptr = self.module.types.pointer_in(addrspace);
                 Ok((
@@ -6062,7 +6115,7 @@ impl<'a> Parser<'a> {
                     return Err(self.error("atomic load requires an explicit alignment"));
                 }
                 if align.is_none() {
-                    align = Some(default_alignment(&self.module, ty));
+                    align = Some(self.alignment(ty, false));
                 }
                 Ok((
                     InstKind::Load {
@@ -6103,7 +6156,7 @@ impl<'a> Parser<'a> {
                     return Err(self.error("atomic store requires an explicit alignment"));
                 }
                 if align.is_none() {
-                    align = Some(default_alignment(&self.module, ty));
+                    align = Some(self.alignment(ty, false));
                 }
                 Ok((
                     InstKind::Store {
@@ -7787,14 +7840,6 @@ fn is_debug_intrinsic(module: &Module, kind: &InstKind) -> bool {
         .functions
         .try_get(id)
         .is_some_and(|function| module.name(function.name).starts_with("llvm.dbg."))
-}
-
-fn alloca_default_alignment(module: &Module, ty: TypeId) -> u64 {
-    module.preferred_alignment(ty)
-}
-
-fn default_alignment(module: &Module, ty: TypeId) -> u64 {
-    module.abi_alignment(ty)
 }
 
 fn mask_int(value: u128, bits: u32) -> u128 {

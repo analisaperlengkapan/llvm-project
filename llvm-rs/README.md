@@ -1404,3 +1404,24 @@ cache tried to allocate an exponential string and the test process died.
 A lazy `OnceCell` cache avoided the non-printing blowup, but the print win fell
 to 3-6%, disassemble improved by less than 1.2%, and assemble still regressed
 about 1.5%. The change was reverted. The identifier and integer fast paths stay.
+
+### Cache layout-derived alignment and address-space queries
+
+The parser asked the data layout for the same values on every instruction.
+`program_address_space` split the layout string for each function, and
+`integer_alignment` allocated `format!("i{bits}")` and scanned the layout twice
+for each inferred load/store alignment. The parser now caches the program
+address space and one ABI/preferred alignment pair per type, and invalidates
+both when `target datalayout` is parsed. `integer_alignment` folds the exact
+lookup and the fallback scan into one pass; the exact path still returns a
+zero ABI alignment so malformed layouts stay rejected.
+
+Two smaller fast paths skip work that cannot fail: the deferred callee
+address-space check returns immediately when no function or global leaves
+address space 0, and metadata finalization returns when the module has no
+metadata.
+
+Against `2b6810b` in-process (`taskset -c 0`, 101 interleaved runs, 20
+iterations each): parse-only 4,148.5 -> 3,637.9 us (-12.3%), assemble
+5,553.4 -> 5,048.2 us (-9.1%). Lex-only, print-only, bitcode-read, and
+disassemble were flat within 1.1%.

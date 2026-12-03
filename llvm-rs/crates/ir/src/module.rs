@@ -3415,11 +3415,6 @@ impl Module {
     fn integer_alignment(&self, bits: u32, preferred: bool) -> u64 {
         const DEFAULTS: [(u32, u64, u64); 5] =
             [(1, 1, 1), (8, 1, 1), (16, 2, 2), (32, 4, 4), (64, 4, 8)];
-        if self.data_layout.is_some()
-            && let Some((abi, pref)) = self.layout_spec(&format!("i{bits}"))
-        {
-            return if preferred { pref.unwrap_or(abi) } else { abi };
-        }
         let mut best: Option<(u32, u64, u64)> = None;
         let mut largest = DEFAULTS[4];
         let mut consider = |width: u32, abi: u64, pref: u64| {
@@ -3433,6 +3428,7 @@ impl Module {
         for &(width, abi, pref) in &DEFAULTS {
             consider(width, abi, pref);
         }
+        let mut exact = None;
         if let Some(layout) = self.data_layout.as_deref() {
             for part in layout.split('-') {
                 let Some(rest) = part.strip_prefix('i') else {
@@ -3448,12 +3444,16 @@ impl Module {
                 let Some(abi) = values.next().and_then(|value| value.parse::<u64>().ok()) else {
                     continue;
                 };
-                let pref = values
-                    .next()
-                    .and_then(|value| value.parse::<u64>().ok())
-                    .unwrap_or(abi);
+                let pref = values.next().and_then(|value| value.parse::<u64>().ok());
+                if width == bits {
+                    exact = Some((abi / 8, pref.map(|value| value / 8)));
+                }
+                let pref = pref.unwrap_or(abi);
                 consider(width, (abi / 8).max(1), (pref / 8).max(1));
             }
+        }
+        if let Some((abi, pref)) = exact {
+            return if preferred { pref.unwrap_or(abi) } else { abi };
         }
         let (_, abi, pref) = best.unwrap_or(largest);
         if preferred { pref } else { abi }
