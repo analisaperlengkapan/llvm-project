@@ -794,6 +794,7 @@ impl Default for Operands {
 impl core::ops::Deref for Operands {
     type Target = [u64];
 
+    #[inline(always)]
     fn deref(&self) -> &Self::Target {
         if self.heap.capacity() == 0 {
             &self.inline[..self.len]

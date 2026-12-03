@@ -1333,3 +1333,13 @@ slower, so it stays.
 PGO `dist` child CPU time (61 interleaved runs): `llvm-as-rust` 16.21 ms vs
 LLVM 23 69.26 ms (4.27x), `llvm-dis-rust` 14.00 ms vs 51.55 ms (3.68x). Peak
 RSS 7.8/6.6 MiB vs 63.6/60.5 MiB (8.2x/9.2x lower).
+
+### Inline operand slice access
+
+`Operands::deref` is now `#[inline(always)]`. It is called for every operand
+lookup and decides between the inline array and the heap vector; leaving it
+out of line cost a call per access.
+
+Against `8a212d4` in-process (`taskset -c 0`, 41 interleaved runs):
+bitcode-read 7,015.3 -> 6,839.8 us (-2.2%), disassemble 9,900.0 -> 9,773.0 us
+(-1.1%).
