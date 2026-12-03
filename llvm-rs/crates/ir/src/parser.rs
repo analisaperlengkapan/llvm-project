@@ -2336,6 +2336,7 @@ struct Parser<'a> {
     record_uses: bool,
     saw_debug_record: bool,
     saw_debug_intrinsic: bool,
+    forward_global_types: FastHashMap<Symbol, TypeId>,
 }
 
 impl<'a> Parser<'a> {
@@ -2380,6 +2381,7 @@ impl<'a> Parser<'a> {
             record_uses: true,
             saw_debug_record: false,
             saw_debug_intrinsic: false,
+            forward_global_types: FastHashMap::default(),
         }
     }
 
@@ -4675,6 +4677,14 @@ impl<'a> Parser<'a> {
         if addrspace != 0 {
             self.saw_nonzero_addrspace = true;
         }
+        if let Some(expected) = self.forward_global_types.get(&symbol).copied() {
+            let actual = self.module.types.pointer_in(addrspace);
+            if expected != actual {
+                return Err(
+                    self.error("forward reference and definition of global have different types")
+                );
+            }
+        }
         let global = Global {
             name: symbol,
             kind,
@@ -4889,6 +4899,14 @@ impl<'a> Parser<'a> {
             function.set_align(align);
         }
         function.attrs = into_attributes(function_attrs);
+        if let Some(expected) = self.forward_global_types.get(&symbol).copied() {
+            let actual = self.module.types.pointer_in(function.addrspace);
+            if expected != actual {
+                return Err(self.error(format!(
+                    "invalid forward reference to function '{name}' with wrong type"
+                )));
+            }
+        }
         let function_id = self.module.reserve_function(symbol);
         if !self.module.functions[function_id].is_placeholder {
             return Err(self.error(format!("invalid redefinition of function '{name}'")));
@@ -6121,6 +6139,9 @@ impl<'a> Parser<'a> {
                 } else if let Some(id) = self.module.global_named(symbol) {
                     ConstKind::Global(id)
                 } else {
+                    if self.module.types.is_valid(ty) {
+                        self.forward_global_types.entry(symbol).or_insert(ty);
+                    }
                     ConstKind::Function(self.module.function_or_insert(symbol))
                 };
                 Ok(self.module.add_constant(Constant::new(ty, kind)))

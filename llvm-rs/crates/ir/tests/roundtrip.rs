@@ -4848,3 +4848,17 @@ fn validates_debug_record_fields_and_intrinsic_mixing() {
         "define void @f() {\n  #dbg_value(i32 0, !0, !DIExpression(), !1)\n  ret void\n}\n!0 = !{}\n!1 = !{}\n",
     );
 }
+
+#[test]
+fn validates_forward_global_and_function_types() {
+    for source in [
+        "@a = alias void (), ptr addrspace(1) @f\n\ndefine void @f() {\n  ret void\n}\n",
+        "@a = alias i32, ptr addrspace(1) @g\n@g = global i32 0\n",
+    ] {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+    roundtrip("@a = alias void (), ptr @f\n\ndefine void @f() {\n  ret void\n}\n");
+}
