@@ -1391,3 +1391,16 @@ the result as UTF-8.
 Against `dae6730` in-process (`taskset -c 0`, 61 interleaved runs): print-only
 2,626 -> 2,444 us (-7.0%); disassemble -2.3%; assemble flat. The PGO build is
 neutral, so this mainly improves the daily non-PGO profile.
+
+### Rejected: type-string cache
+
+Caching the printed text of every interned type looked attractive: the printer
+calls `write_type` for every operand. An eager cache built at intern improved
+print-only by 7.2% and disassemble by 1.4%, but made assemble 0.4-1.3% slower.
+It also materialized the full text of nested anonymous types. A test with 64
+levels of duplicated anonymous structs doubles the text at each level, so the
+cache tried to allocate an exponential string and the test process died.
+
+A lazy `OnceCell` cache avoided the non-printing blowup, but the print win fell
+to 3-6%, disassemble improved by less than 1.2%, and assemble still regressed
+about 1.5%. The change was reverted. The identifier and integer fast paths stay.
