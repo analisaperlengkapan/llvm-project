@@ -2579,7 +2579,12 @@ impl Reader {
                     | llvm_rust_ir::FloatKind::Double => {
                         ConstKind::Float(record.operands.first().copied().unwrap_or(0))
                     }
-                    llvm_rust_ir::FloatKind::Fp128 | llvm_rust_ir::FloatKind::PpcFp128 => {
+                    llvm_rust_ir::FloatKind::Fp128 => {
+                        let low = record.operands.first().copied().unwrap_or(0);
+                        let high = record.operands.get(1).copied().unwrap_or(0);
+                        ConstKind::Float128(u128::from(low) | (u128::from(high) << 64))
+                    }
+                    llvm_rust_ir::FloatKind::PpcFp128 => {
                         let high = record.operands.first().copied().unwrap_or(0);
                         let low = record.operands.get(1).copied().unwrap_or(0);
                         ConstKind::Float128(u128::from(low) | (u128::from(high) << 64))

@@ -8,6 +8,7 @@
 pub mod attrs;
 pub mod constant;
 pub mod debug;
+mod float;
 pub mod function;
 pub mod inst;
 pub mod linkage;

@@ -181,7 +181,11 @@ fn print_module_into(
             &mut block_slot_cache,
         );
     }
-    if !globals.is_empty() || !aliases.is_empty() || !ifuncs.is_empty() {
+    let has_later_sections = !module.functions.is_empty()
+        || !module.attr_groups().is_empty()
+        || !module.metadata_nodes.is_empty()
+        || !module.named_metadata.is_empty();
+    if (!globals.is_empty() || !aliases.is_empty() || !ifuncs.is_empty()) && has_later_sections {
         out.push('\n');
     }
     if chunked && !out.is_empty() {
@@ -3831,68 +3835,115 @@ fn write_float(module: &Module, ty: TypeId, bits: u64, out: &mut String) {
         Type::Float(kind) => *kind,
         _ => FloatKind::Double,
     };
+    if let Some(text) = crate::float::format_special(u128::from(bits), kind) {
+        out.push_str(&text);
+        return;
+    }
     match kind {
         FloatKind::Half => {
-            let _ = write!(out, "0xH{:04X}", bits & 0xffff);
+            let bits = (bits & 0xffff) as u16;
+            if let Some(text) = decimal_float_text(crate::float::half_to_f64(bits), |_| true) {
+                out.push_str(&text);
+            } else {
+                let _ = write!(out, "f0x{:04X}", bits);
+            }
         }
         FloatKind::BFloat => {
-            let _ = write!(out, "0xR{:04X}", bits & 0xffff);
+            let bits = (bits & 0xffff) as u16;
+            if let Some(text) = decimal_float_text(crate::float::bfloat_to_f64(bits), |_| true) {
+                out.push_str(&text);
+            } else {
+                let _ = write!(out, "f0x{:04X}", bits);
+            }
         }
         FloatKind::Float => {
             let bits = bits as u32;
-            if let Some(text) = decimal_float_text(f64::from(f32::from_bits(bits)), Some(bits)) {
+            if let Some(text) = decimal_float_text(f64::from(f32::from_bits(bits)), |value| {
+                (value as f32).to_bits() == bits
+            }) {
                 out.push_str(&text);
             } else {
-                let _ = write!(out, "0x{:016X}", f32_bits_to_f64_bits(bits));
+                let _ = write!(out, "f0x{bits:08X}");
             }
         }
         FloatKind::Double => {
-            if let Some(text) = decimal_float_text(f64::from_bits(bits), None) {
+            if let Some(text) =
+                decimal_float_text(f64::from_bits(bits), |value| value.to_bits() == bits)
+            {
                 out.push_str(&text);
             } else {
-                let _ = write!(out, "0x{:X}", bits);
+                let _ = write!(out, "f0x{bits:016X}");
             }
         }
         FloatKind::X86Fp80 => {
-            let _ = write!(out, "0xK{:020X}", bits);
+            let _ = write!(out, "f0x{:020X}", bits);
         }
         FloatKind::Fp128 => {
-            let _ = write!(out, "0xL{:032X}", bits);
+            let _ = write!(out, "f0x{:032X}", bits);
         }
         FloatKind::PpcFp128 => {
-            let _ = write!(out, "0xM{:032X}", bits);
+            let _ = write!(out, "f0x{:032X}", bits);
         }
     }
 }
 
 fn write_float128(module: &Module, ty: TypeId, bits: u128, out: &mut String) {
-    match module.types.get(ty) {
-        Type::Float(FloatKind::X86Fp80) => {
-            let _ = write!(out, "0xK{:020X}", bits & ((1u128 << 80) - 1));
+    let kind = match module.types.get(ty) {
+        Type::Float(kind) => *kind,
+        _ => FloatKind::Fp128,
+    };
+    if let Some(text) = crate::float::format_special(bits, kind) {
+        out.push_str(&text);
+        return;
+    }
+    let exact = match kind {
+        FloatKind::Fp128 => crate::float::fp128_to_f64_exact(bits),
+        FloatKind::X86Fp80 => crate::float::x86_to_f64_exact(bits),
+        FloatKind::PpcFp128 => crate::float::ppc_to_f64_exact(bits),
+        _ => None,
+    };
+    if let Some(value) = exact
+        && let Some(text) = decimal_float_text(value, |parsed| parsed.to_bits() == value.to_bits())
+    {
+        out.push_str(&text);
+        return;
+    }
+    match kind {
+        FloatKind::X86Fp80 => {
+            let mut bits = bits & ((1u128 << 80) - 1);
+            if bits >> 64 == 0 && bits & (1u128 << 63) != 0 {
+                bits |= 1u128 << 64;
+            }
+            let _ = write!(out, "f0x{bits:020X}");
         }
-        Type::Float(FloatKind::PpcFp128) => {
-            let _ = write!(out, "0xM{:032X}", bits);
+        FloatKind::PpcFp128 => {
+            let low = bits as u64;
+            let high = (bits >> 64) as u64;
+            let _ = write!(out, "f0x{low:016X}{high:016X}");
         }
         _ => {
-            let _ = write!(out, "0xL{:032X}", bits);
+            let _ = write!(out, "f0x{bits:032X}");
         }
     }
 }
 
-fn decimal_float_text(value: f64, f32_bits: Option<u32>) -> Option<String> {
+fn decimal_float_text(value: f64, round_trips: impl Fn(f64) -> bool) -> Option<String> {
     if !value.is_finite() {
         return None;
     }
-    let text = format!("{value:.6e}");
+    let text = format!("{value:.5e}");
     let parsed: f64 = text.parse().ok()?;
-    let round_trips = match f32_bits {
-        Some(bits) => (parsed as f32).to_bits() == bits,
-        None => parsed.to_bits() == value.to_bits(),
-    };
-    if !round_trips {
+    if !round_trips(parsed) {
         return None;
     }
     let (mantissa, exponent) = text.split_once('e')?;
+    let mut mantissa = mantissa.to_string();
+    while mantissa
+        .split_once('.')
+        .is_some_and(|(_, fraction)| fraction.len() < 6)
+    {
+        mantissa.push('0');
+    }
     let (sign, digits) = match exponent.strip_prefix('-') {
         Some(digits) => ('-', digits),
         None => ('+', exponent.strip_prefix('+').unwrap_or(exponent)),
@@ -3900,7 +3951,7 @@ fn decimal_float_text(value: f64, f32_bits: Option<u32>) -> Option<String> {
     let digits = digits.trim_start_matches('0');
     let digits = if digits.is_empty() { "0" } else { digits };
     let mut out = String::with_capacity(text.len() + 1);
-    out.push_str(mantissa);
+    out.push_str(&mantissa);
     out.push('e');
     out.push(sign);
     if digits.len() < 2 {
@@ -3908,20 +3959,6 @@ fn decimal_float_text(value: f64, f32_bits: Option<u32>) -> Option<String> {
     }
     out.push_str(digits);
     Some(out)
-}
-
-fn f32_bits_to_f64_bits(bits: u32) -> u64 {
-    let sign = ((bits >> 31) as u64) << 63;
-    let exp = ((bits >> 23) & 0xff) as u64;
-    let frac = (bits & 0x007f_ffff) as u64;
-    if exp == 0xff {
-        if frac == 0 {
-            return sign | 0x7ff0_0000_0000_0000;
-        }
-        let payload = (frac << 29).max(1);
-        return sign | 0x7ff0_0000_0000_0000 | payload;
-    }
-    (f32::from_bits(bits) as f64).to_bits()
 }
 
 fn write_int_flags(flags: IntFlags, out: &mut String) {

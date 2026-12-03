@@ -1484,12 +1484,34 @@ fn wide_float_constants_survive_bitcode() {
     let after = print_module(&read);
     assert_eq!(before, after);
     for expected in [
-        "@fp128_one = global fp128 0xL00000000000000003FFF000000000000",
-        "@x86_one = global x86_fp80 0xK3FFF8000000000000000",
-        "@ppc_one = global ppc_fp128 0xM3FF00000000000000000000000000000",
+        "@fp128_one = global fp128 1.000000e+00",
+        "@x86_one = global x86_fp80 1.000000e+00",
+        "@ppc_one = global ppc_fp128 1.000000e+00",
     ] {
         assert!(after.contains(expected), "{after}");
     }
+}
+
+#[test]
+fn ppc_special_payloads_survive_bitcode() {
+    let source = r#"
+@signaling = global ppc_fp128 f0x00000000000000007ff0000000000001
+@quiet = global ppc_fp128 f0x00000000000000007ff8000000000001
+"#;
+    let mut module = parse_module(source).expect("parse ppc specials");
+    verify_module(&module).expect("verify ppc specials");
+    let before = print_module(&module);
+    assert!(
+        before.contains("@signaling = global ppc_fp128 +snan(0x1)"),
+        "{before}"
+    );
+    assert!(
+        before.contains("@quiet = global ppc_fp128 +nan(0x1)"),
+        "{before}"
+    );
+    let bytes = write_bitcode(&mut module).expect("write ppc specials");
+    let read = read_bitcode(&bytes).expect("read ppc specials");
+    assert_eq!(before, print_module(&read));
 }
 
 #[test]

@@ -2610,8 +2610,10 @@ impl<'a> Writer<'a> {
 
     fn float128_words(&self, ty: TypeId, bits: u128) -> Result<Vec<u64>> {
         match self.module.types.get(ty) {
-            Type::Float(llvm_rust_ir::FloatKind::Fp128)
-            | Type::Float(llvm_rust_ir::FloatKind::PpcFp128) => {
+            Type::Float(llvm_rust_ir::FloatKind::Fp128) => {
+                Ok(vec![bits as u64, (bits >> 64) as u64])
+            }
+            Type::Float(llvm_rust_ir::FloatKind::PpcFp128) => {
                 Ok(vec![(bits >> 64) as u64, bits as u64])
             }
             Type::Float(llvm_rust_ir::FloatKind::X86Fp80) => {

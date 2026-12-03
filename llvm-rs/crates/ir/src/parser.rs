@@ -432,6 +432,16 @@ impl<'a> Lexer<'a> {
                 b'-' | b'+' if self.peek_byte_at(1).is_some_and(|b| b.is_ascii_digit()) => {
                     return Ok(Some(self.read_number(start)?));
                 }
+                b'+' if self
+                    .peek_byte_at(1)
+                    .is_some_and(|b| b.is_ascii_alphabetic()) =>
+                {
+                    self.pos += 1;
+                    let rest_start = self.pos;
+                    self.read_while(is_ident_char);
+                    let text = Cow::Owned(format!("+{}", &self.source[rest_start..self.pos]));
+                    return Ok(Some(self.token(TokenKind::Ident(text), start)));
+                }
                 b'0'..=b'9' => return Ok(Some(self.read_number(start)?)),
                 b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'.' | b'-' => {
                     let ident = Cow::Borrowed(self.read_while(is_ident_char));
@@ -851,6 +861,20 @@ fn hex_digit(byte: u8) -> Option<u8> {
 }
 
 fn parse_float_bits(text: &str, kind: FloatKind) -> Option<u128> {
+    if let Some(bits) = crate::float::parse_special(text, kind) {
+        return Some(bits);
+    }
+    if let Some(rest) = text.strip_prefix("f0x") {
+        let raw = u128::from_str_radix(rest, 16).ok()?;
+        return Some(match kind {
+            FloatKind::Half | FloatKind::BFloat => raw & 0xffff,
+            FloatKind::Float => raw & 0xffff_ffff,
+            FloatKind::Double => raw,
+            FloatKind::X86Fp80 => raw & ((1u128 << 80) - 1),
+            FloatKind::Fp128 => raw,
+            FloatKind::PpcFp128 => ((raw & u128::from(u64::MAX)) << 64) | (raw >> 64),
+        });
+    }
     let (negative, unsigned) = match text.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => match text.strip_prefix('+') {
@@ -879,7 +903,8 @@ fn parse_float_bits(text: &str, kind: FloatKind) -> Option<u128> {
             'H' => bits & 0xffff,
             'R' => bits & 0xffff,
             'K' => bits & ((1u128 << 80) - 1),
-            'L' | 'M' => bits,
+            'L' => ((bits & u128::from(u64::MAX)) << 64) | (bits >> 64),
+            'M' => bits,
             _ => u128::from(float_bits_from_f64(f64::from_bits(bits as u64), kind)),
         });
     }
@@ -4885,6 +4910,35 @@ impl<'a> Parser<'a> {
                 Ok(self.module.add_constant(Constant::new(ty, kind)))
             }
             TokenKind::Ident(text) => {
+                if self.module.types.is_valid(ty)
+                    && let Type::Float(kind) = self.module.types.get(ty)
+                {
+                    let kind = *kind;
+                    let mut text = text.to_string();
+                    if self.at_punct('(')
+                        && matches!(text.trim_start_matches(['+', '-']), "nan" | "snan")
+                    {
+                        self.expect_punct('(')?;
+                        let payload = match self.take().kind {
+                            TokenKind::Int(value) => value,
+                            TokenKind::Float(value) => value
+                                .strip_prefix("0x")
+                                .and_then(|digits| u128::from_str_radix(digits, 16).ok())
+                                .ok_or_else(|| self.error("invalid NaN payload"))?,
+                            _ => return Err(self.error("invalid NaN payload")),
+                        };
+                        self.expect_punct(')')?;
+                        text.push_str(&format!("(0x{payload:X})"));
+                    }
+                    if let Some(bits) = parse_float_bits(&text, kind) {
+                        return Ok(match kind {
+                            FloatKind::Fp128 | FloatKind::PpcFp128 | FloatKind::X86Fp80 => {
+                                self.module.const_float128(ty, bits)
+                            }
+                            _ => self.module.const_float_bits(ty, bits as u64),
+                        });
+                    }
+                }
                 if &*text == "getelementptr" {
                     return self.parse_const_gep(ty, span);
                 }
@@ -8671,6 +8725,22 @@ entry:
     }
 
     #[test]
+    fn ppc_special_text_matches_oracle() {
+        let source = r#"
+@q = global ppc_fp128 +qnan
+@n = global ppc_fp128 +nan(0x1)
+@s = global ppc_fp128 +snan(0x1)
+@i = global ppc_fp128 -inf
+"#;
+        let module = parse_module(source).expect("parse ppc specials");
+        let printed = print_module(&module);
+        assert!(printed.contains("@q = global ppc_fp128 +qnan"), "{printed}");
+        assert!(printed.contains("@n = global ppc_fp128 +qnan"), "{printed}");
+        assert!(printed.contains("@s = global ppc_fp128 +qnan"), "{printed}");
+        assert!(printed.contains("@i = global ppc_fp128 -inf"), "{printed}");
+    }
+
+    #[test]
     fn rounds_half_and_bfloat_literals() {
         let source = r#"
 @tiny_h = global half 1.0e-20
@@ -8685,35 +8755,35 @@ entry:
         let module = parse_module(source).expect("parse");
         let printed = print_module(&module);
         assert!(
-            printed.contains("@tiny_h = global half 0xH0000"),
+            printed.contains("@tiny_h = global half 0.000000e+00"),
             "{printed}"
         );
         assert!(
-            printed.contains("@below_h = global half 0xH3C01"),
+            printed.contains("@below_h = global half 1.000980e+00"),
             "{printed}"
         );
         assert!(
-            printed.contains("@mid_h = global half 0xH3C02"),
+            printed.contains("@mid_h = global half 1.001950e+00"),
             "{printed}"
         );
         assert!(
-            printed.contains("@above_h = global half 0xH3C02"),
+            printed.contains("@above_h = global half 1.001950e+00"),
             "{printed}"
         );
         assert!(
-            printed.contains("@tiny_b = global bfloat 0xR0000"),
+            printed.contains("@tiny_b = global bfloat 0.000000e+00"),
             "{printed}"
         );
         assert!(
-            printed.contains("@below_b = global bfloat 0xR3F80"),
+            printed.contains("@below_b = global bfloat 1.000000e+00"),
             "{printed}"
         );
         assert!(
-            printed.contains("@mid_b = global bfloat 0xR3F80"),
+            printed.contains("@mid_b = global bfloat 1.000000e+00"),
             "{printed}"
         );
         assert!(
-            printed.contains("@above_b = global bfloat 0xR3F81"),
+            printed.contains("@above_b = global bfloat 1.007810e+00"),
             "{printed}"
         );
     }

@@ -57,8 +57,10 @@ The M1 spike is implemented and differential-tested against LLVM 23.1.8.
 - `support`: arena, error, diagnostics.
 - `ir`: textual parser, printer, verifier; module/globals/functions; integer,
   floating-point, pointer, array, vector, struct, function, and opaque types;
-  TLS models, sections, function alignment, wide integers, and per-kind
-  floating-point hex literals; binary/unary, vector arithmetic and vector
+  TLS models, sections, function alignment, wide integers, per-kind
+  floating-point hex and `f0x` bit-pattern literals, and IEEE/x86/PPC special
+  literals (`inf`, `qnan`, `snan(payload)`, `nan(payload)`); binary/unary,
+  vector arithmetic and vector
   comparisons, `icmp`/`fcmp`, `alloca`, `load`, `store`, `getelementptr`,
   `call`, `phi`, vector `select`, `shufflevector` including scalable operands
   and masks, `splat` constants with C++ canonicalization, LLVM 23 `bN` byte
@@ -92,7 +94,11 @@ The M1 spike is implemented and differential-tested against LLVM 23.1.8.
   global and pointer address spaces are rejected explicitly instead of being
   dropped. Half and bfloat literals round
   directly from binary64 without narrowing through `f32`; tiny half inputs
-  return signed zero instead of shifting by more than 63 bits.
+  return signed zero instead of shifting by more than 63 bits. Float, half,
+  bfloat, and exactly representable wide constants print in LLVM's canonical
+  six-significant-digit decimal form; other bit patterns print as `f0x`
+  hex, and special values use LLVM's `+inf`, `-qnan`, `+snan(0x...)`, and
+  `+nan(0x...)` spellings.
 - `bitcode`: LLVM bitstream writer and reader covering the module, type,
   constants, function, value-symbol-table, string-table, metadata, and
   `PARAMATTR`/`PARAMATTR_GROUP` blocks, including `ALIAS` and `IFUNC` records.
@@ -225,7 +231,9 @@ The M1 spike is implemented and differential-tested against LLVM 23.1.8.
   `shufflevector` mask that selects outside the concatenated input
   is rejected, matching LLVM's verifier. Wide floating-point constants
   (`fp128`, `x86_fp80`, and `ppc_fp128`) parse from their `0xL`, `0xK`, and
-  `0xM` hexadecimal forms and round-trip through text and bitcode.
+  `0xM` hexadecimal forms plus `f0x` bit patterns, preserve special values and
+  NaN payloads, and round-trip through text and bitcode with LLVM's word order
+  for each kind.
 - `tools`: `llvm-as-rust`, `llvm-dis-rust`, and `llvm-rust-bench`.
 
 Half and bfloat conversion handles subnormals, infinities, quiet NaNs, and
@@ -411,10 +419,10 @@ corpus, Rust throughput was about 3.1x the C++ assembler and 3.1x the C++
 disassembler, and peak RSS was about 3.9x and 3.7x lower respectively. The
 `blockaddress`/`indirectbr` arm adds a dispatch block per function, so absolute
 times rose with the larger corpus while Rust kept a clear lead. A fresh 7-run
-re-measure after the LLVM 23 byte-type and attribute work kept the same
-corpus: assembly was 21.4 ms versus 74.3 ms (3.47x) and disassembly was
-15.6 ms versus 52.9 ms (3.39x), with 16.4 MiB peak RSS versus 64.7 MiB and
-60.8 MiB. A same-corpus
+re-measure after the LLVM 23 special-float work kept the same corpus:
+assembly was 21.4 ms versus 79.3 ms (3.71x) and disassembly was 16.1 ms
+versus 54.9 ms (3.41x), with 16.3 MiB peak RSS versus 64.0 MiB and 61.1 MiB.
+A same-corpus
 A/B against the pre-blockaddress commit (1,170,987 bytes) measured assembly
 26.86 -> 26.95 ms (+0.3%) and disassembly stayed at about 28.2 ms, so the
 higher absolute numbers above come from corpus growth, not a code regression.
