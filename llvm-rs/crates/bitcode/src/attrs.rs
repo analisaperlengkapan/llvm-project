@@ -408,24 +408,18 @@ pub(crate) fn encode_attribute_into(attr: &Attribute, operands: &mut Vec<u64>) -
     if text.starts_with("memory(") {
         let parsed = parse_memory_attribute_parts(text)
             .ok_or_else(|| Error::bitcode(format!("unsupported memory attribute `{text}`")))?;
-        if let Some(errno) = parsed.errno
-            && errno != parsed.effects.get(MEM_OTHER)
-        {
-            return Err(Error::bitcode(format!(
-                "errno memory effect in `{text}` cannot be represented"
-            )));
-        }
-        let value = if parsed.target_explicit {
-            // Version 2 stores the default effect in bits 6-7 and the errno
-            // effect in bits 4-5; both default to the same access kind.
-            let payload = u64::from(parsed.effects.mask)
-                | (u64::from(parsed.effects.get(MEM_OTHER)) << 6)
-                | (u64::from(parsed.target0) << 8)
-                | (u64::from(parsed.target1) << 10);
-            (2u64 << 56) | payload
-        } else {
-            u64::from(parsed.effects.mask)
-        };
+        let other = parsed.effects.get(MEM_OTHER);
+        let errno = parsed.errno.unwrap_or(other);
+        // Version 2 stores errno in bits 4-5, other memory in bits 6-7, and
+        // target memory in bits 8-11. Always emit it so target memory defaults
+        // to the other-memory effect instead of the legacy upgrade's none.
+        let payload = u64::from(parsed.effects.get(MEM_ARG))
+            | (u64::from(parsed.effects.get(MEM_INACCESSIBLE)) << 2)
+            | (u64::from(errno) << 4)
+            | (u64::from(other) << 6)
+            | (u64::from(parsed.target0) << 8)
+            | (u64::from(parsed.target1) << 10);
+        let value = (2u64 << 56) | payload;
         operands.extend_from_slice(&[1, 86, value]);
         return Ok(());
     }
@@ -1060,9 +1054,9 @@ fn enum_attribute_code(text: &str) -> Option<u64> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct MemoryEffects {
     mask: u8,
+    errno: u8,
     target0: u8,
     target1: u8,
-    target_explicit: bool,
 }
 
 const MEM_ARG: u8 = 0;
@@ -1073,18 +1067,18 @@ impl MemoryEffects {
     const fn none() -> Self {
         Self {
             mask: 0,
+            errno: 0,
             target0: 0,
             target1: 0,
-            target_explicit: false,
         }
     }
 
     const fn unknown() -> Self {
         Self {
             mask: 0x3F,
-            target0: 0,
-            target1: 0,
-            target_explicit: false,
+            errno: 3,
+            target0: 3,
+            target1: 3,
         }
     }
 
@@ -1093,6 +1087,9 @@ impl MemoryEffects {
         for location in [MEM_ARG, MEM_INACCESSIBLE, MEM_OTHER] {
             effects.set(location, modref);
         }
+        effects.errno = modref & 3;
+        effects.target0 = modref & 3;
+        effects.target1 = modref & 3;
         effects
     }
 
@@ -1113,7 +1110,9 @@ impl MemoryEffects {
     fn intersect(self, other: Self) -> Self {
         Self {
             mask: self.mask & other.mask,
-            ..Self::none()
+            errno: self.errno & other.errno,
+            target0: self.target0 & other.target0,
+            target1: self.target1 & other.target1,
         }
     }
 
@@ -1121,6 +1120,9 @@ impl MemoryEffects {
         [MEM_ARG, MEM_INACCESSIBLE, MEM_OTHER]
             .into_iter()
             .fold(0, |acc, location| acc | self.get(location))
+            | self.errno
+            | self.target0
+            | self.target1
     }
 
     fn from_int(value: u64, is_aarch64: bool) -> Result<Self> {
@@ -1135,52 +1137,27 @@ impl MemoryEffects {
                 }
                 let mut effects = Self::none();
                 effects.mask = payload as u8;
+                effects.errno = effects.get(MEM_OTHER);
                 if is_aarch64 {
                     let inaccessible = effects.get(MEM_INACCESSIBLE);
                     effects.target0 = inaccessible;
                     effects.target1 = inaccessible;
-                    effects.target_explicit = true;
                 }
                 Ok(effects)
             }
-            1 => {
-                if payload & !0xFF != 0 {
-                    return Err(Error::bitcode("unsupported version 1 memory layout"));
+            1 | 2 => {
+                if payload & !0xFFF != 0 {
+                    return Err(Error::bitcode(format!(
+                        "unsupported version {version} memory layout"
+                    )));
                 }
                 let mut effects = Self::none();
                 effects.set(MEM_ARG, (payload & 3) as u8);
                 effects.set(MEM_INACCESSIBLE, ((payload >> 2) & 3) as u8);
-                effects.set(MEM_OTHER, (((payload >> 6) | (payload >> 4)) & 3) as u8);
-                if is_aarch64 {
-                    let inaccessible = effects.get(MEM_INACCESSIBLE);
-                    effects.target0 = inaccessible;
-                    effects.target1 = inaccessible;
-                    effects.target_explicit = true;
-                }
-                Ok(effects)
-            }
-            2 => {
-                if payload & !0xFFF != 0 {
-                    return Err(Error::bitcode("unsupported version 2 memory layout"));
-                }
-                let inaccessible = ((payload >> 2) & 3) as u8;
-                let other = (((payload >> 6) | (payload >> 4)) & 3) as u8;
-                let target0 = ((payload >> 8) & 3) as u8;
-                let target1 = ((payload >> 10) & 3) as u8;
-                if !is_aarch64
-                    && ((target0 != 0 && target0 != other) || (target1 != 0 && target1 != other))
-                {
-                    return Err(Error::bitcode(
-                        "target memory effects cannot be represented",
-                    ));
-                }
-                let mut effects = Self::none();
-                effects.set(MEM_ARG, (payload & 3) as u8);
-                effects.set(MEM_INACCESSIBLE, inaccessible);
-                effects.set(MEM_OTHER, other);
-                effects.target0 = target0;
-                effects.target1 = target1;
-                effects.target_explicit = is_aarch64;
+                effects.set(MEM_OTHER, ((payload >> 6) & 3) as u8);
+                effects.errno = ((payload >> 4) & 3) as u8;
+                effects.target0 = ((payload >> 8) & 3) as u8;
+                effects.target1 = ((payload >> 10) & 3) as u8;
                 Ok(effects)
             }
             _ => Err(Error::bitcode(format!(
@@ -1190,7 +1167,7 @@ impl MemoryEffects {
     }
 
     fn text(self) -> String {
-        self.format(false)
+        self.format(true)
     }
 
     fn text_for_aarch64(self) -> String {
@@ -1198,7 +1175,7 @@ impl MemoryEffects {
     }
 
     fn text_for_encoding(self) -> String {
-        self.format(self.target_explicit)
+        self.format(true)
     }
 
     fn format(self, show_target: bool) -> String {
@@ -1214,12 +1191,21 @@ impl MemoryEffects {
                 parts.push(format!("{name}: {}", modref_name(modref)));
             }
         }
-        if show_target && self.target_explicit {
+        if self.errno != other {
+            parts.push(format!("errnomem: {}", modref_name(self.errno)));
+        }
+        if show_target {
             if self.target0 == self.target1 {
-                parts.push(format!("target_mem: {}", modref_name(self.target0)));
+                if self.target0 != other {
+                    parts.push(format!("target_mem: {}", modref_name(self.target0)));
+                }
             } else {
-                parts.push(format!("target_mem0: {}", modref_name(self.target0)));
-                parts.push(format!("target_mem1: {}", modref_name(self.target1)));
+                if self.target0 != other {
+                    parts.push(format!("target_mem0: {}", modref_name(self.target0)));
+                }
+                if self.target1 != other {
+                    parts.push(format!("target_mem1: {}", modref_name(self.target1)));
+                }
             }
         }
         format!("memory({})", parts.join(", "))
@@ -1269,7 +1255,6 @@ struct ParsedMemory {
     errno: Option<u8>,
     target0: u8,
     target1: u8,
-    target_explicit: bool,
 }
 
 fn parse_memory_attribute_parts(text: &str) -> Option<ParsedMemory> {
@@ -1277,29 +1262,19 @@ fn parse_memory_attribute_parts(text: &str) -> Option<ParsedMemory> {
     Some(ParsedMemory {
         effects: MemoryEffects {
             mask: parsed.effects,
+            errno: parsed.errno.unwrap_or((parsed.effects >> MEM_OTHER) & 3),
             target0: parsed.target0,
             target1: parsed.target1,
-            target_explicit: parsed.target_explicit,
         },
         errno: parsed.errno,
         target0: parsed.target0,
         target1: parsed.target1,
-        target_explicit: parsed.target_explicit,
     })
 }
 
 #[cfg(test)]
 fn parse_memory_attribute(text: &str) -> Option<MemoryEffects> {
-    let parsed = parse_memory_attribute_parts(text)?;
-    if parsed.target_explicit {
-        return None;
-    }
-    if let Some(errno) = parsed.errno
-        && errno != parsed.effects.get(MEM_OTHER)
-    {
-        return None;
-    }
-    Some(parsed.effects)
+    parse_memory_attribute_parts(text).map(|parsed| parsed.effects)
 }
 
 fn is_aarch64_triple(triple: Option<&str>) -> bool {
@@ -1313,41 +1288,18 @@ fn is_aarch64_triple(triple: Option<&str>) -> bool {
 
 fn resolve_function_attributes(
     attrs: Vec<Attribute>,
-    target_triple: Option<&str>,
+    _target_triple: Option<&str>,
 ) -> Result<Vec<Attribute>> {
     let mut resolved = Vec::new();
     let mut legacy_memory = MemoryEffects::unknown();
     let mut legacy_memory_seen = false;
     let mut modern_memory = None;
-    let is_aarch64 = is_aarch64_triple(target_triple);
     for attr in attrs {
         let text = attr.0.trim();
         if text.starts_with("memory(") {
             let parsed = parse_memory_attribute_parts(text)
                 .ok_or_else(|| Error::bitcode(format!("unsupported memory attribute `{text}`")))?;
-            if let Some(errno) = parsed.errno
-                && errno != parsed.effects.get(MEM_OTHER)
-            {
-                return Err(Error::bitcode(format!(
-                    "errno memory effect in `{text}` cannot be represented"
-                )));
-            }
-            if parsed.target_explicit && !is_aarch64 {
-                return Err(Error::bitcode(format!(
-                    "target memory effects in `{text}` require an AArch64 target"
-                )));
-            }
-            let mut effects = parsed.effects;
-            if parsed.target_explicit {
-                effects.target0 = parsed.target0;
-                effects.target1 = parsed.target1;
-            } else {
-                let other = effects.get(MEM_OTHER);
-                effects.target0 = other;
-                effects.target1 = other;
-            }
-            effects.target_explicit = true;
-            modern_memory = Some(effects);
+            modern_memory = Some(parsed.effects);
         } else if let Some(effect) = legacy_memory_effect_name(text) {
             legacy_memory = legacy_memory.intersect(effect);
             legacy_memory_seen = true;
@@ -1360,7 +1312,6 @@ fn resolve_function_attributes(
         let other = effects.get(MEM_OTHER);
         effects.target0 = other;
         effects.target1 = other;
-        effects.target_explicit = true;
         modern_memory = Some(effects);
     }
     if let Some(effects) = modern_memory {
@@ -1934,23 +1885,21 @@ mod tests {
     }
 
     #[test]
-    fn legacy_memory_encoding_uses_three_locations() {
+    fn memory_encoding_uses_version_two_locations() {
         let encode = |text: &str| encode_attribute(&Attribute(text.to_string())).unwrap();
-        assert_eq!(encode("memory(read)"), vec![1, 86, 21]);
-        assert_eq!(encode("memory(write)"), vec![1, 86, 42]);
+        assert_eq!(encode("memory(read)"), vec![1, 86, (2u64 << 56) | 0x555]);
+        assert_eq!(encode("memory(write)"), vec![1, 86, (2u64 << 56) | 0xAAA]);
         assert_eq!(
             encode("memory(argmem: read, inaccessiblemem: write)"),
-            vec![1, 86, 9]
+            vec![1, 86, (2u64 << 56) | 9]
         );
         assert_eq!(
-            MemoryEffects::from_int(21, false).unwrap().text(),
-            "memory(read)"
+            encode("memory(errnomem: read)"),
+            vec![1, 86, (2u64 << 56) | 0x10]
         );
         assert_eq!(
-            MemoryEffects::from_int((2u64 << 56) | 0x45, false)
-                .unwrap()
-                .text(),
-            "memory(read)"
+            encode("memory(read, errnomem: read)"),
+            vec![1, 86, (2u64 << 56) | 0x555]
         );
         assert_eq!(
             MemoryEffects::from_int((2u64 << 56) | 0x555, false)
@@ -1958,7 +1907,10 @@ mod tests {
                 .text(),
             "memory(read)"
         );
-        assert_eq!(encode("memory(read, errnomem: read)"), vec![1, 86, 21]);
+        assert_eq!(
+            MemoryEffects::from_int(21, false).unwrap().text(),
+            "memory(read, target_mem: none)"
+        );
     }
 
     #[test]
@@ -1979,27 +1931,47 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unrepresentable_memory_locations() {
-        assert!(parse_memory_attribute("memory(errnomem: read)").is_none());
-        assert!(parse_memory_attribute("memory(target_mem0: write)").is_none());
+    fn memory_effects_decode_errno_and_target_locations() {
+        assert_eq!(
+            parse_memory_attribute("memory(errnomem: read)")
+                .unwrap()
+                .text(),
+            "memory(errnomem: read)"
+        );
+        assert_eq!(
+            parse_memory_attribute("memory(target_mem0: write)")
+                .unwrap()
+                .text(),
+            "memory(target_mem0: write)"
+        );
         assert_eq!(
             MemoryEffects::from_int((1u64 << 56) | (1 << 4), false)
                 .unwrap()
                 .text(),
-            "memory(read, argmem: none, inaccessiblemem: none)"
+            "memory(errnomem: read)"
         );
-        assert!(MemoryEffects::from_int((2u64 << 56) | (1 << 9), false).is_err());
+        assert_eq!(
+            MemoryEffects::from_int((2u64 << 56) | (1 << 9), false)
+                .unwrap()
+                .text(),
+            "memory(target_mem0: write)"
+        );
         assert_eq!(
             parse_memory_attribute("memory(read, errnomem: read)")
                 .unwrap()
                 .text(),
             "memory(read)"
         );
-        assert!(parse_memory_attribute("memory(read, errnomem: none)").is_none());
+        assert_eq!(
+            parse_memory_attribute("memory(read, errnomem: none)")
+                .unwrap()
+                .text(),
+            "memory(read, errnomem: none)"
+        );
     }
 
     #[test]
-    fn decodes_version_two_memory_but_rejects_target_effects() {
+    fn decodes_version_two_memory_with_target_effects() {
         let record = |value| Record {
             code: PARAMATTR_GRP_CODE_ENTRY,
             operands: vec![1, u64::from(u32::MAX), 1, 86, value].into(),
@@ -2009,43 +1981,45 @@ mod tests {
             decode_attribute_group(&record((2u64 << 56) | 0x555), &TypeTable::new(), &[], None)
                 .expect("version 2 read");
         assert_eq!(attrs, vec![Attribute("memory(read)".to_string())]);
-        assert!(
-            decode_attribute_group(
-                &record((2u64 << 56) | (1 << 9)),
-                &TypeTable::new(),
-                &[],
-                None,
-            )
-            .is_err()
+        let (_, _, attrs) = decode_attribute_group(
+            &record((2u64 << 56) | (1 << 9)),
+            &TypeTable::new(),
+            &[],
+            None,
+        )
+        .expect("version 2 target memory");
+        assert_eq!(
+            attrs,
+            vec![Attribute("memory(target_mem0: write)".to_string())]
         );
     }
 
     #[test]
-    fn aarch64_resolves_target_memory_per_llvm_23() {
+    fn resolves_target_memory_per_llvm_23() {
         let aarch64 = Some("aarch64-unknown-linux-gnu");
         let resolve =
             |text: &str| resolve_function_attributes(vec![Attribute(text.to_string())], aarch64);
         assert_eq!(
             resolve("memory(write, inaccessiblemem: none, errnomem: write)").unwrap(),
             vec![Attribute(
-                "memory(write, inaccessiblemem: none, target_mem: write)".to_string()
+                "memory(write, inaccessiblemem: none)".to_string()
             )]
         );
         assert_eq!(
             resolve("memory(write, inaccessiblemem: none)").unwrap(),
             vec![Attribute(
-                "memory(write, inaccessiblemem: none, target_mem: write)".to_string()
+                "memory(write, inaccessiblemem: none)".to_string()
             )]
         );
         assert_eq!(
             resolve("memory(read, inaccessiblemem: write)").unwrap(),
             vec![Attribute(
-                "memory(read, inaccessiblemem: write, target_mem: read)".to_string()
+                "memory(read, inaccessiblemem: write)".to_string()
             )]
         );
         assert_eq!(
             resolve("memory(write, inaccessiblemem: write, errnomem: write)").unwrap(),
-            vec![Attribute("memory(write, target_mem: write)".to_string())]
+            vec![Attribute("memory(write)".to_string())]
         );
         assert_eq!(
             resolve("memory(read, inaccessiblemem: write, target_mem: write)").unwrap(),
@@ -2059,7 +2033,7 @@ mod tests {
                 "memory(inaccessiblemem: read, target_mem: read)".to_string()
             )]
         );
-        assert!(
+        assert_eq!(
             resolve_function_attributes(
                 vec![Attribute(
                     "memory(inaccessiblemem: read, target_mem0: read, target_mem1: read)"
@@ -2067,12 +2041,15 @@ mod tests {
                 )],
                 Some("x86_64-unknown-linux-gnu"),
             )
-            .is_err()
+            .unwrap(),
+            vec![Attribute(
+                "memory(inaccessiblemem: read, target_mem: read)".to_string()
+            )]
         );
     }
 
     #[test]
-    fn aarch64_decodes_explicit_target_memory() {
+    fn decodes_explicit_target_memory() {
         let record = |value: u64| Record {
             code: PARAMATTR_GRP_CODE_ENTRY,
             operands: vec![1, u64::from(u32::MAX), 1, 86, value].into(),
@@ -2085,11 +2062,12 @@ mod tests {
             &[],
             Some("aarch64-unknown-linux-gnu"),
         )
-        .expect("AArch64 target memory decode");
+        .expect("target memory decode");
         assert_eq!(
             attrs,
             vec![Attribute(
-                "memory(read, inaccessiblemem: write, target_mem: write)".to_string()
+                "memory(read, inaccessiblemem: write, errnomem: none, target_mem: write)"
+                    .to_string()
             )]
         );
         let (_, _, attrs) = decode_attribute_group(
@@ -2098,17 +2076,17 @@ mod tests {
             &[],
             Some("aarch64-unknown-linux-gnu"),
         )
-        .expect("AArch64 target read decode");
+        .expect("target read decode");
         assert_eq!(
             attrs,
             vec![Attribute(
-                "memory(read, inaccessiblemem: write, target_mem: read)".to_string()
+                "memory(read, inaccessiblemem: write, errnomem: none)".to_string()
             )]
         );
     }
 
     #[test]
-    fn aarch64_target_memory_matches_inaccessible() {
+    fn legacy_target_memory_matches_inaccessible() {
         let encoded = (2u64 << 56) | 0x504;
         assert_eq!(
             MemoryEffects::from_int(encoded, true)
@@ -2116,7 +2094,10 @@ mod tests {
                 .text_for_aarch64(),
             "memory(inaccessiblemem: read, target_mem: read)"
         );
-        assert!(MemoryEffects::from_int(encoded, false).is_err());
+        assert_eq!(
+            MemoryEffects::from_int(encoded, false).unwrap().text(),
+            "memory(inaccessiblemem: read, target_mem: read)"
+        );
         let record = Record {
             code: PARAMATTR_GRP_CODE_ENTRY,
             operands: vec![1, u64::from(u32::MAX), 1, 86, encoded].into(),

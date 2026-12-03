@@ -20,6 +20,21 @@ use crate::names::{
     write_quoted_bytes,
 };
 use crate::ty::{FloatKind, Type, TypeId, write_i128, write_type, write_u64};
+
+fn write_optional_calling_conv(out: &mut String, calling_conv: u32) {
+    if let Some(vlen) = crate::riscv_vls_cc_vlen(calling_conv) {
+        out.push_str("riscv_vls_cc(");
+        write_u64(out, u64::from(vlen));
+        out.push_str(") ");
+    } else if let Some(name) = crate::calling_conv_name(calling_conv) {
+        out.push_str(name);
+        out.push(' ');
+    } else if calling_conv != 0 {
+        out.push_str("cc ");
+        write_u64(out, u64::from(calling_conv));
+        out.push(' ');
+    }
+}
 use crate::value::{Operand, OperandKind};
 
 /// Prints a module in canonical textual form.
@@ -2332,18 +2347,7 @@ fn print_function(
     {
         out.push_str("dso_local ");
     }
-    match crate::calling_conv_name(function.calling_conv) {
-        Some(name) => {
-            out.push_str(name);
-            out.push(' ');
-        }
-        None if function.calling_conv != 0 => {
-            out.push_str("cc ");
-            write_u64(out, u64::from(function.calling_conv));
-            out.push(' ');
-        }
-        None => {}
-    }
+    write_optional_calling_conv(out, function.calling_conv);
     for attr in function.ret_attrs.iter() {
         out.push_str(&attr.0);
         out.push(' ');
@@ -3135,15 +3139,30 @@ fn write_instruction(
             flags,
         } => {
             out.push_str(op.as_str());
-            if *op == CastOp::Trunc {
-                if *flags & 1 != 0 {
-                    out.push_str(" nuw");
+            match *op {
+                CastOp::Trunc => {
+                    if *flags & 1 != 0 {
+                        out.push_str(" nuw");
+                    }
+                    if *flags & 2 != 0 {
+                        out.push_str(" nsw");
+                    }
                 }
-                if *flags & 2 != 0 {
-                    out.push_str(" nsw");
+                CastOp::ZExt => {
+                    if *flags & 1 != 0 {
+                        out.push_str(" nneg");
+                    }
                 }
-            } else if *flags & 1 != 0 {
-                out.push_str(" nneg");
+                CastOp::UIToFP => {
+                    write_fastmath(FastMath::from_bits(u64::from(*flags >> 1)), out);
+                    if *flags & 1 != 0 {
+                        out.push_str(" nneg");
+                    }
+                }
+                op if op.is_fp_cast() => {
+                    write_fastmath(FastMath::from_bits(u64::from(*flags)), out);
+                }
+                _ => {}
             }
             out.push(' ');
             write_operand(module, function, *value, metadata_ids, out);
@@ -3318,18 +3337,7 @@ fn write_call(
     out.push_str(mnemonic);
     write_fastmath(fastmath, out);
     out.push(' ');
-    match crate::calling_conv_name(calling_conv) {
-        Some(name) => {
-            out.push_str(name);
-            out.push(' ');
-        }
-        None if calling_conv != 0 => {
-            out.push_str("cc ");
-            write_u64(out, u64::from(calling_conv));
-            out.push(' ');
-        }
-        None => {}
-    }
+    write_optional_calling_conv(out, calling_conv);
     for attr in ret_attrs {
         out.push_str(&attr.0);
         out.push(' ');

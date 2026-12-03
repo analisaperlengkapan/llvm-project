@@ -5031,3 +5031,67 @@ define i32 @f() {
         "{errors:?}"
     );
 }
+
+#[test]
+fn roundtrips_fastmath_flags_on_fp_casts() {
+    let source = r#"
+define void @f(float %x, i32 %i) {
+  %a = fpext nnan float %x to double
+  %b = fptrunc contract float %x to half
+  %c = uitofp nsz nneg i32 %i to float
+  %d = sitofp ninf nnan i32 %i to float
+  ret void
+}
+"#;
+    let printed = roundtrip(source);
+    for expected in [
+        "fpext nnan float",
+        "fptrunc contract float",
+        "uitofp nsz nneg i32",
+        "sitofp nnan ninf i32",
+    ] {
+        assert!(printed.contains(expected), "missing {expected}: {printed}");
+    }
+}
+
+#[test]
+fn roundtrips_ptrtoaddr_instruction_and_constant() {
+    let source = r#"
+@i = global i32 0
+@g = global i64 ptrtoaddr (ptr @i to i64)
+define i64 @f(ptr %p) {
+  %a = ptrtoaddr ptr %p to i64
+  ret i64 %a
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("ptrtoaddr (ptr @i to i64)"), "{printed}");
+    assert!(
+        printed.contains("%a = ptrtoaddr ptr %p to i64"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn roundtrips_riscv_vls_calling_convention() {
+    let source = r#"
+declare riscv_vls_cc(64) void @g()
+define riscv_vls_cc(32) void @f() {
+  call riscv_vls_cc(64) void @g()
+  ret void
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains("define riscv_vls_cc(32) void @f()"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("declare riscv_vls_cc(64) void @g()"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("call riscv_vls_cc(64) void @g()"),
+        "{printed}"
+    );
+}

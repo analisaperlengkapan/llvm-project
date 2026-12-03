@@ -1709,13 +1709,15 @@ fn repeated_group_keeps_target_memory_for_validation() {
 target triple = "x86_64-unknown-linux-gnu"
 declare void @f() #0
 attributes #0 = { nounwind }
-attributes #0 = { readonly memory(target_mem: read) }
+attributes #0 = { memory(argmem: read, target_mem: write) }
 "#;
     let mut module = parse_module(source).expect("parse repeated memory group");
-    let error = write_bitcode(&mut module).expect_err("target memory needs AArch64");
+    let bytes = write_bitcode(&mut module).expect("write target memory");
+    let read = read_bitcode(&bytes).expect("read target memory");
+    let printed = print_module(&read);
     assert!(
-        error.to_string().contains("require an AArch64 target"),
-        "{error}"
+        printed.contains("memory(argmem: read, target_mem: write)"),
+        "{printed}"
     );
 }
 
@@ -2712,4 +2714,51 @@ fn common_block_module_objc_and_generic_debug_nodes_survive_bitcode() {
     let read = read_bitcode(&bytes).expect("read new debug nodes");
     verify_module(&read).expect("verify new debug nodes");
     assert_eq!(before, print_module(&read));
+}
+
+#[test]
+fn roundtrips_fastmath_casts_and_ptrtoaddr() {
+    let source = r#"
+@i = global i32 0
+@g = global i64 ptrtoaddr (ptr @i to i64)
+define i64 @f(ptr %p, float %x, i32 %n) {
+  %a = ptrtoaddr ptr %p to i64
+  %b = fpext nnan float %x to double
+  %c = uitofp nsz nneg i32 %n to float
+  ret i64 %a
+}
+"#;
+    let mut module = parse_module(source).expect("parse fastmath/ptrtoaddr fixture");
+    verify_module(&module).expect("verify fastmath/ptrtoaddr fixture");
+    let printed = print_module(&module);
+    let bytes = write_bitcode(&mut module).expect("write fastmath/ptrtoaddr fixture");
+    let read = read_bitcode(&bytes).expect("read fastmath/ptrtoaddr fixture");
+    verify_module(&read).expect("verify fastmath/ptrtoaddr bitcode");
+    assert_eq!(printed, print_module(&read));
+    assert!(printed.contains("fpext nnan float"), "{printed}");
+    assert!(printed.contains("uitofp nsz nneg i32"), "{printed}");
+    assert!(
+        printed.contains("%a = ptrtoaddr ptr %p to i64"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn roundtrips_riscv_vls_calling_convention() {
+    let source = r#"
+declare riscv_vls_cc(64) void @g()
+define riscv_vls_cc(32) void @f() {
+  call riscv_vls_cc(64) void @g()
+  ret void
+}
+"#;
+    let mut module = parse_module(source).expect("parse RISC-V VLS calling convention");
+    verify_module(&module).expect("verify RISC-V VLS calling convention");
+    let printed = print_module(&module);
+    let bytes = write_bitcode(&mut module).expect("write RISC-V VLS calling convention");
+    let read = read_bitcode(&bytes).expect("read RISC-V VLS calling convention");
+    verify_module(&read).expect("verify RISC-V VLS bitcode");
+    assert_eq!(printed, print_module(&read));
+    assert!(printed.contains("define riscv_vls_cc(32)"), "{printed}");
+    assert!(printed.contains("call riscv_vls_cc(64)"), "{printed}");
 }

@@ -3984,6 +3984,7 @@ fn cast_code(op: CastOp) -> u32 {
         CastOp::FPExt => 8,
         CastOp::PtrToInt => 9,
         CastOp::IntToPtr => 10,
+        CastOp::PtrToAddr => 13,
         CastOp::BitCast => 11,
         CastOp::AddrSpaceCast => 12,
     }
@@ -4074,6 +4075,7 @@ fn encode_cast_op(op: CastOp) -> u64 {
         CastOp::FPExt => 8,
         CastOp::PtrToInt => 9,
         CastOp::IntToPtr => 10,
+        CastOp::PtrToAddr => 13,
         CastOp::BitCast => 11,
         CastOp::AddrSpaceCast => 12,
     }

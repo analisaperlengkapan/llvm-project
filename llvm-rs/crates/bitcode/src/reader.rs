@@ -5182,6 +5182,7 @@ fn cast_from_code(code: u32) -> Result<CastOp> {
         10 => CastOp::IntToPtr,
         11 => CastOp::BitCast,
         12 => CastOp::AddrSpaceCast,
+        13 => CastOp::PtrToAddr,
         _ => return Err(Error::bitcode(format!("unknown cast operator {code}"))),
     })
 }
@@ -5463,6 +5464,7 @@ fn decode_cast_op(code: u64) -> Option<CastOp> {
         10 => CastOp::IntToPtr,
         11 => CastOp::BitCast,
         12 => CastOp::AddrSpaceCast,
+        13 => CastOp::PtrToAddr,
         _ => return None,
     })
 }

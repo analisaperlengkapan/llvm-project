@@ -73,9 +73,12 @@ The M1 spike is implemented and differential-tested against LLVM 23.1.8.
   and sync scopes, `atomicrmw`, `cmpxchg`, `va_arg`, `indirectbr`, inline asm
   constants, the `callbr` asm-goto terminator, `invoke`, `landingpad`,
   `resume`, `catchswitch`, `catchpad`, `cleanuppad`, `catchret`, and
-  `cleanupret` with the `personality` function attribute, casts, `ret`, `br`,
+  `cleanupret` with the `personality` function attribute, casts including
+  `ptrtoaddr` and fast-math flags on floating-point casts, `ret`, `br`,
   `condbr`, `switch`, `unreachable`, plus `blockaddress` constants that target
-  named or numbered blocks in the same or another function.
+  named or numbered blocks in the same or another function. Function,
+  declaration, call, and invoke signatures accept `riscv_vls_cc(N)` for the
+  twelve RISC-V vector-length calling conventions and print them back.
   Unnamed values and blocks share one
   numbering sequence, and `phi` accepts forward and self references.
   `local_unnamed_addr` and `unnamed_addr` are distinct on globals and
@@ -152,20 +155,13 @@ The M1 spike is implemented and differential-tested against LLVM 23.1.8.
   rejected even when a legacy flag would otherwise mask it. The bitcode layer
   reuses the same syntax parser and applies only format-specific checks.
   Numbered groups apply after inline attributes, so a scoped group can
-  override an inline flag. Modern memory
-  uses LLVM 19's three-location encoding. An explicit errno clause is
-  accepted only when it matches the final other-memory effect. On AArch64,
-  function and call-site resolution tracks implied target effects: explicit
-  target clauses require both target fields to match inaccessible memory,
-  and a default access kind whose nonzero target effects differ from
-  inaccessible memory is rejected because legacy encoding cannot preserve
-  it. Target clauses on non-AArch64 targets are rejected. The reader folds
-  errno into other memory and validates version-2 target fields against
-  inaccessible memory on AArch64 (other memory elsewhere), matching LLVM's
-  downgrade path. On AArch64, decoded function and call-site memory
-  attributes emit an explicit target clause when the default access kind
-  would otherwise imply different target effects, so Rust disassembly can
-  be reassembled without changing the target contract. Parameter and return
+  override an inline flag. Modern memory uses LLVM 23's version-2
+  six-location encoding: argument, inaccessible, errno, other, and both
+  target-memory locations. Explicit `errnomem:` and `target_mem*:` clauses
+  survive text, bitcode, and disassembly on every target, and a default
+  access kind fills errno and target memory as LLVM does. The reader still
+  accepts unversioned and version-1 records, upgrading their errno and
+  AArch64 target fields the same way LLVM 23 does. Parameter and return
   `readnone`/`readonly`/`writeonly` remain distinct flags. `allocsize` and
   `vscale_range` are parsed as canonical integer attributes and encoded in
   LLVM 19's packed 32-bit pair form; arguments that do not fit in 32 bits are
@@ -221,7 +217,8 @@ The M1 spike is implemented and differential-tested against LLVM 23.1.8.
   declaration attachments use LLVM's `METADATA_GLOBAL_DECL_ATTACHMENT`
   records. Debug-info records are covered separately below.
 - `constants`: `getelementptr` and cast constant expressions, including
-  `inbounds` GEPs, pointer-to-integer and integer-to-pointer casts, nested
+  `inbounds` GEPs, pointer-to-integer, integer-to-pointer, and
+  pointer-to-address (`ptrtoaddr`) casts, nested
   expressions, and forward global references. `no_cfi` and
   `dso_local_equivalent` are represented and carried through the LLVM 19
   `NO_CFI` and `DSO_LOCAL_EQUIVALENT` records. The bitcode reader and writer
@@ -344,7 +341,7 @@ object-level attachments.
 
 Differential harness: all corpus inputs in `tests/corpus/` match the LLVM
 23.1.8 oracle in both directions after normalizing `source_filename` and
-`ModuleID`, reporting 144 PASS, 0 FAIL, and 0 SKIP. The metadata writer and
+`ModuleID`, reporting 157 PASS, 0 FAIL, and 0 SKIP. The metadata writer and
 reader paths in `metadata`, `metadata_call`, `metadata_edge`,
 `metadata_attachments`, `metadata_attachments_more`,
 `object_metadata_attachments`, and `duplicate_attrs` are covered. The
@@ -368,9 +365,11 @@ forward numbered references that must not consume definition slots, direct
 calls without pointer type records, repeated function memory effects,
 modern/legacy memory equivalence, inline legacy flags overridden by numbered
 scoped-memory groups, modern `memory(argmem: ...)`/
-`memory(inaccessiblemem: ...)` forms, AArch64 target-memory validation,
-version-2 decoding, and disassemble/reassemble preservation of conflicting
-default and target access, repeated group memory replacement, shared acyclic
+`memory(inaccessiblemem: ...)`/`memory(errnomem: ...)` forms, target-memory
+clauses, version-2 encoding and decoding, fast-math flags on casts,
+`ptrtoaddr` instructions and constants, `riscv_vls_cc(N)` signatures, and
+disassemble/reassemble preservation of conflicting default and target access,
+repeated group memory replacement, shared acyclic
 metadata around a forward child, duplicate attribute groups and an empty VST
 name in checked-in bitcode fixtures that are read and reassembled with both
 Rust tools, unnamed

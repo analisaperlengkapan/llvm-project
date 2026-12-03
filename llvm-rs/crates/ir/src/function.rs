@@ -1277,6 +1277,45 @@ macro_rules! calling_convs {
     };
 }
 
+/// Maps a RISC-V vector-length-specific calling convention VLEN to its LLVM
+/// calling-convention number.
+pub fn riscv_vls_cc_from_vlen(vlen: u32) -> Option<u32> {
+    Some(match vlen {
+        32 => 112,
+        64 => 113,
+        128 => 114,
+        256 => 115,
+        512 => 116,
+        1024 => 117,
+        2048 => 118,
+        4096 => 119,
+        8192 => 120,
+        16384 => 121,
+        32768 => 122,
+        65536 => 123,
+        _ => return None,
+    })
+}
+
+/// Returns the VLEN encoded in a RISC-V VLS calling convention number.
+pub fn riscv_vls_cc_vlen(id: u32) -> Option<u32> {
+    Some(match id {
+        112 => 32,
+        113 => 64,
+        114 => 128,
+        115 => 256,
+        116 => 512,
+        117 => 1024,
+        118 => 2048,
+        119 => 4096,
+        120 => 8192,
+        121 => 16384,
+        122 => 32768,
+        123 => 65536,
+        _ => return None,
+    })
+}
+
 calling_convs! {
     (8, "fastcc"),
     (9, "coldcc"),

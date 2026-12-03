@@ -935,7 +935,9 @@ fn verify_cast(
         }
         CastOp::FPToUI | CastOp::FPToSI => matches!(from_ty, Type::Float(_)) && to_ty.is_integer(),
         CastOp::UIToFP | CastOp::SIToFP => from_ty.is_integer() && matches!(to_ty, Type::Float(_)),
-        CastOp::PtrToInt => matches!(from_ty, Type::Pointer(_)) && to_ty.is_integer(),
+        CastOp::PtrToInt | CastOp::PtrToAddr => {
+            matches!(from_ty, Type::Pointer(_)) && to_ty.is_integer()
+        }
         CastOp::IntToPtr => from_ty.is_integer() && matches!(to_ty, Type::Pointer(_)),
         CastOp::BitCast => {
             let first_class = |ty: &Type| {

@@ -4821,6 +4821,19 @@ impl<'a> Parser<'a> {
                     self.advance();
                     calling_conv = self.expect_int()? as u32;
                 }
+                "riscv_vls_cc" => {
+                    self.advance();
+                    let vlen = if self.eat_punct('(') {
+                        let value = self.expect_int()?;
+                        self.expect_punct(')')?;
+                        u32::try_from(value)
+                            .map_err(|_| self.error("RISC-V ABI VLEN is out of range"))?
+                    } else {
+                        128
+                    };
+                    calling_conv = crate::riscv_vls_cc_from_vlen(vlen)
+                        .ok_or_else(|| self.error("unknown RISC-V ABI VLEN"))?;
+                }
                 other if crate::parse_calling_conv(other).is_some() => {
                     calling_conv = crate::parse_calling_conv(other).unwrap();
                     self.advance();
@@ -8174,9 +8187,14 @@ impl<'a> Parser<'a> {
                             }
                         }
                         flags
-                    } else if matches!(op, CastOp::ZExt | CastOp::UIToFP) && self.eat_ident("nneg")
-                    {
-                        1
+                    } else if op == CastOp::ZExt {
+                        u32::from(self.eat_ident("nneg"))
+                    } else if op == CastOp::UIToFP {
+                        let fastmath = self.parse_fastmath()?;
+                        let nneg = u32::from(self.eat_ident("nneg"));
+                        ((fastmath.to_bits() as u32) << 1) | nneg
+                    } else if op.is_fp_cast() {
+                        self.parse_fastmath()?.to_bits() as u32
                     } else {
                         0
                     };
@@ -8610,6 +8628,18 @@ impl<'a> Parser<'a> {
                 let value = self.expect_int()?;
                 calling_conv = u32::try_from(value)
                     .map_err(|_| self.error("calling convention is out of range"))?;
+            } else if &**text == "riscv_vls_cc" {
+                self.advance();
+                let vlen = if self.eat_punct('(') {
+                    let value = self.expect_int()?;
+                    self.expect_punct(')')?;
+                    u32::try_from(value)
+                        .map_err(|_| self.error("RISC-V ABI VLEN is out of range"))?
+                } else {
+                    128
+                };
+                calling_conv = crate::riscv_vls_cc_from_vlen(vlen)
+                    .ok_or_else(|| self.error("unknown RISC-V ABI VLEN"))?;
             } else if let Some(value) = crate::parse_calling_conv(text) {
                 calling_conv = value;
                 self.advance();
