@@ -1295,3 +1295,17 @@ Peak RSS was 7.6/6.2 MiB for Rust versus 63.3/60.2 MiB for C++ (8.3x/9.7x
 lower). The ranges include C++ startup outliers, so the paired per-run ratios
 are the stable figure. `cargo test --workspace` passes (447 tests), and the
 LLVM 23 differential suite reports 137 PASS, 0 FAIL, 0 SKIP.
+
+### Short local-name map and parser inlining
+
+Function-local names of up to seven bytes now go into a `u64`-keyed map using
+the packed key that already backs the direct-mapped lookup cache. Longer names
+keep the string-keyed map. This avoids hashing and storing a `Cow` for the
+common `%x`, `%tmp`, and similar locals. The hot `at_ident`, `eat_ident`,
+`expect_ident_is`, `expect_int`, and `expect_u64` accessors are inlined.
+
+Against `de74ec0` in-process (`taskset -c 0`, 41 interleaved runs): parse-only
+11,556.4 -> 11,232.4 us (-2.8%), assemble 15,686.5 -> 15,233.3 us (-2.9%).
+Cumulative process medians against `f13e743` are 22.30 -> 21.52 ms for
+`llvm-as-rust` (-3.5%); `llvm-dis-rust` is unchanged. Tests and the LLVM 23
+differential suite still pass.

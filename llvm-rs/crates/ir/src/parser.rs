@@ -1547,6 +1547,7 @@ struct Parser<'a> {
     finished: bool,
     module: Module,
     local_names: FastHashMap<Cow<'a, str>, LocalId>,
+    short_locals: FastHashMap<u64, LocalId>,
     local_cache: [LocalCacheEntry; LOCAL_CACHE_LEN],
     local_generation: u32,
     slot_locals: Vec<Option<LocalId>>,
@@ -1584,6 +1585,7 @@ impl<'a> Parser<'a> {
             finished: false,
             module: Module::new(),
             local_names: FastHashMap::with_capacity_and_hasher(64, Default::default()),
+            short_locals: FastHashMap::default(),
             local_cache: [LocalCacheEntry::default(); LOCAL_CACHE_LEN],
             local_generation: 1,
             slot_locals: Vec::new(),
@@ -3477,6 +3479,7 @@ impl<'a> Parser<'a> {
     fn parse_function(&mut self, is_declaration: bool) -> Result<()> {
         self.advance();
         self.local_names.clear();
+        self.short_locals.clear();
         self.local_generation = self.local_generation.wrapping_add(1);
         self.slot_locals.clear();
         self.large_slot_locals.clear();
@@ -4192,6 +4195,7 @@ impl<'a> Parser<'a> {
             if entry.generation == self.local_generation && entry.key == key {
                 return Some(entry.local);
             }
+            return self.short_locals.get(&key).copied();
         }
         self.local_names.get(name).copied()
     }
@@ -4213,6 +4217,7 @@ impl<'a> Parser<'a> {
                 local,
                 generation: self.local_generation,
             };
+            return self.short_locals.insert(key, local);
         }
         self.local_names.insert(name, local)
     }
@@ -7397,6 +7402,7 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[inline(always)]
     fn eat_ident(&mut self, text: &str) -> bool {
         if self.at_ident(text) {
             self.advance();
@@ -7434,6 +7440,7 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[inline(always)]
     fn expect_ident_is(&mut self, expected: &str) -> Result<()> {
         if self.at_ident(expected) {
             self.advance();
@@ -7535,6 +7542,7 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[inline(always)]
     fn expect_int(&mut self) -> Result<u128> {
         let token = self.take();
         match token.kind {
@@ -7546,6 +7554,7 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[inline(always)]
     fn expect_u64(&mut self, what: &str) -> Result<u64> {
         let token = self.take();
         match token.kind {
