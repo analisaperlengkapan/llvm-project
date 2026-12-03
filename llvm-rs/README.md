@@ -1490,3 +1490,21 @@ Cumulative against `2b6810b`: parse-only -15.2%, print-only -18.6%, assemble
 -13.6%, bitcode-write -7.2%, bitcode-read -10.1%, disassemble -12.8%, verify
 -14.3%. Lex-only is flat. On the long-name corpus, bitcode-read -10.2% and
 disassemble -12.5%.
+
+### Differential oracle
+
+The C++ oracle is LLVM 23 from apt.llvm.org. Installing the prebuilt package
+does not build LLVM:
+
+```sh
+sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key |
+    sudo gpg --dearmor -o /etc/apt/keyrings/apt.llvm.org.gpg
+echo 'deb [signed-by=/etc/apt/keyrings/apt.llvm.org.gpg] http://apt.llvm.org/trixie/ llvm-toolchain-trixie-23 main' |
+    sudo tee /etc/apt/sources.list.d/llvm-23.list
+sudo apt-get update
+sudo apt-get install -y llvm-23
+LLVM_BIN=/usr/lib/llvm-23/bin tests/differential.sh
+```
+
+The last run against LLVM 23.1.8 reported `PASS=137 FAIL=0 SKIP=0`.
