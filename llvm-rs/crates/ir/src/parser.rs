@@ -99,9 +99,74 @@ pub fn parse_module_with_release<'a>(
     }
     parser.check_pending_callee_addrspaces()?;
     normalize_function_aligns(&mut parser.module);
+    resolve_global_attr_groups(&mut parser);
+    parser.module.drop_invalid_debug_info();
     parser.module.assign_unnamed_slots();
     parser.validate_uselistorder()?;
     Ok(parser.module)
+}
+
+fn resolve_global_attr_groups(parser: &mut Parser<'_>) {
+    let pending = std::mem::take(&mut parser.pending_global_attr_groups);
+    for (global, base, inline) in pending {
+        let mut text = base
+            .and_then(|id| parser.module.attr_group_text(id))
+            .unwrap_or_default()
+            .to_string();
+        if !text.trim().is_empty() && !inline.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(
+            &inline
+                .iter()
+                .map(|attr| attr.0.trim())
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+        let mut keywords = Vec::new();
+        let mut strings = Vec::new();
+        for attr in split_attribute_body(&text)
+            .into_iter()
+            .map(|part| normalize_group_attribute(Attribute(part.to_string())))
+        {
+            if attr.0.trim_start().starts_with('"') {
+                strings.push(attr);
+            } else {
+                keywords.push(attr);
+            }
+        }
+        strings.sort_by(|left, right| attribute_key(&left.0).cmp(attribute_key(&right.0)));
+        keywords.extend(strings);
+        let body = canonicalize_attribute_group(&keywords);
+        let id = parser
+            .module
+            .attr_groups()
+            .iter()
+            .map(|(id, _)| *id)
+            .max()
+            .map_or(0, |id| id + 1);
+        parser.module.push_attr_group(id, body);
+        parser.module.globals[global].attr_group = Some(id);
+    }
+}
+
+fn minmax_type_suffix(types: &crate::ty::TypeTable, ty: &Type) -> Option<String> {
+    match ty {
+        Type::Int(bits) | Type::Byte(bits) => Some(format!("i{bits}")),
+        Type::Vector {
+            elem,
+            len,
+            scalable,
+        } => {
+            let bits = types.get(*elem).int_bits()?;
+            Some(if *scalable {
+                format!("nxv{len}i{bits}")
+            } else {
+                format!("v{len}i{bits}")
+            })
+        }
+        _ => None,
+    }
 }
 
 fn take_align(text: &mut String) -> Option<u64> {
@@ -2345,6 +2410,7 @@ struct Parser<'a> {
     forward_global_types: FastHashMap<Symbol, TypeId>,
     summary_gv_ids: FastHashSet<u32>,
     summary_vtable_refs: Vec<u32>,
+    pending_global_attr_groups: Vec<(GlobalId, Option<u32>, Vec<Attribute>)>,
 }
 
 impl<'a> Parser<'a> {
@@ -2393,6 +2459,7 @@ impl<'a> Parser<'a> {
             forward_global_types: FastHashMap::default(),
             summary_gv_ids: FastHashSet::default(),
             summary_vtable_refs: Vec::new(),
+            pending_global_attr_groups: Vec::new(),
         }
     }
 
@@ -3395,7 +3462,7 @@ impl<'a> Parser<'a> {
             },
             "DIBasicType" => DebugKind::BasicType {
                 tag: debug_enum(fields, "tag", debug::parse_tag).unwrap_or(0x24) as u32,
-                name: self.debug_string(fields, "name"),
+                name: self.debug_nonempty_string(fields, "name"),
                 scope: self.debug_meta(fields, "scope"),
                 file: self.debug_meta(fields, "file"),
                 line: debug_int(fields, "line").unwrap_or(0) as u32,
@@ -3420,25 +3487,25 @@ impl<'a> Parser<'a> {
                 nodes: self.debug_meta(fields, "nodes"),
             },
             "DITemplateTypeParameter" => DebugKind::TemplateTypeParameter {
-                name: self.debug_string(fields, "name"),
+                name: self.debug_nonempty_string(fields, "name"),
                 ty: self.debug_meta(fields, "type"),
                 defaulted: debug_bool(fields, "defaulted").unwrap_or(false),
             },
             "DITemplateValueParameter" => DebugKind::TemplateValueParameter {
                 tag: debug_enum(fields, "tag", debug::parse_tag).unwrap_or(0x30) as u32,
-                name: self.debug_string(fields, "name"),
+                name: self.debug_nonempty_string(fields, "name"),
                 ty: self.debug_meta(fields, "type"),
                 defaulted: debug_bool(fields, "defaulted").unwrap_or(false),
                 value: self.debug_meta(fields, "value"),
             },
             "DINamespace" => DebugKind::Namespace {
                 scope: self.debug_meta(fields, "scope"),
-                name: self.debug_string(fields, "name"),
+                name: self.debug_nonempty_string(fields, "name"),
                 export_symbols: debug_bool(fields, "exportSymbols").unwrap_or(false),
             },
             "DIImportedEntity" => DebugKind::ImportedEntity {
                 tag: debug_enum(fields, "tag", debug::parse_tag).unwrap_or(0) as u32,
-                name: self.debug_string(fields, "name"),
+                name: self.debug_nonempty_string(fields, "name"),
                 scope: self.debug_meta(fields, "scope"),
                 entity: self.debug_meta(fields, "entity"),
                 file: self.debug_meta(fields, "file"),
@@ -3521,7 +3588,7 @@ impl<'a> Parser<'a> {
             },
             "DICompositeType" => DebugKind::CompositeType {
                 tag: debug_enum(fields, "tag", debug::parse_tag).unwrap_or(0) as u32,
-                name: self.debug_string(fields, "name"),
+                name: self.debug_nonempty_string(fields, "name"),
                 scope: self.debug_meta(fields, "scope"),
                 file: self.debug_meta(fields, "file"),
                 line: debug_int(fields, "line").unwrap_or(0) as u32,
@@ -3602,7 +3669,7 @@ impl<'a> Parser<'a> {
                     runtime_version: debug_int(fields, "runtimeVersion").unwrap_or(0) as u32,
                     split_debug_filename: self.debug_string(fields, "splitDebugFilename"),
                     emission_kind: debug_enum(fields, "emissionKind", debug::parse_emission_kind)
-                        .unwrap_or(1) as u32,
+                        .unwrap_or(0) as u32,
                     enums: self.debug_meta(fields, "enums"),
                     retained_types: self.debug_meta(fields, "retainedTypes"),
                     globals: self.debug_meta(fields, "globals"),
@@ -3629,14 +3696,19 @@ impl<'a> Parser<'a> {
                 let mut sp_flags =
                     debug_flags(fields, "spFlags", debug::parse_subprogram_flag).unwrap_or(0);
                 if !fields.iter().any(|(name, _)| name == "spFlags") {
-                    if debug_bool(fields, "isDefinition").unwrap_or(false) {
+                    if debug_bool(fields, "isDefinition").unwrap_or(true) {
                         sp_flags |= 8;
                     }
                     if debug_bool(fields, "isOptimized").unwrap_or(false) {
                         sp_flags |= 16;
                     }
-                    if debug_bool(fields, "isLocalToUnit").unwrap_or(false) {
+                    if debug_bool(fields, "isLocal").unwrap_or(false) {
                         sp_flags |= 4;
+                    }
+                    match debug_enum(fields, "virtuality", debug::parse_virtuality) {
+                        Some(1) => sp_flags |= 1,
+                        Some(2) => sp_flags |= 2,
+                        _ => {}
                     }
                 }
                 DebugKind::Subprogram {
@@ -4588,6 +4660,8 @@ impl<'a> Parser<'a> {
         let mut sanitize_memtag = false;
         let mut sanitize_address_dyninit = false;
         let mut metadata = Vec::new();
+        let mut attr_group = None;
+        let mut inline_attrs: Vec<Attribute> = Vec::new();
         loop {
             if self.at_eol() || self.at_eof() {
                 break;
@@ -4606,8 +4680,12 @@ impl<'a> Parser<'a> {
                 continue;
             }
             match self.peek_kind().clone() {
-                TokenKind::Str(_) | TokenKind::AttrGroup(_) => {
-                    let _ = self.parse_attribute_token()?;
+                TokenKind::Str(_) => {
+                    inline_attrs.push(self.parse_attribute_token()?);
+                }
+                TokenKind::AttrGroup(value) => {
+                    attr_group = Some(value);
+                    self.advance();
                 }
                 TokenKind::Ident(key) => match &*key {
                     "align" => {
@@ -4742,6 +4820,7 @@ impl<'a> Parser<'a> {
             sanitize_memtag,
             sanitize_address_dyninit,
             comdat,
+            attr_group,
             metadata: (!metadata.is_empty()).then(|| Box::new(metadata)),
         };
         if let Some(id) = self.module.global_named(symbol)
@@ -4752,6 +4831,10 @@ impl<'a> Parser<'a> {
         let id = self.module.define_global_or_insert(global);
         if unnamed {
             self.module.mark_unnamed_global(id);
+        }
+        if !inline_attrs.is_empty() {
+            self.pending_global_attr_groups
+                .push((id, attr_group, inline_attrs));
         }
         Ok(())
     }
@@ -6256,6 +6339,9 @@ impl<'a> Parser<'a> {
                     let value = self.parse_constant(value_ty)?;
                     self.expect_punct(')')?;
                     if self.is_zero_constant(value) {
+                        if matches!(self.module.types.get(elem_ty), Type::Pointer(_)) {
+                            return Ok(self.module.const_null(ty));
+                        }
                         return Ok(self.module.const_zero(ty));
                     }
                     if matches!(self.module.constant(value).kind, ConstKind::Poison) {
@@ -6418,6 +6504,15 @@ impl<'a> Parser<'a> {
                         return Err(self.error(format!("unsupported constant `{other}`")));
                     }
                 };
+                if matches!(kind, ConstKind::ZeroInitializer)
+                    && matches!(
+                        self.module.types.get(ty),
+                        Type::Vector { elem, .. }
+                            if matches!(self.module.types.get(*elem), Type::Pointer(_))
+                    )
+                {
+                    return Ok(self.module.const_null(ty));
+                }
                 Ok(self.module.add_constant(Constant::new(ty, kind)))
             }
             TokenKind::Punct('[') => {
@@ -6437,7 +6532,7 @@ impl<'a> Parser<'a> {
                     self.expect_punct(']')?;
                 }
                 Ok(if elems.is_empty() {
-                    self.module.const_undef(ty)
+                    self.module.const_poison(ty)
                 } else {
                     self.const_aggregate(ty, elems)
                 })
@@ -6994,6 +7089,21 @@ impl<'a> Parser<'a> {
     }
 
     fn const_aggregate(&mut self, ty: TypeId, elems: Vec<ConstId>) -> ConstId {
+        let vector_of_pointers = matches!(
+            self.module.types.get(ty),
+            Type::Vector { elem, .. } if matches!(self.module.types.get(*elem), Type::Pointer(_))
+        );
+        if vector_of_pointers
+            && !elems.is_empty()
+            && elems.iter().all(|elem| {
+                matches!(
+                    self.module.constant(*elem).kind,
+                    ConstKind::Null | ConstKind::ZeroInitializer
+                )
+            })
+        {
+            return self.module.const_null(ty);
+        }
         if !elems.is_empty() && elems.iter().all(|elem| self.is_zero_constant(*elem)) {
             self.module.const_zero(ty)
         } else {
@@ -8679,7 +8789,7 @@ impl<'a> Parser<'a> {
             Type::Function { ret, .. } => *ret,
             _ => ty,
         };
-        let callee = self.parse_callee(function, callee_addrspace)?;
+        let mut callee = self.parse_callee(function, callee_addrspace)?;
         self.queue_callee_addrspace(callee, callee_addrspace, self.peek().span)?;
         self.expect_punct('(')?;
         self.skip_eol();
@@ -8725,6 +8835,24 @@ impl<'a> Parser<'a> {
         }
         self.skip_eol();
         self.expect_punct(')')?;
+        if let OperandKind::Function(id) = callee.kind() {
+            let name = self.module.name(self.module.functions[id].name).to_string();
+            if matches!(
+                name.as_str(),
+                "llvm.umax" | "llvm.umin" | "llvm.smax" | "llvm.smin"
+            ) && let Some(arg) = args.first()
+                && let Some(suffix) =
+                    minmax_type_suffix(&self.module.types, self.module.types.get(arg.ty))
+            {
+                let mangled = self.module.intern(&format!("{name}.{suffix}"));
+                if self.module.function_named(mangled).is_none() {
+                    self.module.rename_function(id, mangled);
+                } else {
+                    let existing = self.module.function_named(mangled).unwrap();
+                    callee = Operand::function(self.module.functions[existing].ty, existing);
+                }
+            }
+        }
         self.parse_call_attrs(&mut attrs)?;
         let operand_bundles = self.parse_operand_bundles(function)?;
         let fn_ty = if matches!(self.module.types.get(ty), Type::Function { .. }) {
@@ -9509,10 +9637,16 @@ fn is_debug_intrinsic(module: &Module, kind: &InstKind) -> bool {
     let OperandKind::Function(id) = data.callee.kind() else {
         return false;
     };
-    module
-        .functions
-        .try_get(id)
-        .is_some_and(|function| module.name(function.name).starts_with("llvm.dbg."))
+    module.functions.try_get(id).is_some_and(|function| {
+        matches!(
+            module.name(function.name),
+            "llvm.dbg.addr"
+                | "llvm.dbg.assign"
+                | "llvm.dbg.declare"
+                | "llvm.dbg.label"
+                | "llvm.dbg.value"
+        )
+    })
 }
 
 fn mask_int(value: u128, bits: u32) -> u128 {
@@ -9593,6 +9727,7 @@ entry:
 @fp = global <4 x i32> splat (i32 poison)
 @fu = global <4 x i32> splat (i32 undef)
 @fn = global <4 x ptr> splat (ptr null)
+@fz = global <4 x ptr> zeroinitializer
 @fd = global <4 x double> splat (double 0.0)
 
 define <vscale x 4 x i32> @s0() {
@@ -9620,7 +9755,11 @@ define <vscale x 4 x i32> @sp() {
         assert!(text.contains("@fp = global <4 x i32> poison"), "{text}");
         assert!(text.contains("@fu = global <4 x i32> undef"), "{text}");
         assert!(
-            text.contains("@fn = global <4 x ptr> zeroinitializer"),
+            text.contains("@fn = global <4 x ptr> splat (ptr null)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("@fz = global <4 x ptr> splat (ptr null)"),
             "{text}"
         );
         assert!(
@@ -10728,5 +10867,49 @@ entry:
         .expect("parse with release callback");
         assert!(calls > 0);
         assert_eq!(module.functions.len(), 1);
+    }
+
+    #[test]
+    fn global_attributes_form_first_use_groups() {
+        let source = r#"
+@g1 = global i32 7 "key" = "value" "key2" = "value2"
+@g2 = global i32 2, align 4 "key3" = "value3"
+@g3 = global i32 2 #0
+@g4 = global i32 2, align 4 "key5" = "value5" #0
+
+attributes #0 = { "string" = "value" nobuiltin norecurse }
+"#;
+        let module = parse_module(source).expect("parse global attributes");
+        let groups: Vec<Option<u32>> = module.globals.iter().map(|(_, g)| g.attr_group).collect();
+        assert_eq!(groups, [Some(1), Some(2), Some(0), Some(3)]);
+        let texts: Vec<&str> = groups
+            .iter()
+            .map(|group| module.attr_group_text(group.unwrap()).unwrap())
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                r#""key"="value" "key2"="value2""#,
+                r#""key3"="value3""#,
+                r#""string"="value" nobuiltin norecurse"#,
+                r#"nobuiltin norecurse "key5"="value5" "string"="value""#,
+            ]
+        );
+    }
+
+    #[test]
+    fn unsuffixed_minmax_intrinsics_are_mangled() {
+        let source = r#"
+define i16 @f(i8 %x, i8 %y) {
+entry:
+  %a = zext i8 %x to i16
+  %b = zext i8 %y to i16
+  %r = call i16 @llvm.umax(i16 %a, i16 %b)
+  ret i16 %r
+}
+"#;
+        let mut module = parse_module(source).expect("parse minmax intrinsic");
+        let name = module.intern("llvm.umax.i16");
+        assert!(module.function_named(name).is_some());
     }
 }

@@ -410,6 +410,7 @@ struct Writer<'a> {
     function_attr_lists: FastHashMap<FuncId, u32>,
     function_aligns: FastHashMap<FuncId, u64>,
     group_attr_lists: FastHashMap<u32, (u32, Option<u64>)>,
+    global_attr_lists: FastHashMap<GlobalId, u32>,
     call_attr_lists: FastHashMap<(FuncId, InstId), u32>,
     type_text_cache: std::cell::RefCell<FastHashMap<String, u32>>,
     encoded_attr_cache: std::cell::RefCell<FastHashMap<String, Vec<u64>>>,
@@ -693,6 +694,7 @@ impl<'a> Writer<'a> {
             function_attr_lists: FastHashMap::default(),
             function_aligns: FastHashMap::default(),
             group_attr_lists: FastHashMap::default(),
+            global_attr_lists: FastHashMap::default(),
             call_attr_lists: FastHashMap::default(),
             type_text_cache: std::cell::RefCell::new(FastHashMap::default()),
             encoded_attr_cache: std::cell::RefCell::new(FastHashMap::default()),
@@ -934,14 +936,21 @@ impl<'a> Writer<'a> {
                 name,
             } => {
                 if let Some(name) = name {
+                    // LLVM writes a numeric identified type as a named struct
+                    // with no name record; the reader assigns it a slot.
+                    let numeric = name.bytes().all(|byte| byte.is_ascii_digit());
                     if self.module.types.is_opaque(id) || !self.module.types.is_defined(id) {
-                        let name_operands: Vec<u64> = name.bytes().map(|b| b as u64).collect();
-                        self.stream.emit_record(TYPE_STRUCT_NAME, &name_operands);
+                        if !numeric {
+                            let name_operands: Vec<u64> = name.bytes().map(|b| b as u64).collect();
+                            self.stream.emit_record(TYPE_STRUCT_NAME, &name_operands);
+                        }
                         self.stream.emit_record(TYPE_OPAQUE, &[0]);
                         return Ok(());
                     }
-                    let name_operands: Vec<u64> = name.bytes().map(|b| b as u64).collect();
-                    self.stream.emit_record(TYPE_STRUCT_NAME, &name_operands);
+                    if !numeric {
+                        let name_operands: Vec<u64> = name.bytes().map(|b| b as u64).collect();
+                        self.stream.emit_record(TYPE_STRUCT_NAME, &name_operands);
+                    }
                     let mut operands = vec![*packed as u64];
                     for field in fields {
                         operands.push(self.type_index(*field)? as u64);
@@ -986,6 +995,10 @@ impl<'a> Writer<'a> {
         let list_hint = functions.len().min(262_144);
         self.paramattr_lists.reserve(list_hint);
         self.paramattr_list_ids.reserve(list_hint);
+        let globals: Vec<GlobalId> = self.module.globals.iter().map(|(id, _)| id).collect();
+        for global_id in globals {
+            self.write_attributes_for_global(global_id)?;
+        }
         for function_id in functions {
             if !self
                 .module
@@ -1172,6 +1185,22 @@ impl<'a> Writer<'a> {
         self.paramattr_list_ids.insert(Arc::clone(&list), id);
         self.paramattr_lists.push(list);
         id
+    }
+
+    fn write_attributes_for_global(&mut self, global_id: GlobalId) -> Result<()> {
+        let Some(group) = self.module.globals[global_id].attr_group else {
+            return Ok(());
+        };
+        let attrs = expand_function_attributes(self.module, &[Attribute(format!("#{group}"))])?;
+        if attrs.is_empty() {
+            return Ok(());
+        }
+        let mut entries = vec![(function_attr_index(), Arc::new(attrs))];
+        let list = self.add_attr_list(&mut entries);
+        if list != 0 {
+            self.global_attr_lists.insert(global_id, list);
+        }
+        Ok(())
     }
 
     fn write_attributes_for_function(
@@ -1367,7 +1396,7 @@ impl<'a> Writer<'a> {
                 externally_initialized as u64,
                 0,
                 self.comdat_bitcode_id(comdat),
-                0,
+                u64::from(self.global_attr_lists.get(&global_id).copied().unwrap_or(0)),
                 dso_local as u64,
                 partition_offset,
                 partition_len,

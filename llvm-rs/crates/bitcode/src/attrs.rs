@@ -1030,7 +1030,7 @@ const ENUM_ATTRIBUTES: &[(&str, u64)] = &[
     ("sanitize_type", 101),
     ("dead_on_return", 103),
     ("sanitize_alloc_token", 104),
-    ("no_create_undef_or_poison", 105),
+    ("nocreateundeforpoison", 105),
     ("denormal_fpenv", 106),
     ("nooutline", 107),
     ("flatten", 108),

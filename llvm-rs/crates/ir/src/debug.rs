@@ -9,14 +9,14 @@
 use crate::module::MetadataId;
 
 /// A specialized debug metadata node.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct DebugNode {
     pub distinct: bool,
     pub kind: DebugKind,
 }
 
 /// The supported specialized debug metadata kinds.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum DebugKind {
     File {
         filename: Option<MetadataId>,
@@ -1043,6 +1043,7 @@ pub fn parse_tag(name: &str) -> Option<u64> {
         "DW_TAG_variable" => 0x34,
         "DW_TAG_formal_parameter" => 0x05,
         "DW_TAG_unspecified_parameters" => 0x18,
+        "DW_TAG_unspecified_type" => 0x3b,
         "DW_TAG_namespace" => 0x39,
         "DW_TAG_module" => 0x1e,
         "DW_TAG_imported_module" => 0x3a,
@@ -1131,6 +1132,7 @@ pub fn tag_name(value: u64) -> Option<&'static str> {
         0x34 => "DW_TAG_variable",
         0x05 => "DW_TAG_formal_parameter",
         0x18 => "DW_TAG_unspecified_parameters",
+        0x3b => "DW_TAG_unspecified_type",
         0x39 => "DW_TAG_namespace",
         0x1e => "DW_TAG_module",
         0x3a => "DW_TAG_imported_module",
@@ -1420,6 +1422,16 @@ pub fn attribute_encoding_name(value: u64) -> Option<&'static str> {
     })
 }
 
+/// Parses a `DW_VIRTUALITY_*` name.
+pub fn parse_virtuality(name: &str) -> Option<u64> {
+    Some(match name {
+        "DW_VIRTUALITY_none" => 0,
+        "DW_VIRTUALITY_virtual" => 1,
+        "DW_VIRTUALITY_pure_virtual" => 2,
+        _ => return None,
+    })
+}
+
 /// Parses a `DW_CC_*` name.
 pub fn parse_calling_convention(name: &str) -> Option<u64> {
     Some(match name {
@@ -1428,6 +1440,28 @@ pub fn parse_calling_convention(name: &str) -> Option<u64> {
         "DW_CC_nocall" => 0x03,
         "DW_CC_pass_by_reference" => 0x04,
         "DW_CC_pass_by_value" => 0x05,
+        "DW_CC_GNU_renesas_sh" => 0x40,
+        "DW_CC_GNU_borland_fastcall_i386" => 0x41,
+        "DW_CC_BORLAND_safecall" => 0xb0,
+        "DW_CC_BORLAND_stdcall" => 0xb1,
+        "DW_CC_BORLAND_pascal" => 0xb2,
+        "DW_CC_BORLAND_msfastcall" => 0xb3,
+        "DW_CC_BORLAND_msreturn" => 0xb4,
+        "DW_CC_BORLAND_thiscall" => 0xb5,
+        "DW_CC_BORLAND_fastcall" => 0xb6,
+        "DW_CC_LLVM_vectorcall" => 0xc0,
+        "DW_CC_LLVM_Win64" => 0xc1,
+        "DW_CC_LLVM_X86_64SysV" => 0xc2,
+        "DW_CC_LLVM_AAPCS" => 0xc3,
+        "DW_CC_LLVM_AAPCS_VFP" => 0xc4,
+        "DW_CC_LLVM_IntelOclBicc" => 0xc5,
+        "DW_CC_LLVM_SpirFunction" => 0xc6,
+        "DW_CC_LLVM_DeviceKernel" => 0xc7,
+        "DW_CC_LLVM_Swift" => 0xc8,
+        "DW_CC_LLVM_PreserveMost" => 0xc9,
+        "DW_CC_LLVM_PreserveAll" => 0xca,
+        "DW_CC_LLVM_X86RegCall" => 0xcb,
+        "DW_CC_LLVM_M68kRTD" => 0xcc,
         _ => return None,
     })
 }
@@ -1440,6 +1474,28 @@ pub fn calling_convention_name(value: u64) -> Option<&'static str> {
         0x03 => "DW_CC_nocall",
         0x04 => "DW_CC_pass_by_reference",
         0x05 => "DW_CC_pass_by_value",
+        0x40 => "DW_CC_GNU_renesas_sh",
+        0x41 => "DW_CC_GNU_borland_fastcall_i386",
+        0xb0 => "DW_CC_BORLAND_safecall",
+        0xb1 => "DW_CC_BORLAND_stdcall",
+        0xb2 => "DW_CC_BORLAND_pascal",
+        0xb3 => "DW_CC_BORLAND_msfastcall",
+        0xb4 => "DW_CC_BORLAND_msreturn",
+        0xb5 => "DW_CC_BORLAND_thiscall",
+        0xb6 => "DW_CC_BORLAND_fastcall",
+        0xc0 => "DW_CC_LLVM_vectorcall",
+        0xc1 => "DW_CC_LLVM_Win64",
+        0xc2 => "DW_CC_LLVM_X86_64SysV",
+        0xc3 => "DW_CC_LLVM_AAPCS",
+        0xc4 => "DW_CC_LLVM_AAPCS_VFP",
+        0xc5 => "DW_CC_LLVM_IntelOclBicc",
+        0xc6 => "DW_CC_LLVM_SpirFunction",
+        0xc7 => "DW_CC_LLVM_DeviceKernel",
+        0xc8 => "DW_CC_LLVM_Swift",
+        0xc9 => "DW_CC_LLVM_PreserveMost",
+        0xca => "DW_CC_LLVM_PreserveAll",
+        0xcb => "DW_CC_LLVM_X86RegCall",
+        0xcc => "DW_CC_LLVM_M68kRTD",
         _ => return None,
     })
 }
@@ -1488,6 +1544,7 @@ pub fn parse_name_table_kind(name: &str) -> Option<u64> {
         "Default" => 0,
         "GNU" => 1,
         "None" => 2,
+        "Apple" => 3,
         _ => return None,
     })
 }
@@ -1498,6 +1555,7 @@ pub fn name_table_kind_name(value: u64) -> Option<&'static str> {
         0 => "Default",
         1 => "GNU",
         2 => "None",
+        3 => "Apple",
         _ => return None,
     })
 }

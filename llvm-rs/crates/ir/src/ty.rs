@@ -370,6 +370,23 @@ impl TypeTable {
         matches!(self.types[id as usize], Type::Struct { name: Some(_), .. })
     }
 
+    /// Renames an identified struct, updating both lookup maps.
+    pub fn rename_named(&mut self, id: TypeId, name: &str) {
+        let Some(old) = self.name(id).map(Rc::from) else {
+            return;
+        };
+        if self.named.get(&old).copied() == Some(id) {
+            self.named.remove(&old);
+        }
+        self.map.remove(&TypeKey::Named(Rc::clone(&old)));
+        let new: Rc<str> = Rc::from(name);
+        if let Type::Struct { name: stored, .. } = &mut self.types[id as usize] {
+            *stored = Some(Rc::clone(&new));
+        }
+        self.map.insert(TypeKey::Named(Rc::clone(&new)), id);
+        self.named.insert(new, id);
+    }
+
     /// Returns the name of a named struct.
     pub fn name(&self, id: TypeId) -> Option<&str> {
         match &self.types[id as usize] {

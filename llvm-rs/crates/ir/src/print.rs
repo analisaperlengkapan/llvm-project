@@ -113,9 +113,21 @@ fn print_module_into(
     }
     if !module.module_asm.is_empty() {
         for text in &module.module_asm {
-            out.push_str("module asm ");
-            write_quoted_bytes(out, text.as_bytes());
-            out.push('\n');
+            out.push_str("module asm\n");
+            let mut rest = text.as_str();
+            loop {
+                let (front, next) = match rest.split_once('\n') {
+                    Some((front, next)) => (front, next),
+                    None => (rest, ""),
+                };
+                out.push_str("    ");
+                write_quoted_bytes(out, front.as_bytes());
+                out.push('\n');
+                if next.is_empty() {
+                    break;
+                }
+                rest = next;
+            }
         }
         out.push('\n');
     }
@@ -682,7 +694,7 @@ fn write_debug_node(
         } => {
             if *tag != 0x24 {
                 debug_field(out, &mut first, "tag");
-                write_u64(out, u64::from(*tag));
+                write_debug_enum(out, u64::from(*tag), debug::tag_name(u64::from(*tag)));
             }
             if name.is_some() {
                 debug_field(out, &mut first, "name");
@@ -1024,7 +1036,10 @@ fn write_debug_node(
             ..
         } => {
             debug_field(out, &mut first, "name");
-            write_debug_string(module, *name, ids, out);
+            match name {
+                Some(name) => write_debug_string(module, Some(*name), ids, out),
+                None => out.push_str("\"\""),
+            }
             debug_field(out, &mut first, "value");
             if *is_unsigned {
                 let _ = write!(out, "{value}");
@@ -1898,7 +1913,7 @@ fn inline_group_text(function: &Function) -> String {
         .join(" ")
 }
 
-fn ordered_named_types(module: &Module) -> Vec<TypeId> {
+pub(crate) fn ordered_named_types(module: &Module) -> Vec<TypeId> {
     let mut seen = FastHashSet::default();
     let mut ordered = Vec::with_capacity(module.named_types.len());
     for id in module
@@ -2287,6 +2302,10 @@ fn print_global(
         out.push_str(", align ");
         write_i128(out, i128::from(align));
     }
+    if let Some(group) = global.attr_group {
+        out.push_str(" #");
+        write_u64(out, u64::from(group));
+    }
     write_global_attachments(module, global, metadata_ids, out);
     out.push('\n');
 }
@@ -2671,9 +2690,6 @@ fn block_predecessors(function: &Function) -> Vec<Vec<BlockId>> {
             }
         }
     }
-    for list in &mut predecessors {
-        list.reverse();
-    }
     predecessors
 }
 
@@ -2761,7 +2777,7 @@ fn write_instruction(
                 out.push_str(", align ");
                 write_i128(out, i128::from(align.get()));
             }
-            if *addrspace != module.alloca_address_space() {
+            if *addrspace != 0 {
                 out.push_str(", addrspace(");
                 write_i128(out, i128::from(*addrspace));
                 out.push(')');
@@ -3610,11 +3626,15 @@ fn write_constant_cached(
             }
             write_float128(module, constant.ty, *bits, out)
         }
-        ConstKind::Null => out.push_str(if matches!(module.types.get(constant.ty), Type::Token) {
-            "none"
-        } else {
-            "null"
-        }),
+        ConstKind::Null => match module.types.get(constant.ty) {
+            Type::Token => out.push_str("none"),
+            Type::Vector { elem, .. } => {
+                out.push_str("splat (");
+                write_type(out, &module.types, *elem);
+                out.push_str(" null)");
+            }
+            _ => out.push_str("null"),
+        },
         ConstKind::Undef => out.push_str("undef"),
         ConstKind::Poison => out.push_str("poison"),
         ConstKind::ZeroInitializer => out.push_str("zeroinitializer"),
@@ -3687,10 +3707,7 @@ fn write_constant_cached(
                     .iter()
                     .all(|elem| module.constant(*elem).kind == *first_kind)
                 {
-                    if matches!(
-                        first_kind,
-                        ConstKind::Int(0) | ConstKind::Float(0) | ConstKind::Null
-                    ) {
+                    if matches!(first_kind, ConstKind::Int(0) | ConstKind::Float(0)) {
                         out.push_str("zeroinitializer");
                     } else {
                         out.push_str("splat (");
@@ -3902,10 +3919,12 @@ fn write_const_expr(
         }
         ConstExpr::Ptrauth { operands } => {
             out.push_str("ptrauth (");
-            let has_addr = operands.len() > 3 && !operand_is_null(module, operands[3]);
+            let has_deact = operands.len() > 4 && !operand_is_null(module, operands[4]);
+            let has_addr =
+                has_deact || (operands.len() > 3 && !operand_is_null(module, operands[3]));
             let has_disc =
                 operands.len() > 2 && (has_addr || !operand_is_zero(module, operands[2]));
-            let shown = 2 + usize::from(has_disc) + usize::from(has_addr);
+            let shown = 2 + usize::from(has_disc) + usize::from(has_addr) + usize::from(has_deact);
             for (index, operand) in operands.iter().take(shown).enumerate() {
                 if index > 0 {
                     out.push_str(", ");

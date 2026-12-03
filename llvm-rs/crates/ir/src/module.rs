@@ -60,6 +60,7 @@ pub struct Global {
     pub sanitize_memtag: bool,
     pub sanitize_address_dyninit: bool,
     pub comdat: Option<Symbol>,
+    pub attr_group: Option<u32>,
     pub metadata: Option<Box<Vec<MetadataAttachment>>>,
 }
 
@@ -785,6 +786,8 @@ impl Module {
         self.mark_self_referential_metadata_distinct(&canonical);
         self.uniquify_acyclic_metadata_nodes(&ids, &mut canonical);
         self.uniquify_generic_debug_metadata(&ids, &mut canonical);
+        self.uniquify_debug_metadata(&ids, &mut canonical);
+        self.uniquify_generic_debug_metadata(&ids, &mut canonical);
         if canonical.iter().all(|(id, target)| id == target) {
             return;
         }
@@ -926,6 +929,49 @@ impl Module {
                     changed = true;
                 } else {
                     seen.insert(key, id);
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    /// Merges duplicate non-distinct specialized debug nodes.
+    ///
+    /// LLVM uniquifies every non-distinct `MDNode`, including the specialized
+    /// subclasses. Children are resolved before comparing, and the loop runs to
+    /// a fixed point so a merge can expose two newly equal parents.
+    fn uniquify_debug_metadata(
+        &mut self,
+        ids: &[MetadataId],
+        canonical: &mut FastHashMap<MetadataId, MetadataId>,
+    ) {
+        loop {
+            let mut seen: FastHashMap<crate::debug::DebugKind, MetadataId> = FastHashMap::default();
+            let mut changed = false;
+            for &id in ids {
+                if resolved_metadata_id(canonical, id) != id {
+                    continue;
+                }
+                let Metadata::Debug(node) = self.metadata(id) else {
+                    continue;
+                };
+                if node.distinct {
+                    continue;
+                }
+                let mut node = node.clone();
+                node.remap_metadata_refs(|child| resolved_metadata_id(canonical, child));
+                let mut refs = Vec::new();
+                node.push_metadata_refs(&mut refs);
+                if refs.contains(&id) {
+                    continue;
+                }
+                if let Some(&existing) = seen.get(&node.kind) {
+                    canonical.insert(id, existing);
+                    changed = true;
+                } else {
+                    seen.insert(node.kind, id);
                 }
             }
             if !changed {
@@ -1727,6 +1773,112 @@ impl Module {
         true
     }
 
+    /// Returns the `"Debug Info Version"` module flag, if present.
+    pub fn debug_info_version(&self) -> Option<u128> {
+        for (name, roots) in &self.named_metadata {
+            if self.name(*name) != "llvm.module.flags" {
+                continue;
+            }
+            for root in roots {
+                let Metadata::Node { operands, .. } = self.metadata(*root) else {
+                    continue;
+                };
+                if operands.len() < 3 {
+                    continue;
+                }
+                let key = match operands[1] {
+                    MetadataOperand::Inline(key) | MetadataOperand::Node(key) => key,
+                    MetadataOperand::Null => continue,
+                };
+                let Metadata::String(key) = self.metadata(key) else {
+                    continue;
+                };
+                if key.as_ref() != b"Debug Info Version" {
+                    continue;
+                }
+                let value = match operands[2] {
+                    MetadataOperand::Inline(value) | MetadataOperand::Node(value) => value,
+                    MetadataOperand::Null => continue,
+                };
+                if let Metadata::Value { value, .. } = self.metadata(value)
+                    && let ConstKind::Int(bits) = self.constant(*value).kind
+                {
+                    return Some(bits);
+                }
+            }
+        }
+        None
+    }
+
+    /// Drops debug info when the module does not declare a valid version.
+    ///
+    /// LLVM warns and discards all debug info in this case. Keeping it would
+    /// emit bitcode that the C++ reader rejects.
+    pub fn drop_invalid_debug_info(&mut self) {
+        if self.debug_info_version().unwrap_or(0) != 0 {
+            return;
+        }
+        let debug_cu = self
+            .named_metadata
+            .iter()
+            .find(|(name, _)| self.name(*name) == "llvm.dbg.cu")
+            .map(|(name, _)| *name);
+        let Some(debug_cu) = debug_cu else {
+            return;
+        };
+        self.named_metadata.retain(|(name, _)| *name != debug_cu);
+        let keep = |attachment: &&MetadataAttachment| attachment.kind != "dbg";
+        for global in self.globals.values_mut() {
+            let attachments = global.metadata().iter().filter(keep).cloned().collect();
+            global.set_metadata(attachments);
+        }
+        for function in self.functions.values_mut() {
+            let attachments = function.metadata().iter().filter(keep).cloned().collect();
+            function.set_metadata(attachments);
+            for inst in function.insts.values_mut() {
+                let attachments = inst.metadata().iter().filter(keep).cloned().collect();
+                inst.set_metadata(attachments);
+            }
+        }
+    }
+
+    /// Assigns numeric slots to identified structs that arrived unnamed.
+    ///
+    /// Bitcode omits the name record for numeric types. LLVM numbers those
+    /// types by first use while printing, so match that order instead of the
+    /// type-table order.
+    pub fn assign_numeric_type_names(&mut self) {
+        let mut ordered = crate::print::ordered_named_types(self);
+        let mut next = 0usize;
+        let mut seen = FastHashSet::default();
+        for id in ordered.drain(..) {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(name) = self.types.name(id) else {
+                continue;
+            };
+            if !name.starts_with("__unnamed_type_") {
+                continue;
+            }
+            self.types.rename_named(id, &next.to_string());
+            next += 1;
+        }
+        for id in self.named_types.clone() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(name) = self.types.name(id) else {
+                continue;
+            };
+            if !name.starts_with("__unnamed_type_") {
+                continue;
+            }
+            self.types.rename_named(id, &next.to_string());
+            next += 1;
+        }
+    }
+
     /// Resolves a custom synchronization scope name.
     pub fn sync_scope_name(&self, index: u8) -> Option<&str> {
         self.sync_scopes
@@ -1839,6 +1991,7 @@ impl Module {
             sanitize_memtag: false,
             sanitize_address_dyninit: false,
             comdat: None,
+            attr_group: None,
             metadata: None,
         });
         self.global_names.insert(name, id);
@@ -1893,6 +2046,19 @@ impl Module {
     /// Looks up a function by name.
     pub fn function_named(&self, name: Symbol) -> Option<FuncId> {
         self.function_names.get(&name).copied()
+    }
+
+    /// Renames a function, keeping its identity and operand references.
+    pub fn rename_function(&mut self, id: FuncId, name: Symbol) {
+        let old = self.functions[id].name;
+        if old == name {
+            return;
+        }
+        if self.function_names.get(&old).copied() == Some(id) {
+            self.function_names.remove(&old);
+        }
+        self.functions[id].name = name;
+        self.function_names.entry(name).or_insert(id);
     }
 
     /// Returns the function with `name`, creating a placeholder when needed.
@@ -2702,6 +2868,7 @@ mod tests {
             sanitize_memtag: false,
             sanitize_address_dyninit: false,
             comdat: None,
+            attr_group: None,
             metadata: None,
         };
         let global_id = module.add_global(global);
@@ -2735,6 +2902,7 @@ mod tests {
             sanitize_memtag: false,
             sanitize_address_dyninit: false,
             comdat: None,
+            attr_group: None,
             metadata: None,
         };
         module.add_global(named);

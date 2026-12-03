@@ -149,6 +149,7 @@ const CST_CE_INSERTELT: u64 = 15;
 const CST_CE_SHUFFLEVEC: u64 = 16;
 const CST_CE_SHUFVEC_EX: u64 = 19;
 const CST_PTRAUTH: u64 = 33;
+const CST_PTRAUTH2: u64 = 34;
 const CST_CE_GEP_WITH_INRANGE: u64 = 31;
 const CST_CE_GEP: u64 = 32;
 const CST_POISON: u64 = 26;
@@ -314,6 +315,8 @@ pub fn read_bitcode_with_release(bytes: &[u8], mut release: impl FnMut(usize)) -
     reader.resolve_personalities()?;
     reader.resolve_globals()?;
     reader.resolve_block_addresses()?;
+    reader.module.drop_invalid_debug_info();
+    reader.module.assign_numeric_type_names();
     reader.module.assign_unnamed_slots();
     Ok(reader.module)
 }
@@ -536,6 +539,7 @@ impl Reader {
 
     fn read_types(&mut self, block: &Block) -> Result<()> {
         let mut pending_name: Option<String> = None;
+        let mut unnamed_struct = 0usize;
         for record in block.records() {
             match record.code {
                 1 => {}
@@ -576,9 +580,11 @@ impl Reader {
                     self.types.push(id);
                 }
                 TYPE_STRUCT_NAMED => {
-                    let name = pending_name
-                        .take()
-                        .unwrap_or_else(|| format!("__unnamed_type_{}", self.types.len()));
+                    let name = pending_name.take().unwrap_or_else(|| {
+                        let name = format!("__unnamed_type_{unnamed_struct}");
+                        unnamed_struct += 1;
+                        name
+                    });
                     let id = self.module.types.named(&name);
                     self.types.push(id);
                     let packed = record.operands.first().copied().unwrap_or(0) != 0;
@@ -746,6 +752,22 @@ impl Reader {
             record.operands.get(16).copied().unwrap_or(0),
             record.operands.get(17).copied().unwrap_or(0),
         )?;
+        let attr_id = record.operands.get(14).copied().unwrap_or(0);
+        let attr_group = if attr_id == 0 {
+            None
+        } else {
+            let attrs = self
+                .attribute_list(attr_id)?
+                .iter()
+                .find(|(index, _)| *index == u32::MAX)
+                .map(|(_, attrs)| Arc::clone(attrs))
+                .unwrap_or_default();
+            if attrs.is_empty() {
+                None
+            } else {
+                Some(self.attribute_group(&attrs)?)
+            }
+        };
         let sanitizer = record.operands.get(18).copied().unwrap_or(0);
         if sanitizer & !u64::from(GLOBAL_SANITIZE_ALL) != 0 {
             return Err(Error::bitcode(format!(
@@ -778,6 +800,7 @@ impl Reader {
             sanitize_memtag: sanitizer & 4 != 0,
             sanitize_address_dyninit: sanitizer & 8 != 0,
             comdat,
+            attr_group,
             metadata: None,
         });
         if unnamed {
@@ -864,6 +887,7 @@ impl Reader {
             sanitize_memtag: false,
             sanitize_address_dyninit: false,
             comdat: None,
+            attr_group: None,
             metadata: None,
         });
         if unnamed {
@@ -2522,6 +2546,7 @@ impl Reader {
                 | CST_CE_SHUFFLEVEC
                 | CST_CE_SHUFVEC_EX
                 | CST_PTRAUTH
+                | CST_PTRAUTH2
                 | CST_DSO_LOCAL_EQUIVALENT
                 | CST_NO_CFI_VALUE
                 | CST_CE_GEP_WITH_INRANGE
@@ -2605,6 +2630,11 @@ impl Reader {
             CST_NULL => match self.module.types.get(ty) {
                 Type::Int(_) | Type::Byte(_) => ConstKind::Int(0),
                 Type::Float(_) => ConstKind::Float(0),
+                Type::Vector { elem, .. }
+                    if matches!(self.module.types.get(*elem), Type::Pointer(_)) =>
+                {
+                    ConstKind::Null
+                }
                 Type::Array { .. }
                 | Type::Struct { .. }
                 | Type::Vector { .. }
@@ -2700,7 +2730,16 @@ impl Reader {
                 ConstKind::Int(value)
             }
             CST_FLOAT => {
-                let kind = match self.module.types.get(ty) {
+                let scalar_ty = match self.module.types.get(ty) {
+                    Type::Float(_) => ty,
+                    Type::Vector { elem, .. }
+                        if matches!(self.module.types.get(*elem), Type::Float(_)) =>
+                    {
+                        *elem
+                    }
+                    _ => return Err(Error::bitcode("float constant without a float type")),
+                };
+                let kind = match self.module.types.get(scalar_ty) {
                     Type::Float(kind) => *kind,
                     _ => return Err(Error::bitcode("float constant without a float type")),
                 };
@@ -2863,7 +2902,7 @@ impl Reader {
                     mask: Operand::constant(self.module.constant(mask).ty, mask),
                 })
             }
-            CST_PTRAUTH => {
+            CST_PTRAUTH | CST_PTRAUTH2 => {
                 let mut operands = Vec::new();
                 for operand in &record.operands {
                     let id = self.resolve_const_in(*operand as u32, locals, local_base)?;
