@@ -65,7 +65,8 @@ The M1 spike is implemented and differential-tested against LLVM 23.1.8.
   `call`, `phi`, vector `select`, `shufflevector` including scalable operands
   and masks, `splat` constants with C++ canonicalization, LLVM 23 `bN` byte
   types with nonzero-width validation, atomic byte and byte-vector loads and
-  stores, `icmp samesign`, `atomicrmw elementwise`, `captures` and
+  stores with power-of-two access sizes, `icmp samesign`, `atomicrmw
+  elementwise`, `captures` and
   `denormal_fpenv` attributes, C-style comments, signed hexadecimal
   floating-point literals, `freeze`, `fence` with
   system and single-thread sync scopes, atomic `load`/`store` with orderings

@@ -9311,6 +9311,39 @@ entry:
     }
 
     #[test]
+    fn atomic_byte_access_widths_match_llvm() {
+        let valid = r#"
+define <2 x b4> @load_v2b4(ptr %p) {
+entry:
+  %v = load atomic <2 x b4>, ptr %p monotonic, align 1
+  ret <2 x b4> %v
+}
+"#;
+        verify_module(&parse_module(valid).expect("parse 8-bit byte vector"))
+            .expect("8-bit atomic");
+
+        for source in [
+            r#"
+define void @store_b24(ptr %p, b24 %v) {
+entry:
+  store atomic b24 %v, ptr %p monotonic, align 4
+  ret void
+}
+"#,
+            r#"
+define <3 x b8> @load_v3b8(ptr %p) {
+entry:
+  %v = load atomic <3 x b8>, ptr %p monotonic, align 4
+  ret <3 x b8> %v
+}
+"#,
+        ] {
+            let module = parse_module(source).expect("parse non-power-of-two atomic");
+            verify_module(&module).expect_err("non-power-of-two atomic must fail");
+        }
+    }
+
+    #[test]
     fn short_local_keys_mix_suffix_bits() {
         let mut buckets = std::collections::HashSet::new();
         for index in 1..=1000 {

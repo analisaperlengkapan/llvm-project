@@ -935,9 +935,9 @@ fn verify_instruction(
                 if !ordering.is_load_valid() {
                     errors.push(Error::verify("invalid atomic load ordering"));
                 }
-                if !atomic_memory_type_ok(module, *ty) {
+                if !atomic_memory_type_ok(module, *ty) || !atomic_operand_size_ok(module, *ty) {
                     errors.push(Error::verify(
-                        "atomic load operand must have integer, pointer, floating point, or vector type",
+                        "atomic load operand must have a power-of-two size and integer, pointer, floating point, or vector type",
                     ));
                 }
             }
@@ -958,9 +958,11 @@ fn verify_instruction(
                 if !ordering.is_store_valid() {
                     errors.push(Error::verify("invalid atomic store ordering"));
                 }
-                if !atomic_memory_type_ok(module, value.ty) {
+                if !atomic_memory_type_ok(module, value.ty)
+                    || !atomic_operand_size_ok(module, value.ty)
+                {
                     errors.push(Error::verify(
-                        "atomic store operand must have integer, pointer, floating point, or vector type",
+                        "atomic store operand must have a power-of-two size and integer, pointer, floating point, or vector type",
                     ));
                 }
             }
