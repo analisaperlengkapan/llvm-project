@@ -5256,3 +5256,32 @@ first:
     assert!(printed.contains("; preds = %preexit, %first"), "{printed}");
     assert!(printed.contains("; preds = %0, %first"), "{printed}");
 }
+
+#[test]
+fn implicit_declarations_follow_sorted_request_order() {
+    let source = r#"
+define i32 @test(i8 %x, i8 %y) {
+  %cmp = icmp sgt i8 %x, -1
+  call void @llvm.assume(i1 %cmp)
+  %max1 = call i8 @llvm.umax(i8 %x, i8 %y)
+  %x.ext = zext i8 %x to i16
+  %y.ext = zext i8 %y to i16
+  %max2 = call i16 @llvm.umax(i16 %x.ext, i16 %y.ext)
+  %x.ext2 = zext i8 %x to i32
+  %y.ext2 = zext i8 %y to i32
+  %max3 = call i32 @llvm.umax.i32(i32 %x.ext2, i32 %y.ext2)
+  ret i32 %max3
+}
+"#;
+    let printed = print_module(&parse_module(source).expect("parse implicit declarations"));
+    let position = |needle: &str| {
+        printed
+            .find(needle)
+            .unwrap_or_else(|| panic!("missing {needle} in\n{printed}"))
+    };
+    let assume = position("declare void @llvm.assume");
+    let i16 = position("declare i16 @llvm.umax.i16");
+    let i8 = position("declare i8 @llvm.umax.i8");
+    let i32 = position("declare i32 @llvm.umax.i32");
+    assert!(assume < i16 && i16 < i8 && i8 < i32, "{printed}");
+}

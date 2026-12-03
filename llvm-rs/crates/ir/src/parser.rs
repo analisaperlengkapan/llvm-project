@@ -128,15 +128,31 @@ pub fn parse_module_with_release<'a>(
     upgrade_intrinsic_declarations(&mut parser.module);
     remangle_intrinsic_declarations(&mut parser.module);
     upgrade_intrinsic_declarations(&mut parser.module);
-    let implicit_minmax = std::mem::take(&mut parser.implicit_minmax);
-    if !implicit_minmax.is_empty() {
+    let implicit_functions = std::mem::take(&mut parser.implicit_functions);
+    if !implicit_functions.is_empty() {
         parser.module.assign_missing_function_order();
-    }
-    for i in 0..implicit_minmax.len() / 2 {
-        parser.module.swap_function_order(
-            implicit_minmax[i],
-            implicit_minmax[implicit_minmax.len() - 1 - i],
-        );
+        let mut groups: FastHashMap<Symbol, Vec<FuncId>> = FastHashMap::default();
+        for (id, requested) in implicit_functions {
+            let function = &parser.module.functions[id];
+            let name = parser.module.name(function.name);
+            if !parser.module.types.is_valid(function.ty)
+                || !(function.is_placeholder || function.is_declaration)
+                || name.starts_with("llvm.ctlz.")
+                || name.starts_with("llvm.cttz.")
+            {
+                continue;
+            }
+            groups.entry(requested).or_default().push(id);
+        }
+        let mut requested: Vec<Symbol> = groups.keys().copied().collect();
+        requested.sort_by(|a, b| parser.module.name(*a).cmp(parser.module.name(*b)));
+        for symbol in requested {
+            let mut ids = groups.remove(&symbol).expect("group exists");
+            ids.sort_by_key(|id| id.index());
+            for id in ids.into_iter().rev() {
+                parser.module.move_function_to_end(id);
+            }
+        }
     }
     Ok(parser.module)
 }
@@ -2967,7 +2983,7 @@ struct Parser<'a> {
     pending_block_addresses: Vec<(ConstId, FuncId, Symbol)>,
     pending_deref_expressions: Vec<(MetadataId, MetadataId)>,
     implicit_intrinsics: FastHashMap<Symbol, Span>,
-    implicit_minmax: Vec<FuncId>,
+    implicit_functions: FastHashMap<FuncId, Symbol>,
     release: Option<Box<dyn FnMut(usize) + 'a>>,
     // Once an operand names a local before its definition, definitions must
     // reuse the placeholder; before that they can skip the name lookup.
@@ -3021,7 +3037,7 @@ impl<'a> Parser<'a> {
             pending_block_addresses: Vec::new(),
             pending_deref_expressions: Vec::new(),
             implicit_intrinsics: FastHashMap::default(),
-            implicit_minmax: Vec::new(),
+            implicit_functions: FastHashMap::default(),
             release: None,
             saw_forward_local: false,
             saw_nonzero_addrspace: false,
@@ -5653,6 +5669,7 @@ impl<'a> Parser<'a> {
             }
         }
         let function_id = self.module.reserve_function(symbol);
+        self.implicit_functions.remove(&function_id);
         if !self.module.functions[function_id].is_placeholder {
             return Err(self.error(format!("invalid redefinition of function '{name}'")));
         }
@@ -8067,6 +8084,7 @@ impl<'a> Parser<'a> {
                     Ok(Operand::function(INVALID_TYPE, id))
                 } else {
                     let id = self.module.function_or_insert(symbol);
+                    self.implicit_functions.insert(id, symbol);
                     let name = self.module.name(symbol);
                     if name.starts_with("llvm.") && !crate::intrinsics::is_known_intrinsic(name) {
                         self.implicit_intrinsics.entry(symbol).or_insert(span);
@@ -8132,6 +8150,7 @@ impl<'a> Parser<'a> {
             Ok((ty, operand))
         } else {
             let id = self.module.function_or_insert(symbol);
+            self.implicit_functions.insert(id, symbol);
             let addrspace = expected_addrspace.unwrap_or_else(|| self.program_address_space());
             let ty = self.module.types.pointer_in(addrspace);
             let operand = Operand::function(ty, id);
@@ -9463,7 +9482,6 @@ impl<'a> Parser<'a> {
                 let mangled = self.module.intern(&format!("{name}.{suffix}"));
                 if self.module.function_named(mangled).is_none() {
                     self.module.rename_function(id, mangled);
-                    self.implicit_minmax.push(id);
                 } else {
                     let existing = self.module.function_named(mangled).unwrap();
                     callee = Operand::function(self.module.functions[existing].ty, existing);
