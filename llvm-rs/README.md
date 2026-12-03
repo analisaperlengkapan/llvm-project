@@ -1486,9 +1486,9 @@ per-record copy and keeps the plan code working on slices.
 
 Against the pre-change build: bitcode-write -8.8%, assemble -4.0%.
 
-Cumulative against `2b6810b`: parse-only -15.2%, print-only -18.6%, assemble
--13.6%, bitcode-write -7.2%, bitcode-read -10.1%, disassemble -12.8%, verify
--14.3%. Lex-only is flat. On the long-name corpus, bitcode-read -10.2% and
+Cumulative against `2b6810b`: parse-only -16.0%, print-only -19.0%, assemble
+-14.5%, bitcode-write -8.7%, bitcode-read -9.9%, disassemble -12.5%, verify
+-14.8%. Lex-only is flat. On the long-name corpus, bitcode-read -10.2% and
 disassemble -12.5%.
 
 ### Differential oracle
@@ -1508,3 +1508,11 @@ LLVM_BIN=/usr/lib/llvm-23/bin tests/differential.sh
 ```
 
 The last run against LLVM 23.1.8 reported `PASS=137 FAIL=0 SKIP=0`.
+
+`tests/bench.py` runs the same 1000-function mixed corpus through both tool
+chains. Process-level medians include C++ startup:
+
+| Tool | C++ LLVM 23 | Rust | Speedup | C++ RSS | Rust RSS |
+|---|---:|---:|---:|---:|---:|
+| `llvm-as` | 77.8 ms | 21.2 ms | 3.67x | 64.3 MiB | 16.3 MiB |
+| `llvm-dis` | 54.8 ms | 15.3 ms | 3.58x | 61.1 MiB | 16.3 MiB |
