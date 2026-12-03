@@ -1519,9 +1519,25 @@ fn write_debug_node(
             write_u64(out, u64::from(*discriminator));
         }
         DebugKind::Expression { elements } => {
-            for element in elements {
+            let mut index = 0;
+            while index < elements.len() {
+                let op = elements[index];
                 debug_value_sep(out, &mut first);
-                write_debug_enum(out, *element, debug::expression_op_name(*element));
+                write_debug_enum(out, op, debug::expression_op_name(op));
+                index += 1;
+                let operands = debug::expression_op_size(op).saturating_sub(1);
+                for operand_index in 0..operands {
+                    let Some(value) = elements.get(index) else {
+                        break;
+                    };
+                    debug_value_sep(out, &mut first);
+                    if op == 0x1001 && operand_index == 1 {
+                        write_debug_enum(out, *value, debug::attribute_encoding_name(*value));
+                    } else {
+                        write_u64(out, *value);
+                    }
+                    index += 1;
+                }
             }
         }
         DebugKind::ArgList { values } => {
@@ -1564,6 +1580,130 @@ fn write_debug_node(
             if let Some(index) = coro_suspend_idx {
                 debug_field(out, &mut first, "coroSuspendIdx");
                 write_u64(out, u64::from(*index));
+            }
+        }
+        DebugKind::CommonBlock {
+            scope,
+            declaration,
+            name,
+            file,
+            line,
+        } => {
+            debug_field(out, &mut first, "scope");
+            write_debug_ref(module, *scope, ids, out);
+            debug_field(out, &mut first, "declaration");
+            write_debug_ref(module, *declaration, ids, out);
+            debug_field(out, &mut first, "name");
+            write_debug_string(module, *name, ids, out);
+            debug_field(out, &mut first, "file");
+            write_debug_ref(module, *file, ids, out);
+            if *line != 0 {
+                debug_field(out, &mut first, "line");
+                write_u64(out, u64::from(*line));
+            }
+        }
+        DebugKind::Module {
+            file,
+            scope,
+            name,
+            config_macros,
+            include_path,
+            apinotes,
+            line,
+            is_decl,
+        } => {
+            if scope.is_some() {
+                debug_field(out, &mut first, "scope");
+                write_debug_ref(module, *scope, ids, out);
+            }
+            if name.is_some() {
+                debug_field(out, &mut first, "name");
+                write_debug_string(module, *name, ids, out);
+            }
+            if config_macros.is_some() {
+                debug_field(out, &mut first, "configMacros");
+                write_debug_string(module, *config_macros, ids, out);
+            }
+            if include_path.is_some() {
+                debug_field(out, &mut first, "includePath");
+                write_debug_string(module, *include_path, ids, out);
+            }
+            if apinotes.is_some() {
+                debug_field(out, &mut first, "apinotes");
+                write_debug_string(module, *apinotes, ids, out);
+            }
+            if file.is_some() {
+                debug_field(out, &mut first, "file");
+                write_debug_ref(module, *file, ids, out);
+            }
+            if *line != 0 {
+                debug_field(out, &mut first, "line");
+                write_u64(out, u64::from(*line));
+            }
+            if *is_decl {
+                debug_field(out, &mut first, "isDecl");
+                out.push_str("true");
+            }
+        }
+        DebugKind::ObjCProperty {
+            name,
+            file,
+            line,
+            setter,
+            getter,
+            attributes,
+            ty,
+        } => {
+            if name.is_some() {
+                debug_field(out, &mut first, "name");
+                write_debug_string(module, *name, ids, out);
+            }
+            if file.is_some() {
+                debug_field(out, &mut first, "file");
+                write_debug_ref(module, *file, ids, out);
+            }
+            if *line != 0 {
+                debug_field(out, &mut first, "line");
+                write_u64(out, u64::from(*line));
+            }
+            if setter.is_some() {
+                debug_field(out, &mut first, "setter");
+                write_debug_string(module, *setter, ids, out);
+            }
+            if getter.is_some() {
+                debug_field(out, &mut first, "getter");
+                write_debug_string(module, *getter, ids, out);
+            }
+            if *attributes != 0 {
+                debug_field(out, &mut first, "attributes");
+                write_u64(out, u64::from(*attributes));
+            }
+            if ty.is_some() {
+                debug_field(out, &mut first, "type");
+                write_debug_ref(module, *ty, ids, out);
+            }
+        }
+        DebugKind::Generic {
+            tag,
+            header,
+            operands,
+        } => {
+            debug_field(out, &mut first, "tag");
+            write_debug_enum(out, u64::from(*tag), debug::tag_name(u64::from(*tag)));
+            if header.is_some() {
+                debug_field(out, &mut first, "header");
+                write_debug_string(module, *header, ids, out);
+            }
+            if !operands.is_empty() {
+                debug_field(out, &mut first, "operands");
+                out.push('{');
+                for (index, operand) in operands.iter().enumerate() {
+                    if index != 0 {
+                        out.push_str(", ");
+                    }
+                    write_debug_ref(module, Some(*operand), ids, out);
+                }
+                out.push('}');
             }
         }
         DebugKind::AssignId => {}

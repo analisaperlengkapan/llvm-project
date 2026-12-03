@@ -41,9 +41,12 @@ const METADATA_NAME: u32 = 4;
 const METADATA_DISTINCT_NODE: u32 = 5;
 const METADATA_LOCATION: u32 = 7;
 const METADATA_NAMED_NODE: u32 = 10;
+const METADATA_GENERIC_DEBUG: u32 = 12;
 const METADATA_SUBRANGE: u32 = 13;
 const METADATA_DERIVED_TYPE: u32 = 17;
+const METADATA_OBJC_PROPERTY: u32 = 30;
 const METADATA_NAMESPACE: u32 = 24;
+const METADATA_MODULE: u32 = 32;
 const METADATA_TEMPLATE_TYPE: u32 = 25;
 const METADATA_TEMPLATE_VALUE: u32 = 26;
 const METADATA_MACRO: u32 = 33;
@@ -64,6 +67,7 @@ const METADATA_LOCAL_VAR: u32 = 28;
 const METADATA_EXPRESSION: u32 = 29;
 const METADATA_ARG_LIST: u32 = 46;
 const METADATA_LABEL: u32 = 40;
+const METADATA_COMMON_BLOCK: u32 = 44;
 const METADATA_ASSIGN_ID: u32 = 47;
 const METADATA_ATTACHMENT: u32 = 11;
 const METADATA_KIND: u32 = 6;
@@ -2205,6 +2209,75 @@ impl<'a> Writer<'a> {
                 record.push(u64::from(*column));
                 record.push(coro_suspend_idx.map_or(u64::MAX, u64::from));
                 self.stream.emit_record(METADATA_LABEL, &record);
+            }
+            DebugKind::CommonBlock {
+                scope,
+                declaration,
+                name,
+                file,
+                line,
+            } => {
+                record.push(u64::from(node.distinct));
+                record.push(self.debug_opt_id(*scope)?);
+                record.push(self.debug_opt_id(*declaration)?);
+                record.push(self.debug_opt_id(*name)?);
+                record.push(self.debug_opt_id(*file)?);
+                record.push(u64::from(*line));
+                self.stream.emit_record(METADATA_COMMON_BLOCK, &record);
+            }
+            DebugKind::Module {
+                file,
+                scope,
+                name,
+                config_macros,
+                include_path,
+                apinotes,
+                line,
+                is_decl,
+            } => {
+                record.push(u64::from(node.distinct));
+                record.push(self.debug_opt_id(*file)?);
+                record.push(self.debug_opt_id(*scope)?);
+                record.push(self.debug_opt_id(*name)?);
+                record.push(self.debug_opt_id(*config_macros)?);
+                record.push(self.debug_opt_id(*include_path)?);
+                record.push(self.debug_opt_id(*apinotes)?);
+                record.push(u64::from(*line));
+                record.push(u64::from(*is_decl));
+                self.stream.emit_record(METADATA_MODULE, &record);
+            }
+            DebugKind::ObjCProperty {
+                name,
+                file,
+                line,
+                setter,
+                getter,
+                attributes,
+                ty,
+            } => {
+                record.push(u64::from(node.distinct));
+                record.push(self.debug_opt_id(*name)?);
+                record.push(self.debug_opt_id(*file)?);
+                record.push(u64::from(*line));
+                record.push(self.debug_opt_id(*setter)?);
+                record.push(self.debug_opt_id(*getter)?);
+                record.push(u64::from(*attributes));
+                record.push(self.debug_opt_id(*ty)?);
+                self.stream.emit_record(METADATA_OBJC_PROPERTY, &record);
+            }
+            DebugKind::Generic {
+                tag,
+                header,
+                operands,
+            } => {
+                record.push(u64::from(node.distinct));
+                record.push(u64::from(*tag));
+                record.push(0);
+                record.push(self.debug_opt_id(*header)?);
+                for operand in operands {
+                    record.push(self.debug_opt_id(Some(*operand))?);
+                }
+                self.stream.emit_record(METADATA_GENERIC_DEBUG, &record);
             }
             DebugKind::AssignId => {
                 record.push(u64::from(node.distinct));

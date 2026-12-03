@@ -2694,3 +2694,22 @@ fn wide_decimal_and_composite_debug_fields_survive_bitcode() {
     verify_module(&read).expect("verify wide decimal and debug fields");
     assert_eq!(before, print_module(&read));
 }
+
+#[test]
+fn common_block_module_objc_and_generic_debug_nodes_survive_bitcode() {
+    let source = r#"
+!named = !{!0, !1, !2, !3, !4, !5}
+!0 = !DIFile(filename: "a.c", directory: "/tmp")
+!1 = !DICommonBlock(scope: null, declaration: null, name: "a", file: !0, line: 4)
+!2 = !DIModule(scope: null, name: "M", configMacros: "-DNDEBUG", includePath: "/inc", apinotes: "/m.apinotes", file: !0, line: 1, isDecl: true)
+!3 = !DIObjCProperty(name: "p", file: !0, line: 7, setter: "setP", getter: "getP", attributes: 7, type: null)
+!4 = !GenericDINode(tag: DW_TAG_entry_point, header: "h", operands: {!0})
+!5 = !DIExpression(DW_OP_LLVM_convert, 16, DW_ATE_unsigned, DW_OP_LLVM_convert, 32, DW_ATE_signed)
+"#;
+    let mut module = parse_module(source).expect("parse new debug nodes");
+    let before = print_module(&module);
+    let bytes = write_bitcode(&mut module).expect("write new debug nodes");
+    let read = read_bitcode(&bytes).expect("read new debug nodes");
+    verify_module(&read).expect("verify new debug nodes");
+    assert_eq!(before, print_module(&read));
+}

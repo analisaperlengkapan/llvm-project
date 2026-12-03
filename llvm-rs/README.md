@@ -691,7 +691,8 @@ and 52.6 MiB versus 16.3 MiB peak RSS (3.2x lower).
 
 `DISubrange`, `DIEnumerator`, `DIDerivedType`, `DIGlobalVariable`,
 `DIGlobalVariableExpression`, `DINamespace`, `DIImportedEntity`, `DIMacro`,
-`DIMacroFile`, `DITemplateTypeParameter`, and `DITemplateValueParameter` have
+`DIMacroFile`, `DITemplateTypeParameter`, `DITemplateValueParameter`,
+`DICommonBlock`, `DIModule`, `DIObjCProperty`, and `GenericDINode` have
 dedicated C++/Rust differential corpora under `tests/corpus/`. Each corpus
 round-trips through text and bitcode, and the C++ tools read the Rust bitcode
 and the Rust tools read the C++ bitcode with equivalent output.

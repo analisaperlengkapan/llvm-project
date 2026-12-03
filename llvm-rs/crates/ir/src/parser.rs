@@ -2154,6 +2154,7 @@ enum DebugFieldValue {
     Signed(i64),
     WideSigned(i128),
     Names(Vec<DebugName>),
+    MetaList(Vec<MetadataId>),
 }
 
 enum DebugName {
@@ -2241,24 +2242,13 @@ fn parse_checksum_kind(name: &str) -> Option<u64> {
     })
 }
 
-fn expression_op_size(op: u64) -> usize {
-    if (0x70..=0x8f).contains(&op) {
-        return 2;
-    }
-    match op {
-        0x1001 | 0x1000 | 0x1006 | 0x1007 | 0x92 => 3,
-        0x10 | 0x11 | 0x55 | 0x23 | 0x1002 | 0x1003 | 0x1005 | 0x90 => 2,
-        _ => 1,
-    }
-}
-
 fn append_deref_expression(elements: &mut Vec<u64>) {
     let mut result = Vec::with_capacity(elements.len() + 1);
     let mut inserted = false;
     let mut index = 0;
     while index < elements.len() {
         let op = elements[index];
-        let size = expression_op_size(op).min(elements.len() - index);
+        let size = debug::expression_op_size(op).min(elements.len() - index);
         if !inserted && (op == 0x9f || op == 0x1000) {
             result.push(0x06);
             inserted = true;
@@ -2770,23 +2760,41 @@ impl<'a> Parser<'a> {
             return Ok(nodes);
         }
         loop {
-            let token = self.take();
-            let TokenKind::Meta(name) = token.kind else {
-                return Err(Error::parse_at(
-                    "named metadata entries must be metadata nodes",
-                    token.span,
-                ));
-            };
-            if !token.numeric {
-                return Err(Error::parse_at(
-                    "named metadata entries must be metadata nodes",
-                    token.span,
-                ));
+            if self.at_debug_tag() {
+                let token = self.take();
+                let TokenKind::Meta(name) = token.kind else {
+                    unreachable!("debug tag token changed");
+                };
+                let (node, _) = self.parse_debug_node(&name, false)?;
+                let id = self.module.add_metadata(node);
+                self.mark_metadata_resolved(id);
+                nodes.push(id);
+            } else if self.at_punct('!') {
+                let (node, resolved) = self.parse_metadata_node_with_resolution(false)?;
+                let id = self.module.add_metadata(node);
+                if resolved {
+                    self.mark_metadata_resolved(id);
+                }
+                nodes.push(id);
+            } else {
+                let token = self.take();
+                let TokenKind::Meta(name) = token.kind else {
+                    return Err(Error::parse_at(
+                        "named metadata entries must be metadata nodes",
+                        token.span,
+                    ));
+                };
+                if !token.numeric {
+                    return Err(Error::parse_at(
+                        "named metadata entries must be metadata nodes",
+                        token.span,
+                    ));
+                }
+                let number = name
+                    .parse::<u32>()
+                    .map_err(|_| Error::parse_at("invalid metadata number", token.span))?;
+                nodes.push(self.metadata_ref(number)?);
             }
-            let number = name
-                .parse::<u32>()
-                .map_err(|_| Error::parse_at("invalid metadata number", token.span))?;
-            nodes.push(self.metadata_ref(number)?);
             self.skip_eol();
             if self.eat_metadata_comma() {
                 self.skip_eol();
@@ -2853,6 +2861,29 @@ impl<'a> Parser<'a> {
                     DebugFieldValue::Meta(id)
                 }
             });
+        }
+        if self.eat_punct('{') {
+            let mut values = Vec::new();
+            self.skip_eol();
+            if !self.at_punct('}') {
+                loop {
+                    let operand = self.parse_metadata_operand(None)?;
+                    values.push(match operand {
+                        MetadataOperand::Null => {
+                            return Err(self.error("metadata list cannot contain null"));
+                        }
+                        MetadataOperand::Inline(id) | MetadataOperand::Node(id) => id,
+                    });
+                    self.skip_eol();
+                    if self.eat_metadata_comma() {
+                        self.skip_eol();
+                        continue;
+                    }
+                    break;
+                }
+            }
+            self.expect_punct('}')?;
+            return Ok(DebugFieldValue::MetaList(values));
         }
         if let TokenKind::Str(bytes) = self.peek_kind() {
             let bytes = bytes.clone().into_owned();
@@ -3319,6 +3350,37 @@ impl<'a> Parser<'a> {
                     coro_suspend_idx,
                 }
             }
+            "DICommonBlock" => DebugKind::CommonBlock {
+                scope: self.debug_meta(fields, "scope"),
+                declaration: self.debug_meta(fields, "declaration"),
+                name: self.debug_string(fields, "name"),
+                file: self.debug_meta(fields, "file"),
+                line: debug_int(fields, "line").unwrap_or(0) as u32,
+            },
+            "DIModule" => DebugKind::Module {
+                file: self.debug_meta(fields, "file"),
+                scope: self.debug_meta(fields, "scope"),
+                name: self.debug_string(fields, "name"),
+                config_macros: self.debug_nonempty_string(fields, "configMacros"),
+                include_path: self.debug_nonempty_string(fields, "includePath"),
+                apinotes: self.debug_nonempty_string(fields, "apinotes"),
+                line: debug_int(fields, "line").unwrap_or(0) as u32,
+                is_decl: debug_bool(fields, "isDecl").unwrap_or(false),
+            },
+            "DIObjCProperty" => DebugKind::ObjCProperty {
+                name: self.debug_nonempty_string(fields, "name"),
+                file: self.debug_meta(fields, "file"),
+                line: debug_int(fields, "line").unwrap_or(0) as u32,
+                setter: self.debug_nonempty_string(fields, "setter"),
+                getter: self.debug_nonempty_string(fields, "getter"),
+                attributes: debug_int(fields, "attributes").unwrap_or(0) as u32,
+                ty: self.debug_meta(fields, "type"),
+            },
+            "GenericDINode" => DebugKind::Generic {
+                tag: debug_enum(fields, "tag", debug::parse_tag).unwrap_or(0) as u32,
+                header: self.debug_nonempty_string(fields, "header"),
+                operands: self.debug_meta_list(fields, "operands").unwrap_or_default(),
+            },
             "DIAssignID" => DebugKind::AssignId,
             _ => return Err(self.error(format!("unsupported debug metadata `{tag}`"))),
         };
@@ -3333,6 +3395,17 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn debug_meta_list(
+        &self,
+        fields: &[(String, DebugFieldValue)],
+        name: &str,
+    ) -> Option<Vec<MetadataId>> {
+        match debug_field(fields, name)? {
+            DebugFieldValue::MetaList(values) => Some(values.clone()),
+            _ => None,
+        }
+    }
+
     fn debug_string(
         &mut self,
         fields: &[(String, DebugFieldValue)],
@@ -3343,6 +3416,20 @@ impl<'a> Parser<'a> {
             DebugFieldValue::Meta(id) => Some(*id),
             _ => None,
         }
+    }
+
+    fn debug_nonempty_string(
+        &mut self,
+        fields: &[(String, DebugFieldValue)],
+        name: &str,
+    ) -> Option<MetadataId> {
+        let id = self.debug_string(fields, name)?;
+        if let Metadata::String(text) = self.module.metadata(id)
+            && text.is_empty()
+        {
+            return None;
+        }
+        Some(id)
     }
 
     fn debug_meta_or_int(

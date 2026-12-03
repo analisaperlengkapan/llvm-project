@@ -246,6 +246,37 @@ pub enum DebugKind {
         enum_kind: Option<u32>,
         bit_stride: Option<MetadataId>,
     },
+    CommonBlock {
+        scope: Option<MetadataId>,
+        declaration: Option<MetadataId>,
+        name: Option<MetadataId>,
+        file: Option<MetadataId>,
+        line: u32,
+    },
+    Module {
+        file: Option<MetadataId>,
+        scope: Option<MetadataId>,
+        name: Option<MetadataId>,
+        config_macros: Option<MetadataId>,
+        include_path: Option<MetadataId>,
+        apinotes: Option<MetadataId>,
+        line: u32,
+        is_decl: bool,
+    },
+    ObjCProperty {
+        name: Option<MetadataId>,
+        file: Option<MetadataId>,
+        line: u32,
+        setter: Option<MetadataId>,
+        getter: Option<MetadataId>,
+        attributes: u32,
+        ty: Option<MetadataId>,
+    },
+    Generic {
+        tag: u32,
+        header: Option<MetadataId>,
+        operands: Vec<MetadataId>,
+    },
     AssignId,
 }
 
@@ -361,10 +392,267 @@ pub fn is_tag(name: &str) -> bool {
             | "DIMacroFile"
             | "DITemplateTypeParameter"
             | "DITemplateValueParameter"
+            | "DICommonBlock"
+            | "DIModule"
+            | "DIObjCProperty"
+            | "GenericDINode"
     )
 }
 
+impl DebugKind {
+    /// Rewrites every metadata reference in place.
+    pub fn remap_metadata_refs(&mut self, f: impl Fn(MetadataId) -> MetadataId + Copy) {
+        macro_rules! remap {
+            ($($field:ident),* $(,)?) => {{
+                $(if let Some(id) = $field.as_mut() {
+                    *id = f(*id);
+                })*
+            }};
+        }
+        match self {
+            DebugKind::File {
+                filename,
+                directory,
+                checksum,
+                source,
+                ..
+            } => remap!(filename, directory, checksum, source),
+            DebugKind::BasicType {
+                name,
+                scope,
+                file,
+                size,
+                ..
+            } => remap!(name, scope, file, size),
+            DebugKind::SubroutineType { types, .. } => remap!(types),
+            DebugKind::CompileUnit {
+                file,
+                producer,
+                flags,
+                split_debug_filename,
+                enums,
+                retained_types,
+                globals,
+                imports,
+                macros,
+                sysroot,
+                sdk,
+                ..
+            } => remap!(
+                file,
+                producer,
+                flags,
+                split_debug_filename,
+                enums,
+                retained_types,
+                globals,
+                imports,
+                macros,
+                sysroot,
+                sdk
+            ),
+            DebugKind::Subprogram {
+                scope,
+                name,
+                linkage_name,
+                file,
+                ty,
+                containing_type,
+                unit,
+                template_params,
+                declaration,
+                retained_nodes,
+                thrown_types,
+                annotations,
+                target_func_name,
+                ..
+            } => remap!(
+                scope,
+                name,
+                linkage_name,
+                file,
+                ty,
+                containing_type,
+                unit,
+                template_params,
+                declaration,
+                retained_nodes,
+                thrown_types,
+                annotations,
+                target_func_name
+            ),
+            DebugKind::Location {
+                scope, inlined_at, ..
+            } => remap!(scope, inlined_at),
+            DebugKind::LocalVariable {
+                scope,
+                name,
+                file,
+                ty,
+                annotations,
+                ..
+            } => remap!(scope, name, file, ty, annotations),
+            DebugKind::LexicalBlock { scope, file, .. } => remap!(scope, file),
+            DebugKind::LexicalBlockFile { scope, file, .. } => remap!(scope, file),
+            DebugKind::Expression { .. } | DebugKind::AssignId => {}
+            DebugKind::ArgList { values } => {
+                for id in values {
+                    *id = f(*id);
+                }
+            }
+            DebugKind::Label {
+                scope, name, file, ..
+            } => remap!(scope, name, file),
+            DebugKind::Macro { name, value, .. } => remap!(name, value),
+            DebugKind::MacroFile { file, nodes, .. } => remap!(file, nodes),
+            DebugKind::TemplateTypeParameter { name, ty, .. } => remap!(name, ty),
+            DebugKind::TemplateValueParameter {
+                name, ty, value, ..
+            } => {
+                remap!(name, ty, value)
+            }
+            DebugKind::Namespace { scope, name, .. } => remap!(scope, name),
+            DebugKind::ImportedEntity {
+                name,
+                scope,
+                entity,
+                file,
+                elements,
+                ..
+            } => remap!(name, scope, entity, file, elements),
+            DebugKind::GlobalVariable {
+                name,
+                linkage_name,
+                scope,
+                file,
+                ty,
+                declaration,
+                template_params,
+                annotations,
+                ..
+            } => remap!(
+                name,
+                linkage_name,
+                scope,
+                file,
+                ty,
+                declaration,
+                template_params,
+                annotations
+            ),
+            DebugKind::GlobalVariableExpression {
+                variable,
+                expression,
+            } => remap!(variable, expression),
+            DebugKind::DerivedType {
+                name,
+                scope,
+                file,
+                base_type,
+                size,
+                offset,
+                extra_data,
+                annotations,
+                ..
+            } => remap!(
+                name,
+                scope,
+                file,
+                base_type,
+                size,
+                offset,
+                extra_data,
+                annotations
+            ),
+            DebugKind::Enumerator { name, .. } => remap!(name),
+            DebugKind::Subrange {
+                count,
+                lower_bound,
+                upper_bound,
+                stride,
+            } => remap!(count, lower_bound, upper_bound, stride),
+            DebugKind::CompositeType {
+                name,
+                scope,
+                file,
+                base_type,
+                size,
+                offset,
+                elements,
+                vtable_holder,
+                template_params,
+                identifier,
+                discriminator,
+                data_location,
+                associated,
+                allocated,
+                rank,
+                annotations,
+                specification,
+                bit_stride,
+                ..
+            } => remap!(
+                name,
+                scope,
+                file,
+                base_type,
+                size,
+                offset,
+                elements,
+                vtable_holder,
+                template_params,
+                identifier,
+                discriminator,
+                data_location,
+                associated,
+                allocated,
+                rank,
+                annotations,
+                specification,
+                bit_stride
+            ),
+            DebugKind::CommonBlock {
+                scope,
+                declaration,
+                name,
+                file,
+                ..
+            } => remap!(scope, declaration, name, file),
+            DebugKind::Module {
+                file,
+                scope,
+                name,
+                config_macros,
+                include_path,
+                apinotes,
+                ..
+            } => remap!(file, scope, name, config_macros, include_path, apinotes),
+            DebugKind::ObjCProperty {
+                name,
+                file,
+                setter,
+                getter,
+                ty,
+                ..
+            } => remap!(name, file, setter, getter, ty),
+            DebugKind::Generic {
+                header, operands, ..
+            } => {
+                remap!(header);
+                for id in operands {
+                    *id = f(*id);
+                }
+            }
+        }
+    }
+}
+
 impl DebugNode {
+    /// Rewrites every metadata reference in the node.
+    pub fn remap_metadata_refs(&mut self, f: impl Fn(MetadataId) -> MetadataId + Copy) {
+        self.kind.remap_metadata_refs(f);
+    }
+
     /// Returns the textual tag, without the leading `!`.
     pub const fn tag(&self) -> &'static str {
         match self.kind {
@@ -392,6 +680,10 @@ impl DebugNode {
             DebugKind::Enumerator { .. } => "DIEnumerator",
             DebugKind::Subrange { .. } => "DISubrange",
             DebugKind::CompositeType { .. } => "DICompositeType",
+            DebugKind::CommonBlock { .. } => "DICommonBlock",
+            DebugKind::Module { .. } => "DIModule",
+            DebugKind::ObjCProperty { .. } => "DIObjCProperty",
+            DebugKind::Generic { .. } => "GenericDINode",
             DebugKind::AssignId => "DIAssignID",
         }
     }
@@ -668,6 +960,54 @@ impl DebugNode {
                 push(*specification);
                 push(*bit_stride);
             }
+            DebugKind::CommonBlock {
+                scope,
+                declaration,
+                name,
+                file,
+                ..
+            } => {
+                push(*scope);
+                push(*declaration);
+                push(*name);
+                push(*file);
+            }
+            DebugKind::Module {
+                file,
+                scope,
+                name,
+                config_macros,
+                include_path,
+                apinotes,
+                ..
+            } => {
+                push(*file);
+                push(*scope);
+                push(*name);
+                push(*config_macros);
+                push(*include_path);
+                push(*apinotes);
+            }
+            DebugKind::ObjCProperty {
+                name,
+                file,
+                setter,
+                getter,
+                ty,
+                ..
+            } => {
+                push(*name);
+                push(*file);
+                push(*setter);
+                push(*getter);
+                push(*ty);
+            }
+            DebugKind::Generic {
+                header, operands, ..
+            } => {
+                push(*header);
+                out.extend(operands.iter().copied());
+            }
         }
     }
 }
@@ -675,6 +1015,7 @@ impl DebugNode {
 /// Parses a `DW_TAG_*` name.
 pub fn parse_tag(name: &str) -> Option<u64> {
     Some(match name {
+        "DW_TAG_entry_point" => 0x03,
         "DW_TAG_base_type" => 0x24,
         "DW_TAG_pointer_type" => 0x0f,
         "DW_TAG_reference_type" => 0x10,
@@ -761,6 +1102,7 @@ pub fn enumerator_bit_width(value: u128, is_unsigned: bool) -> u32 {
 /// Formats a `DW_TAG_*` value.
 pub fn tag_name(value: u64) -> Option<&'static str> {
     Some(match value {
+        0x03 => "DW_TAG_entry_point",
         0x24 => "DW_TAG_base_type",
         0x0f => "DW_TAG_pointer_type",
         0x10 => "DW_TAG_reference_type",
@@ -1275,16 +1617,31 @@ pub fn di_flag_name(bit: u64) -> Option<&'static str> {
     })
 }
 
+/// Number of expression elements consumed by an opcode, including the opcode.
+pub fn expression_op_size(op: u64) -> usize {
+    if (0x70..=0x8f).contains(&op) {
+        return 2;
+    }
+    match op {
+        0x1001 | 0x1000 | 0x1006 | 0x1007 | 0x92 => 3,
+        0x10 | 0x11 | 0x55 | 0x23 | 0x1002 | 0x1003 | 0x1005 | 0x90 => 2,
+        _ => 1,
+    }
+}
+
 /// Parses a `DW_OP_*` expression opcode.
 pub fn parse_expression_op(name: &str) -> Option<u64> {
     Some(match name {
         "DW_OP_deref" => 0x06,
+        "DW_OP_constu" => 0x10,
         "DW_OP_plus" => 0x22,
         "DW_OP_plus_uconst" => 0x23,
         "DW_OP_dup" => 0x12,
         "DW_OP_drop" => 0x13,
         "DW_OP_over" => 0x14,
         "DW_OP_swap" => 0x16,
+        "DW_OP_rot" => 0x17,
+        "DW_OP_xderef" => 0x18,
         "DW_OP_LLVM_fragment" => 0x1000,
         "DW_OP_LLVM_convert" => 0x1001,
         "DW_OP_LLVM_tag_offset" => 0x1002,
@@ -1293,6 +1650,7 @@ pub fn parse_expression_op(name: &str) -> Option<u64> {
         "DW_OP_LLVM_arg" => 0x1005,
         "DW_OP_LLVM_extract_bits_sext" => 0x1006,
         "DW_OP_LLVM_extract_bits_zext" => 0x1007,
+        "DW_OP_stack_value" => 0x9f,
         _ => return None,
     })
 }
@@ -1301,12 +1659,15 @@ pub fn parse_expression_op(name: &str) -> Option<u64> {
 pub fn expression_op_name(value: u64) -> Option<&'static str> {
     Some(match value {
         0x06 => "DW_OP_deref",
+        0x10 => "DW_OP_constu",
         0x22 => "DW_OP_plus",
         0x23 => "DW_OP_plus_uconst",
         0x12 => "DW_OP_dup",
         0x13 => "DW_OP_drop",
         0x14 => "DW_OP_over",
         0x16 => "DW_OP_swap",
+        0x17 => "DW_OP_rot",
+        0x18 => "DW_OP_xderef",
         0x1000 => "DW_OP_LLVM_fragment",
         0x1001 => "DW_OP_LLVM_convert",
         0x1002 => "DW_OP_LLVM_tag_offset",
@@ -1315,6 +1676,7 @@ pub fn expression_op_name(value: u64) -> Option<&'static str> {
         0x1005 => "DW_OP_LLVM_arg",
         0x1006 => "DW_OP_LLVM_extract_bits_sext",
         0x1007 => "DW_OP_LLVM_extract_bits_zext",
+        0x9f => "DW_OP_stack_value",
         _ => return None,
     })
 }

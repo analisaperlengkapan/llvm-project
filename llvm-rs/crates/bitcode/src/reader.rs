@@ -44,9 +44,12 @@ const METADATA_NAME: u64 = 4;
 const METADATA_DISTINCT_NODE: u64 = 5;
 const METADATA_LOCATION: u64 = 7;
 const METADATA_NAMED_NODE: u64 = 10;
+const METADATA_GENERIC_DEBUG: u64 = 12;
 const METADATA_SUBRANGE: u64 = 13;
 const METADATA_DERIVED_TYPE: u64 = 17;
+const METADATA_OBJC_PROPERTY: u64 = 30;
 const METADATA_NAMESPACE: u64 = 24;
+const METADATA_MODULE: u64 = 32;
 const METADATA_TEMPLATE_TYPE: u64 = 25;
 const METADATA_TEMPLATE_VALUE: u64 = 26;
 const METADATA_MACRO: u64 = 33;
@@ -67,6 +70,7 @@ const METADATA_LOCAL_VAR: u64 = 28;
 const METADATA_EXPRESSION: u64 = 29;
 const METADATA_ARG_LIST: u64 = 46;
 const METADATA_LABEL: u64 = 40;
+const METADATA_COMMON_BLOCK: u64 = 44;
 const METADATA_ASSIGN_ID: u64 = 47;
 const METADATA_ATTACHMENT: u64 = 11;
 const METADATA_KIND: u64 = 6;
@@ -1974,6 +1978,109 @@ impl Reader {
         self.push_debug(record.operands[0] != 0, DebugKind::AssignId)
     }
 
+    fn read_debug_common_block(&mut self, record: &Record) -> Result<()> {
+        if record.operands.len() != 6 {
+            return Err(Error::bitcode("invalid DICommonBlock record"));
+        }
+        let distinct = record.operands[0] != 0;
+        let scope = self.debug_metadata_opt(record.operands[1])?;
+        let declaration = self.debug_metadata_opt(record.operands[2])?;
+        let name = self.debug_metadata_opt(record.operands[3])?;
+        let file = self.debug_metadata_opt(record.operands[4])?;
+        let line = Self::debug_u32(record.operands[5]);
+        self.push_debug(
+            distinct,
+            DebugKind::CommonBlock {
+                scope,
+                declaration,
+                name,
+                file,
+                line,
+            },
+        )
+    }
+
+    fn read_debug_module(&mut self, record: &Record) -> Result<()> {
+        if !(8..=9).contains(&record.operands.len()) {
+            return Err(Error::bitcode("invalid DIModule record"));
+        }
+        let distinct = record.operands[0] != 0;
+        let file = self.debug_metadata_opt(record.operands[1])?;
+        let scope = self.debug_metadata_opt(record.operands[2])?;
+        let name = self.debug_metadata_opt(record.operands[3])?;
+        let config_macros = self.debug_metadata_opt(record.operands[4])?;
+        let include_path = self.debug_metadata_opt(record.operands[5])?;
+        let apinotes = self.debug_metadata_opt(record.operands[6])?;
+        let line = Self::debug_u32(record.operands[7]);
+        let is_decl = record.operands.get(8).is_some_and(|value| *value != 0);
+        self.push_debug(
+            distinct,
+            DebugKind::Module {
+                file,
+                scope,
+                name,
+                config_macros,
+                include_path,
+                apinotes,
+                line,
+                is_decl,
+            },
+        )
+    }
+
+    fn read_debug_objc_property(&mut self, record: &Record) -> Result<()> {
+        if record.operands.len() != 8 {
+            return Err(Error::bitcode("invalid DIObjCProperty record"));
+        }
+        let distinct = record.operands[0] != 0;
+        let name = self.debug_metadata_opt(record.operands[1])?;
+        let file = self.debug_metadata_opt(record.operands[2])?;
+        let line = Self::debug_u32(record.operands[3]);
+        let setter = self.debug_metadata_opt(record.operands[4])?;
+        let getter = self.debug_metadata_opt(record.operands[5])?;
+        let attributes = Self::debug_u32(record.operands[6]);
+        let ty = self.debug_metadata_opt(record.operands[7])?;
+        self.push_debug(
+            distinct,
+            DebugKind::ObjCProperty {
+                name,
+                file,
+                line,
+                setter,
+                getter,
+                attributes,
+                ty,
+            },
+        )
+    }
+
+    fn read_debug_generic(&mut self, record: &Record) -> Result<()> {
+        if record.operands.len() < 3 {
+            return Err(Error::bitcode("invalid GenericDINode record"));
+        }
+        let distinct = record.operands[0] & 1 != 0;
+        let tag = Self::debug_u32(record.operands[1]);
+        let header = if record.operands.len() > 3 {
+            self.debug_metadata_opt(record.operands[3])?
+        } else {
+            None
+        };
+        let mut operands = Vec::with_capacity(record.operands.len().saturating_sub(4));
+        for value in record.operands.iter().skip(4) {
+            if let Some(id) = self.debug_metadata_opt(*value)? {
+                operands.push(id);
+            }
+        }
+        self.push_debug(
+            distinct,
+            DebugKind::Generic {
+                tag,
+                header,
+                operands,
+            },
+        )
+    }
+
     fn read_metadata_block(
         &mut self,
         block: &Block,
@@ -2103,6 +2210,10 @@ impl Reader {
                 METADATA_ARG_LIST => self.read_debug_arg_list(record)?,
                 METADATA_LABEL => self.read_debug_label(record)?,
                 METADATA_ASSIGN_ID => self.read_debug_assign_id(record)?,
+                METADATA_COMMON_BLOCK => self.read_debug_common_block(record)?,
+                METADATA_MODULE => self.read_debug_module(record)?,
+                METADATA_OBJC_PROPERTY => self.read_debug_objc_property(record)?,
+                METADATA_GENERIC_DEBUG => self.read_debug_generic(record)?,
                 METADATA_GLOBAL_DECL_ATTACHMENT => self.read_global_decl_attachment(record)?,
                 METADATA_INDEX_OFFSET | METADATA_INDEX => {}
                 6 => {}

@@ -7,6 +7,7 @@ use std::rc::Rc;
 use llvm_rust_support::{Arena, Error, FastHashMap, Idx, Interner, Result, Symbol};
 
 use crate::constant::{ConstExpr, ConstId, ConstKind, Constant, ConstantPool};
+use crate::debug::DebugKind;
 use crate::function::{FuncId, Function, LocalId};
 use crate::inst::{InstKind, Instruction, MetadataAttachment};
 use crate::linkage::{Linkage, Visibility};
@@ -783,6 +784,7 @@ impl Module {
         self.canonicalize_metadata(&ids, &mut canonical, &mut nodes, &mut values, &order);
         self.mark_self_referential_metadata_distinct(&canonical);
         self.uniquify_acyclic_metadata_nodes(&ids, &mut canonical);
+        self.uniquify_generic_debug_metadata(&ids, &mut canonical);
         if canonical.iter().all(|(id, target)| id == target) {
             return;
         }
@@ -799,15 +801,21 @@ impl Module {
 
         let node_ids: Vec<MetadataId> = self.metadata.iter().map(|(id, _)| id).collect();
         for id in node_ids {
-            if let Metadata::Node { operands, .. } = self.metadata.get_mut(id) {
-                for operand in operands {
-                    match operand {
-                        MetadataOperand::Inline(child) | MetadataOperand::Node(child) => {
-                            *child = resolved_metadata_id(&canonical, *child);
+            match self.metadata.get_mut(id) {
+                Metadata::Node { operands, .. } => {
+                    for operand in operands {
+                        match operand {
+                            MetadataOperand::Inline(child) | MetadataOperand::Node(child) => {
+                                *child = resolved_metadata_id(&canonical, *child);
+                            }
+                            MetadataOperand::Null => {}
                         }
-                        MetadataOperand::Null => {}
                     }
                 }
+                Metadata::Debug(node) => {
+                    node.remap_metadata_refs(|child| resolved_metadata_id(&canonical, child));
+                }
+                _ => {}
             }
         }
         for (_, roots) in &mut self.named_metadata {
@@ -851,6 +859,77 @@ impl Module {
             if !attachments.is_empty() {
                 remap_attachment_list(&mut attachments, |id| resolved_metadata_id(&canonical, id));
                 self.globals[global_id].set_metadata(attachments);
+            }
+        }
+    }
+
+    /// Merges duplicate non-distinct `GenericDINode`s.
+    ///
+    /// Specialized debug nodes are canonicalized one at a time above, so their
+    /// children need a second pass before equal generic nodes can share an
+    /// identity. Empty tuple operands are normalized because LLVM writes `!{}`
+    /// and an equivalent numbered node with the same identity.
+    fn uniquify_generic_debug_metadata(
+        &mut self,
+        ids: &[MetadataId],
+        canonical: &mut FastHashMap<MetadataId, MetadataId>,
+    ) {
+        let empty = ids.iter().copied().find(|&id| {
+            matches!(
+                self.metadata(resolved_metadata_id(canonical, id)),
+                Metadata::Node {
+                    distinct: false,
+                    operands,
+                } if operands.is_empty()
+            )
+        });
+        loop {
+            let mut seen: FastHashMap<(u32, Option<MetadataId>, Vec<MetadataId>), MetadataId> =
+                FastHashMap::default();
+            let mut changed = false;
+            for &id in ids {
+                if resolved_metadata_id(canonical, id) != id {
+                    continue;
+                }
+                let Metadata::Debug(node) = self.metadata(id) else {
+                    continue;
+                };
+                if node.distinct {
+                    continue;
+                }
+                let DebugKind::Generic {
+                    tag,
+                    header,
+                    operands,
+                } = &node.kind
+                else {
+                    continue;
+                };
+                let normalize = |child: MetadataId| {
+                    let child = resolved_metadata_id(canonical, child);
+                    match self.metadata(child) {
+                        Metadata::Node {
+                            distinct: false,
+                            operands,
+                        } if operands.is_empty() => empty.unwrap_or(child),
+                        _ => child,
+                    }
+                };
+                let header = header.map(normalize);
+                let operands: Vec<MetadataId> = operands.iter().copied().map(normalize).collect();
+                if header == Some(id) || operands.contains(&id) {
+                    continue;
+                }
+                let key = (*tag, header, operands);
+                if let Some(&existing) = seen.get(&key) {
+                    canonical.insert(id, existing);
+                    changed = true;
+                } else {
+                    seen.insert(key, id);
+                }
+            }
+            if !changed {
+                break;
             }
         }
     }
@@ -1422,6 +1501,9 @@ impl Module {
 
     fn live_metadata_with_order(&self, mut stack: Vec<MetadataId>) -> FastHashSet<MetadataId> {
         let mut live = FastHashSet::default();
+        for (_, roots) in &self.named_metadata {
+            stack.extend(roots.iter().copied());
+        }
         for (_, global) in self.globals.iter() {
             for attachment in global.metadata() {
                 stack.push(attachment.node);
