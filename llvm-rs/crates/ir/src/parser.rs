@@ -4644,6 +4644,11 @@ impl<'a> Parser<'a> {
             comdat,
             metadata: (!metadata.is_empty()).then(|| Box::new(metadata)),
         };
+        if let Some(id) = self.module.global_named(symbol)
+            && self.module.globals[id].ty != INVALID_TYPE
+        {
+            return Err(self.error(format!("redefinition of global @{name}")));
+        }
         let id = self.module.define_global_or_insert(global);
         if unnamed {
             self.module.mark_unnamed_global(id);

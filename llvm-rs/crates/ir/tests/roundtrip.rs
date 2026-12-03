@@ -4557,3 +4557,41 @@ define ptr @f_thunk(ptr %this, ...) {
         assert!(!printed.is_empty(), "expected acceptance for:\n{source}");
     }
 }
+
+#[test]
+fn rejects_duplicate_global_and_alias_definitions() {
+    let cases = [
+        "@g = global i32 0\n@g = global i32 0\n",
+        "@g = global i32 0\n@a = alias i32, ptr @g\n@a = alias i32, ptr @g\n",
+        "@g = external global i32\n@g = global i32 0\n",
+    ];
+    for source in cases {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+}
+
+#[test]
+fn allows_forward_reference_then_global_definition() {
+    let source = r#"@g = global ptr @h
+@h = global i32 0
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("@h = global i32 0"), "{printed}");
+}
+
+#[test]
+fn rejects_non_first_class_global_type() {
+    for source in [
+        "@gv = global metadata undef\n",
+        "@gv = global void\n",
+        "@gv = global label\n",
+    ] {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+}

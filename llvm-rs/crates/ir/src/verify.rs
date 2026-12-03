@@ -65,6 +65,13 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
             )));
             continue;
         }
+        if global.kind == GlobalKind::Variable && !is_first_class_type(module, global.ty) {
+            errors.push(Error::verify(format!(
+                "invalid type for global variable @{}",
+                module.name(global.name)
+            )));
+            continue;
+        }
         verify_symbol_visibility(
             module,
             if global.kind.is_alias() {
