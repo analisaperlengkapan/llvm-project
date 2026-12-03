@@ -24,8 +24,8 @@ use crate::inst::{
 };
 use crate::linkage::{Linkage, Visibility};
 use crate::module::{
-    CodeModel, ComdatSelection, Global, GlobalKind, Metadata, MetadataId, MetadataOperand, Module,
-    ThreadLocal,
+    CodeModel, ComdatSelection, Global, GlobalId, GlobalKind, Metadata, MetadataId,
+    MetadataOperand, Module, ThreadLocal,
 };
 use crate::names::{decode_name_bytes, quote_bytes, unescape_lexed_name};
 use crate::ty::{FloatKind, INVALID_TYPE, Type, TypeId, write_i128, write_type, write_u64};
@@ -93,6 +93,7 @@ pub fn parse_module_with_release<'a>(
     parser.check_pending_callee_addrspaces()?;
     normalize_function_aligns(&mut parser.module);
     parser.module.assign_unnamed_slots();
+    parser.validate_uselistorder()?;
     Ok(parser.module)
 }
 
@@ -2262,6 +2263,21 @@ fn append_deref_expression(elements: &mut Vec<u64>) {
     *elements = result;
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum UseKey {
+    Local(LocalId),
+    Const(ConstId),
+    Global(GlobalId),
+    Function(FuncId),
+}
+
+#[derive(Clone, Debug)]
+struct UseListOrder {
+    key: Option<UseKey>,
+    indices: Vec<u32>,
+    label: bool,
+}
+
 struct Parser<'a> {
     lexer: Lexer<'a>,
     tokens: TokenWindow<'a>,
@@ -2301,6 +2317,9 @@ struct Parser<'a> {
     saw_nonzero_addrspace: bool,
     program_addrspace: Cell<Option<u32>>,
     align_cache: Vec<Option<(u64, u64)>>,
+    value_uses: FastHashMap<UseKey, u32>,
+    uselistorder: Vec<UseListOrder>,
+    record_uses: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -2340,6 +2359,9 @@ impl<'a> Parser<'a> {
             saw_nonzero_addrspace: false,
             program_addrspace: Cell::new(None),
             align_cache: Vec::new(),
+            value_uses: FastHashMap::default(),
+            uselistorder: Vec::new(),
+            record_uses: true,
         }
     }
 
@@ -2448,7 +2470,8 @@ impl<'a> Parser<'a> {
                     }
                     "declare" => self.parse_function(true)?,
                     "define" => self.parse_function(false)?,
-                    "uselistorder" | "uselistorder_bb" => self.skip_line(),
+                    "uselistorder" => self.parse_uselistorder(None)?,
+                    "uselistorder_bb" => self.skip_line(),
                     other => {
                         return Err(self.error(format!("unexpected top-level keyword `{other}`")));
                     }
@@ -2465,6 +2488,119 @@ impl<'a> Parser<'a> {
             }
             self.release_consumed();
         }
+    }
+
+    fn operand_use_key(&self, operand: Operand) -> Option<UseKey> {
+        match operand.kind() {
+            OperandKind::Local(id) => Some(UseKey::Local(id)),
+            OperandKind::Const(id) => self.constant_use_key(id),
+            OperandKind::Global(id) => Some(UseKey::Global(id)),
+            OperandKind::Function(id) => Some(UseKey::Function(id)),
+            OperandKind::Metadata(_) => None,
+        }
+    }
+
+    fn parse_uselistorder(&mut self, function: Option<&mut Function>) -> Result<()> {
+        self.advance();
+        let mut label = false;
+        let key = if self.eat_ident("label") {
+            let Some(function) = function else {
+                return Err(self.error("uselistorder label outside a function"));
+            };
+            self.parse_phi_block(function)?;
+            label = true;
+            None
+        } else {
+            let ty = self.parse_type()?;
+            let previous = self.record_uses;
+            self.record_uses = false;
+            let result = if let Some(function) = function {
+                self.parse_value(function, ty)
+                    .map(|operand| (self.operand_use_key(operand), operand.ty))
+            } else {
+                self.parse_constant(ty)
+                    .map(|id| (self.constant_use_key(id), self.module.constant(id).ty))
+            };
+            self.record_uses = previous;
+            let (key, actual_ty) = result?;
+            if actual_ty != ty && matches!(key, Some(UseKey::Local(_))) {
+                return Err(self.error(format!(
+                    "uselistorder type '{}' does not match the value type '{}'",
+                    self.module.types.display(ty),
+                    self.module.types.display(actual_ty)
+                )));
+            }
+            key
+        };
+        self.expect_punct(',')?;
+        self.expect_punct('{')?;
+        let mut indices = Vec::new();
+        loop {
+            if self.eat_punct('}') {
+                break;
+            }
+            let value = self.expect_int()?;
+            indices.push(
+                u32::try_from(value)
+                    .map_err(|_| self.error("uselistorder index is out of range"))?,
+            );
+            if self.eat_punct(',') {
+                continue;
+            }
+            self.expect_punct('}')?;
+            break;
+        }
+        self.expect_eol()?;
+        self.uselistorder.push(UseListOrder {
+            key,
+            indices,
+            label,
+        });
+        Ok(())
+    }
+
+    fn validate_uselistorder(&mut self) -> Result<()> {
+        for order in &self.uselistorder {
+            if order.label {
+                continue;
+            }
+            let Some(key) = order.key else {
+                continue;
+            };
+            let count = self.value_uses.get(&key).copied().unwrap_or(0);
+            if count == 0 {
+                return Err(self.error("value has no uses"));
+            }
+            if count == 1 {
+                return Err(self.error("value only has one use"));
+            }
+            if order.indices.len() != count as usize {
+                return Err(self.error(format!("wrong number of indexes, expected {count}")));
+            }
+            let mut seen = vec![false; count as usize];
+            for &index in &order.indices {
+                let Some(slot) = seen.get_mut(index as usize) else {
+                    return Err(
+                        self.error("expected distinct uselistorder indexes in range [0, size)")
+                    );
+                };
+                if *slot {
+                    return Err(
+                        self.error("expected distinct uselistorder indexes in range [0, size)")
+                    );
+                }
+                *slot = true;
+            }
+            if order
+                .indices
+                .iter()
+                .enumerate()
+                .all(|(index, value)| *value as usize == index)
+            {
+                return Err(self.error("expected uselistorder indexes to change the order"));
+            }
+        }
+        Ok(())
     }
 
     fn parse_metadata_line(&mut self) -> Result<()> {
@@ -5325,6 +5461,7 @@ impl<'a> Parser<'a> {
         let mut current: Option<BlockId> = None;
         let mut current_terminated = false;
         let mut pending_debug_records = Vec::new();
+        let mut seen_uselistorder = false;
         loop {
             self.skip_eol();
             if self.eat_punct('}') {
@@ -5336,10 +5473,20 @@ impl<'a> Parser<'a> {
             if self.at_eof() {
                 return Err(self.error("unterminated function body"));
             }
-            if matches!(self.peek_kind(), TokenKind::Ident(text) if &**text == "uselistorder" || &**text == "uselistorder_bb")
+            if let TokenKind::Ident(text) = self.peek_kind()
+                && (&**text == "uselistorder" || &**text == "uselistorder_bb")
             {
-                self.skip_line();
+                let is_order = &**text == "uselistorder";
+                if is_order {
+                    self.parse_uselistorder(Some(function))?;
+                } else {
+                    self.skip_line();
+                }
+                seen_uselistorder = true;
                 continue;
+            }
+            if seen_uselistorder {
+                return Err(self.error("expected uselistorder directive"));
             }
             if let TokenKind::DbgRecord(name) = self.peek_kind() {
                 let name = name.clone();
@@ -5741,6 +5888,56 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_constant(&mut self, ty: TypeId) -> Result<ConstId> {
+        let id = self.parse_constant_inner(ty)?;
+        self.record_constant_use(id);
+        Ok(id)
+    }
+
+    fn record_use(&mut self, key: UseKey) {
+        if !self.record_uses {
+            return;
+        }
+        *self.value_uses.entry(key).or_default() += 1;
+    }
+
+    fn constant_use_key(&self, id: ConstId) -> Option<UseKey> {
+        Some(match self.module.constant(id).kind {
+            ConstKind::Global(global) => UseKey::Global(global),
+            ConstKind::Function(function) => UseKey::Function(function),
+            ConstKind::Int(_)
+            | ConstKind::Float(_)
+            | ConstKind::Float128(_)
+            | ConstKind::Null
+            | ConstKind::Undef
+            | ConstKind::Poison
+            | ConstKind::ZeroInitializer => UseKey::Const(id),
+            ConstKind::Aggregate(_)
+            | ConstKind::String(_)
+            | ConstKind::MetadataString(_)
+            | ConstKind::Expr(_)
+            | ConstKind::BlockAddress { .. }
+            | ConstKind::InlineAsm(_) => return None,
+        })
+    }
+
+    fn record_constant_use(&mut self, id: ConstId) {
+        if let Some(key) = self.constant_use_key(id) {
+            self.record_use(key);
+        }
+    }
+
+    fn record_operand_use(&mut self, operand: Operand) {
+        let key = match operand.kind() {
+            OperandKind::Local(id) => UseKey::Local(id),
+            OperandKind::Const(_) => return,
+            OperandKind::Global(id) => UseKey::Global(id),
+            OperandKind::Function(id) => UseKey::Function(id),
+            OperandKind::Metadata(_) => return,
+        };
+        self.record_use(key);
+    }
+
+    fn parse_constant_inner(&mut self, ty: TypeId) -> Result<ConstId> {
         let token = self.take();
         let span = token.span;
         let quoted = token.quoted;
@@ -6602,6 +6799,12 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_value(&mut self, function: &mut Function, ty: TypeId) -> Result<Operand> {
+        let operand = self.parse_value_inner(function, ty)?;
+        self.record_operand_use(operand);
+        Ok(operand)
+    }
+
+    fn parse_value_inner(&mut self, function: &mut Function, ty: TypeId) -> Result<Operand> {
         if matches!(self.peek_kind(), TokenKind::Local(_)) {
             let (name, numeric, _) = self.expect_local()?;
             let local = self
@@ -6656,7 +6859,9 @@ impl<'a> Parser<'a> {
             } else {
                 local_ty
             };
-            return Ok(Operand::local(local_ty, local));
+            let operand = Operand::local(local_ty, local);
+            self.record_operand_use(operand);
+            return Ok(operand);
         }
         self.parse_value(function, ty)
     }
@@ -6677,7 +6882,9 @@ impl<'a> Parser<'a> {
             if numeric {
                 function.set_local_name_is_slot(local, true);
             }
-            return Ok(Operand::local(function.local_type(local), local));
+            let operand = Operand::local(function.local_type(local), local);
+            self.record_operand_use(operand);
+            return Ok(operand);
         }
         self.parse_value(function, ty)
     }
@@ -6938,18 +7145,24 @@ impl<'a> Parser<'a> {
                 .module
                 .types
                 .pointer_in(self.module.functions[id].addrspace);
-            Ok((ty, Operand::function(ty, id)))
+            let operand = Operand::function(ty, id);
+            self.record_operand_use(operand);
+            Ok((ty, operand))
         } else if let Some(id) = self.module.global_named(symbol) {
             let ty = self
                 .module
                 .types
                 .pointer_in(self.module.globals[id].addrspace);
-            Ok((ty, Operand::global(ty, id)))
+            let operand = Operand::global(ty, id);
+            self.record_operand_use(operand);
+            Ok((ty, operand))
         } else {
             let id = self.module.function_or_insert(symbol);
             let addrspace = expected_addrspace.unwrap_or_else(|| self.program_address_space());
             let ty = self.module.types.pointer_in(addrspace);
-            Ok((ty, Operand::function(ty, id)))
+            let operand = Operand::function(ty, id);
+            self.record_operand_use(operand);
+            Ok((ty, operand))
         }
     }
 

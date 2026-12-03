@@ -709,6 +709,12 @@ for scalar-to-vector bitcasts. GEP verification checks vector index lengths,
 i32 constant struct indices, scalable vector struct indices, aggregate field
 bounds, and the result pointer shape.
 
+`uselistorder` directives are parsed instead of skipped. Value directives check
+the referenced type, use count, index range, duplicate indexes, and no-op
+orders. Directives must follow every instruction in a function. Constant
+expression targets are accepted without a count check because they are not
+uniqued.
+
 The `--allockind` corpus puts `allockind("alloc,zeroed,aligned")` on 2000
 declarations and `allockind("realloc,aligned")` plus `allocsize(0)` on every
 call. At 402,671 bytes:

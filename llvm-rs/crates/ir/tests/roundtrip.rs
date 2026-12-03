@@ -4359,3 +4359,90 @@ fn allows_valid_casts_and_geps() {
         assert!(!printed.is_empty(), "expected acceptance for:\n{source}");
     }
 }
+
+#[test]
+fn rejects_invalid_uselistorder_directives() {
+    let cases = [
+        r#"define void @f() {
+  %x = add i32 1, 2
+  ret void
+  uselistorder i32 %x, { 1, 0 }
+}"#,
+        r#"define void @f() {
+  %x = add i32 1, 2
+  %y = add i32 %x, 1
+  ret void
+  uselistorder i32 %x, { 1, 0 }
+}"#,
+        r#"define void @f(i32 %x) {
+  ret void
+  uselistorder float %x, { 1, 0 }
+}"#,
+        r#"define i32 @f(i32 %a) {
+entry:
+  br label %exit
+  uselistorder i32 %a, { 1, 0 }
+exit:
+  ret i32 %a
+}"#,
+        r#"@g = global i32 0
+@a1 = alias i32, ptr @g
+@a2 = alias i32, ptr @g
+@a3 = alias i32, ptr @g
+uselistorder ptr @g, { 0, 0, 2 }"#,
+        r#"@g = global i32 0
+@a1 = alias i32, ptr @g
+@a2 = alias i32, ptr @g
+@a3 = alias i32, ptr @g
+uselistorder ptr @g, { 0, 3, 1 }"#,
+        r#"@g = global i32 0
+@a1 = alias i32, ptr @g
+@a2 = alias i32, ptr @g
+@a3 = alias i32, ptr @g
+uselistorder ptr @g, { 0, 1, 2 }"#,
+        r#"@g = global i32 0
+@a1 = alias i32, ptr @g
+@a2 = alias i32, ptr @g
+@a3 = alias i32, ptr @g
+uselistorder ptr @g, { 1, 0 }"#,
+        r#"@g = global i32 0
+@a1 = alias i32, ptr @g
+@a2 = alias i32, ptr @g
+uselistorder ptr @g, { 1, 0, 2 }"#,
+    ];
+    for source in cases {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+}
+
+#[test]
+fn allows_valid_uselistorder_directives() {
+    let cases = [
+        r#"define i32 @f(i32 %a) {
+entry:
+  %x = add i32 %a, 7
+  %z = add i32 %a, 7
+  %y = add i32 %x, %x
+  br label %exit
+exit:
+  ret i32 %y
+  uselistorder i32 7, { 1, 0 }
+  uselistorder i32 %x, { 1, 0 }
+  uselistorder label %exit, { 0 }
+}"#,
+        r#"@g = global i32 0
+@a1 = alias i32, ptr @g
+@a2 = alias i32, ptr @g
+uselistorder ptr @g, { 1, 0 }"#,
+        r#"@g1 = global i5 7
+@g2 = global i5 7
+uselistorder i5 7, { 1, 0 }"#,
+    ];
+    for source in cases {
+        let printed = roundtrip(source);
+        assert!(!printed.is_empty(), "expected acceptance for:\n{source}");
+    }
+}
