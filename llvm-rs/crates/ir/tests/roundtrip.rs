@@ -4595,3 +4595,21 @@ fn rejects_non_first_class_global_type() {
         );
     }
 }
+
+#[test]
+fn validates_immarg_attribute_placement_and_combinations() {
+    let cases = [
+        "declare void @llvm.immarg.byval(ptr byval(i32) immarg)\n",
+        "declare void @llvm.immarg.func() immarg\n",
+        "declare immarg i32 @llvm.immarg.retattr(i32)\n",
+    ];
+    for source in cases {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+    let valid = "declare void @llvm.test.immarg.range.i32(i32 immarg range(i32 -3, 4))\n";
+    let printed = roundtrip(valid);
+    assert!(printed.contains("immarg"), "{printed}");
+}

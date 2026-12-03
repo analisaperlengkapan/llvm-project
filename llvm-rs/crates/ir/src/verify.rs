@@ -916,10 +916,27 @@ fn verify_attribute_slot(
 ) {
     let mut texts = Vec::new();
     collect_effective_attribute_texts(module, attrs, 0, &mut texts);
+    let immarg_incompatible = texts.iter().any(|text| text == "immarg")
+        && texts.iter().any(|text| {
+            let name = text.split(['(', ' ', '=']).next().unwrap_or("");
+            name != "immarg" && name != "range"
+        });
     for text in texts {
         let name = text.split(['(', ' ', '=']).next().unwrap_or("");
         let parameter = matches!(slot, AttrSlot::Param);
         match name {
+            "immarg" => {
+                if !parameter {
+                    errors.push(Error::verify(format!(
+                        "'immarg' is only valid on parameters in {context}"
+                    )));
+                }
+                if immarg_incompatible {
+                    errors.push(Error::verify(format!(
+                        "'immarg' is incompatible with other attributes except 'range' in {context}"
+                    )));
+                }
+            }
             "writable" if !parameter => errors.push(Error::verify(format!(
                 "'writable' is only valid on parameters in {context}"
             ))),
