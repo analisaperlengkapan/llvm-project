@@ -593,29 +593,32 @@ impl<'a> Lexer<'a> {
 
     #[inline(always)]
     fn read_number(&mut self, start: usize) -> Result<Token<'a>> {
-        let text = self.read_while(|byte| {
-            !matches!(
-                byte,
-                b' ' | b'\t'
-                    | b'\r'
-                    | b'\n'
-                    | b','
-                    | b'('
-                    | b')'
-                    | b'['
-                    | b']'
-                    | b'{'
-                    | b'}'
-                    | b'<'
-                    | b'>'
-                    | b'='
-                    | b':'
-                    | b';'
-                    | b'!'
-                    | b'|'
-            )
-        });
-        let kind = if is_float_literal(text) {
+        let bytes = self.bytes;
+        let mut pos = start;
+        let mut value = 0u64;
+        let mut decimal = true;
+        while pos < bytes.len() && is_number_char(bytes[pos]) {
+            let byte = bytes[pos];
+            if decimal {
+                if byte.is_ascii_digit() {
+                    match value
+                        .checked_mul(10)
+                        .and_then(|value| value.checked_add(u64::from(byte - b'0')))
+                    {
+                        Some(next) => value = next,
+                        None => decimal = false,
+                    }
+                } else {
+                    decimal = false;
+                }
+            }
+            pos += 1;
+        }
+        self.pos = pos;
+        let text = &self.source[start..pos];
+        let kind = if decimal {
+            TokenKind::Int(u128::from(value))
+        } else if is_float_literal(text) {
             TokenKind::Float(Cow::Borrowed(text))
         } else {
             match parse_int_literal(text) {
@@ -636,6 +639,29 @@ impl<'a> Lexer<'a> {
 
 fn is_ident_char(byte: u8) -> bool {
     IDENT_CHAR[byte as usize]
+}
+
+fn is_number_char(byte: u8) -> bool {
+    !matches!(
+        byte,
+        b' ' | b'\t'
+            | b'\r'
+            | b'\n'
+            | b','
+            | b'('
+            | b')'
+            | b'['
+            | b']'
+            | b'{'
+            | b'}'
+            | b'<'
+            | b'>'
+            | b'='
+            | b':'
+            | b';'
+            | b'!'
+            | b'|'
+    )
 }
 
 const fn build_ident_table() -> [bool; 256] {
@@ -674,7 +700,7 @@ fn is_float_literal(text: &str) -> bool {
     if text.starts_with("0x") {
         return true;
     }
-    text.contains('.') || text.contains('e') || text.contains('E')
+    text.bytes().any(|byte| matches!(byte, b'.' | b'e' | b'E'))
 }
 
 fn alloca_address_space(module: &Module) -> u32 {
@@ -711,6 +737,29 @@ fn canonical_range_bound(bitwidth: u32, value: i128) -> Option<i128> {
 }
 
 fn parse_int_literal(text: &str) -> Option<u128> {
+    if text.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        let mut value = 0u64;
+        let mut decimal = true;
+        for byte in text.bytes() {
+            if !byte.is_ascii_digit() {
+                decimal = false;
+                break;
+            }
+            match value
+                .checked_mul(10)
+                .and_then(|value| value.checked_add(u64::from(byte - b'0')))
+            {
+                Some(next) => value = next,
+                None => {
+                    decimal = false;
+                    break;
+                }
+            }
+        }
+        if decimal {
+            return Some(u128::from(value));
+        }
+    }
     let (negative, rest) = match text.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, text),

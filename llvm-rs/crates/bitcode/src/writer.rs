@@ -3989,19 +3989,41 @@ fn char6_code(byte: u8) -> Option<u32> {
 }
 
 fn write_vst_record(stream: &mut BitWriter, abbrev: u32, code: u32, value: u64, name: &str) {
-    if name.bytes().all(|byte| char6_code(byte).is_some()) {
+    let bytes = name.as_bytes();
+    if bytes.len() <= 64 {
+        let mut codes = [0u8; 64];
+        let mut char6 = true;
+        for (slot, &byte) in codes.iter_mut().zip(bytes) {
+            match char6_code(byte) {
+                Some(code) => *slot = code as u8,
+                None => {
+                    char6 = false;
+                    break;
+                }
+            }
+        }
+        if char6 {
+            stream.write_code(abbrev);
+            stream.write_vbr(value, 6);
+            stream.write_vbr(name.len() as u64, 6);
+            for &code in &codes[..bytes.len()] {
+                stream.write_bits(u64::from(code), 6);
+            }
+            return;
+        }
+    } else if bytes.iter().all(|&byte| char6_code(byte).is_some()) {
         stream.write_code(abbrev);
         stream.write_vbr(value, 6);
         stream.write_vbr(name.len() as u64, 6);
-        for byte in name.bytes() {
+        for &byte in bytes {
             stream.write_bits(u64::from(char6_code(byte).expect("checked Char6")), 6);
         }
-    } else {
-        let mut operands = Operands::new();
-        operands.push(value);
-        operands.extend(name.bytes().map(u64::from));
-        stream.emit_record(code, &operands);
+        return;
     }
+    let mut operands = Operands::new();
+    operands.push(value);
+    operands.extend(bytes.iter().map(|&byte| u64::from(byte)));
+    stream.emit_record(code, &operands);
 }
 
 fn intern_metadata_kind(name: &str, kinds: &mut Vec<String>, ids: &mut FastHashMap<String, u32>) {

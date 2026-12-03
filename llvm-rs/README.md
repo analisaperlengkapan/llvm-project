@@ -1264,3 +1264,34 @@ The PGO build came from `tests/pgo-build.sh /tmp/mixed.ll tests/corpus/*.ll`.
 These remain parser/printer/bitcode throughput measurements, not a
 generated-code claim. `cargo test --workspace` passes, and the LLVM 23
 differential suite reports 137 PASS, 0 FAIL, 0 SKIP.
+
+### Numeric token fusion and VST Char6 caching
+
+`read_number` now scans delimiters once and accumulates decimal values during
+that scan, so plain integer literals skip the separate `is_float_literal` and
+`parse_int_literal` passes. Floats, hex, signed literals, and values that
+overflow `u64` fall back to the existing parser. The bitcode writer caches
+Char6 codes for value-symbol names up to 64 bytes instead of looking up every
+byte twice.
+
+In-process A/B against `f13e743` on the 1,000-function mixed corpus
+(`taskset -c 0`, 30 iterations per process, 41 interleaved process runs,
+medians in microseconds):
+
+| Mode | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| lex-only | 4,441.1 | 4,279.4 | -3.6% |
+| parse-only | 11,920.4 | 11,465.1 | -3.6% |
+| assemble | 16,050.9 | 15,650.3 | -3.0% |
+| bitcode-write | 3,847.6 | 3,834.2 | -1.0% |
+| disassemble | 10,099.6 | 10,040.9 | -0.6% |
+
+Process-level medians moved from 23.26 to 22.76 ms for `llvm-as-rust` and from
+18.59 to 18.57 ms for `llvm-dis-rust` (61 interleaved runs). The PGO `dist`
+build from `tests/pgo-build.sh /tmp/mixed.ll tests/corpus/*.ll` measured 18.89 ms
+for `llvm-as-rust` against 82.34 ms for LLVM 23 `llvm-as` (4.26x), and 16.43 ms
+for `llvm-dis-rust` against 63.02 ms for `llvm-dis` (3.82x), on the same corpus.
+Peak RSS was 7.6/6.2 MiB for Rust versus 63.3/60.2 MiB for C++ (8.3x/9.7x
+lower). The ranges include C++ startup outliers, so the paired per-run ratios
+are the stable figure. `cargo test --workspace` passes (447 tests), and the
+LLVM 23 differential suite reports 137 PASS, 0 FAIL, 0 SKIP.
