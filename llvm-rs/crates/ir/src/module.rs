@@ -1788,6 +1788,16 @@ impl Module {
         id
     }
 
+    /// Reserves a function slot without consulting the data layout.
+    pub fn reserve_function(&mut self, name: Symbol) -> FuncId {
+        if let Some(id) = self.function_named(name) {
+            return id;
+        }
+        let mut function = Function::new(name, INVALID_TYPE);
+        function.is_placeholder = true;
+        self.add_function(function)
+    }
+
     /// Defines a function, reusing an existing placeholder when present.
     pub fn define_function_or_insert(&mut self, function: Function) -> FuncId {
         if let Some(id) = self.function_named(function.name) {

@@ -1468,6 +1468,15 @@ placeholder; globals and aliases follow the same path.
 
 Against the name-cache build: bitcode-read -5.0%, disassemble -3.8%.
 
+### Reserve parser function slots without a layout split
+
+`parse_function` called `function_or_insert`, which built a placeholder and
+split the data layout for every function. `reserve_function` allocates the same
+placeholder slot without consulting the layout, and globals now use
+`define_global_or_insert` instead of a separate placeholder and definition.
+
+Against the previous build: parse-only -3.3%, assemble -2.3%.
+
 ### Flatten deferred writer records
 
 The writer buffered each record as an `Operands` value, copying every operand
@@ -1477,7 +1486,7 @@ per-record copy and keeps the plan code working on slices.
 
 Against the pre-change build: bitcode-write -8.8%, assemble -4.0%.
 
-Cumulative against `2b6810b`: parse-only -12.8%, print-only -19.0%, assemble
--11.9%, bitcode-write -7.8%, bitcode-read -10.4%, disassemble -12.4%, verify
--11.9%. Lex-only is flat. On the long-name corpus, bitcode-read -10.0% and
-disassemble -12.3%.
+Cumulative against `2b6810b`: parse-only -15.2%, print-only -18.6%, assemble
+-13.6%, bitcode-write -7.2%, bitcode-read -10.1%, disassemble -12.8%, verify
+-14.3%. Lex-only is flat. On the long-name corpus, bitcode-read -10.2% and
+disassemble -12.5%.

@@ -3513,8 +3513,7 @@ impl<'a> Parser<'a> {
             comdat,
             metadata: (!metadata.is_empty()).then(|| Box::new(metadata)),
         };
-        let id = self.module.global_or_insert(symbol);
-        self.module.define_global(id, global);
+        let id = self.module.define_global_or_insert(global);
         if unnamed {
             self.module.mark_unnamed_global(id);
         }
@@ -3698,7 +3697,7 @@ impl<'a> Parser<'a> {
             function.set_align(align);
         }
         function.attrs = into_attributes(function_attrs);
-        let function_id = self.module.function_or_insert(symbol);
+        let function_id = self.module.reserve_function(symbol);
         if is_declaration {
             if self.at_eol() {
                 self.advance();
