@@ -1316,3 +1316,20 @@ interleaved runs) is 17.22 ms for `llvm-as-rust` versus 73.60 ms for LLVM 23
 `llvm-dis` (3.64x). Peak RSS is 7.6/6.1 MiB versus 63.6/60.5 MiB (8.4x/9.9x
 lower). CPU time removes most of the scheduler noise that affected the wall
 clock figures above.
+
+### No per-function shrink in the bitcode reader
+
+The reader no longer calls `Function::shrink_to_fit` after each body. On the
+mixed corpus every function paid four reallocations (locals 64->34, blocks
+4->3, two block instruction vectors 16->1/2) to release about 0.2 MiB in total.
+Removing the call keeps that slack but cuts the work.
+
+A/B against `d570226` in-process (`taskset -c 0`, 41 interleaved runs):
+bitcode-read 7,138.5 -> 6,983.8 us (-2.1%), disassemble 10,131.2 -> 9,927.3 us
+(-1.6%). Peak RSS measured with a small `wait4` harness is 6.4 -> 6.6 MiB.
+The parser still calls `shrink_to_fit`; removing it there made parse-only 8.8%
+slower, so it stays.
+
+PGO `dist` child CPU time (61 interleaved runs): `llvm-as-rust` 16.21 ms vs
+LLVM 23 69.26 ms (4.27x), `llvm-dis-rust` 14.00 ms vs 51.55 ms (3.68x). Peak
+RSS 7.8/6.6 MiB vs 63.6/60.5 MiB (8.2x/9.2x lower).
