@@ -1309,3 +1309,10 @@ Against `de74ec0` in-process (`taskset -c 0`, 41 interleaved runs): parse-only
 Cumulative process medians against `f13e743` are 22.30 -> 21.52 ms for
 `llvm-as-rust` (-3.5%); `llvm-dis-rust` is unchanged. Tests and the LLVM 23
 differential suite still pass.
+
+The PGO `dist` build from `d570226` measured by child CPU time (median of 61
+interleaved runs) is 17.22 ms for `llvm-as-rust` versus 73.60 ms for LLVM 23
+`llvm-as` (4.27x), and 14.81 ms for `llvm-dis-rust` versus 53.89 ms for
+`llvm-dis` (3.64x). Peak RSS is 7.6/6.1 MiB versus 63.6/60.5 MiB (8.4x/9.9x
+lower). CPU time removes most of the scheduler noise that affected the wall
+clock figures above.
