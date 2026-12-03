@@ -1555,9 +1555,12 @@ pub(crate) fn parse_float_bits(text: &str, kind: FloatKind) -> Option<u128> {
             _ => ('\0', rest),
         };
         let bits = u128::from_str_radix(digits, 16).ok()?;
+        if matches!(tag, 'H' | 'R') && bits > 0xffff {
+            return None;
+        }
         return Some(match tag {
-            'H' => bits & 0xffff,
-            'R' => bits & 0xffff,
+            'H' => bits,
+            'R' => bits,
             'K' => bits & ((1u128 << 80) - 1),
             'L' => ((bits & u128::from(u64::MAX)) << 64) | (bits >> 64),
             'M' => bits,
@@ -7383,21 +7386,32 @@ impl<'a> Parser<'a> {
                 let mut count = None;
                 let mut align = None;
                 let mut addrspace = alloca_address_space(&self.module);
+                let mut saw_addrspace = false;
                 while self.eat_punct(',') {
-                    if self.at_eol()
-                        || self.at_eof()
-                        || matches!(self.peek_kind(), TokenKind::Meta(_))
-                    {
+                    if matches!(self.peek_kind(), TokenKind::Meta(_)) {
                         break;
                     }
+                    if self.at_eol() || self.at_eof() {
+                        return Err(self.error("expected metadata after comma"));
+                    }
                     if self.eat_ident("align") {
+                        if saw_addrspace {
+                            return Err(self.error("expected metadata after comma"));
+                        }
                         align = Some(self.expect_u64("alignment")?);
                     } else if self.eat_ident("addrspace") {
+                        if saw_addrspace {
+                            return Err(self.error("expected metadata after comma"));
+                        }
                         self.expect_punct('(')?;
                         let value = self.expect_int()?;
                         addrspace = self.parse_addrspace(value)?;
                         self.expect_punct(')')?;
+                        saw_addrspace = true;
                     } else {
+                        if saw_addrspace {
+                            return Err(self.error("expected metadata after comma"));
+                        }
                         let count_ty = self.parse_type()?;
                         count = Some(self.parse_value_forward(function, count_ty)?);
                     }

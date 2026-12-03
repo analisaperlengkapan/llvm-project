@@ -724,6 +724,9 @@ require a parenthesized type, and `byval` rejects `void` and function types.
 `safestack` is function-only, while `builtin` is callsite-only. Target extension
 types validate parameter order and the documented AArch64, RISC-V, and AMDGPU
 parameter counts. Instruction alignments above `2^32` are rejected.
+`mustprogress` is function-only, callsite `align` is rejected, alloca options
+must follow the accepted order with metadata after the final comma, and half or
+bfloat hex literals above 16 bits are rejected.
 
 `uselistorder` directives are parsed instead of skipped. Value directives check
 the referenced type, use count, index range, duplicate indexes, and no-op

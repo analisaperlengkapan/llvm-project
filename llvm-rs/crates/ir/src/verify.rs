@@ -996,9 +996,14 @@ fn verify_attribute_slot(
                     )));
                 }
             }
-            "safestack" if !matches!(slot, AttrSlot::Function) => {
+            "safestack" | "mustprogress" if !matches!(slot, AttrSlot::Function) => {
                 errors.push(Error::verify(format!(
-                    "'safestack' is only valid on functions in {context}"
+                    "'{name}' is only valid on functions in {context}"
+                )));
+            }
+            "align" if matches!(slot, AttrSlot::Call) => {
+                errors.push(Error::verify(format!(
+                    "'align' does not apply to calls in {context}"
                 )));
             }
             "immarg" => {

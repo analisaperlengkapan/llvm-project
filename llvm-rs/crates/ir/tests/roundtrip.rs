@@ -4712,3 +4712,51 @@ define void @g() {
 "#,
     );
 }
+
+#[test]
+fn validates_mustprogress_and_call_align_positions() {
+    for source in [
+        "define void @f(i8 mustprogress %a) {\n  ret void\n}\n",
+        "define mustprogress void @f(i8 %a) {\n  ret void\n}\n",
+        "declare void @f()\ndefine void @g() {\n  call void @f() align 8\n  ret void\n}\n",
+    ] {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+    roundtrip("define void @f() mustprogress {\n  ret void\n}\n");
+    roundtrip("declare void @f()\ndefine void @g() {\n  call void @f()\n  ret void\n}\n");
+}
+
+#[test]
+fn rejects_trailing_commas_and_reordered_alloca_options() {
+    for source in [
+        "define void @f() {\n  %p = alloca i32, addrspace(1),\n  ret void\n}\n",
+        "define void @f() {\n  %p = alloca i32, addrspace(1), align 4\n  ret void\n}\n",
+    ] {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+    roundtrip("define void @f() {\n  %p = alloca i32, align 4, addrspace(1)\n  ret void\n}\n");
+    roundtrip(
+        "define void @f() {\n  %p = alloca i32, i32 4, align 4, addrspace(1), !dbg !0\n  ret void\n}\n!0 = !{}\n",
+    );
+}
+
+#[test]
+fn rejects_oversized_half_and_bfloat_hex_literals() {
+    for source in [
+        "define half @f() {\n  ret half 0xH5F2F00\n}\n",
+        "define bfloat @f() {\n  ret bfloat 0xR5F2F00\n}\n",
+    ] {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+    roundtrip("define half @f() {\n  ret half 0xH3C00\n}\n");
+    roundtrip("define bfloat @f() {\n  ret bfloat 0xR3F80\n}\n");
+}
