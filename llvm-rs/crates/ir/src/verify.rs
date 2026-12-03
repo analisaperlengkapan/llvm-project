@@ -222,6 +222,12 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
                         module.name(function.name)
                     )));
                 }
+                if matches!(module.types.get(*expected), Type::Void | Type::Label) {
+                    errors.push(Error::verify(format!(
+                        "invalid type for function argument in @{}",
+                        module.name(function.name)
+                    )));
+                }
             }
         }
         if let Some(comdat) = function.comdat()
@@ -538,6 +544,21 @@ fn verify_debug_node(module: &Module, node: &DebugNode, errors: &mut Vec<VerifyE
         }
         _ => {}
     }
+}
+
+fn is_first_class_type(module: &Module, ty: TypeId) -> bool {
+    matches!(
+        module.types.get(ty),
+        Type::Int(_)
+            | Type::Byte(_)
+            | Type::Float(_)
+            | Type::Pointer(_)
+            | Type::Array { .. }
+            | Type::Vector { .. }
+            | Type::Struct { .. }
+            | Type::X86Mmx
+            | Type::Target { .. }
+    )
 }
 
 fn scalar_shape(module: &Module, ty: TypeId) -> Option<(TypeId, Option<u32>)> {
@@ -1755,6 +1776,11 @@ fn verify_instruction(
             }
         }
         InstKind::Phi { incoming } => {
+            if let Some(ty) = result_ty
+                && !is_first_class_type(module, ty)
+            {
+                errors.push(Error::verify("phi node must have first class type"));
+            }
             let expected = result.map(|local| function.local_type(local));
             for (value, block) in incoming {
                 check_operand(module, function, *value, errors, "phi value");

@@ -709,6 +709,13 @@ for scalar-to-vector bitcasts. GEP verification checks vector index lengths,
 i32 constant struct indices, scalable vector struct indices, aggregate field
 bounds, and the result pointer shape.
 
+Address spaces are limited to 24 bits in types, globals, functions, allocas,
+and data layouts. Empty quoted names are still treated as unnamed slots, but NUL
+bytes in names are rejected. Pointer-to-pointer spellings such as `ptr*` are
+rejected while legacy typed pointers such as `i32*` are accepted. Function
+parameters may not be `void` or `label`, and phi results must have first-class
+type.
+
 `uselistorder` directives are parsed instead of skipped. Value directives check
 the referenced type, use count, index range, duplicate indexes, and no-op
 orders. Directives must follow every instruction in a function. Constant

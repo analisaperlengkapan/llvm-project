@@ -34,6 +34,8 @@ use crate::value::{Operand, OperandKind};
 /// Parser error. Kept as an alias so callers can use the shared error type.
 pub type ParseError = Error;
 
+const MAX_ADDRSPACE: u128 = (1 << 24) - 1;
+
 /// Parses one textual IR module.
 pub fn lex_count(source: &str) -> core::result::Result<usize, ParseError> {
     let mut lexer = Lexer::new(source);
@@ -540,6 +542,12 @@ impl<'a> Lexer<'a> {
     fn read_sigil_name(&mut self, start: usize) -> Result<Cow<'a, str>> {
         if self.peek_byte() == Some(b'"') {
             let bytes = self.read_quoted(start)?;
+            if bytes.contains(&0) {
+                return Err(Error::parse_at(
+                    "NUL character is not allowed in names",
+                    Span::new(start, self.pos),
+                ));
+            }
             return match bytes {
                 Cow::Borrowed(bytes) => {
                     core::str::from_utf8(bytes).map(Cow::Borrowed).map_err(|_| {
@@ -4419,8 +4427,7 @@ impl<'a> Parser<'a> {
                     self.expect_punct('(')?;
                     let value = self.expect_int()?;
                     self.expect_punct(')')?;
-                    addrspace = u32::try_from(value)
-                        .map_err(|_| self.error("global address space is out of range"))?;
+                    addrspace = self.parse_addrspace(value)?;
                 }
                 "global" => {
                     is_const = false;
@@ -4974,9 +4981,7 @@ impl<'a> Parser<'a> {
                                 self.expect_punct('(')?;
                                 let value = self.expect_int()?;
                                 self.expect_punct(')')?;
-                                function.addrspace = u32::try_from(value).map_err(|_| {
-                                    self.error("function address space is out of range")
-                                })?;
+                                function.addrspace = self.parse_addrspace(value)?;
                                 if function.addrspace != 0 {
                                     self.saw_nonzero_addrspace = true;
                                 }
@@ -5432,6 +5437,9 @@ impl<'a> Parser<'a> {
     ) -> Result<(Symbol, Cow<'a, str>, bool)> {
         match name {
             Some((name, numeric)) => {
+                if name.as_bytes().contains(&0) {
+                    return Err(self.error("NUL character is not allowed in names"));
+                }
                 if name.is_empty() {
                     let value = self.next_value;
                     self.next_value += 1;
@@ -5471,6 +5479,9 @@ impl<'a> Parser<'a> {
                 return Ok(());
             }
             if self.at_eof() {
+                if let Some(error) = self.lex_error.take() {
+                    return Err(error);
+                }
                 return Err(self.error("unterminated function body"));
             }
             if let TokenKind::Ident(text) = self.peek_kind()
@@ -5638,6 +5649,12 @@ impl<'a> Parser<'a> {
             _ => return Err(Error::parse_at("expected a basic block label", token.span)),
         };
         self.expect_punct(':')?;
+        if name.as_bytes().contains(&0) {
+            return Err(Error::parse_at(
+                "NUL character is not allowed in names",
+                token.span,
+            ));
+        }
         if name.is_empty() {
             let value = self.next_value;
             self.next_value += 1;
@@ -5745,8 +5762,7 @@ impl<'a> Parser<'a> {
                         self.expect_punct('(')?;
                         let addrspace = self.expect_int()?;
                         self.expect_punct(')')?;
-                        u32::try_from(addrspace)
-                            .map_err(|_| self.error("pointer address space is out of range"))?
+                        self.parse_addrspace(addrspace)?
                     } else {
                         0
                     };
@@ -5833,18 +5849,23 @@ impl<'a> Parser<'a> {
         let mut base = base;
         loop {
             if matches!(self.peek_kind(), TokenKind::Punct('*')) {
+                if matches!(self.module.types.get(base), Type::Pointer(_)) {
+                    return Err(self.error("ptr* is invalid - use ptr instead"));
+                }
                 self.advance();
                 base = self.module.types.pointer();
                 continue;
             }
             if matches!(self.peek_kind(), TokenKind::Ident(text) if &**text == "addrspace") {
+                if matches!(self.module.types.get(base), Type::Pointer(_)) {
+                    return Err(self.error("ptr* is invalid - use ptr instead"));
+                }
                 self.advance();
                 self.expect_punct('(')?;
                 let addrspace = self.expect_int()?;
                 self.expect_punct(')')?;
                 self.expect_punct('*')?;
-                let addrspace = u32::try_from(addrspace)
-                    .map_err(|_| self.error("pointer address space is out of range"))?;
+                let addrspace = self.parse_addrspace(addrspace)?;
                 base = self.module.types.pointer_in(addrspace);
                 continue;
             }
@@ -5885,6 +5906,13 @@ impl<'a> Parser<'a> {
         }
         self.expect_punct(close)?;
         Ok(fields)
+    }
+
+    fn parse_addrspace(&mut self, value: u128) -> Result<u32> {
+        if value > MAX_ADDRSPACE {
+            return Err(self.error("invalid address space, must be a 24-bit integer"));
+        }
+        Ok(value as u32)
     }
 
     fn parse_constant(&mut self, ty: TypeId) -> Result<ConstId> {
@@ -7325,8 +7353,8 @@ impl<'a> Parser<'a> {
                         align = Some(self.expect_u64("alignment")?);
                     } else if self.eat_ident("addrspace") {
                         self.expect_punct('(')?;
-                        addrspace = u32::try_from(self.expect_int()?)
-                            .map_err(|_| self.error("alloca address space is out of range"))?;
+                        let value = self.expect_int()?;
+                        addrspace = self.parse_addrspace(value)?;
                         self.expect_punct(')')?;
                     } else {
                         let count_ty = self.parse_type()?;
@@ -8774,7 +8802,15 @@ impl<'a> Parser<'a> {
     fn expect_local(&mut self) -> Result<(Cow<'a, str>, bool, Span)> {
         let token = self.take();
         match token.kind {
-            TokenKind::Local(name) => Ok((name, token.numeric, token.span)),
+            TokenKind::Local(name) => {
+                if name.as_bytes().contains(&0) {
+                    return Err(Error::parse_at(
+                        "NUL character is not allowed in names",
+                        token.span,
+                    ));
+                }
+                Ok((name, token.numeric, token.span))
+            }
             other => Err(Error::parse_at(
                 format!("expected a local name, found {other:?}"),
                 token.span,
@@ -8842,7 +8878,15 @@ impl<'a> Parser<'a> {
     fn expect_global(&mut self) -> Result<(Cow<'a, str>, Span, bool)> {
         let token = self.take();
         match token.kind {
-            TokenKind::Global(name) => Ok((name, token.span, token.quoted)),
+            TokenKind::Global(name) => {
+                if name.as_bytes().contains(&0) {
+                    return Err(Error::parse_at(
+                        "NUL character is not allowed in names",
+                        token.span,
+                    ));
+                }
+                Ok((name, token.span, token.quoted))
+            }
             other => Err(Error::parse_at(
                 format!("expected a global name, found {other:?}"),
                 token.span,

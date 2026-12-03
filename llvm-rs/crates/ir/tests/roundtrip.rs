@@ -4446,3 +4446,62 @@ uselistorder i5 7, { 1, 0 }"#,
         assert!(!printed.is_empty(), "expected acceptance for:\n{source}");
     }
 }
+
+#[test]
+fn rejects_invalid_address_spaces_pointer_to_pointer_and_names() {
+    let cases = [
+        r#"define void @f() {
+  %y = alloca i32, addrspace(16777216)
+  ret void
+}"#,
+        "target datalayout = \"A16777216\"\n",
+        r#"define void @f(ptr %a) {
+  %b = bitcast ptr %a to ptr*
+  ret void
+}"#,
+        r#"define void @f(ptr addrspace(3) %a) {
+  %b = bitcast ptr addrspace(3) %a to ptr addrspace(3)*
+  ret void
+}"#,
+        "define void @f() {\n  %\"\0\" = add i32 1, 2\n  ret void\n}\n",
+        "define void @f() {\n\"\0\":\n  ret void\n}\n",
+        r#"define void @test(label %bb) {
+bb:
+  ret void
+}"#,
+        r#"define void @test() {
+entry:
+  ret void
+bb:
+  %phi = phi void ()
+  ret void
+}"#,
+    ];
+    for source in cases {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source:?}"
+        );
+    }
+}
+
+#[test]
+fn allows_legacy_typed_pointers_and_max_address_space() {
+    let cases = [
+        r#"define void @f(i32* %p) {
+  ret void
+}"#,
+        r#"define void @f() {
+  %y = alloca i32, addrspace(16777215)
+  ret void
+}"#,
+        r#"define void @f() {
+  %x = add i32 1, 2
+  ret void
+}"#,
+    ];
+    for source in cases {
+        let printed = roundtrip(source);
+        assert!(!printed.is_empty(), "expected acceptance for:\n{source}");
+    }
+}

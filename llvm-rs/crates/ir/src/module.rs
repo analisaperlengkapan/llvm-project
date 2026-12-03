@@ -3731,12 +3731,28 @@ impl Module {
 const MAX_POINTER_BITS: u64 = (1 << 24) - 1;
 
 pub(crate) fn validate_data_layout(layout: &str) -> core::result::Result<(), String> {
+    const MAX_ADDRSPACE: u64 = (1 << 24) - 1;
     for part in layout.split('-') {
+        if let Some(rest) = part.strip_prefix('A').or_else(|| part.strip_prefix('P')) {
+            if !matches!(rest.parse::<u64>(), Ok(value) if value <= MAX_ADDRSPACE) {
+                return Err("address space must be a 24-bit integer".to_string());
+            }
+            continue;
+        }
         let Some((name, rest)) = part.split_once(':') else {
             continue;
         };
-        if parse_pointer_addrspace(name).is_none() {
+        if name == "A" || name == "P" {
+            if !matches!(rest.parse::<u64>(), Ok(value) if value <= MAX_ADDRSPACE) {
+                return Err("address space must be a 24-bit integer".to_string());
+            }
             continue;
+        }
+        let Some(addrspace) = parse_pointer_addrspace(name) else {
+            continue;
+        };
+        if u64::from(addrspace) > MAX_ADDRSPACE {
+            return Err("address space must be a 24-bit integer".to_string());
         }
         let size = rest
             .split(':')
