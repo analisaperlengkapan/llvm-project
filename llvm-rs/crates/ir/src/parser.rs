@@ -74,6 +74,11 @@ pub fn parse_module_with_release<'a>(
     if let Some(error) = parser.lex_error {
         return Err(error);
     }
+    for id in &parser.summary_vtable_refs {
+        if !parser.summary_gv_ids.contains(id) {
+            return Err(parser.error(format!("use of undefined summary '^{id}'")));
+        }
+    }
     parser.resolve_block_addresses()?;
     parser.finish_metadata()?;
     parser.module.uniquify_metadata();
@@ -2337,6 +2342,8 @@ struct Parser<'a> {
     saw_debug_record: bool,
     saw_debug_intrinsic: bool,
     forward_global_types: FastHashMap<Symbol, TypeId>,
+    summary_gv_ids: FastHashSet<u32>,
+    summary_vtable_refs: Vec<u32>,
 }
 
 impl<'a> Parser<'a> {
@@ -2382,6 +2389,8 @@ impl<'a> Parser<'a> {
             saw_debug_record: false,
             saw_debug_intrinsic: false,
             forward_global_types: FastHashMap::default(),
+            summary_gv_ids: FastHashSet::default(),
+            summary_vtable_refs: Vec::new(),
         }
     }
 
@@ -9216,7 +9225,8 @@ impl<'a> Parser<'a> {
 
     fn parse_summary_line(&mut self) -> Result<()> {
         self.advance();
-        self.expect_int()?;
+        let slot = u32::try_from(self.expect_int()?)
+            .map_err(|_| self.error("summary slot is out of range"))?;
         self.expect_punct('=')?;
         let label = match self.peek_kind() {
             TokenKind::Ident(text) => text.clone(),
@@ -9236,6 +9246,9 @@ impl<'a> Parser<'a> {
         }
         self.advance();
         self.expect_punct(':')?;
+        if label == "gv" {
+            self.summary_gv_ids.insert(slot);
+        }
         if label == "flags" || label == "blockcount" {
             self.expect_int()?;
             self.skip_eol();
@@ -9259,6 +9272,16 @@ impl<'a> Parser<'a> {
                         && let TokenKind::Str(bytes) = self.peek_kind()
                     {
                         name = Some(bytes.to_vec());
+                        self.advance();
+                    }
+                    continue;
+                }
+                TokenKind::Punct('^') if label == "typeidCompatibleVTable" => {
+                    self.advance();
+                    if let TokenKind::Int(value) = self.peek_kind() {
+                        if let Ok(value) = u32::try_from(*value) {
+                            self.summary_vtable_refs.push(value);
+                        }
                         self.advance();
                     }
                     continue;

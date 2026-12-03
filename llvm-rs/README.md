@@ -738,7 +738,8 @@ records require metadata operands in their metadata slots, and a module may not
 mix `#dbg_*` records with legacy `llvm.dbg.*` intrinsics. Forward references to
 globals and functions must use the pointer address space of their eventual
 definition. ThinLTO summary entries validate their type label, parentheses, and
-`gv` names, including value info for defined functions.
+`gv` names, including value info for defined functions, and vtable summaries
+must reference defined `gv` entries.
 
 `uselistorder` directives are parsed instead of skipped. Value directives check
 the referenced type, use count, index range, duplicate indexes, and no-op
