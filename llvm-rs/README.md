@@ -1343,3 +1343,7 @@ out of line cost a call per access.
 Against `8a212d4` in-process (`taskset -c 0`, 41 interleaved runs):
 bitcode-read 7,015.3 -> 6,839.8 us (-2.2%), disassemble 9,900.0 -> 9,773.0 us
 (-1.1%).
+
+PGO `dist` from `ee274a5` (61 interleaved runs, child CPU time): `llvm-as-rust`
+16.61 ms vs LLVM 23 71.22 ms (4.29x), `llvm-dis-rust` 14.18 ms vs 52.43 ms
+(3.70x). Peak RSS 7.8/6.6 MiB vs 63.3/60.5 MiB (8.1x/9.2x lower).
