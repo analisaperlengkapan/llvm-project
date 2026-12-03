@@ -4505,3 +4505,55 @@ fn allows_legacy_typed_pointers_and_max_address_space() {
         assert!(!printed.is_empty(), "expected acceptance for:\n{source}");
     }
 }
+
+#[test]
+fn rejects_musttail_ellipsis_mismatch_and_select_fastmath() {
+    let cases = [
+        r#"%struct.A = type { i32 }
+declare ptr @f(ptr, ...)
+define ptr @f_thunk(ptr %this) {
+  %rv = musttail call ptr (ptr, ...) @f(ptr %this, ...)
+  ret ptr %rv
+}"#,
+        r#"%struct.A = type { i32 }
+declare ptr @f(ptr, ...)
+define ptr @f_thunk(ptr %this, ...) {
+  %rv = musttail call ptr (ptr, ...) @f(ptr %this)
+  ret ptr %rv
+}"#,
+        r#"define i32 @f(i1 %c, i32 %v) {
+  %s = select nnan i1 %c, i32 %v, i32 0
+  ret i32 %s
+}"#,
+    ];
+    for source in cases {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+}
+
+#[test]
+fn allows_matching_musttail_ellipsis_and_float_select_fastmath() {
+    let cases = [
+        r#"declare ptr @f(ptr, ...)
+define ptr @f_thunk(ptr %this) {
+  %rv = musttail call ptr (ptr, ...) @f(ptr %this)
+  ret ptr %rv
+}"#,
+        r#"declare ptr @f(ptr, ...)
+define ptr @f_thunk(ptr %this, ...) {
+  %rv = musttail call ptr (ptr, ...) @f(ptr %this, ...)
+  ret ptr %rv
+}"#,
+        r#"define float @f(i1 %c, float %v) {
+  %s = select nnan i1 %c, float %v, float 0.0
+  ret float %s
+}"#,
+    ];
+    for source in cases {
+        let printed = roundtrip(source);
+        assert!(!printed.is_empty(), "expected acceptance for:\n{source}");
+    }
+}

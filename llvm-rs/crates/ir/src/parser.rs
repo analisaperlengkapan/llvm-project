@@ -2016,6 +2016,7 @@ struct ParsedCall {
     callee: Operand,
     args: Vec<Operand>,
     arg_attrs: Vec<Arc<Vec<Attribute>>>,
+    varargs: bool,
 }
 
 const METADATA_DENSE_LIMIT: u32 = 1 << 16;
@@ -8094,6 +8095,22 @@ impl<'a> Parser<'a> {
         tail: TailKind,
     ) -> Result<(InstKind, Option<TypeId>)> {
         let call = self.parse_call_common(function, "call")?;
+        if tail == TailKind::MustTail {
+            let function_varargs = matches!(
+                self.module.types.get(function.ty),
+                Type::Function { varargs: true, .. }
+            );
+            if function_varargs && !call.varargs {
+                return Err(self.error(
+                    "expected '...' at end of argument list for musttail call in varargs function",
+                ));
+            }
+            if !function_varargs && call.varargs {
+                return Err(self.error(
+                    "unexpected ellipsis in argument list for musttail call in non-varargs function",
+                ));
+            }
+        }
         let result_ty = if self.module.types.get(call.ret_ty).is_void() {
             None
         } else {
@@ -8421,9 +8438,11 @@ impl<'a> Parser<'a> {
         self.skip_eol();
         let mut args = Vec::new();
         let mut arg_attrs: Vec<Arc<Vec<Attribute>>> = Vec::new();
+        let mut varargs = false;
         if !self.at_punct(')') {
             loop {
                 if self.eat_ellipsis() {
+                    varargs = true;
                     break;
                 }
                 let arg_ty = self.parse_type()?;
@@ -8485,6 +8504,7 @@ impl<'a> Parser<'a> {
                     callee,
                     args,
                     arg_attrs,
+                    varargs,
                 });
             }
             match self.module.types.get(declared) {
@@ -8532,6 +8552,7 @@ impl<'a> Parser<'a> {
             callee,
             args,
             arg_attrs,
+            varargs,
         })
     }
 

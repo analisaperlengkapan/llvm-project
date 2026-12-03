@@ -714,7 +714,8 @@ and data layouts. Empty quoted names are still treated as unnamed slots, but NUL
 bytes in names are rejected. Pointer-to-pointer spellings such as `ptr*` are
 rejected while legacy typed pointers such as `i32*` are accepted. Function
 parameters may not be `void` or `label`, and phi results must have first-class
-type.
+type. A `musttail` call must match the caller's varargs form, and `select`
+fast-math flags require a floating-point result.
 
 `uselistorder` directives are parsed instead of skipped. Value directives check
 the referenced type, use count, index range, duplicate indexes, and no-op

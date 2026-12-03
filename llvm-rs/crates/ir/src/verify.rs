@@ -546,6 +546,14 @@ fn verify_debug_node(module: &Module, node: &DebugNode, errors: &mut Vec<VerifyE
     }
 }
 
+fn is_fp_scalar_or_vector(module: &Module, ty: TypeId) -> bool {
+    match module.types.get(ty) {
+        Type::Float(_) => true,
+        Type::Vector { elem, .. } => matches!(module.types.get(*elem), Type::Float(_)),
+        _ => false,
+    }
+}
+
 fn is_first_class_type(module: &Module, ty: TypeId) -> bool {
     matches!(
         module.types.get(ty),
@@ -1798,7 +1806,7 @@ fn verify_instruction(
             cond,
             on_true,
             on_false,
-            ..
+            fastmath,
         } => {
             check_operand(module, function, *cond, errors, "select condition");
             check_operand(module, function, *on_true, errors, "select value");
@@ -1806,6 +1814,13 @@ fn verify_instruction(
             if !is_i1_or_vector_i1(module, cond.ty) {
                 errors.push(Error::verify(
                     "select condition is not i1 or a vector of i1",
+                ));
+            }
+            if !fastmath.is_empty()
+                && !result_ty.is_some_and(|ty| is_fp_scalar_or_vector(module, ty))
+            {
+                errors.push(Error::verify(
+                    "fast-math-flags specified for select without floating-point scalar or vector return type",
                 ));
             }
         }
