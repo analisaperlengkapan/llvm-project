@@ -1066,6 +1066,10 @@ fn write_debug_node(
             allocated,
             rank,
             annotations,
+            specification,
+            num_extra_inhabitants,
+            enum_kind,
+            bit_stride,
         } => {
             if *tag != 0 {
                 debug_field(out, &mut first, "tag");
@@ -1102,6 +1106,10 @@ fn write_debug_node(
             if !debug_int_or_meta_is_zero(module, *offset) {
                 debug_field(out, &mut first, "offset");
                 write_debug_int_or_meta(module, *offset, ids, out);
+            }
+            if *num_extra_inhabitants != 0 {
+                debug_field(out, &mut first, "num_extra_inhabitants");
+                write_u64(out, u64::from(*num_extra_inhabitants));
             }
             if *flags != 0 {
                 debug_field(out, &mut first, "flags");
@@ -1154,6 +1162,22 @@ fn write_debug_node(
             if annotations.is_some() {
                 debug_field(out, &mut first, "annotations");
                 write_debug_ref(module, *annotations, ids, out);
+            }
+            if specification.is_some() {
+                debug_field(out, &mut first, "specification");
+                write_debug_ref(module, *specification, ids, out);
+            }
+            if let Some(enum_kind) = *enum_kind {
+                debug_field(out, &mut first, "enumKind");
+                write_debug_enum(
+                    out,
+                    u64::from(enum_kind),
+                    debug::enum_kind_name(u64::from(enum_kind)),
+                );
+            }
+            if bit_stride.is_some() {
+                debug_field(out, &mut first, "bitStride");
+                write_debug_ref(module, *bit_stride, ids, out);
             }
         }
         DebugKind::SubroutineType { flags, cc, types } => {
@@ -3806,7 +3830,7 @@ fn write_const_value(
 
 fn write_scalar_int(module: &Module, ty: TypeId, value: u128, out: &mut String) {
     let bits = module.types.get(ty).int_bits().unwrap_or(32);
-    if bits == 1 {
+    if matches!(module.types.get(ty), Type::Int(1)) {
         out.push_str(if value & 1 == 1 { "true" } else { "false" });
     } else {
         let masked = if bits >= 128 {

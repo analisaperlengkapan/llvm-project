@@ -4017,3 +4017,69 @@ entry:
         "missing blank line before metadata: {text}"
     );
 }
+
+#[test]
+fn wide_decimal_literals_round_once_at_target_precision() {
+    let source = r#"
+@next = global fp128 1.0000000000000000000000000000000002
+@tenth = global fp128 0.1
+@one = global fp128 1.0
+@half_above = global half 1.0004882812500000000000001
+"#;
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains("@next = global fp128 f0x3FFF0000000000000000000000000001"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("@tenth = global fp128 f0x3FFB999999999999999999999999999A"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("@one = global fp128 1.000000e+00"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("@half_above = global half 1.000980e+00"),
+        "{printed}"
+    );
+    assert!(!printed.contains("1.000000e-01"), "{printed}");
+}
+
+#[test]
+fn one_bit_byte_constants_print_as_integers() {
+    let source = r#"
+@zero = global b1 0
+@one = global b1 1
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("@zero = global b1 0"), "{printed}");
+    assert!(printed.contains("@one = global b1 -1"), "{printed}");
+    assert!(!printed.contains("true"), "{printed}");
+    assert!(!printed.contains("false"), "{printed}");
+
+    for source in ["@x = global b1 true", "@x = global b1 false"] {
+        parse_module(source).expect_err("b1 does not accept i1 boolean spellings");
+    }
+    let i1 = roundtrip("@x = global i1 true\n@y = global i1 false\n");
+    assert!(i1.contains("@x = global i1 true"), "{i1}");
+    assert!(i1.contains("@y = global i1 false"), "{i1}");
+}
+
+#[test]
+fn composite_debug_fields_roundtrip() {
+    let source = r#"
+@g = global i32 0, !type !0
+!0 = !DICompositeType(tag: DW_TAG_array_type, size: 32, align: 64, num_extra_inhabitants: 7, specification: !1, enumKind: DW_APPLE_ENUM_KIND_Open, bitStride: !2)
+!1 = !DICompositeType(tag: DW_TAG_structure_type, name: "S")
+!2 = !DIExpression()
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("num_extra_inhabitants: 7"), "{printed}");
+    assert!(printed.contains("specification: !1"), "{printed}");
+    assert!(
+        printed.contains("enumKind: DW_APPLE_ENUM_KIND_Open"),
+        "{printed}"
+    );
+    assert!(printed.contains("bitStride: !DIExpression()"), "{printed}");
+}

@@ -241,6 +241,10 @@ pub enum DebugKind {
         allocated: Option<MetadataId>,
         rank: Option<MetadataId>,
         annotations: Option<MetadataId>,
+        specification: Option<MetadataId>,
+        num_extra_inhabitants: u32,
+        enum_kind: Option<u32>,
+        bit_stride: Option<MetadataId>,
     },
     AssignId,
 }
@@ -641,6 +645,8 @@ impl DebugNode {
                 allocated,
                 rank,
                 annotations,
+                specification,
+                bit_stride,
                 ..
             } => {
                 push(*name);
@@ -659,6 +665,8 @@ impl DebugNode {
                 push(*allocated);
                 push(*rank);
                 push(*annotations);
+                push(*specification);
+                push(*bit_stride);
             }
         }
     }
@@ -1093,6 +1101,22 @@ pub fn calling_convention_name(value: u64) -> Option<&'static str> {
 }
 
 /// Parses a `DICompileUnit::DebugEmissionKind` name.
+pub fn parse_enum_kind(name: &str) -> Option<u64> {
+    Some(match name {
+        "DW_APPLE_ENUM_KIND_Closed" => 0,
+        "DW_APPLE_ENUM_KIND_Open" => 1,
+        _ => return None,
+    })
+}
+
+pub fn enum_kind_name(value: u64) -> Option<&'static str> {
+    Some(match value {
+        0 => "DW_APPLE_ENUM_KIND_Closed",
+        1 => "DW_APPLE_ENUM_KIND_Open",
+        _ => return None,
+    })
+}
+
 pub fn parse_emission_kind(name: &str) -> Option<u64> {
     Some(match name {
         "NoDebug" => 0,

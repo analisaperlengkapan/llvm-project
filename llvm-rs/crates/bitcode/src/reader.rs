@@ -1527,6 +1527,11 @@ impl Reader {
         let allocated = self.debug_metadata_opt(opt(19))?;
         let rank = self.debug_metadata_opt(opt(20))?;
         let annotations = self.debug_metadata_opt(opt(21))?;
+        let num_extra_inhabitants = opt(22) as u32;
+        let specification = self.debug_metadata_opt(opt(23))?;
+        let enum_kind =
+            (operands.len() > 24 && operands[24] != u64::from(u32::MAX)).then(|| opt(24) as u32);
+        let bit_stride = self.debug_metadata_opt(opt(25))?;
         self.push_debug(
             distinct,
             DebugKind::CompositeType {
@@ -1551,6 +1556,10 @@ impl Reader {
                 allocated,
                 rank,
                 annotations,
+                specification,
+                num_extra_inhabitants,
+                enum_kind,
+                bit_stride,
             },
         )
     }

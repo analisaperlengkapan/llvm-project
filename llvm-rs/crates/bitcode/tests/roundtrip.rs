@@ -2637,3 +2637,34 @@ fn reads_cpp_debug_records_from_function_records() {
     );
     assert!(printed.contains("#dbg_label(!11, !9)"), "{printed}");
 }
+
+#[test]
+fn wide_decimal_and_composite_debug_fields_survive_bitcode() {
+    let source = r#"
+@next = global fp128 1.0000000000000000000000000000000002
+@tenth = global fp128 0.1
+@g = global i32 0, !type !0
+!0 = !DICompositeType(tag: DW_TAG_array_type, size: 32, align: 64, num_extra_inhabitants: 7, specification: !1, enumKind: DW_APPLE_ENUM_KIND_Open, bitStride: !2)
+!1 = !DICompositeType(tag: DW_TAG_structure_type, name: "S")
+!2 = !DIExpression()
+"#;
+    let mut module = parse_module(source).expect("parse wide decimal and debug fields");
+    let before = print_module(&module);
+    assert!(
+        before.contains("@next = global fp128 f0x3FFF0000000000000000000000000001"),
+        "{before}"
+    );
+    assert!(
+        before.contains("@tenth = global fp128 f0x3FFB999999999999999999999999999A"),
+        "{before}"
+    );
+    assert!(before.contains("num_extra_inhabitants: 7"), "{before}");
+    assert!(
+        before.contains("enumKind: DW_APPLE_ENUM_KIND_Open"),
+        "{before}"
+    );
+    let bytes = write_bitcode(&mut module).expect("write wide decimal and debug fields");
+    let read = read_bitcode(&bytes).expect("read wide decimal and debug fields");
+    verify_module(&read).expect("verify wide decimal and debug fields");
+    assert_eq!(before, print_module(&read));
+}

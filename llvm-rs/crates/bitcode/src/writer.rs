@@ -1961,6 +1961,10 @@ impl<'a> Writer<'a> {
                 allocated,
                 rank,
                 annotations,
+                specification,
+                num_extra_inhabitants,
+                enum_kind,
+                bit_stride,
             } => {
                 let (flags_word, size, offset) = (
                     u64::from(node.distinct) | 2 | 4,
@@ -1989,6 +1993,10 @@ impl<'a> Writer<'a> {
                 record.push(self.debug_opt_id(*allocated)?);
                 record.push(self.debug_opt_id(*rank)?);
                 record.push(self.debug_opt_id(*annotations)?);
+                record.push(u64::from(*num_extra_inhabitants));
+                record.push(self.debug_opt_id(*specification)?);
+                record.push(u64::from(enum_kind.unwrap_or(u32::MAX)));
+                record.push(self.debug_opt_id(*bit_stride)?);
                 self.stream.emit_record(METADATA_COMPOSITE_TYPE, &record);
             }
             DebugKind::SubroutineType { flags, cc, types } => {

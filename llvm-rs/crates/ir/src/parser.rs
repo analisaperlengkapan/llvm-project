@@ -7,6 +7,7 @@
 
 use std::borrow::Cow;
 use std::cell::Cell;
+use std::cmp::Ordering;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -945,8 +946,54 @@ fn round_shift_sticky(sig: u128, shift: u32, sticky: bool) -> u128 {
 
 fn encode_binary(sign: bool, sig: u128, exp2: i32, sticky: bool, kind: FloatKind) -> u128 {
     if kind == FloatKind::PpcFp128 {
-        let high = encode_binary(sign, sig, exp2, sticky, FloatKind::Double) as u64;
-        return u128::from(high) << 64;
+        if sig == 0 {
+            let high = encode_binary(sign, 0, 0, false, FloatKind::Double) as u64;
+            return u128::from(high) << 64;
+        }
+        let Some(layout) = binary_layout(FloatKind::Double) else {
+            return 0;
+        };
+        let msb = 127 - sig.leading_zeros();
+        let mut exponent = exp2.saturating_add(msb as i32);
+        if exponent > layout.bias {
+            let high = encode_binary(sign, 1, 1 << 20, false, FloatKind::Double) as u64;
+            return u128::from(high) << 64;
+        }
+        let precision = 106u32;
+        let shift = msb as i32 + 1 - precision as i32;
+        let mut significand = if shift > 0 {
+            round_shift_sticky(sig, shift as u32, sticky)
+        } else {
+            sig << (-shift) as u32
+        };
+        if significand >> precision != 0 {
+            significand >>= 1;
+            exponent += 1;
+        }
+        let mut high_significand = round_shift_sticky(significand, 53, false);
+        if high_significand >> 53 != 0 {
+            high_significand >>= 1;
+            exponent += 1;
+        }
+        let high = encode_binary(
+            sign,
+            high_significand,
+            exponent - 52,
+            false,
+            FloatKind::Double,
+        ) as u64;
+        let residual = significand as i128 - ((high_significand as i128) << 53);
+        if residual == 0 {
+            return u128::from(high) << 64;
+        }
+        let low = encode_binary(
+            (residual < 0) != sign,
+            residual.unsigned_abs(),
+            exponent - 105,
+            false,
+            FloatKind::Double,
+        ) as u64;
+        return (u128::from(high) << 64) | u128::from(low);
     }
     let layout = match binary_layout(kind) {
         Some(layout) => layout,
@@ -956,7 +1003,12 @@ fn encode_binary(sign: bool, sig: u128, exp2: i32, sticky: bool, kind: FloatKind
     let sign_bit = if sign { 1u128 << sign_shift } else { 0 };
     let exp_shift = layout.frac_bits + u32::from(layout.integer);
     let exp_all = (1u128 << layout.exp_bits) - 1;
-    let inf = sign_bit | (exp_all << exp_shift);
+    let integer_bit = if layout.integer {
+        1u128 << layout.frac_bits
+    } else {
+        0
+    };
+    let inf = sign_bit | (exp_all << exp_shift) | integer_bit;
     if sig == 0 {
         return sign_bit;
     }
@@ -1053,6 +1105,371 @@ fn encode_f64_nan(sign: bool, bits: u64, kind: FloatKind) -> u128 {
     }
 }
 
+const DECIMAL_SIGNIFICAND_DIGITS: usize = 38;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct BigUint {
+    limbs: Vec<u32>,
+}
+
+impl BigUint {
+    fn from_u128(mut value: u128) -> Self {
+        let mut limbs = Vec::new();
+        while value != 0 {
+            limbs.push(value as u32);
+            value >>= 32;
+        }
+        Self { limbs }
+    }
+
+    fn is_zero(&self) -> bool {
+        self.limbs.is_empty()
+    }
+
+    fn bit_len(&self) -> usize {
+        match self.limbs.last() {
+            Some(&last) => (self.limbs.len() - 1) * 32 + (32 - last.leading_zeros() as usize),
+            None => 0,
+        }
+    }
+
+    fn bit(&self, index: usize) -> bool {
+        let limb = index / 32;
+        let offset = index % 32;
+        self.limbs
+            .get(limb)
+            .is_some_and(|&value| value & (1u32 << offset) != 0)
+    }
+
+    fn any_bits_below(&self, limit: usize) -> bool {
+        let full = limit / 32;
+        if self.limbs.iter().take(full).any(|&limb| limb != 0) {
+            return true;
+        }
+        let rem = limit % 32;
+        rem != 0
+            && self
+                .limbs
+                .get(full)
+                .is_some_and(|&limb| limb & ((1u32 << rem) - 1) != 0)
+    }
+
+    fn mul_small(&mut self, factor: u32) {
+        let mut carry = 0u64;
+        for limb in &mut self.limbs {
+            let value = u64::from(*limb) * u64::from(factor) + carry;
+            *limb = value as u32;
+            carry = value >> 32;
+        }
+        if carry != 0 {
+            self.limbs.push(carry as u32);
+        }
+    }
+
+    fn shl(&self, bits: usize) -> Self {
+        let mut out = self.clone();
+        out.shl_assign(bits);
+        out
+    }
+
+    fn shl_assign(&mut self, bits: usize) {
+        if self.is_zero() {
+            return;
+        }
+        let words = bits / 32;
+        let rem = (bits % 32) as u32;
+        if words != 0 {
+            let mut limbs = vec![0; words];
+            limbs.extend_from_slice(&self.limbs);
+            self.limbs = limbs;
+        }
+        if rem != 0 {
+            let mut carry = 0u32;
+            for limb in &mut self.limbs[words..] {
+                let value = (u64::from(*limb) << rem) | u64::from(carry);
+                *limb = value as u32;
+                carry = (value >> 32) as u32;
+            }
+            if carry != 0 {
+                self.limbs.push(carry);
+            }
+        }
+    }
+
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.limbs
+            .len()
+            .cmp(&other.limbs.len())
+            .then_with(|| self.limbs.iter().rev().cmp(other.limbs.iter().rev()))
+    }
+
+    fn sub_assign(&mut self, other: &Self) {
+        let mut borrow = 0i64;
+        for index in 0..self.limbs.len() {
+            let rhs = i64::from(other.limbs.get(index).copied().unwrap_or(0));
+            let value = i64::from(self.limbs[index]) - rhs - borrow;
+            if value < 0 {
+                self.limbs[index] = (value + (1i64 << 32)) as u32;
+                borrow = 1;
+            } else {
+                self.limbs[index] = value as u32;
+                borrow = 0;
+            }
+        }
+        while self.limbs.last() == Some(&0) {
+            self.limbs.pop();
+        }
+    }
+
+    fn to_u128(&self) -> u128 {
+        let mut value = 0u128;
+        for (index, limb) in self.limbs.iter().take(4).enumerate() {
+            value |= u128::from(*limb) << (index * 32);
+        }
+        value
+    }
+
+    fn shr_u128(&self, shift: usize) -> u128 {
+        let mut value = 0u128;
+        for index in 0..128 {
+            if self.bit(shift + index) {
+                value |= 1u128 << index;
+            }
+        }
+        value
+    }
+}
+
+fn pow5(exponent: usize) -> BigUint {
+    let mut value = BigUint::from_u128(1);
+    for _ in 0..exponent {
+        value.mul_small(5);
+    }
+    value
+}
+
+fn div_rem(num: &BigUint, den: &BigUint) -> (u128, BigUint) {
+    let mut remainder = num.clone();
+    let mut shift = remainder.bit_len().saturating_sub(den.bit_len());
+    while shift != 0 && remainder.cmp(&den.shl(shift)) == Ordering::Less {
+        shift -= 1;
+    }
+    debug_assert!(shift < 128);
+    let mut quotient = 0u128;
+    for index in (0..=shift).rev() {
+        let divisor = den.shl(index);
+        if remainder.cmp(&divisor) != Ordering::Less {
+            remainder.sub_assign(&divisor);
+            quotient |= 1u128 << index;
+        }
+    }
+    (quotient, remainder)
+}
+
+fn round_shifted(quotient: u128, guard: bool, lower: bool, sticky: bool) -> u128 {
+    if guard && (lower || sticky || quotient & 1 == 1) {
+        quotient + 1
+    } else {
+        quotient
+    }
+}
+
+fn round_divided(quotient: u128, remainder: &BigUint, denominator: &BigUint, sticky: bool) -> u128 {
+    match remainder.shl(1).cmp(denominator) {
+        Ordering::Greater => quotient + 1,
+        Ordering::Equal if sticky || quotient & 1 == 1 => quotient + 1,
+        _ => quotient,
+    }
+}
+
+fn parse_decimal_exponent(text: &str) -> Option<i64> {
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let mut value = 0i64;
+    for byte in digits.bytes() {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        value = value
+            .saturating_mul(10)
+            .saturating_add(i64::from(byte - b'0'));
+    }
+    Some(if negative { -value } else { value })
+}
+
+fn parse_decimal_parts(text: &str) -> Option<(u128, i64, bool)> {
+    let (mantissa, exponent) = match text.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, parse_decimal_exponent(exponent)?),
+        None => (text, 0),
+    };
+    let (integer, fraction) = match mantissa.split_once('.') {
+        Some((integer, fraction)) => (integer, fraction),
+        None => (mantissa, ""),
+    };
+    if integer.is_empty() && fraction.is_empty() {
+        return None;
+    }
+    let total_digits = integer.len() + fraction.len();
+    let mut first_nonzero = None;
+    for (index, byte) in integer.bytes().chain(fraction.bytes()).enumerate() {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        if first_nonzero.is_none() && byte != b'0' {
+            first_nonzero = Some(index);
+        }
+    }
+    let Some(first_nonzero) = first_nonzero else {
+        return Some((0, 0, false));
+    };
+    let mut significand = 0u128;
+    let mut kept = 0usize;
+    let mut sticky = false;
+    for byte in integer.bytes().chain(fraction.bytes()).skip(first_nonzero) {
+        let digit = u128::from(byte - b'0');
+        if kept < DECIMAL_SIGNIFICAND_DIGITS {
+            significand = significand * 10 + digit;
+            kept += 1;
+        } else if digit != 0 {
+            sticky = true;
+        }
+    }
+    let dropped = total_digits - first_nonzero - kept;
+    let exp10 = exponent
+        .saturating_sub(fraction.len() as i64)
+        .saturating_add(dropped as i64);
+    Some((significand, exp10, sticky))
+}
+
+fn decimal_layout(kind: FloatKind) -> Option<(u32, i32, i32)> {
+    let layout = binary_layout(if kind == FloatKind::PpcFp128 {
+        FloatKind::Double
+    } else {
+        kind
+    })?;
+    let precision = if kind == FloatKind::PpcFp128 {
+        106
+    } else {
+        layout.frac_bits + 1
+    };
+    let min_exp = 1 - layout.bias;
+    Some((precision, layout.bias, min_exp))
+}
+
+fn parse_decimal_bits(
+    negative: bool,
+    significand: u128,
+    exp10: i64,
+    sticky: bool,
+    kind: FloatKind,
+) -> Option<u128> {
+    if significand == 0 {
+        return Some(encode_binary(negative, 0, 0, false, kind));
+    }
+    let (precision, bias, min_exp) = decimal_layout(kind)?;
+    let approx = (significand as f64).log2() + exp10 as f64 * std::f64::consts::LOG2_10;
+    if approx > f64::from(bias) + 4.0 {
+        return None;
+    }
+    let min_subnormal = i64::from(min_exp) - i64::from(precision) + 1;
+    if approx < min_subnormal as f64 - 4.0 {
+        return None;
+    }
+    let (quotient, mut exponent, residual) = if exp10 >= 0 {
+        let mut integer = BigUint::from_u128(significand);
+        for _ in 0..usize::try_from(exp10).ok()? {
+            integer.mul_small(5);
+        }
+        let bits = integer.bit_len();
+        let exponent = exp10 + bits as i64 - 1;
+        if bits > precision as usize {
+            let shift = bits - precision as usize;
+            let quotient = integer.shr_u128(shift);
+            let guard = integer.bit(shift - 1);
+            let lower = integer.any_bits_below(shift - 1);
+            let rounded = round_shifted(quotient, guard, lower, sticky);
+            let rounded_up = rounded != quotient;
+            (
+                rounded,
+                exponent,
+                if rounded_up { false } else { lower || sticky },
+            )
+        } else {
+            (
+                integer.to_u128() << (precision as usize - bits),
+                exponent,
+                sticky,
+            )
+        }
+    } else {
+        let exponent10 = usize::try_from(exp10.unsigned_abs()).ok()?;
+        let denominator = pow5(exponent10);
+        let numerator = BigUint::from_u128(significand);
+        let mut fraction_exponent = numerator.bit_len() as i64 - denominator.bit_len() as i64;
+        let ordered = if fraction_exponent >= 0 {
+            numerator.cmp(&denominator.shl(fraction_exponent as usize))
+        } else {
+            numerator
+                .shl(fraction_exponent.unsigned_abs() as usize)
+                .cmp(&denominator)
+        };
+        if ordered == Ordering::Less {
+            fraction_exponent -= 1;
+        }
+        let exponent = fraction_exponent - exponent10 as i64;
+        let scale = i64::from(precision) - 1 - fraction_exponent;
+        let (scaled_numerator, scaled_denominator) = if scale >= 0 {
+            (numerator.shl(scale as usize), denominator)
+        } else {
+            (numerator, denominator.shl(scale.unsigned_abs() as usize))
+        };
+        let (quotient, remainder) = div_rem(&scaled_numerator, &scaled_denominator);
+        let rounded = round_divided(quotient, &remainder, &scaled_denominator, sticky);
+        let rounded_up = rounded != quotient;
+        (
+            rounded,
+            exponent,
+            if rounded_up {
+                false
+            } else {
+                !remainder.is_zero() || sticky
+            },
+        )
+    };
+    let quotient = if quotient >> precision != 0 {
+        exponent += 1;
+        quotient >> 1
+    } else {
+        quotient
+    };
+    let exp2 = i32::try_from(exponent - i64::from(precision) + 1).ok()?;
+    let bits = encode_binary(negative, quotient, exp2, residual, kind);
+    if decimal_rounds_to_zero_or_inf(bits, kind) {
+        return None;
+    }
+    Some(bits)
+}
+
+fn decimal_rounds_to_zero_or_inf(bits: u128, kind: FloatKind) -> bool {
+    let zero = if kind == FloatKind::PpcFp128 {
+        bits & ((1u128 << 127) - 1) == 0
+    } else {
+        binary_layout(kind).is_some_and(|layout| {
+            let sign_shift = layout.exp_bits + layout.frac_bits + u32::from(layout.integer);
+            bits & ((1u128 << sign_shift) - 1) == 0
+        })
+    };
+    zero || matches!(
+        crate::float::format_special(bits, kind),
+        Some(text) if text.ends_with("inf")
+    )
+}
+
 fn valid_bit_width(bits: u32) -> bool {
     (1..=(1 << 23)).contains(&bits)
 }
@@ -1117,8 +1534,8 @@ pub(crate) fn parse_float_bits(text: &str, kind: FloatKind) -> Option<u128> {
             _ => encode_f64(f64::from_bits(bits as u64), kind),
         });
     }
-    let value = text.parse::<f64>().ok()?;
-    Some(encode_f64(value, kind))
+    let (significand, exp10, sticky) = parse_decimal_parts(unsigned)?;
+    parse_decimal_bits(negative, significand, exp10, sticky, kind)
 }
 
 fn round_shift(value: u64, shift: u32) -> u64 {
@@ -2707,6 +3124,12 @@ impl<'a> Parser<'a> {
                 allocated: self.debug_meta(fields, "allocated"),
                 rank: self.debug_meta_or_int(fields, "rank"),
                 annotations: self.debug_meta(fields, "annotations"),
+                specification: self.debug_meta(fields, "specification"),
+                num_extra_inhabitants: debug_int(fields, "num_extra_inhabitants").unwrap_or(0)
+                    as u32,
+                enum_kind: debug_enum(fields, "enumKind", debug::parse_enum_kind)
+                    .map(|value| value as u32),
+                bit_stride: self.debug_meta(fields, "bitStride"),
             },
             "DISubroutineType" => DebugKind::SubroutineType {
                 flags: debug_flags(fields, "flags", debug::parse_di_flag).unwrap_or(0) as u32,
@@ -5262,8 +5685,12 @@ impl<'a> Parser<'a> {
                     return self.parse_const_binary(ty, op, span);
                 }
                 let kind = match &*text {
-                    "true" => ConstKind::Int(1),
-                    "false" => ConstKind::Int(0),
+                    "true" if matches!(self.module.types.get(ty), Type::Int(1)) => {
+                        ConstKind::Int(1)
+                    }
+                    "false" if matches!(self.module.types.get(ty), Type::Int(1)) => {
+                        ConstKind::Int(0)
+                    }
                     "null" => ConstKind::Null,
                     "none" => ConstKind::Null,
                     "undef" => ConstKind::Undef,
@@ -8937,23 +9364,41 @@ entry:
     }
 
     #[test]
+    fn decimal_float_overflow_and_underflow_match_llvm() {
+        for source in [
+            "@x = global half 1.0e-20",
+            "@x = global bfloat 1.0e-50",
+            "@x = global half 2.9802322387695312e-8",
+            "@x = global half 65520.0",
+            "@x = global float 3.4028236e38",
+            "@x = global fp128 1.0e-4967",
+            "@x = global fp128 1.0e4933",
+            "@x = global x86_fp80 1.1897314953572318e4932",
+            "@x = global ppc_fp128 1.0e309",
+        ] {
+            parse_module(source).expect_err("decimal constant must not overflow or underflow");
+        }
+        for source in [
+            "@x = global half 2.99e-8",
+            "@x = global fp128 6.5e-4966",
+            "@x = global fp128 1.0e4932",
+        ] {
+            parse_module(source).expect("decimal constant is representable");
+        }
+    }
+
+    #[test]
     fn rounds_half_and_bfloat_literals() {
         let source = r#"
-@tiny_h = global half 1.0e-20
 @below_h = global half 1.0014648437499998
 @mid_h = global half 1.00146484375
 @above_h = global half 1.0014648437500002
-@tiny_b = global bfloat 1.0e-50
 @below_b = global bfloat 1.0039062499999998
 @mid_b = global bfloat 1.00390625
 @above_b = global bfloat 1.0039062500000002
 "#;
         let module = parse_module(source).expect("parse");
         let printed = print_module(&module);
-        assert!(
-            printed.contains("@tiny_h = global half 0.000000e+00"),
-            "{printed}"
-        );
         assert!(
             printed.contains("@below_h = global half 1.000980e+00"),
             "{printed}"
@@ -8964,10 +9409,6 @@ entry:
         );
         assert!(
             printed.contains("@above_h = global half 1.001950e+00"),
-            "{printed}"
-        );
-        assert!(
-            printed.contains("@tiny_b = global bfloat 0.000000e+00"),
             "{printed}"
         );
         assert!(
