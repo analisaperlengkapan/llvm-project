@@ -2490,6 +2490,7 @@ impl Reader {
                 }
             }
         }
+        self.module.uniquify_metadata();
         self.module.metadata_nodes = self.module.ordered_metadata();
         Ok(())
     }
@@ -3522,7 +3523,6 @@ impl Reader {
     }
 
     fn read_use_lists(&mut self, block: &Block, state: Option<&mut FuncState>) -> Result<()> {
-        let state = state;
         for record in block.records() {
             if !matches!(record.code, 1 | 2) || record.operands.len() < 3 {
                 continue;

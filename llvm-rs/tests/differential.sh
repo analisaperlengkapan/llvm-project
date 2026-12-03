@@ -46,6 +46,14 @@ normalize() {
     grep -v '^source_filename\|^; ModuleID' "$1"
 }
 
+# C++'s textual ppc_fp128 parser drops NaN payloads, so canonicalize both
+# reader outputs through the oracle before comparing them.
+canonicalize_ll() {
+    local oracle=$1 input=$2 output=$3
+    "$oracle/llvm-as" "$input" -o "$output.bc" 2>/dev/null &&
+        "$oracle/llvm-dis" "$output.bc" -o "$output" 2>/dev/null
+}
+
 oracle_accepts_text() {
     local oracle=$1 input=$2 tag=$3
     "$oracle/llvm-as" "$input" -o "$TMP/$tag.bc" 2>/dev/null &&
@@ -104,7 +112,9 @@ run_case() {
         if ! "$oracle/llvm-as" "$rust_ll" -o "$read_bc" 2>/dev/null ||
             ! "$oracle/llvm-dis" "$read_bc" -o "$read_canon" 2>/dev/null; then
             note_fail "reader reassemble: $label $name"
-        elif ! diff -u <(normalize "$cpp_ll") <(normalize "$read_canon") >"$TMP/$name-reader-canon.diff"; then
+        elif ! canonicalize_ll "$oracle" "$cpp_ll" "$TMP/$name-cpp-canon.ll"; then
+            note_fail "reader fixture canonicalize: $label $name"
+        elif ! diff -u <(normalize "$TMP/$name-cpp-canon.ll") <(normalize "$read_canon") >"$TMP/$name-reader-canon.diff"; then
             echo "FAIL reader fixture canonical: $label $name"
             cat "$TMP/$name-reader-canon.diff"
             FAIL=$((FAIL + 1))
@@ -153,7 +163,9 @@ run_case() {
             if ! "$oracle/llvm-bcanalyzer" "$read_bc" >/dev/null 2>&1; then
                 note_fail "bcanalyzer reader: $label $name"
             fi
-            if ! diff -u <(normalize "$cpp_ll") <(normalize "$read_canon") >"$TMP/$name-reader.diff"; then
+            if ! canonicalize_ll "$oracle" "$cpp_ll" "$TMP/$name-cpp-canon.ll"; then
+                note_fail "reader canonicalize: $label $name"
+            elif ! diff -u <(normalize "$TMP/$name-cpp-canon.ll") <(normalize "$read_canon") >"$TMP/$name-reader.diff"; then
                 echo "FAIL reader: $label $name"
                 cat "$TMP/$name-reader.diff"
                 FAIL=$((FAIL + 1))

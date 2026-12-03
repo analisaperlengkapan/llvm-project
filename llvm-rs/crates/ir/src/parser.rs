@@ -2665,7 +2665,6 @@ fn remangle_intrinsic_declarations(module: &mut Module) {
     if renames.is_empty() {
         return;
     }
-    let mut renames = renames;
     renames.sort_by_key(|(id, _)| id.index());
     let moves_to_end: Vec<bool> = renames
         .iter()

@@ -7,7 +7,7 @@ use std::rc::Rc;
 use llvm_rust_support::{Arena, Error, FastHashMap, Idx, Interner, Result, Symbol};
 
 use crate::constant::{ConstExpr, ConstId, ConstKind, Constant, ConstantPool};
-use crate::debug::DebugKind;
+use crate::debug::{DebugKind, DebugNode};
 use crate::function::{BlockId, FuncId, Function, LocalId};
 use crate::inst::{BinOp, CastOp, GepIndex, InstKind, Instruction, MetadataAttachment};
 use crate::linkage::{Linkage, Visibility};
@@ -956,6 +956,47 @@ impl Module {
         }
     }
 
+    fn is_identified_composite(&self, id: MetadataId) -> bool {
+        let Metadata::Debug(node) = self.metadata(id) else {
+            return false;
+        };
+        let DebugKind::CompositeType {
+            identifier: Some(identifier),
+            ..
+        } = &node.kind
+        else {
+            return false;
+        };
+        matches!(self.metadata(*identifier), Metadata::String(text) if !text.is_empty())
+    }
+
+    /// Members of an ODR-identified composite type are uniqued without their
+    /// file and line, so the same field from another translation unit keeps
+    /// one identity.
+    fn odr_member_key(
+        &self,
+        node: &DebugNode,
+        canonical: &FastHashMap<MetadataId, MetadataId>,
+    ) -> Option<DebugKind> {
+        let (scope, mut key) = match &node.kind {
+            kind @ DebugKind::DerivedType { scope, .. } => (scope, kind.clone()),
+            kind @ DebugKind::Subprogram { scope, .. } => (scope, kind.clone()),
+            _ => return None,
+        };
+        if !self.is_identified_composite(resolved_metadata_id(canonical, (*scope)?)) {
+            return None;
+        }
+        match &mut key {
+            DebugKind::DerivedType { file, line, .. }
+            | DebugKind::Subprogram { file, line, .. } => {
+                *file = None;
+                *line = 0;
+            }
+            _ => unreachable!("member key kind changed"),
+        }
+        Some(key)
+    }
+
     /// Merges duplicate non-distinct specialized debug nodes.
     ///
     /// LLVM uniquifies every non-distinct `MDNode`, including the specialized
@@ -968,6 +1009,8 @@ impl Module {
     ) {
         loop {
             let mut seen: FastHashMap<crate::debug::DebugKind, MetadataId> = FastHashMap::default();
+            let mut odr_seen: FastHashMap<crate::debug::DebugKind, MetadataId> =
+                FastHashMap::default();
             let mut changed = false;
             for &id in ids {
                 if resolved_metadata_id(canonical, id) != id {
@@ -989,8 +1032,17 @@ impl Module {
                 if let Some(&existing) = seen.get(&node.kind) {
                     canonical.insert(id, existing);
                     changed = true;
+                    continue;
+                }
+                seen.insert(node.kind.clone(), id);
+                let Some(key) = self.odr_member_key(&node, canonical) else {
+                    continue;
+                };
+                if let Some(&existing) = odr_seen.get(&key) {
+                    canonical.insert(id, existing);
+                    changed = true;
                 } else {
-                    seen.insert(node.kind, id);
+                    odr_seen.insert(key, id);
                 }
             }
             if !changed {
@@ -1157,10 +1209,20 @@ impl Module {
                             if resolved_metadata_id(canonical, *child) == id
                     )
                 }),
+                Metadata::Debug(node) => {
+                    let mut refs = Vec::new();
+                    node.push_metadata_refs(&mut refs);
+                    refs.into_iter()
+                        .any(|child| resolved_metadata_id(canonical, child) == id)
+                }
                 _ => false,
             };
-            if self_referential && let Metadata::Node { distinct, .. } = self.metadata.get_mut(id) {
-                *distinct = true;
+            if self_referential {
+                match self.metadata.get_mut(id) {
+                    Metadata::Node { distinct, .. } => *distinct = true,
+                    Metadata::Debug(node) => node.distinct = true,
+                    _ => {}
+                }
             }
         }
     }
@@ -3036,6 +3098,7 @@ impl Module {
         let mut current = source_ty;
         for (position, index) in indices.iter_mut().enumerate() {
             let current_ty = (current != INVALID_TYPE).then(|| self.types.get(current).clone());
+            #[allow(clippy::collapsible_if)]
             if position > 0 && matches!(current_ty, Some(Type::Struct { .. })) {
                 if let Some((elem_ty, scalar)) = self.scalar_from_splat(index.ty, index.value) {
                     index.ty = elem_ty;

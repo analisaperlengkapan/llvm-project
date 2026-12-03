@@ -5343,3 +5343,51 @@ define i32 @f(i32 %x) {
         .expect("declaration");
     assert!(function < declaration, "{printed}");
 }
+
+#[test]
+fn self_referential_debug_composite_is_distinct() {
+    let printed = roundtrip(
+        r#"
+!0 = !DICompositeType(tag: DW_TAG_structure_type, name: "Base", vtableHolder: !0)
+!named = !{!0}
+"#,
+    );
+    assert!(
+        printed.contains("distinct !DICompositeType"),
+        "self-referential composite must be distinct:\n{printed}"
+    );
+}
+
+#[test]
+fn odr_member_uniquing_ignores_file_and_line() {
+    let printed = roundtrip(
+        r#"
+!0 = !DICompositeType(tag: DW_TAG_structure_type, name: "S", identifier: "S")
+!1 = !DIFile(filename: "a.h", directory: "")
+!2 = !DIFile(filename: "b.h", directory: "")
+!3 = !DIDerivedType(tag: DW_TAG_member, name: "field", scope: !0, file: !1, line: 1, baseType: !5)
+!4 = !DIDerivedType(tag: DW_TAG_member, name: "field", scope: !0, file: !2, line: 2, baseType: !5)
+!5 = !DIBasicType(name: "int", size: 32)
+!named = !{!3, !4}
+"#,
+    );
+    assert_eq!(printed.matches("DW_TAG_member").count(), 1, "{printed}");
+    assert!(
+        printed.contains("!named = !{!0, !0}"),
+        "both members should share one identity:\n{printed}"
+    );
+}
+
+#[test]
+fn prints_cobol_language_name() {
+    let printed = roundtrip(
+        r#"
+!0 = !DICompositeType(tag: DW_TAG_structure_type, runtimeLang: DW_LANG_Cobol85)
+!named = !{!0}
+"#,
+    );
+    assert!(
+        printed.contains("runtimeLang: DW_LANG_Cobol85"),
+        "{printed}"
+    );
+}

@@ -2825,3 +2825,24 @@ first:
     assert!(after.contains("; preds = %preexit, %first"), "{after}");
     assert!(after.contains("; preds = %0, %first"), "{after}");
 }
+
+#[test]
+fn basic_type_null_and_zero_size_stay_distinct() {
+    let mut module = parse_module(
+        r#"
+!0 = !DIBasicType()
+!1 = !DIBasicType(size: 0)
+!named = !{!0, !1}
+"#,
+    )
+    .expect("parse");
+    let before = print_module(&module);
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    let after = print_module(&read);
+    assert_eq!(before, after);
+    assert!(
+        after.contains("!named = !{!0, !1}"),
+        "null and explicit zero size must keep separate identities:\n{after}"
+    );
+}

@@ -729,9 +729,9 @@ impl DebugNode {
                 size,
                 ..
             } => {
-                push(*name);
-                push(*scope);
                 push(*file);
+                push(*scope);
+                push(*name);
                 push(*size);
             }
             DebugKind::SubroutineType { types, .. } => push(*types),
@@ -777,16 +777,16 @@ impl DebugNode {
                 target_func_name,
                 ..
             } => {
+                push(*file);
                 push(*scope);
                 push(*name);
                 push(*linkage_name);
-                push(*file);
                 push(*ty);
-                push(*containing_type);
                 push(*unit);
-                push(*template_params);
                 push(*declaration);
                 push(*retained_nodes);
+                push(*containing_type);
+                push(*template_params);
                 push(*thrown_types);
                 push(*annotations);
                 push(*target_func_name);
@@ -813,8 +813,8 @@ impl DebugNode {
             }
             DebugKind::LexicalBlock { scope, file, .. }
             | DebugKind::LexicalBlockFile { scope, file, .. } => {
-                push(*scope);
                 push(*file);
+                push(*scope);
             }
             DebugKind::Expression { .. } | DebugKind::AssignId => {}
             DebugKind::ArgList { values } => out.extend(values.iter().copied()),
@@ -856,9 +856,9 @@ impl DebugNode {
                 elements,
                 ..
             } => {
-                push(*name);
                 push(*scope);
                 push(*entity);
+                push(*name);
                 push(*file);
                 push(*elements);
             }
@@ -873,11 +873,11 @@ impl DebugNode {
                 annotations,
                 ..
             } => {
-                push(*name);
-                push(*linkage_name);
                 push(*scope);
+                push(*name);
                 push(*file);
                 push(*ty);
+                push(*linkage_name);
                 push(*declaration);
                 push(*template_params);
                 push(*annotations);
@@ -900,12 +900,12 @@ impl DebugNode {
                 annotations,
                 ..
             } => {
-                push(*name);
-                push(*scope);
                 push(*file);
-                push(*base_type);
+                push(*scope);
+                push(*name);
                 push(*size);
                 push(*offset);
+                push(*base_type);
                 push(*extra_data);
                 push(*annotations);
             }
@@ -942,12 +942,12 @@ impl DebugNode {
                 bit_stride,
                 ..
             } => {
-                push(*name);
-                push(*scope);
                 push(*file);
-                push(*base_type);
+                push(*scope);
+                push(*name);
                 push(*size);
                 push(*offset);
+                push(*base_type);
                 push(*elements);
                 push(*vtable_holder);
                 push(*template_params);
@@ -1270,8 +1270,22 @@ pub fn tag_name(value: u64) -> Option<&'static str> {
 /// Parses a `DW_LANG_*` name.
 pub fn parse_language(name: &str) -> Option<u64> {
     Some(match name {
-        "DW_LANG_C" => 0x0002,
         "DW_LANG_C89" => 0x0001,
+        "DW_LANG_C" => 0x0002,
+        "DW_LANG_Ada83" => 0x0003,
+        "DW_LANG_Cobol74" => 0x0005,
+        "DW_LANG_Cobol85" => 0x0006,
+        "DW_LANG_Pascal83" => 0x0009,
+        "DW_LANG_Modula2" => 0x000a,
+        "DW_LANG_Java" => 0x000b,
+        "DW_LANG_Ada95" => 0x000d,
+        "DW_LANG_UPC" => 0x0012,
+        "DW_LANG_D" => 0x0013,
+        "DW_LANG_Modula3" => 0x0017,
+        "DW_LANG_Dylan" => 0x0020,
+        "DW_LANG_RenderScript" => 0x0024,
+        "DW_LANG_BLISS" => 0x0025,
+        "DW_LANG_Kotlin" => 0x0026,
         "DW_LANG_C99" => 0x000c,
         "DW_LANG_C11" => 0x001d,
         "DW_LANG_C17" => 0x002c,
@@ -1325,6 +1339,20 @@ pub fn language_name(value: u64) -> Option<&'static str> {
     Some(match value {
         0x0001 => "DW_LANG_C89",
         0x0002 => "DW_LANG_C",
+        0x0003 => "DW_LANG_Ada83",
+        0x0005 => "DW_LANG_Cobol74",
+        0x0006 => "DW_LANG_Cobol85",
+        0x0009 => "DW_LANG_Pascal83",
+        0x000a => "DW_LANG_Modula2",
+        0x000b => "DW_LANG_Java",
+        0x000d => "DW_LANG_Ada95",
+        0x0012 => "DW_LANG_UPC",
+        0x0013 => "DW_LANG_D",
+        0x0017 => "DW_LANG_Modula3",
+        0x0020 => "DW_LANG_Dylan",
+        0x0024 => "DW_LANG_RenderScript",
+        0x0025 => "DW_LANG_BLISS",
+        0x0026 => "DW_LANG_Kotlin",
         0x000c => "DW_LANG_C99",
         0x001d => "DW_LANG_C11",
         0x002c => "DW_LANG_C17",

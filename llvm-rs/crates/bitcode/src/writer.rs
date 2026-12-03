@@ -1763,7 +1763,9 @@ impl<'a> Writer<'a> {
                 extra_inhabitants,
                 flags,
             } => {
-                let size_is_metadata = u64::from(size.is_some()) << 1;
+                // C++ always sets this bit; a null id means "no size", while
+                // id 0 means an explicit `i64 0` operand.
+                let size_is_metadata = 2;
                 let record = [
                     size_is_metadata | u64::from(node.distinct),
                     u64::from(*tag),
