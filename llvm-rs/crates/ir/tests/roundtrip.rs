@@ -1014,6 +1014,8 @@ fn attribute_slots_and_types_are_verified() {
         ("declare void @f(i64 allocptr)", "allocptr"),
         ("declare void @f(i32 initializes((0, 4)))", "initializes"),
         ("declare range(i32 0, 10) void @f()", "range"),
+        ("declare void @f(ptr memory(target_mem: read))", "memory"),
+        ("declare memory(read) void @f()", "memory"),
     ] {
         let module = parse_module(source).expect("parse invalid attribute placement");
         let errors = verify_module(&module).expect_err("attribute placement must be rejected");
@@ -5645,6 +5647,78 @@ define void @f(i64 %i) {
         !printed.contains("call void @llvm.lifetime.start"),
         "{printed}"
     );
+}
+
+#[test]
+fn quoted_align_attribute_survives_align_extraction() {
+    let source = r#"
+define void @f() "align 8" align 16 {
+  ret void
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains("define void @f() #0 align 16"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains(r#"attributes #0 = { "align 8" }"#),
+        "{printed}"
+    );
+}
+
+#[test]
+fn scalable_zero_vector_extract_keeps_unknown_lanes() {
+    let source = r#"
+@in_range = global i128 extractelement (<vscale x 2 x i128> zeroinitializer, i32 1)
+@unknown = global i128 extractelement (<vscale x 2 x i128> zeroinitializer, i32 2)
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("@in_range = global i128 0"), "{printed}");
+    assert!(
+        printed.contains(
+            "@unknown = global i128 extractelement (<vscale x 2 x i128> zeroinitializer, i32 2)"
+        ),
+        "{printed}"
+    );
+}
+
+#[test]
+fn b1_constants_use_integer_spelling() {
+    let source = r#"
+@t = global b1 1
+@f = global b1 0
+@v = global <2 x b1> <b1 1, b1 0>
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("@t = global b1 -1"), "{printed}");
+    assert!(printed.contains("@f = global b1 0"), "{printed}");
+    assert!(!printed.contains("b1 true"), "{printed}");
+    assert!(!printed.contains("b1 false"), "{printed}");
+}
+
+#[test]
+fn uselistorder_counts_are_per_function() {
+    let source = r#"
+define i32 @f(i32 %x) {
+entry:
+  %a = add i32 %x, %x
+  ret i32 %a
+  uselistorder i32 %x, { 1, 0 }
+}
+define i32 @g(i32 %y) {
+entry:
+  ret i32 %y
+}
+"#;
+    let module = parse_module(source).expect("uselistorder per function");
+    let order = module
+        .use_list_orders
+        .iter()
+        .find(|order| order.function.is_some())
+        .expect("local uselistorder");
+    assert_eq!(order.indices, vec![1, 0]);
+    parse_module(&print_module(&module)).expect("reparse uselistorder per function");
 }
 
 #[test]

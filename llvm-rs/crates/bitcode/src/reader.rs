@@ -1890,8 +1890,17 @@ impl Reader {
                             .ok_or_else(|| Error::bitcode("type name is not valid UTF-8"))?,
                     )
                 }
-                TYPE_OPAQUE if pending_name.is_some() => {
-                    let name = pending_name.take().expect("checked above");
+                TYPE_OPAQUE => {
+                    // LLVM omits the name record for numbered opaque structs,
+                    // so an unnamed record still defines a distinct identified
+                    // type. Use the same placeholder counter as unnamed
+                    // non-opaque structs; `assign_numeric_type_names` assigns
+                    // the final `%N` spelling.
+                    let name = pending_name.take().unwrap_or_else(|| {
+                        let name = format!("__unnamed_type_{unnamed_struct}");
+                        unnamed_struct += 1;
+                        name
+                    });
                     let id = self.module.types.define_named_opaque(&name);
                     if !self.types.contains(&id) {
                         self.types.push(id);

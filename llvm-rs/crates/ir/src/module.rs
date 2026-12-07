@@ -3776,45 +3776,52 @@ impl Module {
                     _ => continue,
                 };
                 let mut updated = Vec::with_capacity(incoming.len());
-                let mut expanded: Vec<(BlockId, Operand)> = Vec::new();
+                let mut seen: Vec<(BlockId, Operand)> = Vec::new();
                 for (operand, pred) in incoming {
-                    if !self.operand_has_removed_const_expr(operand) {
-                        updated.push((operand, pred));
-                        continue;
-                    }
-                    if expanded.iter().any(|(seen, _)| *seen == pred) {
-                        continue;
-                    }
-                    let edge = if let Some((_, edge)) = edges
+                    let edge = edges
                         .iter()
                         .find(|((from, to), _)| *from == pred && *to == target)
-                    {
-                        *edge
-                    } else {
-                        let name = self.unique_block_symbol(fid, "phi.constexpr");
-                        let edge = self.functions[fid].add_block(Some(name));
-                        edges.push(((pred, target), edge));
-                        edge
-                    };
-                    let value = match operand.kind() {
-                        OperandKind::Const(cid) => match &self.constants[cid].kind {
-                            ConstKind::Expr(expr) => {
-                                let mut pending = Vec::new();
-                                self.expand_removed_const_expr(
-                                    fid,
-                                    edge,
-                                    operand.ty,
-                                    expr.clone(),
-                                    &mut pending,
-                                )
-                                .unwrap_or(operand)
+                        .map(|(_, edge)| *edge);
+                    if let Some((_, previous)) = seen.iter().find(|(seen, _)| *seen == pred) {
+                        // LLVM keeps a duplicate incoming only while the edge
+                        // has not been split off into a constexpr block.
+                        if edge.is_none() {
+                            updated.push((*previous, pred));
+                        }
+                        continue;
+                    }
+                    let value = if self.operand_has_removed_const_expr(operand) {
+                        let edge = match edge {
+                            Some(edge) => edge,
+                            None => {
+                                let name = self.unique_block_symbol(fid, "phi.constexpr");
+                                let edge = self.functions[fid].add_block(Some(name));
+                                edges.push(((pred, target), edge));
+                                edge
                             }
+                        };
+                        match operand.kind() {
+                            OperandKind::Const(cid) => match &self.constants[cid].kind {
+                                ConstKind::Expr(expr) => {
+                                    let mut pending = Vec::new();
+                                    self.expand_removed_const_expr(
+                                        fid,
+                                        edge,
+                                        operand.ty,
+                                        expr.clone(),
+                                        &mut pending,
+                                    )
+                                    .unwrap_or(operand)
+                                }
+                                _ => operand,
+                            },
                             _ => operand,
-                        },
-                        _ => operand,
+                        }
+                    } else {
+                        operand
                     };
-                    expanded.push((pred, value));
-                    updated.push((value, edge));
+                    seen.push((pred, value));
+                    updated.push((value, pred));
                 }
                 self.functions[fid].insts[phi].kind = InstKind::Phi {
                     incoming: updated,
@@ -3825,7 +3832,26 @@ impl Module {
         for ((from, to), edge) in edges {
             self.functions[fid].add_inst(edge, Instruction::new(InstKind::Br { dest: to }));
             self.replace_successor(fid, from, to, edge);
+            self.replace_phi_uses(fid, to, from, edge);
             self.functions[fid].move_block_before(edge, to);
+        }
+    }
+
+    fn replace_phi_uses(&mut self, fid: FuncId, target: BlockId, old: BlockId, new: BlockId) {
+        let phis: Vec<InstId> = self.functions[fid].blocks[target]
+            .insts
+            .iter()
+            .copied()
+            .filter(|inst| matches!(self.functions[fid].insts[*inst].kind, InstKind::Phi { .. }))
+            .collect();
+        for phi in phis {
+            if let InstKind::Phi { incoming, .. } = &mut self.functions[fid].insts[phi].kind {
+                for (_, pred) in incoming {
+                    if *pred == old {
+                        *pred = new;
+                    }
+                }
+            }
         }
     }
 

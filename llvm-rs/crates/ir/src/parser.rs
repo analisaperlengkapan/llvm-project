@@ -121,7 +121,7 @@ pub fn parse_module_with_release<'a>(
                 UseListTarget::Block(order.block?)
             } else {
                 match order.key? {
-                    UseKey::Local(id) => UseListTarget::Local(id),
+                    UseKey::Local { local, .. } => UseListTarget::Local(local),
                     UseKey::Const(id) => UseListTarget::Const(id),
                     UseKey::Global(id) => UseListTarget::Global(id),
                     UseKey::Function(id) => UseListTarget::Function(id),
@@ -5894,7 +5894,7 @@ pub(crate) fn append_deref_expression(elements: &mut Vec<u64>) {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum UseKey {
-    Local(LocalId),
+    Local { function: FuncId, local: LocalId },
     Const(ConstId),
     Global(GlobalId),
     Function(FuncId),
@@ -6253,7 +6253,10 @@ impl<'a> Parser<'a> {
 
     fn operand_use_key(&self, operand: Operand) -> Option<UseKey> {
         match operand.kind() {
-            OperandKind::Local(id) => Some(UseKey::Local(id)),
+            OperandKind::Local(id) => self.current_function.map(|function| UseKey::Local {
+                function,
+                local: id,
+            }),
             OperandKind::Const(id) => self.constant_use_key(id),
             OperandKind::Global(id) => Some(UseKey::Global(id)),
             OperandKind::Function(id) => Some(UseKey::Function(id)),
@@ -6285,7 +6288,7 @@ impl<'a> Parser<'a> {
             };
             self.record_uses = previous;
             let (key, actual_ty) = result?;
-            if actual_ty != ty && matches!(key, Some(UseKey::Local(_))) {
+            if actual_ty != ty && matches!(key, Some(UseKey::Local { .. })) {
                 return Err(self.error(format!(
                     "uselistorder type '{}' does not match the value type '{}'",
                     self.module.types.display(ty),
@@ -10098,7 +10101,10 @@ impl<'a> Parser<'a> {
 
     fn record_operand_use(&mut self, operand: Operand) {
         let key = match operand.kind() {
-            OperandKind::Local(id) => UseKey::Local(id),
+            OperandKind::Local(id) => UseKey::Local {
+                function: self.current_function.expect("local use outside a function"),
+                local: id,
+            },
             OperandKind::Const(_) => return,
             OperandKind::Global(id) => UseKey::Global(id),
             OperandKind::Function(id) => UseKey::Function(id),

@@ -229,7 +229,7 @@ fn type_attribute_code(text: &str) -> Option<u64> {
 /// Merges `incoming` into `existing` with LLVM's last-writer-wins rule for
 /// attributes of the same kind or string key.
 pub(crate) fn merge_attributes(existing: &mut Vec<Attribute>, incoming: &[Attribute]) {
-    existing.retain(|attr| !is_absent_attribute(attr));
+    deduplicate_attributes(existing);
     let mut positions: FastHashMap<AttributeKey, usize> = existing
         .iter()
         .enumerate()
@@ -1912,6 +1912,13 @@ mod tests {
         let mut existing = attrs(&["align 8"]);
         merge_attributes(&mut existing, &attrs(&["align 16", "align 32"]));
         assert_eq!(existing, attrs(&["align 32"]));
+    }
+
+    #[test]
+    fn merge_collapses_duplicate_keys_already_present() {
+        let mut existing = attrs(&["allocsize(0,1)", "nounwind", "allocsize(0,2)"]);
+        merge_attributes(&mut existing, &attrs(&["allocsize(0,3)"]));
+        assert_eq!(existing, attrs(&["allocsize(0,3)", "nounwind"]));
     }
 
     #[test]

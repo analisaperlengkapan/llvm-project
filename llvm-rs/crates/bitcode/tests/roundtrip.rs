@@ -2963,7 +2963,9 @@ nonconst:
 
 cont:
   %res = phi i32 [ or (i32 ptrtoint (ptr @foo to i32), i32 5), %entry ], [ or (i32 ptrtoint (ptr @foo to i32), i32 5), %entry ], [ 1, %nonconst ], [ 1, %nonconst ]
-  ret i32 %res
+  %other = phi i32 [ 7, %entry ], [ 7, %entry ], [ 8, %nonconst ], [ 8, %nonconst ]
+  %sum = add i32 %res, %other
+  ret i32 %sum
 }
 "#;
     let mut module = parse_module(source).expect("parse phi constexpr");
@@ -2986,6 +2988,10 @@ cont:
     assert!(
         !text.contains("phi i32 [ or ("),
         "constant expression survived in phi:\n{text}"
+    );
+    assert!(
+        text.contains("%other = phi i32 [ 7, %phi.constexpr ], [ 8, %nonconst ], [ 8, %nonconst ]"),
+        "untouched phi still names the old predecessor:\n{text}"
     );
 }
 
@@ -3193,6 +3199,85 @@ entry:
     let bytes = write_bitcode(&mut module).expect("write per-module summary");
     let read = read_bitcode(&bytes).expect("read per-module summary");
     assert_eq!(printed, print_module(&read));
+}
+
+#[test]
+fn function_address_space_follows_data_layout_program_space() {
+    let source = r#"
+target datalayout = "e-p:64:64-P1"
+define void @implicit() {
+  ret void
+}
+define void @explicit_zero() addrspace(0) {
+  ret void
+}
+"#;
+    let mut module = parse_module(source).expect("program address space");
+    let bytes = write_bitcode(&mut module).expect("write program address space");
+    let read = read_bitcode(&bytes).expect("read program address space");
+    let printed = print_module(&read);
+    assert!(
+        printed.contains("define void @implicit() addrspace(1)"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("define void @explicit_zero() addrspace(0)"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn repeated_metadata_attachments_follow_llvm_semantics() {
+    let globals = r#"
+@x = global i32 0, !foo !0, !foo !1
+define void @f() !bar !0 !bar !1 {
+  ret void
+}
+!0 = !{i32 1}
+!1 = !{i32 2}
+"#;
+    let mut module = parse_module(globals).expect("repeated global attachments");
+    let bytes = write_bitcode(&mut module).expect("write repeated global attachments");
+    let read = read_bitcode(&bytes).expect("read repeated global attachments");
+    let printed = print_module(&read);
+    assert!(
+        printed.contains("@x = global i32 0, !foo !0, !foo !1"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("define void @f() !bar !0 !bar !1"),
+        "{printed}"
+    );
+
+    let instruction = r#"
+define void @g() {
+  ret void, !foo !0, !foo !1
+}
+!0 = !{i32 1}
+!1 = !{i32 2}
+"#;
+    let mut module = parse_module(instruction).expect("repeated instruction attachments");
+    let bytes = write_bitcode(&mut module).expect("write repeated instruction attachments");
+    let read = read_bitcode(&bytes).expect("read repeated instruction attachments");
+    let printed = print_module(&read);
+    assert!(printed.contains("ret void, !foo !0"), "{printed}");
+    assert!(printed.contains("!0 = !{i32 2}"), "{printed}");
+    assert!(!printed.contains("!foo !1"), "{printed}");
+}
+
+#[test]
+fn numbered_opaque_struct_roundtrips() {
+    let source = "%0 = type opaque\n@g = external global %0\n";
+    let mut module = parse_module(source).expect("numbered opaque struct");
+    let bytes = write_bitcode(&mut module).expect("write numbered opaque struct");
+    let read = read_bitcode(&bytes).expect("read numbered opaque struct");
+    let printed = print_module(&read);
+    assert!(printed.contains("%0 = type opaque"), "{printed}");
+    assert!(printed.contains("@g = external global %0"), "{printed}");
+    let mut reparsed = parse_module(&printed).expect("reparse numbered opaque struct");
+    let rewritten = write_bitcode(&mut reparsed).expect("rewrite numbered opaque struct");
+    let again = read_bitcode(&rewritten).expect("reread numbered opaque struct");
+    assert_eq!(printed, print_module(&again));
 }
 
 #[test]

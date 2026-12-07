@@ -1428,6 +1428,16 @@ fn verify_attribute_slot(
                     )));
                 }
             }
+            "memory" if matches!(slot, AttrSlot::Param | AttrSlot::Return) => {
+                let position = if parameter {
+                    "parameters"
+                } else {
+                    "return values"
+                };
+                errors.push(Error::verify(format!(
+                    "'memory' does not apply to {position} in {context}"
+                )));
+            }
             "writable" if !parameter => errors.push(Error::verify(format!(
                 "'writable' is only valid on parameters in {context}"
             ))),
