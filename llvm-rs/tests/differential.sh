@@ -53,17 +53,19 @@ normalize() {
 canonicalize_ll() {
     local oracle=$1 input=$2 output=$3
     local current=$input
-    local next="$output.step"
+    local step="$output.step"
+    local snapshot="$output.snapshot"
     for _ in 1 2 3 4; do
         "$oracle/llvm-as" "$current" -o "$output.bc" 2>/dev/null &&
-            "$oracle/llvm-dis" "$output.bc" -o "$next" 2>/dev/null || return 1
-        if cmp -s "$current" "$next"; then
-            current=$next
-            break
+            "$oracle/llvm-dis" "$output.bc" -o "$step" 2>/dev/null || return 1
+        if cmp -s "$current" "$step"; then
+            cp "$step" "$output"
+            return 0
         fi
-        current=$next
+        cp "$step" "$snapshot"
+        current=$snapshot
     done
-    cp "$current" "$output"
+    cp "$step" "$output"
 }
 
 oracle_accepts_text() {
