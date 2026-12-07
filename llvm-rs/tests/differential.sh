@@ -37,6 +37,7 @@ fi
 V2_BIN=${LLVM_V2_BIN:-$PREFERRED_BIN}
 
 CARGO=${CARGO:-cargo}
+BIN_DIR="${CARGO_TARGET_DIR:-$ROOT/target}/debug"
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
@@ -102,7 +103,7 @@ run_case() {
             SKIP=$((SKIP + 1))
             return
         fi
-        if ! ./target/debug/llvm-dis-rust "${rust_flags[@]}" "$input" -o "$rust_ll"; then
+        if ! "$BIN_DIR"/llvm-dis-rust "${rust_flags[@]}" "$input" -o "$rust_ll"; then
             note_fail "reader decode: $label $name"
             return
         fi
@@ -119,7 +120,7 @@ run_case() {
             cat "$TMP/$name-reader-canon.diff"
             FAIL=$((FAIL + 1))
         fi
-        if ! ./target/debug/llvm-as-rust "${rust_flags[@]}" "$rust_ll" -o "$rust_bc"; then
+        if ! "$BIN_DIR"/llvm-as-rust "${rust_flags[@]}" "$rust_ll" -o "$rust_bc"; then
             note_fail "reader rewrite: $label $name"
         else
             if ! "$oracle/llvm-bcanalyzer" "$rust_bc" >/dev/null 2>&1; then
@@ -139,7 +140,7 @@ run_case() {
             SKIP=$((SKIP + 1))
             return
         fi
-        if ! ./target/debug/llvm-as-rust "${rust_flags[@]}" "$input" -o "$rust_bc"; then
+        if ! "$BIN_DIR"/llvm-as-rust "${rust_flags[@]}" "$input" -o "$rust_bc"; then
             note_fail "writer encode: $label $name"
             return
         fi
@@ -154,7 +155,7 @@ run_case() {
         if ! "$oracle/llvm-bcanalyzer" "$rust_bc" >/dev/null 2>&1; then
             note_fail "bcanalyzer writer: $label $name"
         fi
-        if ! ./target/debug/llvm-dis-rust "${rust_flags[@]}" "$cpp_bc" -o "$read_ll"; then
+        if ! "$BIN_DIR"/llvm-dis-rust "${rust_flags[@]}" "$cpp_bc" -o "$read_ll"; then
             note_fail "reader decode: $label $name"
         elif ! "$oracle/llvm-as" "$read_ll" -o "$read_bc" 2>/dev/null ||
             ! "$oracle/llvm-dis" "$read_bc" -o "$read_canon" 2>/dev/null; then

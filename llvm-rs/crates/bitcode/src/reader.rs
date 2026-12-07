@@ -633,6 +633,7 @@ pub fn read_bitcode_with_release(bytes: &[u8], mut release: impl FnMut(usize)) -
     reader.upgrade_cu_locals();
     reader.module.drop_invalid_debug_info(false);
     reader.module.assign_numeric_type_names();
+    reader.module.renumber_unnamed_locals();
     reader.module.assign_unnamed_slots();
     Ok(reader.module)
 }
@@ -824,8 +825,7 @@ impl Reader {
                     ));
                 }
                 MODULE_ASM => {
-                    let bytes: Vec<u8> = record.operands.iter().map(|b| *b as u8).collect();
-                    let text = String::from_utf8_lossy(&bytes).into_owned();
+                    let text: Vec<u8> = record.operands.iter().map(|b| *b as u8).collect();
                     self.module.module_asm.push(llvm_rust_ir::ModuleAsm {
                         text,
                         target_features: self.asm_features.take(),
@@ -1369,6 +1369,15 @@ impl Reader {
                     if operands.len() >= 3 {
                         let num_stack_ids = operands[1] as usize;
                         let num_versions = operands[2] as usize;
+                        let available = operands.len().saturating_sub(3);
+                        if num_stack_ids
+                            .checked_add(num_versions)
+                            .is_none_or(|count| count > available)
+                        {
+                            return Err(Error::bitcode(
+                                "callsite summary counts exceed the record",
+                            ));
+                        }
                         let mut cursor = 3;
                         let mut stack_ids = Vec::with_capacity(num_stack_ids);
                         for _ in 0..num_stack_ids {
@@ -1404,6 +1413,11 @@ impl Reader {
                     if operands.len() >= 2 {
                         let num_mibs = operands[0] as usize;
                         let num_versions = operands[1] as usize;
+                        let available = operands.len().saturating_sub(2);
+                        if num_mibs > available || num_versions > available.saturating_sub(num_mibs)
+                        {
+                            return Err(Error::bitcode("alloc summary counts exceed the record"));
+                        }
                         let mut cursor = 2;
                         let mut mibs = Vec::with_capacity(num_mibs);
                         for _ in 0..num_mibs {
@@ -1415,6 +1429,11 @@ impl Reader {
                             if record.code == FS_COMBINED_ALLOC_INFO {
                                 let count = operands.get(cursor).copied().unwrap_or(0) as usize;
                                 cursor += 1;
+                                if count > operands.len().saturating_sub(cursor) {
+                                    return Err(Error::bitcode(
+                                        "alloc stack id count exceeds the record",
+                                    ));
+                                }
                                 for _ in 0..count {
                                     let index = operands.get(cursor).copied().unwrap_or(0) as usize;
                                     stack_ids.push(
@@ -5840,7 +5859,12 @@ impl Reader {
         }
         let ids: Vec<MetadataId> = self.module.metadata.iter().map(|(id, _)| id).collect();
         for id in ids {
-            if let Metadata::Node { operands, .. } = self.module.metadata(id) {
+            // Version-1 bitcode encoded some debug type references as plain
+            // metadata strings. Modern tuple operands use the same variant, so
+            // only apply the generic rewrite to legacy modules.
+            if self.module_version <= 1
+                && let Metadata::Node { operands, .. } = self.module.metadata(id)
+            {
                 let mut resolved = operands.clone();
                 for operand in &mut resolved {
                     if let MetadataOperand::Node(child) = operand {
@@ -8886,15 +8910,34 @@ impl Reader {
                         self.module.functions[state.id].set_local_type(id, val_ty);
                     }
                 }
-                let op = AtomicRmwOp::from_code(record.operands[index])
-                    .ok_or_else(|| Error::bitcode("unsupported atomicrmw operation"))?;
+                let op = AtomicRmwOp::from_code(
+                    *record
+                        .operands
+                        .get(index)
+                        .ok_or_else(|| Error::bitcode("invalid atomicrmw record"))?,
+                )
+                .ok_or_else(|| Error::bitcode("unsupported atomicrmw operation"))?;
                 index += 1;
-                let volatile = record.operands[index] != 0;
+                let volatile = *record
+                    .operands
+                    .get(index)
+                    .ok_or_else(|| Error::bitcode("invalid atomicrmw record"))?
+                    != 0;
                 index += 1;
-                let ordering = AtomicOrdering::from_code(record.operands[index])
-                    .ok_or_else(|| Error::bitcode("invalid atomicrmw ordering"))?;
+                let ordering = AtomicOrdering::from_code(
+                    *record
+                        .operands
+                        .get(index)
+                        .ok_or_else(|| Error::bitcode("invalid atomicrmw record"))?,
+                )
+                .ok_or_else(|| Error::bitcode("invalid atomicrmw ordering"))?;
                 index += 1;
-                let syncscope = self.sync_scope_at(record.operands[index])?;
+                let syncscope = self.sync_scope_at(
+                    *record
+                        .operands
+                        .get(index)
+                        .ok_or_else(|| Error::bitcode("invalid atomicrmw record"))?,
+                )?;
                 index += 1;
                 let align = record
                     .operands

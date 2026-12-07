@@ -8,7 +8,7 @@ use llvm_rust_support::{Arena, Error, FastHashMap, Idx, Interner, Result, Symbol
 
 use crate::constant::{ConstExpr, ConstId, ConstKind, Constant, ConstantPool};
 use crate::debug::{DebugKind, DebugNode};
-use crate::function::{BlockId, FuncId, Function, LocalId};
+use crate::function::{BlockId, FuncId, Function, LOCAL_SLOT_PREFIX, LocalId};
 use crate::inst::{
     BinOp, CastOp, FastMath, FcmpPred, GepIndex, IcmpPred, InstId, InstKind, Instruction, IntFlags,
     MetadataAttachment,
@@ -538,7 +538,7 @@ pub struct UseListOrder {
 /// One `module asm` fragment together with its target properties.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModuleAsm {
-    pub text: String,
+    pub text: Vec<u8>,
     pub target_features: Option<String>,
     pub target_cpu: Option<String>,
 }
@@ -2162,6 +2162,25 @@ impl Module {
                     )
             )
         };
+        let is_subrange_bound = |id: MetadataId| {
+            matches!(
+                self.metadata(id),
+                Metadata::Debug(node)
+                    if matches!(
+                        node.kind,
+                        crate::debug::DebugKind::LocalVariable { .. }
+                            | crate::debug::DebugKind::Expression { .. }
+                    )
+            ) || matches!(
+                self.metadata(id),
+                Metadata::Value { ty, value }
+                    if matches!(self.types.get(*ty), Type::Int(_))
+                        && matches!(
+                            self.constant(*value).kind,
+                            crate::constant::ConstKind::Int(_)
+                        )
+            )
+        };
         let file_of = |kind: &crate::debug::DebugKind| match kind {
             crate::debug::DebugKind::BasicType { file, .. }
             | crate::debug::DebugKind::Subprogram { file, .. }
@@ -2316,8 +2335,6 @@ impl Module {
                     {
                         return true;
                     }
-                    let nested_location_allowed =
-                        attachment.kind == "dbg" || attachment.kind.starts_with("llvm.loop");
                     let mut stack = vec![attachment.node];
                     let mut visited = FastHashSet::default();
                     while let Some(id) = stack.pop() {
@@ -2327,13 +2344,10 @@ impl Module {
                         match self.metadata(id) {
                             Metadata::Debug(node) => {
                                 if let crate::debug::DebugKind::Location { scope, .. } = &node.kind
+                                    && attachment.kind == "dbg"
+                                    && scope.and_then(scope_subprogram) != Some(function_sp)
                                 {
-                                    if !nested_location_allowed {
-                                        return true;
-                                    }
-                                    if scope.and_then(scope_subprogram) != Some(function_sp) {
-                                        return true;
-                                    }
+                                    return true;
                                 }
                             }
                             Metadata::Node { operands, .. } => {
@@ -2363,7 +2377,10 @@ impl Module {
             {
                 return true;
             }
-            if line_of(&node.kind) != 0 && file_of(&node.kind).is_none() {
+            if line_of(&node.kind) != 0
+                && file_of(&node.kind).is_none()
+                && !matches!(node.kind, crate::debug::DebugKind::ImportedEntity { .. })
+            {
                 return true;
             }
             match &node.kind {
@@ -2395,14 +2412,7 @@ impl Module {
                         .into_iter()
                         .flatten()
                     {
-                        if !matches!(
-                            self.metadata(*value),
-                            Metadata::Debug(node)
-                                if matches!(
-                                    node.kind,
-                                    crate::debug::DebugKind::LocalVariable { .. }
-                                )
-                        ) {
+                        if !is_subrange_bound(*value) {
                             return true;
                         }
                     }
@@ -2411,15 +2421,13 @@ impl Module {
                     let Some(sp) = scope.and_then(scope_subprogram) else {
                         return true;
                     };
-                    let Some((_, function)) = self.functions.iter().find(|(_, function)| {
+                    if let Some((_, function)) = self.functions.iter().find(|(_, function)| {
                         function
                             .metadata()
                             .iter()
                             .any(|attachment| attachment.kind == "dbg" && attachment.node == sp)
-                    }) else {
-                        return true;
-                    };
-                    if *arg as usize > function.param_count() {
+                    }) && *arg as usize > function.param_count()
+                    {
                         return true;
                     }
                 }
@@ -3576,15 +3584,25 @@ impl Module {
                             kept.push(attachment.clone());
                             continue;
                         };
-                        let first = match first {
-                            MetadataOperand::Inline(id) | MetadataOperand::Node(id) => *id,
-                            MetadataOperand::Null => {
-                                kept.push(attachment.clone());
-                                continue;
-                            }
+                        let metadata_id = |operand: &MetadataOperand| match operand {
+                            MetadataOperand::Inline(id) | MetadataOperand::Node(id) => Some(*id),
+                            MetadataOperand::Null => None,
+                        };
+                        let Some(first) = metadata_id(first) else {
+                            kept.push(attachment.clone());
+                            continue;
                         };
                         let is_branch_weights = matches!(self.metadata(first), Metadata::String(text) if text.as_ref() == b"branch_weights");
-                        if is_branch_weights && operands.len() - 1 != expected {
+                        let has_expected = operands
+                            .get(1)
+                            .and_then(metadata_id)
+                            .is_some_and(|id| {
+                                matches!(self.metadata(id), Metadata::String(text) if text.as_ref() == b"expected")
+                            });
+                        let weight_start = if has_expected { 2 } else { 1 };
+                        if is_branch_weights
+                            && operands.len().saturating_sub(weight_start) != expected
+                        {
                             changed = true;
                             continue;
                         }
@@ -4906,6 +4924,68 @@ impl Module {
         }
     }
 
+    /// Renumbers unnamed local value slots in textual order. Upgrades that
+    /// insert instructions can otherwise leave a higher-numbered cast before
+    /// the original call result.
+    pub fn renumber_unnamed_locals(&mut self) {
+        let function_ids: Vec<FuncId> = self.functions.iter().map(|(id, _)| id).collect();
+        for fid in function_ids {
+            let order: Vec<LocalId> = {
+                let function = &self.functions[fid];
+                if function.is_declaration {
+                    continue;
+                }
+                let mut order = Vec::new();
+                for index in 0..function.param_count() {
+                    order.push(index as LocalId);
+                }
+                let blocks: Vec<BlockId> =
+                    function.blocks_in_order().map(|(block, _)| block).collect();
+                for block in blocks {
+                    for inst in &function.blocks[block].insts {
+                        if let Some(local) = function.inst_result(*inst) {
+                            order.push(local);
+                        }
+                    }
+                }
+                order
+            };
+            let mut previous = None;
+            let mut needs_renumber = false;
+            for &local in &order {
+                let function = &self.functions[fid];
+                if !function.local_name_is_slot(local) {
+                    continue;
+                }
+                let Some(value) = function
+                    .local_name(local)
+                    .and_then(|name| self.name(name).parse::<u32>().ok())
+                else {
+                    continue;
+                };
+                if previous.is_some_and(|previous| value <= previous) {
+                    needs_renumber = true;
+                    break;
+                }
+                previous = Some(value);
+            }
+            if !needs_renumber {
+                continue;
+            }
+            let mut next = 0u32;
+            for local in order {
+                if !self.functions[fid].local_name_is_slot(local) {
+                    continue;
+                }
+                let symbol = self.intern(&format!("{LOCAL_SLOT_PREFIX}{next}"));
+                next += 1;
+                let function = &mut self.functions[fid];
+                function.set_local_name(local, Some(symbol));
+                function.set_local_name_is_slot(local, true);
+            }
+        }
+    }
+
     fn record_global_order(&mut self, id: GlobalId) {
         if self.unnamed_globals.contains(&id) {
             self.invalidate_unnamed_slots();
@@ -5064,8 +5144,8 @@ impl Module {
                 op,
                 lhs,
                 rhs,
-                flags: _,
-            } => {
+                flags,
+            } if *flags == 0 => {
                 let lhs = operand_const_id(*lhs)?;
                 let rhs = operand_const_id(*rhs)?;
                 let lhs_kind = self.constant(lhs).kind.clone();

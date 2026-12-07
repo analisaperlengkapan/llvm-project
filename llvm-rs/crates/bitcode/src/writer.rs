@@ -180,6 +180,7 @@ const CST_CE_EXTRACTELT: u32 = 14;
 const CST_CE_INSERTELT: u32 = 15;
 const CST_CE_SHUFFLEVEC: u32 = 16;
 const CST_CE_SHUFVEC_EX: u32 = 19;
+const CST_PTRAUTH: u32 = 33;
 const CST_PTRAUTH2: u32 = 34;
 const CST_DSO_LOCAL_EQUIVALENT: u32 = 27;
 const CST_NO_CFI_VALUE: u32 = 29;
@@ -839,7 +840,7 @@ impl<'a> Writer<'a> {
                     self.stream.emit_record(MODULE_ASM_PROPERTY, &operands);
                 }
             }
-            let operands: Vec<u64> = fragment.text.bytes().map(u64::from).collect();
+            let operands: Vec<u64> = fragment.text.iter().copied().map(u64::from).collect();
             self.stream.emit_record(MODULE_ASM, &operands);
         }
         if self
@@ -1972,13 +1973,10 @@ impl<'a> Writer<'a> {
                 } else {
                     0
                 };
-                let name = name.filter(|id| {
-                    !matches!(self.module.metadata(*id), Metadata::String(text) if text.is_empty())
-                });
                 let mut record = vec![
                     size_is_metadata | u64::from(node.distinct),
                     u64::from(*tag),
-                    self.debug_opt_id(name)?,
+                    self.debug_opt_id(*name)?,
                     match plain_size {
                         Some(value) => value,
                         None if size_is_metadata != 0 => self.debug_opt_id(*size)?,
@@ -3161,7 +3159,12 @@ impl<'a> Writer<'a> {
                         for operand in operands {
                             values.push(self.operand_value_id(&operand)? as u64);
                         }
-                        self.stream.emit_record(CST_PTRAUTH2, &values);
+                        let code = if values.len() == 5 {
+                            CST_PTRAUTH2
+                        } else {
+                            CST_PTRAUTH
+                        };
+                        self.stream.emit_record(code, &values);
                     }
                 },
                 ConstKind::BlockAddress { function, block } => {
@@ -5278,6 +5281,13 @@ fn type_id_used(module: &Module, target: TypeId) -> bool {
             return true;
         }
     }
+    for function in module.functions.values() {
+        for inst in function.insts.values() {
+            if instruction_uses_type(module, &inst.kind, target) {
+                return true;
+            }
+        }
+    }
     for global in module.globals.values() {
         if global.ty == target {
             return true;
@@ -5312,6 +5322,18 @@ fn type_id_used(module: &Module, target: TypeId) -> bool {
     {
         return true;
     }
+    if let Some(summary) = &module.summary
+        && (summary
+            .type_ids
+            .iter()
+            .any(|id| id.name == needle || id.name.as_str() == &**name)
+            || summary
+                .type_id_vtables
+                .iter()
+                .any(|table| table.name == needle || table.name.as_str() == &**name))
+    {
+        return true;
+    }
     let references = |attrs: &[Attribute]| attrs.iter().any(|attr| attr.0.contains(&needle));
     for function in module.functions.values() {
         if references(&function.ret_attrs) || references(&function.attrs) {
@@ -5340,9 +5362,65 @@ fn type_id_used(module: &Module, target: TypeId) -> bool {
     false
 }
 
+fn type_matches(module: &Module, ty: TypeId, target: TypeId) -> bool {
+    ty == target || (module.types.is_valid(ty) && type_contains(module, ty, target))
+}
+
+fn instruction_uses_type(module: &Module, kind: &InstKind, target: TypeId) -> bool {
+    let operand = |operand: &Operand| type_matches(module, operand.ty, target);
+    match kind {
+        InstKind::Alloca { elem_ty, .. }
+        | InstKind::Load { ty: elem_ty, .. }
+        | InstKind::VaArg { ty: elem_ty, .. }
+        | InstKind::LandingPad { ty: elem_ty, .. } => type_matches(module, *elem_ty, target),
+        InstKind::Gep {
+            source_ty,
+            ptr,
+            indices,
+            ..
+        } => {
+            type_matches(module, *source_ty, target)
+                || operand(ptr)
+                || indices
+                    .iter()
+                    .any(|index| type_matches(module, index.ty, target) || operand(&index.value))
+        }
+        InstKind::Cast { value, to, .. } => operand(value) || type_matches(module, *to, target),
+        InstKind::Store { value, ptr, .. } | InstKind::AtomicRmw { value, ptr, .. } => {
+            operand(value) || operand(ptr)
+        }
+        InstKind::CmpXchg { data } => operand(&data.ptr) || operand(&data.cmp),
+        InstKind::Call { data, .. }
+        | InstKind::CallBr { data, .. }
+        | InstKind::Invoke { data, .. } => {
+            type_matches(module, data.fn_ty, target)
+                || type_matches(module, data.ret_ty, target)
+                || operand(&data.callee)
+                || data.args.iter().any(operand)
+        }
+        InstKind::Phi { incoming, .. } => incoming.iter().any(|(value, _)| operand(value)),
+        InstKind::Select {
+            cond,
+            on_true,
+            on_false,
+            ..
+        } => operand(cond) || operand(on_true) || operand(on_false),
+        InstKind::ExtractValue { aggregate, .. } => operand(aggregate),
+        InstKind::InsertValue { data } => operand(&data.aggregate),
+        InstKind::Resume { value } | InstKind::IndirectBr { address: value, .. } => operand(value),
+        InstKind::Ret { value } => value.is_some_and(|value| operand(&value)),
+        InstKind::CondBr { cond, .. } => operand(cond),
+        InstKind::Switch { value, .. } => operand(value),
+        _ => false,
+    }
+}
+
 fn type_contains(module: &Module, id: TypeId, target: TypeId) -> bool {
     if id == target {
         return true;
+    }
+    if !module.types.is_valid(id) {
+        return false;
     }
     match module.types.get(id) {
         Type::Array { elem, .. } | Type::Vector { elem, .. } => {
@@ -5542,13 +5620,6 @@ fn fcmp_code(pred: FcmpPred) -> u32 {
 }
 
 fn attribute_valid_for_type(module: &Module, attr: &Attribute, ty: &Type) -> bool {
-    fn float_like(module: &Module, ty: &Type) -> bool {
-        match ty {
-            Type::Float(_) => true,
-            Type::Vector { elem, .. } => float_like(module, module.types.get(*elem)),
-            _ => false,
-        }
-    }
     fn int_like(module: &Module, ty: &Type) -> bool {
         match ty {
             Type::Int(_) | Type::Byte(_) => true,
@@ -5567,7 +5638,6 @@ fn attribute_valid_for_type(module: &Module, attr: &Attribute, ty: &Type) -> boo
             matches!(ty, Type::Pointer(_))
         }
         "signext" | "zeroext" => int_like(module, ty),
-        "nofpclass" => float_like(module, ty),
         _ => {
             if let Some(align) = parse_align_attribute(text) {
                 return align.is_power_of_two() && align <= (1u64 << 32);

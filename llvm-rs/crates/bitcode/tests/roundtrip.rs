@@ -3194,3 +3194,64 @@ entry:
     let read = read_bitcode(&bytes).expect("read per-module summary");
     assert_eq!(printed, print_module(&read));
 }
+
+#[test]
+fn module_asm_preserves_non_utf8_bytes() {
+    let source = "module asm \"\\FF\\FE\"\n";
+    let mut module = parse_module(source).expect("non-utf8 module asm");
+    let bytes = write_bitcode(&mut module).expect("write module asm");
+    let read = read_bitcode(&bytes).expect("read module asm");
+    let printed = print_module(&read);
+    assert!(printed.contains("\"\\FF\\FE\""), "{printed}");
+}
+
+#[test]
+fn keeps_empty_struct_used_only_by_alloca() {
+    let source = r#"
+%S = type {}
+define void @f() {
+  %p = alloca %S
+  ret void
+}
+"#;
+    let mut module = parse_module(source).expect("empty struct alloca");
+    let bytes = write_bitcode(&mut module).expect("write empty struct alloca");
+    let read = read_bitcode(&bytes).expect("read empty struct alloca");
+    let printed = print_module(&read);
+    assert!(printed.contains("%S = type {}"), "{printed}");
+    assert!(printed.contains("alloca %S"), "{printed}");
+}
+
+#[test]
+fn modern_tuple_strings_are_not_legacy_type_refs() {
+    let source = r#"
+%S = type { i32 }
+!0 = !DICompositeType(tag: DW_TAG_structure_type, name: "S", identifier: "S")
+!1 = !{!"S"}
+!named = !{!0, !1}
+"#;
+    let mut module = parse_module(source).expect("modern tuple string");
+    let bytes = write_bitcode(&mut module).expect("write tuple string");
+    let read = read_bitcode(&bytes).expect("read tuple string");
+    let printed = print_module(&read);
+    assert!(printed.contains("!1 = !{!\"S\"}"), "{printed}");
+}
+
+#[test]
+fn objc_property_accessors_keep_bitcode_order() {
+    let source = r#"
+!0 = distinct !{}
+!1 = !DIFile(filename: "path/to/file", directory: "/path/to/dir")
+!2 = !DICompositeType(tag: DW_TAG_structure_type, name: "Object")
+!3 = !DIObjCProperty(name: "foo", file: !1, line: 7, setter: "setFoo", getter: "getFoo", attributes: 7, type: !2)
+!named = !{!0, !1, !2, !3}
+"#;
+    let mut module = parse_module(source).expect("objc property");
+    let bytes = write_bitcode(&mut module).expect("write objc property");
+    let read = read_bitcode(&bytes).expect("read objc property");
+    let printed = print_module(&read);
+    assert!(
+        printed.contains("setter: \"setFoo\", getter: \"getFoo\""),
+        "{printed}"
+    );
+}

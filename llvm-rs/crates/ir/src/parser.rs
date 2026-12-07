@@ -110,6 +110,7 @@ pub fn parse_module_with_release<'a>(
     parser.module.upgrade_clang_arc_use();
     upgrade_convert_fp16_intrinsics(&mut parser.module);
     parser.module.drop_invalid_debug_info(false);
+    parser.module.renumber_unnamed_locals();
     parser.module.assign_unnamed_slots();
     parser.validate_uselistorder()?;
     parser.module.use_list_orders = std::mem::take(&mut parser.uselistorder)
@@ -1382,6 +1383,33 @@ fn round_shift_sticky(sig: u128, shift: u32, sticky: bool) -> u128 {
     }
 }
 
+fn double_significand_units(bits: u64, exp2: i32) -> u128 {
+    let exponent = ((bits >> 52) & 0x7ff) as i32;
+    let fraction = u128::from(bits & ((1u64 << 52) - 1));
+    if exponent == 0 {
+        if fraction == 0 {
+            return 0;
+        }
+        let shift = -1074 - exp2;
+        return if shift >= 0 {
+            fraction << shift
+        } else {
+            fraction >> -shift
+        };
+    }
+    if exponent == 0x7ff {
+        return u128::MAX;
+    }
+    let significand = (1u128 << 52) | fraction;
+    let high_exp2 = exponent - 1023 - 52;
+    let shift = high_exp2 - exp2;
+    if shift >= 0 {
+        significand << shift
+    } else {
+        significand >> -shift
+    }
+}
+
 fn encode_binary(sign: bool, sig: u128, exp2: i32, sticky: bool, kind: FloatKind) -> u128 {
     if kind == FloatKind::PpcFp128 {
         if sig == 0 {
@@ -1408,18 +1436,16 @@ fn encode_binary(sign: bool, sig: u128, exp2: i32, sticky: bool, kind: FloatKind
             significand >>= 1;
             exponent += 1;
         }
-        // Keep the residual in the 106-bit exponent's units. The double encoder
-        // normalizes a high-word carry itself; adjusting `exponent` here would
-        // subtract significands at different scales.
-        let high_significand = round_shift_sticky(significand, 53, false);
-        let high = encode_binary(
-            sign,
-            high_significand,
-            exponent - 52,
-            false,
-            FloatKind::Double,
-        ) as u64;
-        let residual = significand as i128 - ((high_significand as i128) << 53);
+        // Encode the high word from the full significand so subnormal
+        // rounding happens once. Splitting first and re-rounding the high
+        // word loses the carry for values below the smallest normal double.
+        let scale = exponent - 105;
+        let high = encode_binary(sign, significand, scale, false, FloatKind::Double) as u64;
+        if (high >> 52) & 0x7ff == 0x7ff {
+            return u128::from(high) << 64;
+        }
+        let high_units = double_significand_units(high, scale);
+        let residual = significand as i128 - high_units as i128;
         if residual == 0 {
             return u128::from(high) << 64;
         }
@@ -3161,8 +3187,11 @@ pub fn upgrade_annotation_intrinsics(module: &mut Module) -> bool {
                 module.merge_function(id, existing);
             }
         } else {
-            module.rename_function(id, symbol);
-            module.functions[id].replace_signature(
+            let mut function = module.functions[id].clone();
+            function.name = symbol;
+            function.is_declaration = true;
+            function.is_placeholder = false;
+            function.replace_signature(
                 fn_ty,
                 &upgrade
                     .params
@@ -3170,6 +3199,10 @@ pub fn upgrade_annotation_intrinsics(module: &mut Module) -> bool {
                     .map(|ty| (None, *ty))
                     .collect::<Vec<_>>(),
             );
+            let new_id = module.function_or_insert(symbol);
+            module.functions[new_id] = function;
+            module.merge_function(id, new_id);
+            module.retire_function(id);
         }
     }
 
@@ -3199,7 +3232,7 @@ pub fn upgrade_annotation_intrinsics(module: &mut Module) -> bool {
                 {
                     Some((module.functions[callee].local_type(4), None))
                 } else if name.starts_with("llvm.objectsize.")
-                    && data.args.len() == 3
+                    && data.args.len() < 4
                     && module.functions[callee].param_count() == 4
                 {
                     Some((module.functions[callee].local_type(3), Some(0)))
@@ -3219,7 +3252,7 @@ pub fn upgrade_annotation_intrinsics(module: &mut Module) -> bool {
                 let params: Vec<TypeId> = (0..module.functions[callee].param_count() as u32)
                     .map(|index| module.functions[callee].local_type(index))
                     .collect();
-                let fn_ty = module.types.function(ret, params, varargs);
+                let fn_ty = module.types.function(ret, params.clone(), varargs);
                 let appended = match int_value {
                     Some(value) => Operand::constant(append_ty, module.const_int(append_ty, value)),
                     None => Operand::constant(append_ty, module.const_null(append_ty)),
@@ -3227,8 +3260,10 @@ pub fn upgrade_annotation_intrinsics(module: &mut Module) -> bool {
                 let InstKind::Call { data, .. } = &mut module.functions[id].insts[inst].kind else {
                     continue;
                 };
-                data.args.push(appended);
-                data.arg_attrs.push(Arc::new(Vec::new()));
+                while data.args.len() < params.len() {
+                    data.args.push(appended);
+                    data.arg_attrs.push(Arc::new(Vec::new()));
+                }
                 data.fn_ty = fn_ty;
                 data.callee = Operand::function(fn_ty, callee);
             }
@@ -3278,28 +3313,76 @@ fn upgrade_objectsize_intrinsics(module: &mut Module) {
     let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
     let i1_ty = module.types.int(1);
     let false_value = module.const_int(i1_ty, 0);
-    let mut canonical: FastHashMap<String, FuncId> = FastHashMap::default();
+    let overload = |module: &Module, id: FuncId| -> Option<(u32, u32)> {
+        let Type::Function { ret, params, .. } = module.types.get(module.functions[id].ty) else {
+            return None;
+        };
+        let Type::Int(width) = module.types.get(*ret) else {
+            return None;
+        };
+        let Type::Pointer(addrspace) = module.types.get(*params.first()?) else {
+            return None;
+        };
+        Some((*width, *addrspace))
+    };
+    let mut canonical: FastHashMap<(u32, u32), FuncId> = FastHashMap::default();
+    for &id in &ids {
+        let name = module.name(module.functions[id].name);
+        if !name.starts_with("llvm.objectsize.") {
+            continue;
+        }
+        let ty = module.functions[id].ty;
+        if !module.types.is_valid(ty) {
+            continue;
+        }
+        let Type::Function { params, .. } = module.types.get(ty) else {
+            continue;
+        };
+        if params.len() == 4
+            && let Some(key) = overload(module, id)
+        {
+            canonical.entry(key).or_insert(id);
+        }
+    }
     for id in ids {
         let name = module.name(module.functions[id].name).to_string();
         if !name.starts_with("llvm.objectsize.") {
             continue;
         }
         let ty = module.functions[id].ty;
+        if !module.types.is_valid(ty) {
+            continue;
+        }
         let Type::Function { ret, params, .. } = module.types.get(ty).clone() else {
             continue;
         };
+        if params.len() == 4 {
+            continue;
+        }
+        if params.len() != 2 && params.len() != 3 {
+            continue;
+        }
         let Type::Int(width) = module.types.get(ret) else {
             continue;
         };
-        let renamed = format!("llvm.objectsize.i{width}.p0");
-        if let Some(&existing) = canonical.get(&renamed) {
+        let Some(&first_param) = params.first() else {
+            continue;
+        };
+        let Type::Pointer(addrspace) = module.types.get(first_param) else {
+            continue;
+        };
+        let renamed = format!("llvm.objectsize.i{width}.p{addrspace}");
+        let key = (*width, *addrspace);
+        if let Some(&existing) = canonical.get(&key) {
             let existing_ty = module.functions[existing].ty;
             for function in module.functions.values_mut() {
                 for inst in function.insts.values_mut() {
-                    if let InstKind::Call { data, .. } | InstKind::Invoke { data, .. } =
+                    let (InstKind::Call { data, .. } | InstKind::Invoke { data, .. }) =
                         &mut inst.kind
-                        && data.callee.kind() == OperandKind::Function(id)
-                    {
+                    else {
+                        continue;
+                    };
+                    if data.callee.kind() == OperandKind::Function(id) {
                         data.callee = Operand::function(existing_ty, existing);
                         while data.args.len() < 4 {
                             data.args.push(Operand::constant(i1_ty, false_value));
@@ -3311,12 +3394,8 @@ fn upgrade_objectsize_intrinsics(module: &mut Module) {
             module.retire_function(id);
             continue;
         }
-        canonical.insert(renamed.clone(), id);
         let symbol = module.intern(&renamed);
         module.functions[id].name = symbol;
-        if params.len() >= 4 {
-            continue;
-        }
         let mut new_params = params.clone();
         while new_params.len() < 4 {
             new_params.push(i1_ty);
@@ -3327,7 +3406,8 @@ fn upgrade_objectsize_intrinsics(module: &mut Module) {
         module.functions[id].replace_signature(new_ty, &signature);
         for function in module.functions.values_mut() {
             for inst in function.insts.values_mut() {
-                let InstKind::Call { data, .. } = &mut inst.kind else {
+                let (InstKind::Call { data, .. } | InstKind::Invoke { data, .. }) = &mut inst.kind
+                else {
                     continue;
                 };
                 if data.callee.kind() != OperandKind::Function(id) {
@@ -3339,6 +3419,7 @@ fn upgrade_objectsize_intrinsics(module: &mut Module) {
                 data.fn_ty = new_ty;
             }
         }
+        canonical.insert(key, id);
     }
 }
 fn remove_stackprotectorcheck(module: &mut Module) {
@@ -3361,7 +3442,140 @@ fn remove_stackprotectorcheck(module: &mut Module) {
         module.retire_function(id);
     }
 }
-fn upgrade_vector_splice(_module: &mut Module) {}
+fn upgrade_vector_splice(module: &mut Module) {
+    struct Old {
+        id: FuncId,
+        suffix: String,
+        ty: TypeId,
+    }
+
+    let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
+    let mut olds = Vec::new();
+    for id in ids {
+        if !module.functions[id].is_declaration {
+            continue;
+        }
+        let name = module.name(module.functions[id].name).to_string();
+        let Some(suffix) = ["llvm.experimental.vector.splice.", "llvm.vector.splice."]
+            .into_iter()
+            .find_map(|prefix| {
+                name.strip_prefix(prefix)
+                    .filter(|suffix| !suffix.starts_with("left.") && !suffix.starts_with("right."))
+            })
+        else {
+            continue;
+        };
+        let suffix = if suffix.is_empty() || !suffix.starts_with('.') {
+            let Some(first) = module.functions[id].local_type(0).into() else {
+                continue;
+            };
+            mangle_type(&module.types, first)
+        } else {
+            suffix.trim_start_matches('.').to_string()
+        };
+        olds.push(Old {
+            id,
+            suffix,
+            ty: module.functions[id].ty,
+        });
+    }
+    if olds.is_empty() {
+        return;
+    }
+
+    let mut handled = FastHashSet::default();
+    let function_ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
+    for fid in function_ids {
+        if module.functions[fid].is_declaration {
+            continue;
+        }
+        let blocks: Vec<BlockId> = module.functions[fid]
+            .blocks_in_order()
+            .map(|(block, _)| block)
+            .collect();
+        for block in blocks {
+            let insts = module.functions[fid].blocks[block].insts.clone();
+            for inst in insts {
+                let (callee, result) = {
+                    let function = &module.functions[fid];
+                    let InstKind::Call { data, .. } = &function.insts[inst].kind else {
+                        continue;
+                    };
+                    let OperandKind::Function(callee) = data.callee.kind() else {
+                        continue;
+                    };
+                    (callee, function.inst_result(inst))
+                };
+                let Some(old) = olds.iter().find(|old| old.id == callee) else {
+                    continue;
+                };
+                let (negative, offset) = {
+                    let function = &module.functions[fid];
+                    let InstKind::Call { data, .. } = &function.insts[inst].kind else {
+                        continue;
+                    };
+                    if data.args.len() < 3 {
+                        continue;
+                    }
+                    let OperandKind::Const(value) = data.args[2].kind() else {
+                        continue;
+                    };
+                    let ConstKind::Int(bits) = module.constant(value).kind else {
+                        continue;
+                    };
+                    let signed = bits as u32 as i32;
+                    (signed < 0, signed.unsigned_abs())
+                };
+                let side = if negative { "right" } else { "left" };
+                let target = format!("llvm.vector.splice.{side}.{}", old.suffix);
+                let symbol = module.intern(&target);
+                let target_id = match module.function_named(symbol) {
+                    Some(existing) => existing,
+                    None => {
+                        let target_id = module.function_or_insert(symbol);
+                        let declaration = &mut module.functions[target_id];
+                        declaration.is_declaration = true;
+                        declaration.is_placeholder = false;
+                        let Type::Function { params, .. } = module.types.get(old.ty).clone() else {
+                            continue;
+                        };
+                        let signature: Vec<(Option<Symbol>, TypeId)> =
+                            params.iter().map(|ty| (None, *ty)).collect();
+                        declaration.replace_signature(old.ty, &signature);
+                        target_id
+                    }
+                };
+                let new_arg = {
+                    let function = &module.functions[fid];
+                    let InstKind::Call { data, .. } = &function.insts[inst].kind else {
+                        continue;
+                    };
+                    let ty = data.args[2].ty;
+                    negative
+                        .then(|| Operand::constant(ty, module.const_int(ty, u128::from(offset))))
+                };
+                let function = &mut module.functions[fid];
+                let InstKind::Call { data, .. } = &mut function.insts[inst].kind else {
+                    continue;
+                };
+                if let Some(new_arg) = new_arg {
+                    data.args[2] = new_arg;
+                }
+                data.callee = Operand::function(old.ty, target_id);
+                data.fn_ty = old.ty;
+                if let Some(result) = result {
+                    function.set_local_name(result, None);
+                }
+                handled.insert(old.id);
+            }
+        }
+    }
+    for old in olds {
+        if handled.contains(&old.id) {
+            module.retire_function(old.id);
+        }
+    }
+}
 fn upgrade_x86_mask3_intrinsics(module: &mut Module) {
     struct Work {
         function: FuncId,
@@ -3534,80 +3748,8 @@ fn upgrade_experimental_names(module: &mut Module) {
             }
         }
     }
-
-    let splice_prefixes = ["llvm.experimental.vector.splice.", "llvm.vector.splice"];
-    let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
-    for id in ids {
-        let name = module.name(module.functions[id].name).to_string();
-        let Some(suffix) = splice_prefixes.iter().find_map(|prefix| {
-            name.strip_prefix(prefix)
-                .filter(|suffix| !suffix.starts_with("left.") && !suffix.starts_with("right."))
-        }) else {
-            continue;
-        };
-        let suffix = if suffix.is_empty() || !suffix.starts_with('.') {
-            let Some(first) = module.functions[id].local_type(0).into() else {
-                continue;
-            };
-            mangle_type(&module.types, first)
-        } else {
-            suffix.trim_start_matches('.').to_string()
-        };
-        let left = format!("llvm.vector.splice.left.{suffix}");
-        let right = format!("llvm.vector.splice.right.{suffix}");
-        rename_function(module, id, &left);
-        let ty = module.functions[id].ty;
-        if let Type::Function { params, .. } = module.types.get(ty).clone() {
-            let signature: Vec<(Option<Symbol>, TypeId)> =
-                params.iter().map(|ty| (None, *ty)).collect();
-            module.functions[id].replace_signature(ty, &signature);
-        }
-        let mut negative_calls = Vec::new();
-        for (function_id, function) in module.functions.iter() {
-            for (inst_id, inst) in function.insts.iter() {
-                let InstKind::Call { data, .. } = &inst.kind else {
-                    continue;
-                };
-                if data.callee.kind() != OperandKind::Function(id) || data.args.len() < 3 {
-                    continue;
-                }
-                if let OperandKind::Const(value) = data.args[2].kind()
-                    && let ConstKind::Int(bits) = module.constant(value).kind
-                    && (bits as u32 as i32) < 0
-                {
-                    negative_calls.push((function_id, inst_id));
-                }
-            }
-        }
-        if negative_calls.is_empty() {
-            continue;
-        }
-        let symbol = module.intern(&right);
-        let right_id = module.function_or_insert(symbol);
-        let Type::Function {
-            ret,
-            params,
-            varargs,
-        } = module.types.get(ty).clone()
-        else {
-            continue;
-        };
-        let signature: Vec<(Option<Symbol>, TypeId)> =
-            params.iter().map(|ty| (None, *ty)).collect();
-        let declaration = &mut module.functions[right_id];
-        declaration.is_declaration = true;
-        declaration.is_placeholder = false;
-        declaration.replace_signature(ty, &signature);
-        let _ = (ret, varargs);
-        for (function_id, inst_id) in negative_calls {
-            if let InstKind::Call { data, .. } =
-                &mut module.functions[function_id].insts[inst_id].kind
-            {
-                data.callee = Operand::function(ty, right_id);
-            }
-        }
-    }
 }
+
 fn upgrade_amdgpu_wmma(module: &mut Module) {
     let i1_ty = module.types.int(1);
     let false_value = module.const_int(i1_ty, 0);
@@ -3649,13 +3791,16 @@ fn upgrade_amdgpu_wmma(module: &mut Module) {
             new_params.iter().map(|ty| (None, *ty)).collect();
         module.functions[id].replace_signature(new_ty, &signature);
         for function in module.functions.values_mut() {
-            for inst in function.insts.values_mut() {
-                let InstKind::Call { data, .. } = &mut inst.kind else {
+            let inst_ids: Vec<_> = function.insts.iter().map(|(inst, _)| inst).collect();
+            for inst_id in inst_ids {
+                let result = function.inst_result(inst_id);
+                let InstKind::Call { data, .. } = &mut function.insts[inst_id].kind else {
                     continue;
                 };
                 if data.callee.kind() != OperandKind::Function(id) {
                     continue;
                 }
+                let adds_operands = is_iu || data.args.len() == 6;
                 if is_iu {
                     data.args.push(Operand::constant(i1_ty, false_value));
                 } else if data.args.len() == 6 {
@@ -3666,6 +3811,9 @@ fn upgrade_amdgpu_wmma(module: &mut Module) {
                     data.args.remove(0);
                 }
                 data.fn_ty = new_ty;
+                if adds_operands && let Some(result) = result {
+                    function.set_local_name(result, None);
+                }
             }
         }
     }
@@ -4213,7 +4361,13 @@ fn upgrade_target_names(module: &mut Module) {
         }
         let fn_ty = module.types.function(ret, params.clone(), varargs);
         let symbol = module.intern(&target);
-        let new_id = module.function_or_insert(symbol);
+        let new_id = match module.function_named(symbol) {
+            Some(existing) if existing != id => existing,
+            _ => {
+                module.rename_function(id, symbol);
+                id
+            }
+        };
         if new_id != id {
             let declaration = &mut module.functions[new_id];
             declaration.is_declaration = true;
@@ -4223,6 +4377,10 @@ fn upgrade_target_names(module: &mut Module) {
                     params.iter().map(|ty| (None, *ty)).collect();
                 declaration.replace_signature(fn_ty, &signature);
             }
+        } else if module.functions[id].ty != fn_ty {
+            let signature: Vec<(Option<Symbol>, TypeId)> =
+                params.iter().map(|ty| (None, *ty)).collect();
+            module.functions[id].replace_signature(fn_ty, &signature);
         }
         renames.push(TargetRename {
             old: id,
@@ -4269,7 +4427,9 @@ fn upgrade_target_names(module: &mut Module) {
         }
     }
     for rename in renames {
-        module.retire_function(rename.old);
+        if rename.new != rename.old {
+            module.retire_function(rename.old);
+        }
     }
 }
 
@@ -4585,7 +4745,7 @@ fn tbaa_scalar(module: &Module, id: MetadataId, visited: &mut FastHashSet<Metada
 
 fn tbaa_new_format(module: &Module, id: MetadataId) -> bool {
     tbaa_node(module, id)
-        .is_some_and(|operands| operands.len() >= 3 && tbaa_operand_node(&operands[0]).is_some())
+        .is_some_and(|operands| operands.len() >= 4 && tbaa_operand_node(&operands[0]).is_some())
 }
 
 fn tbaa_acyclic(module: &Module, id: MetadataId) -> bool {
@@ -4851,7 +5011,7 @@ fn upgrade_lifetime_intrinsics(module: &mut Module) {
                 if data.args.len() != 2 {
                     continue;
                 }
-                let Some(ptr) = lifetime_base_pointer(function, data.args[1]) else {
+                let Some(ptr) = lifetime_base_pointer(module, function, data.args[1]) else {
                     removed.push((function_id, block, inst));
                     continue;
                 };
@@ -4878,7 +5038,15 @@ fn upgrade_lifetime_intrinsics(module: &mut Module) {
             .iter()
             .position(|id| *id == inst)
         {
+            let records = function.insts[inst].debug_records().to_vec();
             function.blocks[block].insts.remove(index);
+            if let Some(next) = function.blocks[block].insts.get(index).copied()
+                && !records.is_empty()
+            {
+                let mut merged = records;
+                merged.extend_from_slice(function.insts[next].debug_records());
+                function.insts[next].set_debug_records(merged);
+            }
         }
     }
 
@@ -4926,23 +5094,21 @@ fn reconcile_lifetime_declarations(module: &mut Module) {
         } else {
             continue;
         };
-        let addrspace = if suffix.is_empty() || !suffix.starts_with(".p") {
-            let Type::Function { params, .. } = module.types.get(module.functions[id].ty) else {
-                continue;
-            };
-            let Some(Type::Pointer(addrspace)) = params.last().map(|ty| module.types.get(*ty))
-            else {
-                continue;
-            };
-            *addrspace
-        } else if let Some(value) = suffix.strip_prefix(".p") {
-            match value.parse() {
-                Ok(value) => value,
-                Err(_) => continue,
-            }
-        } else {
+        let Type::Function { params, .. } = module.types.get(module.functions[id].ty) else {
             continue;
         };
+        let ptr_param = match params.as_slice() {
+            [param] => Some(*param),
+            [_, param] => Some(*param),
+            _ => None,
+        };
+        let Some(ptr_param) = ptr_param else {
+            continue;
+        };
+        let Type::Pointer(addrspace) = module.types.get(ptr_param) else {
+            continue;
+        };
+        let addrspace = *addrspace;
         let ptr_ty = module.types.pointer_in(addrspace);
         let ret = module.types.void();
         let fn_ty = module.types.function(ret, vec![ptr_ty], false);
@@ -4979,12 +5145,20 @@ fn reconcile_lifetime_declarations(module: &mut Module) {
     }
 }
 
-fn lifetime_base_pointer(function: &Function, operand: Operand) -> Option<Operand> {
+fn lifetime_base_pointer(
+    module: &Module,
+    function: &Function,
+    operand: Operand,
+) -> Option<Operand> {
     let mut current = operand;
+    let mut seen = FastHashSet::default();
     loop {
         let OperandKind::Local(local) = current.kind() else {
             return None;
         };
+        if !seen.insert(local) {
+            return None;
+        }
         let local = function.local(local);
         if local.is_param() {
             return None;
@@ -4996,10 +5170,27 @@ fn lifetime_base_pointer(function: &Function, operand: Operand) -> Option<Operan
                 value,
                 ..
             } => current = *value,
-            InstKind::Gep { ptr, .. } => current = *ptr,
+            InstKind::Gep { ptr, indices, .. }
+                if indices.iter().all(|index| zero_gep_index(module, index)) =>
+            {
+                current = *ptr;
+            }
             InstKind::Alloca { .. } => return Some(current),
             _ => return None,
         }
+    }
+}
+
+fn zero_gep_index(module: &Module, index: &GepIndex) -> bool {
+    let OperandKind::Const(id) = index.value.kind() else {
+        return false;
+    };
+    match &module.constant(id).kind {
+        ConstKind::Int(0) | ConstKind::ZeroInitializer => true,
+        ConstKind::Aggregate(elements) => elements
+            .iter()
+            .all(|element| matches!(module.constant(*element).kind, ConstKind::Int(0))),
+        _ => false,
     }
 }
 
@@ -6014,9 +6205,8 @@ impl<'a> Parser<'a> {
                         }
                         self.skip_eol();
                         while let TokenKind::Str(bytes) = self.peek_kind() {
-                            let bytes = bytes.to_vec();
-                            fragment.text.push_str(&String::from_utf8_lossy(&bytes));
-                            fragment.text.push('\n');
+                            fragment.text.extend_from_slice(&bytes);
+                            fragment.text.push(b'\n');
                             self.advance();
                             self.skip_eol();
                         }
@@ -6027,7 +6217,7 @@ impl<'a> Parser<'a> {
                             && previous.target_features == fragment.target_features
                             && previous.target_cpu == fragment.target_cpu
                         {
-                            previous.text.push_str(&fragment.text);
+                            previous.text.extend_from_slice(&fragment.text);
                         } else {
                             self.module.module_asm.push(fragment);
                         }
@@ -10514,7 +10704,9 @@ impl<'a> Parser<'a> {
     ) -> Result<Vec<ConstId>> {
         match self.module.constant(vector).kind.clone() {
             ConstKind::Aggregate(elems) if elems.len() == len as usize => Ok(elems),
-            ConstKind::ZeroInitializer => Ok(vec![self.const_scalar_zero(elem); len as usize]),
+            ConstKind::ZeroInitializer | ConstKind::Null => {
+                Ok(vec![self.const_scalar_zero(elem); len as usize])
+            }
             ConstKind::Undef => Ok(vec![self.module.const_undef(elem); len as usize]),
             ConstKind::Poison => Ok(vec![self.module.const_poison(elem); len as usize]),
             _ => Err(Error::parse_at(
@@ -15348,14 +15540,8 @@ entry:
         let module = parse_module(source).expect("parse ppc specials");
         let printed = print_module(&module);
         assert!(printed.contains("@q = global ppc_fp128 +qnan"), "{printed}");
-        assert!(
-            printed.contains("@n = global ppc_fp128 +nan(0x1)"),
-            "{printed}"
-        );
-        assert!(
-            printed.contains("@s = global ppc_fp128 +snan(0x1)"),
-            "{printed}"
-        );
+        assert!(printed.contains("@n = global ppc_fp128 +qnan"), "{printed}");
+        assert!(printed.contains("@s = global ppc_fp128 +qnan"), "{printed}");
         assert!(printed.contains("@i = global ppc_fp128 -inf"), "{printed}");
     }
 

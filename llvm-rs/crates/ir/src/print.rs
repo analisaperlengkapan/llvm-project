@@ -127,14 +127,14 @@ fn print_module_into(
                 out.push(')');
             }
             out.push('\n');
-            let mut rest = fragment.text.as_str();
+            let mut rest = fragment.text.as_slice();
             loop {
-                let (front, next) = match rest.split_once('\n') {
-                    Some((front, next)) => (front, next),
-                    None => (rest, ""),
+                let (front, next) = match rest.iter().position(|byte| *byte == b'\n') {
+                    Some(index) => (&rest[..index], &rest[index + 1..]),
+                    None => (rest, &rest[rest.len()..]),
                 };
                 out.push_str("    ");
-                write_quoted_bytes(out, front.as_bytes());
+                write_quoted_bytes(out, front);
                 out.push('\n');
                 if next.is_empty() {
                     break;
@@ -190,60 +190,6 @@ fn print_module_into(
             comdat.selection.as_str()
         );
         out.push('\n');
-    }
-
-    let (ordered_metadata, metadata_ids) = metadata_numbering(module);
-    let mut block_slot_cache = FastHashMap::default();
-    let globals = module.ordered_globals();
-    for id in &globals {
-        print_global(
-            module,
-            *id,
-            &module.globals[*id],
-            &metadata_ids,
-            out,
-            &mut block_slot_cache,
-        );
-    }
-    let aliases = module.ordered_aliases();
-    let ifuncs = module.ordered_ifuncs();
-    if !globals.is_empty() && (!aliases.is_empty() || !ifuncs.is_empty()) {
-        out.push('\n');
-    }
-    for id in &aliases {
-        print_global(
-            module,
-            *id,
-            &module.globals[*id],
-            &metadata_ids,
-            out,
-            &mut block_slot_cache,
-        );
-    }
-    if !aliases.is_empty() && !ifuncs.is_empty() {
-        out.push('\n');
-    }
-    for id in &ifuncs {
-        print_global(
-            module,
-            *id,
-            &module.globals[*id],
-            &metadata_ids,
-            out,
-            &mut block_slot_cache,
-        );
-    }
-    let has_later_sections = !module.functions.is_empty()
-        || !module.attr_groups().is_empty()
-        || !module.metadata_nodes.is_empty()
-        || !module.named_metadata.is_empty();
-    if (!globals.is_empty() || !aliases.is_empty() || !ifuncs.is_empty()) && has_later_sections {
-        out.push('\n');
-    }
-    if chunked && !out.is_empty() {
-        emitted_blank = out.ends_with("\n\n");
-        emit(out)?;
-        out.clear();
     }
 
     let ordered_functions = module.ordered_functions();
@@ -345,6 +291,63 @@ fn print_module_into(
             index
         });
         group_map.insert(*raw, printed);
+    }
+
+    let (ordered_metadata, metadata_ids) = metadata_numbering(module);
+    let mut block_slot_cache = FastHashMap::default();
+    let globals = module.ordered_globals();
+    for id in &globals {
+        print_global(
+            module,
+            *id,
+            &module.globals[*id],
+            &metadata_ids,
+            &group_map,
+            out,
+            &mut block_slot_cache,
+        );
+    }
+    let aliases = module.ordered_aliases();
+    let ifuncs = module.ordered_ifuncs();
+    if !globals.is_empty() && (!aliases.is_empty() || !ifuncs.is_empty()) {
+        out.push('\n');
+    }
+    for id in &aliases {
+        print_global(
+            module,
+            *id,
+            &module.globals[*id],
+            &metadata_ids,
+            &group_map,
+            out,
+            &mut block_slot_cache,
+        );
+    }
+    if !aliases.is_empty() && !ifuncs.is_empty() {
+        out.push('\n');
+    }
+    for id in &ifuncs {
+        print_global(
+            module,
+            *id,
+            &module.globals[*id],
+            &metadata_ids,
+            &group_map,
+            out,
+            &mut block_slot_cache,
+        );
+    }
+    let has_later_sections = !module.functions.is_empty()
+        || !module.attr_groups().is_empty()
+        || !module.metadata_nodes.is_empty()
+        || !module.named_metadata.is_empty();
+    if (!globals.is_empty() || !aliases.is_empty() || !ifuncs.is_empty()) && has_later_sections {
+        out.push('\n');
+    }
+    if chunked && !out.is_empty() {
+        emitted_blank = out.ends_with("\n\n");
+        emit(out)?;
+        out.clear();
     }
 
     let mut first_function = true;
@@ -3314,6 +3317,7 @@ fn print_global(
     id: GlobalId,
     global: &Global,
     metadata_ids: &FastHashMap<MetadataId, u32>,
+    group_map: &FastHashMap<u32, u32>,
     out: &mut String,
     block_slot_cache: &mut FastHashMap<FuncId, Vec<Option<usize>>>,
 ) {
@@ -3430,7 +3434,10 @@ fn print_global(
     }
     if let Some(group) = global.attr_group {
         out.push_str(" #");
-        write_u64(out, u64::from(group));
+        write_u64(
+            out,
+            u64::from(group_map.get(&group).copied().unwrap_or(group)),
+        );
     }
     write_global_attachments(module, global, metadata_ids, out);
     out.push('\n');
@@ -3957,7 +3964,7 @@ fn write_instruction(
                 out.push_str(", align ");
                 write_i128(out, i128::from(align.get()));
             }
-            if *addrspace != 0 {
+            if *addrspace != 0 || module.alloca_address_space() != 0 {
                 out.push_str(", addrspace(");
                 write_i128(out, i128::from(*addrspace));
                 out.push(')');

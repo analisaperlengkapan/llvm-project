@@ -86,6 +86,18 @@ pub(crate) fn parse_special(text: &str, kind: FloatKind) -> Option<u128> {
         (SpecialClass::SignalingNan, parse_payload(payload)?)
     };
     if kind == FloatKind::PpcFp128 {
+        // LLVM's PPCDoubleDouble APFloat canonicalizes every NaN to quiet with
+        // an empty payload.
+        let class = if matches!(class, SpecialClass::Inf) {
+            class
+        } else {
+            SpecialClass::QuietNan
+        };
+        let payload = if matches!(class, SpecialClass::QuietNan) {
+            0
+        } else {
+            payload
+        };
         let high = special_bits(&layout(FloatKind::Double)?, negative, class, payload);
         return Some(high << 64);
     }

@@ -5552,3 +5552,124 @@ define <vscale x 32 x i8> @f(<vscale x 16 x i1> %pg, ptr %p) {
     assert!(printed.contains("@llvm.vector.insert.nxv32i8.nxv16i8"));
     assert!(printed.contains("extractvalue"));
 }
+
+#[test]
+fn upgrades_objectsize_calls_with_all_arguments() {
+    let source = r#"
+declare i64 @llvm.objectsize.i64.p0(ptr, i1, i1)
+define i1 @f(ptr %p) {
+  %r = call i64 @llvm.objectsize.i64.p0(ptr %p, i1 false)
+  %c = icmp eq i64 %r, 0
+  ret i1 %c
+}
+"#;
+    let module = parse_module(source).expect("legacy objectsize");
+    let printed = print_module(&module);
+    assert!(
+        printed
+            .contains("declare i64 @llvm.objectsize.i64.p0(ptr, i1 immarg, i1 immarg, i1 immarg)"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("call i64 @llvm.objectsize.i64.p0(ptr %p, i1 false, i1 false, i1 false)"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn removes_lifetime_call_through_nonzero_gep() {
+    let source = r#"
+declare void @llvm.lifetime.start(i64, ptr)
+define void @f() {
+  %a = alloca i8
+  %p = getelementptr i8, ptr %a, i64 1
+  call void @llvm.lifetime.start(i64 1, ptr %p)
+  ret void
+}
+"#;
+    let module = parse_module(source).expect("lifetime through nonzero gep");
+    let printed = print_module(&module);
+    assert!(
+        !printed.contains("call void @llvm.lifetime.start"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("declare void @llvm.lifetime.start.p0(ptr"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn folds_null_vector_extract_to_null() {
+    let source = r#"
+@p = global ptr extractelement (<2 x ptr> zeroinitializer, i32 0)
+"#;
+    let module = parse_module(source).expect("null vector extractelement");
+    let printed = print_module(&module);
+    assert!(printed.contains("@p = global ptr null"), "{printed}");
+}
+
+#[test]
+fn keeps_branch_weights_with_expected_provenance() {
+    let source = r#"
+define void @f(i1 %c) {
+entry:
+  br i1 %c, label %a, label %b, !prof !0
+a:
+  ret void
+b:
+  ret void
+}
+!0 = !{!"branch_weights", !"expected", i32 1, i32 2}
+"#;
+    let mut module = parse_module(source).expect("branch weights with expected");
+    module.drop_invalid_branch_weights();
+    let printed = print_module(&module);
+    assert!(printed.contains("!prof !0"), "{printed}");
+    assert!(printed.contains("!\"expected\""), "{printed}");
+}
+
+#[test]
+fn prints_alloca_address_space_from_data_layout() {
+    let source = r#"
+target datalayout = "A5"
+define void @f() {
+  %p = alloca i32
+  ret void
+}
+"#;
+    let module = parse_module(source).expect("alloca address space layout");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("alloca i32, align 4, addrspace(5)"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn renumbers_locals_inserted_before_call_results() {
+    let source = r#"
+declare <2 x float> @llvm.aarch64.neon.bfdot.v2f32.v8i8(<2 x float>, <8 x i8>, <8 x i8>)
+define <2 x float> @f(<2 x float> %acc, <8 x i8> %a, <8 x i8> %b) {
+  %r = call <2 x float> @llvm.aarch64.neon.bfdot.v2f32.v8i8(<2 x float> %acc, <8 x i8> %a, <8 x i8> %b)
+  ret <2 x float> %r
+}
+"#;
+    let module = parse_module(source).expect("bf16 upgrade");
+    let printed = print_module(&module);
+    let mut previous = None;
+    for line in printed.lines() {
+        let Some(rest) = line.trim_start().strip_prefix('%') else {
+            continue;
+        };
+        let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            continue;
+        }
+        let value: u32 = digits.parse().expect("slot number");
+        if let Some(previous) = previous {
+            assert!(value > previous, "slot order regressed:\n{printed}");
+        }
+        previous = Some(value);
+    }
+}

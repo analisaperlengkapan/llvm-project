@@ -214,6 +214,10 @@ pub(crate) fn upgrade_aarch64_intrinsics(module: &mut Module) {
     let i64_ty = module.types.int(64);
     let i32_ty = module.types.int(32);
 
+    // C++ creates the insert declaration for tuple.set only after the rest of
+    // the upgrade has run, so keep those items last to match its output order.
+    let mut work = work;
+    work.sort_by_key(|item| item.name.starts_with("llvm.aarch64.sve.tuple.set."));
     for item in work {
         let name = item.name.as_str();
         let Some(rest) = name.strip_prefix("llvm.aarch64.sve.") else {
