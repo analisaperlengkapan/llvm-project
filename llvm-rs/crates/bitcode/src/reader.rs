@@ -6746,7 +6746,8 @@ impl Reader {
                 let lhs = self.resolve_const_in(record.operands[1] as u32, locals, local_base)?;
                 let rhs = self.resolve_const_in(record.operands[2] as u32, locals, local_base)?;
                 let flags = record.operands.get(3).copied().unwrap_or(0) as u32;
-                if let Type::Int(width) = *self.module.types.get(ty)
+                if flags == 0
+                    && let Type::Int(width) = *self.module.types.get(ty)
                     && let (Some(lhs_value), Some(rhs_value)) =
                         (self.constant_int(lhs), self.constant_int(rhs))
                     && let Some(value) = fold_int_binary(op, lhs_value, rhs_value, width)
@@ -11097,6 +11098,8 @@ mod tests {
             FUNC_INST_STOREATOMIC,
             FUNC_INST_ATOMICRMW,
             FUNC_INST_CMPXCHG,
+            FUNC_INST_ATOMICRMW_OLD,
+            FUNC_INST_CMPXCHG_OLD,
         ] {
             let record = Record {
                 code,
@@ -11293,6 +11296,41 @@ mod tests {
             vec![0x06, 0x1000, 0, 32]
         );
         assert!(upgrade_debug_expression(4, &[]).is_err());
+    }
+
+    #[test]
+    fn memprof_summary_counts_are_validated_before_allocation() {
+        fn record(code: u64, values: &[u64]) -> Record {
+            let mut operands = crate::bitstream::Operands::new();
+            for value in values {
+                operands.push(*value);
+            }
+            Record {
+                code,
+                operands,
+                blob: None,
+            }
+        }
+
+        for malformed in [
+            record(FS_COMBINED_CALLSITE_INFO, &[0, u64::MAX, 0]),
+            record(FS_COMBINED_ALLOC_INFO, &[u64::MAX, 0]),
+            record(FS_COMBINED_ALLOC_INFO, &[1, 0, 0, u64::MAX]),
+        ] {
+            let block = Block {
+                id: 0,
+                code_len: 0,
+                items: vec![
+                    Item::Record(record(FS_VERSION, &[13])),
+                    Item::Record(malformed),
+                ],
+            };
+            let mut reader = test_reader(Vec::new());
+            assert!(
+                reader.read_summary(&block, true).is_err(),
+                "summary counts must be rejected"
+            );
+        }
     }
 
     #[test]

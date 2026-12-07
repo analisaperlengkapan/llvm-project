@@ -5168,8 +5168,8 @@ impl Module {
                 op,
                 lhs,
                 rhs,
-                flags,
-            } if *flags == 0 || matches!(op, BinOp::Add | BinOp::Sub) => {
+                flags: 0,
+            } => {
                 let lhs = operand_const_id(*lhs)?;
                 let rhs = operand_const_id(*rhs)?;
                 let lhs_kind = self.constant(lhs).kind.clone();

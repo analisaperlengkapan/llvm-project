@@ -5648,6 +5648,29 @@ define void @f(i64 %i) {
 }
 
 #[test]
+fn remangles_mismangled_lifetime_declaration_from_pointer_type() {
+    let source = r#"
+declare void @llvm.lifetime.start.p0(ptr addrspace(3))
+define void @f() {
+  %p = alloca i8, addrspace(3)
+  call void @llvm.lifetime.start.p0(ptr addrspace(3) %p)
+  ret void
+}
+"#;
+    let module = parse_module(source).expect("mismangled lifetime declaration");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("declare void @llvm.lifetime.start.p3(ptr addrspace(3)"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("call void @llvm.lifetime.start.p3(ptr addrspace(3) %p)"),
+        "{printed}"
+    );
+    parse_module(&printed).expect("reparse mismangled lifetime declaration");
+}
+
+#[test]
 fn removing_lifetime_marker_keeps_debug_record() {
     let source = r#"
 declare void @llvm.lifetime.end.p0(i64, ptr)
@@ -5715,17 +5738,27 @@ fn folds_null_vector_extract_to_null() {
 }
 
 #[test]
-fn folds_flagged_add_and_sub_like_llvm() {
+fn preserves_flagged_add_and_sub_overflow() {
     let source = r#"
 @g = global i8 add nsw (i8 127, i8 1)
 @h = global i8 add nuw (i8 255, i8 1)
 @i = global i8 sub nsw (i8 -128, i8 1)
 "#;
-    let module = parse_module(source).expect("flagged constant folding");
+    let module = parse_module(source).expect("flagged constant expression");
     let printed = print_module(&module);
-    assert!(printed.contains("@g = global i8 -128"), "{printed}");
-    assert!(printed.contains("@h = global i8 0"), "{printed}");
-    assert!(printed.contains("@i = global i8 127"), "{printed}");
+    assert!(
+        printed.contains("@g = global i8 add nsw (i8 127, i8 1)"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("@h = global i8 add nuw (i8 -1, i8 1)"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("@i = global i8 sub nsw (i8 -128, i8 1)"),
+        "{printed}"
+    );
+    parse_module(&printed).expect("reparse flagged constant expression");
 }
 
 #[test]

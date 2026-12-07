@@ -3326,6 +3326,7 @@ fn ptrauth_constant_roundtrips_bitcode() {
 @var = global i32 0
 @deact = global ptr null
 @auth = global ptr ptrauth (ptr @var, i32 0)
+@auth4 = global ptr ptrauth (ptr @var, i32 0, i64 0, ptr @deact)
 @auth5 = global ptr ptrauth (ptr @var, i32 0, i64 0, ptr null, ptr @deact)
 "#;
     let mut module = parse_module(source).expect("parse ptrauth");
@@ -3334,7 +3335,27 @@ fn ptrauth_constant_roundtrips_bitcode() {
     let printed = print_module(&read);
     assert!(printed.contains("ptrauth (ptr @var, i32 0"), "{printed}");
     assert!(
+        printed.contains("ptrauth (ptr @var, i32 0, i64 0, ptr @deact)"),
+        "{printed}"
+    );
+    assert!(
         printed.contains("ptrauth (ptr @var, i32 0, i64 0, ptr null, ptr @deact)"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn flagged_constant_expression_keeps_its_flags() {
+    let source = r#"
+@g = global i8 add nsw (i8 127, i8 1)
+"#;
+    let mut module = parse_module(source).expect("parse flagged constexpr");
+    let bytes = write_bitcode(&mut module).expect("write flagged constexpr");
+    let read = read_bitcode(&bytes).expect("read flagged constexpr");
+    verify_module(&read).expect("verify flagged constexpr");
+    let printed = print_module(&read);
+    assert!(
+        printed.contains("@g = global i8 add nsw (i8 127, i8 1)"),
         "{printed}"
     );
 }
