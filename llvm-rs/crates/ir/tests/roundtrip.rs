@@ -5866,3 +5866,11 @@ entry:
     );
     parse_module(&printed).expect("reparse upgraded vector splice");
 }
+
+#[test]
+fn parameterless_vector_splice_declaration_is_dropped() {
+    let module =
+        parse_module("declare void @llvm.vector.splice()\n").expect("parameterless vector splice");
+    let printed = print_module(&module);
+    assert!(!printed.contains("llvm.vector.splice"), "{printed}");
+}

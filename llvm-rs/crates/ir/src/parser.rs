@@ -3477,6 +3477,10 @@ fn upgrade_vector_splice(module: &mut Module) {
         let suffix = match suffix {
             Some(suffix) => suffix,
             None => {
+                if module.functions[id].param_count() == 0 {
+                    module.retire_function(id);
+                    continue;
+                }
                 let Some(first) = module.functions[id].local_type(0).into() else {
                     continue;
                 };

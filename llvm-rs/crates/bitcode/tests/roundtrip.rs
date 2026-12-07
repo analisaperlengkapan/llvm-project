@@ -3324,13 +3324,19 @@ define void @f() {
 fn ptrauth_constant_roundtrips_bitcode() {
     let source = r#"
 @var = global i32 0
+@deact = global ptr null
 @auth = global ptr ptrauth (ptr @var, i32 0)
+@auth5 = global ptr ptrauth (ptr @var, i32 0, i64 0, ptr null, ptr @deact)
 "#;
     let mut module = parse_module(source).expect("parse ptrauth");
     let bytes = write_bitcode(&mut module).expect("write ptrauth");
     let read = read_bitcode(&bytes).expect("read ptrauth");
     let printed = print_module(&read);
     assert!(printed.contains("ptrauth (ptr @var, i32 0"), "{printed}");
+    assert!(
+        printed.contains("ptrauth (ptr @var, i32 0, i64 0, ptr null, ptr @deact)"),
+        "{printed}"
+    );
 }
 
 #[test]
