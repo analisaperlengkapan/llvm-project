@@ -34,7 +34,7 @@ const SYNC_SCOPE_NAMES_BLOCK: u32 = 26;
 const METADATA_BLOCK: u32 = 15;
 const METADATA_ATTACHMENT_BLOCK: u32 = 16;
 const METADATA_KIND_BLOCK: u32 = 22;
-const METADATA_STRING_OLD: u32 = 1;
+const METADATA_STRINGS: u32 = 35;
 const METADATA_VALUE: u32 = 2;
 const METADATA_NODE: u32 = 3;
 const METADATA_NAME: u32 = 4;
@@ -43,6 +43,9 @@ const METADATA_LOCATION: u32 = 7;
 const METADATA_NAMED_NODE: u32 = 10;
 const METADATA_GENERIC_DEBUG: u32 = 12;
 const METADATA_SUBRANGE: u32 = 13;
+const METADATA_GENERIC_SUBRANGE: u32 = 45;
+const METADATA_FIXED_POINT_TYPE: u32 = 49;
+const METADATA_SUBRANGE_TYPE: u32 = 48;
 const METADATA_DERIVED_TYPE: u32 = 17;
 const METADATA_OBJC_PROPERTY: u32 = 30;
 const METADATA_NAMESPACE: u32 = 24;
@@ -56,6 +59,7 @@ const METADATA_IMPORTED_ENTITY: u32 = 31;
 const METADATA_GLOBAL_VAR_EXPR: u32 = 37;
 const METADATA_ENUMERATOR: u32 = 14;
 const METADATA_BASIC_TYPE: u32 = 15;
+const METADATA_STRING_TYPE: u32 = 41;
 const METADATA_COMPOSITE_TYPE: u32 = 18;
 const METADATA_FILE: u32 = 16;
 const METADATA_SUBROUTINE_TYPE: u32 = 19;
@@ -100,6 +104,7 @@ const MODULE_ALIAS: u32 = 14;
 const MODULE_IFUNC: u32 = 18;
 const MODULE_SOURCE_FILENAME: u32 = 16;
 const MODULE_ASM: u32 = 4;
+const MODULE_ASM_PROPERTY: u32 = 19;
 
 const TYPE_NUMENTRY: u32 = 1;
 const TYPE_VOID: u32 = 2;
@@ -137,6 +142,9 @@ const CST_FLOAT: u32 = 6;
 const CST_AGGREGATE: u32 = 7;
 const CST_STRING: u32 = 8;
 const CST_CE_BINOP: u32 = 10;
+const CST_CE_CMP: u32 = 17;
+const CST_CE_SELECT: u32 = 13;
+const CST_CE_UNOP: u32 = 25;
 const CST_CE_EXTRACTELT: u32 = 14;
 const CST_CE_INSERTELT: u32 = 15;
 const CST_CE_SHUFFLEVEC: u32 = 16;
@@ -746,8 +754,19 @@ impl<'a> Writer<'a> {
             let operands: Vec<u64> = filename.bytes().map(|b| b as u64).collect();
             self.stream.emit_record(MODULE_SOURCE_FILENAME, &operands);
         }
-        for text in &self.module.module_asm {
-            let operands: Vec<u64> = text.bytes().map(|b| b as u64).collect();
+        for fragment in &self.module.module_asm {
+            for (key, value) in [
+                ("target_features", fragment.target_features.as_deref()),
+                ("target_cpu", fragment.target_cpu.as_deref()),
+            ] {
+                if let Some(value) = value {
+                    let mut operands: Vec<u64> = key.bytes().map(u64::from).collect();
+                    operands.push(0);
+                    operands.extend(value.bytes().map(u64::from));
+                    self.stream.emit_record(MODULE_ASM_PROPERTY, &operands);
+                }
+            }
+            let operands: Vec<u64> = fragment.text.bytes().map(u64::from).collect();
             self.stream.emit_record(MODULE_ASM, &operands);
         }
         self.write_sections();
@@ -1326,6 +1345,7 @@ impl<'a> Writer<'a> {
                 unnamed_addr,
                 local_unnamed_addr,
                 externally_initialized,
+                dll_storage,
                 comdat,
                 dso_local,
                 partition_offset,
@@ -1372,6 +1392,7 @@ impl<'a> Writer<'a> {
                     global.unnamed_addr,
                     global.local_unnamed_addr,
                     global.externally_initialized,
+                    global.dll_storage,
                     global.comdat,
                     global.dso_local,
                     partition_offset,
@@ -1398,7 +1419,7 @@ impl<'a> Writer<'a> {
                 tls_model.bitcode_code(),
                 unnamed_addr_code(unnamed_addr, local_unnamed_addr),
                 externally_initialized as u64,
-                0,
+                dll_storage.bitcode_code(),
                 self.comdat_bitcode_id(comdat),
                 u64::from(self.global_attr_lists.get(&global_id).copied().unwrap_or(0)),
                 dso_local as u64,
@@ -1471,7 +1492,7 @@ impl<'a> Writer<'a> {
             operands.extend([partition_offset, partition_len]);
         } else {
             operands.extend([
-                0,
+                alias.dll_storage.bitcode_code(),
                 alias.tls_model.bitcode_code(),
                 unnamed_addr_code(alias.unnamed_addr, alias.local_unnamed_addr),
                 alias.dso_local as u64,
@@ -1556,7 +1577,7 @@ impl<'a> Writer<'a> {
             gc,
             unnamed_addr_code(function.unnamed_addr, function.local_unnamed_addr),
             prologue,
-            0,
+            function.dll_storage().bitcode_code(),
             self.comdat_bitcode_id(function.comdat()),
             prefix,
             personality,
@@ -1730,6 +1751,17 @@ impl<'a> Writer<'a> {
         }
     }
 
+    fn debug_plain_int(&self, id: Option<MetadataId>) -> Option<u64> {
+        let id = id?;
+        let Metadata::Value { value, .. } = self.module.metadata(id) else {
+            return None;
+        };
+        match &self.module.constant(*value).kind {
+            ConstKind::Int(value) if *value <= u128::from(u64::MAX) => Some(*value as u64),
+            _ => None,
+        }
+    }
+
     fn write_debug_record(&mut self, node: &DebugNode) -> Result<()> {
         let mut record = Vec::new();
         match &node.kind {
@@ -1763,24 +1795,74 @@ impl<'a> Writer<'a> {
                 extra_inhabitants,
                 flags,
             } => {
-                // C++ always sets this bit; a null id means "no size", while
-                // id 0 means an explicit `i64 0` operand.
-                let size_is_metadata = 2;
-                let record = [
+                let plain_size = self.debug_plain_int(*size).filter(|value| *value != 0);
+                let size_is_metadata = if size.is_some() && plain_size.is_none() {
+                    2
+                } else {
+                    0
+                };
+                let mut record = vec![
                     size_is_metadata | u64::from(node.distinct),
                     u64::from(*tag),
                     self.debug_opt_id(*name)?,
-                    self.debug_opt_id(*size)?,
+                    match plain_size {
+                        Some(value) => value,
+                        None if size_is_metadata != 0 => self.debug_opt_id(*size)?,
+                        None => 0,
+                    },
                     u64::from(*align),
                     u64::from(*encoding),
-                    u64::from(*flags),
-                    u64::from(*extra_inhabitants),
-                    u64::from(*data_size),
-                    self.debug_opt_id(*file)?,
-                    u64::from(*line),
-                    self.debug_opt_id(*scope)?,
                 ];
+                record.push(u64::from(*flags));
+                if *extra_inhabitants != 0
+                    || *data_size != 0
+                    || file.is_some()
+                    || *line != 0
+                    || scope.is_some()
+                {
+                    record.push(u64::from(*extra_inhabitants));
+                    record.push(u64::from(*data_size));
+                    record.push(self.debug_opt_id(*file)?);
+                    record.push(u64::from(*line));
+                    record.push(self.debug_opt_id(*scope)?);
+                }
                 self.stream.emit_record(METADATA_BASIC_TYPE, &record);
+            }
+            DebugKind::StringType {
+                tag,
+                name,
+                string_length,
+                string_length_exp,
+                string_location_exp,
+                size,
+                align,
+                encoding,
+                char_type,
+            } => {
+                let plain_size = self.debug_plain_int(*size).filter(|value| *value != 0);
+                let size_is_metadata = if size.is_some() && plain_size.is_none() {
+                    2
+                } else {
+                    0
+                };
+                let size_field = match plain_size {
+                    Some(value) => value,
+                    None if size_is_metadata != 0 => self.debug_opt_id(*size)?,
+                    None => 0,
+                };
+                let record = vec![
+                    size_is_metadata | u64::from(node.distinct),
+                    u64::from(*tag),
+                    self.debug_opt_id(*name)?,
+                    self.debug_opt_id(*string_length)?,
+                    self.debug_opt_id(*string_length_exp)?,
+                    self.debug_opt_id(*string_location_exp)?,
+                    size_field,
+                    u64::from(*align),
+                    u64::from(*encoding),
+                    self.debug_opt_id(*char_type)?,
+                ];
+                self.stream.emit_record(METADATA_STRING_TYPE, &record);
             }
             DebugKind::Macro {
                 macinfo,
@@ -1917,11 +1999,16 @@ impl<'a> Writer<'a> {
                 annotations,
                 ptr_auth,
             } => {
-                let (flags_word, size, offset) = (
-                    u64::from(node.distinct) | 2,
-                    self.debug_opt_id(*size)?,
-                    self.debug_opt_id(*offset)?,
-                );
+                let plain_size = self.debug_plain_int(*size);
+                let plain_offset = self.debug_plain_int(*offset);
+                let size_is_metadata = (size.is_some() && plain_size.is_none())
+                    || (offset.is_some() && plain_offset.is_none());
+                let (size, offset) = if size_is_metadata {
+                    (self.debug_opt_id(*size)?, self.debug_opt_id(*offset)?)
+                } else {
+                    (plain_size.unwrap_or(0), plain_offset.unwrap_or(0))
+                };
+                let flags_word = u64::from(node.distinct) | if size_is_metadata { 2 } else { 0 };
                 record.push(flags_word);
                 record.push(u64::from(*tag));
                 record.push(self.debug_opt_id(*name)?);
@@ -1979,6 +2066,94 @@ impl<'a> Writer<'a> {
                 record.push(self.debug_opt_id(*stride)?);
                 self.stream.emit_record(METADATA_SUBRANGE, &record);
             }
+            DebugKind::GenericSubrange {
+                count,
+                lower_bound,
+                upper_bound,
+                stride,
+            } => {
+                record.push(u64::from(node.distinct));
+                record.push(self.debug_opt_id(*count)?);
+                record.push(self.debug_opt_id(*lower_bound)?);
+                record.push(self.debug_opt_id(*upper_bound)?);
+                record.push(self.debug_opt_id(*stride)?);
+                self.stream.emit_record(METADATA_GENERIC_SUBRANGE, &record);
+            }
+            DebugKind::FixedPointType {
+                tag,
+                name,
+                scope,
+                file,
+                line,
+                size,
+                align,
+                encoding,
+                flags,
+                kind,
+                factor,
+                numerator,
+                denominator,
+            } => {
+                record.push(u64::from(node.distinct) | 2);
+                record.push(u64::from(*tag));
+                record.push(self.debug_opt_id(*name)?);
+                record.push(self.debug_opt_id(*size)?);
+                record.push(u64::from(*align));
+                record.push(u64::from(*encoding));
+                record.push(u64::from(*flags));
+                record.push(u64::from(*kind));
+                record.push(*factor);
+                for value in [*numerator, *denominator] {
+                    let bits = 128 - value.leading_zeros();
+                    let bits = bits.max(1);
+                    let words: u32 = if bits > 64 { 2 } else { 1 };
+                    record.push((u64::from(words) << 32) | u64::from(bits));
+                    let mut push_word = |word: u64| {
+                        if (word as i64) >= 0 {
+                            record.push(word << 1);
+                        } else {
+                            record.push((word.wrapping_neg() << 1) | 1);
+                        }
+                    };
+                    push_word(value as u64);
+                    if words == 2 {
+                        push_word((value >> 64) as u64);
+                    }
+                }
+                record.push(self.debug_opt_id(*file)?);
+                record.push(u64::from(*line));
+                record.push(self.debug_opt_id(*scope)?);
+                self.stream.emit_record(METADATA_FIXED_POINT_TYPE, &record);
+            }
+            DebugKind::SubrangeType {
+                name,
+                scope,
+                file,
+                line,
+                size,
+                align,
+                flags,
+                base_type,
+                lower_bound,
+                upper_bound,
+                stride,
+                bias,
+            } => {
+                record.push(u64::from(node.distinct) | 2);
+                record.push(self.debug_opt_id(*name)?);
+                record.push(self.debug_opt_id(*file)?);
+                record.push(u64::from(*line));
+                record.push(self.debug_opt_id(*scope)?);
+                record.push(self.debug_opt_id(*size)?);
+                record.push(u64::from(*align));
+                record.push(u64::from(*flags));
+                record.push(self.debug_opt_id(*base_type)?);
+                record.push(self.debug_opt_id(*lower_bound)?);
+                record.push(self.debug_opt_id(*upper_bound)?);
+                record.push(self.debug_opt_id(*stride)?);
+                record.push(self.debug_opt_id(*bias)?);
+                self.stream.emit_record(METADATA_SUBRANGE_TYPE, &record);
+            }
             DebugKind::CompositeType {
                 tag,
                 name,
@@ -2006,11 +2181,17 @@ impl<'a> Writer<'a> {
                 enum_kind,
                 bit_stride,
             } => {
-                let (flags_word, size, offset) = (
-                    u64::from(node.distinct) | 2 | 4,
-                    self.debug_opt_id(*size)?,
-                    self.debug_opt_id(*offset)?,
-                );
+                let plain_size = self.debug_plain_int(*size).filter(|value| *value != 0);
+                let plain_offset = self.debug_plain_int(*offset).filter(|value| *value != 0);
+                let size_is_metadata = (size.is_some() && plain_size.is_none())
+                    || (offset.is_some() && plain_offset.is_none());
+                let (size, offset) = if size_is_metadata {
+                    (self.debug_opt_id(*size)?, self.debug_opt_id(*offset)?)
+                } else {
+                    (plain_size.unwrap_or(0), plain_offset.unwrap_or(0))
+                };
+                let flags_word =
+                    u64::from(node.distinct) | 2 | if size_is_metadata { 4 } else { 0 };
                 record.push(flags_word);
                 record.push(u64::from(*tag));
                 record.push(self.debug_opt_id(*name)?);
@@ -2033,10 +2214,16 @@ impl<'a> Writer<'a> {
                 record.push(self.debug_opt_id(*allocated)?);
                 record.push(self.debug_opt_id(*rank)?);
                 record.push(self.debug_opt_id(*annotations)?);
-                record.push(u64::from(*num_extra_inhabitants));
-                record.push(self.debug_opt_id(*specification)?);
-                record.push(u64::from(enum_kind.unwrap_or(u32::MAX)));
-                record.push(self.debug_opt_id(*bit_stride)?);
+                if *num_extra_inhabitants != 0
+                    || specification.is_some()
+                    || enum_kind.is_some()
+                    || bit_stride.is_some()
+                {
+                    record.push(u64::from(*num_extra_inhabitants));
+                    record.push(self.debug_opt_id(*specification)?);
+                    record.push(u64::from(enum_kind.unwrap_or(u32::MAX)));
+                    record.push(self.debug_opt_id(*bit_stride)?);
+                }
                 self.stream.emit_record(METADATA_COMPOSITE_TYPE, &record);
             }
             DebugKind::SubroutineType { flags, cc, types } => {
@@ -2100,8 +2287,10 @@ impl<'a> Writer<'a> {
                         "DICompileUnit sourceLanguageVersion requires a versioned language",
                     ));
                 }
-                record.push(u64::from(*source_language_version));
-                record.push(u64::from(*dialect));
+                if *source_language_version != 0 || *dialect != 0 {
+                    record.push(u64::from(*source_language_version));
+                    record.push(u64::from(*dialect));
+                }
                 self.stream.emit_record(METADATA_COMPILE_UNIT, &record);
             }
             DebugKind::Subprogram {
@@ -2165,8 +2354,10 @@ impl<'a> Writer<'a> {
                 record.push(self.debug_metadata_id(scope)? - 1);
                 record.push(self.debug_opt_id(*inlined_at)?);
                 record.push(u64::from(*implicit_code));
-                record.push(*atom_group);
-                record.push(u64::from(*atom_rank));
+                if *atom_group != 0 || *atom_rank != 0 {
+                    record.push(*atom_group);
+                    record.push(u64::from(*atom_rank));
+                }
                 self.stream.emit_record(METADATA_LOCATION, &record);
             }
             DebugKind::LocalVariable {
@@ -2242,8 +2433,10 @@ impl<'a> Writer<'a> {
                 record.push(self.debug_opt_id(*name)?);
                 record.push(self.debug_opt_id(*file)?);
                 record.push(u64::from(*line));
-                record.push(u64::from(*column));
-                record.push(coro_suspend_idx.map_or(u64::MAX, u64::from));
+                if *column != 0 || *is_artificial || coro_suspend_idx.is_some() {
+                    record.push(u64::from(*column));
+                    record.push(coro_suspend_idx.map_or(u64::MAX, u64::from));
+                }
                 self.stream.emit_record(METADATA_LABEL, &record);
             }
             DebugKind::CommonBlock {
@@ -2323,12 +2516,68 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
+    fn write_metadata_strings(&mut self) {
+        let strings: Vec<&[u8]> = self
+            .metadata_order
+            .iter()
+            .filter_map(|id| match self.module.metadata(*id) {
+                Metadata::String(text) => Some(&text[..]),
+                _ => None,
+            })
+            .collect();
+        if strings.is_empty() {
+            return;
+        }
+        let mut blob = Vec::new();
+        let mut sizes = Vec::new();
+        let mut bits = 0u64;
+        let mut bit_count = 0u32;
+        for text in &strings {
+            let mut value = text.len() as u64;
+            loop {
+                let chunk = if value >= 32 {
+                    ((value & 31) as u64) | 32
+                } else {
+                    value
+                };
+                bits |= chunk << bit_count;
+                bit_count += 6;
+                if bit_count >= 32 {
+                    sizes.extend_from_slice(&(bits as u32).to_le_bytes());
+                    bits >>= 32;
+                    bit_count -= 32;
+                }
+                if value < 32 {
+                    break;
+                }
+                value >>= 5;
+            }
+        }
+        if bit_count > 0 {
+            sizes.extend_from_slice(&(bits as u32).to_le_bytes());
+        }
+        let sizes_len = sizes.len() as u64;
+        blob.extend_from_slice(&sizes);
+        for text in &strings {
+            blob.extend_from_slice(text);
+        }
+        let abbrev = self.stream.define_abbrev(&[
+            AbbrevOp::Literal(u64::from(METADATA_STRINGS)),
+            AbbrevOp::Vbr(6),
+            AbbrevOp::Vbr(6),
+            AbbrevOp::Blob,
+        ]);
+        self.stream
+            .emit_blob_record_with_prefix(abbrev, &[strings.len() as u64, sizes_len], &blob);
+    }
+
     fn write_metadata(&mut self) -> Result<()> {
         if self.module.metadata.is_empty() && self.module.named_metadata.is_empty() {
             return Ok(());
         }
         self.stream.enter_subblock(METADATA_BLOCK, 4);
         self.stream.begin_deferred_records(DEFERRED_METADATA);
+        self.write_metadata_strings();
         for index in 0..self.metadata_order.len() {
             let id = self.metadata_order[index];
             let metadata = self.module.metadata(id).clone();
@@ -2336,10 +2585,7 @@ impl<'a> Writer<'a> {
                 Metadata::Placeholder => {
                     return Err(Error::bitcode("unresolved metadata placeholder"));
                 }
-                Metadata::String(text) => {
-                    let operands: Vec<u64> = text.iter().map(|byte| u64::from(*byte)).collect();
-                    self.stream.emit_record(METADATA_STRING_OLD, &operands);
-                }
+                Metadata::String(_) => {}
                 Metadata::Value { ty, value } => {
                     let operands = [
                         self.type_index(ty)? as u64,
@@ -2650,6 +2896,41 @@ impl<'a> Writer<'a> {
                             self.operand_value_id(&value)? as u64,
                         ];
                         self.stream.emit_record(CST_NO_CFI_VALUE, &operands);
+                    }
+                    ConstExpr::Unary { op, value } => {
+                        let operands = [u64::from(op), self.operand_value_id(&value)? as u64];
+                        self.stream.emit_record(CST_CE_UNOP, &operands);
+                    }
+                    ConstExpr::Select {
+                        cond,
+                        true_value,
+                        false_value,
+                    } => {
+                        let operands = [
+                            self.operand_value_id(&cond)? as u64,
+                            self.operand_value_id(&true_value)? as u64,
+                            self.operand_value_id(&false_value)? as u64,
+                        ];
+                        self.stream.emit_record(CST_CE_SELECT, &operands);
+                    }
+                    ConstExpr::Cmp {
+                        pred,
+                        is_float,
+                        lhs,
+                        rhs,
+                    } => {
+                        let pred = if is_float {
+                            pred
+                        } else {
+                            pred.saturating_add(32)
+                        };
+                        let operands = [
+                            self.type_index(lhs.ty)? as u64,
+                            self.operand_value_id(&lhs)? as u64,
+                            self.operand_value_id(&rhs)? as u64,
+                            u64::from(pred),
+                        ];
+                        self.stream.emit_record(CST_CE_CMP, &operands);
                     }
                     ConstExpr::Binary {
                         op,
@@ -3231,6 +3512,7 @@ impl<'a> Writer<'a> {
                 count,
                 align,
                 inalloca,
+                swifterror,
                 addrspace,
             } => {
                 let elem = self.type_index(*elem_ty)? as u64;
@@ -3253,8 +3535,11 @@ impl<'a> Writer<'a> {
                     }
                 };
                 let align = encode_align(alignment_value(*align)) as u64;
-                let packed =
-                    (align & 0x1f) | ((*inalloca as u64) << 5) | (1 << 6) | ((align >> 5) << 8);
+                let packed = (align & 0x1f)
+                    | ((*inalloca as u64) << 5)
+                    | (1 << 6)
+                    | ((*swifterror as u64) << 7)
+                    | ((align >> 5) << 8);
                 let mut operands = Operands::new();
                 operands.push(elem);
                 operands.push(self.type_index(size_ty)? as u64);

@@ -199,6 +199,8 @@ fn int_attribute_code(text: &str) -> Option<u64> {
         Some(87)
     } else if text.starts_with("allockind(") {
         Some(82)
+    } else if text == "dead_on_return" || text.starts_with("dead_on_return(") {
+        Some(103)
     } else {
         None
     }
@@ -429,6 +431,17 @@ pub(crate) fn encode_attribute_into(attr: &Attribute, operands: &mut Vec<u64>) -
     }
     if let Some(value) = parse_denormal_fpenv(text)? {
         operands.extend_from_slice(&[1, 106, value]);
+        return Ok(());
+    }
+    if text == "dead_on_return" {
+        operands.extend_from_slice(&[1, 103, u64::MAX]);
+        return Ok(());
+    }
+    if let Some(value) = text
+        .strip_prefix("dead_on_return(")
+        .and_then(|value| value.strip_suffix(')'))
+    {
+        operands.extend_from_slice(&[1, 103, parse_u64(value, "dead_on_return")?]);
         return Ok(());
     }
     if let Some(code) = enum_attribute_code(text) {
@@ -665,7 +678,7 @@ fn parse_range_attribute(text: &str) -> Result<Option<(u32, i128, i128)>> {
         .ok_or_else(|| Error::bitcode(format!("invalid range upper bound in `{text}`")))?;
     let lower = canonical_range_bound(bitwidth, lower, text)?;
     let upper = canonical_range_bound(bitwidth, upper, text)?;
-    if lower == upper {
+    if lower == upper && lower != 0 {
         return Err(Error::bitcode(
             "the range should not represent the full or empty set!",
         ));
@@ -977,6 +990,7 @@ const ENUM_ATTRIBUTES: &[(&str, u64)] = &[
     ("builtin", 35),
     ("cold", 36),
     ("optnone", 37),
+    ("inalloca", 38),
     ("nonnull", 39),
     ("jumptable", 40),
     ("convergent", 43),
@@ -1014,7 +1028,7 @@ const ENUM_ATTRIBUTES: &[(&str, u64)] = &[
     ("allocalign", 80),
     ("allocptr", 81),
     ("presplitcoroutine", 83),
-    ("fnretthunk_extern", 84),
+    ("fn_ret_thunk_extern", 84),
     ("skipprofile", 85),
     ("optdebug", 88),
     ("writable", 89),
@@ -1025,8 +1039,8 @@ const ENUM_ATTRIBUTES: &[(&str, u64)] = &[
     ("sanitize_realtime", 96),
     ("sanitize_realtime_blocking", 97),
     ("coro_elide_safe", 98),
-    ("no_ext", 99),
-    ("no_divergence_source", 100),
+    ("noext", 99),
+    ("nodivergencesource", 100),
     ("sanitize_type", 101),
     ("dead_on_return", 103),
     ("sanitize_alloc_token", 104),
@@ -1158,6 +1172,11 @@ impl MemoryEffects {
                 effects.errno = ((payload >> 4) & 3) as u8;
                 effects.target0 = ((payload >> 8) & 3) as u8;
                 effects.target1 = ((payload >> 10) & 3) as u8;
+                if version == 1 && is_aarch64 {
+                    let inaccessible = effects.get(MEM_INACCESSIBLE);
+                    effects.target0 = inaccessible;
+                    effects.target1 = inaccessible;
+                }
                 Ok(effects)
             }
             _ => Err(Error::bitcode(format!(
@@ -1288,8 +1307,9 @@ fn is_aarch64_triple(triple: Option<&str>) -> bool {
 
 fn resolve_function_attributes(
     attrs: Vec<Attribute>,
-    _target_triple: Option<&str>,
+    target_triple: Option<&str>,
 ) -> Result<Vec<Attribute>> {
+    let is_aarch64 = is_aarch64_triple(target_triple);
     let mut resolved = Vec::new();
     let mut legacy_memory = MemoryEffects::unknown();
     let mut legacy_memory_seen = false;
@@ -1309,9 +1329,13 @@ fn resolve_function_attributes(
     }
     if legacy_memory_seen {
         let mut effects = legacy_memory;
-        let other = effects.get(MEM_OTHER);
-        effects.target0 = other;
-        effects.target1 = other;
+        let target = if is_aarch64 {
+            effects.get(MEM_INACCESSIBLE)
+        } else {
+            effects.get(MEM_OTHER)
+        };
+        effects.target0 = target;
+        effects.target1 = target;
         modern_memory = Some(effects);
     }
     if let Some(effects) = modern_memory {
@@ -1418,10 +1442,35 @@ pub(crate) fn decode_attribute_group(
                     None
                 };
                 let kind = quote_bytes(&kind);
-                attrs.push(Attribute(match value {
-                    Some(value) => format!("{kind}={}", quote_bytes(&value)),
-                    None => kind,
-                }));
+                match (kind.as_str(), value.as_deref()) {
+                    ("\"nooutline\"", None) => attrs.push(Attribute("nooutline".to_string())),
+                    ("\"null-pointer-is-valid\"", Some(b"true")) => {
+                        attrs.push(Attribute("null_pointer_is_valid".to_string()));
+                    }
+                    ("\"null-pointer-is-valid\"", Some(_)) => {}
+                    ("\"no-frame-pointer-elim\"", Some(b"true")) => {
+                        attrs.push(Attribute("\"frame-pointer\"=\"all\"".to_string()));
+                    }
+                    ("\"no-frame-pointer-elim\"", Some(_)) => {
+                        attrs.push(Attribute("\"frame-pointer\"=\"none\"".to_string()));
+                    }
+                    ("\"no-frame-pointer-elim-non-leaf\"", _) => {
+                        if !attrs
+                            .iter()
+                            .any(|attr| attr.0 == "\"frame-pointer\"=\"all\"")
+                        {
+                            attrs.push(Attribute("\"frame-pointer\"=\"non-leaf\"".to_string()));
+                        }
+                    }
+                    ("\"uniform-work-group-size\"", Some(b"true")) => {
+                        attrs.push(Attribute("\"uniform-work-group-size\"".to_string()));
+                    }
+                    ("\"uniform-work-group-size\"", Some(_)) => {}
+                    _ => attrs.push(Attribute(match value {
+                        Some(value) => format!("{kind}={}", quote_bytes(&value)),
+                        None => kind,
+                    })),
+                }
             }
             7 => {
                 let code = *record
@@ -1477,7 +1526,7 @@ pub(crate) fn decode_attribute_group(
                 };
                 let lower = canonical_range_bound(bitwidth, lower, "range attribute")?;
                 let upper = canonical_range_bound(bitwidth, upper, "range attribute")?;
-                if lower == upper {
+                if lower == upper && lower != 0 {
                     return Err(Error::bitcode(
                         "the range should not represent the full or empty set!",
                     ));
@@ -1589,6 +1638,11 @@ pub(crate) fn decode_attribute_group(
         }
     }
     if legacy_memory_seen {
+        if is_aarch64 && index == FUNCTION_INDEX {
+            let target = legacy_memory.get(MEM_INACCESSIBLE);
+            legacy_memory.target0 = target;
+            legacy_memory.target1 = target;
+        }
         modern_memory = Some(legacy_memory);
     }
     if let Some(effects) = modern_memory {
@@ -1599,7 +1653,37 @@ pub(crate) fn decode_attribute_group(
         };
         insert_memory_attribute(&mut attrs, Attribute(text));
     }
+    upgrade_attributes(&mut attrs);
     Ok((group_id, index, attrs))
+}
+
+fn upgrade_attributes(attrs: &mut Vec<Attribute>) {
+    let mut frame_pointer = None;
+    let mut upgraded = Vec::with_capacity(attrs.len());
+    for attr in attrs.drain(..) {
+        match attr.0.as_str() {
+            "\"no-frame-pointer-elim\"=\"true\"" => frame_pointer = Some("all"),
+            "\"no-frame-pointer-elim\"=\"false\"" => {
+                if frame_pointer != Some("all") {
+                    frame_pointer = Some("none");
+                }
+            }
+            "\"no-frame-pointer-elim-non-leaf\"" => {
+                if frame_pointer != Some("all") {
+                    frame_pointer = Some("non-leaf");
+                }
+            }
+            "\"uniform-work-group-size\"=\"true\"" => {
+                upgraded.push(Attribute("\"uniform-work-group-size\"".to_string()));
+            }
+            "\"uniform-work-group-size\"=\"false\"" => {}
+            _ => upgraded.push(attr),
+        }
+    }
+    if let Some(value) = frame_pointer {
+        upgraded.push(Attribute(format!("\"frame-pointer\"=\"{value}\"")));
+    }
+    *attrs = upgraded;
 }
 
 fn read_c_string(operands: &[u64], cursor: &mut usize) -> Result<Vec<u8>> {
@@ -1617,8 +1701,10 @@ fn read_c_string(operands: &[u64], cursor: &mut usize) -> Result<Vec<u8>> {
 fn decode_enum_attribute(code: u64, index: u32) -> Result<&'static str> {
     if index != FUNCTION_INDEX {
         match code {
+            11 => return Ok("captures(none)"),
             20 => return Ok("readnone"),
             21 => return Ok("readonly"),
+            29 => return Ok("sret"),
             52 => return Ok("writeonly"),
             _ => {}
         }
@@ -1630,8 +1716,11 @@ fn decode_enum_attribute(code: u64, index: u32) -> Result<&'static str> {
             _ => {}
         }
     }
+    const LEGACY_ENUM_ATTRIBUTES: &[(&str, u64)] =
+        &[("byval", 3), ("alignstack", 25), ("sanitize_thread", 29)];
     ENUM_ATTRIBUTES
         .iter()
+        .chain(LEGACY_ENUM_ATTRIBUTES)
         .find_map(|(name, value)| (*value == code).then_some(*name))
         .ok_or_else(|| Error::bitcode(format!("unsupported enum attribute code {code}")))
 }
@@ -1752,6 +1841,14 @@ fn decode_int_attribute(code: u64, value: u64) -> Result<Attribute> {
                 )));
             }
             text = format_captures(value);
+        }
+        103 => {
+            text.push_str("dead_on_return");
+            if value != u64::MAX {
+                text.push('(');
+                write_u64(&mut text, value);
+                text.push(')');
+            }
         }
         106 => text = format_denormal_fpenv(value)?,
         _ => {

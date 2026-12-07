@@ -51,22 +51,26 @@ fn run() -> Result<()> {
         Some(mapped) => mapped.as_bytes(),
         None => owned.as_deref().expect("stdin bytes"),
     };
-    let module = read_bitcode_with_release(bytes, |consumed| {
+    let mut module = read_bitcode_with_release(bytes, |consumed| {
         if let Some(mapped) = &mapped {
             mapped.release(consumed);
         }
     })?;
+    let module_id = input.as_deref().unwrap_or("<stdin>");
+    if module.source_filename.is_none() {
+        module.source_filename = Some(module_id.to_string());
+    }
     drop(mapped);
     drop(owned);
     let mut writer: BufWriter<Box<dyn Write>> = BufWriter::new(match output.as_deref() {
         Some("-") | None => Box::new(io::stdout()),
         Some(path) => Box::new(fs::File::create(path)?),
     });
-    let module_id = input.as_deref().unwrap_or("<stdin>");
     writeln!(writer, "; ModuleID = '{module_id}'")?;
     if module.source_filename.is_none()
         && module.data_layout.is_none()
         && module.target_triple.is_none()
+        && module.has_body()
     {
         writer.write_all(b"\n")?;
     }

@@ -9,13 +9,13 @@ use llvm_rust_ir::inst::alignment;
 use llvm_rust_ir::ty::INVALID_TYPE;
 use llvm_rust_ir::{
     AtomicOrdering, AtomicRmwOp, Attribute, BinOp, BlockId, CallData, CastOp, CmpXchgData,
-    CodeModel, ComdatSelection, ConstExpr, ConstId, ConstKind, Constant, FastMath, FcmpPred,
-    FuncId, Function, GLOBAL_SANITIZE_ALL, GepExpr, GepIndex, Global, GlobalId, GlobalKind,
-    IcmpPred, InlineAsmData, InsertValueData, InstId, InstKind, IntFlags, LandingPadClause,
-    Linkage, Metadata, MetadataAttachment, MetadataId, MetadataOperand, Module, Operand,
-    OperandBundle, OperandKind, SyncScope, TailKind, ThreadLocal, Type, TypeId, UseListOrder,
-    UseListTarget, Visibility, append_metadata_attachment, decode_name_bytes,
-    merge_metadata_attachments,
+    CodeModel, ComdatSelection, ConstExpr, ConstId, ConstKind, Constant, DllStorageClass, FastMath,
+    FcmpPred, FuncId, Function, GLOBAL_SANITIZE_ALL, GepExpr, GepIndex, Global, GlobalId,
+    GlobalKind, IcmpPred, InlineAsmData, InsertValueData, InstId, InstKind, IntFlags,
+    LandingPadClause, Linkage, Metadata, MetadataAttachment, MetadataId, MetadataOperand, Module,
+    Operand, OperandBundle, OperandKind, SyncScope, TailKind, ThreadLocal, Type, TypeId,
+    UseListOrder, UseListTarget, Visibility, append_metadata_attachment, canonicalize_section_name,
+    decode_name_bytes, merge_metadata_attachments,
 };
 use llvm_rust_support::{Error, FastHashMap, Result, Symbol};
 
@@ -25,10 +25,80 @@ use crate::attrs::{
 };
 use crate::bitstream::{Block, Item, ModuleStream, Record};
 
+fn keeps_align(types: &llvm_rust_ir::ty::TypeTable, ty: TypeId) -> bool {
+    match types.get(ty) {
+        llvm_rust_ir::Type::Pointer(_) => true,
+        llvm_rust_ir::Type::Vector { elem, .. } => {
+            matches!(types.get(*elem), llvm_rust_ir::Type::Pointer(_))
+        }
+        _ => false,
+    }
+}
+
+fn without_align(attrs: &Arc<Vec<Attribute>>) -> Arc<Vec<Attribute>> {
+    Arc::new(
+        attrs
+            .iter()
+            .filter(|attr| !attr.0.starts_with("align "))
+            .cloned()
+            .collect(),
+    )
+}
+
 #[cfg(test)]
 const MODULE_BLOCK: u32 = 8;
 const PARAMATTR_BLOCK: u32 = 9;
 const PARAMATTR_GROUP_BLOCK: u32 = 10;
+
+/// LLVM 3.2 stored attributes as a packed bitmask with alignment expanded in
+/// bits 16..31 and the high raw bits shifted down by 11.
+fn decode_legacy_attribute_bits(encoded: u64) -> Vec<Attribute> {
+    const NAMES: &[(u32, &str)] = &[
+        (0, "zeroext"),
+        (1, "signext"),
+        (2, "noreturn"),
+        (3, "inreg"),
+        (4, "sret"),
+        (5, "nounwind"),
+        (6, "noalias"),
+        (7, "byval"),
+        (8, "nest"),
+        (9, "readnone"),
+        (10, "readonly"),
+        (11, "noinline"),
+        (12, "alwaysinline"),
+        (13, "optsize"),
+        (14, "ssp"),
+        (15, "sspreq"),
+        (21, "captures(none)"),
+        (22, "noredzone"),
+        (23, "noimplicitfloat"),
+        (24, "naked"),
+        (25, "inlinehint"),
+        (29, "returns_twice"),
+        (30, "uwtable"),
+        (31, "nonlazybind"),
+        (32, "sanitize_address"),
+        (33, "minsize"),
+    ];
+    let mut bits = encoded & 0xffff;
+    bits |= (encoded & (0xffffu64 << 32)) >> 11;
+    let mut attrs = Vec::new();
+    let alignment = (encoded & (0xffffu64 << 16)) >> 16;
+    if alignment != 0 {
+        attrs.push(Attribute(format!("align {alignment}")));
+    }
+    let stack_alignment = (bits >> 26) & 7;
+    if stack_alignment != 0 {
+        attrs.push(Attribute(format!("alignstack {stack_alignment}")));
+    }
+    for &(bit, name) in NAMES {
+        if bit < 32 && bits & (1u64 << bit) != 0 {
+            attrs.push(Attribute(name.to_string()));
+        }
+    }
+    attrs
+}
 const CONSTANTS_BLOCK: u32 = 11;
 const FUNCTION_BLOCK: u32 = 12;
 const VALUE_SYMTAB_BLOCK: u32 = 14;
@@ -45,9 +115,14 @@ const METADATA_NODE: u64 = 3;
 const METADATA_NAME: u64 = 4;
 const METADATA_DISTINCT_NODE: u64 = 5;
 const METADATA_LOCATION: u64 = 7;
+const METADATA_OLD_NODE: u64 = 8;
+const METADATA_OLD_FN_NODE: u64 = 9;
 const METADATA_NAMED_NODE: u64 = 10;
 const METADATA_GENERIC_DEBUG: u64 = 12;
 const METADATA_SUBRANGE: u64 = 13;
+const METADATA_GENERIC_SUBRANGE: u64 = 45;
+const METADATA_SUBRANGE_TYPE: u64 = 48;
+const METADATA_FIXED_POINT_TYPE: u64 = 49;
 const METADATA_DERIVED_TYPE: u64 = 17;
 const METADATA_OBJC_PROPERTY: u64 = 30;
 const METADATA_NAMESPACE: u64 = 24;
@@ -72,6 +147,7 @@ const METADATA_LOCAL_VAR: u64 = 28;
 const METADATA_EXPRESSION: u64 = 29;
 const METADATA_ARG_LIST: u64 = 46;
 const METADATA_LABEL: u64 = 40;
+const METADATA_STRING_TYPE: u64 = 41;
 const METADATA_COMMON_BLOCK: u64 = 44;
 const METADATA_ASSIGN_ID: u64 = 47;
 const METADATA_ATTACHMENT: u64 = 11;
@@ -100,8 +176,10 @@ const MODULE_COMDAT: u64 = 12;
 const MODULE_GLOBALVAR: u64 = 7;
 const MODULE_FUNCTION: u64 = 8;
 const MODULE_ALIAS: u64 = 14;
+const MODULE_ALIAS_OLD: u64 = 9;
 const MODULE_SOURCE_FILENAME: u64 = 16;
 const MODULE_ASM: u64 = 4;
+const MODULE_ASM_PROPERTY: u64 = 19;
 const MODULE_IFUNC: u64 = 18;
 
 const TYPE_VOID: u64 = 2;
@@ -110,6 +188,8 @@ const TYPE_DOUBLE: u64 = 4;
 const TYPE_LABEL: u64 = 5;
 const TYPE_OPAQUE: u64 = 6;
 const TYPE_INTEGER: u64 = 7;
+const TYPE_POINTER: u64 = 8;
+const TYPE_FUNCTION_OLD: u64 = 9;
 const TYPE_HALF: u64 = 10;
 const TYPE_ARRAY: u64 = 11;
 const TYPE_VECTOR: u64 = 12;
@@ -142,7 +222,12 @@ const CST_CSTRING: u64 = 9;
 const CST_DATA: u64 = 22;
 const CST_BLOCKADDRESS: u64 = 21;
 const CST_INLINEASM: u64 = 30;
+const CST_INLINEASM_OLD2: u64 = 23;
+const CST_INLINEASM_OLD3: u64 = 28;
 const CST_CE_BINOP: u64 = 10;
+const CST_CE_CMP: u64 = 17;
+const CST_CE_SELECT: u64 = 13;
+const CST_CE_UNOP: u64 = 25;
 const CST_DSO_LOCAL_EQUIVALENT: u64 = 27;
 const CST_NO_CFI_VALUE: u64 = 29;
 const CST_CE_CAST: u64 = 11;
@@ -154,7 +239,19 @@ const CST_PTRAUTH: u64 = 33;
 const CST_PTRAUTH2: u64 = 34;
 const CST_CE_GEP_WITH_INRANGE: u64 = 31;
 const CST_CE_GEP: u64 = 32;
+const CST_CE_GEP_OLD: u64 = 12;
+const CST_CE_INBOUNDS_GEP: u64 = 20;
+const CST_CE_GEP_WITH_INRANGE_OLD: u64 = 24;
 const CST_POISON: u64 = 26;
+
+fn float_zero(kind: llvm_rust_ir::FloatKind) -> ConstKind {
+    match kind {
+        llvm_rust_ir::FloatKind::X86Fp80
+        | llvm_rust_ir::FloatKind::Fp128
+        | llvm_rust_ir::FloatKind::PpcFp128 => ConstKind::Float128(0),
+        _ => ConstKind::Float(0),
+    }
+}
 
 const FUNC_DECLAREBLOCKS: u64 = 1;
 const FUNC_DEBUG_LOC_AGAIN: u64 = 33;
@@ -193,8 +290,14 @@ const FUNC_INST_VSELECT: u64 = 29;
 const FUNC_INST_CALL: u64 = 34;
 const FUNC_INST_CALLBR: u64 = 57;
 const FUNC_INST_GEP: u64 = 43;
+const FUNC_INST_GEP_OLD: u64 = 4;
+const FUNC_INST_INBOUNDS_GEP_OLD: u64 = 30;
 const FUNC_INST_STORE: u64 = 44;
+const FUNC_INST_STORE_OLD: u64 = 24;
 const FUNC_INST_STOREATOMIC: u64 = 45;
+const FUNC_INST_STOREATOMIC_OLD: u64 = 42;
+const FUNC_INST_CMPXCHG_OLD: u64 = 37;
+const FUNC_INST_ATOMICRMW_OLD: u64 = 38;
 const FUNC_INST_CMPXCHG: u64 = 46;
 const FUNC_INST_ATOMICRMW: u64 = 59;
 const FUNC_INST_UNOP: u64 = 56;
@@ -210,6 +313,7 @@ const FUNC_INST_INSERTVAL: u64 = 27;
 
 const VST_ENTRY: u64 = 1;
 const VST_BBENTRY: u64 = 2;
+const VST_FNENTRY: u64 = 3;
 
 #[derive(Clone, Copy, Debug)]
 enum ValueRef {
@@ -235,6 +339,8 @@ struct FuncState {
     deferred_phis: Vec<(InstId, Record, u32, TypeId)>,
     pending_bundles: Vec<OperandBundle>,
     last_debug_loc: Option<MetadataId>,
+    pointees: FastHashMap<u32, TypeId>,
+    param_pointees: Vec<Option<TypeId>>,
 }
 
 fn unwrap_bitcode_wrapper(bytes: &[u8]) -> Result<(usize, &[u8])> {
@@ -269,12 +375,25 @@ pub fn read_bitcode(bytes: &[u8]) -> Result<Module> {
 pub fn read_bitcode_with_release(bytes: &[u8], mut release: impl FnMut(usize)) -> Result<Module> {
     let (wrapper_offset, bytes) = unwrap_bitcode_wrapper(bytes)?;
     let mut stream = ModuleStream::open(bytes)?;
+    if !stream.has_module() {
+        return Ok(Module::new());
+    }
     let target_triple = stream.target_triple().map(<[u8]>::to_vec);
     let mut reader = Reader {
         module: Module::new(),
         strtab: stream.strtab().to_vec(),
         sections: Vec::new(),
         gc_names: Vec::new(),
+        module_version: 1,
+        old_pointer_elements: HashMap::new(),
+        old_type_elements: HashMap::new(),
+        old_function_param_pointees: HashMap::new(),
+        old_function_param_types: HashMap::new(),
+        old_function_param_types_by_id: HashMap::new(),
+        function_param_pointees: HashMap::new(),
+        constant_type_index: None,
+        asm_features: None,
+        asm_cpu: None,
         types: Vec::new(),
         values: Vec::with_capacity((bytes.len() / 64).clamp(16, 1 << 22)),
         pending_globals: Vec::new(),
@@ -313,10 +432,146 @@ pub fn read_bitcode_with_release(bytes: &[u8], mut release: impl FnMut(usize)) -
         release(wrapper_offset + position.saturating_sub(64 * 1024));
     })?;
     reader.finish_metadata()?;
+    reader.module.upgrade_clang_arc_use();
+    if reader.module.has_named_objc_marker() {
+        reader.module.upgrade_arc_runtime_calls();
+    }
+    reader.module.upgrade_objc_marker();
+    reader.module.upgrade_legacy_loop_metadata();
+    reader.module.clear_local_linkage_visibility();
+    reader.module.materialize_linker_options();
+    reader.module.drop_invalid_branch_weights();
     reader.validate_constant_cycles()?;
     reader.resolve_personalities()?;
     reader.resolve_globals()?;
     reader.resolve_block_addresses()?;
+    reader.fill_legacy_type_attributes();
+    reader.upgrade_x86_intrcc_byval();
+    reader.remangle_legacy_pointer_intrinsics();
+    reader.module.fold_trivial_constants();
+    reader.module.expand_removed_const_exprs();
+    reader.upgrade_global_ctors_dtors();
+    if let Some(layout) = reader.module.data_layout.clone() {
+        reader.module.data_layout = Some(llvm_rust_ir::canonicalize_data_layout(
+            &layout,
+            reader.module.target_triple.as_deref(),
+        ));
+    }
+    let intrinsic_names: Vec<_> = reader
+        .module
+        .functions
+        .iter()
+        .map(|(id, function)| (id, function.name))
+        .collect();
+    if llvm_rust_ir::upgrade_annotation_intrinsics(&mut reader.module) {
+        for (id, old_name) in intrinsic_names {
+            if reader.module.functions[id].name != old_name
+                && reader.module.types.is_valid(reader.module.functions[id].ty)
+            {
+                reader.module.move_function_to_end(id);
+            }
+        }
+        llvm_rust_ir::upgrade_intrinsic_declarations(&mut reader.module);
+    }
+    llvm_rust_ir::upgrade_legacy_intrinsic_names(&mut reader.module);
+    llvm_rust_ir::upgrade_mem_intrinsics(&mut reader.module);
+    llvm_rust_ir::upgrade_bf16_intrinsics(&mut reader.module);
+    llvm_rust_ir::upgrade_intrinsic_declarations(&mut reader.module);
+    let function_ids: Vec<_> = reader.module.functions.iter().map(|(id, _)| id).collect();
+    for &id in &function_ids {
+        let ty = reader.module.functions[id].ty;
+        if !reader.module.types.is_valid(ty) {
+            continue;
+        }
+        let returns_void = matches!(
+            reader.module.types.get(ty),
+            llvm_rust_ir::Type::Function { ret, .. }
+                if matches!(reader.module.types.get(*ret), llvm_rust_ir::Type::Void)
+        );
+        if returns_void {
+            let attrs: Vec<_> = reader.module.functions[id]
+                .ret_attrs
+                .iter()
+                .filter(|attr| attr.0.starts_with('"'))
+                .cloned()
+                .collect();
+            reader.module.functions[id].ret_attrs = Arc::new(attrs);
+        }
+    }
+    let mut calls = Vec::new();
+    for &function_id in &function_ids {
+        let function = &reader.module.functions[function_id];
+        if function.is_declaration {
+            continue;
+        }
+        for (block_id, _) in function.blocks_in_order() {
+            for &inst_id in &function.blocks[block_id].insts {
+                if matches!(
+                    function.insts[inst_id].kind,
+                    InstKind::Call { .. } | InstKind::Invoke { .. } | InstKind::CallBr { .. }
+                ) {
+                    calls.push((function_id, inst_id));
+                }
+            }
+        }
+    }
+    for (function_id, inst_id) in calls {
+        let kind = &mut reader.module.functions[function_id].insts[inst_id].kind;
+        let data = match kind {
+            InstKind::Call { data, .. }
+            | InstKind::Invoke { data, .. }
+            | InstKind::CallBr { data, .. } => data,
+            _ => continue,
+        };
+        data.operand_bundles
+            .retain(|bundle| bundle.tag != "clang.arc.attachedcall" || !bundle.inputs.is_empty());
+        if matches!(
+            reader.module.types.get(data.ret_ty),
+            llvm_rust_ir::Type::Void
+        ) {
+            data.ret_attrs = Arc::new(Vec::new());
+        } else if !keeps_align(&reader.module.types, data.ret_ty) {
+            data.ret_attrs = without_align(&data.ret_attrs);
+        }
+        for (index, arg) in data.args.iter().enumerate() {
+            if index >= data.arg_attrs.len() {
+                break;
+            }
+            if !keeps_align(&reader.module.types, arg.ty) {
+                data.arg_attrs[index] = without_align(&data.arg_attrs[index]);
+            }
+        }
+    }
+    for &id in &function_ids {
+        let ty = reader.module.functions[id].ty;
+        if !reader.module.types.is_valid(ty) {
+            continue;
+        }
+        let (ret, params) = match reader.module.types.get(ty) {
+            llvm_rust_ir::Type::Function { ret, params, .. } => (*ret, params.clone()),
+            _ => continue,
+        };
+        if !keeps_align(&reader.module.types, ret) {
+            let attrs = reader.module.functions[id].ret_attrs.clone();
+            reader.module.functions[id].ret_attrs = without_align(&attrs);
+        }
+        for (index, param) in params.iter().enumerate() {
+            if !keeps_align(&reader.module.types, *param) {
+                let attrs = Arc::new(
+                    reader.module.functions[id]
+                        .param_attrs(index)
+                        .iter()
+                        .cloned()
+                        .collect(),
+                );
+                reader.module.functions[id].set_param_attrs(index, without_align(&attrs));
+            }
+        }
+    }
+    reader.upgrade_v1_comdats();
+    reader.upgrade_inline_asm_elementtypes();
+    llvm_rust_ir::upgrade_landingpad_personality(&mut reader.module);
+    llvm_rust_ir::upgrade_debug_intrinsics(&mut reader.module);
     reader.module.drop_invalid_debug_info();
     reader.module.assign_numeric_type_names();
     reader.module.assign_unnamed_slots();
@@ -330,6 +585,16 @@ struct Reader {
     strtab: Vec<u8>,
     sections: Vec<Rc<str>>,
     gc_names: Vec<String>,
+    module_version: u64,
+    old_pointer_elements: HashMap<usize, TypeId>,
+    old_type_elements: HashMap<usize, usize>,
+    old_function_param_pointees: HashMap<usize, Vec<Option<TypeId>>>,
+    old_function_param_types: HashMap<usize, Vec<TypeId>>,
+    old_function_param_types_by_id: HashMap<TypeId, Vec<TypeId>>,
+    function_param_pointees: HashMap<FuncId, Vec<Option<TypeId>>>,
+    constant_type_index: Option<u64>,
+    asm_features: Option<String>,
+    asm_cpu: Option<String>,
     types: Vec<TypeId>,
     values: Vec<ValueRef>,
     pending_globals: Vec<(GlobalId, u32)>,
@@ -389,7 +654,9 @@ impl Reader {
     fn read_module_item(&mut self, item: &Item) -> Result<()> {
         match item {
             Item::Record(record) => match record.code {
-                MODULE_VERSION => {}
+                MODULE_VERSION => {
+                    self.module_version = record.operands.first().copied().unwrap_or(1);
+                }
                 MODULE_TRIPLE => {
                     self.module.target_triple = Some(
                         bytes_to_utf8(&record.operands)
@@ -406,9 +673,29 @@ impl Reader {
                 }
                 MODULE_ASM => {
                     let bytes: Vec<u8> = record.operands.iter().map(|b| *b as u8).collect();
-                    self.module
-                        .module_asm
-                        .push(String::from_utf8_lossy(&bytes).into_owned());
+                    let text = String::from_utf8_lossy(&bytes).into_owned();
+                    self.module.module_asm.push(llvm_rust_ir::ModuleAsm {
+                        text,
+                        target_features: self.asm_features.take(),
+                        target_cpu: self.asm_cpu.take(),
+                    });
+                }
+                MODULE_ASM_PROPERTY => {
+                    let bytes: Vec<u8> = record.operands.iter().map(|b| *b as u8).collect();
+                    let Some(sep) = bytes.iter().position(|b| *b == 0) else {
+                        return Err(Error::bitcode("invalid module asm property"));
+                    };
+                    let key = String::from_utf8_lossy(&bytes[..sep]).into_owned();
+                    let value = String::from_utf8_lossy(&bytes[sep + 1..]).into_owned();
+                    match key.as_str() {
+                        "target_features" => self.asm_features = Some(value),
+                        "target_cpu" => self.asm_cpu = Some(value),
+                        other => {
+                            return Err(Error::bitcode(format!(
+                                "unknown module asm property `{other}`"
+                            )));
+                        }
+                    }
                 }
                 MODULE_SOURCE_FILENAME => {
                     self.module.source_filename = Some(
@@ -430,6 +717,7 @@ impl Reader {
                 MODULE_GLOBALVAR => self.read_global(record)?,
                 MODULE_FUNCTION => self.read_function(record)?,
                 MODULE_ALIAS | MODULE_IFUNC => self.read_alias(record)?,
+                MODULE_ALIAS_OLD => self.read_alias_old(record)?,
                 _ => {}
             },
             Item::Block(child) => match child.id {
@@ -445,6 +733,7 @@ impl Reader {
                 METADATA_KIND_BLOCK => self.read_metadata_kinds(child)?,
                 FUNCTION_BLOCK => self.read_body(child)?,
                 USELIST_BLOCK => self.read_use_lists(child, None)?,
+                VALUE_SYMTAB_BLOCK => self.read_module_vst(child)?,
                 _ => {}
             },
         }
@@ -474,6 +763,21 @@ impl Reader {
 
     fn read_attr_lists(&mut self, block: &Block) -> Result<()> {
         for record in block.records() {
+            if record.code == 1 {
+                let mut list: Vec<(u32, Arc<Vec<Attribute>>)> = Vec::new();
+                for pair in record.operands.chunks(2) {
+                    let [index, encoded] = pair else {
+                        continue;
+                    };
+                    let attrs = decode_legacy_attribute_bits(*encoded);
+                    if !attrs.is_empty() {
+                        list.push((*index as u32, Arc::new(attrs)));
+                    }
+                }
+                self.seed_attr_groups(&list)?;
+                self.attr_lists.push(Arc::new(list));
+                continue;
+            }
             if record.code != PARAMATTR_CODE_ENTRY {
                 continue;
             }
@@ -507,7 +811,17 @@ impl Reader {
                 })?;
                 list[position].1 = Arc::new(merged);
             }
+            self.seed_attr_groups(&list)?;
             self.attr_lists.push(Arc::new(list));
+        }
+        Ok(())
+    }
+
+    fn seed_attr_groups(&mut self, list: &[(u32, Arc<Vec<Attribute>>)]) -> Result<()> {
+        for (index, attrs) in list {
+            if *index == u32::MAX && !attrs.is_empty() {
+                self.attribute_group(attrs)?;
+            }
         }
         Ok(())
     }
@@ -540,10 +854,53 @@ impl Reader {
             .ok_or_else(|| Error::bitcode(format!("unknown attribute list {id}")))
     }
 
+    fn reserve_forward_named(
+        &mut self,
+        target: usize,
+        records: &[&Record],
+        current: usize,
+    ) -> Result<()> {
+        let mut index = 0usize;
+        let mut pending_name: Option<String> = None;
+        for (position, record) in records.iter().enumerate() {
+            if record.code == 1 {
+                continue;
+            }
+            if record.code == TYPE_STRUCT_NAME {
+                pending_name = Some(
+                    bytes_to_utf8(&record.operands)
+                        .ok_or_else(|| Error::bitcode("type name is not valid UTF-8"))?,
+                );
+                continue;
+            }
+            if index == target && position > current {
+                if matches!(record.code, TYPE_STRUCT_NAMED | TYPE_OPAQUE)
+                    && let Some(name) = pending_name.take()
+                {
+                    let id = self.module.types.named(&name);
+                    self.types.push(id);
+                    if !self.module.named_types.contains(&id) {
+                        self.module.named_types.push(id);
+                    }
+                    return Ok(());
+                }
+                return Err(Error::bitcode(format!(
+                    "unknown forward type index {target}"
+                )));
+            }
+            index += 1;
+        }
+        Err(Error::bitcode(format!(
+            "unknown forward type index {target}"
+        )))
+    }
+
     fn read_types(&mut self, block: &Block) -> Result<()> {
+        let records: Vec<&Record> = block.records().collect();
         let mut pending_name: Option<String> = None;
         let mut unnamed_struct = 0usize;
-        for record in block.records() {
+        for (position, record) in records.iter().enumerate() {
+            let record = *record;
             match record.code {
                 1 => {}
                 TYPE_STRUCT_NAME => {
@@ -555,7 +912,9 @@ impl Reader {
                 TYPE_OPAQUE if pending_name.is_some() => {
                     let name = pending_name.take().expect("checked above");
                     let id = self.module.types.define_named_opaque(&name);
-                    self.types.push(id);
+                    if self.types.get(id as usize).copied() != Some(id) {
+                        self.types.push(id);
+                    }
                     if !self.module.named_types.contains(&id) {
                         self.module.named_types.push(id);
                     }
@@ -589,7 +948,9 @@ impl Reader {
                         name
                     });
                     let id = self.module.types.named(&name);
-                    self.types.push(id);
+                    if self.types.get(id as usize).copied() != Some(id) {
+                        self.types.push(id);
+                    }
                     let packed = record.operands.first().copied().unwrap_or(0) != 0;
                     let mut fields = Vec::new();
                     for operand in record.operands.iter().skip(1) {
@@ -604,9 +965,67 @@ impl Reader {
                     }
                 }
                 code => {
-                    let ty = self.read_type(code, record)?;
-                    let id = self.module.types.intern(ty);
-                    self.types.push(id);
+                    let forward_pointer = code == TYPE_POINTER
+                        && record.operands.first().copied().unwrap_or(0) as usize
+                            >= self.types.len();
+                    if forward_pointer {
+                        let slot = self.types.len();
+                        let elem_index = record.operands[0] as usize;
+                        if elem_index != slot + 1 {
+                            return Err(Error::bitcode(format!(
+                                "unsupported forward type index {elem_index} at {slot}"
+                            )));
+                        }
+                        self.types.push(INVALID_TYPE);
+                        self.reserve_forward_named(elem_index, &records, position)?;
+                        let ty = self.read_type(code, record)?;
+                        let id = self.module.types.intern(ty);
+                        self.types[slot] = id;
+                        let elem = self.type_at(record.operands[0])?;
+                        self.old_pointer_elements.insert(slot, elem);
+                        self.old_type_elements.insert(slot, elem_index);
+                    } else {
+                        let ty = self.read_type(code, record)?;
+                        let id = self.module.types.intern(ty);
+                        self.types.push(id);
+                        if code == TYPE_POINTER {
+                            let elem_index = record.operands.first().copied().unwrap_or(0) as usize;
+                            let elem = self.type_at(elem_index as u64)?;
+                            self.old_pointer_elements.insert(self.types.len() - 1, elem);
+                            self.old_type_elements
+                                .insert(self.types.len() - 1, elem_index);
+                        } else if code == TYPE_VECTOR {
+                            let elem_index = record.operands.get(1).copied().unwrap_or(0) as usize;
+                            self.old_type_elements
+                                .insert(self.types.len() - 1, elem_index);
+                        } else if code == TYPE_FUNCTION {
+                            let params = record
+                                .operands
+                                .iter()
+                                .skip(2)
+                                .map(|index| {
+                                    let index = *index as usize;
+                                    self.old_pointer_elements.get(&index).copied().or_else(|| {
+                                        self.old_type_elements
+                                            .get(&index)
+                                            .and_then(|elem| self.old_pointer_elements.get(elem))
+                                            .copied()
+                                    })
+                                })
+                                .collect();
+                            self.old_function_param_pointees
+                                .insert(self.types.len() - 1, params);
+                            let param_types = record
+                                .operands
+                                .iter()
+                                .skip(2)
+                                .map(|index| self.type_at(*index))
+                                .collect::<Result<Vec<_>>>()?;
+                            self.old_function_param_types
+                                .insert(self.types.len() - 1, param_types.clone());
+                            self.old_function_param_types_by_id.insert(id, param_types);
+                        }
+                    }
                 }
             }
         }
@@ -627,6 +1046,23 @@ impl Reader {
                     return Err(Error::bitcode(format!("invalid integer type i{bits}")));
                 }
                 Type::Int(bits)
+            }
+            TYPE_POINTER => Type::Pointer(
+                u32::try_from(record.operands.get(1).copied().unwrap_or(0))
+                    .map_err(|_| Error::bitcode("pointer address space is out of range"))?,
+            ),
+            TYPE_FUNCTION_OLD => {
+                let varargs = record.operands.first().copied().unwrap_or(0) != 0;
+                let ret = self.type_at(*record.operands.get(1).unwrap_or(&0))?;
+                let mut params = Vec::new();
+                for operand in record.operands.iter().skip(2) {
+                    params.push(self.type_at(*operand)?);
+                }
+                Type::Function {
+                    ret,
+                    params,
+                    varargs,
+                }
             }
             TYPE_BYTE => {
                 let bits = record.operands.first().copied().unwrap_or(8) as u32;
@@ -692,23 +1128,45 @@ impl Reader {
     }
 
     fn type_at(&self, index: u64) -> Result<TypeId> {
-        self.types
-            .get(index as usize)
-            .copied()
-            .ok_or_else(|| Error::bitcode(format!("unknown type index {index}")))
+        self.types.get(index as usize).copied().ok_or_else(|| {
+            Error::bitcode(format!(
+                "unknown type index {index} (have {})",
+                self.types.len()
+            ))
+        })
     }
 
     fn read_comdat(&mut self, record: &Record) -> Result<()> {
-        let name = self.name_from(
-            record.operands.first().copied().unwrap_or(0),
-            record.operands.get(1).copied().unwrap_or(0),
-        )?;
-        let selection = record
-            .operands
-            .get(2)
-            .copied()
-            .and_then(ComdatSelection::from_bitcode)
-            .ok_or_else(|| Error::bitcode("invalid comdat selection kind"))?;
+        let operands = &record.operands;
+        let (name, selection) = if operands.len() > 3 && operands[2] > 0x1f {
+            let selection = operands
+                .first()
+                .copied()
+                .and_then(ComdatSelection::from_bitcode)
+                .ok_or_else(|| Error::bitcode("invalid comdat selection kind"))?;
+            let size = usize::try_from(operands[1])
+                .map_err(|_| Error::bitcode("comdat name size overflow"))?;
+            let end = 2usize
+                .checked_add(size)
+                .ok_or_else(|| Error::bitcode("comdat name size overflow"))?;
+            if end > operands.len() {
+                return Err(Error::bitcode("comdat name size exceeds record"));
+            }
+            let name = bytes_to_utf8(&operands[2..end])
+                .ok_or_else(|| Error::bitcode("comdat name is not valid UTF-8"))?;
+            (name, selection)
+        } else {
+            let name = self.name_from(
+                operands.first().copied().unwrap_or(0),
+                operands.get(1).copied().unwrap_or(0),
+            )?;
+            let selection = operands
+                .get(2)
+                .copied()
+                .and_then(ComdatSelection::from_bitcode)
+                .ok_or_else(|| Error::bitcode("invalid comdat selection kind"))?;
+            (name, selection)
+        };
         let symbol = self.module.intern(&name);
         self.module
             .add_comdat(symbol, selection)
@@ -727,7 +1185,429 @@ impl Reader {
             .ok_or_else(|| Error::bitcode("invalid comdat ID"))
     }
 
+    fn old_pointee(&self, ptr_ty: TypeId) -> Option<TypeId> {
+        self.old_pointer_elements
+            .iter()
+            .find_map(|(&index, &pointee)| {
+                (self.type_at(index as u64).ok() == Some(ptr_ty)).then_some(pointee)
+            })
+    }
+
+    fn fill_pointer_type_attributes(
+        &self,
+        attrs: &Arc<Vec<Attribute>>,
+        pointee: TypeId,
+        sret_ty: Option<TypeId>,
+    ) -> Option<Arc<Vec<Attribute>>> {
+        let mut changed = false;
+        let mut filled = Vec::with_capacity(attrs.len());
+        for attr in attrs.iter() {
+            if matches!(
+                attr.0.as_str(),
+                "byval" | "sret" | "inalloca" | "preallocated" | "byref"
+            ) {
+                let ty = if attr.0.starts_with("sret") {
+                    sret_ty.unwrap_or(pointee)
+                } else {
+                    pointee
+                };
+                let mut text = String::with_capacity(attr.0.len() + 16);
+                text.push_str(&attr.0);
+                text.push('(');
+                llvm_rust_ir::ty::write_type(&mut text, &self.module.types, ty);
+                text.push(')');
+                filled.push(Attribute(text));
+                changed = true;
+            } else {
+                filled.push(attr.clone());
+            }
+        }
+        changed.then(|| Arc::new(filled))
+    }
+
+    fn remangle_legacy_pointer_intrinsics(&mut self) {
+        let functions: Vec<FuncId> = self.module.functions.iter().map(|(id, _)| id).collect();
+        for fid in functions {
+            if !self.module.functions[fid].is_declaration {
+                continue;
+            }
+            let name = self
+                .module
+                .name(self.module.functions[fid].name)
+                .to_string();
+            if !name.starts_with("llvm.") {
+                continue;
+            }
+            let Some(pointees) = self.function_param_pointees.get(&fid).cloned() else {
+                continue;
+            };
+            let params = self.module.functions[fid].param_count() as usize;
+            let mut canonical = name.clone();
+            let mut element_types = Vec::new();
+            for index in 0..params {
+                let Some(Some(pointee)) = pointees.get(index).copied() else {
+                    continue;
+                };
+                let param_ty = self.module.functions[fid].local_type(index as u32);
+                let Type::Pointer(addrspace) = self.module.types.get(param_ty) else {
+                    continue;
+                };
+                let suffix = format!(
+                    "p{addrspace}{}",
+                    llvm_rust_ir::mangle_type(&self.module.types, pointee)
+                );
+                if canonical.contains(&suffix) {
+                    canonical = canonical.replace(&suffix, &format!("p{addrspace}"));
+                }
+                element_types.push((index, pointee));
+            }
+            let old_pointers: Vec<(u32, TypeId)> = self
+                .old_pointer_elements
+                .iter()
+                .filter_map(|(index, pointee)| {
+                    let ty = self.type_at(*index as u64).ok()?;
+                    match self.module.types.get(ty) {
+                        Type::Pointer(addrspace) => Some((*addrspace, *pointee)),
+                        _ => None,
+                    }
+                })
+                .collect();
+            for (addrspace, pointee) in old_pointers {
+                let suffix = format!(
+                    "p{addrspace}{}",
+                    llvm_rust_ir::mangle_type(&self.module.types, pointee)
+                );
+                if canonical.contains(&suffix) {
+                    canonical = canonical.replace(&suffix, &format!("p{addrspace}"));
+                }
+            }
+            if canonical == name {
+                continue;
+            }
+            let mut updates = Vec::new();
+            let skip_elementtype = name.starts_with("llvm.objectsize.")
+                || name.starts_with("llvm.ptr.annotation.")
+                || name.starts_with("llvm.var.annotation")
+                || name.starts_with("llvm.annotation.");
+            for (function_id, function) in self.module.functions.iter() {
+                for (inst_id, inst) in function.insts.iter() {
+                    let data = match &inst.kind {
+                        InstKind::Call { data, .. }
+                        | InstKind::CallBr { data, .. }
+                        | InstKind::Invoke { data, .. } => data,
+                        _ => continue,
+                    };
+                    if !matches!(data.callee.kind(), OperandKind::Function(callee) if callee == fid)
+                    {
+                        continue;
+                    }
+                    if skip_elementtype {
+                        continue;
+                    }
+                    for (index, pointee) in &element_types {
+                        if *index >= data.arg_attrs.len() {
+                            continue;
+                        }
+                        let attrs = data.arg_attrs[*index].as_ref();
+                        if attrs.iter().any(|attr| attr.0.starts_with("elementtype")) {
+                            continue;
+                        }
+                        let mut text = String::from("elementtype(");
+                        llvm_rust_ir::ty::write_type(&mut text, &self.module.types, *pointee);
+                        text.push(')');
+                        let mut attrs = attrs.clone();
+                        attrs.push(Attribute(text));
+                        updates.push((function_id, inst_id, *index, Arc::new(attrs)));
+                    }
+                }
+            }
+            for (function_id, inst_id, index, attrs) in updates {
+                match &mut self.module.functions[function_id].insts[inst_id].kind {
+                    InstKind::Call { data, .. }
+                    | InstKind::CallBr { data, .. }
+                    | InstKind::Invoke { data, .. } => data.arg_attrs[index] = attrs,
+                    _ => {}
+                }
+            }
+            let symbol = self.module.intern(&canonical);
+            if let Some(existing) = self.module.function_named(symbol) {
+                self.module.merge_function(fid, existing);
+            } else {
+                self.module.rename_function(fid, symbol);
+            }
+        }
+    }
+
+    fn upgrade_x86_intrcc_byval(&mut self) {
+        let functions: Vec<FuncId> = self.module.functions.iter().map(|(id, _)| id).collect();
+        for fid in functions {
+            if self.module.functions[fid].calling_conv != 83 {
+                continue;
+            }
+            let Some(pointees) = self.function_param_pointees.get(&fid).cloned() else {
+                continue;
+            };
+            let params = self.module.functions[fid].param_count() as usize;
+            for index in 0..params {
+                let Some(Some(pointee)) = pointees.get(index).copied() else {
+                    continue;
+                };
+                let param_ty = self.module.functions[fid].local_type(index as u32);
+                if !matches!(self.module.types.get(param_ty), Type::Pointer(_)) {
+                    continue;
+                }
+                let attrs = self.module.functions[fid].param_attrs(index).to_vec();
+                if attrs.iter().any(|attr| attr.0.starts_with("byval")) {
+                    continue;
+                }
+                let mut text = String::from("byval(");
+                llvm_rust_ir::ty::write_type(&mut text, &self.module.types, pointee);
+                text.push(')');
+                let mut attrs = attrs;
+                attrs.push(Attribute(text));
+                self.module.functions[fid].set_param_attrs(index, Arc::new(attrs));
+            }
+        }
+    }
+
+    fn fill_legacy_type_attributes(&mut self) {
+        let functions: Vec<FuncId> = self.module.functions.iter().map(|(id, _)| id).collect();
+        for fid in functions {
+            let Some(pointees) = self.function_param_pointees.get(&fid).cloned() else {
+                continue;
+            };
+            let params = self.module.functions[fid].param_count() as usize;
+            for index in 0..params {
+                let Some(Some(pointee)) = pointees.get(index).copied() else {
+                    continue;
+                };
+                let Some(attrs) = self.module.functions[fid].param_attrs_arc(index).cloned() else {
+                    continue;
+                };
+                let sret_ty = self
+                    .old_function_param_types_by_id
+                    .get(&self.module.functions[fid].ty)
+                    .and_then(|types| types.get(index).copied());
+                if let Some(filled) = self.fill_pointer_type_attributes(&attrs, pointee, sret_ty) {
+                    self.module.functions[fid].set_param_attrs(index, filled);
+                }
+            }
+        }
+
+        let mut updates = Vec::new();
+        for fid in self.module.functions.iter().map(|(id, _)| id) {
+            if self.module.functions[fid].is_declaration {
+                continue;
+            }
+            for (block, _) in self.module.functions[fid].blocks_in_order() {
+                for inst in self.module.functions[fid].blocks[block].insts.clone() {
+                    let data = match &self.module.functions[fid].insts[inst].kind {
+                        InstKind::Call { data, .. }
+                        | InstKind::CallBr { data, .. }
+                        | InstKind::Invoke { data, .. } => data,
+                        _ => continue,
+                    };
+                    let OperandKind::Function(callee) = data.callee.kind() else {
+                        continue;
+                    };
+                    let Some(pointees) = self.function_param_pointees.get(&callee) else {
+                        continue;
+                    };
+                    for (index, attrs) in data.arg_attrs.iter().enumerate() {
+                        let Some(Some(pointee)) = pointees.get(index).copied() else {
+                            continue;
+                        };
+                        if let Some(filled) =
+                            self.fill_pointer_type_attributes(attrs, pointee, None)
+                        {
+                            updates.push((fid, inst, index, filled));
+                        }
+                    }
+                }
+            }
+        }
+        for (fid, inst, index, filled) in updates {
+            match &mut self.module.functions[fid].insts[inst].kind {
+                InstKind::Call { data, .. }
+                | InstKind::CallBr { data, .. }
+                | InstKind::Invoke { data, .. } => data.arg_attrs[index] = filled,
+                _ => {}
+            }
+        }
+    }
+
+    fn inline_asm_pointee(&self, fn_ty: TypeId, position: usize, arg: Operand) -> Option<TypeId> {
+        for (index, pointees) in &self.old_function_param_pointees {
+            if self.type_at(*index as u64).ok() == Some(fn_ty) {
+                if let Some(Some(pointee)) = pointees.get(position) {
+                    return Some(*pointee);
+                }
+            }
+        }
+        self.old_pointee(arg.ty)
+    }
+
+    /// Old inline asm operands used typed pointers; modern IR records the
+    /// pointee with `elementtype` on indirect (`*`) operands.
+    fn upgrade_inline_asm_elementtypes(&mut self) {
+        let mut updates = Vec::new();
+        for (function_id, function) in self.module.functions.iter() {
+            for (inst_id, inst) in function.insts.iter() {
+                let data = match &inst.kind {
+                    InstKind::Call { data, .. }
+                    | InstKind::CallBr { data, .. }
+                    | InstKind::Invoke { data, .. } => data,
+                    _ => continue,
+                };
+                let constraints = match data.callee.kind() {
+                    OperandKind::Const(id) => match &self.module.constant(id).kind {
+                        ConstKind::InlineAsm(asm) => asm.constraints.clone(),
+                        _ => continue,
+                    },
+                    _ => continue,
+                };
+                let segments: Vec<&[u8]> = constraints.split(|byte| *byte == b',').collect();
+                for (position, arg) in data.args.iter().enumerate() {
+                    let Some(segment) = segments.get(position) else {
+                        continue;
+                    };
+                    if !segment.contains(&b'*') {
+                        continue;
+                    }
+                    if data.arg_attrs[position]
+                        .iter()
+                        .any(|attr| attr.0.starts_with("elementtype"))
+                    {
+                        continue;
+                    }
+                    let Some(pointee) = self.inline_asm_pointee(data.fn_ty, position, *arg) else {
+                        continue;
+                    };
+                    updates.push((function_id, inst_id, position, pointee));
+                }
+            }
+        }
+        for (function_id, inst_id, position, pointee) in updates {
+            let mut text = String::from("elementtype(");
+            llvm_rust_ir::ty::write_type(&mut text, &self.module.types, pointee);
+            text.push(')');
+            if let InstKind::Call { data, .. }
+            | InstKind::CallBr { data, .. }
+            | InstKind::Invoke { data, .. } =
+                &mut self.module.functions[function_id].insts[inst_id].kind
+            {
+                let mut attrs = data.arg_attrs[position].as_ref().clone();
+                attrs.push(Attribute(text));
+                data.arg_attrs[position] = Arc::new(attrs);
+            }
+        }
+    }
+
+    fn upgrade_v1_comdats(&mut self) {
+        if self.module_version > 1 {
+            return;
+        }
+        if self
+            .module
+            .target_triple
+            .as_deref()
+            .is_some_and(|triple| triple.contains("-apple-") || triple.contains("-darwin"))
+        {
+            return;
+        }
+        const NEEDS_COMDAT: &[Linkage] = &[
+            Linkage::Weak,
+            Linkage::WeakOdr,
+            Linkage::LinkOnce,
+            Linkage::LinkOnceOdr,
+        ];
+        let mut functions = Vec::new();
+        for (id, function) in self.module.functions.iter() {
+            if function.comdat().is_none() && NEEDS_COMDAT.contains(&function.linkage) {
+                functions.push((id, function.name));
+            }
+        }
+        let mut globals = Vec::new();
+        for (id, global) in self.module.globals.iter() {
+            if global.comdat.is_none() && NEEDS_COMDAT.contains(&global.linkage) {
+                globals.push((id, global.name));
+            }
+        }
+        for (id, name) in functions {
+            self.module.add_comdat(name, ComdatSelection::Any);
+            self.module.functions[id].set_comdat(Some(name));
+        }
+        for (id, name) in globals {
+            self.module.add_comdat(name, ComdatSelection::Any);
+            self.module.globals.get_mut(id).comdat = Some(name);
+        }
+    }
+
+    fn read_global_v1(&mut self, record: &Record) -> Result<()> {
+        let ptr_index = record.operands.first().copied().unwrap_or(0) as usize;
+        let ptr_ty = self.type_at(ptr_index as u64)?;
+        let ty = self
+            .old_pointer_elements
+            .get(&ptr_index)
+            .copied()
+            .unwrap_or(ptr_ty);
+        let addrspace = match self.module.types.get(ptr_ty) {
+            llvm_rust_ir::Type::Pointer(addrspace) => *addrspace,
+            _ => 0,
+        };
+        let is_const = record.operands.get(1).copied().unwrap_or(0) & 1 != 0;
+        let init = record.operands.get(2).copied().unwrap_or(0);
+        let (linkage, dll_storage) =
+            decode_linkage_v1(record.operands.get(3).copied().unwrap_or(0));
+        let align = decode_align(record.operands.get(4).copied().unwrap_or(0));
+        let section = self
+            .section_at(record.operands.get(5).copied().unwrap_or(0))
+            .map(|section| Rc::from(canonicalize_section_name(&section).as_ref()));
+        let visibility = decode_visibility(record.operands.get(6).copied().unwrap_or(0));
+        let tls_model = ThreadLocal::from_bitcode(record.operands.get(7).copied().unwrap_or(0));
+        let unnamed_code = record.operands.get(8).copied().unwrap_or(0);
+        let name = self.unnamed_name();
+        let symbol = self.module.intern(&name);
+        let comdat = self.module.comdat_named(symbol).map(|comdat| comdat.name);
+        let id = self.module.define_global_or_insert(Global {
+            name: symbol,
+            kind: GlobalKind::Variable,
+            ty,
+            init: None,
+            linkage,
+            visibility,
+            dll_storage,
+            is_const,
+            tls_model,
+            unnamed_addr: unnamed_code == 1,
+            local_unnamed_addr: unnamed_code == 2,
+            dso_local: false,
+            externally_initialized: false,
+            addrspace,
+            align,
+            section,
+            partition: None,
+            code_model: CodeModel::default(),
+            no_sanitize_address: false,
+            no_sanitize_hwaddress: false,
+            sanitize_memtag: false,
+            sanitize_address_dyninit: false,
+            comdat,
+            attr_group: None,
+            metadata: None,
+        });
+        self.module.mark_unnamed_global(id);
+        self.values.push(ValueRef::Global(id));
+        if init != 0 {
+            self.pending_globals.push((id, (init - 1) as u32));
+        }
+        Ok(())
+    }
+
     fn read_global(&mut self, record: &Record) -> Result<()> {
+        if self.module_version <= 1 {
+            return self.read_global_v1(record);
+        }
         let name = self.name_from(
             record.operands.first().copied().unwrap_or(0),
             record.operands.get(1).copied().unwrap_or(0),
@@ -742,8 +1622,12 @@ impl Reader {
         let init = record.operands.get(4).copied().unwrap_or(0);
         let linkage = decode_linkage(record.operands.get(5).copied().unwrap_or(0));
         let align = decode_align(record.operands.get(6).copied().unwrap_or(0));
-        let section = self.section_at(record.operands.get(7).copied().unwrap_or(0));
+        let section = self
+            .section_at(record.operands.get(7).copied().unwrap_or(0))
+            .map(|section| Rc::from(canonicalize_section_name(&section).as_ref()));
         let visibility = decode_visibility(record.operands.get(8).copied().unwrap_or(0));
+        let dll_storage =
+            DllStorageClass::from_bitcode(record.operands.get(12).copied().unwrap_or(0));
         let tls_model = ThreadLocal::from_bitcode(record.operands.get(9).copied().unwrap_or(0));
         let unnamed_code = record.operands.get(10).copied().unwrap_or(0);
         let unnamed_addr = unnamed_code == 1;
@@ -787,6 +1671,7 @@ impl Reader {
             init: None,
             linkage,
             visibility,
+            dll_storage,
             is_const,
             tls_model,
             unnamed_addr,
@@ -844,6 +1729,11 @@ impl Reader {
         };
         let unnamed_addr = unnamed_code == 1;
         let local_unnamed_addr = unnamed_code == 2;
+        let dll_storage = if ifunc {
+            DllStorageClass::None
+        } else {
+            DllStorageClass::from_bitcode(record.operands.get(7).copied().unwrap_or(0))
+        };
         let dso_local = record
             .operands
             .get(if ifunc { 7 } else { 10 })
@@ -874,6 +1764,7 @@ impl Reader {
             init: None,
             linkage,
             visibility,
+            dll_storage,
             is_const: false,
             tls_model,
             unnamed_addr,
@@ -901,7 +1792,203 @@ impl Reader {
         Ok(())
     }
 
+    fn read_alias_old(&mut self, record: &Record) -> Result<()> {
+        if record.operands.len() < 3 {
+            return Err(Error::bitcode("invalid old alias record"));
+        }
+        let ptr_index = record.operands[0];
+        let ptr_ty = self.type_at(ptr_index)?;
+        let addrspace = match self.module.types.get(ptr_ty) {
+            Type::Pointer(addrspace) => *addrspace,
+            _ => return Err(Error::bitcode("old alias type is not a pointer")),
+        };
+        let ty = self
+            .old_pointer_elements
+            .get(&(ptr_index as usize))
+            .copied()
+            .unwrap_or(ptr_ty);
+        let aliasee = record.operands[1] as u32;
+        let (linkage, dll_storage) = decode_linkage_v1(record.operands[2]);
+        let visibility = decode_visibility(record.operands.get(3).copied().unwrap_or(0));
+        let tls_model = ThreadLocal::from_bitcode(record.operands.get(5).copied().unwrap_or(0));
+        let unnamed_code = record.operands.get(6).copied().unwrap_or(0);
+        let dso_local = record.operands.get(7).copied().unwrap_or(0) != 0;
+        let partition = self.partition_at(
+            record.operands.get(8).copied().unwrap_or(0),
+            record.operands.get(9).copied().unwrap_or(0),
+        )?;
+        let name = self.unnamed_name();
+        let symbol = self.module.intern(&name);
+        let id = self.module.define_global_or_insert(Global {
+            name: symbol,
+            kind: GlobalKind::Alias,
+            ty,
+            init: None,
+            linkage,
+            visibility,
+            dll_storage,
+            is_const: false,
+            tls_model,
+            unnamed_addr: unnamed_code == 1,
+            local_unnamed_addr: unnamed_code == 2,
+            dso_local,
+            externally_initialized: false,
+            addrspace,
+            align: None,
+            section: None,
+            partition,
+            code_model: CodeModel::None,
+            no_sanitize_address: false,
+            no_sanitize_hwaddress: false,
+            sanitize_memtag: false,
+            sanitize_address_dyninit: false,
+            comdat: None,
+            attr_group: None,
+            metadata: None,
+        });
+        self.module.mark_unnamed_global(id);
+        self.values.push(ValueRef::Global(id));
+        self.pending_globals.push((id, aliasee));
+        Ok(())
+    }
+
+    fn fix_legacy_param_attrs(
+        &self,
+        function: &Function,
+        index: usize,
+        attrs: &Arc<Vec<Attribute>>,
+        pointees: Option<&Vec<Option<TypeId>>>,
+        old_types: Option<&Vec<TypeId>>,
+    ) -> Arc<Vec<Attribute>> {
+        const TYPE_ATTRS: [&str; 6] = [
+            "sret",
+            "byval",
+            "inalloca",
+            "preallocated",
+            "byref",
+            "elementtype",
+        ];
+        let needs_fill = attrs.iter().any(|attr| {
+            TYPE_ATTRS
+                .iter()
+                .any(|name| attr.0 == *name || attr.0 == format!("{name}(ptr)"))
+        });
+        if !needs_fill {
+            return attrs.clone();
+        }
+        let pointee = pointees.and_then(|pointees| pointees.get(index).copied().flatten());
+        let sret_ty = pointee
+            .or_else(|| old_types.and_then(|types| types.get(index).copied()))
+            .or_else(|| match self.module.types.get(function.ty) {
+                Type::Function { params, .. } => params.get(index).copied(),
+                _ => None,
+            });
+        let mut fixed = attrs.as_ref().clone();
+        for attr in &mut fixed {
+            let Some(name) = TYPE_ATTRS
+                .iter()
+                .find(|name| attr.0 == **name || attr.0 == format!("{name}(ptr)"))
+            else {
+                continue;
+            };
+            let ty = if *name == "sret" { sret_ty } else { pointee };
+            let Some(ty) = ty else {
+                continue;
+            };
+            let mut text = String::from(*name);
+            text.push('(');
+            llvm_rust_ir::ty::write_type(&mut text, &self.module.types, ty);
+            text.push(')');
+            attr.0 = text;
+        }
+        Arc::new(fixed)
+    }
+
+    fn read_function_v1(&mut self, record: &Record) -> Result<()> {
+        let ptr_index = record.operands.first().copied().unwrap_or(0) as usize;
+        let ptr_ty = self.type_at(ptr_index as u64)?;
+        let ty = self
+            .old_pointer_elements
+            .get(&ptr_index)
+            .copied()
+            .unwrap_or(ptr_ty);
+        let name = self.unnamed_name();
+        let symbol = self.module.intern(&name);
+        let mut function = Function::new(symbol, ty);
+        function.is_declaration = record.operands.get(2).copied().unwrap_or(0) != 0;
+        let (linkage, dll_storage) =
+            decode_linkage_v1(record.operands.get(3).copied().unwrap_or(0));
+        function.linkage = linkage;
+        function.set_dll_storage(dll_storage);
+        function.visibility = decode_visibility(record.operands.get(7).copied().unwrap_or(0));
+        function.set_align(decode_align(record.operands.get(5).copied().unwrap_or(0)));
+        function.set_section(self.section_at(record.operands.get(6).copied().unwrap_or(0)));
+        function.set_gc(self.gc_at(record.operands.get(8).copied().unwrap_or(0)));
+        let unnamed_code = record.operands.get(9).copied().unwrap_or(0);
+        function.unnamed_addr = unnamed_code == 1;
+        function.local_unnamed_addr = unnamed_code == 2;
+        if let Some(comdat) = self.module.comdat_named(symbol) {
+            function.set_comdat(Some(comdat.name));
+        }
+        function.calling_conv = record.operands.get(1).copied().unwrap_or(0) as u32;
+        if let Type::Function { params, .. } = self.module.types.get(ty) {
+            for &param in params {
+                function.add_param(None, param, Vec::new());
+            }
+        }
+        let attr_id = record.operands.get(4).copied().unwrap_or(0);
+        let attr_list = if attr_id != 0 && attr_id as usize <= self.attr_lists.len() {
+            self.attribute_list(attr_id)?
+        } else {
+            Arc::new(Vec::new())
+        };
+        for (index, attrs) in attr_list.iter() {
+            match *index {
+                0 => function.ret_attrs = attrs.clone(),
+                u32::MAX => {
+                    function.attrs = attrs.clone();
+                    if !attrs.is_empty() {
+                        function.set_attr_group(Some(self.attribute_group(attrs)?));
+                    }
+                }
+                _ => {
+                    let param = *index as usize - 1;
+                    if param < function.param_count() {
+                        let old_param_types = self.old_function_param_types_by_id.get(&ty).cloned();
+                        let old_pointees = self
+                            .old_function_param_pointees
+                            .iter()
+                            .find(|(index, _)| self.types.get(**index).copied() == Some(ty))
+                            .map(|(_, pointees)| pointees.clone());
+                        let attrs = self.fix_legacy_param_attrs(
+                            &function,
+                            param,
+                            &attrs,
+                            old_pointees.as_ref(),
+                            old_param_types.as_ref(),
+                        );
+                        function.set_param_attrs(param, attrs);
+                    }
+                }
+            }
+        }
+        let id = self.module.define_function_or_insert(function);
+        self.values.push(ValueRef::Function(id));
+        if !self.module.functions[id].is_declaration {
+            if let Some(fn_index) = self.old_type_elements.get(&ptr_index).copied() {
+                if let Some(pointees) = self.old_function_param_pointees.get(&fn_index).cloned() {
+                    self.function_param_pointees.insert(id, pointees);
+                }
+            }
+            self.defined_functions.push(id);
+        }
+        Ok(())
+    }
+
     fn read_function(&mut self, record: &Record) -> Result<()> {
+        if self.module_version <= 1 {
+            return self.read_function_v1(record);
+        }
         let name = self.name_from(
             record.operands.first().copied().unwrap_or(0),
             record.operands.get(1).copied().unwrap_or(0),
@@ -916,6 +2003,8 @@ impl Reader {
         let section = self.section_at(record.operands.get(8).copied().unwrap_or(0));
         let gc = self.gc_at(record.operands.get(10).copied().unwrap_or(0));
         let visibility = decode_visibility(record.operands.get(9).copied().unwrap_or(0));
+        let dll_storage =
+            DllStorageClass::from_bitcode(record.operands.get(13).copied().unwrap_or(0));
         let unnamed_code = record.operands.get(11).copied().unwrap_or(0);
         let unnamed_addr = unnamed_code == 1;
         let local_unnamed_addr = unnamed_code == 2;
@@ -929,6 +2018,7 @@ impl Reader {
             function.set_align(align);
         }
         function.visibility = visibility;
+        function.set_dll_storage(dll_storage);
         function.unnamed_addr = unnamed_addr;
         function.local_unnamed_addr = local_unnamed_addr;
         function.dso_local = dso_local;
@@ -949,14 +2039,35 @@ impl Reader {
                 function.add_param(None, param, Vec::new());
             }
         }
+        let type_index = record.operands.get(2).copied().unwrap_or(0) as usize;
+        let param_pointees = self.old_function_param_pointees.get(&type_index).cloned();
+        let old_param_types = self.old_function_param_types_by_id.get(&ty).cloned();
         let attr_list = self.attribute_list(record.operands.get(6).copied().unwrap_or(0))?;
         for (index, attrs) in attr_list.iter() {
             match *index {
                 0 => function.ret_attrs = attrs.clone(),
                 u32::MAX => {
+                    let mut attrs = attrs.as_ref().clone();
+                    let mut implicit_section = None;
+                    attrs.retain(|attr| {
+                        if let Some(value) = attr
+                            .0
+                            .strip_prefix("\"implicit-section-name\"=\"")
+                            .and_then(|rest| rest.strip_suffix('"'))
+                        {
+                            implicit_section = Some(value.to_string());
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if let Some(section) = implicit_section {
+                        function.set_section(Some(Rc::from(section.as_str())));
+                    }
+                    let attrs = Arc::new(attrs);
                     function.attrs = attrs.clone();
                     if !attrs.is_empty() {
-                        function.set_attr_group(Some(self.attribute_group(attrs)?));
+                        function.set_attr_group(Some(self.attribute_group(&attrs)?));
                     }
                 }
                 _ => {
@@ -966,11 +2077,21 @@ impl Reader {
                             "attribute index {index} is out of range"
                         )));
                     }
-                    function.set_param_attrs(param, attrs.clone());
+                    let attrs = self.fix_legacy_param_attrs(
+                        &function,
+                        param,
+                        &attrs,
+                        param_pointees.as_ref(),
+                        old_param_types.as_ref(),
+                    );
+                    function.set_param_attrs(param, attrs);
                 }
             }
         }
         let id = self.module.define_function_or_insert(function);
+        if let Some(pointees) = param_pointees {
+            self.function_param_pointees.insert(id, pointees);
+        }
         let personality = record.operands.get(16).copied().unwrap_or(0);
         if personality != 0 {
             let personality = u32::try_from(personality - 1)
@@ -1001,14 +2122,22 @@ impl Reader {
 
     fn read_constants(&mut self, block: &Block, module_level: bool) -> Result<()> {
         let mut current_ty = None;
+        let mut current_type_index = None;
         let mut records = Vec::new();
         for record in block.records() {
             if record.code == CST_SETTYPE {
-                current_ty = Some(self.type_at(record.operands.first().copied().unwrap_or(0))?);
+                let type_index = record.operands.first().copied().unwrap_or(0);
+                current_type_index = Some(type_index);
+                current_ty = Some(self.type_at(type_index)?);
                 continue;
             }
             let ty = current_ty.ok_or_else(|| Error::bitcode("constant without a type"))?;
-            records.push((record.code, ty, record));
+            records.push((
+                record.code,
+                ty,
+                record,
+                current_type_index.ok_or_else(|| Error::bitcode("constant without a type"))?,
+            ));
         }
         if !module_level {
             return Err(Error::bitcode(
@@ -1017,12 +2146,13 @@ impl Reader {
         }
         let ids: Vec<ConstId> = records
             .iter()
-            .map(|(_, ty, _)| self.module.add_constant_slot(*ty))
+            .map(|(_, ty, _, _)| self.module.add_constant_slot(*ty))
             .collect();
         self.values
             .extend(ids.iter().copied().map(ValueRef::Constant));
-        for (index, (code, ty, record)) in records.iter().enumerate() {
+        for (index, (code, ty, record, type_index)) in records.iter().enumerate() {
             let id = ids[index];
+            self.constant_type_index = Some(*type_index);
             let (kind, pending) =
                 self.read_constant_kind_with_locals(*code, *ty, record, None, 0)?;
             self.module.constants[id] = Constant::new(*ty, kind);
@@ -1084,8 +2214,27 @@ impl Reader {
         if is_metadata {
             return self.debug_metadata_opt(encoded);
         }
+        if encoded == 0 {
+            return Ok(None);
+        }
         let ty = self.module.types.int(64);
         let value = self.module.const_int(ty, u128::from(encoded));
+        Ok(Some(self.module.add_metadata_value(ty, value)))
+    }
+
+    fn debug_unsigned_metadata(&mut self, encoded: u64) -> Result<Option<MetadataId>> {
+        let ty = self.module.types.int(64);
+        let value = self.module.const_int(ty, u128::from(encoded));
+        Ok(Some(self.module.add_metadata_value(ty, value)))
+    }
+
+    fn debug_signed_metadata(&mut self, encoded: u64) -> Result<Option<MetadataId>> {
+        if encoded == 0 {
+            return Ok(None);
+        }
+        let ty = self.module.types.int(64);
+        let value = decode_signed(encoded) as i128 as u128;
+        let value = self.module.const_int(ty, value);
         Ok(Some(self.module.add_metadata_value(ty, value)))
     }
 
@@ -1339,12 +2488,13 @@ impl Reader {
     }
 
     fn read_debug_global_variable(&mut self, record: &Record) -> Result<()> {
-        if record.operands.len() < 12 {
+        let operands = &record.operands;
+        if operands.len() < 11 || operands.len() > 13 {
             return Err(Error::bitcode("invalid DIGlobalVariable record"));
         }
-        let operands = &record.operands;
         let distinct = operands[0] & 1 != 0;
-        if operands[0] >> 1 != 2 {
+        let version = operands[0] >> 1;
+        if version > 2 {
             return Err(Error::bitcode("unsupported DIGlobalVariable version"));
         }
         let scope = self.debug_metadata_opt(operands[1])?;
@@ -1355,10 +2505,21 @@ impl Reader {
         let ty = self.debug_metadata_opt(operands[6])?;
         let is_local = operands[7] != 0;
         let is_definition = operands[8] != 0;
-        let declaration = self.debug_metadata_opt(operands[9])?;
-        let template_params = self.debug_metadata_opt(operands[10])?;
-        let align = Self::debug_u32(operands[11]);
-        let annotations = self.debug_metadata_opt(operands.get(12).copied().unwrap_or(0))?;
+        let (declaration, template_params, align, annotations) = if version == 2 {
+            (
+                self.debug_metadata_opt(operands[9])?,
+                self.debug_metadata_opt(operands[10])?,
+                Self::debug_u32(operands[11]),
+                self.debug_metadata_opt(operands.get(12).copied().unwrap_or(0))?,
+            )
+        } else {
+            (
+                self.debug_metadata_opt(operands[10])?,
+                None,
+                operands.get(11).copied().map(Self::debug_u32).unwrap_or(0),
+                None,
+            )
+        };
         self.push_debug(
             distinct,
             DebugKind::GlobalVariable {
@@ -1502,26 +2663,162 @@ impl Reader {
         )
     }
 
-    fn read_debug_subrange(&mut self, record: &Record) -> Result<()> {
-        if record.operands.len() < 5 {
-            return Err(Error::bitcode("invalid DISubrange record"));
+    fn read_debug_fixed_point_type(&mut self, record: &Record) -> Result<()> {
+        if record.operands.len() < 11 {
+            return Err(Error::bitcode("invalid DIFixedPointType record"));
         }
-        let version = record.operands[0] >> 1;
-        let distinct = record.operands[0] & 1 != 0;
-        if version != 2 {
-            return Err(Error::bitcode("unsupported DISubrange version"));
-        }
-        let count = self.debug_metadata_opt(record.operands[1])?;
-        let lower_bound = self.debug_metadata_opt(record.operands[2])?;
-        let upper_bound = self.debug_metadata_opt(record.operands[3])?;
-        let stride = self.debug_metadata_opt(record.operands[4])?;
+        let operands = &record.operands;
+        let distinct = operands[0] & 1 != 0;
+        let size_is_metadata = operands[0] & 2 != 0;
+        let tag = Self::debug_u32(operands[1]);
+        let name = self.debug_metadata_opt(operands[2])?;
+        let size = self.debug_metadata_or_int(operands[3], size_is_metadata)?;
+        let align = Self::debug_u32(operands[4]);
+        let encoding = Self::debug_u32(operands[5]);
+        let flags = Self::debug_u32(operands[6]);
+        let kind = Self::debug_u32(operands[7]);
+        let factor = operands[8];
+        let mut offset = 9;
+        let numerator = Self::read_wide_apint(operands, &mut offset)?;
+        let denominator = Self::read_wide_apint(operands, &mut offset)?;
+        let (file, line, scope) = if offset + 3 == operands.len() {
+            (
+                self.debug_metadata_opt(operands[offset])?,
+                Self::debug_u32(operands[offset + 1]),
+                self.debug_metadata_opt(operands[offset + 2])?,
+            )
+        } else if offset == operands.len() {
+            (None, 0, None)
+        } else {
+            return Err(Error::bitcode("invalid DIFixedPointType record"));
+        };
         self.push_debug(
             distinct,
-            DebugKind::Subrange {
-                count,
+            DebugKind::FixedPointType {
+                tag,
+                name,
+                scope,
+                file,
+                line,
+                size,
+                align,
+                encoding,
+                flags,
+                kind,
+                factor,
+                numerator,
+                denominator,
+            },
+        )
+    }
+
+    fn read_wide_apint(operands: &[u64], offset: &mut usize) -> Result<u128> {
+        let Some(&encoded) = operands.get(*offset) else {
+            return Err(Error::bitcode("truncated wide integer"));
+        };
+        *offset += 1;
+        let words = usize::try_from(encoded >> 32).unwrap_or(usize::MAX);
+        if words > 2 || *offset + words > operands.len() {
+            return Err(Error::bitcode("wide integer is too large"));
+        }
+        let mut value = 0u128;
+        for index in 0..words {
+            value |= u128::from(decode_signed(operands[*offset + index]) as u64) << (64 * index);
+        }
+        *offset += words;
+        Ok(value)
+    }
+
+    fn read_debug_subrange_type(&mut self, record: &Record) -> Result<()> {
+        if record.operands.len() != 13 {
+            return Err(Error::bitcode("invalid DISubrangeType record"));
+        }
+        let operands = &record.operands;
+        let distinct = operands[0] & 1 != 0;
+        let size_is_metadata = operands[0] & 2 != 0;
+        let name = self.debug_metadata_opt(operands[1])?;
+        let file = self.debug_metadata_opt(operands[2])?;
+        let line = Self::debug_u32(operands[3]);
+        let scope = self.debug_metadata_opt(operands[4])?;
+        let size = self.debug_metadata_or_int(operands[5], size_is_metadata)?;
+        let align = Self::debug_u32(operands[6]);
+        let flags = Self::debug_u32(operands[7]);
+        let base_type = self.debug_metadata_opt(operands[8])?;
+        let lower_bound = self.debug_metadata_opt(operands[9])?;
+        let upper_bound = self.debug_metadata_opt(operands[10])?;
+        let stride = self.debug_metadata_opt(operands[11])?;
+        let bias = self.debug_metadata_opt(operands[12])?;
+        self.push_debug(
+            distinct,
+            DebugKind::SubrangeType {
+                name,
+                scope,
+                file,
+                line,
+                size,
+                align,
+                flags,
+                base_type,
                 lower_bound,
                 upper_bound,
                 stride,
+                bias,
+            },
+        )
+    }
+
+    fn read_debug_subrange(&mut self, record: &Record, generic: bool) -> Result<()> {
+        if record.operands.len() < 3 {
+            return Err(Error::bitcode(if generic {
+                "invalid DIGenericSubrange record"
+            } else {
+                "invalid DISubrange record"
+            }));
+        }
+        let version = record.operands[0] >> 1;
+        let distinct = record.operands[0] & 1 != 0;
+        if generic {
+            if record.operands.len() < 5 {
+                return Err(Error::bitcode("invalid DIGenericSubrange record"));
+            }
+        } else if version > 2 {
+            return Err(Error::bitcode("unsupported DISubrange version"));
+        }
+        let (count, lower_bound, upper_bound, stride) = if !generic && version < 2 {
+            let count = if version == 0 {
+                self.debug_unsigned_metadata(record.operands[1])?
+            } else {
+                self.debug_metadata_opt(record.operands[1])?
+            };
+            let lower_bound = self.debug_signed_metadata(record.operands[2])?;
+            (count, lower_bound, None, None)
+        } else {
+            if record.operands.len() < 5 {
+                return Err(Error::bitcode("invalid DISubrange record"));
+            }
+            (
+                self.debug_metadata_opt(record.operands[1])?,
+                self.debug_metadata_opt(record.operands[2])?,
+                self.debug_metadata_opt(record.operands[3])?,
+                self.debug_metadata_opt(record.operands[4])?,
+            )
+        };
+        self.push_debug(
+            distinct,
+            if generic {
+                DebugKind::GenericSubrange {
+                    count,
+                    lower_bound,
+                    upper_bound,
+                    stride,
+                }
+            } else {
+                DebugKind::Subrange {
+                    count,
+                    lower_bound,
+                    upper_bound,
+                    stride,
+                }
             },
         )
     }
@@ -1602,6 +2899,8 @@ impl Reader {
         let name = self.debug_metadata_opt(record.operands[2])?;
         let size = if size_is_metadata {
             self.debug_metadata_opt(record.operands[3])?
+        } else if record.operands[3] == 0 {
+            None
         } else {
             let ty = self.module.types.int(64);
             let value = self.module.const_int(ty, u128::from(record.operands[3]));
@@ -1647,6 +2946,57 @@ impl Reader {
                 encoding,
                 extra_inhabitants,
                 flags,
+            },
+        )
+    }
+
+    fn read_debug_string_type(&mut self, record: &Record) -> Result<()> {
+        if record.operands.len() < 8 || record.operands.len() > 10 {
+            return Err(Error::bitcode("invalid DIStringType record"));
+        }
+        let distinct = record.operands[0] & 1 != 0;
+        let size_is_metadata = record.operands[0] & 2 != 0;
+        let string_location_present = record.operands.len() > 8;
+        let size_offset = if string_location_present { 6 } else { 5 };
+        let tag = Self::debug_u32(record.operands[1]);
+        let name = self.debug_metadata_opt(record.operands[2])?;
+        let string_length = self.debug_metadata_opt(record.operands[3])?;
+        let string_length_exp = self.debug_metadata_opt(record.operands[4])?;
+        let string_location_exp = if string_location_present {
+            self.debug_metadata_opt(record.operands[5])?
+        } else {
+            None
+        };
+        let size = if size_is_metadata {
+            self.debug_metadata_opt(record.operands[size_offset])?
+        } else if record.operands[size_offset] == 0 {
+            None
+        } else {
+            let ty = self.module.types.int(64);
+            let value = self
+                .module
+                .const_int(ty, u128::from(record.operands[size_offset]));
+            Some(self.module.add_metadata_value(ty, value))
+        };
+        let align = Self::debug_u32(record.operands[size_offset + 1]);
+        let encoding = Self::debug_u32(record.operands[size_offset + 2]);
+        let char_type = if record.operands.len() == 10 {
+            self.debug_metadata_opt(record.operands[9])?
+        } else {
+            None
+        };
+        self.push_debug(
+            distinct,
+            DebugKind::StringType {
+                tag,
+                name,
+                string_length,
+                string_length_exp,
+                string_location_exp,
+                size,
+                align,
+                encoding,
+                char_type,
             },
         )
     }
@@ -1756,7 +3106,80 @@ impl Reader {
         let operands = &record.operands;
         let has_unit = operands[0] & 2 != 0;
         let has_sp_flags = operands[0] & 4 != 0;
-        let (flags, sp_flags) = if has_sp_flags {
+        if !has_sp_flags
+            && self
+                .module
+                .debug_info_version()
+                .is_some_and(|version| version < 5)
+        {
+            let mut sp_flags = 0;
+            if operands[7] != 0 {
+                sp_flags |= 4;
+            }
+            if operands[8] != 0 {
+                sp_flags |= 8;
+            }
+            if operands.len() > 14 && operands[14] != 0 {
+                sp_flags |= 16;
+            }
+            let mut flags = Self::debug_u32(operands[13]);
+            if flags & (1 << 21) != 0 {
+                flags &= !(1 << 21);
+                sp_flags |= 1 << 8;
+            }
+            let scope = self.debug_metadata_opt(operands[1])?;
+            let name = self.debug_metadata_opt(operands[2])?;
+            let linkage_name = self.debug_metadata_opt(operands[3])?;
+            let file = self.debug_metadata_opt(operands[4])?;
+            let line = Self::debug_u32(operands[5]);
+            let ty = self.debug_metadata_opt(operands[6])?;
+            let scope_line = Self::debug_u32(operands[9]);
+            let containing_type = self.debug_metadata_opt(operands[10])?;
+            let virtual_index = Self::debug_u32(operands[12]);
+            let unit = self.debug_metadata_opt(operands[15])?;
+            let template_params = operands
+                .get(16)
+                .map(|value| self.debug_metadata_opt(*value))
+                .transpose()?
+                .flatten();
+            let declaration = operands
+                .get(17)
+                .map(|value| self.debug_metadata_opt(*value))
+                .transpose()?
+                .flatten();
+            let retained_nodes = operands
+                .get(18)
+                .map(|value| self.debug_metadata_opt(*value))
+                .transpose()?
+                .flatten();
+            let distinct = operands[0] & 1 != 0 || sp_flags & 8 != 0;
+            return self.push_debug(
+                distinct,
+                DebugKind::Subprogram {
+                    scope,
+                    name,
+                    linkage_name,
+                    file,
+                    line,
+                    ty,
+                    scope_line,
+                    containing_type,
+                    virtual_index,
+                    this_adjustment: 0,
+                    flags,
+                    sp_flags,
+                    unit,
+                    template_params,
+                    declaration,
+                    retained_nodes,
+                    thrown_types: None,
+                    annotations: None,
+                    target_func_name: None,
+                    key_instructions: false,
+                },
+            );
+        }
+        let (mut flags, mut sp_flags) = if has_sp_flags {
             (Self::debug_u32(operands[11]), Self::debug_u32(operands[9]))
         } else {
             let mut sp_flags = 0;
@@ -1771,6 +3194,10 @@ impl Reader {
             }
             (Self::debug_u32(operands[13]), sp_flags)
         };
+        if flags & (1 << 21) != 0 {
+            flags &= !(1 << 21);
+            sp_flags |= 1 << 8;
+        }
         let offset_b = if has_sp_flags || !has_unit { 0 } else { 1 };
         let scope = self.debug_metadata_opt(operands[1])?;
         let name = self.debug_metadata_opt(operands[2])?;
@@ -2025,18 +3452,28 @@ impl Reader {
     }
 
     fn read_debug_module(&mut self, record: &Record) -> Result<()> {
-        if !(8..=9).contains(&record.operands.len()) {
+        let operands = &record.operands;
+        if !(5..=9).contains(&operands.len()) {
             return Err(Error::bitcode("invalid DIModule record"));
         }
-        let distinct = record.operands[0] != 0;
-        let file = self.debug_metadata_opt(record.operands[1])?;
-        let scope = self.debug_metadata_opt(record.operands[2])?;
-        let name = self.debug_metadata_opt(record.operands[3])?;
-        let config_macros = self.debug_metadata_opt(record.operands[4])?;
-        let include_path = self.debug_metadata_opt(record.operands[5])?;
-        let apinotes = self.debug_metadata_opt(record.operands[6])?;
-        let line = Self::debug_u32(record.operands[7]);
-        let is_decl = record.operands.get(8).is_some_and(|value| *value != 0);
+        let distinct = operands[0] != 0;
+        let offset = if operands.len() >= 8 { 2 } else { 1 };
+        let file = if operands.len() >= 8 {
+            self.debug_metadata_opt(operands[1])?
+        } else {
+            None
+        };
+        let scope = self.debug_metadata_opt(operands[offset])?;
+        let name = self.debug_metadata_opt(operands[offset + 1])?;
+        let config_macros = self.debug_metadata_opt(operands[offset + 2])?;
+        let include_path = self.debug_metadata_opt(operands[offset + 3])?;
+        let apinotes = self.debug_metadata_opt(operands[offset + 4])?;
+        let line = if operands.len() > 7 {
+            Self::debug_u32(operands[7])
+        } else {
+            0
+        };
+        let is_decl = operands.get(8).is_some_and(|value| *value != 0);
         self.push_debug(
             distinct,
             DebugKind::Module {
@@ -2111,6 +3548,17 @@ impl Reader {
         mut function: Option<&mut FuncState>,
     ) -> Result<()> {
         let records: Vec<&Record> = block.records().collect();
+        let old_node_only = !records.is_empty()
+            && records
+                .iter()
+                .all(|record| matches!(record.code, METADATA_OLD_NODE | METADATA_OLD_FN_NODE));
+        let mut reserved_old_nodes = Vec::new();
+        if old_node_only {
+            for _ in &records {
+                reserved_old_nodes.push(self.push_metadata(Metadata::Placeholder)?);
+            }
+        }
+        let mut reserved_old_index = 0;
         let mut index = 0;
         while index < records.len() {
             let record = records[index];
@@ -2124,6 +3572,17 @@ impl Reader {
                     self.push_metadata(Metadata::String(Rc::from(text)))?;
                 }
                 METADATA_STRINGS => self.read_metadata_strings(record)?,
+                METADATA_KIND => {
+                    if record.operands.len() < 2 {
+                        return Err(Error::bitcode("invalid metadata kind record"));
+                    }
+                    let id = record.operands[0];
+                    let bytes = record.operands[1..]
+                        .iter()
+                        .map(|operand| *operand as u8)
+                        .collect::<Vec<_>>();
+                    self.metadata_kinds.insert(id, decode_name_bytes(&bytes));
+                }
                 METADATA_VALUE => {
                     if record.operands.len() != 2 {
                         return Err(Error::bitcode("invalid metadata value record"));
@@ -2179,7 +3638,103 @@ impl Reader {
                             operands.push(MetadataOperand::Node(id));
                         }
                     }
+                    if std::env::var_os("LLVM_RUST_TRACE_META").is_some() {
+                        eprintln!("NODE {:?} -> {:?}", record.operands, operands);
+                    }
                     self.push_metadata(Metadata::Node { distinct, operands })?;
+                }
+                METADATA_OLD_FN_NODE => {
+                    let metadata = if record.operands.len() == 2 {
+                        let ty = self.type_at(record.operands[0])?;
+                        let is_value_type =
+                            !matches!(self.module.types.get(ty), Type::Metadata | Type::Void);
+                        if is_value_type {
+                            if let Some(state) = function.as_deref_mut() {
+                                let value_id = u32::try_from(record.operands[1]).map_err(|_| {
+                                    Error::bitcode("old function metadata value is out of range")
+                                })?;
+                                let operand = self.resolve_value(state, value_id)?;
+                                Some(match operand.kind() {
+                                    OperandKind::Local(local) => Metadata::LocalValue {
+                                        function: state.id,
+                                        ty,
+                                        local,
+                                    },
+                                    OperandKind::Const(value) => Metadata::Value { ty, value },
+                                    OperandKind::Global(id) => Metadata::Value {
+                                        ty,
+                                        value: self.module.add_constant(Constant {
+                                            ty,
+                                            kind: ConstKind::Global(id),
+                                        }),
+                                    },
+                                    OperandKind::Function(id) => Metadata::Value {
+                                        ty,
+                                        value: self.module.add_constant(Constant {
+                                            ty,
+                                            kind: ConstKind::Function(id),
+                                        }),
+                                    },
+                                    OperandKind::Metadata(_) => {
+                                        return Err(Error::bitcode(
+                                            "old function metadata value cannot be metadata",
+                                        ));
+                                    }
+                                })
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    self.store_old_metadata(
+                        metadata.unwrap_or(Metadata::Node {
+                            distinct: false,
+                            operands: Vec::new(),
+                        }),
+                        &reserved_old_nodes,
+                        &mut reserved_old_index,
+                    )?;
+                }
+                METADATA_OLD_NODE => {
+                    if record.operands.len() % 2 != 0 {
+                        return Err(Error::bitcode(format!(
+                            "invalid old metadata node record with {} operands",
+                            record.operands.len()
+                        )));
+                    }
+                    let mut operands = Vec::with_capacity(record.operands.len() / 2);
+                    for pair in record.operands.chunks_exact(2) {
+                        let ty = self.type_at(pair[0])?;
+                        operands.push(match self.module.types.get(ty) {
+                            Type::Metadata => {
+                                let bc_id = pair[1]
+                                    .checked_add(1)
+                                    .ok_or_else(|| Error::bitcode("old metadata id overflow"))?;
+                                MetadataOperand::Node(self.metadata_slot(bc_id)?)
+                            }
+                            Type::Void => MetadataOperand::Null,
+                            _ => {
+                                let value = u32::try_from(pair[1]).map_err(|_| {
+                                    Error::bitcode("old metadata value is out of range")
+                                })?;
+                                let value = self.resolve_const(value)?;
+                                let value = self.module.add_metadata_value(ty, value);
+                                MetadataOperand::Inline(value)
+                            }
+                        });
+                    }
+                    self.store_old_metadata(
+                        Metadata::Node {
+                            distinct: false,
+                            operands,
+                        },
+                        &reserved_old_nodes,
+                        &mut reserved_old_index,
+                    )?;
                 }
                 METADATA_NAME => {
                     let raw = record
@@ -2212,8 +3767,12 @@ impl Reader {
                 METADATA_LOCATION => self.read_debug_location(record)?,
                 METADATA_FILE => self.read_debug_file(record)?,
                 METADATA_BASIC_TYPE => self.read_debug_basic_type(record)?,
+                METADATA_STRING_TYPE => self.read_debug_string_type(record)?,
                 METADATA_COMPOSITE_TYPE => self.read_debug_composite_type(record)?,
-                METADATA_SUBRANGE => self.read_debug_subrange(record)?,
+                METADATA_SUBRANGE => self.read_debug_subrange(record, false)?,
+                METADATA_GENERIC_SUBRANGE => self.read_debug_subrange(record, true)?,
+                METADATA_FIXED_POINT_TYPE => self.read_debug_fixed_point_type(record)?,
+                METADATA_SUBRANGE_TYPE => self.read_debug_subrange_type(record)?,
                 METADATA_ENUMERATOR => self.read_debug_enumerator(record)?,
                 METADATA_DERIVED_TYPE => self.read_debug_derived_type(record)?,
                 METADATA_NAMESPACE => self.read_debug_namespace(record)?,
@@ -2262,12 +3821,18 @@ impl Reader {
             return Err(Error::bitcode("invalid metadata attachment record"));
         }
         let mut attachments = Vec::with_capacity(operands.len() / 2);
+        let old_metadata = self.module_version <= 1;
+        let mut kind_order: Vec<(u64, MetadataAttachment)> = Vec::with_capacity(operands.len() / 2);
         for pair in operands.chunks(2) {
+            if pair[1] == 0 && !old_metadata {
+                continue;
+            }
             let kind = self
                 .metadata_kinds
                 .get(&pair[0])
                 .filter(|name| !name.is_empty())
                 .cloned()
+                .or_else(|| self.legacy_metadata_kind(pair[0]).map(str::to_string))
                 .ok_or_else(|| Error::bitcode("unknown metadata attachment kind"))?;
             let raw = pair[1]
                 .checked_add(1)
@@ -2277,11 +3842,18 @@ impl Reader {
                 self.module.metadata(node),
                 Metadata::Node { .. } | Metadata::Debug(_) | Metadata::Placeholder
             ) {
+                if old_metadata {
+                    continue;
+                }
                 return Err(Error::bitcode(
                     "metadata attachment must reference a metadata node",
                 ));
             }
-            append_metadata_attachment(&mut attachments, MetadataAttachment { kind, node });
+            kind_order.push((pair[0], MetadataAttachment { kind, node }));
+        }
+        kind_order.sort_by_key(|(_, attachment)| metadata_kind_rank(&attachment.kind));
+        for (_, attachment) in kind_order {
+            append_metadata_attachment(&mut attachments, attachment);
         }
         Ok(attachments)
     }
@@ -2355,6 +3927,42 @@ impl Reader {
             self.module.functions[state.id].insts[inst].set_metadata(all);
         }
         Ok(())
+    }
+
+    fn legacy_metadata_kind(&self, id: u64) -> Option<&'static str> {
+        if self.module_version > 1 {
+            return None;
+        }
+        Some(match id {
+            0 => "dbg",
+            1 => "tbaa",
+            2 => "prof",
+            3 => "fpmath",
+            4 => "range",
+            5 => "tbaa.struct",
+            6 => "nontemporal",
+            7 => "invariant.load",
+            8 => "alias.scope",
+            9 => "noalias",
+            10 => "llvm.mem.parallel_loop_access",
+            11 => "nonnull",
+            12 => "dereferenceable",
+            13 => "dereferenceable_or_null",
+            14 => "make.implicit",
+            15 => "unpredictable",
+            16 => "invariant.group",
+            17 => "align",
+            18 => "llvm.loop",
+            19 => "type",
+            20 => "section_prefix",
+            21 => "absolute_symbol",
+            22 => "associated",
+            23 => "callees",
+            24 => "irr_loop",
+            25 => "llvm.access.group",
+            26 => "callback",
+            _ => return None,
+        })
     }
 
     fn read_metadata_kinds(&mut self, block: &Block) -> Result<()> {
@@ -2438,6 +4046,25 @@ impl Reader {
         Ok(id)
     }
 
+    fn store_old_metadata(
+        &mut self,
+        metadata: Metadata,
+        reserved: &[MetadataId],
+        index: &mut usize,
+    ) -> Result<()> {
+        let Some(&id) = reserved.get(*index) else {
+            self.push_metadata(metadata)?;
+            return Ok(());
+        };
+        *index += 1;
+        let is_node = matches!(metadata, Metadata::Node { .. });
+        *self.module.metadata.get_mut(id) = metadata;
+        if is_node {
+            self.module.metadata_nodes.push(id);
+        }
+        Ok(())
+    }
+
     fn push_metadata(&mut self, metadata: Metadata) -> Result<MetadataId> {
         self.next_metadata_id = self
             .next_metadata_id
@@ -2453,13 +4080,20 @@ impl Reader {
     }
 
     fn finish_metadata(&mut self) -> Result<()> {
-        if self
-            .module
-            .metadata
-            .values()
-            .any(|metadata| matches!(metadata, Metadata::Placeholder))
-        {
-            return Err(Error::bitcode("unresolved metadata forward reference"));
+        let unresolved: Vec<u64> = self
+            .metadata_ids
+            .iter()
+            .enumerate()
+            .filter_map(|(index, id)| {
+                let id = (*id)?;
+                matches!(self.module.metadata.get(id), Metadata::Placeholder)
+                    .then_some(index as u64 + 1)
+            })
+            .collect();
+        if !unresolved.is_empty() {
+            return Err(Error::bitcode(format!(
+                "unresolved metadata forward reference {unresolved:?}"
+            )));
         }
         for metadata in self.module.metadata.values() {
             let Metadata::Debug(node) = metadata else {
@@ -2541,6 +4175,9 @@ impl Reader {
             code,
             CST_AGGREGATE
                 | CST_CE_BINOP
+                | CST_CE_CMP
+                | CST_CE_SELECT
+                | CST_CE_UNOP
                 | CST_CE_CAST
                 | CST_CE_EXTRACTELT
                 | CST_CE_INSERTELT
@@ -2552,6 +4189,9 @@ impl Reader {
                 | CST_NO_CFI_VALUE
                 | CST_CE_GEP_WITH_INRANGE
                 | CST_CE_GEP
+                | CST_CE_GEP_OLD
+                | CST_CE_INBOUNDS_GEP
+                | CST_CE_GEP_WITH_INRANGE_OLD
         )
     }
 
@@ -2562,27 +4202,36 @@ impl Reader {
     /// records that can contain references before decoding them.
     fn read_function_constants(&mut self, block: &Block, local_base: u32) -> Result<Vec<ConstId>> {
         let mut current_ty = None;
+        let mut current_type_index = None;
         let mut records = Vec::new();
         for record in block.records() {
             if record.code == CST_SETTYPE {
-                current_ty = Some(self.type_at(record.operands.first().copied().unwrap_or(0))?);
+                let type_index = record.operands.first().copied().unwrap_or(0);
+                current_type_index = Some(type_index);
+                current_ty = Some(self.type_at(type_index)?);
                 continue;
             }
             let ty = current_ty.ok_or_else(|| Error::bitcode("constant without a type"))?;
-            records.push((record.code, ty, record));
+            records.push((
+                record.code,
+                ty,
+                record,
+                current_type_index.ok_or_else(|| Error::bitcode("constant without a type"))?,
+            ));
         }
         let has_refs: Vec<bool> = records
             .iter()
-            .map(|(code, _, _)| Self::constant_has_local_refs(*code))
+            .map(|(code, _, _, _)| Self::constant_has_local_refs(*code))
             .collect();
         let mut ids = vec![ConstId::from_raw(u32::MAX); records.len()];
         // Scalar records cannot refer to another local constant. Decode them
         // through the module cache so repeated integers do not each reserve a
         // permanent arena slot.
-        for (index, (code, ty, record)) in records.iter().enumerate() {
+        for (index, (code, ty, record, type_index)) in records.iter().enumerate() {
             if has_refs[index] {
                 continue;
             }
+            self.constant_type_index = Some(*type_index);
             let (kind, pending) =
                 self.read_constant_kind_with_locals(*code, *ty, record, None, local_base)?;
             let id = self.module.add_constant(Constant::new(*ty, kind));
@@ -2591,16 +4240,17 @@ impl Reader {
                 self.pending_block_addresses.push((id, function, block));
             }
         }
-        for (index, (_, ty, _)) in records.iter().enumerate() {
+        for (index, (_, ty, _, _)) in records.iter().enumerate() {
             if has_refs[index] {
                 ids[index] = self.module.add_constant_slot(*ty);
             }
         }
-        for (index, (code, ty, record)) in records.iter().enumerate() {
+        for (index, (code, ty, record, type_index)) in records.iter().enumerate() {
             if !has_refs[index] {
                 continue;
             }
             let id = ids[index];
+            self.constant_type_index = Some(*type_index);
             let (kind, pending) =
                 self.read_constant_kind_with_locals(*code, *ty, record, Some(&ids), local_base)?;
             self.module.constants[id] = Constant::new(*ty, kind);
@@ -2630,7 +4280,7 @@ impl Reader {
         let kind = match code {
             CST_NULL => match self.module.types.get(ty) {
                 Type::Int(_) | Type::Byte(_) => ConstKind::Int(0),
-                Type::Float(_) => ConstKind::Float(0),
+                Type::Float(kind) => float_zero(*kind),
                 Type::Vector { elem, .. }
                     if matches!(self.module.types.get(*elem), Type::Pointer(_)) =>
                 {
@@ -2653,7 +4303,9 @@ impl Reader {
                 }
                 let fn_ty = self.type_at(record.operands[0])?;
                 if !matches!(self.module.types.get(fn_ty), Type::Function { .. }) {
-                    return Err(Error::bitcode("inline asm type is not a function type"));
+                    return Err(Error::bitcode(format!(
+                        "inline asm type is not a function type (ty={ty:?}, fn={fn_ty:?})"
+                    )));
                 }
                 let flags = record.operands[1];
                 let asm_len = usize::try_from(record.operands[2])
@@ -2674,12 +4326,14 @@ impl Reader {
                 if constraints_end > record.operands.len() {
                     return Err(Error::bitcode("truncated inline asm constraints"));
                 }
+                let mut asm: Vec<u8> = record.operands[asm_start..asm_end]
+                    .iter()
+                    .map(|byte| *byte as u8)
+                    .collect();
+                upgrade_inline_asm_string(&mut asm);
                 ConstKind::InlineAsm(Box::new(InlineAsmData {
                     fn_ty,
-                    asm: record.operands[asm_start..asm_end]
-                        .iter()
-                        .map(|byte| *byte as u8)
-                        .collect(),
+                    asm,
                     constraints: record.operands[constraints_start..constraints_end]
                         .iter()
                         .map(|byte| *byte as u8)
@@ -2688,6 +4342,58 @@ impl Reader {
                     alignstack: flags & 2 != 0,
                     inteldialect: flags & 4 != 0,
                     unwind: flags & 8 != 0,
+                }))
+            }
+            CST_INLINEASM_OLD2 | CST_INLINEASM_OLD3 => {
+                if record.operands.len() < 3 {
+                    return Err(Error::bitcode("invalid old inline asm record"));
+                }
+                if !matches!(self.module.types.get(ty), Type::Pointer(_)) {
+                    return Err(Error::bitcode("inline asm type is not a pointer"));
+                }
+                let fn_ty = self
+                    .constant_type_index
+                    .and_then(|index| self.old_pointer_elements.get(&(index as usize)).copied())
+                    .or_else(|| self.old_pointee(ty))
+                    .ok_or_else(|| Error::bitcode("inline asm without a function type"))?;
+                if !matches!(self.module.types.get(fn_ty), Type::Function { .. }) {
+                    return Err(Error::bitcode("inline asm type is not a function type"));
+                }
+                let flags = record.operands[0];
+                let asm_len = usize::try_from(record.operands[1])
+                    .map_err(|_| Error::bitcode("inline asm string length overflow"))?;
+                let asm_start: usize = 2;
+                let asm_end = asm_start
+                    .checked_add(asm_len)
+                    .ok_or_else(|| Error::bitcode("inline asm string length overflow"))?;
+                if asm_end >= record.operands.len() {
+                    return Err(Error::bitcode("truncated inline asm string"));
+                }
+                let constraints_len = usize::try_from(record.operands[asm_end])
+                    .map_err(|_| Error::bitcode("inline asm constraint length overflow"))?;
+                let constraints_start = asm_end + 1;
+                let constraints_end = constraints_start
+                    .checked_add(constraints_len)
+                    .ok_or_else(|| Error::bitcode("inline asm constraint length overflow"))?;
+                if constraints_end > record.operands.len() {
+                    return Err(Error::bitcode("truncated inline asm constraints"));
+                }
+                let mut asm: Vec<u8> = record.operands[asm_start..asm_end]
+                    .iter()
+                    .map(|byte| *byte as u8)
+                    .collect();
+                upgrade_inline_asm_string(&mut asm);
+                ConstKind::InlineAsm(Box::new(InlineAsmData {
+                    fn_ty,
+                    asm,
+                    constraints: record.operands[constraints_start..constraints_end]
+                        .iter()
+                        .map(|byte| *byte as u8)
+                        .collect(),
+                    sideeffect: flags & 1 != 0,
+                    alignstack: flags & 2 != 0,
+                    inteldialect: flags & 4 != 0,
+                    unwind: code == CST_INLINEASM_OLD3 && flags & 8 != 0,
                 }))
             }
             CST_BLOCKADDRESS => {
@@ -2804,6 +4510,59 @@ impl Reader {
                     lhs: Operand::constant(ty, lhs),
                     rhs: Operand::constant(ty, rhs),
                     flags,
+                })
+            }
+            CST_CE_UNOP => {
+                if record.operands.len() < 2 {
+                    return Err(Error::bitcode("invalid unary constant expression record"));
+                }
+                let value = self.resolve_const_in(record.operands[1] as u32, locals, local_base)?;
+                ConstKind::Expr(ConstExpr::Unary {
+                    op: record.operands[0] as u32,
+                    value: Operand::constant(ty, value),
+                })
+            }
+            CST_CE_SELECT => {
+                if record.operands.len() < 3 {
+                    return Err(Error::bitcode("invalid select constant expression record"));
+                }
+                let cond = self.resolve_const_in(record.operands[0] as u32, locals, local_base)?;
+                let true_value =
+                    self.resolve_const_in(record.operands[1] as u32, locals, local_base)?;
+                let false_value =
+                    self.resolve_const_in(record.operands[2] as u32, locals, local_base)?;
+                let cond_ty = self.module.constant(cond).ty;
+                ConstKind::Expr(ConstExpr::Select {
+                    cond: Operand::constant(cond_ty, cond),
+                    true_value: Operand::constant(ty, true_value),
+                    false_value: Operand::constant(ty, false_value),
+                })
+            }
+            CST_CE_CMP => {
+                if record.operands.len() < 4 {
+                    return Err(Error::bitcode("invalid cmp constant expression record"));
+                }
+                let operand_ty = self.type_at(record.operands[0])?;
+                let is_float = match self.module.types.get(operand_ty) {
+                    Type::Float(_) => true,
+                    Type::Vector { elem, .. } => {
+                        matches!(self.module.types.get(*elem), Type::Float(_))
+                    }
+                    _ => false,
+                };
+                let lhs = self.resolve_const_in(record.operands[1] as u32, locals, local_base)?;
+                let rhs = self.resolve_const_in(record.operands[2] as u32, locals, local_base)?;
+                let pred = record.operands[3] as u32;
+                let pred = if is_float {
+                    pred
+                } else {
+                    pred.saturating_sub(32)
+                };
+                ConstKind::Expr(ConstExpr::Cmp {
+                    pred,
+                    is_float,
+                    lhs: Operand::constant(operand_ty, lhs),
+                    rhs: Operand::constant(operand_ty, rhs),
                 })
             }
             CST_CE_CAST => {
@@ -2954,6 +4713,66 @@ impl Reader {
                 ConstKind::Expr(ConstExpr::Gep(Box::new(GepExpr {
                     flags: flags as u32,
                     inrange,
+                    source_ty,
+                    ptr: ptr.value,
+                    indices: operands.collect(),
+                })))
+            }
+            CST_CE_GEP_OLD | CST_CE_INBOUNDS_GEP | CST_CE_GEP_WITH_INRANGE_OLD => {
+                let (source_ty, flags, mut index) = if code == CST_CE_GEP_WITH_INRANGE_OLD {
+                    if record.operands.len() < 3 {
+                        return Err(Error::bitcode("invalid old inrange getelementptr record"));
+                    }
+                    (self.type_at(record.operands[0])?, record.operands[1] & 1, 2)
+                } else if record.operands.len() % 2 == 1 {
+                    (
+                        self.type_at(record.operands[0])?,
+                        u64::from(code == CST_CE_INBOUNDS_GEP),
+                        1,
+                    )
+                } else {
+                    let base_ty = self.type_at(record.operands[0])?;
+                    let source_ty = self
+                        .old_pointee(base_ty)
+                        .ok_or_else(|| Error::bitcode("old getelementptr without a source type"))?;
+                    (source_ty, u64::from(code == CST_CE_INBOUNDS_GEP), 0)
+                };
+                if record.operands.len() < index + 2
+                    || !(record.operands.len() - index).is_multiple_of(2)
+                {
+                    return Err(Error::bitcode(
+                        "invalid getelementptr constant expression record",
+                    ));
+                }
+                let result_ty = self.module.types.get(ty);
+                if !matches!(result_ty, Type::Pointer(_)) {
+                    return Err(Error::bitcode(
+                        "getelementptr constant expression result is not a pointer",
+                    ));
+                }
+                let mut operands = Vec::new();
+                while index < record.operands.len() {
+                    let operand_ty = self.type_at(record.operands[index])?;
+                    let value = self.resolve_const_in(
+                        record.operands[index + 1] as u32,
+                        locals,
+                        local_base,
+                    )?;
+                    operands.push(GepIndex {
+                        ty: operand_ty,
+                        value: Operand::constant(operand_ty, value),
+                    });
+                    index += 2;
+                }
+                self.module
+                    .normalize_gep_indices(source_ty, ty, &mut operands);
+                let mut operands = operands.into_iter();
+                let ptr = operands
+                    .next()
+                    .ok_or_else(|| Error::bitcode("getelementptr constant has no pointer"))?;
+                ConstKind::Expr(ConstExpr::Gep(Box::new(GepExpr {
+                    flags: flags as u32,
+                    inrange: None,
                     source_ty,
                     ptr: ptr.value,
                     indices: operands.collect(),
@@ -3168,7 +4987,10 @@ impl Reader {
                     .module
                     .add_constant(Constant::new(ty, ConstKind::Function(id))))
             }
-            None => Err(Error::bitcode(format!("unknown constant value {value}"))),
+            None => Err(Error::bitcode(format!(
+                "unknown constant value {value} (module values {})",
+                self.values.len()
+            ))),
         }
     }
 
@@ -3231,6 +5053,75 @@ impl Reader {
         self.gc_names.get((index - 1) as usize).cloned()
     }
 
+    fn upgrade_global_ctors_dtors(&mut self) {
+        let ids: Vec<GlobalId> = self.module.globals.iter().map(|(id, _)| id).collect();
+        for id in ids {
+            let name = self.module.name(self.module.globals[id].name).to_string();
+            if name != "llvm.global_ctors" && name != "llvm.global_dtors" {
+                continue;
+            }
+            let old_ty = self.module.globals[id].ty;
+            let (elem, len) = match self.module.types.get(old_ty) {
+                llvm_rust_ir::Type::Array { elem, len } => (*elem, *len),
+                _ => {
+                    let i32_ty = self.module.types.int(32);
+                    let ptr_ty = self.module.types.pointer_in(0);
+                    let new_struct = self.module.types.intern(llvm_rust_ir::Type::Struct {
+                        fields: vec![i32_ty, ptr_ty, ptr_ty],
+                        packed: false,
+                        name: None,
+                    });
+                    let new_array = self.module.types.array(new_struct, 0);
+                    self.module.globals[id].ty = new_array;
+                    self.module.globals[id].linkage = Linkage::Appending;
+                    self.module.globals[id].init = Some(self.module.const_zero(new_array));
+                    continue;
+                }
+            };
+            let Some((fields, packed)) = self.module.types.struct_body(elem) else {
+                continue;
+            };
+            if fields.len() != 2 {
+                continue;
+            }
+            let i32_ty = self.module.types.int(32);
+            let ptr_ty = self.module.types.pointer_in(0);
+            let new_struct = self.module.types.intern(llvm_rust_ir::Type::Struct {
+                fields: vec![i32_ty, ptr_ty, ptr_ty],
+                packed,
+                name: None,
+            });
+            let new_array = self.module.types.array(new_struct, len);
+            let Some(init) = self.module.globals[id].init else {
+                self.module.globals[id].ty = new_array;
+                continue;
+            };
+            let new_init = match &self.module.constant(init).kind {
+                ConstKind::Aggregate(elems) => {
+                    let elems = elems.clone();
+                    let mut updated = Vec::with_capacity(elems.len());
+                    for elem in elems {
+                        match &self.module.constant(elem).kind {
+                            ConstKind::Aggregate(fields) => {
+                                let mut fields = fields.clone();
+                                fields.push(self.module.const_null(ptr_ty));
+                                updated.push(self.module.const_aggregate(new_struct, fields));
+                            }
+                            _ => updated.push(elem),
+                        }
+                    }
+                    Some(self.module.const_aggregate(new_array, updated))
+                }
+                ConstKind::ZeroInitializer => Some(self.module.const_zero(new_array)),
+                _ => None,
+            };
+            self.module.globals[id].ty = new_array;
+            if new_init.is_some() {
+                self.module.globals[id].init = new_init;
+            }
+        }
+    }
+
     fn read_body(&mut self, block: &Block) -> Result<()> {
         let id = *self
             .defined_functions
@@ -3279,6 +5170,12 @@ impl Reader {
             deferred_phis: Vec::new(),
             pending_bundles: Vec::new(),
             last_debug_loc: None,
+            pointees: FastHashMap::default(),
+            param_pointees: self
+                .function_param_pointees
+                .get(&id)
+                .cloned()
+                .unwrap_or_default(),
         };
         self.module.functions[id].reserve_insts(inst_count);
         let mut saw_declare_blocks = false;
@@ -3484,6 +5381,43 @@ impl Reader {
                 .all(|(&name, &value)| name == value as u8)
     }
 
+    fn read_module_vst(&mut self, block: &Block) -> Result<()> {
+        for record in block.records() {
+            let name_start = match record.code {
+                VST_ENTRY => 1,
+                VST_FNENTRY => 2,
+                _ => continue,
+            };
+            if record.operands.len() <= name_start {
+                continue;
+            }
+            let value = record.operands[0] as usize;
+            let name = self.intern_value_name(&record.operands[name_start..])?;
+            match self.values.get(value).copied() {
+                Some(ValueRef::Global(id)) => {
+                    self.module.rename_global(id, name);
+                    continue;
+                }
+                Some(ValueRef::Function(id)) => {
+                    self.module.rename_function(id, name);
+                    continue;
+                }
+                _ => {}
+            }
+            let unnamed: Vec<_> = self
+                .module
+                .globals
+                .iter()
+                .filter(|(id, _)| self.module.is_unnamed_global(*id))
+                .map(|(id, _)| id)
+                .collect();
+            if let [id] = unnamed.as_slice() {
+                self.module.rename_global(*id, name);
+            }
+        }
+        Ok(())
+    }
+
     fn read_vst(&mut self, block: &Block, state: &mut FuncState) -> Result<()> {
         for record in block.records() {
             match record.code {
@@ -3611,7 +5545,8 @@ impl Reader {
         }
         if value < state.base || value >= state.value_limit {
             return Err(Error::bitcode(format!(
-                "local value {value} is outside the function value range"
+                "local value {value} is outside the function value range (base {}, limit {})",
+                state.base, state.value_limit
             )));
         }
         let index = (value - state.base) as usize;
@@ -3645,10 +5580,12 @@ impl Reader {
         inst_id: u32,
         state: &mut FuncState,
     ) -> Result<(Operand, usize)> {
-        let relative = *record
-            .operands
-            .get(index)
-            .ok_or_else(|| Error::bitcode(format!("missing instruction operand {index}")))?;
+        let relative = *record.operands.get(index).ok_or_else(|| {
+            Error::bitcode(format!(
+                "missing instruction operand {index} in {:?}",
+                record.operands
+            ))
+        })?;
         let value = inst_id.wrapping_sub(relative as u32);
         Ok((self.resolve_value(state, value)?, index + 1))
     }
@@ -3840,6 +5777,47 @@ impl Reader {
             .blocks
             .get(state.current_block)
             .ok_or_else(|| Error::bitcode("instruction after the last block"))?;
+        if record.code == FUNC_INST_CMPXCHG_OLD && record.operands.len() < 8 {
+            let (kind, result_ty) = self.decode_instruction(record, inst_id, state)?;
+            let result_ty =
+                result_ty.ok_or_else(|| Error::bitcode("cmpxchg without a result type"))?;
+            let value_ty = match self.module.types.get(result_ty) {
+                Type::Struct { fields, .. } => fields[0],
+                _ => return Err(Error::bitcode("cmpxchg result is not a struct")),
+            };
+            let index = (inst_id - state.base) as usize;
+            let function = &mut self.module.functions[state.id];
+            let extracted = match state.locals.get(index).copied() {
+                Some(LocalRef::Local(local)) => local,
+                Some(LocalRef::Constant(_)) => {
+                    return Err(Error::bitcode("cmpxchg result slot is a constant"));
+                }
+                None if index == state.locals.len() => {
+                    let local = function.reserve_local(None, value_ty);
+                    state.locals.push(LocalRef::Local(local));
+                    local
+                }
+                None => return Err(Error::bitcode("cmpxchg result slot is out of range")),
+            };
+            let aggregate = function.reserve_local(None, result_ty);
+            let cmpxchg = function.add_inst(block, llvm_rust_ir::Instruction::new(kind));
+            function.set_inst_result(cmpxchg, Some(aggregate));
+            function.define_local(aggregate, result_ty, cmpxchg);
+            let extract = function.add_inst(
+                block,
+                llvm_rust_ir::Instruction::new(InstKind::ExtractValue {
+                    aggregate: Operand::local(result_ty, aggregate),
+                    indices: Box::new([0]),
+                }),
+            );
+            function.set_inst_result(extract, Some(extracted));
+            function.define_local(extracted, value_ty, extract);
+            state.next_value = state
+                .next_value
+                .checked_add(1)
+                .ok_or_else(|| Error::bitcode("too many function values"))?;
+            return Ok(());
+        }
         if record.code == FUNC_INST_PHI {
             let ty = self.type_at(
                 record
@@ -3882,6 +5860,43 @@ impl Reader {
             return Ok(());
         }
         let (kind, result_ty) = self.decode_instruction(record, inst_id, state)?;
+        if let InstKind::Cast {
+            op: CastOp::BitCast,
+            value,
+            to,
+            ..
+        } = &kind
+            && value.ty == *to
+        {
+            let replacement = match value.kind() {
+                OperandKind::Local(local)
+                    if matches!(
+                        self.module.functions[state.id]
+                            .local(local)
+                            .def()
+                            .map(|def| &self.module.functions[state.id].insts[def].kind),
+                        Some(InstKind::Call {
+                            tail: TailKind::MustTail,
+                            ..
+                        })
+                    ) =>
+                {
+                    Some(LocalRef::Local(local))
+                }
+                _ => None,
+            };
+            if let Some(replacement) = replacement {
+                let index = (inst_id - state.base) as usize;
+                if index == state.locals.len() {
+                    state.locals.push(replacement);
+                    state.next_value = state
+                        .next_value
+                        .checked_add(1)
+                        .ok_or_else(|| Error::bitcode("too many function values"))?;
+                    return Ok(());
+                }
+            }
+        }
         let is_terminator = kind.is_terminator();
         let function = &mut self.module.functions[state.id];
         let inst = function.add_inst(block, llvm_rust_ir::Instruction::new(kind));
@@ -4031,6 +6046,103 @@ impl Reader {
         Ok(())
     }
 
+    fn old_gep_source_ty(&self, type_index: usize) -> Option<TypeId> {
+        if let Some(ty) = self.old_pointer_elements.get(&type_index) {
+            return Some(*ty);
+        }
+        let elem_index = *self.old_type_elements.get(&type_index)?;
+        self.old_pointer_elements.get(&elem_index).copied()
+    }
+
+    fn decode_old_switch(
+        &mut self,
+        record: &Record,
+        inst_id: u32,
+        state: &mut FuncState,
+    ) -> Result<(InstKind, Option<TypeId>)> {
+        const SWITCH_INST_MAGIC: u64 = 0x4b5;
+        let (value_ty, value_index, default_index) =
+            if record.operands[0] >> 16 == SWITCH_INST_MAGIC {
+                (record.operands[1], 2, 3)
+            } else {
+                (record.operands[0], 1, 2)
+            };
+        let value_ty = self.type_at(value_ty)?;
+        let (mut value, _) = self.decode_value(record, value_index, inst_id, state)?;
+        if value.ty == INVALID_TYPE {
+            value.ty = value_ty;
+            if let OperandKind::Local(id) = value.kind() {
+                self.module.functions[state.id].set_local_type(id, value_ty);
+            }
+        }
+        let default = self.block_at(state, record.operands[default_index] as usize)?;
+        let mut cases = Vec::new();
+        if record.operands[0] >> 16 == SWITCH_INST_MAGIC {
+            let num_cases = record.operands[4] as usize;
+            let mut cursor = 5;
+            let bits = match self.module.types.get(value_ty) {
+                Type::Int(bits) | Type::Byte(bits) => *bits,
+                _ => return Err(Error::bitcode("switch value is not an integer")),
+            };
+            let mask = if bits >= 128 {
+                u128::MAX
+            } else {
+                (1u128 << bits) - 1
+            };
+            for _ in 0..num_cases {
+                let num_items = record.operands[cursor] as usize;
+                cursor += 1;
+                let mut values = Vec::new();
+                for _ in 0..num_items {
+                    let single = record.operands[cursor] != 0;
+                    cursor += 1;
+                    let low = decode_signed(record.operands[cursor]) as u64 & (mask as u64);
+                    cursor += 1;
+                    if single {
+                        values.push(low as u128 & mask);
+                    } else {
+                        let high = decode_signed(record.operands[cursor]) as u64 & (mask as u64);
+                        cursor += 1;
+                        let mut current = low;
+                        while current <= high {
+                            values.push(current as u128 & mask);
+                            if current == u64::MAX {
+                                break;
+                            }
+                            current += 1;
+                        }
+                    }
+                }
+                let block = self.block_at(state, record.operands[cursor] as usize)?;
+                cursor += 1;
+                for value in values {
+                    let case = self.module.add_constant(Constant {
+                        ty: value_ty,
+                        kind: ConstKind::Int(value),
+                    });
+                    cases.push((case, block));
+                }
+            }
+        } else {
+            let mut index = 3;
+            while index + 1 < record.operands.len() {
+                let case = self.resolve_const_state(record.operands[index] as u32, state)?;
+                index += 1;
+                let block = self.block_at(state, record.operands[index] as usize)?;
+                index += 1;
+                cases.push((case, block));
+            }
+        }
+        Ok((
+            InstKind::Switch {
+                value,
+                default,
+                cases: cases.into_boxed_slice(),
+            },
+            None,
+        ))
+    }
+
     fn decode_instruction(
         &mut self,
         record: &Record,
@@ -4111,6 +6223,90 @@ impl Reader {
                 };
                 Ok((kind, Some(result_ty)))
             }
+            FUNC_INST_ALLOCA if self.module_version <= 1 => {
+                let packed = record.operands[3];
+                let explicit_type = packed & (1 << 6) != 0;
+                let ptr_ty = self.type_at(record.operands[0])?;
+                let elem_ty = if explicit_type {
+                    ptr_ty
+                } else {
+                    self.old_pointer_elements
+                        .get(&(record.operands[0] as usize))
+                        .copied()
+                        .or_else(|| self.old_pointee(ptr_ty))
+                        .ok_or_else(|| Error::bitcode("alloca without an element type"))?
+                };
+                let size = self.resolve_value(state, record.operands[2] as u32)?;
+                let i32_ty = self.module.types.int(32);
+                let count = match size.kind() {
+                    OperandKind::Const(id)
+                        if size.ty == i32_ty
+                            && self.module.constant(id).kind == ConstKind::Int(1) =>
+                    {
+                        None
+                    }
+                    _ => Some(size),
+                };
+                let inalloca = packed & (1 << 5) != 0;
+                let swifterror = packed & (1 << 7) != 0;
+                let encoded = (packed & 0x1f) | (((packed >> 8) & 0x7) << 5);
+                let align = if encoded == 0 {
+                    Some(self.module.preferred_alignment(elem_ty))
+                } else {
+                    Some(1u64 << (encoded - 1))
+                };
+                let addrspace = record
+                    .operands
+                    .get(4)
+                    .copied()
+                    .unwrap_or_else(|| u64::from(self.module.alloca_address_space()));
+                let addrspace = u32::try_from(addrspace)
+                    .map_err(|_| Error::bitcode("alloca address space is out of range"))?;
+                let ptr_ty = self.module.types.pointer_in(addrspace);
+                state.pointees.insert(inst_id, elem_ty);
+                Ok((
+                    InstKind::Alloca {
+                        elem_ty,
+                        count,
+                        align: alignment(align),
+                        inalloca,
+                        swifterror,
+                        addrspace,
+                    },
+                    Some(ptr_ty),
+                ))
+            }
+            FUNC_INST_LOAD if self.module_version <= 1 => {
+                let (mut ptr, mut index) = self.decode_typed_value(record, 0, inst_id, state)?;
+                let ptr_value = inst_id.wrapping_sub(record.operands[0] as u32);
+                let ty = state
+                    .pointees
+                    .get(&ptr_value)
+                    .copied()
+                    .or_else(|| self.old_pointee(ptr.ty))
+                    .ok_or_else(|| Error::bitcode("load without a value type"))?;
+                if ptr.ty == INVALID_TYPE {
+                    ptr.ty = self.module.types.pointer();
+                    if let OperandKind::Local(id) = ptr.kind() {
+                        self.module.functions[state.id].set_local_type(id, ptr.ty);
+                    }
+                }
+                let align = decode_align(record.operands[index])
+                    .or_else(|| Some(self.module.abi_alignment(ty)));
+                index += 1;
+                let volatile = record.operands.get(index).copied().unwrap_or(0) != 0;
+                Ok((
+                    InstKind::Load {
+                        ty,
+                        ptr,
+                        align: alignment(align),
+                        volatile,
+                        ordering: AtomicOrdering::NotAtomic,
+                        syncscope: SyncScope::System,
+                    },
+                    Some(ty),
+                ))
+            }
             FUNC_INST_ALLOCA => {
                 let elem_ty = self.type_at(record.operands[0])?;
                 let size_value = record.operands[2] as u32;
@@ -4127,9 +6323,10 @@ impl Reader {
                 };
                 let packed = record.operands[3];
                 let inalloca = packed & (1 << 5) != 0;
+                let swifterror = packed & (1 << 7) != 0;
                 let encoded = (packed & 0x1f) | (((packed >> 8) & 0x7) << 5);
                 let align = if encoded == 0 {
-                    None
+                    Some(self.module.abi_alignment(elem_ty))
                 } else {
                     Some(1u64 << (encoded - 1))
                 };
@@ -4147,6 +6344,7 @@ impl Reader {
                         count,
                         align: alignment(align),
                         inalloca,
+                        swifterror,
                         addrspace,
                     },
                     Some(ptr),
@@ -4156,7 +6354,8 @@ impl Reader {
                 let (ptr, mut index) = self.decode_typed_value(record, 0, inst_id, state)?;
                 let ty = self.type_at(record.operands[index])?;
                 index += 1;
-                let align = decode_align(record.operands[index]);
+                let align = decode_align(record.operands[index])
+                    .or_else(|| Some(self.module.abi_alignment(ty)));
                 index += 1;
                 let volatile = record.operands.get(index).copied().unwrap_or(0) != 0;
                 Ok((
@@ -4167,6 +6366,53 @@ impl Reader {
                         volatile,
                         ordering: AtomicOrdering::NotAtomic,
                         syncscope: SyncScope::System,
+                    },
+                    Some(ty),
+                ))
+            }
+            FUNC_INST_LOADATOMIC if record.operands.len() == 5 => {
+                let relative = u32::try_from(record.operands[0])
+                    .map_err(|_| Error::bitcode("atomic load pointer is out of range"))?;
+                let ptr_id = inst_id.wrapping_sub(relative);
+                let ptr = self.resolve_value(state, ptr_id)?;
+                let ty = state
+                    .pointees
+                    .get(&ptr_id)
+                    .copied()
+                    .or_else(|| match ptr.kind() {
+                        OperandKind::Global(id) => Some(self.module.globals[id].ty),
+                        OperandKind::Function(id) => Some(self.module.functions[id].ty),
+                        OperandKind::Const(id) => match self.module.constant(id).kind {
+                            ConstKind::Global(global) => Some(self.module.globals[global].ty),
+                            ConstKind::Function(function) => {
+                                Some(self.module.functions[function].ty)
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    })
+                    .or_else(|| self.old_pointee(ptr.ty))
+                    .ok_or_else(|| {
+                        Error::bitcode(format!(
+                            "atomic load without an element type (id={ptr_id}, ty={:?}, ptr={:?}, pointees={:?})",
+                            ptr.ty,
+                            ptr.kind(),
+                            state.pointees
+                        ))
+                    })?;
+                let align = decode_align(record.operands[1]);
+                let volatile = record.operands[2] != 0;
+                let ordering = AtomicOrdering::from_code(record.operands[3])
+                    .ok_or_else(|| Error::bitcode("invalid atomic load ordering"))?;
+                let syncscope = self.sync_scope_at(record.operands[4])?;
+                Ok((
+                    InstKind::Load {
+                        ty,
+                        ptr,
+                        align: alignment(align),
+                        volatile,
+                        ordering,
+                        syncscope,
                     },
                     Some(ty),
                 ))
@@ -4201,11 +6447,29 @@ impl Reader {
                     Some(ty),
                 ))
             }
-            FUNC_INST_STORE => {
-                let (ptr, mut index) = self.decode_typed_value(record, 0, inst_id, state)?;
-                let (value, next) = self.decode_typed_value(record, index, inst_id, state)?;
+            FUNC_INST_STORE_OLD => {
+                let (mut ptr, mut index) = self.decode_typed_value(record, 0, inst_id, state)?;
+                let (mut value, next) = self.decode_value(record, index, inst_id, state)?;
                 index = next;
-                let align = decode_align(record.operands[index]);
+                let val_ty = (value.ty != INVALID_TYPE)
+                    .then_some(value.ty)
+                    .or_else(|| self.old_pointee(ptr.ty));
+                if ptr.ty == INVALID_TYPE {
+                    ptr.ty = self.module.types.pointer();
+                    if let OperandKind::Local(id) = ptr.kind() {
+                        self.module.functions[state.id].set_local_type(id, ptr.ty);
+                    }
+                }
+                if let Some(ty) = val_ty
+                    && value.ty == INVALID_TYPE
+                {
+                    value.ty = ty;
+                    if let OperandKind::Local(id) = value.kind() {
+                        self.module.functions[state.id].set_local_type(id, ty);
+                    }
+                }
+                let align = decode_align(record.operands[index])
+                    .or_else(|| val_ty.map(|ty| self.module.abi_alignment(ty)));
                 index += 1;
                 let volatile = record.operands.get(index).copied().unwrap_or(0) != 0;
                 Ok((
@@ -4216,6 +6480,100 @@ impl Reader {
                         volatile,
                         ordering: AtomicOrdering::NotAtomic,
                         syncscope: SyncScope::System,
+                    },
+                    None,
+                ))
+            }
+            FUNC_INST_GEP_OLD | FUNC_INST_INBOUNDS_GEP_OLD => {
+                let (ptr, mut index) = self.decode_typed_value(record, 0, inst_id, state)?;
+                let mut indices = Vec::new();
+                while index < record.operands.len() {
+                    let (value, next) = self.decode_typed_value(record, index, inst_id, state)?;
+                    indices.push(llvm_rust_ir::GepIndex {
+                        ty: value.ty,
+                        value,
+                    });
+                    index = next;
+                }
+                let result_ty = match self.module.types.get(ptr.ty) {
+                    Type::Vector { .. } => ptr.ty,
+                    _ => self.module.types.pointer(),
+                };
+                Ok((
+                    InstKind::Gep {
+                        flags: u8::from(record.code == FUNC_INST_INBOUNDS_GEP_OLD),
+                        source_ty: match ptr.kind() {
+                            OperandKind::Local(local) => {
+                                state.param_pointees.get(local as usize).copied().flatten()
+                            }
+                            _ => None,
+                        }
+                        .or_else(|| self.old_gep_source_ty(record.operands[0] as usize))
+                        .or_else(|| {
+                            indices
+                                .first()
+                                .map(|index| index.ty)
+                                .filter(|ty| *ty != INVALID_TYPE)
+                        })
+                        .unwrap_or(result_ty),
+                        ptr,
+                        indices: indices.into_boxed_slice(),
+                    },
+                    Some(result_ty),
+                ))
+            }
+            FUNC_INST_STORE => {
+                let (ptr, mut index) = self.decode_typed_value(record, 0, inst_id, state)?;
+                let (value, next) = self.decode_typed_value(record, index, inst_id, state)?;
+                index = next;
+                let align = decode_align(record.operands[index])
+                    .or_else(|| Some(self.module.abi_alignment(value.ty)));
+                index += 1;
+                let volatile = record.operands.get(index).copied().unwrap_or(0) != 0;
+                Ok((
+                    InstKind::Store {
+                        value,
+                        ptr,
+                        align: alignment(align),
+                        volatile,
+                        ordering: AtomicOrdering::NotAtomic,
+                        syncscope: SyncScope::System,
+                    },
+                    None,
+                ))
+            }
+            FUNC_INST_STOREATOMIC_OLD => {
+                let (ptr, mut index) = self.decode_typed_value(record, 0, inst_id, state)?;
+                let relative = *record
+                    .operands
+                    .get(index)
+                    .ok_or_else(|| Error::bitcode("missing atomic store value"))?
+                    as u32;
+                let value_id = inst_id.wrapping_sub(relative);
+                let value = self.resolve_value(state, value_id)?;
+                index += 1;
+                if record.operands.len() != index + 4 && record.operands.len() != index + 5 {
+                    return Err(Error::bitcode("invalid old atomic store record"));
+                }
+                let align = decode_align(record.operands[index]);
+                index += 1;
+                let volatile = record.operands[index] != 0;
+                index += 1;
+                let ordering = AtomicOrdering::from_code(record.operands[index])
+                    .ok_or_else(|| Error::bitcode("invalid atomic store ordering"))?;
+                index += 1;
+                let syncscope = self.sync_scope_at(record.operands[index])?;
+                if align.is_none() || !ordering.is_store_valid() {
+                    return Err(Error::bitcode("invalid atomic store"));
+                }
+                Ok((
+                    InstKind::Store {
+                        value,
+                        ptr,
+                        align: alignment(align),
+                        volatile,
+                        ordering,
+                        syncscope,
                     },
                     None,
                 ))
@@ -4262,6 +6620,142 @@ impl Reader {
         state: &mut FuncState,
     ) -> Result<(InstKind, Option<TypeId>)> {
         match code {
+            FUNC_INST_CMPXCHG_OLD => {
+                let (mut ptr, mut index) = self.decode_typed_value(record, 0, inst_id, state)?;
+                let (mut cmp, next) = self.decode_value(record, index, inst_id, state)?;
+                index = next;
+                let (mut new, next) = self.decode_value(record, index, inst_id, state)?;
+                index = next;
+                let val_ty = if cmp.ty != INVALID_TYPE {
+                    cmp.ty
+                } else if new.ty != INVALID_TYPE {
+                    new.ty
+                } else {
+                    self.old_pointee(ptr.ty)
+                        .ok_or_else(|| Error::bitcode("cmpxchg without a pointee type"))?
+                };
+                for operand in [&mut ptr, &mut cmp, &mut new] {
+                    if operand.ty == INVALID_TYPE {
+                        operand.ty = val_ty;
+                        if let OperandKind::Local(id) = operand.kind() {
+                            self.module.functions[state.id].set_local_type(id, val_ty);
+                        }
+                    }
+                }
+                let volatile = *record
+                    .operands
+                    .get(index)
+                    .ok_or_else(|| Error::bitcode("invalid cmpxchg record"))?
+                    != 0;
+                index += 1;
+                let success = AtomicOrdering::from_code(
+                    *record
+                        .operands
+                        .get(index)
+                        .ok_or_else(|| Error::bitcode("invalid cmpxchg record"))?,
+                )
+                .ok_or_else(|| Error::bitcode("invalid cmpxchg success ordering"))?;
+                index += 1;
+                let syncscope = self.sync_scope_at(
+                    *record
+                        .operands
+                        .get(index)
+                        .ok_or_else(|| Error::bitcode("invalid cmpxchg record"))?,
+                )?;
+                index += 1;
+                let failure = match record.operands.get(index) {
+                    Some(&code) => AtomicOrdering::from_code(code)
+                        .ok_or_else(|| Error::bitcode("invalid cmpxchg failure ordering"))?,
+                    None => match success {
+                        AtomicOrdering::Monotonic | AtomicOrdering::Release => {
+                            AtomicOrdering::Monotonic
+                        }
+                        AtomicOrdering::Acquire | AtomicOrdering::AcquireRelease => {
+                            AtomicOrdering::Acquire
+                        }
+                        other => other,
+                    },
+                };
+                let weak = record.operands.get(index + 1).copied().unwrap_or(0) != 0;
+                if !success.is_cmpxchg_success_valid() || !failure.is_cmpxchg_failure_valid() {
+                    return Err(Error::bitcode("invalid cmpxchg"));
+                }
+                let i1 = self.module.types.int(1);
+                let result_ty = self.module.types.intern(Type::Struct {
+                    name: None,
+                    fields: vec![val_ty, i1],
+                    packed: false,
+                });
+                Ok((
+                    InstKind::CmpXchg {
+                        data: Box::new(CmpXchgData {
+                            ptr,
+                            cmp,
+                            new,
+                            align: alignment(Some(self.module.abi_alignment(val_ty))),
+                            volatile,
+                            success,
+                            failure,
+                            syncscope,
+                            weak,
+                        }),
+                    },
+                    Some(result_ty),
+                ))
+            }
+            FUNC_INST_ATOMICRMW_OLD => {
+                let (mut ptr, mut index) = self.decode_typed_value(record, 0, inst_id, state)?;
+                let (mut value, next) = self.decode_value(record, index, inst_id, state)?;
+                index = next;
+                let val_ty = (value.ty != INVALID_TYPE)
+                    .then_some(value.ty)
+                    .or_else(|| self.old_pointee(ptr.ty))
+                    .ok_or_else(|| Error::bitcode("atomicrmw without a pointee type"))?;
+                if ptr.ty == INVALID_TYPE {
+                    ptr.ty = self.module.types.pointer();
+                    if let OperandKind::Local(id) = ptr.kind() {
+                        self.module.functions[state.id].set_local_type(id, ptr.ty);
+                    }
+                }
+                if value.ty == INVALID_TYPE {
+                    value.ty = val_ty;
+                    if let OperandKind::Local(id) = value.kind() {
+                        self.module.functions[state.id].set_local_type(id, val_ty);
+                    }
+                }
+                let op = AtomicRmwOp::from_code(record.operands[index])
+                    .ok_or_else(|| Error::bitcode("unsupported atomicrmw operation"))?;
+                index += 1;
+                let volatile = record.operands[index] != 0;
+                index += 1;
+                let ordering = AtomicOrdering::from_code(record.operands[index])
+                    .ok_or_else(|| Error::bitcode("invalid atomicrmw ordering"))?;
+                index += 1;
+                let syncscope = self.sync_scope_at(record.operands[index])?;
+                index += 1;
+                let align = record
+                    .operands
+                    .get(index)
+                    .copied()
+                    .and_then(decode_align)
+                    .or_else(|| Some(self.module.abi_alignment(val_ty)));
+                if !ordering.is_rmw_valid() {
+                    return Err(Error::bitcode("invalid atomicrmw"));
+                }
+                Ok((
+                    InstKind::AtomicRmw {
+                        op,
+                        elementwise: false,
+                        ptr,
+                        value,
+                        align: alignment(align),
+                        volatile,
+                        ordering,
+                        syncscope,
+                    },
+                    Some(value.ty),
+                ))
+            }
             FUNC_INST_ATOMICRMW => {
                 let (ptr, mut index) = self.decode_typed_value(record, 0, inst_id, state)?;
                 let (value, next) = self.decode_typed_value(record, index, inst_id, state)?;
@@ -4311,7 +6805,7 @@ impl Reader {
                         self.module.functions[state.id].set_local_type(id, cmp.ty);
                     }
                 }
-                if record.operands.len() != index + 6 {
+                if record.operands.len() != index + 6 && record.operands.len() != index + 5 {
                     return Err(Error::bitcode("invalid cmpxchg record"));
                 }
                 let volatile = record.operands[index] != 0;
@@ -4326,11 +6820,13 @@ impl Reader {
                 index += 1;
                 let weak = record.operands[index] != 0;
                 index += 1;
-                let align = decode_align(record.operands[index]);
-                if align.is_none()
-                    || !success.is_cmpxchg_success_valid()
-                    || !failure.is_cmpxchg_failure_valid()
-                {
+                let align = record
+                    .operands
+                    .get(index)
+                    .copied()
+                    .and_then(decode_align)
+                    .or_else(|| Some(self.module.abi_alignment(cmp.ty)));
+                if !success.is_cmpxchg_success_valid() || !failure.is_cmpxchg_failure_valid() {
                     return Err(Error::bitcode("invalid cmpxchg"));
                 }
                 let i1 = self.module.types.int(1);
@@ -4390,6 +6886,135 @@ impl Reader {
                         indices: indices.into_boxed_slice(),
                     },
                     Some(result_ty),
+                ))
+            }
+            FUNC_INST_CALL
+                if self.module_version <= 1
+                    && record
+                        .operands
+                        .get(1)
+                        .is_none_or(|flags| flags & (1 << 15) == 0) =>
+            {
+                let mut ret_attrs = Arc::new(Vec::new());
+                let mut call_attrs = Arc::new(Vec::new());
+                let mut arg_attr_entries = Vec::new();
+                for (index, attrs) in self
+                    .attribute_list(record.operands.first().copied().unwrap_or(0))?
+                    .iter()
+                {
+                    match *index {
+                        0 => ret_attrs = attrs.clone(),
+                        u32::MAX => call_attrs = attrs.clone(),
+                        _ => arg_attr_entries.push((*index, attrs.clone())),
+                    }
+                }
+                let flags = record.operands.get(1).copied().unwrap_or(0);
+                let tail = if flags & 1 != 0 {
+                    TailKind::Tail
+                } else {
+                    TailKind::None
+                };
+                let calling_conv = ((flags >> 1) & 0x3ff) as u32;
+                let (callee, mut index) = self.decode_typed_value(record, 2, inst_id, state)?;
+                let fn_ty = match callee.kind() {
+                    OperandKind::Function(id) => self.module.functions[id].ty,
+                    OperandKind::Const(id) => match self.module.constant(id).kind {
+                        ConstKind::InlineAsm(ref data) => data.fn_ty,
+                        _ => self
+                            .old_pointee(callee.ty)
+                            .ok_or_else(|| Error::bitcode("call without a function type"))?,
+                    },
+                    _ => self
+                        .old_pointee(callee.ty)
+                        .ok_or_else(|| Error::bitcode("call without a function type"))?,
+                };
+                let (ret_ty, params, varargs) = match self.module.types.get(fn_ty) {
+                    Type::Function {
+                        ret,
+                        params,
+                        varargs,
+                    } => (*ret, params.clone(), *varargs),
+                    other => {
+                        return Err(Error::bitcode(format!(
+                            "call with a non-function type ({other:?}, callee={:?}, inst={inst_id}, fn={:?}={}, ops={:?})",
+                            callee.kind(),
+                            state.id,
+                            self.module
+                                .interner
+                                .resolve(self.module.functions[state.id].name),
+                            record.operands
+                        )));
+                    }
+                };
+                let mut args = Vec::with_capacity(params.len());
+                for (position, param_ty) in params.iter().enumerate() {
+                    let (mut arg, next) = if self.fixed_param_is_metadata(fn_ty, position) {
+                        self.decode_metadata_value(record, index, inst_id)?
+                    } else {
+                        self.decode_value(record, index, inst_id, state)?
+                    };
+                    index = next;
+                    if arg.ty == INVALID_TYPE {
+                        arg.ty = *param_ty;
+                        if let OperandKind::Local(id) = arg.kind() {
+                            self.module.functions[state.id].set_local_type(id, *param_ty);
+                        }
+                    }
+                    args.push(arg);
+                }
+                if varargs {
+                    while index < record.operands.len() {
+                        let (arg, next) = self.decode_typed_value(record, index, inst_id, state)?;
+                        args.push(arg);
+                        index = next;
+                    }
+                } else if index != record.operands.len() {
+                    return Err(Error::bitcode(format!(
+                        "invalid call record (ops={:?}, index={index}, params={}, varargs={varargs}, callee={:?}, fnty={:?})",
+                        record.operands,
+                        params.len(),
+                        callee.kind(),
+                        self.module.types.get(fn_ty)
+                    )));
+                }
+                let mut arg_attrs = vec![Arc::new(Vec::new()); args.len()];
+                for (index, attrs) in arg_attr_entries {
+                    if index == 0 {
+                        continue;
+                    }
+                    let slot = (index - 1) as usize;
+                    if slot < arg_attrs.len() {
+                        arg_attrs[slot] = attrs;
+                    }
+                }
+                let result = if self.module.types.get(ret_ty).is_void() {
+                    None
+                } else {
+                    Some(ret_ty)
+                };
+                let call_attr_group = if call_attrs.is_empty() {
+                    None
+                } else {
+                    Some(self.attribute_group(&call_attrs)?)
+                };
+                Ok((
+                    InstKind::Call {
+                        tail,
+                        data: Box::new(CallData {
+                            ret_ty,
+                            fn_ty,
+                            callee,
+                            args,
+                            arg_attrs,
+                            fastmath: FastMath::default(),
+                            calling_conv,
+                            operand_bundles: Vec::new(),
+                            ret_attrs,
+                            attrs: call_attrs,
+                            attr_group: call_attr_group,
+                        }),
+                    },
+                    result,
                 ))
             }
             FUNC_INST_CALL => {
@@ -4602,6 +7227,42 @@ impl Reader {
                         })?;
                     *slot = attrs;
                 }
+                let trailing_blockaddresses = args.len() >= indirect_count
+                    && args[args.len() - indirect_count..].iter().all(|arg| {
+                        matches!(
+                            arg.kind(),
+                            OperandKind::Const(id)
+                                if matches!(
+                                    self.module.constant(id).kind,
+                                    ConstKind::BlockAddress { .. }
+                                )
+                        )
+                    });
+                if indirect_count > 0 && trailing_blockaddresses {
+                    if let OperandKind::Const(cid) = callee.kind() {
+                        if let ConstKind::InlineAsm(asm) = &mut self.module.constants[cid].kind {
+                            let mut segments: Vec<Vec<u8>> = asm
+                                .constraints
+                                .split(|byte| *byte == b',')
+                                .map(<[u8]>::to_vec)
+                                .collect();
+                            if segments.len() >= indirect_count {
+                                let start = segments.len() - indirect_count;
+                                if segments[start..]
+                                    .iter()
+                                    .all(|segment| segment.first() != Some(&b'!'))
+                                {
+                                    for segment in &mut segments[start..] {
+                                        segment.insert(0, b'!');
+                                    }
+                                    asm.constraints = segments.join(&b',');
+                                    args.truncate(args.len() - indirect_count);
+                                    arg_attrs.truncate(arg_attrs.len() - indirect_count);
+                                }
+                            }
+                        }
+                    }
+                }
                 let result = if self.module.types.get(ret_ty).is_void() {
                     None
                 } else {
@@ -4646,11 +7307,7 @@ impl Reader {
                 let flags = record.operands.get(index).copied().unwrap_or(0);
                 let calling_conv = (flags & 0x3ff) as u32;
                 index += 1;
-                if flags & (1 << 13) == 0 {
-                    return Err(Error::bitcode(
-                        "invoke record has no explicit function type",
-                    ));
-                }
+                let explicit_fn_ty = flags & (1 << 13) != 0;
                 let normal_dest =
                     self.block_at(
                         state,
@@ -4667,16 +7324,27 @@ impl Reader {
                         })? as usize,
                     )?;
                 index += 1;
-                let fn_ty = self.type_at(
-                    record
-                        .operands
-                        .get(index)
-                        .copied()
-                        .ok_or_else(|| Error::bitcode("invoke record has no function type"))?,
-                )?;
-                index += 1;
+                let explicit_fn_ty = if explicit_fn_ty {
+                    let ty =
+                        self.type_at(record.operands.get(index).copied().ok_or_else(|| {
+                            Error::bitcode("invoke record has no function type")
+                        })?)?;
+                    index += 1;
+                    Some(ty)
+                } else {
+                    None
+                };
                 let (callee, next) = self.decode_typed_value(record, index, inst_id, state)?;
                 index = next;
+                let fn_ty = match explicit_fn_ty {
+                    Some(ty) => ty,
+                    None => match callee.kind() {
+                        OperandKind::Function(id) => self.module.functions[id].ty,
+                        _ => self
+                            .old_pointee(callee.ty)
+                            .ok_or_else(|| Error::bitcode("invoke without a function type"))?,
+                    },
+                };
                 let (ret_ty, fixed, varargs) = match self.module.types.get(fn_ty) {
                     Type::Function {
                         ret,
@@ -4978,6 +7646,9 @@ impl Reader {
                         None,
                     ))
                 }
+            }
+            FUNC_INST_SWITCH if self.module_version <= 1 => {
+                self.decode_old_switch(record, inst_id, state)
             }
             FUNC_INST_SWITCH => {
                 let value_ty = self.type_at(record.operands[0])?;
@@ -5356,6 +8027,23 @@ fn decode_fastmath(bits: u64) -> FastMath {
     flags
 }
 
+fn upgrade_inline_asm_string(asm: &mut [u8]) {
+    const MARKER: &[u8] = b"# marker";
+    if !asm.starts_with(b"mov\tfp")
+        || !asm
+            .windows(b"objc_retainAutoreleaseReturnValue".len())
+            .any(|window| window == b"objc_retainAutoreleaseReturnValue")
+    {
+        return;
+    }
+    if let Some(position) = asm
+        .windows(MARKER.len())
+        .position(|window| window == MARKER)
+    {
+        asm[position] = b';';
+    }
+}
+
 fn upgrade_debug_expression(version: u64, elements: &[u64]) -> Result<Vec<u64>> {
     const DW_OP_DEREF: u64 = 0x06;
     const DW_OP_CONSTU: u64 = 0x10;
@@ -5423,10 +8111,68 @@ fn upgrade_debug_expression(version: u64, elements: &[u64]) -> Result<Vec<u64>> 
 fn decode_signed(value: u64) -> i64 {
     if value & 1 == 0 {
         (value >> 1) as i64
-    } else if value == 1 {
+    } else if value == 1 || value == u64::MAX {
         i64::MIN
     } else {
         -((value >> 1) as i64)
+    }
+}
+
+fn metadata_kind_rank(kind: &str) -> usize {
+    const ORDER: &[&str] = &[
+        "dbg",
+        "tbaa",
+        "prof",
+        "fpmath",
+        "range",
+        "tbaa.struct",
+        "invariant.load",
+        "alias.scope",
+        "noalias",
+        "nontemporal",
+        "llvm.mem.parallel_loop_access",
+        "nonnull",
+        "dereferenceable",
+        "dereferenceable_or_null",
+        "make.implicit",
+        "unpredictable",
+        "invariant.group",
+        "align",
+        "llvm.loop",
+        "type",
+        "section_prefix",
+        "associated",
+        "callback",
+        "pcsections",
+        "kcfi_type",
+        "nosanitize",
+        "nosanitize_address",
+        "noundef",
+        "captures",
+        "nofree",
+    ];
+    ORDER
+        .iter()
+        .position(|name| *name == kind)
+        .unwrap_or(ORDER.len())
+}
+
+fn decode_linkage_v1(value: u64) -> (Linkage, DllStorageClass) {
+    match value {
+        0 => (Linkage::External, DllStorageClass::None),
+        1 => (Linkage::Weak, DllStorageClass::None),
+        2 => (Linkage::Appending, DllStorageClass::None),
+        3 => (Linkage::Internal, DllStorageClass::None),
+        4 => (Linkage::LinkOnce, DllStorageClass::None),
+        5 => (Linkage::External, DllStorageClass::Import),
+        6 => (Linkage::External, DllStorageClass::Export),
+        7 => (Linkage::ExternWeak, DllStorageClass::None),
+        8 => (Linkage::Common, DllStorageClass::None),
+        9 | 13 | 14 => (Linkage::Private, DllStorageClass::None),
+        10 => (Linkage::WeakOdr, DllStorageClass::None),
+        11 => (Linkage::LinkOnceOdr, DllStorageClass::None),
+        12 => (Linkage::AvailableExternally, DllStorageClass::None),
+        _ => (Linkage::External, DllStorageClass::None),
     }
 }
 
@@ -5456,11 +8202,11 @@ fn decode_visibility(value: u64) -> Visibility {
 }
 
 fn decode_align(value: u64) -> Option<u64> {
-    if value == 0 {
-        None
-    } else {
-        Some(1u64 << (value - 1))
-    }
+    value.checked_sub(1).and_then(|shift| {
+        u32::try_from(shift)
+            .ok()
+            .and_then(|shift| 1u64.checked_shl(shift))
+    })
 }
 
 fn constant_refs(kind: &ConstKind) -> Vec<ConstId> {
@@ -5484,7 +8230,17 @@ fn constant_refs(kind: &ConstKind) -> Vec<ConstId> {
             | ConstExpr::NoCfi { value } => {
                 push_operand(value, &mut out);
             }
-            ConstExpr::Binary { lhs, rhs, .. } => {
+            ConstExpr::Unary { value, .. } => push_operand(value, &mut out),
+            ConstExpr::Select {
+                cond,
+                true_value,
+                false_value,
+            } => {
+                push_operand(cond, &mut out);
+                push_operand(true_value, &mut out);
+                push_operand(false_value, &mut out);
+            }
+            ConstExpr::Cmp { lhs, rhs, .. } | ConstExpr::Binary { lhs, rhs, .. } => {
                 push_operand(lhs, &mut out);
                 push_operand(rhs, &mut out);
             }
@@ -5617,6 +8373,14 @@ mod tests {
             strtab: Vec::new(),
             sections: Vec::new(),
             gc_names: Vec::new(),
+            module_version: 1,
+            old_pointer_elements: HashMap::new(),
+            old_type_elements: HashMap::new(),
+            old_function_param_pointees: HashMap::new(),
+            old_function_param_types: HashMap::new(),
+            old_function_param_types_by_id: HashMap::new(),
+            function_param_pointees: HashMap::new(),
+            constant_type_index: None,
             types: Vec::new(),
             values: Vec::new(),
             pending_globals: Vec::new(),
@@ -5628,6 +8392,8 @@ mod tests {
             next_body: 0,
             attr_groups,
             attr_group_texts: HashMap::default(),
+            asm_cpu: None,
+            asm_features: None,
             attr_lists: Vec::new(),
             attr_budget: 4096,
             metadata_budget: 4096,
@@ -5914,6 +8680,15 @@ mod tests {
     }
 
     #[test]
+    fn alignment_codes_are_range_checked() {
+        assert_eq!(decode_align(0), None);
+        assert_eq!(decode_align(1), Some(1));
+        assert_eq!(decode_align(4), Some(8));
+        assert_eq!(decode_align(65), None);
+        assert_eq!(decode_align(u64::MAX), None);
+    }
+
+    #[test]
     fn rejects_out_of_range_local_value() {
         let mut reader = test_reader(Vec::new());
         let mut state = FuncState {
@@ -5927,6 +8702,8 @@ mod tests {
             deferred_phis: Vec::new(),
             pending_bundles: Vec::new(),
             last_debug_loc: None,
+            pointees: FastHashMap::default(),
+            param_pointees: Vec::new(),
         };
         let error = reader
             .resolve_value(&mut state, 0)
@@ -5953,6 +8730,8 @@ mod tests {
             deferred_phis: Vec::new(),
             pending_bundles: Vec::new(),
             last_debug_loc: None,
+            pointees: FastHashMap::default(),
+            param_pointees: Vec::new(),
         };
         let record = Record {
             code: FUNC_INST_VAARG,
@@ -5979,6 +8758,8 @@ mod tests {
             deferred_phis: Vec::new(),
             pending_bundles: Vec::new(),
             last_debug_loc: None,
+            pointees: FastHashMap::default(),
+            param_pointees: Vec::new(),
         };
         for code in [
             FUNC_INST_EXTRACTVAL,

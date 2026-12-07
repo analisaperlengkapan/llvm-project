@@ -449,7 +449,14 @@ impl BitWriter {
     }
 
     pub fn emit_blob_record(&mut self, abbrev: u32, blob: &[u8]) {
+        self.emit_blob_record_with_prefix(abbrev, &[], blob);
+    }
+
+    pub fn emit_blob_record_with_prefix(&mut self, abbrev: u32, prefix: &[u64], blob: &[u8]) {
         self.write_code(abbrev);
+        for value in prefix {
+            self.write_vbr(*value, 6);
+        }
         self.write_vbr(blob.len() as u64, 6);
         self.align32();
         for byte in blob {
@@ -975,7 +982,7 @@ const MODULE_TRIPLE_CODE: u64 = 2;
 pub struct ModuleStream<'a> {
     reader: BitReader<'a>,
     blockinfo: FastHashMap<u32, Arc<Vec<Abbrev>>>,
-    module_start: usize,
+    module_start: Option<usize>,
     module_abbrevs: Vec<Abbrev>,
     strtab: Vec<u8>,
     target_triple: Option<Vec<u8>>,
@@ -1015,14 +1022,15 @@ impl<'a> ModuleStream<'a> {
                     }
                 }
                 0 => reader.align32(),
-                3 => {
-                    let _ = read_unabbreviated(&mut reader)?;
-                }
+                3 => match read_unabbreviated(&mut reader) {
+                    Ok(_) => {}
+                    Err(_) if module_start.is_some() => break,
+                    Err(error) => return Err(error),
+                },
+                _ if module_start.is_some() => break,
                 _ => return Err(Error::bitcode("unexpected top-level bitstream record")),
             }
         }
-        let module_start =
-            module_start.ok_or_else(|| Error::bitcode("bitcode has no module block"))?;
         let mut strtab = Vec::new();
         if let Some(start) = strtab_start {
             reader.seek(start)?;
@@ -1053,6 +1061,10 @@ impl<'a> ModuleStream<'a> {
         &self.strtab
     }
 
+    pub fn has_module(&self) -> bool {
+        self.module_start.is_some()
+    }
+
     pub fn target_triple(&self) -> Option<&[u8]> {
         self.target_triple.as_deref()
     }
@@ -1062,7 +1074,10 @@ impl<'a> ModuleStream<'a> {
         visit: &mut dyn FnMut(&Item) -> Result<()>,
         release: &mut dyn FnMut(usize),
     ) -> Result<()> {
-        self.reader.seek(self.module_start)?;
+        let Some(module_start) = self.module_start else {
+            return Ok(());
+        };
+        self.reader.seek(module_start)?;
         if self.reader.read_bits(2)? != 1 {
             return Err(Error::bitcode("invalid module block"));
         }

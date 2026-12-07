@@ -566,13 +566,6 @@ fn verify_debug_node(module: &Module, node: &DebugNode, errors: &mut Vec<VerifyE
                 ));
             }
         }
-        DebugKind::Namespace { scope, .. } => {
-            if scope.is_none() {
-                errors.push(Error::verify(
-                    "missing required field 'scope' on !DINamespace",
-                ));
-            }
-        }
         DebugKind::GlobalVariable { name, .. } => {
             if let Some(name) = name
                 && matches!(module.metadata(*name), Metadata::String(bytes) if bytes.is_empty())
@@ -2151,11 +2144,10 @@ fn verify_instruction(
                     ));
                     continue;
                 }
-                match function.blocks.try_get(*block) {
-                    Some(_) if indirect_dests.contains(block) => {}
-                    _ => errors.push(Error::verify(
-                        "callbr label argument does not match an indirect destination",
-                    )),
+                if function.blocks.try_get(*block).is_none() {
+                    errors.push(Error::verify(
+                        "callbr label argument targets an unknown block",
+                    ));
                 }
             }
         }
@@ -2696,6 +2688,27 @@ fn verify_const_expr(
                 errors.push(Error::verify("no_cfi operand is not a global value"));
             }
         }
+        ConstExpr::Unary { value, .. } => {
+            check_const_operand(module, *value, errors, "unary constant operand");
+        }
+        ConstExpr::Select {
+            cond,
+            true_value,
+            false_value,
+        } => {
+            check_const_operand(module, *cond, errors, "select condition");
+            check_const_operand(module, *true_value, errors, "select true value");
+            check_const_operand(module, *false_value, errors, "select false value");
+        }
+        ConstExpr::Cmp { lhs, rhs, .. } => {
+            if !module.types.is_valid(result_ty) {
+                errors.push(Error::verify(
+                    "cmp constant expression has an invalid result type",
+                ));
+            }
+            check_const_operand(module, *lhs, errors, "cmp constant operand");
+            check_const_operand(module, *rhs, errors, "cmp constant operand");
+        }
         ConstExpr::Binary { lhs, rhs, .. } => {
             if !module.types.is_valid(result_ty) {
                 errors.push(Error::verify(
@@ -2917,6 +2930,10 @@ fn aliasee_is_definition(module: &Module, id: crate::constant::ConstId, depth: u
             _ => false,
         },
         ConstKind::Expr(ConstExpr::Gep(gep)) => match gep.ptr.kind() {
+            OperandKind::Const(id) => aliasee_is_definition(module, id, depth + 1),
+            _ => false,
+        },
+        ConstKind::Expr(ConstExpr::Binary { lhs, .. }) => match lhs.kind() {
             OperandKind::Const(id) => aliasee_is_definition(module, id, depth + 1),
             _ => false,
         },

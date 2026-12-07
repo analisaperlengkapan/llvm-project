@@ -42,13 +42,19 @@ pub use inst::{
 };
 pub use linkage::{Linkage, Visibility};
 pub use module::{
-    CodeModel, Comdat, ComdatSelection, GLOBAL_SANITIZE_ADDRESS_DYNINIT, GLOBAL_SANITIZE_ALL,
-    GLOBAL_SANITIZE_MEMTAG, GLOBAL_SANITIZE_NO_ADDRESS, GLOBAL_SANITIZE_NO_HWADDRESS, Global,
-    GlobalId, GlobalKind, Metadata, MetadataId, MetadataOperand, Module, ThreadLocal, UseListOrder,
-    UseListTarget, canonicalize_data_layout,
+    CodeModel, Comdat, ComdatSelection, DllStorageClass, GLOBAL_SANITIZE_ADDRESS_DYNINIT,
+    GLOBAL_SANITIZE_ALL, GLOBAL_SANITIZE_MEMTAG, GLOBAL_SANITIZE_NO_ADDRESS,
+    GLOBAL_SANITIZE_NO_HWADDRESS, Global, GlobalId, GlobalKind, Metadata, MetadataId,
+    MetadataOperand, Module, ModuleAsm, ThreadLocal, UseListOrder, UseListTarget,
+    canonicalize_data_layout, canonicalize_section_name, upgrade_debug_intrinsics,
+    upgrade_landingpad_personality,
 };
 pub use names::{decode_name_bytes, encode_name_bytes};
-pub use parser::{ParseError, lex_count, parse_module, parse_module_with_release};
+pub use parser::{
+    ParseError, lex_count, mangle_type, parse_module, parse_module_with_release,
+    upgrade_annotation_intrinsics, upgrade_bf16_intrinsics, upgrade_intrinsic_declarations,
+    upgrade_legacy_intrinsic_names, upgrade_mem_intrinsics,
+};
 pub use print::{print_module, print_module_chunks};
 pub use ty::{FloatKind, Type, TypeId, TypeTable};
 pub use value::{Operand, OperandKind};

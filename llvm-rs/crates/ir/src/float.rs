@@ -86,12 +86,7 @@ pub(crate) fn parse_special(text: &str, kind: FloatKind) -> Option<u128> {
         (SpecialClass::SignalingNan, parse_payload(payload)?)
     };
     if kind == FloatKind::PpcFp128 {
-        // LLVM's ppc_fp128 text parser drops NaN payloads and quiets signaling forms.
-        let class = match class {
-            SpecialClass::SignalingNan => SpecialClass::QuietNan,
-            class => class,
-        };
-        let high = special_bits(&layout(FloatKind::Double)?, negative, class, 0);
+        let high = special_bits(&layout(FloatKind::Double)?, negative, class, payload);
         return Some(high << 64);
     }
     let layout = layout(kind)?;
@@ -129,6 +124,18 @@ fn format_layout(bits: u128, layout: &Layout) -> Option<String> {
 
 /// Formats a special float bit pattern in LLVM's canonical text form.
 pub(crate) fn format_special(bits: u128, kind: FloatKind) -> Option<String> {
+    let value = match kind {
+        FloatKind::Half => Some(half_to_f64((bits & 0xffff) as u16)),
+        FloatKind::BFloat => Some(bfloat_to_f64((bits & 0xffff) as u16)),
+        FloatKind::Float => Some(f64::from(f32::from_bits((bits & 0xffff_ffff) as u32))),
+        FloatKind::Double => Some(f64::from_bits((bits & 0xffff_ffff_ffff_ffff) as u64)),
+        FloatKind::X86Fp80 => x86_to_f64_exact(bits),
+        FloatKind::Fp128 => fp128_to_f64_exact(bits),
+        FloatKind::PpcFp128 => ppc_to_f64_exact(bits),
+    };
+    if value == Some(0.0) {
+        return None;
+    }
     if kind == FloatKind::PpcFp128 {
         if bits as u64 != 0 {
             return None;

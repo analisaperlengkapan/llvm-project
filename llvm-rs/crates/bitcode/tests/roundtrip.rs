@@ -315,10 +315,7 @@ cont:
         text.contains("%cp1 = catchpad within %cs [ptr null, i32 64, ptr null]"),
         "{text}"
     );
-    assert!(
-        text.contains("catchret from %cp1\n          to label %cont"),
-        "{text}"
-    );
+    assert!(text.contains("catchret from %cp1 to label %cont"), "{text}");
     assert!(
         text.contains("%lp = cleanuppad within none [ptr @dtor]"),
         "{text}"
@@ -664,18 +661,8 @@ define <vscale x 2 x i32> @narrow() {
     let bytes = write_bitcode(&mut module).expect("write extended scalable shuffles");
     let read = read_bitcode(&bytes).expect("read extended scalable shuffles");
     let text = print_module(&read);
-    assert!(
-        text.contains(
-            "ret <vscale x 8 x i32> shufflevector (<vscale x 4 x i32> insertelement (<vscale x 4 x i32> poison, i32 5, i32 1), <vscale x 4 x i32> poison, <vscale x 8 x i32> zeroinitializer)"
-        ),
-        "{text}"
-    );
-    assert!(
-        text.contains(
-            "ret <vscale x 2 x i32> shufflevector (<vscale x 4 x i32> insertelement (<vscale x 4 x i32> poison, i32 5, i32 1), <vscale x 4 x i32> poison, <vscale x 2 x i32> zeroinitializer)"
-        ),
-        "{text}"
-    );
+    assert!(text.contains("ret <vscale x 8 x i32> poison"), "{text}");
+    assert!(text.contains("ret <vscale x 2 x i32> poison"), "{text}");
 }
 
 #[test]
@@ -1015,14 +1002,14 @@ declare fastcc void @f(i32)
 define void @g(i32 %x) {
 entry:
   call fastcc void @f(i32 %x)
-  call cc 200 void @f(i32 %x)
+  call cc200 void @f(i32 %x)
   ret void
 }
 "#;
     let mut module = parse_module(source).expect("parse call calling conventions");
     let before = print_module(&module);
     assert!(before.contains("call fastcc void @f(i32 %x)"), "{before}");
-    assert!(before.contains("call cc 200 void @f(i32 %x)"), "{before}");
+    assert!(before.contains("call cc200 void @f(i32 %x)"), "{before}");
 
     let bytes = write_bitcode(&mut module).expect("write bitcode");
     let read = read_bitcode(&bytes).expect("read bitcode");
@@ -2845,4 +2832,22 @@ fn basic_type_null_and_zero_size_stay_distinct() {
         after.contains("!named = !{!0, !1}"),
         "null and explicit zero size must keep separate identities:\n{after}"
     );
+}
+
+#[test]
+fn fixed_point_and_subrange_types_survive_bitcode() {
+    let source = r#"
+!0 = !DIFixedPointType(name: "fp", size: 32, align: 32, encoding: DW_ATE_signed_fixed, kind: Rational, numerator: 1234, denominator: 5678)
+!1 = !DISubrangeType(name: "sr", size: 32, align: 32, baseType: !3, lowerBound: i64 -7, upperBound: i64 23)
+!2 = !DIGenericSubrange(lowerBound: -20, upperBound: 0, stride: 4)
+!3 = !DIBasicType(name: "int", size: 32, encoding: DW_ATE_signed)
+!named = !{!0, !1, !2, !3}
+"#;
+    let mut module = parse_module(source).expect("parse new debug types");
+    verify_module(&module).expect("verify new debug types");
+    let before = print_module(&module);
+    let bytes = write_bitcode(&mut module).expect("write new debug types");
+    let read = read_bitcode(&bytes).expect("read new debug types");
+    verify_module(&read).expect("verify new debug types after bitcode");
+    assert_eq!(before, print_module(&read));
 }

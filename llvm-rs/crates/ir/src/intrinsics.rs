@@ -410,8 +410,10 @@ const GENERIC_INTRINSICS: &[&str] = &[
     "llvm.va_end",
     "llvm.va_start",
     "llvm.var.annotation",
+    "llvm.vector.deinterleave2",
     "llvm.vector.extract",
     "llvm.vector.insert",
+    "llvm.vector.interleave2",
     "llvm.vector.partial.reduce.add",
     "llvm.vector.partial.reduce.fadd",
     "llvm.vector.reduce.add",
@@ -553,6 +555,12 @@ const TARGET_PREFIXES: &[&str] = &[
 ];
 
 pub fn is_known_intrinsic(name: &str) -> bool {
+    // Removed X86 intrinsics that LLVM now prints as unknown.
+    if name.starts_with("llvm.x86.ssse3.palign.r")
+        || name.starts_with("llvm.aarch64.sve.tuple.create1")
+    {
+        return false;
+    }
     if let Some(rest) = name.strip_prefix("llvm.") {
         if let Some(target) = rest.split('.').next()
             && TARGET_PREFIXES.binary_search(&target).is_ok()

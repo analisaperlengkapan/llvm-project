@@ -89,6 +89,24 @@ pub enum ConstExpr {
     NoCfi {
         value: Operand,
     },
+    /// A unary operation over a constant operand.
+    Unary {
+        op: u32,
+        value: Operand,
+    },
+    /// A `select` over constant operands.
+    Select {
+        cond: Operand,
+        true_value: Operand,
+        false_value: Operand,
+    },
+    /// A comparison over constant operands.
+    Cmp {
+        pred: u32,
+        is_float: bool,
+        lhs: Operand,
+        rhs: Operand,
+    },
     /// A binary operation over constant operands.
     Binary {
         op: BinOp,

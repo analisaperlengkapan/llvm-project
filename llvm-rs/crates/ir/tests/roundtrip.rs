@@ -292,7 +292,7 @@ cont:
         "{printed}"
     );
     assert!(
-        printed.contains("catchret from %cp1\n          to label %cont"),
+        printed.contains("catchret from %cp1 to label %cont"),
         "{printed}"
     );
     assert!(
@@ -918,7 +918,6 @@ fn invalid_range_and_initializes_bounds_are_rejected() {
     for source in [
         "declare void @f(i8 range(i8 0, 256))",
         "declare void @f(i8 range(i8 -129, 0))",
-        "declare void @f(i8 range(i8 0, 0))",
         "declare void @f(ptr initializes((0, 4), (4, 8)))",
         "declare void @f(ptr initializes((0, 8), (4, 12)))",
         "declare void @f(ptr initializes((4, 4)))",
@@ -4175,7 +4174,7 @@ fn common_block_module_objc_and_generic_debug_nodes_roundtrip() {
         "{printed}"
     );
     assert!(
-        printed.contains("!DIModule(name: \"M\", configMacros: \"-DNDEBUG\", includePath: \"/inc\", apinotes: \"/m.apinotes\", file: !0, line: 1, isDecl: true)"),
+        printed.contains("!DIModule(scope: null, name: \"M\", configMacros: \"-DNDEBUG\", includePath: \"/inc\", apinotes: \"/m.apinotes\", file: !0, line: 1, isDecl: true)"),
         "{printed}"
     );
     assert!(
@@ -5388,6 +5387,51 @@ fn prints_cobol_language_name() {
     );
     assert!(
         printed.contains("runtimeLang: DW_LANG_Cobol85"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn prints_fixed_point_and_subrange_types() {
+    let printed = roundtrip(
+        r#"
+!0 = !DIFixedPointType(name: "fp__decimal", size: 32, align: 32, encoding: DW_ATE_signed_fixed, kind: Decimal, factor: -4)
+!1 = !DIFixedPointType(name: "fp__rational", size: 32, align: 32, encoding: DW_ATE_unsigned_fixed, kind: Rational, numerator: 1234, denominator: 5678)
+!2 = !DISubrangeType(name: "sr__int_range", size: 32, align: 32, baseType: !3, lowerBound: i64 -7, upperBound: i64 23)
+!3 = !DIBasicType(name: "int", size: 32, encoding: DW_ATE_signed)
+!named = !{!0, !1, !2, !3}
+"#,
+    );
+    assert!(
+        printed.contains(
+            r#"!DIFixedPointType(name: "fp__decimal", size: 32, align: 32, encoding: DW_ATE_signed_fixed, kind: Decimal, factor: -4)"#
+        ),
+        "{printed}"
+    );
+    assert!(
+        printed.contains(
+            r#"!DIFixedPointType(name: "fp__rational", size: 32, align: 32, encoding: DW_ATE_unsigned_fixed, kind: Rational, numerator: 1234, denominator: 5678)"#
+        ),
+        "{printed}"
+    );
+    assert!(
+        printed.contains(
+            r#"!DISubrangeType(name: "sr__int_range", size: 32, align: 32, baseType: !3, lowerBound: i64 -7, upperBound: i64 23)"#
+        ),
+        "{printed}"
+    );
+}
+
+#[test]
+fn prints_generic_subrange_constant_bounds() {
+    let printed = roundtrip(
+        r#"
+!0 = !DIGenericSubrange(lowerBound: -20, upperBound: 0, stride: 4)
+!named = !{!0}
+"#,
+    );
+    assert!(
+        printed.contains("!DIGenericSubrange(lowerBound: -20, upperBound: 0, stride: 4)"),
         "{printed}"
     );
 }

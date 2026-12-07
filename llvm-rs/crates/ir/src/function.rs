@@ -7,6 +7,7 @@ use llvm_rust_support::{Arena, FastHashMap, Idx, Symbol};
 
 use crate::inst::{Attribute, InstId, Instruction, MetadataAttachment};
 use crate::linkage::{Linkage, Visibility};
+use crate::module::DllStorageClass;
 use crate::ty::{INVALID_TYPE, TypeId};
 use crate::value::Operand;
 
@@ -219,6 +220,7 @@ struct FunctionExtras {
     block_order: Vec<BlockId>,
     align: Option<u64>,
     comdat: Option<Symbol>,
+    dll_storage: Option<DllStorageClass>,
     section: Option<Rc<str>>,
     gc: Option<String>,
     attr_group: Option<u32>,
@@ -237,6 +239,7 @@ impl FunctionExtras {
             && self.block_order.is_empty()
             && self.align.is_none()
             && self.comdat.is_none()
+            && self.dll_storage.is_none()
             && self.section.is_none()
             && self.gc.is_none()
             && self.attr_group.is_none()
@@ -376,6 +379,22 @@ impl Function {
     #[inline]
     pub fn set_section(&mut self, section: Option<Rc<str>>) {
         self.set_extra(section, |extras| &mut extras.section);
+    }
+
+    /// Returns the DLL storage class.
+    #[inline]
+    pub fn dll_storage(&self) -> DllStorageClass {
+        self.extra(|extras| extras.dll_storage)
+            .unwrap_or(DllStorageClass::None)
+    }
+
+    /// Sets the DLL storage class.
+    #[inline]
+    pub fn set_dll_storage(&mut self, storage: DllStorageClass) {
+        self.set_extra(
+            (storage != DllStorageClass::None).then_some(storage),
+            |extras| &mut extras.dll_storage,
+        );
     }
 
     /// Returns the GC name.
@@ -944,6 +963,14 @@ impl Function {
         self.inst_results.push(NO_RESULT);
         self.blocks[block].insts.push(id);
         id
+    }
+
+    /// Removes an instruction from its block. The arena slot is retained.
+    pub fn remove_inst(&mut self, block: BlockId, inst: InstId) {
+        self.blocks[block].insts.retain(|&id| id != inst);
+        self.set_inst_result(inst, None);
+        self.insts[inst].set_metadata(Vec::new());
+        self.insts[inst].set_debug_records(Vec::new());
     }
 
     /// Reserves room for instruction bodies and their result slots.

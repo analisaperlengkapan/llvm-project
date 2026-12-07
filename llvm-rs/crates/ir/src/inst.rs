@@ -213,6 +213,23 @@ impl IcmpPred {
         }
     }
 
+    /// Decodes a bitcode predicate.
+    pub const fn from_code(code: u64) -> Option<Self> {
+        Some(match code {
+            0 => Self::Eq,
+            1 => Self::Ne,
+            2 => Self::Ugt,
+            3 => Self::Uge,
+            4 => Self::Ult,
+            5 => Self::Ule,
+            6 => Self::Sgt,
+            7 => Self::Sge,
+            8 => Self::Slt,
+            9 => Self::Sle,
+            _ => return None,
+        })
+    }
+
     /// Parses a predicate.
     pub fn parse(text: &str) -> Option<Self> {
         Some(match text {
@@ -273,6 +290,29 @@ impl FcmpPred {
             Self::Uno => "uno",
             Self::True => "true",
         }
+    }
+
+    /// Decodes a bitcode predicate.
+    pub const fn from_code(code: u64) -> Option<Self> {
+        Some(match code {
+            0 => Self::False,
+            1 => Self::Oeq,
+            2 => Self::Ogt,
+            3 => Self::Oge,
+            4 => Self::Olt,
+            5 => Self::Ole,
+            6 => Self::One,
+            7 => Self::Ord,
+            8 => Self::Ueq,
+            9 => Self::Ugt,
+            10 => Self::Uge,
+            11 => Self::Ult,
+            12 => Self::Ule,
+            13 => Self::Une,
+            14 => Self::Uno,
+            15 => Self::True,
+            _ => return None,
+        })
     }
 
     /// Parses a predicate.
@@ -973,6 +1013,7 @@ pub enum InstKind {
         count: Option<Operand>,
         align: Alignment,
         inalloca: bool,
+        swifterror: bool,
         addrspace: u32,
     },
     Load {
