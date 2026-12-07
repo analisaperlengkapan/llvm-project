@@ -102,7 +102,7 @@ pub fn parse_module_with_release<'a>(
     normalize_function_aligns(&mut parser.module);
     resolve_global_attr_groups(&mut parser);
     parser.module.upgrade_clang_arc_use();
-    parser.module.drop_invalid_debug_info();
+    parser.module.drop_invalid_debug_info(false);
     parser.module.assign_unnamed_slots();
     parser.validate_uselistorder()?;
     parser.module.use_list_orders = std::mem::take(&mut parser.uselistorder)

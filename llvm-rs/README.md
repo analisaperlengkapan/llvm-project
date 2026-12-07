@@ -1632,6 +1632,20 @@ after 3 warmups, `taskset -c 0`) measured 72.6 ms C++ / 21.9 ms Rust assembly
 0.43 s against 2.95 s for C++ (6.8x, same 244 inputs). A stripped
 `llvm-as-rust` is 3.2 MiB; the C++ tool needs the 148 MiB `libLLVM.so.23.1`.
 
+### Current bitcode reader parity
+
+The Bitcode suite check runs the C++ `llvm-dis` oracle and the Rust tool over
+every `.bc` file under `llvm/test/Bitcode`, comparing text output. Latest run:
+374 exact, 22 diffs, 0 failures, 122 inputs the C++ oracle itself rejects. The
+remaining diffs are legacy pre-3.9 compatibility modules and ThinLTO summary
+inputs, mostly old type-attribute upgrade and stack-alignment details.
+
+On the same 80-file, 89 KB Bitcode corpus with `taskset -c 0`, five process
+medians after warmup: C++ `llvm-dis` 16.1 ms/file, Rust `llvm-dis-rust` 4.0
+ms/file (4.0x). Peak RSS is 53.8 MiB for C++ against 10.9 MiB for Rust. A
+stripped Rust `llvm-dis-rust` is 3.0 MiB; the C++ tool needs the 148 MiB
+`libLLVM.so.23.1`.
+
 ### Differential oracle
 
 The C++ oracle is LLVM 23 from apt.llvm.org. Installing the prebuilt package

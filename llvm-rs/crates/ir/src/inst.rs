@@ -440,7 +440,7 @@ impl FastMath {
     /// Decodes an LLVM bitcode flag word.
     pub fn from_bits(bits: u64) -> Self {
         let mut flags = Self::default();
-        if bits & 0xfe == 0xfe {
+        if bits & 1 != 0 || bits & 0xfe == 0xfe {
             flags.set("fast");
             return flags;
         }

@@ -350,7 +350,7 @@ fn print_module_into(
             out.push('\n');
         }
         first_function = false;
-        if let Some(text) = function_attr_text(module, function, &group_map, &group_texts) {
+        if let Some(text) = function_attr_text(function, &group_map, &group_texts) {
             let _ = writeln!(out, "; Function Attrs: {text}");
         }
         if function.is_declaration {
@@ -2320,7 +2320,6 @@ fn parse_group_ref(text: &str) -> Option<u32> {
 }
 
 fn function_attr_text(
-    module: &Module,
     function: &Function,
     group_map: &FastHashMap<u32, u32>,
     group_texts: &[String],
@@ -2449,13 +2448,17 @@ pub(crate) fn ordered_named_types(module: &Module) -> Vec<TypeId> {
             .unwrap_or(u64::MAX)
     });
     let mut emitted: FastHashSet<TypeId> = result.iter().copied().collect();
+    let referenced: FastHashSet<TypeId> = ordered.iter().copied().collect();
     for id in ordered {
         if !is_numeric(id) && emitted.insert(id) {
             result.push(id);
         }
     }
     for &id in &module.named_types {
-        if !is_numeric(id) && emitted.insert(id) {
+        if !is_numeric(id)
+            && emitted.insert(id)
+            && (!module.types.is_opaque(id) || referenced.contains(&id))
+        {
             result.push(id);
         }
     }

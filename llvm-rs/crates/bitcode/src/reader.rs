@@ -406,6 +406,8 @@ pub fn read_bitcode_with_release(bytes: &[u8], mut release: impl FnMut(usize)) -
         attr_groups: FastHashMap::default(),
         attr_group_texts: HashMap::default(),
         attr_lists: Vec::new(),
+        need_upgrade_to_dgve: false,
+        cu_subprograms: Vec::new(),
         attr_budget: bytes.len().saturating_mul(8).saturating_add(4096),
         metadata_budget: bytes.len().saturating_mul(8).saturating_add(4096),
         operand_bundle_tags: Vec::new(),
@@ -572,7 +574,12 @@ pub fn read_bitcode_with_release(bytes: &[u8], mut release: impl FnMut(usize)) -
     reader.upgrade_inline_asm_elementtypes();
     llvm_rust_ir::upgrade_landingpad_personality(&mut reader.module);
     llvm_rust_ir::upgrade_debug_intrinsics(&mut reader.module);
-    reader.module.drop_invalid_debug_info();
+    reader.upgrade_module_flags();
+    reader.upgrade_cu_subprograms();
+    reader.upgrade_cu_variables();
+    reader.resolve_legacy_type_refs();
+    reader.upgrade_cu_locals();
+    reader.module.drop_invalid_debug_info(true);
     reader.module.assign_numeric_type_names();
     reader.module.assign_unnamed_slots();
     Ok(reader.module)
@@ -609,6 +616,8 @@ struct Reader {
     /// input from choosing colliding bodies for every group.
     attr_group_texts: HashMap<String, u32>,
     attr_lists: Vec<AttributeList>,
+    need_upgrade_to_dgve: bool,
+    cu_subprograms: Vec<(MetadataId, MetadataId)>,
     attr_budget: usize,
     metadata_budget: usize,
     operand_bundle_tags: Vec<String>,
@@ -716,7 +725,13 @@ impl Reader {
                 MODULE_COMDAT => self.read_comdat(record)?,
                 MODULE_GLOBALVAR => self.read_global(record)?,
                 MODULE_FUNCTION => self.read_function(record)?,
-                MODULE_ALIAS | MODULE_IFUNC => self.read_alias(record)?,
+                MODULE_ALIAS | MODULE_IFUNC => {
+                    if self.module_version <= 1 {
+                        self.read_alias_v1(record)?
+                    } else {
+                        self.read_alias(record)?
+                    }
+                }
                 MODULE_ALIAS_OLD => self.read_alias_old(record)?,
                 _ => {}
             },
@@ -1546,19 +1561,43 @@ impl Reader {
     fn read_global_v1(&mut self, record: &Record) -> Result<()> {
         let ptr_index = record.operands.first().copied().unwrap_or(0) as usize;
         let ptr_ty = self.type_at(ptr_index as u64)?;
-        let ty = self
-            .old_pointer_elements
-            .get(&ptr_index)
-            .copied()
-            .unwrap_or(ptr_ty);
-        let addrspace = match self.module.types.get(ptr_ty) {
-            llvm_rust_ir::Type::Pointer(addrspace) => *addrspace,
-            _ => 0,
+        let flags = record.operands.get(1).copied().unwrap_or(0);
+        let explicit_type = flags & 2 != 0;
+        let ty = if explicit_type {
+            ptr_ty
+        } else {
+            self.old_pointer_elements
+                .get(&ptr_index)
+                .copied()
+                .unwrap_or(ptr_ty)
         };
-        let is_const = record.operands.get(1).copied().unwrap_or(0) & 1 != 0;
+        let addrspace = if explicit_type {
+            u32::try_from(flags >> 2)
+                .map_err(|_| Error::bitcode("global address space is out of range"))?
+        } else {
+            match self.module.types.get(ptr_ty) {
+                llvm_rust_ir::Type::Pointer(addrspace) => *addrspace,
+                _ => 0,
+            }
+        };
+        let is_const = flags & 1 != 0;
         let init = record.operands.get(2).copied().unwrap_or(0);
-        let (linkage, dll_storage) =
-            decode_linkage_v1(record.operands.get(3).copied().unwrap_or(0));
+        let raw_linkage = record.operands.get(3).copied().unwrap_or(0);
+        let (linkage, dll_storage) = if record.operands.len() > 10 {
+            (
+                decode_linkage(raw_linkage),
+                DllStorageClass::from_bitcode(record.operands[10]),
+            )
+        } else {
+            (
+                decode_linkage(raw_linkage),
+                match raw_linkage {
+                    5 => DllStorageClass::Import,
+                    6 => DllStorageClass::Export,
+                    _ => DllStorageClass::None,
+                },
+            )
+        };
         let align = decode_align(record.operands.get(4).copied().unwrap_or(0));
         let section = self
             .section_at(record.operands.get(5).copied().unwrap_or(0))
@@ -1566,9 +1605,13 @@ impl Reader {
         let visibility = decode_visibility(record.operands.get(6).copied().unwrap_or(0));
         let tls_model = ThreadLocal::from_bitcode(record.operands.get(7).copied().unwrap_or(0));
         let unnamed_code = record.operands.get(8).copied().unwrap_or(0);
+        let externally_initialized = record.operands.get(9).copied().unwrap_or(0) != 0;
         let name = self.unnamed_name();
         let symbol = self.module.intern(&name);
-        let comdat = self.module.comdat_named(symbol).map(|comdat| comdat.name);
+        let comdat = match self.comdat_ref(record.operands.get(11).copied().unwrap_or(0))? {
+            Some(comdat) => Some(comdat),
+            None => self.module.comdat_named(symbol).map(|comdat| comdat.name),
+        };
         let id = self.module.define_global_or_insert(Global {
             name: symbol,
             kind: GlobalKind::Variable,
@@ -1582,7 +1625,7 @@ impl Reader {
             unnamed_addr: unnamed_code == 1,
             local_unnamed_addr: unnamed_code == 2,
             dso_local: false,
-            externally_initialized: false,
+            externally_initialized,
             addrspace,
             align,
             section,
@@ -1792,6 +1835,75 @@ impl Reader {
         Ok(())
     }
 
+    fn read_alias_v1(&mut self, record: &Record) -> Result<()> {
+        if record.operands.len() < 4 {
+            return Err(Error::bitcode("invalid alias record"));
+        }
+        let ty = self.type_at(record.operands[0])?;
+        let addrspace = u32::try_from(record.operands[1])
+            .map_err(|_| Error::bitcode("alias address space is out of range"))?;
+        let aliasee = record.operands[2] as u32;
+        let raw_linkage = record.operands[3];
+        let ifunc = record.code == MODULE_IFUNC;
+        let visibility = decode_visibility(record.operands.get(4).copied().unwrap_or(0));
+        let (dll_storage, tls_model, unnamed_code, dso_local, partition_a, partition_b) = if ifunc {
+            (
+                DllStorageClass::None,
+                ThreadLocal::None,
+                0,
+                record.operands.get(5).copied().unwrap_or(0) != 0,
+                record.operands.get(6).copied().unwrap_or(0),
+                record.operands.get(7).copied().unwrap_or(0),
+            )
+        } else {
+            (
+                DllStorageClass::from_bitcode(record.operands.get(5).copied().unwrap_or(0)),
+                ThreadLocal::from_bitcode(record.operands.get(6).copied().unwrap_or(0)),
+                record.operands.get(7).copied().unwrap_or(0),
+                record.operands.get(8).copied().unwrap_or(0) != 0,
+                record.operands.get(9).copied().unwrap_or(0),
+                record.operands.get(10).copied().unwrap_or(0),
+            )
+        };
+        let partition = self.partition_at(partition_a, partition_b)?;
+        let name = self.unnamed_name();
+        let symbol = self.module.intern(&name);
+        let id = self.module.define_global_or_insert(Global {
+            name: symbol,
+            kind: if ifunc {
+                GlobalKind::IFunc
+            } else {
+                GlobalKind::Alias
+            },
+            ty,
+            init: None,
+            linkage: decode_linkage(raw_linkage),
+            visibility,
+            dll_storage,
+            is_const: false,
+            tls_model,
+            unnamed_addr: unnamed_code == 1,
+            local_unnamed_addr: unnamed_code == 2,
+            dso_local,
+            externally_initialized: false,
+            addrspace,
+            align: None,
+            section: None,
+            partition,
+            code_model: CodeModel::None,
+            no_sanitize_address: false,
+            no_sanitize_hwaddress: false,
+            sanitize_memtag: false,
+            sanitize_address_dyninit: false,
+            comdat: None,
+            attr_group: None,
+            metadata: None,
+        });
+        self.values.push(ValueRef::Global(id));
+        self.pending_globals.push((id, aliasee));
+        Ok(())
+    }
+
     fn read_alias_old(&mut self, record: &Record) -> Result<()> {
         if record.operands.len() < 3 {
             return Err(Error::bitcode("invalid old alias record"));
@@ -1808,7 +1920,17 @@ impl Reader {
             .copied()
             .unwrap_or(ptr_ty);
         let aliasee = record.operands[1] as u32;
-        let (linkage, dll_storage) = decode_linkage_v1(record.operands[2]);
+        let raw_linkage = record.operands[2];
+        let linkage = decode_linkage(raw_linkage);
+        let dll_storage = if record.operands.len() > 4 {
+            DllStorageClass::from_bitcode(record.operands[4])
+        } else {
+            match raw_linkage {
+                5 => DllStorageClass::Import,
+                6 => DllStorageClass::Export,
+                _ => DllStorageClass::None,
+            }
+        };
         let visibility = decode_visibility(record.operands.get(3).copied().unwrap_or(0));
         let tls_model = ThreadLocal::from_bitcode(record.operands.get(5).copied().unwrap_or(0));
         let unnamed_code = record.operands.get(6).copied().unwrap_or(0);
@@ -1916,8 +2038,22 @@ impl Reader {
         let symbol = self.module.intern(&name);
         let mut function = Function::new(symbol, ty);
         function.is_declaration = record.operands.get(2).copied().unwrap_or(0) != 0;
-        let (linkage, dll_storage) =
-            decode_linkage_v1(record.operands.get(3).copied().unwrap_or(0));
+        let raw_linkage = record.operands.get(3).copied().unwrap_or(0);
+        let (linkage, dll_storage) = if record.operands.len() > 11 {
+            (
+                decode_linkage(raw_linkage),
+                DllStorageClass::from_bitcode(record.operands[11]),
+            )
+        } else {
+            (
+                decode_linkage(raw_linkage),
+                match raw_linkage {
+                    5 => DllStorageClass::Import,
+                    6 => DllStorageClass::Export,
+                    _ => DllStorageClass::None,
+                },
+            )
+        };
         function.linkage = linkage;
         function.set_dll_storage(dll_storage);
         function.visibility = decode_visibility(record.operands.get(7).copied().unwrap_or(0));
@@ -1927,10 +2063,15 @@ impl Reader {
         let unnamed_code = record.operands.get(9).copied().unwrap_or(0);
         function.unnamed_addr = unnamed_code == 1;
         function.local_unnamed_addr = unnamed_code == 2;
-        if let Some(comdat) = self.module.comdat_named(symbol) {
+        if let Some(comdat) = self.comdat_ref(record.operands.get(12).copied().unwrap_or(0))? {
+            function.set_comdat(Some(comdat));
+        } else if let Some(comdat) = self.module.comdat_named(symbol) {
             function.set_comdat(Some(comdat.name));
         }
         function.calling_conv = record.operands.get(1).copied().unwrap_or(0) as u32;
+        function.dso_local = record.operands.get(15).copied().unwrap_or(0) != 0;
+        function.addrspace = u32::try_from(record.operands.get(16).copied().unwrap_or(0))
+            .map_err(|_| Error::bitcode("function address space is out of range"))?;
         if let Type::Function { params, .. } = self.module.types.get(ty) {
             for &param in params {
                 function.add_param(None, param, Vec::new());
@@ -1973,6 +2114,24 @@ impl Reader {
             }
         }
         let id = self.module.define_function_or_insert(function);
+        let personality = record.operands.get(14).copied().unwrap_or(0);
+        if personality != 0 {
+            let personality = u32::try_from(personality - 1)
+                .map_err(|_| Error::bitcode("personality value id is out of range"))?;
+            self.pending_personalities.push((id, personality));
+        }
+        let prefix = record.operands.get(13).copied().unwrap_or(0);
+        if prefix != 0 {
+            let prefix = u32::try_from(prefix - 1)
+                .map_err(|_| Error::bitcode("prefix value id is out of range"))?;
+            self.pending_prefixes.push((id, prefix));
+        }
+        let prologue = record.operands.get(10).copied().unwrap_or(0);
+        if prologue != 0 {
+            let prologue = u32::try_from(prologue - 1)
+                .map_err(|_| Error::bitcode("prologue value id is out of range"))?;
+            self.pending_prologues.push((id, prologue));
+        }
         self.values.push(ValueRef::Function(id));
         if !self.module.functions[id].is_declaration {
             if let Some(fn_index) = self.old_type_elements.get(&ptr_index).copied() {
@@ -2520,23 +2679,99 @@ impl Reader {
                 None,
             )
         };
-        self.push_debug(
-            distinct,
-            DebugKind::GlobalVariable {
-                name,
-                linkage_name,
-                scope,
-                file,
-                line,
-                ty,
-                is_local,
-                is_definition,
-                declaration,
-                template_params,
-                align,
-                annotations,
-            },
-        )
+        let kind = DebugKind::GlobalVariable {
+            name,
+            linkage_name,
+            scope,
+            file,
+            line,
+            ty,
+            is_local,
+            is_definition,
+            declaration,
+            template_params,
+            align,
+            annotations,
+        };
+        if version != 0 {
+            return self.push_debug(distinct, kind);
+        }
+        self.need_upgrade_to_dgve = true;
+        let mut expression = self.debug_metadata_opt(operands[9])?;
+        let mut attach = None;
+        if let Some(id) = expression {
+            match self.module.metadata(id) {
+                Metadata::Value { value, .. } => match &self.module.constants[*value].kind {
+                    ConstKind::Global(global) => {
+                        attach = Some(*global);
+                        expression = None;
+                    }
+                    ConstKind::Int(value) => {
+                        let value = *value as u64;
+                        expression = Some(self.module.add_metadata(Metadata::Debug(Box::new(
+                            DebugNode {
+                                distinct: false,
+                                kind: DebugKind::Expression {
+                                    elements: vec![0x10, value, 0x9f],
+                                },
+                            },
+                        ))));
+                    }
+                    _ => expression = None,
+                },
+                _ => {}
+            }
+        }
+        if attach.is_none() && expression.is_none() {
+            return self.push_debug(distinct, kind);
+        }
+        let empty_expression = || {
+            Metadata::Debug(Box::new(DebugNode {
+                distinct: false,
+                kind: DebugKind::Expression {
+                    elements: Vec::new(),
+                },
+            }))
+        };
+        let (variable, expression, slot) = match expression {
+            Some(expression) => {
+                let variable = self
+                    .module
+                    .add_metadata(Metadata::Debug(Box::new(DebugNode { distinct, kind })));
+                let slot = self.push_debug_id(
+                    true,
+                    DebugKind::GlobalVariableExpression {
+                        variable: Some(variable),
+                        expression: Some(expression),
+                    },
+                )?;
+                (variable, expression, slot)
+            }
+            None => {
+                let slot = self.push_debug_id(distinct, kind)?;
+                let expression = self.module.add_metadata(empty_expression());
+                (slot, expression, slot)
+            }
+        };
+        let _ = variable;
+        if let Some(global) = attach {
+            let dgve = self
+                .module
+                .add_metadata(Metadata::Debug(Box::new(DebugNode {
+                    distinct: true,
+                    kind: DebugKind::GlobalVariableExpression {
+                        variable: Some(slot),
+                        expression: Some(expression),
+                    },
+                })));
+            let mut attachments = self.module.globals[global].metadata().to_vec();
+            attachments.push(MetadataAttachment {
+                kind: "dbg".to_string(),
+                node: dgve,
+            });
+            self.module.globals[global].set_metadata(attachments);
+        }
+        Ok(())
     }
 
     fn read_debug_global_variable_expression(&mut self, record: &Record) -> Result<()> {
@@ -3031,6 +3266,7 @@ impl Reader {
         let emission_kind = Self::debug_u32(operands[8]);
         let enums = self.debug_metadata_opt(operands[9])?;
         let retained_types = self.debug_metadata_opt(operands[10])?;
+        let subprograms = self.debug_metadata_opt(operands[11])?;
         let globals = self.debug_metadata_opt(operands[12])?;
         let imports = self.debug_metadata_opt(operands[13])?;
         let dwo_id = if operands.len() > 14 { operands[14] } else { 0 };
@@ -3070,7 +3306,7 @@ impl Reader {
         } else {
             0
         };
-        self.push_debug(
+        let cu = self.push_debug_id(
             true,
             DebugKind::CompileUnit {
                 language,
@@ -3096,7 +3332,11 @@ impl Reader {
                 source_language_version,
                 dialect,
             },
-        )
+        )?;
+        if let Some(subprograms) = subprograms {
+            self.cu_subprograms.push((cu, subprograms));
+        }
+        Ok(())
     }
 
     fn read_debug_subprogram(&mut self, record: &Record) -> Result<()> {
@@ -3106,12 +3346,7 @@ impl Reader {
         let operands = &record.operands;
         let has_unit = operands[0] & 2 != 0;
         let has_sp_flags = operands[0] & 4 != 0;
-        if !has_sp_flags
-            && self
-                .module
-                .debug_info_version()
-                .is_some_and(|version| version < 5)
-        {
+        if !has_sp_flags && self.module.debug_info_version().unwrap_or(0) < 5 {
             let mut sp_flags = 0;
             if operands[7] != 0 {
                 sp_flags |= 4;
@@ -3136,24 +3371,18 @@ impl Reader {
             let scope_line = Self::debug_u32(operands[9]);
             let containing_type = self.debug_metadata_opt(operands[10])?;
             let virtual_index = Self::debug_u32(operands[12]);
-            let unit = self.debug_metadata_opt(operands[15])?;
-            let template_params = operands
-                .get(16)
-                .map(|value| self.debug_metadata_opt(*value))
-                .transpose()?
-                .flatten();
-            let declaration = operands
-                .get(17)
-                .map(|value| self.debug_metadata_opt(*value))
-                .transpose()?
-                .flatten();
-            let retained_nodes = operands
-                .get(18)
-                .map(|value| self.debug_metadata_opt(*value))
-                .transpose()?
-                .flatten();
+            let offset_b = if operands.len() >= 19 { 3 } else { 2 };
+            let has_function = !has_unit && operands.len() >= 19;
+            let unit = if has_unit {
+                self.debug_metadata_opt(operands[12 + offset_b])?
+            } else {
+                None
+            };
+            let template_params = self.debug_metadata_opt(operands[13 + offset_b])?;
+            let declaration = self.debug_metadata_opt(operands[14 + offset_b])?;
+            let retained_nodes = self.debug_metadata_opt(operands[15 + offset_b])?;
             let distinct = operands[0] & 1 != 0 || sp_flags & 8 != 0;
-            return self.push_debug(
+            let sp = self.push_debug_id(
                 distinct,
                 DebugKind::Subprogram {
                     scope,
@@ -3177,7 +3406,30 @@ impl Reader {
                     target_func_name: None,
                     key_instructions: false,
                 },
-            );
+            )?;
+            if has_function {
+                let function =
+                    self.debug_metadata_opt(operands[15])?.and_then(|metadata| {
+                        match self.module.metadata(metadata) {
+                            Metadata::Value { value, .. } => {
+                                match self.module.constants[*value].kind {
+                                    ConstKind::Function(function) => Some(function),
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        }
+                    });
+                if let Some(function) = function {
+                    let mut attachments = self.module.functions[function].metadata().to_vec();
+                    attachments.push(MetadataAttachment {
+                        kind: "dbg".to_string(),
+                        node: sp,
+                    });
+                    self.module.functions[function].set_metadata(attachments);
+                }
+            }
+            return Ok(());
         }
         let (mut flags, mut sp_flags) = if has_sp_flags {
             (Self::debug_u32(operands[11]), Self::debug_u32(operands[9]))
@@ -3799,7 +4051,6 @@ impl Reader {
                 METADATA_GENERIC_DEBUG => self.read_debug_generic(record)?,
                 METADATA_GLOBAL_DECL_ATTACHMENT => self.read_global_decl_attachment(record)?,
                 METADATA_INDEX_OFFSET | METADATA_INDEX => {}
-                6 => {}
                 11 => {
                     return Err(Error::bitcode(
                         "metadata attachments are not supported in this slice",
@@ -4077,6 +4328,421 @@ impl Reader {
             self.module.metadata_nodes.push(id);
         }
         Ok(id)
+    }
+
+    fn resolve_type_ref_id(
+        &self,
+        id: MetadataId,
+        types: &HashMap<Vec<u8>, MetadataId>,
+    ) -> MetadataId {
+        if let Metadata::String(bytes) = self.module.metadata(id) {
+            types.get(bytes.as_ref()).copied().unwrap_or(id)
+        } else {
+            id
+        }
+    }
+
+    fn resolve_legacy_type_refs(&mut self) {
+        let mut types: HashMap<Vec<u8>, MetadataId> = HashMap::new();
+        for (id, metadata) in self.module.metadata.iter() {
+            if let Metadata::Debug(debug) = metadata
+                && let DebugKind::CompositeType {
+                    identifier: Some(identifier),
+                    ..
+                } = &debug.kind
+                && let Metadata::String(bytes) = self.module.metadata(*identifier)
+            {
+                types.entry(bytes.to_vec()).or_insert(id);
+            }
+        }
+        if types.is_empty() {
+            return;
+        }
+        let ids: Vec<MetadataId> = self.module.metadata.iter().map(|(id, _)| id).collect();
+        for id in ids {
+            if let Metadata::Node { operands, .. } = self.module.metadata(id) {
+                let mut resolved = operands.clone();
+                for operand in &mut resolved {
+                    if let MetadataOperand::Node(child) = operand {
+                        *child = self.resolve_type_ref_id(*child, &types);
+                    }
+                }
+                if let Metadata::Node { operands, .. } = &mut self.module.metadata[id] {
+                    *operands = resolved;
+                }
+                continue;
+            }
+            let Metadata::Debug(debug) = self.module.metadata(id) else {
+                continue;
+            };
+            let mut debug = debug.clone();
+            match &mut debug.kind {
+                DebugKind::CompositeType {
+                    scope,
+                    base_type,
+                    vtable_holder,
+                    specification,
+                    data_location,
+                    associated,
+                    allocated,
+                    rank,
+                    annotations,
+                    ..
+                } => {
+                    for field in [
+                        scope,
+                        base_type,
+                        vtable_holder,
+                        specification,
+                        data_location,
+                        associated,
+                        allocated,
+                        rank,
+                        annotations,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        *field = self.resolve_type_ref_id(*field, &types);
+                    }
+                }
+                DebugKind::DerivedType {
+                    scope,
+                    base_type,
+                    extra_data,
+                    ..
+                } => {
+                    for field in [scope, base_type, extra_data].into_iter().flatten() {
+                        *field = self.resolve_type_ref_id(*field, &types);
+                    }
+                }
+                DebugKind::Subprogram {
+                    scope,
+                    ty,
+                    containing_type,
+                    ..
+                } => {
+                    for field in [scope, ty, containing_type].into_iter().flatten() {
+                        *field = self.resolve_type_ref_id(*field, &types);
+                    }
+                }
+                DebugKind::LocalVariable { scope, ty, .. }
+                | DebugKind::GlobalVariable { scope, ty, .. } => {
+                    for field in [scope, ty].into_iter().flatten() {
+                        *field = self.resolve_type_ref_id(*field, &types);
+                    }
+                }
+                DebugKind::ImportedEntity { scope, entity, .. } => {
+                    for field in [scope, entity].into_iter().flatten() {
+                        *field = self.resolve_type_ref_id(*field, &types);
+                    }
+                }
+                DebugKind::TemplateTypeParameter { ty, .. }
+                | DebugKind::TemplateValueParameter { ty, .. }
+                | DebugKind::ObjCProperty { ty, .. } => {
+                    if let Some(field) = ty {
+                        *field = self.resolve_type_ref_id(*field, &types);
+                    }
+                }
+                _ => {}
+            }
+            if let Metadata::Debug(slot) = &mut self.module.metadata[id] {
+                *slot = debug;
+            }
+        }
+    }
+
+    fn upgrade_cu_subprograms(&mut self) {
+        let pairs = std::mem::take(&mut self.cu_subprograms);
+        for (cu, list) in pairs {
+            let operands = match self.module.metadata(list) {
+                Metadata::Node { operands, .. } => operands.clone(),
+                _ => continue,
+            };
+            for operand in operands {
+                let MetadataOperand::Node(sp) = operand else {
+                    continue;
+                };
+                if let Metadata::Debug(debug) = &mut self.module.metadata[sp]
+                    && let DebugKind::Subprogram { unit, .. } = &mut debug.kind
+                    && unit.is_none()
+                {
+                    *unit = Some(cu);
+                }
+            }
+        }
+    }
+    fn debug_scope(&self, id: MetadataId) -> Option<MetadataId> {
+        match self.module.metadata(id) {
+            Metadata::Debug(debug) => match &debug.kind {
+                DebugKind::GlobalVariableExpression { variable, .. } => {
+                    variable.and_then(|variable| self.debug_scope(variable))
+                }
+                DebugKind::ImportedEntity { scope, .. }
+                | DebugKind::CompositeType { scope, .. }
+                | DebugKind::GlobalVariable { scope, .. } => *scope,
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn enclosing_subprogram(&self, scope: MetadataId) -> Option<MetadataId> {
+        let mut current = Some(scope);
+        let mut seen = HashSet::new();
+        while let Some(id) = current {
+            if !seen.insert(id) {
+                return None;
+            }
+            match self.module.metadata(id) {
+                Metadata::Debug(debug) => match &debug.kind {
+                    DebugKind::Subprogram { .. } => return Some(id),
+                    DebugKind::LexicalBlock { scope, .. }
+                    | DebugKind::LexicalBlockFile { scope, .. } => current = *scope,
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn upgrade_cu_locals(&mut self) {
+        let cus: Vec<MetadataId> = self
+            .module
+            .named_metadata
+            .iter()
+            .filter(|(name, _)| self.module.name(*name) == "llvm.dbg.cu")
+            .flat_map(|(_, nodes)| nodes.iter().copied())
+            .collect();
+        let mut moved_by_sp: HashMap<MetadataId, Vec<MetadataId>> = HashMap::new();
+        for cu in cus {
+            let lists = match self.module.metadata(cu) {
+                Metadata::Debug(debug) => match &debug.kind {
+                    DebugKind::CompileUnit {
+                        globals,
+                        imports,
+                        enums,
+                        ..
+                    } => vec![*globals, *imports, *enums],
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            for list in lists.into_iter().flatten() {
+                let operands = match self.module.metadata(list) {
+                    Metadata::Node { operands, .. } => operands.clone(),
+                    _ => continue,
+                };
+                let mut kept = Vec::with_capacity(operands.len());
+                let mut moved = Vec::new();
+                for operand in operands {
+                    let MetadataOperand::Node(id) = operand else {
+                        kept.push(operand);
+                        continue;
+                    };
+                    let scope = self.debug_scope(id).filter(|scope| {
+                        matches!(
+                            self.module.metadata(*scope),
+                            Metadata::Debug(debug)
+                                if matches!(
+                                    debug.kind,
+                                    DebugKind::LexicalBlock { .. }
+                                        | DebugKind::LexicalBlockFile { .. }
+                                        | DebugKind::Subprogram { .. }
+                                )
+                        )
+                    });
+                    match scope.and_then(|scope| self.enclosing_subprogram(scope)) {
+                        Some(sp) => moved.push((sp, id)),
+                        None => kept.push(MetadataOperand::Node(id)),
+                    }
+                }
+                if moved.is_empty() {
+                    continue;
+                }
+                if let Metadata::Node { operands, .. } = &mut self.module.metadata[list] {
+                    *operands = kept;
+                }
+                for (sp, entity) in moved {
+                    moved_by_sp.entry(sp).or_default().push(entity);
+                }
+            }
+        }
+        for (sp, moved) in moved_by_sp {
+            let mut operands = match self.module.metadata(sp) {
+                Metadata::Debug(debug) => match &debug.kind {
+                    DebugKind::Subprogram { retained_nodes, .. } => *retained_nodes,
+                    _ => None,
+                },
+                _ => None,
+            }
+            .and_then(|retained| match self.module.metadata(retained) {
+                Metadata::Node { operands, .. } => Some(operands.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+            operands.extend(moved.into_iter().map(MetadataOperand::Node));
+            let retained = self.module.add_metadata(Metadata::Node {
+                distinct: false,
+                operands,
+            });
+            self.module.metadata_nodes.push(retained);
+            if let Metadata::Debug(debug) = &mut self.module.metadata[sp]
+                && let DebugKind::Subprogram { retained_nodes, .. } = &mut debug.kind
+            {
+                *retained_nodes = Some(retained);
+            }
+        }
+        self.module.uniquify_metadata();
+    }
+
+    fn upgrade_module_flags(&mut self) {
+        let Some((_, flags)) = self
+            .module
+            .named_metadata
+            .iter()
+            .find(|(name, _)| self.module.name(*name) == "llvm.module.flags")
+        else {
+            return;
+        };
+        let flags = flags.clone();
+        for node in flags {
+            let (name, value) = match self.module.metadata(node) {
+                Metadata::Node { operands, .. } if operands.len() >= 3 => {
+                    let name = match operands[1] {
+                        MetadataOperand::Inline(id) | MetadataOperand::Node(id) => {
+                            match self.module.metadata(id) {
+                                Metadata::String(bytes) => Some(bytes.to_vec()),
+                                _ => None,
+                            }
+                        }
+                        MetadataOperand::Null => None,
+                    };
+                    let value = match operands[0] {
+                        MetadataOperand::Inline(id) | MetadataOperand::Node(id) => {
+                            match self.module.metadata(id) {
+                                Metadata::Value { ty, value } => {
+                                    match self.module.constants[*value].kind {
+                                        ConstKind::Int(value) => Some((*ty, value)),
+                                        _ => None,
+                                    }
+                                }
+                                _ => None,
+                            }
+                        }
+                        MetadataOperand::Null => None,
+                    };
+                    match (name, value) {
+                        (Some(name), Some(value)) => (name, value),
+                        _ => continue,
+                    }
+                }
+                _ => continue,
+            };
+            let name = String::from_utf8_lossy(&name);
+            let (ty, old) = value;
+            let new = if name == "PIC Level"
+                || name == "branch-target-enforcement"
+                || name.starts_with("sign-return-address")
+            {
+                if old == 1 || old == 7 { Some(8) } else { None }
+            } else if name == "PIE Level" && old == 1 {
+                Some(7)
+            } else {
+                None
+            };
+            let Some(new) = new else { continue };
+            let constant = self.module.add_constant(Constant {
+                ty,
+                kind: ConstKind::Int(new),
+            });
+            let replacement = self.module.add_metadata_value(ty, constant);
+            if let Metadata::Node { operands, .. } = &mut self.module.metadata[node] {
+                operands[0] = MetadataOperand::Inline(replacement);
+            }
+        }
+    }
+
+    fn upgrade_cu_variables(&mut self) {
+        if !self.need_upgrade_to_dgve {
+            return;
+        }
+        let empty_expr = self
+            .module
+            .add_metadata(Metadata::Debug(Box::new(DebugNode {
+                distinct: false,
+                kind: DebugKind::Expression {
+                    elements: Vec::new(),
+                },
+            })));
+        let wrap = |reader: &mut Reader, variable: MetadataId| {
+            reader
+                .module
+                .add_metadata(Metadata::Debug(Box::new(DebugNode {
+                    distinct: true,
+                    kind: DebugKind::GlobalVariableExpression {
+                        variable: Some(variable),
+                        expression: Some(empty_expr),
+                    },
+                })))
+        };
+        let mut lists = Vec::new();
+        for (_, nodes) in self.module.named_metadata.iter() {
+            for &node in nodes {
+                if let Metadata::Debug(debug) = self.module.metadata(node)
+                    && let DebugKind::CompileUnit {
+                        globals: Some(list),
+                        ..
+                    } = &debug.kind
+                {
+                    lists.push(*list);
+                }
+            }
+        }
+        for list in lists {
+            let Some(Metadata::Node { operands, .. }) = Some(&self.module.metadata(list)) else {
+                continue;
+            };
+            let old: Vec<MetadataId> = operands
+                .iter()
+                .filter_map(|operand| match operand {
+                    MetadataOperand::Node(id) => Some(*id),
+                    _ => None,
+                })
+                .collect();
+            for (index, variable) in old.into_iter().enumerate() {
+                if matches!(
+                    self.module.metadata(variable),
+                    Metadata::Debug(debug) if matches!(debug.kind, DebugKind::GlobalVariable { .. })
+                ) {
+                    let replacement = wrap(self, variable);
+                    if let Metadata::Node { operands, .. } = &mut self.module.metadata[list] {
+                        operands[index] = MetadataOperand::Node(replacement);
+                    }
+                }
+            }
+        }
+        let globals: Vec<_> = self.module.globals.iter().map(|(id, _)| id).collect();
+        for global in globals {
+            let old: Vec<(usize, MetadataId)> = self.module.globals[global]
+                .metadata()
+                .iter()
+                .enumerate()
+                .filter(|(_, attachment)| attachment.kind == "dbg")
+                .map(|(index, attachment)| (index, attachment.node))
+                .collect();
+            let mut attachments = self.module.globals[global].metadata().to_vec();
+            for (index, node) in old {
+                if matches!(
+                    self.module.metadata(node),
+                    Metadata::Debug(debug) if matches!(debug.kind, DebugKind::GlobalVariable { .. })
+                ) {
+                    attachments[index].node = wrap(self, node);
+                }
+            }
+            self.module.globals[global].set_metadata(attachments);
+        }
     }
 
     fn finish_metadata(&mut self) -> Result<()> {
@@ -8007,7 +8673,7 @@ fn fcmp_from_code(code: u32) -> Result<FcmpPred> {
 
 fn decode_fastmath(bits: u64) -> FastMath {
     let mut flags = FastMath::default();
-    if bits & 0xfe == 0xfe {
+    if bits & 1 != 0 || bits & 0xfe == 0xfe {
         flags.set("fast");
         return flags;
     }
@@ -8157,38 +8823,18 @@ fn metadata_kind_rank(kind: &str) -> usize {
         .unwrap_or(ORDER.len())
 }
 
-fn decode_linkage_v1(value: u64) -> (Linkage, DllStorageClass) {
-    match value {
-        0 => (Linkage::External, DllStorageClass::None),
-        1 => (Linkage::Weak, DllStorageClass::None),
-        2 => (Linkage::Appending, DllStorageClass::None),
-        3 => (Linkage::Internal, DllStorageClass::None),
-        4 => (Linkage::LinkOnce, DllStorageClass::None),
-        5 => (Linkage::External, DllStorageClass::Import),
-        6 => (Linkage::External, DllStorageClass::Export),
-        7 => (Linkage::ExternWeak, DllStorageClass::None),
-        8 => (Linkage::Common, DllStorageClass::None),
-        9 | 13 | 14 => (Linkage::Private, DllStorageClass::None),
-        10 => (Linkage::WeakOdr, DllStorageClass::None),
-        11 => (Linkage::LinkOnceOdr, DllStorageClass::None),
-        12 => (Linkage::AvailableExternally, DllStorageClass::None),
-        _ => (Linkage::External, DllStorageClass::None),
-    }
-}
-
 fn decode_linkage(value: u64) -> Linkage {
     match value {
-        0 => Linkage::External,
+        1 | 16 => Linkage::Weak,
         2 => Linkage::Appending,
         3 => Linkage::Internal,
+        4 | 18 => Linkage::LinkOnce,
         7 => Linkage::ExternWeak,
         8 => Linkage::Common,
-        9 => Linkage::Private,
+        9 | 13 | 14 => Linkage::Private,
+        10 | 17 => Linkage::WeakOdr,
+        11 | 19 => Linkage::LinkOnceOdr,
         12 => Linkage::AvailableExternally,
-        16 => Linkage::Weak,
-        17 => Linkage::WeakOdr,
-        18 => Linkage::LinkOnce,
-        19 => Linkage::LinkOnceOdr,
         _ => Linkage::External,
     }
 }
@@ -8395,6 +9041,8 @@ mod tests {
             asm_cpu: None,
             asm_features: None,
             attr_lists: Vec::new(),
+            need_upgrade_to_dgve: false,
+            cu_subprograms: Vec::new(),
             attr_budget: 4096,
             metadata_budget: 4096,
             operand_bundle_tags: Vec::new(),

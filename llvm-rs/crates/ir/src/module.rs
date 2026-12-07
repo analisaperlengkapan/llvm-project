@@ -2006,20 +2006,25 @@ impl Module {
     /// Drops debug info when the module does not declare a valid version.
     ///
     /// LLVM warns and discards all debug info in this case. Keeping it would
-    /// emit bitcode that the C++ reader rejects.
-    pub fn drop_invalid_debug_info(&mut self) {
-        if self.debug_info_version().unwrap_or(0) != 0 {
+    /// emit bitcode that the C++ reader rejects. Text input may omit the flag
+    /// while still carrying intentionally invalid attachments that the
+    /// verifier must reject, so only bitcode readers treat a missing flag as
+    /// invalid.
+    pub fn drop_invalid_debug_info(&mut self, missing_version_is_invalid: bool) {
+        if self.debug_info_version() == Some(3) {
             return;
         }
-        let debug_cu = self
+        if self.debug_info_version().is_none() && !missing_version_is_invalid {
+            return;
+        }
+        if let Some(debug_cu) = self
             .named_metadata
             .iter()
             .find(|(name, _)| self.name(*name) == "llvm.dbg.cu")
-            .map(|(name, _)| *name);
-        let Some(debug_cu) = debug_cu else {
-            return;
-        };
-        self.named_metadata.retain(|(name, _)| *name != debug_cu);
+            .map(|(name, _)| *name)
+        {
+            self.named_metadata.retain(|(name, _)| *name != debug_cu);
+        }
         let keep = |attachment: &&MetadataAttachment| attachment.kind != "dbg";
         for global in self.globals.values_mut() {
             let attachments = global.metadata().iter().filter(keep).cloned().collect();
