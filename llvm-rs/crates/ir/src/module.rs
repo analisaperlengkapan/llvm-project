@@ -2231,6 +2231,30 @@ impl Module {
                 }
             }
         };
+        let location_in_function = |id: MetadataId, function_sp: MetadataId| -> bool {
+            let mut current = Some(id);
+            let mut seen = FastHashSet::default();
+            while let Some(id) = current {
+                if !seen.insert(id) {
+                    return false;
+                }
+                match self.metadata(id) {
+                    Metadata::Debug(node) => match &node.kind {
+                        crate::debug::DebugKind::Location {
+                            scope, inlined_at, ..
+                        } => {
+                            if scope.and_then(scope_subprogram) == Some(function_sp) {
+                                return true;
+                            }
+                            current = *inlined_at;
+                        }
+                        _ => return false,
+                    },
+                    _ => return false,
+                }
+            }
+            false
+        };
         for root in &debug_cu_roots {
             if !matches!(
                 self.metadata(*root),
@@ -2343,9 +2367,9 @@ impl Module {
                         }
                         match self.metadata(id) {
                             Metadata::Debug(node) => {
-                                if let crate::debug::DebugKind::Location { scope, .. } = &node.kind
+                                if let crate::debug::DebugKind::Location { .. } = &node.kind
                                     && attachment.kind == "dbg"
-                                    && scope.and_then(scope_subprogram) != Some(function_sp)
+                                    && !location_in_function(id, function_sp)
                                 {
                                     return true;
                                 }
@@ -2417,38 +2441,8 @@ impl Module {
                         }
                     }
                 }
-                crate::debug::DebugKind::LocalVariable { scope, arg, .. } if *arg > 0 => {
-                    let Some(sp) = scope.and_then(scope_subprogram) else {
-                        return true;
-                    };
-                    if let Some((_, function)) = self.functions.iter().find(|(_, function)| {
-                        function
-                            .metadata()
-                            .iter()
-                            .any(|attachment| attachment.kind == "dbg" && attachment.node == sp)
-                    }) && *arg as usize > function.param_count()
-                    {
-                        return true;
-                    }
-                }
                 crate::debug::DebugKind::GlobalVariable { scope, .. } => {
                     if scope.is_none() {
-                        return true;
-                    }
-                }
-                crate::debug::DebugKind::GlobalVariableExpression {
-                    expression: Some(expression),
-                    ..
-                } => {
-                    if matches!(
-                        self.metadata(*expression),
-                        Metadata::Debug(node)
-                            if matches!(
-                                &node.kind,
-                                crate::debug::DebugKind::Expression { elements }
-                                    if elements.contains(&0x1000)
-                            )
-                    ) {
                         return true;
                     }
                 }
@@ -2673,36 +2667,9 @@ impl Module {
             let Metadata::Debug(node) = metadata else {
                 continue;
             };
-            let crate::debug::DebugKind::CompileUnit {
-                globals, imports, ..
-            } = &node.kind
-            else {
+            let crate::debug::DebugKind::CompileUnit { imports, .. } = &node.kind else {
                 continue;
             };
-            if let Some(globals) = *globals {
-                for id in metadata_list(globals) {
-                    let Metadata::Debug(node) = self.metadata(id) else {
-                        continue;
-                    };
-                    let crate::debug::DebugKind::GlobalVariableExpression {
-                        variable: Some(variable),
-                        ..
-                    } = node.kind
-                    else {
-                        continue;
-                    };
-                    if matches!(
-                        self.metadata(variable),
-                        Metadata::Debug(node)
-                            if matches!(
-                                node.kind,
-                                crate::debug::DebugKind::GlobalVariable { is_local: true, .. }
-                            )
-                    ) {
-                        return true;
-                    }
-                }
-            }
             if let Some(imports) = *imports {
                 for id in metadata_list(imports) {
                     let Metadata::Debug(node) = self.metadata(id) else {
@@ -2757,9 +2724,7 @@ impl Module {
     }
 
     pub fn drop_invalid_debug_info(&mut self, missing_version_is_invalid: bool) {
-        if self.debug_info_version() == Some(3)
-            && (missing_version_is_invalid || !self.debug_info_has_issues())
-        {
+        if self.debug_info_version() == Some(3) && !self.debug_info_has_issues() {
             return;
         }
         let debug_cu = self
@@ -2801,9 +2766,7 @@ impl Module {
         let debug_ids: FastHashSet<MetadataId> = self
             .metadata
             .iter()
-            .filter(|(_, metadata)| {
-                matches!(metadata, Metadata::Debug(_) | Metadata::LocalValue { .. })
-            })
+            .filter(|(_, metadata)| matches!(metadata, Metadata::Debug(_)))
             .map(|(id, _)| id)
             .collect();
         let mut debug_owned = FastHashSet::default();
@@ -2874,7 +2837,12 @@ impl Module {
                 continue;
             }
             match self.metadata(id) {
-                Metadata::Debug(_) => continue,
+                Metadata::Debug(node) => {
+                    protected.insert(id);
+                    let mut refs = Vec::new();
+                    node.push_metadata_refs(&mut refs);
+                    protected_stack.extend(refs);
+                }
                 Metadata::Node { operands, .. } => {
                     protected.insert(id);
                     for operand in operands {

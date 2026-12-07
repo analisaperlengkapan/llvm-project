@@ -2115,11 +2115,6 @@ fn verify_instruction(
                     "callbr indirect destination",
                 );
             }
-            if indirect_dests.is_empty() {
-                errors.push(Error::verify(
-                    "callbr requires at least one indirect destination",
-                ));
-            }
             for (index, destination) in indirect_dests.iter().enumerate() {
                 if indirect_dests[..index].contains(destination) {
                     errors.push(Error::verify("callbr has a duplicate indirect destination"));

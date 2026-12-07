@@ -10546,10 +10546,14 @@ impl<'a> Parser<'a> {
                 return Ok(self.module.const_poison(vector_ty));
             }
             _ => {
-                return Err(Error::parse_at(
-                    "insertelement index is not a constant integer",
-                    span,
-                ));
+                return Ok(self.module.add_constant(Constant::new(
+                    vector_ty,
+                    ConstKind::Expr(ConstExpr::InsertElement {
+                        vector: Operand::constant(vector_ty, vector),
+                        value: Operand::constant(value_ty, value),
+                        index: Operand::constant(index_ty, index),
+                    }),
+                )));
             }
         };
         let zero_value = self.const_is_zero(value);
@@ -12521,16 +12525,15 @@ impl<'a> Parser<'a> {
         let default_dest = self.parse_block_ref(function)?;
         self.expect_punct('[')?;
         let mut indirect_dests = Vec::new();
-        if self.eat_punct(']') {
-            return Err(self.error("callbr requires at least one indirect destination"));
-        }
-        loop {
-            indirect_dests.push(self.parse_block_ref(function)?);
-            if !self.eat_punct(',') {
-                break;
+        if !self.eat_punct(']') {
+            loop {
+                indirect_dests.push(self.parse_block_ref(function)?);
+                if !self.eat_punct(',') {
+                    break;
+                }
             }
+            self.expect_punct(']')?;
         }
-        self.expect_punct(']')?;
         let result_ty = if self.module.types.get(call.ret_ty).is_void() {
             None
         } else {

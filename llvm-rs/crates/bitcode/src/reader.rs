@@ -631,7 +631,7 @@ pub fn read_bitcode_with_release(bytes: &[u8], mut release: impl FnMut(usize)) -
     reader.upgrade_cu_variables();
     reader.resolve_legacy_type_refs();
     reader.upgrade_cu_locals();
-    reader.module.drop_invalid_debug_info(false);
+    reader.module.drop_invalid_debug_info(true);
     reader.module.drop_invalid_debug_records();
     reader.module.assign_numeric_type_names();
     reader.module.renumber_unnamed_locals();
@@ -7682,28 +7682,38 @@ impl Reader {
     }
 
     fn read_vst(&mut self, block: &Block, state: &mut FuncState) -> Result<()> {
+        let mut entries = Vec::new();
+        for record in block.records() {
+            if record.code != VST_ENTRY {
+                continue;
+            }
+            let value = record.operands.first().copied().unwrap_or(0) as u32;
+            if value < state.base {
+                continue;
+            }
+            let symbol = if record.operands.len() <= 1 {
+                None
+            } else {
+                Some(self.intern_value_name(&record.operands[1..])?)
+            };
+            entries.push((value, symbol));
+        }
+        // A dropped instruction can leave two value numbers pointing at the
+        // same local. The lower number is the surviving instruction, so apply
+        // names in ascending order and let it win.
+        entries.sort_by_key(|(value, _)| *value);
+        for (value, symbol) in entries {
+            let index = (value - state.base) as usize;
+            if let Some(LocalRef::Local(local)) = state.locals.get(index).copied() {
+                let function = &mut self.module.functions[state.id];
+                if function.local_name(local).is_none() || function.local_name_is_slot(local) {
+                    function.set_local_name(local, symbol);
+                    function.set_local_name_is_slot(local, symbol.is_none());
+                }
+            }
+        }
         for record in block.records() {
             match record.code {
-                VST_ENTRY => {
-                    let value = record.operands.first().copied().unwrap_or(0) as u32;
-                    if value >= state.base {
-                        let index = (value - state.base) as usize;
-                        if let Some(LocalRef::Local(local)) = state.locals.get(index).copied() {
-                            let symbol = if record.operands.len() <= 1 {
-                                None
-                            } else {
-                                Some(self.intern_value_name(&record.operands[1..])?)
-                            };
-                            let function = &mut self.module.functions[state.id];
-                            if function.local_name(local).is_none()
-                                || function.local_name_is_slot(local)
-                            {
-                                function.set_local_name(local, symbol);
-                                function.set_local_name_is_slot(local, symbol.is_none());
-                            }
-                        }
-                    }
-                }
                 VST_BBENTRY => {
                     let index = record.operands.first().copied().unwrap_or(0) as usize;
                     if let Some(block) = state.blocks.get(index).copied() {

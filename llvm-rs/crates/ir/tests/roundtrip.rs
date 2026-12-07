@@ -951,6 +951,78 @@ fn constant_vector_index_edges_fold_like_llvm() {
 }
 
 #[test]
+fn nonfoldable_insertelement_index_stays_a_constant_expression() {
+    let source = r#"
+@g = extern_weak global i32
+define <2 x i8> @f() {
+  ret <2 x i8> insertelement (<2 x i8> poison, i8 42, i32 ptrtoint (ptr @g to i32))
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains(
+            "ret <2 x i8> insertelement (<2 x i8> poison, i8 42, i32 ptrtoint (ptr @g to i32))"
+        ),
+        "{printed}"
+    );
+}
+
+#[test]
+fn callbr_allows_no_indirect_destinations() {
+    let source = r#"
+define void @f(ptr %p) {
+  callbr void asm "", "=*rm,r"(ptr elementtype(i32) %p)
+          to label %cont []
+cont:
+  ret void
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("to label %cont []"), "{printed}");
+}
+
+#[test]
+fn global_variable_fragments_keep_debug_info() {
+    let source = r#"
+@g = common global i8 0, align 4, !dbg !0
+
+!llvm.dbg.cu = !{!2}
+!llvm.module.flags = !{!7, !8}
+
+!0 = distinct !DIGlobalVariableExpression(var: !1, expr: !DIExpression(DW_OP_LLVM_fragment, 8, 8))
+!1 = distinct !DIGlobalVariable(name: "g", scope: !2, file: !3, line: 1, type: !6, isLocal: false, isDefinition: true)
+!2 = distinct !DICompileUnit(language: DW_LANG_C99, file: !3, producer: "clang", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug, enums: !4, globals: !5)
+!3 = !DIFile(filename: "a.c", directory: "/")
+!4 = !{}
+!5 = !{!0}
+!6 = !DIBasicType(name: "int", size: 32, encoding: DW_ATE_signed)
+!7 = !{i32 2, !"Dwarf Version", i32 4}
+!8 = !{i32 2, !"Debug Info Version", i32 3}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("!llvm.dbg.cu = !{!2}"), "{printed}");
+    assert!(printed.contains("DW_OP_LLVM_fragment, 8, 8"), "{printed}");
+}
+
+#[test]
+fn ppc_fp128_nan_payloads_print_like_llvm() {
+    let source = r#"
+@signaling = global ppc_fp128 f0x00000000000000007FF0000000000001
+@quiet = global ppc_fp128 f0x00000000000000007FF8000000000001
+"#;
+    let module = parse_module(source).expect("parse ppc_fp128 NaNs");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("@signaling = global ppc_fp128 +snan(0x1)"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("@quiet = global ppc_fp128 +nan(0x1)"),
+        "{printed}"
+    );
+}
+
+#[test]
 fn metadata_attachment_kinds_are_unescaped_and_deduplicated() {
     let source = r#"
 define void @f(ptr %p) {
@@ -5518,7 +5590,7 @@ define void @f() {
 }
 
 #[test]
-fn drops_debug_info_with_local_globals_in_compile_unit() {
+fn keeps_debug_info_with_local_globals_in_compile_unit() {
     let printed = roundtrip(
         r#"
 !llvm.dbg.cu = !{!0}
@@ -5531,8 +5603,8 @@ fn drops_debug_info_with_local_globals_in_compile_unit() {
 !5 = !{i32 2, !"Debug Info Version", i32 3}
 "#,
     );
-    assert!(!printed.contains("!llvm.dbg.cu"), "{printed}");
-    assert!(printed.contains("!llvm.module.flags"), "{printed}");
+    assert!(printed.contains("!llvm.dbg.cu = !{!0}"), "{printed}");
+    assert!(printed.contains("isLocal: true"), "{printed}");
 }
 
 #[test]

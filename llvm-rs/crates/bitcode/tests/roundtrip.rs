@@ -1519,23 +1519,52 @@ fn ppc_special_payloads_survive_bitcode_and_text() {
     verify_module(&module).expect("verify ppc specials");
     let before = print_module(&module);
     assert!(
-        before.contains("@signaling = global ppc_fp128 f0x00000000000000007FF0000000000001"),
+        before.contains("@signaling = global ppc_fp128 +snan(0x1)"),
         "{before}"
     );
     assert!(
-        before.contains("@quiet = global ppc_fp128 f0x00000000000000007FF8000000000001"),
+        before.contains("@quiet = global ppc_fp128 +nan(0x1)"),
         "{before}"
     );
     let bytes = write_bitcode(&mut module).expect("write ppc specials");
     let read = read_bitcode(&bytes).expect("read ppc specials");
     assert_eq!(before, print_module(&read));
     // LLVM's ppc_fp128 text parser canonicalizes NaN payloads, so the
-    // printer must use the hex form whenever the special spelling would not
-    // round-trip.
-    let mut reassembled = parse_module(&before).expect("reparse ppc special text");
-    assert_eq!(before, print_module(&reassembled));
-    let reassembled_bytes = write_bitcode(&mut reassembled).expect("rewrite ppc special bitcode");
-    assert_eq!(bytes, reassembled_bytes);
+    // special spelling is not idempotent even though the bitcode is.
+    let reassembled = parse_module(&before).expect("reparse ppc special text");
+    let canonical = print_module(&reassembled);
+    assert!(
+        canonical.contains("@signaling = global ppc_fp128 +qnan"),
+        "{canonical}"
+    );
+    assert!(
+        canonical.contains("@quiet = global ppc_fp128 +qnan"),
+        "{canonical}"
+    );
+}
+
+#[test]
+fn missing_debug_version_drops_attachments_on_bitcode_read() {
+    let source = r#"
+@G = global i32 0, !dbg !0
+!named = !{!0, !1, !2, !3}
+!0 = distinct !DIGlobalVariableExpression(var: !1, expr: !DIExpression())
+!1 = !DIGlobalVariable(name: "G", scope: null, type: !2, isLocal: false, isDefinition: false)
+!2 = !DICompositeType(tag: DW_TAG_structure_type, name: "T", file: !3, identifier: "T")
+!3 = !DIFile(filename: "a.c", directory: "/")
+"#;
+    let mut module = parse_module(source).expect("parse debug without version");
+    assert!(print_module(&module).contains("@G = global i32 0, !dbg !0"));
+    let bytes = write_bitcode(&mut module).expect("write debug without version");
+    let read = read_bitcode(&bytes).expect("read debug without version");
+    let printed = print_module(&read);
+    assert!(printed.contains("@G = global i32 0\n"), "{printed}");
+    assert!(!printed.contains("!dbg"), "{printed}");
+    assert!(printed.contains("!named = !{!0, !1, !2, !3}"), "{printed}");
+    assert!(
+        printed.contains("!0 = distinct !DIGlobalVariableExpression"),
+        "{printed}"
+    );
 }
 
 #[test]
