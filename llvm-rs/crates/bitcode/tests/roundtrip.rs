@@ -3238,6 +3238,89 @@ fn modern_tuple_strings_are_not_legacy_type_refs() {
 }
 
 #[test]
+fn per_module_alias_summaries_follow_their_aliasee() {
+    let source = r#"
+@g = global i8 0
+@a = alias i8, ptr @g
+define void @f() {
+  ret void
+}
+^0 = module: (path: "x.o", hash: (0, 0, 0, 0, 0))
+^1 = gv: (name: "a", summaries: (alias: (module: ^0, flags: (linkage: private, visibility: default, notEligibleToImport: 0, live: 0, dsoLocal: 0), aliasee: ^3)))
+^2 = gv: (name: "f", summaries: (function: (module: ^0, flags: (linkage: external, visibility: default, notEligibleToImport: 0, live: 0, dsoLocal: 0), insts: 1)))
+^3 = gv: (name: "g", summaries: (variable: (module: ^0, flags: (linkage: external, visibility: default, notEligibleToImport: 0, live: 0, dsoLocal: 0), varFlags: (readonly: 0))))
+^4 = flags: 8
+^5 = blockcount: 0
+"#;
+    let mut module = parse_module(source).expect("parse per-module alias summary");
+    let bytes = write_bitcode(&mut module).expect("write per-module alias summary");
+    let read = read_bitcode(&bytes).expect("read per-module alias summary");
+    let printed = print_module(&read);
+    assert!(printed.contains("aliasee: ^"), "{printed}");
+}
+
+#[test]
+fn per_module_ref_kinds_group_by_kind() {
+    use llvm_rust_ir::summary::{RefKind, SummaryKind};
+
+    let source = r#"
+@a = global i8 0
+@b = global i8 0
+@c = global i8 0
+define void @f() {
+  ret void
+}
+^0 = module: (path: "x.o", hash: (0, 0, 0, 0, 0))
+^1 = gv: (name: "f", summaries: (function: (module: ^0, flags: (linkage: external, visibility: default, notEligibleToImport: 0, live: 0, dsoLocal: 0), insts: 1, refs: (writeonly ^4, readonly ^3, ^2))))
+^2 = gv: (name: "a", summaries: (variable: (module: ^0, flags: (linkage: external, visibility: default, notEligibleToImport: 0, live: 0, dsoLocal: 0), varFlags: (readonly: 0))))
+^3 = gv: (name: "b", summaries: (variable: (module: ^0, flags: (linkage: external, visibility: default, notEligibleToImport: 0, live: 0, dsoLocal: 0), varFlags: (readonly: 0))))
+^4 = gv: (name: "c", summaries: (variable: (module: ^0, flags: (linkage: external, visibility: default, notEligibleToImport: 0, live: 0, dsoLocal: 0), varFlags: (readonly: 0))))
+^5 = flags: 8
+^6 = blockcount: 0
+"#;
+    let mut module = parse_module(source).expect("parse per-module refs");
+    let expected: Vec<(u64, RefKind)> = module
+        .summary
+        .as_ref()
+        .expect("summary")
+        .entries
+        .iter()
+        .flat_map(|entry| entry.summaries.iter())
+        .find_map(|value| match &value.kind {
+            SummaryKind::Function { .. } => Some(
+                value
+                    .refs
+                    .iter()
+                    .map(|reference| (reference.guid, reference.kind))
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .expect("function summary refs");
+    let bytes = write_bitcode(&mut module).expect("write per-module refs");
+    let read = read_bitcode(&bytes).expect("read per-module refs");
+    let actual: Vec<(u64, RefKind)> = read
+        .summary
+        .as_ref()
+        .expect("summary")
+        .entries
+        .iter()
+        .flat_map(|entry| entry.summaries.iter())
+        .find_map(|value| match &value.kind {
+            SummaryKind::Function { .. } => Some(
+                value
+                    .refs
+                    .iter()
+                    .map(|reference| (reference.guid, reference.kind))
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .expect("function summary refs");
+    assert_eq!(expected, actual);
+}
+
+#[test]
 fn objc_property_accessors_keep_bitcode_order() {
     let source = r#"
 !0 = distinct !{}

@@ -4470,6 +4470,7 @@ impl<'a> Writer<'a> {
             }
         }
 
+        let mut aliases: Vec<[u64; 3]> = Vec::new();
         for entry in &summary.entries {
             let Some(value_id) = self.summary_module_value_id(entry) else {
                 continue;
@@ -4487,13 +4488,21 @@ impl<'a> Writer<'a> {
                             0,
                             0,
                         ];
-                        let mut refs: Vec<u64> = value
-                            .refs
-                            .iter()
-                            .filter_map(|reference| guid_values.get(&reference.guid).copied())
-                            .map(u64::from)
-                            .collect();
-                        refs.sort_unstable();
+                        let mut refs: Vec<u64> = Vec::new();
+                        for kind in [RefKind::Normal, RefKind::ReadOnly, RefKind::WriteOnly] {
+                            let mut group: Vec<u64> = value
+                                .refs
+                                .iter()
+                                .filter(|reference| {
+                                    reference.kind == kind
+                                        && guid_values.contains_key(&reference.guid)
+                                })
+                                .filter_map(|reference| guid_values.get(&reference.guid).copied())
+                                .map(u64::from)
+                                .collect();
+                            group.sort_unstable();
+                            refs.extend(group);
+                        }
                         let ro = value
                             .refs
                             .iter()
@@ -4567,15 +4576,19 @@ impl<'a> Writer<'a> {
                         let aliasee = aliasee
                             .and_then(|guid| guid_values.get(&guid).copied())
                             .unwrap_or(0);
-                        let record = [
+                        aliases.push([
                             u64::from(value_id),
                             encode_summary_flags(value.flags),
                             u64::from(aliasee),
-                        ];
-                        self.stream.emit_record(FS_ALIAS, &record);
+                        ]);
                     }
                 }
             }
+        }
+        // The reader resolves alias summaries in order, so they must follow
+        // the summaries they can reference.
+        for record in aliases {
+            self.stream.emit_record(FS_ALIAS, &record);
         }
 
         for table in &summary.type_id_vtables {
