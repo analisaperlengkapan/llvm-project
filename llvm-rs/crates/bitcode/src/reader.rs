@@ -632,6 +632,7 @@ pub fn read_bitcode_with_release(bytes: &[u8], mut release: impl FnMut(usize)) -
     reader.resolve_legacy_type_refs();
     reader.upgrade_cu_locals();
     reader.module.drop_invalid_debug_info(false);
+    reader.module.drop_invalid_debug_records();
     reader.module.assign_numeric_type_names();
     reader.module.renumber_unnamed_locals();
     reader.module.assign_unnamed_slots();

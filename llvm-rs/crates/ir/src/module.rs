@@ -2720,6 +2720,42 @@ impl Module {
         false
     }
 
+    /// Drops `#dbg_*` variable records whose variable is not a
+    /// `DILocalVariable`. LLVM's parser discards these instead of keeping a
+    /// record with a null or unrelated metadata operand.
+    pub fn drop_invalid_debug_records(&mut self) {
+        let function_ids: Vec<FuncId> = self.functions.iter().map(|(id, _)| id).collect();
+        for fid in function_ids {
+            let inst_ids: Vec<InstId> = self.functions[fid]
+                .insts
+                .iter()
+                .filter(|(_, inst)| !inst.debug_records().is_empty())
+                .map(|(id, _)| id)
+                .collect();
+            for iid in inst_ids {
+                let keep: Vec<crate::debug::DebugRecord> = self.functions[fid].insts[iid]
+                    .debug_records()
+                    .iter()
+                    .filter(|record| {
+                        record.kind == crate::debug::DebugRecordKind::Label
+                            || record.variable.is_some_and(|variable| {
+                                matches!(
+                                    self.metadata(variable),
+                                    Metadata::Debug(node)
+                                        if matches!(
+                                            node.kind,
+                                            crate::debug::DebugKind::LocalVariable { .. }
+                                        )
+                                )
+                            })
+                    })
+                    .cloned()
+                    .collect();
+                self.functions[fid].insts[iid].set_debug_records(keep);
+            }
+        }
+    }
+
     pub fn drop_invalid_debug_info(&mut self, missing_version_is_invalid: bool) {
         if self.debug_info_version() == Some(3)
             && (missing_version_is_invalid || !self.debug_info_has_issues())
@@ -4930,55 +4966,43 @@ impl Module {
     pub fn renumber_unnamed_locals(&mut self) {
         let function_ids: Vec<FuncId> = self.functions.iter().map(|(id, _)| id).collect();
         for fid in function_ids {
-            let order: Vec<LocalId> = {
+            let mut next = 0u32;
+            let mut slots: Vec<(LocalId, u32)> = Vec::new();
+            {
                 let function = &self.functions[fid];
                 if function.is_declaration {
                     continue;
                 }
-                let mut order = Vec::new();
+                let unnamed = |local: LocalId| {
+                    function.local_name(local).is_none() || function.local_name_is_slot(local)
+                };
                 for index in 0..function.param_count() {
-                    order.push(index as LocalId);
+                    let local = index as LocalId;
+                    if unnamed(local) {
+                        slots.push((local, next));
+                        next += 1;
+                    }
                 }
                 let blocks: Vec<BlockId> =
                     function.blocks_in_order().map(|(block, _)| block).collect();
                 for block in blocks {
-                    for inst in &function.blocks[block].insts {
-                        if let Some(local) = function.inst_result(*inst) {
-                            order.push(local);
+                    let data = &function.blocks[block];
+                    if data.name().is_none() || data.name_is_slot() {
+                        next += 1;
+                    }
+                    for inst in &data.insts {
+                        let Some(local) = function.inst_result(*inst) else {
+                            continue;
+                        };
+                        if unnamed(local) {
+                            slots.push((local, next));
+                            next += 1;
                         }
                     }
                 }
-                order
-            };
-            let mut previous = None;
-            let mut needs_renumber = false;
-            for &local in &order {
-                let function = &self.functions[fid];
-                if !function.local_name_is_slot(local) {
-                    continue;
-                }
-                let Some(value) = function
-                    .local_name(local)
-                    .and_then(|name| self.name(name).parse::<u32>().ok())
-                else {
-                    continue;
-                };
-                if previous.is_some_and(|previous| value <= previous) {
-                    needs_renumber = true;
-                    break;
-                }
-                previous = Some(value);
             }
-            if !needs_renumber {
-                continue;
-            }
-            let mut next = 0u32;
-            for local in order {
-                if !self.functions[fid].local_name_is_slot(local) {
-                    continue;
-                }
-                let symbol = self.intern(&format!("{LOCAL_SLOT_PREFIX}{next}"));
-                next += 1;
+            for (local, slot) in slots {
+                let symbol = self.intern(&format!("{LOCAL_SLOT_PREFIX}{slot}"));
                 let function = &mut self.functions[fid];
                 function.set_local_name(local, Some(symbol));
                 function.set_local_name_is_slot(local, true);
@@ -5145,7 +5169,7 @@ impl Module {
                 lhs,
                 rhs,
                 flags,
-            } if *flags == 0 => {
+            } if *flags == 0 || matches!(op, BinOp::Add | BinOp::Sub) => {
                 let lhs = operand_const_id(*lhs)?;
                 let rhs = operand_const_id(*rhs)?;
                 let lhs_kind = self.constant(lhs).kind.clone();

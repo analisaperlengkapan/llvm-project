@@ -1,4 +1,7 @@
-use llvm_rust_ir::{InstKind, Metadata, Operand, Type, parse_module, print_module, verify_module};
+use llvm_rust_ir::{
+    InstKind, Metadata, Operand, Type, parse_module, print_module, upgrade_bf16_intrinsics,
+    verify_module,
+};
 
 fn roundtrip(source: &str) -> String {
     let module = parse_module(source)
@@ -2270,7 +2273,7 @@ cont:
 "#;
     let printed = roundtrip(source);
     assert!(
-        printed.contains("cleanupret from %1 unwind label %1"),
+        printed.contains("cleanupret from %0 unwind label %1"),
         "{printed}"
     );
 }
@@ -4917,15 +4920,14 @@ fn validates_known_intrinsic_signatures() {
 
 #[test]
 fn validates_debug_attachment_locations() {
-    for source in [
-        "define void @f() {\n  %p = alloca i32, !dbg !0\n  ret void\n}\n!0 = !{}\n",
-        "define void @f() {\n  #dbg_value(i32 0, !0, !DIExpression(), !1)\n  ret void\n}\n!0 = !{}\n!1 = !{}\n",
-    ] {
-        assert!(
-            rejects_or_fails_verification(source),
-            "expected rejection for:\n{source}"
-        );
-    }
+    let source = "define void @f() {\n  %p = alloca i32, !dbg !0\n  ret void\n}\n!0 = !{}\n";
+    assert!(
+        rejects_or_fails_verification(source),
+        "expected rejection for:\n{source}"
+    );
+    let dropped = "define void @f() {\n  #dbg_value(i32 0, !0, !DIExpression(), !1)\n  ret void\n}\n!0 = !{}\n!1 = !{}\n";
+    let module = parse_module(dropped).expect("invalid debug record is dropped");
+    assert!(!print_module(&module).contains("#dbg_value"));
 }
 
 #[test]
@@ -4962,8 +4964,9 @@ define void @f() {
   ret void
 }
 declare void @llvm.dbg.value(metadata, i64, metadata, metadata)
-!0 = !{}
-!1 = !{}
+!0 = !DILocalVariable(name: "x", scope: !2)
+!1 = !DILocation(line: 1, scope: !2)
+!2 = !{}
 "#;
     let module = parse_module(source).expect("legacy dbg.value offset");
     let printed = print_module(&module);
@@ -5577,6 +5580,32 @@ define i1 @f(ptr %p) {
 }
 
 #[test]
+fn objectsize_keeps_pointer_address_spaces_distinct() {
+    let source = r#"
+declare i64 @llvm.objectsize.i64.p0(ptr, i1)
+declare i64 @llvm.objectsize.i64.p1(ptr addrspace(1), i1)
+define void @f(ptr %p, ptr addrspace(1) %q) {
+  %a = call i64 @llvm.objectsize.i64.p0(ptr %p, i1 false)
+  %b = call i64 @llvm.objectsize.i64.p1(ptr addrspace(1) %q, i1 false)
+  ret void
+}
+"#;
+    let module = parse_module(source).expect("objectsize address spaces");
+    verify_module(&module).expect("objectsize address spaces verify");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("call i64 @llvm.objectsize.i64.p0(ptr %p, i1 false, i1 false, i1 false)"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains(
+            "call i64 @llvm.objectsize.i64.p1(ptr addrspace(1) %q, i1 false, i1 false, i1 false)"
+        ),
+        "{printed}"
+    );
+}
+
+#[test]
 fn removes_lifetime_call_through_nonzero_gep() {
     let source = r#"
 declare void @llvm.lifetime.start(i64, ptr)
@@ -5600,6 +5629,82 @@ define void @f() {
 }
 
 #[test]
+fn removes_lifetime_call_through_dynamic_gep() {
+    let source = r#"
+declare void @llvm.lifetime.start(i64, ptr)
+define void @f(i64 %i) {
+  %a = alloca i8
+  %p = getelementptr i8, ptr %a, i64 %i
+  call void @llvm.lifetime.start(i64 1, ptr %p)
+  ret void
+}
+"#;
+    let module = parse_module(source).expect("lifetime through dynamic gep");
+    let printed = print_module(&module);
+    assert!(
+        !printed.contains("call void @llvm.lifetime.start"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn removing_lifetime_marker_keeps_debug_record() {
+    let source = r#"
+declare void @llvm.lifetime.end.p0(i64, ptr)
+define void @f(ptr %p) {
+entry:
+  #dbg_value(ptr %p, !0, !DIExpression(), !1)
+  call void @llvm.lifetime.end.p0(i64 1, ptr %p)
+  ret void
+}
+!0 = !DILocalVariable(name: "p", scope: !2)
+!1 = !DILocation(line: 1, scope: !2)
+!2 = !{}
+"#;
+    let module = parse_module(source).expect("lifetime marker with debug record");
+    let printed = print_module(&module);
+    assert!(printed.contains("#dbg_value(ptr %p"), "{printed}");
+    assert!(
+        !printed.contains("call void @llvm.lifetime.end"),
+        "{printed}"
+    );
+    let id = module.ordered_functions()[0];
+    let function = &module.functions[id];
+    let block = function.blocks.iter().next().expect("entry block").0;
+    let ret = *function.blocks[block].insts.last().expect("terminator");
+    assert_eq!(function.insts[ret].debug_records().len(), 1);
+}
+
+#[test]
+fn drops_debug_record_with_non_variable_metadata() {
+    let source = r#"
+define void @f(ptr %p) {
+entry:
+  #dbg_value(ptr %p, !0, !DIExpression(), !1)
+  ret void
+}
+!0 = !{}
+!1 = !DILocation(line: 1, scope: !0)
+"#;
+    let module = parse_module(source).expect("invalid debug record variable");
+    let printed = print_module(&module);
+    assert!(!printed.contains("#dbg_value"), "{printed}");
+
+    let legacy = r#"
+define void @f() {
+  call void @llvm.dbg.value(metadata i32 0, i64 0, metadata !0, metadata !DIExpression()), !dbg !1
+  ret void
+}
+declare void @llvm.dbg.value(metadata, i64, metadata, metadata)
+!0 = !{}
+!1 = !{}
+"#;
+    let module = parse_module(legacy).expect("invalid legacy debug variable");
+    let printed = print_module(&module);
+    assert!(!printed.contains("#dbg_value"), "{printed}");
+}
+
+#[test]
 fn folds_null_vector_extract_to_null() {
     let source = r#"
 @p = global ptr extractelement (<2 x ptr> zeroinitializer, i32 0)
@@ -5607,6 +5712,41 @@ fn folds_null_vector_extract_to_null() {
     let module = parse_module(source).expect("null vector extractelement");
     let printed = print_module(&module);
     assert!(printed.contains("@p = global ptr null"), "{printed}");
+}
+
+#[test]
+fn folds_flagged_add_and_sub_like_llvm() {
+    let source = r#"
+@g = global i8 add nsw (i8 127, i8 1)
+@h = global i8 add nuw (i8 255, i8 1)
+@i = global i8 sub nsw (i8 -128, i8 1)
+"#;
+    let module = parse_module(source).expect("flagged constant folding");
+    let printed = print_module(&module);
+    assert!(printed.contains("@g = global i8 -128"), "{printed}");
+    assert!(printed.contains("@h = global i8 0"), "{printed}");
+    assert!(printed.contains("@i = global i8 127"), "{printed}");
+}
+
+#[test]
+fn folds_null_vector_insert_and_shuffle() {
+    let source = r#"
+@g = global i32 1
+@x = global <2 x ptr> insertelement (<2 x ptr> zeroinitializer, ptr @g, i32 0)
+@y = global <2 x ptr> shufflevector (<2 x ptr> zeroinitializer, <2 x ptr> zeroinitializer, <2 x i32> zeroinitializer)
+"#;
+    let module = parse_module(source).expect("null vector insert and shuffle");
+    verify_module(&module).expect("null vector insert and shuffle verify");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("@x = global <2 x ptr> <ptr @g, ptr null>"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("@y = global <2 x ptr> splat (ptr null)"),
+        "{printed}"
+    );
+    parse_module(&printed).expect("reparse null vector insert and shuffle");
 }
 
 #[test]
@@ -5662,29 +5802,67 @@ define <16 x float> @f(<16 x float> %a, <16 x float> %b, <16 x float> %c) {
 }
 
 #[test]
+fn legacy_wmma_iu_keeps_distinct_named_results() {
+    let source = r#"
+declare <16 x i32> @llvm.amdgcn.wmma.i32.16x16x16.iu8(<16 x i32>, i1, <16 x i32>, <16 x i32>, <16 x i32>, <16 x i32>, i1)
+define <16 x i32> @f(<16 x i32> %a, <16 x i32> %b, <16 x i32> %c) {
+  %first = call <16 x i32> @llvm.amdgcn.wmma.i32.16x16x16.iu8(<16 x i32> %a, i1 false, <16 x i32> %b, <16 x i32> %c, <16 x i32> %a, <16 x i32> %b, i1 false)
+  %second = call <16 x i32> @llvm.amdgcn.wmma.i32.16x16x16.iu8(<16 x i32> %first, i1 false, <16 x i32> %b, <16 x i32> %c, <16 x i32> %a, <16 x i32> %b, i1 false)
+  %sum = add <16 x i32> %first, %second
+  ret <16 x i32> %sum
+}
+"#;
+    let module = parse_module(source).expect("legacy wmma iu");
+    let printed = print_module(&module);
+    assert!(printed.contains("%first = call <16 x i32>"), "{printed}");
+    assert!(printed.contains("%second = call <16 x i32>"), "{printed}");
+    parse_module(&printed).expect("reparse upgraded wmma iu");
+}
+
+#[test]
 fn renumbers_locals_inserted_before_call_results() {
     let source = r#"
 declare <2 x float> @llvm.aarch64.neon.bfdot.v2f32.v8i8(<2 x float>, <8 x i8>, <8 x i8>)
 define <2 x float> @f(<2 x float> %acc, <8 x i8> %a, <8 x i8> %b) {
-  %r = call <2 x float> @llvm.aarch64.neon.bfdot.v2f32.v8i8(<2 x float> %acc, <8 x i8> %a, <8 x i8> %b)
-  ret <2 x float> %r
+  %1 = call <2 x float> @llvm.aarch64.neon.bfdot.v2f32.v8i8(<2 x float> %acc, <8 x i8> %a, <8 x i8> %b)
+  ret <2 x float> %1
 }
 "#;
-    let module = parse_module(source).expect("bf16 upgrade");
+    let mut module = parse_module(source).expect("bf16 parse");
+    upgrade_bf16_intrinsics(&mut module);
     let printed = print_module(&module);
-    let mut previous = None;
-    for line in printed.lines() {
-        let Some(rest) = line.trim_start().strip_prefix('%') else {
-            continue;
-        };
-        let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
-        if digits.is_empty() {
-            continue;
-        }
-        let value: u32 = digits.parse().expect("slot number");
-        if let Some(previous) = previous {
-            assert!(value > previous, "slot order regressed:\n{printed}");
-        }
-        previous = Some(value);
-    }
+    assert!(
+        printed.contains("%1 = bitcast <8 x i8> %a to <4 x bfloat>"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("%3 = call <2 x float> @llvm.aarch64.neon.bfdot.v2f32.v4bf16"),
+        "{printed}"
+    );
+    parse_module(&printed).expect("reparse upgraded bf16");
+}
+
+#[test]
+fn legacy_vector_splice_upgrades_bare_and_keeps_named_results() {
+    let source = r#"
+declare <4 x i32> @llvm.vector.splice(<4 x i32>, <4 x i32>, i32)
+define <4 x i32> @f(<4 x i32> %a, <4 x i32> %b) {
+entry:
+  %first = call <4 x i32> @llvm.vector.splice(<4 x i32> %a, <4 x i32> %b, i32 1)
+  %second = call <4 x i32> @llvm.vector.splice(<4 x i32> %first, <4 x i32> %b, i32 -1)
+  %sum = add <4 x i32> %first, %second
+  ret <4 x i32> %sum
+}
+"#;
+    let module = parse_module(source).expect("bare vector splice");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("%first = call <4 x i32> @llvm.vector.splice.left.v4i32"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("%second = call <4 x i32> @llvm.vector.splice.right.v4i32"),
+        "{printed}"
+    );
+    parse_module(&printed).expect("reparse upgraded vector splice");
 }

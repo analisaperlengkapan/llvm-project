@@ -110,6 +110,7 @@ pub fn parse_module_with_release<'a>(
     parser.module.upgrade_clang_arc_use();
     upgrade_convert_fp16_intrinsics(&mut parser.module);
     parser.module.drop_invalid_debug_info(false);
+    parser.module.drop_invalid_debug_records();
     parser.module.renumber_unnamed_locals();
     parser.module.assign_unnamed_slots();
     parser.validate_uselistorder()?;
@@ -142,6 +143,7 @@ pub fn parse_module_with_release<'a>(
         .collect();
     upgrade_ctlz_signatures(&mut parser.module);
     upgrade_legacy_intrinsic_names(&mut parser.module);
+    upgrade_bf16_intrinsics(&mut parser.module);
     upgrade_masked_intrinsics(&mut parser.module);
     upgrade_annotation_intrinsics(&mut parser.module);
     upgrade_lifetime_intrinsics(&mut parser.module);
@@ -229,6 +231,8 @@ pub fn parse_module_with_release<'a>(
             parser.module.move_function_to_end(id);
         }
     }
+    parser.module.drop_invalid_debug_records();
+    parser.module.renumber_unnamed_locals();
     parser.module.assign_unnamed_slots();
     Ok(parser.module)
 }
@@ -2879,6 +2883,7 @@ pub fn upgrade_bf16_intrinsics(module: &mut Module) {
             module.functions[fid].blocks[block].insts = reordered;
         }
     }
+    module.renumber_unnamed_locals();
 }
 
 /// Upgrades the pre-pointer-overload masked intrinsics: the alignment operand
@@ -3456,22 +3461,27 @@ fn upgrade_vector_splice(module: &mut Module) {
             continue;
         }
         let name = module.name(module.functions[id].name).to_string();
-        let Some(suffix) = ["llvm.experimental.vector.splice.", "llvm.vector.splice."]
+        let Some(rest) = ["llvm.experimental.vector.splice", "llvm.vector.splice"]
             .into_iter()
-            .find_map(|prefix| {
-                name.strip_prefix(prefix)
-                    .filter(|suffix| !suffix.starts_with("left.") && !suffix.starts_with("right."))
-            })
+            .find_map(|base| name.strip_prefix(base))
         else {
             continue;
         };
-        let suffix = if suffix.is_empty() || !suffix.starts_with('.') {
-            let Some(first) = module.functions[id].local_type(0).into() else {
-                continue;
-            };
-            mangle_type(&module.types, first)
-        } else {
-            suffix.trim_start_matches('.').to_string()
+        let suffix = match rest.strip_prefix('.') {
+            Some(suffix) if suffix.starts_with("left.") || suffix.starts_with("right.") => continue,
+            Some("") => None,
+            Some(suffix) => Some(suffix.to_string()),
+            None if rest.is_empty() => None,
+            None => continue,
+        };
+        let suffix = match suffix {
+            Some(suffix) => suffix,
+            None => {
+                let Some(first) = module.functions[id].local_type(0).into() else {
+                    continue;
+                };
+                mangle_type(&module.types, first)
+            }
         };
         olds.push(Old {
             id,
@@ -3496,7 +3506,7 @@ fn upgrade_vector_splice(module: &mut Module) {
         for block in blocks {
             let insts = module.functions[fid].blocks[block].insts.clone();
             for inst in insts {
-                let (callee, result) = {
+                let callee = {
                     let function = &module.functions[fid];
                     let InstKind::Call { data, .. } = &function.insts[inst].kind else {
                         continue;
@@ -3504,7 +3514,7 @@ fn upgrade_vector_splice(module: &mut Module) {
                     let OperandKind::Function(callee) = data.callee.kind() else {
                         continue;
                     };
-                    (callee, function.inst_result(inst))
+                    callee
                 };
                 let Some(old) = olds.iter().find(|old| old.id == callee) else {
                     continue;
@@ -3563,9 +3573,6 @@ fn upgrade_vector_splice(module: &mut Module) {
                 }
                 data.callee = Operand::function(old.ty, target_id);
                 data.fn_ty = old.ty;
-                if let Some(result) = result {
-                    function.set_local_name(result, None);
-                }
                 handled.insert(old.id);
             }
         }
@@ -3793,7 +3800,6 @@ fn upgrade_amdgpu_wmma(module: &mut Module) {
         for function in module.functions.values_mut() {
             let inst_ids: Vec<_> = function.insts.iter().map(|(inst, _)| inst).collect();
             for inst_id in inst_ids {
-                let result = function.inst_result(inst_id);
                 let InstKind::Call { data, .. } = &mut function.insts[inst_id].kind else {
                     continue;
                 };
@@ -3810,11 +3816,6 @@ fn upgrade_amdgpu_wmma(module: &mut Module) {
                     data.args.remove(0);
                 }
                 data.fn_ty = new_ty;
-                // The clamp-appending IU upgrade builds a fresh unnamed call,
-                // while the modifier-dropping upgrade takes over the old name.
-                if is_iu && let Some(result) = result {
-                    function.set_local_name(result, None);
-                }
             }
         }
     }
@@ -10610,6 +10611,7 @@ impl<'a> Parser<'a> {
                 kind,
                 ConstKind::Aggregate(_)
                     | ConstKind::ZeroInitializer
+                    | ConstKind::Null
                     | ConstKind::Undef
                     | ConstKind::Poison
             ) || (scalable && matches!(kind, ConstKind::Expr(ConstExpr::InsertElement { .. })))

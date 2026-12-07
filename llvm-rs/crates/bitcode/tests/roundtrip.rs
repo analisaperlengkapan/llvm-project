@@ -434,7 +434,7 @@ next:
     let mut module = parse_module(source).expect("parse mixed slots");
     let before = print_module(&module);
     assert!(before.contains("i32 %named, i32 %0"), "{before}");
-    assert!(before.contains("%2 = add i32 %x, 2"), "{before}");
+    assert!(before.contains("%1 = add i32 %x, 2"), "{before}");
 
     let bytes = write_bitcode(&mut module).expect("write mixed slots");
     let read = read_bitcode(&bytes).expect("read mixed slots");
@@ -3318,6 +3318,44 @@ define void @f() {
         })
         .expect("function summary refs");
     assert_eq!(expected, actual);
+}
+
+#[test]
+fn ptrauth_constant_roundtrips_bitcode() {
+    let source = r#"
+@var = global i32 0
+@auth = global ptr ptrauth (ptr @var, i32 0)
+"#;
+    let mut module = parse_module(source).expect("parse ptrauth");
+    let bytes = write_bitcode(&mut module).expect("write ptrauth");
+    let read = read_bitcode(&bytes).expect("read ptrauth");
+    let printed = print_module(&read);
+    assert!(printed.contains("ptrauth (ptr @var, i32 0"), "{printed}");
+}
+
+#[test]
+fn truncated_bitcode_errors_without_panicking() {
+    let source = r#"
+@a = global i8 0
+define i32 @f(ptr %p) {
+  %v = atomicrmw add ptr %p, i32 1 monotonic, align 4
+  ret i32 %v
+}
+^0 = module: (path: "x.o", hash: (0, 0, 0, 0, 0))
+^1 = gv: (name: "f", summaries: (function: (module: ^0, flags: (linkage: external, visibility: default, notEligibleToImport: 0, live: 0, dsoLocal: 0), insts: 2)))
+^2 = gv: (name: "a", summaries: (variable: (module: ^0, flags: (linkage: external, visibility: default, notEligibleToImport: 0, live: 0, dsoLocal: 0), varFlags: (readonly: 0))))
+^3 = flags: 8
+^4 = blockcount: 0
+"#;
+    let mut module = parse_module(source).expect("parse truncation corpus");
+    let bytes = write_bitcode(&mut module).expect("write truncation corpus");
+    for length in 0..bytes.len() {
+        let result = std::panic::catch_unwind(|| read_bitcode(&bytes[..length]));
+        assert!(
+            result.is_ok(),
+            "panicked on truncated bitcode of {length} bytes"
+        );
+    }
 }
 
 #[test]
