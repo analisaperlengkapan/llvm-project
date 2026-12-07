@@ -449,6 +449,8 @@ pub fn read_bitcode_with_release(bytes: &[u8], mut release: impl FnMut(usize)) -
     reader.resolve_block_addresses()?;
     reader.fill_legacy_type_attributes();
     reader.upgrade_x86_intrcc_byval();
+    reader.upgrade_legacy_mem_intrinsics();
+    reader.upgrade_strictfp_calls()?;
     reader.remangle_legacy_pointer_intrinsics();
     reader.module.fold_trivial_constants();
     reader.module.expand_removed_const_exprs();
@@ -1247,6 +1249,180 @@ impl Reader {
         changed.then(|| Arc::new(filled))
     }
 
+    fn upgrade_legacy_mem_intrinsics(&mut self) {
+        let candidates: Vec<(FuncId, Symbol, TypeId, bool)> = self
+            .module
+            .functions
+            .iter()
+            .map(|(id, function)| (id, function.name, function.ty, function.is_declaration))
+            .collect();
+        let targets: Vec<(FuncId, TypeId, TypeId)> = candidates
+            .into_iter()
+            .filter_map(|(id, name, ty, is_declaration)| {
+                if !is_declaration {
+                    return None;
+                }
+                let name = self.module.name(name);
+                if !(name.starts_with("llvm.memcpy")
+                    || name.starts_with("llvm.memmove")
+                    || name.starts_with("llvm.memset"))
+                {
+                    return None;
+                }
+                let Type::Function {
+                    ret,
+                    params,
+                    varargs,
+                } = self.module.types.get(ty)
+                else {
+                    return None;
+                };
+                if params.len() != 5 {
+                    return None;
+                }
+                let mut new_params = params.clone();
+                new_params.remove(3);
+                let new_ty = self.module.types.function(*ret, new_params, *varargs);
+                Some((id, ty, new_ty))
+            })
+            .collect();
+
+        for (fid, old_ty, new_ty) in targets {
+            let old_attrs: Vec<_> = (0..5)
+                .map(|index| self.module.functions[fid].param_attrs_arc(index).cloned())
+                .collect();
+            let params: Vec<_> = match self.module.types.get(new_ty) {
+                Type::Function { params, .. } => params.iter().map(|ty| (None, *ty)).collect(),
+                _ => continue,
+            };
+            self.module.functions[fid].replace_signature(new_ty, &params);
+            for (new_index, old_index) in [0usize, 1, 2, 4].into_iter().enumerate() {
+                let Some(attrs) = old_attrs[old_index].clone() else {
+                    continue;
+                };
+                let attrs: Vec<Attribute> = attrs
+                    .iter()
+                    .filter(|attr| !attr.0.starts_with("elementtype"))
+                    .cloned()
+                    .collect();
+                if !attrs.is_empty() {
+                    self.module.functions[fid].set_param_attrs(new_index, Arc::new(attrs));
+                }
+            }
+
+            let mut updates = Vec::new();
+            for (caller, function) in self.module.functions.iter() {
+                for (inst_id, inst) in function.insts.iter() {
+                    let data = match &inst.kind {
+                        InstKind::Call { data, .. }
+                        | InstKind::CallBr { data, .. }
+                        | InstKind::Invoke { data, .. } => data,
+                        _ => continue,
+                    };
+                    let is_callee = match data.callee.kind() {
+                        OperandKind::Function(callee) => callee == fid,
+                        OperandKind::Const(constant) => {
+                            matches!(
+                                self.module.constant(constant).kind,
+                                ConstKind::Function(callee) if callee == fid
+                            )
+                        }
+                        _ => false,
+                    };
+                    if !is_callee || data.fn_ty != old_ty || data.args.len() != 5 {
+                        continue;
+                    }
+                    let align = match data.args[3].kind() {
+                        OperandKind::Const(constant) => match self.module.constant(constant).kind {
+                            ConstKind::Int(value) => Some(value),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    let mut args = data.args.clone();
+                    args.remove(3);
+                    let mut arg_attrs = data.arg_attrs.clone();
+                    if arg_attrs.len() > 3 {
+                        arg_attrs.remove(3);
+                    }
+                    for attrs in arg_attrs.iter_mut().take(2) {
+                        let mut fixed: Vec<Attribute> = attrs
+                            .iter()
+                            .filter(|attr| !attr.0.starts_with("elementtype"))
+                            .cloned()
+                            .collect();
+                        if let Some(align) = align
+                            && !fixed.iter().any(|attr| attr.0.starts_with("align "))
+                        {
+                            fixed.push(Attribute(format!("align {align}")));
+                        }
+                        *attrs = Arc::new(fixed);
+                    }
+                    updates.push((caller, inst_id, args, arg_attrs, new_ty));
+                }
+            }
+            for (caller, inst_id, args, arg_attrs, fn_ty) in updates {
+                match &mut self.module.functions[caller].insts[inst_id].kind {
+                    InstKind::Call { data, .. }
+                    | InstKind::CallBr { data, .. }
+                    | InstKind::Invoke { data, .. } => {
+                        data.args = args;
+                        data.arg_attrs = arg_attrs;
+                        data.fn_ty = fn_ty;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn upgrade_strictfp_calls(&mut self) -> Result<()> {
+        let mut updates = Vec::new();
+        for (fid, function) in self.module.functions.iter() {
+            if function.is_declaration || function.attrs.iter().any(|attr| attr.0 == "strictfp") {
+                continue;
+            }
+            for (inst_id, inst) in function.insts.iter() {
+                let data = match &inst.kind {
+                    InstKind::Call { data, .. }
+                    | InstKind::CallBr { data, .. }
+                    | InstKind::Invoke { data, .. } => data,
+                    _ => continue,
+                };
+                if !data.attrs.iter().any(|attr| attr.0 == "strictfp") {
+                    continue;
+                }
+                let mut attrs: Vec<Attribute> = data
+                    .attrs
+                    .iter()
+                    .filter(|attr| attr.0 != "strictfp")
+                    .cloned()
+                    .collect();
+                if !attrs.iter().any(|attr| attr.0 == "nobuiltin") {
+                    attrs.push(Attribute("nobuiltin".into()));
+                }
+                updates.push((fid, inst_id, Arc::new(attrs)));
+            }
+        }
+        for (fid, inst_id, attrs) in updates {
+            let group = if attrs.is_empty() {
+                None
+            } else {
+                Some(self.attribute_group(&attrs)?)
+            };
+            match &mut self.module.functions[fid].insts[inst_id].kind {
+                InstKind::Call { data, .. }
+                | InstKind::CallBr { data, .. }
+                | InstKind::Invoke { data, .. } => {
+                    data.attrs = attrs;
+                    data.attr_group = group;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     fn remangle_legacy_pointer_intrinsics(&mut self) {
         let functions: Vec<FuncId> = self.module.functions.iter().map(|(id, _)| id).collect();
         for fid in functions {
@@ -1266,6 +1442,20 @@ impl Reader {
             let params = self.module.functions[fid].param_count() as usize;
             let mut canonical = name.clone();
             let mut element_types = Vec::new();
+            const LEGACY_POINTER_OVERLOADS: [&str; 9] = [
+                "llvm.va_start",
+                "llvm.va_copy",
+                "llvm.va_end",
+                "llvm.returnaddress",
+                "llvm.frameaddress",
+                "llvm.stacksave",
+                "llvm.stackrestore",
+                "llvm.prefetch",
+                "llvm.clear_cache",
+            ];
+            if LEGACY_POINTER_OVERLOADS.contains(&canonical.as_str()) {
+                canonical.push_str(".p0");
+            }
             for index in 0..params {
                 let Some(Some(pointee)) = pointees.get(index).copied() else {
                     continue;
@@ -1307,7 +1497,11 @@ impl Reader {
                 continue;
             }
             let mut updates = Vec::new();
-            let skip_elementtype = name.starts_with("llvm.objectsize.")
+            let skip_elementtype = LEGACY_POINTER_OVERLOADS.contains(&name.as_str())
+                || name.starts_with("llvm.memcpy")
+                || name.starts_with("llvm.memmove")
+                || name.starts_with("llvm.memset")
+                || name.starts_with("llvm.objectsize.")
                 || name.starts_with("llvm.ptr.annotation.")
                 || name.starts_with("llvm.var.annotation")
                 || name.starts_with("llvm.annotation.");
@@ -1356,6 +1550,7 @@ impl Reader {
                 self.module.merge_function(fid, existing);
             } else {
                 self.module.rename_function(fid, symbol);
+                self.module.move_function_to_end(fid);
             }
         }
     }
@@ -2145,12 +2340,19 @@ impl Reader {
             self.pending_prologues.push((id, prologue));
         }
         self.values.push(ValueRef::Function(id));
+        let pointees = self
+            .old_function_param_pointees
+            .get(&ptr_index)
+            .cloned()
+            .or_else(|| {
+                self.old_type_elements
+                    .get(&ptr_index)
+                    .and_then(|fn_index| self.old_function_param_pointees.get(fn_index).cloned())
+            });
+        if let Some(pointees) = pointees {
+            self.function_param_pointees.insert(id, pointees);
+        }
         if !self.module.functions[id].is_declaration {
-            if let Some(fn_index) = self.old_type_elements.get(&ptr_index).copied() {
-                if let Some(pointees) = self.old_function_param_pointees.get(&fn_index).cloned() {
-                    self.function_param_pointees.insert(id, pointees);
-                }
-            }
             self.defined_functions.push(id);
         }
         Ok(())
@@ -7097,10 +7299,24 @@ impl Reader {
                             .pointees
                             .get(&base_value)
                             .copied()
-                            .or_else(|| self.old_pointee(ptr.ty))
                             .or_else(|| match ptr.kind() {
                                 OperandKind::Local(local) => {
                                     state.param_pointees.get(local as usize).copied().flatten()
+                                }
+                                OperandKind::Global(global) => Some(self.module.globals[global].ty),
+                                OperandKind::Function(function) => {
+                                    Some(self.module.functions[function].ty)
+                                }
+                                OperandKind::Const(constant) => {
+                                    match self.module.constant(constant).kind {
+                                        ConstKind::Global(global) => {
+                                            Some(self.module.globals[global].ty)
+                                        }
+                                        ConstKind::Function(function) => {
+                                            Some(self.module.functions[function].ty)
+                                        }
+                                        _ => None,
+                                    }
                                 }
                                 _ => None,
                             })
@@ -7504,8 +7720,12 @@ impl Reader {
                     }
                 }
                 let flags = record.operands.get(1).copied().unwrap_or(0);
-                let tail = if flags & 1 != 0 {
+                let tail = if flags & (1 << 14) != 0 {
+                    TailKind::MustTail
+                } else if flags & 1 != 0 {
                     TailKind::Tail
+                } else if flags & (1 << 16) != 0 {
+                    TailKind::NoTail
                 } else {
                     TailKind::None
                 };
@@ -8133,8 +8353,12 @@ impl Reader {
                 )?;
                 index += 1;
                 if record.code == FUNC_INST_LANDINGPAD_OLD {
-                    let (_, next) = self.decode_typed_value(record, index, inst_id, state)?;
+                    let (personality, next) =
+                        self.decode_typed_value(record, index, inst_id, state)?;
                     index = next;
+                    if self.module.functions[state.id].personality().is_none() {
+                        self.module.functions[state.id].set_personality(Some(personality));
+                    }
                 }
                 let cleanup = record.operands.get(index).copied().unwrap_or(0) != 0;
                 index += 1;

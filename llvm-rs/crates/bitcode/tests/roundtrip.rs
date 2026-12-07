@@ -2851,3 +2851,27 @@ fn fixed_point_and_subrange_types_survive_bitcode() {
     verify_module(&read).expect("verify new debug types after bitcode");
     assert_eq!(before, print_module(&read));
 }
+
+#[test]
+fn dangling_strictfp_call_upgrades_to_nobuiltin() {
+    let source = r#"
+declare void @callee()
+
+define void @caller() {
+  call void @callee() strictfp
+  ret void
+}
+"#;
+    let mut module = parse_module(source).expect("parse strictfp call");
+    let bytes = write_bitcode(&mut module).expect("write strictfp bitcode");
+    let read = read_bitcode(&bytes).expect("read strictfp bitcode");
+    let text = print_module(&read);
+    assert!(
+        text.contains("call void @callee() #0"),
+        "dangling strictfp call was not upgraded:\n{text}"
+    );
+    assert!(
+        text.contains("attributes #0 = { nobuiltin }"),
+        "nobuiltin attribute group missing:\n{text}"
+    );
+}
