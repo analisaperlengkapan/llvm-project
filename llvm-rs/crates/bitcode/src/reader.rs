@@ -927,7 +927,7 @@ impl Reader {
                 TYPE_OPAQUE if pending_name.is_some() => {
                     let name = pending_name.take().expect("checked above");
                     let id = self.module.types.define_named_opaque(&name);
-                    if self.types.get(id as usize).copied() != Some(id) {
+                    if !self.types.contains(&id) {
                         self.types.push(id);
                     }
                     if !self.module.named_types.contains(&id) {
@@ -963,7 +963,7 @@ impl Reader {
                         name
                     });
                     let id = self.module.types.named(&name);
-                    if self.types.get(id as usize).copied() != Some(id) {
+                    if !self.types.contains(&id) {
                         self.types.push(id);
                     }
                     let packed = record.operands.first().copied().unwrap_or(0) != 0;
@@ -1013,7 +1013,7 @@ impl Reader {
                             let elem_index = record.operands.get(1).copied().unwrap_or(0) as usize;
                             self.old_type_elements
                                 .insert(self.types.len() - 1, elem_index);
-                        } else if code == TYPE_FUNCTION {
+                        } else if code == TYPE_FUNCTION || code == TYPE_FUNCTION_OLD {
                             let params = record
                                 .operands
                                 .iter()
@@ -1053,7 +1053,14 @@ impl Reader {
             TYPE_LABEL => Type::Label,
             TYPE_TOKEN => Type::Token,
             TYPE_METADATA => Type::Metadata,
-            TYPE_X86_MMX => Type::X86Mmx,
+            TYPE_X86_MMX => {
+                let i64_ty = self.module.types.int(64);
+                Type::Vector {
+                    elem: i64_ty,
+                    len: 1,
+                    scalable: false,
+                }
+            }
             TYPE_OPAQUE => Type::Opaque,
             TYPE_INTEGER => {
                 let bits = record.operands.first().copied().unwrap_or(0) as u32;
@@ -2095,12 +2102,17 @@ impl Reader {
                 _ => {
                     let param = *index as usize - 1;
                     if param < function.param_count() {
-                        let old_param_types = self.old_function_param_types_by_id.get(&ty).cloned();
+                        let old_param_types =
+                            self.old_function_param_types.get(&ptr_index).cloned();
                         let old_pointees = self
                             .old_function_param_pointees
-                            .iter()
-                            .find(|(index, _)| self.types.get(**index).copied() == Some(ty))
-                            .map(|(_, pointees)| pointees.clone());
+                            .get(&ptr_index)
+                            .cloned()
+                            .or_else(|| {
+                                self.old_type_elements.get(&ptr_index).and_then(|index| {
+                                    self.old_function_param_pointees.get(index).cloned()
+                                })
+                            });
                         let attrs = self.fix_legacy_param_attrs(
                             &function,
                             param,
@@ -6320,6 +6332,25 @@ impl Reader {
         Ok((Operand::metadata(ty, id), index + 1))
     }
 
+    fn loaded_pointee(&self, ptr_value: u32, ptr: &Operand, state: &FuncState) -> Option<TypeId> {
+        state
+            .pointees
+            .get(&ptr_value)
+            .copied()
+            .or_else(|| match ptr.kind() {
+                OperandKind::Local(id) => state.param_pointees.get(id as usize).copied().flatten(),
+                OperandKind::Global(id) => Some(self.module.globals[id].ty),
+                OperandKind::Function(id) => Some(self.module.functions[id].ty),
+                OperandKind::Const(id) => match self.module.constant(id).kind {
+                    ConstKind::Global(global) => Some(self.module.globals[global].ty),
+                    ConstKind::Function(function) => Some(self.module.functions[function].ty),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .or_else(|| self.old_pointee(ptr.ty))
+    }
+
     fn decode_typed_value(
         &mut self,
         record: &Record,
@@ -6712,14 +6743,6 @@ impl Reader {
         Ok(())
     }
 
-    fn old_gep_source_ty(&self, type_index: usize) -> Option<TypeId> {
-        if let Some(ty) = self.old_pointer_elements.get(&type_index) {
-            return Some(*ty);
-        }
-        let elem_index = *self.old_type_elements.get(&type_index)?;
-        self.old_pointer_elements.get(&elem_index).copied()
-    }
-
     fn decode_old_switch(
         &mut self,
         record: &Record,
@@ -6889,7 +6912,7 @@ impl Reader {
                 };
                 Ok((kind, Some(result_ty)))
             }
-            FUNC_INST_ALLOCA if self.module_version <= 1 => {
+            FUNC_INST_ALLOCA => {
                 let packed = record.operands[3];
                 let explicit_type = packed & (1 << 6) != 0;
                 let ptr_ty = self.type_at(record.operands[0])?;
@@ -6942,15 +6965,18 @@ impl Reader {
                     Some(ptr_ty),
                 ))
             }
-            FUNC_INST_LOAD if self.module_version <= 1 => {
+            FUNC_INST_LOAD => {
                 let (mut ptr, mut index) = self.decode_typed_value(record, 0, inst_id, state)?;
-                let ptr_value = inst_id.wrapping_sub(record.operands[0] as u32);
-                let ty = state
-                    .pointees
-                    .get(&ptr_value)
-                    .copied()
-                    .or_else(|| self.old_pointee(ptr.ty))
-                    .ok_or_else(|| Error::bitcode("load without a value type"))?;
+                let remaining = record.operands.len() - index;
+                let ty = if remaining >= 3 {
+                    let ty = self.type_at(record.operands[index])?;
+                    index += 1;
+                    ty
+                } else {
+                    let ptr_value = inst_id.wrapping_sub(record.operands[0] as u32);
+                    self.loaded_pointee(ptr_value, &ptr, state)
+                        .ok_or_else(|| Error::bitcode("load without a value type"))?
+                };
                 if ptr.ty == INVALID_TYPE {
                     ptr.ty = self.module.types.pointer();
                     if let OperandKind::Local(id) = ptr.kind() {
@@ -6958,7 +6984,7 @@ impl Reader {
                     }
                 }
                 let align = decode_align(record.operands[index])
-                    .or_else(|| Some(self.module.abi_alignment(ty)));
+                    .or_else(|| Some(self.module.preferred_alignment(ty)));
                 index += 1;
                 let volatile = record.operands.get(index).copied().unwrap_or(0) != 0;
                 Ok((
@@ -6969,127 +6995,25 @@ impl Reader {
                         volatile,
                         ordering: AtomicOrdering::NotAtomic,
                         syncscope: SyncScope::System,
-                    },
-                    Some(ty),
-                ))
-            }
-            FUNC_INST_ALLOCA => {
-                let elem_ty = self.type_at(record.operands[0])?;
-                let size_value = record.operands[2] as u32;
-                let size = self.resolve_value(state, size_value)?;
-                let i32_ty = self.module.types.int(32);
-                let count = match size.kind() {
-                    OperandKind::Const(id)
-                        if size.ty == i32_ty
-                            && self.module.constant(id).kind == ConstKind::Int(1) =>
-                    {
-                        None
-                    }
-                    _ => Some(size),
-                };
-                let packed = record.operands[3];
-                let inalloca = packed & (1 << 5) != 0;
-                let swifterror = packed & (1 << 7) != 0;
-                let encoded = (packed & 0x1f) | (((packed >> 8) & 0x7) << 5);
-                let align = if encoded == 0 {
-                    Some(self.module.abi_alignment(elem_ty))
-                } else {
-                    Some(1u64 << (encoded - 1))
-                };
-                let addrspace = record
-                    .operands
-                    .get(4)
-                    .copied()
-                    .unwrap_or_else(|| u64::from(self.module.alloca_address_space()));
-                let addrspace = u32::try_from(addrspace)
-                    .map_err(|_| Error::bitcode("alloca address space is out of range"))?;
-                let ptr = self.module.types.pointer_in(addrspace);
-                Ok((
-                    InstKind::Alloca {
-                        elem_ty,
-                        count,
-                        align: alignment(align),
-                        inalloca,
-                        swifterror,
-                        addrspace,
-                    },
-                    Some(ptr),
-                ))
-            }
-            FUNC_INST_LOAD => {
-                let (ptr, mut index) = self.decode_typed_value(record, 0, inst_id, state)?;
-                let ty = self.type_at(record.operands[index])?;
-                index += 1;
-                let align = decode_align(record.operands[index])
-                    .or_else(|| Some(self.module.abi_alignment(ty)));
-                index += 1;
-                let volatile = record.operands.get(index).copied().unwrap_or(0) != 0;
-                Ok((
-                    InstKind::Load {
-                        ty,
-                        ptr,
-                        align: alignment(align),
-                        volatile,
-                        ordering: AtomicOrdering::NotAtomic,
-                        syncscope: SyncScope::System,
-                    },
-                    Some(ty),
-                ))
-            }
-            FUNC_INST_LOADATOMIC if record.operands.len() == 5 => {
-                let relative = u32::try_from(record.operands[0])
-                    .map_err(|_| Error::bitcode("atomic load pointer is out of range"))?;
-                let ptr_id = inst_id.wrapping_sub(relative);
-                let ptr = self.resolve_value(state, ptr_id)?;
-                let ty = state
-                    .pointees
-                    .get(&ptr_id)
-                    .copied()
-                    .or_else(|| match ptr.kind() {
-                        OperandKind::Global(id) => Some(self.module.globals[id].ty),
-                        OperandKind::Function(id) => Some(self.module.functions[id].ty),
-                        OperandKind::Const(id) => match self.module.constant(id).kind {
-                            ConstKind::Global(global) => Some(self.module.globals[global].ty),
-                            ConstKind::Function(function) => {
-                                Some(self.module.functions[function].ty)
-                            }
-                            _ => None,
-                        },
-                        _ => None,
-                    })
-                    .or_else(|| self.old_pointee(ptr.ty))
-                    .ok_or_else(|| {
-                        Error::bitcode(format!(
-                            "atomic load without an element type (id={ptr_id}, ty={:?}, ptr={:?}, pointees={:?})",
-                            ptr.ty,
-                            ptr.kind(),
-                            state.pointees
-                        ))
-                    })?;
-                let align = decode_align(record.operands[1]);
-                let volatile = record.operands[2] != 0;
-                let ordering = AtomicOrdering::from_code(record.operands[3])
-                    .ok_or_else(|| Error::bitcode("invalid atomic load ordering"))?;
-                let syncscope = self.sync_scope_at(record.operands[4])?;
-                Ok((
-                    InstKind::Load {
-                        ty,
-                        ptr,
-                        align: alignment(align),
-                        volatile,
-                        ordering,
-                        syncscope,
                     },
                     Some(ty),
                 ))
             }
             FUNC_INST_LOADATOMIC => {
                 let (ptr, mut index) = self.decode_typed_value(record, 0, inst_id, state)?;
-                if record.operands.len() != index + 5 {
+                let remaining = record.operands.len() - index;
+                if remaining != 5 && remaining != 4 {
                     return Err(Error::bitcode("invalid atomic load record"));
                 }
-                let ty = self.type_at(record.operands[index])?;
-                index += 1;
+                let ty = if remaining == 5 {
+                    let ty = self.type_at(record.operands[index])?;
+                    index += 1;
+                    ty
+                } else {
+                    let ptr_value = inst_id.wrapping_sub(record.operands[0] as u32);
+                    self.loaded_pointee(ptr_value, &ptr, state)
+                        .ok_or_else(|| Error::bitcode("atomic load without a value type"))?
+                };
                 let align = decode_align(record.operands[index]);
                 index += 1;
                 let volatile = record.operands[index] != 0;
@@ -7165,23 +7089,28 @@ impl Reader {
                     Type::Vector { .. } => ptr.ty,
                     _ => self.module.types.pointer(),
                 };
+                let base_value = inst_id.wrapping_sub(record.operands[0] as u32);
                 Ok((
                     InstKind::Gep {
                         flags: u8::from(record.code == FUNC_INST_INBOUNDS_GEP_OLD),
-                        source_ty: match ptr.kind() {
-                            OperandKind::Local(local) => {
-                                state.param_pointees.get(local as usize).copied().flatten()
-                            }
-                            _ => None,
-                        }
-                        .or_else(|| self.old_gep_source_ty(record.operands[0] as usize))
-                        .or_else(|| {
-                            indices
-                                .first()
-                                .map(|index| index.ty)
-                                .filter(|ty| *ty != INVALID_TYPE)
-                        })
-                        .unwrap_or(result_ty),
+                        source_ty: state
+                            .pointees
+                            .get(&base_value)
+                            .copied()
+                            .or_else(|| self.old_pointee(ptr.ty))
+                            .or_else(|| match ptr.kind() {
+                                OperandKind::Local(local) => {
+                                    state.param_pointees.get(local as usize).copied().flatten()
+                                }
+                                _ => None,
+                            })
+                            .or_else(|| {
+                                indices
+                                    .first()
+                                    .map(|index| index.ty)
+                                    .filter(|ty| *ty != INVALID_TYPE)
+                            })
+                            .unwrap_or(result_ty),
                         ptr,
                         indices: indices.into_boxed_slice(),
                     },
