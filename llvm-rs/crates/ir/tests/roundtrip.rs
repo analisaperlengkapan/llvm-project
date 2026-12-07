@@ -1029,6 +1029,21 @@ fn attribute_slots_and_types_are_verified() {
 }
 
 #[test]
+fn function_header_properties_reject_local_operands() {
+    for property in ["prefix", "prologue", "personality"] {
+        for name in ["x", "0"] {
+            let source =
+                format!("define void @f(ptr %{name}) {property} ptr %{name} {{\n  ret void\n}}\n");
+            let error = parse_module(&source).expect_err("header local operand must be rejected");
+            assert!(
+                error.message.contains("function-local"),
+                "{property} %{name}: {error}"
+            );
+        }
+    }
+}
+
+#[test]
 fn forward_metadata_attachment_is_rejected() {
     let source = r#"
 define void @f() {
