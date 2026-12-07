@@ -2497,7 +2497,16 @@ impl Module {
                             return true;
                         }
                         for id in metadata_list(retained_types) {
-                            if !is_type(id) {
+                            let is_retained_subprogram = matches!(
+                                self.metadata(id),
+                                Metadata::Debug(node)
+                                    if matches!(
+                                        node.kind,
+                                        crate::debug::DebugKind::Subprogram { sp_flags, .. }
+                                            if sp_flags & (1 << 3) == 0
+                                    )
+                            );
+                            if !is_type(id) && !is_retained_subprogram {
                                 return true;
                             }
                         }
@@ -2941,7 +2950,7 @@ impl Module {
             let Some(name) = self.types.name(id) else {
                 continue;
             };
-            if !name.starts_with("__unnamed_type_") {
+            if !name.starts_with(crate::ty::UNNAMED_TYPE_PREFIX) {
                 continue;
             }
             self.types.rename_named(id, &next.to_string());
@@ -2954,7 +2963,7 @@ impl Module {
             let Some(name) = self.types.name(id) else {
                 continue;
             };
-            if !name.starts_with("__unnamed_type_") {
+            if !name.starts_with(crate::ty::UNNAMED_TYPE_PREFIX) {
                 continue;
             }
             self.types.rename_named(id, &next.to_string());
@@ -3814,11 +3823,15 @@ impl Module {
             .collect();
         for phi in phis {
             if let InstKind::Phi { incoming, .. } = &mut self.functions[fid].insts[phi].kind {
-                for (_, pred) in incoming {
-                    if *pred == old {
-                        *pred = new;
+                let mut rewritten = Vec::with_capacity(incoming.len());
+                for (value, pred) in incoming.drain(..) {
+                    let pred = if pred == old { new } else { pred };
+                    if pred == new && rewritten.iter().any(|(_, seen)| *seen == new) {
+                        continue;
                     }
+                    rewritten.push((value, pred));
                 }
+                *incoming = rewritten;
             }
         }
     }

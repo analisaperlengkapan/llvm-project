@@ -153,7 +153,8 @@ pub(crate) fn format_special(bits: u128, kind: FloatKind) -> Option<String> {
             return None;
         }
         let high = (bits >> 64) as u64;
-        return format_layout(u128::from(high), &layout(FloatKind::Double)?);
+        let text = format_layout(u128::from(high), &layout(FloatKind::Double)?)?;
+        return (parse_special(&text, kind) == Some(bits)).then_some(text);
     }
     let text = format_layout(bits, &layout(kind)?)?;
     (parse_special(&text, kind) == Some(bits)).then_some(text)

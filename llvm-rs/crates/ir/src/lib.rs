@@ -59,6 +59,6 @@ pub use parser::{
     upgrade_legacy_intrinsic_names, upgrade_mem_intrinsics,
 };
 pub use print::{print_module, print_module_chunks};
-pub use ty::{FloatKind, Type, TypeId, TypeTable};
+pub use ty::{FloatKind, Type, TypeId, TypeTable, UNNAMED_TYPE_PREFIX};
 pub use value::{Operand, OperandKind};
 pub use verify::{VerifyError, verify_module};

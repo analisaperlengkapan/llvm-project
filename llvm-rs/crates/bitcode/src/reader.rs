@@ -1897,7 +1897,7 @@ impl Reader {
                     // non-opaque structs; `assign_numeric_type_names` assigns
                     // the final `%N` spelling.
                     let name = pending_name.take().unwrap_or_else(|| {
-                        let name = format!("__unnamed_type_{unnamed_struct}");
+                        let name = format!("{}{unnamed_struct}", llvm_rust_ir::UNNAMED_TYPE_PREFIX);
                         unnamed_struct += 1;
                         name
                     });
@@ -1933,7 +1933,7 @@ impl Reader {
                 }
                 TYPE_STRUCT_NAMED => {
                     let name = pending_name.take().unwrap_or_else(|| {
-                        let name = format!("__unnamed_type_{unnamed_struct}");
+                        let name = format!("{}{unnamed_struct}", llvm_rust_ir::UNNAMED_TYPE_PREFIX);
                         unnamed_struct += 1;
                         name
                     });

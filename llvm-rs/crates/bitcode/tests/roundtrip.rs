@@ -1519,27 +1519,98 @@ fn ppc_special_payloads_survive_bitcode_and_text() {
     verify_module(&module).expect("verify ppc specials");
     let before = print_module(&module);
     assert!(
-        before.contains("@signaling = global ppc_fp128 +snan(0x1)"),
+        before.contains("@signaling = global ppc_fp128 f0x00000000000000007FF0000000000001"),
         "{before}"
     );
     assert!(
-        before.contains("@quiet = global ppc_fp128 +nan(0x1)"),
+        before.contains("@quiet = global ppc_fp128 f0x00000000000000007FF8000000000001"),
         "{before}"
     );
     let bytes = write_bitcode(&mut module).expect("write ppc specials");
     let read = read_bitcode(&bytes).expect("read ppc specials");
     assert_eq!(before, print_module(&read));
-    // LLVM's ppc_fp128 text parser canonicalizes NaN payloads, so the
-    // special spelling is not idempotent even though the bitcode is.
     let reassembled = parse_module(&before).expect("reparse ppc special text");
-    let canonical = print_module(&reassembled);
+    assert_eq!(before, print_module(&reassembled));
+}
+
+#[test]
+fn retained_subprogram_declaration_survives_debug_validation() {
+    let source = r#"
+define void @f() !dbg !4 {
+  ret void
+}
+!llvm.dbg.cu = !{!0}
+!llvm.module.flags = !{!3}
+!0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !1, retainedTypes: !{!5})
+!1 = !DIFile(filename: "a.c", directory: "/")
+!3 = !{i32 2, !"Debug Info Version", i32 3}
+!4 = distinct !DISubprogram(name: "f", scope: !1, file: !1, type: !6, spFlags: DISPFlagDefinition, unit: !0)
+!5 = !DISubprogram(name: "decl", scope: !1, file: !1, type: !6, spFlags: 0)
+!6 = !DISubroutineType(types: !7)
+!7 = !{}
+"#;
+    let mut module = parse_module(source).expect("parse retained subprogram");
+    let parsed = print_module(&module);
+    assert!(parsed.contains("retainedTypes: !"), "{parsed}");
+    assert!(parsed.contains("DISubprogram(name: \"decl\""), "{parsed}");
+    assert!(parsed.contains("define void @f() !dbg !"), "{parsed}");
+    verify_module(&module).expect("verify retained subprogram");
+    let bytes = write_bitcode(&mut module).expect("write retained subprogram");
+    let read = read_bitcode(&bytes).expect("read retained subprogram");
+    verify_module(&read).expect("verify read retained subprogram");
+    let text = print_module(&read);
+    assert!(text.contains("retainedTypes: !"), "{text}");
+    assert!(text.contains("DISubprogram(name: \"decl\""), "{text}");
+    assert!(text.contains("define void @f() !dbg !"), "{text}");
+}
+
+#[test]
+fn retained_subprogram_definition_still_drops_invalid_debug_info() {
+    let source = r#"
+define void @f() !dbg !4 {
+  ret void
+}
+!llvm.dbg.cu = !{!0}
+!llvm.module.flags = !{!3}
+!0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !1, retainedTypes: !{!5})
+!1 = !DIFile(filename: "a.c", directory: "/")
+!3 = !{i32 2, !"Debug Info Version", i32 3}
+!4 = distinct !DISubprogram(name: "f", scope: !1, file: !1, type: !6, spFlags: DISPFlagDefinition, unit: !0)
+!5 = distinct !DISubprogram(name: "decl", scope: !1, file: !1, type: !6, spFlags: DISPFlagDefinition, unit: !0)
+!6 = !DISubroutineType(types: !7)
+!7 = !{}
+"#;
+    let mut module = parse_module(source).expect("parse invalid retained definition");
+    let parsed = print_module(&module);
+    assert!(!parsed.contains("retainedTypes:"), "{parsed}");
+    assert!(!parsed.contains("define void @f() !dbg"), "{parsed}");
+    let bytes = write_bitcode(&mut module).expect("write invalid retained definition");
+    let read = read_bitcode(&bytes).expect("read invalid retained definition");
+    verify_module(&read).expect("verify invalid retained definition");
+    let text = print_module(&read);
+    assert!(!text.contains("retainedTypes:"), "{text}");
+}
+
+#[test]
+fn unnamed_opaque_types_do_not_collide_with_user_named_types() {
+    let source = r#"
+%0 = type opaque
+%__unnamed_type_0 = type opaque
+
+@g = external global %0
+@h = external global %__unnamed_type_0
+"#;
+    let mut module = parse_module(source).expect("parse opaque types");
+    let bytes = write_bitcode(&mut module).expect("write opaque types");
+    let read = read_bitcode(&bytes).expect("read opaque types");
+    verify_module(&read).expect("verify opaque types");
+    let text = print_module(&read);
+    assert!(text.contains("%0 = type opaque"), "{text}");
+    assert!(text.contains("%__unnamed_type_0 = type opaque"), "{text}");
+    assert!(text.contains("@g = external global %0"), "{text}");
     assert!(
-        canonical.contains("@signaling = global ppc_fp128 +qnan"),
-        "{canonical}"
-    );
-    assert!(
-        canonical.contains("@quiet = global ppc_fp128 +qnan"),
-        "{canonical}"
+        text.contains("@h = external global %__unnamed_type_0"),
+        "{text}"
     );
 }
 
@@ -3021,6 +3092,44 @@ cont:
     assert!(
         text.contains("%other = phi i32 [ 7, %phi.constexpr ], [ 8, %nonconst ], [ 8, %nonconst ]"),
         "untouched phi still names the old predecessor:\n{text}"
+    );
+}
+
+#[test]
+fn expands_unsupported_phi_const_expr_when_plain_phi_comes_first() {
+    let source = r#"
+@foo = global i32 0
+
+define i32 @test(i32 %arg) {
+entry:
+  switch i32 %arg, label %cont [
+    i32 1, label %cont
+    i32 2, label %nonconst
+  ]
+
+nonconst:
+  %cmp = icmp ne i32 %arg, 2
+  br i1 %cmp, label %cont, label %cont
+
+cont:
+  %other = phi i32 [ 7, %entry ], [ 7, %entry ], [ 8, %nonconst ], [ 8, %nonconst ]
+  %res = phi i32 [ or (i32 ptrtoint (ptr @foo to i32), i32 5), %entry ], [ or (i32 ptrtoint (ptr @foo to i32), i32 5), %entry ], [ 1, %nonconst ], [ 1, %nonconst ]
+  %sum = add i32 %res, %other
+  ret i32 %sum
+}
+"#;
+    let mut module = parse_module(source).expect("parse phi constexpr");
+    let bytes = write_bitcode(&mut module).expect("write phi constexpr");
+    let read = read_bitcode(&bytes).expect("read phi constexpr");
+    verify_module(&read).expect("verify expanded phi constexpr");
+    let text = print_module(&read);
+    assert!(
+        text.contains("%other = phi i32 [ 7, %phi.constexpr ], [ 8, %nonconst ], [ 8, %nonconst ]"),
+        "plain phi was not deduplicated after its edge split:\n{text}"
+    );
+    assert!(
+        !text.contains("%other = phi i32 [ 7, %phi.constexpr ], [ 7, %phi.constexpr ]"),
+        "duplicate edge survived the split:\n{text}"
     );
 }
 

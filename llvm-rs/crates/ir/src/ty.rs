@@ -235,6 +235,13 @@ fn primitive_slot(ty: &Type) -> Option<PrimitiveSlot> {
     }
 }
 
+/// Internal name prefix for identified structs that have no source name.
+///
+/// NUL is rejected in textual names, so this cannot collide with a user-written
+/// type name. `Module::assign_numeric_type_names` replaces the prefix with the
+/// final `%N` spelling.
+pub const UNNAMED_TYPE_PREFIX: &str = "\0unnamed_type_";
+
 impl TypeTable {
     /// Creates an empty table.
     pub fn new() -> Self {

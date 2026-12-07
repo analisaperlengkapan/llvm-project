@@ -1013,13 +1013,14 @@ fn ppc_fp128_nan_payloads_print_like_llvm() {
     let module = parse_module(source).expect("parse ppc_fp128 NaNs");
     let printed = print_module(&module);
     assert!(
-        printed.contains("@signaling = global ppc_fp128 +snan(0x1)"),
+        printed.contains("@signaling = global ppc_fp128 f0x00000000000000007FF0000000000001"),
         "{printed}"
     );
     assert!(
-        printed.contains("@quiet = global ppc_fp128 +nan(0x1)"),
+        printed.contains("@quiet = global ppc_fp128 f0x00000000000000007FF8000000000001"),
         "{printed}"
     );
+    assert_eq!(print_module(&parse_module(&printed).unwrap()), printed);
 }
 
 #[test]
