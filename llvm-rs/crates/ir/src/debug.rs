@@ -1930,7 +1930,7 @@ pub fn parse_di_flag(name: &str) -> Option<u64> {
         "DIFlagPublic" => 3,
         "DIFlagFwdDecl" => 1 << 2,
         "DIFlagAppleBlock" => 1 << 3,
-        "DIFlagBlockByrefStruct" => 1 << 4,
+        "DIFlagBlockByrefStruct" | "DIFlagReservedBit4" => 1 << 4,
         "DIFlagVirtual" => 1 << 5,
         "DIFlagArtificial" => 1 << 6,
         "DIFlagExplicit" => 1 << 7,

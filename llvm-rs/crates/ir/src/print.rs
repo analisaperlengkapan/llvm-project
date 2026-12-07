@@ -21,6 +21,10 @@ use crate::names::{
     encode_name_bytes, quote_name, unescape_name, write_metadata_identifier, write_name,
     write_quoted_bytes,
 };
+use crate::summary::{
+    GlobalSummary, RefKind, SummaryCall, SummaryFlags, SummaryKind, SummaryRef, TypeIdSummary,
+    WpdByArg, WpdResolution,
+};
 use crate::ty::{FloatKind, Type, TypeId, write_i128, write_type, write_u64};
 
 fn write_optional_calling_conv(out: &mut String, calling_conv: u32) {
@@ -398,11 +402,601 @@ fn print_module_into(
         !first_function || !group_texts.is_empty(),
         out,
     );
+    print_summary(module, out, emitted_blank);
     if chunked && !out.is_empty() {
         emit(out)?;
         out.clear();
     }
     Ok(())
+}
+
+fn print_summary(module: &Module, out: &mut String, previous_blank: bool) {
+    let Some(summary) = &module.summary else {
+        return;
+    };
+    while out.ends_with('\n') {
+        out.pop();
+    }
+    if out.is_empty() {
+        if !previous_blank {
+            out.push('\n');
+        }
+    } else {
+        out.push_str("\n\n");
+    }
+
+    for (index, info) in summary.modules.iter().enumerate() {
+        let _ = write!(out, "^{index} = module: (path: ");
+        let path = if info.path.is_empty() {
+            "[Regular LTO]"
+        } else {
+            &info.path
+        };
+        write_quoted_bytes(out, path.as_bytes());
+        out.push_str(", hash: (");
+        for (word, hash) in info.hash.iter().enumerate() {
+            if word != 0 {
+                out.push_str(", ");
+            }
+            let _ = write!(out, "{hash}");
+        }
+        out.push_str("))\n");
+    }
+
+    let mut entries: Vec<&GlobalSummary> = summary.entries.iter().collect();
+    entries.sort_by_key(|entry| entry.guid);
+    let mut slots = FastHashMap::default();
+    for entry in &entries {
+        let next = slots.len() as u32 + summary.modules.len() as u32;
+        slots.entry(entry.guid).or_insert(next);
+    }
+
+    let mut vtable_slots = FastHashMap::default();
+    let mut vtables: Vec<_> = summary.type_id_vtables.iter().collect();
+    vtables.sort_by(|a, b| a.name.cmp(&b.name));
+    let vtable_base = summary.modules.len() as u32 + slots.len() as u32;
+    for (offset, vtable) in vtables.iter().enumerate() {
+        vtable_slots.insert(vtable.name.clone(), vtable_base + offset as u32);
+    }
+
+    let mut type_ids: Vec<&TypeIdSummary> = summary.type_ids.iter().collect();
+    type_ids.sort_by_key(|type_id| type_id.guid);
+    let type_id_base = vtable_base + vtable_slots.len() as u32;
+    let mut type_slots = FastHashMap::default();
+    for (offset, type_id) in type_ids.iter().enumerate() {
+        type_slots.insert(type_id.guid, type_id_base + offset as u32);
+    }
+
+    let mut index = 0;
+    while index < entries.len() {
+        let guid = entries[index].guid;
+        let mut end = index + 1;
+        while end < entries.len() && entries[end].guid == guid {
+            end += 1;
+        }
+        let group = &entries[index..end];
+        let slot = slots.get(&guid).copied().unwrap_or(0);
+        let _ = write!(out, "^{slot} = gv: (");
+        if let Some(name) = group[0].name {
+            out.push_str("name: ");
+            write_quoted_bytes(out, module.name(name).as_bytes());
+        } else {
+            let _ = write!(out, "guid: {guid}");
+        }
+        if group.iter().any(|entry| !entry.summaries.is_empty()) {
+            out.push_str(", summaries: (");
+            let mut first = true;
+            for entry in group {
+                for value in &entry.summaries {
+                    if !first {
+                        out.push_str(", ");
+                    }
+                    first = false;
+                    write_value_summary(out, value, &slots, &type_slots);
+                }
+            }
+            out.push(')');
+        }
+        out.push(')');
+        if group[0].name.is_some() {
+            let _ = write!(out, " ; guid = {guid}");
+        }
+        out.push('\n');
+        index = end;
+    }
+
+    for vtable in vtables {
+        let slot = vtable_slots.get(&vtable.name).copied().unwrap_or(0);
+        let _ = write!(
+            out,
+            "^{slot} = typeidCompatibleVTable: (name: \"{}\", summary: (",
+            vtable.name
+        );
+        let mut first = true;
+        for (offset, guid) in &vtable.entries {
+            if !first {
+                out.push_str(", ");
+            }
+            first = false;
+            let _ = write!(
+                out,
+                "(offset: {offset}, ^{})",
+                slots.get(guid).copied().unwrap_or(0)
+            );
+        }
+        let _ = writeln!(out, ")) ; guid = {}", vtable.guid);
+    }
+
+    for type_id in &type_ids {
+        let slot = type_slots.get(&type_id.guid).copied().unwrap_or(0);
+        let _ = write!(out, "^{slot} = typeid: (name: \"{}\"", type_id.name);
+        write_type_id_summary(out, type_id);
+        let _ = writeln!(out, ") ; guid = {}", type_id.guid);
+    }
+
+    let mut slot = type_id_base + type_slots.len() as u32;
+    if summary.flags != 0 {
+        let _ = writeln!(out, "^{slot} = flags: {}", summary.flags);
+        slot += 1;
+    }
+    let _ = writeln!(out, "^{slot} = blockcount: {}", summary.block_count);
+}
+
+fn write_value_summary(
+    out: &mut String,
+    value: &crate::summary::ValueSummary,
+    slots: &FastHashMap<u64, u32>,
+    type_slots: &FastHashMap<u64, u32>,
+) {
+    let _ = write!(
+        out,
+        "{}: (module: ^{}, flags: (",
+        value.kind.name(),
+        value.module
+    );
+    write_summary_flags(out, value.flags);
+    out.push(')');
+    match &value.kind {
+        SummaryKind::Function { insts } => {
+            let _ = write!(out, ", insts: {insts}");
+            if value.func_flags != 0 {
+                let _ = write!(
+                    out,
+                    ", funcFlags: (readNone: {}, readOnly: {}, noRecurse: {}, returnDoesNotAlias: {}, noInline: {}, alwaysInline: {}, noUnwind: {}, mayThrow: {}, hasUnknownCall: {}, mustBeUnreachable: {})",
+                    value.func_flags & 1,
+                    (value.func_flags >> 1) & 1,
+                    (value.func_flags >> 2) & 1,
+                    (value.func_flags >> 3) & 1,
+                    (value.func_flags >> 4) & 1,
+                    (value.func_flags >> 5) & 1,
+                    (value.func_flags >> 6) & 1,
+                    (value.func_flags >> 7) & 1,
+                    (value.func_flags >> 8) & 1,
+                    (value.func_flags >> 9) & 1
+                );
+            }
+            if !value.calls.is_empty() {
+                out.push_str(", calls: (");
+                let mut first = true;
+                for call in &value.calls {
+                    if !first {
+                        out.push_str(", ");
+                    }
+                    first = false;
+                    write_summary_call(out, call, slots);
+                }
+                out.push(')');
+            }
+            write_type_id_info(out, value, type_slots);
+            if !value.allocs.is_empty() {
+                out.push_str(", allocs: (");
+                for (alloc_index, alloc) in value.allocs.iter().enumerate() {
+                    if alloc_index != 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str("(versions: (");
+                    for (version_index, version) in alloc.versions.iter().enumerate() {
+                        if version_index != 0 {
+                            out.push_str(", ");
+                        }
+                        out.push_str(alloc_type_name(*version));
+                    }
+                    out.push_str("), memProf: (");
+                    for (mib_index, mib) in alloc.mibs.iter().enumerate() {
+                        if mib_index != 0 {
+                            out.push_str(", ");
+                        }
+                        let _ = write!(
+                            out,
+                            "(type: {}, stackIds: (",
+                            alloc_type_name(mib.alloc_type)
+                        );
+                        for (id_index, id) in mib.stack_ids.iter().enumerate() {
+                            if id_index != 0 {
+                                out.push_str(", ");
+                            }
+                            let _ = write!(out, "{id}");
+                        }
+                        out.push_str("))");
+                    }
+                    out.push_str("))");
+                }
+                out.push(')');
+            }
+            if !value.callsites.is_empty() {
+                out.push_str(", callsites: (");
+                for (site_index, site) in value.callsites.iter().enumerate() {
+                    if site_index != 0 {
+                        out.push_str(", ");
+                    }
+                    match site.callee {
+                        Some(guid) => {
+                            let _ =
+                                write!(out, "(callee: ^{}", slots.get(&guid).copied().unwrap_or(0));
+                        }
+                        None => out.push_str("(callee: null"),
+                    }
+                    out.push_str(", clones: (");
+                    for (clone_index, clone) in site.clones.iter().enumerate() {
+                        if clone_index != 0 {
+                            out.push_str(", ");
+                        }
+                        let _ = write!(out, "{clone}");
+                    }
+                    out.push_str("), stackIds: (");
+                    for (id_index, id) in site.stack_ids.iter().enumerate() {
+                        if id_index != 0 {
+                            out.push_str(", ");
+                        }
+                        let _ = write!(out, "{id}");
+                    }
+                    out.push_str("))");
+                }
+                out.push(')');
+            }
+        }
+        SummaryKind::Variable {
+            readonly,
+            writeonly,
+            constant,
+            vcall_visibility,
+            vtable_funcs,
+        } => {
+            let _ = write!(
+                out,
+                ", varFlags: (readonly: {}, writeonly: {}, constant: {}",
+                u8::from(*readonly),
+                u8::from(*writeonly),
+                u8::from(*constant)
+            );
+            if !vtable_funcs.is_empty() {
+                let _ = write!(out, ", vcall_visibility: {vcall_visibility}");
+            }
+            out.push(')');
+            if !vtable_funcs.is_empty() {
+                out.push_str(", vTableFuncs: (");
+                let mut first = true;
+                for (guid, offset) in vtable_funcs {
+                    if !first {
+                        out.push_str(", ");
+                    }
+                    first = false;
+                    let _ = write!(
+                        out,
+                        "(virtFunc: ^{}, offset: {offset})",
+                        slots.get(guid).copied().unwrap_or(0)
+                    );
+                }
+                out.push(')');
+            }
+        }
+        SummaryKind::Alias { aliasee } => {
+            out.push_str(", aliasee: ");
+            match aliasee.and_then(|guid| slots.get(&guid)) {
+                Some(slot) => {
+                    let _ = write!(out, "^{slot}");
+                }
+                None => out.push_str("null"),
+            }
+        }
+    }
+    if !value.refs.is_empty() {
+        out.push_str(", refs: (");
+        let mut first = true;
+        for reference in &value.refs {
+            if !first {
+                out.push_str(", ");
+            }
+            first = false;
+            write_summary_ref(out, reference, slots);
+        }
+        out.push(')');
+    }
+    out.push(')');
+}
+
+fn write_type_id_info(
+    out: &mut String,
+    value: &crate::summary::ValueSummary,
+    type_slots: &FastHashMap<u64, u32>,
+) {
+    let empty = value.type_tests.is_empty()
+        && value.type_test_assume_vcalls.is_empty()
+        && value.type_checked_load_vcalls.is_empty()
+        && value.type_test_assume_const_vcalls.is_empty()
+        && value.type_checked_load_const_vcalls.is_empty();
+    if empty {
+        return;
+    }
+    out.push_str(", typeIdInfo: (");
+    let mut first = true;
+    if !value.type_tests.is_empty() {
+        out.push_str("typeTests: (");
+        for (index, guid) in value.type_tests.iter().enumerate() {
+            if index != 0 {
+                out.push_str(", ");
+            }
+            match type_slots.get(guid) {
+                Some(slot) => {
+                    let _ = write!(out, "^{slot}");
+                }
+                None => {
+                    let _ = write!(out, "{guid}");
+                }
+            }
+        }
+        out.push(')');
+        first = false;
+    }
+    if !value.type_test_assume_vcalls.is_empty() {
+        if !first {
+            out.push_str(", ");
+        }
+        first = false;
+        write_non_const_vcalls(
+            out,
+            "typeTestAssumeVCalls",
+            &value.type_test_assume_vcalls,
+            type_slots,
+        );
+    }
+    if !value.type_checked_load_vcalls.is_empty() {
+        if !first {
+            out.push_str(", ");
+        }
+        first = false;
+        write_non_const_vcalls(
+            out,
+            "typeCheckedLoadVCalls",
+            &value.type_checked_load_vcalls,
+            type_slots,
+        );
+    }
+    if !value.type_test_assume_const_vcalls.is_empty() {
+        if !first {
+            out.push_str(", ");
+        }
+        first = false;
+        write_const_vcalls(
+            out,
+            "typeTestAssumeConstVCalls",
+            &value.type_test_assume_const_vcalls,
+            type_slots,
+        );
+    }
+    if !value.type_checked_load_const_vcalls.is_empty() {
+        if !first {
+            out.push_str(", ");
+        }
+        write_const_vcalls(
+            out,
+            "typeCheckedLoadConstVCalls",
+            &value.type_checked_load_const_vcalls,
+            type_slots,
+        );
+    }
+    out.push(')');
+}
+
+fn write_non_const_vcalls(
+    out: &mut String,
+    tag: &str,
+    calls: &[(u64, u64)],
+    type_slots: &FastHashMap<u64, u32>,
+) {
+    let _ = write!(out, "{tag}: (");
+    for (index, (guid, offset)) in calls.iter().enumerate() {
+        if index != 0 {
+            out.push_str(", ");
+        }
+        write_vfunc_id(out, *guid, *offset, type_slots);
+    }
+    out.push(')');
+}
+
+fn write_const_vcalls(
+    out: &mut String,
+    tag: &str,
+    calls: &[(u64, u64, Vec<u64>)],
+    type_slots: &FastHashMap<u64, u32>,
+) {
+    let _ = write!(out, "{tag}: (");
+    for (index, (guid, offset, args)) in calls.iter().enumerate() {
+        if index != 0 {
+            out.push_str(", ");
+        }
+        out.push('(');
+        write_vfunc_id(out, *guid, *offset, type_slots);
+        if !args.is_empty() {
+            out.push_str(", args: (");
+            for (arg_index, arg) in args.iter().enumerate() {
+                if arg_index != 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "{arg}");
+            }
+            out.push(')');
+        }
+        out.push(')');
+    }
+    out.push(')');
+}
+
+fn write_vfunc_id(out: &mut String, guid: u64, offset: u64, type_slots: &FastHashMap<u64, u32>) {
+    match type_slots.get(&guid) {
+        Some(slot) => {
+            let _ = write!(out, "vFuncId: (^{slot}, offset: {offset})");
+        }
+        None => {
+            let _ = write!(out, "vFuncId: (guid: {guid}, offset: {offset})");
+        }
+    }
+}
+
+fn alloc_type_name(kind: u8) -> &'static str {
+    match kind {
+        0 => "none",
+        1 => "notcold",
+        2 => "cold",
+        4 => "hot",
+        _ => "none",
+    }
+}
+
+fn write_summary_ref(out: &mut String, reference: &SummaryRef, slots: &FastHashMap<u64, u32>) {
+    match reference.kind {
+        RefKind::Normal => {}
+        RefKind::ReadOnly => out.push_str("readonly "),
+        RefKind::WriteOnly => out.push_str("writeonly "),
+    }
+    let _ = write!(out, "^{}", slots.get(&reference.guid).copied().unwrap_or(0));
+}
+
+fn write_summary_call(out: &mut String, call: &SummaryCall, slots: &FastHashMap<u64, u32>) {
+    let _ = write!(
+        out,
+        "(callee: ^{}",
+        slots.get(&call.guid).copied().unwrap_or(0)
+    );
+    if call.hotness != 0 {
+        let name = match call.hotness {
+            1 => "cold",
+            2 => "none",
+            3 => "hot",
+            4 => "critical",
+            _ => "unknown",
+        };
+        let _ = write!(out, ", hotness: {name}");
+    }
+    if call.tail {
+        out.push_str(", tail: 1");
+    }
+    out.push(')');
+}
+
+fn write_type_id_summary(out: &mut String, type_id: &TypeIdSummary) {
+    out.push_str(", summary: (typeTestRes: (kind: ");
+    out.push_str(match type_id.kind {
+        0 => "unsat",
+        1 => "byteArray",
+        2 => "inline",
+        3 => "single",
+        4 => "allOnes",
+        _ => "unknown",
+    });
+    let _ = write!(out, ", sizeM1BitWidth: {}", type_id.size_m1_bit_width);
+    if type_id.align_log2 != 0 {
+        let _ = write!(out, ", alignLog2: {}", type_id.align_log2);
+    }
+    if type_id.size_m1 != 0 {
+        let _ = write!(out, ", sizeM1: {}", type_id.size_m1);
+    }
+    if type_id.bit_mask != 0 {
+        let _ = write!(out, ", bitMask: {}", type_id.bit_mask);
+    }
+    if type_id.inline_bits != 0 {
+        let _ = write!(out, ", inlineBits: {}", type_id.inline_bits);
+    }
+    out.push(')');
+    if !type_id.wpd.is_empty() {
+        out.push_str(", wpdResolutions: (");
+        let mut first = true;
+        for wpd in &type_id.wpd {
+            if !first {
+                out.push_str(", ");
+            }
+            first = false;
+            write_wpd_resolution(out, wpd);
+        }
+        out.push(')');
+    }
+    out.push(')');
+}
+
+fn write_wpd_resolution(out: &mut String, wpd: &WpdResolution) {
+    let _ = write!(out, "(offset: {}, wpdRes: (kind: ", wpd.offset);
+    out.push_str(match wpd.kind {
+        0 => "indir",
+        1 => "singleImpl",
+        2 => "branchFunnel",
+        _ => "indir",
+    });
+    if let Some(name) = &wpd.single_impl_name {
+        let _ = write!(out, ", singleImplName: \"{name}\"");
+    }
+    if !wpd.by_arg.is_empty() {
+        out.push_str(", resByArg: (");
+        let mut first = true;
+        for by_arg in &wpd.by_arg {
+            if !first {
+                out.push_str(", ");
+            }
+            first = false;
+            write_wpd_by_arg(out, by_arg);
+        }
+        out.push(')');
+    }
+    out.push_str("))");
+}
+
+fn write_wpd_by_arg(out: &mut String, by_arg: &WpdByArg) {
+    out.push_str("args: (");
+    for (index, arg) in by_arg.args.iter().enumerate() {
+        if index != 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "{arg}");
+    }
+    out.push_str("), byArg: (kind: ");
+    out.push_str(match by_arg.kind {
+        0 => "indir",
+        1 => "uniformRetVal",
+        2 => "uniqueRetVal",
+        3 => "virtualConstProp",
+        _ => "indir",
+    });
+    if by_arg.kind == 1 || by_arg.kind == 2 {
+        let _ = write!(out, ", info: {}", by_arg.info);
+    }
+    if by_arg.byte != 0 || by_arg.bit != 0 {
+        let _ = write!(out, ", byte: {}, bit: {}", by_arg.byte, by_arg.bit);
+    }
+    out.push(')');
+}
+
+fn write_summary_flags(out: &mut String, flags: SummaryFlags) {
+    let _ = write!(
+        out,
+        "linkage: {}, visibility: {}, notEligibleToImport: {}, live: {}, dsoLocal: {}, canAutoHide: {}, importType: {}, noRenameOnPromotion: {}",
+        flags.linkage.summary_name(),
+        flags.visibility.summary_name(),
+        u8::from(flags.not_eligible_to_import),
+        u8::from(flags.live),
+        u8::from(flags.dso_local),
+        u8::from(flags.can_auto_hide),
+        flags.import_type.name(),
+        u8::from(flags.no_rename_on_promotion),
+    );
 }
 
 fn metadata_numbering(module: &Module) -> (Vec<MetadataId>, FastHashMap<MetadataId, u32>) {
@@ -2144,6 +2738,16 @@ fn group_body_text(text: &str) -> String {
             .next_back()
             .is_none_or(char::is_whitespace);
         let rest = &text[index..];
+        if at_boundary && rest.starts_with('"') {
+            if let Some(close) = rest[1..].find('"') {
+                let end = close + 2;
+                if rest[end..].starts_with("=\"\"") {
+                    out.push_str(&rest[..end]);
+                    index += end + 3;
+                    continue;
+                }
+            }
+        }
         let normalized = at_boundary
             .then(|| {
                 ["alignstack", "align"].into_iter().find_map(|name| {
@@ -2171,7 +2775,7 @@ fn group_body_text(text: &str) -> String {
     let mut strings = Vec::new();
     for attr in attrs {
         if attr.starts_with('"') {
-            strings.push(attr);
+            strings.push(attr.strip_suffix("=\"\"").unwrap_or(attr));
         } else {
             enums.push(attr);
         }
@@ -2956,6 +3560,10 @@ fn print_function(
         out.push_str(" section ");
         write_quoted_bytes(out, section.as_bytes());
     }
+    if let Some(partition) = function.partition() {
+        out.push_str(" partition ");
+        write_quoted_bytes(out, partition.as_bytes());
+    }
     if let Some(comdat) = function.comdat() {
         out.push_str(" comdat");
         if module.name(comdat) != module.name(function.name) {
@@ -2967,6 +3575,11 @@ fn print_function(
     if let Some(align) = function.align() {
         out.push_str(" align ");
         write_i128(out, i128::from(align));
+    }
+    if let Some(align) = function.preferred_align() {
+        out.push_str(" prefalign(");
+        write_i128(out, i128::from(align));
+        out.push(')');
     }
     if let Some(gc) = function.gc() {
         out.push_str(" gc ");
@@ -3481,9 +4094,14 @@ fn write_instruction(
             write_type(out, &module.types, *source_ty);
             out.push_str(", ");
             write_operand(module, function, *ptr, metadata_ids, out);
+            let print_all_types = indices.iter().any(|index| index.value.ty != ptr.ty);
             for index in indices {
                 out.push_str(", ");
-                write_operand(module, function, index.value, metadata_ids, out);
+                if print_all_types {
+                    write_operand(module, function, index.value, metadata_ids, out);
+                } else {
+                    write_value(module, function, index.value, metadata_ids, out);
+                }
             }
         }
         InstKind::Call { tail, data } => {
@@ -3521,6 +4139,7 @@ fn write_instruction(
                 program_addrspace,
                 out,
             );
+            write_gc_relocate_comment(module, function, *callee, args, metadata_ids, out);
         }
         InstKind::CallBr {
             data,
@@ -3683,8 +4302,10 @@ fn write_instruction(
             write_value(module, function, *cleanup_pad, metadata_ids, out);
             write_unwind_dest(module, function, *unwind_dest, positions, out);
         }
-        InstKind::Phi { incoming } => {
-            out.push_str("phi ");
+        InstKind::Phi { incoming, fastmath } => {
+            out.push_str("phi");
+            write_fastmath(*fastmath, out);
+            out.push(' ');
             if let Some((first, _)) = incoming.first() {
                 write_type(out, &module.types, first.ty);
                 out.push(' ');
@@ -4204,6 +4825,134 @@ fn write_operand(
     write_value(module, function, operand, metadata_ids, out);
 }
 
+fn write_gc_relocate_comment(
+    module: &Module,
+    function: &Function,
+    callee: Operand,
+    args: &[Operand],
+    metadata_ids: &FastHashMap<MetadataId, u32>,
+    out: &mut String,
+) {
+    let OperandKind::Function(id) = callee.kind() else {
+        return;
+    };
+    let name = module.name(module.functions[id].name);
+    if !name.starts_with("llvm.experimental.gc.relocate.") || args.len() < 3 {
+        return;
+    }
+    let (Some(base_index), Some(derived_index)) = (
+        constant_index(module, args[1]),
+        constant_index(module, args[2]),
+    ) else {
+        return;
+    };
+    let Some(statepoint) = statepoint_for_token(module, function, args[0]) else {
+        let undef = matches!(
+            args[0].kind(),
+            OperandKind::Const(id)
+                if matches!(
+                    module.constant(id).kind,
+                    ConstKind::Null | ConstKind::Undef | ConstKind::Poison
+                )
+        );
+        out.push_str(if undef {
+            " ; (undef, undef)"
+        } else {
+            " ; (invalid, invalid)"
+        });
+        return;
+    };
+    let bundle = statepoint
+        .operand_bundles
+        .iter()
+        .find(|bundle| bundle.tag == "gc-live");
+    let resolve = |index: i64, out: &mut String| {
+        if index < 0 {
+            out.push_str("invalid");
+            return;
+        }
+        let index = index as usize;
+        if let Some(bundle) = bundle {
+            if index > bundle.inputs.len() {
+                out.push_str("invalid");
+            } else if let Some(value) = bundle.inputs.get(index) {
+                write_value(module, function, *value, metadata_ids, out);
+            } else {
+                write_value(module, function, statepoint.callee, metadata_ids, out);
+            }
+        } else if let Some(value) = statepoint.args.get(index) {
+            write_value(module, function, *value, metadata_ids, out);
+        } else {
+            out.push_str("invalid");
+        }
+    };
+    out.push_str(" ; (");
+    resolve(base_index, out);
+    out.push_str(", ");
+    resolve(derived_index, out);
+    out.push(')');
+}
+
+fn constant_index(module: &Module, operand: Operand) -> Option<i64> {
+    let OperandKind::Const(id) = operand.kind() else {
+        return None;
+    };
+    match module.constant(id).kind {
+        ConstKind::Int(value) => Some(i64::from(value as u32 as i32)),
+        _ => None,
+    }
+}
+
+fn is_statepoint(module: &Module, data: &CallData) -> bool {
+    let OperandKind::Function(id) = data.callee.kind() else {
+        return false;
+    };
+    module
+        .name(module.functions[id].name)
+        .starts_with("llvm.experimental.gc.statepoint.")
+}
+
+fn statepoint_for_token<'a>(
+    module: &Module,
+    function: &'a Function,
+    token: Operand,
+) -> Option<&'a CallData> {
+    let OperandKind::Local(local) = token.kind() else {
+        return None;
+    };
+    for (inst_id, inst) in function.insts.iter() {
+        if function.inst_result(inst_id) != Some(local) {
+            continue;
+        }
+        match &inst.kind {
+            InstKind::Call { data, .. } | InstKind::Invoke { data, .. } => {
+                if is_statepoint(module, data) {
+                    return Some(data);
+                }
+            }
+            InstKind::LandingPad { .. } => {
+                let block = function
+                    .blocks
+                    .iter()
+                    .find(|(_, block)| block.insts.contains(&inst_id))
+                    .map(|(id, _)| id)?;
+                for (_, candidate) in function.insts.iter() {
+                    if let InstKind::Invoke {
+                        data, unwind_dest, ..
+                    } = &candidate.kind
+                        && *unwind_dest == block
+                        && is_statepoint(module, data)
+                    {
+                        return Some(data);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn write_value(
     module: &Module,
     function: &Function,
@@ -4264,6 +5013,10 @@ fn write_shuffle_mask(
         out.push('>');
     };
     match &constant.kind {
+        ConstKind::Undef | ConstKind::Poison => {
+            write_type(out, &module.types, operand.ty);
+            out.push_str(" poison");
+        }
         ConstKind::Aggregate(values)
             if !values.is_empty()
                 && !values.iter().all(|value| is_zero_constant(module, *value)) =>
@@ -4478,6 +5231,20 @@ fn operand_is_zero(module: &Module, operand: Operand) -> bool {
     matches!(
         operand.kind(),
         OperandKind::Const(id) if matches!(module.constant(id).kind, ConstKind::Int(0))
+    )
+}
+
+fn operand_is_global_value(module: &Module, operand: Operand) -> bool {
+    matches!(
+        operand.kind(),
+        OperandKind::Global(_) | OperandKind::Function(_)
+    ) || matches!(
+        operand.kind(),
+        OperandKind::Const(id)
+            if matches!(
+                module.constant(id).kind,
+                crate::constant::ConstKind::Global(_) | crate::constant::ConstKind::Function(_)
+            )
     )
 }
 
@@ -4715,7 +5482,9 @@ fn write_const_expr(
         }
         ConstExpr::Ptrauth { operands } => {
             out.push_str("ptrauth (");
-            let has_deact = operands.len() > 4 && !operand_is_null(module, operands[4]);
+            let has_deact = operands.len() > 4
+                && !operand_is_null(module, operands[4])
+                && operand_is_global_value(module, operands[4]);
             let has_addr =
                 has_deact || (operands.len() > 3 && !operand_is_null(module, operands[3]));
             let has_disc =
@@ -5006,7 +5775,168 @@ fn write_fastmath(flags: FastMath, out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::{print_module, print_module_chunks};
+    use crate::module::Module;
     use crate::parse_module;
+    use crate::summary::{
+        GlobalSummary, ModuleSummary, SummaryFlags, SummaryKind, SummaryModule, ValueSummary, guid,
+    };
+
+    #[test]
+    fn prints_module_summary() {
+        let mut module = Module::new();
+        let foo = module.intern("foo");
+        let bar = module.intern("bar");
+        module.summary = Some(ModuleSummary {
+            modules: vec![SummaryModule {
+                path: "x.bc".to_string(),
+                hash: [0; 5],
+            }],
+            flags: 0,
+            block_count: 0,
+            entries: vec![
+                GlobalSummary {
+                    guid: guid("foo"),
+                    name: Some(foo),
+                    summaries: vec![ValueSummary {
+                        module: 0,
+                        flags: SummaryFlags::default(),
+                        kind: SummaryKind::Function { insts: 1 },
+                        refs: Vec::new(),
+                        func_flags: 0,
+                        calls: Vec::new(),
+                        type_tests: Vec::new(),
+                        type_test_assume_vcalls: Vec::new(),
+                        type_checked_load_vcalls: Vec::new(),
+                        type_test_assume_const_vcalls: Vec::new(),
+                        type_checked_load_const_vcalls: Vec::new(),
+                        allocs: Vec::new(),
+                        callsites: Vec::new(),
+                    }],
+                },
+                GlobalSummary {
+                    guid: guid("bar"),
+                    name: Some(bar),
+                    summaries: vec![ValueSummary {
+                        module: 0,
+                        flags: SummaryFlags::default(),
+                        kind: SummaryKind::Variable {
+                            readonly: false,
+                            writeonly: false,
+                            constant: false,
+                            vcall_visibility: 0,
+                            vtable_funcs: Vec::new(),
+                        },
+                        refs: Vec::new(),
+                        func_flags: 0,
+                        calls: Vec::new(),
+                        type_tests: Vec::new(),
+                        type_test_assume_vcalls: Vec::new(),
+                        type_checked_load_vcalls: Vec::new(),
+                        type_test_assume_const_vcalls: Vec::new(),
+                        type_checked_load_const_vcalls: Vec::new(),
+                        allocs: Vec::new(),
+                        callsites: Vec::new(),
+                    }],
+                },
+            ],
+            type_ids: Vec::new(),
+            type_id_vtables: Vec::new(),
+            combined: false,
+        });
+        let text = print_module(&module);
+        assert!(text.contains("^0 = module: (path: \"x.bc\", hash: (0, 0, 0, 0, 0))"));
+        assert!(text.contains(
+            "^1 = gv: (name: \"foo\", summaries: (function: (module: ^0, flags: (linkage: external, visibility: default, notEligibleToImport: 0, live: 0, dsoLocal: 0, canAutoHide: 0, importType: definition, noRenameOnPromotion: 0), insts: 1))) ; guid = 6699318081062747564"
+        ));
+        assert!(text.contains(
+            "^2 = gv: (name: \"bar\", summaries: (variable: (module: ^0, flags: (linkage: external, visibility: default, notEligibleToImport: 0, live: 0, dsoLocal: 0, canAutoHide: 0, importType: definition, noRenameOnPromotion: 0), varFlags: (readonly: 0, writeonly: 0, constant: 0)))) ; guid = 16434608426314478903"
+        ));
+        assert!(text.contains("^3 = blockcount: 0"));
+    }
+
+    #[test]
+    fn prints_summary_type_id_info_and_memprof() {
+        use crate::summary::{
+            AllocInfo, CallsiteInfo, MibInfo, TypeIdSummary, WpdByArg, WpdResolution,
+        };
+
+        let mut module = Module::new();
+        let foo = module.intern("foo");
+        module.summary = Some(ModuleSummary {
+            modules: vec![SummaryModule {
+                path: "x.bc".to_string(),
+                hash: [0; 5],
+            }],
+            flags: 0,
+            block_count: 0,
+            entries: vec![GlobalSummary {
+                guid: guid("foo"),
+                name: Some(foo),
+                summaries: vec![ValueSummary {
+                    module: 0,
+                    flags: SummaryFlags::default(),
+                    kind: SummaryKind::Function { insts: 1 },
+                    refs: Vec::new(),
+                    func_flags: 0,
+                    calls: Vec::new(),
+                    type_tests: vec![123],
+                    type_test_assume_vcalls: vec![(123, 16)],
+                    type_checked_load_vcalls: Vec::new(),
+                    type_test_assume_const_vcalls: Vec::new(),
+                    type_checked_load_const_vcalls: Vec::new(),
+                    allocs: vec![AllocInfo {
+                        versions: vec![0],
+                        mibs: vec![MibInfo {
+                            alloc_type: 1,
+                            stack_ids: vec![7],
+                        }],
+                    }],
+                    callsites: vec![CallsiteInfo {
+                        callee: None,
+                        clones: vec![0],
+                        stack_ids: vec![9],
+                    }],
+                }],
+            }],
+            type_ids: vec![TypeIdSummary {
+                guid: 123,
+                name: "_ZTS1A".to_string(),
+                kind: 3,
+                size_m1_bit_width: 64,
+                align_log2: 0,
+                size_m1: 0,
+                bit_mask: 0,
+                inline_bits: 0,
+                wpd: vec![WpdResolution {
+                    offset: 16,
+                    kind: 1,
+                    single_impl_name: Some("A".to_string()),
+                    by_arg: vec![WpdByArg {
+                        args: vec![1, 2],
+                        kind: 0,
+                        info: 0,
+                        byte: 2,
+                        bit: 3,
+                    }],
+                }],
+            }],
+            type_id_vtables: Vec::new(),
+            combined: false,
+        });
+        let text = print_module(&module);
+        assert!(text.contains(
+            "typeIdInfo: (typeTests: (^2), typeTestAssumeVCalls: (vFuncId: (^2, offset: 16)))"
+        ));
+        assert!(
+            text.contains(
+                "allocs: ((versions: (none), memProf: ((type: notcold, stackIds: (7)))))"
+            )
+        );
+        assert!(text.contains("callsites: ((callee: null, clones: (0), stackIds: (9)))"));
+        assert!(text.contains(
+            "^2 = typeid: (name: \"_ZTS1A\", summary: (typeTestRes: (kind: single, sizeM1BitWidth: 64), wpdResolutions: ((offset: 16, wpdRes: (kind: singleImpl, singleImplName: \"A\", resByArg: (args: (1, 2), byArg: (kind: indir, byte: 2, bit: 3))))))) ; guid = 123"
+        ));
+    }
 
     #[test]
     fn chunked_output_matches_full() {

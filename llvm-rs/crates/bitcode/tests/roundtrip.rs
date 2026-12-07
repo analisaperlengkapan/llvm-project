@@ -2875,3 +2875,322 @@ define void @caller() {
         "nobuiltin attribute group missing:\n{text}"
     );
 }
+
+#[test]
+fn roundtrips_function_partition_prefalign_and_phi_fastmath() {
+    let source = r#"
+declare cc124 void @f()
+
+define void @g() partition "part" prefalign(8) {
+entry:
+  br label %next
+
+next:
+  %p = phi fast float [ 1.000000e+00, %entry ], [ 2.000000e+00, %next ]
+  ret void
+}
+"#;
+    let mut module = parse_module(source).expect("parse partition and phi fastmath");
+    verify_module(&module).expect("verify partition and phi fastmath");
+    let bytes = write_bitcode(&mut module).expect("write partition and phi fastmath");
+    let read = read_bitcode(&bytes).expect("read partition and phi fastmath");
+    verify_module(&read).expect("verify partition and phi fastmath after bitcode");
+    let text = print_module(&read);
+    assert!(
+        text.contains("declare amdgpu_gfx_whole_wave void @f()"),
+        "calling convention 124 did not print by name:\n{text}"
+    );
+    assert!(
+        text.contains("define void @g() partition \"part\" prefalign(8)"),
+        "function partition or preferred alignment was lost:\n{text}"
+    );
+    assert!(
+        text.contains("phi fast float"),
+        "phi fast-math flags were lost:\n{text}"
+    );
+}
+
+#[test]
+fn named_struct_return_intrinsic_upgrades_to_literal_struct() {
+    let source = r#"
+%struct.S = type { i32, i32 }
+
+declare %struct.S @llvm.aarch64.neon.ld2.v8i8.p0(ptr)
+
+define %struct.S @f(ptr %A) {
+  %v = call %struct.S @llvm.aarch64.neon.ld2.v8i8.p0(ptr %A)
+  ret %struct.S %v
+}
+"#;
+    let mut module = parse_module(source).expect("parse named struct return");
+    let bytes = write_bitcode(&mut module).expect("write named struct return");
+    let read = read_bitcode(&bytes).expect("read named struct return");
+    verify_module(&read).expect("verify upgraded named struct return");
+    let text = print_module(&read);
+    assert!(
+        text.contains("call { i32, i32 } @llvm.aarch64.neon.ld2.v8i8.p0(ptr %A)"),
+        "call return type was not upgraded:\n{text}"
+    );
+    assert!(
+        text.contains("extractvalue { i32, i32 }"),
+        "struct field extraction missing:\n{text}"
+    );
+    assert!(
+        text.contains("insertvalue %struct.S poison"),
+        "struct reconstruction missing:\n{text}"
+    );
+    assert!(
+        !text.contains("call %struct.S @llvm."),
+        "named struct return survived:\n{text}"
+    );
+}
+
+#[test]
+fn expands_unsupported_phi_const_expr_through_edge_block() {
+    let source = r#"
+@foo = global i32 0
+
+define i32 @test(i32 %arg) {
+entry:
+  switch i32 %arg, label %cont [
+    i32 1, label %cont
+    i32 2, label %nonconst
+  ]
+
+nonconst:
+  %cmp = icmp ne i32 %arg, 2
+  br i1 %cmp, label %cont, label %cont
+
+cont:
+  %res = phi i32 [ or (i32 ptrtoint (ptr @foo to i32), i32 5), %entry ], [ or (i32 ptrtoint (ptr @foo to i32), i32 5), %entry ], [ 1, %nonconst ], [ 1, %nonconst ]
+  ret i32 %res
+}
+"#;
+    let mut module = parse_module(source).expect("parse phi constexpr");
+    let bytes = write_bitcode(&mut module).expect("write phi constexpr");
+    let read = read_bitcode(&bytes).expect("read phi constexpr");
+    verify_module(&read).expect("verify expanded phi constexpr");
+    let text = print_module(&read);
+    assert!(
+        text.contains("phi.constexpr:"),
+        "edge block missing:\n{text}"
+    );
+    assert!(
+        text.contains("%constexpr = or i32 ptrtoint (ptr @foo to i32), 5"),
+        "constant expression was not expanded:\n{text}"
+    );
+    assert!(
+        text.contains("switch i32 %arg, label %phi.constexpr"),
+        "switch successor was not redirected:\n{text}"
+    );
+    assert!(
+        !text.contains("phi i32 [ or ("),
+        "constant expression survived in phi:\n{text}"
+    );
+}
+
+#[test]
+fn upgrades_amdgpu_unsafe_fp_atomics_attribute() {
+    let source = r#"
+define void @f(ptr %p, float %v) "amdgpu-unsafe-fp-atomics"="true" {
+  %x = atomicrmw fadd ptr %p, float %v seq_cst, align 4
+  ret void
+}
+"#;
+    let mut module = parse_module(source).expect("parse amdgpu attr");
+    let bytes = write_bitcode(&mut module).expect("write amdgpu attr");
+    let read = read_bitcode(&bytes).expect("read amdgpu attr");
+    verify_module(&read).expect("verify amdgpu upgrade");
+    let text = print_module(&read);
+    assert!(
+        text.contains("!amdgpu.no.fine.grained.host.memory !0"),
+        "host-memory metadata missing:\n{text}"
+    );
+    assert!(
+        text.contains("!amdgpu.no.remote.memory.access !0"),
+        "remote-memory metadata missing:\n{text}"
+    );
+    assert!(
+        text.contains("!amdgpu.ignore.denormal.mode !0"),
+        "denormal metadata missing:\n{text}"
+    );
+    assert!(
+        text.contains("!0 = !{}"),
+        "empty metadata node missing:\n{text}"
+    );
+    assert!(
+        !text.contains("amdgpu-unsafe-fp-atomics"),
+        "legacy attribute survived:\n{text}"
+    );
+}
+
+#[test]
+fn upgrades_denormal_fp_math_attributes() {
+    let source = r#"
+define void @f() "denormal-fp-math"="preserve-sign" {
+  ret void
+}
+
+define void @g() "denormal-fp-math"="foo,ieee" {
+  ret void
+}
+"#;
+    let mut module = parse_module(source).expect("parse denormal attr");
+    let bytes = write_bitcode(&mut module).expect("write denormal attr");
+    let read = read_bitcode(&bytes).expect("read denormal attr");
+    verify_module(&read).expect("verify denormal upgrade");
+    let text = print_module(&read);
+    assert!(
+        text.contains("denormal_fpenv(preservesign)"),
+        "denormal enum attribute missing:\n{text}"
+    );
+    assert!(
+        text.contains("\"denormal-fp-math\"=\"foo,ieee\""),
+        "invalid legacy attribute should be retained:\n{text}"
+    );
+}
+
+#[test]
+fn leaves_overloaded_struct_return_intrinsics_unchanged() {
+    let source = r#"
+%ty = type { i32 }
+
+define %ty @test(%ty %arg) {
+  %copy = call %ty @llvm.ssa.copy.s_tys(%ty %arg)
+  ret %ty %copy
+}
+
+define %ty @test_not_real_intrinsic() {
+  %ret = call %ty @llvm.dummy()
+  ret %ty %ret
+}
+
+declare %ty @llvm.dummy()
+declare %ty @llvm.ssa.copy.s_tys(%ty)
+"#;
+    let mut module = parse_module(source).expect("parse overloaded struct return");
+    let bytes = write_bitcode(&mut module).expect("write overloaded struct return");
+    let read = read_bitcode(&bytes).expect("read overloaded struct return");
+    let text = print_module(&read);
+    assert!(
+        text.contains("call %ty @llvm.ssa.copy.s_tys(%ty %arg)"),
+        "ssa.copy was incorrectly upgraded:\n{text}"
+    );
+    assert!(
+        text.contains("call %ty @llvm.dummy()"),
+        "unknown intrinsic was incorrectly upgraded:\n{text}"
+    );
+    assert!(
+        !text.contains("extractvalue { i32 }"),
+        "literal struct expansion leaked into overloaded intrinsic:\n{text}"
+    );
+}
+
+#[test]
+fn metadata_attachment_to_first_node_survives_bitcode() {
+    let source = r#"
+define void @f() {
+  %a = alloca i32, !foo !0
+  ret void
+}
+
+!0 = !{}
+"#;
+    let mut module = parse_module(source).expect("parse first-node attachment");
+    let bytes = write_bitcode(&mut module).expect("write first-node attachment");
+    let read = read_bitcode(&bytes).expect("read first-node attachment");
+    let text = print_module(&read);
+    assert!(
+        text.contains(", !foo !0"),
+        "attachment to metadata node 0 was dropped:\n{text}"
+    );
+}
+
+#[test]
+fn unknown_legacy_debug_calls_are_preserved() {
+    let source = r#"
+declare void @llvm.dbg.func.start(metadata)
+
+define void @f() {
+  call void @llvm.dbg.func.start(metadata !0)
+  ret void
+}
+
+!0 = !{}
+"#;
+    let mut module = parse_module(source).expect("parse legacy debug call");
+    let bytes = write_bitcode(&mut module).expect("write legacy debug call");
+    let read = read_bitcode(&bytes).expect("read legacy debug call");
+    let text = print_module(&read);
+    assert!(
+        text.contains("call void @llvm.dbg.func.start(metadata !0)"),
+        "unknown legacy debug call was removed:\n{text}"
+    );
+}
+
+#[test]
+fn cfi_functions_metadata_gains_external_guid() {
+    let source = r#"
+!cfi.functions = !{!0}
+!0 = !{!"external_addrtaken", i8 0, !1}
+!1 = !{i64 0, !"typeid1"}
+"#;
+    let mut module = parse_module(source).expect("parse old cfi.functions");
+    let bytes = write_bitcode(&mut module).expect("write old cfi.functions");
+    let read = read_bitcode(&bytes).expect("read old cfi.functions");
+    let text = print_module(&read);
+    assert!(
+        text.contains("i64 -1852568385965977066") && text.contains("external_addrtaken"),
+        "cfi.functions GUID upgrade missing:\n{text}"
+    );
+}
+
+#[test]
+fn gep_local_index_keeps_integer_type() {
+    let source = r#"
+define ptr @f(ptr %p, i64 %i) {
+  %g = getelementptr i64, ptr %p, i64 %i
+  ret ptr %g
+}
+"#;
+    let module = parse_module(source).expect("parse gep");
+    let text = print_module(&module);
+    assert!(
+        text.contains("getelementptr i64, ptr %p, i64 %i"),
+        "local GEP index lost its integer type:\n{text}"
+    );
+}
+
+#[test]
+fn roundtrips_combined_summary_bitcode() {
+    let source = r#"
+^0 = module: (path: "main.bc", hash: (1, 2, 3, 4, 5))
+^1 = gv: (guid: 1, summaries: (function: (module: ^0, flags: (linkage: external, visibility: default, notEligibleToImport: 0, live: 1, dsoLocal: 1, canAutoHide: 0, importType: definition, noRenameOnPromotion: 0), insts: 2)))
+^2 = flags: 97
+^3 = blockcount: 0
+"#;
+    let mut module = parse_module(source).expect("parse combined summary");
+    let printed = print_module(&module);
+    let bytes = write_bitcode(&mut module).expect("write combined summary");
+    let read = read_bitcode(&bytes).expect("read combined summary");
+    assert_eq!(printed, print_module(&read));
+}
+
+#[test]
+fn roundtrips_per_module_summary_bitcode() {
+    let source = r#"
+define void @main() {
+entry:
+  ret void
+}
+^0 = module: (path: "", hash: (0, 0, 0, 0, 0))
+^1 = gv: (name: "main", summaries: (function: (module: ^0, flags: (linkage: external, visibility: default, notEligibleToImport: 0, live: 1, dsoLocal: 1, canAutoHide: 0, importType: definition, noRenameOnPromotion: 0), insts: 1)))
+^2 = flags: 8
+^3 = blockcount: 0
+"#;
+    let mut module = parse_module(source).expect("parse per-module summary");
+    let printed = print_module(&module);
+    let bytes = write_bitcode(&mut module).expect("write per-module summary");
+    let read = read_bitcode(&bytes).expect("read per-module summary");
+    assert_eq!(printed, print_module(&read));
+}

@@ -5435,3 +5435,120 @@ fn prints_generic_subrange_constant_bounds() {
         "{printed}"
     );
 }
+
+#[test]
+fn empty_debug_name_is_distinct_from_missing_name() {
+    let printed = roundtrip(
+        r#"
+!named = !{!0, !1}
+!0 = !DIBasicType()
+!1 = !DIBasicType(name: "")
+"#,
+    );
+    assert!(printed.contains("!named = !{!0, !1}"), "{printed}");
+    assert_eq!(printed.matches("!DIBasicType(").count(), 2, "{printed}");
+    assert!(printed.contains("!DIBasicType(name: \"\")"), "{printed}");
+}
+
+#[test]
+fn inrange_getelementptr_constant_keeps_zero_indices() {
+    let printed = roundtrip(
+        r#"
+@nestedarray = global [2 x [4 x ptr]] zeroinitializer
+@a = alias ptr, getelementptr inbounds inrange(0, 4) ([4 x ptr], ptr @nestedarray, i32 0, i32 0)
+"#,
+    );
+    assert!(
+        printed.contains(
+            "@a = alias ptr, getelementptr inbounds inrange(0, 4) ([4 x ptr], ptr @nestedarray, i32 0, i32 0)"
+        ),
+        "{printed}"
+    );
+}
+
+#[test]
+fn upgrades_opaque_pointer_mem_intrinsics() {
+    let printed = roundtrip(
+        r#"
+define void @test(ptr %p) {
+  call void @llvm.memset.p0.i64(ptr %p, i8 55, i64 100, i32 4, i1 false)
+  ret void
+}
+declare void @llvm.memset.p0.i64(ptr nocapture writeonly, i8, i64, i32, i1)
+"#,
+    );
+    assert!(
+        printed.contains("call void @llvm.memset.p0.i64(ptr align 4 %p, i8 55, i64 100, i1 false)"),
+        "{printed}"
+    );
+    assert!(!printed.contains("i32 4"), "{printed}");
+}
+
+#[test]
+fn accepts_undef_call_callee() {
+    let printed = roundtrip(
+        r#"
+define void @f() {
+  call void undef()
+  ret void
+}
+"#,
+    );
+    assert!(printed.contains("call void undef()"), "{printed}");
+}
+
+#[test]
+fn drops_debug_info_with_local_globals_in_compile_unit() {
+    let printed = roundtrip(
+        r#"
+!llvm.dbg.cu = !{!0}
+!llvm.module.flags = !{!5}
+!0 = distinct !DICompileUnit(language: DW_LANG_C, file: !1, globals: !2)
+!1 = !DIFile(filename: "a.c", directory: "/")
+!2 = !{!3}
+!3 = !DIGlobalVariableExpression(var: !4, expr: !DIExpression())
+!4 = distinct !DIGlobalVariable(name: "a", scope: !0, file: !1, line: 1, isLocal: true, isDefinition: true)
+!5 = !{i32 2, !"Debug Info Version", i32 3}
+"#,
+    );
+    assert!(!printed.contains("!llvm.dbg.cu"), "{printed}");
+    assert!(printed.contains("!llvm.module.flags"), "{printed}");
+}
+
+#[test]
+fn upgrades_legacy_nvvm_intrinsics() {
+    let printed = roundtrip(
+        r#"
+declare i32 @llvm.nvvm.atomic.add.gen.i.cta.i32.p0(ptr, i32)
+declare i32 @llvm.nvvm.ldg.global.i.i32.p0(ptr, i32)
+declare void @llvm.nvvm.barrier0()
+
+define i32 @f(ptr %p, i32 %v) {
+  %a = call i32 @llvm.nvvm.atomic.add.gen.i.cta.i32.p0(ptr %p, i32 %v)
+  %l = call i32 @llvm.nvvm.ldg.global.i.i32.p0(ptr %p, i32 4)
+  call void @llvm.nvvm.barrier0()
+  %s = add i32 %a, %l
+  ret i32 %s
+}
+"#,
+    );
+    assert!(printed.contains("atomicrmw add ptr %p, i32 %v syncscope(\"block\")"));
+    assert!(printed.contains("load i32, ptr addrspace(1)"));
+    assert!(printed.contains("!invariant.load"));
+    assert!(printed.contains("call void @llvm.nvvm.barrier.cta.sync.aligned.all(i32 0)"));
+}
+
+#[test]
+fn upgrades_legacy_aarch64_sve_load_intrinsics() {
+    let printed = roundtrip(
+        r#"
+define <vscale x 32 x i8> @f(<vscale x 16 x i1> %pg, ptr %p) {
+  %r = call <vscale x 32 x i8> @llvm.aarch64.sve.ld2.nxv32i8(<vscale x 16 x i1> %pg, ptr %p)
+  ret <vscale x 32 x i8> %r
+}
+"#,
+    );
+    assert!(printed.contains("@llvm.aarch64.sve.ld2.sret.nxv16i8.p0"));
+    assert!(printed.contains("@llvm.vector.insert.nxv32i8.nxv16i8"));
+    assert!(printed.contains("extractvalue"));
+}

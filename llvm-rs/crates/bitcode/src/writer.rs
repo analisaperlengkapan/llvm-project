@@ -2,6 +2,10 @@
 
 use llvm_rust_ir::debug::{DebugKind, DebugNode, DebugRecord, DebugRecordKind};
 use llvm_rust_ir::inst::alignment_value;
+use llvm_rust_ir::summary::{
+    GlobalSummary, ImportType, ModuleSummary, RefKind, SummaryFlags, SummaryKind, TypeIdSummary,
+    ValueSummary,
+};
 use llvm_rust_ir::ty::write_type;
 use llvm_rust_ir::{
     Attribute, BinOp, BlockId, CallData, CastOp, CmpXchgData, ConstExpr, ConstId, ConstKind,
@@ -105,6 +109,33 @@ const MODULE_IFUNC: u32 = 18;
 const MODULE_SOURCE_FILENAME: u32 = 16;
 const MODULE_ASM: u32 = 4;
 const MODULE_ASM_PROPERTY: u32 = 19;
+const MODULE_CODE_GUIDLIST: u32 = 20;
+const MODULE_STRTAB_BLOCK: u32 = 19;
+const GLOBALVAL_SUMMARY_BLOCK: u32 = 20;
+const MST_CODE_ENTRY: u32 = 1;
+const MST_CODE_HASH: u32 = 2;
+const FS_PERMODULE_PROFILE: u32 = 2;
+const FS_COMBINED_PROFILE: u32 = 5;
+const FS_COMBINED_GLOBALVAR_INIT_REFS: u32 = 6;
+const FS_ALIAS: u32 = 7;
+const FS_COMBINED_ALIAS: u32 = 8;
+const FS_VERSION: u32 = 10;
+const FS_TYPE_TESTS: u32 = 11;
+const FS_TYPE_TEST_ASSUME_VCALLS: u32 = 12;
+const FS_TYPE_CHECKED_LOAD_VCALLS: u32 = 13;
+const FS_TYPE_TEST_ASSUME_CONST_VCALL: u32 = 14;
+const FS_TYPE_CHECKED_LOAD_CONST_VCALL: u32 = 15;
+const FS_VALUE_GUID: u32 = 16;
+const FS_FLAGS: u32 = 20;
+const FS_TYPE_ID: u32 = 21;
+const FS_TYPE_ID_METADATA: u32 = 22;
+const FS_PERMODULE_GLOBALVAR_INIT_REFS: u32 = 3;
+const FS_PERMODULE_VTABLE_GLOBALVAR_INIT_REFS: u32 = 23;
+const FS_BLOCK_COUNT: u32 = 24;
+const FS_COMBINED_CALLSITE_INFO: u32 = 28;
+const FS_COMBINED_ALLOC_INFO_NO_CONTEXT: u32 = 33;
+const FS_STACK_IDS: u32 = 30;
+const SUMMARY_VERSION: u64 = 14;
 
 const TYPE_NUMENTRY: u32 = 1;
 const TYPE_VOID: u32 = 2;
@@ -149,7 +180,7 @@ const CST_CE_EXTRACTELT: u32 = 14;
 const CST_CE_INSERTELT: u32 = 15;
 const CST_CE_SHUFFLEVEC: u32 = 16;
 const CST_CE_SHUFVEC_EX: u32 = 19;
-const CST_PTRAUTH: u32 = 33;
+const CST_PTRAUTH2: u32 = 34;
 const CST_DSO_LOCAL_EQUIVALENT: u32 = 27;
 const CST_NO_CFI_VALUE: u32 = 29;
 const CST_CE_CAST: u32 = 11;
@@ -216,6 +247,7 @@ const STRTAB_BLOB: u32 = 1;
 pub fn write_bitcode(module: &mut Module) -> Result<Vec<u8>> {
     ensure_implicit_alloca(module);
     ensure_token_none(module);
+    ensure_ptrauth_operands(module);
     let mut writer = Writer::new(module);
     writer.write()?;
     Ok(writer.finish())
@@ -225,9 +257,40 @@ pub fn write_bitcode(module: &mut Module) -> Result<Vec<u8>> {
 pub fn write_bitcode_to_file(module: &mut Module, file: File) -> Result<()> {
     ensure_implicit_alloca(module);
     ensure_token_none(module);
+    ensure_ptrauth_operands(module);
     let mut writer = Writer::new_file(module, file);
     writer.write()?;
     writer.finish_file()
+}
+
+fn ensure_ptrauth_operands(module: &mut Module) {
+    let i64_ty = module.types.int(64);
+    let zero = module.const_int(i64_ty, 0);
+    let ptr_ty = module.types.pointer();
+    let null = module.const_null(ptr_ty);
+    let ids: Vec<_> = module
+        .constants
+        .iter()
+        .filter_map(|(id, constant)| {
+            matches!(
+                &constant.kind,
+                ConstKind::Expr(ConstExpr::Ptrauth { operands }) if operands.len() < 5
+            )
+            .then_some(id)
+        })
+        .collect();
+    for id in ids {
+        let ConstKind::Expr(ConstExpr::Ptrauth { operands }) = &mut module.constants[id].kind
+        else {
+            continue;
+        };
+        if operands.len() < 3 {
+            operands.push(Operand::constant(i64_ty, zero));
+        }
+        while operands.len() < 5 {
+            operands.push(Operand::constant(ptr_ty, null));
+        }
+    }
 }
 
 fn ensure_implicit_alloca(module: &mut Module) {
@@ -593,6 +656,11 @@ impl<'a> Writer<'a> {
                 intern_shared_bytes(&mut strtab, &mut partition_offsets, Rc::clone(partition));
             }
         }
+        for &id in &function_ids {
+            if let Some(partition) = module.functions[id].partition() {
+                intern_shared_bytes(&mut strtab, &mut partition_offsets, Rc::clone(partition));
+            }
+        }
         let mut sync_scope_names = vec!["singlethread".to_string(), String::new()];
         let mut operand_bundle_tags = Vec::new();
         let mut operand_bundle_ids = FastHashMap::default();
@@ -750,7 +818,12 @@ impl<'a> Writer<'a> {
             let operands: Vec<u64> = layout.bytes().map(|b| b as u64).collect();
             self.stream.emit_record(MODULE_DATALAYOUT, &operands);
         }
-        if let Some(filename) = &self.module.source_filename {
+        let combined_summary = self
+            .module
+            .summary
+            .as_ref()
+            .is_some_and(|summary| summary.combined);
+        if !combined_summary && let Some(filename) = &self.module.source_filename {
             let operands: Vec<u64> = filename.bytes().map(|b| b as u64).collect();
             self.stream.emit_record(MODULE_SOURCE_FILENAME, &operands);
         }
@@ -769,6 +842,14 @@ impl<'a> Writer<'a> {
             let operands: Vec<u64> = fragment.text.bytes().map(u64::from).collect();
             self.stream.emit_record(MODULE_ASM, &operands);
         }
+        if self
+            .module
+            .summary
+            .as_ref()
+            .is_some_and(|summary| !summary.combined)
+        {
+            self.write_guid_list();
+        }
         self.write_sections();
         self.write_gc_names();
         self.write_comdats()?;
@@ -782,6 +863,19 @@ impl<'a> Writer<'a> {
         self.write_operand_bundle_tags();
         self.write_sync_scope_names();
         self.write_bodies()?;
+        if let Some(summary) = self.module.summary.clone() {
+            let has_content = summary.combined
+                || !summary.entries.is_empty()
+                || summary.flags != 0
+                || !summary.type_ids.is_empty()
+                || !summary.type_id_vtables.is_empty();
+            if has_content {
+                if summary.combined {
+                    self.write_module_strtab(&summary);
+                }
+                self.write_summary(&summary)?;
+            }
+        }
         self.stream.exit_block();
         self.write_strtab();
         Ok(())
@@ -1258,15 +1352,29 @@ impl<'a> Writer<'a> {
             }
         } else {
             entries.reserve(6);
-            let ret_attrs = expand_attributes(self.module, &function.ret_attrs)?;
+            let mut ret_attrs = (*expand_attributes(self.module, &function.ret_attrs)?).clone();
+            let param_tys: Vec<Type> = match self.module.types.get(function.ty) {
+                Type::Function { ret, params, .. } => {
+                    let ret_ty = self.module.types.get(*ret).clone();
+                    ret_attrs.retain(|attr| attribute_valid_for_type(self.module, attr, &ret_ty));
+                    params
+                        .iter()
+                        .map(|ty| self.module.types.get(*ty).clone())
+                        .collect()
+                }
+                _ => Vec::new(),
+            };
             if !ret_attrs.is_empty() {
-                entries.push((0, ret_attrs));
+                entries.push((0, ret_attrs.into()));
             }
             for index in 0..function.param_count() {
                 if let Some(attrs) = function.param_attrs_arc(index) {
-                    let attrs = expand_attributes(self.module, attrs)?;
+                    let mut attrs = (*expand_attributes(self.module, attrs)?).clone();
+                    if let Some(ty) = param_tys.get(index) {
+                        attrs.retain(|attr| attribute_valid_for_type(self.module, attr, ty));
+                    }
                     if !attrs.is_empty() {
-                        entries.push((index as u32 + 1, attrs));
+                        entries.push((index as u32 + 1, attrs.into()));
                     }
                 }
             }
@@ -1303,14 +1411,32 @@ impl<'a> Writer<'a> {
                 _ => continue,
             };
             entries.clear();
-            let ret_attrs = expand_attributes(self.module, ret_attrs)?;
+            let mut ret_attrs = (*expand_attributes(self.module, ret_attrs)?).clone();
+            if let Some(ret_ty) = match &inst.kind {
+                InstKind::Call { data, .. }
+                | InstKind::CallBr { data, .. }
+                | InstKind::Invoke { data, .. } => Some(data.ret_ty),
+                _ => None,
+            } {
+                let ret_ty = self.module.types.get(ret_ty).clone();
+                ret_attrs.retain(|attr| attribute_valid_for_type(self.module, attr, &ret_ty));
+            }
             if !ret_attrs.is_empty() {
-                entries.push((0, ret_attrs));
+                entries.push((0, ret_attrs.into()));
             }
             for (index, attrs) in arg_attrs.iter().enumerate() {
-                let attrs = expand_attributes(self.module, attrs)?;
+                let mut attrs = (*expand_attributes(self.module, attrs)?).clone();
+                if let Some(arg) = match &inst.kind {
+                    InstKind::Call { data, .. }
+                    | InstKind::CallBr { data, .. }
+                    | InstKind::Invoke { data, .. } => data.args.get(index),
+                    _ => None,
+                } {
+                    let ty = self.module.types.get(arg.ty).clone();
+                    attrs.retain(|attr| attribute_valid_for_type(self.module, attr, &ty));
+                }
                 if !attrs.is_empty() {
-                    entries.push((index as u32 + 1, attrs));
+                    entries.push((index as u32 + 1, attrs.into()));
                 }
             }
             let attrs = expand_function_attributes(self.module, attrs)?;
@@ -1558,6 +1684,20 @@ impl<'a> Writer<'a> {
             None => 0,
         };
         let gc = gc_id;
+        let (partition_offset, partition_len) = match function.partition() {
+            Some(partition) => {
+                let offset = *self
+                    .partition_offsets
+                    .get(partition)
+                    .ok_or_else(|| Error::bitcode("function partition was not interned"))?;
+                (
+                    u64::from(offset),
+                    llvm_rust_ir::encode_name_bytes(partition).len() as u64,
+                )
+            }
+            None => (0, 0),
+        };
+        let prefalign = encode_align(function.preferred_align()) as u64;
         let operands = [
             name_offset,
             name_len,
@@ -1583,9 +1723,9 @@ impl<'a> Writer<'a> {
             personality,
             function.dso_local as u64,
             u64::from(function.addrspace),
-            0,
-            0,
-            0,
+            partition_offset,
+            partition_len,
+            prefalign,
         ];
         self.stream.emit_record(MODULE_FUNCTION, &operands);
         Ok(())
@@ -1608,6 +1748,14 @@ impl<'a> Writer<'a> {
 
     /// Returns true when an instruction `dbg` attachment is represented by a
     /// `DEBUG_LOC` record instead of a metadata attachment.
+    fn attachment_is_live(module: &Module, attachment: &MetadataAttachment) -> bool {
+        attachment.kind != "dbg"
+            || module
+                .named_metadata
+                .iter()
+                .any(|(name, _)| module.name(*name) == "llvm.dbg.cu")
+    }
+
     fn debug_loc_uses_record(module: &Module, attachment: &MetadataAttachment) -> bool {
         if attachment.kind != "dbg" {
             return false;
@@ -1629,9 +1777,15 @@ impl<'a> Writer<'a> {
             return Ok(());
         }
         self.stream.enter_subblock(METADATA_ATTACHMENT_BLOCK, 3);
-        if !function.metadata().is_empty() {
-            let mut record = Vec::with_capacity(function.metadata().len() * 2);
-            for attachment in function.metadata() {
+        let function_attachments: Vec<_> = function
+            .metadata()
+            .iter()
+            .filter(|attachment| Self::attachment_is_live(self.module, attachment))
+            .cloned()
+            .collect();
+        if !function_attachments.is_empty() {
+            let mut record = Vec::with_capacity(function_attachments.len() * 2);
+            for attachment in &function_attachments {
                 self.push_attachment_pair(&mut record, attachment)?;
             }
             self.stream.emit_record(METADATA_ATTACHMENT, &record);
@@ -1641,17 +1795,19 @@ impl<'a> Writer<'a> {
         for (_, block) in function.blocks_in_order() {
             for inst_id in &block.insts {
                 let inst = function.insts.get(*inst_id);
-                let has_kept_attachment = inst
-                    .metadata()
-                    .iter()
-                    .any(|attachment| !Self::debug_loc_uses_record(self.module, attachment));
+                let has_kept_attachment = inst.metadata().iter().any(|attachment| {
+                    Self::attachment_is_live(self.module, attachment)
+                        && !Self::debug_loc_uses_record(self.module, attachment)
+                });
                 if !has_kept_attachment {
                     ordinal += 1;
                     continue;
                 }
                 record.push(ordinal);
                 for attachment in inst.metadata() {
-                    if Self::debug_loc_uses_record(self.module, attachment) {
+                    if !Self::attachment_is_live(self.module, attachment)
+                        || Self::debug_loc_uses_record(self.module, attachment)
+                    {
                         continue;
                     }
                     self.push_attachment_pair(&mut record, attachment)?;
@@ -1711,7 +1867,12 @@ impl<'a> Writer<'a> {
             if !self.module.functions[id].is_declaration {
                 continue;
             }
-            let attachments = self.module.functions[id].metadata().to_vec();
+            let attachments: Vec<_> = self.module.functions[id]
+                .metadata()
+                .iter()
+                .filter(|attachment| Self::attachment_is_live(self.module, attachment))
+                .cloned()
+                .collect();
             if !attachments.is_empty() {
                 let value = self.functions[id.index()];
                 self.write_global_decl_attachment(value, &attachments)?;
@@ -1719,7 +1880,12 @@ impl<'a> Writer<'a> {
         }
         for index in 0..self.ifunc_ids.len() {
             let id = self.ifunc_ids[index];
-            let attachments = self.module.globals[id].metadata().to_vec();
+            let attachments: Vec<_> = self.module.globals[id]
+                .metadata()
+                .iter()
+                .filter(|attachment| Self::attachment_is_live(self.module, attachment))
+                .cloned()
+                .collect();
             if !attachments.is_empty() {
                 let value = self.globals[id.index()];
                 self.write_global_decl_attachment(value, &attachments)?;
@@ -1727,7 +1893,12 @@ impl<'a> Writer<'a> {
         }
         for index in 0..self.global_ids.len() {
             let id = self.global_ids[index];
-            let attachments = self.module.globals[id].metadata().to_vec();
+            let attachments: Vec<_> = self.module.globals[id]
+                .metadata()
+                .iter()
+                .filter(|attachment| Self::attachment_is_live(self.module, attachment))
+                .cloned()
+                .collect();
             if !attachments.is_empty() {
                 let value = self.globals[id.index()];
                 self.write_global_decl_attachment(value, &attachments)?;
@@ -1801,10 +1972,13 @@ impl<'a> Writer<'a> {
                 } else {
                     0
                 };
+                let name = name.filter(|id| {
+                    !matches!(self.module.metadata(*id), Metadata::String(text) if text.is_empty())
+                });
                 let mut record = vec![
                     size_is_metadata | u64::from(node.distinct),
                     u64::from(*tag),
-                    self.debug_opt_id(*name)?,
+                    self.debug_opt_id(name)?,
                     match plain_size {
                         Some(value) => value,
                         None if size_is_metadata != 0 => self.debug_opt_id(*size)?,
@@ -1860,8 +2034,8 @@ impl<'a> Writer<'a> {
                     size_field,
                     u64::from(*align),
                     u64::from(*encoding),
-                    self.debug_opt_id(*char_type)?,
                 ];
+                let _ = char_type;
                 self.stream.emit_record(METADATA_STRING_TYPE, &record);
             }
             DebugKind::Macro {
@@ -2987,7 +3161,7 @@ impl<'a> Writer<'a> {
                         for operand in operands {
                             values.push(self.operand_value_id(&operand)? as u64);
                         }
-                        self.stream.emit_record(CST_PTRAUTH, &values);
+                        self.stream.emit_record(CST_PTRAUTH2, &values);
                     }
                 },
                 ConstKind::BlockAddress { function, block } => {
@@ -3891,7 +4065,7 @@ impl<'a> Writer<'a> {
                 }
                 self.stream.emit_record(FUNC_INST_CLEANUPRET, &operands);
             }
-            InstKind::Phi { incoming } => {
+            InstKind::Phi { incoming, fastmath } => {
                 let ty = result_type(function, arena_id)?;
                 let mut operands = Operands::new();
                 operands.push(self.type_index(ty)? as u64);
@@ -3900,6 +4074,10 @@ impl<'a> Writer<'a> {
                     let diff = inst_id as i64 - value_id as i64;
                     operands.push(encode_signed(diff));
                     operands.push(block_index(function, *block)? as u64);
+                }
+                let flags = fmf_bits(*fastmath);
+                if flags != 0 {
+                    operands.push(flags);
                 }
                 self.stream.emit_record(FUNC_INST_PHI, &operands);
             }
@@ -4173,6 +4351,490 @@ impl<'a> Writer<'a> {
             .ok_or_else(|| Error::bitcode("type missing from bitcode type table"))
     }
 
+    fn summary_strtab(&mut self, text: &str) -> u32 {
+        intern_shared(&mut self.strtab, &mut self.str_offsets, Rc::from(text))
+    }
+
+    fn summary_module_value_id(&self, entry: &GlobalSummary) -> Option<u32> {
+        let name = entry.name?;
+        if let Some(function) = self.module.function_named(name) {
+            let id = self.functions[function.index()];
+            if id != u32::MAX {
+                return Some(id);
+            }
+        }
+        if let Some(global) = self.module.global_named(name) {
+            let id = self.globals[global.index()];
+            if id != u32::MAX {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    fn write_guid_list(&mut self) {
+        let Some(summary) = self.module.summary.clone() else {
+            return;
+        };
+        let mut guids = vec![0u64; self.base_local as usize];
+        for entry in &summary.entries {
+            let Some(value_id) = self.summary_module_value_id(entry) else {
+                continue;
+            };
+            if let Some(slot) = guids.get_mut(value_id as usize) {
+                *slot = entry.guid;
+            }
+        }
+        let mut record = Vec::with_capacity(guids.len() * 2);
+        for guid in guids {
+            record.push(guid >> 32);
+            record.push(guid & 0xffff_ffff);
+        }
+        self.stream.emit_record(MODULE_CODE_GUIDLIST, &record);
+    }
+
+    fn write_module_strtab(&mut self, summary: &ModuleSummary) {
+        self.stream.enter_subblock(MODULE_STRTAB_BLOCK, 3);
+        for (index, module) in summary.modules.iter().enumerate() {
+            let mut values = Vec::with_capacity(module.path.len() + 1);
+            values.push(index as u64);
+            values.extend(module.path.bytes().map(u64::from));
+            self.stream.emit_record(MST_CODE_ENTRY, &values);
+            if module.hash.iter().any(|word| *word != 0) {
+                let hash: Vec<u64> = module.hash.iter().map(|word| u64::from(*word)).collect();
+                self.stream.emit_record(MST_CODE_HASH, &hash);
+            }
+        }
+        self.stream.exit_block();
+    }
+
+    fn write_summary(&mut self, summary: &ModuleSummary) -> Result<()> {
+        if summary.combined {
+            self.write_combined_summary(summary)
+        } else {
+            self.write_per_module_summary(summary)
+        }
+    }
+
+    fn write_type_metadata(&mut self, value: &ValueSummary) {
+        if !value.type_tests.is_empty() {
+            self.stream.emit_record(FS_TYPE_TESTS, &value.type_tests);
+        }
+        if !value.type_test_assume_vcalls.is_empty() {
+            let mut record = Vec::with_capacity(value.type_test_assume_vcalls.len() * 2);
+            for (guid, offset) in &value.type_test_assume_vcalls {
+                record.push(*guid);
+                record.push(*offset);
+            }
+            self.stream.emit_record(FS_TYPE_TEST_ASSUME_VCALLS, &record);
+        }
+        if !value.type_checked_load_vcalls.is_empty() {
+            let mut record = Vec::with_capacity(value.type_checked_load_vcalls.len() * 2);
+            for (guid, offset) in &value.type_checked_load_vcalls {
+                record.push(*guid);
+                record.push(*offset);
+            }
+            self.stream
+                .emit_record(FS_TYPE_CHECKED_LOAD_VCALLS, &record);
+        }
+        for (guid, offset, args) in &value.type_test_assume_const_vcalls {
+            let mut record = Vec::with_capacity(args.len() + 2);
+            record.push(*guid);
+            record.push(*offset);
+            record.extend(args.iter().copied());
+            self.stream
+                .emit_record(FS_TYPE_TEST_ASSUME_CONST_VCALL, &record);
+        }
+        for (guid, offset, args) in &value.type_checked_load_const_vcalls {
+            let mut record = Vec::with_capacity(args.len() + 2);
+            record.push(*guid);
+            record.push(*offset);
+            record.extend(args.iter().copied());
+            self.stream
+                .emit_record(FS_TYPE_CHECKED_LOAD_CONST_VCALL, &record);
+        }
+    }
+
+    fn write_per_module_summary(&mut self, summary: &ModuleSummary) -> Result<()> {
+        self.stream.enter_subblock(GLOBALVAL_SUMMARY_BLOCK, 4);
+        self.stream.emit_record(FS_VERSION, &[SUMMARY_VERSION]);
+        self.stream.emit_record(FS_FLAGS, &[summary.flags]);
+
+        let mut guid_values: FastHashMap<u64, u32> = FastHashMap::default();
+        for entry in &summary.entries {
+            if let Some(value_id) = self.summary_module_value_id(entry) {
+                guid_values.insert(entry.guid, value_id);
+            }
+        }
+
+        for entry in &summary.entries {
+            let Some(value_id) = self.summary_module_value_id(entry) else {
+                continue;
+            };
+            for value in &entry.summaries {
+                match &value.kind {
+                    SummaryKind::Function { insts } => {
+                        self.write_type_metadata(value);
+                        let mut record = vec![
+                            u64::from(value_id),
+                            encode_summary_flags(value.flags),
+                            *insts,
+                            value.func_flags,
+                            0,
+                            0,
+                            0,
+                        ];
+                        let mut refs: Vec<u64> = value
+                            .refs
+                            .iter()
+                            .filter_map(|reference| guid_values.get(&reference.guid).copied())
+                            .map(u64::from)
+                            .collect();
+                        refs.sort_unstable();
+                        let ro = value
+                            .refs
+                            .iter()
+                            .filter(|reference| {
+                                reference.kind == RefKind::ReadOnly
+                                    && guid_values.contains_key(&reference.guid)
+                            })
+                            .count();
+                        let wo = value
+                            .refs
+                            .iter()
+                            .filter(|reference| {
+                                reference.kind == RefKind::WriteOnly
+                                    && guid_values.contains_key(&reference.guid)
+                            })
+                            .count();
+                        record[4] = refs.len() as u64;
+                        record[5] = ro as u64;
+                        record[6] = wo as u64;
+                        record.extend(refs);
+                        for call in &value.calls {
+                            let Some(callee) = guid_values.get(&call.guid) else {
+                                continue;
+                            };
+                            record.push(u64::from(*callee));
+                            record.push(u64::from(call.hotness) | (u64::from(call.tail) << 3));
+                        }
+                        self.stream.emit_record(FS_PERMODULE_PROFILE, &record);
+                    }
+                    SummaryKind::Variable {
+                        readonly,
+                        writeonly,
+                        constant,
+                        vcall_visibility,
+                        vtable_funcs,
+                    } => {
+                        let mut record = vec![
+                            u64::from(value_id),
+                            encode_summary_flags(value.flags),
+                            u64::from(*readonly)
+                                | (u64::from(*writeonly) << 1)
+                                | (u64::from(*constant) << 2)
+                                | (u64::from(*vcall_visibility) << 3),
+                        ];
+                        let mut refs: Vec<u64> = value
+                            .refs
+                            .iter()
+                            .filter_map(|reference| guid_values.get(&reference.guid).copied())
+                            .map(u64::from)
+                            .collect();
+                        refs.sort_unstable();
+                        if vtable_funcs.is_empty() {
+                            record.extend(refs);
+                            self.stream
+                                .emit_record(FS_PERMODULE_GLOBALVAR_INIT_REFS, &record);
+                        } else {
+                            record.push(refs.len() as u64);
+                            record.extend(refs);
+                            for (guid, offset) in vtable_funcs {
+                                let Some(func) = guid_values.get(guid) else {
+                                    continue;
+                                };
+                                record.push(u64::from(*func));
+                                record.push(*offset);
+                            }
+                            self.stream
+                                .emit_record(FS_PERMODULE_VTABLE_GLOBALVAR_INIT_REFS, &record);
+                        }
+                    }
+                    SummaryKind::Alias { aliasee } => {
+                        let aliasee = aliasee
+                            .and_then(|guid| guid_values.get(&guid).copied())
+                            .unwrap_or(0);
+                        let record = [
+                            u64::from(value_id),
+                            encode_summary_flags(value.flags),
+                            u64::from(aliasee),
+                        ];
+                        self.stream.emit_record(FS_ALIAS, &record);
+                    }
+                }
+            }
+        }
+
+        for table in &summary.type_id_vtables {
+            let offset = self.summary_strtab(&table.name);
+            let mut record = vec![u64::from(offset), table.name.len() as u64];
+            for (address, guid) in &table.entries {
+                let Some(value_id) = guid_values.get(guid) else {
+                    continue;
+                };
+                record.push(*address);
+                record.push(u64::from(*value_id));
+            }
+            self.stream.emit_record(FS_TYPE_ID_METADATA, &record);
+        }
+        for type_id in &summary.type_ids {
+            let record = self.type_id_record(type_id);
+            self.stream.emit_record(FS_TYPE_ID, &record);
+        }
+
+        if summary.block_count != 0 {
+            self.stream
+                .emit_record(FS_BLOCK_COUNT, &[summary.block_count]);
+        }
+        self.stream.exit_block();
+        Ok(())
+    }
+
+    fn write_combined_summary(&mut self, summary: &ModuleSummary) -> Result<()> {
+        let mut guids: Vec<u64> = Vec::new();
+        for entry in &summary.entries {
+            guids.push(entry.guid);
+            for value in &entry.summaries {
+                for reference in &value.refs {
+                    guids.push(reference.guid);
+                }
+                for call in &value.calls {
+                    guids.push(call.guid);
+                }
+                if let SummaryKind::Alias {
+                    aliasee: Some(aliasee),
+                } = &value.kind
+                {
+                    guids.push(*aliasee);
+                }
+                if let SummaryKind::Variable { vtable_funcs, .. } = &value.kind {
+                    guids.extend(vtable_funcs.iter().map(|(guid, _)| *guid));
+                }
+                for site in &value.callsites {
+                    if let Some(callee) = site.callee {
+                        guids.push(callee);
+                    }
+                }
+            }
+        }
+        for table in &summary.type_id_vtables {
+            guids.extend(table.entries.iter().map(|(_, guid)| *guid));
+        }
+        guids.sort_unstable();
+        guids.dedup();
+        let ids: FastHashMap<u64, u32> = guids
+            .iter()
+            .enumerate()
+            .map(|(index, guid)| (*guid, index as u32 + 1))
+            .collect();
+        let mut stack_ids: Vec<u64> = Vec::new();
+        for entry in &summary.entries {
+            for value in &entry.summaries {
+                for alloc in &value.allocs {
+                    for mib in &alloc.mibs {
+                        stack_ids.extend(mib.stack_ids.iter().copied());
+                    }
+                }
+                for site in &value.callsites {
+                    stack_ids.extend(site.stack_ids.iter().copied());
+                }
+            }
+        }
+        stack_ids.sort_unstable();
+        stack_ids.dedup();
+        let stack_indices: FastHashMap<u64, u32> = stack_ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| (*id, index as u32))
+            .collect();
+
+        self.stream.enter_subblock(GLOBALVAL_SUMMARY_BLOCK, 4);
+        self.stream.emit_record(FS_VERSION, &[SUMMARY_VERSION]);
+        self.stream.emit_record(FS_FLAGS, &[summary.flags]);
+        for (guid, value_id) in &ids {
+            let record = [u64::from(*value_id), *guid >> 32, *guid & 0xffff_ffff];
+            self.stream.emit_record(FS_VALUE_GUID, &record);
+        }
+        if !stack_ids.is_empty() {
+            let mut record = Vec::with_capacity(stack_ids.len() * 2);
+            for id in &stack_ids {
+                record.push(*id >> 32);
+                record.push(*id & 0xffff_ffff);
+            }
+            self.stream.emit_record(FS_STACK_IDS, &record);
+        }
+
+        let mut aliases: Vec<[u64; 4]> = Vec::new();
+        for entry in &summary.entries {
+            let value_id = ids[&entry.guid];
+            for value in &entry.summaries {
+                let module = u64::from(value.module);
+                match &value.kind {
+                    SummaryKind::Function { insts } => {
+                        self.write_type_metadata(value);
+                        let mut record = vec![
+                            u64::from(value_id),
+                            module,
+                            encode_summary_flags(value.flags),
+                            *insts,
+                            value.func_flags,
+                            0,
+                            0,
+                            0,
+                            0,
+                        ];
+                        for reference in &value.refs {
+                            if let Some(id) = ids.get(&reference.guid) {
+                                record.push(u64::from(*id));
+                            }
+                        }
+                        let num_refs = record.len() - 9;
+                        record[6] = num_refs as u64;
+                        record[7] = value
+                            .refs
+                            .iter()
+                            .filter(|reference| {
+                                reference.kind == RefKind::ReadOnly
+                                    && ids.contains_key(&reference.guid)
+                            })
+                            .count() as u64;
+                        record[8] = value
+                            .refs
+                            .iter()
+                            .filter(|reference| {
+                                reference.kind == RefKind::WriteOnly
+                                    && ids.contains_key(&reference.guid)
+                            })
+                            .count() as u64;
+                        for call in &value.calls {
+                            if let Some(id) = ids.get(&call.guid) {
+                                record.push(u64::from(*id));
+                                record.push(u64::from(call.hotness) | (u64::from(call.tail) << 3));
+                            }
+                        }
+                        self.stream.emit_record(FS_COMBINED_PROFILE, &record);
+                        for site in &value.callsites {
+                            let callee = site
+                                .callee
+                                .and_then(|guid| ids.get(&guid).copied())
+                                .unwrap_or(0);
+                            let mut record = vec![
+                                u64::from(callee),
+                                site.stack_ids.len() as u64,
+                                site.clones.len() as u64,
+                            ];
+                            record.extend(
+                                site.stack_ids
+                                    .iter()
+                                    .filter_map(|id| stack_indices.get(id).copied())
+                                    .map(u64::from),
+                            );
+                            record.extend(site.clones.iter().copied());
+                            self.stream.emit_record(FS_COMBINED_CALLSITE_INFO, &record);
+                        }
+                        for alloc in &value.allocs {
+                            let mut record =
+                                vec![alloc.mibs.len() as u64, alloc.versions.len() as u64];
+                            record.extend(alloc.mibs.iter().map(|mib| u64::from(mib.alloc_type)));
+                            record.extend(alloc.versions.iter().map(|version| u64::from(*version)));
+                            self.stream
+                                .emit_record(FS_COMBINED_ALLOC_INFO_NO_CONTEXT, &record);
+                        }
+                    }
+                    SummaryKind::Variable {
+                        readonly,
+                        writeonly,
+                        constant,
+                        vcall_visibility,
+                        ..
+                    } => {
+                        let mut record = vec![
+                            u64::from(value_id),
+                            module,
+                            encode_summary_flags(value.flags),
+                            u64::from(*readonly)
+                                | (u64::from(*writeonly) << 1)
+                                | (u64::from(*constant) << 2)
+                                | (u64::from(*vcall_visibility) << 3),
+                        ];
+                        for reference in &value.refs {
+                            if let Some(id) = ids.get(&reference.guid) {
+                                record.push(u64::from(*id));
+                            }
+                        }
+                        self.stream
+                            .emit_record(FS_COMBINED_GLOBALVAR_INIT_REFS, &record);
+                    }
+                    SummaryKind::Alias { aliasee } => {
+                        let aliasee = aliasee
+                            .and_then(|guid| ids.get(&guid).copied())
+                            .unwrap_or(0);
+                        aliases.push([
+                            u64::from(value_id),
+                            module,
+                            encode_summary_flags(value.flags),
+                            u64::from(aliasee),
+                        ]);
+                    }
+                }
+            }
+        }
+        for record in aliases {
+            self.stream.emit_record(FS_COMBINED_ALIAS, &record);
+        }
+        for type_id in &summary.type_ids {
+            let record = self.type_id_record(type_id);
+            self.stream.emit_record(FS_TYPE_ID, &record);
+        }
+        if summary.block_count != 0 {
+            self.stream
+                .emit_record(FS_BLOCK_COUNT, &[summary.block_count]);
+        }
+        self.stream.exit_block();
+        Ok(())
+    }
+
+    fn type_id_record(&mut self, type_id: &TypeIdSummary) -> Vec<u64> {
+        let offset = self.summary_strtab(&type_id.name);
+        let mut record = vec![
+            u64::from(offset),
+            type_id.name.len() as u64,
+            u64::from(type_id.kind),
+            type_id.size_m1_bit_width,
+            type_id.align_log2,
+            type_id.size_m1,
+            type_id.bit_mask,
+            type_id.inline_bits,
+        ];
+        for wpd in &type_id.wpd {
+            record.push(wpd.offset);
+            record.push(u64::from(wpd.kind));
+            let name = wpd.single_impl_name.as_deref().unwrap_or("");
+            record.push(u64::from(self.summary_strtab(name)));
+            record.push(name.len() as u64);
+            record.push(wpd.by_arg.len() as u64);
+            for by_arg in &wpd.by_arg {
+                record.push(by_arg.args.len() as u64);
+                record.extend(by_arg.args.iter().copied());
+                record.push(u64::from(by_arg.kind));
+                record.push(by_arg.info);
+                record.push(by_arg.byte);
+                record.push(by_arg.bit);
+            }
+        }
+        record
+    }
+
     fn write_strtab(&mut self) {
         self.stream.enter_subblock(STRTAB_BLOCK, 3);
         let abbrev = self
@@ -4192,6 +4854,40 @@ impl<'a> Writer<'a> {
             .finish_file()
             .map_err(|error| Error::io(error.to_string()))
     }
+}
+
+fn encode_summary_flags(flags: SummaryFlags) -> u64 {
+    let linkage = match flags.linkage {
+        Linkage::External => 0,
+        Linkage::AvailableExternally => 1,
+        Linkage::LinkOnce => 2,
+        Linkage::LinkOnceOdr => 3,
+        Linkage::Weak => 4,
+        Linkage::WeakOdr => 5,
+        Linkage::Appending => 6,
+        Linkage::Internal => 7,
+        Linkage::Private => 8,
+        Linkage::ExternWeak => 9,
+        Linkage::Common => 10,
+    };
+    let visibility = match flags.visibility {
+        Visibility::Default => 0,
+        Visibility::Hidden => 1,
+        Visibility::Protected => 2,
+    };
+    let import = match flags.import_type {
+        ImportType::Definition => 0,
+        ImportType::Declaration => 1,
+    };
+    let raw = u64::from(flags.not_eligible_to_import)
+        | (u64::from(flags.live) << 1)
+        | (u64::from(flags.dso_local) << 2)
+        | (u64::from(flags.can_auto_hide) << 3);
+    (raw << 4)
+        | linkage
+        | (visibility << 8)
+        | (import << 10)
+        | (u64::from(flags.no_rename_on_promotion) << 11)
 }
 
 fn enumerate_type_order(module: &Module) -> Vec<TypeId> {
@@ -4226,15 +4922,338 @@ fn enumerate_type_order(module: &Module) -> Vec<TypeId> {
         order.push(id);
     }
 
+    let mut roots = Vec::new();
+    for global in module.globals.values() {
+        roots.push(global.ty);
+        if let Some(init) = global.init {
+            collect_constant_type_roots(module, init, &mut roots);
+        }
+    }
+    for function in module.functions.values() {
+        roots.push(function.ty);
+        for index in 0..function.locals.len() {
+            roots.push(function.local_type(index as u32));
+        }
+        collect_attribute_type_roots(module, &function.ret_attrs, &mut roots);
+        collect_attribute_type_roots(module, &function.attrs, &mut roots);
+        for index in 0..function.param_count() {
+            collect_attribute_type_roots(module, function.param_attrs(index), &mut roots);
+        }
+        for (_, inst) in function.insts.iter() {
+            collect_inst_type_roots(module, inst, &mut roots);
+        }
+    }
+    for (_, text) in module.attr_groups() {
+        collect_attribute_text_roots(module, text, &mut roots);
+    }
+    for constant in module.constants.values() {
+        if let Type::Struct {
+            name: Some(name), ..
+        } = module.types.get(constant.ty)
+            && (name.contains("objc_method") || name.contains("ivar_t") || name.contains("prop_t"))
+        {
+            eprintln!("DBG constant root type {name}");
+        }
+        roots.push(constant.ty);
+    }
+    for (_, metadata) in module.metadata.iter() {
+        match metadata {
+            Metadata::Value { ty, .. } | Metadata::LocalValue { ty, .. } => roots.push(*ty),
+            _ => {}
+        }
+    }
+    let mut reachable_state = vec![0u8; module.types.len()];
+    let mut reachable_order = Vec::with_capacity(module.types.len());
+    for root in roots {
+        if (root as usize) < module.types.len() {
+            visit(module, root, &mut reachable_state, &mut reachable_order);
+        }
+    }
+    let reachable: FastHashSet<TypeId> = reachable_order.into_iter().collect();
+
     let mut state = vec![0u8; module.types.len()];
     let mut order = Vec::with_capacity(module.types.len());
     for (id, ty) in module.types.iter() {
         if unused_opaque_type(module, id, ty) {
             continue;
         }
+        if !reachable.contains(&id) {
+            continue;
+        }
         visit(module, id, &mut state, &mut order);
     }
     order
+}
+
+fn collect_constant_type_roots(module: &Module, id: ConstId, roots: &mut Vec<TypeId>) {
+    let constant = module.constant(id);
+    roots.push(constant.ty);
+    match &constant.kind {
+        ConstKind::Aggregate(elements) => {
+            for element in elements {
+                collect_constant_type_roots(module, *element, roots);
+            }
+        }
+        ConstKind::Expr(expr) => match expr {
+            ConstExpr::Gep(gep) => {
+                roots.push(gep.source_ty);
+                push_operand_type(module, roots, &gep.ptr);
+                for index in &gep.indices {
+                    roots.push(index.ty);
+                    push_operand_type(module, roots, &index.value);
+                }
+            }
+            ConstExpr::Cast { value, .. }
+            | ConstExpr::DsoLocalEquivalent { value }
+            | ConstExpr::NoCfi { value }
+            | ConstExpr::Unary { value, .. } => push_operand_type(module, roots, value),
+            ConstExpr::Select {
+                cond,
+                true_value,
+                false_value,
+            } => {
+                push_operand_type(module, roots, cond);
+                push_operand_type(module, roots, true_value);
+                push_operand_type(module, roots, false_value);
+            }
+            ConstExpr::Cmp { lhs, rhs, .. } | ConstExpr::Binary { lhs, rhs, .. } => {
+                push_operand_type(module, roots, lhs);
+                push_operand_type(module, roots, rhs);
+            }
+            ConstExpr::InsertElement {
+                vector,
+                value,
+                index,
+            } => {
+                push_operand_type(module, roots, vector);
+                push_operand_type(module, roots, value);
+                push_operand_type(module, roots, index);
+            }
+            ConstExpr::ExtractElement { vector, index } => {
+                push_operand_type(module, roots, vector);
+                push_operand_type(module, roots, index);
+            }
+            ConstExpr::ShuffleVector { lhs, rhs, mask } => {
+                push_operand_type(module, roots, lhs);
+                push_operand_type(module, roots, rhs);
+                push_operand_type(module, roots, mask);
+            }
+            ConstExpr::Ptrauth { operands } => {
+                for operand in operands {
+                    push_operand_type(module, roots, operand);
+                }
+            }
+        },
+        ConstKind::InlineAsm(data) => roots.push(data.fn_ty),
+        _ => {}
+    }
+}
+
+fn push_operand_type(module: &Module, roots: &mut Vec<TypeId>, operand: &Operand) {
+    roots.push(operand.ty);
+    if let OperandKind::Const(id) = operand.kind() {
+        collect_constant_type_roots(module, id, roots);
+    }
+}
+
+fn type_named(module: &Module, name: &str) -> Option<TypeId> {
+    module.types.iter().find_map(|(id, ty)| match ty {
+        Type::Struct {
+            name: Some(existing),
+            ..
+        } if existing.as_ref() == name => Some(id),
+        _ => None,
+    })
+}
+
+fn type_from_text(module: &Module, text: &str) -> Option<TypeId> {
+    let text = text.trim();
+    if let Some(name) = text.strip_prefix('%') {
+        return type_named(module, name.trim_matches('"'));
+    }
+    let compact: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+    module.types.iter().find_map(|(id, _)| {
+        let display = module.types.display(id).to_string();
+        if display == text {
+            return Some(id);
+        }
+        let candidate: String = display.chars().filter(|ch| !ch.is_whitespace()).collect();
+        (candidate == compact).then_some(id)
+    })
+}
+
+fn collect_attribute_text_roots(module: &Module, text: &str, roots: &mut Vec<TypeId>) {
+    let mut rest = text;
+    while let Some(open) = rest.find('(') {
+        let tail = &rest[open + 1..];
+        let Some(close) = tail.find(')') else {
+            break;
+        };
+        if let Some(id) = type_from_text(module, &tail[..close]) {
+            roots.push(id);
+        }
+        rest = &tail[close + 1..];
+    }
+}
+
+fn collect_attribute_type_roots(module: &Module, attrs: &[Attribute], roots: &mut Vec<TypeId>) {
+    for attr in attrs {
+        if let Some((_, Some(text))) = parse_type_attribute(&attr.0) {
+            if let Some(id) = type_from_text(module, text) {
+                roots.push(id);
+            }
+        }
+        collect_attribute_text_roots(module, &attr.0, roots);
+    }
+}
+
+fn collect_inst_type_roots(module: &Module, inst: &Instruction, roots: &mut Vec<TypeId>) {
+    use InstKind::*;
+    match &inst.kind {
+        Binary { lhs, rhs, .. } | ICmp { lhs, rhs, .. } | FCmp { lhs, rhs, .. } => {
+            push_operand_type(module, roots, lhs);
+            push_operand_type(module, roots, rhs);
+        }
+        FNeg { value, .. }
+        | Resume { value }
+        | Freeze { value }
+        | CatchRet {
+            catch_pad: value, ..
+        } => push_operand_type(module, roots, value),
+        Alloca { elem_ty, count, .. } => {
+            roots.push(*elem_ty);
+            if let Some(count) = count {
+                push_operand_type(module, roots, count);
+            }
+        }
+        Load { ty, ptr, .. } => {
+            roots.push(*ty);
+            push_operand_type(module, roots, ptr);
+        }
+        Store { value, ptr, .. } => {
+            push_operand_type(module, roots, value);
+            push_operand_type(module, roots, ptr);
+        }
+        AtomicRmw { ptr, value, .. } => {
+            push_operand_type(module, roots, ptr);
+            push_operand_type(module, roots, value);
+        }
+        CmpXchg { data } => {
+            push_operand_type(module, roots, &data.ptr);
+            push_operand_type(module, roots, &data.cmp);
+            push_operand_type(module, roots, &data.new);
+        }
+        Gep {
+            source_ty,
+            ptr,
+            indices,
+            ..
+        } => {
+            roots.push(*source_ty);
+            push_operand_type(module, roots, ptr);
+            for index in indices.iter() {
+                roots.push(index.ty);
+                push_operand_type(module, roots, &index.value);
+            }
+        }
+        Call { data, .. } | CallBr { data, .. } | Invoke { data, .. } => {
+            roots.push(data.ret_ty);
+            roots.push(data.fn_ty);
+            push_operand_type(module, roots, &data.callee);
+            for arg in &data.args {
+                push_operand_type(module, roots, arg);
+            }
+            for bundle in &data.operand_bundles {
+                for input in &bundle.inputs {
+                    push_operand_type(module, roots, input);
+                }
+            }
+            collect_attribute_type_roots(module, &data.ret_attrs, roots);
+            collect_attribute_type_roots(module, &data.attrs, roots);
+            for attrs in &data.arg_attrs {
+                collect_attribute_type_roots(module, attrs, roots);
+            }
+        }
+        LandingPad { ty, clauses, .. } => {
+            roots.push(*ty);
+            for (_, operand) in clauses {
+                push_operand_type(module, roots, operand);
+            }
+        }
+        CatchSwitch { data } => {
+            if let Some(parent) = &data.parent_pad {
+                push_operand_type(module, roots, parent);
+            }
+        }
+        CatchPad { parent_pad, args } | CleanupPad { parent_pad, args } => {
+            if let Some(parent) = parent_pad {
+                push_operand_type(module, roots, parent);
+            }
+            for arg in args.iter() {
+                push_operand_type(module, roots, arg);
+            }
+        }
+        CleanupRet { cleanup_pad, .. } => push_operand_type(module, roots, cleanup_pad),
+        Phi { incoming, .. } => {
+            for (operand, _) in incoming {
+                push_operand_type(module, roots, operand);
+            }
+        }
+        Select {
+            cond,
+            on_true,
+            on_false,
+            ..
+        } => {
+            push_operand_type(module, roots, cond);
+            push_operand_type(module, roots, on_true);
+            push_operand_type(module, roots, on_false);
+        }
+        Cast { value, to, .. } => {
+            push_operand_type(module, roots, value);
+            roots.push(*to);
+        }
+        Ret { value } => {
+            if let Some(value) = value {
+                push_operand_type(module, roots, value);
+            }
+        }
+        CondBr { cond, .. } => push_operand_type(module, roots, cond),
+        Switch { value, .. } => push_operand_type(module, roots, value),
+        ExtractValue { aggregate, .. } => push_operand_type(module, roots, aggregate),
+        InsertValue { data } => {
+            push_operand_type(module, roots, &data.aggregate);
+            push_operand_type(module, roots, &data.value);
+        }
+        ExtractElement { vector, index } => {
+            push_operand_type(module, roots, vector);
+            push_operand_type(module, roots, index);
+        }
+        InsertElement {
+            vector,
+            value,
+            index,
+        } => {
+            push_operand_type(module, roots, vector);
+            push_operand_type(module, roots, value);
+            push_operand_type(module, roots, index);
+        }
+        ShuffleVector {
+            first,
+            second,
+            mask,
+        } => {
+            push_operand_type(module, roots, first);
+            push_operand_type(module, roots, second);
+            push_operand_type(module, roots, mask);
+        }
+        VaArg { list, ty } => {
+            push_operand_type(module, roots, list);
+            roots.push(*ty);
+        }
+        IndirectBr { address, .. } => push_operand_type(module, roots, address),
+        Br { .. } | Fence { .. } | Unreachable => {}
+    }
 }
 
 fn unused_opaque_type(module: &Module, id: TypeId, ty: &Type) -> bool {
@@ -4519,6 +5538,42 @@ fn fcmp_code(pred: FcmpPred) -> u32 {
         FcmpPred::Ule => 13,
         FcmpPred::Une => 14,
         FcmpPred::True => 15,
+    }
+}
+
+fn attribute_valid_for_type(module: &Module, attr: &Attribute, ty: &Type) -> bool {
+    fn float_like(module: &Module, ty: &Type) -> bool {
+        match ty {
+            Type::Float(_) => true,
+            Type::Vector { elem, .. } => float_like(module, module.types.get(*elem)),
+            _ => false,
+        }
+    }
+    fn int_like(module: &Module, ty: &Type) -> bool {
+        match ty {
+            Type::Int(_) | Type::Byte(_) => true,
+            Type::Vector { elem, .. } => int_like(module, module.types.get(*elem)),
+            _ => false,
+        }
+    }
+    let text = attr.0.trim();
+    let base = text
+        .split(|c: char| c == ' ' || c == '(')
+        .next()
+        .unwrap_or(text);
+    match base {
+        "byval" | "sret" | "inalloca" | "preallocated" | "swiftasync" | "swifterror"
+        | "swiftself" | "nest" | "writable" | "byref" | "dead_on_return" | "dead_on_unwind" => {
+            matches!(ty, Type::Pointer(_))
+        }
+        "signext" | "zeroext" => int_like(module, ty),
+        "nofpclass" => float_like(module, ty),
+        _ => {
+            if let Some(align) = parse_align_attribute(text) {
+                return align.is_power_of_two() && align <= (1u64 << 32);
+            }
+            true
+        }
     }
 }
 

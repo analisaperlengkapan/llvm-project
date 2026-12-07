@@ -6,14 +6,19 @@ use std::sync::Arc;
 
 use llvm_rust_ir::debug::{self, DebugKind, DebugNode, DebugRecord, DebugRecordKind};
 use llvm_rust_ir::inst::alignment;
+use llvm_rust_ir::summary::{
+    AllocInfo, CallsiteInfo, GlobalSummary, ImportType, MibInfo, ModuleSummary, RefKind,
+    SummaryCall, SummaryFlags, SummaryKind, SummaryModule, SummaryRef, TypeIdCompatibleVtable,
+    TypeIdSummary, ValueSummary, WpdByArg, WpdResolution, global_guid, guid,
+};
 use llvm_rust_ir::ty::INVALID_TYPE;
 use llvm_rust_ir::{
     AtomicOrdering, AtomicRmwOp, Attribute, BinOp, BlockId, CallData, CastOp, CmpXchgData,
     CodeModel, ComdatSelection, ConstExpr, ConstId, ConstKind, Constant, DllStorageClass, FastMath,
     FcmpPred, FuncId, Function, GLOBAL_SANITIZE_ALL, GepExpr, GepIndex, Global, GlobalId,
     GlobalKind, IcmpPred, InlineAsmData, InsertValueData, InstId, InstKind, IntFlags,
-    LandingPadClause, Linkage, Metadata, MetadataAttachment, MetadataId, MetadataOperand, Module,
-    Operand, OperandBundle, OperandKind, SyncScope, TailKind, ThreadLocal, Type, TypeId,
+    LandingPadClause, Linkage, LocalId, Metadata, MetadataAttachment, MetadataId, MetadataOperand,
+    Module, Operand, OperandBundle, OperandKind, SyncScope, TailKind, ThreadLocal, Type, TypeId,
     UseListOrder, UseListTarget, Visibility, append_metadata_attachment, canonicalize_section_name,
     decode_name_bytes, merge_metadata_attachments,
 };
@@ -177,6 +182,38 @@ const MODULE_GLOBALVAR: u64 = 7;
 const MODULE_FUNCTION: u64 = 8;
 const MODULE_ALIAS: u64 = 14;
 const MODULE_ALIAS_OLD: u64 = 9;
+
+const MODULE_STRTAB_BLOCK: u32 = 19;
+const GLOBALVAL_SUMMARY_BLOCK: u32 = 20;
+const FULL_LTO_GLOBALVAL_SUMMARY_BLOCK: u32 = 24;
+const MST_CODE_ENTRY: u64 = 1;
+const MST_CODE_HASH: u64 = 2;
+const FS_PERMODULE: u64 = 1;
+const FS_PERMODULE_PROFILE: u64 = 2;
+const FS_PERMODULE_GLOBALVAR_INIT_REFS: u64 = 3;
+const FS_COMBINED: u64 = 4;
+const FS_COMBINED_PROFILE: u64 = 5;
+const FS_COMBINED_GLOBALVAR_INIT_REFS: u64 = 6;
+const FS_ALIAS: u64 = 7;
+const FS_COMBINED_ALIAS: u64 = 8;
+const FS_VERSION: u64 = 10;
+const FS_TYPE_TESTS: u64 = 11;
+const FS_TYPE_TEST_ASSUME_VCALLS: u64 = 12;
+const FS_TYPE_CHECKED_LOAD_VCALLS: u64 = 13;
+const FS_TYPE_TEST_ASSUME_CONST_VCALL: u64 = 14;
+const FS_TYPE_CHECKED_LOAD_CONST_VCALL: u64 = 15;
+const FS_VALUE_GUID: u64 = 16;
+const FS_PERMODULE_RELBF: u64 = 19;
+const FS_FLAGS: u64 = 20;
+const FS_TYPE_ID: u64 = 21;
+const FS_TYPE_ID_METADATA: u64 = 22;
+const FS_PERMODULE_VTABLE_GLOBALVAR_INIT_REFS: u64 = 23;
+const FS_BLOCK_COUNT: u64 = 24;
+const FS_COMBINED_CALLSITE_INFO: u64 = 28;
+const FS_COMBINED_ALLOC_INFO: u64 = 29;
+const FS_STACK_IDS: u64 = 30;
+const FS_COMBINED_ALLOC_INFO_NO_CONTEXT: u64 = 33;
+const MODULE_CODE_GUIDLIST: u64 = 20;
 const MODULE_SOURCE_FILENAME: u64 = 16;
 const MODULE_ASM: u64 = 4;
 const MODULE_ASM_PROPERTY: u64 = 19;
@@ -423,6 +460,14 @@ pub fn read_bitcode_with_release(bytes: &[u8], mut release: impl FnMut(usize)) -
         blocks_scratch: Vec::new(),
         value_name_cache: [None; 256],
         long_value_name_cache: [None; 128],
+        guid_list: Vec::new(),
+        summary_modules: Vec::new(),
+        summary_value_guids: FastHashMap::default(),
+        summary_flags: 0,
+        summary_stack_ids: Vec::new(),
+        saw_module_strtab: false,
+        summary_type_ids: Vec::new(),
+        summary_type_id_vtables: Vec::new(),
     };
     if let Some(triple) = target_triple {
         reader.module.target_triple = Some(
@@ -435,6 +480,7 @@ pub fn read_bitcode_with_release(bytes: &[u8], mut release: impl FnMut(usize)) -
     })?;
     reader.finish_metadata()?;
     reader.module.upgrade_clang_arc_use();
+    reader.module.upgrade_pointer_vector_bitcasts();
     if reader.module.has_named_objc_marker() {
         reader.module.upgrade_arc_runtime_calls();
     }
@@ -449,9 +495,12 @@ pub fn read_bitcode_with_release(bytes: &[u8], mut release: impl FnMut(usize)) -
     reader.resolve_block_addresses()?;
     reader.fill_legacy_type_attributes();
     reader.upgrade_x86_intrcc_byval();
+    reader.upgrade_amdgpu_unsafe_fp_atomics()?;
+    reader.upgrade_denormal_fp_math()?;
     reader.upgrade_legacy_mem_intrinsics();
     reader.upgrade_strictfp_calls()?;
     reader.remangle_legacy_pointer_intrinsics();
+    reader.upgrade_struct_return_intrinsics()?;
     reader.module.fold_trivial_constants();
     reader.module.expand_removed_const_exprs();
     reader.upgrade_global_ctors_dtors();
@@ -577,17 +626,101 @@ pub fn read_bitcode_with_release(bytes: &[u8], mut release: impl FnMut(usize)) -
     llvm_rust_ir::upgrade_landingpad_personality(&mut reader.module);
     llvm_rust_ir::upgrade_debug_intrinsics(&mut reader.module);
     reader.upgrade_module_flags();
+    reader.module.upgrade_cfi_functions_metadata();
     reader.upgrade_cu_subprograms();
     reader.upgrade_cu_variables();
     reader.resolve_legacy_type_refs();
     reader.upgrade_cu_locals();
-    reader.module.drop_invalid_debug_info(true);
+    reader.module.drop_invalid_debug_info(false);
     reader.module.assign_numeric_type_names();
     reader.module.assign_unnamed_slots();
     Ok(reader.module)
 }
 
 type AttributeList = Arc<Vec<(u32, Arc<Vec<Attribute>>)>>;
+
+fn int_mask(width: u32) -> u128 {
+    if width >= 128 {
+        u128::MAX
+    } else if width == 0 {
+        0
+    } else {
+        (1u128 << width) - 1
+    }
+}
+
+fn fold_int_binary(op: BinOp, lhs: u128, rhs: u128, width: u32) -> Option<u128> {
+    let mask = int_mask(width);
+    let signed = |value: u128| -> i128 {
+        let value = value & mask;
+        if width == 0 {
+            0
+        } else if width >= 128 {
+            value as i128
+        } else if value & (1u128 << (width - 1)) != 0 {
+            (value | !mask) as i128
+        } else {
+            value as i128
+        }
+    };
+    let value = match op {
+        BinOp::Add => lhs.wrapping_add(rhs),
+        BinOp::Sub => lhs.wrapping_sub(rhs),
+        BinOp::Mul => lhs.wrapping_mul(rhs),
+        BinOp::And => lhs & rhs,
+        BinOp::Or => lhs | rhs,
+        BinOp::Xor => lhs ^ rhs,
+        BinOp::Shl => lhs.checked_shl(u32::try_from(rhs).ok()?)?,
+        BinOp::LShr => (lhs & mask).checked_shr(u32::try_from(rhs).ok()?)?,
+        BinOp::AShr => {
+            let shift = u32::try_from(rhs).ok()?;
+            if shift >= 128 {
+                if signed(lhs) < 0 { !0 } else { 0 }
+            } else {
+                (signed(lhs) >> shift) as u128
+            }
+        }
+        BinOp::UDiv => {
+            let rhs = rhs & mask;
+            if rhs == 0 {
+                return None;
+            }
+            (lhs & mask) / rhs
+        }
+        BinOp::URem => {
+            let rhs = rhs & mask;
+            if rhs == 0 {
+                return None;
+            }
+            (lhs & mask) % rhs
+        }
+        BinOp::SDiv => {
+            let rhs = signed(rhs);
+            if rhs == 0 {
+                return None;
+            }
+            signed(lhs).checked_div(rhs)? as u128
+        }
+        BinOp::SRem => {
+            let rhs = signed(rhs);
+            if rhs == 0 {
+                return None;
+            }
+            signed(lhs).checked_rem(rhs)? as u128
+        }
+        BinOp::FAdd | BinOp::FSub | BinOp::FMul | BinOp::FDiv | BinOp::FRem => return None,
+    };
+    Some(value & mask)
+}
+
+#[derive(Default)]
+struct PendingTypeInfo {
+    type_tests: Vec<u64>,
+    type_test_assume_vcalls: Vec<(u64, u64)>,
+    type_checked_load_vcalls: Vec<(u64, u64)>,
+    type_test_assume_const_vcalls: Vec<(u64, u64, Vec<u64>)>,
+    type_checked_load_const_vcalls: Vec<(u64, u64, Vec<u64>)>,
+}
 
 struct Reader {
     module: Module,
@@ -636,6 +769,14 @@ struct Reader {
     // Short names are keyed exactly; longer names are hashed and verified.
     value_name_cache: [Option<(u64, Symbol)>; 256],
     long_value_name_cache: [Option<(u64, Symbol)>; 128],
+    guid_list: Vec<u64>,
+    summary_modules: Vec<(u64, SummaryModule)>,
+    summary_value_guids: FastHashMap<u64, u64>,
+    summary_flags: u64,
+    summary_stack_ids: Vec<u64>,
+    saw_module_strtab: bool,
+    summary_type_ids: Vec<TypeIdSummary>,
+    summary_type_id_vtables: Vec<TypeIdCompatibleVtable>,
 }
 
 impl Reader {
@@ -735,6 +876,11 @@ impl Reader {
                     }
                 }
                 MODULE_ALIAS_OLD => self.read_alias_old(record)?,
+                MODULE_CODE_GUIDLIST => {
+                    for pair in record.operands.chunks_exact(2) {
+                        self.guid_list.push((pair[0] << 32) | pair[1]);
+                    }
+                }
                 _ => {}
             },
             Item::Block(child) => match child.id {
@@ -751,9 +897,807 @@ impl Reader {
                 FUNCTION_BLOCK => self.read_body(child)?,
                 USELIST_BLOCK => self.read_use_lists(child, None)?,
                 VALUE_SYMTAB_BLOCK => self.read_module_vst(child)?,
+                MODULE_STRTAB_BLOCK => self.read_module_strtab(child)?,
+                GLOBALVAL_SUMMARY_BLOCK => self.read_summary(child, false)?,
+                FULL_LTO_GLOBALVAL_SUMMARY_BLOCK => self.read_summary(child, true)?,
                 _ => {}
             },
         }
+        Ok(())
+    }
+
+    fn read_module_strtab(&mut self, block: &Block) -> Result<()> {
+        self.saw_module_strtab = true;
+        let mut last = None;
+        for record in block.records() {
+            match record.code {
+                MST_CODE_ENTRY => {
+                    let id = record.operands.first().copied().unwrap_or(u64::MAX);
+                    let path = bytes_to_utf8(&record.operands[1..])
+                        .ok_or_else(|| Error::bitcode("module path is not valid UTF-8"))?;
+                    self.summary_modules
+                        .push((id, SummaryModule { path, hash: [0; 5] }));
+                    last = Some(self.summary_modules.len() - 1);
+                }
+                MST_CODE_HASH => {
+                    let Some(index) = last else {
+                        return Err(Error::bitcode("summary hash does not follow a path"));
+                    };
+                    if record.operands.len() != 5 {
+                        return Err(Error::bitcode("invalid summary hash length"));
+                    }
+                    for (slot, value) in self.summary_modules[index]
+                        .1
+                        .hash
+                        .iter_mut()
+                        .zip(&record.operands)
+                    {
+                        *slot = u32::try_from(*value)
+                            .map_err(|_| Error::bitcode("summary hash is out of range"))?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare_summary_modules(
+        &self,
+        combined: bool,
+    ) -> (Vec<SummaryModule>, FastHashMap<u64, u32>) {
+        if !combined {
+            return (vec![SummaryModule::default()], FastHashMap::default());
+        }
+        let mut modules: Vec<_> = self.summary_modules.clone();
+        modules.sort_by(|a, b| a.1.path.cmp(&b.1.path));
+        let mut slots = FastHashMap::default();
+        let mut result = Vec::with_capacity(modules.len());
+        for (index, (id, module)) in modules.into_iter().enumerate() {
+            slots.insert(id, index as u32);
+            result.push(module);
+        }
+        (result, slots)
+    }
+
+    fn read_summary(&mut self, block: &Block, combined: bool) -> Result<()> {
+        let combined = combined || self.saw_module_strtab;
+        let mut version = 3u64;
+        let mut block_count = 0u64;
+        let (modules, module_slots) = self.prepare_summary_modules(combined);
+        let mut entries = Vec::new();
+        let mut by_value = FastHashMap::default();
+        let mut by_guid = FastHashMap::default();
+        let mut pending_type_info = PendingTypeInfo::default();
+        let mut pending_allocs: Vec<AllocInfo> = Vec::new();
+        let mut pending_callsites: Vec<CallsiteInfo> = Vec::new();
+        let mut last_function: Option<(usize, usize)> = None;
+        if !combined {
+            let named: Vec<u64> = self
+                .values
+                .iter()
+                .enumerate()
+                .filter_map(|(id, value)| match value {
+                    ValueRef::Global(global)
+                        if !self
+                            .module
+                            .name(self.module.globals[*global].name)
+                            .is_empty() =>
+                    {
+                        Some(id as u64)
+                    }
+                    ValueRef::Function(function)
+                        if !self
+                            .module
+                            .name(self.module.functions[*function].name)
+                            .is_empty() =>
+                    {
+                        Some(id as u64)
+                    }
+                    _ => None,
+                })
+                .collect();
+            for value_id in named {
+                self.summary_entry(&mut entries, &mut by_value, &mut by_guid, value_id)?;
+            }
+        }
+
+        for record in block.records() {
+            let operands = &record.operands;
+            match record.code {
+                FS_VERSION => version = operands.first().copied().unwrap_or(0),
+                FS_FLAGS => self.summary_flags = operands.first().copied().unwrap_or(0),
+                FS_BLOCK_COUNT => block_count = operands.first().copied().unwrap_or(0),
+                FS_VALUE_GUID => {
+                    let value_id = operands.first().copied().unwrap_or(u64::MAX);
+                    let value_guid = if version >= 11 {
+                        (operands.get(1).copied().unwrap_or(0) << 32)
+                            | operands.get(2).copied().unwrap_or(0)
+                    } else {
+                        operands.get(1).copied().unwrap_or(0)
+                    };
+                    self.summary_value_guids.insert(value_id, value_guid);
+                    if combined {
+                        self.summary_entry(&mut entries, &mut by_value, &mut by_guid, value_id)?;
+                    }
+                }
+                FS_PERMODULE | FS_PERMODULE_PROFILE | FS_PERMODULE_RELBF => {
+                    let value_id = operands.first().copied().unwrap_or(u64::MAX);
+                    let raw_flags = operands.get(1).copied().unwrap_or(0);
+                    let insts = operands.get(2).copied().unwrap_or(0);
+                    let mut func_flags = 0;
+                    let mut ref_start = 4;
+                    let mut num_refs = operands.get(3).copied().unwrap_or(0);
+                    let mut num_ro = 0;
+                    let mut num_wo = 0;
+                    if version >= 4 {
+                        func_flags = operands.get(3).copied().unwrap_or(0);
+                        num_refs = operands.get(4).copied().unwrap_or(0);
+                        ref_start = 5;
+                        if version >= 5 {
+                            num_ro = operands.get(5).copied().unwrap_or(0);
+                            ref_start = 6;
+                            if version >= 7 {
+                                num_wo = operands.get(6).copied().unwrap_or(0);
+                                ref_start = 7;
+                            }
+                        }
+                    }
+                    let refs = self.summary_refs(
+                        operands.get(ref_start..).unwrap_or(&[]),
+                        num_refs,
+                        num_ro,
+                        num_wo,
+                    )?;
+                    let call_start = ref_start.saturating_add(num_refs as usize);
+                    let calls = self.summary_calls(
+                        operands.get(call_start..).unwrap_or(&[]),
+                        record.code == FS_PERMODULE_PROFILE,
+                        record.code == FS_PERMODULE_RELBF,
+                    )?;
+                    let index =
+                        self.summary_entry(&mut entries, &mut by_value, &mut by_guid, value_id)?;
+                    entries[index].summaries.push(ValueSummary {
+                        module: 0,
+                        flags: decode_summary_flags(raw_flags, version),
+                        kind: SummaryKind::Function { insts },
+                        refs,
+                        func_flags,
+                        calls,
+                        allocs: std::mem::take(&mut pending_allocs),
+                        callsites: std::mem::take(&mut pending_callsites),
+                        type_tests: std::mem::take(&mut pending_type_info.type_tests),
+                        type_test_assume_vcalls: std::mem::take(
+                            &mut pending_type_info.type_test_assume_vcalls,
+                        ),
+                        type_checked_load_vcalls: std::mem::take(
+                            &mut pending_type_info.type_checked_load_vcalls,
+                        ),
+                        type_test_assume_const_vcalls: std::mem::take(
+                            &mut pending_type_info.type_test_assume_const_vcalls,
+                        ),
+                        type_checked_load_const_vcalls: std::mem::take(
+                            &mut pending_type_info.type_checked_load_const_vcalls,
+                        ),
+                    });
+                    last_function = Some((index, entries[index].summaries.len() - 1));
+                }
+                FS_PERMODULE_GLOBALVAR_INIT_REFS => {
+                    let value_id = operands.first().copied().unwrap_or(u64::MAX);
+                    let raw_flags = operands.get(1).copied().unwrap_or(0);
+                    let var_flags = if version >= 5 {
+                        operands.get(2).copied().unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let ref_start = if version >= 5 { 3 } else { 2 };
+                    let refs = self.summary_refs(
+                        operands.get(ref_start..).unwrap_or(&[]),
+                        operands.len().saturating_sub(ref_start) as u64,
+                        0,
+                        0,
+                    )?;
+                    let index =
+                        self.summary_entry(&mut entries, &mut by_value, &mut by_guid, value_id)?;
+                    entries[index].summaries.push(ValueSummary {
+                        module: 0,
+                        flags: decode_summary_flags(raw_flags, version),
+                        kind: SummaryKind::Variable {
+                            readonly: var_flags & 1 != 0,
+                            writeonly: var_flags & 2 != 0,
+                            constant: var_flags & 4 != 0,
+                            vcall_visibility: (var_flags >> 3) as u8,
+                            vtable_funcs: Vec::new(),
+                        },
+                        refs,
+                        func_flags: 0,
+                        calls: Vec::new(),
+                        allocs: Vec::new(),
+                        callsites: Vec::new(),
+                        type_tests: Vec::new(),
+                        type_test_assume_vcalls: Vec::new(),
+                        type_checked_load_vcalls: Vec::new(),
+                        type_test_assume_const_vcalls: Vec::new(),
+                        type_checked_load_const_vcalls: Vec::new(),
+                    });
+                }
+                FS_PERMODULE_VTABLE_GLOBALVAR_INIT_REFS => {
+                    let value_id = operands.first().copied().unwrap_or(u64::MAX);
+                    let raw_flags = operands.get(1).copied().unwrap_or(0);
+                    let var_flags = operands.get(2).copied().unwrap_or(0);
+                    let num_refs = operands.get(3).copied().unwrap_or(0) as usize;
+                    let refs =
+                        self.summary_refs(operands.get(4..).unwrap_or(&[]), num_refs as u64, 0, 0)?;
+                    let mut vtable_funcs = Vec::new();
+                    let mut slot = 4 + num_refs;
+                    while slot + 1 < operands.len() {
+                        let callee = self.summary_guid(operands[slot])?;
+                        let offset = operands[slot + 1];
+                        vtable_funcs.push((callee, offset));
+                        slot += 2;
+                    }
+                    let index =
+                        self.summary_entry(&mut entries, &mut by_value, &mut by_guid, value_id)?;
+                    entries[index].summaries.push(ValueSummary {
+                        module: 0,
+                        flags: decode_summary_flags(raw_flags, version),
+                        kind: SummaryKind::Variable {
+                            readonly: var_flags & 1 != 0,
+                            writeonly: var_flags & 2 != 0,
+                            constant: var_flags & 4 != 0,
+                            vcall_visibility: (var_flags >> 3) as u8,
+                            vtable_funcs,
+                        },
+                        refs,
+                        func_flags: 0,
+                        calls: Vec::new(),
+                        allocs: Vec::new(),
+                        callsites: Vec::new(),
+                        type_tests: Vec::new(),
+                        type_test_assume_vcalls: Vec::new(),
+                        type_checked_load_vcalls: Vec::new(),
+                        type_test_assume_const_vcalls: Vec::new(),
+                        type_checked_load_const_vcalls: Vec::new(),
+                    });
+                }
+                FS_ALIAS => {
+                    let value_id = operands.first().copied().unwrap_or(u64::MAX);
+                    let raw_flags = operands.get(1).copied().unwrap_or(0);
+                    let aliasee_id = operands.get(2).copied().unwrap_or(u64::MAX);
+                    let aliasee = self.summary_guid(aliasee_id).ok();
+                    let index =
+                        self.summary_entry(&mut entries, &mut by_value, &mut by_guid, value_id)?;
+                    entries[index].summaries.push(ValueSummary {
+                        module: 0,
+                        flags: decode_summary_flags(raw_flags, version),
+                        kind: SummaryKind::Alias { aliasee },
+                        refs: Vec::new(),
+                        func_flags: 0,
+                        calls: Vec::new(),
+                        allocs: Vec::new(),
+                        callsites: Vec::new(),
+                        type_tests: Vec::new(),
+                        type_test_assume_vcalls: Vec::new(),
+                        type_checked_load_vcalls: Vec::new(),
+                        type_test_assume_const_vcalls: Vec::new(),
+                        type_checked_load_const_vcalls: Vec::new(),
+                    });
+                }
+                FS_COMBINED | FS_COMBINED_PROFILE => {
+                    let value_id = operands.first().copied().unwrap_or(u64::MAX);
+                    let module = module_slots
+                        .get(&operands.get(1).copied().unwrap_or(0))
+                        .copied()
+                        .unwrap_or(0);
+                    let raw_flags = operands.get(2).copied().unwrap_or(0);
+                    let insts = operands.get(3).copied().unwrap_or(0);
+                    let mut func_flags = 0;
+                    let mut num_refs = operands.get(4).copied().unwrap_or(0);
+                    let mut num_ro = 0;
+                    let mut num_wo = 0;
+                    let mut ref_start = 5;
+                    if version >= 4 {
+                        func_flags = operands.get(4).copied().unwrap_or(0);
+                        ref_start = 6;
+                        let mut num_refs_index = 5;
+                        if version >= 5 {
+                            ref_start = 7;
+                            if version >= 6 {
+                                num_refs_index = 6;
+                                ref_start = 8;
+                                if version >= 7 {
+                                    ref_start = 9;
+                                    num_wo = operands.get(8).copied().unwrap_or(0);
+                                }
+                            }
+                            num_ro = operands.get(ref_start - 2).copied().unwrap_or(0);
+                        }
+                        num_refs = operands.get(num_refs_index).copied().unwrap_or(0);
+                    }
+                    let refs = self.summary_refs(
+                        operands.get(ref_start..).unwrap_or(&[]),
+                        num_refs,
+                        num_ro,
+                        num_wo,
+                    )?;
+                    let call_start = ref_start.saturating_add(num_refs as usize);
+                    let calls = self.summary_calls(
+                        operands.get(call_start..).unwrap_or(&[]),
+                        record.code == FS_COMBINED_PROFILE,
+                        false,
+                    )?;
+                    let index =
+                        self.summary_entry(&mut entries, &mut by_value, &mut by_guid, value_id)?;
+                    entries[index].summaries.push(ValueSummary {
+                        module,
+                        flags: decode_summary_flags(raw_flags, version),
+                        kind: SummaryKind::Function { insts },
+                        refs,
+                        func_flags,
+                        calls,
+                        allocs: std::mem::take(&mut pending_allocs),
+                        callsites: std::mem::take(&mut pending_callsites),
+                        type_tests: std::mem::take(&mut pending_type_info.type_tests),
+                        type_test_assume_vcalls: std::mem::take(
+                            &mut pending_type_info.type_test_assume_vcalls,
+                        ),
+                        type_checked_load_vcalls: std::mem::take(
+                            &mut pending_type_info.type_checked_load_vcalls,
+                        ),
+                        type_test_assume_const_vcalls: std::mem::take(
+                            &mut pending_type_info.type_test_assume_const_vcalls,
+                        ),
+                        type_checked_load_const_vcalls: std::mem::take(
+                            &mut pending_type_info.type_checked_load_const_vcalls,
+                        ),
+                    });
+                    last_function = Some((index, entries[index].summaries.len() - 1));
+                }
+                FS_COMBINED_GLOBALVAR_INIT_REFS => {
+                    let value_id = operands.first().copied().unwrap_or(u64::MAX);
+                    let module = module_slots
+                        .get(&operands.get(1).copied().unwrap_or(0))
+                        .copied()
+                        .unwrap_or(0);
+                    let raw_flags = operands.get(2).copied().unwrap_or(0);
+                    let (var_flags, ref_start) = if version >= 5 {
+                        (operands.get(3).copied().unwrap_or(0), 4)
+                    } else {
+                        (0, 3)
+                    };
+                    let refs = self.summary_refs(
+                        operands.get(ref_start..).unwrap_or(&[]),
+                        operands.len().saturating_sub(ref_start) as u64,
+                        0,
+                        0,
+                    )?;
+                    let index =
+                        self.summary_entry(&mut entries, &mut by_value, &mut by_guid, value_id)?;
+                    entries[index].summaries.push(ValueSummary {
+                        module,
+                        flags: decode_summary_flags(raw_flags, version),
+                        kind: SummaryKind::Variable {
+                            readonly: var_flags & 1 != 0,
+                            writeonly: var_flags & 2 != 0,
+                            constant: var_flags & 4 != 0,
+                            vcall_visibility: (var_flags >> 3) as u8,
+                            vtable_funcs: Vec::new(),
+                        },
+                        refs,
+                        func_flags: 0,
+                        calls: Vec::new(),
+                        allocs: Vec::new(),
+                        callsites: Vec::new(),
+                        type_tests: Vec::new(),
+                        type_test_assume_vcalls: Vec::new(),
+                        type_checked_load_vcalls: Vec::new(),
+                        type_test_assume_const_vcalls: Vec::new(),
+                        type_checked_load_const_vcalls: Vec::new(),
+                    });
+                }
+                FS_COMBINED_ALIAS => {
+                    let value_id = operands.first().copied().unwrap_or(u64::MAX);
+                    let module = module_slots
+                        .get(&operands.get(1).copied().unwrap_or(0))
+                        .copied()
+                        .unwrap_or(0);
+                    let raw_flags = operands.get(2).copied().unwrap_or(0);
+                    let aliasee_id = operands.get(3).copied().unwrap_or(u64::MAX);
+                    let aliasee = self.summary_guid(aliasee_id).ok();
+                    let index =
+                        self.summary_entry(&mut entries, &mut by_value, &mut by_guid, value_id)?;
+                    entries[index].summaries.push(ValueSummary {
+                        module,
+                        flags: decode_summary_flags(raw_flags, version),
+                        kind: SummaryKind::Alias { aliasee },
+                        refs: Vec::new(),
+                        func_flags: 0,
+                        calls: Vec::new(),
+                        allocs: Vec::new(),
+                        callsites: Vec::new(),
+                        type_tests: Vec::new(),
+                        type_test_assume_vcalls: Vec::new(),
+                        type_checked_load_vcalls: Vec::new(),
+                        type_test_assume_const_vcalls: Vec::new(),
+                        type_checked_load_const_vcalls: Vec::new(),
+                    });
+                }
+                FS_TYPE_TESTS => pending_type_info.type_tests.extend_from_slice(operands),
+                FS_TYPE_TEST_ASSUME_VCALLS => {
+                    for pair in operands.chunks_exact(2) {
+                        pending_type_info
+                            .type_test_assume_vcalls
+                            .push((pair[0], pair[1]));
+                    }
+                }
+                FS_TYPE_CHECKED_LOAD_VCALLS => {
+                    for pair in operands.chunks_exact(2) {
+                        pending_type_info
+                            .type_checked_load_vcalls
+                            .push((pair[0], pair[1]));
+                    }
+                }
+                FS_TYPE_TEST_ASSUME_CONST_VCALL => {
+                    if operands.len() >= 2 {
+                        pending_type_info.type_test_assume_const_vcalls.push((
+                            operands[0],
+                            operands[1],
+                            operands[2..].to_vec(),
+                        ));
+                    }
+                }
+                FS_TYPE_CHECKED_LOAD_CONST_VCALL => {
+                    if operands.len() >= 2 {
+                        pending_type_info.type_checked_load_const_vcalls.push((
+                            operands[0],
+                            operands[1],
+                            operands[2..].to_vec(),
+                        ));
+                    }
+                }
+                FS_STACK_IDS => {
+                    self.summary_stack_ids.clear();
+                    if version <= 11 {
+                        self.summary_stack_ids.extend_from_slice(operands);
+                    } else {
+                        for pair in operands.chunks_exact(2) {
+                            self.summary_stack_ids.push((pair[0] << 32) | pair[1]);
+                        }
+                    }
+                }
+                FS_COMBINED_CALLSITE_INFO => {
+                    if operands.len() >= 3 {
+                        let num_stack_ids = operands[1] as usize;
+                        let num_versions = operands[2] as usize;
+                        let mut cursor = 3;
+                        let mut stack_ids = Vec::with_capacity(num_stack_ids);
+                        for _ in 0..num_stack_ids {
+                            let index = operands.get(cursor).copied().unwrap_or(0) as usize;
+                            stack_ids.push(self.summary_stack_ids.get(index).copied().unwrap_or(0));
+                            cursor += 1;
+                        }
+                        let mut clones = Vec::with_capacity(num_versions);
+                        for _ in 0..num_versions {
+                            clones.push(operands.get(cursor).copied().unwrap_or(0));
+                            cursor += 1;
+                        }
+                        let callee = if operands[0] == 0 {
+                            None
+                        } else {
+                            Some(self.summary_guid(operands[0])?)
+                        };
+                        let info = CallsiteInfo {
+                            callee,
+                            clones,
+                            stack_ids,
+                        };
+                        if version >= 13 {
+                            if let Some((entry, summary)) = last_function {
+                                entries[entry].summaries[summary].callsites.push(info);
+                            }
+                        } else {
+                            pending_callsites.push(info);
+                        }
+                    }
+                }
+                FS_COMBINED_ALLOC_INFO | FS_COMBINED_ALLOC_INFO_NO_CONTEXT => {
+                    if operands.len() >= 2 {
+                        let num_mibs = operands[0] as usize;
+                        let num_versions = operands[1] as usize;
+                        let mut cursor = 2;
+                        let mut mibs = Vec::with_capacity(num_mibs);
+                        for _ in 0..num_mibs {
+                            let alloc_type =
+                                u8::try_from(operands.get(cursor).copied().unwrap_or(0))
+                                    .unwrap_or(0);
+                            cursor += 1;
+                            let mut stack_ids = Vec::new();
+                            if record.code == FS_COMBINED_ALLOC_INFO {
+                                let count = operands.get(cursor).copied().unwrap_or(0) as usize;
+                                cursor += 1;
+                                for _ in 0..count {
+                                    let index = operands.get(cursor).copied().unwrap_or(0) as usize;
+                                    stack_ids.push(
+                                        self.summary_stack_ids.get(index).copied().unwrap_or(0),
+                                    );
+                                    cursor += 1;
+                                }
+                            }
+                            mibs.push(MibInfo {
+                                alloc_type,
+                                stack_ids,
+                            });
+                        }
+                        let mut versions = Vec::with_capacity(num_versions);
+                        for _ in 0..num_versions {
+                            versions.push(
+                                u8::try_from(operands.get(cursor).copied().unwrap_or(0))
+                                    .unwrap_or(0),
+                            );
+                            cursor += 1;
+                        }
+                        let info = AllocInfo { versions, mibs };
+                        if version >= 13 {
+                            if let Some((entry, summary)) = last_function {
+                                entries[entry].summaries[summary].allocs.push(info);
+                            }
+                        } else {
+                            pending_allocs.push(info);
+                        }
+                    }
+                }
+                FS_TYPE_ID_METADATA => self.read_type_id_vtable(operands)?,
+                FS_TYPE_ID => self.read_type_id(operands)?,
+                _ => {}
+            }
+        }
+        self.module.summary = Some(ModuleSummary {
+            modules,
+            flags: self.summary_flags,
+            block_count,
+            entries,
+            type_ids: std::mem::take(&mut self.summary_type_ids),
+            type_id_vtables: std::mem::take(&mut self.summary_type_id_vtables),
+            combined,
+        });
+        Ok(())
+    }
+
+    fn summary_entry(
+        &self,
+        entries: &mut Vec<GlobalSummary>,
+        by_value: &mut FastHashMap<u64, usize>,
+        by_guid: &mut FastHashMap<u64, usize>,
+        value_id: u64,
+    ) -> Result<usize> {
+        if let Some(index) = by_value.get(&value_id).copied() {
+            return Ok(index);
+        }
+        let value_guid = self.summary_guid(value_id)?;
+        let name = self.summary_name(value_id);
+        let index = if let Some(index) = by_guid.get(&value_guid).copied() {
+            index
+        } else {
+            entries.push(GlobalSummary {
+                guid: value_guid,
+                name: None,
+                summaries: Vec::new(),
+            });
+            let index = entries.len() - 1;
+            by_guid.insert(value_guid, index);
+            index
+        };
+        if entries[index].name.is_none() {
+            entries[index].name = name;
+        }
+        by_value.insert(value_id, index);
+        Ok(index)
+    }
+
+    fn summary_guid(&self, value_id: u64) -> Result<u64> {
+        if let Some(value_guid) = self.summary_value_guids.get(&value_id).copied() {
+            return Ok(value_guid);
+        }
+        let index = usize::try_from(value_id)
+            .map_err(|_| Error::bitcode("summary value id is out of range"))?;
+        let source = self.module.source_filename.as_deref();
+        let (name, linkage) = match self.values.get(index).copied() {
+            Some(ValueRef::Global(id)) => {
+                let global = &self.module.globals[id];
+                (global.name, global.linkage)
+            }
+            Some(ValueRef::Function(id)) => {
+                let function = &self.module.functions[id];
+                (function.name, function.linkage)
+            }
+            _ => return Err(Error::bitcode("summary refers to an unknown value")),
+        };
+        if let Some(value_guid) = self
+            .guid_list
+            .get(index)
+            .copied()
+            .filter(|value| *value != 0)
+        {
+            return Ok(value_guid);
+        }
+        Ok(global_guid(self.module.name(name), linkage, source))
+    }
+
+    fn summary_name(&self, value_id: u64) -> Option<Symbol> {
+        let index = usize::try_from(value_id).ok()?;
+        match self.values.get(index).copied()? {
+            ValueRef::Global(id) => Some(self.module.globals[id].name),
+            ValueRef::Function(id) => Some(self.module.functions[id].name),
+            _ => None,
+        }
+    }
+
+    fn summary_refs(
+        &self,
+        record: &[u64],
+        count: u64,
+        readonly_count: u64,
+        writeonly_count: u64,
+    ) -> Result<Vec<SummaryRef>> {
+        let count = usize::try_from(count)
+            .unwrap_or(usize::MAX)
+            .min(record.len());
+        let mut refs = Vec::with_capacity(count);
+        for value_id in &record[..count] {
+            refs.push(SummaryRef {
+                guid: self.summary_guid(*value_id)?,
+                kind: RefKind::Normal,
+            });
+        }
+        let writeonly_count = usize::try_from(writeonly_count)
+            .unwrap_or(0)
+            .min(refs.len());
+        let readonly_count = usize::try_from(readonly_count)
+            .unwrap_or(0)
+            .min(refs.len() - writeonly_count);
+        let total = refs.len();
+        let readonly_start = total - writeonly_count - readonly_count;
+        let readonly_end = total - writeonly_count;
+        for reference in &mut refs[readonly_start..readonly_end] {
+            reference.kind = RefKind::ReadOnly;
+        }
+        for reference in &mut refs[readonly_end..] {
+            reference.kind = RefKind::WriteOnly;
+        }
+        Ok(refs)
+    }
+
+    fn summary_calls(
+        &self,
+        record: &[u64],
+        profile: bool,
+        relbf: bool,
+    ) -> Result<Vec<SummaryCall>> {
+        let mut calls = Vec::new();
+        let mut index = 0;
+        while index < record.len() {
+            let guid = self.summary_guid(record[index])?;
+            index += 1;
+            let mut hotness = 0;
+            let mut tail = false;
+            if profile && index < record.len() {
+                let flags = record[index];
+                index += 1;
+                hotness = (flags & 7) as u8;
+                tail = flags & 8 != 0;
+            } else if relbf && index < record.len() {
+                let flags = record[index];
+                index += 1;
+                tail = flags & (1 << 28) != 0;
+            }
+            calls.push(SummaryCall {
+                guid,
+                hotness,
+                tail,
+            });
+        }
+        Ok(calls)
+    }
+
+    fn strtab_string(&self, operands: &[u64], index: usize) -> Result<String> {
+        let offset = usize::try_from(operands.get(index).copied().unwrap_or(u64::MAX))
+            .map_err(|_| Error::bitcode("summary string offset is out of range"))?;
+        let length = usize::try_from(operands.get(index + 1).copied().unwrap_or(u64::MAX))
+            .map_err(|_| Error::bitcode("summary string length is out of range"))?;
+        let bytes = self
+            .strtab
+            .get(offset..offset.saturating_add(length))
+            .ok_or_else(|| Error::bitcode("summary string is out of range"))?;
+        Ok(String::from_utf8_lossy(bytes).into_owned())
+    }
+
+    fn read_type_id_vtable(&mut self, operands: &[u64]) -> Result<()> {
+        let name = self.strtab_string(operands, 0)?;
+        let mut slot = 2;
+        while slot + 1 < operands.len() {
+            let offset = operands[slot];
+            let value_guid = self.summary_guid(operands[slot + 1])?;
+            let table = if let Some(table) = self
+                .summary_type_id_vtables
+                .iter_mut()
+                .find(|table| table.name == name)
+            {
+                table
+            } else {
+                self.summary_type_id_vtables.push(TypeIdCompatibleVtable {
+                    guid: guid(&name),
+                    name: name.clone(),
+                    entries: Vec::new(),
+                });
+                self.summary_type_id_vtables
+                    .last_mut()
+                    .expect("just pushed")
+            };
+            table.entries.push((offset, value_guid));
+            slot += 2;
+        }
+        Ok(())
+    }
+
+    fn read_type_id(&mut self, operands: &[u64]) -> Result<()> {
+        if operands.len() < 8 {
+            return Err(Error::bitcode("truncated type id summary"));
+        }
+        let name = self.strtab_string(operands, 0)?;
+        let mut type_id = TypeIdSummary {
+            guid: guid(&name),
+            name,
+            kind: u8::try_from(operands[2]).unwrap_or(0),
+            size_m1_bit_width: operands[3],
+            align_log2: operands[4],
+            size_m1: operands[5],
+            bit_mask: operands[6],
+            inline_bits: operands[7],
+            wpd: Vec::new(),
+        };
+        let mut slot = 8;
+        while slot < operands.len() {
+            let offset = operands[slot];
+            let kind = u8::try_from(operands.get(slot + 1).copied().unwrap_or(0)).unwrap_or(0);
+            let single_impl_name = if kind == 1 {
+                Some(self.strtab_string(operands, slot + 2)?)
+            } else {
+                None
+            };
+            slot += 4;
+            let by_arg_count = operands.get(slot).copied().unwrap_or(0);
+            slot += 1;
+            let mut by_arg = Vec::new();
+            for _ in 0..by_arg_count {
+                let arg_count = operands.get(slot).copied().unwrap_or(0);
+                slot += 1;
+                let args = operands
+                    .get(slot..slot.saturating_add(arg_count as usize))
+                    .unwrap_or(&[])
+                    .to_vec();
+                slot = slot.saturating_add(arg_count as usize);
+                let by_arg_kind =
+                    u8::try_from(operands.get(slot).copied().unwrap_or(0)).unwrap_or(0);
+                let info = operands.get(slot + 1).copied().unwrap_or(0);
+                let byte = operands.get(slot + 2).copied().unwrap_or(0);
+                let bit = operands.get(slot + 3).copied().unwrap_or(0);
+                slot += 4;
+                by_arg.push(WpdByArg {
+                    args,
+                    kind: by_arg_kind,
+                    info,
+                    byte,
+                    bit,
+                });
+            }
+            type_id.wpd.push(WpdResolution {
+                offset,
+                kind,
+                single_impl_name,
+                by_arg,
+            });
+        }
+        self.summary_type_ids.push(type_id);
         Ok(())
     }
 
@@ -1423,6 +2367,189 @@ impl Reader {
         Ok(())
     }
 
+    fn upgrade_struct_return_intrinsics(&mut self) -> Result<()> {
+        let functions: Vec<FuncId> = self.module.functions.iter().map(|(id, _)| id).collect();
+        let mut targets = Vec::new();
+        for fid in functions {
+            let function = &self.module.functions[fid];
+            if !function.is_declaration {
+                continue;
+            }
+            let name = self.module.name(function.name);
+            if !is_struct_return_intrinsic(name) {
+                continue;
+            }
+            if !self.module.types.is_valid(function.ty) {
+                continue;
+            }
+            let (ret, params, varargs) = match self.module.types.get(function.ty) {
+                Type::Function {
+                    ret,
+                    params,
+                    varargs,
+                } => (*ret, params.clone(), *varargs),
+                _ => continue,
+            };
+            if !self.module.types.is_valid(ret) {
+                continue;
+            }
+            let fields = match self.module.types.get(ret) {
+                Type::Struct {
+                    fields,
+                    packed: false,
+                    name: Some(_),
+                } => fields.clone(),
+                _ => continue,
+            };
+            if fields.is_empty() {
+                continue;
+            }
+            targets.push((fid, ret, params, varargs, fields));
+        }
+        for (fid, old_ret, params, varargs, fields) in targets {
+            let literal = self.module.types.intern(Type::Struct {
+                fields: fields.clone(),
+                packed: false,
+                name: None,
+            });
+            let new_fn_ty = self.module.types.function(literal, params, varargs);
+            self.module.functions[fid].ty = new_fn_ty;
+
+            let callers: Vec<FuncId> = self.module.functions.iter().map(|(id, _)| id).collect();
+            let mut grouped = Vec::new();
+            for caller in callers {
+                let function = &self.module.functions[caller];
+                for (block, data) in function.blocks.iter() {
+                    let sites: Vec<InstId> = data
+                        .insts
+                        .iter()
+                        .copied()
+                        .filter(|inst| {
+                            matches!(
+                                &function.insts[*inst].kind,
+                                InstKind::Call { data, .. }
+                                    if matches!(
+                                        data.callee.kind(),
+                                        OperandKind::Function(callee) if callee == fid
+                                    )
+                            )
+                        })
+                        .collect();
+                    if !sites.is_empty() {
+                        grouped.push((caller, block, sites));
+                    }
+                }
+            }
+            for (caller, block, sites) in grouped {
+                let base = self.module.functions[caller].blocks[block].insts.clone();
+                let mut expansions = Vec::with_capacity(sites.len());
+                for inst in sites {
+                    let added = self.expand_struct_return_call(
+                        caller, block, inst, old_ret, literal, &fields, new_fn_ty,
+                    )?;
+                    expansions.push((inst, added));
+                }
+                let mut order = Vec::with_capacity(base.len());
+                for inst in base {
+                    if let Some((_, added)) = expansions.iter().find(|(old, _)| *old == inst) {
+                        order.extend(added.iter().copied());
+                    } else {
+                        order.push(inst);
+                    }
+                }
+                self.module.functions[caller].blocks[block].insts = order;
+            }
+        }
+        Ok(())
+    }
+
+    fn expand_struct_return_call(
+        &mut self,
+        caller: FuncId,
+        block: BlockId,
+        inst: InstId,
+        old_ret: TypeId,
+        literal: TypeId,
+        fields: &[TypeId],
+        new_fn_ty: TypeId,
+    ) -> Result<Vec<InstId>> {
+        let (old_local, mut call_inst, first_slot) = {
+            let function = &self.module.functions[caller];
+            let old_local = function
+                .inst_result(inst)
+                .ok_or_else(|| Error::bitcode("struct-return call has no result"))?;
+            let call_inst = function.insts[inst].clone();
+            let mut first_slot = next_unnamed_local_slot(function);
+            if function.local_name(old_local).is_none() || function.local_name_is_slot(old_local) {
+                first_slot -= 1;
+            }
+            (old_local, call_inst, first_slot)
+        };
+        let (tail, mut data) = match &call_inst.kind {
+            InstKind::Call { tail, data } => (*tail, (**data).clone()),
+            _ => return Err(Error::bitcode("struct-return site is not a call")),
+        };
+        data.ret_ty = literal;
+        data.fn_ty = new_fn_ty;
+        call_inst.kind = InstKind::Call {
+            tail,
+            data: Box::new(data),
+        };
+        let symbols: Vec<_> = (0..1 + 2 * fields.len())
+            .map(|offset| {
+                self.module.intern(&format!(
+                    "{}{}",
+                    llvm_rust_ir::LOCAL_SLOT_PREFIX,
+                    first_slot + offset as u32
+                ))
+            })
+            .collect();
+
+        let poison = self.module.const_poison(old_ret);
+        let mut aggregate = Operand::constant(old_ret, poison);
+        let function = &mut self.module.functions[caller];
+        let new_call = function.add_inst(block, call_inst);
+        let call_local = function.add_local(Some(symbols[0]), literal, new_call);
+        function.set_local_name_is_slot(call_local, true);
+        function.set_inst_result(new_call, Some(call_local));
+        let mut added = vec![new_call];
+        for (index, &field_ty) in fields.iter().enumerate() {
+            let extract = function.add_inst(
+                block,
+                llvm_rust_ir::Instruction::new(InstKind::ExtractValue {
+                    aggregate: Operand::local(literal, call_local),
+                    indices: vec![index as u32].into_boxed_slice(),
+                }),
+            );
+            let extracted = function.add_local(Some(symbols[1 + 2 * index]), field_ty, extract);
+            function.set_local_name_is_slot(extracted, true);
+            function.set_inst_result(extract, Some(extracted));
+            let insert = function.add_inst(
+                block,
+                llvm_rust_ir::Instruction::new(InstKind::InsertValue {
+                    data: Box::new(InsertValueData {
+                        aggregate,
+                        value: Operand::local(field_ty, extracted),
+                        indices: vec![index as u32],
+                    }),
+                }),
+            );
+            let inserted = function.add_local(Some(symbols[2 + 2 * index]), old_ret, insert);
+            function.set_local_name_is_slot(inserted, true);
+            function.set_inst_result(insert, Some(inserted));
+            aggregate = Operand::local(old_ret, inserted);
+            added.push(extract);
+            added.push(insert);
+        }
+        let result = match aggregate.kind() {
+            OperandKind::Local(local) => local,
+            _ => return Err(Error::bitcode("struct-return expansion produced no value")),
+        };
+        self.module.replace_local_uses(caller, old_local, result);
+        self.module.functions[caller].set_inst_result(inst, None);
+        Ok(added)
+    }
+
     fn remangle_legacy_pointer_intrinsics(&mut self) {
         let functions: Vec<FuncId> = self.module.functions.iter().map(|(id, _)| id).collect();
         for fid in functions {
@@ -1454,7 +2581,19 @@ impl Reader {
                 "llvm.clear_cache",
             ];
             if LEGACY_POINTER_OVERLOADS.contains(&canonical.as_str()) {
-                canonical.push_str(".p0");
+                let returns_pointer = match self.module.types.get(self.module.functions[fid].ty) {
+                    llvm_rust_ir::Type::Function { ret, .. } => {
+                        matches!(self.module.types.get(*ret), llvm_rust_ir::Type::Pointer(_))
+                    }
+                    _ => false,
+                };
+                if !matches!(
+                    canonical.as_str(),
+                    "llvm.returnaddress" | "llvm.frameaddress"
+                ) || returns_pointer
+                {
+                    canonical.push_str(".p0");
+                }
             }
             for index in 0..params {
                 let Some(Some(pointee)) = pointees.get(index).copied() else {
@@ -1497,7 +2636,21 @@ impl Reader {
                 continue;
             }
             let mut updates = Vec::new();
-            let skip_elementtype = LEGACY_POINTER_OVERLOADS.contains(&name.as_str())
+            let struct_return = self.module.types.is_valid(self.module.functions[fid].ty)
+                && matches!(
+                    self.module.types.get(self.module.functions[fid].ty),
+                    Type::Function { ret, .. }
+                        if self.module.types.is_valid(*ret)
+                            && matches!(
+                                self.module.types.get(*ret),
+                                Type::Struct {
+                                    name: Some(_),
+                                    ..
+                                }
+                            )
+                );
+            let skip_elementtype = struct_return
+                || LEGACY_POINTER_OVERLOADS.contains(&name.as_str())
                 || name.starts_with("llvm.memcpy")
                 || name.starts_with("llvm.memmove")
                 || name.starts_with("llvm.memset")
@@ -1553,6 +2706,118 @@ impl Reader {
                 self.module.move_function_to_end(fid);
             }
         }
+    }
+
+    fn upgrade_denormal_fp_math(&mut self) -> Result<()> {
+        const IEEE: (u8, u8) = (1, 1);
+        let functions: Vec<FuncId> = self.module.functions.iter().map(|(id, _)| id).collect();
+        for fid in functions {
+            let attrs = Arc::clone(&self.module.functions[fid].attrs);
+            let mut base = None;
+            let mut f32_mode = None;
+            let mut removed = false;
+            let mut retained = Vec::with_capacity(attrs.len());
+            for attr in attrs.iter() {
+                if let Some(value) = string_attribute_value(&attr.0, "denormal-fp-math") {
+                    if let Some(mode) = parse_denormal_mode(value.unwrap_or("")) {
+                        base = Some(mode);
+                        removed = true;
+                        continue;
+                    }
+                } else if let Some(value) = string_attribute_value(&attr.0, "denormal-fp-math-f32")
+                {
+                    if let Some(mode) = parse_denormal_mode(value.unwrap_or("")) {
+                        f32_mode = Some(mode);
+                        removed = true;
+                        continue;
+                    }
+                }
+                retained.push(attr.clone());
+            }
+            if !removed {
+                continue;
+            }
+            let base = base.unwrap_or(IEEE);
+            let f32_mode = f32_mode.unwrap_or(base);
+            let text = format!("denormal_fpenv({})", denormal_fpenv_text(base, f32_mode));
+            let position = retained
+                .iter()
+                .position(|attr| attr.0.starts_with('"'))
+                .unwrap_or(retained.len());
+            retained.insert(position, Attribute(text));
+            let retained = Arc::new(retained);
+            self.module.functions[fid].attrs = Arc::clone(&retained);
+            let group = self.attribute_group(&retained)?;
+            self.module.functions[fid].set_attr_group(Some(group));
+        }
+        Ok(())
+    }
+
+    fn upgrade_amdgpu_unsafe_fp_atomics(&mut self) -> Result<()> {
+        let functions: Vec<FuncId> = self.module.functions.iter().map(|(id, _)| id).collect();
+        for fid in functions {
+            if self.module.functions[fid].is_declaration {
+                continue;
+            }
+            let attrs = Arc::clone(&self.module.functions[fid].attrs);
+            let mut enabled = false;
+            let mut removed = false;
+            let mut retained = Vec::with_capacity(attrs.len());
+            for attr in attrs.iter() {
+                if let Some(value) = string_attribute_value(&attr.0, "amdgpu-unsafe-fp-atomics") {
+                    removed = true;
+                    enabled = value == Some("true");
+                } else {
+                    retained.push(attr.clone());
+                }
+            }
+            if !removed {
+                continue;
+            }
+            let retained = Arc::new(retained);
+            self.module.functions[fid].attrs = Arc::clone(&retained);
+            let group = if retained.is_empty() {
+                None
+            } else {
+                Some(self.attribute_group(&retained)?)
+            };
+            self.module.functions[fid].set_attr_group(group);
+            if !enabled {
+                continue;
+            }
+            let empty = self.module.add_metadata(Metadata::Node {
+                distinct: false,
+                operands: Vec::new(),
+            });
+            let insts: Vec<InstId> = self.module.functions[fid]
+                .insts
+                .iter()
+                .filter_map(|(inst, data)| {
+                    matches!(
+                        data.kind,
+                        InstKind::AtomicRmw { op, .. } if op.is_float()
+                    )
+                    .then_some(inst)
+                })
+                .collect();
+            for inst in insts {
+                let mut attachments = self.module.functions[fid].insts[inst].metadata().to_vec();
+                for kind in [
+                    "amdgpu.no.fine.grained.host.memory",
+                    "amdgpu.no.remote.memory.access",
+                    "amdgpu.ignore.denormal.mode",
+                ] {
+                    if !attachments.iter().any(|attachment| attachment.kind == kind) {
+                        attachments.push(MetadataAttachment {
+                            kind: kind.to_string(),
+                            node: empty,
+                        });
+                    }
+                }
+                self.module.functions[fid].insts[inst].set_metadata(attachments);
+            }
+        }
+        Ok(())
     }
 
     fn upgrade_x86_intrcc_byval(&mut self) {
@@ -2407,6 +3672,13 @@ impl Reader {
         function.calling_conv = calling_conv;
         function.addrspace = u32::try_from(record.operands.get(18).copied().unwrap_or(0))
             .map_err(|_| Error::bitcode("function address space is out of range"))?;
+        if let Some(partition) = self.partition_at(
+            record.operands.get(19).copied().unwrap_or(0),
+            record.operands.get(20).copied().unwrap_or(0),
+        )? {
+            function.set_partition(Some(partition));
+        }
+        function.set_preferred_align(decode_align(record.operands.get(21).copied().unwrap_or(0)));
         if let Type::Function { params, .. } = self.module.types.get(ty) {
             for &param in params {
                 function.add_param(None, param, Vec::new());
@@ -4104,9 +5376,6 @@ impl Reader {
                             operands.push(MetadataOperand::Node(id));
                         }
                     }
-                    if std::env::var_os("LLVM_RUST_TRACE_META").is_some() {
-                        eprintln!("NODE {:?} -> {:?}", record.operands, operands);
-                    }
                     self.push_metadata(Metadata::Node { distinct, operands })?;
                 }
                 METADATA_OLD_FN_NODE => {
@@ -4289,9 +5558,6 @@ impl Reader {
         let old_metadata = self.module_version <= 1;
         let mut kind_order: Vec<(u64, MetadataAttachment)> = Vec::with_capacity(operands.len() / 2);
         for pair in operands.chunks(2) {
-            if pair[1] == 0 && !old_metadata {
-                continue;
-            }
             let kind = self
                 .metadata_kinds
                 .get(&pair[0])
@@ -5141,6 +6407,76 @@ impl Reader {
         Ok(ids)
     }
 
+    fn constant_int(&self, id: ConstId) -> Option<u128> {
+        match self.module.constant(id).kind {
+            ConstKind::Int(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    fn constant_is_all_ones(&self, id: ConstId) -> bool {
+        let constant = self.module.constant(id);
+        match &constant.kind {
+            ConstKind::Int(value) => match self.module.types.get(constant.ty) {
+                Type::Int(width) => *value & int_mask(*width) == int_mask(*width),
+                Type::Vector { elem, .. } => match self.module.types.get(*elem) {
+                    Type::Int(width) => *value & int_mask(*width) == int_mask(*width),
+                    _ => false,
+                },
+                _ => false,
+            },
+            ConstKind::Float(bits) => match self.module.types.get(constant.ty) {
+                Type::Float(llvm_rust_ir::FloatKind::Float) => {
+                    *bits & u64::from(u32::MAX) == u64::from(u32::MAX)
+                }
+                Type::Float(llvm_rust_ir::FloatKind::Double) => *bits == u64::MAX,
+                _ => false,
+            },
+            ConstKind::Aggregate(values) => {
+                !values.is_empty() && values.iter().all(|value| self.constant_is_all_ones(*value))
+            }
+            _ => false,
+        }
+    }
+
+    fn fold_bitcast(&self, target: TypeId, source_ty: TypeId, value: ConstId) -> Option<ConstKind> {
+        if self.constant_is_all_ones(value) {
+            return match self.module.types.get(target) {
+                Type::Int(width) => Some(ConstKind::Int(int_mask(*width))),
+                Type::Float(llvm_rust_ir::FloatKind::Float) => {
+                    Some(ConstKind::Float(u64::from(u32::MAX)))
+                }
+                Type::Float(llvm_rust_ir::FloatKind::Double) => Some(ConstKind::Float(u64::MAX)),
+                _ => None,
+            };
+        }
+        let constant = self.module.constant(value);
+        match (
+            self.module.types.get(source_ty),
+            self.module.types.get(target),
+        ) {
+            (Type::Int(32), Type::Float(llvm_rust_ir::FloatKind::Float)) => match constant.kind {
+                ConstKind::Int(bits) => {
+                    Some(ConstKind::Float((bits & u128::from(u32::MAX)) as u64))
+                }
+                _ => None,
+            },
+            (Type::Int(64), Type::Float(llvm_rust_ir::FloatKind::Double)) => match constant.kind {
+                ConstKind::Int(bits) => Some(ConstKind::Float(bits as u64)),
+                _ => None,
+            },
+            (Type::Float(llvm_rust_ir::FloatKind::Float), Type::Int(32)) => match constant.kind {
+                ConstKind::Float(bits) => Some(ConstKind::Int(u128::from(bits))),
+                _ => None,
+            },
+            (Type::Float(llvm_rust_ir::FloatKind::Double), Type::Int(64)) => match constant.kind {
+                ConstKind::Float(bits) => Some(ConstKind::Int(u128::from(bits))),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     #[cfg(test)]
     fn read_constant_kind(&mut self, code: u64, ty: TypeId, record: &Record) -> Result<ConstKind> {
         Ok(self
@@ -5385,6 +6721,13 @@ impl Reader {
                 let lhs = self.resolve_const_in(record.operands[1] as u32, locals, local_base)?;
                 let rhs = self.resolve_const_in(record.operands[2] as u32, locals, local_base)?;
                 let flags = record.operands.get(3).copied().unwrap_or(0) as u32;
+                if let Type::Int(width) = *self.module.types.get(ty)
+                    && let (Some(lhs_value), Some(rhs_value)) =
+                        (self.constant_int(lhs), self.constant_int(rhs))
+                    && let Some(value) = fold_int_binary(op, lhs_value, rhs_value, width)
+                {
+                    return Ok((ConstKind::Int(value), None));
+                }
                 ConstKind::Expr(ConstExpr::Binary {
                     op,
                     lhs: Operand::constant(ty, lhs),
@@ -5453,6 +6796,11 @@ impl Reader {
                     .ok_or_else(|| Error::bitcode("unknown cast constant expression opcode"))?;
                 let operand_ty = self.type_at(record.operands[1])?;
                 let value = self.resolve_const_in(record.operands[2] as u32, locals, local_base)?;
+                if op == CastOp::BitCast
+                    && let Some(kind) = self.fold_bitcast(ty, operand_ty, value)
+                {
+                    return Ok((kind, None));
+                }
                 ConstKind::Expr(ConstExpr::Cast {
                     op,
                     value: Operand::constant(operand_ty, value),
@@ -6312,8 +7660,12 @@ impl Reader {
                                 Some(self.intern_value_name(&record.operands[1..])?)
                             };
                             let function = &mut self.module.functions[state.id];
-                            function.set_local_name(local, symbol);
-                            function.set_local_name_is_slot(local, symbol.is_none());
+                            if function.local_name(local).is_none()
+                                || function.local_name_is_slot(local)
+                            {
+                                function.set_local_name(local, symbol);
+                                function.set_local_name_is_slot(local, symbol.is_none());
+                            }
                         }
                     }
                 }
@@ -8405,7 +9757,12 @@ impl Reader {
                     let value = self.resolve_value(state, value)?;
                     incoming.push((value, block));
                 }
-                Ok((InstKind::Phi { incoming }, Some(ty)))
+                let fastmath = if (record.operands.len() - 1) % 2 == 1 {
+                    decode_fastmath(*record.operands.last().unwrap_or(&0))
+                } else {
+                    FastMath::default()
+                };
+                Ok((InstKind::Phi { incoming, fastmath }, Some(ty)))
             }
             FUNC_INST_VSELECT | FUNC_INST_SELECT_OLD => {
                 let (on_true, mut index) = self.decode_typed_value(record, 0, inst_id, state)?;
@@ -8824,6 +10181,121 @@ fn fcmp_from_code(code: u32) -> Result<FcmpPred> {
     })
 }
 
+/// Intrinsics whose signature returns a struct made of several values. LLVM
+/// upgrades only these when old bitcode spells the return type as a named
+/// struct; overloaded struct returns such as `llvm.ssa.copy` stay untouched.
+fn is_struct_return_intrinsic(name: &str) -> bool {
+    name.starts_with("llvm.aarch64.neon.ld") || name.starts_with("llvm.arm.neon.vld")
+}
+
+fn decode_summary_flags(raw: u64, version: u64) -> SummaryFlags {
+    let shifted = raw >> 4;
+    SummaryFlags {
+        linkage: Linkage::from_summary_bits(raw & 0xF),
+        visibility: Visibility::from_summary_bits((raw >> 8) & 3),
+        not_eligible_to_import: shifted & 1 != 0 || version < 3,
+        live: shifted & 2 != 0 || version < 3,
+        dso_local: shifted & 4 != 0,
+        can_auto_hide: shifted & 8 != 0,
+        import_type: if (raw >> 10) & 1 == 0 {
+            ImportType::Definition
+        } else {
+            ImportType::Declaration
+        },
+        no_rename_on_promotion: (raw >> 11) & 1 != 0,
+    }
+}
+
+fn parse_denormal_mode(text: &str) -> Option<(u8, u8)> {
+    let (output, input) = text.split_once(',').unwrap_or((text, text));
+    let output = denormal_mode_component(output)?;
+    let input = if input.is_empty() {
+        output
+    } else {
+        denormal_mode_component(input)?
+    };
+    Some((output, input))
+}
+
+fn denormal_mode_component(text: &str) -> Option<u8> {
+    Some(match text {
+        "" | "ieee" => 1,
+        "preservesign" | "preserve-sign" => 2,
+        "positivezero" | "positive-zero" => 3,
+        "dynamic" => 4,
+        _ => return None,
+    })
+}
+
+fn denormal_mode_name(mode: u8) -> &'static str {
+    match mode {
+        1 => "ieee",
+        2 => "preservesign",
+        3 => "positivezero",
+        4 => "dynamic",
+        _ => "",
+    }
+}
+
+fn denormal_mode_text((output, input): (u8, u8)) -> String {
+    let mut text = denormal_mode_name(output).to_string();
+    if input != output {
+        text.push('|');
+        text.push_str(denormal_mode_name(input));
+    }
+    text
+}
+
+fn denormal_fpenv_text(base: (u8, u8), f32_mode: (u8, u8)) -> String {
+    if base == f32_mode {
+        return denormal_mode_text(base);
+    }
+    let mut text = String::new();
+    if base != (1, 1) {
+        text.push_str(&denormal_mode_text(base));
+        text.push_str(", ");
+    }
+    text.push_str("float: ");
+    text.push_str(&denormal_mode_text(f32_mode));
+    text
+}
+
+fn string_attribute_value<'a>(text: &'a str, name: &str) -> Option<Option<&'a str>> {
+    let rest = text.strip_prefix(&format!("\"{name}\""))?;
+    if rest.is_empty() {
+        return Some(None);
+    }
+    let value = rest
+        .strip_prefix('=')?
+        .strip_prefix('"')?
+        .strip_suffix('"')?;
+    Some(Some(value))
+}
+
+fn next_unnamed_local_slot(function: &Function) -> u32 {
+    let unnamed =
+        |id: LocalId| function.local_name(id).is_none() || function.local_name_is_slot(id);
+    let mut next = 0;
+    for index in 0..function.param_count() {
+        if unnamed(index as u32) {
+            next += 1;
+        }
+    }
+    for (_, block) in function.blocks_in_order() {
+        if block.name().is_none() || block.name_is_slot() {
+            next += 1;
+        }
+        for inst in &block.insts {
+            if let Some(result) = function.inst_result(*inst)
+                && unnamed(result)
+            {
+                next += 1;
+            }
+        }
+    }
+    next
+}
+
 fn decode_fastmath(bits: u64) -> FastMath {
     let mut flags = FastMath::default();
     if bits & 1 != 0 || bits & 0xfe == 0xfe {
@@ -9211,6 +10683,14 @@ mod tests {
             blocks_scratch: Vec::new(),
             value_name_cache: [None; 256],
             long_value_name_cache: [None; 128],
+            guid_list: Vec::new(),
+            summary_modules: Vec::new(),
+            summary_value_guids: FastHashMap::default(),
+            summary_flags: 0,
+            summary_stack_ids: Vec::new(),
+            saw_module_strtab: false,
+            summary_type_ids: Vec::new(),
+            summary_type_id_vtables: Vec::new(),
         }
     }
 

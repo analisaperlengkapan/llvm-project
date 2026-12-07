@@ -594,7 +594,7 @@ fn di_expression_op_size(op: u64) -> usize {
     }
 }
 
-fn valid_di_expression(elements: &[u64]) -> bool {
+pub(crate) fn valid_di_expression(elements: &[u64]) -> bool {
     let mut index = 0usize;
     while index < elements.len() {
         let op = elements[index];
@@ -669,6 +669,15 @@ fn valid_di_expression(elements: &[u64]) -> bool {
         index += size;
     }
     true
+}
+
+fn is_fp_select_type(module: &Module, ty: TypeId) -> bool {
+    match module.types.get(ty) {
+        Type::Float(_) => true,
+        Type::Vector { elem, .. } => matches!(module.types.get(*elem), Type::Float(_)),
+        Type::Array { elem, .. } => is_fp_select_type(module, *elem),
+        _ => false,
+    }
 }
 
 fn is_fp_scalar_or_vector(module: &Module, ty: TypeId) -> bool {
@@ -1929,7 +1938,7 @@ fn verify_instruction(
                 Type::Vector { elem, .. } => matches!(module.types.get(*elem), Type::Float(_)),
                 _ => false,
             };
-            if op.is_float() != value_is_float {
+            if *op != AtomicRmwOp::Xchg && op.is_float() != value_is_float {
                 errors.push(Error::verify(
                     "atomicrmw operation does not match the value type",
                 ));
@@ -2288,7 +2297,7 @@ fn verify_instruction(
                 );
             }
         }
-        InstKind::Phi { incoming } => {
+        InstKind::Phi { incoming, .. } => {
             if let Some(ty) = result_ty
                 && !is_first_class_type(module, ty)
             {
@@ -2321,9 +2330,7 @@ fn verify_instruction(
                     "select condition is not i1 or a vector of i1",
                 ));
             }
-            if !fastmath.is_empty()
-                && !result_ty.is_some_and(|ty| is_fp_scalar_or_vector(module, ty))
-            {
+            if !fastmath.is_empty() && !result_ty.is_some_and(|ty| is_fp_select_type(module, ty)) {
                 errors.push(Error::verify(
                     "fast-math-flags specified for select without floating-point scalar or vector return type",
                 ));

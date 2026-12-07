@@ -222,6 +222,8 @@ struct FunctionExtras {
     comdat: Option<Symbol>,
     dll_storage: Option<DllStorageClass>,
     section: Option<Rc<str>>,
+    partition: Option<Rc<str>>,
+    preferred_align: Option<u64>,
     gc: Option<String>,
     attr_group: Option<u32>,
     personality: Option<Operand>,
@@ -241,6 +243,8 @@ impl FunctionExtras {
             && self.comdat.is_none()
             && self.dll_storage.is_none()
             && self.section.is_none()
+            && self.partition.is_none()
+            && self.preferred_align.is_none()
             && self.gc.is_none()
             && self.attr_group.is_none()
             && self.personality.is_none()
@@ -379,6 +383,32 @@ impl Function {
     #[inline]
     pub fn set_section(&mut self, section: Option<Rc<str>>) {
         self.set_extra(section, |extras| &mut extras.section);
+    }
+
+    /// Returns the partition name.
+    #[inline]
+    pub fn partition(&self) -> Option<&Rc<str>> {
+        self.extras
+            .as_ref()
+            .and_then(|extras| extras.partition.as_ref())
+    }
+
+    /// Sets the partition name.
+    #[inline]
+    pub fn set_partition(&mut self, partition: Option<Rc<str>>) {
+        self.set_extra(partition, |extras| &mut extras.partition);
+    }
+
+    /// Returns the preferred alignment.
+    #[inline]
+    pub fn preferred_align(&self) -> Option<u64> {
+        self.extra(|extras| extras.preferred_align)
+    }
+
+    /// Sets the preferred alignment.
+    #[inline]
+    pub fn set_preferred_align(&mut self, align: Option<u64>) {
+        self.set_extra(align, |extras| &mut extras.preferred_align);
     }
 
     /// Returns the DLL storage class.
@@ -956,6 +986,19 @@ impl Function {
         self.blocks[id].set_name(Some(name));
     }
 
+    /// Moves a block immediately before `before` in definition order.
+    pub fn move_block_before(&mut self, block: BlockId, before: BlockId) {
+        let mut order: Vec<BlockId> = self.blocks_in_order().map(|(id, _)| id).collect();
+        order.retain(|id| *id != block);
+        let position = order
+            .iter()
+            .position(|id| *id == before)
+            .unwrap_or(order.len());
+        order.insert(position, block);
+        self.extras_mut().block_order = order;
+        self.blocks_reordered = true;
+    }
+
     /// Adds an instruction to a block and returns its handle.
     #[inline]
     pub fn add_inst(&mut self, block: BlockId, instruction: Instruction) -> InstId {
@@ -1423,4 +1466,5 @@ calling_convs! {
     (106, "m68k_rtdcc"),
     (107, "graalcc"),
     (110, "riscv_vector_cc"),
+    (124, "amdgpu_gfx_whole_wave"),
 }

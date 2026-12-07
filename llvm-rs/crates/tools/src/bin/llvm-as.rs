@@ -197,6 +197,7 @@ fn run() -> Result<()> {
         }
     }
 
+    let from_file = input.is_some();
     let (path, owned_source, mapped) = match input {
         Some(path) => {
             let mapped = MappedSource::open(Path::new(&path))?;
@@ -221,6 +222,9 @@ fn run() -> Result<()> {
         }
     })
     .map_err(|error| Error::parse(error.render(&path, source)))?;
+    if module.source_filename.is_none() && from_file {
+        module.source_filename = Some(path.clone());
+    }
     // Streaming pays a seek per block-size patch; keep small outputs in memory.
     let stream_output = source.len() >= 2 * 1024 * 1024;
     drop(mapped);

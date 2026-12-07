@@ -1094,6 +1094,7 @@ pub enum InstKind {
     },
     Phi {
         incoming: Vec<(Operand, BlockId)>,
+        fastmath: FastMath,
     },
     Select {
         cond: Operand,

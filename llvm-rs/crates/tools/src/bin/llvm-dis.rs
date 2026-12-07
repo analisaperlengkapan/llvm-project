@@ -60,6 +60,9 @@ fn run() -> Result<()> {
     if module.source_filename.is_none() {
         module.source_filename = Some(module_id.to_string());
     }
+    if let Some(summary) = module.summary.as_mut() {
+        summary.set_single_module_path(module_id);
+    }
     drop(mapped);
     drop(owned);
     let mut writer: BufWriter<Box<dyn Write>> = BufWriter::new(match output.as_deref() {
