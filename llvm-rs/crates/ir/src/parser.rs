@@ -3800,7 +3800,6 @@ fn upgrade_amdgpu_wmma(module: &mut Module) {
                 if data.callee.kind() != OperandKind::Function(id) {
                     continue;
                 }
-                let adds_operands = is_iu || data.args.len() == 6;
                 if is_iu {
                     data.args.push(Operand::constant(i1_ty, false_value));
                 } else if data.args.len() == 6 {
@@ -3811,7 +3810,9 @@ fn upgrade_amdgpu_wmma(module: &mut Module) {
                     data.args.remove(0);
                 }
                 data.fn_ty = new_ty;
-                if adds_operands && let Some(result) = result {
+                // The clamp-appending IU upgrade builds a fresh unnamed call,
+                // while the modifier-dropping upgrade takes over the old name.
+                if is_iu && let Some(result) = result {
                     function.set_local_name(result, None);
                 }
             }

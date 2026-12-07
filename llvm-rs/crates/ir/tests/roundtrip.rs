@@ -5647,6 +5647,21 @@ define void @f() {
 }
 
 #[test]
+fn legacy_wmma_keeps_named_result() {
+    let source = r#"
+declare <16 x float> @llvm.amdgcn.wmma.f32.16x16x4.f32(<16 x float>, <16 x float>, i16, <16 x float>, i1, i1)
+define <16 x float> @f(<16 x float> %a, <16 x float> %b, <16 x float> %c) {
+  %r = call <16 x float> @llvm.amdgcn.wmma.f32.16x16x4.f32(<16 x float> %a, <16 x float> %b, i16 0, <16 x float> %c, i1 false, i1 false)
+  ret <16 x float> %r
+}
+"#;
+    let module = parse_module(source).expect("legacy wmma");
+    let printed = print_module(&module);
+    assert!(printed.contains("%r = call <16 x float>"), "{printed}");
+    assert!(printed.contains("ret <16 x float> %r"), "{printed}");
+}
+
+#[test]
 fn renumbers_locals_inserted_before_call_results() {
     let source = r#"
 declare <2 x float> @llvm.aarch64.neon.bfdot.v2f32.v8i8(<2 x float>, <8 x i8>, <8 x i8>)

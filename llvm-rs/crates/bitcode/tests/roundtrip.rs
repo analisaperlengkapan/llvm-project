@@ -1510,32 +1510,32 @@ fn ppc_subnormal_midpoint_preserves_both_words() {
 }
 
 #[test]
-fn ppc_special_payloads_survive_bitcode() {
+fn ppc_special_payloads_survive_bitcode_and_text() {
     let source = r#"
-@signaling = global ppc_fp128 f0x00000000000000007ff0000000000001
-@quiet = global ppc_fp128 f0x00000000000000007ff8000000000001
+@signaling = global ppc_fp128 f0x00000000000000007FF0000000000001
+@quiet = global ppc_fp128 f0x00000000000000007FF8000000000001
 "#;
     let mut module = parse_module(source).expect("parse ppc specials");
     verify_module(&module).expect("verify ppc specials");
     let before = print_module(&module);
     assert!(
-        before.contains("@signaling = global ppc_fp128 +snan(0x1)"),
+        before.contains("@signaling = global ppc_fp128 f0x00000000000000007FF0000000000001"),
         "{before}"
     );
     assert!(
-        before.contains("@quiet = global ppc_fp128 +nan(0x1)"),
+        before.contains("@quiet = global ppc_fp128 f0x00000000000000007FF8000000000001"),
         "{before}"
     );
     let bytes = write_bitcode(&mut module).expect("write ppc specials");
     let read = read_bitcode(&bytes).expect("read ppc specials");
     assert_eq!(before, print_module(&read));
-    // The text spellings `+snan(0x1)` and `+nan(0x1)` are normalized to
-    // `+qnan` by LLVM's ppc_fp128 parser, so the textual form is not stable
-    // through a second bitcode round trip. The original hex payloads still
-    // survive the first write/read pair above.
+    // LLVM's ppc_fp128 text parser canonicalizes NaN payloads, so the
+    // printer must use the hex form whenever the special spelling would not
+    // round-trip.
     let mut reassembled = parse_module(&before).expect("reparse ppc special text");
+    assert_eq!(before, print_module(&reassembled));
     let reassembled_bytes = write_bitcode(&mut reassembled).expect("rewrite ppc special bitcode");
-    assert!(!reassembled_bytes.is_empty());
+    assert_eq!(bytes, reassembled_bytes);
 }
 
 #[test]
