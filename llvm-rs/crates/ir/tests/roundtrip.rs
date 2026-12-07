@@ -5648,6 +5648,28 @@ define void @f(i64 %i) {
 }
 
 #[test]
+fn cyclic_lifetime_pointer_in_unreachable_block_terminates() {
+    let source = r#"
+declare void @llvm.lifetime.end(i64, ptr)
+define void @f() {
+entry:
+  ret void
+dead:
+  %p = getelementptr i8, ptr %p, i64 0
+  call void @llvm.lifetime.end(i64 1, ptr %p)
+  unreachable
+}
+"#;
+    let module = parse_module(source).expect("cyclic lifetime pointer");
+    let printed = print_module(&module);
+    assert!(
+        !printed.contains("call void @llvm.lifetime.end"),
+        "{printed}"
+    );
+    parse_module(&printed).expect("reparse cyclic lifetime pointer");
+}
+
+#[test]
 fn remangles_mismangled_lifetime_declaration_from_pointer_type() {
     let source = r#"
 declare void @llvm.lifetime.start.p0(ptr addrspace(3))

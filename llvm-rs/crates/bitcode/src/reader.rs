@@ -11071,6 +11071,67 @@ mod tests {
     }
 
     #[test]
+    fn legacy_cmpxchg_binds_scalar_result() {
+        let mut reader = test_reader(Vec::new());
+        reader.module =
+            llvm_rust_ir::parse_module("define i32 @f(ptr %p) {\nentry:\n  ret i32 0\n}\n")
+                .expect("parse function");
+        let fid = reader
+            .module
+            .functions
+            .iter()
+            .next()
+            .map(|(id, _)| id)
+            .expect("function");
+        let block = reader.module.functions[fid]
+            .blocks_in_order()
+            .next()
+            .map(|(id, _)| id)
+            .expect("entry block");
+        let i32_ty = reader.module.types.int(32);
+        let zero = reader.module.const_int(i32_ty, 0);
+        let one = reader.module.const_int(i32_ty, 1);
+        let mut state = FuncState {
+            id: fid,
+            base: 0,
+            next_value: 3,
+            value_limit: 4,
+            locals: vec![
+                LocalRef::Local(0),
+                LocalRef::Constant(zero),
+                LocalRef::Constant(one),
+            ],
+            blocks: vec![block],
+            current_block: 0,
+            deferred_phis: Vec::new(),
+            pending_bundles: Vec::new(),
+            last_debug_loc: None,
+            pointees: FastHashMap::default(),
+            param_pointees: Vec::new(),
+        };
+        let record = Record {
+            code: FUNC_INST_CMPXCHG_OLD,
+            operands: vec![3, 2, 1, 0, 6, 0, 6].into(),
+            blob: None,
+        };
+        reader
+            .read_instruction(&record, &mut state)
+            .expect("legacy cmpxchg");
+        assert_eq!(state.next_value, 4);
+        let LocalRef::Local(result) = state.locals[3] else {
+            panic!("legacy cmpxchg result slot is not a local");
+        };
+        let function = &reader.module.functions[fid];
+        assert_eq!(function.local_type(result), i32_ty);
+        let extract = *function.blocks[block].insts.last().expect("extractvalue");
+        assert!(matches!(
+            function.insts[extract].kind,
+            InstKind::ExtractValue { .. }
+        ));
+        assert_eq!(function.inst_result(extract), Some(result));
+    }
+
+    #[test]
     fn short_element_records_return_errors() {
         let mut reader = test_reader(Vec::new());
         let mut state = FuncState {
