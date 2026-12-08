@@ -1393,8 +1393,10 @@ impl Module {
     fn uniquify_debug_metadata(&mut self, ids: &[MetadataId], canonical: &mut CanonicalMap) {
         let mut refs = Vec::new();
         let mut merged: FastHashSet<MetadataId> = FastHashSet::default();
+        let mut candidates: Vec<MetadataId> = ids.to_vec();
+        let mut next_candidates = Vec::new();
         loop {
-            for &id in ids {
+            for &id in &candidates {
                 let target = resolved_metadata_id(canonical, id);
                 if target != id {
                     continue;
@@ -1409,7 +1411,7 @@ impl Module {
                 FastHashMap::default();
             let mut changed = false;
             merged.clear();
-            for &id in ids {
+            for &id in &candidates {
                 if resolved_metadata_id(canonical, id) != id {
                     continue;
                 }
@@ -1442,6 +1444,7 @@ impl Module {
                 if let Some(existing) = equal {
                     canonical.insert(id, existing);
                     merged.insert(id);
+                    merged.insert(existing);
                     changed = true;
                     continue;
                 }
@@ -1454,27 +1457,32 @@ impl Module {
                 if let Some(&existing) = odr_seen.get(&key) {
                     canonical.insert(id, existing);
                     merged.insert(id);
+                    merged.insert(existing);
                     changed = true;
                 } else {
                     odr_seen.insert(key, id);
                 }
             }
-            if !changed || !self.debug_merge_has_parents(ids, canonical, &merged, &mut refs) {
+            if !changed {
                 break;
             }
+            self.debug_merge_parents(ids, canonical, &merged, &mut refs, &mut next_candidates);
+            if next_candidates.is_empty() {
+                break;
+            }
+            std::mem::swap(&mut candidates, &mut next_candidates);
         }
     }
 
-    fn debug_merge_has_parents(
+    fn debug_merge_parents(
         &self,
         ids: &[MetadataId],
         canonical: &CanonicalMap,
         merged: &FastHashSet<MetadataId>,
         refs: &mut Vec<MetadataId>,
-    ) -> bool {
-        if merged.is_empty() {
-            return false;
-        }
+        parents: &mut Vec<MetadataId>,
+    ) {
+        parents.clear();
         for &id in ids {
             if resolved_metadata_id(canonical, id) != id {
                 continue;
@@ -1485,10 +1493,11 @@ impl Module {
             refs.clear();
             node.push_metadata_refs(refs);
             if refs.iter().any(|child| merged.contains(child)) {
-                return true;
+                parents.push(id);
             }
         }
-        false
+        parents.sort_unstable();
+        parents.dedup();
     }
 
     /// Merges non-distinct acyclic nodes by their resolved operands.
