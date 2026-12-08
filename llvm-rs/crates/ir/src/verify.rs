@@ -1,5 +1,7 @@
 //! Structural verifier for the first Track B IR slice.
 
+use std::collections::HashSet;
+
 use llvm_rust_support::{Error, Symbol};
 
 use crate::attrs::{is_absent_vscale_range, parse_u32_pair};
@@ -1945,7 +1947,8 @@ fn verify_function(
             module.name(function.name)
         )));
     }
-    for (_, block) in function.blocks.iter() {
+    let predecessors = collect_predecessors(function);
+    for (block_id, block) in function.blocks.iter() {
         if block.insts.is_empty() {
             let label = block.name().map(|name| module.name(name)).unwrap_or("0");
             errors.push(Error::verify(format!(
@@ -1990,7 +1993,99 @@ fn verify_function(
                 ret,
                 errors,
             );
+            if let InstKind::Phi { incoming, .. } = &inst.kind {
+                verify_phi_predecessors(block_id, incoming, &predecessors, errors);
+            }
         }
+    }
+}
+
+fn collect_predecessors(function: &Function) -> Vec<Vec<crate::function::BlockId>> {
+    let mut predecessors = vec![Vec::new(); function.blocks.len()];
+    for (source, block) in function.blocks.iter() {
+        let Some(inst_id) = block.insts.last().copied() else {
+            continue;
+        };
+        let mut add = |dest: crate::function::BlockId| {
+            if let Some(list) = predecessors.get_mut(dest.index()) {
+                list.push(source);
+            }
+        };
+        match &function.insts[inst_id].kind {
+            InstKind::Br { dest } => add(*dest),
+            InstKind::CondBr {
+                then_block,
+                else_block,
+                ..
+            } => {
+                add(*then_block);
+                add(*else_block);
+            }
+            InstKind::Switch { default, cases, .. } => {
+                add(*default);
+                for (_, dest) in cases.iter() {
+                    add(*dest);
+                }
+            }
+            InstKind::IndirectBr { destinations, .. } => {
+                for dest in destinations.iter() {
+                    add(*dest);
+                }
+            }
+            InstKind::Invoke {
+                normal_dest,
+                unwind_dest,
+                ..
+            } => {
+                add(*normal_dest);
+                add(*unwind_dest);
+            }
+            InstKind::CallBr {
+                default_dest,
+                indirect_dests,
+                ..
+            } => {
+                add(*default_dest);
+                for dest in indirect_dests.iter() {
+                    add(*dest);
+                }
+            }
+            InstKind::CatchSwitch { data } => {
+                for dest in data.handlers.iter() {
+                    add(*dest);
+                }
+                if let Some(dest) = data.unwind_dest {
+                    add(dest);
+                }
+            }
+            InstKind::CatchRet { successor, .. } => add(*successor),
+            InstKind::CleanupRet { unwind_dest, .. } => {
+                if let Some(dest) = unwind_dest {
+                    add(*dest);
+                }
+            }
+            _ => {}
+        }
+    }
+    predecessors
+}
+
+fn verify_phi_predecessors(
+    block: crate::function::BlockId,
+    incoming: &[(Operand, crate::function::BlockId)],
+    predecessors: &[Vec<crate::function::BlockId>],
+    errors: &mut Vec<VerifyError>,
+) {
+    let Some(expected) = predecessors.get(block.index()) else {
+        return;
+    };
+    for (_, predecessor) in incoming {
+        if !expected.contains(predecessor) {
+            errors.push(Error::verify("PHI node entries do not match predecessors"));
+        }
+    }
+    if incoming.len() != expected.len() {
+        errors.push(Error::verify("PHI node entries do not match predecessors"));
     }
 }
 
@@ -2508,6 +2603,14 @@ fn verify_instruction(
                     "select condition is not i1 or a vector of i1",
                 ));
             }
+            if on_true.ty != on_false.ty {
+                errors.push(Error::verify("both values to select must have same type"));
+            }
+            if result_ty != Some(on_true.ty) {
+                errors.push(Error::verify(
+                    "select result type does not match the selected values",
+                ));
+            }
             if !fastmath.is_empty() && !result_ty.is_some_and(|ty| is_fp_select_type(module, ty)) {
                 errors.push(Error::verify(
                     "fast-math-flags specified for select without floating-point scalar or vector return type",
@@ -2564,7 +2667,11 @@ fn verify_instruction(
         } => {
             check_operand(module, function, *value, errors, "switch value");
             check_block(function, *default, errors, "switch default");
+            let mut seen = HashSet::with_capacity(cases.len());
             for (case, block) in cases {
+                if !seen.insert(*case) {
+                    errors.push(Error::verify("duplicate case value in switch"));
+                }
                 let constant = module.constant(*case);
                 if constant.ty != value.ty {
                     errors.push(Error::verify(

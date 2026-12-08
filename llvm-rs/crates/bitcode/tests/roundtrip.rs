@@ -3088,7 +3088,7 @@ entry:
 
 next:
   %p = phi fast float [ 1.000000e+00, %entry ], [ 2.000000e+00, %next ]
-  ret void
+  br label %next
 }
 "#;
     let mut module = parse_module(source).expect("parse partition and phi fastmath");

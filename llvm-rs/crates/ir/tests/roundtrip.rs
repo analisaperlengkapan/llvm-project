@@ -6300,3 +6300,25 @@ fn parser_rejects_non_power_of_two_alignments() {
         );
     }
 }
+
+#[test]
+fn verifier_rejects_select_phi_and_switch_inconsistencies() {
+    let select =
+        "define i32 @f(i1 %c) {\nentry:\n  %r = select i1 %c, i32 1, i64 2\n  ret i32 0\n}\n";
+    let error = parse_module(select)
+        .and_then(|module| verify_module(&module).map_err(|errors| errors[0].clone()))
+        .expect_err("select values with different types must fail");
+    assert!(error.message.contains("select"), "{error:?}");
+
+    let phi = "define i32 @f(i1 %c) {\nentry:\n  br i1 %c, label %a, label %b\na:\n  br label %join\nb:\n  br label %join\njoin:\n  %x = phi i32 [ 1, %a ], [ 2, %entry ]\n  ret i32 %x\n}\n";
+    let error = parse_module(phi)
+        .and_then(|module| verify_module(&module).map_err(|errors| errors[0].clone()))
+        .expect_err("phi entries that do not match predecessors must fail");
+    assert!(error.message.contains("predecessor"), "{error:?}");
+
+    let switch = "define void @f(i32 %x) {\nentry:\n  switch i32 %x, label %d [ i32 1, label %a i32 1, label %b ]\na:\n  ret void\nb:\n  ret void\nd:\n  ret void\n}\n";
+    let error = parse_module(switch)
+        .and_then(|module| verify_module(&module).map_err(|errors| errors[0].clone()))
+        .expect_err("duplicate switch cases must fail");
+    assert!(error.message.contains("duplicate case"), "{error:?}");
+}
