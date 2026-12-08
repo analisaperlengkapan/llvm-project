@@ -1947,7 +1947,10 @@ fn verify_function(
             module.name(function.name)
         )));
     }
-    let predecessors = collect_predecessors(function);
+    let mut predecessors = collect_predecessors(function);
+    for list in &mut predecessors {
+        list.sort_unstable();
+    }
     for (block_id, block) in function.blocks.iter() {
         if block.insts.is_empty() {
             let label = block.name().map(|name| module.name(name)).unwrap_or("0");
@@ -2111,13 +2114,11 @@ fn verify_phi_predecessors(
     let Some(expected) = predecessors.get(block.index()) else {
         return;
     };
-    let mut expected = expected.clone();
-    expected.sort_unstable();
     let mut values: Vec<_> = incoming
         .iter()
         .map(|(value, block)| (*block, *value))
         .collect();
-    values.sort_by_key(|(block, _)| *block);
+    values.sort_unstable_by_key(|(block, _)| *block);
 
     let mut mismatch = values.len() != expected.len();
     let mut conflicting = false;
