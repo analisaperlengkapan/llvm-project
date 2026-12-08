@@ -2695,30 +2695,33 @@ impl Module {
                 }
             }
         };
-        let location_in_function = |id: MetadataId, function_sp: MetadataId| -> bool {
-            let mut current = Some(id);
-            let mut seen = FastHashSet::default();
-            while let Some(id) = current {
-                if !seen.insert(id) {
-                    return false;
-                }
-                match self.metadata(id) {
-                    Metadata::Debug(node) => match &node.kind {
-                        crate::debug::DebugKind::Location {
-                            scope, inlined_at, ..
-                        } => {
-                            if scope.and_then(scope_subprogram) == Some(function_sp) {
-                                return true;
+        let mut location_seen: Vec<MetadataId> = Vec::new();
+        let location_in_function =
+            |id: MetadataId, function_sp: MetadataId, seen: &mut Vec<MetadataId>| -> bool {
+                let mut current = Some(id);
+                seen.clear();
+                while let Some(id) = current {
+                    if seen.contains(&id) {
+                        return false;
+                    }
+                    seen.push(id);
+                    match self.metadata(id) {
+                        Metadata::Debug(node) => match &node.kind {
+                            crate::debug::DebugKind::Location {
+                                scope, inlined_at, ..
+                            } => {
+                                if scope.and_then(scope_subprogram) == Some(function_sp) {
+                                    return true;
+                                }
+                                current = *inlined_at;
                             }
-                            current = *inlined_at;
-                        }
+                            _ => return false,
+                        },
                         _ => return false,
-                    },
-                    _ => return false,
+                    }
                 }
-            }
-            false
-        };
+                false
+            };
         for root in &debug_cu_roots {
             if !matches!(
                 self.metadata(*root),
@@ -2728,6 +2731,8 @@ impl Module {
                 return true;
             }
         }
+        let mut attach_stack: Vec<MetadataId> = Vec::new();
+        let mut attach_visited: FastHashSet<MetadataId> = FastHashSet::default();
         for (_, function) in self.functions.iter() {
             let function_sp = function
                 .metadata()
@@ -2820,17 +2825,18 @@ impl Module {
                     {
                         return true;
                     }
-                    let mut stack = vec![attachment.node];
-                    let mut visited = FastHashSet::default();
-                    while let Some(id) = stack.pop() {
-                        if !visited.insert(id) {
+                    attach_stack.clear();
+                    attach_stack.push(attachment.node);
+                    attach_visited.clear();
+                    while let Some(id) = attach_stack.pop() {
+                        if !attach_visited.insert(id) {
                             continue;
                         }
                         match self.metadata(id) {
                             Metadata::Debug(node) => {
                                 if let crate::debug::DebugKind::Location { .. } = &node.kind
                                     && attachment.kind == "dbg"
-                                    && !location_in_function(id, function_sp)
+                                    && !location_in_function(id, function_sp, &mut location_seen)
                                 {
                                     return true;
                                 }
@@ -2839,7 +2845,7 @@ impl Module {
                                 for operand in operands {
                                     match operand {
                                         MetadataOperand::Inline(child)
-                                        | MetadataOperand::Node(child) => stack.push(*child),
+                                        | MetadataOperand::Node(child) => attach_stack.push(*child),
                                         MetadataOperand::Null => {}
                                     }
                                 }
