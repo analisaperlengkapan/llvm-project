@@ -2025,7 +2025,8 @@ impl Module {
         self.ordered_metadata_with_live()
     }
 
-    fn live_metadata_with_order(&self, mut stack: Vec<MetadataId>) -> FastHashSet<MetadataId> {
+    fn live_metadata_bitset_all(&self) -> Vec<bool> {
+        let mut stack = Vec::new();
         for (_, roots) in &self.named_metadata {
             stack.extend(roots.iter().copied());
         }
@@ -2077,7 +2078,7 @@ impl Module {
                 }
             }
         }
-        self.live_metadata_from_stack(stack)
+        self.live_metadata_bitset(stack)
     }
 
     fn live_metadata_from_stack(&self, mut stack: Vec<MetadataId>) -> FastHashSet<MetadataId> {
@@ -2089,6 +2090,34 @@ impl Module {
             if !live.insert(id) {
                 continue;
             }
+            match self.metadata(id) {
+                Metadata::Node { operands, .. } => {
+                    for operand in operands {
+                        if let MetadataOperand::Inline(child) | MetadataOperand::Node(child) =
+                            operand
+                        {
+                            stack.push(*child);
+                        }
+                    }
+                }
+                Metadata::Debug(node) => node.push_metadata_refs(&mut stack),
+                _ => {}
+            }
+        }
+        live
+    }
+
+    fn live_metadata_bitset(&self, mut stack: Vec<MetadataId>) -> Vec<bool> {
+        let mut live = vec![false; self.metadata.len()];
+        while let Some(id) = stack.pop() {
+            if matches!(self.metadata(id), Metadata::LocalValue { .. }) {
+                continue;
+            }
+            let index = id.index();
+            if live[index] {
+                continue;
+            }
+            live[index] = true;
             match self.metadata(id) {
                 Metadata::Node { operands, .. } => {
                     for operand in operands {
@@ -2474,9 +2503,9 @@ impl Module {
                 return true;
             }
         }
-        let live = self.live_metadata_with_order(Vec::new());
+        let live = self.live_metadata_bitset_all();
         for (id, metadata) in self.metadata.iter() {
-            if !live.contains(&id) {
+            if !live[id.index()] {
                 continue;
             }
             if let Metadata::Debug(node) = metadata {
@@ -2764,7 +2793,7 @@ impl Module {
             }
         }
         for (id, metadata) in self.metadata.iter() {
-            if !live.contains(&id) {
+            if !live[id.index()] {
                 continue;
             }
             let Metadata::Debug(node) = metadata else {
