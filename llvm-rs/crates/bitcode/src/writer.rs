@@ -400,16 +400,16 @@ fn enumerate_metadata_ids(module: &Module) -> (Vec<u64>, Vec<MetadataId>) {
         return (Vec::new(), Vec::new());
     }
     let mut ids = vec![0u64; module.metadata.len()];
-    let (ordered, live_set) = module.live_metadata_in_order();
+    let (ordered, live_set) = module.live_metadata_in_order_ref();
     let mut live = Vec::with_capacity(live_set.len());
-    for id in ordered {
+    for &id in ordered {
         if live_set.contains(&id) {
             live.push(id);
         }
     }
     if live.len() < live_set.len() {
         let mut seen: FastHashSet<MetadataId> = live.iter().copied().collect();
-        let mut remaining: Vec<_> = live_set.into_iter().collect();
+        let mut remaining: Vec<_> = live_set.iter().copied().collect();
         remaining.sort_unstable_by_key(|id| id.index());
         for id in remaining {
             if seen.insert(id) {

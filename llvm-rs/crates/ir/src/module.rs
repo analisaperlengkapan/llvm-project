@@ -3,7 +3,7 @@
 use llvm_rust_support::FastHashSet;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use llvm_rust_support::{Arena, Error, FastHashMap, Idx, Interner, Result, Symbol};
 
@@ -555,6 +555,7 @@ pub struct Module {
     pub metadata: Arena<Metadata>,
     pub metadata_nodes: Vec<MetadataId>,
     pub named_metadata: Vec<(Symbol, Vec<MetadataId>)>,
+    metadata_liveness_cache: OnceLock<(Vec<MetadataId>, FastHashSet<MetadataId>)>,
     metadata_strings: FastHashMap<Arc<[u8]>, MetadataId>,
     metadata_values: FastHashMap<(TypeId, ConstId), MetadataId>,
     metadata_redirects: FastHashMap<MetadataId, MetadataId>,
@@ -1998,6 +1999,27 @@ impl Module {
         self.ordered_metadata_with_live().1
     }
 
+    /// Caches the metadata traversal for a verify-then-write pipeline.
+    ///
+    /// The module must not change structurally after this call. The writer
+    /// only moves functions and metadata out temporarily and restores them.
+    pub fn cache_metadata_liveness(&self) {
+        let _ = self.metadata_liveness();
+    }
+
+    fn metadata_liveness(&self) -> &(Vec<MetadataId>, FastHashSet<MetadataId>) {
+        self.metadata_liveness_cache
+            .get_or_init(|| self.ordered_metadata_with_live())
+    }
+
+    pub fn live_metadata_ref(&self) -> &FastHashSet<MetadataId> {
+        &self.metadata_liveness().1
+    }
+
+    pub fn live_metadata_in_order_ref(&self) -> &(Vec<MetadataId>, FastHashSet<MetadataId>) {
+        self.metadata_liveness()
+    }
+
     /// Returns the canonical order and the live set from a single traversal.
     pub fn live_metadata_in_order(&self) -> (Vec<MetadataId>, FastHashSet<MetadataId>) {
         self.ordered_metadata_with_live()
@@ -2176,6 +2198,7 @@ impl Module {
         }
         let mut function_roots = Vec::new();
         let mut refs = Vec::new();
+        let mut attachments = Vec::new();
         for id in self.ordered_functions() {
             let function = &self.functions[id];
             for attachment in function.metadata() {
@@ -2234,9 +2257,10 @@ impl Module {
                         }
                     }
                 }
-                let mut attachments: Vec<_> = inst.metadata().iter().collect();
+                attachments.clear();
+                attachments.extend(inst.metadata().iter());
                 attachments.sort_by_key(|attachment| u8::from(attachment.kind != "dbg"));
-                for attachment in attachments {
+                for attachment in &attachments {
                     live_stack.push(attachment.node);
                     if self.is_printable_metadata(attachment.node) {
                         function_roots.push(attachment.node);

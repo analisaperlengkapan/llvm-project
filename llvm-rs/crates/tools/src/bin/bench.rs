@@ -117,6 +117,7 @@ fn run() -> Result<()> {
             }
             Mode::AssembleVerify => {
                 let mut module = parse_module_parallel(black_box(&source))?;
+                module.cache_metadata_liveness();
                 if let Err(errors) = verify_module_parallel(&module) {
                     return Err(Error::verify(format!(
                         "module failed verification with {} error(s)",

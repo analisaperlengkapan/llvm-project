@@ -323,7 +323,7 @@ pub fn verify_module_tail(
 }
 
 fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
-    let live = module.live_metadata();
+    let live = module.live_metadata_ref();
     for (id, metadata) in module.metadata.iter() {
         match metadata {
             Metadata::Placeholder => {

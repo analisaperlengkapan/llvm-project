@@ -230,6 +230,7 @@ fn run() -> Result<()> {
     let stream_output = source.len() >= 32 * 1024 * 1024;
     drop(mapped);
     drop(owned_source);
+    module.cache_metadata_liveness();
     if let Err(errors) = verify_module_parallel(&module) {
         for error in &errors {
             eprintln!("{}: {}", path, error.message);
