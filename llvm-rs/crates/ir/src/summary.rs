@@ -198,7 +198,10 @@ impl SummaryKind {
 pub fn global_guid(name: &str, linkage: Linkage, source_filename: Option<&str>) -> u64 {
     let name = name.strip_prefix('\u{1}').unwrap_or(name);
     if matches!(linkage, Linkage::Private | Linkage::Internal) {
-        let file = source_filename.unwrap_or("<unknown>");
+        // getGlobalIdentifier: an empty file name is "<unknown>", like none.
+        let file = source_filename
+            .filter(|file| !file.is_empty())
+            .unwrap_or("<unknown>");
         // GlobalIdentifierDelimiter (llvm/IR/GlobalValue.h).
         guid(&format!("{file};{name}"))
     } else {
@@ -379,6 +382,12 @@ mod tests {
             global_guid("\u{1}foo", Linkage::External, Some("x.c")),
             guid("foo")
         );
+        for file in [None, Some("")] {
+            assert_eq!(
+                global_guid("helper", Linkage::Internal, file),
+                guid("<unknown>;helper")
+            );
+        }
     }
 
     #[test]
