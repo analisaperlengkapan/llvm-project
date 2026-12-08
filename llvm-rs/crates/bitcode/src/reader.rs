@@ -6085,6 +6085,9 @@ impl Reader {
                 }
             }
         }
+        if moved_by_sp.is_empty() {
+            return;
+        }
         for (sp, moved) in moved_by_sp {
             let mut operands = match self.module.metadata(sp) {
                 Metadata::Debug(debug) => match &debug.kind {
@@ -7876,7 +7879,8 @@ impl Reader {
         inst_id: u32,
         state: &mut FuncState,
     ) -> Result<(Option<Operand>, usize)> {
-        let (operand, next) = self.decode_value(record, index, inst_id, state)?;
+        let token = self.module.types.intern(Type::Token);
+        let (operand, next) = self.decode_value_as(record, index, inst_id, state, token)?;
         let is_none = match operand.kind() {
             OperandKind::Const(id) => {
                 let constant = self.module.constant(id);
@@ -7913,6 +7917,13 @@ impl Reader {
         params
             .get(index)
             .is_some_and(|param| matches!(self.module.types.get(*param), Type::Metadata))
+    }
+
+    fn fixed_param_type(&self, fn_ty: TypeId, index: usize) -> Option<TypeId> {
+        let Type::Function { params, .. } = self.module.types.get(fn_ty) else {
+            return None;
+        };
+        params.get(index).copied()
     }
 
     fn decode_metadata_value(
@@ -8442,7 +8453,7 @@ impl Reader {
         match record.code {
             FUNC_INST_BINOP => {
                 let (lhs, mut index) = self.decode_typed_value(record, 0, inst_id, state)?;
-                let (rhs, next) = self.decode_value(record, index, inst_id, state)?;
+                let (rhs, next) = self.decode_value_as(record, index, inst_id, state, lhs.ty)?;
                 index = next;
                 let opcode = record.operands[index] as u32;
                 index += 1;
@@ -8490,7 +8501,7 @@ impl Reader {
             }
             FUNC_INST_CMP2 => {
                 let (lhs, mut index) = self.decode_typed_value(record, 0, inst_id, state)?;
-                let (rhs, next) = self.decode_value(record, index, inst_id, state)?;
+                let (rhs, next) = self.decode_value_as(record, index, inst_id, state, lhs.ty)?;
                 index = next;
                 let predicate = record.operands[index] as u32;
                 index += 1;
@@ -9292,7 +9303,10 @@ impl Reader {
                     let (arg, next) = if self.fixed_param_is_metadata(fn_ty, position) {
                         self.decode_metadata_value(record, index, inst_id)?
                     } else {
-                        self.decode_value(record, index, inst_id, state)?
+                        let expected = self
+                            .fixed_param_type(fn_ty, position)
+                            .unwrap_or(INVALID_TYPE);
+                        self.decode_value_as(record, index, inst_id, state, expected)?
                     };
                     args.push(arg);
                     index = next;
@@ -9430,7 +9444,10 @@ impl Reader {
                     let (arg, next) = if self.fixed_param_is_metadata(fn_ty, position) {
                         self.decode_metadata_value(record, index, inst_id)?
                     } else {
-                        self.decode_value(record, index, inst_id, state)?
+                        let expected = self
+                            .fixed_param_type(fn_ty, position)
+                            .unwrap_or(INVALID_TYPE);
+                        self.decode_value_as(record, index, inst_id, state, expected)?
                     };
                     args.push(arg);
                     index = next;
@@ -9591,7 +9608,10 @@ impl Reader {
                     let (arg, next) = if self.fixed_param_is_metadata(fn_ty, position) {
                         self.decode_metadata_value(record, index, inst_id)?
                     } else {
-                        self.decode_value(record, index, inst_id, state)?
+                        let expected = self
+                            .fixed_param_type(fn_ty, position)
+                            .unwrap_or(INVALID_TYPE);
+                        self.decode_value_as(record, index, inst_id, state, expected)?
                     };
                     args.push(arg);
                     index = next;
@@ -9730,7 +9750,8 @@ impl Reader {
                 if record.operands.len() != 2 {
                     return Err(Error::bitcode("catchret record must have two operands"));
                 }
-                let (catch_pad, _) = self.decode_value(record, 0, inst_id, state)?;
+                let token = self.module.types.token();
+                let (catch_pad, _) = self.decode_value_as(record, 0, inst_id, state, token)?;
                 let successor = self.block_at(state, record.operands[1] as usize)?;
                 Ok((
                     InstKind::CatchRet {
@@ -9746,7 +9767,8 @@ impl Reader {
                         "cleanupret record must have one or two operands",
                     ));
                 }
-                let (cleanup_pad, _) = self.decode_value(record, 0, inst_id, state)?;
+                let token = self.module.types.token();
+                let (cleanup_pad, _) = self.decode_value_as(record, 0, inst_id, state, token)?;
                 let unwind_dest = if record.operands.len() == 2 {
                     Some(self.block_at(state, record.operands[1] as usize)?)
                 } else {
@@ -9820,7 +9842,13 @@ impl Reader {
                     let block = self.block_at(state, record.operands[index] as usize)?;
                     index += 1;
                     let value = (inst_id as i64 - diff) as u32;
-                    let value = self.resolve_value(state, value)?;
+                    let mut value = self.resolve_value(state, value)?;
+                    if value.ty == INVALID_TYPE {
+                        value.ty = ty;
+                        if let OperandKind::Local(id) = value.kind() {
+                            self.module.functions[state.id].set_local_type(id, ty);
+                        }
+                    }
                     incoming.push((value, block));
                 }
                 let fastmath = if (record.operands.len() - 1) % 2 == 1 {
@@ -9832,7 +9860,8 @@ impl Reader {
             }
             FUNC_INST_VSELECT | FUNC_INST_SELECT_OLD => {
                 let (on_true, mut index) = self.decode_typed_value(record, 0, inst_id, state)?;
-                let (on_false, next) = self.decode_value(record, index, inst_id, state)?;
+                let (on_false, next) =
+                    self.decode_value_as(record, index, inst_id, state, on_true.ty)?;
                 index = next;
                 let (cond, next) = self.decode_typed_value(record, index, inst_id, state)?;
                 index = next;
@@ -9878,7 +9907,8 @@ impl Reader {
                 } else {
                     let then_block = self.block_at(state, record.operands[0] as usize)?;
                     let else_block = self.block_at(state, record.operands[1] as usize)?;
-                    let (cond, _) = self.decode_value(record, 2, inst_id, state)?;
+                    let i1 = self.module.types.int(1);
+                    let (cond, _) = self.decode_value_as(record, 2, inst_id, state, i1)?;
                     Ok((
                         InstKind::CondBr {
                             cond,
@@ -9894,7 +9924,8 @@ impl Reader {
             }
             FUNC_INST_SWITCH => {
                 let value_ty = self.type_at(record.operands[0])?;
-                let (value, mut index) = self.decode_value(record, 1, inst_id, state)?;
+                let (value, mut index) =
+                    self.decode_value_as(record, 1, inst_id, state, value_ty)?;
                 let default = self.block_at(state, record.operands[index] as usize)?;
                 index += 1;
                 let mut cases = Vec::new();

@@ -76,7 +76,12 @@ pub fn parse_module_with_release<'a>(
         .constants
         .reserve((source.len() / 128).clamp(16, 1 << 22));
     parser.ensure(2);
+    let timing = std::env::var_os("LLVM_RUST_TIMING").is_some();
+    let start = std::time::Instant::now();
     parser.parse_top_level()?;
+    if timing {
+        eprintln!("TIMING parse_top_level {:?}", start.elapsed());
+    }
     if let Some(error) = parser.lex_error {
         return Err(error);
     }
@@ -85,12 +90,24 @@ pub fn parse_module_with_release<'a>(
             return Err(parser.error(format!("use of undefined summary '^{id}'")));
         }
     }
+    let start = std::time::Instant::now();
     parser.resolve_block_addresses()?;
     parser.finish_metadata()?;
     parser.finalize_summary()?;
+    if timing {
+        eprintln!("TIMING metadata_finalize {:?}", start.elapsed());
+    }
+    let start = std::time::Instant::now();
     parser.module.uniquify_metadata();
+    if timing {
+        eprintln!("TIMING uniquify {:?}", start.elapsed());
+    }
+    let start = std::time::Instant::now();
     parser.module.resolve_forward_references();
     parser.module.resolve_forward_operands()?;
+    if timing {
+        eprintln!("TIMING forward_refs {:?}", start.elapsed());
+    }
     if let Some(layout) = parser.module.data_layout.clone() {
         parser.module.data_layout = Some(crate::canonicalize_data_layout(
             &layout,
@@ -12932,7 +12949,7 @@ impl<'a> Parser<'a> {
                         }
                         arg_attrs.push(into_attributes(attrs));
                     }
-                    args.push(self.parse_value(function, arg_ty)?);
+                    args.push(self.parse_value_forward(function, arg_ty)?);
                 }
                 if !self.eat_punct(',') {
                     break;
@@ -15149,6 +15166,30 @@ entry:
         assert!(verify_module(&module).is_ok());
         let printed = print_module(&module);
         assert!(printed.contains("ret ptr @f"), "{printed}");
+    }
+
+    #[test]
+    fn resolves_forward_local_in_call_argument() {
+        let source = r#"
+declare void @g(i32)
+
+define void @f() {
+entry:
+  br label %def
+use:
+  call void @g(i32 %x)
+  ret void
+def:
+  %x = add i32 1, 2
+  br label %use
+}
+"#;
+        let module = parse_module(source).expect("parse forward call argument");
+        assert!(verify_module(&module).is_ok());
+        let printed = print_module(&module);
+        assert!(printed.contains("call void @g(i32 %x)"), "{printed}");
+        assert!(printed.contains("%x = add i32 1, 2"), "{printed}");
+        parse_module(&printed).expect("reparse forward call argument");
     }
 
     #[test]

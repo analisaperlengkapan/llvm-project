@@ -4947,9 +4947,6 @@ fn enumerate_type_order(module: &Module) -> Vec<TypeId> {
     let mut roots = Vec::new();
     for global in module.globals.values() {
         roots.push(global.ty);
-        if let Some(init) = global.init {
-            collect_constant_type_roots(module, init, &mut roots);
-        }
     }
     for function in module.functions.values() {
         roots.push(function.ty);
@@ -5013,7 +5010,7 @@ fn collect_constant_type_roots(module: &Module, id: ConstId, roots: &mut Vec<Typ
     match &constant.kind {
         ConstKind::Aggregate(elements) => {
             for element in elements {
-                collect_constant_type_roots(module, *element, roots);
+                roots.push(module.constant(*element).ty);
             }
         }
         ConstKind::Expr(expr) => match expr {
@@ -5071,11 +5068,8 @@ fn collect_constant_type_roots(module: &Module, id: ConstId, roots: &mut Vec<Typ
     }
 }
 
-fn push_operand_type(module: &Module, roots: &mut Vec<TypeId>, operand: &Operand) {
+fn push_operand_type(_module: &Module, roots: &mut Vec<TypeId>, operand: &Operand) {
     roots.push(operand.ty);
-    if let OperandKind::Const(id) = operand.kind() {
-        collect_constant_type_roots(module, id, roots);
-    }
 }
 
 fn type_named(module: &Module, name: &str) -> Option<TypeId> {
@@ -5125,7 +5119,6 @@ fn collect_attribute_type_roots(module: &Module, attrs: &[Attribute], roots: &mu
                 roots.push(id);
             }
         }
-        collect_attribute_text_roots(module, &attr.0, roots);
     }
 }
 

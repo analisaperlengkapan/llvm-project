@@ -882,11 +882,32 @@ impl Module {
         for (index, id) in self.metadata_nodes.iter().enumerate() {
             order.entry(*id).or_insert(index);
         }
+        let timing = std::env::var_os("LLVM_RUST_TIMING").is_some();
+        let start = std::time::Instant::now();
         self.canonicalize_metadata(&ids, &mut canonical, &mut nodes, &mut values, &order);
+        if timing {
+            eprintln!("TIMING   canonicalize {:?}", start.elapsed());
+        }
+        let start = std::time::Instant::now();
         self.mark_self_referential_metadata_distinct(&canonical);
+        if timing {
+            eprintln!("TIMING   self_ref {:?}", start.elapsed());
+        }
+        let start = std::time::Instant::now();
         self.uniquify_acyclic_metadata_nodes(&ids, &mut canonical);
+        if timing {
+            eprintln!("TIMING   acyclic {:?}", start.elapsed());
+        }
+        let start = std::time::Instant::now();
         self.uniquify_debug_metadata(&ids, &mut canonical);
+        if timing {
+            eprintln!("TIMING   debug {:?}", start.elapsed());
+        }
+        let start = std::time::Instant::now();
         self.uniquify_generic_debug_metadata(&ids, &mut canonical);
+        if timing {
+            eprintln!("TIMING   generic {:?}", start.elapsed());
+        }
         if canonical.iter().all(|(id, target)| id == target) {
             return;
         }
@@ -1087,8 +1108,19 @@ impl Module {
         ids: &[MetadataId],
         canonical: &mut FastHashMap<MetadataId, MetadataId>,
     ) {
+        let mut refs = Vec::new();
         loop {
-            let mut seen: FastHashMap<crate::debug::DebugKind, MetadataId> = FastHashMap::default();
+            for &id in ids {
+                let target = resolved_metadata_id(canonical, id);
+                if target != id {
+                    continue;
+                }
+                if let Metadata::Debug(node) = self.metadata.get_mut(target) {
+                    node.remap_metadata_refs(|child| resolved_metadata_id(canonical, child));
+                }
+            }
+            let mut seen: FastHashMap<&crate::debug::DebugKind, MetadataId> =
+                FastHashMap::default();
             let mut odr_seen: FastHashMap<crate::debug::DebugKind, MetadataId> =
                 FastHashMap::default();
             let mut changed = false;
@@ -1102,9 +1134,7 @@ impl Module {
                 if node.distinct {
                     continue;
                 }
-                let mut node = node.clone();
-                node.remap_metadata_refs(|child| resolved_metadata_id(canonical, child));
-                let mut refs = Vec::new();
+                refs.clear();
                 node.push_metadata_refs(&mut refs);
                 if refs.contains(&id) {
                     continue;
@@ -1114,8 +1144,8 @@ impl Module {
                     changed = true;
                     continue;
                 }
-                seen.insert(node.kind.clone(), id);
-                let Some(key) = self.odr_member_key(&node, canonical) else {
+                seen.insert(&node.kind, id);
+                let Some(key) = self.odr_member_key(node, canonical) else {
                     continue;
                 };
                 if let Some(&existing) = odr_seen.get(&key) {
@@ -2120,7 +2150,7 @@ impl Module {
                 return true;
             }
         }
-        let live = self.live_metadata();
+        let live = self.live_metadata_with_order(Vec::new());
         for (id, metadata) in self.metadata.iter() {
             if !live.contains(&id) {
                 continue;
