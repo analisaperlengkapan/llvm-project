@@ -251,7 +251,8 @@ pub fn write_bitcode(module: &mut Module) -> Result<Vec<u8>> {
     ensure_ptrauth_operands(module);
     let mut writer = Writer::new(module);
     writer.write()?;
-    Ok(writer.finish())
+    let bytes = writer.finish();
+    Ok(bytes)
 }
 
 /// Writes bitcode directly to a file, flushing completed chunks as it goes.
@@ -2758,28 +2759,26 @@ impl<'a> Writer<'a> {
         self.write_metadata_strings();
         for index in 0..self.metadata_order.len() {
             let id = self.metadata_order[index];
-            let metadata = self.module.metadata(id).clone();
-            match metadata {
-                Metadata::Placeholder => {
-                    return Err(Error::bitcode("unresolved metadata placeholder"));
-                }
-                Metadata::String(_) => {}
+            let metadata =
+                std::mem::replace(self.module.metadata.get_mut(id), Metadata::Placeholder);
+            let result = match &metadata {
+                Metadata::Placeholder => Err(Error::bitcode("unresolved metadata placeholder")),
+                Metadata::String(_) => Ok(()),
                 Metadata::Value { ty, value } => {
                     let operands = [
-                        self.type_index(ty)? as u64,
-                        self.const_value_id(value)? as u64,
+                        self.type_index(*ty)? as u64,
+                        self.const_value_id(*value)? as u64,
                     ];
                     self.stream.emit_record(METADATA_VALUE, &operands);
+                    Ok(())
                 }
-                Metadata::LocalValue { .. } => {
-                    return Err(Error::bitcode(
-                        "function-local metadata cannot be emitted in the module block",
-                    ));
-                }
-                Metadata::Debug(node) => self.write_debug_record(&node)?,
+                Metadata::LocalValue { .. } => Err(Error::bitcode(
+                    "function-local metadata cannot be emitted in the module block",
+                )),
+                Metadata::Debug(node) => self.write_debug_record(node),
                 Metadata::Node { distinct, operands } => {
                     let mut record = Vec::with_capacity(operands.len());
-                    for operand in &operands {
+                    for operand in operands {
                         let operand = match operand {
                             MetadataOperand::Null => 0,
                             MetadataOperand::Inline(id) | MetadataOperand::Node(id) => *self
@@ -2790,14 +2789,17 @@ impl<'a> Writer<'a> {
                         };
                         record.push(operand);
                     }
-                    let code = if distinct {
+                    let code = if *distinct {
                         METADATA_DISTINCT_NODE
                     } else {
                         METADATA_NODE
                     };
                     self.stream.emit_record(code, &record);
+                    Ok(())
                 }
-            }
+            };
+            *self.module.metadata.get_mut(id) = metadata;
+            result?;
         }
         for (name, named_nodes) in &self.module.named_metadata {
             let name = self.module.name(*name);

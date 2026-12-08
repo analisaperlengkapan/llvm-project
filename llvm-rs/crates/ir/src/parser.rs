@@ -5792,15 +5792,15 @@ enum DebugName {
 }
 
 fn debug_field<'a>(
-    fields: &'a [(String, DebugFieldValue)],
+    fields: &'a [(&str, DebugFieldValue)],
     name: &str,
 ) -> Option<&'a DebugFieldValue> {
     fields
         .iter()
-        .find_map(|(field, value)| (field == name).then_some(value))
+        .find_map(|(field, value)| (*field == name).then_some(value))
 }
 
-fn debug_wide_value(fields: &[(String, DebugFieldValue)], name: &str) -> u128 {
+fn debug_wide_value(fields: &[(&str, DebugFieldValue)], name: &str) -> u128 {
     match debug_field(fields, name) {
         Some(DebugFieldValue::Int(value)) => u128::from(*value),
         Some(DebugFieldValue::Signed(value)) => *value as u128,
@@ -5811,7 +5811,7 @@ fn debug_wide_value(fields: &[(String, DebugFieldValue)], name: &str) -> u128 {
     }
 }
 
-fn debug_int(fields: &[(String, DebugFieldValue)], name: &str) -> Option<u64> {
+fn debug_int(fields: &[(&str, DebugFieldValue)], name: &str) -> Option<u64> {
     match debug_field(fields, name)? {
         DebugFieldValue::Int(value) => Some(*value),
         DebugFieldValue::Signed(value) => Some(*value as u64),
@@ -5819,7 +5819,7 @@ fn debug_int(fields: &[(String, DebugFieldValue)], name: &str) -> Option<u64> {
     }
 }
 
-fn debug_signed(fields: &[(String, DebugFieldValue)], name: &str) -> Option<i64> {
+fn debug_signed(fields: &[(&str, DebugFieldValue)], name: &str) -> Option<i64> {
     match debug_field(fields, name)? {
         DebugFieldValue::Int(value) => Some(*value as i64),
         DebugFieldValue::Signed(value) => Some(*value),
@@ -5827,7 +5827,7 @@ fn debug_signed(fields: &[(String, DebugFieldValue)], name: &str) -> Option<i64>
     }
 }
 
-fn debug_bool(fields: &[(String, DebugFieldValue)], name: &str) -> Option<bool> {
+fn debug_bool(fields: &[(&str, DebugFieldValue)], name: &str) -> Option<bool> {
     match debug_field(fields, name)? {
         DebugFieldValue::Int(value) => Some(*value != 0),
         DebugFieldValue::Signed(value) => Some(*value != 0),
@@ -5836,7 +5836,7 @@ fn debug_bool(fields: &[(String, DebugFieldValue)], name: &str) -> Option<bool> 
 }
 
 fn debug_enum(
-    fields: &[(String, DebugFieldValue)],
+    fields: &[(&str, DebugFieldValue)],
     name: &str,
     parse: fn(&str) -> Option<u64>,
 ) -> Option<u64> {
@@ -5852,7 +5852,7 @@ fn debug_enum(
 }
 
 fn debug_flags(
-    fields: &[(String, DebugFieldValue)],
+    fields: &[(&str, DebugFieldValue)],
     name: &str,
     parse: fn(&str) -> Option<u64>,
 ) -> Option<u64> {
@@ -6010,6 +6010,7 @@ struct Parser<'a> {
     metadata_slots: MetadataSlots,
     metadata_node_cache: FastHashMap<u64, MetadataId>,
     debug_node_cache: FastHashMap<u64, MetadataId>,
+    debug_fields: Vec<(&'a str, DebugFieldValue)>,
     metadata_operand_scratch: Vec<MetadataOperand>,
     metadata_line_cache: FastHashMap<&'a str, MetadataId>,
     metadata_redirects: FastHashMap<MetadataId, MetadataId>,
@@ -6066,6 +6067,7 @@ impl<'a> Parser<'a> {
             metadata_slots: MetadataSlots::default(),
             metadata_node_cache: FastHashMap::default(),
             debug_node_cache: FastHashMap::default(),
+            debug_fields: Vec::new(),
             metadata_operand_scratch: Vec::new(),
             metadata_line_cache: FastHashMap::default(),
             metadata_redirects: FastHashMap::default(),
@@ -6787,7 +6789,8 @@ impl<'a> Parser<'a> {
                 true,
             ));
         }
-        let mut fields: Vec<(String, DebugFieldValue)> = Vec::new();
+        let mut fields = std::mem::take(&mut self.debug_fields);
+        fields.clear();
         while !self.at_punct(')') {
             let token = self.take();
             let TokenKind::Ident(name) = token.kind else {
@@ -6796,14 +6799,20 @@ impl<'a> Parser<'a> {
                     token.span,
                 ));
             };
+            let Cow::Borrowed(name) = name else {
+                return Err(Error::parse_at(
+                    "expected a debug metadata field name",
+                    token.span,
+                ));
+            };
             self.expect_punct(':')?;
-            if fields.iter().any(|(field, _)| field == name.as_ref()) {
+            if fields.iter().any(|(field, _)| *field == name) {
                 return Err(
                     self.error(format!("field '{name}' cannot be specified more than once"))
                 );
             }
             let value = self.parse_debug_field_value()?;
-            fields.push((name.into_owned(), value));
+            fields.push((name, value));
             self.skip_eol();
             if self.eat_punct(',') {
                 self.skip_eol();
@@ -6814,6 +6823,7 @@ impl<'a> Parser<'a> {
         self.expect_punct(')')?;
         self.validate_debug_fields(tag, &fields)?;
         let kind = self.build_debug_kind(tag, &fields)?;
+        self.debug_fields = fields;
         Ok((
             Metadata::Debug(Box::new(DebugNode { distinct, kind })),
             true,
@@ -7004,18 +7014,14 @@ impl<'a> Parser<'a> {
         Ok(elements)
     }
 
-    fn debug_required(&self, fields: &[(String, DebugFieldValue)], name: &str) -> Result<()> {
+    fn debug_required(&self, fields: &[(&str, DebugFieldValue)], name: &str) -> Result<()> {
         if debug_field(fields, name).is_none() {
             return Err(self.error(format!("missing required field '{name}'")));
         }
         Ok(())
     }
 
-    fn debug_required_nonnull(
-        &self,
-        fields: &[(String, DebugFieldValue)],
-        name: &str,
-    ) -> Result<()> {
+    fn debug_required_nonnull(&self, fields: &[(&str, DebugFieldValue)], name: &str) -> Result<()> {
         match debug_field(fields, name) {
             None => Err(self.error(format!("missing required field '{name}'"))),
             Some(DebugFieldValue::Null) => Err(self.error(format!("'{name}' cannot be null"))),
@@ -7025,7 +7031,7 @@ impl<'a> Parser<'a> {
 
     fn debug_unsigned(
         &self,
-        fields: &[(String, DebugFieldValue)],
+        fields: &[(&str, DebugFieldValue)],
         name: &str,
         limit: u64,
     ) -> Result<()> {
@@ -7046,7 +7052,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn debug_tag(&self, fields: &[(String, DebugFieldValue)], name: &str) -> Result<()> {
+    fn debug_tag(&self, fields: &[(&str, DebugFieldValue)], name: &str) -> Result<()> {
         self.debug_required_nonnull(fields, name)?;
         match debug_field(fields, name) {
             Some(DebugFieldValue::Names(names)) => {
@@ -7075,7 +7081,7 @@ impl<'a> Parser<'a> {
 
     fn debug_flags_valid(
         &self,
-        fields: &[(String, DebugFieldValue)],
+        fields: &[(&str, DebugFieldValue)],
         name: &str,
         parse: fn(&str) -> Option<u64>,
     ) -> Result<()> {
@@ -7095,7 +7101,7 @@ impl<'a> Parser<'a> {
     fn validate_debug_fields(
         &mut self,
         tag: &str,
-        fields: &[(String, DebugFieldValue)],
+        fields: &[(&str, DebugFieldValue)],
     ) -> Result<()> {
         match tag {
             "DIFile" => {
@@ -7195,7 +7201,7 @@ impl<'a> Parser<'a> {
     fn build_debug_kind(
         &mut self,
         tag: &str,
-        fields: &[(String, DebugFieldValue)],
+        fields: &[(&str, DebugFieldValue)],
     ) -> Result<DebugKind> {
         let kind = match tag {
             "DIFile" => DebugKind::File {
@@ -7512,7 +7518,7 @@ impl<'a> Parser<'a> {
             "DISubprogram" => {
                 let mut sp_flags =
                     debug_flags(fields, "spFlags", debug::parse_subprogram_flag).unwrap_or(0);
-                if !fields.iter().any(|(name, _)| name == "spFlags") {
+                if !fields.iter().any(|(name, _)| *name == "spFlags") {
                     if debug_bool(fields, "isDefinition").unwrap_or(true) {
                         sp_flags |= 8;
                     }
@@ -7648,7 +7654,7 @@ impl<'a> Parser<'a> {
         Ok(kind)
     }
 
-    fn debug_meta(&self, fields: &[(String, DebugFieldValue)], name: &str) -> Option<MetadataId> {
+    fn debug_meta(&self, fields: &[(&str, DebugFieldValue)], name: &str) -> Option<MetadataId> {
         match debug_field(fields, name)? {
             DebugFieldValue::Meta(id) => Some(*id),
             DebugFieldValue::Null => None,
@@ -7658,7 +7664,7 @@ impl<'a> Parser<'a> {
 
     fn debug_meta_list(
         &self,
-        fields: &[(String, DebugFieldValue)],
+        fields: &[(&str, DebugFieldValue)],
         name: &str,
     ) -> Option<Vec<MetadataId>> {
         match debug_field(fields, name)? {
@@ -7669,11 +7675,11 @@ impl<'a> Parser<'a> {
 
     fn debug_string(
         &mut self,
-        fields: &[(String, DebugFieldValue)],
+        fields: &[(&str, DebugFieldValue)],
         name: &str,
     ) -> Option<MetadataId> {
         match debug_field(fields, name)? {
-            DebugFieldValue::Str(bytes) => Some(self.module.add_metadata_string(bytes.clone())),
+            DebugFieldValue::Str(bytes) => Some(self.module.intern_metadata_string(bytes)),
             DebugFieldValue::Meta(id) => Some(*id),
             _ => None,
         }
@@ -7681,7 +7687,7 @@ impl<'a> Parser<'a> {
 
     fn debug_nonempty_string(
         &mut self,
-        fields: &[(String, DebugFieldValue)],
+        fields: &[(&str, DebugFieldValue)],
         name: &str,
     ) -> Option<MetadataId> {
         let id = self.debug_string(fields, name)?;
@@ -7695,7 +7701,7 @@ impl<'a> Parser<'a> {
 
     fn debug_generic_bound(
         &mut self,
-        fields: &[(String, DebugFieldValue)],
+        fields: &[(&str, DebugFieldValue)],
         name: &str,
     ) -> Option<MetadataId> {
         match debug_field(fields, name)? {
@@ -7718,7 +7724,7 @@ impl<'a> Parser<'a> {
 
     fn debug_meta_or_int(
         &mut self,
-        fields: &[(String, DebugFieldValue)],
+        fields: &[(&str, DebugFieldValue)],
         name: &str,
     ) -> Option<MetadataId> {
         match debug_field(fields, name)? {
@@ -7762,7 +7768,7 @@ impl<'a> Parser<'a> {
 
     fn debug_size_or_int(
         &mut self,
-        fields: &[(String, DebugFieldValue)],
+        fields: &[(&str, DebugFieldValue)],
         name: &str,
     ) -> Option<MetadataId> {
         let id = self.debug_meta_or_int(fields, name)?;

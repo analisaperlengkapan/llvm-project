@@ -729,6 +729,13 @@ impl Module {
         self.metadata_strings.get(bytes).copied()
     }
 
+    pub fn intern_metadata_string(&mut self, bytes: &[u8]) -> MetadataId {
+        if let Some(&id) = self.metadata_strings.get(bytes) {
+            return id;
+        }
+        self.add_metadata_string_rc(Rc::from(bytes))
+    }
+
     /// Fills `id` with a metadata string, reusing an existing identical string.
     pub fn define_metadata_string(&mut self, id: MetadataId, text: Rc<[u8]>) -> MetadataId {
         if let Some(&existing) = self.metadata_strings.get(text.as_ref()) {
@@ -1736,18 +1743,15 @@ impl Module {
     /// `uniquify_metadata` can leave superseded slots in the append-only
     /// arena; writers use this set to skip them.
     pub fn live_metadata(&self) -> FastHashSet<MetadataId> {
-        self.live_metadata_with_order(self.ordered_metadata())
+        self.ordered_metadata_with_live().1
     }
 
     /// Returns the canonical order and the live set from a single traversal.
     pub fn live_metadata_in_order(&self) -> (Vec<MetadataId>, FastHashSet<MetadataId>) {
-        let ordered = self.ordered_metadata();
-        let live = self.live_metadata_with_order(Vec::new());
-        (ordered, live)
+        self.ordered_metadata_with_live()
     }
 
     fn live_metadata_with_order(&self, mut stack: Vec<MetadataId>) -> FastHashSet<MetadataId> {
-        let mut live = FastHashSet::default();
         for (_, roots) in &self.named_metadata {
             stack.extend(roots.iter().copied());
         }
@@ -1799,6 +1803,11 @@ impl Module {
                 }
             }
         }
+        self.live_metadata_from_stack(stack)
+    }
+
+    fn live_metadata_from_stack(&self, mut stack: Vec<MetadataId>) -> FastHashSet<MetadataId> {
+        let mut live = FastHashSet::default();
         while let Some(id) = stack.pop() {
             if matches!(self.metadata(id), Metadata::LocalValue { .. }) {
                 continue;
@@ -1869,7 +1878,11 @@ impl Module {
     /// Metadata nodes in LLVM's printer order: depth-first from named roots,
     /// then remaining definitions in record order.
     pub fn ordered_metadata(&self) -> Vec<MetadataId> {
-        let live = self.live_metadata_with_order(Vec::new());
+        self.ordered_metadata_with_live().0
+    }
+
+    fn ordered_metadata_with_live(&self) -> (Vec<MetadataId>, FastHashSet<MetadataId>) {
+        let mut live_stack = Vec::new();
         let mut ordered = Vec::with_capacity(self.metadata_nodes.len());
         let mut seen = FastHashSet::default();
         let mut stack = Vec::new();
@@ -1880,6 +1893,7 @@ impl Module {
             .chain(self.ordered_ifuncs())
         {
             for attachment in self.globals[id].metadata() {
+                live_stack.push(attachment.node);
                 if self.is_printable_metadata(attachment.node) {
                     global_roots.push(attachment.node);
                 }
@@ -1894,6 +1908,7 @@ impl Module {
             self.push_printable_metadata_children(id, &mut stack);
         }
         for (_, roots) in &self.named_metadata {
+            live_stack.extend(roots.iter().copied());
             for root in roots.iter().rev() {
                 if self.is_printable_metadata(*root) {
                     stack.push(*root);
@@ -1912,14 +1927,31 @@ impl Module {
         for id in self.ordered_functions() {
             let function = &self.functions[id];
             for attachment in function.metadata() {
+                live_stack.push(attachment.node);
                 if self.is_printable_metadata(attachment.node) {
                     function_roots.push(attachment.node);
                 }
             }
+            for operand in [
+                function.personality(),
+                function.prefix(),
+                function.prologue(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let OperandKind::Metadata(id) = operand.kind() {
+                    live_stack.push(id);
+                }
+            }
             for (_, inst) in function.insts.iter() {
+                for attachment in inst.metadata() {
+                    live_stack.push(attachment.node);
+                }
                 for record in inst.debug_records() {
                     refs.clear();
                     record.push_metadata_refs(&mut refs);
+                    live_stack.extend(refs.iter().copied());
                     for &id in &refs {
                         if self.is_printable_metadata(id) {
                             function_roots.push(id);
@@ -1942,16 +1974,18 @@ impl Module {
                 // LLVM numbers intrinsic metadata operands before attachments.
                 if intrinsic && let Some(data) = call_data {
                     for arg in &data.args {
-                        if let OperandKind::Metadata(id) = arg.kind()
-                            && matches!(self.metadata(id), Metadata::Node { .. })
-                        {
-                            function_roots.push(id);
+                        if let OperandKind::Metadata(id) = arg.kind() {
+                            live_stack.push(id);
+                            if matches!(self.metadata(id), Metadata::Node { .. }) {
+                                function_roots.push(id);
+                            }
                         }
                     }
                 }
                 let mut attachments: Vec<_> = inst.metadata().iter().collect();
                 attachments.sort_by_key(|attachment| u8::from(attachment.kind != "dbg"));
                 for attachment in attachments {
+                    live_stack.push(attachment.node);
                     if self.is_printable_metadata(attachment.node) {
                         function_roots.push(attachment.node);
                     }
@@ -1961,24 +1995,27 @@ impl Module {
                 };
                 if !intrinsic {
                     for arg in &data.args {
-                        if let OperandKind::Metadata(id) = arg.kind()
-                            && matches!(self.metadata(id), Metadata::Node { .. })
-                        {
-                            function_roots.push(id);
+                        if let OperandKind::Metadata(id) = arg.kind() {
+                            live_stack.push(id);
+                            if matches!(self.metadata(id), Metadata::Node { .. }) {
+                                function_roots.push(id);
+                            }
                         }
                     }
                 }
                 for bundle in &data.operand_bundles {
                     for input in &bundle.inputs {
-                        if let OperandKind::Metadata(id) = input.kind()
-                            && matches!(self.metadata(id), Metadata::Node { .. })
-                        {
-                            function_roots.push(id);
+                        if let OperandKind::Metadata(id) = input.kind() {
+                            live_stack.push(id);
+                            if matches!(self.metadata(id), Metadata::Node { .. }) {
+                                function_roots.push(id);
+                            }
                         }
                     }
                 }
             }
         }
+        let live = self.live_metadata_from_stack(live_stack);
         stack.extend(function_roots.into_iter().rev());
         while let Some(id) = stack.pop() {
             if !seen.insert(id) {
@@ -2022,7 +2059,7 @@ impl Module {
             ordered.push(id);
             self.push_printable_metadata_children(id, &mut inline);
         }
-        ordered
+        (ordered, live)
     }
 
     /// Adds named metadata, rejecting a duplicate name.
