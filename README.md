@@ -1,3 +1,9 @@
+> **Branch `rust-native`.** This branch keeps only the parts of LLVM that rustc
+> uses, as a read-only C++ oracle, and ports LLVM to pure Rust in
+> [`llvm-rs/`](llvm-rs/). Start with [`AGENTS.md`](AGENTS.md) and
+> [`docs/rust-native/`](docs/rust-native/README.md). The upstream README
+> follows unchanged.
+
 # The LLVM Compiler Infrastructure
 
 [![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/llvm/llvm-project/badge)](https://securityscorecards.dev/viewer/?uri=github.com/llvm/llvm-project)

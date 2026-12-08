@@ -1,0 +1,75 @@
+# Following upstream LLVM
+
+## Branch model
+
+| Branch | Content | Who changes it |
+| --- | --- | --- |
+| `main` | exact mirror of `llvm/llvm-project` `main` | fast-forward only, never edited |
+| `rust-native` | pruned tree + `llvm-rs/` + docs + CI | PRs and `sync-upstream.sh` |
+| `rn/<milestone>-<topic>` | work branches | merged into `rust-native` by PR |
+
+## Sync procedure (weekly, or before a milestone gate)
+
+```sh
+# once: git remote add upstream https://github.com/llvm/llvm-project.git
+git fetch upstream main && git push origin upstream/main:main   # update the mirror
+git switch rust-native
+utils/rust-native/sync-upstream.sh            # merge main, re-apply pruning, audit
+cd llvm-rs && cargo xtask oracle              # rebuild both oracle builds
+cargo xtask lit --check                       # classify new failures
+cargo xtask diff
+cargo xtask upstream-delta --write            # status/upstream-backlog.md
+```
+
+`sync-upstream.sh`:
+
+1. Refuses to run with a dirty tree.
+2. Merges `main` (`--no-ff`, no commit yet).
+3. Resolves modify/delete conflicts in pruned paths by deleting again
+   (`prune-list.txt`: every upstream file under those paths is removed).
+4. Fails on any other conflict. Oracle paths never conflict, because they are
+   never edited on this branch (R1).
+5. Runs `audit_tree.py`. A new upstream top-level directory makes the audit fail
+   until it is classified in `prune-list.txt` or `oracle-paths.txt` with an ADR
+   note.
+6. Commits the merge as `rust-native: merge upstream <sha>`.
+
+## Turning upstream changes into port work
+
+The port map (`port-map.toml`) records, for every component that has a Rust
+port:
+
+- `cpp`: C++ paths it mirrors;
+- `tests`: lit directories that check it;
+- `synced_upstream`: the upstream commit whose behaviour the port matches.
+
+`cargo xtask upstream-delta` lists upstream commits between
+`synced_upstream` and `main` that touch those C++ or test paths, grouped by
+component. `--write` writes `status/upstream-backlog.md`. The
+`rn-upstream-sync` skill then:
+
+1. Runs the lit ledger. New upstream tests appear automatically; a failing new
+   test is classified as *new feature to port* or *regression*.
+2. Ports each backlog item (`rn-port`), or records why it does not apply.
+3. Sets `synced_upstream` to the merged commit once the component's tests pass
+   again.
+
+Example from M0: upstream started writing `!guid` metadata for every global
+value (the AssignGUID change) and added verifier rules. The differential
+harness showed it at once (109 failures with a `!guid`-only diff), and it
+became the first backlog item of M1.
+
+## Shallow clones
+
+`upstream-delta` needs the history between `synced_upstream` and `main`. In a
+shallow clone, run `git fetch --deepen=<n> origin main` or
+`git fetch --unshallow origin main` first; the command says so when history is
+missing.
+
+## rustc compatibility
+
+`utils/rust-native/check_rustc_wrapper.py` compiles rustc's C++ LLVM wrapper
+(`compiler/rustc_llvm/llvm-wrapper`) against the oracle headers in syntax-only
+mode. It shows when an upstream API change would break rustc's own LLVM
+backend. Run it after each sync. The `rn-rustc-wrapper` workflow runs it
+weekly against rustc `main`.

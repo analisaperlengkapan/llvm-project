@@ -1,0 +1,85 @@
+# Benchmarking: how performance is compared
+
+Performance numbers decide milestones (ADR-0007), so they must be
+reproducible and fair. A number that does not follow this protocol is not
+quoted anywhere (rule R4).
+
+## Two meanings of "faster"
+
+| Question | Measured as | Target (ADR-0007) |
+| --- | --- | --- |
+| How fast and lean is the **compiler**? | wall and CPU time, peak RSS of the backend at each opt level | ≥2x faster, ≤0.5x memory (O0 gate) |
+| How fast is the **program it produced**? | run time of generated code | ≥1.00x LLVM (parity), at O1–O3 |
+
+A 2x faster *generated program* than LLVM -O3 is not a realistic gate:
+mature compilers differ by a few percent on most code. The memory a program
+uses is set by the program, not by the compiler. Do not mix the two meanings
+in reports.
+
+## Comparators
+
+1. **C++ LLVM, same upstream commit**, `build/oracle-perf`: Release, no
+   assertions, statically linked, same host compiler. Never a distro LLVM:
+   `libLLVM.so` adds dynamic-loading cost that inflates the speedup (Track B
+   measured 3.3–3.7x against the LLVM 23 distro tools; against the same-revision
+   static build it is about 2x, see `status/perf-baseline.json`).
+2. **llvm-rs**, `cargo --release` for daily runs, `--profile dist` for
+   milestone gates.
+3. **Cranelift** (`rustc_codegen_cranelift`) for O0 backend time from M4 on.
+   It is the existing pure-Rust rustc backend, so it is the bar to beat or
+   justify against.
+
+Optimisation parity: compare PGO with PGO, LTO with LTO, and BOLT with BOLT.
+If llvm-rs uses PGO in a gate, build the C++ oracle with PGO too.
+
+## Protocol
+
+- A quiet machine: no build running. Record the load average (the tool does).
+- `taskset -c 0` (single pinned core) for tool runs; the multi-thread variant
+  pins a fixed core set and records it.
+- At least 3 warmups and 11 measured runs. Report median, min and max.
+- Peak RSS from `/usr/bin/time`, not from the Python parent. `ru_maxrss`
+  survives `exec`, so a child forked from Python never reports less than the
+  interpreter's own RSS. That floor (about 14.6 MiB) hid part of the
+  difference in Track B's numbers.
+- Sanity check: a sample whose wall time is above 1.5x its CPU time waited on
+  something (in M0, one run took 10 s of wall time for 86 ms of CPU). Such
+  runs are flagged `NOISY` and must be repeated.
+- Report process-level (CLI) and in-process (library) timings separately.
+  Startup and file I/O are reported, not hidden.
+- Same input corpus for both sides. Record its size and how it was generated.
+
+## Tools
+
+```sh
+cd llvm-rs
+cargo xtask bench                 # rn_bench.py on the generated mixed corpus
+cargo xtask bench --update        # write status/perf-baseline.json
+python3 tests/bench.py --help     # Track B micro-corpora (eh, metadata, ...)
+```
+
+`utils/rust-native/rn_bench.py` implements the protocol above.
+`llvm-rs/tests/bench.py` still generates the Track B corpora (`--emit`). Its
+own RSS column has the Python floor described above.
+
+## Corpora by milestone
+
+| Milestone | Corpus |
+| --- | --- |
+| M1 | generated mixed IR (`bench.py --emit`), `llvm/test/Assembler` and `Bitcode` inputs, rustc-emitted `.ll`/`.bc` of `core`/`std` |
+| M3 | `llvm/test/MC/X86` inputs, assembly emitted by `llc -O0` for the rustc corpus |
+| M4–M5 | rustc-perf `debug` profile; backend time via `-Zself-profile` (codegen and LLVM events) |
+| M6–M7 | llvm-test-suite (SingleSource, MultiSource, benchmarks), rustc-perf `opt` profile and runtime benchmarks |
+
+## Amdahl's law
+
+A 2x faster backend does not make `cargo build` 2x faster: the rustc
+frontend is unchanged. Always report backend time (from `-Zself-profile`)
+next to end-to-end build time.
+
+## CI perf guard
+
+A small smoke benchmark runs on every PR on a self-hosted runner. More than
+3% regression on median wall or RSS fails the job; improvements need
+`--update` to move the baseline (ratchet). Hosted CI runners are too noisy
+for gates: use them only for smoke checks.
