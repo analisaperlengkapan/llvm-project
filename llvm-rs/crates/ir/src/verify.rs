@@ -2123,11 +2123,10 @@ fn collect_predecessors(function: &Function) -> Vec<Vec<crate::function::BlockId
                 }
             }
             InstKind::CatchRet { successor, .. } => add(*successor),
-            InstKind::CleanupRet { unwind_dest, .. } => {
-                if let Some(dest) = unwind_dest {
-                    add(*dest);
-                }
-            }
+            InstKind::CleanupRet {
+                unwind_dest: Some(dest),
+                ..
+            } => add(*dest),
             _ => {}
         }
     }

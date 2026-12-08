@@ -12,7 +12,24 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
 license = "Apache-2.0 WITH LLVM-exception"
-repository = "https://github.com/llvm/llvm-project"
+repository = "https://github.com/analisaperlengkapan/llvm-project"
+
+# Rule R2 (docs/rust-native/AGENTS.md): `cargo xtask ci` runs clippy with
+# `-D warnings`. Every allow below is a deliberate project decision.
+[workspace.lints.rust]
+# R2: no unsafe in the core. An exception needs an ADR, a narrow
+# `#[allow(unsafe_code)]` module, SAFETY comments and a Miri job.
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+# IR tables are deliberately tuple-typed while the crate split (M1) is
+# pending; revisit when crates/ir is split.
+type_complexity = "allow"
+# Upgrade helpers mirror the argument lists of the C++ functions they port.
+too_many_arguments = "allow"
+# Attribute lists are immutable and intentionally shared through one `Arc`
+# (an empty list per argument), which is exactly what this lint warns about.
+rc_clone_in_vec_init = "allow"
 
 [workspace.dependencies]
 llvm-rust-support = { path = "crates/support" }

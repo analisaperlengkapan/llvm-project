@@ -10,3 +10,6 @@ repository.workspace = true
 [dependencies]
 llvm-rust-support.workspace = true
 llvm-rust-ir.workspace = true
+
+[lints]
+workspace = true

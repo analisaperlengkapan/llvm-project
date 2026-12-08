@@ -1,0 +1,7 @@
+# Stable toolchain for the llvm-rs core crates (rule R6). Nightly is only
+# allowed in llvm-rs/rustc-backend/ and llvm-rs/fuzz/, which are outside this
+# workspace. Bump together with `rust-version` in Cargo.toml.
+[toolchain]
+channel = "1.100.0"
+profile = "minimal"
+components = ["clippy", "rustfmt"]

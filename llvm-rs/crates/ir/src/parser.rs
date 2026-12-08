@@ -2624,10 +2624,10 @@ pub fn upgrade_legacy_intrinsic_names(module: &mut Module) {
             if let Some(rest) = name.strip_prefix("llvm.aarch64.sve.rev.") {
                 return Some((id, format!("llvm.vector.reverse.{rest}")));
             }
-            if let Some(rest) = name.strip_prefix("llvm.aarch64.sme.ftmopa.") {
-                if let Some(za) = rest.strip_suffix(".nxv16i8") {
-                    return Some((id, format!("llvm.aarch64.sme.fp8.ftmopa.{za}")));
-                }
+            if let Some(rest) = name.strip_prefix("llvm.aarch64.sme.ftmopa.")
+                && let Some(za) = rest.strip_suffix(".nxv16i8")
+            {
+                return Some((id, format!("llvm.aarch64.sme.fp8.ftmopa.{za}")));
             }
             if let Some(rest) = name.strip_prefix("llvm.experimental.vector.reduce.v2.") {
                 let mut parts: Vec<&str> = rest.split('.').collect();
@@ -2719,12 +2719,12 @@ pub fn upgrade_mem_intrinsics(module: &mut Module) {
         };
         if params.len() == 4 {
             let symbol = module.intern(&new_name);
-            if let Some(existing) = module.function_named(symbol) {
-                if existing != id {
-                    module.merge_function(id, existing);
-                    upgraded.push((existing, old_ty, is_memset));
-                    continue;
-                }
+            if let Some(existing) = module.function_named(symbol)
+                && existing != id
+            {
+                module.merge_function(id, existing);
+                upgraded.push((existing, old_ty, is_memset));
+                continue;
             }
             module.rename_function(id, symbol);
             upgraded.push((id, old_ty, is_memset));
@@ -2736,12 +2736,12 @@ pub fn upgrade_mem_intrinsics(module: &mut Module) {
         let new_params = vec![params[0], params[1], params[2], params[4]];
         let new_ty = module.types.function(ret, new_params.clone(), varargs);
         let symbol = module.intern(&new_name);
-        if let Some(existing) = module.function_named(symbol) {
-            if existing != id {
-                module.merge_function(id, existing);
-                upgraded.push((existing, new_ty, is_memset));
-                continue;
-            }
+        if let Some(existing) = module.function_named(symbol)
+            && existing != id
+        {
+            module.merge_function(id, existing);
+            upgraded.push((existing, new_ty, is_memset));
+            continue;
         }
         module.rename_function(id, symbol);
         let names: Vec<Option<Symbol>> = [0usize, 1, 2, 4]
@@ -2759,8 +2759,8 @@ pub fn upgrade_mem_intrinsics(module: &mut Module) {
         let signature: Vec<(Option<Symbol>, TypeId)> =
             names.into_iter().zip(new_params.iter().copied()).collect();
         module.functions[id].replace_signature(new_ty, &signature);
-        for index in 0..3 {
-            module.functions[id].set_param_attrs(index, Arc::new(old_attrs[index].clone()));
+        for (index, attrs) in old_attrs.iter().take(3).enumerate() {
+            module.functions[id].set_param_attrs(index, Arc::new(attrs.clone()));
         }
         module.functions[id].set_param_attrs(3, Arc::new(last));
         upgraded.push((id, new_ty, is_memset));
@@ -2906,12 +2906,12 @@ pub fn upgrade_bf16_intrinsics(module: &mut Module) {
         }
         let new_ty = module.types.function(ret, new_params.clone(), varargs);
         let symbol = module.intern(&new_name);
-        if let Some(existing) = module.function_named(symbol) {
-            if existing != id {
-                module.merge_function(id, existing);
-                upgraded.push((existing, new_ty, new_params));
-                continue;
-            }
+        if let Some(existing) = module.function_named(symbol)
+            && existing != id
+        {
+            module.merge_function(id, existing);
+            upgraded.push((existing, new_ty, new_params));
+            continue;
         }
         module.rename_function(id, symbol);
         module.functions[id].ty = new_ty;
@@ -4687,10 +4687,10 @@ fn upgrade_module_flags(module: &mut Module) {
             }
             _ => {}
         }
-        if new_operands != operands {
-            if let Metadata::Node { operands, .. } = module.metadata.get_mut(root) {
-                *operands = new_operands;
-            }
+        if new_operands != operands
+            && let Metadata::Node { operands, .. } = module.metadata.get_mut(root)
+        {
+            *operands = new_operands;
         }
     }
     if has_objc && !has_class_properties {
@@ -4928,15 +4928,9 @@ fn tbaa_base_width(module: &Module, id: MetadataId, new_format: bool) -> Option<
     let mut previous = None;
     let mut index = start;
     while index < operands.len() {
-        let Some(field) = tbaa_operand_node(&operands[index]) else {
-            return None;
-        };
-        if tbaa_node(module, field).is_none() {
-            return None;
-        }
-        let Some((offset, offset_width)) = tbaa_int(module, &operands[index + 1]) else {
-            return None;
-        };
+        let field = tbaa_operand_node(&operands[index])?;
+        tbaa_node(module, field)?;
+        let (offset, offset_width) = tbaa_int(module, &operands[index + 1])?;
         let entry_width = *width.get_or_insert(offset_width);
         if entry_width != offset_width {
             return None;
@@ -5044,10 +5038,10 @@ fn tbaa_valid(module: &Module, id: MetadataId) -> bool {
         if current == access {
             seen = true;
         }
-        if tbaa_scalar(module, current, &mut FastHashSet::default()) || current == access {
-            if offset != 0 {
-                return false;
-            }
+        if (tbaa_scalar(module, current, &mut FastHashSet::default()) || current == access)
+            && offset != 0
+        {
+            return false;
         }
         if width != offset_width
             && !(width == 0 && offset == 0)
@@ -6341,7 +6335,7 @@ impl<'a> Parser<'a> {
                         }
                         self.skip_eol();
                         while let TokenKind::Str(bytes) = self.peek_kind() {
-                            fragment.text.extend_from_slice(&bytes);
+                            fragment.text.extend_from_slice(bytes);
                             fragment.text.push(b'\n');
                             self.advance();
                             self.skip_eol();
@@ -14883,13 +14877,12 @@ impl<'a> Parser<'a> {
             {
                 return guid;
             }
-        } else if let Some(function) = self.module.function_named(symbol) {
-            if let Some(guid) = self
+        } else if let Some(function) = self.module.function_named(symbol)
+            && let Some(guid) = self
                 .guid_from_attachments(self.module.functions[function].metadata())
                 .filter(|guid| *guid != 0)
-            {
-                return guid;
-            }
+        {
+            return guid;
         }
         crate::summary::global_guid(name, linkage, self.module.source_filename.as_deref())
     }

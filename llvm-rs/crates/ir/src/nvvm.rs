@@ -634,26 +634,26 @@ pub(crate) fn upgrade_nvvm_intrinsics(module: &mut Module) {
             continue;
         }
 
-        if let Some(kind) = rest.strip_prefix("bitcast.") {
-            if matches!(kind, "f2i" | "i2f" | "ll2d" | "d2ll") {
-                let cast = add_cast(
-                    module,
-                    item.function,
-                    item.block,
-                    CastOp::BitCast,
-                    args[0],
-                    item.data.ret_ty,
-                    result,
-                );
-                retire.insert(item.callee);
-                replace(
-                    &mut module.functions[item.function],
-                    item.block,
-                    item.inst,
-                    &[cast],
-                );
-                continue;
-            }
+        if let Some(kind) = rest.strip_prefix("bitcast.")
+            && matches!(kind, "f2i" | "i2f" | "ll2d" | "d2ll")
+        {
+            let cast = add_cast(
+                module,
+                item.function,
+                item.block,
+                CastOp::BitCast,
+                args[0],
+                item.data.ret_ty,
+                result,
+            );
+            retire.insert(item.callee);
+            replace(
+                &mut module.functions[item.function],
+                item.block,
+                item.inst,
+                &[cast],
+            );
+            continue;
         }
 
         if rest == "rotate.b32" {

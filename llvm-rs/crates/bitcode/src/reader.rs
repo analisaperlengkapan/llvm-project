@@ -609,13 +609,7 @@ pub fn read_bitcode_with_release(bytes: &[u8], mut release: impl FnMut(usize)) -
         }
         for (index, param) in params.iter().enumerate() {
             if !keeps_align(&reader.module.types, *param) {
-                let attrs = Arc::new(
-                    reader.module.functions[id]
-                        .param_attrs(index)
-                        .iter()
-                        .cloned()
-                        .collect(),
-                );
+                let attrs = Arc::new(reader.module.functions[id].param_attrs(index).to_vec());
                 reader.module.functions[id].set_param_attrs(index, without_align(&attrs));
             }
         }
@@ -877,7 +871,7 @@ impl Reader {
                 }
                 MODULE_ALIAS_OLD => self.read_alias_old(record)?,
                 MODULE_CODE_GUIDLIST => {
-                    for pair in record.operands.chunks_exact(2) {
+                    for pair in record.operands.as_chunks::<2>().0 {
                         self.guid_list.push((pair[0] << 32) | pair[1]);
                     }
                 }
@@ -1324,14 +1318,14 @@ impl Reader {
                 }
                 FS_TYPE_TESTS => pending_type_info.type_tests.extend_from_slice(operands),
                 FS_TYPE_TEST_ASSUME_VCALLS => {
-                    for pair in operands.chunks_exact(2) {
+                    for pair in operands.as_chunks::<2>().0 {
                         pending_type_info
                             .type_test_assume_vcalls
                             .push((pair[0], pair[1]));
                     }
                 }
                 FS_TYPE_CHECKED_LOAD_VCALLS => {
-                    for pair in operands.chunks_exact(2) {
+                    for pair in operands.as_chunks::<2>().0 {
                         pending_type_info
                             .type_checked_load_vcalls
                             .push((pair[0], pair[1]));
@@ -1360,7 +1354,7 @@ impl Reader {
                     if version <= 11 {
                         self.summary_stack_ids.extend_from_slice(operands);
                     } else {
-                        for pair in operands.chunks_exact(2) {
+                        for pair in operands.as_chunks::<2>().0 {
                             self.summary_stack_ids.push((pair[0] << 32) | pair[1]);
                         }
                     }
@@ -2594,7 +2588,7 @@ impl Reader {
             let Some(pointees) = self.function_param_pointees.get(&fid).cloned() else {
                 continue;
             };
-            let params = self.module.functions[fid].param_count() as usize;
+            let params = self.module.functions[fid].param_count();
             let mut canonical = name.clone();
             let mut element_types = Vec::new();
             const LEGACY_POINTER_OVERLOADS: [&str; 9] = [
@@ -2753,12 +2747,11 @@ impl Reader {
                         continue;
                     }
                 } else if let Some(value) = string_attribute_value(&attr.0, "denormal-fp-math-f32")
+                    && let Some(mode) = parse_denormal_mode(value.unwrap_or(""))
                 {
-                    if let Some(mode) = parse_denormal_mode(value.unwrap_or("")) {
-                        f32_mode = Some(mode);
-                        removed = true;
-                        continue;
-                    }
+                    f32_mode = Some(mode);
+                    removed = true;
+                    continue;
                 }
                 retained.push(attr.clone());
             }
@@ -2857,7 +2850,7 @@ impl Reader {
             let Some(pointees) = self.function_param_pointees.get(&fid).cloned() else {
                 continue;
             };
-            let params = self.module.functions[fid].param_count() as usize;
+            let params = self.module.functions[fid].param_count();
             for index in 0..params {
                 let Some(Some(pointee)) = pointees.get(index).copied() else {
                     continue;
@@ -2886,7 +2879,7 @@ impl Reader {
             let Some(pointees) = self.function_param_pointees.get(&fid).cloned() else {
                 continue;
             };
-            let params = self.module.functions[fid].param_count() as usize;
+            let params = self.module.functions[fid].param_count();
             for index in 0..params {
                 let Some(Some(pointee)) = pointees.get(index).copied() else {
                     continue;
@@ -2948,10 +2941,10 @@ impl Reader {
 
     fn inline_asm_pointee(&self, fn_ty: TypeId, position: usize, arg: Operand) -> Option<TypeId> {
         for (index, pointees) in &self.old_function_param_pointees {
-            if self.type_at(*index as u64).ok() == Some(fn_ty) {
-                if let Some(Some(pointee)) = pointees.get(position) {
-                    return Some(*pointee);
-                }
+            if self.type_at(*index as u64).ok() == Some(fn_ty)
+                && let Some(Some(pointee)) = pointees.get(position)
+            {
+                return Some(*pointee);
             }
         }
         self.old_pointee(arg.ty)
@@ -3604,7 +3597,7 @@ impl Reader {
                         let attrs = self.fix_legacy_param_attrs(
                             &function,
                             param,
-                            &attrs,
+                            attrs,
                             old_pointees.as_ref(),
                             old_param_types.as_ref(),
                         );
@@ -3753,7 +3746,7 @@ impl Reader {
                     let attrs = self.fix_legacy_param_attrs(
                         &function,
                         param,
-                        &attrs,
+                        attrs,
                         param_pointees.as_ref(),
                         old_param_types.as_ref(),
                     );
@@ -4210,27 +4203,26 @@ impl Reader {
         self.need_upgrade_to_dgve = true;
         let mut expression = self.debug_metadata_opt(operands[9])?;
         let mut attach = None;
-        if let Some(id) = expression {
-            match self.module.metadata(id) {
-                Metadata::Value { value, .. } => match &self.module.constants[*value].kind {
-                    ConstKind::Global(global) => {
-                        attach = Some(*global);
-                        expression = None;
-                    }
-                    ConstKind::Int(value) => {
-                        let value = *value as u64;
-                        expression = Some(self.module.add_metadata(Metadata::Debug(Box::new(
-                            DebugNode {
-                                distinct: false,
-                                kind: DebugKind::Expression {
-                                    elements: vec![0x10, value, 0x9f],
-                                },
+        if let Some(id) = expression
+            && let Metadata::Value { value, .. } = self.module.metadata(id)
+        {
+            match &self.module.constants[*value].kind {
+                ConstKind::Global(global) => {
+                    attach = Some(*global);
+                    expression = None;
+                }
+                ConstKind::Int(value) => {
+                    let value = *value as u64;
+                    expression = Some(self.module.add_metadata(Metadata::Debug(Box::new(
+                        DebugNode {
+                            distinct: false,
+                            kind: DebugKind::Expression {
+                                elements: vec![0x10, value, 0x9f],
                             },
-                        ))));
-                    }
-                    _ => expression = None,
-                },
-                _ => {}
+                        },
+                    ))));
+                }
+                _ => expression = None,
             }
         }
         if attach.is_none() && expression.is_none() {
@@ -5465,14 +5457,14 @@ impl Reader {
                     )?;
                 }
                 METADATA_OLD_NODE => {
-                    if record.operands.len() % 2 != 0 {
+                    if !record.operands.len().is_multiple_of(2) {
                         return Err(Error::bitcode(format!(
                             "invalid old metadata node record with {} operands",
                             record.operands.len()
                         )));
                     }
                     let mut operands = Vec::with_capacity(record.operands.len() / 2);
-                    for pair in record.operands.chunks_exact(2) {
+                    for pair in record.operands.as_chunks::<2>().0 {
                         let ty = self.type_at(pair[0])?;
                         operands.push(match self.module.types.get(ty) {
                             Type::Metadata => {
@@ -7717,21 +7709,18 @@ impl Reader {
             }
         }
         for record in block.records() {
-            match record.code {
-                VST_BBENTRY => {
-                    let index = record.operands.first().copied().unwrap_or(0) as usize;
-                    if let Some(block) = state.blocks.get(index).copied() {
-                        let symbol = if record.operands.len() <= 1 {
-                            None
-                        } else {
-                            Some(self.intern_value_name(&record.operands[1..])?)
-                        };
-                        let function = &mut self.module.functions[state.id];
-                        function.blocks[block].set_name(symbol);
-                        function.blocks[block].set_name_is_slot(symbol.is_none());
-                    }
+            if record.code == VST_BBENTRY {
+                let index = record.operands.first().copied().unwrap_or(0) as usize;
+                if let Some(block) = state.blocks.get(index).copied() {
+                    let symbol = if record.operands.len() <= 1 {
+                        None
+                    } else {
+                        Some(self.intern_value_name(&record.operands[1..])?)
+                    };
+                    let function = &mut self.module.functions[state.id];
+                    function.blocks[block].set_name(symbol);
+                    function.blocks[block].set_name_is_slot(symbol.is_none());
                 }
-                _ => {}
             }
         }
         Ok(())
@@ -9487,28 +9476,28 @@ impl Reader {
                                 )
                         )
                     });
-                if indirect_count > 0 && trailing_blockaddresses {
-                    if let OperandKind::Const(cid) = callee.kind() {
-                        if let ConstKind::InlineAsm(asm) = &mut self.module.constants[cid].kind {
-                            let mut segments: Vec<Vec<u8>> = asm
-                                .constraints
-                                .split(|byte| *byte == b',')
-                                .map(<[u8]>::to_vec)
-                                .collect();
-                            if segments.len() >= indirect_count {
-                                let start = segments.len() - indirect_count;
-                                if segments[start..]
-                                    .iter()
-                                    .all(|segment| segment.first() != Some(&b'!'))
-                                {
-                                    for segment in &mut segments[start..] {
-                                        segment.insert(0, b'!');
-                                    }
-                                    asm.constraints = segments.join(&b',');
-                                    args.truncate(args.len() - indirect_count);
-                                    arg_attrs.truncate(arg_attrs.len() - indirect_count);
-                                }
+                if indirect_count > 0
+                    && trailing_blockaddresses
+                    && let OperandKind::Const(cid) = callee.kind()
+                    && let ConstKind::InlineAsm(asm) = &mut self.module.constants[cid].kind
+                {
+                    let mut segments: Vec<Vec<u8>> = asm
+                        .constraints
+                        .split(|byte| *byte == b',')
+                        .map(<[u8]>::to_vec)
+                        .collect();
+                    if segments.len() >= indirect_count {
+                        let start = segments.len() - indirect_count;
+                        if segments[start..]
+                            .iter()
+                            .all(|segment| segment.first() != Some(&b'!'))
+                        {
+                            for segment in &mut segments[start..] {
+                                segment.insert(0, b'!');
                             }
+                            asm.constraints = segments.join(&b',');
+                            args.truncate(args.len() - indirect_count);
+                            arg_attrs.truncate(arg_attrs.len() - indirect_count);
                         }
                     }
                 }

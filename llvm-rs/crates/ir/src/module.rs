@@ -814,10 +814,9 @@ impl Module {
         let mut targets: FastHashMap<u32, MetadataId> = dest_slots.iter().copied().collect();
         for (_, slots, _) in &chunks {
             for &(number, _) in slots {
-                targets.entry(number).or_insert_with(|| {
-                    let id = self.add_metadata(Metadata::Placeholder);
-                    id
-                });
+                targets
+                    .entry(number)
+                    .or_insert_with(|| self.add_metadata(Metadata::Placeholder));
             }
         }
         let mut redirects: FastHashMap<MetadataId, MetadataId> = FastHashMap::default();
@@ -887,7 +886,7 @@ impl Module {
                     _ => self.add_metadata(Metadata::Placeholder),
                 });
             }
-            for (&src, _) in &chunk_redirects {
+            for &src in chunk_redirects.keys() {
                 let canonical = *resolve.get(src.index())?;
                 map[src.index()] = Some(*map.get(canonical.index())?.as_ref()?);
             }

@@ -151,10 +151,10 @@ fn old_name(name: &str) -> bool {
     {
         return true;
     }
-    if let Some(create) = rest.strip_prefix("tuple.create") {
-        if matches!(create.chars().next(), Some('2' | '3' | '4')) {
-            return true;
-        }
+    if let Some(create) = rest.strip_prefix("tuple.create")
+        && matches!(create.chars().next(), Some('2' | '3' | '4'))
+    {
+        return true;
     }
     rest.starts_with("tuple.get.") || rest.starts_with("tuple.set.")
 }
@@ -216,7 +216,6 @@ pub(crate) fn upgrade_aarch64_intrinsics(module: &mut Module) {
 
     // C++ creates the insert declaration for tuple.set only after the rest of
     // the upgrade has run, so keep those items last to match its output order.
-    let mut work = work;
     work.sort_by_key(|item| item.name.starts_with("llvm.aarch64.sve.tuple.set."));
     for item in work {
         let name = item.name.as_str();

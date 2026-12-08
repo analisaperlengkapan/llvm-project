@@ -2745,14 +2745,15 @@ fn group_body_text(text: &str) -> String {
             .next_back()
             .is_none_or(char::is_whitespace);
         let rest = &text[index..];
-        if at_boundary && rest.starts_with('"') {
-            if let Some(close) = rest[1..].find('"') {
-                let end = close + 2;
-                if rest[end..].starts_with("=\"\"") {
-                    out.push_str(&rest[..end]);
-                    index += end + 3;
-                    continue;
-                }
+        if at_boundary
+            && rest.starts_with('"')
+            && let Some(close) = rest[1..].find('"')
+        {
+            let end = close + 2;
+            if rest[end..].starts_with("=\"\"") {
+                out.push_str(&rest[..end]);
+                index += end + 3;
+                continue;
             }
         }
         let normalized = at_boundary

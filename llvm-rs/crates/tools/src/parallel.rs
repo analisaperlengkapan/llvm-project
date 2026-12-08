@@ -37,7 +37,7 @@ fn chunk_ranges(suffix: &str, workers: usize) -> Vec<(usize, usize)> {
 /// and unsupported inputs keep their existing behavior.
 pub fn parse_module_parallel(source: &str) -> Result<Module> {
     let Some(split) = metadata_suffix_start(source) else {
-        return Ok(parse_module(source)?);
+        return parse_module(source);
     };
     let suffix = &source[split..];
     let workers = std::thread::available_parallelism()
@@ -46,7 +46,7 @@ pub fn parse_module_parallel(source: &str) -> Result<Module> {
         .min(3);
     let ranges = chunk_ranges(suffix, workers);
     if ranges.is_empty() {
-        return Ok(parse_module(source)?);
+        return parse_module(source);
     }
     let result = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(ranges.len());

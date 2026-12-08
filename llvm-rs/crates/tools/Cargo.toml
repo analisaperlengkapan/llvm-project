@@ -23,3 +23,6 @@ path = "src/bin/llvm-dis.rs"
 [[bin]]
 name = "llvm-rust-bench"
 path = "src/bin/bench.rs"
+
+[lints]
+workspace = true

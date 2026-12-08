@@ -2710,7 +2710,7 @@ impl<'a> Writer<'a> {
             let mut value = text.len() as u64;
             loop {
                 let chunk = if value >= 32 {
-                    ((value & 31) as u64) | 32
+                    (value & 31) | 32
                 } else {
                     value
                 };
@@ -5113,10 +5113,10 @@ fn collect_attribute_text_roots(module: &Module, text: &str, roots: &mut Vec<Typ
 
 fn collect_attribute_type_roots(module: &Module, attrs: &[Attribute], roots: &mut Vec<TypeId>) {
     for attr in attrs {
-        if let Some((_, Some(text))) = parse_type_attribute(&attr.0) {
-            if let Some(id) = type_from_text(module, text) {
-                roots.push(id);
-            }
+        if let Some((_, Some(text))) = parse_type_attribute(&attr.0)
+            && let Some(id) = type_from_text(module, text)
+        {
+            roots.push(id);
         }
     }
 }
@@ -5639,10 +5639,7 @@ fn attribute_valid_for_type(module: &Module, attr: &Attribute, ty: &Type) -> boo
         }
     }
     let text = attr.0.trim();
-    let base = text
-        .split(|c: char| c == ' ' || c == '(')
-        .next()
-        .unwrap_or(text);
+    let base = text.split([' ', '(']).next().unwrap_or(text);
     match base {
         "byval" | "sret" | "inalloca" | "preallocated" | "swiftasync" | "swifterror"
         | "swiftself" | "nest" | "writable" | "byref" | "dead_on_return" | "dead_on_unwind" => {
