@@ -291,6 +291,7 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
 }
 
 fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
+    let live = module.live_metadata();
     for (id, metadata) in module.metadata.iter() {
         match metadata {
             Metadata::Placeholder => {
@@ -348,7 +349,7 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
                 }
             }
             Metadata::Debug(node) => {
-                verify_debug_node(module, node, errors);
+                verify_debug_node(module, node, live.contains(&id), errors);
                 let mut refs = Vec::new();
                 node.push_metadata_refs(&mut refs);
                 for referenced in refs {
@@ -456,7 +457,12 @@ fn verify_symbol_visibility(
     }
 }
 
-fn verify_debug_node(module: &Module, node: &DebugNode, errors: &mut Vec<VerifyError>) {
+fn verify_debug_node(
+    module: &Module,
+    node: &DebugNode,
+    reachable: bool,
+    errors: &mut Vec<VerifyError>,
+) {
     let what = node.tag();
     match &node.kind {
         DebugKind::File {
@@ -507,7 +513,9 @@ fn verify_debug_node(module: &Module, node: &DebugNode, errors: &mut Vec<VerifyE
             if ty.is_none() {
                 errors.push(Error::verify("'type' cannot be null on !DISubprogram"));
             }
-            if let Some(containing_type) = *containing_type
+            // LLVM only checks containing types on metadata the module uses.
+            if reachable
+                && let Some(containing_type) = *containing_type
                 && !is_debug_type(module, containing_type)
             {
                 errors.push(Error::verify("invalid containing type on !DISubprogram"));

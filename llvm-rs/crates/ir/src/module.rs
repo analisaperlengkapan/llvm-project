@@ -2091,7 +2091,11 @@ impl Module {
                 return true;
             }
         }
+        let live = self.live_metadata();
         for (id, metadata) in self.metadata.iter() {
+            if !live.contains(&id) {
+                continue;
+            }
             if let Metadata::Debug(node) = metadata {
                 if matches!(node.kind, crate::debug::DebugKind::CompileUnit { .. })
                     && !debug_cu_roots.contains(&id)
@@ -2379,7 +2383,10 @@ impl Module {
                 }
             }
         }
-        for (_, metadata) in self.metadata.iter() {
+        for (id, metadata) in self.metadata.iter() {
+            if !live.contains(&id) {
+                continue;
+            }
             let Metadata::Debug(node) = metadata else {
                 continue;
             };

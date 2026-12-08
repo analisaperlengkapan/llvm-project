@@ -1596,6 +1596,38 @@ define void @f() !dbg !4 {
 }
 
 #[test]
+fn unused_subprogram_with_invalid_containing_type_keeps_live_debug_info() {
+    let source = r#"
+define void @f() !dbg !4 {
+  ret void
+}
+!llvm.dbg.cu = !{!0}
+!llvm.module.flags = !{!3}
+!0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !1, retainedTypes: !{!5})
+!1 = !DIFile(filename: "a.c", directory: "/")
+!3 = !{i32 2, !"Debug Info Version", i32 3}
+!4 = distinct !DISubprogram(name: "f", scope: !1, file: !1, type: !6, spFlags: DISPFlagDefinition, unit: !0)
+!5 = !DISubprogram(name: "decl", scope: !1, file: !1, type: !6, spFlags: 0)
+!6 = !DISubroutineType(types: !7)
+!7 = !{}
+!8 = !DISubprogram(name: "unused", scope: !1, file: !1, type: !6, containingType: !1, spFlags: 0)
+"#;
+    let mut module = parse_module(source).expect("parse unused invalid subprogram");
+    let parsed = print_module(&module);
+    assert!(parsed.contains("retainedTypes: !"), "{parsed}");
+    assert!(parsed.contains("define void @f() !dbg !"), "{parsed}");
+    assert!(!parsed.contains("\"unused\""), "{parsed}");
+    verify_module(&module).expect("verify unused invalid subprogram");
+    let bytes = write_bitcode(&mut module).expect("write unused invalid subprogram");
+    let read = read_bitcode(&bytes).expect("read unused invalid subprogram");
+    verify_module(&read).expect("verify read unused invalid subprogram");
+    let text = print_module(&read);
+    assert!(text.contains("retainedTypes: !"), "{text}");
+    assert!(text.contains("define void @f() !dbg !"), "{text}");
+    assert!(!text.contains("\"unused\""), "{text}");
+}
+
+#[test]
 fn retained_subprogram_definition_still_drops_invalid_debug_info() {
     let source = r#"
 define void @f() !dbg !4 {
