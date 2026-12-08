@@ -6337,3 +6337,24 @@ fn verifier_rejects_misplaced_phi_and_eh_pads() {
         .expect_err("landingpad in the entry block must fail");
     assert!(error.message.contains("EH pad"), "{error:?}");
 }
+
+#[test]
+fn parser_rejects_invalid_global_declarations() {
+    for (source, needle) in [
+        ("@x = external global i32 0\n", "initializer"),
+        ("@x = global i32\n", "expected value token"),
+        (
+            "@x = thread_local(localexec) thread_local(generaldynamic) global i32 0\n",
+            "expected 'global' or 'constant'",
+        ),
+    ] {
+        let error = parse_module(source).expect_err("invalid global must fail");
+        assert!(error.message.contains(needle), "unexpected error: {error}");
+    }
+    for source in [
+        "@x = external global i32\n",
+        "@x = extern_weak global i32\n",
+    ] {
+        parse_module(source).expect("valid declaration");
+    }
+}

@@ -8383,9 +8383,14 @@ impl<'a> Parser<'a> {
         let mut kind = GlobalKind::Variable;
         let mut saw_kind = false;
         let mut comdat = None;
+        let mut explicit_declaration = false;
+        let mut saw_tls = false;
         while let TokenKind::Ident(text) = self.peek_kind() {
             let text = text.clone();
             if let Some(parsed) = Linkage::parse(&text) {
+                if text == "external" || text == "extern_weak" {
+                    explicit_declaration = true;
+                }
                 linkage = parsed;
                 self.advance();
                 continue;
@@ -8409,6 +8414,10 @@ impl<'a> Parser<'a> {
                     self.advance();
                 }
                 "thread_local" => {
+                    if saw_tls {
+                        return Err(self.error("expected 'global' or 'constant'"));
+                    }
+                    saw_tls = true;
                     self.advance();
                     tls_model = ThreadLocal::GeneralDynamic;
                     if self.eat_punct('(') {
@@ -8501,6 +8510,15 @@ impl<'a> Parser<'a> {
             };
             (ty, init)
         };
+        if kind == GlobalKind::Variable {
+            match (&init, explicit_declaration) {
+                (Some(_), true) => {
+                    return Err(self.error("external global cannot have an initializer"));
+                }
+                (None, false) => return Err(self.error("expected value token")),
+                _ => {}
+            }
+        }
         let mut align = None;
         let mut section = None;
         let mut partition = None;
