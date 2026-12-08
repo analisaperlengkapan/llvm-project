@@ -841,12 +841,7 @@ impl<'a> Writer<'a> {
             let operands: Vec<u64> = fragment.text.iter().copied().map(u64::from).collect();
             self.stream.emit_record(MODULE_ASM, &operands);
         }
-        if self
-            .module
-            .summary
-            .as_ref()
-            .is_some_and(|summary| !summary.combined)
-        {
+        if !combined_summary {
             self.write_guid_list();
         }
         self.write_sections();
@@ -4382,18 +4377,37 @@ impl<'a> Writer<'a> {
         None
     }
 
+    /// `ModuleBitcodeWriterBase::writeGUIDList`: the GUID of every global
+    /// value that has one, indexed by value ID, with trailing gaps dropped.
+    /// C++ writes the record for every module; a reader that finds none
+    /// treats the bitcode as predating GUIDs and attaches `!guid` metadata
+    /// to every definition.
     fn write_guid_list(&mut self) {
-        let Some(summary) = self.module.summary.clone() else {
-            return;
-        };
-        let mut guids = vec![0u64; self.base_local as usize];
-        for entry in &summary.entries {
-            let Some(value_id) = self.summary_module_value_id(entry) else {
-                continue;
+        let module = &*self.module;
+        let mut guids: Vec<u64> = Vec::new();
+        let mut record_guid = |value_id: u32, guid: Option<u64>| {
+            let Some(guid) = guid.filter(|guid| *guid != 0) else {
+                return;
             };
-            if let Some(slot) = guids.get_mut(value_id as usize) {
-                *slot = entry.guid;
+            if value_id == u32::MAX {
+                return;
             }
+            let index = value_id as usize;
+            if index >= guids.len() {
+                guids.resize(index + 1, 0);
+            }
+            guids[index] = guid;
+        };
+        for ids in [&self.global_ids, &self.alias_ids, &self.ifunc_ids] {
+            for &id in ids {
+                record_guid(self.globals[id.index()], module.assigned_global_guid(id));
+            }
+        }
+        for &id in &self.function_ids {
+            record_guid(
+                self.functions[id.index()],
+                module.assigned_function_guid(id),
+            );
         }
         let mut record = Vec::with_capacity(guids.len() * 2);
         for guid in guids {

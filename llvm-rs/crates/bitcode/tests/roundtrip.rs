@@ -2834,6 +2834,19 @@ fn legacy_debug_intrinsics_upgrade_to_debug_records() {
 }
 
 #[test]
+fn written_bitcode_carries_a_guid_list() {
+    // C++ treats bitcode without MODULE_CODE_GUIDLIST as legacy and attaches
+    // `!guid` to every definition; our own output must not trigger that.
+    let mut module = parse_module(
+        "source_filename = \"g.c\"\n@g = global i32 0\ndefine internal void @f() {\n  ret void\n}\n",
+    )
+    .expect("parse module");
+    let bytes = write_bitcode(&mut module).expect("write bitcode");
+    let read = read_bitcode(&bytes).expect("read bitcode");
+    assert!(!print_module(&read).contains("!guid"));
+}
+
+#[test]
 fn reads_cpp_legacy_debug_intrinsics() {
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_intrinsics.bc");

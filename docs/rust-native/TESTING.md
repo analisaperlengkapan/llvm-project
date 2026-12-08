@@ -18,9 +18,10 @@ cargo xtask oracle          # configures and builds both, once per upstream sync
 
 Never use a system LLVM as the oracle (ADR-0003). In M0, the imported
 differential corpus passed 161 of 161 against LLVM 23.1.8, but only 38 of 187
-checks against the in-tree LLVM 24.0.0git: upstream had started writing
-`!guid` metadata and added verifier rules. A system oracle would have hidden
-that drift.
+checks against the in-tree LLVM 24.0.0git: upstream had added a GUID list
+record to bitcode (and attaches `!guid` metadata to every definition when
+reading bitcode without one) and new verifier rules. A system oracle would
+have hidden that drift.
 
 The assertions build also finds bugs in C++ LLVM: in M0,
 `tests/corpus/debug_composite.ll` triggered an assertion failure in

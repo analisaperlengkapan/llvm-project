@@ -14872,40 +14872,21 @@ impl<'a> Parser<'a> {
         let symbol = self.module.intern(name);
         if let Some(global) = self.module.global_named(symbol) {
             if let Some(guid) = self
-                .guid_from_attachments(self.module.globals[global].metadata())
+                .module
+                .guid_attachment(self.module.globals[global].metadata())
                 .filter(|guid| *guid != 0)
             {
                 return guid;
             }
         } else if let Some(function) = self.module.function_named(symbol)
             && let Some(guid) = self
-                .guid_from_attachments(self.module.functions[function].metadata())
+                .module
+                .guid_attachment(self.module.functions[function].metadata())
                 .filter(|guid| *guid != 0)
         {
             return guid;
         }
         crate::summary::global_guid(name, linkage, self.module.source_filename.as_deref())
-    }
-
-    fn guid_from_attachments(&self, attachments: &[MetadataAttachment]) -> Option<u64> {
-        let attachment = attachments
-            .iter()
-            .find(|attachment| attachment.kind == "guid")?;
-        let Metadata::Node { operands, .. } = self.module.metadata(attachment.node) else {
-            return None;
-        };
-        let operand = operands.first()?;
-        let id = match operand {
-            MetadataOperand::Inline(id) | MetadataOperand::Node(id) => *id,
-            MetadataOperand::Null => return None,
-        };
-        let Metadata::Value { value, .. } = self.module.metadata(id) else {
-            return None;
-        };
-        match self.module.constant(*value).kind {
-            ConstKind::Int(value) => Some(value as u64),
-            _ => None,
-        }
     }
 
     fn skip_balanced_line(&mut self) {
