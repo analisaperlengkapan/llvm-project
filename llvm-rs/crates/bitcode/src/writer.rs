@@ -4966,15 +4966,13 @@ fn enumerate_type_order(module: &Module) -> Vec<TypeId> {
     for (_, text) in module.attr_groups() {
         collect_attribute_text_roots(module, text, &mut roots);
     }
-    for constant in module.constants.values() {
-        if let Type::Struct {
-            name: Some(name), ..
-        } = module.types.get(constant.ty)
-            && (name.contains("objc_method") || name.contains("ivar_t") || name.contains("prop_t"))
-        {
-            eprintln!("DBG constant root type {name}");
+    for (id, constant) in module.constants.iter() {
+        match &constant.kind {
+            ConstKind::Expr(_) | ConstKind::InlineAsm(_) => {
+                collect_constant_type_roots(module, id, &mut roots);
+            }
+            _ => roots.push(constant.ty),
         }
-        roots.push(constant.ty);
     }
     for (_, metadata) in module.metadata.iter() {
         match metadata {

@@ -65,10 +65,13 @@ fn run() -> Result<()> {
     }
     drop(mapped);
     drop(owned);
-    let mut writer: BufWriter<Box<dyn Write>> = BufWriter::new(match output.as_deref() {
-        Some("-") | None => Box::new(io::stdout()),
-        Some(path) => Box::new(fs::File::create(path)?),
-    });
+    let mut writer: BufWriter<Box<dyn Write>> = BufWriter::with_capacity(
+        1 << 20,
+        match output.as_deref() {
+            Some("-") | None => Box::new(io::stdout()),
+            Some(path) => Box::new(fs::File::create(path)?),
+        },
+    );
     writeln!(writer, "; ModuleID = '{module_id}'")?;
     if module.source_filename.is_none()
         && module.data_layout.is_none()

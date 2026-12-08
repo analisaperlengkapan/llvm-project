@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::exit;
 
 use llvm_rust_bitcode::{write_bitcode, write_bitcode_to_file};
-use llvm_rust_ir::Module;
+use llvm_rust_ir::{Module, parse_module};
 use llvm_rust_support::{Error, Result};
 use llvm_rust_tools::mmap_source::MappedSource;
 use llvm_rust_tools::parallel::parse_module_parallel;
@@ -218,8 +218,14 @@ fn run() -> Result<()> {
         None => owned_source.as_deref().expect("stdin source"),
     };
 
-    let mut module =
-        parse_module_parallel(source).map_err(|error| Error::parse(error.render(&path, source)))?;
+    // The parallel parser pays a split and metadata-merge cost that only
+    // large modules amortize; ordinary modules parse faster on one thread.
+    let mut module = if source.len() >= 8 * 1024 * 1024 {
+        parse_module_parallel(source)
+    } else {
+        parse_module(source)
+    }
+    .map_err(|error| Error::parse(error.render(&path, source)))?;
     if let Some(mapped) = &mapped {
         mapped.release(source.len());
     }

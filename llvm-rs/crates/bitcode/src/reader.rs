@@ -6308,8 +6308,8 @@ impl Reader {
                 }
             }
         }
-        self.module.uniquify_metadata();
-        self.module.metadata_nodes = self.module.ordered_metadata();
+        // Bitcode writers emit non-distinct metadata nodes already uniqued.
+        // Trusting that invariant avoids a full uniquing pass on every read.
         Ok(())
     }
 

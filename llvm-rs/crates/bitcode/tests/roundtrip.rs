@@ -3913,3 +3913,20 @@ fn reads_cpp_semantic_interposition_call() {
         "{printed}"
     );
 }
+
+#[test]
+fn constant_gep_source_type_is_in_type_table() {
+    let source = r#"
+@base = global i16 0
+@p = global ptr getelementptr ({ i8, i8 }, ptr @base, i64 0, i32 1)
+"#;
+    let mut module = parse_module(source).expect("parse constant GEP");
+    let bytes = write_bitcode(&mut module).expect("write constant GEP");
+    let read = read_bitcode(&bytes).expect("read constant GEP");
+    verify_module(&read).expect("verify constant GEP");
+    let printed = print_module(&read);
+    assert!(
+        printed.contains("getelementptr ({ i8, i8 }, ptr @base, i64 0, i32 1)"),
+        "{printed}"
+    );
+}
