@@ -402,11 +402,7 @@ fn enumerate_metadata_ids(module: &Module) -> (Vec<u64>, Vec<MetadataId>) {
     let mut ids = vec![0u64; module.metadata.len()];
     let (ordered, live_set) = module.live_metadata_in_order_ref();
     let mut live = Vec::with_capacity(live_set.len());
-    for &id in ordered {
-        if live_set.contains(&id) {
-            live.push(id);
-        }
-    }
+    live.extend_from_slice(ordered);
     if live.len() < live_set.len() {
         let mut seen: FastHashSet<MetadataId> = live.iter().copied().collect();
         let mut remaining: Vec<_> = live_set.iter().copied().collect();
@@ -459,6 +455,7 @@ struct Writer<'a> {
     metadata_order: Vec<MetadataId>,
     local_metadata_ids: FastHashMap<MetadataId, u32>,
     local_metadata_order: Vec<MetadataId>,
+    record_scratch: Vec<u64>,
     metadata_kinds: Vec<String>,
     metadata_kind_ids: FastHashMap<String, u32>,
     constants: Vec<ConstId>,
@@ -748,6 +745,7 @@ impl<'a> Writer<'a> {
             metadata_order,
             local_metadata_ids: FastHashMap::default(),
             local_metadata_order: Vec::new(),
+            record_scratch: Vec::new(),
             metadata_kinds,
             metadata_kind_ids,
             constants,
@@ -1941,7 +1939,8 @@ impl<'a> Writer<'a> {
     }
 
     fn write_debug_record(&mut self, node: &DebugNode) -> Result<()> {
-        let mut record = Vec::new();
+        let mut record = std::mem::take(&mut self.record_scratch);
+        record.clear();
         match &node.kind {
             DebugKind::File {
                 filename,
@@ -1979,18 +1978,16 @@ impl<'a> Writer<'a> {
                 } else {
                     0
                 };
-                let mut record = vec![
-                    size_is_metadata | u64::from(node.distinct),
-                    u64::from(*tag),
-                    self.debug_opt_id(*name)?,
-                    match plain_size {
-                        Some(value) => value,
-                        None if size_is_metadata != 0 => self.debug_opt_id(*size)?,
-                        None => 0,
-                    },
-                    u64::from(*align),
-                    u64::from(*encoding),
-                ];
+                record.push(size_is_metadata | u64::from(node.distinct));
+                record.push(u64::from(*tag));
+                record.push(self.debug_opt_id(*name)?);
+                record.push(match plain_size {
+                    Some(value) => value,
+                    None if size_is_metadata != 0 => self.debug_opt_id(*size)?,
+                    None => 0,
+                });
+                record.push(u64::from(*align));
+                record.push(u64::from(*encoding));
                 record.push(u64::from(*flags));
                 if *extra_inhabitants != 0
                     || *data_size != 0
@@ -2028,17 +2025,15 @@ impl<'a> Writer<'a> {
                     None if size_is_metadata != 0 => self.debug_opt_id(*size)?,
                     None => 0,
                 };
-                let record = vec![
-                    size_is_metadata | u64::from(node.distinct),
-                    u64::from(*tag),
-                    self.debug_opt_id(*name)?,
-                    self.debug_opt_id(*string_length)?,
-                    self.debug_opt_id(*string_length_exp)?,
-                    self.debug_opt_id(*string_location_exp)?,
-                    size_field,
-                    u64::from(*align),
-                    u64::from(*encoding),
-                ];
+                record.push(size_is_metadata | u64::from(node.distinct));
+                record.push(u64::from(*tag));
+                record.push(self.debug_opt_id(*name)?);
+                record.push(self.debug_opt_id(*string_length)?);
+                record.push(self.debug_opt_id(*string_length_exp)?);
+                record.push(self.debug_opt_id(*string_location_exp)?);
+                record.push(size_field);
+                record.push(u64::from(*align));
+                record.push(u64::from(*encoding));
                 let _ = char_type;
                 self.stream.emit_record(METADATA_STRING_TYPE, &record);
             }
@@ -2691,6 +2686,7 @@ impl<'a> Writer<'a> {
                 self.stream.emit_record(METADATA_ASSIGN_ID, &record);
             }
         }
+        self.record_scratch = record;
         Ok(())
     }
 
@@ -2776,7 +2772,9 @@ impl<'a> Writer<'a> {
                 )),
                 Metadata::Debug(node) => self.write_debug_record(node),
                 Metadata::Node { distinct, operands } => {
-                    let mut record = Vec::with_capacity(operands.len());
+                    let mut record = std::mem::take(&mut self.record_scratch);
+                    record.clear();
+                    record.reserve(operands.len());
                     for operand in operands {
                         let operand = match operand {
                             MetadataOperand::Null => 0,
@@ -2794,6 +2792,7 @@ impl<'a> Writer<'a> {
                         METADATA_NODE
                     };
                     self.stream.emit_record(code, &record);
+                    self.record_scratch = record;
                     Ok(())
                 }
             };
