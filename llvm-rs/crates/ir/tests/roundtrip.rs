@@ -1644,7 +1644,8 @@ entry:
     for source in cases {
         let error = parse_module(source).expect_err("mistyped operand must fail");
         assert!(
-            error.message.contains("type does not match"),
+            error.message.contains("defined with type")
+                || error.message.contains("type does not match"),
             "unexpected error: {error}"
         );
     }
@@ -6269,4 +6270,33 @@ attributes #0 = { cold }
         "{printed}"
     );
     assert!(printed.contains("attributes #0 = { cold }"), "{printed}");
+}
+
+#[test]
+fn parser_rejects_mistyped_explicit_operands() {
+    for source in [
+        "define i32 @f(i32 %x) {\nentry:\n  ret i64 %x\n}\n",
+        "define i32 @f(i32 %x) {\nentry:\n  %r = add i64 %x, 1\n  ret i32 %r\n}\n",
+    ] {
+        let error = parse_module(source).expect_err("mistyped operand must fail");
+        assert!(
+            error.message.contains("defined with type"),
+            "unexpected error: {error}"
+        );
+    }
+}
+
+#[test]
+fn parser_rejects_non_power_of_two_alignments() {
+    for source in [
+        "@g = global i32 0, align 3\n",
+        "define void @f() align 3 {\nentry:\n  ret void\n}\n",
+        "declare void @f(ptr align 3)\n",
+    ] {
+        let error = parse_module(source).expect_err("invalid alignment must fail");
+        assert!(
+            error.message.contains("power of two"),
+            "unexpected error: {error}"
+        );
+    }
 }

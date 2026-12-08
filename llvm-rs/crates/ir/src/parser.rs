@@ -8540,7 +8540,9 @@ impl<'a> Parser<'a> {
                 TokenKind::Ident(key) => match &*key {
                     "align" => {
                         self.advance();
-                        align = Some(self.expect_u64("alignment")?);
+                        let value = self.expect_u64("alignment")?;
+                        self.validate_alignment(value)?;
+                        align = Some(value);
                     }
                     "section" => {
                         self.advance();
@@ -8902,8 +8904,9 @@ impl<'a> Parser<'a> {
                 true
             }
         });
-        if align.is_some() {
-            function.set_align(align);
+        if let Some(value) = align {
+            self.validate_alignment(value)?;
+            function.set_align(Some(value));
         }
         function.attrs = into_attributes(function_attrs);
         if let Some(expected) = self.forward_global_types.get(&symbol).copied() {
@@ -9353,6 +9356,9 @@ impl<'a> Parser<'a> {
         if self.at_punct('=') {
             self.advance();
             let value = self.expect_u64(name.as_ref())?;
+            if name.as_ref() == "align" {
+                self.validate_alignment(value)?;
+            }
             let mut text = String::with_capacity(name.len() + 24);
             if name.as_ref() == "align" {
                 text.push_str("align ");
@@ -9367,6 +9373,7 @@ impl<'a> Parser<'a> {
         }
         if name.as_ref() == "align" {
             let value = self.expect_u64("alignment")?;
+            self.validate_alignment(value)?;
             let mut text = String::with_capacity(24);
             text.push_str("align ");
             write_u64(&mut text, value);
@@ -11190,13 +11197,13 @@ impl<'a> Parser<'a> {
 
     fn parse_value_forward(&mut self, function: &mut Function, ty: TypeId) -> Result<Operand> {
         if matches!(self.peek_kind(), TokenKind::Local(_)) {
-            let (name, numeric, _) = self.expect_local()?;
+            let (name, numeric, span) = self.expect_local()?;
             let local = match self.local_lookup(&name, numeric) {
                 Some(local) => local,
                 None => {
                     let symbol = self.local_reference_symbol(&name, numeric);
                     let local = function.forward_local(symbol, ty);
-                    self.local_bind(name, numeric, local);
+                    self.local_bind(name.clone(), numeric, local);
                     self.saw_forward_local = true;
                     local
                 }
@@ -11209,6 +11216,17 @@ impl<'a> Parser<'a> {
                 function.set_local_type(local, ty);
                 ty
             } else {
+                if local_ty != ty {
+                    return Err(Error::parse_at(
+                        format!(
+                            "`%{}` defined with type '{}' but expected '{}'",
+                            name,
+                            self.module.types.display(local_ty),
+                            self.module.types.display(ty)
+                        ),
+                        span,
+                    ));
+                }
                 local_ty
             };
             let operand = Operand::local(local_ty, local);
@@ -13080,6 +13098,19 @@ impl<'a> Parser<'a> {
                 _ => return Ok(flags),
             }
         }
+    }
+
+    fn validate_alignment(&self, value: u64) -> Result<()> {
+        if value == 0 {
+            return Err(self.error("alignment must be non-zero"));
+        }
+        if !value.is_power_of_two() {
+            return Err(self.error("alignment is not a power of two"));
+        }
+        if value > MAX_ALIGNMENT {
+            return Err(self.error("huge alignments are not supported yet"));
+        }
+        Ok(())
     }
 
     fn checked_alignment(&self, align: Option<u64>) -> Result<Alignment> {
@@ -14964,7 +14995,7 @@ entry:
     fn accepts_nonzero_address_spaces() {
         let module = parse_module("@g = addrspace(1) global i32 0\n").expect("parse global");
         assert_eq!(module.globals.iter().next().unwrap().1.addrspace, 1);
-        let source = "define ptr @f(ptr addrspace(1) %p) {\nentry:\n  ret ptr %p\n}\n";
+        let source = "define ptr addrspace(1) @f(ptr addrspace(1) %p) {\nentry:\n  ret ptr addrspace(1) %p\n}\n";
         parse_module(source).expect("parse function");
     }
 
