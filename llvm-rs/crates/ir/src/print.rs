@@ -1,0 +1,5968 @@
+//! Deterministic textual LLVM IR printer.
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+
+use llvm_rust_support::{FastHashMap, FastHashSet, Symbol};
+use std::sync::Arc;
+
+use crate::constant::{ConstExpr, ConstId, ConstKind, Constant, GepExpr, InlineAsmData};
+use crate::debug::{self, DebugKind, DebugNode, DebugRecord, DebugRecordKind};
+use crate::function::{BlockId, FuncId, Function, LOCAL_SLOT_PREFIX, LocalId};
+use crate::inst::{
+    Attribute, BinOp, CallData, CastOp, CmpXchgData, FastMath, FcmpPred, IcmpPred, InsertValueData,
+    InstKind, Instruction, IntFlags, LandingPadClause, OperandBundle, SyncScope, TailKind,
+};
+use crate::linkage::{Linkage, Visibility};
+use crate::module::{
+    Global, GlobalId, GlobalKind, Metadata, MetadataId, MetadataOperand, Module, UseListTarget,
+};
+use crate::names::{
+    encode_name_bytes, quote_name, unescape_name, write_metadata_identifier, write_name,
+    write_quoted_bytes,
+};
+use crate::summary::{
+    GlobalSummary, RefKind, SummaryCall, SummaryFlags, SummaryKind, SummaryRef, TypeIdSummary,
+    WpdByArg, WpdResolution,
+};
+use crate::ty::{FloatKind, Type, TypeId, write_i128, write_type, write_u64};
+
+fn write_optional_calling_conv(out: &mut String, calling_conv: u32) {
+    if let Some(vlen) = crate::riscv_vls_cc_vlen(calling_conv) {
+        out.push_str("riscv_vls_cc(");
+        write_u64(out, u64::from(vlen));
+        out.push_str(") ");
+    } else if let Some(name) = crate::calling_conv_name(calling_conv) {
+        out.push_str(name);
+        out.push(' ');
+        if matches!(name, "avr_intrcc" | "avr_signalcc") {
+            out.push(' ');
+        }
+    } else if calling_conv != 0 {
+        out.push_str("cc");
+        write_u64(out, u64::from(calling_conv));
+        out.push(' ');
+    }
+}
+use crate::value::{Operand, OperandKind};
+
+/// Prints a module in canonical textual form.
+pub fn print_module(module: &Module) -> String {
+    let instruction_count: usize = module
+        .functions
+        .iter()
+        .map(|(_, function)| function.insts.len())
+        .sum();
+    let mut result = String::with_capacity(
+        instruction_count.saturating_mul(48)
+            + module.metadata.len().saturating_mul(96)
+            + module.globals.len().saturating_mul(64)
+            + module.named_types.len().saturating_mul(32)
+            + 4096,
+    );
+    print_module_into(module, &mut result, &mut |_| Ok(()), false)
+        .expect("writing to String cannot fail");
+    result
+}
+
+/// Prints a module in chunks, flushing after each function.
+///
+/// This keeps the textual output out of a single large allocation, which
+/// matters for large modules where the full string is much larger than one
+/// function body.
+pub fn print_module_chunks(
+    module: &Module,
+    emit: &mut dyn FnMut(&str) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut chunk = String::new();
+    print_module_into(module, &mut chunk, emit, true)
+}
+
+fn print_module_into(
+    module: &Module,
+    out: &mut String,
+    emit: &mut dyn FnMut(&str) -> std::io::Result<()>,
+    chunked: bool,
+) -> std::io::Result<()> {
+    let program_addrspace = module.program_address_space();
+    let mut emitted_blank = false;
+    if let Some(value) = &module.source_filename {
+        out.push_str("source_filename = ");
+        write_quoted_bytes(out, value.as_bytes());
+        out.push('\n');
+    }
+    if let Some(value) = &module.data_layout {
+        out.push_str("target datalayout = ");
+        write_quoted_bytes(out, value.as_bytes());
+        out.push('\n');
+    }
+    if let Some(value) = &module.target_triple {
+        out.push_str("target triple = ");
+        write_quoted_bytes(out, value.as_bytes());
+        out.push('\n');
+    }
+    if (module.source_filename.is_some()
+        || module.data_layout.is_some()
+        || module.target_triple.is_some())
+        && module.has_body()
+    {
+        out.push('\n');
+    }
+    if !module.module_asm.is_empty() {
+        for fragment in &module.module_asm {
+            out.push_str("module asm");
+            let mut first = true;
+            if let Some(features) = &fragment.target_features {
+                out.push_str(if first { "(" } else { ", " });
+                out.push_str("target_features: ");
+                write_quoted_bytes(out, features.as_bytes());
+                first = false;
+            }
+            if let Some(cpu) = &fragment.target_cpu {
+                out.push_str(if first { "(" } else { ", " });
+                out.push_str("target_cpu: ");
+                write_quoted_bytes(out, cpu.as_bytes());
+                first = false;
+            }
+            if !first {
+                out.push(')');
+            }
+            out.push('\n');
+            let mut rest = fragment.text.as_slice();
+            loop {
+                let (front, next) = match rest.iter().position(|byte| *byte == b'\n') {
+                    Some(index) => (&rest[..index], &rest[index + 1..]),
+                    None => (rest, &rest[rest.len()..]),
+                };
+                out.push_str("    ");
+                write_quoted_bytes(out, front);
+                out.push('\n');
+                if next.is_empty() {
+                    break;
+                }
+                rest = next;
+            }
+        }
+        let has_following_body = module
+            .named_types
+            .iter()
+            .any(|&id| module.types.is_defined(id))
+            || !module.globals.is_empty()
+            || !module.functions.is_empty()
+            || !module.comdats.is_empty()
+            || !module.attr_groups().is_empty()
+            || !module.metadata_nodes.is_empty()
+            || !module.named_metadata.is_empty();
+        if has_following_body {
+            out.push('\n');
+        }
+    }
+
+    let named_types = ordered_named_types(module);
+    for &id in &named_types {
+        if !module.types.is_defined(id) {
+            continue;
+        }
+        let name = module.types.name(id).unwrap_or("anonymous");
+        if module.types.is_opaque(id) {
+            let _ = writeln!(out, "%{} = type opaque", quote_name(name));
+            continue;
+        }
+        let (fields, packed) = module.types.struct_body(id).unwrap_or((&[], false));
+        let _ = writeln!(
+            out,
+            "%{} = type {}",
+            quote_name(name),
+            struct_body(module, fields, packed)
+        );
+    }
+    if !named_types.is_empty() {
+        out.push('\n');
+    }
+
+    for comdat_id in module.used_comdats() {
+        let Some(comdat) = module.comdat_at(comdat_id) else {
+            continue;
+        };
+        let _ = writeln!(
+            out,
+            "${} = comdat {}",
+            quote_name(module.name(comdat.name)),
+            comdat.selection.as_str()
+        );
+        out.push('\n');
+    }
+
+    let ordered_functions = module.ordered_functions();
+    let mut group_map = FastHashMap::default();
+    let mut inline_groups: FastHashMap<FuncId, u32> = FastHashMap::default();
+    let groups = module.attr_groups();
+    let mut group_texts: Vec<String> = Vec::with_capacity(groups.len());
+    // Attribute text comes from untrusted IR. RandomState prevents an input
+    // from choosing colliding bodies for every group.
+    let mut group_positions: HashMap<String, u32> = HashMap::with_capacity(groups.len());
+    let mut referenced = FastHashSet::default();
+    for id in &ordered_functions {
+        let function = &module.functions[*id];
+        if let Some(raw) = function.attr_group() {
+            referenced.insert(raw);
+        }
+        for attr in function.attrs.iter() {
+            if let Some(raw) = attr
+                .0
+                .trim()
+                .strip_prefix('#')
+                .and_then(|id| id.parse().ok())
+            {
+                referenced.insert(raw);
+            }
+        }
+        for (_, inst) in function.insts.iter() {
+            if let InstKind::Call { data, .. }
+            | InstKind::CallBr { data, .. }
+            | InstKind::Invoke { data, .. } = &inst.kind
+            {
+                if let Some(raw) = data.attr_group {
+                    referenced.insert(raw);
+                }
+                for attr in data.attrs.iter() {
+                    if let Some(raw) = attr
+                        .0
+                        .trim()
+                        .strip_prefix('#')
+                        .and_then(|id| id.parse().ok())
+                    {
+                        referenced.insert(raw);
+                    }
+                }
+            }
+        }
+    }
+    for (_, global) in module.globals.iter() {
+        if let Some(raw) = global.attr_group {
+            referenced.insert(raw);
+        }
+    }
+    for id in &ordered_functions {
+        let function = &module.functions[*id];
+        if let Some(raw) = function.attr_group() {
+            if let Some((_, text)) = groups.iter().find(|(id, _)| *id == raw) {
+                let text = group_body_text(text);
+                let printed = *group_positions.entry(text.clone()).or_insert_with(|| {
+                    let index = group_texts.len() as u32;
+                    group_texts.push(text);
+                    index
+                });
+                group_map.insert(raw, printed);
+            }
+        } else {
+            for attr in function.attrs.iter() {
+                if let Some(raw) = parse_group_ref(&attr.0)
+                    && let Some((_, text)) = groups.iter().find(|(id, _)| *id == raw)
+                {
+                    let text = group_body_text(text);
+                    let printed = *group_positions.entry(text.clone()).or_insert_with(|| {
+                        let index = group_texts.len() as u32;
+                        group_texts.push(text);
+                        index
+                    });
+                    group_map.insert(raw, printed);
+                }
+            }
+            let text = inline_group_text(function);
+            if !text.is_empty() {
+                let group = match group_positions.get(&text) {
+                    Some(group) => *group,
+                    None => {
+                        let group = group_texts.len() as u32;
+                        group_positions.insert(text.clone(), group);
+                        group_texts.push(text);
+                        group
+                    }
+                };
+                inline_groups.insert(*id, group);
+            }
+        }
+    }
+    for (raw, text) in groups {
+        if !referenced.contains(raw) || group_map.contains_key(raw) {
+            continue;
+        }
+        let text = group_body_text(text);
+        let printed = *group_positions.entry(text.clone()).or_insert_with(|| {
+            let index = group_texts.len() as u32;
+            group_texts.push(text);
+            index
+        });
+        group_map.insert(*raw, printed);
+    }
+
+    let (ordered_metadata, metadata_ids) = metadata_numbering(module);
+    let mut block_slot_cache = FastHashMap::default();
+    let globals = module.ordered_globals();
+    for id in &globals {
+        print_global(
+            module,
+            *id,
+            &module.globals[*id],
+            &metadata_ids,
+            &group_map,
+            out,
+            &mut block_slot_cache,
+        );
+    }
+    let aliases = module.ordered_aliases();
+    let ifuncs = module.ordered_ifuncs();
+    if !globals.is_empty() && (!aliases.is_empty() || !ifuncs.is_empty()) {
+        out.push('\n');
+    }
+    for id in &aliases {
+        print_global(
+            module,
+            *id,
+            &module.globals[*id],
+            &metadata_ids,
+            &group_map,
+            out,
+            &mut block_slot_cache,
+        );
+    }
+    if !aliases.is_empty() && !ifuncs.is_empty() {
+        out.push('\n');
+    }
+    for id in &ifuncs {
+        print_global(
+            module,
+            *id,
+            &module.globals[*id],
+            &metadata_ids,
+            &group_map,
+            out,
+            &mut block_slot_cache,
+        );
+    }
+    let has_later_sections = !module.functions.is_empty()
+        || !module.attr_groups().is_empty()
+        || !module.metadata_nodes.is_empty()
+        || !module.named_metadata.is_empty();
+    if (!globals.is_empty() || !aliases.is_empty() || !ifuncs.is_empty()) && has_later_sections {
+        out.push('\n');
+    }
+    if chunked && !out.is_empty() {
+        emitted_blank = out.ends_with("\n\n");
+        emit(out)?;
+        out.clear();
+    }
+
+    let mut first_function = true;
+    for id in ordered_functions {
+        let function = &module.functions[id];
+        if !first_function {
+            out.push('\n');
+        }
+        first_function = false;
+        if let Some(text) = function_attr_text(function, &group_map, &group_texts) {
+            let _ = writeln!(out, "; Function Attrs: {text}");
+        }
+        if function.is_declaration {
+            let name = module.name(function.name);
+            if name.starts_with("llvm.") && !crate::intrinsics::is_known_intrinsic(name) {
+                let _ = writeln!(out, "; Unknown intrinsic");
+            }
+        }
+        print_function(
+            module,
+            id,
+            function,
+            &group_map,
+            inline_groups.get(&id).copied(),
+            &metadata_ids,
+            program_addrspace,
+            out,
+        );
+        if chunked && !out.is_empty() {
+            emitted_blank = out.ends_with("\n\n");
+            emit(out)?;
+            out.clear();
+        }
+    }
+
+    if !group_texts.is_empty() {
+        if out.is_empty() {
+            if !emitted_blank {
+                out.push('\n');
+            }
+        } else {
+            while out.ends_with('\n') {
+                out.pop();
+            }
+            out.push_str("\n\n");
+        }
+        for (group, text) in group_texts.iter().enumerate() {
+            let _ = writeln!(out, "attributes #{group} = {{ {text} }}");
+        }
+    }
+    print_metadata(
+        module,
+        &ordered_metadata,
+        &metadata_ids,
+        !first_function || !group_texts.is_empty(),
+        out,
+    );
+    print_summary(module, out, emitted_blank);
+    if chunked && !out.is_empty() {
+        emit(out)?;
+        out.clear();
+    }
+    Ok(())
+}
+
+fn print_summary(module: &Module, out: &mut String, previous_blank: bool) {
+    let Some(summary) = &module.summary else {
+        return;
+    };
+    while out.ends_with('\n') {
+        out.pop();
+    }
+    if out.is_empty() {
+        if !previous_blank {
+            out.push('\n');
+        }
+    } else {
+        out.push_str("\n\n");
+    }
+
+    for (index, info) in summary.modules.iter().enumerate() {
+        let _ = write!(out, "^{index} = module: (path: ");
+        let path = if info.path.is_empty() {
+            "[Regular LTO]"
+        } else {
+            &info.path
+        };
+        write_quoted_bytes(out, path.as_bytes());
+        out.push_str(", hash: (");
+        for (word, hash) in info.hash.iter().enumerate() {
+            if word != 0 {
+                out.push_str(", ");
+            }
+            let _ = write!(out, "{hash}");
+        }
+        out.push_str("))\n");
+    }
+
+    let mut entries: Vec<&GlobalSummary> = summary.entries.iter().collect();
+    entries.sort_by_key(|entry| entry.guid);
+    let mut slots = FastHashMap::default();
+    for entry in &entries {
+        let next = slots.len() as u32 + summary.modules.len() as u32;
+        slots.entry(entry.guid).or_insert(next);
+    }
+
+    let mut vtable_slots = FastHashMap::default();
+    let mut vtables: Vec<_> = summary.type_id_vtables.iter().collect();
+    vtables.sort_by(|a, b| a.name.cmp(&b.name));
+    let vtable_base = summary.modules.len() as u32 + slots.len() as u32;
+    for (offset, vtable) in vtables.iter().enumerate() {
+        vtable_slots.insert(vtable.name.clone(), vtable_base + offset as u32);
+    }
+
+    let mut type_ids: Vec<&TypeIdSummary> = summary.type_ids.iter().collect();
+    type_ids.sort_by_key(|type_id| type_id.guid);
+    let type_id_base = vtable_base + vtable_slots.len() as u32;
+    let mut type_slots = FastHashMap::default();
+    for (offset, type_id) in type_ids.iter().enumerate() {
+        type_slots.insert(type_id.guid, type_id_base + offset as u32);
+    }
+
+    let mut index = 0;
+    while index < entries.len() {
+        let guid = entries[index].guid;
+        let mut end = index + 1;
+        while end < entries.len() && entries[end].guid == guid {
+            end += 1;
+        }
+        let group = &entries[index..end];
+        let slot = slots.get(&guid).copied().unwrap_or(0);
+        let _ = write!(out, "^{slot} = gv: (");
+        if let Some(name) = group[0].name {
+            out.push_str("name: ");
+            write_quoted_bytes(out, module.name(name).as_bytes());
+        } else {
+            let _ = write!(out, "guid: {guid}");
+        }
+        if group.iter().any(|entry| !entry.summaries.is_empty()) {
+            out.push_str(", summaries: (");
+            let mut first = true;
+            for entry in group {
+                for value in &entry.summaries {
+                    if !first {
+                        out.push_str(", ");
+                    }
+                    first = false;
+                    write_value_summary(out, value, &slots, &type_slots);
+                }
+            }
+            out.push(')');
+        }
+        out.push(')');
+        if group[0].name.is_some() {
+            let _ = write!(out, " ; guid = {guid}");
+        }
+        out.push('\n');
+        index = end;
+    }
+
+    for vtable in vtables {
+        let slot = vtable_slots.get(&vtable.name).copied().unwrap_or(0);
+        let _ = write!(
+            out,
+            "^{slot} = typeidCompatibleVTable: (name: \"{}\", summary: (",
+            vtable.name
+        );
+        let mut first = true;
+        for (offset, guid) in &vtable.entries {
+            if !first {
+                out.push_str(", ");
+            }
+            first = false;
+            let _ = write!(
+                out,
+                "(offset: {offset}, ^{})",
+                slots.get(guid).copied().unwrap_or(0)
+            );
+        }
+        let _ = writeln!(out, ")) ; guid = {}", vtable.guid);
+    }
+
+    for type_id in &type_ids {
+        let slot = type_slots.get(&type_id.guid).copied().unwrap_or(0);
+        let _ = write!(out, "^{slot} = typeid: (name: \"{}\"", type_id.name);
+        write_type_id_summary(out, type_id);
+        let _ = writeln!(out, ") ; guid = {}", type_id.guid);
+    }
+
+    let mut slot = type_id_base + type_slots.len() as u32;
+    if summary.flags != 0 {
+        let _ = writeln!(out, "^{slot} = flags: {}", summary.flags);
+        slot += 1;
+    }
+    let _ = writeln!(out, "^{slot} = blockcount: {}", summary.block_count);
+}
+
+fn write_value_summary(
+    out: &mut String,
+    value: &crate::summary::ValueSummary,
+    slots: &FastHashMap<u64, u32>,
+    type_slots: &FastHashMap<u64, u32>,
+) {
+    let _ = write!(
+        out,
+        "{}: (module: ^{}, flags: (",
+        value.kind.name(),
+        value.module
+    );
+    write_summary_flags(out, value.flags);
+    out.push(')');
+    match &value.kind {
+        SummaryKind::Function { insts } => {
+            let _ = write!(out, ", insts: {insts}");
+            if value.func_flags != 0 {
+                let _ = write!(
+                    out,
+                    ", funcFlags: (readNone: {}, readOnly: {}, noRecurse: {}, returnDoesNotAlias: {}, noInline: {}, alwaysInline: {}, noUnwind: {}, mayThrow: {}, hasUnknownCall: {}, mustBeUnreachable: {})",
+                    value.func_flags & 1,
+                    (value.func_flags >> 1) & 1,
+                    (value.func_flags >> 2) & 1,
+                    (value.func_flags >> 3) & 1,
+                    (value.func_flags >> 4) & 1,
+                    (value.func_flags >> 5) & 1,
+                    (value.func_flags >> 6) & 1,
+                    (value.func_flags >> 7) & 1,
+                    (value.func_flags >> 8) & 1,
+                    (value.func_flags >> 9) & 1
+                );
+            }
+            if !value.calls.is_empty() {
+                out.push_str(", calls: (");
+                let mut first = true;
+                for call in &value.calls {
+                    if !first {
+                        out.push_str(", ");
+                    }
+                    first = false;
+                    write_summary_call(out, call, slots);
+                }
+                out.push(')');
+            }
+            write_type_id_info(out, value, type_slots);
+            if !value.allocs.is_empty() {
+                out.push_str(", allocs: (");
+                for (alloc_index, alloc) in value.allocs.iter().enumerate() {
+                    if alloc_index != 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str("(versions: (");
+                    for (version_index, version) in alloc.versions.iter().enumerate() {
+                        if version_index != 0 {
+                            out.push_str(", ");
+                        }
+                        out.push_str(alloc_type_name(*version));
+                    }
+                    out.push_str("), memProf: (");
+                    for (mib_index, mib) in alloc.mibs.iter().enumerate() {
+                        if mib_index != 0 {
+                            out.push_str(", ");
+                        }
+                        let _ = write!(
+                            out,
+                            "(type: {}, stackIds: (",
+                            alloc_type_name(mib.alloc_type)
+                        );
+                        for (id_index, id) in mib.stack_ids.iter().enumerate() {
+                            if id_index != 0 {
+                                out.push_str(", ");
+                            }
+                            let _ = write!(out, "{id}");
+                        }
+                        out.push_str("))");
+                    }
+                    out.push_str("))");
+                }
+                out.push(')');
+            }
+            if !value.callsites.is_empty() {
+                out.push_str(", callsites: (");
+                for (site_index, site) in value.callsites.iter().enumerate() {
+                    if site_index != 0 {
+                        out.push_str(", ");
+                    }
+                    match site.callee {
+                        Some(guid) => {
+                            let _ =
+                                write!(out, "(callee: ^{}", slots.get(&guid).copied().unwrap_or(0));
+                        }
+                        None => out.push_str("(callee: null"),
+                    }
+                    out.push_str(", clones: (");
+                    for (clone_index, clone) in site.clones.iter().enumerate() {
+                        if clone_index != 0 {
+                            out.push_str(", ");
+                        }
+                        let _ = write!(out, "{clone}");
+                    }
+                    out.push_str("), stackIds: (");
+                    for (id_index, id) in site.stack_ids.iter().enumerate() {
+                        if id_index != 0 {
+                            out.push_str(", ");
+                        }
+                        let _ = write!(out, "{id}");
+                    }
+                    out.push_str("))");
+                }
+                out.push(')');
+            }
+        }
+        SummaryKind::Variable {
+            readonly,
+            writeonly,
+            constant,
+            vcall_visibility,
+            vtable_funcs,
+        } => {
+            let _ = write!(
+                out,
+                ", varFlags: (readonly: {}, writeonly: {}, constant: {}",
+                u8::from(*readonly),
+                u8::from(*writeonly),
+                u8::from(*constant)
+            );
+            if !vtable_funcs.is_empty() {
+                let _ = write!(out, ", vcall_visibility: {vcall_visibility}");
+            }
+            out.push(')');
+            if !vtable_funcs.is_empty() {
+                out.push_str(", vTableFuncs: (");
+                let mut first = true;
+                for (guid, offset) in vtable_funcs {
+                    if !first {
+                        out.push_str(", ");
+                    }
+                    first = false;
+                    let _ = write!(
+                        out,
+                        "(virtFunc: ^{}, offset: {offset})",
+                        slots.get(guid).copied().unwrap_or(0)
+                    );
+                }
+                out.push(')');
+            }
+        }
+        SummaryKind::Alias { aliasee } => {
+            out.push_str(", aliasee: ");
+            match aliasee.and_then(|guid| slots.get(&guid)) {
+                Some(slot) => {
+                    let _ = write!(out, "^{slot}");
+                }
+                None => out.push_str("null"),
+            }
+        }
+    }
+    if !value.refs.is_empty() {
+        out.push_str(", refs: (");
+        let mut first = true;
+        for reference in &value.refs {
+            if !first {
+                out.push_str(", ");
+            }
+            first = false;
+            write_summary_ref(out, reference, slots);
+        }
+        out.push(')');
+    }
+    out.push(')');
+}
+
+fn write_type_id_info(
+    out: &mut String,
+    value: &crate::summary::ValueSummary,
+    type_slots: &FastHashMap<u64, u32>,
+) {
+    let empty = value.type_tests.is_empty()
+        && value.type_test_assume_vcalls.is_empty()
+        && value.type_checked_load_vcalls.is_empty()
+        && value.type_test_assume_const_vcalls.is_empty()
+        && value.type_checked_load_const_vcalls.is_empty();
+    if empty {
+        return;
+    }
+    out.push_str(", typeIdInfo: (");
+    let mut first = true;
+    if !value.type_tests.is_empty() {
+        out.push_str("typeTests: (");
+        for (index, guid) in value.type_tests.iter().enumerate() {
+            if index != 0 {
+                out.push_str(", ");
+            }
+            match type_slots.get(guid) {
+                Some(slot) => {
+                    let _ = write!(out, "^{slot}");
+                }
+                None => {
+                    let _ = write!(out, "{guid}");
+                }
+            }
+        }
+        out.push(')');
+        first = false;
+    }
+    if !value.type_test_assume_vcalls.is_empty() {
+        if !first {
+            out.push_str(", ");
+        }
+        first = false;
+        write_non_const_vcalls(
+            out,
+            "typeTestAssumeVCalls",
+            &value.type_test_assume_vcalls,
+            type_slots,
+        );
+    }
+    if !value.type_checked_load_vcalls.is_empty() {
+        if !first {
+            out.push_str(", ");
+        }
+        first = false;
+        write_non_const_vcalls(
+            out,
+            "typeCheckedLoadVCalls",
+            &value.type_checked_load_vcalls,
+            type_slots,
+        );
+    }
+    if !value.type_test_assume_const_vcalls.is_empty() {
+        if !first {
+            out.push_str(", ");
+        }
+        first = false;
+        write_const_vcalls(
+            out,
+            "typeTestAssumeConstVCalls",
+            &value.type_test_assume_const_vcalls,
+            type_slots,
+        );
+    }
+    if !value.type_checked_load_const_vcalls.is_empty() {
+        if !first {
+            out.push_str(", ");
+        }
+        write_const_vcalls(
+            out,
+            "typeCheckedLoadConstVCalls",
+            &value.type_checked_load_const_vcalls,
+            type_slots,
+        );
+    }
+    out.push(')');
+}
+
+fn write_non_const_vcalls(
+    out: &mut String,
+    tag: &str,
+    calls: &[(u64, u64)],
+    type_slots: &FastHashMap<u64, u32>,
+) {
+    let _ = write!(out, "{tag}: (");
+    for (index, (guid, offset)) in calls.iter().enumerate() {
+        if index != 0 {
+            out.push_str(", ");
+        }
+        write_vfunc_id(out, *guid, *offset, type_slots);
+    }
+    out.push(')');
+}
+
+fn write_const_vcalls(
+    out: &mut String,
+    tag: &str,
+    calls: &[(u64, u64, Vec<u64>)],
+    type_slots: &FastHashMap<u64, u32>,
+) {
+    let _ = write!(out, "{tag}: (");
+    for (index, (guid, offset, args)) in calls.iter().enumerate() {
+        if index != 0 {
+            out.push_str(", ");
+        }
+        out.push('(');
+        write_vfunc_id(out, *guid, *offset, type_slots);
+        if !args.is_empty() {
+            out.push_str(", args: (");
+            for (arg_index, arg) in args.iter().enumerate() {
+                if arg_index != 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "{arg}");
+            }
+            out.push(')');
+        }
+        out.push(')');
+    }
+    out.push(')');
+}
+
+fn write_vfunc_id(out: &mut String, guid: u64, offset: u64, type_slots: &FastHashMap<u64, u32>) {
+    match type_slots.get(&guid) {
+        Some(slot) => {
+            let _ = write!(out, "vFuncId: (^{slot}, offset: {offset})");
+        }
+        None => {
+            let _ = write!(out, "vFuncId: (guid: {guid}, offset: {offset})");
+        }
+    }
+}
+
+fn alloc_type_name(kind: u8) -> &'static str {
+    match kind {
+        0 => "none",
+        1 => "notcold",
+        2 => "cold",
+        4 => "hot",
+        _ => "none",
+    }
+}
+
+fn write_summary_ref(out: &mut String, reference: &SummaryRef, slots: &FastHashMap<u64, u32>) {
+    match reference.kind {
+        RefKind::Normal => {}
+        RefKind::ReadOnly => out.push_str("readonly "),
+        RefKind::WriteOnly => out.push_str("writeonly "),
+    }
+    let _ = write!(out, "^{}", slots.get(&reference.guid).copied().unwrap_or(0));
+}
+
+fn write_summary_call(out: &mut String, call: &SummaryCall, slots: &FastHashMap<u64, u32>) {
+    let _ = write!(
+        out,
+        "(callee: ^{}",
+        slots.get(&call.guid).copied().unwrap_or(0)
+    );
+    if call.hotness != 0 {
+        let name = match call.hotness {
+            1 => "cold",
+            2 => "none",
+            3 => "hot",
+            4 => "critical",
+            _ => "unknown",
+        };
+        let _ = write!(out, ", hotness: {name}");
+    }
+    if call.tail {
+        out.push_str(", tail: 1");
+    }
+    out.push(')');
+}
+
+fn write_type_id_summary(out: &mut String, type_id: &TypeIdSummary) {
+    out.push_str(", summary: (typeTestRes: (kind: ");
+    out.push_str(match type_id.kind {
+        0 => "unsat",
+        1 => "byteArray",
+        2 => "inline",
+        3 => "single",
+        4 => "allOnes",
+        _ => "unknown",
+    });
+    let _ = write!(out, ", sizeM1BitWidth: {}", type_id.size_m1_bit_width);
+    if type_id.align_log2 != 0 {
+        let _ = write!(out, ", alignLog2: {}", type_id.align_log2);
+    }
+    if type_id.size_m1 != 0 {
+        let _ = write!(out, ", sizeM1: {}", type_id.size_m1);
+    }
+    if type_id.bit_mask != 0 {
+        let _ = write!(out, ", bitMask: {}", type_id.bit_mask);
+    }
+    if type_id.inline_bits != 0 {
+        let _ = write!(out, ", inlineBits: {}", type_id.inline_bits);
+    }
+    out.push(')');
+    if !type_id.wpd.is_empty() {
+        out.push_str(", wpdResolutions: (");
+        let mut first = true;
+        for wpd in &type_id.wpd {
+            if !first {
+                out.push_str(", ");
+            }
+            first = false;
+            write_wpd_resolution(out, wpd);
+        }
+        out.push(')');
+    }
+    out.push(')');
+}
+
+fn write_wpd_resolution(out: &mut String, wpd: &WpdResolution) {
+    let _ = write!(out, "(offset: {}, wpdRes: (kind: ", wpd.offset);
+    out.push_str(match wpd.kind {
+        0 => "indir",
+        1 => "singleImpl",
+        2 => "branchFunnel",
+        _ => "indir",
+    });
+    if let Some(name) = &wpd.single_impl_name {
+        let _ = write!(out, ", singleImplName: \"{name}\"");
+    }
+    if !wpd.by_arg.is_empty() {
+        out.push_str(", resByArg: (");
+        let mut first = true;
+        for by_arg in &wpd.by_arg {
+            if !first {
+                out.push_str(", ");
+            }
+            first = false;
+            write_wpd_by_arg(out, by_arg);
+        }
+        out.push(')');
+    }
+    out.push_str("))");
+}
+
+fn write_wpd_by_arg(out: &mut String, by_arg: &WpdByArg) {
+    out.push_str("args: (");
+    for (index, arg) in by_arg.args.iter().enumerate() {
+        if index != 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "{arg}");
+    }
+    out.push_str("), byArg: (kind: ");
+    out.push_str(match by_arg.kind {
+        0 => "indir",
+        1 => "uniformRetVal",
+        2 => "uniqueRetVal",
+        3 => "virtualConstProp",
+        _ => "indir",
+    });
+    if by_arg.kind == 1 || by_arg.kind == 2 {
+        let _ = write!(out, ", info: {}", by_arg.info);
+    }
+    if by_arg.byte != 0 || by_arg.bit != 0 {
+        let _ = write!(out, ", byte: {}, bit: {}", by_arg.byte, by_arg.bit);
+    }
+    out.push(')');
+}
+
+fn write_summary_flags(out: &mut String, flags: SummaryFlags) {
+    let _ = write!(
+        out,
+        "linkage: {}, visibility: {}, notEligibleToImport: {}, live: {}, dsoLocal: {}, canAutoHide: {}, importType: {}, noRenameOnPromotion: {}",
+        flags.linkage.summary_name(),
+        flags.visibility.summary_name(),
+        u8::from(flags.not_eligible_to_import),
+        u8::from(flags.live),
+        u8::from(flags.dso_local),
+        u8::from(flags.can_auto_hide),
+        flags.import_type.name(),
+        u8::from(flags.no_rename_on_promotion),
+    );
+}
+
+fn metadata_numbering(module: &Module) -> (Vec<MetadataId>, FastHashMap<MetadataId, u32>) {
+    let ordered = module.ordered_metadata();
+    let mut ids = FastHashMap::with_capacity_and_hasher(ordered.len(), Default::default());
+    for (index, id) in ordered.iter().enumerate() {
+        ids.insert(*id, index as u32);
+    }
+    (ordered, ids)
+}
+
+fn print_metadata(
+    module: &Module,
+    ordered: &[MetadataId],
+    ids: &FastHashMap<MetadataId, u32>,
+    has_previous: bool,
+    out: &mut String,
+) {
+    if module.named_metadata.is_empty() && ordered.is_empty() {
+        return;
+    }
+    if (has_previous || !out.is_empty()) && !out.ends_with("\n\n") {
+        out.push('\n');
+    }
+    for (name, nodes) in &module.named_metadata {
+        out.push('!');
+        write_metadata_identifier(out, module.name(*name));
+        out.push_str(" = !{");
+        for (index, id) in nodes.iter().enumerate() {
+            if index != 0 {
+                out.push_str(", ");
+            }
+            match ids.get(id) {
+                Some(number) => {
+                    out.push('!');
+                    write_u64(out, u64::from(*number));
+                }
+                None => write_metadata_inline(module, *id, ids, out),
+            }
+        }
+        out.push_str("}\n");
+    }
+    if !module.named_metadata.is_empty() && !ordered.is_empty() {
+        out.push('\n');
+    }
+    for id in ordered {
+        let number = ids.get(id).copied().unwrap_or(0);
+        out.push('!');
+        write_u64(out, u64::from(number));
+        out.push_str(" = ");
+        match module.metadata(*id) {
+            Metadata::Node { distinct, .. } => {
+                if *distinct {
+                    out.push_str("distinct ");
+                }
+                write_metadata_node(module, *id, ids, out);
+            }
+            Metadata::Debug(node) => {
+                if node.distinct {
+                    out.push_str("distinct ");
+                }
+                write_debug_node(module, node, ids, out);
+            }
+            Metadata::String(text) => {
+                out.push('!');
+                write_quoted_bytes(out, text);
+            }
+            Metadata::Value { ty, value } => {
+                write_type(out, &module.types, *ty);
+                out.push(' ');
+                write_constant(module, *value, out);
+            }
+            Metadata::LocalValue {
+                function,
+                ty,
+                local,
+            } => {
+                write_metadata_local_value(module, *function, *ty, *local, out);
+            }
+            Metadata::Placeholder => out.push_str("null"),
+        }
+        out.push('\n');
+    }
+}
+
+fn write_metadata_node(
+    module: &Module,
+    id: MetadataId,
+    ids: &FastHashMap<MetadataId, u32>,
+    out: &mut String,
+) {
+    let Metadata::Node { operands, .. } = module.metadata(id) else {
+        write_metadata_inline(module, id, ids, out);
+        return;
+    };
+    out.push_str("!{");
+    for (index, operand) in operands.iter().enumerate() {
+        if index != 0 {
+            out.push_str(", ");
+        }
+        match operand {
+            MetadataOperand::Null => out.push_str("null"),
+            MetadataOperand::Node(operand) | MetadataOperand::Inline(operand) => {
+                match ids.get(operand) {
+                    Some(number) => {
+                        out.push('!');
+                        write_u64(out, u64::from(*number));
+                    }
+                    None => write_metadata_inline(module, *operand, ids, out),
+                }
+            }
+        }
+    }
+    out.push('}');
+}
+
+fn debug_field(out: &mut String, first: &mut bool, name: &str) {
+    if !*first {
+        out.push_str(", ");
+    }
+    *first = false;
+    out.push_str(name);
+    out.push_str(": ");
+}
+
+fn debug_value_sep(out: &mut String, first: &mut bool) {
+    if !*first {
+        out.push_str(", ");
+    }
+    *first = false;
+}
+
+fn write_debug_ref(
+    module: &Module,
+    value: Option<MetadataId>,
+    ids: &FastHashMap<MetadataId, u32>,
+    out: &mut String,
+) {
+    match value {
+        None => out.push_str("null"),
+        Some(id) => match ids.get(&id) {
+            Some(number) => {
+                out.push('!');
+                write_u64(out, u64::from(*number));
+            }
+            None => write_metadata_inline(module, id, ids, out),
+        },
+    }
+}
+
+fn write_debug_string(
+    module: &Module,
+    value: Option<MetadataId>,
+    ids: &FastHashMap<MetadataId, u32>,
+    out: &mut String,
+) {
+    if let Some(id) = value
+        && let Metadata::String(text) = module.metadata(id)
+    {
+        write_quoted_bytes(out, text);
+        return;
+    }
+    write_debug_ref(module, value, ids, out);
+}
+
+fn debug_string_is_empty(module: &Module, id: MetadataId) -> bool {
+    matches!(module.metadata(id), Metadata::String(text) if text.is_empty())
+}
+
+fn write_debug_required_string(module: &Module, value: Option<MetadataId>, out: &mut String) {
+    if let Some(id) = value
+        && let Metadata::String(text) = module.metadata(id)
+    {
+        write_quoted_bytes(out, text);
+        return;
+    }
+    out.push_str("\"\"");
+}
+
+fn write_debug_int_or_meta(
+    module: &Module,
+    value: Option<MetadataId>,
+    ids: &FastHashMap<MetadataId, u32>,
+    out: &mut String,
+) {
+    let Some(id) = value else {
+        out.push_str("null");
+        return;
+    };
+    if let Metadata::Value { ty, value } = module.metadata(id)
+        && matches!(module.types.get(*ty), Type::Int(64))
+        && let ConstKind::Int(number) = module.constant(*value).kind
+    {
+        write_u64(out, number as u64);
+        return;
+    }
+    write_debug_ref(module, Some(id), ids, out);
+}
+
+fn debug_int_or_meta_is_zero(module: &Module, value: Option<MetadataId>) -> bool {
+    let Some(id) = value else {
+        return true;
+    };
+    if let Metadata::Value { ty, value } = module.metadata(id)
+        && matches!(module.types.get(*ty), Type::Int(64))
+        && let ConstKind::Int(number) = module.constant(*value).kind
+    {
+        return number == 0;
+    }
+    false
+}
+
+fn debug_generic_bound_constant(module: &Module, id: MetadataId) -> Option<i64> {
+    let Metadata::Debug(node) = module.metadata(id) else {
+        return None;
+    };
+    let DebugKind::Expression { elements } = &node.kind else {
+        return None;
+    };
+    match elements.as_slice() {
+        [0x11, value] => Some(*value as i64),
+        _ => None,
+    }
+}
+
+fn write_debug_signed_or_meta(
+    module: &Module,
+    value: Option<MetadataId>,
+    ids: &FastHashMap<MetadataId, u32>,
+    out: &mut String,
+) {
+    let Some(id) = value else {
+        out.push_str("null");
+        return;
+    };
+    if let Metadata::Value { ty, value } = module.metadata(id)
+        && matches!(module.types.get(*ty), Type::Int(64))
+        && let ConstKind::Int(number) = module.constant(*value).kind
+    {
+        let _ = write!(out, "{}", number as i64);
+        return;
+    }
+    write_debug_ref(module, Some(id), ids, out);
+}
+
+fn write_debug_enum(out: &mut String, value: u64, name: Option<&'static str>) {
+    match name {
+        Some(name) => out.push_str(name),
+        None => write_u64(out, value),
+    }
+}
+
+fn write_subprogram_flags(out: &mut String, value: u64) {
+    if value == 0 {
+        out.push('0');
+        return;
+    }
+    let mut remaining = value;
+    let mut first = true;
+    for bit in [1u64, 2, 4, 8, 16, 32, 64, 128, 256, 512, 2048] {
+        if remaining & bit == 0 {
+            continue;
+        }
+        if let Some(name) = debug::subprogram_flag_name(bit) {
+            if !first {
+                out.push_str(" | ");
+            }
+            first = false;
+            out.push_str(name);
+            remaining &= !bit;
+        }
+    }
+    if remaining != 0 {
+        if !first {
+            out.push_str(" | ");
+        }
+        write_u64(out, remaining);
+    }
+}
+
+fn write_di_flags(out: &mut String, value: u64) {
+    if value == 0 {
+        out.push('0');
+        return;
+    }
+    let mut remaining = value;
+    let mut first = true;
+    if remaining & 3 == 3 {
+        out.push_str("DIFlagPublic");
+        first = false;
+        remaining &= !3;
+    } else if remaining & 1 != 0 {
+        out.push_str("DIFlagPrivate");
+        first = false;
+        remaining &= !1;
+    } else if remaining & 2 != 0 {
+        out.push_str("DIFlagProtected");
+        first = false;
+        remaining &= !2;
+    }
+    for bit in [
+        4u64, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072,
+        262144, 524288, 1048576, 4194304, 8388608, 16777216, 33554432, 67108864, 134217728,
+        268435456, 536870912, 1073741824,
+    ] {
+        if remaining & bit == 0 {
+            continue;
+        }
+        if let Some(name) = debug::di_flag_name(bit) {
+            if !first {
+                out.push_str(" | ");
+            }
+            first = false;
+            out.push_str(name);
+            remaining &= !bit;
+        }
+    }
+    if remaining != 0 {
+        if !first {
+            out.push_str(" | ");
+        }
+        write_u64(out, remaining);
+    }
+}
+
+fn write_debug_record(
+    module: &Module,
+    record: &DebugRecord,
+    ids: &FastHashMap<MetadataId, u32>,
+    out: &mut String,
+) {
+    out.push_str("#dbg_");
+    out.push_str(record.kind.as_str());
+    out.push('(');
+    if record.kind == DebugRecordKind::Label {
+        write_debug_ref(module, record.label, ids, out);
+        out.push_str(", ");
+        write_debug_ref(module, record.debug_loc, ids, out);
+    } else {
+        write_debug_ref(module, record.location, ids, out);
+        out.push_str(", ");
+        write_debug_ref(module, record.variable, ids, out);
+        out.push_str(", ");
+        write_debug_ref(module, record.expression, ids, out);
+        out.push_str(", ");
+        if record.kind == DebugRecordKind::Assign {
+            write_debug_ref(module, record.assign_id, ids, out);
+            out.push_str(", ");
+            write_debug_ref(module, record.address, ids, out);
+            out.push_str(", ");
+            write_debug_ref(module, record.address_expression, ids, out);
+            out.push_str(", ");
+        }
+        write_debug_ref(module, record.debug_loc, ids, out);
+    }
+    out.push(')');
+}
+
+fn write_debug_node(
+    module: &Module,
+    node: &DebugNode,
+    ids: &FastHashMap<MetadataId, u32>,
+    out: &mut String,
+) {
+    out.push('!');
+    out.push_str(node.tag());
+    out.push('(');
+    let mut first = true;
+    match &node.kind {
+        DebugKind::File {
+            filename,
+            directory,
+            checksum_kind,
+            checksum,
+            source,
+        } => {
+            debug_field(out, &mut first, "filename");
+            write_debug_required_string(module, *filename, out);
+            debug_field(out, &mut first, "directory");
+            write_debug_required_string(module, *directory, out);
+            if *checksum_kind != 0 && checksum.is_some() {
+                debug_field(out, &mut first, "checksumkind");
+                write_debug_enum(
+                    out,
+                    u64::from(*checksum_kind),
+                    match *checksum_kind {
+                        1 => Some("CSK_MD5"),
+                        2 => Some("CSK_SHA1"),
+                        3 => Some("CSK_SHA256"),
+                        _ => None,
+                    },
+                );
+                debug_field(out, &mut first, "checksum");
+                write_debug_string(module, *checksum, ids, out);
+            }
+            if let Some(source) = source {
+                debug_field(out, &mut first, "source");
+                write_debug_string(module, Some(*source), ids, out);
+            }
+        }
+        DebugKind::BasicType {
+            tag,
+            name,
+            scope,
+            file,
+            line,
+            size,
+            align,
+            data_size,
+            encoding,
+            extra_inhabitants,
+            flags,
+        } => {
+            if *tag != 0x24 {
+                debug_field(out, &mut first, "tag");
+                write_debug_enum(out, u64::from(*tag), debug::tag_name(u64::from(*tag)));
+            }
+            if name.is_some() {
+                debug_field(out, &mut first, "name");
+                write_debug_string(module, *name, ids, out);
+            }
+            if scope.is_some() {
+                debug_field(out, &mut first, "scope");
+                write_debug_ref(module, *scope, ids, out);
+            }
+            if file.is_some() {
+                debug_field(out, &mut first, "file");
+                write_debug_ref(module, *file, ids, out);
+            }
+            if *line != 0 {
+                debug_field(out, &mut first, "line");
+                write_u64(out, u64::from(*line));
+            }
+            if !debug_int_or_meta_is_zero(module, *size) {
+                debug_field(out, &mut first, "size");
+                write_debug_int_or_meta(module, *size, ids, out);
+            }
+            if *align != 0 {
+                debug_field(out, &mut first, "align");
+                write_u64(out, u64::from(*align));
+            }
+            if *data_size != 0 {
+                debug_field(out, &mut first, "dataSize");
+                write_u64(out, u64::from(*data_size));
+            }
+            if *encoding != 0 {
+                debug_field(out, &mut first, "encoding");
+                write_debug_enum(
+                    out,
+                    u64::from(*encoding),
+                    debug::attribute_encoding_name(u64::from(*encoding)),
+                );
+            }
+            if *extra_inhabitants != 0 {
+                debug_field(out, &mut first, "num_extra_inhabitants");
+                write_u64(out, u64::from(*extra_inhabitants));
+            }
+            if *flags != 0 {
+                debug_field(out, &mut first, "flags");
+                write_di_flags(out, u64::from(*flags));
+            }
+        }
+        DebugKind::StringType {
+            tag,
+            name,
+            string_length,
+            string_length_exp,
+            string_location_exp,
+            size,
+            align,
+            encoding,
+            char_type,
+        } => {
+            if *tag != 0x12 {
+                debug_field(out, &mut first, "tag");
+                write_debug_enum(out, u64::from(*tag), debug::tag_name(u64::from(*tag)));
+            }
+            if name.is_some() {
+                debug_field(out, &mut first, "name");
+                write_debug_string(module, *name, ids, out);
+            }
+            if string_length.is_some() {
+                debug_field(out, &mut first, "stringLength");
+                write_debug_ref(module, *string_length, ids, out);
+            }
+            if string_length_exp.is_some() {
+                debug_field(out, &mut first, "stringLengthExpression");
+                write_debug_ref(module, *string_length_exp, ids, out);
+            }
+            if string_location_exp.is_some() {
+                debug_field(out, &mut first, "stringLocationExpression");
+                write_debug_ref(module, *string_location_exp, ids, out);
+            }
+            if !debug_int_or_meta_is_zero(module, *size) {
+                debug_field(out, &mut first, "size");
+                write_debug_int_or_meta(module, *size, ids, out);
+            }
+            if *align != 0 {
+                debug_field(out, &mut first, "align");
+                write_u64(out, u64::from(*align));
+            }
+            if *encoding != 0 {
+                debug_field(out, &mut first, "encoding");
+                write_debug_enum(
+                    out,
+                    u64::from(*encoding),
+                    debug::attribute_encoding_name(u64::from(*encoding)),
+                );
+            }
+            if char_type.is_some() {
+                debug_field(out, &mut first, "charType");
+                write_debug_ref(module, *char_type, ids, out);
+            }
+        }
+        DebugKind::Macro {
+            macinfo,
+            line,
+            name,
+            value,
+        } => {
+            debug_field(out, &mut first, "type");
+            write_debug_enum(
+                out,
+                u64::from(*macinfo),
+                debug::macinfo_name(u64::from(*macinfo)),
+            );
+            if *line != 0 {
+                debug_field(out, &mut first, "line");
+                write_u64(out, u64::from(*line));
+            }
+            debug_field(out, &mut first, "name");
+            write_debug_string(module, *name, ids, out);
+            if value.is_some() {
+                debug_field(out, &mut first, "value");
+                write_debug_string(module, *value, ids, out);
+            }
+        }
+        DebugKind::MacroFile {
+            line, file, nodes, ..
+        } => {
+            if *line != 0 {
+                debug_field(out, &mut first, "line");
+                write_u64(out, u64::from(*line));
+            }
+            debug_field(out, &mut first, "file");
+            write_debug_ref(module, *file, ids, out);
+            if nodes.is_some() {
+                debug_field(out, &mut first, "nodes");
+                write_debug_ref(module, *nodes, ids, out);
+            }
+        }
+        DebugKind::TemplateTypeParameter {
+            name,
+            ty,
+            defaulted,
+        } => {
+            if name.is_some() {
+                debug_field(out, &mut first, "name");
+                write_debug_string(module, *name, ids, out);
+            }
+            debug_field(out, &mut first, "type");
+            write_debug_ref(module, *ty, ids, out);
+            if *defaulted {
+                debug_field(out, &mut first, "defaulted");
+                out.push_str("true");
+            }
+        }
+        DebugKind::TemplateValueParameter {
+            tag,
+            name,
+            ty,
+            defaulted,
+            value,
+        } => {
+            if *tag != 0x30 {
+                debug_field(out, &mut first, "tag");
+                write_debug_enum(out, u64::from(*tag), debug::tag_name(u64::from(*tag)));
+            }
+            if name.is_some() {
+                debug_field(out, &mut first, "name");
+                write_debug_string(module, *name, ids, out);
+            }
+            if ty.is_some() {
+                debug_field(out, &mut first, "type");
+                write_debug_ref(module, *ty, ids, out);
+            }
+            if *defaulted {
+                debug_field(out, &mut first, "defaulted");
+                out.push_str("true");
+            }
+            debug_field(out, &mut first, "value");
+            write_debug_ref(module, *value, ids, out);
+        }
+        DebugKind::Namespace {
+            scope,
+            name,
+            export_symbols,
+        } => {
+            if name.is_some() {
+                debug_field(out, &mut first, "name");
+                write_debug_string(module, *name, ids, out);
+            }
+            debug_field(out, &mut first, "scope");
+            write_debug_ref(module, *scope, ids, out);
+            if *export_symbols {
+                debug_field(out, &mut first, "exportSymbols");
+                out.push_str("true");
+            }
+        }
+        DebugKind::ImportedEntity {
+            tag,
+            name,
+            scope,
+            entity,
+            file,
+            line,
+            elements,
+        } => {
+            if *tag != 0 {
+                debug_field(out, &mut first, "tag");
+                write_debug_enum(out, u64::from(*tag), debug::tag_name(u64::from(*tag)));
+            }
+            if name.is_some() {
+                debug_field(out, &mut first, "name");
+                write_debug_string(module, *name, ids, out);
+            }
+            debug_field(out, &mut first, "scope");
+            write_debug_ref(module, *scope, ids, out);
+            if entity.is_some() {
+                debug_field(out, &mut first, "entity");
+                write_debug_ref(module, *entity, ids, out);
+            }
+            if file.is_some() {
+                debug_field(out, &mut first, "file");
+                write_debug_ref(module, *file, ids, out);
+            }
+            if *line != 0 {
+                debug_field(out, &mut first, "line");
+                write_u64(out, u64::from(*line));
+            }
+            if elements.is_some() {
+                debug_field(out, &mut first, "elements");
+                write_debug_ref(module, *elements, ids, out);
+            }
+        }
+        DebugKind::GlobalVariable {
+            name,
+            linkage_name,
+            scope,
+            file,
+            line,
+            ty,
+            is_local,
+            is_definition,
+            declaration,
+            template_params,
+            align,
+            annotations,
+        } => {
+            if name.is_some() {
+                debug_field(out, &mut first, "name");
+                write_debug_string(module, *name, ids, out);
+            }
+            if linkage_name.is_some() {
+                debug_field(out, &mut first, "linkageName");
+                write_debug_string(module, *linkage_name, ids, out);
+            }
+            debug_field(out, &mut first, "scope");
+            write_debug_ref(module, *scope, ids, out);
+            if file.is_some() {
+                debug_field(out, &mut first, "file");
+                write_debug_ref(module, *file, ids, out);
+            }
+            if *line != 0 {
+                debug_field(out, &mut first, "line");
+                write_u64(out, u64::from(*line));
+            }
+            if ty.is_some() {
+                debug_field(out, &mut first, "type");
+                write_debug_ref(module, *ty, ids, out);
+            }
+            debug_field(out, &mut first, "isLocal");
+            out.push_str(if *is_local { "true" } else { "false" });
+            debug_field(out, &mut first, "isDefinition");
+            out.push_str(if *is_definition { "true" } else { "false" });
+            if declaration.is_some() {
+                debug_field(out, &mut first, "declaration");
+                write_debug_ref(module, *declaration, ids, out);
+            }
+            if template_params.is_some() {
+                debug_field(out, &mut first, "templateParams");
+                write_debug_ref(module, *template_params, ids, out);
+            }
+            if *align != 0 {
+                debug_field(out, &mut first, "align");
+                write_u64(out, u64::from(*align));
+            }
+            if annotations.is_some() {
+                debug_field(out, &mut first, "annotations");
+                write_debug_ref(module, *annotations, ids, out);
+            }
+        }
+        DebugKind::GlobalVariableExpression {
+            variable,
+            expression,
+        } => {
+            debug_field(out, &mut first, "var");
+            write_debug_ref(module, *variable, ids, out);
+            debug_field(out, &mut first, "expr");
+            write_debug_ref(module, *expression, ids, out);
+        }
+        DebugKind::DerivedType {
+            tag,
+            name,
+            scope,
+            file,
+            line,
+            base_type,
+            size,
+            align,
+            offset,
+            flags,
+            extra_data,
+            address_space,
+            annotations,
+            ptr_auth,
+        } => {
+            if *tag != 0 {
+                debug_field(out, &mut first, "tag");
+                write_debug_enum(out, u64::from(*tag), debug::tag_name(u64::from(*tag)));
+            }
+            if name.is_some() {
+                debug_field(out, &mut first, "name");
+                write_debug_string(module, *name, ids, out);
+            }
+            if scope.is_some() {
+                debug_field(out, &mut first, "scope");
+                write_debug_ref(module, *scope, ids, out);
+            }
+            if file.is_some() {
+                debug_field(out, &mut first, "file");
+                write_debug_ref(module, *file, ids, out);
+            }
+            if *line != 0 {
+                debug_field(out, &mut first, "line");
+                write_u64(out, u64::from(*line));
+            }
+            debug_field(out, &mut first, "baseType");
+            write_debug_ref(module, *base_type, ids, out);
+            if !debug_int_or_meta_is_zero(module, *size) {
+                debug_field(out, &mut first, "size");
+                write_debug_int_or_meta(module, *size, ids, out);
+            }
+            if *align != 0 {
+                debug_field(out, &mut first, "align");
+                write_u64(out, u64::from(*align));
+            }
+            if !debug_int_or_meta_is_zero(module, *offset) {
+                debug_field(out, &mut first, "offset");
+                write_debug_int_or_meta(module, *offset, ids, out);
+            }
+            if *flags != 0 {
+                debug_field(out, &mut first, "flags");
+                write_di_flags(out, u64::from(*flags));
+            }
+            if extra_data.is_some() {
+                debug_field(out, &mut first, "extraData");
+                write_debug_ref(module, *extra_data, ids, out);
+            }
+            if let Some(space) = address_space {
+                debug_field(out, &mut first, "dwarfAddressSpace");
+                write_u64(out, u64::from(*space));
+            }
+            if annotations.is_some() {
+                debug_field(out, &mut first, "annotations");
+                write_debug_ref(module, *annotations, ids, out);
+            }
+            if *ptr_auth != 0 {
+                debug_field(out, &mut first, "ptrAuthKey");
+                write_u64(out, *ptr_auth & 0xf);
+                debug_field(out, &mut first, "ptrAuthIsAddressDiscriminated");
+                out.push_str(if *ptr_auth & (1 << 4) != 0 {
+                    "true"
+                } else {
+                    "false"
+                });
+                debug_field(out, &mut first, "ptrAuthExtraDiscriminator");
+                write_u64(out, (*ptr_auth >> 5) & 0xffff);
+                debug_field(out, &mut first, "ptrAuthIsaPointer");
+                out.push_str(if *ptr_auth & (1 << 21) != 0 {
+                    "true"
+                } else {
+                    "false"
+                });
+                debug_field(out, &mut first, "ptrAuthAuthenticatesNullValues");
+                out.push_str(if *ptr_auth & (1 << 22) != 0 {
+                    "true"
+                } else {
+                    "false"
+                });
+            }
+        }
+        DebugKind::Enumerator {
+            value,
+            value_high,
+            is_unsigned,
+            name,
+            ..
+        } => {
+            debug_field(out, &mut first, "name");
+            match name {
+                Some(name) => write_debug_string(module, Some(*name), ids, out),
+                None => out.push_str("\"\""),
+            }
+            debug_field(out, &mut first, "value");
+            out.push_str(&debug::format_decimal_wide(
+                *value,
+                *value_high,
+                !*is_unsigned,
+            ));
+            if *is_unsigned {
+                debug_field(out, &mut first, "isUnsigned");
+                out.push_str("true");
+            }
+        }
+        DebugKind::Subrange {
+            count,
+            lower_bound,
+            upper_bound,
+            stride,
+        } => {
+            if count.is_some() {
+                debug_field(out, &mut first, "count");
+                write_debug_signed_or_meta(module, *count, ids, out);
+            }
+            if lower_bound.is_some() {
+                debug_field(out, &mut first, "lowerBound");
+                write_debug_signed_or_meta(module, *lower_bound, ids, out);
+            }
+            if upper_bound.is_some() {
+                debug_field(out, &mut first, "upperBound");
+                write_debug_signed_or_meta(module, *upper_bound, ids, out);
+            }
+            if stride.is_some() {
+                debug_field(out, &mut first, "stride");
+                write_debug_signed_or_meta(module, *stride, ids, out);
+            }
+        }
+        DebugKind::GenericSubrange {
+            count,
+            lower_bound,
+            upper_bound,
+            stride,
+        } => {
+            for (name, bound) in [
+                ("count", count),
+                ("lowerBound", lower_bound),
+                ("upperBound", upper_bound),
+                ("stride", stride),
+            ] {
+                let Some(bound) = bound else { continue };
+                debug_field(out, &mut first, name);
+                if let Some(value) = debug_generic_bound_constant(module, *bound) {
+                    let _ = write!(out, "{value}");
+                } else {
+                    write_debug_ref(module, Some(*bound), ids, out);
+                }
+            }
+        }
+        DebugKind::CompositeType {
+            tag,
+            name,
+            scope,
+            file,
+            line,
+            base_type,
+            size,
+            align,
+            offset,
+            flags,
+            elements,
+            runtime_lang,
+            vtable_holder,
+            template_params,
+            identifier,
+            discriminator,
+            data_location,
+            associated,
+            allocated,
+            rank,
+            annotations,
+            specification,
+            num_extra_inhabitants,
+            enum_kind,
+            bit_stride,
+        } => {
+            if *tag != 0 {
+                debug_field(out, &mut first, "tag");
+                write_debug_enum(out, u64::from(*tag), debug::tag_name(u64::from(*tag)));
+            }
+            if name.is_some() {
+                debug_field(out, &mut first, "name");
+                write_debug_string(module, *name, ids, out);
+            }
+            if scope.is_some() {
+                debug_field(out, &mut first, "scope");
+                write_debug_ref(module, *scope, ids, out);
+            }
+            if file.is_some() {
+                debug_field(out, &mut first, "file");
+                write_debug_ref(module, *file, ids, out);
+            }
+            if *line != 0 {
+                debug_field(out, &mut first, "line");
+                write_u64(out, u64::from(*line));
+            }
+            if base_type.is_some() {
+                debug_field(out, &mut first, "baseType");
+                write_debug_ref(module, *base_type, ids, out);
+            }
+            if !debug_int_or_meta_is_zero(module, *size) {
+                debug_field(out, &mut first, "size");
+                write_debug_int_or_meta(module, *size, ids, out);
+            }
+            if *align != 0 {
+                debug_field(out, &mut first, "align");
+                write_u64(out, u64::from(*align));
+            }
+            if !debug_int_or_meta_is_zero(module, *offset) {
+                debug_field(out, &mut first, "offset");
+                write_debug_int_or_meta(module, *offset, ids, out);
+            }
+            if *num_extra_inhabitants != 0 {
+                debug_field(out, &mut first, "num_extra_inhabitants");
+                write_u64(out, u64::from(*num_extra_inhabitants));
+            }
+            if *flags != 0 {
+                debug_field(out, &mut first, "flags");
+                write_di_flags(out, u64::from(*flags));
+            }
+            if elements.is_some() {
+                debug_field(out, &mut first, "elements");
+                write_debug_ref(module, *elements, ids, out);
+            }
+            if *runtime_lang != 0 {
+                debug_field(out, &mut first, "runtimeLang");
+                write_debug_enum(
+                    out,
+                    u64::from(*runtime_lang),
+                    debug::language_name(u64::from(*runtime_lang)),
+                );
+            }
+            if vtable_holder.is_some() {
+                debug_field(out, &mut first, "vtableHolder");
+                write_debug_ref(module, *vtable_holder, ids, out);
+            }
+            if template_params.is_some() {
+                debug_field(out, &mut first, "templateParams");
+                write_debug_ref(module, *template_params, ids, out);
+            }
+            if identifier.is_some() {
+                debug_field(out, &mut first, "identifier");
+                write_debug_string(module, *identifier, ids, out);
+            }
+            if discriminator.is_some() {
+                debug_field(out, &mut first, "discriminator");
+                write_debug_ref(module, *discriminator, ids, out);
+            }
+            if data_location.is_some() {
+                debug_field(out, &mut first, "dataLocation");
+                write_debug_ref(module, *data_location, ids, out);
+            }
+            if associated.is_some() {
+                debug_field(out, &mut first, "associated");
+                write_debug_ref(module, *associated, ids, out);
+            }
+            if allocated.is_some() {
+                debug_field(out, &mut first, "allocated");
+                write_debug_ref(module, *allocated, ids, out);
+            }
+            if rank.is_some() {
+                debug_field(out, &mut first, "rank");
+                write_debug_signed_or_meta(module, *rank, ids, out);
+            }
+            if annotations.is_some() {
+                debug_field(out, &mut first, "annotations");
+                write_debug_ref(module, *annotations, ids, out);
+            }
+            if specification.is_some() {
+                debug_field(out, &mut first, "specification");
+                write_debug_ref(module, *specification, ids, out);
+            }
+            if let Some(enum_kind) = *enum_kind {
+                debug_field(out, &mut first, "enumKind");
+                write_debug_enum(
+                    out,
+                    u64::from(enum_kind),
+                    debug::enum_kind_name(u64::from(enum_kind)),
+                );
+            }
+            if bit_stride.is_some() {
+                debug_field(out, &mut first, "bitStride");
+                write_debug_ref(module, *bit_stride, ids, out);
+            }
+        }
+        DebugKind::SubroutineType { flags, cc, types } => {
+            if *flags != 0 {
+                debug_field(out, &mut first, "flags");
+                write_di_flags(out, u64::from(*flags));
+            }
+            if *cc != 0 {
+                debug_field(out, &mut first, "cc");
+                write_debug_enum(
+                    out,
+                    u64::from(*cc),
+                    debug::calling_convention_name(u64::from(*cc)),
+                );
+            }
+            debug_field(out, &mut first, "types");
+            write_debug_ref(module, *types, ids, out);
+        }
+        DebugKind::CompileUnit {
+            language,
+            file,
+            producer,
+            is_optimized,
+            flags,
+            runtime_version,
+            split_debug_filename,
+            emission_kind,
+            enums,
+            retained_types,
+            globals,
+            imports,
+            macros,
+            dwo_id,
+            split_debug_inlining,
+            debug_info_for_profiling,
+            name_table_kind,
+            ranges_base_address,
+            sysroot,
+            sdk,
+            source_language_version,
+            dialect,
+        } => {
+            if *language & (1u64 << 63) != 0 {
+                debug_field(out, &mut first, "sourceLanguageName");
+                write_debug_enum(
+                    out,
+                    *language & !(1u64 << 63),
+                    debug::language_name_name(*language & !(1u64 << 63)),
+                );
+            } else {
+                debug_field(out, &mut first, "language");
+                write_debug_enum(out, *language, debug::language_name(*language));
+            }
+            if *source_language_version != 0 {
+                debug_field(out, &mut first, "sourceLanguageVersion");
+                write_u64(out, u64::from(*source_language_version));
+            }
+            debug_field(out, &mut first, "file");
+            write_debug_ref(module, *file, ids, out);
+            if producer.is_some_and(|id| !debug_string_is_empty(module, id)) {
+                debug_field(out, &mut first, "producer");
+                write_debug_string(module, *producer, ids, out);
+            }
+            debug_field(out, &mut first, "isOptimized");
+            out.push_str(if *is_optimized { "true" } else { "false" });
+            if flags.is_some_and(|id| !debug_string_is_empty(module, id)) {
+                debug_field(out, &mut first, "flags");
+                write_debug_string(module, *flags, ids, out);
+            }
+            debug_field(out, &mut first, "runtimeVersion");
+            write_u64(out, u64::from(*runtime_version));
+            if split_debug_filename.is_some_and(|id| !debug_string_is_empty(module, id)) {
+                debug_field(out, &mut first, "splitDebugFilename");
+                write_debug_string(module, *split_debug_filename, ids, out);
+            }
+            debug_field(out, &mut first, "emissionKind");
+            write_debug_enum(
+                out,
+                u64::from(*emission_kind),
+                debug::emission_kind_name(u64::from(*emission_kind)),
+            );
+            for (name, value) in [
+                ("enums", enums),
+                ("retainedTypes", retained_types),
+                ("globals", globals),
+                ("imports", imports),
+                ("macros", macros),
+            ] {
+                if value.is_some() {
+                    debug_field(out, &mut first, name);
+                    write_debug_ref(module, *value, ids, out);
+                }
+            }
+            if *dwo_id != 0 {
+                debug_field(out, &mut first, "dwoId");
+                write_u64(out, *dwo_id);
+            }
+            if !*split_debug_inlining {
+                debug_field(out, &mut first, "splitDebugInlining");
+                out.push_str("false");
+            }
+            if *debug_info_for_profiling {
+                debug_field(out, &mut first, "debugInfoForProfiling");
+                out.push_str("true");
+            }
+            if *name_table_kind != 0 {
+                debug_field(out, &mut first, "nameTableKind");
+                write_debug_enum(
+                    out,
+                    u64::from(*name_table_kind),
+                    debug::name_table_kind_name(u64::from(*name_table_kind)),
+                );
+            }
+            if *ranges_base_address {
+                debug_field(out, &mut first, "rangesBaseAddress");
+                out.push_str("true");
+            }
+            if sysroot.is_some() {
+                debug_field(out, &mut first, "sysroot");
+                write_debug_string(module, *sysroot, ids, out);
+            }
+            if sdk.is_some() {
+                debug_field(out, &mut first, "sdk");
+                write_debug_string(module, *sdk, ids, out);
+            }
+            if *dialect != 0 {
+                debug_field(out, &mut first, "dialect");
+                write_debug_enum(
+                    out,
+                    u64::from(*dialect),
+                    debug::language_dialect_name(u64::from(*dialect)),
+                );
+            }
+        }
+        DebugKind::Subprogram {
+            scope,
+            name,
+            linkage_name,
+            file,
+            line,
+            ty,
+            scope_line,
+            containing_type,
+            virtual_index,
+            this_adjustment,
+            flags,
+            sp_flags,
+            unit,
+            template_params,
+            declaration,
+            retained_nodes,
+            thrown_types,
+            annotations,
+            target_func_name,
+            key_instructions,
+        } => {
+            if name.is_some() {
+                debug_field(out, &mut first, "name");
+                write_debug_string(module, *name, ids, out);
+            }
+            if linkage_name.is_some() {
+                debug_field(out, &mut first, "linkageName");
+                write_debug_string(module, *linkage_name, ids, out);
+            }
+            debug_field(out, &mut first, "scope");
+            write_debug_ref(module, *scope, ids, out);
+            if file.is_some() {
+                debug_field(out, &mut first, "file");
+                write_debug_ref(module, *file, ids, out);
+            }
+            if *line != 0 {
+                debug_field(out, &mut first, "line");
+                write_u64(out, u64::from(*line));
+            }
+            if ty.is_some() {
+                debug_field(out, &mut first, "type");
+                write_debug_ref(module, *ty, ids, out);
+            }
+            if *scope_line != 0 {
+                debug_field(out, &mut first, "scopeLine");
+                write_u64(out, u64::from(*scope_line));
+            }
+            if containing_type.is_some() {
+                debug_field(out, &mut first, "containingType");
+                write_debug_ref(module, *containing_type, ids, out);
+            }
+            if *virtual_index != 0 || *sp_flags & 3 != 0 {
+                debug_field(out, &mut first, "virtualIndex");
+                write_u64(out, u64::from(*virtual_index));
+            }
+            if *this_adjustment != 0 {
+                debug_field(out, &mut first, "thisAdjustment");
+                write_u64(out, *this_adjustment as u64);
+            }
+            if *flags != 0 {
+                debug_field(out, &mut first, "flags");
+                write_di_flags(out, u64::from(*flags));
+            }
+            debug_field(out, &mut first, "spFlags");
+            write_subprogram_flags(out, u64::from(*sp_flags));
+            if unit.is_some() {
+                debug_field(out, &mut first, "unit");
+                write_debug_ref(module, *unit, ids, out);
+            }
+            for (name, value) in [
+                ("templateParams", template_params),
+                ("declaration", declaration),
+                ("retainedNodes", retained_nodes),
+                ("thrownTypes", thrown_types),
+                ("annotations", annotations),
+            ] {
+                if value.is_some() {
+                    debug_field(out, &mut first, name);
+                    write_debug_ref(module, *value, ids, out);
+                }
+            }
+            if target_func_name.is_some() {
+                debug_field(out, &mut first, "targetFuncName");
+                write_debug_string(module, *target_func_name, ids, out);
+            }
+            if *key_instructions {
+                debug_field(out, &mut first, "keyInstructions");
+                out.push_str("true");
+            }
+        }
+        DebugKind::Location {
+            line,
+            column,
+            scope,
+            inlined_at,
+            implicit_code,
+            atom_group,
+            atom_rank,
+        } => {
+            debug_field(out, &mut first, "line");
+            write_u64(out, u64::from(*line));
+            if *column != 0 {
+                debug_field(out, &mut first, "column");
+                write_u64(out, u64::from(*column));
+            }
+            debug_field(out, &mut first, "scope");
+            write_debug_ref(module, *scope, ids, out);
+            if inlined_at.is_some() {
+                debug_field(out, &mut first, "inlinedAt");
+                write_debug_ref(module, *inlined_at, ids, out);
+            }
+            if *implicit_code {
+                debug_field(out, &mut first, "isImplicitCode");
+                out.push_str("true");
+            }
+            if *atom_group != 0 {
+                debug_field(out, &mut first, "atomGroup");
+                write_u64(out, *atom_group);
+            }
+            if *atom_rank != 0 {
+                debug_field(out, &mut first, "atomRank");
+                write_u64(out, u64::from(*atom_rank));
+            }
+        }
+        DebugKind::LocalVariable {
+            scope,
+            name,
+            file,
+            line,
+            ty,
+            arg,
+            flags,
+            align,
+            annotations,
+        } => {
+            if name.is_some() {
+                debug_field(out, &mut first, "name");
+                write_debug_string(module, *name, ids, out);
+            }
+            if *arg != 0 {
+                debug_field(out, &mut first, "arg");
+                write_u64(out, u64::from(*arg));
+            }
+            debug_field(out, &mut first, "scope");
+            write_debug_ref(module, *scope, ids, out);
+            if file.is_some() {
+                debug_field(out, &mut first, "file");
+                write_debug_ref(module, *file, ids, out);
+            }
+            if *line != 0 {
+                debug_field(out, &mut first, "line");
+                write_u64(out, u64::from(*line));
+            }
+            if ty.is_some() {
+                debug_field(out, &mut first, "type");
+                write_debug_ref(module, *ty, ids, out);
+            }
+            if *flags != 0 {
+                debug_field(out, &mut first, "flags");
+                write_di_flags(out, u64::from(*flags));
+            }
+            if *align != 0 {
+                debug_field(out, &mut first, "align");
+                write_u64(out, u64::from(*align));
+            }
+            if annotations.is_some() {
+                debug_field(out, &mut first, "annotations");
+                write_debug_ref(module, *annotations, ids, out);
+            }
+        }
+        DebugKind::LexicalBlock {
+            scope,
+            file,
+            line,
+            column,
+        } => {
+            debug_field(out, &mut first, "scope");
+            write_debug_ref(module, *scope, ids, out);
+            if file.is_some() {
+                debug_field(out, &mut first, "file");
+                write_debug_ref(module, *file, ids, out);
+            }
+            if *line != 0 {
+                debug_field(out, &mut first, "line");
+                write_u64(out, u64::from(*line));
+            }
+            if *column != 0 {
+                debug_field(out, &mut first, "column");
+                write_u64(out, u64::from(*column));
+            }
+        }
+        DebugKind::LexicalBlockFile {
+            scope,
+            file,
+            discriminator,
+        } => {
+            debug_field(out, &mut first, "scope");
+            write_debug_ref(module, *scope, ids, out);
+            if file.is_some() {
+                debug_field(out, &mut first, "file");
+                write_debug_ref(module, *file, ids, out);
+            }
+            debug_field(out, &mut first, "discriminator");
+            write_u64(out, u64::from(*discriminator));
+        }
+        DebugKind::Expression { elements } => {
+            let mut index = 0;
+            while index < elements.len() {
+                let op = elements[index];
+                debug_value_sep(out, &mut first);
+                write_debug_enum(out, op, debug::expression_op_name(op));
+                index += 1;
+                let operands = debug::expression_op_size(op).saturating_sub(1);
+                for operand_index in 0..operands {
+                    let Some(value) = elements.get(index) else {
+                        break;
+                    };
+                    debug_value_sep(out, &mut first);
+                    if op == 0x1001 && operand_index == 1 {
+                        write_debug_enum(out, *value, debug::attribute_encoding_name(*value));
+                    } else {
+                        write_u64(out, *value);
+                    }
+                    index += 1;
+                }
+            }
+        }
+        DebugKind::ArgList { values } => {
+            for (index, value) in values.iter().enumerate() {
+                if index != 0 {
+                    out.push_str(", ");
+                }
+                write_debug_ref(module, Some(*value), ids, out);
+            }
+        }
+        DebugKind::Label {
+            scope,
+            name,
+            file,
+            line,
+            column,
+            is_artificial,
+            coro_suspend_idx,
+        } => {
+            debug_field(out, &mut first, "scope");
+            write_debug_ref(module, *scope, ids, out);
+            if name.is_some() {
+                debug_field(out, &mut first, "name");
+                write_debug_string(module, *name, ids, out);
+            }
+            if file.is_some() {
+                debug_field(out, &mut first, "file");
+                write_debug_ref(module, *file, ids, out);
+            }
+            debug_field(out, &mut first, "line");
+            write_u64(out, u64::from(*line));
+            if *column != 0 {
+                debug_field(out, &mut first, "column");
+                write_u64(out, u64::from(*column));
+            }
+            if *is_artificial {
+                debug_field(out, &mut first, "isArtificial");
+                out.push_str("true");
+            }
+            if let Some(index) = coro_suspend_idx {
+                debug_field(out, &mut first, "coroSuspendIdx");
+                write_u64(out, u64::from(*index));
+            }
+        }
+        DebugKind::CommonBlock {
+            scope,
+            declaration,
+            name,
+            file,
+            line,
+        } => {
+            debug_field(out, &mut first, "scope");
+            write_debug_ref(module, *scope, ids, out);
+            debug_field(out, &mut first, "declaration");
+            write_debug_ref(module, *declaration, ids, out);
+            debug_field(out, &mut first, "name");
+            write_debug_string(module, *name, ids, out);
+            debug_field(out, &mut first, "file");
+            write_debug_ref(module, *file, ids, out);
+            if *line != 0 {
+                debug_field(out, &mut first, "line");
+                write_u64(out, u64::from(*line));
+            }
+        }
+        DebugKind::Module {
+            file,
+            scope,
+            name,
+            config_macros,
+            include_path,
+            apinotes,
+            line,
+            is_decl,
+        } => {
+            debug_field(out, &mut first, "scope");
+            write_debug_ref(module, *scope, ids, out);
+            if name.is_some() {
+                debug_field(out, &mut first, "name");
+                write_debug_string(module, *name, ids, out);
+            }
+            if config_macros.is_some() {
+                debug_field(out, &mut first, "configMacros");
+                write_debug_string(module, *config_macros, ids, out);
+            }
+            if include_path.is_some() {
+                debug_field(out, &mut first, "includePath");
+                write_debug_string(module, *include_path, ids, out);
+            }
+            if apinotes.is_some() {
+                debug_field(out, &mut first, "apinotes");
+                write_debug_string(module, *apinotes, ids, out);
+            }
+            if file.is_some() {
+                debug_field(out, &mut first, "file");
+                write_debug_ref(module, *file, ids, out);
+            }
+            if *line != 0 {
+                debug_field(out, &mut first, "line");
+                write_u64(out, u64::from(*line));
+            }
+            if *is_decl {
+                debug_field(out, &mut first, "isDecl");
+                out.push_str("true");
+            }
+        }
+        DebugKind::ObjCProperty {
+            name,
+            file,
+            line,
+            setter,
+            getter,
+            attributes,
+            ty,
+        } => {
+            if name.is_some() {
+                debug_field(out, &mut first, "name");
+                write_debug_string(module, *name, ids, out);
+            }
+            if file.is_some() {
+                debug_field(out, &mut first, "file");
+                write_debug_ref(module, *file, ids, out);
+            }
+            if *line != 0 {
+                debug_field(out, &mut first, "line");
+                write_u64(out, u64::from(*line));
+            }
+            if setter.is_some() {
+                debug_field(out, &mut first, "setter");
+                write_debug_string(module, *setter, ids, out);
+            }
+            if getter.is_some() {
+                debug_field(out, &mut first, "getter");
+                write_debug_string(module, *getter, ids, out);
+            }
+            if *attributes != 0 {
+                debug_field(out, &mut first, "attributes");
+                write_u64(out, u64::from(*attributes));
+            }
+            if ty.is_some() {
+                debug_field(out, &mut first, "type");
+                write_debug_ref(module, *ty, ids, out);
+            }
+        }
+        DebugKind::Generic {
+            tag,
+            header,
+            operands,
+        } => {
+            debug_field(out, &mut first, "tag");
+            write_debug_enum(out, u64::from(*tag), debug::tag_name(u64::from(*tag)));
+            if header.is_some() {
+                debug_field(out, &mut first, "header");
+                write_debug_string(module, *header, ids, out);
+            }
+            if !operands.is_empty() {
+                debug_field(out, &mut first, "operands");
+                out.push('{');
+                for (index, operand) in operands.iter().enumerate() {
+                    if index != 0 {
+                        out.push_str(", ");
+                    }
+                    write_debug_ref(module, Some(*operand), ids, out);
+                }
+                out.push('}');
+            }
+        }
+        DebugKind::FixedPointType {
+            tag,
+            name,
+            scope,
+            file,
+            line,
+            size,
+            align,
+            encoding,
+            flags,
+            kind,
+            factor,
+            numerator,
+            denominator,
+        } => {
+            if *tag != 0x24 {
+                debug_field(out, &mut first, "tag");
+                write_debug_enum(out, u64::from(*tag), debug::tag_name(u64::from(*tag)));
+            }
+            if name.is_some() {
+                debug_field(out, &mut first, "name");
+                write_debug_string(module, *name, ids, out);
+            }
+            if scope.is_some() {
+                debug_field(out, &mut first, "scope");
+                write_debug_ref(module, *scope, ids, out);
+            }
+            if file.is_some() {
+                debug_field(out, &mut first, "file");
+                write_debug_ref(module, *file, ids, out);
+            }
+            if *line != 0 {
+                debug_field(out, &mut first, "line");
+                let _ = write!(out, "{line}");
+            }
+            if size.is_some() {
+                debug_field(out, &mut first, "size");
+                write_debug_signed_or_meta(module, *size, ids, out);
+            }
+            if *align != 0 {
+                debug_field(out, &mut first, "align");
+                let _ = write!(out, "{align}");
+            }
+            if *encoding != 0 {
+                debug_field(out, &mut first, "encoding");
+                write_debug_enum(
+                    out,
+                    u64::from(*encoding),
+                    debug::attribute_encoding_name(u64::from(*encoding)),
+                );
+            }
+            if *flags != 0 {
+                debug_field(out, &mut first, "flags");
+                write_di_flags(out, u64::from(*flags));
+            }
+            debug_field(out, &mut first, "kind");
+            write_debug_enum(out, u64::from(*kind), debug::fixed_point_kind_name(*kind));
+            if *kind == 2 {
+                debug_field(out, &mut first, "numerator");
+                let _ = write!(out, "{numerator}");
+                debug_field(out, &mut first, "denominator");
+                let _ = write!(out, "{denominator}");
+            } else {
+                debug_field(out, &mut first, "factor");
+                let _ = write!(out, "{}", *factor as i64);
+            }
+        }
+        DebugKind::SubrangeType {
+            name,
+            scope,
+            file,
+            line,
+            size,
+            align,
+            flags,
+            base_type,
+            lower_bound,
+            upper_bound,
+            stride,
+            bias,
+        } => {
+            if name.is_some() {
+                debug_field(out, &mut first, "name");
+                write_debug_string(module, *name, ids, out);
+            }
+            if scope.is_some() {
+                debug_field(out, &mut first, "scope");
+                write_debug_ref(module, *scope, ids, out);
+            }
+            if file.is_some() {
+                debug_field(out, &mut first, "file");
+                write_debug_ref(module, *file, ids, out);
+            }
+            if *line != 0 {
+                debug_field(out, &mut first, "line");
+                let _ = write!(out, "{line}");
+            }
+            if size.is_some() {
+                debug_field(out, &mut first, "size");
+                write_debug_signed_or_meta(module, *size, ids, out);
+            }
+            if *align != 0 {
+                debug_field(out, &mut first, "align");
+                let _ = write!(out, "{align}");
+            }
+            if *flags != 0 {
+                debug_field(out, &mut first, "flags");
+                write_di_flags(out, u64::from(*flags));
+            }
+            if base_type.is_some() {
+                debug_field(out, &mut first, "baseType");
+                write_debug_ref(module, *base_type, ids, out);
+            }
+            for (name, value) in [
+                ("lowerBound", lower_bound),
+                ("upperBound", upper_bound),
+                ("stride", stride),
+                ("bias", bias),
+            ] {
+                if value.is_some() {
+                    debug_field(out, &mut first, name);
+                    write_debug_ref(module, *value, ids, out);
+                }
+            }
+        }
+        DebugKind::AssignId => {}
+    }
+    out.push(')');
+}
+
+fn write_metadata_inline(
+    module: &Module,
+    id: MetadataId,
+    ids: &FastHashMap<MetadataId, u32>,
+    out: &mut String,
+) {
+    match module.metadata(id) {
+        Metadata::String(text) => {
+            out.push('!');
+            write_quoted_bytes(out, text);
+        }
+        Metadata::Value { ty, value } => {
+            write_type(out, &module.types, *ty);
+            out.push(' ');
+            write_constant(module, *value, out);
+        }
+        Metadata::LocalValue {
+            function,
+            ty,
+            local,
+        } => {
+            write_metadata_local_value(module, *function, *ty, *local, out);
+        }
+        Metadata::Node { distinct, .. } => {
+            if *distinct {
+                out.push_str("distinct ");
+            }
+            write_metadata_node(module, id, ids, out);
+        }
+        Metadata::Debug(node) => {
+            if node.distinct {
+                out.push_str("distinct ");
+            }
+            write_debug_node(module, node, ids, out);
+        }
+        Metadata::Placeholder => out.push_str("null"),
+    }
+}
+
+fn write_metadata_local_value(
+    module: &Module,
+    function: FuncId,
+    ty: TypeId,
+    local: LocalId,
+    out: &mut String,
+) {
+    write_type(out, &module.types, ty);
+    out.push(' ');
+    out.push('%');
+    write_local_name(out, module, &module.functions[function], local);
+}
+
+fn group_body_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    let mut quoted = false;
+    let mut escaped = false;
+    while index < text.len() {
+        let ch = text[index..].chars().next().expect("char boundary");
+        if quoted {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                quoted = false;
+            }
+            index += ch.len_utf8();
+            continue;
+        }
+        if ch == '"' {
+            quoted = true;
+            out.push(ch);
+            index += 1;
+            continue;
+        }
+        let at_boundary = text[..index]
+            .chars()
+            .next_back()
+            .is_none_or(char::is_whitespace);
+        let rest = &text[index..];
+        if at_boundary && rest.starts_with('"') {
+            if let Some(close) = rest[1..].find('"') {
+                let end = close + 2;
+                if rest[end..].starts_with("=\"\"") {
+                    out.push_str(&rest[..end]);
+                    index += end + 3;
+                    continue;
+                }
+            }
+        }
+        let normalized = at_boundary
+            .then(|| {
+                ["alignstack", "align"].into_iter().find_map(|name| {
+                    let value = rest
+                        .strip_prefix(name)?
+                        .strip_prefix('(')?
+                        .split_once(')')?
+                        .0;
+                    Some((name, value))
+                })
+            })
+            .flatten();
+        if let Some((name, value)) = normalized {
+            out.push_str(name);
+            out.push('=');
+            out.push_str(value);
+            index += name.len() + 1 + value.len() + 1;
+            continue;
+        }
+        out.push(ch);
+        index += ch.len_utf8();
+    }
+    let attrs = crate::parser::split_attribute_body(&out);
+    let mut enums = Vec::with_capacity(attrs.len());
+    let mut strings = Vec::new();
+    for attr in attrs {
+        if attr.starts_with('"') {
+            strings.push(attr.strip_suffix("=\"\"").unwrap_or(attr));
+        } else {
+            enums.push(attr);
+        }
+    }
+    enums.sort_by_key(|attr| attribute_rank(attr));
+    strings.sort();
+    enums.extend(strings);
+    enums.join(" ")
+}
+
+/// Canonical non-string attribute order, from generated `Attributes.inc`.
+const ATTRIBUTE_ORDER: &[&str] = &[
+    " SECOND",
+    "allocalign",
+    "allocptr",
+    "alwaysinline",
+    "builtin",
+    "cold",
+    "convergent",
+    "coro_only_destroy_when_complete",
+    "coro_elide_safe",
+    "dead_on_unwind",
+    "disable_sanitizer_instrumentation",
+    "flatten",
+    "fn_ret_thunk_extern",
+    "hot",
+    "hybrid_patchable",
+    "immarg",
+    "inreg",
+    "inlinehint",
+    "jumptable",
+    "minsize",
+    "mustprogress",
+    "naked",
+    "nest",
+    "noalias",
+    "nobuiltin",
+    "nocallback",
+    "nocf_check",
+    "nocreateundeforpoison",
+    "nodivergencesource",
+    "noduplicate",
+    "noext",
+    "nofree",
+    "noipa",
+    "noimplicitfloat",
+    "noinline",
+    "nomerge",
+    "nooutline",
+    "noprofile",
+    "norecurse",
+    "noredzone",
+    "noreturn",
+    "nosanitize_bounds",
+    "nosanitize_coverage",
+    "nosync",
+    "noundef",
+    "nounwind",
+    "nonlazybind",
+    "nonnull",
+    "null_pointer_is_valid",
+    "optforfuzzing",
+    "optdebug",
+    "optsize",
+    "optnone",
+    "presplitcoroutine",
+    "readnone",
+    "readonly",
+    "returned",
+    "returns_twice",
+    "signext",
+    "safestack",
+    "sanitize_address",
+    "sanitize_alloc_token",
+    "sanitize_hwaddress",
+    "sanitize_memtag",
+    "sanitize_memory",
+    "sanitize_numerical_stability",
+    "sanitize_realtime",
+    "sanitize_realtime_blocking",
+    "sanitize_thread",
+    "sanitize_type",
+    "shadowcallstack",
+    "skipprofile",
+    "speculatable",
+    "speculative_load_hardening",
+    "ssp",
+    "sspreq",
+    "sspstrong",
+    "strictfp",
+    "swiftasync",
+    "swifterror",
+    "swiftself",
+    "willreturn",
+    "writable",
+    "writeonly",
+    "zeroext",
+    "byref",
+    "byval",
+    "elementtype",
+    "inalloca",
+    "preallocated",
+    "sret",
+    "align",
+    "allockind",
+    "allocsize",
+    "captures",
+    "dead_on_return",
+    "denormal_fpenv",
+    "dereferenceable",
+    "dereferenceable_or_null",
+    "memory",
+    "nofpclass",
+    "alignstack",
+    "uwtable",
+    "vscale_range",
+    "range",
+    "initializes",
+];
+fn sorted_attribute_text(attrs: &[crate::Attribute]) -> String {
+    let mut enums: Vec<&str> = Vec::with_capacity(attrs.len());
+    let mut strings: Vec<&str> = Vec::new();
+    for attr in attrs {
+        if attr.0.starts_with('"') {
+            strings.push(&attr.0);
+        } else {
+            enums.push(&attr.0);
+        }
+    }
+    enums.sort_by_key(|attr| attribute_rank(attr));
+    strings.sort();
+    enums.extend(strings);
+    enums.join(" ")
+}
+
+fn attribute_rank(attr: &str) -> usize {
+    let name = attr.split([' ', '(']).next().unwrap_or(attr);
+    ATTRIBUTE_ORDER
+        .iter()
+        .position(|candidate| *candidate == name)
+        .unwrap_or(usize::MAX)
+}
+
+fn parse_group_ref(text: &str) -> Option<u32> {
+    text.trim().strip_prefix('#')?.parse().ok()
+}
+
+fn function_attr_text(
+    function: &Function,
+    group_map: &FastHashMap<u32, u32>,
+    group_texts: &[String],
+) -> Option<String> {
+    if let Some(group) = function.attr_group() {
+        let index = *group_map.get(&group)? as usize;
+        let text = comment_attribute_text(group_texts.get(index)?);
+        return (!text.is_empty()).then_some(text);
+    }
+    let text = inline_group_text(function);
+    let has_group = function
+        .attrs
+        .iter()
+        .any(|attr| parse_group_ref(&attr.0).is_some());
+    if text.is_empty() && !has_group {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for attr in function.attrs.iter() {
+        if let Some(group) = parse_group_ref(&attr.0) {
+            let index = *group_map.get(&group)? as usize;
+            parts.push(group_texts[index].clone());
+        } else if is_group_attribute(&attr.0) {
+            parts.push(attr.0.trim().to_string());
+        }
+    }
+    let text = comment_attribute_text(&parts.join(" "));
+    (!text.is_empty()).then_some(text)
+}
+
+fn comment_attribute_text(text: &str) -> String {
+    crate::parser::split_attribute_body(&group_body_text(text))
+        .into_iter()
+        .filter(|attr| !attr.starts_with('"'))
+        .map(|attr| match attr.strip_prefix("alignstack=") {
+            Some(value) => format!("alignstack({value})"),
+            None => attr.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn is_group_attribute(text: &str) -> bool {
+    let text = text.trim();
+    !(text.starts_with("align ")
+        || text.starts_with("section ")
+        || text.starts_with("gc ")
+        || text.starts_with("prefix ")
+        || text.starts_with("prologue ")
+        || text == "unnamed_addr"
+        || text == "local_unnamed_addr"
+        || text.starts_with("comdat"))
+}
+
+fn inline_group_text(function: &Function) -> String {
+    let text = function
+        .attrs
+        .iter()
+        .filter(|attr| parse_group_ref(&attr.0).is_none() && is_group_attribute(&attr.0))
+        .map(|attr| attr.0.trim())
+        .collect::<Vec<_>>()
+        .join(" ");
+    group_body_text(&text)
+}
+
+pub(crate) fn ordered_named_types(module: &Module) -> Vec<TypeId> {
+    let mut seen = FastHashSet::default();
+    let mut ordered = Vec::with_capacity(module.named_types.len());
+    for id in module
+        .ordered_globals()
+        .into_iter()
+        .chain(module.ordered_aliases())
+        .chain(module.ordered_ifuncs())
+    {
+        let global = &module.globals[id];
+        collect_type_order(module, global.ty, &mut seen, &mut ordered);
+        if let Some(init) = global.init {
+            collect_constant_types(module, init, &mut seen, &mut ordered);
+        }
+    }
+    for id in module.ordered_functions() {
+        let function = &module.functions[id];
+        collect_type_order(module, function.ty, &mut seen, &mut ordered);
+        for index in 0..function.param_count() {
+            collect_attribute_types(module, function.param_attrs(index), &mut seen, &mut ordered);
+        }
+        for (_, block) in function.blocks_in_order() {
+            for &inst_id in &block.insts {
+                collect_instruction_types(
+                    module,
+                    &function.insts[inst_id],
+                    &mut seen,
+                    &mut ordered,
+                );
+            }
+        }
+    }
+    for (_, metadata) in module.metadata.iter() {
+        match metadata {
+            Metadata::Value { ty, value } => {
+                collect_type_order(module, *ty, &mut seen, &mut ordered);
+                collect_constant_types(module, *value, &mut seen, &mut ordered);
+            }
+            Metadata::LocalValue { ty, .. } => {
+                collect_type_order(module, *ty, &mut seen, &mut ordered);
+            }
+            _ => {}
+        }
+    }
+    let is_numeric = |id: TypeId| {
+        module
+            .types
+            .name(id)
+            .is_some_and(|name| !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit()))
+    };
+    let mut result: Vec<TypeId> = ordered
+        .iter()
+        .copied()
+        .filter(|id| is_numeric(*id))
+        .collect();
+    result.sort_by_key(|id| {
+        module
+            .types
+            .name(*id)
+            .and_then(|name| name.parse::<u64>().ok())
+            .unwrap_or(u64::MAX)
+    });
+    let mut emitted: FastHashSet<TypeId> = result.iter().copied().collect();
+    let referenced: FastHashSet<TypeId> = ordered.iter().copied().collect();
+    for id in ordered {
+        if !is_numeric(id) && emitted.insert(id) {
+            result.push(id);
+        }
+    }
+    for &id in &module.named_types {
+        if !is_numeric(id)
+            && emitted.insert(id)
+            && (!module.types.is_opaque(id) || referenced.contains(&id))
+        {
+            result.push(id);
+        }
+    }
+    result
+}
+
+fn collect_operand_types(
+    module: &Module,
+    operand: Operand,
+    seen: &mut FastHashSet<TypeId>,
+    ordered: &mut Vec<TypeId>,
+) {
+    collect_type_order(module, operand.ty, seen, ordered);
+    if let OperandKind::Const(id) = operand.kind() {
+        collect_constant_types(module, id, seen, ordered);
+    }
+}
+
+fn collect_constant_types(
+    module: &Module,
+    id: ConstId,
+    seen: &mut FastHashSet<TypeId>,
+    ordered: &mut Vec<TypeId>,
+) {
+    collect_type_order(module, module.constant(id).ty, seen, ordered);
+    match &module.constant(id).kind {
+        ConstKind::Expr(ConstExpr::Gep(gep)) => {
+            collect_type_order(module, gep.source_ty, seen, ordered);
+            collect_operand_types(module, gep.ptr, seen, ordered);
+            for index in &gep.indices {
+                collect_operand_types(module, index.value, seen, ordered);
+            }
+        }
+        ConstKind::Expr(ConstExpr::Cast { value, .. }) => {
+            collect_operand_types(module, *value, seen, ordered);
+        }
+        ConstKind::Expr(ConstExpr::Unary { value, .. }) => {
+            collect_operand_types(module, *value, seen, ordered);
+        }
+        ConstKind::Expr(ConstExpr::Select {
+            cond,
+            true_value,
+            false_value,
+        }) => {
+            collect_operand_types(module, *cond, seen, ordered);
+            collect_operand_types(module, *true_value, seen, ordered);
+            collect_operand_types(module, *false_value, seen, ordered);
+        }
+        ConstKind::Expr(ConstExpr::Cmp { lhs, rhs, .. })
+        | ConstKind::Expr(ConstExpr::Binary { lhs, rhs, .. }) => {
+            collect_operand_types(module, *lhs, seen, ordered);
+            collect_operand_types(module, *rhs, seen, ordered);
+        }
+        ConstKind::Expr(ConstExpr::DsoLocalEquivalent { value })
+        | ConstKind::Expr(ConstExpr::NoCfi { value }) => {
+            collect_operand_types(module, *value, seen, ordered);
+        }
+        ConstKind::Expr(ConstExpr::InsertElement {
+            vector,
+            value,
+            index,
+        }) => {
+            collect_operand_types(module, *vector, seen, ordered);
+            collect_operand_types(module, *value, seen, ordered);
+            collect_operand_types(module, *index, seen, ordered);
+        }
+        ConstKind::Expr(ConstExpr::ExtractElement { vector, index }) => {
+            collect_operand_types(module, *vector, seen, ordered);
+            collect_operand_types(module, *index, seen, ordered);
+        }
+        ConstKind::Expr(ConstExpr::ShuffleVector { lhs, rhs, mask }) => {
+            collect_operand_types(module, *lhs, seen, ordered);
+            collect_operand_types(module, *rhs, seen, ordered);
+            collect_operand_types(module, *mask, seen, ordered);
+        }
+        ConstKind::Expr(ConstExpr::Ptrauth { operands }) => {
+            for operand in operands {
+                collect_operand_types(module, *operand, seen, ordered);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_attribute_types(
+    module: &Module,
+    attrs: &[Attribute],
+    seen: &mut FastHashSet<TypeId>,
+    ordered: &mut Vec<TypeId>,
+) {
+    for attr in attrs {
+        let text = attr.0.trim();
+        let Some((_, rest)) = text.split_once('(') else {
+            continue;
+        };
+        let Some(name) = rest.strip_suffix(')') else {
+            continue;
+        };
+        let name = name.strip_prefix('%').unwrap_or(name);
+        let unquoted = name
+            .strip_prefix('"')
+            .and_then(|name| name.strip_suffix('"'))
+            .and_then(unescape_name);
+        let name = unquoted.as_deref().unwrap_or(name);
+        for &id in &module.named_types {
+            if module.types.name(id) == Some(name) {
+                collect_type_order(module, id, seen, ordered);
+            }
+        }
+    }
+}
+
+fn collect_instruction_types(
+    module: &Module,
+    inst: &Instruction,
+    seen: &mut FastHashSet<TypeId>,
+    ordered: &mut Vec<TypeId>,
+) {
+    match &inst.kind {
+        InstKind::Alloca { elem_ty, .. } => collect_type_order(module, *elem_ty, seen, ordered),
+        InstKind::Gep { source_ty, .. } => collect_type_order(module, *source_ty, seen, ordered),
+        InstKind::Load { ty, .. } => collect_type_order(module, *ty, seen, ordered),
+        InstKind::VaArg { ty, .. } => collect_type_order(module, *ty, seen, ordered),
+        InstKind::LandingPad { ty, .. } => collect_type_order(module, *ty, seen, ordered),
+        InstKind::Store { value, ptr, .. } => {
+            collect_operand_types(module, *value, seen, ordered);
+            collect_operand_types(module, *ptr, seen, ordered);
+        }
+        InstKind::ExtractValue { aggregate, .. } => {
+            collect_operand_types(module, *aggregate, seen, ordered);
+        }
+        InstKind::InsertValue { data, .. } => {
+            collect_operand_types(module, data.aggregate, seen, ordered);
+            collect_operand_types(module, data.value, seen, ordered);
+        }
+        InstKind::Call { data, .. }
+        | InstKind::CallBr { data, .. }
+        | InstKind::Invoke { data, .. } => {
+            collect_type_order(module, data.fn_ty, seen, ordered);
+            collect_type_order(module, data.ret_ty, seen, ordered);
+            for attrs in data.arg_attrs.iter() {
+                collect_attribute_types(module, attrs, seen, ordered);
+            }
+            collect_attribute_types(module, &data.ret_attrs, seen, ordered);
+            collect_attribute_types(module, &data.attrs, seen, ordered);
+            for bundle in &data.operand_bundles {
+                for input in &bundle.inputs {
+                    collect_operand_types(module, *input, seen, ordered);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_type_order(
+    module: &Module,
+    id: TypeId,
+    seen: &mut FastHashSet<TypeId>,
+    ordered: &mut Vec<TypeId>,
+) {
+    match module.types.get(id) {
+        Type::Struct { fields, name, .. } => {
+            if !seen.insert(id) {
+                return;
+            }
+            if name.is_some() {
+                ordered.push(id);
+            }
+            for field in fields {
+                collect_type_order(module, *field, seen, ordered);
+            }
+        }
+        Type::Array { elem, .. } | Type::Vector { elem, .. } => {
+            if !seen.insert(id) {
+                return;
+            }
+            collect_type_order(module, *elem, seen, ordered);
+        }
+        Type::Function { ret, params, .. } => {
+            if !seen.insert(id) {
+                return;
+            }
+            collect_type_order(module, *ret, seen, ordered);
+            for param in params {
+                collect_type_order(module, *param, seen, ordered);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn struct_body(module: &Module, fields: &[TypeId], packed: bool) -> String {
+    let mut out = String::new();
+    if fields.is_empty() {
+        out.push_str(if packed { "<{}>" } else { "{}" });
+        return out;
+    }
+    out.push_str(if packed { "<{ " } else { "{ " });
+    for (index, field) in fields.iter().enumerate() {
+        if index > 0 {
+            out.push_str(", ");
+        }
+        write_type(&mut out, &module.types, *field);
+    }
+    out.push_str(if packed { " }>" } else { " }" });
+    out
+}
+
+fn write_declared_name(out: &mut String, module: &Module, symbol: Symbol) {
+    let name = module.name(symbol);
+    if !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit()) {
+        out.push('"');
+        out.push_str(name);
+        out.push('"');
+    } else if module.name_is_unquoted(symbol) {
+        out.push_str(name);
+    } else {
+        let _ = write_name(out, name);
+    }
+}
+
+fn write_global_name(out: &mut String, module: &Module, id: GlobalId) {
+    if module.is_unnamed_global(id) {
+        if let Some(slot) = module.unnamed_global_slot(id) {
+            write_i128(out, i128::from(slot));
+        } else {
+            out.push_str(module.name(module.globals[id].name));
+        }
+        return;
+    }
+    write_declared_name(out, module, module.globals[id].name);
+}
+
+fn write_function_name(out: &mut String, module: &Module, id: FuncId) {
+    if module.is_unnamed_function(id) {
+        if let Some(slot) = module.unnamed_function_slot(id) {
+            write_i128(out, i128::from(slot));
+        } else {
+            out.push_str(module.name(module.functions[id].name));
+        }
+        return;
+    }
+    write_declared_name(out, module, module.functions[id].name);
+}
+
+fn print_global(
+    module: &Module,
+    id: GlobalId,
+    global: &Global,
+    metadata_ids: &FastHashMap<MetadataId, u32>,
+    group_map: &FastHashMap<u32, u32>,
+    out: &mut String,
+    block_slot_cache: &mut FastHashMap<FuncId, Vec<Option<usize>>>,
+) {
+    out.push('@');
+    write_global_name(out, module, id);
+    out.push_str(" = ");
+    if global.linkage != Linkage::External {
+        out.push_str(global.linkage.as_str());
+        out.push(' ');
+    }
+    if global.visibility != Visibility::Default {
+        out.push_str(global.visibility.as_str());
+        out.push(' ');
+    }
+    if global.init.is_none() && global.linkage == Linkage::External && !global.kind.is_alias() {
+        out.push_str("external ");
+    }
+    if global.dso_local
+        && !global.visibility.implies_dso_local()
+        && !matches!(global.linkage, Linkage::Private | Linkage::Internal)
+    {
+        out.push_str("dso_local ");
+    }
+    if let Some(storage) = global.dll_storage.as_str() {
+        out.push_str(storage);
+        out.push(' ');
+    }
+    if global.tls_model.is_thread_local() {
+        out.push_str(global.tls_model.as_str());
+        out.push(' ');
+    }
+    if global.local_unnamed_addr {
+        out.push_str("local_unnamed_addr ");
+    } else if global.unnamed_addr {
+        out.push_str("unnamed_addr ");
+    }
+    if global.externally_initialized {
+        out.push_str("externally_initialized ");
+    }
+    if global.kind.is_alias() {
+        out.push_str(if global.kind == GlobalKind::IFunc {
+            "ifunc "
+        } else {
+            "alias "
+        });
+        write_type(out, &module.types, global.ty);
+        if let Some(init) = global.init {
+            let aliasee = module.constant(init);
+            out.push_str(", ");
+            if !matches!(aliasee.kind, ConstKind::Expr(_)) {
+                write_type(out, &module.types, aliasee.ty);
+                out.push(' ');
+            }
+            write_constant_cached(module, init, out, block_slot_cache);
+        }
+        if let Some(partition) = &global.partition {
+            out.push_str(", partition ");
+            write_quoted_bytes(out, &encode_name_bytes(partition));
+        }
+        write_global_attachments(module, global, metadata_ids, out);
+        out.push('\n');
+        return;
+    }
+    if global.addrspace != 0 {
+        out.push_str("addrspace(");
+        write_i128(out, i128::from(global.addrspace));
+        out.push_str(") ");
+    }
+    out.push_str(if global.is_const {
+        "constant "
+    } else {
+        "global "
+    });
+    write_type(out, &module.types, global.ty);
+    if let Some(init) = global.init {
+        out.push(' ');
+        write_constant_cached(module, init, out, block_slot_cache);
+    }
+    if let Some(section) = &global.section {
+        out.push_str(", section ");
+        write_quoted_bytes(out, section.as_bytes());
+    }
+    if let Some(partition) = &global.partition {
+        out.push_str(", partition ");
+        write_quoted_bytes(out, &encode_name_bytes(partition));
+    }
+    if let Some(model) = global.code_model.as_str() {
+        out.push_str(", code_model ");
+        write_quoted_bytes(out, model.as_bytes());
+    }
+    if global.no_sanitize_address {
+        out.push_str(", no_sanitize_address");
+    }
+    if global.no_sanitize_hwaddress {
+        out.push_str(", no_sanitize_hwaddress");
+    }
+    if global.sanitize_memtag {
+        out.push_str(", sanitize_memtag");
+    }
+    if global.sanitize_address_dyninit {
+        out.push_str(", sanitize_address_dyninit");
+    }
+    if let Some(comdat) = global.comdat {
+        out.push_str(", comdat");
+        if module.name(comdat) != module.name(global.name) {
+            out.push_str("($");
+            out.push_str(&quote_name(module.name(comdat)));
+            out.push(')');
+        }
+    }
+    if let Some(align) = global.align {
+        out.push_str(", align ");
+        write_i128(out, i128::from(align));
+    }
+    if let Some(group) = global.attr_group {
+        out.push_str(" #");
+        write_u64(
+            out,
+            u64::from(group_map.get(&group).copied().unwrap_or(group)),
+        );
+    }
+    write_global_attachments(module, global, metadata_ids, out);
+    out.push('\n');
+}
+
+fn write_global_attachments(
+    module: &Module,
+    global: &Global,
+    metadata_ids: &FastHashMap<MetadataId, u32>,
+    out: &mut String,
+) {
+    for attachment in global.metadata() {
+        out.push_str(", !");
+        write_metadata_identifier(out, &attachment.kind);
+        out.push(' ');
+        write_metadata_operand(module, attachment.node, metadata_ids, out);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn print_function(
+    module: &Module,
+    id: FuncId,
+    function: &Function,
+    group_map: &FastHashMap<u32, u32>,
+    inline_group: Option<u32>,
+    metadata_ids: &FastHashMap<MetadataId, u32>,
+    program_addrspace: u32,
+    out: &mut String,
+) {
+    let Some((ret, params, varargs)) = module.function_type(id) else {
+        return;
+    };
+    out.push_str(if function.is_declaration {
+        "declare "
+    } else {
+        "define "
+    });
+    if function.is_declaration {
+        for attachment in function.metadata() {
+            out.push('!');
+            write_metadata_identifier(out, &attachment.kind);
+            out.push(' ');
+            write_metadata_operand(module, attachment.node, metadata_ids, out);
+            out.push(' ');
+        }
+    }
+    if function.linkage != Linkage::External {
+        out.push_str(function.linkage.as_str());
+        out.push(' ');
+    }
+    if function.visibility != Visibility::Default {
+        out.push_str(function.visibility.as_str());
+        out.push(' ');
+    }
+    if function.dso_local
+        && !function.visibility.implies_dso_local()
+        && !matches!(function.linkage, Linkage::Private | Linkage::Internal)
+    {
+        out.push_str("dso_local ");
+    }
+    if let Some(storage) = function.dll_storage().as_str() {
+        out.push_str(storage);
+        out.push(' ');
+    }
+    write_optional_calling_conv(out, function.calling_conv);
+    for attr in function.ret_attrs.iter() {
+        out.push_str(&attr.0);
+        out.push(' ');
+    }
+    write_type(out, &module.types, ret);
+    out.push_str(" @");
+    write_function_name(out, module, id);
+    out.push('(');
+    for index in 0..function.param_count() {
+        if index > 0 {
+            out.push_str(", ");
+        }
+        write_type(out, &module.types, function.local_type(index as u32));
+        let attrs = sorted_attribute_text(function.param_attrs(index));
+        if !attrs.is_empty() {
+            out.push(' ');
+            out.push_str(&attrs);
+        }
+        if function.local_name(index as u32).is_some() {
+            out.push_str(" %");
+            write_local_name(out, module, function, index as u32);
+        }
+    }
+    if varargs {
+        if !params.is_empty() {
+            out.push_str(", ");
+        }
+        out.push_str("...");
+    }
+    out.push(')');
+    if function.local_unnamed_addr {
+        out.push_str(" local_unnamed_addr");
+    } else if function.unnamed_addr {
+        out.push_str(" unnamed_addr");
+    }
+    if function.addrspace != 0 || program_addrspace != 0 {
+        out.push_str(" addrspace(");
+        write_i128(out, i128::from(function.addrspace));
+        out.push(')');
+    }
+    let group = function
+        .attr_group()
+        .and_then(|group| group_map.get(&group).copied())
+        .or(inline_group);
+    if let Some(group) = group {
+        out.push_str(" #");
+        write_u64(out, u64::from(group));
+    }
+    for attr in function.attrs.iter() {
+        if let Some(old) = parse_group_ref(&attr.0) {
+            if let Some(group) = group_map.get(&old) {
+                out.push_str(" #");
+                write_u64(out, u64::from(*group));
+            }
+        } else if !is_group_attribute(&attr.0) && !attr.0.starts_with('"') {
+            out.push(' ');
+            out.push_str(&attr.0);
+        }
+    }
+    if let Some(section) = function.section() {
+        out.push_str(" section ");
+        write_quoted_bytes(out, section.as_bytes());
+    }
+    if let Some(partition) = function.partition() {
+        out.push_str(" partition ");
+        write_quoted_bytes(out, partition.as_bytes());
+    }
+    if let Some(comdat) = function.comdat() {
+        out.push_str(" comdat");
+        if module.name(comdat) != module.name(function.name) {
+            out.push_str("($");
+            out.push_str(&quote_name(module.name(comdat)));
+            out.push(')');
+        }
+    }
+    if let Some(align) = function.align() {
+        out.push_str(" align ");
+        write_i128(out, i128::from(align));
+    }
+    if let Some(align) = function.preferred_align() {
+        out.push_str(" prefalign(");
+        write_i128(out, i128::from(align));
+        out.push(')');
+    }
+    if let Some(gc) = function.gc() {
+        out.push_str(" gc ");
+        write_quoted_bytes(out, gc.as_bytes());
+    }
+    if let Some(prefix) = function.prefix() {
+        out.push_str(" prefix ");
+        write_operand(module, function, prefix, metadata_ids, out);
+    }
+    if let Some(prologue) = function.prologue() {
+        out.push_str(" prologue ");
+        write_operand(module, function, prologue, metadata_ids, out);
+    }
+    if let Some(personality) = function.personality() {
+        out.push_str(" personality ");
+        write_operand(module, function, personality, metadata_ids, out);
+    }
+    if function.is_declaration {
+        out.push('\n');
+        return;
+    }
+    for attachment in function.metadata() {
+        out.push_str(" !");
+        write_metadata_identifier(out, &attachment.kind);
+        out.push(' ');
+        write_metadata_operand(module, attachment.node, metadata_ids, out);
+    }
+    out.push_str(" {\n");
+    let mut predecessors = block_predecessors(function);
+    apply_use_list_orders(module, id, &mut predecessors);
+    let block_positions = block_slot_numbers(function);
+    for (index, (block_id, block)) in function.blocks_in_order().enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        let line_start = out.len();
+        let named = block.name().is_some_and(|_| !block.name_is_slot());
+        match block.name() {
+            Some(_) if named => {
+                write_block_label(out, module, function, block_id, &block_positions);
+                out.push(':');
+            }
+            _ if index > 0 => {
+                write_block_label(out, module, function, block_id, &block_positions);
+                out.push(':');
+            }
+            _ => {}
+        }
+        if index > 0 {
+            out.push(' ');
+            pad_to_column(out, line_start, 50);
+            out.push_str("; ");
+            let preds = &predecessors[block_id.index()];
+            if preds.is_empty() {
+                out.push_str("No predecessors!");
+            } else {
+                out.push_str("preds = ");
+                for (position, pred) in preds.iter().rev().enumerate() {
+                    if position > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push('%');
+                    write_block_label(out, module, function, *pred, &block_positions);
+                }
+            }
+        }
+        if out.len() > line_start {
+            out.push('\n');
+        }
+        for &inst_id in &block.insts {
+            let inst = &function.insts[inst_id];
+            for record in inst.debug_records() {
+                out.push_str("    ");
+                write_debug_record(module, record, metadata_ids, out);
+                out.push('\n');
+            }
+            out.push_str("  ");
+            if let Some(result) = function.inst_result(inst_id) {
+                out.push('%');
+                write_local_name(out, module, function, result);
+                out.push_str(" = ");
+            }
+            write_instruction(
+                module,
+                function,
+                inst,
+                function.inst_result(inst_id),
+                &block_positions,
+                group_map,
+                metadata_ids,
+                program_addrspace,
+                out,
+            );
+            out.push('\n');
+        }
+    }
+    out.push_str("}\n");
+}
+
+fn write_local_name(out: &mut String, module: &Module, function: &Function, id: LocalId) {
+    let Some(name) = function.local_name(id) else {
+        out.push('0');
+        return;
+    };
+    let text = module.name(name);
+    if function.local_name_is_slot(id) {
+        let slot = text.strip_prefix(LOCAL_SLOT_PREFIX).unwrap_or(text);
+        debug_assert!(slot.bytes().all(|byte| byte.is_ascii_digit()));
+        out.push_str(slot);
+    } else if !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()) {
+        out.push('"');
+        out.push_str(text);
+        out.push('"');
+    } else if module.name_is_unquoted(name) {
+        out.push_str(text);
+    } else {
+        let _ = write_name(out, text);
+    }
+}
+
+fn block_slot_numbers(function: &Function) -> Vec<Option<usize>> {
+    let mut slots = vec![None; function.blocks.len()];
+    let mut next = 0;
+    let unnamed =
+        |id: LocalId| function.local_name(id).is_none() || function.local_name_is_slot(id);
+    for index in 0..function.param_count() {
+        if unnamed(index as u32) {
+            next += 1;
+        }
+    }
+    for (block_id, block) in function.blocks_in_order() {
+        if block.name().is_none() || block.name_is_slot() {
+            slots[block_id.index()] = Some(next);
+            next += 1;
+        }
+        for inst_id in &block.insts {
+            if let Some(result) = function.inst_result(*inst_id)
+                && unnamed(result)
+            {
+                next += 1;
+            }
+        }
+    }
+    slots
+}
+
+fn pad_to_column(out: &mut String, line_start: usize, column: usize) {
+    while out.len() - line_start < column {
+        out.push(' ');
+    }
+}
+
+fn write_block_label(
+    out: &mut String,
+    module: &Module,
+    function: &Function,
+    block: BlockId,
+    positions: &[Option<usize>],
+) {
+    let data = &function.blocks[block];
+    if data.name_is_slot() {
+        let index = positions
+            .get(block.index())
+            .copied()
+            .flatten()
+            .unwrap_or(block.index());
+        write_u64(out, index as u64);
+    } else if let Some(name) = data.name() {
+        let text = module.name(name);
+        if text.bytes().all(|byte| byte.is_ascii_digit()) {
+            out.push('"');
+            out.push_str(text);
+            out.push('"');
+        } else if module.name_is_unquoted(name) {
+            out.push_str(text);
+        } else {
+            let _ = write_name(out, text);
+        }
+    } else {
+        let index = positions
+            .get(block.index())
+            .copied()
+            .flatten()
+            .unwrap_or(block.index());
+        write_u64(out, index as u64);
+    }
+}
+
+fn apply_use_list_orders(module: &Module, function: FuncId, predecessors: &mut [Vec<BlockId>]) {
+    for order in &module.use_list_orders {
+        if order.function != Some(function) {
+            continue;
+        }
+        let UseListTarget::Block(block) = order.target else {
+            continue;
+        };
+        let Some(list) = predecessors.get_mut(block.index()) else {
+            continue;
+        };
+        if order.indices.len() != list.len() {
+            continue;
+        }
+        let default: Vec<BlockId> = list.iter().rev().copied().collect();
+        let mut seen = vec![false; list.len()];
+        let mut reordered = Vec::with_capacity(list.len());
+        for &index in &order.indices {
+            let Some(slot) = seen.get_mut(index as usize) else {
+                break;
+            };
+            if std::mem::replace(slot, true) {
+                break;
+            }
+            reordered.push(default[index as usize]);
+        }
+        if reordered.len() == list.len() {
+            reordered.reverse();
+            *list = reordered;
+        }
+    }
+}
+
+fn block_predecessors(function: &Function) -> Vec<Vec<BlockId>> {
+    let mut predecessors = vec![Vec::new(); function.blocks.len()];
+    for (block_id, block) in function.blocks_in_order() {
+        for &inst_id in &block.insts {
+            let mut add = |dest: BlockId| {
+                if let Some(list) = predecessors.get_mut(dest.index()) {
+                    list.push(block_id);
+                }
+            };
+            match &function.insts[inst_id].kind {
+                InstKind::Br { dest } => add(*dest),
+                InstKind::CondBr {
+                    then_block,
+                    else_block,
+                    ..
+                } => {
+                    add(*then_block);
+                    add(*else_block);
+                }
+                InstKind::Switch { default, cases, .. } => {
+                    add(*default);
+                    for (_, dest) in cases {
+                        add(*dest);
+                    }
+                }
+                InstKind::IndirectBr { destinations, .. } => {
+                    for dest in destinations {
+                        add(*dest);
+                    }
+                }
+                InstKind::CallBr {
+                    default_dest,
+                    indirect_dests,
+                    ..
+                } => {
+                    add(*default_dest);
+                    for dest in indirect_dests {
+                        add(*dest);
+                    }
+                }
+                InstKind::Invoke {
+                    normal_dest,
+                    unwind_dest,
+                    ..
+                } => {
+                    add(*normal_dest);
+                    add(*unwind_dest);
+                }
+                InstKind::CatchSwitch { data } => {
+                    for dest in &data.handlers {
+                        add(*dest);
+                    }
+                    if let Some(dest) = &data.unwind_dest {
+                        add(*dest);
+                    }
+                }
+                InstKind::CatchRet { successor, .. } => add(*successor),
+                InstKind::CleanupRet {
+                    unwind_dest: Some(dest),
+                    ..
+                } => add(*dest),
+                _ => {}
+            }
+        }
+    }
+    predecessors
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_instruction(
+    module: &Module,
+    function: &Function,
+    inst: &Instruction,
+    result: Option<LocalId>,
+    positions: &[Option<usize>],
+    group_map: &FastHashMap<u32, u32>,
+    metadata_ids: &FastHashMap<MetadataId, u32>,
+    program_addrspace: u32,
+    out: &mut String,
+) {
+    match &inst.kind {
+        InstKind::Binary {
+            op,
+            flags,
+            fastmath,
+            lhs,
+            rhs,
+        } => {
+            out.push_str(op.as_str());
+            write_int_flags(*flags, out);
+            write_fastmath(*fastmath, out);
+            out.push(' ');
+            write_operand(module, function, *lhs, metadata_ids, out);
+            out.push_str(", ");
+            write_value(module, function, *rhs, metadata_ids, out);
+        }
+        InstKind::FNeg { flags, value } => {
+            out.push_str("fneg");
+            write_fastmath(*flags, out);
+            out.push(' ');
+            write_operand(module, function, *value, metadata_ids, out);
+        }
+        InstKind::ICmp {
+            pred,
+            samesign,
+            lhs,
+            rhs,
+        } => {
+            out.push_str("icmp ");
+            if *samesign {
+                out.push_str("samesign ");
+            }
+            out.push_str(pred.as_str());
+            out.push(' ');
+            write_operand(module, function, *lhs, metadata_ids, out);
+            out.push_str(", ");
+            write_value(module, function, *rhs, metadata_ids, out);
+        }
+        InstKind::FCmp {
+            pred,
+            flags,
+            lhs,
+            rhs,
+        } => {
+            out.push_str("fcmp");
+            write_fastmath(*flags, out);
+            out.push(' ');
+            out.push_str(pred.as_str());
+            out.push(' ');
+            write_operand(module, function, *lhs, metadata_ids, out);
+            out.push_str(", ");
+            write_value(module, function, *rhs, metadata_ids, out);
+        }
+        InstKind::Alloca {
+            elem_ty,
+            count,
+            align,
+            inalloca,
+            swifterror,
+            addrspace,
+        } => {
+            out.push_str("alloca ");
+            if *inalloca {
+                out.push_str("inalloca ");
+            }
+            if *swifterror {
+                out.push_str("swifterror ");
+            }
+            write_type(out, &module.types, *elem_ty);
+            if let Some(count) = count {
+                out.push_str(", ");
+                write_operand(module, function, *count, metadata_ids, out);
+            }
+            if let Some(align) = align {
+                out.push_str(", align ");
+                write_i128(out, i128::from(align.get()));
+            }
+            if *addrspace != 0 || module.alloca_address_space() != 0 {
+                out.push_str(", addrspace(");
+                write_i128(out, i128::from(*addrspace));
+                out.push(')');
+            }
+        }
+        InstKind::Load {
+            ty,
+            ptr,
+            align,
+            volatile,
+            ordering,
+            syncscope,
+        } => {
+            out.push_str("load ");
+            if ordering.is_atomic() {
+                out.push_str("atomic ");
+            }
+            if *volatile {
+                out.push_str("volatile ");
+            }
+            write_type(out, &module.types, *ty);
+            out.push_str(", ");
+            write_operand(module, function, *ptr, metadata_ids, out);
+            if ordering.is_atomic() {
+                out.push(' ');
+                write_sync_scope(module, syncscope, out);
+                out.push_str(ordering.as_str());
+            }
+            if let Some(align) = align {
+                out.push_str(", align ");
+                write_i128(out, i128::from(align.get()));
+            }
+        }
+        InstKind::Store {
+            value,
+            ptr,
+            align,
+            volatile,
+            ordering,
+            syncscope,
+        } => {
+            out.push_str("store ");
+            if ordering.is_atomic() {
+                out.push_str("atomic ");
+            }
+            if *volatile {
+                out.push_str("volatile ");
+            }
+            write_operand(module, function, *value, metadata_ids, out);
+            out.push_str(", ");
+            write_operand(module, function, *ptr, metadata_ids, out);
+            if ordering.is_atomic() {
+                out.push(' ');
+                write_sync_scope(module, syncscope, out);
+                out.push_str(ordering.as_str());
+            }
+            if let Some(align) = align {
+                out.push_str(", align ");
+                write_i128(out, i128::from(align.get()));
+            }
+        }
+        InstKind::AtomicRmw {
+            op,
+            elementwise,
+            ptr,
+            value,
+            align,
+            volatile,
+            ordering,
+            syncscope,
+        } => {
+            out.push_str("atomicrmw ");
+            if *volatile {
+                out.push_str("volatile ");
+            }
+            if *elementwise {
+                out.push_str("elementwise ");
+            }
+            out.push_str(op.as_str());
+            out.push(' ');
+            write_operand(module, function, *ptr, metadata_ids, out);
+            out.push_str(", ");
+            write_operand(module, function, *value, metadata_ids, out);
+            out.push(' ');
+            write_sync_scope(module, syncscope, out);
+            out.push_str(ordering.as_str());
+            if let Some(align) = align {
+                out.push_str(", align ");
+                write_i128(out, i128::from(align.get()));
+            }
+        }
+        InstKind::CmpXchg { data } => {
+            let CmpXchgData {
+                ptr,
+                cmp,
+                new,
+                align,
+                volatile,
+                success,
+                failure,
+                syncscope,
+                weak,
+            } = &**data;
+            out.push_str("cmpxchg ");
+            if *weak {
+                out.push_str("weak ");
+            }
+            if *volatile {
+                out.push_str("volatile ");
+            }
+            write_operand(module, function, *ptr, metadata_ids, out);
+            out.push_str(", ");
+            write_operand(module, function, *cmp, metadata_ids, out);
+            out.push_str(", ");
+            write_operand(module, function, *new, metadata_ids, out);
+            out.push(' ');
+            write_sync_scope(module, syncscope, out);
+            out.push_str(success.as_str());
+            out.push(' ');
+            out.push_str(failure.as_str());
+            if let Some(align) = align {
+                out.push_str(", align ");
+                write_i128(out, i128::from(align.get()));
+            }
+        }
+        InstKind::Gep {
+            flags,
+            source_ty,
+            ptr,
+            indices,
+        } => {
+            out.push_str("getelementptr ");
+            write_gep_flags(u32::from(*flags), out);
+            write_type(out, &module.types, *source_ty);
+            out.push_str(", ");
+            write_operand(module, function, *ptr, metadata_ids, out);
+            let print_all_types = indices.iter().any(|index| index.value.ty != ptr.ty);
+            for index in indices {
+                out.push_str(", ");
+                if print_all_types {
+                    write_operand(module, function, index.value, metadata_ids, out);
+                } else {
+                    write_value(module, function, index.value, metadata_ids, out);
+                }
+            }
+        }
+        InstKind::Call { tail, data } => {
+            let CallData {
+                ret_ty,
+                fn_ty,
+                callee,
+                args,
+                arg_attrs,
+                fastmath,
+                calling_conv,
+                operand_bundles,
+                ret_attrs,
+                attrs,
+                attr_group,
+            } = &**data;
+            write_call(
+                module,
+                function,
+                *tail,
+                "call",
+                *ret_ty,
+                *fn_ty,
+                *callee,
+                args,
+                arg_attrs,
+                *fastmath,
+                *calling_conv,
+                operand_bundles,
+                ret_attrs,
+                attrs,
+                attr_group.and_then(|group| group_map.get(&group).copied()),
+                group_map,
+                metadata_ids,
+                program_addrspace,
+                out,
+            );
+            write_gc_relocate_comment(module, function, *callee, args, metadata_ids, out);
+        }
+        InstKind::CallBr {
+            data,
+            default_dest,
+            indirect_dests,
+        } => {
+            let CallData {
+                ret_ty,
+                fn_ty,
+                callee,
+                args,
+                arg_attrs,
+                fastmath,
+                calling_conv,
+                operand_bundles,
+                ret_attrs,
+                attrs,
+                attr_group,
+            } = &**data;
+            write_call(
+                module,
+                function,
+                TailKind::None,
+                "callbr",
+                *ret_ty,
+                *fn_ty,
+                *callee,
+                args,
+                arg_attrs,
+                *fastmath,
+                *calling_conv,
+                operand_bundles,
+                ret_attrs,
+                attrs,
+                attr_group.and_then(|group| group_map.get(&group).copied()),
+                group_map,
+                metadata_ids,
+                program_addrspace,
+                out,
+            );
+            out.push_str("\n          to label %");
+            write_block_label(out, module, function, *default_dest, positions);
+            out.push_str(" [");
+            for (index, destination) in indirect_dests.iter().enumerate() {
+                if index != 0 {
+                    out.push_str(", ");
+                }
+                out.push_str("label %");
+                write_block_label(out, module, function, *destination, positions);
+            }
+            out.push(']');
+        }
+        InstKind::Invoke {
+            data,
+            normal_dest,
+            unwind_dest,
+        } => {
+            let CallData {
+                ret_ty,
+                fn_ty,
+                callee,
+                args,
+                arg_attrs,
+                fastmath,
+                calling_conv,
+                operand_bundles,
+                ret_attrs,
+                attrs,
+                attr_group,
+            } = &**data;
+            write_call(
+                module,
+                function,
+                TailKind::None,
+                "invoke",
+                *ret_ty,
+                *fn_ty,
+                *callee,
+                args,
+                arg_attrs,
+                *fastmath,
+                *calling_conv,
+                operand_bundles,
+                ret_attrs,
+                attrs,
+                attr_group.and_then(|group| group_map.get(&group).copied()),
+                group_map,
+                metadata_ids,
+                program_addrspace,
+                out,
+            );
+            out.push_str("\n          to label %");
+            write_block_label(out, module, function, *normal_dest, positions);
+            out.push_str(" unwind label %");
+            write_block_label(out, module, function, *unwind_dest, positions);
+        }
+        InstKind::LandingPad {
+            ty,
+            cleanup,
+            clauses,
+        } => {
+            out.push_str("landingpad ");
+            write_type(out, &module.types, *ty);
+            if *cleanup {
+                out.push_str("\n          cleanup");
+            }
+            for (clause, value) in clauses {
+                out.push_str(match clause {
+                    LandingPadClause::Catch => "\n          catch ",
+                    LandingPadClause::Filter => "\n          filter ",
+                });
+                write_operand(module, function, *value, metadata_ids, out);
+            }
+        }
+        InstKind::Resume { value } => {
+            out.push_str("resume ");
+            write_operand(module, function, *value, metadata_ids, out);
+        }
+        InstKind::CatchSwitch { data } => {
+            let parent_pad = &data.parent_pad;
+            let handlers = &data.handlers;
+            let unwind_dest = &data.unwind_dest;
+            out.push_str("catchswitch ");
+            write_parent_pad(module, function, *parent_pad, metadata_ids, out);
+            out.push_str(" [");
+            for (index, handler) in handlers.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str("label %");
+                write_block_label(out, module, function, *handler, positions);
+            }
+            out.push(']');
+            write_unwind_dest(module, function, *unwind_dest, positions, out);
+        }
+        InstKind::CatchPad { parent_pad, args } => {
+            out.push_str("catchpad ");
+            write_parent_pad(module, function, *parent_pad, metadata_ids, out);
+            write_pad_args(module, function, args, metadata_ids, out);
+        }
+        InstKind::CleanupPad { parent_pad, args } => {
+            out.push_str("cleanuppad ");
+            write_parent_pad(module, function, *parent_pad, metadata_ids, out);
+            write_pad_args(module, function, args, metadata_ids, out);
+        }
+        InstKind::CatchRet {
+            catch_pad,
+            successor,
+        } => {
+            out.push_str("catchret from ");
+            write_value(module, function, *catch_pad, metadata_ids, out);
+            out.push_str(" to label %");
+            write_block_label(out, module, function, *successor, positions);
+        }
+        InstKind::CleanupRet {
+            cleanup_pad,
+            unwind_dest,
+        } => {
+            out.push_str("cleanupret from ");
+            write_value(module, function, *cleanup_pad, metadata_ids, out);
+            write_unwind_dest(module, function, *unwind_dest, positions, out);
+        }
+        InstKind::Phi { incoming, fastmath } => {
+            out.push_str("phi");
+            write_fastmath(*fastmath, out);
+            out.push(' ');
+            if let Some((first, _)) = incoming.first() {
+                write_type(out, &module.types, first.ty);
+                out.push(' ');
+            } else if let Some(result) = result {
+                write_type(out, &module.types, function.local_type(result));
+                out.push(' ');
+            }
+            for (index, (value, block)) in incoming.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str("[ ");
+                write_value(module, function, *value, metadata_ids, out);
+                out.push_str(", %");
+                write_block_label(out, module, function, *block, positions);
+                out.push_str(" ]");
+            }
+        }
+        InstKind::Select {
+            cond,
+            on_true,
+            on_false,
+            fastmath,
+        } => {
+            out.push_str("select");
+            write_fastmath(*fastmath, out);
+            out.push(' ');
+            write_operand(module, function, *cond, metadata_ids, out);
+            out.push_str(", ");
+            write_operand(module, function, *on_true, metadata_ids, out);
+            out.push_str(", ");
+            write_operand(module, function, *on_false, metadata_ids, out);
+        }
+        InstKind::Cast {
+            op,
+            value,
+            to,
+            flags,
+        } => {
+            out.push_str(op.as_str());
+            match *op {
+                CastOp::Trunc => {
+                    if *flags & 1 != 0 {
+                        out.push_str(" nuw");
+                    }
+                    if *flags & 2 != 0 {
+                        out.push_str(" nsw");
+                    }
+                }
+                CastOp::ZExt => {
+                    if *flags & 1 != 0 {
+                        out.push_str(" nneg");
+                    }
+                }
+                CastOp::UIToFP => {
+                    write_fastmath(FastMath::from_bits(u64::from(*flags >> 1)), out);
+                    if *flags & 1 != 0 {
+                        out.push_str(" nneg");
+                    }
+                }
+                op if op.is_fp_cast() => {
+                    write_fastmath(FastMath::from_bits(u64::from(*flags)), out);
+                }
+                _ => {}
+            }
+            out.push(' ');
+            write_operand(module, function, *value, metadata_ids, out);
+            out.push_str(" to ");
+            write_type(out, &module.types, *to);
+        }
+        InstKind::Ret { value } => {
+            out.push_str("ret ");
+            if let Some(value) = value {
+                write_operand(module, function, *value, metadata_ids, out);
+            } else {
+                out.push_str("void");
+            }
+        }
+        InstKind::Br { dest } => {
+            out.push_str("br label %");
+            write_block_label(out, module, function, *dest, positions);
+        }
+        InstKind::CondBr {
+            cond,
+            then_block,
+            else_block,
+        } => {
+            out.push_str("br ");
+            write_operand(module, function, *cond, metadata_ids, out);
+            out.push_str(", ");
+            out.push_str("label %");
+            write_block_label(out, module, function, *then_block, positions);
+            out.push_str(", label %");
+            write_block_label(out, module, function, *else_block, positions);
+        }
+        InstKind::Switch {
+            value,
+            default,
+            cases,
+        } => {
+            out.push_str("switch ");
+            write_operand(module, function, *value, metadata_ids, out);
+            out.push_str(", label %");
+            write_block_label(out, module, function, *default, positions);
+            out.push_str(" [");
+            for (case, block) in cases {
+                out.push_str("\n    ");
+                let constant = module.constant(*case);
+                write_type(out, &module.types, constant.ty);
+                out.push(' ');
+                write_constant(module, *case, out);
+                out.push_str(", label %");
+                write_block_label(out, module, function, *block, positions);
+            }
+            out.push_str("\n  ]");
+        }
+        InstKind::ExtractValue { aggregate, indices } => {
+            out.push_str("extractvalue ");
+            write_operand(module, function, *aggregate, metadata_ids, out);
+            for index in indices {
+                out.push_str(", ");
+                write_i128(out, i128::from(*index));
+            }
+        }
+        InstKind::InsertValue { data } => {
+            let InsertValueData {
+                aggregate,
+                value,
+                indices,
+            } = &**data;
+            out.push_str("insertvalue ");
+            write_operand(module, function, *aggregate, metadata_ids, out);
+            out.push_str(", ");
+            write_operand(module, function, *value, metadata_ids, out);
+            for index in indices {
+                out.push_str(", ");
+                write_i128(out, i128::from(*index));
+            }
+        }
+        InstKind::ExtractElement { vector, index } => {
+            out.push_str("extractelement ");
+            write_operand(module, function, *vector, metadata_ids, out);
+            out.push_str(", ");
+            write_operand(module, function, *index, metadata_ids, out);
+        }
+        InstKind::InsertElement {
+            vector,
+            value,
+            index,
+        } => {
+            out.push_str("insertelement ");
+            write_operand(module, function, *vector, metadata_ids, out);
+            out.push_str(", ");
+            write_operand(module, function, *value, metadata_ids, out);
+            out.push_str(", ");
+            write_operand(module, function, *index, metadata_ids, out);
+        }
+        InstKind::ShuffleVector {
+            first,
+            second,
+            mask,
+        } => {
+            out.push_str("shufflevector ");
+            write_operand(module, function, *first, metadata_ids, out);
+            out.push_str(", ");
+            write_operand(module, function, *second, metadata_ids, out);
+            out.push_str(", ");
+            write_shuffle_mask(module, function, *mask, metadata_ids, out);
+        }
+        InstKind::Freeze { value } => {
+            out.push_str("freeze ");
+            write_operand(module, function, *value, metadata_ids, out);
+        }
+        InstKind::Fence {
+            ordering,
+            syncscope,
+        } => {
+            out.push_str("fence ");
+            write_sync_scope(module, syncscope, out);
+            out.push_str(ordering.as_str());
+        }
+        InstKind::VaArg { list, ty } => {
+            out.push_str("va_arg ");
+            write_operand(module, function, *list, metadata_ids, out);
+            out.push_str(", ");
+            write_type(out, &module.types, *ty);
+        }
+        InstKind::IndirectBr {
+            address,
+            destinations,
+        } => {
+            out.push_str("indirectbr ");
+            write_operand(module, function, *address, metadata_ids, out);
+            out.push_str(", [");
+            for (index, destination) in destinations.iter().enumerate() {
+                if index != 0 {
+                    out.push_str(", ");
+                }
+                out.push_str("label %");
+                write_block_label(out, module, function, *destination, positions);
+            }
+            out.push(']');
+        }
+        InstKind::Unreachable => out.push_str("unreachable"),
+    }
+    let mut attachments: Vec<_> = inst.metadata().iter().collect();
+    attachments.sort_by_key(|attachment| u8::from(attachment.kind != "dbg"));
+    for attachment in attachments {
+        out.push_str(", !");
+        write_metadata_identifier(out, &attachment.kind);
+        out.push(' ');
+        write_metadata_operand(module, attachment.node, metadata_ids, out);
+    }
+}
+
+fn fpclass_mask_names(mask: u128) -> String {
+    const NAMES: [(u128, &str); 16] = [
+        (1023, "all"),
+        (3, "nan"),
+        (1, "snan"),
+        (2, "qnan"),
+        (516, "inf"),
+        (4, "ninf"),
+        (512, "pinf"),
+        (96, "zero"),
+        (32, "nzero"),
+        (64, "pzero"),
+        (144, "sub"),
+        (16, "nsub"),
+        (128, "psub"),
+        (264, "norm"),
+        (8, "nnorm"),
+        (256, "pnorm"),
+    ];
+    if mask == 0 {
+        return "none".to_string();
+    }
+    let mut remaining = mask;
+    let mut text = String::new();
+    for (bits, name) in NAMES {
+        if remaining & bits == bits {
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(name);
+            remaining &= !bits;
+        }
+    }
+    text
+}
+
+fn pretty_arg_comment(
+    module: &Module,
+    callee: Operand,
+    index: usize,
+    arg: Operand,
+) -> Option<String> {
+    if index != 1 {
+        return None;
+    }
+    let OperandKind::Function(id) = callee.kind() else {
+        return None;
+    };
+    let name = module.name(module.functions[id].name);
+    if !name.starts_with("llvm.is.fpclass.") {
+        return None;
+    }
+    let OperandKind::Const(id) = arg.kind() else {
+        return None;
+    };
+    let ConstKind::Int(mask) = module.constant(id).kind else {
+        return None;
+    };
+    Some(format!("({})", fpclass_mask_names(mask)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_call(
+    module: &Module,
+    function: &Function,
+    tail: TailKind,
+    mnemonic: &str,
+    ret_ty: TypeId,
+    fn_ty: TypeId,
+    callee: Operand,
+    args: &[Operand],
+    arg_attrs: &[Arc<Vec<Attribute>>],
+    fastmath: FastMath,
+    calling_conv: u32,
+    operand_bundles: &[OperandBundle],
+    ret_attrs: &[Attribute],
+    attrs: &[Attribute],
+    attr_group: Option<u32>,
+    group_map: &FastHashMap<u32, u32>,
+    metadata_ids: &FastHashMap<MetadataId, u32>,
+    program_addrspace: u32,
+    out: &mut String,
+) {
+    out.push_str(tail.prefix());
+    out.push_str(mnemonic);
+    write_fastmath(fastmath, out);
+    out.push(' ');
+    write_optional_calling_conv(out, calling_conv);
+    for attr in ret_attrs {
+        out.push_str(&attr.0);
+        out.push(' ');
+    }
+    let callee_addrspace = match callee.kind() {
+        OperandKind::Function(id) => module.functions[id].addrspace,
+        OperandKind::Global(id) => module.globals[id].addrspace,
+        _ => match module.types.get(callee.ty) {
+            crate::ty::Type::Pointer(addrspace) => *addrspace,
+            _ => 0,
+        },
+    };
+    if mnemonic != "callbr" && (callee_addrspace != 0 || program_addrspace != 0) {
+        out.push_str("addrspace(");
+        write_u64(out, u64::from(callee_addrspace));
+        out.push_str(") ");
+    }
+    let ty = match module.types.get(fn_ty) {
+        Type::Function { varargs: true, .. } => fn_ty,
+        _ => ret_ty,
+    };
+    write_type(out, &module.types, ty);
+    out.push(' ');
+    write_callee(module, function, callee, metadata_ids, out);
+    out.push('(');
+    for (index, arg) in args.iter().enumerate() {
+        if index > 0 {
+            out.push_str(", ");
+        }
+        if let Some(comment) = pretty_arg_comment(module, callee, index, *arg) {
+            out.push_str("/* ");
+            out.push_str(&comment);
+            out.push_str(" */ ");
+        }
+        write_type(out, &module.types, arg.ty);
+        out.push(' ');
+        if let Some(attrs) = arg_attrs.get(index) {
+            for attr in attrs.iter() {
+                out.push_str(&attr.0);
+                out.push(' ');
+            }
+        }
+        write_value(module, function, *arg, metadata_ids, out);
+    }
+    if tail == TailKind::MustTail
+        && matches!(
+            module.types.get(function.ty),
+            Type::Function { varargs: true, .. }
+        )
+    {
+        if !args.is_empty() {
+            out.push_str(", ");
+        }
+        out.push_str("...");
+    }
+    out.push(')');
+    if let Some(group) = attr_group {
+        out.push_str(" #");
+        write_u64(out, u64::from(group));
+    } else {
+        for attr in attrs.iter() {
+            out.push(' ');
+            if let Some(raw) = parse_group_ref(&attr.0) {
+                if let Some(group) = group_map.get(&raw) {
+                    out.push('#');
+                    write_u64(out, u64::from(*group));
+                }
+            } else {
+                out.push_str(&attr.0);
+            }
+        }
+    }
+    if !operand_bundles.is_empty() {
+        out.push_str(" [ ");
+        for (index, bundle) in operand_bundles.iter().enumerate() {
+            if index > 0 {
+                out.push_str(", ");
+            }
+            write_quoted_bytes(out, &encode_name_bytes(&bundle.tag));
+            out.push('(');
+            for (position, input) in bundle.inputs.iter().enumerate() {
+                if position > 0 {
+                    out.push_str(", ");
+                }
+                write_type(out, &module.types, input.ty);
+                out.push(' ');
+                write_value(module, function, *input, metadata_ids, out);
+            }
+            out.push(')');
+        }
+        out.push_str(" ]");
+    }
+}
+
+fn write_sync_scope(module: &Module, syncscope: &SyncScope, out: &mut String) {
+    match syncscope {
+        SyncScope::System => {}
+        SyncScope::SingleThread => out.push_str("syncscope(\"singlethread\") "),
+        SyncScope::Custom(index) => {
+            let name = module.sync_scope_name(*index).unwrap_or("");
+            out.push_str("syncscope(");
+            write_quoted_bytes(out, &encode_name_bytes(name));
+            out.push_str(") ");
+        }
+    }
+}
+
+fn write_gep_flags(flags: u32, out: &mut String) {
+    if flags & 0b001 != 0 {
+        out.push_str("inbounds ");
+    } else if flags & 0b010 != 0 {
+        out.push_str("nusw ");
+    }
+    if flags & 0b100 != 0 {
+        out.push_str("nuw ");
+    }
+}
+
+fn write_callee(
+    module: &Module,
+    function: &Function,
+    operand: Operand,
+    metadata_ids: &FastHashMap<MetadataId, u32>,
+    out: &mut String,
+) {
+    match operand.kind() {
+        OperandKind::Function(id) => {
+            out.push('@');
+            write_function_name(out, module, id);
+        }
+        OperandKind::Global(id) => {
+            out.push('@');
+            write_global_name(out, module, id);
+        }
+        OperandKind::Local(id) => {
+            out.push('%');
+            write_local_name(out, module, function, id);
+        }
+        OperandKind::Const(id) => write_constant(module, id, out),
+        OperandKind::Metadata(id) => write_metadata_operand(module, id, metadata_ids, out),
+    }
+}
+
+fn write_metadata_operand(
+    module: &Module,
+    id: MetadataId,
+    metadata_ids: &FastHashMap<MetadataId, u32>,
+    out: &mut String,
+) {
+    match metadata_ids.get(&id) {
+        Some(number) => {
+            out.push('!');
+            write_u64(out, u64::from(*number));
+        }
+        None => write_metadata_inline(module, id, metadata_ids, out),
+    }
+}
+
+fn write_parent_pad(
+    module: &Module,
+    function: &Function,
+    parent_pad: Option<Operand>,
+    metadata_ids: &FastHashMap<MetadataId, u32>,
+    out: &mut String,
+) {
+    out.push_str("within ");
+    match parent_pad {
+        Some(parent_pad) => write_value(module, function, parent_pad, metadata_ids, out),
+        None => out.push_str("none"),
+    }
+}
+
+fn write_unwind_dest(
+    module: &Module,
+    function: &Function,
+    unwind_dest: Option<BlockId>,
+    positions: &[Option<usize>],
+    out: &mut String,
+) {
+    out.push_str(" unwind ");
+    match unwind_dest {
+        Some(dest) => {
+            out.push_str("label %");
+            write_block_label(out, module, function, dest, positions);
+        }
+        None => out.push_str("to caller"),
+    }
+}
+
+fn write_pad_args(
+    module: &Module,
+    function: &Function,
+    args: &[Operand],
+    metadata_ids: &FastHashMap<MetadataId, u32>,
+    out: &mut String,
+) {
+    out.push_str(" [");
+    for (index, arg) in args.iter().enumerate() {
+        if index > 0 {
+            out.push_str(", ");
+        }
+        write_operand(module, function, *arg, metadata_ids, out);
+    }
+    out.push(']');
+}
+
+fn write_operand(
+    module: &Module,
+    function: &Function,
+    operand: Operand,
+    metadata_ids: &FastHashMap<MetadataId, u32>,
+    out: &mut String,
+) {
+    write_type(out, &module.types, operand.ty);
+    out.push(' ');
+    write_value(module, function, operand, metadata_ids, out);
+}
+
+fn write_gc_relocate_comment(
+    module: &Module,
+    function: &Function,
+    callee: Operand,
+    args: &[Operand],
+    metadata_ids: &FastHashMap<MetadataId, u32>,
+    out: &mut String,
+) {
+    let OperandKind::Function(id) = callee.kind() else {
+        return;
+    };
+    let name = module.name(module.functions[id].name);
+    if !name.starts_with("llvm.experimental.gc.relocate.") || args.len() < 3 {
+        return;
+    }
+    let (Some(base_index), Some(derived_index)) = (
+        constant_index(module, args[1]),
+        constant_index(module, args[2]),
+    ) else {
+        return;
+    };
+    let Some(statepoint) = statepoint_for_token(module, function, args[0]) else {
+        let undef = matches!(
+            args[0].kind(),
+            OperandKind::Const(id)
+                if matches!(
+                    module.constant(id).kind,
+                    ConstKind::Null | ConstKind::Undef | ConstKind::Poison
+                )
+        );
+        out.push_str(if undef {
+            " ; (undef, undef)"
+        } else {
+            " ; (invalid, invalid)"
+        });
+        return;
+    };
+    let bundle = statepoint
+        .operand_bundles
+        .iter()
+        .find(|bundle| bundle.tag == "gc-live");
+    let resolve = |index: i64, out: &mut String| {
+        if index < 0 {
+            out.push_str("invalid");
+            return;
+        }
+        let index = index as usize;
+        if let Some(bundle) = bundle {
+            if index > bundle.inputs.len() {
+                out.push_str("invalid");
+            } else if let Some(value) = bundle.inputs.get(index) {
+                write_value(module, function, *value, metadata_ids, out);
+            } else {
+                write_value(module, function, statepoint.callee, metadata_ids, out);
+            }
+        } else if let Some(value) = statepoint.args.get(index) {
+            write_value(module, function, *value, metadata_ids, out);
+        } else {
+            out.push_str("invalid");
+        }
+    };
+    out.push_str(" ; (");
+    resolve(base_index, out);
+    out.push_str(", ");
+    resolve(derived_index, out);
+    out.push(')');
+}
+
+fn constant_index(module: &Module, operand: Operand) -> Option<i64> {
+    let OperandKind::Const(id) = operand.kind() else {
+        return None;
+    };
+    match module.constant(id).kind {
+        ConstKind::Int(value) => Some(i64::from(value as u32 as i32)),
+        _ => None,
+    }
+}
+
+fn is_statepoint(module: &Module, data: &CallData) -> bool {
+    let OperandKind::Function(id) = data.callee.kind() else {
+        return false;
+    };
+    module
+        .name(module.functions[id].name)
+        .starts_with("llvm.experimental.gc.statepoint.")
+}
+
+fn statepoint_for_token<'a>(
+    module: &Module,
+    function: &'a Function,
+    token: Operand,
+) -> Option<&'a CallData> {
+    let OperandKind::Local(local) = token.kind() else {
+        return None;
+    };
+    for (inst_id, inst) in function.insts.iter() {
+        if function.inst_result(inst_id) != Some(local) {
+            continue;
+        }
+        match &inst.kind {
+            InstKind::Call { data, .. } | InstKind::Invoke { data, .. } => {
+                if is_statepoint(module, data) {
+                    return Some(data);
+                }
+            }
+            InstKind::LandingPad { .. } => {
+                let block = function
+                    .blocks
+                    .iter()
+                    .find(|(_, block)| block.insts.contains(&inst_id))
+                    .map(|(id, _)| id)?;
+                for (_, candidate) in function.insts.iter() {
+                    if let InstKind::Invoke {
+                        data, unwind_dest, ..
+                    } = &candidate.kind
+                        && *unwind_dest == block
+                        && is_statepoint(module, data)
+                    {
+                        return Some(data);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn write_value(
+    module: &Module,
+    function: &Function,
+    operand: Operand,
+    metadata_ids: &FastHashMap<MetadataId, u32>,
+    out: &mut String,
+) {
+    match operand.kind() {
+        OperandKind::Local(id) => {
+            out.push('%');
+            write_local_name(out, module, function, id);
+        }
+        OperandKind::Const(id) => write_constant(module, id, out),
+        OperandKind::Global(id) => {
+            out.push('@');
+            write_global_name(out, module, id);
+        }
+        OperandKind::Function(id) => {
+            out.push('@');
+            write_function_name(out, module, id);
+        }
+        OperandKind::Metadata(id) => write_metadata_operand(module, id, metadata_ids, out),
+    }
+}
+
+fn write_shuffle_mask(
+    module: &Module,
+    function: &Function,
+    operand: Operand,
+    metadata_ids: &FastHashMap<MetadataId, u32>,
+    out: &mut String,
+) {
+    let Type::Vector {
+        scalable: false,
+        elem,
+        len,
+    } = module.types.get(operand.ty)
+    else {
+        write_operand(module, function, operand, metadata_ids, out);
+        return;
+    };
+    let OperandKind::Const(id) = operand.kind() else {
+        write_operand(module, function, operand, metadata_ids, out);
+        return;
+    };
+    let constant = module.constant(id);
+    let print_elements = |out: &mut String, values: &[ConstId]| {
+        write_type(out, &module.types, operand.ty);
+        out.push_str(" <");
+        for (index, value) in values.iter().enumerate() {
+            if index > 0 {
+                out.push_str(", ");
+            }
+            write_type(out, &module.types, module.constant(*value).ty);
+            out.push(' ');
+            write_constant(module, *value, out);
+        }
+        out.push('>');
+    };
+    match &constant.kind {
+        ConstKind::Undef | ConstKind::Poison => {
+            write_type(out, &module.types, operand.ty);
+            out.push_str(" poison");
+        }
+        ConstKind::Aggregate(values)
+            if !values.is_empty()
+                && !values.iter().all(|value| is_zero_constant(module, *value)) =>
+        {
+            print_elements(out, values);
+        }
+        ConstKind::Int(value) => {
+            write_type(out, &module.types, operand.ty);
+            out.push_str(" <");
+            for index in 0..*len {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                write_type(out, &module.types, *elem);
+                out.push(' ');
+                write_scalar_int(module, *elem, *value, out);
+            }
+            out.push('>');
+        }
+        _ => write_operand(module, function, operand, metadata_ids, out),
+    }
+}
+
+fn write_constant(module: &Module, id: ConstId, out: &mut String) {
+    write_constant_cached(module, id, out, &mut FastHashMap::default());
+}
+
+fn write_constant_cached(
+    module: &Module,
+    id: ConstId,
+    out: &mut String,
+    block_slot_cache: &mut FastHashMap<FuncId, Vec<Option<usize>>>,
+) {
+    let constant: &Constant = module.constant(id);
+    match &constant.kind {
+        ConstKind::Int(value) => {
+            if let Type::Vector { elem, .. } = module.types.get(constant.ty) {
+                write_splat_scalar_int(module, *elem, *value, out);
+                return;
+            }
+            write_scalar_int(module, constant.ty, *value, out);
+        }
+        ConstKind::Float(bits) => {
+            if let Type::Vector { elem, .. } = module.types.get(constant.ty) {
+                out.push_str("splat (");
+                write_type(out, &module.types, *elem);
+                out.push(' ');
+                write_float(module, *elem, *bits, out);
+                out.push(')');
+                return;
+            }
+            write_float(module, constant.ty, *bits, out)
+        }
+        ConstKind::Float128(bits) => {
+            if let Type::Vector { elem, .. } = module.types.get(constant.ty) {
+                out.push_str("splat (");
+                write_type(out, &module.types, *elem);
+                out.push(' ');
+                write_float128(module, *elem, *bits, out);
+                out.push(')');
+                return;
+            }
+            write_float128(module, constant.ty, *bits, out)
+        }
+        ConstKind::Null => match module.types.get(constant.ty) {
+            Type::Token => out.push_str("none"),
+            Type::Vector { elem, .. } => {
+                out.push_str("splat (");
+                write_type(out, &module.types, *elem);
+                out.push_str(" null)");
+            }
+            _ => out.push_str("null"),
+        },
+        ConstKind::Undef => out.push_str("undef"),
+        ConstKind::Poison => out.push_str("poison"),
+        ConstKind::ZeroInitializer => out.push_str("zeroinitializer"),
+        ConstKind::String(bytes) => {
+            out.push('c');
+            write_quoted_bytes(out, bytes);
+        }
+        ConstKind::MetadataString(text) => {
+            out.push('!');
+            write_quoted_bytes(out, text);
+        }
+        ConstKind::Expr(expr) => write_const_expr(module, constant.ty, expr, out, block_slot_cache),
+        ConstKind::Global(id) => {
+            out.push('@');
+            write_global_name(out, module, *id);
+        }
+        ConstKind::Function(id) => {
+            out.push('@');
+            write_function_name(out, module, *id);
+        }
+        ConstKind::BlockAddress { function, block } => {
+            out.push_str("blockaddress(@");
+            write_function_name(out, module, *function);
+            out.push_str(", %");
+            if let Some(target) = module.functions.try_get(*function)
+                && target.blocks.try_get(*block).is_some()
+            {
+                let positions = block_slot_cache
+                    .entry(*function)
+                    .or_insert_with(|| block_slot_numbers(target));
+                write_block_label(out, module, target, *block, positions);
+            } else {
+                out.push_str("<invalid-block>");
+            }
+            out.push(')');
+        }
+        ConstKind::InlineAsm(data) => {
+            let InlineAsmData {
+                asm,
+                constraints,
+                sideeffect,
+                alignstack,
+                inteldialect,
+                unwind,
+                ..
+            } = &**data;
+            out.push_str("asm");
+            if *sideeffect {
+                out.push_str(" sideeffect");
+            }
+            if *alignstack {
+                out.push_str(" alignstack");
+            }
+            if *inteldialect {
+                out.push_str(" inteldialect");
+            }
+            if *unwind {
+                out.push_str(" unwind");
+            }
+            out.push(' ');
+            write_quoted_bytes(out, asm);
+            out.push_str(", ");
+            write_quoted_bytes(out, constraints);
+        }
+        ConstKind::Aggregate(elems) => {
+            if !elems.is_empty() && elems.iter().all(|elem| is_zero_constant(module, *elem)) {
+                out.push_str("zeroinitializer");
+                return;
+            }
+            if let Type::Array { elem, .. } = module.types.get(constant.ty)
+                && matches!(module.types.get(*elem), Type::Int(8) | Type::Byte(8))
+                && let Some(bytes) = byte_array_bytes(module, elems)
+            {
+                out.push('c');
+                write_quoted_bytes(out, &bytes);
+                return;
+            }
+            if !elems.is_empty() && matches!(module.types.get(constant.ty), Type::Vector { .. }) {
+                let first = elems[0];
+                let first_kind = &module.constant(first).kind;
+                if elems
+                    .iter()
+                    .all(|elem| module.constant(*elem).kind == *first_kind)
+                {
+                    let fixed_pointer = matches!(
+                        module.types.get(constant.ty),
+                        Type::Vector {
+                            scalable: false,
+                            elem,
+                            ..
+                        } if matches!(module.types.get(*elem), Type::Pointer(_))
+                    );
+                    if fixed_pointer && !matches!(first_kind, ConstKind::Null) {
+                        // LLVM prints fixed vectors of non-null pointers as an
+                        // explicit element list rather than a splat.
+                    } else if matches!(first_kind, ConstKind::Int(0) | ConstKind::Float(0)) {
+                        out.push_str("zeroinitializer");
+                    } else {
+                        out.push_str("splat (");
+                        write_type(out, &module.types, module.constant(first).ty);
+                        out.push(' ');
+                        write_constant_cached(module, first, out, block_slot_cache);
+                        out.push(')');
+                    }
+                    if !fixed_pointer || matches!(first_kind, ConstKind::Null) {
+                        return;
+                    }
+                }
+            }
+            let (open, close, padded) = match module.types.get(constant.ty) {
+                Type::Array { .. } => ("[", "]", false),
+                Type::Vector { .. } => ("<", ">", false),
+                Type::Struct { packed: true, .. } => ("<{", "}>", true),
+                Type::Struct { .. } => ("{", "}", true),
+                _ => ("[", "]", false),
+            };
+            out.push_str(open);
+            if padded && !elems.is_empty() {
+                out.push(' ');
+            }
+            for (index, elem) in elems.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                let elem_constant = module.constant(*elem);
+                write_type(out, &module.types, elem_constant.ty);
+                out.push(' ');
+                write_constant_cached(module, *elem, out, block_slot_cache);
+            }
+            if padded && !elems.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(close);
+        }
+    }
+}
+
+fn operand_is_zero(module: &Module, operand: Operand) -> bool {
+    matches!(
+        operand.kind(),
+        OperandKind::Const(id) if matches!(module.constant(id).kind, ConstKind::Int(0))
+    )
+}
+
+fn operand_is_global_value(module: &Module, operand: Operand) -> bool {
+    matches!(
+        operand.kind(),
+        OperandKind::Global(_) | OperandKind::Function(_)
+    ) || matches!(
+        operand.kind(),
+        OperandKind::Const(id)
+            if matches!(
+                module.constant(id).kind,
+                crate::constant::ConstKind::Global(_) | crate::constant::ConstKind::Function(_)
+            )
+    )
+}
+
+fn operand_is_null(module: &Module, operand: Operand) -> bool {
+    matches!(
+        operand.kind(),
+        OperandKind::Const(id) if matches!(module.constant(id).kind, ConstKind::Null)
+    )
+}
+
+fn scalable_splat_value(
+    module: &Module,
+    result_ty: TypeId,
+    lhs: Operand,
+    rhs: Operand,
+    mask: Operand,
+) -> Option<(TypeId, ConstId)> {
+    if !matches!(
+        module.types.get(result_ty),
+        Type::Vector { scalable: true, .. }
+    ) {
+        return None;
+    }
+    let Type::Vector { elem, .. } = module.types.get(result_ty) else {
+        return None;
+    };
+    // LLVM only folds scalable splats back for non-pointer element types.
+    if matches!(module.types.get(*elem), Type::Pointer(_)) {
+        return None;
+    }
+    let OperandKind::Const(lhs_id) = lhs.kind() else {
+        return None;
+    };
+    let (vector, value, index) = match &module.constant(lhs_id).kind {
+        ConstKind::Expr(ConstExpr::InsertElement {
+            vector,
+            value,
+            index,
+        }) => (*vector, *value, *index),
+        _ => return None,
+    };
+    let OperandKind::Const(vector_id) = vector.kind() else {
+        return None;
+    };
+    if !matches!(module.constant(vector_id).kind, ConstKind::Poison) {
+        return None;
+    }
+    let OperandKind::Const(index_id) = index.kind() else {
+        return None;
+    };
+    if !matches!(
+        module.constant(index_id).kind,
+        ConstKind::Int(0) | ConstKind::ZeroInitializer
+    ) {
+        return None;
+    }
+    let OperandKind::Const(rhs_id) = rhs.kind() else {
+        return None;
+    };
+    if !matches!(module.constant(rhs_id).kind, ConstKind::Poison) {
+        return None;
+    }
+    let OperandKind::Const(mask_id) = mask.kind() else {
+        return None;
+    };
+    let mask_is_zero = match &module.constant(mask_id).kind {
+        ConstKind::ZeroInitializer => true,
+        ConstKind::Aggregate(elements) => elements
+            .iter()
+            .all(|element| matches!(module.constant(*element).kind, ConstKind::Int(0))),
+        _ => false,
+    };
+    if !mask_is_zero {
+        return None;
+    }
+    let OperandKind::Const(value_id) = value.kind() else {
+        return None;
+    };
+    Some((module.constant(value_id).ty, value_id))
+}
+
+fn is_zero_constant(module: &Module, id: ConstId) -> bool {
+    match &module.constant(id).kind {
+        ConstKind::Int(0) | ConstKind::Null | ConstKind::ZeroInitializer => true,
+        ConstKind::Float(0) | ConstKind::Float128(0) => true,
+        ConstKind::Aggregate(elems) => elems.iter().all(|elem| is_zero_constant(module, *elem)),
+        _ => false,
+    }
+}
+
+fn byte_array_bytes(module: &Module, elems: &[ConstId]) -> Option<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(elems.len());
+    for elem in elems {
+        let ConstKind::Int(value) = module.constant(*elem).kind else {
+            return None;
+        };
+        bytes.push(u8::try_from(value).ok()?);
+    }
+    Some(bytes)
+}
+
+fn write_const_expr(
+    module: &Module,
+    result_ty: TypeId,
+    expr: &ConstExpr,
+    out: &mut String,
+    block_slot_cache: &mut FastHashMap<FuncId, Vec<Option<usize>>>,
+) {
+    match expr {
+        ConstExpr::Gep(gep) => {
+            let GepExpr {
+                flags,
+                inrange,
+                source_ty,
+                ptr,
+                indices,
+            } = &**gep;
+            out.push_str("getelementptr ");
+            write_gep_flags(*flags, out);
+            if let Some((lower, upper)) = inrange {
+                out.push_str("inrange(");
+                write_i128(out, *lower);
+                out.push_str(", ");
+                write_i128(out, *upper);
+                out.push_str(") ");
+            }
+            out.push('(');
+            write_type(out, &module.types, *source_ty);
+            out.push_str(", ");
+            write_const_operand(module, *ptr, out, block_slot_cache);
+            for index in indices {
+                out.push_str(", ");
+                write_type(out, &module.types, index.ty);
+                out.push(' ');
+                write_const_value(module, index.value, out, block_slot_cache);
+            }
+            out.push(')');
+        }
+        ConstExpr::Unary { op, value } => {
+            out.push_str(match op {
+                0 => "fneg (",
+                _ => "unop (",
+            });
+            write_const_operand(module, *value, out, block_slot_cache);
+            out.push(')');
+        }
+        ConstExpr::Select {
+            cond,
+            true_value,
+            false_value,
+        } => {
+            out.push_str("select (");
+            write_const_operand(module, *cond, out, block_slot_cache);
+            out.push_str(", ");
+            write_const_operand(module, *true_value, out, block_slot_cache);
+            out.push_str(", ");
+            write_const_operand(module, *false_value, out, block_slot_cache);
+            out.push(')');
+        }
+        ConstExpr::Cmp {
+            pred,
+            is_float,
+            lhs,
+            rhs,
+        } => {
+            if *is_float {
+                out.push_str("fcmp ");
+                out.push_str(
+                    FcmpPred::from_code(u64::from(*pred)).map_or("false", FcmpPred::as_str),
+                );
+            } else {
+                out.push_str("icmp ");
+                out.push_str(IcmpPred::from_code(u64::from(*pred)).map_or("eq", IcmpPred::as_str));
+            }
+            out.push_str(" (");
+            write_const_operand(module, *lhs, out, block_slot_cache);
+            out.push_str(", ");
+            write_const_operand(module, *rhs, out, block_slot_cache);
+            out.push(')');
+        }
+        ConstExpr::Cast { op, value } => {
+            out.push_str(op.as_str());
+            out.push_str(" (");
+            write_const_operand(module, *value, out, block_slot_cache);
+            out.push_str(" to ");
+            write_type(out, &module.types, result_ty);
+            out.push(')');
+        }
+        ConstExpr::DsoLocalEquivalent { value } => {
+            out.push_str("dso_local_equivalent ");
+            write_const_value(module, *value, out, block_slot_cache);
+        }
+        ConstExpr::NoCfi { value } => {
+            out.push_str("no_cfi ");
+            write_const_value(module, *value, out, block_slot_cache);
+        }
+        ConstExpr::InsertElement {
+            vector,
+            value,
+            index,
+        } => {
+            out.push_str("insertelement (");
+            write_const_operand(module, *vector, out, block_slot_cache);
+            out.push_str(", ");
+            write_const_operand(module, *value, out, block_slot_cache);
+            out.push_str(", ");
+            write_const_operand(module, *index, out, block_slot_cache);
+            out.push(')');
+        }
+        ConstExpr::ExtractElement { vector, index } => {
+            out.push_str("extractelement (");
+            write_const_operand(module, *vector, out, block_slot_cache);
+            out.push_str(", ");
+            write_const_operand(module, *index, out, block_slot_cache);
+            out.push(')');
+        }
+        ConstExpr::ShuffleVector { lhs, rhs, mask } => {
+            if let Some((value_ty, value)) =
+                scalable_splat_value(module, result_ty, *lhs, *rhs, *mask)
+            {
+                out.push_str("splat (");
+                write_type(out, &module.types, value_ty);
+                out.push(' ');
+                write_constant_cached(module, value, out, block_slot_cache);
+                out.push(')');
+                return;
+            }
+            out.push_str("shufflevector (");
+            write_const_operand(module, *lhs, out, block_slot_cache);
+            out.push_str(", ");
+            write_const_operand(module, *rhs, out, block_slot_cache);
+            out.push_str(", ");
+            write_const_operand(module, *mask, out, block_slot_cache);
+            out.push(')');
+        }
+        ConstExpr::Ptrauth { operands } => {
+            out.push_str("ptrauth (");
+            let has_deact = operands.len() > 4
+                && !operand_is_null(module, operands[4])
+                && operand_is_global_value(module, operands[4]);
+            let has_addr =
+                has_deact || (operands.len() > 3 && !operand_is_null(module, operands[3]));
+            let has_disc =
+                operands.len() > 2 && (has_addr || !operand_is_zero(module, operands[2]));
+            let shown = 2 + usize::from(has_disc) + usize::from(has_addr) + usize::from(has_deact);
+            for (index, operand) in operands.iter().take(shown).enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                write_const_operand(module, *operand, out, block_slot_cache);
+            }
+            out.push(')');
+        }
+        ConstExpr::Binary {
+            op,
+            lhs,
+            rhs,
+            flags,
+        } => {
+            out.push_str(op.as_str());
+            if flags & 1 != 0 {
+                out.push_str(
+                    if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Shl) {
+                        " nuw"
+                    } else {
+                        " exact"
+                    },
+                );
+            }
+            if flags & 2 != 0 {
+                out.push_str(" nsw");
+            }
+            out.push_str(" (");
+            write_const_operand(module, *lhs, out, block_slot_cache);
+            out.push_str(", ");
+            write_const_operand(module, *rhs, out, block_slot_cache);
+            out.push(')');
+        }
+    }
+}
+
+fn write_const_operand(
+    module: &Module,
+    operand: Operand,
+    out: &mut String,
+    block_slot_cache: &mut FastHashMap<FuncId, Vec<Option<usize>>>,
+) {
+    write_type(out, &module.types, operand.ty);
+    out.push(' ');
+    write_const_value(module, operand, out, block_slot_cache);
+}
+
+fn write_const_value(
+    module: &Module,
+    operand: Operand,
+    out: &mut String,
+    block_slot_cache: &mut FastHashMap<FuncId, Vec<Option<usize>>>,
+) {
+    match operand.kind() {
+        OperandKind::Const(id) => write_constant_cached(module, id, out, block_slot_cache),
+        OperandKind::Global(id) => {
+            out.push('@');
+            write_global_name(out, module, id);
+        }
+        OperandKind::Function(id) => {
+            out.push('@');
+            write_function_name(out, module, id);
+        }
+        OperandKind::Local(_) => out.push_str("%<local>"),
+        OperandKind::Metadata(id) => {
+            write_metadata_inline(module, id, &FastHashMap::default(), out)
+        }
+    }
+}
+
+fn write_scalar_int(module: &Module, ty: TypeId, value: u128, out: &mut String) {
+    let bits = module.types.get(ty).int_bits().unwrap_or(32);
+    if matches!(module.types.get(ty), Type::Int(1)) {
+        out.push_str(if value & 1 == 1 { "true" } else { "false" });
+    } else {
+        let masked = if bits >= 128 {
+            value
+        } else {
+            value & ((1u128 << bits) - 1)
+        };
+        let signed = if bits >= 128 {
+            masked as i128
+        } else {
+            let shift = 128 - bits;
+            ((masked << shift) as i128) >> shift
+        };
+        write_i128(out, signed);
+    }
+}
+
+fn write_splat_scalar_int(module: &Module, elem: TypeId, value: u128, out: &mut String) {
+    out.push_str("splat (");
+    write_type(out, &module.types, elem);
+    out.push(' ');
+    write_scalar_int(module, elem, value, out);
+    out.push(')');
+}
+
+fn write_float(module: &Module, ty: TypeId, bits: u64, out: &mut String) {
+    let kind = match module.types.get(ty) {
+        Type::Float(kind) => *kind,
+        _ => FloatKind::Double,
+    };
+    if let Some(text) = crate::float::format_special(u128::from(bits), kind) {
+        out.push_str(&text);
+        return;
+    }
+    match kind {
+        FloatKind::Half => {
+            let bits = (bits & 0xffff) as u16;
+            if let Some(text) = decimal_float_text(crate::float::half_to_f64(bits), |_| true) {
+                out.push_str(&text);
+            } else {
+                let _ = write!(out, "f0x{:04X}", bits);
+            }
+        }
+        FloatKind::BFloat => {
+            let bits = (bits & 0xffff) as u16;
+            if let Some(text) = decimal_float_text(crate::float::bfloat_to_f64(bits), |_| true) {
+                out.push_str(&text);
+            } else {
+                let _ = write!(out, "f0x{:04X}", bits);
+            }
+        }
+        FloatKind::Float => {
+            let bits = bits as u32;
+            if let Some(text) = decimal_float_text(f64::from(f32::from_bits(bits)), |value| {
+                (value as f32).to_bits() == bits
+            }) {
+                out.push_str(&text);
+            } else {
+                let _ = write!(out, "f0x{bits:08X}");
+            }
+        }
+        FloatKind::Double => {
+            if let Some(text) =
+                decimal_float_text(f64::from_bits(bits), |value| value.to_bits() == bits)
+            {
+                out.push_str(&text);
+            } else {
+                let _ = write!(out, "f0x{bits:016X}");
+            }
+        }
+        FloatKind::X86Fp80 => {
+            let _ = write!(out, "f0x{:020X}", bits);
+        }
+        FloatKind::Fp128 => {
+            let _ = write!(out, "f0x{:032X}", bits);
+        }
+        FloatKind::PpcFp128 => {
+            let _ = write!(out, "f0x{:032X}", bits);
+        }
+    }
+}
+
+fn write_float128(module: &Module, ty: TypeId, bits: u128, out: &mut String) {
+    let kind = match module.types.get(ty) {
+        Type::Float(kind) => *kind,
+        _ => FloatKind::Fp128,
+    };
+    if let Some(text) = crate::float::format_special(bits, kind) {
+        out.push_str(&text);
+        return;
+    }
+    let exact = match kind {
+        FloatKind::Fp128 => crate::float::fp128_to_f64_exact(bits),
+        FloatKind::X86Fp80 => crate::float::x86_to_f64_exact(bits),
+        FloatKind::PpcFp128 => crate::float::ppc_to_f64_exact(bits),
+        _ => None,
+    };
+    if let Some(value) = exact
+        && let Some(text) = decimal_float_text(value, |parsed| parsed.to_bits() == value.to_bits())
+        && crate::parser::parse_float_bits(&text, kind) == Some(bits)
+    {
+        out.push_str(&text);
+        return;
+    }
+    match kind {
+        FloatKind::X86Fp80 => {
+            let mut bits = bits & ((1u128 << 80) - 1);
+            if (bits >> 64) & 0x7fff == 0 && bits & (1u128 << 63) != 0 {
+                bits |= 1u128 << 64;
+            }
+            let _ = write!(out, "f0x{bits:020X}");
+        }
+        FloatKind::PpcFp128 => {
+            let low = bits as u64;
+            let high = (bits >> 64) as u64;
+            let _ = write!(out, "f0x{low:016X}{high:016X}");
+        }
+        FloatKind::Fp128 => {
+            if let Some(text) = crate::float::fp128_decimal_text(bits)
+                && crate::parser::parse_float_bits(&text, kind) == Some(bits)
+            {
+                out.push_str(&text);
+            } else {
+                let _ = write!(out, "f0x{bits:032X}");
+            }
+        }
+        _ => {
+            let _ = write!(out, "f0x{bits:032X}");
+        }
+    }
+}
+
+fn decimal_float_text(value: f64, round_trips: impl Fn(f64) -> bool) -> Option<String> {
+    if !value.is_finite() {
+        return None;
+    }
+    let text = format!("{value:.5e}");
+    let parsed: f64 = text.parse().ok()?;
+    if !round_trips(parsed) {
+        return None;
+    }
+    let (mantissa, exponent) = text.split_once('e')?;
+    let mut mantissa = mantissa.to_string();
+    while mantissa
+        .split_once('.')
+        .is_some_and(|(_, fraction)| fraction.len() < 6)
+    {
+        mantissa.push('0');
+    }
+    let (sign, digits) = match exponent.strip_prefix('-') {
+        Some(digits) => ('-', digits),
+        None => ('+', exponent.strip_prefix('+').unwrap_or(exponent)),
+    };
+    let digits = digits.trim_start_matches('0');
+    let digits = if digits.is_empty() { "0" } else { digits };
+    let mut out = String::with_capacity(text.len() + 1);
+    out.push_str(&mantissa);
+    out.push('e');
+    out.push(sign);
+    if digits.len() < 2 {
+        out.push('0');
+    }
+    out.push_str(digits);
+    Some(out)
+}
+
+fn write_int_flags(flags: IntFlags, out: &mut String) {
+    if flags.nuw {
+        out.push_str(" nuw");
+    }
+    if flags.nsw {
+        out.push_str(" nsw");
+    }
+    if flags.exact {
+        out.push_str(" exact");
+    }
+    if flags.disjoint {
+        out.push_str(" disjoint");
+    }
+}
+
+fn write_fastmath(flags: FastMath, out: &mut String) {
+    if flags.fast() {
+        out.push_str(" fast");
+        return;
+    }
+    if flags.reassoc() {
+        out.push_str(" reassoc");
+    }
+    if flags.nnan() {
+        out.push_str(" nnan");
+    }
+    if flags.ninf() {
+        out.push_str(" ninf");
+    }
+    if flags.nsz() {
+        out.push_str(" nsz");
+    }
+    if flags.arcp() {
+        out.push_str(" arcp");
+    }
+    if flags.contract() {
+        out.push_str(" contract");
+    }
+    if flags.afn() {
+        out.push_str(" afn");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{print_module, print_module_chunks};
+    use crate::module::Module;
+    use crate::parse_module;
+    use crate::summary::{
+        GlobalSummary, ModuleSummary, SummaryFlags, SummaryKind, SummaryModule, ValueSummary, guid,
+    };
+
+    #[test]
+    fn prints_module_summary() {
+        let mut module = Module::new();
+        let foo = module.intern("foo");
+        let bar = module.intern("bar");
+        module.summary = Some(ModuleSummary {
+            modules: vec![SummaryModule {
+                path: "x.bc".to_string(),
+                hash: [0; 5],
+            }],
+            flags: 0,
+            block_count: 0,
+            entries: vec![
+                GlobalSummary {
+                    guid: guid("foo"),
+                    name: Some(foo),
+                    summaries: vec![ValueSummary {
+                        module: 0,
+                        flags: SummaryFlags::default(),
+                        kind: SummaryKind::Function { insts: 1 },
+                        refs: Vec::new(),
+                        func_flags: 0,
+                        calls: Vec::new(),
+                        type_tests: Vec::new(),
+                        type_test_assume_vcalls: Vec::new(),
+                        type_checked_load_vcalls: Vec::new(),
+                        type_test_assume_const_vcalls: Vec::new(),
+                        type_checked_load_const_vcalls: Vec::new(),
+                        allocs: Vec::new(),
+                        callsites: Vec::new(),
+                    }],
+                },
+                GlobalSummary {
+                    guid: guid("bar"),
+                    name: Some(bar),
+                    summaries: vec![ValueSummary {
+                        module: 0,
+                        flags: SummaryFlags::default(),
+                        kind: SummaryKind::Variable {
+                            readonly: false,
+                            writeonly: false,
+                            constant: false,
+                            vcall_visibility: 0,
+                            vtable_funcs: Vec::new(),
+                        },
+                        refs: Vec::new(),
+                        func_flags: 0,
+                        calls: Vec::new(),
+                        type_tests: Vec::new(),
+                        type_test_assume_vcalls: Vec::new(),
+                        type_checked_load_vcalls: Vec::new(),
+                        type_test_assume_const_vcalls: Vec::new(),
+                        type_checked_load_const_vcalls: Vec::new(),
+                        allocs: Vec::new(),
+                        callsites: Vec::new(),
+                    }],
+                },
+            ],
+            type_ids: Vec::new(),
+            type_id_vtables: Vec::new(),
+            combined: false,
+        });
+        let text = print_module(&module);
+        assert!(text.contains("^0 = module: (path: \"x.bc\", hash: (0, 0, 0, 0, 0))"));
+        assert!(text.contains(
+            "^1 = gv: (name: \"foo\", summaries: (function: (module: ^0, flags: (linkage: external, visibility: default, notEligibleToImport: 0, live: 0, dsoLocal: 0, canAutoHide: 0, importType: definition, noRenameOnPromotion: 0), insts: 1))) ; guid = 6699318081062747564"
+        ));
+        assert!(text.contains(
+            "^2 = gv: (name: \"bar\", summaries: (variable: (module: ^0, flags: (linkage: external, visibility: default, notEligibleToImport: 0, live: 0, dsoLocal: 0, canAutoHide: 0, importType: definition, noRenameOnPromotion: 0), varFlags: (readonly: 0, writeonly: 0, constant: 0)))) ; guid = 16434608426314478903"
+        ));
+        assert!(text.contains("^3 = blockcount: 0"));
+    }
+
+    #[test]
+    fn prints_summary_type_id_info_and_memprof() {
+        use crate::summary::{
+            AllocInfo, CallsiteInfo, MibInfo, TypeIdSummary, WpdByArg, WpdResolution,
+        };
+
+        let mut module = Module::new();
+        let foo = module.intern("foo");
+        module.summary = Some(ModuleSummary {
+            modules: vec![SummaryModule {
+                path: "x.bc".to_string(),
+                hash: [0; 5],
+            }],
+            flags: 0,
+            block_count: 0,
+            entries: vec![GlobalSummary {
+                guid: guid("foo"),
+                name: Some(foo),
+                summaries: vec![ValueSummary {
+                    module: 0,
+                    flags: SummaryFlags::default(),
+                    kind: SummaryKind::Function { insts: 1 },
+                    refs: Vec::new(),
+                    func_flags: 0,
+                    calls: Vec::new(),
+                    type_tests: vec![123],
+                    type_test_assume_vcalls: vec![(123, 16)],
+                    type_checked_load_vcalls: Vec::new(),
+                    type_test_assume_const_vcalls: Vec::new(),
+                    type_checked_load_const_vcalls: Vec::new(),
+                    allocs: vec![AllocInfo {
+                        versions: vec![0],
+                        mibs: vec![MibInfo {
+                            alloc_type: 1,
+                            stack_ids: vec![7],
+                        }],
+                    }],
+                    callsites: vec![CallsiteInfo {
+                        callee: None,
+                        clones: vec![0],
+                        stack_ids: vec![9],
+                    }],
+                }],
+            }],
+            type_ids: vec![TypeIdSummary {
+                guid: 123,
+                name: "_ZTS1A".to_string(),
+                kind: 3,
+                size_m1_bit_width: 64,
+                align_log2: 0,
+                size_m1: 0,
+                bit_mask: 0,
+                inline_bits: 0,
+                wpd: vec![WpdResolution {
+                    offset: 16,
+                    kind: 1,
+                    single_impl_name: Some("A".to_string()),
+                    by_arg: vec![WpdByArg {
+                        args: vec![1, 2],
+                        kind: 0,
+                        info: 0,
+                        byte: 2,
+                        bit: 3,
+                    }],
+                }],
+            }],
+            type_id_vtables: Vec::new(),
+            combined: false,
+        });
+        let text = print_module(&module);
+        assert!(text.contains(
+            "typeIdInfo: (typeTests: (^2), typeTestAssumeVCalls: (vFuncId: (^2, offset: 16)))"
+        ));
+        assert!(
+            text.contains(
+                "allocs: ((versions: (none), memProf: ((type: notcold, stackIds: (7)))))"
+            )
+        );
+        assert!(text.contains("callsites: ((callee: null, clones: (0), stackIds: (9)))"));
+        assert!(text.contains(
+            "^2 = typeid: (name: \"_ZTS1A\", summary: (typeTestRes: (kind: single, sizeM1BitWidth: 64), wpdResolutions: ((offset: 16, wpdRes: (kind: singleImpl, singleImplName: \"A\", resByArg: (args: (1, 2), byArg: (kind: indir, byte: 2, bit: 3))))))) ; guid = 123"
+        ));
+    }
+
+    #[test]
+    fn chunked_output_matches_full() {
+        let source = "define i32 @f(i32 %a) {\nentry:\n  %x = add i32 %a, 1\n  ret i32 %x\n}\n\ndefine i32 @g() {\nentry:\n  ret i32 0\n}\n";
+        let module = parse_module(source).unwrap();
+        let full = print_module(&module);
+        let mut chunked = String::new();
+        print_module_chunks(&module, &mut |chunk| {
+            chunked.push_str(chunk);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(full, chunked);
+    }
+}

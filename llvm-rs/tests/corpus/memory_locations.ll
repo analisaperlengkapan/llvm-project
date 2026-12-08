@@ -1,0 +1,7 @@
+declare void @errno_read() memory(errnomem: read)
+declare void @errno_write() memory(errnomem: write)
+declare void @errno_readwrite() memory(errnomem: readwrite)
+declare void @target0_write() memory(target_mem0: write)
+declare void @target1_read() memory(target_mem1: read)
+declare void @mixed() memory(read, errnomem: none, target_mem1: write)
+declare void @default_read() memory(read)

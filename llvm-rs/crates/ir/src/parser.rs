@@ -1,0 +1,16384 @@
+//! Textual LLVM IR parser for the first Track B slice.
+//!
+//! Supported: module headers, named types, globals, declarations,
+//! definitions, integer/float/aggregate constants, the core instruction set,
+//! raw attribute spellings, and module-level metadata strings and nodes. Debug
+//! metadata attachments are later milestones.
+
+use std::borrow::Cow;
+use std::cell::Cell;
+use std::cmp::Ordering;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+use llvm_rust_support::{Error, FastHashMap, FastHashSet, FastHasher, Result, Span, Symbol};
+
+use crate::constant::{ConstExpr, ConstId, ConstKind, Constant, GepExpr, InlineAsmData};
+use crate::debug::{self, DebugKind, DebugNode, DebugRecord, DebugRecordKind};
+use crate::function::{BlockId, FuncId, Function, LocalId, empty_attributes, into_attributes};
+use crate::inst::{
+    Alignment, AtomicOrdering, AtomicRmwOp, Attribute, BinOp, CallData, CastOp, CmpXchgData,
+    FastMath, FcmpPred, GepIndex, IcmpPred, InsertValueData, InstKind, Instruction, IntFlags,
+    LandingPadClause, MetadataAttachment, OperandBundle, SyncScope, TailKind, alignment,
+    append_metadata_attachment, set_metadata_attachment,
+};
+use crate::linkage::{Linkage, Visibility};
+use crate::module::{
+    CodeModel, ComdatSelection, DllStorageClass, Global, GlobalId, GlobalKind, Metadata,
+    MetadataId, MetadataOperand, Module, ThreadLocal, UseListOrder as ModuleUseListOrder,
+    UseListTarget, canonicalize_section_name,
+};
+use crate::names::{decode_name_bytes, quote_bytes, unescape_lexed_name};
+use crate::summary::{
+    AllocInfo, CallsiteInfo, GlobalSummary, ImportType, MibInfo, ModuleSummary, RefKind,
+    SummaryCall, SummaryFlags, SummaryKind, SummaryModule, SummaryRef, TypeIdCompatibleVtable,
+    TypeIdSummary, ValueSummary, WpdByArg, WpdResolution,
+};
+use crate::ty::{FloatKind, INVALID_TYPE, Type, TypeId, write_i128, write_type, write_u64};
+use crate::value::{Operand, OperandKind};
+
+/// Parser error. Kept as an alias so callers can use the shared error type.
+pub type ParseError = Error;
+
+const MAX_ADDRSPACE: u128 = (1 << 24) - 1;
+
+/// Parses one textual IR module.
+pub fn lex_count(source: &str) -> core::result::Result<usize, ParseError> {
+    let mut lexer = Lexer::new(source);
+    let mut count = 0;
+    while lexer.next_token()?.is_some() {
+        count += 1;
+    }
+    Ok(count)
+}
+
+pub fn parse_module(source: &str) -> core::result::Result<Module, ParseError> {
+    parse_module_with_release(source, |_| {})
+}
+
+/// Finds a trailing top-level block that contains only metadata definitions.
+pub fn metadata_suffix_start(source: &str) -> Option<usize> {
+    let mut offset = 0;
+    let mut start = None;
+    for line in source.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('!') {
+            start.get_or_insert(offset);
+        } else if !trimmed.is_empty() && !trimmed.starts_with(';') {
+            start = None;
+        }
+        offset += line.len();
+    }
+    let start = start?;
+    let prefix = &source[..start];
+    if !prefix.contains("define ") && !prefix.contains("declare ") {
+        return None;
+    }
+    Some(start)
+}
+
+/// A parsed function/global prefix waiting for metadata chunks.
+pub struct PrefixParse<'a> {
+    parser: Parser<'a>,
+}
+
+pub fn parse_prefix(source: &str) -> core::result::Result<PrefixParse<'_>, ParseError> {
+    let mut parser = Parser::new(Lexer::new(source));
+    parser.record_uses = source.contains("uselistorder");
+    parser
+        .module
+        .functions
+        .reserve((source.len() / 512).clamp(4, 1 << 20));
+    parser
+        .module
+        .constants
+        .reserve((source.len() / 128).clamp(16, 1 << 22));
+    parser.ensure(2);
+    parser.parse_top_level()?;
+    if let Some(error) = parser.lex_error {
+        return Err(error);
+    }
+    for id in &parser.summary_vtable_refs {
+        if !parser.summary_gv_ids.contains(id) {
+            return Err(parser.error(format!("use of undefined summary '^{id}'")));
+        }
+    }
+    Ok(PrefixParse { parser })
+}
+
+impl PrefixParse<'_> {
+    /// Merges raw metadata chunks and finishes the module pipeline.
+    pub fn merge_chunks_and_finish(
+        mut self,
+        chunks: Vec<(
+            Module,
+            Vec<(u32, MetadataId)>,
+            FastHashMap<MetadataId, MetadataId>,
+        )>,
+    ) -> core::result::Result<Module, ParseError> {
+        if !self.parser.metadata_redirects.is_empty() {
+            return Err(Error::parse("split metadata merge is unsupported"));
+        }
+        let dest_slots: Vec<(u32, MetadataId)> = self.parser.metadata_slots.iter().collect();
+        let (slots, redirects) = self
+            .parser
+            .module
+            .merge_metadata_chunks(chunks, &dest_slots)
+            .ok_or_else(|| Error::parse("split metadata merge is unsupported"))?;
+        for (number, id) in slots {
+            self.parser.metadata_slots.set(number, id);
+        }
+        self.parser.metadata_redirects.extend(redirects);
+        finish_parsed_module(self.parser, true)
+    }
+}
+
+/// Parses one raw metadata chunk. Cross-chunk references stay as placeholders.
+pub fn parse_metadata_chunk(
+    source: &str,
+) -> core::result::Result<
+    (
+        Module,
+        Vec<(u32, MetadataId)>,
+        FastHashMap<MetadataId, MetadataId>,
+    ),
+    ParseError,
+> {
+    let mut parser = Parser::new(Lexer::new(source));
+    parser.record_uses = false;
+    parser.ensure(2);
+    parser.parse_top_level()?;
+    if let Some(error) = parser.lex_error {
+        return Err(error);
+    }
+    let slots = parser.metadata_slots.iter().collect();
+    let redirects = std::mem::take(&mut parser.metadata_redirects);
+    Ok((parser.module, slots, redirects))
+}
+
+/// Parses a module and reports how much of the source has been consumed.
+///
+/// The callback runs after each top-level construct. It lets a memory-mapped
+/// caller release pages that the parser can no longer read on the success
+/// path. Diagnostics still re-fault released pages when needed.
+pub fn parse_module_with_release<'a>(
+    source: &'a str,
+    release: impl FnMut(usize) + 'a,
+) -> core::result::Result<Module, ParseError> {
+    let mut parser = Parser::new(Lexer::new(source));
+    parser.record_uses = source.contains("uselistorder");
+    parser.release = Some(Box::new(release));
+    parser
+        .module
+        .functions
+        .reserve((source.len() / 512).clamp(4, 1 << 20));
+    parser
+        .module
+        .constants
+        .reserve((source.len() / 128).clamp(16, 1 << 22));
+    parser.ensure(2);
+    parser.parse_top_level()?;
+    if let Some(error) = parser.lex_error {
+        return Err(error);
+    }
+    for id in &parser.summary_vtable_refs {
+        if !parser.summary_gv_ids.contains(id) {
+            return Err(parser.error(format!("use of undefined summary '^{id}'")));
+        }
+    }
+    finish_parsed_module(parser, true)
+}
+
+fn finish_parsed_module(
+    mut parser: Parser<'_>,
+    uniquify: bool,
+) -> core::result::Result<Module, ParseError> {
+    parser.resolve_block_addresses()?;
+    parser.finish_metadata()?;
+    parser.finalize_summary()?;
+    if uniquify {
+        parser.module.uniquify_metadata();
+    }
+    parser.module.resolve_forward_references();
+    parser.module.resolve_forward_operands()?;
+    if let Some(layout) = parser.module.data_layout.clone() {
+        parser.module.data_layout = Some(crate::canonicalize_data_layout(
+            &layout,
+            parser.module.target_triple.as_deref(),
+        ));
+    }
+    let program_addrspace = parser.module.program_address_space();
+    let explicit_addrspaces = std::mem::take(&mut parser.explicit_function_addrspaces);
+    for function in parser.module.functions.values_mut() {
+        if !explicit_addrspaces.contains(&function.name) {
+            function.addrspace = program_addrspace;
+        }
+    }
+    parser.check_pending_callee_addrspaces()?;
+    normalize_function_aligns(&mut parser.module);
+    resolve_global_attr_groups(&mut parser);
+    parser.module.upgrade_clang_arc_use();
+    upgrade_convert_fp16_intrinsics(&mut parser.module);
+    parser.module.drop_invalid_debug_info(false);
+    parser.module.drop_invalid_debug_records();
+    parser.module.renumber_unnamed_locals();
+    parser.module.assign_unnamed_slots();
+    parser.validate_uselistorder()?;
+    parser.module.use_list_orders = std::mem::take(&mut parser.uselistorder)
+        .into_iter()
+        .filter_map(|order| {
+            let target = if order.label {
+                UseListTarget::Block(order.block?)
+            } else {
+                match order.key? {
+                    UseKey::Local { local, .. } => UseListTarget::Local(local),
+                    UseKey::Const(id) => UseListTarget::Const(id),
+                    UseKey::Global(id) => UseListTarget::Global(id),
+                    UseKey::Function(id) => UseListTarget::Function(id),
+                }
+            };
+            Some(ModuleUseListOrder {
+                function: order.function,
+                target,
+                indices: order.indices,
+            })
+        })
+        .collect();
+    let legacy_declarations = collect_legacy_intrinsic_declarations(&parser.module);
+    let original_order: FastHashMap<FuncId, u32> = parser
+        .module
+        .functions
+        .iter()
+        .map(|(id, _)| (id, parser.module.function_order_of(id)))
+        .collect();
+    upgrade_ctlz_signatures(&mut parser.module);
+    upgrade_legacy_intrinsic_names(&mut parser.module);
+    upgrade_bf16_intrinsics(&mut parser.module);
+    upgrade_masked_intrinsics(&mut parser.module);
+    upgrade_annotation_intrinsics(&mut parser.module);
+    upgrade_lifetime_intrinsics(&mut parser.module);
+    upgrade_coro_end_intrinsic(&mut parser.module);
+    upgrade_objectsize_intrinsics(&mut parser.module);
+    remove_stackprotectorcheck(&mut parser.module);
+    upgrade_vector_splice(&mut parser.module);
+    upgrade_x86_mask3_intrinsics(&mut parser.module);
+    upgrade_experimental_names(&mut parser.module);
+    upgrade_target_names(&mut parser.module);
+    upgrade_amdgpu_wmma(&mut parser.module);
+    upgrade_amdgpu_atomics(&mut parser.module);
+    crate::sve::upgrade_aarch64_intrinsics(&mut parser.module);
+    crate::nvvm::upgrade_nvvm_intrinsics(&mut parser.module);
+    upgrade_ptest_intrinsics(&mut parser.module);
+    upgrade_mem_intrinsics(&mut parser.module);
+    upgrade_module_flags(&mut parser.module);
+    upgrade_tbaa_metadata(&mut parser.module);
+    strip_invalid_tbaa(&mut parser.module);
+    upgrade_intrinsic_declarations(&mut parser.module);
+    let legacy_targets: Vec<(FuncId, Symbol)> = legacy_declarations
+        .iter()
+        .map(|id| (*id, parser.module.functions[*id].name))
+        .collect();
+    remangle_intrinsic_declarations(&mut parser.module);
+    upgrade_intrinsic_declarations(&mut parser.module);
+    let implicit_functions = std::mem::take(&mut parser.implicit_functions);
+    if !implicit_functions.is_empty() {
+        parser.module.assign_missing_function_order();
+        let mut groups: FastHashMap<Symbol, Vec<FuncId>> = FastHashMap::default();
+        for (id, requested) in implicit_functions {
+            let function = &parser.module.functions[id];
+            let name = parser.module.name(function.name);
+            if !parser.module.types.is_valid(function.ty)
+                || !(function.is_placeholder || function.is_declaration)
+                || name.starts_with("llvm.ctlz.")
+                || name.starts_with("llvm.cttz.")
+            {
+                continue;
+            }
+            groups.entry(requested).or_default().push(id);
+        }
+        let mut requested: Vec<Symbol> = groups.keys().copied().collect();
+        requested.sort_by(|a, b| parser.module.name(*a).cmp(parser.module.name(*b)));
+        for symbol in requested {
+            if is_legacy_intrinsic_name(parser.module.name(symbol)) {
+                continue;
+            }
+            let mut ids = groups.remove(&symbol).expect("group exists");
+            ids.sort_by_key(|id| id.index());
+            for id in ids.into_iter().rev() {
+                parser.module.move_function_to_end(id);
+            }
+        }
+    }
+    let legacy_set: FastHashSet<FuncId> = legacy_declarations.iter().copied().collect();
+    let mut legacy_ids: Vec<(u32, FuncId)> = legacy_targets
+        .into_iter()
+        .filter_map(|(old, target)| {
+            let target_name = parser.module.name(target).to_string();
+            let id = parser
+                .module
+                .function_named(target)
+                .or_else(|| {
+                    let stripped = target_name.strip_suffix(".p0").filter(|_| {
+                        target_name.starts_with("llvm.ctlz.")
+                            || target_name.starts_with("llvm.cttz.")
+                    })?;
+                    let symbol = parser.module.intern(stripped);
+                    parser.module.function_named(symbol)
+                })
+                .or_else(|| (!parser.module.functions[old].is_placeholder).then_some(old))?;
+            // A legacy declaration that collapses onto a pre-existing canonical
+            // declaration must not move that declaration.
+            if original_order.contains_key(&id) && !legacy_set.contains(&id) {
+                return None;
+            }
+            Some((old.index() as u32, id))
+        })
+        .collect();
+    legacy_ids.sort_by_key(|(order, _)| *order);
+    let mut moved: FastHashSet<FuncId> = FastHashSet::default();
+    for (_, id) in legacy_ids {
+        if moved.insert(id) {
+            parser.module.move_function_to_end(id);
+        }
+    }
+    parser.module.drop_invalid_debug_records();
+    parser.module.renumber_unnamed_locals();
+    parser.module.assign_unnamed_slots();
+    Ok(parser.module)
+}
+
+/// Declarations that `UpgradeIntrinsicFunction` rewrites are appended to the
+/// module after parsing. Collect them before the upgrade passes change their
+/// signatures so the writer can preserve that order.
+fn collect_legacy_intrinsic_declarations(module: &Module) -> Vec<FuncId> {
+    let mut ids: Vec<FuncId> = module
+        .functions
+        .iter()
+        .filter(|(_, function)| function.is_declaration)
+        .filter(|(_, function)| {
+            let name = module.name(function.name);
+            let params = function.param_count();
+            if (name.starts_with("llvm.ctlz.") || name.starts_with("llvm.cttz."))
+                && (params == 1 || name.ends_with(".p0"))
+            {
+                return true;
+            }
+            if name == "llvm.coro.end" && params == 2 {
+                return true;
+            }
+            if name.starts_with("llvm.experimental.gc.get.pointer.base.")
+                && name.ends_with(".p0.p0")
+            {
+                return true;
+            }
+            if (name.starts_with("llvm.lifetime.start") || name.starts_with("llvm.lifetime.end"))
+                && (params == 2 || name.ends_with(".i64"))
+            {
+                return true;
+            }
+            if name.starts_with("llvm.objectsize.") && matches!(params, 2 | 3) {
+                return true;
+            }
+            if name.starts_with("llvm.masked.") {
+                let last = name.rsplit('.').next().unwrap_or("");
+                let pointer_suffix = last.strip_prefix('p').is_some_and(|digits| {
+                    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+                }) || (last.starts_with('v')
+                    && last.split_once('p').is_some_and(|(_, digits)| {
+                        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+                    }));
+                if params == 4 || !pointer_suffix {
+                    return true;
+                }
+            }
+            if name.starts_with("llvm.ptr.annotation.") && params == 4 {
+                return true;
+            }
+            let last = name.rsplit('.').next().unwrap_or("");
+            let pointer_suffix = last.strip_prefix('p').is_some_and(|digits| {
+                !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+            });
+            if (name.starts_with("llvm.invariant.start") || name.starts_with("llvm.invariant.end"))
+                && params >= 2
+                && !pointer_suffix
+            {
+                return true;
+            }
+            if name.starts_with("llvm.experimental.gc.get.pointer.base") && !pointer_suffix {
+                return true;
+            }
+            is_legacy_nvvm_intrinsic(name, params)
+        })
+        .map(|(id, _)| id)
+        .collect();
+    ids.sort_by_key(|id| id.index());
+    ids
+}
+
+fn is_legacy_intrinsic_name(name: &str) -> bool {
+    name.starts_with("llvm.wasm.laneselect")
+}
+
+fn is_legacy_nvvm_intrinsic(name: &str, params: usize) -> bool {
+    let Some(rest) = name.strip_prefix("llvm.nvvm.") else {
+        return false;
+    };
+    if params == 1 && matches!(rest, "brev32" | "brev64" | "clz.i" | "popc.i") {
+        return true;
+    }
+    if params == 2
+        && matches!(
+            rest,
+            "max.s"
+                | "max.i"
+                | "max.ll"
+                | "min.s"
+                | "min.i"
+                | "min.ll"
+                | "max.us"
+                | "max.ui"
+                | "max.ull"
+                | "min.us"
+                | "min.ui"
+                | "min.ull"
+        )
+    {
+        return true;
+    }
+    if let Some(suffix) = rest.strip_prefix("abs.") {
+        return matches!(suffix, "i" | "ll" | "bf16" | "bf16x2");
+    }
+    if let Some(suffix) = rest.strip_prefix("fabs.") {
+        return matches!(suffix, "f" | "ftz.f" | "d");
+    }
+    if let Some(suffix) = rest.strip_prefix("ex2.approx.") {
+        return matches!(suffix, "f" | "ftz.f" | "d" | "f16x2");
+    }
+    if let Some(suffix) = rest.strip_prefix("atomic.load.") {
+        return suffix.starts_with("add.f32.p")
+            || suffix.starts_with("add.f64.p")
+            || suffix.starts_with("inc.32.p")
+            || suffix.starts_with("dec.32.p");
+    }
+    if let Some(suffix) = rest.strip_prefix("atomic.") {
+        return [
+            "add.gen.",
+            "exch.gen.",
+            "max.gen.",
+            "min.gen.",
+            "inc.gen.",
+            "dec.gen.",
+            "and.gen.",
+            "or.gen.",
+            "xor.gen.",
+            "cas.gen.",
+        ]
+        .iter()
+        .any(|prefix| suffix.starts_with(prefix));
+    }
+    if let Some(suffix) = rest.strip_prefix("bitcast.") {
+        return matches!(suffix, "f2i" | "i2f" | "ll2d" | "d2ll");
+    }
+    if let Some(suffix) = rest.strip_prefix("rotate.") {
+        return matches!(suffix, "b32" | "b64" | "right.b64");
+    }
+    if rest.starts_with("ptr.gen.to.") || (rest.starts_with("ptr.") && rest.contains(".to.gen")) {
+        return true;
+    }
+    if let Some(suffix) = rest.strip_prefix("ldg.global.") {
+        return suffix.starts_with("i.") || suffix.starts_with("f.") || suffix.starts_with("p.");
+    }
+    matches!(
+        rest,
+        "barrier0"
+            | "barrier.n"
+            | "barrier.sync.cnt"
+            | "barrier.sync"
+            | "barrier"
+            | "bar.sync"
+            | "barrier0.popc"
+            | "barrier0.and"
+            | "barrier0.or"
+            | "clz.ll"
+            | "popc.ll"
+            | "h2f"
+            | "swap.lo.hi.b64"
+            | "tanh.approx.f32"
+    )
+}
+
+fn resolve_global_attr_groups(parser: &mut Parser<'_>) {
+    let pending = std::mem::take(&mut parser.pending_global_attr_groups);
+    for (global, base, inline) in pending {
+        let mut text = base
+            .and_then(|id| parser.module.attr_group_text(id))
+            .unwrap_or_default()
+            .to_string();
+        if !text.trim().is_empty() && !inline.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(
+            &inline
+                .iter()
+                .map(|attr| attr.0.trim())
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+        let mut keywords = Vec::new();
+        let mut strings = Vec::new();
+        for attr in split_attribute_body(&text)
+            .into_iter()
+            .map(|part| normalize_group_attribute(Attribute(part.to_string())))
+        {
+            if attr.0.trim_start().starts_with('"') {
+                strings.push(attr);
+            } else {
+                keywords.push(attr);
+            }
+        }
+        strings.sort_by(|left, right| attribute_key(&left.0).cmp(attribute_key(&right.0)));
+        keywords.extend(strings);
+        let body = canonicalize_attribute_group(&keywords);
+        let id = parser
+            .module
+            .attr_groups()
+            .iter()
+            .map(|(id, _)| *id)
+            .max()
+            .map_or(0, |id| id + 1);
+        parser.module.push_attr_group(id, body);
+        parser.module.globals[global].attr_group = Some(id);
+    }
+}
+
+fn minmax_type_suffix(types: &crate::ty::TypeTable, ty: &Type) -> Option<String> {
+    match ty {
+        Type::Int(bits) | Type::Byte(bits) => Some(format!("i{bits}")),
+        Type::Vector {
+            elem,
+            len,
+            scalable,
+        } => {
+            let bits = types.get(*elem).int_bits()?;
+            Some(if *scalable {
+                format!("nxv{len}i{bits}")
+            } else {
+                format!("v{len}i{bits}")
+            })
+        }
+        _ => None,
+    }
+}
+
+pub fn mangle_type(types: &crate::ty::TypeTable, ty: TypeId) -> String {
+    match types.get(ty) {
+        Type::Void => "isVoid".to_string(),
+        Type::Metadata => "Metadata".to_string(),
+        Type::Int(bits) | Type::Byte(bits) => format!("i{bits}"),
+        Type::Float(kind) => match kind {
+            FloatKind::Half => "f16",
+            FloatKind::BFloat => "bf16",
+            FloatKind::Float => "f32",
+            FloatKind::Double => "f64",
+            FloatKind::X86Fp80 => "f80",
+            FloatKind::Fp128 => "f128",
+            FloatKind::PpcFp128 => "ppcf128",
+        }
+        .to_string(),
+        Type::Pointer(addrspace) => format!("p{addrspace}"),
+        Type::Array { elem, len } => format!("a{len}{}", mangle_type(types, *elem)),
+        Type::Vector {
+            elem,
+            len,
+            scalable,
+        } => format!(
+            "{}v{len}{}",
+            if *scalable { "nx" } else { "" },
+            mangle_type(types, *elem)
+        ),
+        Type::Struct {
+            name: Some(name), ..
+        } => format!("s_{name}s"),
+        Type::Struct { fields, .. } => {
+            let mut text = String::from("sl_");
+            for field in fields {
+                text.push_str(&mangle_type(types, *field));
+            }
+            text.push('s');
+            text
+        }
+        Type::Target {
+            name,
+            types: params,
+            ints,
+        } => {
+            let mut text = format!("t{name}");
+            for param in params {
+                text.push('_');
+                text.push_str(&mangle_type(types, *param));
+            }
+            for int in ints {
+                text.push('_');
+                text.push_str(&int.to_string());
+            }
+            text.push('t');
+            text
+        }
+        Type::Function {
+            ret,
+            params,
+            varargs,
+        } => {
+            let mut text = format!("f_{}", mangle_type(types, *ret));
+            for param in params {
+                text.push_str(&mangle_type(types, *param));
+            }
+            if *varargs {
+                text.push_str("vararg");
+            }
+            text.push('f');
+            text
+        }
+        Type::Label | Type::Token | Type::X86Mmx | Type::Opaque => String::new(),
+    }
+}
+
+fn take_align(text: &mut String) -> Option<u64> {
+    let mut offset = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut depth = 0usize;
+    while offset < text.len() {
+        let ch = text[offset..].chars().next().unwrap();
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            offset += ch.len_utf8();
+            continue;
+        }
+        match ch {
+            '"' => {
+                in_string = true;
+                offset += 1;
+                continue;
+            }
+            '(' => {
+                depth += 1;
+                offset += 1;
+                continue;
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                offset += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if depth == 0 && text[offset..].starts_with("align") {
+            let start = offset;
+            let end = start + "align".len();
+            let boundary = text[..start]
+                .chars()
+                .next_back()
+                .is_none_or(char::is_whitespace)
+                && text[end..]
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_whitespace() || ch == '=');
+            if boundary {
+                let mut cursor = end;
+                while text[cursor..].starts_with(char::is_whitespace) {
+                    cursor += text[cursor..].chars().next().unwrap().len_utf8();
+                }
+                if text[cursor..].starts_with('=') {
+                    cursor += 1;
+                    while text[cursor..].starts_with(char::is_whitespace) {
+                        cursor += text[cursor..].chars().next().unwrap().len_utf8();
+                    }
+                }
+                let digits_start = cursor;
+                while text[cursor..]
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_ascii_digit())
+                {
+                    cursor += 1;
+                }
+                if let Ok(value) = text[digits_start..cursor].parse() {
+                    let mut remove_end = cursor;
+                    while text[remove_end..].starts_with(char::is_whitespace) {
+                        remove_end += text[remove_end..].chars().next().unwrap().len_utf8();
+                    }
+                    text.replace_range(start..remove_end, "");
+                    return Some(value);
+                }
+            }
+        }
+        offset += ch.len_utf8();
+    }
+    None
+}
+
+fn normalize_function_aligns(module: &mut crate::module::Module) {
+    let mut group_aligns = Vec::new();
+    let mut empty_groups = Vec::new();
+    module.update_attr_groups(|groups| {
+        for (id, text) in groups.iter_mut() {
+            if let Some(align) = take_align(text) {
+                group_aligns.push((*id, align));
+            }
+            *text = text.trim().to_string();
+            if text.is_empty() {
+                empty_groups.push(*id);
+            }
+        }
+        if !empty_groups.is_empty() {
+            groups.retain(|(id, _)| !empty_groups.contains(id));
+        }
+    });
+    for function in module.functions.values_mut() {
+        let attr_group = function.attr_group();
+        let mut align = None;
+        {
+            let attrs = Arc::make_mut(&mut function.attrs);
+            attrs.retain(|attr| {
+                let text = attr.0.trim();
+                if let Some(group) = text.strip_prefix('#').and_then(|id| id.parse().ok())
+                    && empty_groups.contains(&group)
+                {
+                    if let Some((_, value)) = group_aligns.iter().find(|(id, _)| *id == group) {
+                        align = Some(*value);
+                    }
+                    return false;
+                }
+                if let Some(value) = text.strip_prefix("align ")
+                    && let Ok(value) = value.trim().parse()
+                {
+                    align = Some(value);
+                    return false;
+                }
+                true
+            });
+        }
+        if let Some(group) = attr_group
+            && empty_groups.contains(&group)
+        {
+            if let Some((_, value)) = group_aligns.iter().find(|(id, _)| *id == group) {
+                align = Some(*value);
+            }
+            function.set_attr_group(None);
+        }
+        for attr in function.attrs.iter() {
+            let Some(group) = attr
+                .0
+                .trim()
+                .strip_prefix('#')
+                .and_then(|id| id.parse().ok())
+            else {
+                continue;
+            };
+            if let Some((_, value)) = group_aligns.iter().find(|(id, _)| *id == group) {
+                align = Some(*value);
+            }
+        }
+        if let Some(group) = function.attr_group()
+            && let Some((_, value)) = group_aligns.iter().find(|(id, _)| *id == group)
+        {
+            align = Some(*value);
+        }
+        if align.is_some() {
+            function.set_align(align);
+        }
+    }
+}
+
+#[inline]
+fn hash_metadata_operands(operands: &[MetadataOperand]) -> u64 {
+    let mut hasher = FastHasher::default();
+    operands.hash(&mut hasher);
+    hasher.finish()
+}
+
+#[inline]
+fn hash_debug_node(node: &DebugNode) -> u64 {
+    let mut hasher = FastHasher::default();
+    node.hash(&mut hasher);
+    hasher.finish()
+}
+
+const LOCAL_CACHE_LEN: usize = 256;
+
+#[derive(Clone, Copy, Default)]
+struct LocalCacheEntry {
+    key: u64,
+    local: u32,
+    generation: u32,
+}
+
+#[inline]
+fn short_name_key(name: &str) -> Option<u64> {
+    let bytes = name.as_bytes();
+    if bytes.len() > 7 {
+        return None;
+    }
+    let mut key = (bytes.len() as u64) << 56;
+    for (index, &byte) in bytes.iter().enumerate() {
+        key |= u64::from(byte) << (index * 8);
+    }
+    // The map's low hash bits must see the suffix, which lives above byte 0.
+    key ^= key >> 30;
+    key = key.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    key ^= key >> 27;
+    key = key.wrapping_mul(0x94d0_49bb_1331_11eb);
+    key ^= key >> 31;
+    Some(key)
+}
+
+#[inline]
+fn local_cache_index(key: u64) -> usize {
+    let mixed = key.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(23);
+    (mixed as usize) & (LOCAL_CACHE_LEN - 1)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum TokenKind<'a> {
+    Local(Cow<'a, str>),
+    Global(Cow<'a, str>),
+    Comdat(Cow<'a, str>),
+    Meta(Cow<'a, str>),
+    MetaStr(Cow<'a, [u8]>),
+    AttrGroup(u32),
+    DbgRecord(Cow<'a, str>),
+    Ident(Cow<'a, str>),
+    Int(u128),
+    Float(Cow<'a, str>),
+    Str(Cow<'a, [u8]>),
+    CStr(Cow<'a, [u8]>),
+    Punct(char),
+    Ellipsis,
+    Eol,
+    Eof,
+}
+
+#[derive(Clone, Debug)]
+struct Token<'a> {
+    kind: TokenKind<'a>,
+    span: Span,
+    quoted: bool,
+    numeric: bool,
+    negative: bool,
+}
+
+struct Lexer<'a> {
+    source: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Lexer<'a> {
+    fn new(source: &'a str) -> Self {
+        Self {
+            source,
+            bytes: source.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn tokenize(mut self) -> Result<Vec<Token<'a>>> {
+        let mut tokens = Vec::with_capacity(self.bytes.len() / 8);
+        while let Some(token) = self.next_token()? {
+            tokens.push(token);
+        }
+        tokens.push(self.eof_token());
+        Ok(tokens)
+    }
+
+    fn next_token(&mut self) -> Result<Option<Token<'a>>> {
+        while self.pos < self.bytes.len() {
+            let start = self.pos;
+            let byte = self.bytes[self.pos];
+            match byte {
+                b' ' | b'\t' | b'\r' => self.pos += 1,
+                b'\n' => {
+                    self.pos += 1;
+                    return Ok(Some(self.token(TokenKind::Eol, start)));
+                }
+                b';' => {
+                    while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\n' {
+                        self.pos += 1;
+                    }
+                }
+                b'/' if self.peek_byte_at(1) == Some(b'*') => {
+                    self.pos += 2;
+                    match self.bytes[self.pos..]
+                        .windows(2)
+                        .position(|window| window == b"*/")
+                    {
+                        Some(offset) => self.pos += offset + 2,
+                        None => {
+                            return Err(Error::parse_at(
+                                "unterminated C-style comment",
+                                Span::new(start, self.bytes.len()),
+                            ));
+                        }
+                    }
+                }
+                b'%' | b'@' => {
+                    self.pos += 1;
+                    let name = self.read_sigil_name(start)?;
+                    let kind = if byte == b'%' {
+                        TokenKind::Local(name)
+                    } else {
+                        TokenKind::Global(name)
+                    };
+                    return Ok(Some(self.sigil_token(kind, start)));
+                }
+                b'!' => {
+                    self.pos += 1;
+                    if self.peek_byte() == Some(b'{') {
+                        return Ok(Some(self.token(TokenKind::Punct('!'), start)));
+                    }
+                    if self.peek_byte() == Some(b'"') {
+                        let bytes = self.read_quoted(start)?;
+                        return Ok(Some(self.token(TokenKind::MetaStr(bytes), start)));
+                    }
+                    let name = self.read_sigil_name(start)?;
+                    return Ok(Some(self.meta_token(name, start)));
+                }
+                b'$' => {
+                    self.pos += 1;
+                    let name = self.read_sigil_name(start)?;
+                    return Ok(Some(self.token(TokenKind::Comdat(name), start)));
+                }
+                b'#' => {
+                    self.pos += 1;
+                    if self
+                        .peek_byte()
+                        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+                    {
+                        let name = Cow::Borrowed(self.read_while(is_ident_char));
+                        return Ok(Some(self.token(TokenKind::DbgRecord(name), start)));
+                    }
+                    let digits = self.read_while(|b| b.is_ascii_digit());
+                    let value = digits.parse::<u32>().map_err(|_| {
+                        Error::parse_at(
+                            "invalid attribute group number",
+                            Span::new(start, self.pos),
+                        )
+                    })?;
+                    return Ok(Some(self.token(TokenKind::AttrGroup(value), start)));
+                }
+                b'"' => {
+                    let bytes = self.read_quoted(start)?;
+                    return Ok(Some(self.token(TokenKind::Str(bytes), start)));
+                }
+                b'c' if self.peek_byte_at(1) == Some(b'"') => {
+                    self.pos += 1;
+                    let bytes = self.read_quoted(start)?;
+                    return Ok(Some(self.token(TokenKind::CStr(bytes), start)));
+                }
+                b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'<' | b'>' | b',' | b'=' | b':'
+                | b'*' | b'|' | b'^' => {
+                    self.pos += 1;
+                    return Ok(Some(self.token(TokenKind::Punct(byte as char), start)));
+                }
+                b'.' if self.bytes[self.pos..].starts_with(b"...") => {
+                    self.pos += 3;
+                    return Ok(Some(self.token(TokenKind::Ellipsis, start)));
+                }
+                b'-' | b'+' if self.peek_byte_at(1).is_some_and(|b| b.is_ascii_digit()) => {
+                    return Ok(Some(self.read_number(start)?));
+                }
+                b'+' if self
+                    .peek_byte_at(1)
+                    .is_some_and(|b| b.is_ascii_alphabetic()) =>
+                {
+                    self.pos += 1;
+                    let rest_start = self.pos;
+                    self.read_while(is_ident_char);
+                    let text = Cow::Owned(format!("+{}", &self.source[rest_start..self.pos]));
+                    return Ok(Some(self.token(TokenKind::Ident(text), start)));
+                }
+                b'0'..=b'9' => return Ok(Some(self.read_number(start)?)),
+                b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'.' | b'-' => {
+                    let ident = Cow::Borrowed(self.read_while(is_ident_char));
+                    return Ok(Some(self.token(TokenKind::Ident(ident), start)));
+                }
+                _ => {
+                    return Err(Error::parse_at(
+                        format!("unexpected character `{}`", byte as char),
+                        Span::new(start, start + 1),
+                    ));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn token(&self, kind: TokenKind<'a>, start: usize) -> Token<'a> {
+        Token {
+            kind,
+            span: Span::new(start, self.pos),
+            quoted: false,
+            numeric: false,
+            negative: false,
+        }
+    }
+
+    fn sigil_token(&self, kind: TokenKind<'a>, start: usize) -> Token<'a> {
+        let quoted = self.bytes.get(start + 1) == Some(&b'"');
+        let numeric = !quoted
+            && match &kind {
+                TokenKind::Local(name) | TokenKind::Global(name) => {
+                    !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit())
+                }
+                _ => false,
+            };
+        Token {
+            kind,
+            span: Span::new(start, self.pos),
+            quoted,
+            numeric,
+            negative: false,
+        }
+    }
+
+    fn meta_token(&self, name: Cow<'a, str>, start: usize) -> Token<'a> {
+        let quoted = self.bytes.get(start + 1) == Some(&b'"');
+        let numeric = self
+            .bytes
+            .get(start + 1)
+            .is_some_and(|byte| byte.is_ascii_digit());
+        Token {
+            kind: TokenKind::Meta(name),
+            span: Span::new(start, self.pos),
+            quoted,
+            numeric,
+            negative: false,
+        }
+    }
+
+    fn eof_token(&self) -> Token<'a> {
+        Token {
+            kind: TokenKind::Eof,
+            span: Span::point(self.bytes.len()),
+            quoted: false,
+            numeric: false,
+            negative: false,
+        }
+    }
+
+    #[inline(always)]
+    fn peek_byte(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    #[inline(always)]
+    fn peek_byte_at(&self, offset: usize) -> Option<u8> {
+        self.bytes.get(self.pos + offset).copied()
+    }
+
+    #[inline(always)]
+    fn read_while(&mut self, predicate: impl Fn(u8) -> bool) -> &'a str {
+        let start = self.pos;
+        let bytes = self.bytes;
+        let mut pos = start;
+        while pos < bytes.len() && predicate(bytes[pos]) {
+            pos += 1;
+        }
+        self.pos = pos;
+        &self.source[start..pos]
+    }
+
+    #[inline(always)]
+    fn read_sigil_name(&mut self, start: usize) -> Result<Cow<'a, str>> {
+        if self.peek_byte() == Some(b'"') {
+            let bytes = self.read_quoted(start)?;
+            if bytes.contains(&0) {
+                return Err(Error::parse_at(
+                    "NUL character is not allowed in names",
+                    Span::new(start, self.pos),
+                ));
+            }
+            return match bytes {
+                Cow::Borrowed(bytes) => {
+                    core::str::from_utf8(bytes).map(Cow::Borrowed).map_err(|_| {
+                        Error::parse_at("name is not valid UTF-8", Span::new(start, self.pos))
+                    })
+                }
+                Cow::Owned(bytes) => String::from_utf8(bytes).map(Cow::Owned).map_err(|_| {
+                    Error::parse_at("name is not valid UTF-8", Span::new(start, self.pos))
+                }),
+            };
+        }
+        let name = self.read_while(is_name_char);
+        if name.is_empty() {
+            return Err(Error::parse_at(
+                "expected a name after sigil",
+                Span::new(start, self.pos),
+            ));
+        }
+        Ok(Cow::Borrowed(name))
+    }
+
+    fn read_quoted(&mut self, start: usize) -> Result<Cow<'a, [u8]>> {
+        debug_assert_eq!(self.bytes[self.pos], b'"');
+        let bytes = self.bytes;
+        let content_start = self.pos + 1;
+        let mut cursor = content_start;
+        while cursor < bytes.len() {
+            match bytes[cursor] {
+                b'"' => {
+                    self.pos = cursor + 1;
+                    return Ok(Cow::Borrowed(&bytes[content_start..cursor]));
+                }
+                b'\\' => break,
+                _ => cursor += 1,
+            }
+        }
+        if cursor >= bytes.len() {
+            return Err(Error::parse_at(
+                "unterminated string",
+                Span::new(start, bytes.len()),
+            ));
+        }
+        self.pos = content_start;
+        let mut out = bytes[content_start..cursor].to_vec();
+        self.pos = cursor;
+        loop {
+            if self.pos >= bytes.len() {
+                return Err(Error::parse_at(
+                    "unterminated string",
+                    Span::new(start, self.pos),
+                ));
+            }
+            let byte = bytes[self.pos];
+            self.pos += 1;
+            match byte {
+                b'"' => return Ok(Cow::Owned(out)),
+                b'\\' if self.peek_byte() == Some(b'\\') => {
+                    self.pos += 1;
+                    out.push(b'\\');
+                }
+                b'\\' if self.peek_byte() == Some(b'"') => {
+                    self.pos += 1;
+                    out.push(b'"');
+                }
+                b'\\' => {
+                    if self.pos + 1 >= bytes.len() {
+                        return Err(Error::parse_at(
+                            "truncated hex escape",
+                            Span::new(start, self.pos),
+                        ));
+                    }
+                    let high = hex_value(bytes[self.pos]).ok_or_else(|| {
+                        Error::parse_at("invalid hex escape", Span::new(self.pos, self.pos + 1))
+                    })?;
+                    let low = hex_value(bytes[self.pos + 1]).ok_or_else(|| {
+                        Error::parse_at("invalid hex escape", Span::new(self.pos + 1, self.pos + 2))
+                    })?;
+                    self.pos += 2;
+                    out.push((high << 4) | low);
+                }
+                other => out.push(other),
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn read_number(&mut self, start: usize) -> Result<Token<'a>> {
+        let bytes = self.bytes;
+        let mut pos = start;
+        let mut value = 0u64;
+        let mut decimal = true;
+        while pos < bytes.len() && is_number_char(bytes[pos]) {
+            if bytes[pos] == b'/' && bytes.get(pos + 1) == Some(&b'*') {
+                break;
+            }
+            let byte = bytes[pos];
+            if decimal {
+                if byte.is_ascii_digit() {
+                    match value
+                        .checked_mul(10)
+                        .and_then(|value| value.checked_add(u64::from(byte - b'0')))
+                    {
+                        Some(next) => value = next,
+                        None => decimal = false,
+                    }
+                } else {
+                    decimal = false;
+                }
+            }
+            pos += 1;
+        }
+        self.pos = pos;
+        let text = &self.source[start..pos];
+        let kind = if decimal {
+            TokenKind::Int(u128::from(value))
+        } else if is_float_literal(text) {
+            TokenKind::Float(Cow::Borrowed(text))
+        } else {
+            match parse_int_literal(text) {
+                Some(value) => TokenKind::Int(value),
+                None => TokenKind::Ident(Cow::Borrowed(text)),
+            }
+        };
+        let negative = text.starts_with('-')
+            || (matches!(kind, TokenKind::Int(value) if value > i128::MAX as u128)
+                && text
+                    .strip_prefix(['s', 'S'])
+                    .is_some_and(|rest| rest.starts_with("0x") || rest.starts_with("0X")));
+        let mut token = self.token(kind, start);
+        token.negative = negative;
+        Ok(token)
+    }
+}
+
+fn is_ident_char(byte: u8) -> bool {
+    IDENT_CHAR[byte as usize]
+}
+
+fn is_number_char(byte: u8) -> bool {
+    !matches!(
+        byte,
+        b' ' | b'\t'
+            | b'\r'
+            | b'\n'
+            | b','
+            | b'('
+            | b')'
+            | b'['
+            | b']'
+            | b'{'
+            | b'}'
+            | b'<'
+            | b'>'
+            | b'='
+            | b':'
+            | b';'
+            | b'!'
+            | b'|'
+    )
+}
+
+const fn build_ident_table() -> [bool; 256] {
+    let mut table = [false; 256];
+    let mut byte = 0usize;
+    while byte < 256 {
+        let ch = byte as u8;
+        table[byte] = (ch >= b'a' && ch <= b'z')
+            || (ch >= b'A' && ch <= b'Z')
+            || (ch >= b'0' && ch <= b'9')
+            || matches!(ch, b'_' | b'.' | b'$' | b'-');
+        byte += 1;
+    }
+    table
+}
+
+const IDENT_CHAR: [bool; 256] = build_ident_table();
+
+fn is_name_char(byte: u8) -> bool {
+    byte == b'\\' || IDENT_CHAR[byte as usize]
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn is_float_literal(text: &str) -> bool {
+    if text.starts_with("u0x") || text.starts_with("s0x") {
+        return false;
+    }
+    if text.starts_with("0x") {
+        return true;
+    }
+    text.bytes().any(|byte| matches!(byte, b'.' | b'e' | b'E'))
+}
+
+fn alloca_address_space(module: &Module) -> u32 {
+    module
+        .data_layout
+        .as_deref()
+        .and_then(|layout| {
+            layout
+                .split('-')
+                .find_map(|part| part.strip_prefix('A'))
+                .and_then(|value| value.parse().ok())
+        })
+        .unwrap_or(0)
+}
+
+fn canonical_range_bound(bitwidth: u32, value: i128) -> Option<i128> {
+    if bitwidth == 0 {
+        return None;
+    }
+    if bitwidth >= 128 {
+        return Some(value);
+    }
+    let modulus = 1i128 << bitwidth;
+    let signed_min = -(1i128 << (bitwidth - 1));
+    if value < signed_min || value >= modulus {
+        return None;
+    }
+    let masked = (value as u128) & (modulus as u128 - 1);
+    Some(if masked & (1u128 << (bitwidth - 1)) != 0 {
+        masked as i128 - modulus
+    } else {
+        masked as i128
+    })
+}
+
+fn parse_int_literal(text: &str) -> Option<u128> {
+    if text.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        let mut value = 0u64;
+        let mut decimal = true;
+        for byte in text.bytes() {
+            if !byte.is_ascii_digit() {
+                decimal = false;
+                break;
+            }
+            match value
+                .checked_mul(10)
+                .and_then(|value| value.checked_add(u64::from(byte - b'0')))
+            {
+                Some(next) => value = next,
+                None => {
+                    decimal = false;
+                    break;
+                }
+            }
+        }
+        if decimal {
+            return Some(u128::from(value));
+        }
+    }
+    let (negative, rest) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let (signed_hex, hex) = if let Some(hex) = rest
+        .strip_prefix("s0x")
+        .or_else(|| rest.strip_prefix("S0x"))
+    {
+        (true, Some(hex))
+    } else if let Some(hex) = rest
+        .strip_prefix("u0x")
+        .or_else(|| rest.strip_prefix("U0x"))
+    {
+        (false, Some(hex))
+    } else {
+        (false, None)
+    };
+    let mut value = if let Some(hex) = hex {
+        u128::from_str_radix(hex, 16).ok()?
+    } else {
+        rest.parse::<u128>().ok()?
+    };
+    if signed_hex {
+        // LLVM's `s0x` literals are signed at their significant bit width.
+        let bits = (128 - value.leading_zeros()).max(1);
+        if bits < 128 && value & (1u128 << (bits - 1)) != 0 {
+            value = value.wrapping_sub(1u128 << bits);
+        }
+    }
+    Some(if negative {
+        (!value).wrapping_add(1)
+    } else {
+        value
+    })
+}
+
+fn parse_hex_float_parts(rest: &str) -> Option<(u128, i32, bool)> {
+    let (mantissa, exponent) = match rest.split_once(['p', 'P']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i32>().ok()?),
+        None => (rest, 0),
+    };
+    let (integer, fraction) = match mantissa.split_once('.') {
+        Some((integer, fraction)) => (integer, fraction),
+        None => (mantissa, ""),
+    };
+    if integer.is_empty() && fraction.is_empty() {
+        return None;
+    }
+    let mut digits = Vec::with_capacity(integer.len() + fraction.len());
+    digits.extend_from_slice(integer.as_bytes());
+    digits.extend_from_slice(fraction.as_bytes());
+    let mut sig = 0u128;
+    let mut remaining = 0usize;
+    let mut sticky = false;
+    for (index, &byte) in digits.iter().enumerate() {
+        let digit = u128::from(hex_digit(byte)?);
+        match sig
+            .checked_mul(16)
+            .and_then(|value| value.checked_add(digit))
+        {
+            Some(value) => sig = value,
+            None => {
+                remaining = digits.len() - index;
+                sticky = digits[index..]
+                    .iter()
+                    .any(|&byte| hex_digit(byte).is_some_and(|digit| digit != 0));
+                break;
+            }
+        }
+    }
+    let frac_len = i32::try_from(fraction.len()).ok()?;
+    let remaining = i32::try_from(remaining).ok()?;
+    let exp2 = exponent
+        .saturating_sub(frac_len.saturating_mul(4))
+        .saturating_add(remaining.saturating_mul(4));
+    Some((sig, exp2, sticky))
+}
+
+struct BinaryLayout {
+    exp_bits: u32,
+    frac_bits: u32,
+    integer: bool,
+    bias: i32,
+}
+
+fn binary_layout(kind: FloatKind) -> Option<BinaryLayout> {
+    Some(match kind {
+        FloatKind::Half => BinaryLayout {
+            exp_bits: 5,
+            frac_bits: 10,
+            integer: false,
+            bias: 15,
+        },
+        FloatKind::BFloat => BinaryLayout {
+            exp_bits: 8,
+            frac_bits: 7,
+            integer: false,
+            bias: 127,
+        },
+        FloatKind::Float => BinaryLayout {
+            exp_bits: 8,
+            frac_bits: 23,
+            integer: false,
+            bias: 127,
+        },
+        FloatKind::Double => BinaryLayout {
+            exp_bits: 11,
+            frac_bits: 52,
+            integer: false,
+            bias: 1023,
+        },
+        FloatKind::X86Fp80 => BinaryLayout {
+            exp_bits: 15,
+            frac_bits: 63,
+            integer: true,
+            bias: 16383,
+        },
+        FloatKind::Fp128 => BinaryLayout {
+            exp_bits: 15,
+            frac_bits: 112,
+            integer: false,
+            bias: 16383,
+        },
+        FloatKind::PpcFp128 => return None,
+    })
+}
+
+fn round_shift_sticky(sig: u128, shift: u32, sticky: bool) -> u128 {
+    if shift == 0 {
+        return sig;
+    }
+    if shift >= 128 {
+        if shift > 128 {
+            return 0;
+        }
+        let halfway = 1u128 << 127;
+        return u128::from(sig > halfway || (sig == halfway && sticky));
+    }
+    let truncated = sig >> shift;
+    let remainder = sig & ((1u128 << shift) - 1);
+    let halfway = 1u128 << (shift - 1);
+    if remainder > halfway || (remainder == halfway && (sticky || truncated & 1 == 1)) {
+        truncated + 1
+    } else {
+        truncated
+    }
+}
+
+fn double_significand_units(bits: u64, exp2: i32) -> u128 {
+    let exponent = ((bits >> 52) & 0x7ff) as i32;
+    let fraction = u128::from(bits & ((1u64 << 52) - 1));
+    if exponent == 0 {
+        if fraction == 0 {
+            return 0;
+        }
+        let shift = -1074 - exp2;
+        return if shift >= 0 {
+            fraction << shift
+        } else {
+            fraction >> -shift
+        };
+    }
+    if exponent == 0x7ff {
+        return u128::MAX;
+    }
+    let significand = (1u128 << 52) | fraction;
+    let high_exp2 = exponent - 1023 - 52;
+    let shift = high_exp2 - exp2;
+    if shift >= 0 {
+        significand << shift
+    } else {
+        significand >> -shift
+    }
+}
+
+fn encode_binary(sign: bool, sig: u128, exp2: i32, sticky: bool, kind: FloatKind) -> u128 {
+    if kind == FloatKind::PpcFp128 {
+        if sig == 0 {
+            let high = encode_binary(sign, 0, 0, false, FloatKind::Double) as u64;
+            return u128::from(high) << 64;
+        }
+        let Some(layout) = binary_layout(FloatKind::Double) else {
+            return 0;
+        };
+        let msb = 127 - sig.leading_zeros();
+        let mut exponent = exp2.saturating_add(msb as i32);
+        if exponent > layout.bias {
+            let high = encode_binary(sign, 1, 1 << 20, false, FloatKind::Double) as u64;
+            return u128::from(high) << 64;
+        }
+        let precision = 106u32;
+        let shift = msb as i32 + 1 - precision as i32;
+        let mut significand = if shift > 0 {
+            round_shift_sticky(sig, shift as u32, sticky)
+        } else {
+            sig << (-shift) as u32
+        };
+        if significand >> precision != 0 {
+            significand >>= 1;
+            exponent += 1;
+        }
+        // Encode the high word from the full significand so subnormal
+        // rounding happens once. Splitting first and re-rounding the high
+        // word loses the carry for values below the smallest normal double.
+        let scale = exponent - 105;
+        let high = encode_binary(sign, significand, scale, false, FloatKind::Double) as u64;
+        if (high >> 52) & 0x7ff == 0x7ff {
+            return u128::from(high) << 64;
+        }
+        let high_units = double_significand_units(high, scale);
+        let residual = significand as i128 - high_units as i128;
+        if residual == 0 {
+            return u128::from(high) << 64;
+        }
+        let low = encode_binary(
+            (residual < 0) != sign,
+            residual.unsigned_abs(),
+            exponent - 105,
+            false,
+            FloatKind::Double,
+        ) as u64;
+        if low & ((1u64 << 63) - 1) == 0 {
+            return u128::from(high) << 64;
+        }
+        return (u128::from(high) << 64) | u128::from(low);
+    }
+    let layout = match binary_layout(kind) {
+        Some(layout) => layout,
+        None => return 0,
+    };
+    let sign_shift = layout.exp_bits + layout.frac_bits + u32::from(layout.integer);
+    let sign_bit = if sign { 1u128 << sign_shift } else { 0 };
+    let exp_shift = layout.frac_bits + u32::from(layout.integer);
+    let exp_all = (1u128 << layout.exp_bits) - 1;
+    let integer_bit = if layout.integer {
+        1u128 << layout.frac_bits
+    } else {
+        0
+    };
+    let inf = sign_bit | (exp_all << exp_shift) | integer_bit;
+    if sig == 0 {
+        return sign_bit;
+    }
+    let msb = 127 - sig.leading_zeros();
+    let mut exponent = exp2.saturating_add(msb as i32);
+    if exponent > layout.bias {
+        return inf;
+    }
+    let pbits = layout.frac_bits + 1;
+    let min_exp = 1 - layout.bias;
+    if exponent >= min_exp {
+        let shift = msb as i32 + 1 - pbits as i32;
+        let mut rounded = if shift > 0 {
+            round_shift_sticky(sig, shift as u32, sticky)
+        } else {
+            sig << (-shift) as u32
+        };
+        if rounded >> pbits != 0 {
+            rounded >>= 1;
+            exponent += 1;
+            if exponent > layout.bias {
+                return inf;
+            }
+        }
+        let exp_field = (exponent + layout.bias) as u128;
+        if layout.integer {
+            return sign_bit | (exp_field << exp_shift) | rounded;
+        }
+        let frac_mask = (1u128 << layout.frac_bits) - 1;
+        return sign_bit | (exp_field << exp_shift) | (rounded & frac_mask);
+    }
+    let fixed_shift = exp2
+        .saturating_add(pbits as i32)
+        .saturating_sub(1)
+        .saturating_sub(min_exp);
+    let rounded = if fixed_shift > 0 {
+        sig << fixed_shift as u32
+    } else {
+        round_shift_sticky(sig, fixed_shift.unsigned_abs(), sticky)
+    };
+    if layout.integer {
+        if rounded & (1u128 << layout.frac_bits) != 0 {
+            return sign_bit | (1u128 << exp_shift) | rounded;
+        }
+        return sign_bit | rounded;
+    }
+    if rounded & (1u128 << layout.frac_bits) != 0 {
+        return sign_bit | (1u128 << layout.frac_bits);
+    }
+    sign_bit | rounded
+}
+
+fn encode_f64(value: f64, kind: FloatKind) -> u128 {
+    let bits = value.to_bits();
+    let sign = bits >> 63 != 0;
+    let exp = ((bits >> 52) & 0x7ff) as u32;
+    let frac = bits & 0x000f_ffff_ffff_ffff;
+    if exp == 0x7ff {
+        if frac == 0 {
+            // Any exponent beyond the format's maximum selects the infinity path.
+            return encode_binary(sign, 1, 1 << 20, false, kind);
+        }
+        return encode_f64_nan(sign, bits, kind);
+    }
+    if exp == 0 {
+        return encode_binary(sign, u128::from(frac), -1074, false, kind);
+    }
+    encode_binary(
+        sign,
+        u128::from((1u64 << 52) | frac),
+        exp as i32 - 1023 - 52,
+        false,
+        kind,
+    )
+}
+
+fn encode_f64_nan(sign: bool, bits: u64, kind: FloatKind) -> u128 {
+    match kind {
+        FloatKind::Half => u128::from(f64_to_half_bits(bits)),
+        FloatKind::BFloat => u128::from(f64_to_bfloat_bits(bits)),
+        FloatKind::Float => u128::from(f64_to_f32_bits(bits)),
+        FloatKind::Double => u128::from(bits),
+        FloatKind::Fp128 => {
+            let frac = u128::from(bits & 0x000f_ffff_ffff_ffff);
+            let sign = if sign { 1u128 << 127 } else { 0 };
+            sign | (0x7fffu128 << 112) | (frac << 60)
+        }
+        FloatKind::X86Fp80 => {
+            let frac = u128::from(bits & 0x000f_ffff_ffff_ffff);
+            let sign = if sign { 1u128 << 79 } else { 0 };
+            sign | (0x7fffu128 << 64) | (1u128 << 63) | (frac << 11)
+        }
+        FloatKind::PpcFp128 => u128::from(bits) << 64,
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct BigUint {
+    limbs: Vec<u32>,
+}
+
+impl BigUint {
+    fn zero() -> Self {
+        Self { limbs: Vec::new() }
+    }
+
+    fn from_u128(mut value: u128) -> Self {
+        let mut limbs = Vec::new();
+        while value != 0 {
+            limbs.push(value as u32);
+            value >>= 32;
+        }
+        Self { limbs }
+    }
+
+    fn is_zero(&self) -> bool {
+        self.limbs.is_empty()
+    }
+
+    fn bit_len(&self) -> usize {
+        match self.limbs.last() {
+            Some(&last) => (self.limbs.len() - 1) * 32 + (32 - last.leading_zeros() as usize),
+            None => 0,
+        }
+    }
+
+    fn bit(&self, index: usize) -> bool {
+        let limb = index / 32;
+        let offset = index % 32;
+        self.limbs
+            .get(limb)
+            .is_some_and(|&value| value & (1u32 << offset) != 0)
+    }
+
+    fn any_bits_below(&self, limit: usize) -> bool {
+        let full = limit / 32;
+        if self.limbs.iter().take(full).any(|&limb| limb != 0) {
+            return true;
+        }
+        let rem = limit % 32;
+        rem != 0
+            && self
+                .limbs
+                .get(full)
+                .is_some_and(|&limb| limb & ((1u32 << rem) - 1) != 0)
+    }
+
+    fn mul_small(&mut self, factor: u32) {
+        self.mul_small_add(factor, 0);
+    }
+
+    fn mul_small_add(&mut self, factor: u32, add: u32) {
+        let mut carry = u64::from(add);
+        for limb in &mut self.limbs {
+            let value = u64::from(*limb) * u64::from(factor) + carry;
+            *limb = value as u32;
+            carry = value >> 32;
+        }
+        if carry != 0 {
+            self.limbs.push(carry as u32);
+        }
+    }
+
+    fn log2(&self) -> f64 {
+        if self.is_zero() {
+            return f64::NEG_INFINITY;
+        }
+        let bits = self.bit_len();
+        if bits <= 64 {
+            return (self.to_u128() as f64).log2();
+        }
+        let shift = bits - 64;
+        shift as f64 + (self.shr_u128(shift) as f64).log2()
+    }
+
+    fn shl(&self, bits: usize) -> Self {
+        let mut out = self.clone();
+        out.shl_assign(bits);
+        out
+    }
+
+    fn shl_assign(&mut self, bits: usize) {
+        if self.is_zero() {
+            return;
+        }
+        let words = bits / 32;
+        let rem = (bits % 32) as u32;
+        if words != 0 {
+            let mut limbs = vec![0; words];
+            limbs.extend_from_slice(&self.limbs);
+            self.limbs = limbs;
+        }
+        if rem != 0 {
+            let mut carry = 0u32;
+            for limb in &mut self.limbs[words..] {
+                let value = (u64::from(*limb) << rem) | u64::from(carry);
+                *limb = value as u32;
+                carry = (value >> 32) as u32;
+            }
+            if carry != 0 {
+                self.limbs.push(carry);
+            }
+        }
+    }
+
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.limbs
+            .len()
+            .cmp(&other.limbs.len())
+            .then_with(|| self.limbs.iter().rev().cmp(other.limbs.iter().rev()))
+    }
+
+    fn sub_assign(&mut self, other: &Self) {
+        let mut borrow = 0i64;
+        for index in 0..self.limbs.len() {
+            let rhs = i64::from(other.limbs.get(index).copied().unwrap_or(0));
+            let value = i64::from(self.limbs[index]) - rhs - borrow;
+            if value < 0 {
+                self.limbs[index] = (value + (1i64 << 32)) as u32;
+                borrow = 1;
+            } else {
+                self.limbs[index] = value as u32;
+                borrow = 0;
+            }
+        }
+        while self.limbs.last() == Some(&0) {
+            self.limbs.pop();
+        }
+    }
+
+    fn to_u128(&self) -> u128 {
+        let mut value = 0u128;
+        for (index, limb) in self.limbs.iter().take(4).enumerate() {
+            value |= u128::from(*limb) << (index * 32);
+        }
+        value
+    }
+
+    fn shr_u128(&self, shift: usize) -> u128 {
+        let mut value = 0u128;
+        for index in 0..128 {
+            if self.bit(shift + index) {
+                value |= 1u128 << index;
+            }
+        }
+        value
+    }
+}
+
+fn pow5(exponent: usize) -> BigUint {
+    let mut value = BigUint::from_u128(1);
+    for _ in 0..exponent {
+        value.mul_small(5);
+    }
+    value
+}
+
+fn div_rem(num: &BigUint, den: &BigUint) -> (u128, BigUint) {
+    let mut remainder = num.clone();
+    let mut shift = remainder.bit_len().saturating_sub(den.bit_len());
+    while shift != 0 && remainder.cmp(&den.shl(shift)) == Ordering::Less {
+        shift -= 1;
+    }
+    debug_assert!(shift < 128);
+    let mut quotient = 0u128;
+    for index in (0..=shift).rev() {
+        let divisor = den.shl(index);
+        if remainder.cmp(&divisor) != Ordering::Less {
+            remainder.sub_assign(&divisor);
+            quotient |= 1u128 << index;
+        }
+    }
+    (quotient, remainder)
+}
+
+fn round_shifted(quotient: u128, guard: bool, lower: bool) -> u128 {
+    if guard && (lower || quotient & 1 == 1) {
+        quotient + 1
+    } else {
+        quotient
+    }
+}
+
+fn round_divided(quotient: u128, remainder: &BigUint, denominator: &BigUint) -> u128 {
+    match remainder.shl(1).cmp(denominator) {
+        Ordering::Greater => quotient + 1,
+        Ordering::Equal if quotient & 1 == 1 => quotient + 1,
+        _ => quotient,
+    }
+}
+
+fn parse_decimal_exponent(text: &str) -> Option<i64> {
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let mut value = 0i64;
+    for byte in digits.bytes() {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        value = value
+            .saturating_mul(10)
+            .saturating_add(i64::from(byte - b'0'));
+    }
+    Some(if negative { -value } else { value })
+}
+
+fn parse_decimal_parts(text: &str) -> Option<(BigUint, i64)> {
+    let (mantissa, exponent) = match text.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, parse_decimal_exponent(exponent)?),
+        None => (text, 0),
+    };
+    let (integer, fraction) = match mantissa.split_once('.') {
+        Some((integer, fraction)) => (integer, fraction),
+        None => (mantissa, ""),
+    };
+    if integer.is_empty() && fraction.is_empty() {
+        return None;
+    }
+    let mut first_nonzero = None;
+    for (index, byte) in integer.bytes().chain(fraction.bytes()).enumerate() {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        if first_nonzero.is_none() && byte != b'0' {
+            first_nonzero = Some(index);
+        }
+    }
+    let Some(first_nonzero) = first_nonzero else {
+        return Some((BigUint::zero(), 0));
+    };
+    let mut significand = BigUint::zero();
+    for byte in integer.bytes().chain(fraction.bytes()).skip(first_nonzero) {
+        significand.mul_small_add(10, u32::from(byte - b'0'));
+    }
+    let exp10 = exponent.saturating_sub(fraction.len() as i64);
+    Some((significand, exp10))
+}
+
+fn decimal_layout(kind: FloatKind) -> Option<(u32, i32, i32)> {
+    let layout = binary_layout(if kind == FloatKind::PpcFp128 {
+        FloatKind::Double
+    } else {
+        kind
+    })?;
+    let precision = if kind == FloatKind::PpcFp128 {
+        106
+    } else {
+        layout.frac_bits + 1
+    };
+    // Legacy PowerPC double-double has 106 bits with minExponent -969, making
+    // its smallest quantum 2^-1074, the same as binary64.
+    let min_exp = if kind == FloatKind::PpcFp128 {
+        -969
+    } else {
+        1 - layout.bias
+    };
+    Some((precision, layout.bias, min_exp))
+}
+
+fn parse_decimal_bits(
+    negative: bool,
+    significand: BigUint,
+    exp10: i64,
+    kind: FloatKind,
+) -> Option<u128> {
+    if significand.is_zero() {
+        return Some(encode_binary(negative, 0, 0, false, kind));
+    }
+    let (precision, bias, min_exp) = decimal_layout(kind)?;
+    let approx = significand.log2() + exp10 as f64 * std::f64::consts::LOG2_10;
+    if approx > f64::from(bias) + 4.0 {
+        return None;
+    }
+    let min_subnormal = i64::from(min_exp) - i64::from(precision) + 1;
+    if approx < min_subnormal as f64 - 4.0 {
+        return None;
+    }
+    let (quotient, mut exponent, residual) = if exp10 >= 0 {
+        let mut integer = significand;
+        for _ in 0..usize::try_from(exp10).ok()? {
+            integer.mul_small(5);
+        }
+        let bits = integer.bit_len();
+        let exponent = exp10 + bits as i64 - 1;
+        if bits > precision as usize {
+            let shift = bits - precision as usize;
+            let quotient = integer.shr_u128(shift);
+            let guard = integer.bit(shift - 1);
+            let lower = integer.any_bits_below(shift - 1);
+            let rounded = round_shifted(quotient, guard, lower);
+            let rounded_up = rounded != quotient;
+            (rounded, exponent, if rounded_up { false } else { lower })
+        } else {
+            (
+                integer.to_u128() << (precision as usize - bits),
+                exponent,
+                false,
+            )
+        }
+    } else {
+        let exponent10 = usize::try_from(exp10.unsigned_abs()).ok()?;
+        let exponent10_i64 = i64::try_from(exponent10).ok()?;
+        let denominator = pow5(exponent10);
+        let numerator = significand;
+        let mut fraction_exponent = numerator.bit_len() as i64 - denominator.bit_len() as i64;
+        let ordered = if fraction_exponent >= 0 {
+            numerator.cmp(&denominator.shl(fraction_exponent as usize))
+        } else {
+            numerator
+                .shl(fraction_exponent.unsigned_abs() as usize)
+                .cmp(&denominator)
+        };
+        if ordered == Ordering::Less {
+            fraction_exponent -= 1;
+        }
+        let exponent = fraction_exponent - exponent10_i64;
+        // Subnormals have a fixed quantum, so round once at that scale instead
+        // of rounding to normal precision and letting encode_binary round again.
+        let subnormal = exponent < i64::from(min_exp);
+        let scale = if subnormal {
+            -i64::from(min_exp) + i64::from(precision) - 1 - exponent10_i64
+        } else {
+            i64::from(precision) - 1 - fraction_exponent
+        };
+        let (scaled_numerator, scaled_denominator) = if scale >= 0 {
+            (numerator.shl(scale as usize), denominator)
+        } else {
+            (numerator, denominator.shl(scale.unsigned_abs() as usize))
+        };
+        let (quotient, remainder) = div_rem(&scaled_numerator, &scaled_denominator);
+        let rounded = round_divided(quotient, &remainder, &scaled_denominator);
+        let rounded_up = rounded != quotient;
+        (
+            rounded,
+            if subnormal {
+                i64::from(min_exp)
+            } else {
+                exponent
+            },
+            if rounded_up {
+                false
+            } else {
+                !remainder.is_zero()
+            },
+        )
+    };
+    let quotient = if quotient >> precision != 0 {
+        exponent += 1;
+        quotient >> 1
+    } else {
+        quotient
+    };
+    let exp2 = i32::try_from(exponent - i64::from(precision) + 1).ok()?;
+    let bits = encode_binary(negative, quotient, exp2, residual, kind);
+    if decimal_rounds_to_zero_or_inf(bits, kind) {
+        return None;
+    }
+    Some(bits)
+}
+
+fn decimal_rounds_to_zero_or_inf(bits: u128, kind: FloatKind) -> bool {
+    let zero = if kind == FloatKind::PpcFp128 {
+        bits & ((1u128 << 127) - 1) == 0
+    } else {
+        binary_layout(kind).is_some_and(|layout| {
+            let sign_shift = layout.exp_bits + layout.frac_bits + u32::from(layout.integer);
+            bits & ((1u128 << sign_shift) - 1) == 0
+        })
+    };
+    zero || matches!(
+        crate::float::format_special(bits, kind),
+        Some(text) if text.ends_with("inf")
+    )
+}
+
+fn valid_bit_width(bits: u32) -> bool {
+    (1..=(1 << 23)).contains(&bits)
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub(crate) fn parse_float_bits(text: &str, kind: FloatKind) -> Option<u128> {
+    if let Some(bits) = crate::float::parse_special(text, kind) {
+        return Some(bits);
+    }
+    if let Some(rest) = text.strip_prefix("f0x") {
+        let digits = match kind {
+            FloatKind::Half | FloatKind::BFloat => 4,
+            FloatKind::Float => 8,
+            FloatKind::Double => 16,
+            FloatKind::X86Fp80 => 20,
+            FloatKind::Fp128 | FloatKind::PpcFp128 => 32,
+        };
+        if rest.len() != digits {
+            return None;
+        }
+        let raw = u128::from_str_radix(rest, 16).ok()?;
+        return Some(match kind {
+            FloatKind::PpcFp128 => ((raw & u128::from(u64::MAX)) << 64) | (raw >> 64),
+            _ => raw,
+        });
+    }
+    let (negative, unsigned) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => match text.strip_prefix('+') {
+            Some(rest) => (false, rest),
+            None => (false, text),
+        },
+    };
+    if let Some(rest) = unsigned.strip_prefix("0x")
+        && (rest.contains('.') || rest.contains('p') || rest.contains('P'))
+    {
+        let (sig, exp2, sticky) = parse_hex_float_parts(rest)?;
+        return Some(encode_binary(negative, sig, exp2, sticky, kind));
+    }
+    if let Some(rest) = text.strip_prefix("0x") {
+        let (tag, digits) = match rest.as_bytes().first() {
+            Some(b'H') | Some(b'R') | Some(b'K') | Some(b'L') | Some(b'M') => {
+                (rest.as_bytes()[0] as char, &rest[1..])
+            }
+            _ => ('\0', rest),
+        };
+        let bits = u128::from_str_radix(digits, 16).ok()?;
+        if matches!(tag, 'H' | 'R') && bits > 0xffff {
+            return None;
+        }
+        return Some(match tag {
+            'H' => bits,
+            'R' => bits,
+            'K' => bits & ((1u128 << 80) - 1),
+            'L' => ((bits & u128::from(u64::MAX)) << 64) | (bits >> 64),
+            'M' => bits,
+            _ => encode_f64(f64::from_bits(bits as u64), kind),
+        });
+    }
+    let (significand, exp10) = parse_decimal_parts(unsigned)?;
+    parse_decimal_bits(negative, significand, exp10, kind)
+}
+
+fn round_shift(value: u64, shift: u32) -> u64 {
+    if shift == 0 {
+        return value;
+    }
+    if shift >= 64 {
+        return 0;
+    }
+    let truncated = value >> shift;
+    let mask = (1u64 << shift) - 1;
+    let remainder = value & mask;
+    let halfway = 1u64 << (shift - 1);
+    if remainder > halfway || (remainder == halfway && truncated & 1 == 1) {
+        truncated + 1
+    } else {
+        truncated
+    }
+}
+
+fn f64_to_f32_bits(bits: u64) -> u32 {
+    let sign = ((bits >> 63) as u32) << 31;
+    let exp = ((bits >> 52) & 0x7ff) as u32;
+    let frac = bits & 0x000f_ffff_ffff_ffff;
+    if exp == 0x7ff {
+        if frac == 0 {
+            return sign | 0x7f80_0000;
+        }
+        let payload = ((frac >> 29) as u32) & 0x007f_ffff;
+        return sign | 0x7f80_0000 | payload.max(1);
+    }
+    (f64::from_bits(bits) as f32).to_bits()
+}
+
+fn f64_to_bfloat_bits(bits: u64) -> u16 {
+    let sign = ((bits >> 48) & 0x8000) as u16;
+    let exp = ((bits >> 52) & 0x7ff) as u32;
+    let frac = bits & 0x000f_ffff_ffff_ffff;
+    if exp == 0x7ff {
+        if frac == 0 {
+            return sign | 0x7f80;
+        }
+        let payload = ((frac >> 45) as u16) & 0x007f;
+        return sign | 0x7f80 | payload.max(1);
+    }
+    if exp == 0 {
+        return sign;
+    }
+    let unbiased = exp as i32 - 1023;
+    if unbiased > 127 {
+        return sign | 0x7f80;
+    }
+    let significand = 0x0010_0000_0000_0000u64 | frac;
+    if unbiased >= -126 {
+        let mut rounded = round_shift(significand, 45) as u32;
+        let mut exponent = unbiased + 127;
+        if rounded >= 0x100 {
+            rounded = 0;
+            exponent += 1;
+        }
+        if exponent >= 0xff {
+            return sign | 0x7f80;
+        }
+        return sign | ((exponent as u16) << 7) | (rounded as u16 & 0x007f);
+    }
+    if unbiased < -134 {
+        return sign;
+    }
+    let shift = (-unbiased - 81) as u32;
+    let rounded = round_shift(significand, shift);
+    if rounded >= 0x80 {
+        sign | 0x0080
+    } else {
+        sign | rounded as u16
+    }
+}
+
+fn f64_to_half_bits(bits: u64) -> u16 {
+    let sign = ((bits >> 48) & 0x8000) as u16;
+    let exp = ((bits >> 52) & 0x7ff) as u32;
+    let frac = bits & 0x000f_ffff_ffff_ffff;
+    if exp == 0x7ff {
+        if frac == 0 {
+            return sign | 0x7c00;
+        }
+        let payload = ((frac >> 42) as u16) & 0x03ff;
+        return sign | 0x7c00 | payload.max(1);
+    }
+    if exp == 0 {
+        return sign;
+    }
+    let unbiased = exp as i32 - 1023;
+    if unbiased > 15 {
+        return sign | 0x7c00;
+    }
+    let significand = 0x0010_0000_0000_0000u64 | frac;
+    if unbiased >= -14 {
+        let mut rounded = round_shift(significand, 42) as u32;
+        let mut exponent = unbiased + 15;
+        if rounded >= 0x800 {
+            rounded = 0;
+            exponent += 1;
+        }
+        if exponent >= 0x1f {
+            return sign | 0x7c00;
+        }
+        return sign | ((exponent as u16) << 10) | (rounded as u16 & 0x03ff);
+    }
+    if unbiased < -25 {
+        return sign;
+    }
+    let shift = (28 - unbiased) as u32;
+    let rounded = round_shift(significand, shift);
+    if rounded >= 0x400 {
+        sign | 0x0400
+    } else {
+        sign | rounded as u16
+    }
+}
+
+const MAX_ALIGNMENT: u64 = 1 << 32;
+
+fn is_unnamed_symbol(name: &str, quoted: bool) -> bool {
+    name.is_empty()
+        || (!quoted && !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+fn is_type_attribute(name: &str) -> bool {
+    matches!(
+        name,
+        "byval" | "sret" | "inalloca" | "preallocated" | "byref" | "elementtype"
+    )
+}
+
+fn normalize_group_attribute(attr: Attribute) -> Attribute {
+    let text = attr.0;
+    if let Some(value) = text
+        .strip_prefix("alignstack(")
+        .and_then(|value| value.strip_suffix(')'))
+    {
+        return Attribute(format!("alignstack={value}"));
+    }
+    if let Some(value) = text.strip_prefix("align ") {
+        return Attribute(format!("align={value}"));
+    }
+    if let Some(value) = text
+        .strip_prefix("align(")
+        .and_then(|value| value.strip_suffix(')'))
+    {
+        return Attribute(format!("align={value}"));
+    }
+    Attribute(text)
+}
+
+pub(crate) fn split_attribute_body(text: &str) -> Vec<&str> {
+    let mut attrs = Vec::new();
+    let mut start = 0;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (offset, ch) in text.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            _ if ch.is_whitespace() && depth == 0 => {
+                let attr = text[start..offset].trim();
+                if !attr.is_empty() {
+                    attrs.push(attr);
+                }
+                start = offset + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    let attr = text[start..].trim();
+    if !attr.is_empty() {
+        attrs.push(attr);
+    }
+    attrs
+}
+
+fn attribute_key(text: &str) -> &str {
+    let text = text.trim();
+    if let Some(rest) = text.strip_prefix('"') {
+        let mut escaped = false;
+        for (offset, ch) in rest.char_indices() {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                return &text[..offset + 2];
+            }
+        }
+        return text;
+    }
+    let end = text
+        .find(|ch: char| ch == '(' || ch == '=' || ch.is_whitespace())
+        .unwrap_or(text.len());
+    &text[..end]
+}
+
+fn legacy_memory_mask(text: &str) -> Option<u8> {
+    Some(match text {
+        "readnone" => 0,
+        "readonly" => 0x15,
+        "writeonly" => 0x2a,
+        "argmemonly" => 0x03,
+        "inaccessiblememonly" => 0x0c,
+        "inaccessiblemem_or_argmemonly" => 0x0f,
+        _ => return None,
+    })
+}
+
+fn is_memory_attribute(text: &str) -> bool {
+    legacy_memory_mask(text.trim()).is_some() || text.trim_start().starts_with("memory(")
+}
+
+fn memory_modref_name(value: u8) -> &'static str {
+    match value {
+        0 => "none",
+        1 => "read",
+        2 => "write",
+        _ => "readwrite",
+    }
+}
+
+fn memory_effects_text(mask: u8) -> String {
+    let arg = mask & 3;
+    let inaccessible = (mask >> 2) & 3;
+    let other = (mask >> 4) & 3;
+    if arg == inaccessible && inaccessible == other {
+        return format!("memory({})", memory_modref_name(arg));
+    }
+    let mut parts = Vec::new();
+    if arg != 0 {
+        parts.push(format!("argmem: {}", memory_modref_name(arg)));
+    }
+    if inaccessible != 0 {
+        parts.push(format!(
+            "inaccessiblemem: {}",
+            memory_modref_name(inaccessible)
+        ));
+    }
+    if other != 0 {
+        // Legacy intersections only leave "other" set when every location has
+        // the same effect, which the branch above already handles.
+        return "memory(readwrite)".to_string();
+    }
+    format!("memory({})", parts.join(", "))
+}
+
+fn canonical_memory_attribute(attrs: &[Attribute]) -> Option<String> {
+    let mut legacy = None;
+    let mut modern = None;
+    for attr in attrs {
+        let text = attr.0.trim();
+        if let Some(mask) = legacy_memory_mask(text) {
+            legacy = Some(legacy.map_or(mask, |current: u8| current & mask));
+        } else if text.starts_with("memory(") {
+            modern = Some(text.split_whitespace().collect::<Vec<_>>().join(" "));
+        }
+    }
+    let legacy = legacy.map(memory_effects_text);
+    match (modern, legacy) {
+        (Some(modern), Some(legacy)) if modern != legacy => Some(format!("{modern} {legacy}")),
+        (Some(modern), _) => Some(modern),
+        (None, Some(legacy)) => Some(legacy),
+        (None, None) => None,
+    }
+}
+
+fn canonicalize_attribute_group(attrs: &[Attribute]) -> String {
+    let memory = canonical_memory_attribute(attrs);
+    let mut entries: Vec<String> = Vec::new();
+    let mut memory_index = None;
+    for attr in attrs {
+        let text = attr.0.trim();
+        if is_memory_attribute(text) {
+            memory_index.get_or_insert(entries.len());
+            continue;
+        }
+        if crate::attrs::is_absent_vscale_range(text) {
+            continue;
+        }
+        let key = attribute_key(text);
+        if let Some(entry) = entries.iter_mut().find(|entry| attribute_key(entry) == key) {
+            *entry = attr.0.clone();
+        } else {
+            entries.push(attr.0.clone());
+        }
+    }
+    if let Some(memory) = memory {
+        match memory_index {
+            Some(index) => entries.insert(index, memory),
+            None => entries.push(memory),
+        }
+    }
+    entries.join(" ")
+}
+
+fn split_attr_tokens(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0usize;
+    let mut quoted = false;
+    let mut escaped = false;
+    for ch in text.chars() {
+        if quoted {
+            current.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                quoted = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => {
+                quoted = true;
+                current.push(ch);
+            }
+            '(' => {
+                depth += 1;
+                current.push(ch);
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                current.push(ch);
+            }
+            _ if ch.is_whitespace() && depth == 0 => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            _ => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = &tokens[index];
+        let key = attribute_key(token);
+        let takes_value = matches!(
+            key,
+            "align"
+                | "alignstack"
+                | "dereferenceable"
+                | "dereferenceable_or_null"
+                | "allocsize"
+                | "vscale_range"
+        );
+        if takes_value
+            && index + 1 < tokens.len()
+            && !tokens[index + 1].contains('(')
+            && !tokens[index + 1].contains('=')
+        {
+            out.push(format!("{} {}", token, tokens[index + 1]));
+            index += 2;
+        } else {
+            out.push(token.clone());
+            index += 1;
+        }
+    }
+    out
+}
+
+fn merge_intrinsic_attrs(existing: Vec<Attribute>, add: &str, is_function: bool) -> Vec<Attribute> {
+    let mut seen = FastHashSet::default();
+    let mut attrs: Vec<Attribute> = existing
+        .into_iter()
+        .filter(|attr| !attr.0.trim().starts_with('#'))
+        .filter(|attr| seen.insert(attribute_key(&attr.0).to_string()))
+        .collect();
+    for token in split_attr_tokens(add) {
+        let key = attribute_key(&token);
+        if key == "captures" {
+            attrs.retain(|attr| attribute_key(&attr.0) != "nocapture");
+        }
+        if is_function && key == "memory" {
+            attrs.retain(|attr| !is_memory_attribute(&attr.0));
+        }
+        if attrs.iter().any(|attr| attribute_key(&attr.0) == key) {
+            continue;
+        }
+        attrs.push(Attribute(token));
+    }
+    if is_function && let Some(memory) = canonical_memory_attribute(&attrs) {
+        attrs.retain(|attr| !is_memory_attribute(&attr.0));
+        attrs.push(Attribute(memory));
+    }
+    attrs.sort_by_key(|attr| crate::intrinsics::attr_rank(attribute_key(&attr.0)));
+    attrs
+}
+
+/// Adds the attributes LLVM assigns to intrinsic declarations.
+///
+/// `llvm-as` upgrades legacy intrinsic declarations while parsing. The
+/// canonical attribute sets live in `Intrinsics.td`, so the Rust reader applies
+/// the same table after the module has been parsed.
+fn upgrade_ctlz_signatures(module: &mut Module) {
+    let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
+    for id in ids {
+        let function = &module.functions[id];
+        if !function.is_declaration || function.param_count() != 1 {
+            continue;
+        }
+        let name = module.name(function.name);
+        if !name.starts_with("llvm.ctlz.") && !name.starts_with("llvm.cttz.") {
+            continue;
+        }
+        let Type::Function { ret, params, .. } = module.types.get(function.ty) else {
+            continue;
+        };
+        if params.len() != 1 {
+            continue;
+        }
+        let ret = *ret;
+        let mut params = params.clone();
+        let i1 = module.types.int(1);
+        params.push(i1);
+        let ty = module.types.function(ret, params, false);
+        let function = &mut module.functions[id];
+        function.add_param(None, i1, empty_attributes());
+        function.ty = ty;
+    }
+}
+
+/// Renames legacy intrinsic spellings that only differ by name, keeping each
+/// declaration at its source position.
+pub fn upgrade_legacy_intrinsic_names(module: &mut Module) {
+    fn addrspace_of(module: &Module, ty: TypeId) -> Option<u32> {
+        match module.types.get(ty) {
+            Type::Pointer(addrspace) => Some(*addrspace),
+            Type::Vector { elem, .. } => match module.types.get(*elem) {
+                Type::Pointer(addrspace) => Some(*addrspace),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    let renames: Vec<(FuncId, String)> = module
+        .functions
+        .iter()
+        .filter_map(|(id, function)| {
+            let name = module.name(function.name);
+            if name == "llvm.flt.rounds" {
+                return Some((id, "llvm.get.rounding".to_string()));
+            }
+            if let Some(rest) = name.strip_prefix("llvm.aarch64.neon.addp.") {
+                return Some((id, format!("llvm.aarch64.neon.faddp.{rest}")));
+            }
+            if let Some(rest) = name.strip_prefix("llvm.aarch64.sve.rev.") {
+                return Some((id, format!("llvm.vector.reverse.{rest}")));
+            }
+            if let Some(rest) = name.strip_prefix("llvm.aarch64.sme.ftmopa.") {
+                if let Some(za) = rest.strip_suffix(".nxv16i8") {
+                    return Some((id, format!("llvm.aarch64.sme.fp8.ftmopa.{za}")));
+                }
+            }
+            if let Some(rest) = name.strip_prefix("llvm.experimental.vector.reduce.v2.") {
+                let mut parts: Vec<&str> = rest.split('.').collect();
+                if parts.len() >= 2 {
+                    parts.remove(parts.len() - 2);
+                    return Some((id, format!("llvm.vector.reduce.{}", parts.join("."))));
+                }
+            }
+            if let Some(rest) = name.strip_prefix("llvm.experimental.vector.reduce.") {
+                return Some((id, format!("llvm.vector.reduce.{rest}")));
+            }
+            if let Some(rest) = name.strip_prefix("llvm.wasm.laneselect") {
+                return Some((id, format!("llvm.wasm.relaxed.laneselect{rest}")));
+            }
+            let (prefix, pointer) = if name.starts_with("llvm.experimental.vp.strided.load.") {
+                ("llvm.experimental.vp.strided.load.", 0)
+            } else if name.starts_with("llvm.experimental.vp.strided.store.") {
+                ("llvm.experimental.vp.strided.store.", 1)
+            } else {
+                return None;
+            };
+            let addrspace = addrspace_of(module, function.local_type(pointer))?;
+            let mut parts: Vec<&str> = name.split('.').collect();
+            let before_last = parts.len().checked_sub(2)?;
+            if parts[before_last].strip_prefix('p').is_some_and(|digits| {
+                !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+            }) {
+                return None;
+            }
+            let suffix = format!("p{addrspace}");
+            parts.insert(parts.len() - 1, &suffix);
+            let renamed = parts.join(".");
+            (renamed != name && name.starts_with(prefix)).then_some((id, renamed))
+        })
+        .collect();
+    for (id, name) in renames {
+        let symbol = module.intern(&name);
+        if module.function_named(symbol).is_none() {
+            module.rename_function(id, symbol);
+        }
+    }
+}
+
+fn mem_intrinsic_name(name: &str) -> Option<(String, bool)> {
+    let (kind, rest) = ["llvm.memcpy", "llvm.memmove", "llvm.memset"]
+        .into_iter()
+        .find_map(|kind| name.strip_prefix(kind).map(|rest| (kind, rest)))?;
+    let bits = rest.rsplit('.').next()?;
+    if !matches!(bits, "i8" | "i16" | "i32" | "i64") {
+        return None;
+    }
+    let pointers = if kind == "llvm.memset" {
+        ".p0"
+    } else {
+        ".p0.p0"
+    };
+    let old_pointers = if kind == "llvm.memset" {
+        [".p0i8.", ".p0."]
+    } else {
+        [".p0i8.p0i8.", ".p0.p0."]
+    };
+    if !old_pointers.iter().any(|prefix| rest.starts_with(prefix)) {
+        return None;
+    }
+    Some((format!("{kind}{pointers}.{bits}"), kind == "llvm.memset"))
+}
+
+/// Upgrades the pre-opaque-pointer mem intrinsics: the pointer mangling is
+/// dropped and the alignment operand becomes an `align` attribute.
+pub fn upgrade_mem_intrinsics(module: &mut Module) {
+    let function_ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
+    let mut upgraded = Vec::new();
+    for id in function_ids {
+        if !module.functions[id].is_declaration {
+            continue;
+        }
+        let name = module.name(module.functions[id].name).to_string();
+        let Some((new_name, is_memset)) = mem_intrinsic_name(&name) else {
+            continue;
+        };
+        let old_ty = module.functions[id].ty;
+        let Type::Function {
+            ret,
+            params,
+            varargs,
+        } = module.types.get(old_ty).clone()
+        else {
+            continue;
+        };
+        if params.len() == 4 {
+            let symbol = module.intern(&new_name);
+            if let Some(existing) = module.function_named(symbol) {
+                if existing != id {
+                    module.merge_function(id, existing);
+                    upgraded.push((existing, old_ty, is_memset));
+                    continue;
+                }
+            }
+            module.rename_function(id, symbol);
+            upgraded.push((id, old_ty, is_memset));
+            continue;
+        }
+        if params.len() != 5 {
+            continue;
+        }
+        let new_params = vec![params[0], params[1], params[2], params[4]];
+        let new_ty = module.types.function(ret, new_params.clone(), varargs);
+        let symbol = module.intern(&new_name);
+        if let Some(existing) = module.function_named(symbol) {
+            if existing != id {
+                module.merge_function(id, existing);
+                upgraded.push((existing, new_ty, is_memset));
+                continue;
+            }
+        }
+        module.rename_function(id, symbol);
+        let names: Vec<Option<Symbol>> = [0usize, 1, 2, 4]
+            .into_iter()
+            .map(|index| module.functions[id].local_name(index as u32))
+            .collect();
+        let old_attrs: Vec<Vec<Attribute>> = [0usize, 1, 2, 4]
+            .into_iter()
+            .map(|index| module.functions[id].param_attrs(index).to_vec())
+            .collect();
+        let mut last = old_attrs[3].clone();
+        if !last.iter().any(|attr| attr.0 == "immarg") {
+            last.push(Attribute("immarg".to_string()));
+        }
+        let signature: Vec<(Option<Symbol>, TypeId)> =
+            names.into_iter().zip(new_params.iter().copied()).collect();
+        module.functions[id].replace_signature(new_ty, &signature);
+        for index in 0..3 {
+            module.functions[id].set_param_attrs(index, Arc::new(old_attrs[index].clone()));
+        }
+        module.functions[id].set_param_attrs(3, Arc::new(last));
+        upgraded.push((id, new_ty, is_memset));
+    }
+    if upgraded.is_empty() {
+        return;
+    }
+    let function_ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
+    for fid in function_ids {
+        if module.functions[fid].is_declaration {
+            continue;
+        }
+        let blocks: Vec<crate::function::BlockId> = module.functions[fid]
+            .blocks_in_order()
+            .map(|(block, _)| block)
+            .collect();
+        for block in blocks {
+            let insts = module.functions[fid].blocks[block].insts.clone();
+            for inst in insts {
+                let call = match &module.functions[fid].insts[inst].kind {
+                    InstKind::Call { data, .. }
+                    | InstKind::CallBr { data, .. }
+                    | InstKind::Invoke { data, .. } => match data.callee.kind() {
+                        OperandKind::Function(callee) => upgraded
+                            .iter()
+                            .find(|(id, _, _)| *id == callee)
+                            .map(|(_, ty, memset)| {
+                                (*ty, *memset, data.args.clone(), data.arg_attrs.clone())
+                            }),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let Some((new_ty, is_memset, args, attrs)) = call else {
+                    continue;
+                };
+                if args.len() != 5 || attrs.len() != 5 {
+                    continue;
+                }
+                let align = match args[3].kind() {
+                    OperandKind::Const(id) => match module.constant(id).kind {
+                        crate::constant::ConstKind::Int(value) => Some(value as u64),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let mut first = attrs[0].as_ref().clone();
+                let mut second = attrs[1].as_ref().clone();
+                if let Some(align) = align.filter(|align| *align != 0) {
+                    first.push(Attribute(format!("align {align}")));
+                    if !is_memset {
+                        second.push(Attribute(format!("align {align}")));
+                    }
+                }
+                let new_args = vec![args[0], args[1], args[2], args[4]];
+                let new_attrs = vec![
+                    Arc::new(first),
+                    Arc::new(second),
+                    Arc::clone(&attrs[2]),
+                    Arc::clone(&attrs[4]),
+                ];
+                match &mut module.functions[fid].insts[inst].kind {
+                    InstKind::Call { data, .. }
+                    | InstKind::CallBr { data, .. }
+                    | InstKind::Invoke { data, .. } => {
+                        data.args = new_args;
+                        data.arg_attrs = new_attrs;
+                        data.fn_ty = new_ty;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn bf16_intrinsic_name(name: &str) -> Option<String> {
+    let (prefix, rest) = ["llvm.arm.neon.", "llvm.aarch64.neon."]
+        .into_iter()
+        .find_map(|prefix| name.strip_prefix(prefix).map(|rest| (prefix, rest)))?;
+    let upgraded = match rest {
+        "bfdot.v2f32.v8i8" => "bfdot.v2f32.v4bf16",
+        "bfdot.v4f32.v16i8" => "bfdot.v4f32.v8bf16",
+        "bfmmla.v4f32.v16i8" => "bfmmla",
+        "bfmlalb.v4f32.v16i8" => "bfmlalb",
+        "bfmlalt.v4f32.v16i8" => "bfmlalt",
+        _ => return None,
+    };
+    Some(format!("{prefix}{upgraded}"))
+}
+
+fn bf16_vector_type(module: &mut Module, ty: TypeId) -> Option<TypeId> {
+    let (elem, len) = match *module.types.get(ty) {
+        Type::Vector {
+            elem,
+            len,
+            scalable: false,
+        } => (elem, len),
+        _ => return None,
+    };
+    if !matches!(module.types.get(elem), Type::Int(8)) || !len.is_multiple_of(2) {
+        return None;
+    }
+    let bfloat = module.types.float(crate::ty::FloatKind::BFloat);
+    Some(module.types.vector(bfloat, len / 2, false))
+}
+
+/// Upgrades the old bf16 intrinsics whose vector operands used `<N x i8>`
+/// instead of `<N/2 x bfloat>`.
+pub fn upgrade_bf16_intrinsics(module: &mut Module) {
+    let function_ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
+    let mut upgraded = Vec::new();
+    for id in function_ids {
+        if !module.functions[id].is_declaration {
+            continue;
+        }
+        let name = module.name(module.functions[id].name).to_string();
+        let Some(new_name) = bf16_intrinsic_name(&name) else {
+            continue;
+        };
+        let old_ty = module.functions[id].ty;
+        let Type::Function {
+            ret,
+            params,
+            varargs,
+        } = module.types.get(old_ty).clone()
+        else {
+            continue;
+        };
+        let mut new_params = Vec::with_capacity(params.len());
+        let mut changed = false;
+        for param in params {
+            match bf16_vector_type(module, param) {
+                Some(ty) => {
+                    new_params.push(ty);
+                    changed = true;
+                }
+                None => new_params.push(param),
+            }
+        }
+        if !changed {
+            continue;
+        }
+        let new_ty = module.types.function(ret, new_params.clone(), varargs);
+        let symbol = module.intern(&new_name);
+        if let Some(existing) = module.function_named(symbol) {
+            if existing != id {
+                module.merge_function(id, existing);
+                upgraded.push((existing, new_ty, new_params));
+                continue;
+            }
+        }
+        module.rename_function(id, symbol);
+        module.functions[id].ty = new_ty;
+        for (index, ty) in new_params.iter().enumerate() {
+            module.functions[id].set_local_type(index as u32, *ty);
+        }
+        upgraded.push((id, new_ty, new_params));
+    }
+    if upgraded.is_empty() {
+        return;
+    }
+    let function_ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
+    for fid in function_ids {
+        if module.functions[fid].is_declaration {
+            continue;
+        }
+        let blocks: Vec<crate::function::BlockId> = module.functions[fid]
+            .blocks_in_order()
+            .map(|(block, _)| block)
+            .collect();
+        let mut next_slot = 0u32;
+        for local in 0..module.functions[fid].locals.len() {
+            let Some(name) = module.functions[fid].local_name(local as u32) else {
+                continue;
+            };
+            if let Some(slot) = module
+                .name(name)
+                .strip_prefix(crate::function::LOCAL_SLOT_PREFIX)
+                .and_then(|text| text.parse::<u32>().ok())
+            {
+                next_slot = next_slot.max(slot + 1);
+            }
+        }
+        for block in blocks {
+            let original = module.functions[fid].blocks[block].insts.clone();
+            let mut reordered = Vec::with_capacity(original.len());
+            for inst in original {
+                let call = match &module.functions[fid].insts[inst].kind {
+                    InstKind::Call { data, .. }
+                    | InstKind::CallBr { data, .. }
+                    | InstKind::Invoke { data, .. } => match data.callee.kind() {
+                        OperandKind::Function(callee) => upgraded
+                            .iter()
+                            .find(|(id, _, _)| *id == callee)
+                            .map(|(_, ty, params)| (*ty, params.clone(), data.args.clone())),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let Some((new_ty, params, args)) = call else {
+                    reordered.push(inst);
+                    continue;
+                };
+                let mut new_args = args.clone();
+                let mut pending = Vec::new();
+                for (position, arg) in args.iter().enumerate() {
+                    let Some(target) = params.get(position).copied() else {
+                        continue;
+                    };
+                    if target == arg.ty {
+                        continue;
+                    }
+                    let kind = InstKind::Cast {
+                        op: crate::CastOp::BitCast,
+                        value: *arg,
+                        to: target,
+                        flags: 0,
+                    };
+                    let name = module.intern(&format!(
+                        "{}{next_slot}",
+                        crate::function::LOCAL_SLOT_PREFIX
+                    ));
+                    next_slot += 1;
+                    let cast = module.functions[fid].add_inst(block, crate::Instruction::new(kind));
+                    let local = module.functions[fid].add_local(Some(name), target, cast);
+                    module.functions[fid].set_local_name_is_slot(local, true);
+                    module.functions[fid].set_inst_result(cast, Some(local));
+                    new_args[position] = Operand::local(target, local);
+                    pending.push(cast);
+                }
+                match &mut module.functions[fid].insts[inst].kind {
+                    InstKind::Call { data, .. }
+                    | InstKind::CallBr { data, .. }
+                    | InstKind::Invoke { data, .. } => {
+                        data.args = new_args;
+                        data.fn_ty = new_ty;
+                    }
+                    _ => {}
+                }
+                reordered.extend(pending);
+                reordered.push(inst);
+            }
+            module.functions[fid].blocks[block].insts = reordered;
+        }
+    }
+    module.renumber_unnamed_locals();
+}
+
+/// Upgrades the pre-pointer-overload masked intrinsics: the alignment operand
+/// becomes a parameter attribute and the pointer address space joins the name.
+fn upgrade_masked_intrinsics(module: &mut Module) {
+    fn base(name: &str) -> Option<(&'static str, usize, Option<usize>)> {
+        const KINDS: &[(&str, usize, Option<usize>)] = &[
+            ("llvm.masked.load", 0, Some(1)),
+            ("llvm.masked.store", 1, Some(2)),
+            ("llvm.masked.gather", 0, Some(1)),
+            ("llvm.masked.scatter", 1, Some(2)),
+            ("llvm.masked.expandload", 0, None),
+            ("llvm.masked.compressstore", 1, None),
+        ];
+        KINDS.iter().find_map(|(kind, ptr, align)| {
+            let rest = name.strip_prefix(kind)?;
+            (rest.is_empty() || rest.starts_with('.')).then_some((*kind, *ptr, *align))
+        })
+    }
+
+    fn pointer_addrspace(module: &Module, ty: TypeId) -> Option<u32> {
+        match module.types.get(ty) {
+            Type::Pointer(addrspace) => Some(*addrspace),
+            Type::Vector { elem, .. } => match module.types.get(*elem) {
+                Type::Pointer(addrspace) => Some(*addrspace),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    let declarations: Vec<(FuncId, String)> = module
+        .functions
+        .iter()
+        .filter(|(_, function)| function.is_declaration)
+        .filter_map(|(id, function)| {
+            let name = module.name(function.name).to_string();
+            let (_, ptr_index, _) = base(&name)?;
+            let addrspace = pointer_addrspace(module, function.local_type(ptr_index as u32))?;
+            let last = name.rsplit('.').next().unwrap_or("");
+            let encoded = last.ends_with(&format!("p{addrspace}"));
+            (!encoded).then(|| (id, format!("{name}.p{addrspace}")))
+        })
+        .collect();
+    for (id, canonical) in declarations {
+        let canonical = module.intern(&canonical);
+        if let Some(existing) = module.function_named(canonical) {
+            if existing != id {
+                module.merge_function(id, existing);
+            }
+        } else {
+            module.rename_function(id, canonical);
+        }
+    }
+
+    struct AlignUpgrade {
+        function: FuncId,
+        inst: crate::inst::InstId,
+        remove: usize,
+        pointer: usize,
+        align: Option<u64>,
+        ret_ty: TypeId,
+        arg_tys: Vec<TypeId>,
+        varargs: bool,
+    }
+    let mut upgrades = Vec::new();
+    for (function_id, function) in module.functions.iter() {
+        if function.is_declaration {
+            continue;
+        }
+        let block_ids: Vec<BlockId> = function.blocks_in_order().map(|(id, _)| id).collect();
+        for block in block_ids {
+            for &inst in &function.blocks[block].insts {
+                let InstKind::Call { data, .. } = &function.insts[inst].kind else {
+                    continue;
+                };
+                let OperandKind::Function(callee) = data.callee.kind() else {
+                    continue;
+                };
+                let name = module.name(module.functions[callee].name);
+                let Some((_, pointer, align_index)) = base(name) else {
+                    continue;
+                };
+                let Some(remove) = align_index.filter(|index| {
+                    matches!(
+                        data.args.get(*index).map(|arg| module.types.get(arg.ty)),
+                        Some(Type::Int(32))
+                    )
+                }) else {
+                    continue;
+                };
+                let align = match data.args[remove].kind() {
+                    OperandKind::Const(id) => match module.constant(id).kind {
+                        crate::constant::ConstKind::Int(value) => Some(value as u64),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let arg_tys = data
+                    .args
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| *index != remove)
+                    .map(|(_, arg)| arg.ty)
+                    .collect();
+                let varargs = matches!(
+                    module.types.get(data.fn_ty),
+                    Type::Function { varargs: true, .. }
+                );
+                upgrades.push(AlignUpgrade {
+                    function: function_id,
+                    inst,
+                    remove,
+                    pointer,
+                    align,
+                    ret_ty: data.ret_ty,
+                    arg_tys,
+                    varargs,
+                });
+            }
+        }
+    }
+    for upgrade in upgrades {
+        let fn_ty = module
+            .types
+            .function(upgrade.ret_ty, upgrade.arg_tys.clone(), upgrade.varargs);
+        let function = &mut module.functions[upgrade.function];
+        let InstKind::Call { data, .. } = &mut function.insts[upgrade.inst].kind else {
+            continue;
+        };
+        data.args.remove(upgrade.remove);
+        if upgrade.remove < data.arg_attrs.len() {
+            data.arg_attrs.remove(upgrade.remove);
+        }
+        if let Some(align) = upgrade.align {
+            let text = Attribute(format!("align {align}"));
+            if upgrade.pointer < data.arg_attrs.len()
+                && !data.arg_attrs[upgrade.pointer]
+                    .iter()
+                    .any(|attr| attr.0 == text.0)
+            {
+                let mut attrs = data.arg_attrs[upgrade.pointer].as_ref().clone();
+                attrs.push(text);
+                data.arg_attrs[upgrade.pointer] = std::sync::Arc::new(attrs);
+            }
+        }
+        data.fn_ty = fn_ty;
+        if let OperandKind::Function(id) = data.callee.kind() {
+            data.callee = Operand::function(fn_ty, id);
+        }
+        let params: Vec<(Option<Symbol>, TypeId)> =
+            upgrade.arg_tys.iter().map(|ty| (None, *ty)).collect();
+        let callee = match data.callee.kind() {
+            OperandKind::Function(id) => id,
+            _ => continue,
+        };
+        let declaration = &mut module.functions[callee];
+        if declaration.is_declaration
+            && (declaration.param_count() != params.len() || declaration.ty != fn_ty)
+        {
+            declaration.replace_signature(fn_ty, &params);
+        }
+    }
+}
+
+pub fn upgrade_annotation_intrinsics(module: &mut Module) -> bool {
+    fn addrspace(module: &Module, ty: TypeId) -> Option<u32> {
+        match module.types.get(ty) {
+            Type::Pointer(addrspace) => Some(*addrspace),
+            _ => None,
+        }
+    }
+
+    struct Upgrade {
+        canonical: String,
+        params: Vec<TypeId>,
+    }
+
+    let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
+    let mut upgrades = Vec::new();
+    for id in ids {
+        let function = &module.functions[id];
+        if !function.is_declaration
+            || !module.types.is_valid(function.ty)
+            || !(1..=4).contains(&function.param_count())
+        {
+            continue;
+        }
+        let name = module.name(function.name).to_string();
+        let old: Vec<TypeId> = (0..function.param_count() as u32)
+            .map(|index| function.local_type(index))
+            .collect();
+        let (canonical, append) = if matches!(
+            name.as_str(),
+            "llvm.va_start" | "llvm.va_end" | "llvm.va_copy" | "llvm.eh.typeid.for"
+        ) {
+            let Some(arg_as) = addrspace(module, old[0]) else {
+                continue;
+            };
+            (format!("{name}.p{arg_as}"), None)
+        } else if let Some(rest) = name.strip_prefix("llvm.experimental.vector.insert.") {
+            (format!("llvm.vector.insert.{rest}"), None)
+        } else if let Some(rest) = name.strip_prefix("llvm.experimental.vector.extract.") {
+            (format!("llvm.vector.extract.{rest}"), None)
+        } else if let Some(rest) = name.strip_prefix("llvm.experimental.vector.interleave2.") {
+            (format!("llvm.vector.interleave2.{rest}"), None)
+        } else if let Some(rest) = name.strip_prefix("llvm.experimental.vector.deinterleave2.") {
+            (format!("llvm.vector.deinterleave2.{rest}"), None)
+        } else if name.starts_with("llvm.powi.")
+            && function.param_count() == 2
+            && !name.ends_with(".i32")
+            && matches!(module.types.get(old[1]), Type::Int(32))
+        {
+            (format!("{name}.i32"), None)
+        } else if name.starts_with("llvm.objectsize.")
+            && function.param_count() == 3
+            && old[0] != old[1]
+        {
+            let Type::Function { ret, .. } = module.types.get(function.ty) else {
+                continue;
+            };
+            let Some(arg_as) = addrspace(module, old[0]) else {
+                continue;
+            };
+            (
+                format!(
+                    "llvm.objectsize.{}.p{arg_as}",
+                    mangle_type(&module.types, *ret)
+                ),
+                Some((module.types.int(1), Some(0))),
+            )
+        } else if name == "llvm.var.annotation" && function.param_count() == 4 {
+            let (Some(first), Some(second)) =
+                (addrspace(module, old[0]), addrspace(module, old[1]))
+            else {
+                continue;
+            };
+            (
+                format!("llvm.var.annotation.p{first}.p{second}"),
+                Some((old[0], None)),
+            )
+        } else if name.starts_with("llvm.ptr.annotation.") {
+            let Type::Function { ret, .. } = module.types.get(function.ty) else {
+                continue;
+            };
+            let (Some(ret_as), Some(arg_as)) = (addrspace(module, *ret), addrspace(module, old[0]))
+            else {
+                continue;
+            };
+            (
+                format!("llvm.ptr.annotation.p{ret_as}.p{arg_as}"),
+                Some((old[0], None)),
+            )
+        } else if name.starts_with("llvm.annotation.") {
+            if name.rsplit('.').next().is_some_and(|last| {
+                last.strip_prefix('p').is_some_and(|digits| {
+                    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+                })
+            }) {
+                continue;
+            }
+            let Type::Function { ret, .. } = module.types.get(function.ty) else {
+                continue;
+            };
+            let Some(arg_as) = addrspace(module, old[1]) else {
+                continue;
+            };
+            (
+                format!(
+                    "llvm.annotation.{}.p{arg_as}",
+                    mangle_type(&module.types, *ret)
+                ),
+                None,
+            )
+        } else {
+            continue;
+        };
+        let mut params = old;
+        if let Some((ty, _)) = append {
+            params.push(ty);
+        }
+        upgrades.push((id, Upgrade { canonical, params }));
+    }
+    if upgrades.is_empty() {
+        return false;
+    }
+
+    for (id, upgrade) in upgrades {
+        let Type::Function { ret, varargs, .. } = module.types.get(module.functions[id].ty) else {
+            continue;
+        };
+        let fn_ty = module
+            .types
+            .function(*ret, upgrade.params.clone(), *varargs);
+        let symbol = module.intern(&upgrade.canonical);
+        if let Some(existing) = module.function_named(symbol) {
+            module.functions[existing].replace_signature(
+                fn_ty,
+                &upgrade
+                    .params
+                    .iter()
+                    .map(|ty| (None, *ty))
+                    .collect::<Vec<_>>(),
+            );
+            if existing != id {
+                module.merge_function(id, existing);
+            }
+        } else {
+            let mut function = module.functions[id].clone();
+            function.name = symbol;
+            function.is_declaration = true;
+            function.is_placeholder = false;
+            function.replace_signature(
+                fn_ty,
+                &upgrade
+                    .params
+                    .iter()
+                    .map(|ty| (None, *ty))
+                    .collect::<Vec<_>>(),
+            );
+            let new_id = module.function_or_insert(symbol);
+            module.functions[new_id] = function;
+            module.merge_function(id, new_id);
+            module.retire_function(id);
+        }
+    }
+
+    let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
+    for id in ids {
+        if module.functions[id].is_declaration {
+            continue;
+        }
+        let block_ids: Vec<BlockId> = module.functions[id]
+            .blocks_in_order()
+            .map(|(block, _)| block)
+            .collect();
+        for block in block_ids {
+            let insts = module.functions[id].blocks[block].insts.clone();
+            for inst in insts {
+                let InstKind::Call { data, .. } = &module.functions[id].insts[inst].kind else {
+                    continue;
+                };
+                let OperandKind::Function(callee) = data.callee.kind() else {
+                    continue;
+                };
+                let name = module.name(module.functions[callee].name);
+                let append = if (name.starts_with("llvm.var.annotation")
+                    || name.starts_with("llvm.ptr.annotation."))
+                    && data.args.len() == 4
+                    && module.functions[callee].param_count() == 5
+                {
+                    Some((module.functions[callee].local_type(4), None))
+                } else if name.starts_with("llvm.objectsize.")
+                    && data.args.len() < 4
+                    && module.functions[callee].param_count() == 4
+                {
+                    Some((module.functions[callee].local_type(3), Some(0)))
+                } else {
+                    None
+                };
+                let Some((append_ty, int_value)) = append else {
+                    continue;
+                };
+                let Type::Function { ret, varargs, .. } =
+                    module.types.get(module.functions[callee].ty)
+                else {
+                    continue;
+                };
+                let ret = *ret;
+                let varargs = *varargs;
+                let params: Vec<TypeId> = (0..module.functions[callee].param_count() as u32)
+                    .map(|index| module.functions[callee].local_type(index))
+                    .collect();
+                let fn_ty = module.types.function(ret, params.clone(), varargs);
+                let appended = match int_value {
+                    Some(value) => Operand::constant(append_ty, module.const_int(append_ty, value)),
+                    None => Operand::constant(append_ty, module.const_null(append_ty)),
+                };
+                let InstKind::Call { data, .. } = &mut module.functions[id].insts[inst].kind else {
+                    continue;
+                };
+                while data.args.len() < params.len() {
+                    data.args.push(appended);
+                    data.arg_attrs.push(Arc::new(Vec::new()));
+                }
+                data.fn_ty = fn_ty;
+                data.callee = Operand::function(fn_ty, callee);
+            }
+        }
+    }
+    true
+}
+
+fn upgrade_coro_end_intrinsic(module: &mut Module) {
+    let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
+    let token_ty = module.types.token();
+    let none = module.const_null(token_ty);
+    for id in ids {
+        if module.name(module.functions[id].name) != "llvm.coro.end" {
+            continue;
+        }
+        let ty = module.functions[id].ty;
+        let Type::Function { ret, params, .. } = module.types.get(ty).clone() else {
+            continue;
+        };
+        if params.len() != 2 {
+            continue;
+        }
+        let new_ty = module
+            .types
+            .function(ret, vec![params[0], params[1], token_ty], false);
+        let signature: Vec<(Option<Symbol>, TypeId)> =
+            vec![(None, params[0]), (None, params[1]), (None, token_ty)];
+        module.functions[id].replace_signature(new_ty, &signature);
+        for function in module.functions.values_mut() {
+            for inst in function.insts.values_mut() {
+                let (InstKind::Call { data, .. } | InstKind::Invoke { data, .. }) = &mut inst.kind
+                else {
+                    continue;
+                };
+                if data.callee.kind() != OperandKind::Function(id) || data.args.len() != 2 {
+                    continue;
+                }
+                data.args.push(Operand::constant(token_ty, none));
+                data.fn_ty = new_ty;
+            }
+        }
+    }
+}
+
+fn upgrade_objectsize_intrinsics(module: &mut Module) {
+    let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
+    let i1_ty = module.types.int(1);
+    let false_value = module.const_int(i1_ty, 0);
+    let overload = |module: &Module, id: FuncId| -> Option<(u32, u32)> {
+        let Type::Function { ret, params, .. } = module.types.get(module.functions[id].ty) else {
+            return None;
+        };
+        let Type::Int(width) = module.types.get(*ret) else {
+            return None;
+        };
+        let Type::Pointer(addrspace) = module.types.get(*params.first()?) else {
+            return None;
+        };
+        Some((*width, *addrspace))
+    };
+    let mut canonical: FastHashMap<(u32, u32), FuncId> = FastHashMap::default();
+    for &id in &ids {
+        let name = module.name(module.functions[id].name);
+        if !name.starts_with("llvm.objectsize.") {
+            continue;
+        }
+        let ty = module.functions[id].ty;
+        if !module.types.is_valid(ty) {
+            continue;
+        }
+        let Type::Function { params, .. } = module.types.get(ty) else {
+            continue;
+        };
+        if params.len() == 4
+            && let Some(key) = overload(module, id)
+        {
+            canonical.entry(key).or_insert(id);
+        }
+    }
+    for id in ids {
+        let name = module.name(module.functions[id].name).to_string();
+        if !name.starts_with("llvm.objectsize.") {
+            continue;
+        }
+        let ty = module.functions[id].ty;
+        if !module.types.is_valid(ty) {
+            continue;
+        }
+        let Type::Function { ret, params, .. } = module.types.get(ty).clone() else {
+            continue;
+        };
+        if params.len() == 4 {
+            continue;
+        }
+        if params.len() != 2 && params.len() != 3 {
+            continue;
+        }
+        let Type::Int(width) = module.types.get(ret) else {
+            continue;
+        };
+        let Some(&first_param) = params.first() else {
+            continue;
+        };
+        let Type::Pointer(addrspace) = module.types.get(first_param) else {
+            continue;
+        };
+        let renamed = format!("llvm.objectsize.i{width}.p{addrspace}");
+        let key = (*width, *addrspace);
+        if let Some(&existing) = canonical.get(&key) {
+            let existing_ty = module.functions[existing].ty;
+            for function in module.functions.values_mut() {
+                for inst in function.insts.values_mut() {
+                    let (InstKind::Call { data, .. } | InstKind::Invoke { data, .. }) =
+                        &mut inst.kind
+                    else {
+                        continue;
+                    };
+                    if data.callee.kind() == OperandKind::Function(id) {
+                        data.callee = Operand::function(existing_ty, existing);
+                        while data.args.len() < 4 {
+                            data.args.push(Operand::constant(i1_ty, false_value));
+                        }
+                        data.fn_ty = existing_ty;
+                    }
+                }
+            }
+            module.retire_function(id);
+            continue;
+        }
+        let symbol = module.intern(&renamed);
+        module.functions[id].name = symbol;
+        let mut new_params = params.clone();
+        while new_params.len() < 4 {
+            new_params.push(i1_ty);
+        }
+        let new_ty = module.types.function(ret, new_params.clone(), false);
+        let signature: Vec<(Option<Symbol>, TypeId)> =
+            new_params.iter().map(|ty| (None, *ty)).collect();
+        module.functions[id].replace_signature(new_ty, &signature);
+        for function in module.functions.values_mut() {
+            for inst in function.insts.values_mut() {
+                let (InstKind::Call { data, .. } | InstKind::Invoke { data, .. }) = &mut inst.kind
+                else {
+                    continue;
+                };
+                if data.callee.kind() != OperandKind::Function(id) {
+                    continue;
+                }
+                while data.args.len() < 4 {
+                    data.args.push(Operand::constant(i1_ty, false_value));
+                }
+                data.fn_ty = new_ty;
+            }
+        }
+        canonical.insert(key, id);
+    }
+}
+fn remove_stackprotectorcheck(module: &mut Module) {
+    let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
+    for id in ids {
+        if module.name(module.functions[id].name) != "llvm.stackprotectorcheck" {
+            continue;
+        }
+        for function in module.functions.values_mut() {
+            for block in function.blocks.values_mut() {
+                block.insts.retain(|inst_id| {
+                    !matches!(
+                        &function.insts[*inst_id].kind,
+                        InstKind::Call { data, .. }
+                            if data.callee.kind() == OperandKind::Function(id)
+                    )
+                });
+            }
+        }
+        module.retire_function(id);
+    }
+}
+fn upgrade_vector_splice(module: &mut Module) {
+    struct Old {
+        id: FuncId,
+        suffix: String,
+        ty: TypeId,
+    }
+
+    let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
+    let mut olds = Vec::new();
+    for id in ids {
+        if !module.functions[id].is_declaration {
+            continue;
+        }
+        let name = module.name(module.functions[id].name).to_string();
+        let Some(rest) = ["llvm.experimental.vector.splice", "llvm.vector.splice"]
+            .into_iter()
+            .find_map(|base| name.strip_prefix(base))
+        else {
+            continue;
+        };
+        let suffix = match rest.strip_prefix('.') {
+            Some(suffix) if suffix.starts_with("left.") || suffix.starts_with("right.") => continue,
+            Some("") => None,
+            Some(suffix) => Some(suffix.to_string()),
+            None if rest.is_empty() => None,
+            None => continue,
+        };
+        let suffix = match suffix {
+            Some(suffix) => suffix,
+            None => {
+                if module.functions[id].param_count() == 0 {
+                    module.retire_function(id);
+                    continue;
+                }
+                let Some(first) = module.functions[id].local_type(0).into() else {
+                    continue;
+                };
+                mangle_type(&module.types, first)
+            }
+        };
+        olds.push(Old {
+            id,
+            suffix,
+            ty: module.functions[id].ty,
+        });
+    }
+    if olds.is_empty() {
+        return;
+    }
+
+    let mut handled = FastHashSet::default();
+    let function_ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
+    for fid in function_ids {
+        if module.functions[fid].is_declaration {
+            continue;
+        }
+        let blocks: Vec<BlockId> = module.functions[fid]
+            .blocks_in_order()
+            .map(|(block, _)| block)
+            .collect();
+        for block in blocks {
+            let insts = module.functions[fid].blocks[block].insts.clone();
+            for inst in insts {
+                let callee = {
+                    let function = &module.functions[fid];
+                    let InstKind::Call { data, .. } = &function.insts[inst].kind else {
+                        continue;
+                    };
+                    let OperandKind::Function(callee) = data.callee.kind() else {
+                        continue;
+                    };
+                    callee
+                };
+                let Some(old) = olds.iter().find(|old| old.id == callee) else {
+                    continue;
+                };
+                let (negative, offset) = {
+                    let function = &module.functions[fid];
+                    let InstKind::Call { data, .. } = &function.insts[inst].kind else {
+                        continue;
+                    };
+                    if data.args.len() < 3 {
+                        continue;
+                    }
+                    let OperandKind::Const(value) = data.args[2].kind() else {
+                        continue;
+                    };
+                    let ConstKind::Int(bits) = module.constant(value).kind else {
+                        continue;
+                    };
+                    let signed = bits as u32 as i32;
+                    (signed < 0, signed.unsigned_abs())
+                };
+                let side = if negative { "right" } else { "left" };
+                let target = format!("llvm.vector.splice.{side}.{}", old.suffix);
+                let symbol = module.intern(&target);
+                let target_id = match module.function_named(symbol) {
+                    Some(existing) => existing,
+                    None => {
+                        let target_id = module.function_or_insert(symbol);
+                        let declaration = &mut module.functions[target_id];
+                        declaration.is_declaration = true;
+                        declaration.is_placeholder = false;
+                        let Type::Function { params, .. } = module.types.get(old.ty).clone() else {
+                            continue;
+                        };
+                        let signature: Vec<(Option<Symbol>, TypeId)> =
+                            params.iter().map(|ty| (None, *ty)).collect();
+                        declaration.replace_signature(old.ty, &signature);
+                        target_id
+                    }
+                };
+                let new_arg = {
+                    let function = &module.functions[fid];
+                    let InstKind::Call { data, .. } = &function.insts[inst].kind else {
+                        continue;
+                    };
+                    let ty = data.args[2].ty;
+                    negative
+                        .then(|| Operand::constant(ty, module.const_int(ty, u128::from(offset))))
+                };
+                let function = &mut module.functions[fid];
+                let InstKind::Call { data, .. } = &mut function.insts[inst].kind else {
+                    continue;
+                };
+                if let Some(new_arg) = new_arg {
+                    data.args[2] = new_arg;
+                }
+                data.callee = Operand::function(old.ty, target_id);
+                data.fn_ty = old.ty;
+                handled.insert(old.id);
+            }
+        }
+    }
+    for old in olds {
+        if handled.contains(&old.id) {
+            module.retire_function(old.id);
+        }
+    }
+}
+fn upgrade_x86_mask3_intrinsics(module: &mut Module) {
+    struct Work {
+        function: FuncId,
+        block: BlockId,
+        inst: crate::inst::InstId,
+        data: CallData,
+        result: Option<LocalId>,
+        callee: FuncId,
+        target: String,
+        ret_ty: TypeId,
+    }
+
+    let mut work = Vec::new();
+    for (function_id, function) in module.functions.iter() {
+        for (block_id, block) in function.blocks.iter() {
+            for &inst_id in &block.insts {
+                let InstKind::Call { data, .. } = &function.insts[inst_id].kind else {
+                    continue;
+                };
+                let OperandKind::Function(callee) = data.callee.kind() else {
+                    continue;
+                };
+                let name = module.name(module.functions[callee].name).to_string();
+                let Some(rest) = name.strip_prefix("llvm.x86.avx512.mask3.vfmsubadd.") else {
+                    continue;
+                };
+                let Some((kind, width)) = rest.split_once('.') else {
+                    continue;
+                };
+                if width != "512" || data.args.len() != 5 {
+                    continue;
+                }
+                let target = format!("llvm.x86.avx512.vfmaddsub.{kind}.512");
+                work.push(Work {
+                    function: function_id,
+                    block: block_id,
+                    inst: inst_id,
+                    data: (**data).clone(),
+                    result: function.inst_result(inst_id),
+                    callee,
+                    target,
+                    ret_ty: data.ret_ty,
+                });
+            }
+        }
+    }
+
+    let i1_ty = module.types.int(1);
+    let i32_ty = module.types.int(32);
+    for item in work {
+        let Some(old_result) = item.result else {
+            continue;
+        };
+        let Some((_, len, scalable)) = module.types.vector_info(item.ret_ty) else {
+            continue;
+        };
+        let mask_vec_ty = module.types.vector(i1_ty, len, scalable);
+        let symbol = module.intern(&item.target);
+        let target = module.function_or_insert(symbol);
+        let target_ty = module.types.function(
+            item.ret_ty,
+            vec![item.ret_ty, item.ret_ty, item.ret_ty, i32_ty],
+            false,
+        );
+        {
+            let signature: Vec<(Option<Symbol>, TypeId)> = vec![
+                (None, item.ret_ty),
+                (None, item.ret_ty),
+                (None, item.ret_ty),
+                (None, i32_ty),
+            ];
+            let declaration = &mut module.functions[target];
+            declaration.is_declaration = true;
+            declaration.is_placeholder = false;
+            declaration.replace_signature(target_ty, &signature);
+        }
+        let function = &mut module.functions[item.function];
+        let fneg = function.add_inst(
+            item.block,
+            Instruction::new(InstKind::FNeg {
+                flags: item.data.fastmath,
+                value: item.data.args[2],
+            }),
+        );
+        let neg = function.add_local(None, item.ret_ty, fneg);
+        function.set_inst_result(fneg, Some(neg));
+        let mut call = item.data.clone();
+        call.callee = Operand::function(target_ty, target);
+        call.fn_ty = target_ty;
+        call.args = vec![
+            item.data.args[0],
+            item.data.args[1],
+            Operand::local(item.ret_ty, neg),
+            item.data.args[4],
+        ];
+        call.arg_attrs = vec![Arc::new(Vec::new()); call.args.len()];
+        call.attrs = Arc::new(Vec::new());
+        call.ret_attrs = Arc::new(Vec::new());
+        let call_inst = function.add_inst(
+            item.block,
+            Instruction::new(InstKind::Call {
+                tail: TailKind::None,
+                data: Box::new(call),
+            }),
+        );
+        let product = function.add_local(None, item.ret_ty, call_inst);
+        function.set_inst_result(call_inst, Some(product));
+        let mask = function.add_inst(
+            item.block,
+            Instruction::new(InstKind::Cast {
+                op: CastOp::BitCast,
+                value: item.data.args[3],
+                to: mask_vec_ty,
+                flags: 0,
+            }),
+        );
+        let mask_local = function.add_local(None, mask_vec_ty, mask);
+        function.set_inst_result(mask, Some(mask_local));
+        let select = function.add_inst(
+            item.block,
+            Instruction::new(InstKind::Select {
+                cond: Operand::local(mask_vec_ty, mask_local),
+                on_true: Operand::local(item.ret_ty, product),
+                on_false: item.data.args[2],
+                fastmath: item.data.fastmath,
+            }),
+        );
+        function.set_inst_result(select, Some(old_result));
+        function.define_local(old_result, item.ret_ty, select);
+        function.set_local_name(old_result, None);
+        let ids = &mut function.blocks[item.block].insts;
+        ids.retain(|id| *id != fneg && *id != call_inst && *id != mask && *id != select);
+        if let Some(position) = ids.iter().position(|id| *id == item.inst) {
+            ids.splice(position..=position, [fneg, call_inst, mask, select]);
+        }
+        function.set_inst_result(item.inst, None);
+        module.retire_function(item.callee);
+    }
+}
+fn rename_function(module: &mut Module, id: FuncId, name: &str) {
+    let symbol = module.intern(name);
+    module.functions[id].name = symbol;
+}
+
+fn upgrade_experimental_names(module: &mut Module) {
+    const RENAMES: &[(&str, &str)] = &[
+        ("llvm.experimental.stepvector.", "llvm.stepvector."),
+        (
+            "llvm.experimental.vector.partial.reduce.add.",
+            "llvm.vector.partial.reduce.add.",
+        ),
+        ("llvm.experimental.vector.reverse.", "llvm.vector.reverse."),
+        (
+            "llvm.invariant.group.barrier",
+            "llvm.launder.invariant.group.p0",
+        ),
+    ];
+    let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
+    for id in ids {
+        let name = module.name(module.functions[id].name).to_string();
+        for (old, new) in RENAMES {
+            if let Some(suffix) = name.strip_prefix(old) {
+                let renamed = if *old == "llvm.invariant.group.barrier" {
+                    (*new).to_string()
+                } else {
+                    format!("{new}{suffix}")
+                };
+                rename_function(module, id, &renamed);
+                break;
+            }
+        }
+    }
+}
+
+fn upgrade_amdgpu_wmma(module: &mut Module) {
+    let i1_ty = module.types.int(1);
+    let false_value = module.const_int(i1_ty, 0);
+    let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
+    for id in ids {
+        let name = module.name(module.functions[id].name).to_string();
+        if !name.starts_with("llvm.amdgcn.wmma.") && !name.starts_with("llvm.amdgcn.swmmac.") {
+            continue;
+        }
+        let ty = module.functions[id].ty;
+        let Type::Function { ret, params, .. } = module.types.get(ty).clone() else {
+            continue;
+        };
+        let is_iu = name.contains(".iu8");
+        let new_params = if is_iu {
+            if name.starts_with("llvm.amdgcn.swmmac.") {
+                if params.len() != 8 {
+                    continue;
+                }
+            } else if params.len() != 7 {
+                continue;
+            }
+            let mut params = params.clone();
+            params.push(i1_ty);
+            params
+        } else if params.len() == 6 {
+            vec![
+                i1_ty, params[0], i1_ty, params[1], params[2], params[3], params[4], params[5],
+            ]
+        } else if params.len() == 8 {
+            vec![
+                params[1], params[3], params[4], params[5], params[6], params[7],
+            ]
+        } else {
+            continue;
+        };
+        let new_ty = module.types.function(ret, new_params.clone(), false);
+        let signature: Vec<(Option<Symbol>, TypeId)> =
+            new_params.iter().map(|ty| (None, *ty)).collect();
+        module.functions[id].replace_signature(new_ty, &signature);
+        for function in module.functions.values_mut() {
+            let inst_ids: Vec<_> = function.insts.iter().map(|(inst, _)| inst).collect();
+            for inst_id in inst_ids {
+                let InstKind::Call { data, .. } = &mut function.insts[inst_id].kind else {
+                    continue;
+                };
+                if data.callee.kind() != OperandKind::Function(id) {
+                    continue;
+                }
+                if is_iu {
+                    data.args.push(Operand::constant(i1_ty, false_value));
+                } else if data.args.len() == 6 {
+                    data.args.insert(0, Operand::constant(i1_ty, false_value));
+                    data.args.insert(2, Operand::constant(i1_ty, false_value));
+                } else if data.args.len() == 8 {
+                    data.args.remove(2);
+                    data.args.remove(0);
+                }
+                data.fn_ty = new_ty;
+            }
+        }
+    }
+}
+fn upgrade_amdgpu_atomics(module: &mut Module) {
+    struct Work {
+        function: FuncId,
+        block: BlockId,
+        inst: crate::inst::InstId,
+        ptr: Operand,
+        value: Operand,
+        ret_ty: TypeId,
+        result: Option<LocalId>,
+        op: AtomicRmwOp,
+        ordering: AtomicOrdering,
+        volatile: bool,
+        bf16: bool,
+        addrspace: u32,
+    }
+
+    fn op_for(name: &str) -> Option<AtomicRmwOp> {
+        if name.starts_with("ds.fadd")
+            || name.starts_with("global.atomic.fadd")
+            || name.starts_with("flat.atomic.fadd")
+        {
+            Some(AtomicRmwOp::FAdd)
+        } else if name.starts_with("ds.fmin")
+            || name.starts_with("global.atomic.fmin")
+            || name.starts_with("flat.atomic.fmin")
+        {
+            Some(AtomicRmwOp::FMin)
+        } else if name.starts_with("ds.fmax")
+            || name.starts_with("global.atomic.fmax")
+            || name.starts_with("flat.atomic.fmax")
+        {
+            Some(AtomicRmwOp::FMax)
+        } else if name.starts_with("atomic.inc.") {
+            Some(AtomicRmwOp::UIncWrap)
+        } else if name.starts_with("atomic.dec.") {
+            Some(AtomicRmwOp::UDecWrap)
+        } else if name.starts_with("atomic.cond.sub") {
+            Some(AtomicRmwOp::USubCond)
+        } else if name.starts_with("atomic.csub") {
+            Some(AtomicRmwOp::USubSat)
+        } else {
+            None
+        }
+    }
+
+    let mut work = Vec::new();
+    let mut dropped = Vec::new();
+    let mut callees = FastHashSet::default();
+    for (function_id, function) in module.functions.iter() {
+        for (block_id, block) in function.blocks.iter() {
+            for &inst_id in &block.insts {
+                let InstKind::Call { data, .. } = &function.insts[inst_id].kind else {
+                    continue;
+                };
+                let OperandKind::Function(callee) = data.callee.kind() else {
+                    continue;
+                };
+                let name = module.name(module.functions[callee].name);
+                let Some(rest) = name.strip_prefix("llvm.amdgcn.") else {
+                    continue;
+                };
+                let Some(op) = op_for(rest) else {
+                    continue;
+                };
+                callees.insert(callee);
+                let result = function.inst_result(inst_id);
+                if data.args.len() < 2 {
+                    dropped.push((function_id, block_id, inst_id));
+                    continue;
+                }
+                let ptr = data.args[0];
+                let value = data.args[1];
+                let Type::Pointer(addrspace) = module.types.get(ptr.ty) else {
+                    dropped.push((function_id, block_id, inst_id));
+                    continue;
+                };
+                let addrspace = *addrspace;
+                if value.ty != data.ret_ty {
+                    dropped.push((function_id, block_id, inst_id));
+                    continue;
+                }
+                let mut ordering = AtomicOrdering::SequentiallyConsistent;
+                if let Some(arg) = data.args.get(2)
+                    && let OperandKind::Const(id) = arg.kind()
+                    && let ConstKind::Int(bits) = module.constant(id).kind
+                {
+                    ordering = match bits {
+                        2 => AtomicOrdering::Monotonic,
+                        4 => AtomicOrdering::Acquire,
+                        5 => AtomicOrdering::Release,
+                        6 => AtomicOrdering::AcquireRelease,
+                        7 => AtomicOrdering::SequentiallyConsistent,
+                        _ => AtomicOrdering::SequentiallyConsistent,
+                    };
+                }
+                let volatile = match data.args.get(4) {
+                    Some(arg) => match arg.kind() {
+                        OperandKind::Const(id) => {
+                            !matches!(module.constant(id).kind, ConstKind::Int(0))
+                        }
+                        _ => true,
+                    },
+                    None => false,
+                };
+                let bf16 = module
+                    .types
+                    .vector_info(data.ret_ty)
+                    .is_some_and(|(elem, _, _)| matches!(module.types.get(elem), Type::Int(16)));
+                work.push(Work {
+                    function: function_id,
+                    block: block_id,
+                    inst: inst_id,
+                    ptr,
+                    value,
+                    ret_ty: data.ret_ty,
+                    result,
+                    op,
+                    ordering,
+                    volatile,
+                    bf16,
+                    addrspace,
+                });
+            }
+        }
+    }
+
+    for (function, block, inst) in dropped {
+        if let Some(local) = module.functions[function].inst_result(inst) {
+            module.functions[function].set_local_name(local, None);
+        }
+        module.functions[function].remove_inst(block, inst);
+    }
+
+    if work.is_empty() {
+        return;
+    }
+
+    let i32_ty = module.types.int(32);
+    let empty_id = module.add_metadata(Metadata::Node {
+        distinct: false,
+        operands: Vec::new(),
+    });
+    let private = module.const_int(i32_ty, 5);
+    let private_next = module.const_int(i32_ty, 6);
+    let private = MetadataOperand::Inline(module.add_metadata_value(i32_ty, private));
+    let private_next = MetadataOperand::Inline(module.add_metadata_value(i32_ty, private_next));
+    let range_id = module.add_metadata(Metadata::Node {
+        distinct: false,
+        operands: vec![private, private_next],
+    });
+    let agent = module
+        .intern_sync_scope("agent")
+        .map(SyncScope::Custom)
+        .unwrap_or(SyncScope::System);
+
+    for item in work {
+        let size = module.type_store_size(item.value.ty).max(1);
+        let align = alignment(Some(size));
+        let mut attachments = Vec::new();
+        if item.addrspace == 0 {
+            attachments.push(MetadataAttachment {
+                kind: "noalias.addrspace".to_string(),
+                node: range_id,
+            });
+        }
+        if item.addrspace != 3 {
+            attachments.push(MetadataAttachment {
+                kind: "amdgpu.no.fine.grained.memory".to_string(),
+                node: empty_id,
+            });
+            if item.op == AtomicRmwOp::FAdd
+                && matches!(module.types.get(item.ret_ty), Type::Float(FloatKind::Float))
+            {
+                attachments.push(MetadataAttachment {
+                    kind: "amdgpu.ignore.denormal.mode".to_string(),
+                    node: empty_id,
+                });
+            }
+        }
+
+        if !item.bf16 {
+            let function = &mut module.functions[item.function];
+            let inst = &mut function.insts[item.inst];
+            inst.kind = InstKind::AtomicRmw {
+                op: item.op,
+                elementwise: false,
+                ptr: item.ptr,
+                value: item.value,
+                align,
+                volatile: item.volatile,
+                ordering: item.ordering,
+                syncscope: agent,
+            };
+            inst.set_metadata(attachments);
+            if let Some(local) = item.result {
+                function.set_local_name(local, None);
+            }
+            continue;
+        }
+
+        let (elem, len, scalable) = module.types.vector_info(item.ret_ty).unwrap();
+        let _ = elem;
+        let bf16_elem = module.types.float(FloatKind::BFloat);
+        let bf16_ty = module.types.vector(bf16_elem, len, scalable);
+        let function = &mut module.functions[item.function];
+        let position = function.blocks[item.block]
+            .insts
+            .iter()
+            .position(|id| *id == item.inst)
+            .unwrap();
+        function.remove_inst(item.block, item.inst);
+        let cast_in = function.add_inst(
+            item.block,
+            Instruction::new(InstKind::Cast {
+                op: CastOp::BitCast,
+                value: item.value,
+                to: bf16_ty,
+                flags: 0,
+            }),
+        );
+        let cast_in_local = function.add_local(None, bf16_ty, cast_in);
+        function.set_inst_result(cast_in, Some(cast_in_local));
+        let rmw = function.add_inst(
+            item.block,
+            Instruction::new(InstKind::AtomicRmw {
+                op: item.op,
+                elementwise: false,
+                ptr: item.ptr,
+                value: Operand::local(bf16_ty, cast_in_local),
+                align,
+                volatile: item.volatile,
+                ordering: item.ordering,
+                syncscope: agent,
+            }),
+        );
+        function.insts[rmw].set_metadata(attachments);
+        let rmw_local = function.add_local(None, bf16_ty, rmw);
+        function.set_inst_result(rmw, Some(rmw_local));
+        let cast_out = function.add_inst(
+            item.block,
+            Instruction::new(InstKind::Cast {
+                op: CastOp::BitCast,
+                value: Operand::local(bf16_ty, rmw_local),
+                to: item.ret_ty,
+                flags: 0,
+            }),
+        );
+        let out_local = match item.result {
+            Some(local) => {
+                function.set_local_name(local, None);
+                function.define_local(local, item.ret_ty, cast_out);
+                local
+            }
+            None => function.add_local(None, item.ret_ty, cast_out),
+        };
+        function.set_inst_result(cast_out, Some(out_local));
+        let ids = &mut function.blocks[item.block].insts;
+        ids.retain(|id| *id != cast_in && *id != rmw && *id != cast_out);
+        ids.splice(position..position, [cast_in, rmw, cast_out]);
+    }
+
+    for callee in callees {
+        let mut used = false;
+        'outer: for function in module.functions.values() {
+            for block in function.blocks.values() {
+                for &inst in &block.insts {
+                    if let InstKind::Call { data, .. } = &function.insts[inst].kind
+                        && data.callee.kind() == OperandKind::Function(callee)
+                    {
+                        used = true;
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        if !used {
+            module.retire_function(callee);
+        }
+    }
+}
+
+fn upgrade_ptest_intrinsics(module: &mut Module) {
+    struct Work {
+        function: FuncId,
+        block: BlockId,
+        inst: crate::inst::InstId,
+        args: Vec<Operand>,
+        callee: FuncId,
+    }
+
+    let i64_ty = module.types.int(64);
+    let ptest_ty = module.types.vector(i64_ty, 2, false);
+    let mut work = Vec::new();
+    for (function_id, function) in module.functions.iter() {
+        for (block_id, block) in function.blocks.iter() {
+            for &inst_id in &block.insts {
+                let InstKind::Call { data, .. } = &function.insts[inst_id].kind else {
+                    continue;
+                };
+                let OperandKind::Function(callee) = data.callee.kind() else {
+                    continue;
+                };
+                let name = module.name(module.functions[callee].name);
+                if !name.starts_with("llvm.x86.sse41.ptest") || data.args.len() != 2 {
+                    continue;
+                }
+                work.push(Work {
+                    function: function_id,
+                    block: block_id,
+                    inst: inst_id,
+                    args: data.args.clone(),
+                    callee,
+                });
+            }
+        }
+    }
+
+    let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
+    for id in ids {
+        let name = module.name(module.functions[id].name).to_string();
+        if !name.starts_with("llvm.x86.sse41.ptest") {
+            continue;
+        }
+        let ty = module.functions[id].ty;
+        let Type::Function { ret, params, .. } = module.types.get(ty).clone() else {
+            continue;
+        };
+        if params.len() != 2 || params[0] == ptest_ty {
+            continue;
+        }
+        let new_ty = module.types.function(ret, vec![ptest_ty, ptest_ty], false);
+        let signature: Vec<(Option<Symbol>, TypeId)> = vec![(None, ptest_ty), (None, ptest_ty)];
+        module.functions[id].replace_signature(new_ty, &signature);
+    }
+
+    let mut cast_index = 0u32;
+    for item in work {
+        let mut symbols = Vec::with_capacity(item.args.len());
+        for arg in &item.args {
+            if arg.ty == ptest_ty {
+                symbols.push(None);
+                continue;
+            }
+            let name = if cast_index == 0 {
+                "cast".to_string()
+            } else {
+                format!("cast{cast_index}")
+            };
+            cast_index += 1;
+            symbols.push(Some(module.intern(&name)));
+        }
+        let new_fn_ty = module.functions[item.callee].ty;
+        let function = &mut module.functions[item.function];
+        let mut casts = Vec::new();
+        let mut args = Vec::with_capacity(2);
+        for (arg, symbol) in item.args.into_iter().zip(symbols) {
+            if arg.ty == ptest_ty {
+                args.push(arg);
+                continue;
+            }
+            let cast = function.add_inst(
+                item.block,
+                Instruction::new(InstKind::Cast {
+                    op: CastOp::BitCast,
+                    value: arg,
+                    to: ptest_ty,
+                    flags: 0,
+                }),
+            );
+            let local = function.add_local(symbol, ptest_ty, cast);
+            function.set_inst_result(cast, Some(local));
+            casts.push(cast);
+            args.push(Operand::local(ptest_ty, local));
+        }
+        let function = &mut module.functions[item.function];
+        if let InstKind::Call { data, .. } = &mut function.insts[item.inst].kind {
+            data.args = args;
+            data.fn_ty = new_fn_ty;
+        }
+        let ids = &mut function.blocks[item.block].insts;
+        ids.retain(|id| !casts.contains(id));
+        let position = ids
+            .iter()
+            .position(|id| *id == item.inst)
+            .unwrap_or(ids.len());
+        for (offset, cast) in casts.into_iter().enumerate() {
+            ids.insert(position + offset, cast);
+        }
+    }
+}
+
+fn upgrade_convert_fp16_intrinsics(module: &mut Module) {
+    struct Work {
+        function: FuncId,
+        block: BlockId,
+        inst: crate::inst::InstId,
+        data: CallData,
+        result: Option<LocalId>,
+        to_fp16: bool,
+    }
+
+    let mut work = Vec::new();
+    for (function_id, function) in module.functions.iter() {
+        for (block_id, block) in function.blocks.iter() {
+            for &inst_id in &block.insts {
+                let InstKind::Call { data, .. } = &function.insts[inst_id].kind else {
+                    continue;
+                };
+                let OperandKind::Function(callee) = data.callee.kind() else {
+                    continue;
+                };
+                let name = module.name(module.functions[callee].name);
+                let to_fp16 = name.starts_with("llvm.convert.to.fp16.");
+                if to_fp16 || name.starts_with("llvm.convert.from.fp16.") {
+                    work.push(Work {
+                        function: function_id,
+                        block: block_id,
+                        inst: inst_id,
+                        data: (**data).clone(),
+                        result: function.inst_result(inst_id),
+                        to_fp16,
+                    });
+                }
+            }
+        }
+    }
+
+    let half_ty = module.types.float(FloatKind::Half);
+    let i16_ty = module.types.int(16);
+    for item in work {
+        let Some(old_result) = item.result else {
+            continue;
+        };
+        let function = &mut module.functions[item.function];
+        let (first_op, first_to, second_op, second_to) = if item.to_fp16 {
+            (CastOp::FPTrunc, half_ty, CastOp::BitCast, i16_ty)
+        } else {
+            (CastOp::BitCast, half_ty, CastOp::FPExt, item.data.ret_ty)
+        };
+        let first = function.add_inst(
+            item.block,
+            Instruction::new(InstKind::Cast {
+                op: first_op,
+                value: item.data.args[0],
+                to: first_to,
+                flags: 0,
+            }),
+        );
+        let first_local = function.add_local(None, first_to, first);
+        function.set_inst_result(first, Some(first_local));
+        let second = function.add_inst(
+            item.block,
+            Instruction::new(InstKind::Cast {
+                op: second_op,
+                value: Operand::local(first_to, first_local),
+                to: second_to,
+                flags: 0,
+            }),
+        );
+        function.define_local(old_result, second_to, second);
+        function.set_inst_result(second, Some(old_result));
+        function.set_local_name(old_result, None);
+        let ids = &mut function.blocks[item.block].insts;
+        ids.retain(|id| *id != first && *id != second);
+        if let Some(position) = ids.iter().position(|id| *id == item.inst) {
+            ids[position] = first;
+            ids.insert(position + 1, second);
+        }
+        function.set_inst_result(item.inst, None);
+    }
+
+    let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
+    for id in ids {
+        let name = module.name(module.functions[id].name).to_string();
+        if name.starts_with("llvm.convert.to.fp16.") || name.starts_with("llvm.convert.from.fp16.")
+        {
+            module.retire_function(id);
+        }
+    }
+}
+
+fn upgrade_target_names(module: &mut Module) {
+    struct TargetRename {
+        old: FuncId,
+        new: FuncId,
+        fn_ty: TypeId,
+        add_false: bool,
+        param_count: u32,
+    }
+
+    let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
+    let i1_ty = module.types.int(1);
+    let mut renames = Vec::new();
+    for id in ids {
+        if !module.functions[id].is_declaration && !module.functions[id].is_placeholder {
+            continue;
+        }
+        let name = module.name(module.functions[id].name).to_string();
+        let (target, add_false) = if name == "llvm.amdgcn.alignbit" {
+            if module.functions[id].param_count() == 0 {
+                continue;
+            }
+            let first = module.functions[id].local_type(0);
+            (
+                format!("llvm.fshr.{}", mangle_type(&module.types, first)),
+                false,
+            )
+        } else if let Some(suffix) = name.strip_prefix("llvm.amdgcn.ldexp.") {
+            (format!("llvm.ldexp.{suffix}.i32"), false)
+        } else if let Some(suffix) = name.strip_prefix("llvm.arm.neon.vclz.") {
+            (format!("llvm.ctlz.{suffix}"), true)
+        } else if let Some(suffix) = name.strip_prefix("llvm.arm.neon.vcnt.") {
+            (format!("llvm.ctpop.{suffix}"), false)
+        } else if (name.starts_with("llvm.aarch64.neon.ld")
+            || name.starts_with("llvm.aarch64.neon.st"))
+            && name.ends_with(".p0i8")
+        {
+            (name.trim_end_matches("i8").to_string(), false)
+        } else if let Some(suffix) = name.strip_prefix("llvm.wasm.laneselect.") {
+            (format!("llvm.wasm.relaxed.laneselect.{suffix}"), false)
+        } else if let Some(suffix) = name.strip_prefix("llvm.wasm.dot.") {
+            (format!("llvm.wasm.relaxed.dot.{suffix}"), false)
+        } else if let Some(suffix) = name.strip_prefix("llvm.wasm.fma.") {
+            (format!("llvm.wasm.relaxed.madd.{suffix}"), false)
+        } else if let Some(suffix) = name.strip_prefix("llvm.wasm.fms.") {
+            (format!("llvm.wasm.relaxed.nmadd.{suffix}"), false)
+        } else {
+            continue;
+        };
+        let Type::Function {
+            ret,
+            params,
+            varargs,
+        } = module.types.get(module.functions[id].ty).clone()
+        else {
+            continue;
+        };
+        let mut params = params;
+        if add_false {
+            params.push(i1_ty);
+        }
+        let fn_ty = module.types.function(ret, params.clone(), varargs);
+        let symbol = module.intern(&target);
+        let new_id = match module.function_named(symbol) {
+            Some(existing) if existing != id => existing,
+            _ => {
+                module.rename_function(id, symbol);
+                id
+            }
+        };
+        if new_id != id {
+            let declaration = &mut module.functions[new_id];
+            declaration.is_declaration = true;
+            declaration.is_placeholder = false;
+            if declaration.ty != fn_ty {
+                let signature: Vec<(Option<Symbol>, TypeId)> =
+                    params.iter().map(|ty| (None, *ty)).collect();
+                declaration.replace_signature(fn_ty, &signature);
+            }
+        } else if module.functions[id].ty != fn_ty {
+            let signature: Vec<(Option<Symbol>, TypeId)> =
+                params.iter().map(|ty| (None, *ty)).collect();
+            module.functions[id].replace_signature(fn_ty, &signature);
+        }
+        renames.push(TargetRename {
+            old: id,
+            new: new_id,
+            fn_ty,
+            add_false,
+            param_count: params.len() as u32,
+        });
+    }
+    if renames.is_empty() {
+        return;
+    }
+
+    let false_value = Operand::constant(i1_ty, module.const_int(i1_ty, 0));
+    let function_ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
+    for fid in function_ids {
+        if module.functions[fid].is_declaration {
+            continue;
+        }
+        let blocks: Vec<BlockId> = module.functions[fid]
+            .blocks_in_order()
+            .map(|(block, _)| block)
+            .collect();
+        for block in blocks {
+            let insts = module.functions[fid].blocks[block].insts.clone();
+            for inst in insts {
+                let InstKind::Call { data, .. } = &mut module.functions[fid].insts[inst].kind
+                else {
+                    continue;
+                };
+                let OperandKind::Function(callee) = data.callee.kind() else {
+                    continue;
+                };
+                let Some(rename) = renames.iter().find(|rename| rename.old == callee) else {
+                    continue;
+                };
+                if rename.add_false && data.args.len() + 1 == rename.param_count as usize {
+                    data.args.push(false_value);
+                    data.arg_attrs.push(empty_attributes());
+                }
+                data.fn_ty = rename.fn_ty;
+                data.callee = Operand::function(rename.fn_ty, rename.new);
+            }
+        }
+    }
+    for rename in renames {
+        if rename.new != rename.old {
+            module.retire_function(rename.old);
+        }
+    }
+}
+
+fn metadata_int(module: &mut Module, ty: TypeId, value: u128) -> MetadataId {
+    let constant = module.const_int(ty, value);
+    module.add_metadata_value(ty, constant)
+}
+
+fn metadata_integer(module: &Module, id: MetadataId) -> Option<u128> {
+    let Metadata::Value { value, .. } = module.metadata(id) else {
+        return None;
+    };
+    match module.constant(*value).kind {
+        crate::constant::ConstKind::Int(bits) => Some(bits),
+        _ => None,
+    }
+}
+
+fn metadata_text(module: &Module, id: MetadataId) -> Option<Vec<u8>> {
+    let Metadata::String(text) = module.metadata(id) else {
+        return None;
+    };
+    Some(text.to_vec())
+}
+
+fn metadata_operand_id(operand: &MetadataOperand) -> Option<MetadataId> {
+    match operand {
+        MetadataOperand::Inline(id) | MetadataOperand::Node(id) => Some(*id),
+        MetadataOperand::Null => None,
+    }
+}
+
+fn upgrade_module_flags(module: &mut Module) {
+    let Some(index) = module
+        .named_metadata
+        .iter()
+        .position(|(name, _)| module.name(*name) == "llvm.module.flags")
+    else {
+        return;
+    };
+    let i32_ty = module.types.int(32);
+    let i8_ty = module.types.int(8);
+    let arm_target = module
+        .target_triple
+        .as_deref()
+        .is_some_and(|triple| triple.starts_with("aarch64") || triple.starts_with("arm"));
+    let roots = module.named_metadata[index].1.clone();
+    let mut has_objc = false;
+    let mut has_class_properties = false;
+    let mut swift = None;
+    let mut appended = Vec::new();
+    for root in roots {
+        let Metadata::Node { operands, .. } = module.metadata(root).clone() else {
+            continue;
+        };
+        if operands.len() != 3 {
+            continue;
+        }
+        let Some(key_id) = metadata_operand_id(&operands[1]) else {
+            continue;
+        };
+        let Some(key) = metadata_text(module, key_id) else {
+            continue;
+        };
+        let behavior = metadata_operand_id(&operands[0])
+            .and_then(|id| metadata_integer(module, id))
+            .unwrap_or(0);
+        let value_id = metadata_operand_id(&operands[2]);
+        let mut new_operands = operands.clone();
+        match key.as_slice() {
+            b"Objective-C Image Info Version" => has_objc = true,
+            b"Objective-C Class Properties" => has_class_properties = true,
+            b"PIC Level" if behavior == 1 || behavior == 7 => {
+                new_operands[0] = MetadataOperand::Inline(metadata_int(module, i32_ty, 8));
+            }
+            b"PIE Level" if behavior == 1 => {
+                new_operands[0] = MetadataOperand::Inline(metadata_int(module, i32_ty, 7));
+            }
+            b"branch-target-enforcement"
+            | b"sign-return-address"
+            | b"sign-return-address-all"
+            | b"sign-return-address-with-bkey"
+                if behavior == 1 =>
+            {
+                new_operands[0] = MetadataOperand::Inline(metadata_int(module, i32_ty, 8));
+                if arm_target
+                    && value_id
+                        .and_then(|id| metadata_integer(module, id))
+                        .is_some_and(|value| value == 1)
+                {
+                    new_operands[2] = MetadataOperand::Inline(metadata_int(module, i32_ty, 2));
+                }
+            }
+            b"Objective-C Image Info Section" => {
+                if let Some(text) = value_id.and_then(|id| metadata_text(module, id)) {
+                    let compact: Vec<u8> = text.into_iter().filter(|byte| *byte != b' ').collect();
+                    if compact != key {
+                        let symbol = module.add_metadata_string(compact);
+                        new_operands[2] = MetadataOperand::Inline(symbol);
+                    }
+                }
+            }
+            b"Objective-C Garbage Collection" => {
+                if let Some(id) = value_id
+                    && let Metadata::Value { ty, value } = module.metadata(id)
+                    && *ty != i8_ty
+                    && let crate::constant::ConstKind::Int(bits) = module.constant(*value).kind
+                {
+                    if bits > 0xff {
+                        swift = Some((
+                            ((bits & 0xff00) >> 8) as u32,
+                            ((bits & 0xff00_0000) >> 24) as u8,
+                            ((bits & 0xff_0000) >> 16) as u8,
+                        ));
+                    }
+                    new_operands[0] = MetadataOperand::Inline(metadata_int(module, i32_ty, 1));
+                    let value = module.const_int(i8_ty, bits & 0xff);
+                    new_operands[2] =
+                        MetadataOperand::Inline(module.add_metadata_value(i8_ty, value));
+                }
+            }
+            b"amdgpu_code_object_version" => {
+                let symbol = module.add_metadata_string(b"amdhsa_code_object_version".to_vec());
+                new_operands[1] = MetadataOperand::Inline(symbol);
+            }
+            _ => {}
+        }
+        if new_operands != operands {
+            if let Metadata::Node { operands, .. } = module.metadata.get_mut(root) {
+                *operands = new_operands;
+            }
+        }
+    }
+    if has_objc && !has_class_properties {
+        appended.push(module_flag_node(
+            module,
+            4,
+            "Objective-C Class Properties",
+            i32_ty,
+            0,
+        ));
+    }
+    if let Some((abi, major, minor)) = swift {
+        appended.push(module_flag_node(
+            module,
+            1,
+            "Swift ABI Version",
+            i32_ty,
+            abi as u128,
+        ));
+        appended.push(module_flag_node(
+            module,
+            1,
+            "Swift Major Version",
+            i8_ty,
+            major as u128,
+        ));
+        appended.push(module_flag_node(
+            module,
+            1,
+            "Swift Minor Version",
+            i8_ty,
+            minor as u128,
+        ));
+    }
+    module.named_metadata[index].1.extend(appended);
+}
+
+fn module_flag_node(
+    module: &mut Module,
+    behavior: u128,
+    key: &str,
+    value_ty: TypeId,
+    value: u128,
+) -> MetadataId {
+    let i32_ty = module.types.int(32);
+    let behavior = metadata_int(module, i32_ty, behavior);
+    let key = module.add_metadata_string(key.as_bytes().to_vec());
+    let value = metadata_int(module, value_ty, value);
+    module.add_metadata(Metadata::Node {
+        distinct: false,
+        operands: vec![
+            MetadataOperand::Inline(behavior),
+            MetadataOperand::Inline(key),
+            MetadataOperand::Inline(value),
+        ],
+    })
+}
+
+fn upgrade_tbaa_metadata(module: &mut Module) {
+    let mut candidates = Vec::new();
+    for (function_id, function) in module.functions.iter() {
+        for (inst_id, inst) in function.insts.iter() {
+            for attachment in inst.metadata() {
+                if attachment.kind == "tbaa" {
+                    candidates.push((function_id, inst_id, attachment.clone()));
+                }
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return;
+    }
+    let i64_ty = module.types.int(64);
+    let mut updates = Vec::new();
+    for (function_id, inst_id, attachment) in candidates {
+        let old = attachment.node;
+        let Metadata::Node { operands, .. } = module.metadata(old).clone() else {
+            continue;
+        };
+        if operands.is_empty() {
+            continue;
+        }
+        if matches!(operands[0], MetadataOperand::Node(_)) && operands.len() >= 3 {
+            continue;
+        }
+        let new = if operands.len() == 3 {
+            let scalar = module.add_metadata(Metadata::Node {
+                distinct: false,
+                operands: vec![operands[0].clone(), operands[1].clone()],
+            });
+            let zero = metadata_int(module, i64_ty, 0);
+            module.add_metadata(Metadata::Node {
+                distinct: false,
+                operands: vec![
+                    MetadataOperand::Node(scalar),
+                    MetadataOperand::Node(scalar),
+                    MetadataOperand::Inline(zero),
+                    operands[2].clone(),
+                ],
+            })
+        } else {
+            let zero = metadata_int(module, i64_ty, 0);
+            module.add_metadata(Metadata::Node {
+                distinct: false,
+                operands: vec![
+                    MetadataOperand::Node(old),
+                    MetadataOperand::Node(old),
+                    MetadataOperand::Inline(zero),
+                ],
+            })
+        };
+        updates.push((function_id, inst_id, attachment, new));
+    }
+    for (function_id, inst_id, attachment, new) in updates {
+        let inst = &mut module.functions[function_id].insts[inst_id];
+        let mut metadata = inst.metadata().to_vec();
+        for existing in &mut metadata {
+            if existing.kind == attachment.kind && existing.node == attachment.node {
+                existing.node = new;
+            }
+        }
+        inst.set_metadata(metadata);
+    }
+}
+
+fn tbaa_node(module: &Module, id: MetadataId) -> Option<&[MetadataOperand]> {
+    match module.metadata(id) {
+        Metadata::Node { operands, .. } => Some(operands),
+        _ => None,
+    }
+}
+
+fn tbaa_operand_node(operand: &MetadataOperand) -> Option<MetadataId> {
+    match operand {
+        MetadataOperand::Inline(id) | MetadataOperand::Node(id) => Some(*id),
+        MetadataOperand::Null => None,
+    }
+}
+
+fn tbaa_int(module: &Module, operand: &MetadataOperand) -> Option<(u128, u32)> {
+    let id = tbaa_operand_node(operand)?;
+    let Metadata::Value { ty, value } = module.metadata(id) else {
+        return None;
+    };
+    let Type::Int(width) = module.types.get(*ty) else {
+        return None;
+    };
+    match module.constant(*value).kind {
+        ConstKind::Int(value) => Some((value, *width)),
+        _ => None,
+    }
+}
+
+fn tbaa_root(module: &Module, id: MetadataId) -> bool {
+    tbaa_node(module, id).is_some_and(|operands| operands.len() < 2)
+}
+
+fn tbaa_scalar(module: &Module, id: MetadataId, visited: &mut FastHashSet<MetadataId>) -> bool {
+    if !visited.insert(id) {
+        return false;
+    }
+    let Some(operands) = tbaa_node(module, id) else {
+        return false;
+    };
+    if operands.len() != 2 && operands.len() != 3 {
+        return false;
+    }
+    if !matches!(
+        tbaa_operand_node(&operands[0]).map(|id| module.metadata(id)),
+        Some(Metadata::String(_))
+    ) {
+        return false;
+    }
+    if operands.len() == 3 && !matches!(tbaa_int(module, &operands[2]), Some((0, _))) {
+        return false;
+    }
+    let Some(parent) = tbaa_operand_node(&operands[1]) else {
+        return false;
+    };
+    tbaa_root(module, parent) || tbaa_scalar(module, parent, visited)
+}
+
+fn tbaa_new_format(module: &Module, id: MetadataId) -> bool {
+    tbaa_node(module, id)
+        .is_some_and(|operands| operands.len() >= 4 && tbaa_operand_node(&operands[0]).is_some())
+}
+
+fn tbaa_acyclic(module: &Module, id: MetadataId) -> bool {
+    let mut visited = FastHashSet::default();
+    let mut current = Some(id);
+    while let Some(id) = current {
+        if !visited.insert(id) {
+            return false;
+        }
+        let Some(operands) = tbaa_node(module, id) else {
+            return false;
+        };
+        current = if tbaa_new_format(module, id) {
+            tbaa_operand_node(&operands[0])
+        } else if tbaa_root(module, id) {
+            None
+        } else {
+            tbaa_operand_node(&operands[1])
+        };
+    }
+    true
+}
+
+fn tbaa_base_width(module: &Module, id: MetadataId, new_format: bool) -> Option<u32> {
+    let operands = tbaa_node(module, id)?;
+    if operands.len() < 2 {
+        return None;
+    }
+    if operands.len() == 2 {
+        return tbaa_scalar(module, id, &mut FastHashSet::default()).then_some(0);
+    }
+    if new_format {
+        if operands.len() % 3 != 0 || tbaa_int(module, &operands[1]).is_none() {
+            return None;
+        }
+    } else if operands.len() % 2 != 1 {
+        return None;
+    }
+    if !new_format
+        && !matches!(
+            tbaa_operand_node(&operands[0]).map(|id| module.metadata(id)),
+            Some(Metadata::String(_))
+        )
+    {
+        return None;
+    }
+    let start = if new_format { 3 } else { 1 };
+    let step = if new_format { 3 } else { 2 };
+    let mut width = None;
+    let mut previous = None;
+    let mut index = start;
+    while index < operands.len() {
+        let Some(field) = tbaa_operand_node(&operands[index]) else {
+            return None;
+        };
+        if tbaa_node(module, field).is_none() {
+            return None;
+        }
+        let Some((offset, offset_width)) = tbaa_int(module, &operands[index + 1]) else {
+            return None;
+        };
+        let entry_width = *width.get_or_insert(offset_width);
+        if entry_width != offset_width {
+            return None;
+        }
+        if previous.is_some_and(|previous| previous > offset) {
+            return None;
+        }
+        previous = Some(offset);
+        if new_format && tbaa_int(module, &operands[index + 2]).is_none() {
+            return None;
+        }
+        index += step;
+    }
+    width
+}
+
+fn tbaa_field(
+    module: &Module,
+    id: MetadataId,
+    offset: u128,
+    new_format: bool,
+) -> Option<(MetadataId, u128)> {
+    let operands = tbaa_node(module, id)?;
+    if operands.len() == 2 {
+        return Some((tbaa_operand_node(&operands[1])?, offset));
+    }
+    let start = if new_format { 3 } else { 1 };
+    let step = if new_format { 3 } else { 2 };
+    let mut index = start;
+    while index < operands.len() {
+        let (field_offset, _) = tbaa_int(module, &operands[index + 1])?;
+        if field_offset > offset {
+            if index == start {
+                return None;
+            }
+            let previous = index - step;
+            let (previous_offset, _) = tbaa_int(module, &operands[previous + 1])?;
+            return Some((
+                tbaa_operand_node(&operands[previous])?,
+                offset - previous_offset,
+            ));
+        }
+        index += step;
+    }
+    let last = operands.len() - step;
+    let (last_offset, _) = tbaa_int(module, &operands[last + 1])?;
+    Some((tbaa_operand_node(&operands[last])?, offset - last_offset))
+}
+
+fn tbaa_valid(module: &Module, id: MetadataId) -> bool {
+    let Some(operands) = tbaa_node(module, id) else {
+        return false;
+    };
+    if operands.is_empty() {
+        return false;
+    }
+    let struct_path = tbaa_operand_node(&operands[0])
+        .is_some_and(|id| tbaa_node(module, id).is_some())
+        && operands.len() >= 3;
+    if !struct_path {
+        return false;
+    }
+    let Some(base) = tbaa_operand_node(&operands[0]) else {
+        return false;
+    };
+    let Some(access) = tbaa_operand_node(&operands[1]) else {
+        return false;
+    };
+    let new_format = tbaa_new_format(module, access);
+    if new_format {
+        if operands.len() != 4 && operands.len() != 5 {
+            return false;
+        }
+        if tbaa_int(module, &operands[3]).is_none() {
+            return false;
+        }
+    } else if operands.len() >= 5 {
+        return false;
+    }
+    let immutability = if new_format { 4 } else { 3 };
+    if operands.len() == immutability + 1
+        && !matches!(tbaa_int(module, &operands[immutability]), Some((0 | 1, _)))
+    {
+        return false;
+    }
+    if !new_format && !tbaa_scalar(module, access, &mut FastHashSet::default()) {
+        return false;
+    }
+    if new_format && !tbaa_acyclic(module, access) {
+        return false;
+    }
+    let Some((mut offset, offset_width)) = tbaa_int(module, &operands[2]) else {
+        return false;
+    };
+    let mut current = base;
+    let mut seen = false;
+    let mut path = FastHashSet::default();
+    while !tbaa_root(module, current) {
+        if !path.insert(current) {
+            return false;
+        }
+        let Some(width) = tbaa_base_width(module, current, new_format) else {
+            return false;
+        };
+        if current == access {
+            seen = true;
+        }
+        if tbaa_scalar(module, current, &mut FastHashSet::default()) || current == access {
+            if offset != 0 {
+                return false;
+            }
+        }
+        if width != offset_width
+            && !(width == 0 && offset == 0)
+            && !(new_format && width == u32::MAX)
+        {
+            return false;
+        }
+        if new_format && seen {
+            break;
+        }
+        let Some((next, next_offset)) = tbaa_field(module, current, offset, new_format) else {
+            return false;
+        };
+        current = next;
+        offset = next_offset;
+    }
+    seen
+}
+
+fn strip_invalid_tbaa(module: &mut Module) {
+    let mut invalid = false;
+    'outer: for (_, function) in module.functions.iter() {
+        for (_, inst) in function.insts.iter() {
+            for attachment in inst.metadata() {
+                if attachment.kind == "tbaa" && !tbaa_valid(module, attachment.node) {
+                    invalid = true;
+                    break 'outer;
+                }
+            }
+        }
+    }
+    if !invalid {
+        return;
+    }
+    for function in module.functions.values_mut() {
+        for inst in function.insts.values_mut() {
+            if inst
+                .metadata()
+                .iter()
+                .any(|attachment| attachment.kind == "tbaa")
+            {
+                let metadata: Vec<_> = inst
+                    .metadata()
+                    .iter()
+                    .filter(|attachment| attachment.kind != "tbaa")
+                    .cloned()
+                    .collect();
+                inst.set_metadata(metadata);
+            }
+        }
+    }
+}
+
+fn upgrade_lifetime_intrinsics(module: &mut Module) {
+    struct LifetimeCall {
+        function: FuncId,
+        inst: crate::inst::InstId,
+        base: &'static str,
+        ptr: Operand,
+        ptr_ty: TypeId,
+        addrspace: u32,
+    }
+
+    reconcile_lifetime_declarations(module);
+
+    let mut calls = Vec::new();
+    let mut removed = Vec::new();
+    let function_ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
+    for function_id in function_ids {
+        let function = &module.functions[function_id];
+        if function.is_declaration {
+            continue;
+        }
+        let block_ids: Vec<BlockId> = function.blocks_in_order().map(|(id, _)| id).collect();
+        for block in block_ids {
+            for &inst in &function.blocks[block].insts {
+                let InstKind::Call { data, .. } = &function.insts[inst].kind else {
+                    continue;
+                };
+                let OperandKind::Function(callee) = data.callee.kind() else {
+                    continue;
+                };
+                let name = module.name(module.functions[callee].name);
+                let base = if name.starts_with("llvm.lifetime.start") {
+                    "llvm.lifetime.start"
+                } else if name.starts_with("llvm.lifetime.end") {
+                    "llvm.lifetime.end"
+                } else {
+                    continue;
+                };
+                if data.args.len() != 2 {
+                    continue;
+                }
+                let Some(ptr) = lifetime_base_pointer(module, function, data.args[1]) else {
+                    removed.push((function_id, block, inst));
+                    continue;
+                };
+                let Type::Pointer(addrspace) = module.types.get(ptr.ty) else {
+                    removed.push((function_id, block, inst));
+                    continue;
+                };
+                calls.push(LifetimeCall {
+                    function: function_id,
+                    inst,
+                    base,
+                    ptr,
+                    ptr_ty: ptr.ty,
+                    addrspace: *addrspace,
+                });
+            }
+        }
+    }
+
+    for (function_id, block, inst) in removed {
+        let function = &mut module.functions[function_id];
+        if let Some(index) = function.blocks[block]
+            .insts
+            .iter()
+            .position(|id| *id == inst)
+        {
+            let records = function.insts[inst].debug_records().to_vec();
+            function.blocks[block].insts.remove(index);
+            if let Some(next) = function.blocks[block].insts.get(index).copied()
+                && !records.is_empty()
+            {
+                let mut merged = records;
+                merged.extend_from_slice(function.insts[next].debug_records());
+                function.insts[next].set_debug_records(merged);
+            }
+        }
+    }
+
+    for call in calls {
+        let name = format!("{}.p{}", call.base, call.addrspace);
+        let symbol = module.intern(&name);
+        let id = module.function_or_insert(symbol);
+        let ret = module.types.void();
+        let fn_ty = module.types.function(ret, vec![call.ptr_ty], false);
+        let function = &mut module.functions[id];
+        if function.is_placeholder || function.is_declaration {
+            function.is_declaration = true;
+            function.is_placeholder = false;
+            if function.param_count() != 1 || function.ty != fn_ty {
+                function.replace_signature(fn_ty, &[(None, call.ptr_ty)]);
+            }
+        }
+        let function = &mut module.functions[call.function];
+        let InstKind::Call { data, .. } = &mut function.insts[call.inst].kind else {
+            continue;
+        };
+        data.fn_ty = fn_ty;
+        data.callee = Operand::function(fn_ty, id);
+        data.args = vec![call.ptr];
+        data.arg_attrs = vec![empty_attributes()];
+    }
+}
+
+fn reconcile_lifetime_declarations(module: &mut Module) {
+    let declarations: Vec<(FuncId, String)> = module
+        .functions
+        .iter()
+        .filter(|(_, function)| function.is_declaration)
+        .filter_map(|(id, function)| {
+            let name = module.name(function.name);
+            (name.starts_with("llvm.lifetime.start") || name.starts_with("llvm.lifetime.end"))
+                .then(|| (id, name.to_string()))
+        })
+        .collect();
+    for (id, name) in declarations {
+        let (base, suffix) = if let Some(suffix) = name.strip_prefix("llvm.lifetime.start") {
+            ("llvm.lifetime.start", suffix)
+        } else if let Some(suffix) = name.strip_prefix("llvm.lifetime.end") {
+            ("llvm.lifetime.end", suffix)
+        } else {
+            continue;
+        };
+        let Type::Function { params, .. } = module.types.get(module.functions[id].ty) else {
+            continue;
+        };
+        let ptr_param = match params.as_slice() {
+            [param] => Some(*param),
+            [_, param] => Some(*param),
+            _ => None,
+        };
+        let Some(ptr_param) = ptr_param else {
+            continue;
+        };
+        let Type::Pointer(addrspace) = module.types.get(ptr_param) else {
+            continue;
+        };
+        let addrspace = *addrspace;
+        let ptr_ty = module.types.pointer_in(addrspace);
+        let ret = module.types.void();
+        let fn_ty = module.types.function(ret, vec![ptr_ty], false);
+        let target = format!("{base}.p{addrspace}");
+        let symbol = module.intern(&target);
+        let existing = module.function_named(symbol);
+        if let Some(existing) = existing
+            && existing != id
+        {
+            let function = &mut module.functions[existing];
+            function.is_declaration = true;
+            function.is_placeholder = false;
+            if function.param_count() != 1 || function.ty != fn_ty {
+                function.replace_signature(fn_ty, &[(None, ptr_ty)]);
+            }
+            {
+                let source = &mut module.functions[id];
+                if source.param_count() != 1 || source.ty != fn_ty {
+                    source.replace_signature(fn_ty, &[(None, ptr_ty)]);
+                }
+            }
+            module.merge_function(id, existing);
+            continue;
+        }
+        let function = &mut module.functions[id];
+        function.is_declaration = true;
+        function.is_placeholder = false;
+        if function.param_count() != 1 || function.ty != fn_ty {
+            function.replace_signature(fn_ty, &[(None, ptr_ty)]);
+        }
+        if suffix != format!(".p{addrspace}") {
+            module.rename_function(id, symbol);
+        }
+    }
+}
+
+fn lifetime_base_pointer(
+    module: &Module,
+    function: &Function,
+    operand: Operand,
+) -> Option<Operand> {
+    let mut current = operand;
+    let mut seen = FastHashSet::default();
+    loop {
+        let OperandKind::Local(local) = current.kind() else {
+            return None;
+        };
+        if !seen.insert(local) {
+            return None;
+        }
+        let local = function.local(local);
+        if local.is_param() {
+            return None;
+        }
+        let inst = local.def()?;
+        match &function.insts[inst].kind {
+            InstKind::Cast {
+                op: CastOp::BitCast | CastOp::AddrSpaceCast,
+                value,
+                ..
+            } => current = *value,
+            InstKind::Gep { ptr, indices, .. }
+                if indices.iter().all(|index| zero_gep_index(module, index)) =>
+            {
+                current = *ptr;
+            }
+            InstKind::Alloca { .. } => return Some(current),
+            _ => return None,
+        }
+    }
+}
+
+fn zero_gep_index(module: &Module, index: &GepIndex) -> bool {
+    let OperandKind::Const(id) = index.value.kind() else {
+        return false;
+    };
+    match &module.constant(id).kind {
+        ConstKind::Int(0) | ConstKind::ZeroInitializer => true,
+        ConstKind::Aggregate(elements) => elements
+            .iter()
+            .all(|element| matches!(module.constant(*element).kind, ConstKind::Int(0))),
+        _ => false,
+    }
+}
+
+pub fn upgrade_intrinsic_declarations(module: &mut Module) {
+    let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
+    for id in ids {
+        let name = module.name(module.functions[id].name).to_string();
+        let Some(info) = crate::intrinsics::attributes_for(&name) else {
+            continue;
+        };
+        let group_text = module.functions[id]
+            .attr_group()
+            .and_then(|group| module.attr_group_text(group))
+            .map(str::to_owned);
+        let function = &mut module.functions[id];
+        let mut function_attrs: Vec<Attribute> = function.attrs.iter().cloned().collect();
+        if let Some(text) = group_text {
+            function_attrs.extend(split_attr_tokens(&text).into_iter().map(Attribute));
+        }
+        function.attrs =
+            into_attributes(merge_intrinsic_attrs(function_attrs, info.fn_attrs, true));
+        function.set_attr_group(None);
+
+        for (arg_no, set) in info.args {
+            let text = crate::intrinsics::arg_attr_text(*set);
+            if text.is_empty() {
+                continue;
+            }
+            if *arg_no == 0 {
+                let attrs: Vec<Attribute> = function.ret_attrs.iter().cloned().collect();
+                function.ret_attrs = into_attributes(merge_intrinsic_attrs(attrs, text, false));
+                continue;
+            }
+            let index = *arg_no as usize - 1;
+            if index >= function.param_count() {
+                continue;
+            }
+            let attrs = function.param_attrs(index).to_vec();
+            function.set_param_attrs(
+                index,
+                into_attributes(merge_intrinsic_attrs(attrs, text, false)),
+            );
+        }
+    }
+}
+
+/// Rewrites intrinsic names whose overload suffix was omitted or spelled with
+/// a non-canonical type, matching `Intrinsic::getName`'s mangling.
+fn remangle_intrinsic_declarations(module: &mut Module) {
+    fn canonical(module: &Module, name: &str, ty: TypeId) -> Option<String> {
+        let (ret, params) = match module.types.get(ty) {
+            Type::Function { ret, params, .. } => (*ret, params.as_slice()),
+            _ => return None,
+        };
+        if name.starts_with("llvm.experimental.memset.pattern.") && params.len() >= 3 {
+            return Some(format!(
+                "llvm.experimental.memset.pattern.{}.{}.{}",
+                mangle_type(&module.types, params[0]),
+                mangle_type(&module.types, params[1]),
+                mangle_type(&module.types, params[2])
+            ));
+        }
+        if name.starts_with("llvm.experimental.deoptimize.")
+            && matches!(module.types.get(ret), Type::Void)
+        {
+            return Some("llvm.experimental.deoptimize.isVoid".to_string());
+        }
+        if name.starts_with("llvm.vector.extract.") && !params.is_empty() {
+            return Some(format!(
+                "llvm.vector.extract.{}.{}",
+                mangle_type(&module.types, ret),
+                mangle_type(&module.types, params[0])
+            ));
+        }
+        if name.starts_with("llvm.vector.insert.") && params.len() >= 2 {
+            return Some(format!(
+                "llvm.vector.insert.{}.{}",
+                mangle_type(&module.types, params[0]),
+                mangle_type(&module.types, params[1])
+            ));
+        }
+        if (name == "llvm.fptrunc.round" || name.starts_with("llvm.fptrunc.round."))
+            && !params.is_empty()
+        {
+            return Some(format!(
+                "llvm.fptrunc.round.{}.{}",
+                mangle_type(&module.types, ret),
+                mangle_type(&module.types, params[0])
+            ));
+        }
+        if name.starts_with("llvm.experimental.gc.relocate.") {
+            return Some(format!(
+                "llvm.experimental.gc.relocate.{}",
+                mangle_type(&module.types, ret)
+            ));
+        }
+        if name.starts_with("llvm.fshr.") && !params.is_empty() {
+            return Some(format!(
+                "llvm.fshr.{}",
+                mangle_type(&module.types, params[0])
+            ));
+        }
+        if name == "llvm.threadlocal.address" {
+            return Some("llvm.threadlocal.address.p0".to_string());
+        }
+        if name.starts_with("llvm.ssa.copy.") {
+            return Some(format!("llvm.ssa.copy.{}", mangle_type(&module.types, ret)));
+        }
+        if name == "llvm.structured.alloca" || name.starts_with("llvm.structured.alloca.") {
+            return Some(format!(
+                "llvm.structured.alloca.{}",
+                mangle_type(&module.types, ret)
+            ));
+        }
+        if name.starts_with("llvm.ptr.annotation.") && !params.is_empty() {
+            return Some(format!(
+                "llvm.ptr.annotation.{}.{}",
+                mangle_type(&module.types, ret),
+                mangle_type(&module.types, params[0])
+            ));
+        }
+        if matches!(
+            name,
+            "llvm.aarch64.thread.pointer"
+                | "llvm.arm.thread.pointer"
+                | "llvm.ppc.thread.pointer"
+                | "llvm.thread.pointer"
+        ) {
+            return Some("llvm.thread.pointer.p0".to_string());
+        }
+        if (name.starts_with("llvm.ctlz.") || name.starts_with("llvm.cttz."))
+            && let Some(stripped) = name.strip_suffix(".p0")
+        {
+            return Some(stripped.to_string());
+        }
+        if name.starts_with("llvm.experimental.gc.get.pointer.base.")
+            && let Some(stripped) = name.strip_suffix(".p0")
+        {
+            return Some(stripped.to_string());
+        }
+        if name.starts_with("llvm.prefetch") && !name.ends_with(".p0") {
+            let pointer = params.first()?;
+            return Some(format!(
+                "llvm.prefetch.{}",
+                mangle_type(&module.types, *pointer)
+            ));
+        }
+        if name.starts_with("llvm.invariant.start") || name.starts_with("llvm.invariant.end") {
+            let base = if name.starts_with("llvm.invariant.start") {
+                "llvm.invariant.start"
+            } else {
+                "llvm.invariant.end"
+            };
+            let pointer = params
+                .iter()
+                .rev()
+                .find(|param| matches!(module.types.get(**param), Type::Pointer(_)))?;
+            let canonical = format!("{base}.{}", mangle_type(&module.types, *pointer));
+            if canonical != name {
+                return Some(canonical);
+            }
+            return None;
+        }
+        if (name.starts_with("llvm.masked.gather") || name.starts_with("llvm.masked.scatter"))
+            && !name
+                .rsplit('.')
+                .next()
+                .is_some_and(|last| last.starts_with('v') && last.contains('p'))
+        {
+            let pointer = if name.starts_with("llvm.masked.gather") {
+                params.first()?
+            } else {
+                params.get(1)?
+            };
+            return Some(format!(
+                "{}.{}",
+                name.rsplit_once('.').map_or(name, |(base, _)| base),
+                mangle_type(&module.types, *pointer)
+            ));
+        }
+        if name.starts_with("llvm.amdgcn.wmma.bf16f32.") && !name.ends_with(".v8f32") {
+            return Some(format!("{name}.v8f32"));
+        }
+        if name.starts_with("llvm.amdgcn.image.") {
+            let resource = params.iter().copied().find(|param| {
+                matches!(
+                    module.types.get(*param),
+                    Type::Vector { elem, len, .. }
+                        if matches!(module.types.get(*elem), Type::Int(32))
+                            && matches!(*len, 4 | 8)
+                )
+            });
+            if let Some(resource) = resource {
+                let suffix = mangle_type(&module.types, resource);
+                if !name.ends_with(&format!(".{suffix}")) {
+                    return Some(format!("{name}.{suffix}"));
+                }
+            }
+        }
+        None
+    }
+
+    let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
+    let mut renames = Vec::new();
+    for id in ids {
+        let name = module.name(module.functions[id].name).to_string();
+        let ty = module.functions[id].ty;
+        if module.types.is_valid(ty)
+            && let Some(canonical) = canonical(module, &name, ty)
+            && canonical != name
+        {
+            renames.push((id, canonical));
+        }
+    }
+    if renames.is_empty() {
+        return;
+    }
+    renames.sort_by_key(|(id, _)| id.index());
+    let moves_to_end: Vec<bool> = renames
+        .iter()
+        .map(|(id, _)| {
+            let name = module.name(module.functions[*id].name);
+            // Target image intrinsics keep their declaration position; ctlz
+            // and cttz were already re-inserted at their call sites.
+            !name.starts_with("llvm.amdgcn.image.")
+                && !name.starts_with("llvm.ctlz.")
+                && !name.starts_with("llvm.cttz.")
+                && !name.starts_with("llvm.ptr.annotation.")
+        })
+        .collect();
+    for (id, _) in &renames {
+        let temporary = module.intern(&format!(".remangle.{}", id.index()));
+        module.rename_function(*id, temporary);
+    }
+    for ((id, canonical), move_to_end) in renames.into_iter().zip(moves_to_end) {
+        let canonical = module.intern(&canonical);
+        if let Some(existing) = module.function_named(canonical) {
+            let (survivor, victim) = if existing.index() < id.index() {
+                (existing, id)
+            } else {
+                (id, existing)
+            };
+            if module.functions[survivor].calling_conv == 0 {
+                module.functions[survivor].calling_conv = module.functions[victim].calling_conv;
+            }
+            module.merge_function(victim, survivor);
+            module.rename_function(survivor, canonical);
+        } else {
+            module.rename_function(id, canonical);
+            if move_to_end {
+                module.move_function_to_end(id);
+            }
+        }
+    }
+}
+
+fn token_text(kind: &TokenKind<'_>) -> String {
+    match kind {
+        TokenKind::Local(name) => format!("%{name}"),
+        TokenKind::Global(name) => format!("@{name}"),
+        TokenKind::Comdat(name) => format!("${name}"),
+        TokenKind::Meta(name) => format!("!{name}"),
+        TokenKind::MetaStr(bytes) => format!("!{}", quote_bytes(bytes)),
+        TokenKind::AttrGroup(value) => format!("#{value}"),
+        TokenKind::DbgRecord(name) => format!("#{name}"),
+        TokenKind::Ident(text) => text.to_string(),
+        TokenKind::Int(value) => value.to_string(),
+        TokenKind::Float(text) => text.to_string(),
+        TokenKind::Str(bytes) => quote_bytes(bytes),
+        TokenKind::CStr(bytes) => format!("c{}", quote_bytes(bytes)),
+        TokenKind::Punct(ch) => ch.to_string(),
+        TokenKind::Ellipsis => "...".to_string(),
+        TokenKind::Eol => "\n".to_string(),
+        TokenKind::Eof => String::new(),
+    }
+}
+
+fn is_function_only_attr(text: &str) -> bool {
+    matches!(text, "allocsize" | "vscale_range" | "allockind")
+}
+
+fn is_value_attr_keyword(text: &str) -> bool {
+    is_attr_keyword(text) && !is_function_only_attr(text)
+}
+
+fn is_attr_keyword(text: &str) -> bool {
+    matches!(
+        text,
+        "alwaysinline"
+            | "builtin"
+            | "cold"
+            | "convergent"
+            | "disable_sanitizer_instrumentation"
+            | "hot"
+            | "inaccessiblememonly"
+            | "inaccessiblemem_or_argmemonly"
+            | "inlinehint"
+            | "jumptable"
+            | "memory"
+            | "minsize"
+            | "mustprogress"
+            | "naked"
+            | "nobuiltin"
+            | "nocallback"
+            | "nocf_check"
+            | "nodivergences"
+            | "noduplicate"
+            | "noinline"
+            | "nomerge"
+            | "noredzone"
+            | "nonlazybind"
+            | "noprofile"
+            | "norecurse"
+            | "noreturn"
+            | "nosync"
+            | "nounwind"
+            | "null_pointer_is_valid"
+            | "optdebug"
+            | "optforfuzzing"
+            | "optnone"
+            | "optsize"
+            | "presplitcoroutine"
+            | "readnone"
+            | "readonly"
+            | "returns_twice"
+            | "safestack"
+            | "speculatable"
+            | "speculative_load_hardening"
+            | "ssp"
+            | "sspreq"
+            | "sspstrong"
+            | "strictfp"
+            | "uwtable"
+            | "willreturn"
+            | "nofree"
+            | "nosanitize_coverage"
+            | "noundef"
+            | "zeroext"
+            | "signext"
+            | "inreg"
+            | "noalias"
+            | "nonnull"
+            | "align"
+            | "alignstack"
+            | "allocsize"
+            | "allockind"
+            | "vscale_range"
+            | "dereferenceable"
+            | "dereferenceable_or_null"
+            | "byval"
+            | "byref"
+            | "sret"
+            | "elementtype"
+            | "swiftself"
+            | "swifterror"
+            | "immarg"
+            | "returned"
+            | "nofpclass"
+            | "range"
+            | "captures"
+            | "denormal_fpenv"
+            | "allocalign"
+            | "allocptr"
+            | "nest"
+            | "nocapture"
+            | "writeonly"
+            | "dead_on_unwind"
+            | "writable"
+            | "initializes"
+            | "preallocated"
+            | "inalloca"
+            | "sanitize_address"
+            | "sanitize_memory"
+            | "sanitize_thread"
+            | "sanitize_hwaddress"
+            | "sanitize_memtag"
+            | "shadowcallstack"
+            | "preserve_allcc"
+            | "preserve_mostcc"
+            | "swiftcc"
+            | "tailcc"
+            | "fastcc"
+            | "coldcc"
+            | "argmemonly"
+            | "coro_elide_safe"
+            | "coro_only_destroy_when_complete"
+            | "dead_on_return"
+            | "flatten"
+            | "fn_ret_thunk_extern"
+            | "hybrid_patchable"
+            | "nodivergencesource"
+            | "noext"
+            | "nocreateundeforpoison"
+            | "noimplicitfloat"
+            | "noipa"
+            | "nooutline"
+            | "nosanitize_bounds"
+            | "sanitize_alloc_token"
+            | "sanitize_numerical_stability"
+            | "sanitize_realtime"
+            | "sanitize_realtime_blocking"
+            | "sanitize_type"
+            | "skipprofile"
+            | "swiftasync"
+    )
+}
+
+struct ParsedCall {
+    fastmath: FastMath,
+    calling_conv: u32,
+    attrs: Vec<Attribute>,
+    operand_bundles: Vec<OperandBundle>,
+    ret_attrs: Vec<Attribute>,
+    ret_ty: TypeId,
+    fn_ty: TypeId,
+    callee: Operand,
+    args: Vec<Operand>,
+    arg_attrs: Vec<Arc<Vec<Attribute>>>,
+    varargs: bool,
+}
+
+const METADATA_DENSE_LIMIT: u32 = 1 << 16;
+
+#[derive(Default)]
+struct MetadataSlots {
+    dense: Vec<Option<MetadataId>>,
+    sparse: FastHashMap<u32, MetadataId>,
+}
+
+impl MetadataSlots {
+    fn get(&self, number: u32) -> Option<MetadataId> {
+        match self.dense.get(number as usize) {
+            Some(slot) => *slot,
+            None => self.sparse.get(&number).copied(),
+        }
+    }
+
+    fn set(&mut self, number: u32, id: MetadataId) {
+        if number < METADATA_DENSE_LIMIT {
+            let index = number as usize;
+            if self.dense.len() <= index {
+                self.dense.resize(index + 1, None);
+            }
+            self.dense[index] = Some(id);
+        } else {
+            self.sparse.insert(number, id);
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (u32, MetadataId)> + '_ {
+        self.dense
+            .iter()
+            .enumerate()
+            .filter_map(|(index, slot)| (*slot).map(|id| (index as u32, id)))
+            .chain(self.sparse.iter().map(|(&number, &id)| (number, id)))
+    }
+}
+
+/// Above this numbered slot, fall back to a name map so a pathological
+/// `%4294967295` cannot force a huge allocation.
+const SLOT_LOCAL_LIMIT: usize = 1 << 16;
+
+fn slot_index(name: &str) -> Option<usize> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || (bytes.len() > 1 && bytes[0] == b'0') {
+        return None;
+    }
+    let mut value = 0usize;
+    for &byte in bytes {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        value = value
+            .checked_mul(10)?
+            .checked_add(usize::from(byte - b'0'))?;
+    }
+    (value < SLOT_LOCAL_LIMIT).then_some(value)
+}
+
+struct PendingCalleeAddrspace {
+    symbol: Symbol,
+    addrspace: Option<u32>,
+    span: Span,
+}
+
+struct PendingLocalCalleeAddrspace {
+    local: LocalId,
+    addrspace: Option<u32>,
+    span: Span,
+}
+
+/// Two-token lookahead without a heap allocation.
+///
+/// The parser only ever needs the current token and one token after it, so a
+/// fixed window avoids the per-token `VecDeque` bookkeeping on the hot path.
+struct TokenWindow<'a> {
+    slots: [Option<Token<'a>>; 2],
+    head: usize,
+    len: usize,
+}
+
+impl<'a> TokenWindow<'a> {
+    fn new() -> Self {
+        Self {
+            slots: [None, None],
+            head: 0,
+            len: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline(always)]
+    fn clear(&mut self) {
+        self.slots[0] = None;
+        self.slots[1] = None;
+        self.head = 0;
+        self.len = 0;
+    }
+
+    #[inline(always)]
+    fn push(&mut self, token: Token<'a>) {
+        debug_assert!(self.len < 2);
+        let index = (self.head + self.len) & 1;
+        self.slots[index] = Some(token);
+        self.len += 1;
+    }
+
+    #[inline(always)]
+    fn front(&self) -> &Token<'a> {
+        self.slots[self.head]
+            .as_ref()
+            .expect("parser always keeps a token")
+    }
+
+    #[inline(always)]
+    fn get(&self, offset: usize) -> &Token<'a> {
+        let offset = offset.min(self.len.saturating_sub(1));
+        self.slots[(self.head + offset) & 1]
+            .as_ref()
+            .expect("parser always keeps a token")
+    }
+
+    #[inline(always)]
+    fn pop_front(&mut self) -> Token<'a> {
+        let token = self.slots[self.head]
+            .take()
+            .expect("parser always keeps a token");
+        self.head = (self.head + 1) & 1;
+        self.len -= 1;
+        token
+    }
+}
+
+enum DebugFieldValue {
+    Null,
+    Meta(MetadataId),
+    Str(Vec<u8>),
+    Int(u64),
+    WideInt(u128),
+    BigInt {
+        low: u128,
+        high: u64,
+        negative: bool,
+    },
+    Signed(i64),
+    WideSigned(i128),
+    Names(Vec<DebugName>),
+    MetaList(Vec<MetadataId>),
+}
+
+enum DebugName {
+    Ident(String),
+    Number(u64),
+}
+
+fn debug_field<'a>(
+    fields: &'a [(&str, DebugFieldValue)],
+    name: &str,
+) -> Option<&'a DebugFieldValue> {
+    fields
+        .iter()
+        .find_map(|(field, value)| (*field == name).then_some(value))
+}
+
+fn debug_wide_value(fields: &[(&str, DebugFieldValue)], name: &str) -> u128 {
+    match debug_field(fields, name) {
+        Some(DebugFieldValue::Int(value)) => u128::from(*value),
+        Some(DebugFieldValue::Signed(value)) => *value as u128,
+        Some(DebugFieldValue::WideInt(value)) => *value,
+        Some(DebugFieldValue::WideSigned(value)) => *value as u128,
+        Some(DebugFieldValue::BigInt { low, .. }) => *low,
+        _ => 0,
+    }
+}
+
+fn debug_int(fields: &[(&str, DebugFieldValue)], name: &str) -> Option<u64> {
+    match debug_field(fields, name)? {
+        DebugFieldValue::Int(value) => Some(*value),
+        DebugFieldValue::Signed(value) => Some(*value as u64),
+        _ => None,
+    }
+}
+
+fn debug_signed(fields: &[(&str, DebugFieldValue)], name: &str) -> Option<i64> {
+    match debug_field(fields, name)? {
+        DebugFieldValue::Int(value) => Some(*value as i64),
+        DebugFieldValue::Signed(value) => Some(*value),
+        _ => None,
+    }
+}
+
+fn debug_bool(fields: &[(&str, DebugFieldValue)], name: &str) -> Option<bool> {
+    match debug_field(fields, name)? {
+        DebugFieldValue::Int(value) => Some(*value != 0),
+        DebugFieldValue::Signed(value) => Some(*value != 0),
+        _ => None,
+    }
+}
+
+fn debug_enum(
+    fields: &[(&str, DebugFieldValue)],
+    name: &str,
+    parse: fn(&str) -> Option<u64>,
+) -> Option<u64> {
+    match debug_field(fields, name)? {
+        DebugFieldValue::Int(value) => Some(*value),
+        DebugFieldValue::Signed(value) => Some(*value as u64),
+        DebugFieldValue::Names(names) => match names.first()? {
+            DebugName::Ident(name) => parse(name),
+            DebugName::Number(value) => Some(*value),
+        },
+        _ => None,
+    }
+}
+
+fn debug_flags(
+    fields: &[(&str, DebugFieldValue)],
+    name: &str,
+    parse: fn(&str) -> Option<u64>,
+) -> Option<u64> {
+    match debug_field(fields, name)? {
+        DebugFieldValue::Int(value) => Some(*value),
+        DebugFieldValue::Signed(value) => Some(*value as u64),
+        DebugFieldValue::Names(names) => {
+            let mut flags = 0;
+            for name in names {
+                flags |= match name {
+                    DebugName::Ident(name) => parse(name)?,
+                    DebugName::Number(value) => *value,
+                };
+            }
+            Some(flags)
+        }
+        _ => None,
+    }
+}
+
+fn parse_checksum_kind(name: &str) -> Option<u64> {
+    Some(match name {
+        "CSK_MD5" => 1,
+        "CSK_SHA1" => 2,
+        "CSK_SHA256" => 3,
+        _ => return None,
+    })
+}
+
+pub(crate) fn append_deref_expression(elements: &mut Vec<u64>) {
+    // Match DIExpression::foldConstantMath, which drops a trailing
+    // `DW_OP_plus_uconst 0` as a no-op.
+    while elements.ends_with(&[0x23, 0]) {
+        elements.truncate(elements.len() - 2);
+    }
+    let mut result = Vec::with_capacity(elements.len() + 1);
+    let mut inserted = false;
+    let mut index = 0;
+    while index < elements.len() {
+        let op = elements[index];
+        let size = debug::expression_op_size(op).min(elements.len() - index);
+        if !inserted && (op == 0x9f || op == 0x1000) {
+            result.push(0x06);
+            inserted = true;
+        }
+        result.extend_from_slice(&elements[index..index + size]);
+        index += size;
+    }
+    if !inserted {
+        result.push(0x06);
+    }
+    *elements = result;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum UseKey {
+    Local { function: FuncId, local: LocalId },
+    Const(ConstId),
+    Global(GlobalId),
+    Function(FuncId),
+}
+
+#[derive(Clone, Debug)]
+struct UseListOrder {
+    key: Option<UseKey>,
+    indices: Vec<u32>,
+    label: bool,
+    function: Option<FuncId>,
+    block: Option<BlockId>,
+}
+
+#[derive(Default)]
+struct SummaryText {
+    modules: Vec<(u32, SummaryModule)>,
+    gvs: Vec<SummaryGvText>,
+    type_ids: Vec<SummaryTypeIdText>,
+    vtables: Vec<SummaryVtableText>,
+    flags: u64,
+    block_count: u64,
+    saw_flags: bool,
+    saw_block_count: bool,
+}
+
+struct SummaryGvText {
+    slot: u32,
+    guid: Option<u64>,
+    name: Option<Vec<u8>>,
+    summaries: Vec<SummaryValueText>,
+}
+
+#[derive(Default)]
+struct SummaryValueText {
+    kind: String,
+    module_slot: Option<u32>,
+    flags: SummaryFlags,
+    insts: u64,
+    func_flags: u64,
+    refs: Vec<(u32, RefKind)>,
+    calls: Vec<(u32, u8, bool)>,
+    var_readonly: bool,
+    var_writeonly: bool,
+    var_constant: bool,
+    vcall_visibility: u8,
+    vtable_funcs: Vec<(u32, u64)>,
+    aliasee: Option<u32>,
+    type_tests: Vec<u32>,
+    type_test_assume_vcalls: Vec<(u32, u64)>,
+    type_checked_load_vcalls: Vec<(u32, u64)>,
+    type_test_assume_const_vcalls: Vec<(u32, u64, Vec<u64>)>,
+    type_checked_load_const_vcalls: Vec<(u32, u64, Vec<u64>)>,
+    allocs: Vec<AllocInfo>,
+    callsites: Vec<SummaryCallsiteText>,
+}
+
+struct SummaryCallsiteText {
+    callee: Option<u32>,
+    clones: Vec<u64>,
+    stack_ids: Vec<u64>,
+}
+
+struct SummaryTypeIdText {
+    slot: u32,
+    name: Vec<u8>,
+    kind: u8,
+    size_m1_bit_width: u64,
+    align_log2: u64,
+    size_m1: u64,
+    bit_mask: u64,
+    inline_bits: u64,
+    wpd: Vec<WpdResolution>,
+}
+
+struct SummaryVtableText {
+    slot: u32,
+    name: Vec<u8>,
+    entries: Vec<(u64, u32)>,
+}
+
+struct Parser<'a> {
+    lexer: Lexer<'a>,
+    tokens: TokenWindow<'a>,
+    lex_error: Option<Error>,
+    finished: bool,
+    module: Module,
+    local_names: FastHashMap<Cow<'a, str>, LocalId>,
+    short_locals: FastHashMap<u64, LocalId>,
+    local_cache: [LocalCacheEntry; LOCAL_CACHE_LEN],
+    local_generation: u32,
+    slot_locals: Vec<Option<LocalId>>,
+    large_slot_locals: FastHashMap<Cow<'a, str>, LocalId>,
+    slot_symbols: Vec<Option<Symbol>>,
+    next_value: u32,
+    next_unnamed: u64,
+    unnamed_symbols: FastHashMap<u32, Symbol>,
+    metadata_slots: MetadataSlots,
+    metadata_node_cache: FastHashMap<u64, MetadataId>,
+    debug_node_cache: FastHashMap<u64, MetadataId>,
+    empty_di_expression: Option<MetadataId>,
+    di_expression_cache: FastHashMap<&'a str, MetadataId>,
+    debug_fields: Vec<(&'a str, DebugFieldValue)>,
+    metadata_operand_scratch: Vec<MetadataOperand>,
+    metadata_line_cache: FastHashMap<&'a str, MetadataId>,
+    metadata_redirects: FastHashMap<MetadataId, MetadataId>,
+    metadata_resolved: Vec<bool>,
+    next_metadata_order: u32,
+    function_shape: Option<(usize, usize, usize, usize)>,
+    current_function: Option<FuncId>,
+    explicit_function_addrspaces: FastHashSet<Symbol>,
+    pending_callee_addrspaces: Vec<PendingCalleeAddrspace>,
+    pending_local_callee_addrspaces: Vec<PendingLocalCalleeAddrspace>,
+    pending_block_addresses: Vec<(ConstId, FuncId, Symbol)>,
+    pending_deref_expressions: Vec<(MetadataId, MetadataId)>,
+    implicit_intrinsics: FastHashMap<Symbol, Span>,
+    implicit_functions: FastHashMap<FuncId, Symbol>,
+    release: Option<Box<dyn FnMut(usize) + 'a>>,
+    // Once an operand names a local before its definition, definitions must
+    // reuse the placeholder; before that they can skip the name lookup.
+    saw_forward_local: bool,
+    // Tracks whether any function or global can live outside address space 0.
+    // When nothing does, the deferred call-address-space check cannot fail.
+    saw_nonzero_addrspace: bool,
+    program_addrspace: Cell<Option<u32>>,
+    align_cache: Vec<Option<(u64, u64)>>,
+    value_uses: FastHashMap<UseKey, u32>,
+    uselistorder: Vec<UseListOrder>,
+    record_uses: bool,
+    saw_debug_record: bool,
+    saw_debug_intrinsic: bool,
+    forward_global_types: FastHashMap<Symbol, TypeId>,
+    summary_gv_ids: FastHashSet<u32>,
+    summary_vtable_refs: Vec<u32>,
+    summary_text: SummaryText,
+    pending_global_attr_groups: Vec<(GlobalId, Option<u32>, Vec<Attribute>)>,
+}
+
+impl<'a> Parser<'a> {
+    fn new(lexer: Lexer<'a>) -> Self {
+        Self {
+            lexer,
+            tokens: TokenWindow::new(),
+            lex_error: None,
+            finished: false,
+            module: Module::new(),
+            local_names: FastHashMap::with_capacity_and_hasher(64, Default::default()),
+            short_locals: FastHashMap::default(),
+            local_cache: [LocalCacheEntry::default(); LOCAL_CACHE_LEN],
+            local_generation: 1,
+            slot_locals: Vec::new(),
+            large_slot_locals: FastHashMap::default(),
+            slot_symbols: Vec::new(),
+            next_value: 0,
+            next_unnamed: 0,
+            unnamed_symbols: FastHashMap::default(),
+            metadata_slots: MetadataSlots::default(),
+            metadata_node_cache: FastHashMap::default(),
+            debug_node_cache: FastHashMap::default(),
+            empty_di_expression: None,
+            di_expression_cache: FastHashMap::default(),
+            debug_fields: Vec::new(),
+            metadata_operand_scratch: Vec::new(),
+            metadata_line_cache: FastHashMap::default(),
+            metadata_redirects: FastHashMap::default(),
+            metadata_resolved: Vec::new(),
+            next_metadata_order: 0,
+            function_shape: None,
+            current_function: None,
+            explicit_function_addrspaces: FastHashSet::default(),
+            pending_callee_addrspaces: Vec::new(),
+            pending_local_callee_addrspaces: Vec::new(),
+            pending_block_addresses: Vec::new(),
+            pending_deref_expressions: Vec::new(),
+            implicit_intrinsics: FastHashMap::default(),
+            implicit_functions: FastHashMap::default(),
+            release: None,
+            saw_forward_local: false,
+            saw_nonzero_addrspace: false,
+            program_addrspace: Cell::new(None),
+            align_cache: Vec::new(),
+            value_uses: FastHashMap::default(),
+            uselistorder: Vec::new(),
+            record_uses: true,
+            saw_debug_record: false,
+            saw_debug_intrinsic: false,
+            forward_global_types: FastHashMap::default(),
+            summary_gv_ids: FastHashSet::default(),
+            summary_vtable_refs: Vec::new(),
+            summary_text: SummaryText::default(),
+            pending_global_attr_groups: Vec::new(),
+        }
+    }
+
+    // Keep the lexer call in the caller's frame; a second call per token
+    // costs more than the inlined copy.
+    #[inline(always)]
+    fn ensure(&mut self, lookahead: usize) {
+        while self.tokens.len() < lookahead && !self.finished {
+            match self.lexer.next_token() {
+                Ok(Some(token)) => self.tokens.push(token),
+                Ok(None) => {
+                    self.tokens.push(self.lexer.eof_token());
+                    self.finished = true;
+                }
+                Err(error) => {
+                    self.lex_error = Some(error);
+                    self.tokens.push(self.lexer.eof_token());
+                    self.finished = true;
+                }
+            }
+        }
+    }
+
+    fn release_consumed(&mut self) {
+        let Some(release) = &mut self.release else {
+            return;
+        };
+        // Keep a window behind the lexer for diagnostics and token slices.
+        release(self.lexer.pos.saturating_sub(64 * 1024));
+    }
+
+    fn program_address_space(&self) -> u32 {
+        if let Some(addrspace) = self.program_addrspace.get() {
+            return addrspace;
+        }
+        let addrspace = self.module.program_address_space();
+        self.program_addrspace.set(Some(addrspace));
+        addrspace
+    }
+
+    fn alignment(&mut self, ty: TypeId, preferred: bool) -> u64 {
+        let index = ty as usize;
+        if self.align_cache.len() <= index {
+            self.align_cache.resize(index + 1, None);
+        }
+        let (abi, pref) = match self.align_cache[index] {
+            Some(align) => align,
+            None => {
+                let align = (
+                    self.module.abi_alignment(ty),
+                    self.module.preferred_alignment(ty),
+                );
+                self.align_cache[index] = Some(align);
+                align
+            }
+        };
+        if preferred { pref } else { abi }
+    }
+
+    fn parse_top_level(&mut self) -> Result<()> {
+        loop {
+            self.skip_eol();
+            if self.at_eof() {
+                if let Some((symbol, span)) = self.implicit_intrinsics.iter().next() {
+                    let symbol = *symbol;
+                    let span = *span;
+                    let name = self.module.name(symbol).to_string();
+                    return Err(Error::parse_at(format!("unknown intrinsic '{name}'"), span));
+                }
+                return Ok(());
+            }
+            match self.peek_kind().clone() {
+                TokenKind::Ident(text) => match &*text {
+                    "source_filename" => {
+                        self.advance();
+                        self.expect_punct('=')?;
+                        self.module.source_filename = Some(self.expect_string()?);
+                        self.expect_eol()?;
+                    }
+                    "target" => {
+                        self.advance();
+                        let which = self.expect_ident()?;
+                        self.expect_punct('=')?;
+                        let value = self.expect_string()?;
+                        match which.as_str() {
+                            "datalayout" => {
+                                crate::module::validate_data_layout(&value)
+                                    .map_err(|message| self.error(message))?;
+                                self.module.data_layout = Some(value);
+                                self.program_addrspace.set(None);
+                                self.align_cache.clear();
+                            }
+                            "triple" => self.module.target_triple = Some(value),
+                            other => {
+                                return Err(
+                                    self.error(format!("unknown target property `{other}`"))
+                                );
+                            }
+                        }
+                        self.expect_eol()?;
+                    }
+                    "attributes" => {
+                        self.advance();
+                        self.parse_attribute_group()?;
+                    }
+                    "module" => {
+                        self.advance();
+                        self.expect_ident_is("asm")?;
+                        let mut fragment = crate::module::ModuleAsm::default();
+                        if self.eat_punct('(') {
+                            loop {
+                                let key = self.expect_ident()?;
+                                self.expect_punct(':')?;
+                                let value = self.expect_string()?;
+                                match &*key {
+                                    "target_features" => fragment.target_features = Some(value),
+                                    "target_cpu" => fragment.target_cpu = Some(value),
+                                    other => {
+                                        return Err(self.error(format!(
+                                            "unknown module asm property `{other}`"
+                                        )));
+                                    }
+                                }
+                                if !self.eat_punct(',') {
+                                    break;
+                                }
+                            }
+                            self.expect_punct(')')?;
+                        }
+                        self.skip_eol();
+                        while let TokenKind::Str(bytes) = self.peek_kind() {
+                            fragment.text.extend_from_slice(&bytes);
+                            fragment.text.push(b'\n');
+                            self.advance();
+                            self.skip_eol();
+                        }
+                        if fragment.text.is_empty() {
+                            return Err(self.error("module asm requires a string"));
+                        }
+                        if let Some(previous) = self.module.module_asm.last_mut()
+                            && previous.target_features == fragment.target_features
+                            && previous.target_cpu == fragment.target_cpu
+                        {
+                            previous.text.extend_from_slice(&fragment.text);
+                        } else {
+                            self.module.module_asm.push(fragment);
+                        }
+                    }
+                    "declare" => self.parse_function(true)?,
+                    "define" => self.parse_function(false)?,
+                    "uselistorder" => self.parse_uselistorder(None)?,
+                    "uselistorder_bb" => self.skip_line(),
+                    other => {
+                        return Err(self.error(format!("unexpected top-level keyword `{other}`")));
+                    }
+                },
+                TokenKind::Local(_) => self.parse_type_definition()?,
+                TokenKind::Global(_) => self.parse_global()?,
+                TokenKind::Comdat(_) => self.parse_comdat()?,
+                TokenKind::Meta(_) => self.parse_metadata_line()?,
+                TokenKind::Punct('^') => self.parse_summary_line()?,
+                TokenKind::Punct('!') => self.skip_balanced_line(),
+                TokenKind::Eol => self.advance(),
+                other => {
+                    return Err(self.error(format!("unexpected token {other:?} at top level")));
+                }
+            }
+            self.release_consumed();
+        }
+    }
+
+    fn operand_use_key(&self, operand: Operand) -> Option<UseKey> {
+        match operand.kind() {
+            OperandKind::Local(id) => self.current_function.map(|function| UseKey::Local {
+                function,
+                local: id,
+            }),
+            OperandKind::Const(id) => self.constant_use_key(id),
+            OperandKind::Global(id) => Some(UseKey::Global(id)),
+            OperandKind::Function(id) => Some(UseKey::Function(id)),
+            OperandKind::Metadata(_) => None,
+        }
+    }
+
+    fn parse_uselistorder(&mut self, function: Option<&mut Function>) -> Result<()> {
+        self.advance();
+        let mut label = false;
+        let mut block = None;
+        let key = if self.eat_ident("label") {
+            let Some(function) = function else {
+                return Err(self.error("uselistorder label outside a function"));
+            };
+            block = Some(self.parse_phi_block(function)?);
+            label = true;
+            None
+        } else {
+            let ty = self.parse_type()?;
+            let previous = self.record_uses;
+            self.record_uses = false;
+            let result = if let Some(function) = function {
+                self.parse_value(function, ty)
+                    .map(|operand| (self.operand_use_key(operand), operand.ty))
+            } else {
+                self.parse_constant(ty)
+                    .map(|id| (self.constant_use_key(id), self.module.constant(id).ty))
+            };
+            self.record_uses = previous;
+            let (key, actual_ty) = result?;
+            if actual_ty != ty && matches!(key, Some(UseKey::Local { .. })) {
+                return Err(self.error(format!(
+                    "uselistorder type '{}' does not match the value type '{}'",
+                    self.module.types.display_bounded(ty, 512),
+                    self.module.types.display_bounded(actual_ty, 512)
+                )));
+            }
+            key
+        };
+        self.expect_punct(',')?;
+        self.expect_punct('{')?;
+        let mut indices = Vec::new();
+        loop {
+            if self.eat_punct('}') {
+                break;
+            }
+            let value = self.expect_int()?;
+            indices.push(
+                u32::try_from(value)
+                    .map_err(|_| self.error("uselistorder index is out of range"))?,
+            );
+            if self.eat_punct(',') {
+                continue;
+            }
+            self.expect_punct('}')?;
+            break;
+        }
+        self.expect_eol()?;
+        self.uselistorder.push(UseListOrder {
+            key,
+            indices,
+            label,
+            function: self.current_function,
+            block,
+        });
+        Ok(())
+    }
+
+    fn validate_uselistorder(&mut self) -> Result<()> {
+        for order in &self.uselistorder {
+            if order.label {
+                continue;
+            }
+            let Some(key) = order.key else {
+                continue;
+            };
+            let count = self.value_uses.get(&key).copied().unwrap_or(0);
+            if count == 0 {
+                return Err(self.error("value has no uses"));
+            }
+            if count == 1 {
+                return Err(self.error("value only has one use"));
+            }
+            if order.indices.len() != count as usize {
+                return Err(self.error(format!("wrong number of indexes, expected {count}")));
+            }
+            let mut seen = vec![false; count as usize];
+            for &index in &order.indices {
+                let Some(slot) = seen.get_mut(index as usize) else {
+                    return Err(
+                        self.error("expected distinct uselistorder indexes in range [0, size)")
+                    );
+                };
+                if *slot {
+                    return Err(
+                        self.error("expected distinct uselistorder indexes in range [0, size)")
+                    );
+                }
+                *slot = true;
+            }
+            if order
+                .indices
+                .iter()
+                .enumerate()
+                .all(|(index, value)| *value as usize == index)
+            {
+                return Err(self.error("expected uselistorder indexes to change the order"));
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_metadata_line(&mut self) -> Result<()> {
+        let token = self.take();
+        let TokenKind::Meta(name) = token.kind else {
+            unreachable!("metadata line starts with a metadata token");
+        };
+        if token.quoted {
+            return Err(Error::parse_at(
+                "metadata name cannot be quoted",
+                token.span,
+            ));
+        }
+        self.expect_punct('=')?;
+        self.skip_eol();
+        // Identical raw right-hand sides produce identical node contents, so a
+        // repeated definition can share the first node without re-tokenizing.
+        // Only node definitions are cached; strings and values are cheap to
+        // parse and distinct nodes must keep separate identities.
+        let line = token
+            .numeric
+            .then(|| {
+                self.at_punct('!')
+                    .then(|| self.metadata_line_suffix(token.span.end as usize))
+                    .flatten()
+            })
+            .flatten();
+        if token.numeric {
+            let number = name
+                .parse::<u32>()
+                .map_err(|_| Error::parse_at("invalid metadata number", token.span))?;
+            if let Some((suffix, line_end)) = line
+                && let Some(&cached) = self.metadata_line_cache.get(suffix)
+            {
+                self.check_metadata_redefinition(number, token.span)?;
+                let id = self.metadata_ref(number)?;
+                self.note_metadata_definition(id);
+                self.metadata_redirects.insert(id, cached);
+                self.metadata_slots.set(number, cached);
+                *self.module.metadata.get_mut(id) = Metadata::Node {
+                    distinct: false,
+                    operands: Vec::new(),
+                };
+                let line_end = self.redirect_metadata_line_run(suffix, line_end + 1, cached)?;
+                self.reset_to_line_end(line_end);
+                return self.expect_eol();
+            }
+            self.parse_metadata_definition(number, token.span)?;
+            if let Some((suffix, line_end)) = line
+                && self.metadata_line_ends_at(line_end)
+                && let Some(id) = self.metadata_slots.get(number)
+                && self.is_metadata_resolved(id)
+                && matches!(
+                    self.module.metadata(id),
+                    Metadata::Node {
+                        distinct: false,
+                        ..
+                    }
+                )
+            {
+                self.metadata_line_cache.insert(suffix, id);
+            }
+        } else {
+            let name = unescape_lexed_name(&name);
+            if matches!(self.peek_kind(), TokenKind::Ident(text) if &**text == "distinct") {
+                return Err(self.error("named metadata cannot be distinct"));
+            }
+            let nodes = self.parse_named_metadata_list()?;
+            let symbol = self.module.intern(&name);
+            if !self.module.add_named_metadata(symbol, nodes) {
+                return Err(Error::parse_at(
+                    format!("redefinition of named metadata `!{name}`"),
+                    token.span,
+                ));
+            }
+        }
+        self.expect_eol()
+    }
+
+    fn metadata_line_suffix(&self, start: usize) -> Option<(&'a str, usize)> {
+        let source = self.lexer.source;
+        let line_end = start + source[start..].find('\n')?;
+        let suffix = &source[start..line_end];
+        let body = suffix.trim_start().strip_prefix('=')?.trim_start();
+        if body.is_empty() {
+            return None;
+        }
+        if suffix
+            .split(|ch: char| !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '$' | '-')))
+            .any(|word| word == "distinct")
+        {
+            return None;
+        }
+        let mut depth = 0i32;
+        let mut in_string = false;
+        let mut escaped = false;
+        let mut in_comment = false;
+        for byte in suffix.bytes() {
+            if in_comment {
+                continue;
+            }
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if byte == b'\\' {
+                    escaped = true;
+                } else if byte == b'"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            match byte {
+                b';' => in_comment = true,
+                b'"' => in_string = true,
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if in_string || depth != 0 {
+            return None;
+        }
+        Some((suffix, line_end))
+    }
+
+    fn metadata_line_ends_at(&self, line_end: usize) -> bool {
+        matches!(self.peek_kind(), TokenKind::Eol) && self.peek().span.start == line_end as u32
+    }
+
+    fn reset_to_line_end(&mut self, line_end: usize) {
+        // The cached line parsed successfully once; rewind the lexer and drop
+        // lookahead tokens from the skipped body.
+        self.tokens.clear();
+        self.lexer.pos = line_end;
+        self.finished = false;
+        self.lex_error = None;
+        self.ensure(2);
+    }
+
+    fn redirect_metadata_line_run(
+        &mut self,
+        suffix: &'a str,
+        mut cursor: usize,
+        cached: MetadataId,
+    ) -> Result<usize> {
+        let source = self.lexer.source;
+        let mut last_line_end = cursor - 1;
+        while cursor < source.len() {
+            let Some(relative) = source[cursor..].find('\n') else {
+                break;
+            };
+            let line_end = cursor + relative;
+            let Some(rest) = source[cursor..line_end].strip_prefix('!') else {
+                break;
+            };
+            let digits = rest
+                .bytes()
+                .take_while(|byte| byte.is_ascii_digit())
+                .count();
+            if digits == 0 {
+                break;
+            }
+            let Ok(number) = rest[..digits].parse::<u32>() else {
+                break;
+            };
+            if &rest[digits..] != suffix {
+                break;
+            }
+            self.check_metadata_redefinition(number, Span::new(cursor, line_end))?;
+            let id = self.metadata_ref(number)?;
+            self.note_metadata_definition(id);
+            self.metadata_redirects.insert(id, cached);
+            self.metadata_slots.set(number, cached);
+            *self.module.metadata.get_mut(id) = Metadata::Node {
+                distinct: false,
+                operands: Vec::new(),
+            };
+            last_line_end = line_end;
+            cursor = line_end + 1;
+        }
+        Ok(last_line_end)
+    }
+
+    fn check_metadata_redefinition(&self, number: u32, span: Span) -> Result<()> {
+        if let Some(id) = self.metadata_slots.get(number)
+            && !matches!(self.module.metadata(id), Metadata::Placeholder)
+        {
+            return Err(Error::parse_at(
+                format!("redefinition of metadata `!{number}`"),
+                span,
+            ));
+        }
+        Ok(())
+    }
+
+    fn note_metadata_definition(&mut self, id: MetadataId) {
+        self.module
+            .note_metadata_definition(id, self.next_metadata_order);
+        self.next_metadata_order += 1;
+    }
+
+    fn parse_metadata_definition(&mut self, number: u32, span: Span) -> Result<()> {
+        self.check_metadata_redefinition(number, span)?;
+        let id = self.metadata_ref(number)?;
+        self.note_metadata_definition(id);
+        if !self.at_ident("distinct")
+            && !matches!(self.peek_kind(), TokenKind::MetaStr(_))
+            && self.at_punct('!')
+            && !self.at_debug_tag()
+        {
+            let mut operands = std::mem::take(&mut self.metadata_operand_scratch);
+            if let Err(error) = self.parse_metadata_node_operands(&mut operands) {
+                operands.clear();
+                self.metadata_operand_scratch = operands;
+                return Err(error);
+            }
+            let resolved = self.metadata_operands_resolved(&operands);
+            if resolved {
+                let hash = hash_metadata_operands(&operands);
+                if let Some(&existing) = self.metadata_node_cache.get(&hash)
+                    && existing != id
+                    && matches!(
+                        self.module.metadata(existing),
+                        Metadata::Node { operands: cached, .. } if cached == &operands
+                    )
+                {
+                    self.metadata_redirects.insert(id, existing);
+                    self.metadata_slots.set(number, existing);
+                    *self.module.metadata.get_mut(id) = Metadata::Node {
+                        distinct: false,
+                        operands: Vec::new(),
+                    };
+                    operands.clear();
+                    self.metadata_operand_scratch = operands;
+                    return Ok(());
+                }
+                self.metadata_node_cache.entry(hash).or_insert(id);
+            }
+            *self.module.metadata.get_mut(id) = Metadata::Node {
+                distinct: false,
+                operands,
+            };
+            self.module.metadata_nodes.push(id);
+            if resolved {
+                self.mark_metadata_resolved(id);
+            }
+            return Ok(());
+        }
+        let metadata = if self.eat_ident("distinct") {
+            self.skip_eol();
+            let (metadata, resolved) = self.parse_metadata_node_with_resolution(true)?;
+            if resolved {
+                self.mark_metadata_resolved(id);
+            }
+            metadata
+        } else if matches!(self.peek_kind(), TokenKind::MetaStr(_)) {
+            let token = self.take();
+            let TokenKind::MetaStr(bytes) = token.kind else {
+                unreachable!("metadata string token changed");
+            };
+            let existing = self
+                .module
+                .define_metadata_string(id, Arc::from(bytes.into_owned()));
+            if existing != id {
+                self.metadata_redirects.insert(id, existing);
+                self.metadata_slots.set(number, existing);
+                *self.module.metadata.get_mut(id) = Metadata::Node {
+                    distinct: false,
+                    operands: Vec::new(),
+                };
+            } else {
+                self.mark_metadata_resolved(id);
+                self.module.metadata_nodes.push(id);
+            }
+            return Ok(());
+        } else if self.at_debug_tag() {
+            let (metadata, _) = self.parse_metadata_node_with_resolution(false)?;
+            if let Metadata::Debug(node) = &metadata
+                && !node.distinct
+            {
+                if let Some(existing) = self.cached_debug_node(node) {
+                    self.metadata_redirects.insert(id, existing);
+                    self.metadata_slots.set(number, existing);
+                    *self.module.metadata.get_mut(id) = Metadata::Node {
+                        distinct: false,
+                        operands: Vec::new(),
+                    };
+                    return Ok(());
+                }
+                self.cache_debug_node(node, id);
+            }
+            metadata
+        } else {
+            return Err(self.error("expected a metadata node or string"));
+        };
+        *self.module.metadata.get_mut(id) = metadata;
+        self.module.metadata_nodes.push(id);
+        Ok(())
+    }
+
+    fn empty_di_expression(&mut self) -> MetadataId {
+        if let Some(id) = self.empty_di_expression {
+            return id;
+        }
+        let id = self
+            .module
+            .add_metadata(Metadata::Debug(Box::new(DebugNode {
+                distinct: false,
+                kind: DebugKind::Expression {
+                    elements: Vec::new(),
+                },
+            })));
+        self.empty_di_expression = Some(id);
+        id
+    }
+
+    fn cached_debug_node(&self, node: &DebugNode) -> Option<MetadataId> {
+        let existing = *self.debug_node_cache.get(&hash_debug_node(node))?;
+        matches!(
+            self.module.metadata(existing),
+            Metadata::Debug(cached) if cached.as_ref() == node
+        )
+        .then_some(existing)
+    }
+
+    fn cache_debug_node(&mut self, node: &DebugNode, id: MetadataId) {
+        self.debug_node_cache
+            .entry(hash_debug_node(node))
+            .or_insert(id);
+    }
+
+    fn parse_named_metadata_list(&mut self) -> Result<Vec<MetadataId>> {
+        self.expect_punct('!')?;
+        self.expect_punct('{')?;
+        self.skip_eol();
+        let mut nodes = Vec::new();
+        if self.eat_punct('}') {
+            return Ok(nodes);
+        }
+        loop {
+            if self.at_debug_tag() {
+                let token = self.take();
+                let TokenKind::Meta(name) = token.kind else {
+                    unreachable!("debug tag token changed");
+                };
+                let (node, _) = self.parse_debug_node(&name, false)?;
+                if let Metadata::Debug(debug_node) = &node
+                    && !debug_node.distinct
+                    && let Some(existing) = self.cached_debug_node(debug_node)
+                {
+                    nodes.push(existing);
+                    continue;
+                }
+                let id = self.module.add_metadata(node);
+                if let Metadata::Debug(debug_node) = &self.module.metadata(id)
+                    && !debug_node.distinct
+                {
+                    let hash = hash_debug_node(debug_node);
+                    self.debug_node_cache.entry(hash).or_insert(id);
+                }
+                self.mark_metadata_resolved(id);
+                nodes.push(id);
+            } else if self.at_punct('!') {
+                let (node, resolved) = self.parse_metadata_node_with_resolution(false)?;
+                let id = self.module.add_metadata(node);
+                if resolved {
+                    self.mark_metadata_resolved(id);
+                }
+                nodes.push(id);
+            } else {
+                let token = self.take();
+                let TokenKind::Meta(name) = token.kind else {
+                    return Err(Error::parse_at(
+                        "named metadata entries must be metadata nodes",
+                        token.span,
+                    ));
+                };
+                if !token.numeric {
+                    return Err(Error::parse_at(
+                        "named metadata entries must be metadata nodes",
+                        token.span,
+                    ));
+                }
+                let number = name
+                    .parse::<u32>()
+                    .map_err(|_| Error::parse_at("invalid metadata number", token.span))?;
+                nodes.push(self.metadata_ref(number)?);
+            }
+            self.skip_eol();
+            if self.eat_metadata_comma() {
+                self.skip_eol();
+                if self.at_punct('}') {
+                    return Err(self.error("expected a metadata node after ','"));
+                }
+                continue;
+            }
+            self.expect_punct('}')?;
+            break;
+        }
+        Ok(nodes)
+    }
+
+    fn parse_debug_node(&mut self, tag: &str, distinct: bool) -> Result<(Metadata, bool)> {
+        self.expect_punct('(')?;
+        self.skip_eol();
+        if tag == "DIExpression" {
+            let elements = self.parse_debug_expression_elements()?;
+            return Ok((
+                Metadata::Debug(Box::new(DebugNode {
+                    distinct,
+                    kind: DebugKind::Expression { elements },
+                })),
+                true,
+            ));
+        }
+        let mut fields = std::mem::take(&mut self.debug_fields);
+        fields.clear();
+        while !self.at_punct(')') {
+            let token = self.take();
+            let TokenKind::Ident(name) = token.kind else {
+                return Err(Error::parse_at(
+                    "expected a debug metadata field name",
+                    token.span,
+                ));
+            };
+            let Cow::Borrowed(name) = name else {
+                return Err(Error::parse_at(
+                    "expected a debug metadata field name",
+                    token.span,
+                ));
+            };
+            self.expect_punct(':')?;
+            if fields.iter().any(|(field, _)| *field == name) {
+                return Err(
+                    self.error(format!("field '{name}' cannot be specified more than once"))
+                );
+            }
+            let value = self.parse_debug_field_value()?;
+            fields.push((name, value));
+            self.skip_eol();
+            if self.eat_punct(',') {
+                self.skip_eol();
+                continue;
+            }
+            break;
+        }
+        self.expect_punct(')')?;
+        self.validate_debug_fields(tag, &fields)?;
+        let kind = self.build_debug_kind(tag, &fields)?;
+        self.debug_fields = fields;
+        Ok((
+            Metadata::Debug(Box::new(DebugNode { distinct, kind })),
+            true,
+        ))
+    }
+
+    fn parse_debug_field_value(&mut self) -> Result<DebugFieldValue> {
+        if self.eat_ident("null") {
+            return Ok(DebugFieldValue::Null);
+        }
+        if self.at_punct('!')
+            || matches!(self.peek_kind(), TokenKind::Meta(_) | TokenKind::MetaStr(_))
+        {
+            let operand = self.parse_metadata_operand(None)?;
+            return Ok(match operand {
+                MetadataOperand::Null => DebugFieldValue::Null,
+                MetadataOperand::Inline(id) | MetadataOperand::Node(id) => {
+                    DebugFieldValue::Meta(id)
+                }
+            });
+        }
+        if self.eat_punct('{') {
+            let mut values = Vec::new();
+            self.skip_eol();
+            if !self.at_punct('}') {
+                loop {
+                    let operand = self.parse_metadata_operand(None)?;
+                    values.push(match operand {
+                        MetadataOperand::Null => {
+                            return Err(self.error("metadata list cannot contain null"));
+                        }
+                        MetadataOperand::Inline(id) | MetadataOperand::Node(id) => id,
+                    });
+                    self.skip_eol();
+                    if self.eat_metadata_comma() {
+                        self.skip_eol();
+                        continue;
+                    }
+                    break;
+                }
+            }
+            self.expect_punct('}')?;
+            return Ok(DebugFieldValue::MetaList(values));
+        }
+        if let TokenKind::Str(bytes) = self.peek_kind() {
+            let bytes = bytes.clone().into_owned();
+            self.advance();
+            return Ok(DebugFieldValue::Str(bytes));
+        }
+        if self.eat_ident("true") {
+            return Ok(DebugFieldValue::Int(1));
+        }
+        if self.eat_ident("false") {
+            return Ok(DebugFieldValue::Int(0));
+        }
+        if matches!(self.peek_kind(), TokenKind::Ident(text) if is_debug_typed_value_start(text)) {
+            let operand = self.parse_metadata_operand(None)?;
+            return Ok(match operand {
+                MetadataOperand::Null => DebugFieldValue::Null,
+                MetadataOperand::Inline(id) | MetadataOperand::Node(id) => {
+                    DebugFieldValue::Meta(id)
+                }
+            });
+        }
+        let explicit_negative = self.eat_punct('-');
+        let negative = explicit_negative || self.peek().negative;
+        if let TokenKind::Ident(text) = self.peek_kind()
+            && let Some(digits) = text.strip_prefix('-').or(Some(text))
+            && !digits.is_empty()
+            && digits.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            let digits = digits.to_string();
+            let negative = negative || text.starts_with('-');
+            self.advance();
+            let (low, high) = debug::parse_decimal_wide(&digits)
+                .ok_or_else(|| self.error("debug metadata value is too large"))?;
+            return Ok(DebugFieldValue::BigInt {
+                low,
+                high,
+                negative,
+            });
+        }
+        if let TokenKind::Int(value) = self.peek_kind() {
+            let raw_value = *value;
+            self.advance();
+            if negative {
+                let signed = if explicit_negative {
+                    if raw_value > (1u128 << 127) {
+                        return Err(self.error("negative debug metadata value is out of range"));
+                    }
+                    if raw_value == 1u128 << 127 {
+                        i128::MIN
+                    } else {
+                        -(raw_value as i128)
+                    }
+                } else {
+                    let signed = raw_value as i128;
+                    if raw_value != 0 && signed >= 0 {
+                        return Err(self.error("negative debug metadata value is out of range"));
+                    }
+                    signed
+                };
+                if signed < i64::MIN as i128 {
+                    return Ok(DebugFieldValue::WideSigned(signed));
+                }
+                return Ok(DebugFieldValue::Signed(signed as i64));
+            }
+            let value = u64::try_from(raw_value).ok();
+            let Some(value) = value else {
+                if self.at_punct('|') {
+                    return Err(self.error("debug metadata flag value is out of range"));
+                }
+                return Ok(DebugFieldValue::WideInt(raw_value));
+            };
+            if self.at_punct('|') {
+                let mut names = vec![DebugName::Number(value)];
+                while self.eat_punct('|') {
+                    names.push(self.parse_debug_flag_name()?);
+                }
+                return Ok(DebugFieldValue::Names(names));
+            }
+            return Ok(DebugFieldValue::Int(value));
+        }
+        if negative {
+            return Err(self.error("expected an integer after '-'"));
+        }
+        if matches!(self.peek_kind(), TokenKind::Ident(_)) {
+            let token = self.take();
+            let TokenKind::Ident(first) = token.kind else {
+                unreachable!("debug field name token changed");
+            };
+            let mut names = vec![DebugName::Ident(first.into_owned())];
+            while self.eat_punct('|') {
+                names.push(self.parse_debug_flag_name()?);
+            }
+            return Ok(DebugFieldValue::Names(names));
+        }
+        Err(self.error("expected a debug metadata field value"))
+    }
+
+    fn parse_debug_flag_name(&mut self) -> Result<DebugName> {
+        if let TokenKind::Int(value) = self.peek_kind() {
+            let value = *value;
+            self.advance();
+            return u64::try_from(value)
+                .map(DebugName::Number)
+                .map_err(|_| self.error("debug metadata flag value is out of range"));
+        }
+        let token = self.take();
+        let TokenKind::Ident(name) = token.kind else {
+            return Err(Error::parse_at(
+                "expected a debug metadata flag name or value",
+                token.span,
+            ));
+        };
+        Ok(DebugName::Ident(name.into_owned()))
+    }
+
+    fn parse_debug_expression_elements(&mut self) -> Result<Vec<u64>> {
+        let mut elements = Vec::new();
+        while !self.at_punct(')') {
+            if self.eat_punct(',') {
+                self.skip_eol();
+                continue;
+            }
+            if let TokenKind::Int(value) = self.peek_kind() {
+                let value = u64::try_from(*value)
+                    .map_err(|_| self.error("element too large, limit is 18446744073709551615"))?;
+                elements.push(value);
+                self.advance();
+            } else if let TokenKind::Ident(name) = self.peek_kind() {
+                let value = debug::parse_expression_op(name)
+                    .or_else(|| debug::parse_attribute_encoding(name))
+                    .ok_or_else(|| self.error(format!("unknown DIExpression element `{name}`")))?;
+                self.advance();
+                elements.push(value);
+            } else {
+                return Err(self.error("expected a DIExpression element"));
+            }
+            self.skip_eol();
+            if self.at_punct(',') {
+                self.advance();
+                self.skip_eol();
+            }
+        }
+        self.expect_punct(')')?;
+        Ok(elements)
+    }
+
+    fn debug_required(&self, fields: &[(&str, DebugFieldValue)], name: &str) -> Result<()> {
+        if debug_field(fields, name).is_none() {
+            return Err(self.error(format!("missing required field '{name}'")));
+        }
+        Ok(())
+    }
+
+    fn debug_required_nonnull(&self, fields: &[(&str, DebugFieldValue)], name: &str) -> Result<()> {
+        match debug_field(fields, name) {
+            None => Err(self.error(format!("missing required field '{name}'"))),
+            Some(DebugFieldValue::Null) => Err(self.error(format!("'{name}' cannot be null"))),
+            Some(_) => Ok(()),
+        }
+    }
+
+    fn debug_unsigned(
+        &self,
+        fields: &[(&str, DebugFieldValue)],
+        name: &str,
+        limit: u64,
+    ) -> Result<()> {
+        match debug_field(fields, name) {
+            None => Ok(()),
+            Some(DebugFieldValue::Int(value)) if *value <= limit => Ok(()),
+            Some(DebugFieldValue::Signed(value)) if *value >= 0 && (*value as u64) <= limit => {
+                Ok(())
+            }
+            Some(DebugFieldValue::Signed(value)) if *value < 0 => {
+                Err(self.error(format!("expected unsigned integer for '{name}'")))
+            }
+            Some(DebugFieldValue::Int(_) | DebugFieldValue::Signed(_)) => {
+                Err(self.error(format!("value for '{name}' too large, limit is {limit}")))
+            }
+            Some(DebugFieldValue::Names(_)) => Ok(()),
+            Some(_) => Err(self.error(format!("expected unsigned integer for '{name}'"))),
+        }
+    }
+
+    fn debug_tag(&self, fields: &[(&str, DebugFieldValue)], name: &str) -> Result<()> {
+        self.debug_required_nonnull(fields, name)?;
+        match debug_field(fields, name) {
+            Some(DebugFieldValue::Names(names)) => {
+                for name in names {
+                    match name {
+                        DebugName::Ident(name) if debug::parse_tag(name).is_none() => {
+                            return Err(self.error(format!("invalid DWARF tag '{name}'")));
+                        }
+                        DebugName::Number(value) if *value > 0xffff => {
+                            return Err(self.error("value for 'tag' too large, limit is 65535"));
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(())
+            }
+            Some(DebugFieldValue::Int(value)) if *value <= 0xffff => Ok(()),
+            Some(DebugFieldValue::Signed(value)) if *value >= 0 && *value <= 0xffff => Ok(()),
+            Some(DebugFieldValue::Int(_) | DebugFieldValue::Signed(_)) => {
+                Err(self.error("value for 'tag' too large, limit is 65535"))
+            }
+            Some(_) => Err(self.error("expected DWARF tag")),
+            None => unreachable!("required field checked above"),
+        }
+    }
+
+    fn debug_flags_valid(
+        &self,
+        fields: &[(&str, DebugFieldValue)],
+        name: &str,
+        parse: fn(&str) -> Option<u64>,
+    ) -> Result<()> {
+        let Some(DebugFieldValue::Names(names)) = debug_field(fields, name) else {
+            return Ok(());
+        };
+        for name in names {
+            if let DebugName::Ident(name) = name
+                && parse(name).is_none()
+            {
+                return Err(self.error(format!("invalid debug info flag '{name}'")));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_debug_fields(
+        &mut self,
+        tag: &str,
+        fields: &[(&str, DebugFieldValue)],
+    ) -> Result<()> {
+        match tag {
+            "DIFile" => {
+                self.debug_required_nonnull(fields, "filename")?;
+                self.debug_required_nonnull(fields, "directory")?;
+            }
+            "DICompileUnit" => {
+                self.debug_required_nonnull(fields, "file")?;
+                self.debug_unsigned(fields, "language", 0xffff)?;
+                self.debug_unsigned(fields, "emissionKind", 3)?;
+            }
+            "DISubprogram" => {
+                self.debug_required_nonnull(fields, "type")?;
+            }
+            "DIDerivedType" => {
+                self.debug_tag(fields, "tag")?;
+                self.debug_required(fields, "baseType")?;
+            }
+            "DICompositeType" => self.debug_tag(fields, "tag")?,
+            "DIEnumerator" => {
+                self.debug_required_nonnull(fields, "name")?;
+                self.debug_required_nonnull(fields, "value")?;
+            }
+            "DIImportedEntity" => {
+                self.debug_tag(fields, "tag")?;
+                self.debug_required_nonnull(fields, "scope")?;
+            }
+            "DILexicalBlock" => self.debug_required_nonnull(fields, "scope")?,
+            "DILexicalBlockFile" => {
+                self.debug_required_nonnull(fields, "scope")?;
+                self.debug_required_nonnull(fields, "discriminator")?;
+                self.debug_unsigned(fields, "discriminator", u64::from(u32::MAX))?;
+            }
+            "DILocalVariable" => {
+                self.debug_required_nonnull(fields, "scope")?;
+                self.debug_unsigned(fields, "arg", 0xffff)?;
+            }
+            "DILocation" => {
+                self.debug_required_nonnull(fields, "scope")?;
+                self.debug_unsigned(fields, "line", u64::from(u32::MAX))?;
+                self.debug_unsigned(fields, "column", 0xffff)?;
+            }
+            "DINamespace" => self.debug_required(fields, "scope")?,
+            "DISubroutineType" => self.debug_required(fields, "types")?,
+            "DITemplateTypeParameter" => self.debug_required(fields, "type")?,
+            "DITemplateValueParameter" => self.debug_required(fields, "value")?,
+            "DISubrange" | "DIGenericSubrange" => {
+                if matches!(debug_field(fields, "count"), Some(DebugFieldValue::Null)) {
+                    return Err(self.error("'count' cannot be null"));
+                }
+                for name in ["count", "lowerBound"] {
+                    match debug_field(fields, name) {
+                        Some(DebugFieldValue::Int(value)) if *value > i64::MAX as u64 => {
+                            return Err(self.error(format!(
+                                "value for '{name}' too large, limit is 9223372036854775807"
+                            )));
+                        }
+                        Some(DebugFieldValue::WideInt(_)) => {
+                            return Err(self.error(format!(
+                                "value for '{name}' too large, limit is 9223372036854775807"
+                            )));
+                        }
+                        Some(DebugFieldValue::WideSigned(value)) if *value > i64::MAX as i128 => {
+                            return Err(self.error(format!(
+                                "value for '{name}' too large, limit is 9223372036854775807"
+                            )));
+                        }
+                        Some(DebugFieldValue::WideSigned(value)) if *value < i64::MIN as i128 => {
+                            return Err(self.error(format!(
+                                "value for '{name}' too small, limit is -9223372036854775808"
+                            )));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "DIFixedPointType" => {
+                if debug_field(fields, "tag").is_some() {
+                    self.debug_tag(fields, "tag")?;
+                }
+            }
+            "DISubrangeType" => {}
+            "GenericDINode" => self.debug_tag(fields, "tag")?,
+            _ => {}
+        }
+        if let Some(DebugFieldValue::Str(bytes)) = debug_field(fields, "name")
+            && tag == "DIGlobalVariable"
+            && bytes.is_empty()
+        {
+            return Err(self.error("'name' cannot be empty"));
+        }
+        self.debug_flags_valid(fields, "flags", debug::parse_di_flag)?;
+        self.debug_flags_valid(fields, "spFlags", debug::parse_subprogram_flag)?;
+        Ok(())
+    }
+
+    fn build_debug_kind(
+        &mut self,
+        tag: &str,
+        fields: &[(&str, DebugFieldValue)],
+    ) -> Result<DebugKind> {
+        let kind = match tag {
+            "DIFile" => DebugKind::File {
+                filename: self.debug_string(fields, "filename"),
+                directory: self.debug_string(fields, "directory"),
+                checksum_kind: debug_enum(fields, "checksumkind", parse_checksum_kind).unwrap_or(0)
+                    as u32,
+                checksum: self.debug_string(fields, "checksum"),
+                source: self.debug_string(fields, "source"),
+            },
+            "DIBasicType" => DebugKind::BasicType {
+                tag: debug_enum(fields, "tag", debug::parse_tag).unwrap_or(0x24) as u32,
+                name: self.debug_string(fields, "name"),
+                scope: self.debug_meta(fields, "scope"),
+                file: self.debug_meta(fields, "file"),
+                line: debug_int(fields, "line").unwrap_or(0) as u32,
+                size: if debug_field(fields, "name").is_some() {
+                    self.debug_size_or_int(fields, "size")
+                } else {
+                    self.debug_meta_or_int(fields, "size")
+                },
+                align: debug_int(fields, "align").unwrap_or(0) as u32,
+                data_size: debug_int(fields, "dataSize").unwrap_or(0) as u32,
+                encoding: debug_enum(fields, "encoding", debug::parse_attribute_encoding)
+                    .unwrap_or(0) as u32,
+                extra_inhabitants: debug_int(fields, "num_extra_inhabitants").unwrap_or(0) as u32,
+                flags: debug_flags(fields, "flags", debug::parse_di_flag).unwrap_or(0) as u32,
+            },
+            "DIStringType" => DebugKind::StringType {
+                tag: debug_enum(fields, "tag", debug::parse_tag).unwrap_or(0x12) as u32,
+                name: self.debug_nonempty_string(fields, "name"),
+                string_length: self.debug_meta(fields, "stringLength"),
+                string_length_exp: self.debug_meta(fields, "stringLengthExpression"),
+                string_location_exp: self.debug_meta(fields, "stringLocationExpression"),
+                size: self.debug_size_or_int(fields, "size"),
+                align: debug_int(fields, "align").unwrap_or(0) as u32,
+                encoding: debug_enum(fields, "encoding", debug::parse_attribute_encoding)
+                    .unwrap_or(0) as u32,
+                char_type: self.debug_meta(fields, "charType"),
+            },
+            "DIMacro" => DebugKind::Macro {
+                macinfo: debug_enum(fields, "type", debug::parse_macinfo).unwrap_or(0) as u32,
+                line: debug_int(fields, "line").unwrap_or(0) as u32,
+                name: self.debug_string(fields, "name"),
+                value: self.debug_string(fields, "value"),
+            },
+            "DIMacroFile" => DebugKind::MacroFile {
+                macinfo: debug_enum(fields, "type", debug::parse_macinfo).unwrap_or(3) as u32,
+                line: debug_int(fields, "line").unwrap_or(0) as u32,
+                file: self.debug_meta(fields, "file"),
+                nodes: self.debug_meta(fields, "nodes"),
+            },
+            "DITemplateTypeParameter" => DebugKind::TemplateTypeParameter {
+                name: self.debug_nonempty_string(fields, "name"),
+                ty: self.debug_meta(fields, "type"),
+                defaulted: debug_bool(fields, "defaulted").unwrap_or(false),
+            },
+            "DITemplateValueParameter" => DebugKind::TemplateValueParameter {
+                tag: debug_enum(fields, "tag", debug::parse_tag).unwrap_or(0x30) as u32,
+                name: self.debug_nonempty_string(fields, "name"),
+                ty: self.debug_meta(fields, "type"),
+                defaulted: debug_bool(fields, "defaulted").unwrap_or(false),
+                value: self.debug_meta(fields, "value"),
+            },
+            "DINamespace" => DebugKind::Namespace {
+                scope: self.debug_meta(fields, "scope"),
+                name: self.debug_nonempty_string(fields, "name"),
+                export_symbols: debug_bool(fields, "exportSymbols").unwrap_or(false),
+            },
+            "DIImportedEntity" => DebugKind::ImportedEntity {
+                tag: debug_enum(fields, "tag", debug::parse_tag).unwrap_or(0) as u32,
+                name: self.debug_nonempty_string(fields, "name"),
+                scope: self.debug_meta(fields, "scope"),
+                entity: self.debug_meta(fields, "entity"),
+                file: self.debug_meta(fields, "file"),
+                line: debug_int(fields, "line").unwrap_or(0) as u32,
+                elements: self.debug_meta(fields, "elements"),
+            },
+            "DIGlobalVariable" => DebugKind::GlobalVariable {
+                name: self.debug_string(fields, "name"),
+                linkage_name: self.debug_string(fields, "linkageName"),
+                scope: self.debug_meta(fields, "scope"),
+                file: self.debug_meta(fields, "file"),
+                line: debug_int(fields, "line").unwrap_or(0) as u32,
+                ty: self.debug_meta(fields, "type"),
+                is_local: debug_bool(fields, "isLocal").unwrap_or(false),
+                is_definition: debug_bool(fields, "isDefinition").unwrap_or(true),
+                declaration: self.debug_meta(fields, "declaration"),
+                template_params: self.debug_meta(fields, "templateParams"),
+                align: debug_int(fields, "align").unwrap_or(0) as u32,
+                annotations: self.debug_meta(fields, "annotations"),
+            },
+            "DIGlobalVariableExpression" => DebugKind::GlobalVariableExpression {
+                variable: self.debug_meta(fields, "var"),
+                expression: self.debug_meta(fields, "expr"),
+            },
+            "DIDerivedType" => {
+                let ptr_auth_key = debug_int(fields, "ptrAuthKey").unwrap_or(0);
+                let ptr_auth = (ptr_auth_key & 0xf)
+                    | (u64::from(
+                        debug_bool(fields, "ptrAuthIsAddressDiscriminated").unwrap_or(false),
+                    ) << 4)
+                    | ((debug_int(fields, "ptrAuthExtraDiscriminator").unwrap_or(0) & 0xffff) << 5)
+                    | (u64::from(debug_bool(fields, "ptrAuthIsaPointer").unwrap_or(false)) << 21)
+                    | (u64::from(
+                        debug_bool(fields, "ptrAuthAuthenticatesNullValues").unwrap_or(false),
+                    ) << 22);
+                DebugKind::DerivedType {
+                    tag: debug_enum(fields, "tag", debug::parse_tag).unwrap_or(0) as u32,
+                    name: self.debug_string(fields, "name"),
+                    scope: self.debug_meta(fields, "scope"),
+                    file: self.debug_meta(fields, "file"),
+                    line: debug_int(fields, "line").unwrap_or(0) as u32,
+                    base_type: self.debug_meta(fields, "baseType"),
+                    size: self.debug_size_or_int(fields, "size"),
+                    align: debug_int(fields, "align").unwrap_or(0) as u32,
+                    offset: self.debug_meta_or_int(fields, "offset"),
+                    flags: debug_flags(fields, "flags", debug::parse_di_flag).unwrap_or(0) as u32,
+                    extra_data: self.debug_meta(fields, "extraData"),
+                    address_space: debug_int(fields, "dwarfAddressSpace").map(|value| value as u32),
+                    annotations: self.debug_meta(fields, "annotations"),
+                    ptr_auth,
+                }
+            }
+            "DIEnumerator" => {
+                let (value, value_high, signed_literal) = match debug_field(fields, "value") {
+                    Some(DebugFieldValue::Signed(value)) => (
+                        *value as i128 as u128,
+                        if *value < 0 { u64::MAX } else { 0 },
+                        true,
+                    ),
+                    Some(DebugFieldValue::WideSigned(value)) => {
+                        (*value as u128, if *value < 0 { u64::MAX } else { 0 }, true)
+                    }
+                    Some(DebugFieldValue::Int(value)) => (*value as u128, 0, false),
+                    Some(DebugFieldValue::WideInt(value)) => (*value, 0, false),
+                    Some(DebugFieldValue::BigInt {
+                        low,
+                        high,
+                        negative,
+                    }) => {
+                        if *negative {
+                            let (low, high) = debug::negate_wide(*low, *high);
+                            (low, high, true)
+                        } else {
+                            (*low, *high, false)
+                        }
+                    }
+                    _ => (0, 0, false),
+                };
+                let is_unsigned = debug_bool(fields, "isUnsigned").unwrap_or(false);
+                if is_unsigned && signed_literal {
+                    return Err(self.error("unsigned enumerator with negative value"));
+                }
+                if !is_unsigned && !signed_literal && value_high >> 63 != 0 {
+                    return Err(self.error("signed DIEnumerator value does not fit in 192 bits"));
+                }
+                DebugKind::Enumerator {
+                    name: self.debug_string(fields, "name"),
+                    value,
+                    value_high,
+                    bit_width: debug::enumerator_bit_width(value, value_high, is_unsigned),
+                    is_unsigned,
+                }
+            }
+            "DISubrange" => DebugKind::Subrange {
+                count: self.debug_meta_or_int(fields, "count"),
+                lower_bound: self.debug_meta_or_int(fields, "lowerBound"),
+                upper_bound: self.debug_meta_or_int(fields, "upperBound"),
+                stride: self.debug_meta_or_int(fields, "stride"),
+            },
+            "DIGenericSubrange" => DebugKind::GenericSubrange {
+                count: self.debug_generic_bound(fields, "count"),
+                lower_bound: self.debug_generic_bound(fields, "lowerBound"),
+                upper_bound: self.debug_generic_bound(fields, "upperBound"),
+                stride: self.debug_generic_bound(fields, "stride"),
+            },
+            "DIFixedPointType" => DebugKind::FixedPointType {
+                tag: debug_enum(fields, "tag", debug::parse_tag).unwrap_or(0x24) as u32,
+                name: self.debug_nonempty_string(fields, "name"),
+                scope: self.debug_meta(fields, "scope"),
+                file: self.debug_meta(fields, "file"),
+                line: debug_int(fields, "line").unwrap_or(0) as u32,
+                size: self.debug_size_or_int(fields, "size"),
+                align: debug_int(fields, "align").unwrap_or(0) as u32,
+                encoding: debug_enum(fields, "encoding", debug::parse_attribute_encoding)
+                    .unwrap_or(0) as u32,
+                flags: debug_flags(fields, "flags", debug::parse_di_flag).unwrap_or(0) as u32,
+                kind: debug_enum(fields, "kind", debug::parse_fixed_point_kind).unwrap_or(0) as u32,
+                factor: debug_int(fields, "factor").unwrap_or(0),
+                numerator: debug_wide_value(fields, "numerator"),
+                denominator: debug_wide_value(fields, "denominator"),
+            },
+            "DISubrangeType" => DebugKind::SubrangeType {
+                name: self.debug_nonempty_string(fields, "name"),
+                scope: self.debug_meta(fields, "scope"),
+                file: self.debug_meta(fields, "file"),
+                line: debug_int(fields, "line").unwrap_or(0) as u32,
+                size: self.debug_size_or_int(fields, "size"),
+                align: debug_int(fields, "align").unwrap_or(0) as u32,
+                flags: debug_flags(fields, "flags", debug::parse_di_flag).unwrap_or(0) as u32,
+                base_type: self.debug_meta(fields, "baseType"),
+                lower_bound: self.debug_meta(fields, "lowerBound"),
+                upper_bound: self.debug_meta(fields, "upperBound"),
+                stride: self.debug_meta(fields, "stride"),
+                bias: self.debug_meta(fields, "bias"),
+            },
+            "DICompositeType" => DebugKind::CompositeType {
+                tag: debug_enum(fields, "tag", debug::parse_tag).unwrap_or(0) as u32,
+                name: self.debug_nonempty_string(fields, "name"),
+                scope: self.debug_meta(fields, "scope"),
+                file: self.debug_meta(fields, "file"),
+                line: debug_int(fields, "line").unwrap_or(0) as u32,
+                base_type: self.debug_meta(fields, "baseType"),
+                size: self.debug_size_or_int(fields, "size"),
+                align: debug_int(fields, "align").unwrap_or(0) as u32,
+                offset: self.debug_meta_or_int(fields, "offset"),
+                flags: debug_flags(fields, "flags", debug::parse_di_flag).unwrap_or(0) as u32,
+                elements: self.debug_meta(fields, "elements"),
+                runtime_lang: debug_enum(fields, "runtimeLang", debug::parse_language).unwrap_or(0)
+                    as u32,
+                vtable_holder: self.debug_meta(fields, "vtableHolder"),
+                template_params: self.debug_meta(fields, "templateParams"),
+                identifier: self.debug_string(fields, "identifier"),
+                discriminator: self.debug_meta(fields, "discriminator"),
+                data_location: self.debug_meta(fields, "dataLocation"),
+                associated: self.debug_meta(fields, "associated"),
+                allocated: self.debug_meta(fields, "allocated"),
+                rank: self.debug_meta_or_int(fields, "rank"),
+                annotations: self.debug_meta(fields, "annotations"),
+                specification: self.debug_meta(fields, "specification"),
+                num_extra_inhabitants: debug_int(fields, "num_extra_inhabitants").unwrap_or(0)
+                    as u32,
+                enum_kind: debug_enum(fields, "enumKind", debug::parse_enum_kind)
+                    .map(|value| value as u32),
+                bit_stride: self.debug_meta(fields, "bitStride"),
+            },
+            "DISubroutineType" => DebugKind::SubroutineType {
+                flags: debug_flags(fields, "flags", debug::parse_di_flag).unwrap_or(0) as u32,
+                cc: debug_enum(fields, "cc", debug::parse_calling_convention).unwrap_or(0) as u32,
+                types: self.debug_meta(fields, "types"),
+            },
+            "DICompileUnit" => {
+                let language_field = debug_field(fields, "language");
+                let source_name = debug_field(fields, "sourceLanguageName");
+                if language_field.is_some() && source_name.is_some() {
+                    return Err(self.error(
+                        "can only specify one of 'language' and 'sourceLanguageName' on !DICompileUnit",
+                    ));
+                }
+                let language = if language_field.is_some() {
+                    debug_enum(fields, "language", debug::parse_language)
+                        .ok_or_else(|| self.error("unknown DW_LANG_* value in !DICompileUnit"))?
+                } else if source_name.is_some() {
+                    let value =
+                        debug_enum(fields, "sourceLanguageName", debug::parse_language_name)
+                            .ok_or_else(|| {
+                                self.error("unknown DW_LNAME_* value in !DICompileUnit")
+                            })?;
+                    value | (1u64 << 63)
+                } else {
+                    return Err(self.error(
+                        "missing one of 'language' or 'sourceLanguageName' on !DICompileUnit",
+                    ));
+                };
+                if debug_field(fields, "sourceLanguageVersion").is_some() && source_name.is_none() {
+                    return Err(self.error(
+                        "'sourceLanguageVersion' requires an associated 'sourceLanguageName' on !DICompileUnit",
+                    ));
+                }
+                let source_language_version =
+                    debug_int(fields, "sourceLanguageVersion").unwrap_or(0);
+                if source_language_version > u64::from(u32::MAX) {
+                    return Err(self.error("sourceLanguageVersion does not fit in 32 bits"));
+                }
+                let dialect = if debug_field(fields, "dialect").is_some() {
+                    debug_enum(fields, "dialect", debug::parse_language_dialect)
+                        .ok_or_else(|| self.error("unknown dialect on !DICompileUnit"))?
+                } else {
+                    0
+                };
+                DebugKind::CompileUnit {
+                    language,
+                    file: self.debug_meta(fields, "file"),
+                    producer: self.debug_string(fields, "producer"),
+                    is_optimized: debug_bool(fields, "isOptimized").unwrap_or(false),
+                    flags: self.debug_string(fields, "flags"),
+                    runtime_version: debug_int(fields, "runtimeVersion").unwrap_or(0) as u32,
+                    split_debug_filename: self.debug_string(fields, "splitDebugFilename"),
+                    emission_kind: debug_enum(fields, "emissionKind", debug::parse_emission_kind)
+                        .unwrap_or(0) as u32,
+                    enums: self.debug_meta(fields, "enums"),
+                    retained_types: self.debug_meta(fields, "retainedTypes"),
+                    globals: self.debug_meta(fields, "globals"),
+                    imports: self.debug_meta(fields, "imports"),
+                    macros: self.debug_meta(fields, "macros"),
+                    dwo_id: debug_int(fields, "dwoId").unwrap_or(0),
+                    split_debug_inlining: debug_bool(fields, "splitDebugInlining").unwrap_or(true),
+                    debug_info_for_profiling: debug_bool(fields, "debugInfoForProfiling")
+                        .unwrap_or(false),
+                    name_table_kind: debug_enum(
+                        fields,
+                        "nameTableKind",
+                        debug::parse_name_table_kind,
+                    )
+                    .unwrap_or(0) as u32,
+                    ranges_base_address: debug_bool(fields, "rangesBaseAddress").unwrap_or(false),
+                    sysroot: self.debug_string(fields, "sysroot"),
+                    sdk: self.debug_string(fields, "sdk"),
+                    source_language_version: source_language_version as u32,
+                    dialect: dialect as u16,
+                }
+            }
+            "DISubprogram" => {
+                let mut sp_flags =
+                    debug_flags(fields, "spFlags", debug::parse_subprogram_flag).unwrap_or(0);
+                if !fields.iter().any(|(name, _)| *name == "spFlags") {
+                    if debug_bool(fields, "isDefinition").unwrap_or(true) {
+                        sp_flags |= 8;
+                    }
+                    if debug_bool(fields, "isOptimized").unwrap_or(false) {
+                        sp_flags |= 16;
+                    }
+                    if debug_bool(fields, "isLocal").unwrap_or(false) {
+                        sp_flags |= 4;
+                    }
+                    match debug_enum(fields, "virtuality", debug::parse_virtuality) {
+                        Some(1) => sp_flags |= 1,
+                        Some(2) => sp_flags |= 2,
+                        _ => {}
+                    }
+                }
+                let mut flags =
+                    debug_flags(fields, "flags", debug::parse_di_flag).unwrap_or(0) as u32;
+                if flags & (1 << 21) != 0 {
+                    flags &= !(1 << 21);
+                    sp_flags |= 1 << 8;
+                }
+                DebugKind::Subprogram {
+                    scope: self.debug_meta(fields, "scope"),
+                    name: self.debug_string(fields, "name"),
+                    linkage_name: self.debug_string(fields, "linkageName"),
+                    file: self.debug_meta(fields, "file"),
+                    line: debug_int(fields, "line").unwrap_or(0) as u32,
+                    ty: self.debug_meta(fields, "type"),
+                    scope_line: debug_int(fields, "scopeLine").unwrap_or(0) as u32,
+                    containing_type: self.debug_meta(fields, "containingType"),
+                    virtual_index: debug_int(fields, "virtualIndex").unwrap_or(0) as u32,
+                    this_adjustment: debug_signed(fields, "thisAdjustment").unwrap_or(0),
+                    flags,
+                    sp_flags: sp_flags as u32,
+                    unit: self.debug_meta(fields, "unit"),
+                    template_params: self.debug_meta(fields, "templateParams"),
+                    declaration: self.debug_meta(fields, "declaration"),
+                    retained_nodes: self.debug_meta(fields, "retainedNodes"),
+                    thrown_types: self.debug_meta(fields, "thrownTypes"),
+                    annotations: self.debug_meta(fields, "annotations"),
+                    target_func_name: self.debug_string(fields, "targetFuncName"),
+                    key_instructions: debug_bool(fields, "keyInstructions").unwrap_or(false),
+                }
+            }
+            "DILocation" => DebugKind::Location {
+                line: debug_int(fields, "line").unwrap_or(0) as u32,
+                column: debug_int(fields, "column").unwrap_or(0) as u32,
+                scope: self.debug_meta(fields, "scope"),
+                inlined_at: self.debug_meta(fields, "inlinedAt"),
+                implicit_code: debug_bool(fields, "isImplicitCode").unwrap_or(false),
+                atom_group: debug_int(fields, "atomGroup").unwrap_or(0),
+                atom_rank: debug_int(fields, "atomRank").unwrap_or(0) as u8,
+            },
+            "DILocalVariable" => DebugKind::LocalVariable {
+                scope: self.debug_meta(fields, "scope"),
+                name: self.debug_string(fields, "name"),
+                file: self.debug_meta(fields, "file"),
+                line: debug_int(fields, "line").unwrap_or(0) as u32,
+                ty: self.debug_meta(fields, "type"),
+                arg: debug_int(fields, "arg").unwrap_or(0) as u32,
+                flags: debug_flags(fields, "flags", debug::parse_di_flag).unwrap_or(0) as u32,
+                align: debug_int(fields, "align").unwrap_or(0) as u32,
+                annotations: self.debug_meta(fields, "annotations"),
+            },
+            "DILexicalBlock" => DebugKind::LexicalBlock {
+                scope: self.debug_meta(fields, "scope"),
+                file: self.debug_meta(fields, "file"),
+                line: debug_int(fields, "line").unwrap_or(0) as u32,
+                column: debug_int(fields, "column").unwrap_or(0) as u32,
+            },
+            "DILexicalBlockFile" => DebugKind::LexicalBlockFile {
+                scope: self.debug_meta(fields, "scope"),
+                file: self.debug_meta(fields, "file"),
+                discriminator: debug_int(fields, "discriminator").unwrap_or(0) as u32,
+            },
+            "DILabel" => {
+                let line = debug_int(fields, "line").unwrap_or(0);
+                let column = debug_int(fields, "column").unwrap_or(0);
+                if line > u64::from(u32::MAX) || column > u64::from(u32::MAX) {
+                    return Err(self.error("DILabel line or column does not fit in 32 bits"));
+                }
+                let coro_suspend_idx = match debug_int(fields, "coroSuspendIdx") {
+                    Some(value) if value > u64::from(u32::MAX) => {
+                        return Err(self.error("DILabel coroSuspendIdx does not fit in 32 bits"));
+                    }
+                    Some(value) => Some(value as u32),
+                    None => None,
+                };
+                DebugKind::Label {
+                    scope: self.debug_meta(fields, "scope"),
+                    name: self.debug_string(fields, "name"),
+                    file: self.debug_meta(fields, "file"),
+                    line: line as u32,
+                    column: column as u32,
+                    is_artificial: debug_bool(fields, "isArtificial").unwrap_or(false),
+                    coro_suspend_idx,
+                }
+            }
+            "DICommonBlock" => DebugKind::CommonBlock {
+                scope: self.debug_meta(fields, "scope"),
+                declaration: self.debug_meta(fields, "declaration"),
+                name: self.debug_string(fields, "name"),
+                file: self.debug_meta(fields, "file"),
+                line: debug_int(fields, "line").unwrap_or(0) as u32,
+            },
+            "DIModule" => DebugKind::Module {
+                file: self.debug_meta(fields, "file"),
+                scope: self.debug_meta(fields, "scope"),
+                name: self.debug_string(fields, "name"),
+                config_macros: self.debug_nonempty_string(fields, "configMacros"),
+                include_path: self.debug_nonempty_string(fields, "includePath"),
+                apinotes: self.debug_nonempty_string(fields, "apinotes"),
+                line: debug_int(fields, "line").unwrap_or(0) as u32,
+                is_decl: debug_bool(fields, "isDecl").unwrap_or(false),
+            },
+            "DIObjCProperty" => DebugKind::ObjCProperty {
+                name: self.debug_nonempty_string(fields, "name"),
+                file: self.debug_meta(fields, "file"),
+                line: debug_int(fields, "line").unwrap_or(0) as u32,
+                setter: self.debug_nonempty_string(fields, "setter"),
+                getter: self.debug_nonempty_string(fields, "getter"),
+                attributes: debug_int(fields, "attributes").unwrap_or(0) as u32,
+                ty: self.debug_meta(fields, "type"),
+            },
+            "GenericDINode" => DebugKind::Generic {
+                tag: debug_enum(fields, "tag", debug::parse_tag).unwrap_or(0) as u32,
+                header: self.debug_nonempty_string(fields, "header"),
+                operands: self.debug_meta_list(fields, "operands").unwrap_or_default(),
+            },
+            "DIAssignID" => DebugKind::AssignId,
+            _ => return Err(self.error(format!("unsupported debug metadata `{tag}`"))),
+        };
+        Ok(kind)
+    }
+
+    fn debug_meta(&self, fields: &[(&str, DebugFieldValue)], name: &str) -> Option<MetadataId> {
+        match debug_field(fields, name)? {
+            DebugFieldValue::Meta(id) => Some(*id),
+            DebugFieldValue::Null => None,
+            _ => None,
+        }
+    }
+
+    fn debug_meta_list(
+        &self,
+        fields: &[(&str, DebugFieldValue)],
+        name: &str,
+    ) -> Option<Vec<MetadataId>> {
+        match debug_field(fields, name)? {
+            DebugFieldValue::MetaList(values) => Some(values.clone()),
+            _ => None,
+        }
+    }
+
+    fn debug_string(
+        &mut self,
+        fields: &[(&str, DebugFieldValue)],
+        name: &str,
+    ) -> Option<MetadataId> {
+        match debug_field(fields, name)? {
+            DebugFieldValue::Str(bytes) => Some(self.module.intern_metadata_string(bytes)),
+            DebugFieldValue::Meta(id) => Some(*id),
+            _ => None,
+        }
+    }
+
+    fn debug_nonempty_string(
+        &mut self,
+        fields: &[(&str, DebugFieldValue)],
+        name: &str,
+    ) -> Option<MetadataId> {
+        let id = self.debug_string(fields, name)?;
+        if let Metadata::String(text) = self.module.metadata(id)
+            && text.is_empty()
+        {
+            return None;
+        }
+        Some(id)
+    }
+
+    fn debug_generic_bound(
+        &mut self,
+        fields: &[(&str, DebugFieldValue)],
+        name: &str,
+    ) -> Option<MetadataId> {
+        match debug_field(fields, name)? {
+            DebugFieldValue::Meta(id) => Some(*id),
+            DebugFieldValue::Int(value) => Some(self.debug_const_expression(*value)),
+            DebugFieldValue::Signed(value) => Some(self.debug_const_expression(*value as u64)),
+            _ => None,
+        }
+    }
+
+    fn debug_const_expression(&mut self, value: u64) -> MetadataId {
+        self.module
+            .add_metadata(Metadata::Debug(Box::new(DebugNode {
+                distinct: false,
+                kind: DebugKind::Expression {
+                    elements: vec![0x11, value],
+                },
+            })))
+    }
+
+    fn debug_meta_or_int(
+        &mut self,
+        fields: &[(&str, DebugFieldValue)],
+        name: &str,
+    ) -> Option<MetadataId> {
+        match debug_field(fields, name)? {
+            DebugFieldValue::Meta(id) => {
+                if let Metadata::Value { ty, value } = self.module.metadata(*id)
+                    && let Type::Int(width) = self.module.types.get(*ty)
+                    && *width <= 64
+                    && *width != 64
+                    && let crate::constant::ConstKind::Int(value) =
+                        self.module.constant(*value).kind
+                {
+                    let ty = self.module.types.int(64);
+                    let constant = self.module.const_int(ty, value);
+                    return Some(self.module.add_metadata_value(ty, constant));
+                }
+                Some(*id)
+            }
+            DebugFieldValue::Int(value) => {
+                let ty = self.module.types.int(64);
+                let constant = self.module.const_int(ty, u128::from(*value));
+                Some(self.module.add_metadata_value(ty, constant))
+            }
+            DebugFieldValue::Signed(value) => {
+                let ty = self.module.types.int(64);
+                let constant = self.module.const_int(ty, *value as u128);
+                Some(self.module.add_metadata_value(ty, constant))
+            }
+            DebugFieldValue::WideInt(value) => {
+                let ty = self.module.types.int(128);
+                let constant = self.module.const_int(ty, *value);
+                Some(self.module.add_metadata_value(ty, constant))
+            }
+            DebugFieldValue::WideSigned(value) => {
+                let ty = self.module.types.int(128);
+                let constant = self.module.const_int(ty, *value as u128);
+                Some(self.module.add_metadata_value(ty, constant))
+            }
+            _ => None,
+        }
+    }
+
+    fn debug_size_or_int(
+        &mut self,
+        fields: &[(&str, DebugFieldValue)],
+        name: &str,
+    ) -> Option<MetadataId> {
+        let id = self.debug_meta_or_int(fields, name)?;
+        if let Metadata::Value { ty, value } = self.module.metadata(id)
+            && matches!(self.module.types.get(*ty), Type::Int(_))
+            && matches!(
+                self.module.constant(*value).kind,
+                crate::constant::ConstKind::Int(0)
+            )
+        {
+            return None;
+        }
+        Some(id)
+    }
+
+    fn parse_metadata_node_with_resolution(&mut self, distinct: bool) -> Result<(Metadata, bool)> {
+        if let TokenKind::Meta(name) = self.peek_kind()
+            && !self.peek().numeric
+            && debug::is_tag(name)
+        {
+            let tag = name.to_string();
+            self.advance();
+            return self.parse_debug_node(&tag, distinct);
+        }
+        self.expect_punct('!')?;
+        let mut operands = Vec::new();
+        self.parse_metadata_tuple_after_bang(&mut operands)?;
+        let resolved = self.metadata_operands_resolved(&operands);
+        Ok((Metadata::Node { distinct, operands }, resolved))
+    }
+
+    fn metadata_operands_resolved(&self, operands: &[MetadataOperand]) -> bool {
+        operands.iter().all(|operand| match operand {
+            MetadataOperand::Null => true,
+            MetadataOperand::Inline(id) | MetadataOperand::Node(id) => {
+                self.is_metadata_resolved(*id)
+            }
+        })
+    }
+
+    fn is_metadata_resolved(&self, id: MetadataId) -> bool {
+        self.metadata_resolved
+            .get(id.index())
+            .copied()
+            .unwrap_or(false)
+    }
+
+    fn mark_metadata_resolved(&mut self, id: MetadataId) {
+        if self.metadata_resolved.len() <= id.index() {
+            self.metadata_resolved.resize(id.index() + 1, false);
+        }
+        self.metadata_resolved[id.index()] = true;
+    }
+
+    fn parse_metadata_node_operands(&mut self, operands: &mut Vec<MetadataOperand>) -> Result<()> {
+        self.expect_punct('!')?;
+        self.parse_metadata_tuple_after_bang(operands)
+    }
+
+    fn parse_metadata_tuple_after_bang(
+        &mut self,
+        operands: &mut Vec<MetadataOperand>,
+    ) -> Result<()> {
+        self.expect_punct('{')?;
+        self.skip_eol();
+        operands.clear();
+        if self.eat_punct('}') {
+            return Ok(());
+        }
+        loop {
+            operands.push(self.parse_metadata_operand(None)?);
+            self.skip_eol();
+            if self.eat_metadata_comma() {
+                self.skip_eol();
+                if self.at_punct('}') {
+                    return Err(self.error("expected a metadata operand after ','"));
+                }
+                continue;
+            }
+            self.expect_punct('}')?;
+            break;
+        }
+        Ok(())
+    }
+
+    fn parse_metadata_operand(
+        &mut self,
+        mut function: Option<&mut Function>,
+    ) -> Result<MetadataOperand> {
+        if self.eat_ident("null") {
+            return Ok(MetadataOperand::Null);
+        }
+        if matches!(self.peek_kind(), TokenKind::MetaStr(_)) {
+            let token = self.take();
+            let TokenKind::MetaStr(bytes) = token.kind else {
+                unreachable!("metadata string token changed");
+            };
+            let id = match self.module.metadata_string_id(bytes.as_ref()) {
+                Some(id) => id,
+                None => self.module.add_metadata_string(bytes.into_owned()),
+            };
+            self.mark_metadata_resolved(id);
+            return Ok(MetadataOperand::Inline(id));
+        }
+        if matches!(self.peek_kind(), TokenKind::Meta(_)) {
+            let token = self.take();
+            let numeric = token.numeric;
+            let span = token.span;
+            let TokenKind::Meta(name) = token.kind else {
+                unreachable!("metadata token changed");
+            };
+            if !numeric {
+                if &*name == "DIArgList" {
+                    if function.is_none() {
+                        return Err(
+                            self.error("DIArgList is only valid in function-local metadata")
+                        );
+                    }
+                    self.expect_punct('(')?;
+                    let values = self.parse_debug_arg_list(function.as_deref_mut())?;
+                    let id = self
+                        .module
+                        .add_metadata(Metadata::Debug(Box::new(DebugNode {
+                            distinct: false,
+                            kind: DebugKind::ArgList { values },
+                        })));
+                    self.mark_metadata_resolved(id);
+                    return Ok(MetadataOperand::Inline(id));
+                }
+                if debug::is_tag(&name) {
+                    let expression_text = if &*name == "DIExpression" && self.at_punct('(') {
+                        let source: &'a str = self.lexer.source;
+                        let start = self.peek().span.start as usize;
+                        source[start + 1..]
+                            .find(')')
+                            .map(|offset| &source[start..start + offset + 2])
+                            .filter(|text| !text.contains(';') && !text.contains('"'))
+                    } else {
+                        None
+                    };
+                    if let Some(text) = expression_text
+                        && let Some(&id) = self.di_expression_cache.get(text)
+                    {
+                        self.expect_punct('(')?;
+                        while !self.at_punct(')') {
+                            self.advance();
+                        }
+                        self.expect_punct(')')?;
+                        self.mark_metadata_resolved(id);
+                        return Ok(MetadataOperand::Inline(id));
+                    }
+                    if &*name == "DIExpression"
+                        && self.at_punct('(')
+                        && matches!(self.peek_kind_at(1), TokenKind::Punct(')'))
+                    {
+                        self.advance();
+                        self.advance();
+                        let id = self.empty_di_expression();
+                        if let Some(text) = expression_text {
+                            self.di_expression_cache.insert(text, id);
+                        }
+                        self.mark_metadata_resolved(id);
+                        return Ok(MetadataOperand::Inline(id));
+                    }
+                    let (node, _) = self.parse_debug_node(&name, false)?;
+                    let id = self.module.add_metadata(node);
+                    if let Some(text) = expression_text {
+                        self.di_expression_cache.insert(text, id);
+                    }
+                    self.mark_metadata_resolved(id);
+                    return Ok(MetadataOperand::Inline(id));
+                }
+                return Err(Error::parse_at(
+                    "metadata node operands must be numbered references",
+                    span,
+                ));
+            }
+            let number = name
+                .parse::<u32>()
+                .map_err(|_| Error::parse_at("invalid metadata number", span))?;
+            return Ok(MetadataOperand::Node(self.metadata_ref(number)?));
+        }
+        if self.at_punct('!') {
+            let (node, resolved) = self.parse_metadata_node_with_resolution(false)?;
+            let id = self.module.add_metadata(node);
+            if resolved {
+                self.mark_metadata_resolved(id);
+            }
+            return Ok(MetadataOperand::Inline(id));
+        }
+        let ty = self.parse_type()?;
+        if matches!(self.peek_kind(), TokenKind::Local(_)) {
+            let Some(function) = function else {
+                return Err(self.error("function-local metadata requires a function body"));
+            };
+            let operand = self.parse_value_forward(function, ty)?;
+            let OperandKind::Local(local) = operand.kind() else {
+                unreachable!("local metadata parser produced a non-local operand");
+            };
+            let function = self
+                .current_function
+                .ok_or_else(|| self.error("function-local metadata requires a function body"))?;
+            let id = self.module.add_metadata(Metadata::LocalValue {
+                function,
+                ty,
+                local,
+            });
+            self.mark_metadata_resolved(id);
+            return Ok(MetadataOperand::Inline(id));
+        }
+        let value = self.parse_constant(ty)?;
+        let id = self.module.add_metadata(Metadata::Value { ty, value });
+        self.mark_metadata_resolved(id);
+        Ok(MetadataOperand::Inline(id))
+    }
+
+    fn parse_debug_arg_list(
+        &mut self,
+        mut function: Option<&mut Function>,
+    ) -> Result<Vec<MetadataId>> {
+        let mut values = Vec::new();
+        while !self.at_punct(')') {
+            let operand = self.parse_metadata_operand(function.as_deref_mut())?;
+            let (MetadataOperand::Inline(id) | MetadataOperand::Node(id)) = operand else {
+                return Err(self.error("DIArgList values cannot be null"));
+            };
+            values.push(id);
+            if !self.eat_punct(',') {
+                break;
+            }
+            self.skip_eol();
+        }
+        self.expect_punct(')')?;
+        Ok(values)
+    }
+
+    fn upgrade_debug_intrinsic(
+        &mut self,
+        kind: &InstKind,
+        attachments: &[MetadataAttachment],
+    ) -> Result<Option<DebugRecord>> {
+        let InstKind::Call { data, .. } = kind else {
+            return Ok(None);
+        };
+        let OperandKind::Function(callee) = data.callee.kind() else {
+            return Ok(None);
+        };
+        let suffix = {
+            let function = self
+                .module
+                .functions
+                .try_get(callee)
+                .ok_or_else(|| self.error("debug intrinsic callee is missing"))?;
+            let name = self.module.name(function.name);
+            let Some(suffix) = name.strip_prefix("llvm.dbg.") else {
+                return Ok(None);
+            };
+            suffix.to_owned()
+        };
+        // LLVM ignores legacy debug intrinsics without a location.
+        let Some(debug_loc) = attachments
+            .iter()
+            .find(|attachment| attachment.kind == "dbg")
+            .map(|attachment| attachment.node)
+        else {
+            return Ok(None);
+        };
+        let arg = |index: usize| match data.args.get(index).map(|operand| operand.kind()) {
+            Some(OperandKind::Metadata(id)) => Some(id),
+            _ => None,
+        };
+        let mut record = DebugRecord::new(DebugRecordKind::Value);
+        record.debug_loc = Some(debug_loc);
+        match suffix.as_str() {
+            "declare" | "value" => {
+                record.kind = if suffix == "declare" {
+                    DebugRecordKind::Declare
+                } else {
+                    DebugRecordKind::Value
+                };
+                let mut variable_index = 1;
+                let mut expression_index = 2;
+                if suffix == "value" && data.args.len() == 4 {
+                    let zero_offset = matches!(
+                        data.args.get(1).map(|operand| operand.kind()),
+                        Some(OperandKind::Const(id))
+                            if matches!(self.module.constant(id).kind, ConstKind::Int(0))
+                    );
+                    if !zero_offset {
+                        return Ok(None);
+                    }
+                    variable_index = 2;
+                    expression_index = 3;
+                }
+                record.location = arg(0);
+                record.variable = arg(variable_index);
+                record.expression = arg(expression_index);
+                if record.location.is_none()
+                    || record.variable.is_none()
+                    || record.expression.is_none()
+                {
+                    return Err(self.error("malformed llvm.dbg value intrinsic"));
+                }
+            }
+            "label" => {
+                record.kind = DebugRecordKind::Label;
+                record.label = arg(0);
+                if record.label.is_none() {
+                    return Err(self.error("malformed llvm.dbg.label intrinsic"));
+                }
+            }
+            "assign" => {
+                record.kind = DebugRecordKind::Assign;
+                record.location = arg(0);
+                record.variable = arg(1);
+                record.expression = arg(2);
+                record.assign_id = arg(3);
+                record.address = arg(4);
+                record.address_expression = arg(5);
+                if record.location.is_none()
+                    || record.variable.is_none()
+                    || record.expression.is_none()
+                    || record.assign_id.is_none()
+                    || record.address.is_none()
+                    || record.address_expression.is_none()
+                {
+                    return Err(self.error("malformed llvm.dbg.assign intrinsic"));
+                }
+            }
+            "addr" => {
+                record.kind = DebugRecordKind::Value;
+                record.location = arg(0);
+                record.variable = arg(1);
+                let Some(expression) = arg(2) else {
+                    return Err(self.error("malformed llvm.dbg.addr intrinsic"));
+                };
+                record.expression = Some(self.deref_expression(expression)?);
+            }
+            _ => return Ok(None),
+        }
+        Ok(Some(record))
+    }
+
+    fn deref_expression(&mut self, expression: MetadataId) -> Result<MetadataId> {
+        let elements = match self.module.metadata(expression) {
+            Metadata::Debug(node) => match &node.kind {
+                DebugKind::Expression { elements } => elements.clone(),
+                _ => return Err(self.error("llvm.dbg.addr expression is not a DIExpression")),
+            },
+            Metadata::Placeholder => {
+                let id = self.module.add_metadata(Metadata::Placeholder);
+                self.pending_deref_expressions.push((id, expression));
+                return Ok(id);
+            }
+            _ => return Err(self.error("llvm.dbg.addr expression is not a DIExpression")),
+        };
+        Ok(self.add_deref_expression(elements))
+    }
+
+    fn add_deref_expression(&mut self, mut elements: Vec<u64>) -> MetadataId {
+        append_deref_expression(&mut elements);
+        let id = self
+            .module
+            .add_metadata(Metadata::Debug(Box::new(DebugNode {
+                distinct: false,
+                kind: DebugKind::Expression { elements },
+            })));
+        self.mark_metadata_resolved(id);
+        id
+    }
+
+    fn finish_pending_deref_expressions(
+        &mut self,
+        redirects: &FastHashMap<MetadataId, MetadataId>,
+    ) -> Result<()> {
+        let pending = std::mem::take(&mut self.pending_deref_expressions);
+        for (target, source) in pending {
+            let source = redirects.get(&source).copied().unwrap_or(source);
+            let mut elements = match self.module.metadata(source) {
+                Metadata::Debug(node) => match &node.kind {
+                    DebugKind::Expression { elements } => elements.clone(),
+                    _ => return Err(self.error("llvm.dbg.addr expression is not a DIExpression")),
+                },
+                _ => return Err(self.error("llvm.dbg.addr expression is not a DIExpression")),
+            };
+            append_deref_expression(&mut elements);
+            *self.module.metadata.get_mut(target) = Metadata::Debug(Box::new(DebugNode {
+                distinct: false,
+                kind: DebugKind::Expression { elements },
+            }));
+            self.module.metadata_nodes.push(target);
+            self.mark_metadata_resolved(target);
+        }
+        Ok(())
+    }
+
+    fn parse_debug_record(&mut self, function: &mut Function, name: &str) -> Result<DebugRecord> {
+        if self.saw_debug_intrinsic {
+            return Err(self.error(
+                "debug record should not appear in a module containing debug info intrinsics",
+            ));
+        }
+        self.saw_debug_record = true;
+        let Some(kind) = name.strip_prefix("dbg_").and_then(DebugRecordKind::parse) else {
+            return Err(self.error(format!("unsupported debug record `#{name}`")));
+        };
+        let mut record = DebugRecord::new(kind);
+        self.expect_punct('(')?;
+        if kind == DebugRecordKind::Label {
+            record.label = Self::metadata_operand_id(self.parse_debug_metadata_operand(None)?);
+            self.expect_debug_comma()?;
+            record.debug_loc = Self::metadata_operand_id(self.parse_debug_metadata_operand(None)?);
+        } else {
+            record.location =
+                Self::metadata_operand_id(self.parse_metadata_operand(Some(function))?);
+            self.expect_debug_comma()?;
+            record.variable = Self::metadata_operand_id(self.parse_debug_metadata_operand(None)?);
+            self.expect_debug_comma()?;
+            record.expression = Self::metadata_operand_id(self.parse_debug_metadata_operand(None)?);
+            self.expect_debug_comma()?;
+            if kind == DebugRecordKind::Assign {
+                record.assign_id =
+                    Self::metadata_operand_id(self.parse_debug_metadata_operand(None)?);
+                self.expect_debug_comma()?;
+                record.address =
+                    Self::metadata_operand_id(self.parse_metadata_operand(Some(function))?);
+                self.expect_debug_comma()?;
+                record.address_expression =
+                    Self::metadata_operand_id(self.parse_debug_metadata_operand(None)?);
+                self.expect_debug_comma()?;
+            }
+            record.debug_loc = Self::metadata_operand_id(self.parse_debug_metadata_operand(None)?);
+        }
+        self.expect_punct(')')?;
+        Ok(record)
+    }
+
+    fn parse_debug_metadata_operand(
+        &mut self,
+        function: Option<&mut Function>,
+    ) -> Result<MetadataOperand> {
+        let is_metadata = self.at_punct('!')
+            || matches!(self.peek_kind(), TokenKind::Meta(_))
+            || matches!(self.peek_kind(), TokenKind::Ident(text) if &**text == "null");
+        if !is_metadata {
+            return Err(self.error("expected '!' here"));
+        }
+        self.parse_metadata_operand(function)
+    }
+
+    fn metadata_operand_id(operand: MetadataOperand) -> Option<MetadataId> {
+        match operand {
+            MetadataOperand::Null => None,
+            MetadataOperand::Inline(id) | MetadataOperand::Node(id) => Some(id),
+        }
+    }
+
+    fn expect_debug_comma(&mut self) -> Result<()> {
+        if self.at_punct(',') {
+            self.advance();
+            Ok(())
+        } else {
+            Err(self.error("expected `,` in debug record"))
+        }
+    }
+
+    fn eat_metadata_comma(&mut self) -> bool {
+        if self.at_punct(',') {
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn metadata_ref(&mut self, number: u32) -> Result<MetadataId> {
+        if let Some(id) = self.metadata_slots.get(number) {
+            return Ok(id);
+        }
+        let id = self.module.add_metadata(Metadata::Placeholder);
+        self.metadata_slots.set(number, id);
+        Ok(id)
+    }
+
+    fn resolve_block_addresses(&mut self) -> Result<()> {
+        let pending = core::mem::take(&mut self.pending_block_addresses);
+        for (constant, function, name) in pending {
+            let block = self
+                .module
+                .functions
+                .try_get_mut(function)
+                .map(|function| {
+                    function
+                        .block_named(name)
+                        .unwrap_or_else(|| function.block_or_insert(name))
+                })
+                .ok_or_else(|| Error::parse("blockaddress function is undefined"))?;
+            if let ConstKind::BlockAddress { block: slot, .. } =
+                &mut self.module.constants[constant].kind
+            {
+                *slot = block;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_metadata(&mut self) -> Result<()> {
+        if self.module.metadata.is_empty() && self.module.named_metadata.is_empty() {
+            return Ok(());
+        }
+        let redirects = std::mem::take(&mut self.metadata_redirects);
+        self.module.apply_metadata_redirects(&redirects);
+        self.finish_pending_deref_expressions(&redirects)?;
+        for (number, id) in self.metadata_slots.iter() {
+            if matches!(self.module.metadata(id), Metadata::Placeholder) {
+                return Err(Error::parse(format!(
+                    "metadata `!{number}` is referenced but never defined"
+                )));
+            }
+        }
+        for (name, nodes) in &self.module.named_metadata {
+            for id in nodes {
+                if !matches!(
+                    self.module.metadata(*id),
+                    Metadata::Node { .. } | Metadata::Debug(_)
+                ) {
+                    return Err(Error::parse(format!(
+                        "named metadata `!{}` references a non-node entry",
+                        self.module.name(*name)
+                    )));
+                }
+            }
+        }
+
+        for (_, function) in self.module.functions.iter() {
+            for attachment in function.metadata() {
+                if !matches!(
+                    self.module.metadata(attachment.node),
+                    Metadata::Node { .. } | Metadata::Debug(_)
+                ) {
+                    return Err(Error::parse(
+                        "metadata attachment references a non-node entry",
+                    ));
+                }
+            }
+            for (_, instruction) in function.insts.iter() {
+                for attachment in instruction.metadata() {
+                    if !matches!(
+                        self.module.metadata(attachment.node),
+                        Metadata::Node { .. } | Metadata::Debug(_)
+                    ) {
+                        return Err(Error::parse(
+                            "metadata attachment references a non-node entry",
+                        ));
+                    }
+                }
+            }
+        }
+        for (_, global) in self.module.globals.iter() {
+            for attachment in global.metadata() {
+                if !matches!(
+                    self.module.metadata(attachment.node),
+                    Metadata::Node { .. } | Metadata::Debug(_)
+                ) {
+                    return Err(Error::parse(
+                        "metadata attachment references a non-node entry",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_comdat(&mut self) -> Result<()> {
+        let (name, span) = self.expect_comdat()?;
+        self.expect_punct('=')?;
+        self.expect_ident_is("comdat")?;
+        let selection = match self.expect_ident()?.as_str() {
+            "any" => ComdatSelection::Any,
+            "exactmatch" => ComdatSelection::ExactMatch,
+            "largest" => ComdatSelection::Largest,
+            "nodeduplicate" => ComdatSelection::NoDeduplicate,
+            "samesize" => ComdatSelection::SameSize,
+            other => {
+                return Err(Error::parse_at(
+                    format!("unknown comdat selection kind `{other}`"),
+                    span,
+                ));
+            }
+        };
+        let symbol = self.module.intern(&name);
+        if self.module.add_comdat(symbol, selection).is_none() {
+            return Err(Error::parse_at(
+                format!("redefinition of comdat `${name}`"),
+                span,
+            ));
+        }
+        self.expect_eol()
+    }
+
+    fn parse_type_definition(&mut self) -> Result<()> {
+        let (name, _, _) = self.expect_local()?;
+        self.expect_punct('=')?;
+        self.expect_ident_is("type")?;
+        if self.eat_ident("opaque") {
+            let id = self.module.types.define_named_opaque(&name);
+            if !self.module.named_types.contains(&id) {
+                self.module.named_types.push(id);
+            }
+            return self.expect_eol();
+        }
+        let ty = self.parse_type()?;
+        match self.module.types.get(ty).clone() {
+            Type::Struct {
+                fields,
+                packed,
+                name: None,
+            } => {
+                let id = self
+                    .module
+                    .types
+                    .define_named(&name, fields, packed)
+                    .map_err(|message| self.error(message))?;
+                if !self.module.named_types.contains(&id) {
+                    self.module.named_types.push(id);
+                }
+            }
+            Type::Opaque => {
+                let id = self.module.types.define_named_opaque(&name);
+                if !self.module.named_types.contains(&id) {
+                    self.module.named_types.push(id);
+                }
+            }
+            Type::Struct { name: Some(_), .. } => {
+                return Err(self.error("a named type cannot be defined as another named type"));
+            }
+            _ => {
+                let symbol = self.module.intern(&name);
+                self.module.add_type_alias(symbol, ty);
+            }
+        }
+        self.expect_eol()
+    }
+
+    fn parse_attribute_group(&mut self) -> Result<()> {
+        let group = match self.peek_kind() {
+            TokenKind::AttrGroup(value) => *value,
+            _ => return Err(self.error("expected an attribute group number")),
+        };
+        self.advance();
+        self.expect_punct('=')?;
+        self.expect_punct('{')?;
+        let mut attrs = Vec::new();
+        loop {
+            self.skip_eol();
+            if self.eat_punct('}') {
+                break;
+            }
+            if self.at_eof() {
+                return Err(self.error("unterminated attribute group"));
+            }
+            let attr = match self.peek_kind() {
+                TokenKind::Str(_) | TokenKind::AttrGroup(_) => self.parse_attribute_token()?,
+                _ => self.parse_attribute()?,
+            };
+            attrs.push(normalize_group_attribute(attr));
+        }
+        let text = canonicalize_attribute_group(&attrs);
+        if text.is_empty() {
+            return Err(self.error("attribute group has no attributes"));
+        }
+        self.module.push_attr_group(group, text);
+        self.expect_eol()
+    }
+
+    fn parse_global(&mut self) -> Result<()> {
+        let (name, span, quoted) = self.expect_global()?;
+        let symbol = self.definition_symbol(&name, quoted, "global", span)?;
+        let unnamed = is_unnamed_symbol(&name, quoted);
+        self.expect_punct('=')?;
+        let mut linkage = Linkage::External;
+        let mut visibility = Visibility::Default;
+        let mut dll_storage = DllStorageClass::None;
+        let mut dso_local = false;
+        let mut externally_initialized = false;
+        let mut addrspace = 0;
+        let mut tls_model = ThreadLocal::None;
+        let mut unnamed_addr = false;
+        let mut local_unnamed_addr = false;
+        let mut is_const = false;
+        let mut kind = GlobalKind::Variable;
+        let mut saw_kind = false;
+        let mut comdat = None;
+        let mut explicit_declaration = false;
+        let mut saw_tls = false;
+        while let TokenKind::Ident(text) = self.peek_kind() {
+            let text = text.clone();
+            if let Some(parsed) = Linkage::parse(&text) {
+                if text == "external" || text == "extern_weak" {
+                    explicit_declaration = true;
+                }
+                linkage = parsed;
+                self.advance();
+                continue;
+            }
+            if let Some(parsed) = Visibility::parse(&text) {
+                visibility = parsed;
+                self.advance();
+                continue;
+            }
+            match &*text {
+                "dllimport" => {
+                    dll_storage = DllStorageClass::Import;
+                    self.advance();
+                }
+                "dllexport" => {
+                    dll_storage = DllStorageClass::Export;
+                    self.advance();
+                }
+                "dso_local" | "dso_preemptable" => {
+                    dso_local = &*text == "dso_local";
+                    self.advance();
+                }
+                "thread_local" => {
+                    if saw_tls {
+                        return Err(self.error("expected 'global' or 'constant'"));
+                    }
+                    saw_tls = true;
+                    self.advance();
+                    tls_model = ThreadLocal::GeneralDynamic;
+                    if self.eat_punct('(') {
+                        let model = self.expect_ident()?;
+                        tls_model = match model.as_str() {
+                            "generaldynamic" => ThreadLocal::GeneralDynamic,
+                            "localdynamic" => ThreadLocal::LocalDynamic,
+                            "initialexec" => ThreadLocal::InitialExec,
+                            "localexec" => ThreadLocal::LocalExec,
+                            other => {
+                                return Err(self.error(format!("unsupported TLS model `{other}`")));
+                            }
+                        };
+                        self.expect_punct(')')?;
+                    }
+                }
+                "unnamed_addr" => {
+                    unnamed_addr = true;
+                    self.advance();
+                }
+                "local_unnamed_addr" => {
+                    local_unnamed_addr = true;
+                    self.advance();
+                }
+                "externally_initialized" => {
+                    externally_initialized = true;
+                    self.advance();
+                }
+                "addrspace" => {
+                    self.advance();
+                    self.expect_punct('(')?;
+                    let value = self.expect_int()?;
+                    self.expect_punct(')')?;
+                    addrspace = self.parse_addrspace(value)?;
+                }
+                "global" => {
+                    is_const = false;
+                    saw_kind = true;
+                    self.advance();
+                    break;
+                }
+                "constant" => {
+                    is_const = true;
+                    saw_kind = true;
+                    self.advance();
+                    break;
+                }
+                "alias" => {
+                    kind = GlobalKind::Alias;
+                    saw_kind = true;
+                    self.advance();
+                    break;
+                }
+                "ifunc" => {
+                    kind = GlobalKind::IFunc;
+                    saw_kind = true;
+                    self.advance();
+                    break;
+                }
+                _ => break,
+            }
+        }
+        if !saw_kind {
+            return Err(self
+                .error("expected `global`, `constant`, `alias`, or `ifunc` in global definition"));
+        }
+        let (ty, init) = if kind.is_alias() {
+            let value_ty = self.parse_type()?;
+            self.expect_punct(',')?;
+            // Constant expressions are self-typed in this position; LLVM omits
+            // the pointer type before them.
+            let aliasee_ty = if self.at_type_start() {
+                self.parse_type()?
+            } else {
+                INVALID_TYPE
+            };
+            if self.module.types.is_valid(aliasee_ty)
+                && !matches!(self.module.types.get(aliasee_ty), Type::Pointer(_))
+            {
+                return Err(self.error("alias and ifunc targets must have pointer type"));
+            }
+            let aliasee = self.parse_constant(aliasee_ty)?;
+            (value_ty, Some(aliasee))
+        } else {
+            let ty = self.parse_type()?;
+            let init = if self.at_eol() || self.at_punct(',') || self.at_eof() {
+                None
+            } else {
+                Some(self.parse_constant(ty)?)
+            };
+            (ty, init)
+        };
+        if kind == GlobalKind::Variable {
+            match (&init, explicit_declaration) {
+                (Some(_), true) => {
+                    return Err(self.error("external global cannot have an initializer"));
+                }
+                (None, false) => return Err(self.error("expected value token")),
+                _ => {}
+            }
+        }
+        let mut align = None;
+        let mut section = None;
+        let mut partition = None;
+        let mut code_model = CodeModel::None;
+        let mut no_sanitize_address = false;
+        let mut no_sanitize_hwaddress = false;
+        let mut sanitize_memtag = false;
+        let mut sanitize_address_dyninit = false;
+        let mut metadata = Vec::new();
+        let mut attr_group = None;
+        let mut inline_attrs: Vec<Attribute> = Vec::new();
+        loop {
+            if self.at_eol() || self.at_eof() {
+                break;
+            }
+            if self.at_punct(',') {
+                self.advance();
+                if matches!(self.peek_kind(), TokenKind::Meta(_)) {
+                    let attachment = self.parse_metadata_attachment()?;
+                    append_metadata_attachment(&mut metadata, attachment);
+                }
+                continue;
+            }
+            if matches!(self.peek_kind(), TokenKind::Meta(_)) {
+                let attachment = self.parse_metadata_attachment()?;
+                append_metadata_attachment(&mut metadata, attachment);
+                continue;
+            }
+            match self.peek_kind().clone() {
+                TokenKind::Str(_) => {
+                    inline_attrs.push(self.parse_attribute_token()?);
+                }
+                TokenKind::AttrGroup(value) => {
+                    attr_group = Some(value);
+                    self.advance();
+                }
+                TokenKind::Ident(key) => match &*key {
+                    "align" => {
+                        self.advance();
+                        let value = self.expect_u64("alignment")?;
+                        self.validate_alignment(value)?;
+                        align = Some(value);
+                    }
+                    "section" => {
+                        self.advance();
+                        let text = self.expect_rc_string()?;
+                        section = Some(Arc::from(canonicalize_section_name(&text).as_ref()));
+                    }
+                    "partition" => {
+                        self.advance();
+                        let bytes = self.expect_string_bytes()?;
+                        partition = Some(Arc::from(decode_name_bytes(&bytes).as_str()));
+                    }
+                    "code_model" => {
+                        if kind.is_alias() {
+                            return Err(self.error("alias and ifunc may not have a code model"));
+                        }
+                        self.advance();
+                        let model = self.expect_string()?;
+                        code_model = CodeModel::parse(&model).ok_or_else(|| {
+                            self.error(format!("unsupported global code model `{model}`"))
+                        })?;
+                    }
+                    "no_sanitize_address" => {
+                        if kind.is_alias() {
+                            return Err(
+                                self.error("alias and ifunc may not have sanitizer metadata")
+                            );
+                        }
+                        no_sanitize_address = true;
+                        self.advance();
+                    }
+                    "no_sanitize_hwaddress" => {
+                        if kind.is_alias() {
+                            return Err(
+                                self.error("alias and ifunc may not have sanitizer metadata")
+                            );
+                        }
+                        no_sanitize_hwaddress = true;
+                        self.advance();
+                    }
+                    "sanitize_memtag" => {
+                        if kind.is_alias() {
+                            return Err(
+                                self.error("alias and ifunc may not have sanitizer metadata")
+                            );
+                        }
+                        sanitize_memtag = true;
+                        self.advance();
+                    }
+                    "sanitize_address_dyninit" => {
+                        if kind.is_alias() {
+                            return Err(
+                                self.error("alias and ifunc may not have sanitizer metadata")
+                            );
+                        }
+                        sanitize_address_dyninit = true;
+                        self.advance();
+                    }
+                    "comdat" => {
+                        if kind.is_alias() {
+                            return Err(self.error("alias and ifunc may not be in a comdat"));
+                        }
+                        self.advance();
+                        if self.eat_punct('(') {
+                            let (name, _) = self.expect_comdat()?;
+                            self.expect_punct(')')?;
+                            comdat = Some(self.module.intern(&name));
+                        } else {
+                            comdat = Some(symbol);
+                        }
+                    }
+                    other => {
+                        return Err(self.error(format!("unsupported global property `{other}`")));
+                    }
+                },
+                _ => return Err(self.error("unsupported global property")),
+            }
+        }
+        self.expect_eol()?;
+        dso_local |= visibility.implies_dso_local();
+        if kind.is_alias() {
+            if kind == GlobalKind::IFunc {
+                tls_model = ThreadLocal::None;
+            }
+            if let Some(init) = init {
+                let target_ty = self.module.constant(init).ty;
+                if !self.module.types.is_valid(target_ty) {
+                    return Err(self.error("alias and ifunc targets must have pointer type"));
+                }
+                match self.module.types.get(target_ty) {
+                    Type::Pointer(aspace) => addrspace = *aspace,
+                    _ => {
+                        return Err(self.error("alias and ifunc targets must have pointer type"));
+                    }
+                }
+            }
+        }
+        if addrspace != 0 {
+            self.saw_nonzero_addrspace = true;
+        }
+        if let Some(expected) = self.forward_global_types.get(&symbol).copied() {
+            let actual = self.module.types.pointer_in(addrspace);
+            if expected != actual {
+                return Err(
+                    self.error("forward reference and definition of global have different types")
+                );
+            }
+        }
+        let global = Global {
+            name: symbol,
+            kind,
+            ty,
+            init,
+            linkage,
+            visibility,
+            dll_storage,
+            is_const,
+            tls_model,
+            unnamed_addr,
+            local_unnamed_addr,
+            dso_local,
+            externally_initialized,
+            addrspace,
+            align,
+            section,
+            partition,
+            code_model,
+            no_sanitize_address,
+            no_sanitize_hwaddress,
+            sanitize_memtag,
+            sanitize_address_dyninit,
+            comdat,
+            attr_group,
+            metadata: (!metadata.is_empty()).then(|| Box::new(metadata)),
+        };
+        if let Some(id) = self.module.global_named(symbol)
+            && self.module.globals[id].ty != INVALID_TYPE
+        {
+            return Err(self.error(format!("redefinition of global @{name}")));
+        }
+        let id = self.module.define_global_or_insert(global);
+        if unnamed {
+            self.module.mark_unnamed_global(id);
+        }
+        if !inline_attrs.is_empty() {
+            self.pending_global_attr_groups
+                .push((id, attr_group, inline_attrs));
+        }
+        Ok(())
+    }
+
+    fn parse_function(&mut self, is_declaration: bool) -> Result<()> {
+        self.advance();
+        self.local_names.clear();
+        self.short_locals.clear();
+        self.local_generation = self.local_generation.wrapping_add(1);
+        self.slot_locals.clear();
+        self.large_slot_locals.clear();
+        self.pending_local_callee_addrspaces.clear();
+        self.saw_forward_local = false;
+        self.next_value = 0;
+        let mut declaration_metadata = Vec::new();
+        if is_declaration {
+            while matches!(self.peek_kind(), TokenKind::Meta(_)) {
+                let attachment = self.parse_metadata_attachment()?;
+                append_metadata_attachment(&mut declaration_metadata, attachment);
+            }
+        }
+        let mut linkage = Linkage::External;
+        let mut visibility = Visibility::Default;
+        let mut dll_storage = DllStorageClass::None;
+        let mut dso_local = false;
+        let mut unnamed_addr = false;
+        let mut local_unnamed_addr = false;
+        let mut calling_conv = 0;
+        let mut ret_attrs = Vec::new();
+        loop {
+            let text = match self.peek_kind() {
+                TokenKind::Ident(text) => text.clone(),
+                TokenKind::AttrGroup(_) | TokenKind::Str(_) => {
+                    ret_attrs.push(self.parse_attribute_token()?);
+                    continue;
+                }
+                TokenKind::Meta(_) => {
+                    return Err(
+                        self.error("metadata attachments on a declaration must follow `declare`")
+                    );
+                }
+                _ => break,
+            };
+            if let Some(parsed) = Linkage::parse(&text) {
+                linkage = parsed;
+                self.advance();
+                continue;
+            }
+            if let Some(parsed) = Visibility::parse(&text) {
+                visibility = parsed;
+                self.advance();
+                continue;
+            }
+            match &*text {
+                "dllimport" => {
+                    dll_storage = DllStorageClass::Import;
+                    self.advance();
+                }
+                "dllexport" => {
+                    dll_storage = DllStorageClass::Export;
+                    self.advance();
+                }
+                "dso_local" | "dso_preemptable" => {
+                    dso_local = &*text == "dso_local";
+                    self.advance();
+                }
+                "unnamed_addr" => {
+                    unnamed_addr = true;
+                    self.advance();
+                }
+                "local_unnamed_addr" => {
+                    local_unnamed_addr = true;
+                    self.advance();
+                }
+                "cc" => {
+                    self.advance();
+                    calling_conv = self.expect_int()? as u32;
+                }
+                "ccc" => {
+                    self.advance();
+                    calling_conv = 0;
+                }
+                "riscv_vls_cc" => {
+                    self.advance();
+                    let vlen = if self.eat_punct('(') {
+                        let value = self.expect_int()?;
+                        self.expect_punct(')')?;
+                        u32::try_from(value)
+                            .map_err(|_| self.error("RISC-V ABI VLEN is out of range"))?
+                    } else {
+                        128
+                    };
+                    calling_conv = crate::riscv_vls_cc_from_vlen(vlen)
+                        .ok_or_else(|| self.error("unknown RISC-V ABI VLEN"))?;
+                }
+                other if crate::parse_calling_conv(other).is_some() => {
+                    calling_conv = crate::parse_calling_conv(other).unwrap();
+                    self.advance();
+                }
+                other
+                    if other.strip_prefix("cc").is_some_and(|digits| {
+                        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+                    }) =>
+                {
+                    calling_conv = other[2..]
+                        .parse()
+                        .map_err(|_| self.error("calling convention is out of range"))?;
+                    self.advance();
+                }
+                other if is_value_attr_keyword(other) => {
+                    ret_attrs.push(self.parse_attribute()?);
+                }
+                _ => break,
+            }
+        }
+        let ret_ty = self.parse_type()?;
+        let (name, span, quoted) = self.expect_global()?;
+        let symbol = self.definition_symbol(&name, quoted, "function", span)?;
+        self.implicit_intrinsics.remove(&symbol);
+        let unnamed = is_unnamed_symbol(&name, quoted);
+        let mut function = if is_declaration {
+            Function::new(symbol, 0)
+        } else {
+            match self.function_shape {
+                Some((params, locals, blocks, insts)) => Function::with_capacity(
+                    symbol,
+                    0,
+                    params.clamp(1, 64),
+                    locals.clamp(1, 4096),
+                    blocks.clamp(1, 256),
+                    insts.clamp(1, 4096),
+                ),
+                None => Function::new(symbol, 0),
+            }
+        };
+        function.addrspace = self.program_address_space();
+        function.linkage = linkage;
+        function.visibility = visibility;
+        function.set_dll_storage(dll_storage);
+        function.dso_local = dso_local || visibility.implies_dso_local();
+        function.unnamed_addr = unnamed_addr;
+        function.local_unnamed_addr = local_unnamed_addr;
+        function.calling_conv = calling_conv;
+        function.is_declaration = is_declaration;
+        function.ret_attrs = into_attributes(ret_attrs);
+        function.set_metadata(declaration_metadata);
+        self.expect_punct('(')?;
+        self.skip_eol();
+        let mut param_types = Vec::new();
+        let mut varargs = false;
+        if !self.at_punct(')') {
+            loop {
+                if self.eat_ellipsis() {
+                    varargs = true;
+                    break;
+                }
+                let ty = self.parse_type()?;
+                let param_attrs = into_attributes(self.parse_param_attrs()?);
+                let param_name = match self.peek_kind() {
+                    TokenKind::Local(name) => {
+                        let name = name.clone();
+                        let numeric = self.peek().numeric;
+                        self.advance();
+                        Some((name, numeric))
+                    }
+                    _ => None,
+                };
+                let (local_symbol, local_key) = if is_declaration {
+                    (param_name.map(|(name, _)| self.module.intern(&name)), None)
+                } else {
+                    let (symbol, name, numeric) = self.local_symbol(param_name)?;
+                    (Some(symbol), Some((name, numeric)))
+                };
+                let local_id = function.add_param(local_symbol, ty, param_attrs);
+                if let Some((name, numeric)) = local_key {
+                    if numeric {
+                        function.set_local_name_is_slot(local_id, true);
+                    }
+                    self.local_bind(name, numeric, local_id);
+                }
+                param_types.push(ty);
+                if !self.eat_punct(',') {
+                    break;
+                }
+                self.skip_eol();
+            }
+        }
+        self.skip_eol();
+        self.expect_punct(')')?;
+        function.ty = self.module.types.function(ret_ty, param_types, varargs);
+        let mut function_attrs = Vec::new();
+        self.parse_trailing_attrs(&mut function, &mut function_attrs, !is_declaration)?;
+        if let Some(index) = function_attrs
+            .iter()
+            .position(|attr| attr.0 == "local_unnamed_addr")
+        {
+            function_attrs.remove(index);
+            function.local_unnamed_addr = true;
+        }
+        if let Some(index) = function_attrs
+            .iter()
+            .position(|attr| attr.0 == "unnamed_addr")
+        {
+            function_attrs.remove(index);
+            function.unnamed_addr = true;
+        }
+        let mut align = None;
+        function_attrs.retain(|attr| {
+            if let Some(value) = attr.0.strip_prefix("align ") {
+                align = value.trim().parse().ok();
+                false
+            } else {
+                true
+            }
+        });
+        if let Some(value) = align {
+            self.validate_alignment(value)?;
+            function.set_align(Some(value));
+        }
+        function.attrs = into_attributes(function_attrs);
+        if let Some(expected) = self.forward_global_types.get(&symbol).copied() {
+            let actual = self.module.types.pointer_in(function.addrspace);
+            if expected != actual {
+                return Err(self.error(format!(
+                    "invalid forward reference to function '{name}' with wrong type"
+                )));
+            }
+        }
+        let function_id = self.module.reserve_function(symbol);
+        self.implicit_functions.remove(&function_id);
+        if !self.module.functions[function_id].is_placeholder {
+            return Err(self.error(format!("invalid redefinition of function '{name}'")));
+        }
+        if is_declaration {
+            if self.at_eol() {
+                self.advance();
+            }
+        } else {
+            self.expect_punct('{')?;
+            self.current_function = Some(function_id);
+            let result = self.parse_body(&mut function);
+            self.current_function = None;
+            result?;
+        }
+        if self.saw_forward_local {
+            crate::module::resolve_local_operand_types(&mut function, &self.module.types);
+        }
+        if !self.pending_local_callee_addrspaces.is_empty() {
+            self.check_pending_local_callee_addrspaces(&function)?;
+        }
+        let id = function_id;
+        if !function.is_declaration {
+            self.function_shape = Some((
+                function.param_count(),
+                function.locals.len(),
+                function.blocks.len(),
+                function.insts.len(),
+            ));
+            function.shrink_to_fit();
+        }
+        self.module.define_function(id, function);
+        if unnamed {
+            self.module.mark_unnamed_function(id);
+        }
+        Ok(())
+    }
+
+    fn parse_param_attrs(&mut self) -> Result<Vec<Attribute>> {
+        let starts_attribute = match self.peek_kind() {
+            TokenKind::Ident(text) => is_value_attr_keyword(text),
+            TokenKind::AttrGroup(_) | TokenKind::Str(_) => true,
+            _ => false,
+        };
+        if !starts_attribute {
+            return Ok(Vec::new());
+        }
+        let mut attrs = Vec::with_capacity(4);
+        loop {
+            match self.peek_kind() {
+                TokenKind::Ident(text) if is_value_attr_keyword(text) => {
+                    attrs.push(self.parse_attribute()?);
+                }
+                TokenKind::AttrGroup(_) | TokenKind::Str(_) => {
+                    attrs.push(self.parse_attribute_token()?);
+                }
+                _ => return Ok(attrs),
+            }
+        }
+    }
+
+    fn parse_trailing_attrs(
+        &mut self,
+        function: &mut Function,
+        attrs: &mut Vec<Attribute>,
+        stop_at_brace: bool,
+    ) -> Result<()> {
+        loop {
+            if stop_at_brace && self.at_punct('{') {
+                return Ok(());
+            }
+            if self.at_eof() {
+                return Ok(());
+            }
+            if self.at_eol() {
+                self.advance();
+                if !stop_at_brace {
+                    match self.peek_kind() {
+                        TokenKind::Ident(text) if is_attr_keyword(text) => {}
+                        TokenKind::Ident(text)
+                            if matches!(
+                                &**text,
+                                "personality"
+                                    | "section"
+                                    | "partition"
+                                    | "prefalign"
+                                    | "gc"
+                                    | "prefix"
+                                    | "prologue"
+                                    | "align"
+                                    | "addrspace"
+                                    | "unnamed_addr"
+                                    | "local_unnamed_addr"
+                                    | "comdat"
+                            ) => {}
+                        _ => return Ok(()),
+                    }
+                }
+                continue;
+            }
+            match self.peek_kind().clone() {
+                TokenKind::AttrGroup(value) => {
+                    self.advance();
+                    attrs.push(Attribute(format!("#{value}")));
+                }
+                TokenKind::Str(_) => attrs.push(self.parse_attribute_token()?),
+                TokenKind::Ident(text) => {
+                    if is_attr_keyword(&text) {
+                        attrs.push(self.parse_attribute()?);
+                    } else {
+                        match &*text {
+                            "personality" => {
+                                self.advance();
+                                let ty = self.parse_type()?;
+                                let value = if let TokenKind::Global(_) = self.peek_kind() {
+                                    let (name, span, quoted) = self.expect_global()?;
+                                    let symbol = self.reference_symbol(&name, quoted, span)?;
+                                    let id = self
+                                        .module
+                                        .function_named(symbol)
+                                        .unwrap_or_else(|| self.module.function_or_insert(symbol));
+                                    Operand::function(ty, id)
+                                } else {
+                                    self.parse_value(function, ty)?
+                                };
+                                function.set_personality(Some(value));
+                            }
+                            "section" => {
+                                self.advance();
+                                function.set_section(Some(self.expect_rc_string()?));
+                            }
+                            "partition" => {
+                                self.advance();
+                                function.set_partition(Some(self.expect_rc_string()?));
+                            }
+                            "gc" => {
+                                self.advance();
+                                function.set_gc(Some(self.expect_string()?));
+                            }
+                            "prefix" => {
+                                self.advance();
+                                let ty = self.parse_type()?;
+                                let value = self.parse_value(function, ty)?;
+                                function.set_prefix(Some(value));
+                            }
+                            "prologue" => {
+                                self.advance();
+                                let ty = self.parse_type()?;
+                                let value = self.parse_value(function, ty)?;
+                                function.set_prologue(Some(value));
+                            }
+                            "align" => {
+                                let value = self.expect_u64("alignment")?;
+                                function.set_align(Some(value));
+                            }
+                            "prefalign" => {
+                                self.advance();
+                                self.expect_punct('(')?;
+                                let value = self.expect_u64("preferred alignment")?;
+                                self.expect_punct(')')?;
+                                function.set_preferred_align(Some(value));
+                            }
+                            "addrspace" => {
+                                self.advance();
+                                self.expect_punct('(')?;
+                                let value = self.expect_int()?;
+                                self.expect_punct(')')?;
+                                function.addrspace = self.parse_addrspace(value)?;
+                                if function.addrspace != 0 {
+                                    self.saw_nonzero_addrspace = true;
+                                }
+                                self.explicit_function_addrspaces.insert(function.name);
+                            }
+                            "unnamed_addr" | "local_unnamed_addr" => {
+                                attrs.push(Attribute(text.to_string()));
+                                self.advance();
+                            }
+                            "comdat" => {
+                                self.advance();
+                                if self.eat_punct('(') {
+                                    let (name, _) = self.expect_comdat()?;
+                                    self.expect_punct(')')?;
+                                    function.set_comdat(Some(self.module.intern(&name)));
+                                } else {
+                                    function.set_comdat(Some(function.name));
+                                }
+                            }
+                            other => {
+                                return Err(
+                                    self.error(format!("unsupported function attribute `{other}`"))
+                                );
+                            }
+                        }
+                    }
+                }
+                TokenKind::Punct(',') if matches!(self.peek_kind_at(1), TokenKind::Meta(_)) => {
+                    if function.is_declaration {
+                        return Err(self
+                            .error("metadata attachments on a declaration must follow `declare`"));
+                    }
+                    self.advance();
+                    let attachment = self.parse_metadata_attachment()?;
+                    let mut metadata = function.metadata().to_vec();
+                    append_metadata_attachment(&mut metadata, attachment);
+                    function.set_metadata(metadata);
+                }
+                TokenKind::Meta(_) => {
+                    if function.is_declaration {
+                        return Err(self
+                            .error("metadata attachments on a declaration must follow `declare`"));
+                    }
+                    let attachment = self.parse_metadata_attachment()?;
+                    let mut metadata = function.metadata().to_vec();
+                    append_metadata_attachment(&mut metadata, attachment);
+                    function.set_metadata(metadata);
+                }
+                TokenKind::Punct('!') => self.skip_metadata_attachment(),
+                other => {
+                    return Err(self.error(format!("unexpected token {other:?} in attributes")));
+                }
+            }
+        }
+    }
+
+    fn parse_attribute_token(&mut self) -> Result<Attribute> {
+        match self.peek_kind().clone() {
+            TokenKind::AttrGroup(value) => {
+                self.advance();
+                Ok(Attribute(format!("#{value}")))
+            }
+            TokenKind::Str(key) => {
+                self.advance();
+                let key = quote_bytes(&key);
+                if self.eat_punct('=') {
+                    let value = match self.peek_kind().clone() {
+                        TokenKind::Str(bytes) => {
+                            self.advance();
+                            bytes
+                        }
+                        other => {
+                            return Err(self.error(format!("expected a string, found {other:?}")));
+                        }
+                    };
+                    Ok(Attribute(format!("{key}={}", quote_bytes(&value))))
+                } else {
+                    Ok(Attribute(key))
+                }
+            }
+            _ => Err(self.error("expected an attribute")),
+        }
+    }
+
+    fn parse_attribute(&mut self) -> Result<Attribute> {
+        let name = match self.peek_kind() {
+            TokenKind::Ident(text) => text.clone(),
+            other => return Err(self.error(format!("expected an identifier, found {other:?}"))),
+        };
+        self.advance();
+        if matches!(name.as_ref(), "allocsize" | "vscale_range") && self.at_punct('(') {
+            let (first, second) = self.parse_attribute_pair(name.as_ref())?;
+            let mut text = String::with_capacity(24);
+            if name == "allocsize" {
+                let second = second.filter(|value| *value != u32::MAX);
+                if second == Some(first) {
+                    return Err(self.error("'allocsize' indices can't refer to the same parameter"));
+                }
+                text.push_str("allocsize(");
+                write_u64(&mut text, u64::from(first));
+                if let Some(second) = second {
+                    text.push(',');
+                    write_u64(&mut text, u64::from(second));
+                }
+            } else {
+                let second = second.unwrap_or(first);
+                text.push_str("vscale_range(");
+                write_u64(&mut text, u64::from(first));
+                text.push(',');
+                write_u64(&mut text, u64::from(second));
+            }
+            text.push(')');
+            return Ok(Attribute(text));
+        }
+        if name.as_ref() == "range" {
+            self.expect_punct('(')?;
+            self.skip_eol();
+            let token = self.take();
+            let TokenKind::Ident(ty) = token.kind else {
+                return Err(Error::parse_at(
+                    format!("expected a type, found {:?}", token.kind),
+                    token.span,
+                ));
+            };
+            let bitwidth = ty
+                .strip_prefix('i')
+                .and_then(|value| value.parse::<u32>().ok())
+                .filter(|value| (1..=128).contains(value))
+                .ok_or_else(|| {
+                    self.error(format!(
+                        "constant range attributes wider than 128 bits are not supported in `{ty}`"
+                    ))
+                })?;
+            self.skip_eol();
+            let lower = self.expect_signed_attr_int128()?;
+            self.skip_eol();
+            self.expect_punct(',')?;
+            self.skip_eol();
+            let upper = self.expect_signed_attr_int128()?;
+            self.skip_eol();
+            self.expect_punct(')')?;
+            let lower = canonical_range_bound(bitwidth, lower).ok_or_else(|| {
+                Error::parse_at(
+                    "integer is too large for the bit width of specified type",
+                    token.span,
+                )
+            })?;
+            let upper = canonical_range_bound(bitwidth, upper).ok_or_else(|| {
+                Error::parse_at(
+                    "integer is too large for the bit width of specified type",
+                    token.span,
+                )
+            })?;
+            if lower == upper && lower != 0 {
+                return Err(Error::parse_at(
+                    "the range should not represent the full or empty set!",
+                    token.span,
+                ));
+            }
+            let mut text = String::with_capacity(32);
+            text.push_str("range(i");
+            write_u64(&mut text, u64::from(bitwidth));
+            text.push(' ');
+            write_i128(&mut text, lower);
+            text.push_str(", ");
+            write_i128(&mut text, upper);
+            text.push(')');
+            return Ok(Attribute(text));
+        }
+        if name.as_ref() == "initializes" {
+            self.expect_punct('(')?;
+            self.skip_eol();
+            let mut text = String::with_capacity(48);
+            text.push_str("initializes(");
+            let mut first = true;
+            let mut previous_upper: Option<i64> = None;
+            loop {
+                self.expect_punct('(')?;
+                self.skip_eol();
+                let lower = self.expect_signed_attr_int()?;
+                self.skip_eol();
+                self.expect_punct(',')?;
+                self.skip_eol();
+                let upper = self.expect_signed_attr_int()?;
+                self.skip_eol();
+                self.expect_punct(')')?;
+                if lower >= upper {
+                    return Err(self.error("initializes ranges must be non-empty and ordered"));
+                }
+                if previous_upper.is_some_and(|previous| lower <= previous) {
+                    return Err(self.error(
+                        "initializes ranges must be ordered, non-overlapping, and non-adjacent",
+                    ));
+                }
+                previous_upper = Some(upper);
+                if !first {
+                    text.push_str(", ");
+                }
+                text.push('(');
+                write_i128(&mut text, i128::from(lower));
+                text.push_str(", ");
+                write_i128(&mut text, i128::from(upper));
+                text.push(')');
+                first = false;
+                self.skip_eol();
+                if !self.eat_punct(',') {
+                    break;
+                }
+                self.skip_eol();
+            }
+            self.skip_eol();
+            self.expect_punct(')')?;
+            text.push(')');
+            return Ok(Attribute(text));
+        }
+        if name.as_ref() == "allockind" {
+            if !self.at_punct('(') {
+                return Err(self.error("expected '(' after `allockind`"));
+            }
+            self.expect_punct('(')?;
+            let names = self.expect_string()?;
+            self.expect_punct(')')?;
+            let spelling = format!("allockind(\"{names}\")");
+            let mask = crate::attrs::parse_allockind(&spelling)
+                .ok_or_else(|| self.error(format!("invalid allocation kind `{names}`")))?;
+            return Ok(Attribute(crate::attrs::allockind_text(mask)));
+        }
+        if name.as_ref() == "memory" {
+            if !self.at_punct('(') {
+                return Err(self.error("expected '(' after `memory`"));
+            }
+            let mut text = String::with_capacity(name.len() + 16);
+            text.push_str(&name);
+            self.consume_balanced_text(&mut text)?;
+            if crate::attrs::parse_memory_attribute_parts(&text).is_none() {
+                return Err(self.error(format!("invalid memory attribute `{text}`")));
+            }
+            return Ok(Attribute(text));
+        }
+        if is_type_attribute(name.as_ref()) {
+            if !self.at_punct('(') {
+                return Err(self.error(format!("expected '(' after `{name}`")));
+            }
+            self.expect_punct('(')?;
+            let ty = self.parse_type()?;
+            self.expect_punct(')')?;
+            if name.as_ref() == "byval"
+                && matches!(
+                    self.module.types.get(ty),
+                    Type::Void | Type::Function { .. }
+                )
+            {
+                return Err(self.error("Attribute 'byval' does not support unsized types!"));
+            }
+            let mut text = String::with_capacity(name.len() + 16);
+            text.push_str(&name);
+            text.push('(');
+            write_type(&mut text, &self.module.types, ty);
+            text.push(')');
+            return Ok(Attribute(text));
+        }
+        if self.at_punct('(') {
+            let mut text = String::with_capacity(name.len() + 16);
+            text.push_str(&name);
+            self.consume_balanced_text(&mut text)?;
+            return Ok(Attribute(text));
+        }
+        if self.at_punct('=') {
+            self.advance();
+            let value = self.expect_u64(name.as_ref())?;
+            if name.as_ref() == "align" {
+                self.validate_alignment(value)?;
+            }
+            let mut text = String::with_capacity(name.len() + 24);
+            if name.as_ref() == "align" {
+                text.push_str("align ");
+                write_u64(&mut text, value);
+            } else {
+                text.push_str(&name);
+                text.push('(');
+                write_u64(&mut text, value);
+                text.push(')');
+            }
+            return Ok(Attribute(text));
+        }
+        if name.as_ref() == "align" {
+            let value = self.expect_u64("alignment")?;
+            self.validate_alignment(value)?;
+            let mut text = String::with_capacity(24);
+            text.push_str("align ");
+            write_u64(&mut text, value);
+            return Ok(Attribute(text));
+        }
+        Ok(Attribute(name.into_owned()))
+    }
+
+    fn parse_attribute_pair(&mut self, name: &str) -> Result<(u32, Option<u32>)> {
+        self.expect_punct('(')?;
+        self.skip_eol();
+        let first = self.expect_attr_int()?;
+        self.skip_eol();
+        let second = if self.eat_punct(',') {
+            self.skip_eol();
+            Some(self.expect_attr_int()?)
+        } else {
+            None
+        };
+        self.skip_eol();
+        self.expect_punct(')')?;
+        if first > u128::from(u32::MAX) || second.is_some_and(|value| value > u128::from(u32::MAX))
+        {
+            return Err(self.error(format!("{name} arguments must fit in 32 bits")));
+        }
+        Ok((first as u32, second.map(|value| value as u32)))
+    }
+
+    fn expect_attr_int(&mut self) -> Result<u128> {
+        let token = self.take();
+        match token.kind {
+            TokenKind::Int(value) => Ok(value),
+            TokenKind::Ident(text) => parse_int_literal(&text).ok_or_else(|| {
+                Error::parse_at(format!("expected an integer, found {text:?}"), token.span)
+            }),
+            other => Err(Error::parse_at(
+                format!("expected an integer, found {other:?}"),
+                token.span,
+            )),
+        }
+    }
+
+    fn expect_signed_attr_int(&mut self) -> Result<i64> {
+        let token = self.peek().span;
+        let value = self.expect_attr_int()?;
+        if value > u128::from(u64::MAX) && value < (1u128 << 127) {
+            return Err(Error::parse_at(
+                "attribute integer does not fit in 64 bits",
+                token,
+            ));
+        }
+        Ok(value as u64 as i64)
+    }
+
+    fn expect_signed_attr_int128(&mut self) -> Result<i128> {
+        Ok(self.expect_attr_int()? as i128)
+    }
+
+    fn consume_balanced_text(&mut self, out: &mut String) -> Result<()> {
+        self.expect_punct('(')?;
+        out.push('(');
+        let mut depth = 1usize;
+        let mut previous_was_punct = true;
+        while depth > 0 {
+            if self.at_eof() {
+                return Err(self.error("unterminated attribute argument list"));
+            }
+            let token = self.take();
+            match token.kind {
+                TokenKind::Punct('(') => {
+                    depth += 1;
+                    out.push('(');
+                    previous_was_punct = true;
+                }
+                TokenKind::Punct(')') => {
+                    depth -= 1;
+                    if depth > 0 {
+                        out.push(')');
+                    }
+                    previous_was_punct = true;
+                }
+                TokenKind::Punct(',') => {
+                    out.push_str(", ");
+                    previous_was_punct = true;
+                }
+                TokenKind::Punct(':') => {
+                    out.push_str(": ");
+                    previous_was_punct = true;
+                }
+                TokenKind::Punct('|') => {
+                    out.push('|');
+                    previous_was_punct = true;
+                }
+                other => {
+                    if !previous_was_punct {
+                        out.push(' ');
+                    }
+                    out.push_str(&token_text(&other));
+                    previous_was_punct = false;
+                }
+            }
+        }
+        out.push(')');
+        Ok(())
+    }
+
+    #[inline]
+    fn local_lookup(&self, name: &str, numeric: bool) -> Option<LocalId> {
+        if numeric {
+            if let Some(index) = slot_index(name) {
+                return self.slot_locals.get(index).copied().flatten();
+            }
+            return self.large_slot_locals.get(name).copied();
+        }
+        if let Some(key) = short_name_key(name) {
+            let entry = self.local_cache[local_cache_index(key)];
+            if entry.generation == self.local_generation && entry.key == key {
+                return Some(entry.local);
+            }
+            return self.short_locals.get(&key).copied();
+        }
+        self.local_names.get(name).copied()
+    }
+
+    #[inline]
+    fn local_bind(&mut self, name: Cow<'a, str>, numeric: bool, local: LocalId) -> Option<LocalId> {
+        if numeric {
+            if let Some(index) = slot_index(&name) {
+                if self.slot_locals.len() <= index {
+                    self.slot_locals.resize(index + 1, None);
+                }
+                return self.slot_locals[index].replace(local);
+            }
+            return self.large_slot_locals.insert(name, local);
+        }
+        if let Some(key) = short_name_key(&name) {
+            self.local_cache[local_cache_index(key)] = LocalCacheEntry {
+                key,
+                local,
+                generation: self.local_generation,
+            };
+            return self.short_locals.insert(key, local);
+        }
+        self.local_names.insert(name, local)
+    }
+
+    fn local_reference_symbol(&mut self, name: &str, numeric: bool) -> Symbol {
+        if numeric && let Ok(value) = name.parse::<u32>() {
+            // A reference does not define a value, so it must not consume an
+            // implicit result number.
+            self.slot_symbol(value)
+        } else {
+            self.module.intern(name)
+        }
+    }
+
+    fn slot_symbol(&mut self, slot: u32) -> Symbol {
+        let index = slot as usize;
+        if index >= SLOT_LOCAL_LIMIT {
+            return self
+                .module
+                .intern(&format!("{}{slot}", crate::function::LOCAL_SLOT_PREFIX));
+        }
+        if self.slot_symbols.len() <= index {
+            self.slot_symbols.resize(index + 1, None);
+        }
+        if let Some(symbol) = self.slot_symbols[index] {
+            return symbol;
+        }
+        let symbol = self
+            .module
+            .intern(&format!("{}{slot}", crate::function::LOCAL_SLOT_PREFIX));
+        self.slot_symbols[index] = Some(symbol);
+        symbol
+    }
+
+    fn local_symbol(
+        &mut self,
+        name: Option<(Cow<'a, str>, bool)>,
+    ) -> Result<(Symbol, Cow<'a, str>, bool)> {
+        match name {
+            Some((name, numeric)) => {
+                if name.as_bytes().contains(&0) {
+                    return Err(self.error("NUL character is not allowed in names"));
+                }
+                if name.is_empty() {
+                    let value = self.next_value;
+                    self.next_value += 1;
+                    let name = Cow::Owned(value.to_string());
+                    let symbol = self.slot_symbol(value);
+                    return Ok((symbol, name, true));
+                }
+                if numeric && let Ok(value) = name.parse::<u32>() {
+                    self.next_value = self.next_value.max(value.saturating_add(1));
+                    let symbol = self.slot_symbol(value);
+                    return Ok((symbol, name, numeric));
+                }
+                let symbol = self.module.intern(&name);
+                Ok((symbol, name, numeric))
+            }
+            None => {
+                let value = self.next_value;
+                self.next_value += 1;
+                let name = Cow::Owned(value.to_string());
+                let symbol = self.slot_symbol(value);
+                Ok((symbol, name, true))
+            }
+        }
+    }
+
+    fn parse_body(&mut self, function: &mut Function) -> Result<()> {
+        let mut current: Option<BlockId> = None;
+        let mut current_terminated = false;
+        let mut pending_debug_records = Vec::new();
+        let mut seen_uselistorder = false;
+        loop {
+            self.skip_eol();
+            if self.eat_punct('}') {
+                if !pending_debug_records.is_empty() {
+                    return Err(self.error("debug record without a following instruction"));
+                }
+                return Ok(());
+            }
+            if self.at_eof() {
+                if let Some(error) = self.lex_error.take() {
+                    return Err(error);
+                }
+                return Err(self.error("unterminated function body"));
+            }
+            if let TokenKind::Ident(text) = self.peek_kind()
+                && (&**text == "uselistorder" || &**text == "uselistorder_bb")
+            {
+                let is_order = &**text == "uselistorder";
+                if is_order {
+                    self.parse_uselistorder(Some(function))?;
+                } else {
+                    self.skip_line();
+                }
+                seen_uselistorder = true;
+                continue;
+            }
+            if seen_uselistorder {
+                return Err(self.error("expected uselistorder directive"));
+            }
+            if let TokenKind::DbgRecord(name) = self.peek_kind() {
+                let name = name.clone();
+                self.advance();
+                pending_debug_records.push(self.parse_debug_record(function, &name)?);
+                continue;
+            }
+            if self.is_label_start() {
+                let (name, is_slot) = self.parse_label_name()?;
+                let block = function.block_or_insert(name);
+                function.blocks[block].set_name_is_slot(is_slot);
+                function.mark_block_defined(block);
+                current = Some(block);
+                current_terminated = false;
+                continue;
+            }
+            let block = match current {
+                Some(_block) if current_terminated => {
+                    let name = self.auto_block_name();
+                    let block = function.block_or_insert(name);
+                    function.blocks[block].set_name_is_slot(true);
+                    function.mark_block_defined(block);
+                    current = Some(block);
+                    current_terminated = false;
+                    block
+                }
+                Some(block) => block,
+                None => {
+                    let name = self.auto_block_name();
+                    let block = function.block_or_insert(name);
+                    function.blocks[block].set_name_is_slot(true);
+                    function.mark_block_defined(block);
+                    current = Some(block);
+                    current_terminated = false;
+                    block
+                }
+            };
+            let result_name = if let TokenKind::Local(name) = self.peek_kind() {
+                if matches!(self.peek_kind_at(1), TokenKind::Punct('=')) {
+                    let name = name.clone();
+                    let numeric = self.peek().numeric;
+                    self.advance();
+                    self.advance();
+                    Some((name, numeric))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let (kind, result_ty) = self.parse_instruction(function)?;
+            let mut attachments = Vec::new();
+            loop {
+                if self.at_punct(',') {
+                    self.advance();
+                }
+                self.skip_eol();
+                if !matches!(self.peek_kind(), TokenKind::Meta(_)) {
+                    break;
+                }
+                let attachment = self.parse_metadata_attachment()?;
+                set_metadata_attachment(&mut attachments, attachment);
+            }
+            if is_debug_intrinsic(&self.module, &kind) {
+                if self.saw_debug_record {
+                    return Err(self.error(
+                        "llvm.dbg intrinsic should not appear in a module using non-intrinsic debug info",
+                    ));
+                }
+                self.saw_debug_intrinsic = true;
+                if result_name.is_some() {
+                    return Err(self.error("debug intrinsic unexpectedly produced a value"));
+                }
+                if let Some(record) = self.upgrade_debug_intrinsic(&kind, &attachments)? {
+                    pending_debug_records.push(record);
+                }
+                continue;
+            }
+            let terminated = kind.is_terminator();
+            let mut instruction = Instruction::new(kind);
+            instruction.set_metadata(attachments);
+            instruction.set_debug_records(core::mem::take(&mut pending_debug_records));
+            let inst_id = function.add_inst(block, instruction);
+            current_terminated = terminated;
+            if result_name.is_some() && result_ty.is_none() {
+                return Err(self.error("instruction does not produce a value"));
+            }
+            if let Some(ty) = result_ty {
+                let (symbol, name, numeric) = self.local_symbol(result_name)?;
+                let local = if !self.saw_forward_local {
+                    let local = function.add_local(Some(symbol), ty, inst_id);
+                    if self.local_bind(name, numeric, local).is_some() {
+                        return Err(self.error(format!(
+                            "redefinition of local value %{}",
+                            self.module.name(symbol)
+                        )));
+                    }
+                    local
+                } else {
+                    match self.local_lookup(&name, numeric) {
+                        Some(existing)
+                            if !function.local(existing).is_param()
+                                && function.local(existing).def().is_none() =>
+                        {
+                            let previous = function.local_type(existing);
+                            if previous != INVALID_TYPE && previous != ty {
+                                return Err(self.error(format!(
+                                    "forward reference type mismatch for %{}",
+                                    self.module.name(symbol)
+                                )));
+                            }
+                            function.define_local(existing, ty, inst_id);
+                            existing
+                        }
+                        Some(_) => {
+                            return Err(self.error(format!(
+                                "redefinition of local value %{}",
+                                self.module.name(symbol)
+                            )));
+                        }
+                        None => {
+                            let local = function.add_local(Some(symbol), ty, inst_id);
+                            self.local_bind(name, numeric, local);
+                            local
+                        }
+                    }
+                };
+                if numeric {
+                    function.set_local_name_is_slot(local, true);
+                }
+                function.set_inst_result(inst_id, Some(local));
+            }
+            if self.at_eol() {
+                self.advance();
+            }
+        }
+    }
+
+    fn parse_label_name(&mut self) -> Result<(Symbol, bool)> {
+        let token = self.take();
+        let quoted = token.quoted || matches!(token.kind, TokenKind::Str(_));
+        let name = match token.kind {
+            TokenKind::Ident(name) | TokenKind::Local(name) => name,
+            TokenKind::Comdat(name) => Cow::Owned(format!("${name}")),
+            TokenKind::Int(value) => Cow::Owned(if value > i128::MAX as u128 {
+                (value as i128).to_string()
+            } else {
+                value.to_string()
+            }),
+            TokenKind::Str(bytes) => Cow::Owned(
+                String::from_utf8(bytes.into_owned())
+                    .map_err(|_| Error::parse_at("label is not valid UTF-8", token.span))?,
+            ),
+            _ => return Err(Error::parse_at("expected a basic block label", token.span)),
+        };
+        self.expect_punct(':')?;
+        if name.as_bytes().contains(&0) {
+            return Err(Error::parse_at(
+                "NUL character is not allowed in names",
+                token.span,
+            ));
+        }
+        if name.is_empty() {
+            let value = self.next_value;
+            self.next_value += 1;
+            let symbol = self.block_symbol(&value.to_string(), true);
+            return Ok((symbol, true));
+        }
+        let is_slot = !quoted && name.bytes().all(|byte| byte.is_ascii_digit());
+        if is_slot && let Ok(value) = name.parse::<u32>() {
+            self.next_value = self.next_value.max(value.saturating_add(1));
+        }
+        let symbol = self.block_symbol(&name, is_slot);
+        Ok((symbol, is_slot))
+    }
+
+    fn auto_block_name(&mut self) -> Symbol {
+        let value = self.next_value;
+        self.next_value += 1;
+        self.block_symbol(&value.to_string(), true)
+    }
+
+    fn block_symbol(&mut self, name: &str, slot: bool) -> Symbol {
+        if slot {
+            self.module.intern(&format!("\u{1}{name}"))
+        } else {
+            self.module.intern(name)
+        }
+    }
+
+    fn is_label_start(&self) -> bool {
+        match self.peek_kind() {
+            TokenKind::Ident(_) | TokenKind::Int(_) | TokenKind::Str(_) | TokenKind::Comdat(_) => {
+                matches!(self.peek_kind_at(1), TokenKind::Punct(':'))
+            }
+            _ => false,
+        }
+    }
+
+    fn at_type_start(&self) -> bool {
+        match self.peek_kind() {
+            TokenKind::Ident(text) => {
+                matches!(
+                    &**text,
+                    "void"
+                        | "label"
+                        | "token"
+                        | "x86_mmx"
+                        | "target"
+                        | "metadata"
+                        | "opaque"
+                        | "ptr"
+                        | "half"
+                        | "bfloat"
+                        | "float"
+                        | "double"
+                        | "fp128"
+                        | "x86_fp80"
+                        | "ppc_fp128"
+                ) || text
+                    .strip_prefix('i')
+                    .is_some_and(|bits| bits.parse::<u32>().is_ok())
+            }
+            TokenKind::Local(_) => true,
+            TokenKind::Punct('[') | TokenKind::Punct('<') | TokenKind::Punct('{') => true,
+            _ => false,
+        }
+    }
+
+    fn parse_target_type(&mut self) -> Result<TypeId> {
+        self.expect_punct('(')?;
+        let name = self.expect_string()?;
+        let mut types = Vec::new();
+        let mut ints = Vec::new();
+        let mut saw_int = false;
+        while self.eat_punct(',') {
+            if let TokenKind::Int(value) = self.peek_kind() {
+                let value = u32::try_from(*value)
+                    .map_err(|_| self.error("target type integer parameter is out of range"))?;
+                self.advance();
+                ints.push(value);
+                saw_int = true;
+            } else if saw_int {
+                return Err(self.error("expected uint32 param"));
+            } else {
+                types.push(self.parse_type()?);
+            }
+        }
+        self.expect_punct(')')?;
+        let error = match name.as_str() {
+            "aarch64.svcount" if !types.is_empty() || !ints.is_empty() => {
+                Some("target extension type aarch64.svcount should have no parameters")
+            }
+            "riscv.vector.tuple" if types.len() != 1 || ints.len() != 1 => Some(
+                "target extension type riscv.vector.tuple should have one type parameter and one integer parameter",
+            ),
+            "amdgcn.named.barrier" if !types.is_empty() || ints.len() != 1 => Some(
+                "target extension type amdgcn.named.barrier should have no type parameters and one integer parameter",
+            ),
+            "amdgpu.stridemark" if !types.is_empty() || ints.len() > 1 => Some(
+                "target extension type amdgpu.stridemark should have no type parameters and at most one integer parameter",
+            ),
+            _ => None,
+        };
+        if let Some(message) = error {
+            return Err(self.error(message));
+        }
+        Ok(self.module.types.intern(Type::Target {
+            name: Arc::from(name.as_str()),
+            types,
+            ints,
+        }))
+    }
+
+    fn parse_type(&mut self) -> Result<TypeId> {
+        let token = self.take();
+        let span = token.span;
+        let base = match token.kind {
+            TokenKind::Ident(text) => match &*text {
+                "void" => self.module.types.void(),
+                "label" => self.module.types.intern(Type::Label),
+                "token" => self.module.types.intern(Type::Token),
+                "x86_mmx" => self.module.types.x86_mmx(),
+                "target" => self.parse_target_type()?,
+                "metadata" => self.module.types.intern(Type::Metadata),
+                "opaque" => self.module.types.intern(Type::Opaque),
+                "ptr" => {
+                    let addrspace = if self.eat_ident("addrspace") {
+                        self.expect_punct('(')?;
+                        let addrspace = self.expect_int()?;
+                        self.expect_punct(')')?;
+                        self.parse_addrspace(addrspace)?
+                    } else {
+                        0
+                    };
+                    self.module.types.pointer_in(addrspace)
+                }
+                "half" => self.module.types.float(FloatKind::Half),
+                "bfloat" => self.module.types.float(FloatKind::BFloat),
+                "float" => self.module.types.float(FloatKind::Float),
+                "double" => self.module.types.float(FloatKind::Double),
+                "fp128" => self.module.types.float(FloatKind::Fp128),
+                "x86_fp80" => self.module.types.float(FloatKind::X86Fp80),
+                "ppc_fp128" => self.module.types.float(FloatKind::PpcFp128),
+                "i1" => self.module.types.int(1),
+                "i8" => self.module.types.int(8),
+                "i16" => self.module.types.int(16),
+                "i32" => self.module.types.int(32),
+                "i64" => self.module.types.int(64),
+                "i128" => self.module.types.int(128),
+                other => {
+                    if let Some(bits) = other.strip_prefix('i') {
+                        match bits.parse::<u32>() {
+                            Ok(bits) if valid_bit_width(bits) => self.module.types.int(bits),
+                            _ => return Err(self.error(format!("invalid integer type `{other}`"))),
+                        }
+                    } else if let Some(bits) = other.strip_prefix('b') {
+                        match bits.parse::<u32>() {
+                            Ok(bits) if valid_bit_width(bits) => self.module.types.byte(bits),
+                            _ => return Err(self.error(format!("invalid byte type `{other}`"))),
+                        }
+                    } else {
+                        return Err(self.error(format!("expected a type, found `{other}`")));
+                    }
+                }
+            },
+            TokenKind::Local(name) => {
+                let symbol = self.module.intern(&name);
+                self.module
+                    .type_alias(symbol)
+                    .unwrap_or_else(|| self.module.types.named(&name))
+            }
+            TokenKind::Punct('[') => {
+                let len = self.expect_int()? as u64;
+                self.expect_ident_is("x")?;
+                let elem = self.parse_type()?;
+                self.expect_punct(']')?;
+                self.module.types.array(elem, len)
+            }
+            TokenKind::Punct('<') => {
+                if self.eat_punct('{') {
+                    let fields = self.parse_struct_fields('}')?;
+                    self.expect_punct('>')?;
+                    self.module.types.intern(Type::Struct {
+                        fields,
+                        packed: true,
+                        name: None,
+                    })
+                } else {
+                    let scalable = self.eat_ident("vscale");
+                    if scalable {
+                        self.expect_ident_is("x")?;
+                    }
+                    let len = self.expect_int()? as u32;
+                    self.expect_ident_is("x")?;
+                    let elem = self.parse_type()?;
+                    self.expect_punct('>')?;
+                    self.module.types.vector(elem, len, scalable)
+                }
+            }
+            TokenKind::Punct('{') => {
+                let fields = self.parse_struct_fields('}')?;
+                self.module.types.intern(Type::Struct {
+                    fields,
+                    packed: false,
+                    name: None,
+                })
+            }
+            other => {
+                return Err(Error::parse_at(
+                    format!("expected a type, found {other:?}"),
+                    span,
+                ));
+            }
+        };
+        let mut base = base;
+        // Opaque pointers make repeated typed-pointer stars collapse to one
+        // `ptr`, while a literal `ptr` must not be followed by `*`.
+        let mut typed_pointer = false;
+        loop {
+            if matches!(self.peek_kind(), TokenKind::Punct('*')) {
+                if !typed_pointer && matches!(self.module.types.get(base), Type::Pointer(_)) {
+                    return Err(self.error("ptr* is invalid - use ptr instead"));
+                }
+                self.advance();
+                base = self.module.types.pointer();
+                typed_pointer = true;
+                continue;
+            }
+            if matches!(self.peek_kind(), TokenKind::Ident(text) if &**text == "addrspace") {
+                if !typed_pointer && matches!(self.module.types.get(base), Type::Pointer(_)) {
+                    return Err(self.error("ptr* is invalid - use ptr instead"));
+                }
+                self.advance();
+                self.expect_punct('(')?;
+                let addrspace = self.expect_int()?;
+                self.expect_punct(')')?;
+                self.expect_punct('*')?;
+                let addrspace = self.parse_addrspace(addrspace)?;
+                base = self.module.types.pointer_in(addrspace);
+                typed_pointer = true;
+                continue;
+            }
+            if matches!(self.peek_kind(), TokenKind::Punct('(')) {
+                self.advance();
+                let mut params = Vec::new();
+                let mut varargs = false;
+                if !self.at_punct(')') {
+                    loop {
+                        if self.eat_ellipsis() {
+                            varargs = true;
+                            break;
+                        }
+                        params.push(self.parse_type()?);
+                        if !self.eat_punct(',') {
+                            break;
+                        }
+                    }
+                }
+                self.expect_punct(')')?;
+                base = self.module.types.function(base, params, varargs);
+                continue;
+            }
+            break;
+        }
+        Ok(base)
+    }
+
+    fn parse_struct_fields(&mut self, close: char) -> Result<Vec<TypeId>> {
+        let mut fields = Vec::new();
+        if self.eat_punct(close) {
+            return Ok(fields);
+        }
+        loop {
+            fields.push(self.parse_type()?);
+            if !self.eat_punct(',') {
+                break;
+            }
+        }
+        self.expect_punct(close)?;
+        Ok(fields)
+    }
+
+    fn parse_addrspace(&mut self, value: u128) -> Result<u32> {
+        if value > MAX_ADDRSPACE {
+            return Err(self.error("invalid address space, must be a 24-bit integer"));
+        }
+        Ok(value as u32)
+    }
+
+    fn parse_constant(&mut self, ty: TypeId) -> Result<ConstId> {
+        let id = self.parse_constant_inner(ty)?;
+        self.record_constant_use(id);
+        Ok(id)
+    }
+
+    fn record_use(&mut self, key: UseKey) {
+        if !self.record_uses {
+            return;
+        }
+        *self.value_uses.entry(key).or_default() += 1;
+    }
+
+    fn constant_use_key(&self, id: ConstId) -> Option<UseKey> {
+        Some(match self.module.constant(id).kind {
+            ConstKind::Global(global) => UseKey::Global(global),
+            ConstKind::Function(function) => UseKey::Function(function),
+            ConstKind::Int(_)
+            | ConstKind::Float(_)
+            | ConstKind::Float128(_)
+            | ConstKind::Null
+            | ConstKind::Undef
+            | ConstKind::Poison
+            | ConstKind::ZeroInitializer => UseKey::Const(id),
+            ConstKind::Aggregate(_)
+            | ConstKind::String(_)
+            | ConstKind::MetadataString(_)
+            | ConstKind::Expr(_)
+            | ConstKind::BlockAddress { .. }
+            | ConstKind::InlineAsm(_) => return None,
+        })
+    }
+
+    fn record_constant_use(&mut self, id: ConstId) {
+        if let Some(key) = self.constant_use_key(id) {
+            self.record_use(key);
+        }
+    }
+
+    fn record_operand_use(&mut self, operand: Operand) -> Result<()> {
+        let key = match operand.kind() {
+            OperandKind::Local(id) => {
+                let Some(function) = self.current_function else {
+                    return Err(self.error("invalid use of function-local name"));
+                };
+                UseKey::Local {
+                    function,
+                    local: id,
+                }
+            }
+            OperandKind::Const(_) => return Ok(()),
+            OperandKind::Global(id) => UseKey::Global(id),
+            OperandKind::Function(id) => UseKey::Function(id),
+            OperandKind::Metadata(_) => return Ok(()),
+        };
+        self.record_use(key);
+        Ok(())
+    }
+
+    fn parse_constant_inner(&mut self, ty: TypeId) -> Result<ConstId> {
+        let token = self.take();
+        let span = token.span;
+        let quoted = token.quoted;
+        match token.kind {
+            TokenKind::Int(value) => {
+                let bits =
+                    self.module.types.get(ty).int_bits().ok_or_else(|| {
+                        self.error("integer constant used with a non-integer type")
+                    })?;
+                if bits > 128 && value != 0 {
+                    return Err(self.error(format!(
+                        "integer constants wider than 128 bits are not supported (found i{bits})"
+                    )));
+                }
+                let value = mask_int(value, bits);
+                Ok(self.module.const_int(ty, value))
+            }
+            TokenKind::Float(text) => {
+                let kind = match self.module.types.get(ty) {
+                    Type::Float(kind) => *kind,
+                    _ => return Err(self.error("floating constant used with a non-float type")),
+                };
+                let bits = parse_float_bits(&text, kind)
+                    .ok_or_else(|| self.error(format!("invalid floating literal `{text}`")))?;
+                Ok(match kind {
+                    FloatKind::Fp128 | FloatKind::PpcFp128 | FloatKind::X86Fp80 => {
+                        self.module.const_float128(ty, bits)
+                    }
+                    _ => self.module.const_float_bits(ty, bits as u64),
+                })
+            }
+            TokenKind::CStr(bytes) => Ok(self
+                .module
+                .add_constant(Constant::new(ty, ConstKind::String(bytes.into_owned())))),
+            TokenKind::MetaStr(bytes) => Ok(self.module.add_constant(Constant::new(
+                ty,
+                ConstKind::MetadataString(bytes.into_owned()),
+            ))),
+            TokenKind::Meta(name) => {
+                if self.at_punct('(') {
+                    self.skip_balanced_group();
+                }
+                Ok(self.module.add_constant(Constant::new(
+                    ty,
+                    ConstKind::MetadataString(name.into_owned().into_bytes()),
+                )))
+            }
+            TokenKind::Global(name) => {
+                let symbol = self.reference_symbol(&name, quoted, span)?;
+                let kind = if let Some(id) = self.module.function_named(symbol) {
+                    ConstKind::Function(id)
+                } else if let Some(id) = self.module.global_named(symbol) {
+                    ConstKind::Global(id)
+                } else {
+                    if self.module.types.is_valid(ty) {
+                        self.forward_global_types.entry(symbol).or_insert(ty);
+                    }
+                    ConstKind::Function(self.module.function_or_insert(symbol))
+                };
+                Ok(self.module.add_constant(Constant::new(ty, kind)))
+            }
+            TokenKind::Ident(text) => {
+                if self.module.types.is_valid(ty)
+                    && let Type::Float(kind) = self.module.types.get(ty)
+                {
+                    let kind = *kind;
+                    let mut text = text.to_string();
+                    if self.at_punct('(')
+                        && matches!(text.trim_start_matches(['+', '-']), "nan" | "snan")
+                    {
+                        self.expect_punct('(')?;
+                        let payload = match self.take().kind {
+                            TokenKind::Int(value) => value,
+                            TokenKind::Float(value) => value
+                                .strip_prefix("0x")
+                                .and_then(|digits| u128::from_str_radix(digits, 16).ok())
+                                .ok_or_else(|| self.error("invalid NaN payload"))?,
+                            _ => return Err(self.error("invalid NaN payload")),
+                        };
+                        self.expect_punct(')')?;
+                        text.push_str(&format!("(0x{payload:X})"));
+                    }
+                    if let Some(bits) = parse_float_bits(&text, kind) {
+                        return Ok(match kind {
+                            FloatKind::Fp128 | FloatKind::PpcFp128 | FloatKind::X86Fp80 => {
+                                self.module.const_float128(ty, bits)
+                            }
+                            _ => self.module.const_float_bits(ty, bits as u64),
+                        });
+                    }
+                }
+                if &*text == "getelementptr" {
+                    return self.parse_const_gep(ty, span);
+                }
+                if &*text == "extractelement" {
+                    return self.parse_const_extractelement(ty, span);
+                }
+                if &*text == "insertelement" {
+                    return self.parse_const_insertelement(ty, span);
+                }
+                if &*text == "shufflevector" {
+                    return self.parse_const_shufflevector(ty, span);
+                }
+                if &*text == "blockaddress" {
+                    return self.parse_const_blockaddress(ty, span);
+                }
+                if &*text == "splat" {
+                    let (len, elem_ty, scalable) = match self.module.types.get(ty) {
+                        Type::Vector {
+                            len,
+                            elem,
+                            scalable,
+                        } => (*len, *elem, *scalable),
+                        _ => return Err(self.error("splat constant used with a non-vector type")),
+                    };
+                    self.expect_punct('(')?;
+                    self.skip_eol();
+                    let value_ty = self.parse_type()?;
+                    if value_ty != elem_ty {
+                        return Err(self.error("splat element type does not match the vector"));
+                    }
+                    let value = self.parse_constant(value_ty)?;
+                    self.expect_punct(')')?;
+                    if self.is_zero_constant(value) {
+                        if matches!(self.module.types.get(elem_ty), Type::Pointer(_)) {
+                            return Ok(self.module.const_null(ty));
+                        }
+                        return Ok(self.module.const_zero(ty));
+                    }
+                    if matches!(self.module.constant(value).kind, ConstKind::Poison) {
+                        return Ok(self.module.const_poison(ty));
+                    }
+                    if matches!(self.module.constant(value).kind, ConstKind::Undef) {
+                        return Ok(self.module.const_undef(ty));
+                    }
+                    if scalable {
+                        let poison = self.module.const_poison(ty);
+                        let i64_ty = self.module.types.int(64);
+                        let zero = self.module.const_int(i64_ty, 0);
+                        let insert = self.module.add_constant(Constant::new(
+                            ty,
+                            ConstKind::Expr(ConstExpr::InsertElement {
+                                vector: Operand::constant(ty, poison),
+                                value: Operand::constant(elem_ty, value),
+                                index: Operand::constant(i64_ty, zero),
+                            }),
+                        ));
+                        let i32_ty = self.module.types.int(32);
+                        let mask_ty = self.module.types.vector(i32_ty, len, true);
+                        let mask = self.module.const_zero(mask_ty);
+                        let shuffle = self.module.add_constant(Constant::new(
+                            ty,
+                            ConstKind::Expr(ConstExpr::ShuffleVector {
+                                lhs: Operand::constant(ty, insert),
+                                rhs: Operand::constant(ty, poison),
+                                mask: Operand::constant(mask_ty, mask),
+                            }),
+                        ));
+                        return Ok(shuffle);
+                    }
+                    let elems = vec![value; len as usize];
+                    let id = self.const_aggregate(ty, elems);
+                    return Ok(id);
+                }
+                if &*text == "ptrauth" {
+                    self.expect_punct('(')?;
+                    self.skip_eol();
+                    let mut operands = Vec::new();
+                    loop {
+                        let operand_ty = self.parse_type()?;
+                        let value = self.parse_constant(operand_ty)?;
+                        operands.push(Operand::constant(operand_ty, value));
+                        if !self.eat_punct(',') {
+                            break;
+                        }
+                    }
+                    self.expect_punct(')')?;
+                    if operands.len() > 5 {
+                        return Err(self.error("too many operands in constant ptrauth expression"));
+                    }
+                    if !matches!(self.module.types.get(operands[0].ty), Type::Pointer(_)) {
+                        return Err(self.error("constant ptrauth base pointer must be a pointer"));
+                    }
+                    if operands.len() > 1 {
+                        let key = operands[1];
+                        let is_i32 = matches!(self.module.types.get(key.ty), Type::Int(32));
+                        let is_int = matches!(
+                            key.kind(),
+                            OperandKind::Const(id)
+                                if matches!(self.module.constant(id).kind, ConstKind::Int(_))
+                        );
+                        if !is_i32 || !is_int {
+                            return Err(self.error("constant ptrauth key must be i32 constant"));
+                        }
+                    }
+                    if operands.len() > 2 {
+                        let disc = operands[2];
+                        let is_i64 = matches!(self.module.types.get(disc.ty), Type::Int(64));
+                        let is_int = matches!(
+                            disc.kind(),
+                            OperandKind::Const(id)
+                                if matches!(self.module.constant(id).kind, ConstKind::Int(_))
+                        );
+                        if !is_i64 || !is_int {
+                            return Err(self.error(
+                                "constant ptrauth integer discriminator must be i64 constant",
+                            ));
+                        }
+                    }
+                    if operands.len() > 3
+                        && !matches!(self.module.types.get(operands[3].ty), Type::Pointer(_))
+                    {
+                        return Err(
+                            self.error("constant ptrauth address discriminator must be a pointer")
+                        );
+                    }
+                    if operands.len() > 4
+                        && !matches!(self.module.types.get(operands[4].ty), Type::Pointer(_))
+                    {
+                        return Err(
+                            self.error("constant ptrauth deactivation symbol must be a pointer")
+                        );
+                    }
+                    if operands.len() < 3 {
+                        let i64_ty = self.module.types.int(64);
+                        let zero = self.module.const_int(i64_ty, 0);
+                        operands.push(Operand::constant(i64_ty, zero));
+                    }
+                    if operands.len() < 4 {
+                        let null = self.module.add_constant(Constant::new(ty, ConstKind::Null));
+                        operands.push(Operand::constant(ty, null));
+                    }
+                    let id = self.module.add_constant(Constant::new(
+                        ty,
+                        ConstKind::Expr(ConstExpr::Ptrauth { operands }),
+                    ));
+                    return Ok(id);
+                }
+                if &*text == "no_cfi" || &*text == "dso_local_equivalent" {
+                    let value = self.parse_constant(ty)?;
+                    if !matches!(
+                        self.module.constant(value).kind,
+                        ConstKind::Function(_) | ConstKind::Global(_)
+                    ) {
+                        return Err(Error::parse_at(
+                            format!("{text} requires a global value"),
+                            span,
+                        ));
+                    }
+                    let expr = if &*text == "no_cfi" {
+                        ConstExpr::NoCfi {
+                            value: Operand::constant(ty, value),
+                        }
+                    } else {
+                        ConstExpr::DsoLocalEquivalent {
+                            value: Operand::constant(ty, value),
+                        }
+                    };
+                    return Ok(self
+                        .module
+                        .add_constant(Constant::new(ty, ConstKind::Expr(expr))));
+                }
+                if let Some(op) = CastOp::parse(&text) {
+                    return self.parse_const_cast(ty, op, span);
+                }
+                if let Some(op) = BinOp::parse(&text) {
+                    return self.parse_const_binary(ty, op, span);
+                }
+                let kind = match &*text {
+                    "true"
+                        if self.module.types.is_valid(ty)
+                            && matches!(self.module.types.get(ty), Type::Int(1)) =>
+                    {
+                        ConstKind::Int(1)
+                    }
+                    "false"
+                        if self.module.types.is_valid(ty)
+                            && matches!(self.module.types.get(ty), Type::Int(1)) =>
+                    {
+                        ConstKind::Int(0)
+                    }
+                    "null" => ConstKind::Null,
+                    "none" => ConstKind::Null,
+                    "undef" => ConstKind::Undef,
+                    "poison" => ConstKind::Poison,
+                    "zeroinitializer" => ConstKind::ZeroInitializer,
+                    other => {
+                        return Err(self.error(format!("unsupported constant `{other}`")));
+                    }
+                };
+                if matches!(kind, ConstKind::ZeroInitializer)
+                    && matches!(
+                        self.module.types.get(ty),
+                        Type::Vector { elem, .. }
+                            if matches!(self.module.types.get(*elem), Type::Pointer(_))
+                    )
+                {
+                    return Ok(self.module.const_null(ty));
+                }
+                Ok(self.module.add_constant(Constant::new(ty, kind)))
+            }
+            TokenKind::Punct('[') => {
+                let elem_ty = match self.module.types.get(ty) {
+                    Type::Array { elem, .. } | Type::Vector { elem, .. } => *elem,
+                    _ => return Err(self.error("array constant used with a non-array type")),
+                };
+                let mut elems = Vec::new();
+                if !self.eat_punct(']') {
+                    loop {
+                        let _ = self.parse_type()?;
+                        elems.push(self.parse_constant(elem_ty)?);
+                        if !self.eat_punct(',') {
+                            break;
+                        }
+                    }
+                    self.expect_punct(']')?;
+                }
+                Ok(if elems.is_empty() {
+                    self.module.const_poison(ty)
+                } else {
+                    self.const_aggregate(ty, elems)
+                })
+            }
+            TokenKind::Punct('<') => {
+                if self.eat_punct('{') {
+                    let id = self.parse_struct_constant(ty)?;
+                    self.expect_punct('>')?;
+                    Ok(id)
+                } else {
+                    let elem_ty = match self.module.types.get(ty) {
+                        Type::Vector { elem, .. } => *elem,
+                        _ => return Err(self.error("vector constant used with a non-vector type")),
+                    };
+                    let mut elems = Vec::new();
+                    if !self.eat_punct('>') {
+                        loop {
+                            let _ = self.parse_type()?;
+                            elems.push(self.parse_constant(elem_ty)?);
+                            if !self.eat_punct(',') {
+                                break;
+                            }
+                        }
+                        self.expect_punct('>')?;
+                    }
+                    Ok(if elems.is_empty() {
+                        self.module.const_undef(ty)
+                    } else {
+                        self.const_aggregate(ty, elems)
+                    })
+                }
+            }
+            TokenKind::Punct('{') => self.parse_struct_constant(ty),
+            TokenKind::Local(name) => Err(Error::parse_at(
+                format!("local value %{name} is not a constant"),
+                span,
+            )),
+            other => Err(Error::parse_at(
+                format!("expected a constant, found {other:?}"),
+                span,
+            )),
+        }
+    }
+
+    fn parse_const_insertelement(&mut self, result_ty: TypeId, span: Span) -> Result<ConstId> {
+        self.skip_eol();
+        self.expect_punct('(')?;
+        let vector_ty = self.parse_type()?;
+        let vector = self.parse_constant(vector_ty)?;
+        self.expect_punct(',')?;
+        self.skip_eol();
+        let value_ty = self.parse_type()?;
+        let value = self.parse_constant(value_ty)?;
+        self.expect_punct(',')?;
+        self.skip_eol();
+        let index_ty = self.parse_type()?;
+        let index = self.parse_constant(index_ty)?;
+        self.expect_punct(')')?;
+        let (len, elem, scalable) = match self.module.types.get(vector_ty) {
+            Type::Vector {
+                len,
+                elem,
+                scalable,
+            } => (*len, *elem, *scalable),
+            _ => {
+                return Err(Error::parse_at(
+                    "insertelement requires a vector operand",
+                    span,
+                ));
+            }
+        };
+        if self.module.types.is_valid(result_ty) && result_ty != vector_ty {
+            return Err(Error::parse_at(
+                "insertelement result type does not match the vector",
+                span,
+            ));
+        }
+        if value_ty != elem {
+            return Err(Error::parse_at(
+                "insertelement value type does not match the vector element",
+                span,
+            ));
+        }
+        if !matches!(self.module.types.get(index_ty), Type::Int(_)) {
+            return Err(Error::parse_at(
+                "insertelement index is not an integer",
+                span,
+            ));
+        }
+        if scalable {
+            return Ok(self.module.add_constant(Constant::new(
+                vector_ty,
+                ConstKind::Expr(ConstExpr::InsertElement {
+                    vector: Operand::constant(vector_ty, vector),
+                    value: Operand::constant(value_ty, value),
+                    index: Operand::constant(index_ty, index),
+                }),
+            )));
+        }
+        if matches!(self.module.constant(vector).kind, ConstKind::Expr(_)) {
+            return Ok(self.module.add_constant(Constant::new(
+                vector_ty,
+                ConstKind::Expr(ConstExpr::InsertElement {
+                    vector: Operand::constant(vector_ty, vector),
+                    value: Operand::constant(value_ty, value),
+                    index: Operand::constant(index_ty, index),
+                }),
+            )));
+        }
+        let mut lanes = self.const_vector_lanes(vector, len, elem, span)?;
+        let index = match self.module.constant(index).kind.clone() {
+            ConstKind::Int(index) => index,
+            ConstKind::ZeroInitializer => 0,
+            ConstKind::Undef | ConstKind::Poison => {
+                return Ok(self.module.const_poison(vector_ty));
+            }
+            _ => {
+                return Ok(self.module.add_constant(Constant::new(
+                    vector_ty,
+                    ConstKind::Expr(ConstExpr::InsertElement {
+                        vector: Operand::constant(vector_ty, vector),
+                        value: Operand::constant(value_ty, value),
+                        index: Operand::constant(index_ty, index),
+                    }),
+                )));
+            }
+        };
+        let zero_value = self.const_is_zero(value);
+        let zero_vector = lanes.iter().all(|lane| self.const_is_zero(*lane));
+        if index >= u128::from(len) {
+            return Ok(self.module.const_poison(vector_ty));
+        }
+        if zero_value && zero_vector {
+            return Ok(vector);
+        }
+        lanes[index as usize] = value;
+        Ok(self.const_aggregate(vector_ty, lanes))
+    }
+
+    fn parse_const_shufflevector(&mut self, result_ty: TypeId, span: Span) -> Result<ConstId> {
+        self.skip_eol();
+        self.expect_punct('(')?;
+        self.skip_eol();
+        let lhs_ty = self.parse_type()?;
+        let lhs = self.parse_constant(lhs_ty)?;
+        self.expect_punct(',')?;
+        self.skip_eol();
+        let rhs_ty = self.parse_type()?;
+        let rhs = self.parse_constant(rhs_ty)?;
+        self.expect_punct(',')?;
+        self.skip_eol();
+        let mask_ty = self.parse_type()?;
+        let mask = self.parse_constant(mask_ty)?;
+        self.expect_punct(')')?;
+        if lhs_ty != rhs_ty {
+            return Err(Error::parse_at(
+                "shufflevector operands must have the same type",
+                span,
+            ));
+        }
+        let (len, elem, scalable) = match self.module.types.get(lhs_ty) {
+            Type::Vector {
+                len,
+                elem,
+                scalable,
+            } => (*len, *elem, *scalable),
+            _ => {
+                return Err(Error::parse_at(
+                    "shufflevector requires vector operands",
+                    span,
+                ));
+            }
+        };
+        let (mask_len, mask_elem, mask_scalable) = match self.module.types.get(mask_ty) {
+            Type::Vector {
+                len,
+                elem,
+                scalable,
+            } => (*len, *elem, *scalable),
+            _ => {
+                return Err(Error::parse_at("shufflevector mask is not a vector", span));
+            }
+        };
+        if !matches!(self.module.types.get(mask_elem), Type::Int(32)) {
+            return Err(Error::parse_at(
+                "shufflevector mask element type must be i32",
+                span,
+            ));
+        }
+        let result_ty_actual = self.module.types.vector(elem, mask_len, mask_scalable);
+        if self.module.types.is_valid(result_ty) && result_ty != result_ty_actual {
+            return Err(Error::parse_at(
+                "shufflevector result type does not match the mask length",
+                span,
+            ));
+        }
+        let mask_lanes = self.const_vector_lanes(mask, mask_len, mask_elem, span)?;
+        let foldable = |kind: &ConstKind| {
+            matches!(
+                kind,
+                ConstKind::Aggregate(_)
+                    | ConstKind::ZeroInitializer
+                    | ConstKind::Null
+                    | ConstKind::Undef
+                    | ConstKind::Poison
+            ) || (scalable && matches!(kind, ConstKind::Expr(ConstExpr::InsertElement { .. })))
+        };
+        if !foldable(&self.module.constant(lhs).kind) || !foldable(&self.module.constant(rhs).kind)
+        {
+            return Ok(self.module.add_constant(Constant::new(
+                result_ty_actual,
+                ConstKind::Expr(ConstExpr::ShuffleVector {
+                    lhs: Operand::constant(lhs_ty, lhs),
+                    rhs: Operand::constant(rhs_ty, rhs),
+                    mask: Operand::constant(mask_ty, mask),
+                }),
+            )));
+        }
+        let all_undefined = mask_lanes.iter().all(|lane| {
+            matches!(
+                self.module.constant(*lane).kind,
+                ConstKind::Undef | ConstKind::Poison
+            )
+        });
+        if scalable || mask_scalable {
+            if all_undefined {
+                return Ok(self.module.const_poison(result_ty_actual));
+            }
+            let zero_mask = mask_lanes
+                .iter()
+                .all(|lane| matches!(self.module.constant(*lane).kind, ConstKind::Int(0)));
+            if zero_mask {
+                match self.scalable_lane_zero(lhs) {
+                    Some(ConstKind::Poison) => {
+                        return Ok(self.module.const_poison(result_ty_actual));
+                    }
+                    Some(ConstKind::Undef) => {
+                        return Ok(self.module.const_undef(result_ty_actual));
+                    }
+                    Some(ConstKind::ZeroInitializer) => {
+                        return Ok(self.module.const_zero(result_ty_actual));
+                    }
+                    _ => {}
+                }
+            }
+            return Ok(self.module.add_constant(Constant::new(
+                result_ty_actual,
+                ConstKind::Expr(ConstExpr::ShuffleVector {
+                    lhs: Operand::constant(lhs_ty, lhs),
+                    rhs: Operand::constant(rhs_ty, rhs),
+                    mask: Operand::constant(mask_ty, mask),
+                }),
+            )));
+        }
+        let lhs_lanes = self.const_vector_lanes(lhs, len, elem, span)?;
+        let rhs_lanes = self.const_vector_lanes(rhs, len, elem, span)?;
+        if all_undefined {
+            return Ok(self.module.const_poison(result_ty_actual));
+        }
+        let mut lanes = Vec::with_capacity(mask_len as usize);
+        for mask_lane in mask_lanes {
+            let lane = match self.module.constant(mask_lane).kind {
+                ConstKind::Int(index) => {
+                    let index = usize::try_from(index).unwrap_or(usize::MAX);
+                    if index >= 2 * len as usize {
+                        return Err(Error::parse_at(
+                            "shufflevector mask index is out of range",
+                            span,
+                        ));
+                    }
+                    if index < len as usize {
+                        lhs_lanes[index]
+                    } else {
+                        rhs_lanes[index - len as usize]
+                    }
+                }
+                ConstKind::Undef | ConstKind::Poison => self.module.const_undef(elem),
+                _ => {
+                    return Err(Error::parse_at(
+                        "shufflevector mask is not a constant integer vector",
+                        span,
+                    ));
+                }
+            };
+            lanes.push(lane);
+        }
+        Ok(self.const_aggregate(result_ty_actual, lanes))
+    }
+
+    fn const_vector_lanes(
+        &mut self,
+        vector: ConstId,
+        len: u32,
+        elem: TypeId,
+        span: Span,
+    ) -> Result<Vec<ConstId>> {
+        match self.module.constant(vector).kind.clone() {
+            ConstKind::Aggregate(elems) if elems.len() == len as usize => Ok(elems),
+            ConstKind::ZeroInitializer | ConstKind::Null => {
+                Ok(vec![self.const_scalar_zero(elem); len as usize])
+            }
+            ConstKind::Undef => Ok(vec![self.module.const_undef(elem); len as usize]),
+            ConstKind::Poison => Ok(vec![self.module.const_poison(elem); len as usize]),
+            _ => Err(Error::parse_at(
+                "unsupported vector constant in a constant expression",
+                span,
+            )),
+        }
+    }
+
+    fn parse_const_extractelement(&mut self, result_ty: TypeId, span: Span) -> Result<ConstId> {
+        self.skip_eol();
+        self.expect_punct('(')?;
+        let vector_ty = self.parse_type()?;
+        let vector = self.parse_constant(vector_ty)?;
+        self.expect_punct(',')?;
+        self.skip_eol();
+        let index_ty = self.parse_type()?;
+        let index_id = self.parse_constant(index_ty)?;
+        self.expect_punct(')')?;
+        let (len, elem, scalable) = match self.module.types.get(vector_ty) {
+            Type::Vector {
+                len,
+                elem,
+                scalable,
+            } => (*len, *elem, *scalable),
+            _ => {
+                return Err(Error::parse_at(
+                    "extractelement requires a vector operand",
+                    span,
+                ));
+            }
+        };
+        if self.module.types.is_valid(result_ty) && result_ty != elem {
+            return Err(Error::parse_at(
+                "extractelement result type does not match the vector element",
+                span,
+            ));
+        }
+        if !matches!(self.module.types.get(index_ty), Type::Int(_)) {
+            return Err(Error::parse_at(
+                "extractelement index is not an integer",
+                span,
+            ));
+        }
+        let expr = |parser: &mut Self| {
+            parser.module.add_constant(Constant::new(
+                elem,
+                ConstKind::Expr(ConstExpr::ExtractElement {
+                    vector: Operand::constant(vector_ty, vector),
+                    index: Operand::constant(index_ty, index_id),
+                }),
+            ))
+        };
+        let index = match self.module.constant(index_id).kind.clone() {
+            ConstKind::Int(index) => index,
+            ConstKind::ZeroInitializer => 0,
+            ConstKind::Undef | ConstKind::Poison => {
+                return Ok(self.module.const_poison(elem));
+            }
+            _ => return Ok(expr(self)),
+        };
+        let in_range = index < u128::from(len);
+        if scalable
+            && !in_range
+            && !matches!(
+                self.module.constant(vector).kind,
+                ConstKind::Undef | ConstKind::Poison
+            )
+        {
+            return Ok(expr(self));
+        }
+        let folded = match self.module.constant(vector).kind.clone() {
+            ConstKind::Aggregate(elems) if in_range => elems
+                .get(index as usize)
+                .copied()
+                .unwrap_or_else(|| self.module.const_poison(elem)),
+            ConstKind::Aggregate(_) => self.module.const_poison(elem),
+            ConstKind::ZeroInitializer if in_range => self.const_scalar_zero(elem),
+            ConstKind::ZeroInitializer => self.module.const_poison(elem),
+            ConstKind::Null if in_range => self.const_scalar_zero(elem),
+            ConstKind::Null => self.module.const_poison(elem),
+            ConstKind::Undef => self.module.const_undef(elem),
+            ConstKind::Poison => self.module.const_poison(elem),
+            _ => expr(self),
+        };
+        Ok(folded)
+    }
+
+    fn scalable_lane_zero(&self, id: ConstId) -> Option<ConstKind> {
+        match &self.module.constant(id).kind {
+            ConstKind::Expr(ConstExpr::InsertElement {
+                vector,
+                value,
+                index,
+            }) => {
+                let OperandKind::Const(index) = index.kind() else {
+                    return None;
+                };
+                match self.module.constant(index).kind {
+                    ConstKind::Int(0) => {
+                        let OperandKind::Const(value) = value.kind() else {
+                            return None;
+                        };
+                        Some(self.module.constant(value).kind.clone())
+                    }
+                    ConstKind::Int(_) => {
+                        let OperandKind::Const(vector) = vector.kind() else {
+                            return None;
+                        };
+                        self.scalable_lane_zero(vector)
+                    }
+                    _ => None,
+                }
+            }
+            kind => Some(kind.clone()),
+        }
+    }
+
+    fn const_is_zero(&self, id: ConstId) -> bool {
+        match self.module.constant(id).kind {
+            ConstKind::Int(0) | ConstKind::ZeroInitializer => true,
+            ConstKind::Float(bits) => bits == 0,
+            ConstKind::Float128(bits) => bits == 0,
+            ConstKind::Null => true,
+            _ => false,
+        }
+    }
+
+    fn const_scalar_zero(&mut self, ty: TypeId) -> ConstId {
+        match self.module.types.get(ty) {
+            Type::Int(_) => self.module.const_int(ty, 0),
+            Type::Float(FloatKind::Fp128 | FloatKind::PpcFp128) => {
+                self.module.const_float128(ty, 0)
+            }
+            Type::Float(_) => self.module.const_float_bits(ty, 0),
+            Type::Pointer(_) => self.module.const_null(ty),
+            _ => self.module.const_zero(ty),
+        }
+    }
+
+    fn parse_const_blockaddress(&mut self, result_ty: TypeId, span: Span) -> Result<ConstId> {
+        if !matches!(self.module.types.get(result_ty), Type::Pointer(_)) {
+            return Err(Error::parse_at("blockaddress must produce a pointer", span));
+        }
+        self.skip_eol();
+        self.expect_punct('(')?;
+        let (name, name_span, quoted) = self.expect_global()?;
+        let symbol = self.reference_symbol(&name, quoted, name_span)?;
+        let function = self
+            .module
+            .function_named(symbol)
+            .unwrap_or_else(|| self.module.function_or_insert(symbol));
+        self.expect_punct(',')?;
+        let token = self.take();
+        let (block_name, slot) = match token.kind {
+            TokenKind::Local(name) => {
+                let slot = !token.quoted && name.bytes().all(|byte| byte.is_ascii_digit());
+                (name, slot)
+            }
+            _ => return Err(Error::parse_at("expected a block label", token.span)),
+        };
+        let block_name = self.block_symbol(&block_name, slot);
+        self.expect_punct(')')?;
+        let constant = self.module.add_constant(Constant::new(
+            result_ty,
+            ConstKind::BlockAddress {
+                function,
+                block: BlockId::from_raw(0),
+            },
+        ));
+        self.pending_block_addresses
+            .push((constant, function, block_name));
+        Ok(constant)
+    }
+
+    fn parse_gep_flags(&mut self) -> u32 {
+        let mut flags = 0;
+        loop {
+            if self.eat_ident("inbounds") {
+                flags |= 0b011;
+            } else if self.eat_ident("nusw") {
+                flags |= 0b010;
+            } else if self.eat_ident("nuw") {
+                flags |= 0b100;
+            } else {
+                break;
+            }
+        }
+        flags
+    }
+
+    fn parse_const_gep(&mut self, result_ty: TypeId, span: Span) -> Result<ConstId> {
+        let is_pointer = |types: &crate::ty::TypeTable, ty: TypeId| {
+            matches!(types.get(ty), Type::Pointer(_))
+                || matches!(
+                    types.get(ty),
+                    Type::Vector { elem, .. } if matches!(types.get(*elem), Type::Pointer(_))
+                )
+        };
+        if self.module.types.is_valid(result_ty) && !is_pointer(&self.module.types, result_ty) {
+            return Err(Error::parse_at(
+                "getelementptr constant expression must produce a pointer",
+                span,
+            ));
+        }
+        let flags = self.parse_gep_flags();
+        let inrange = if self.eat_ident("inrange") {
+            self.skip_eol();
+            self.expect_punct('(')?;
+            let lower = self.expect_int()? as i128;
+            self.expect_punct(',')?;
+            self.skip_eol();
+            let upper = self.expect_int()? as i128;
+            self.expect_punct(')')?;
+            Some((lower, upper))
+        } else {
+            None
+        };
+        self.expect_punct('(')?;
+        let source_ty = self.parse_type()?;
+        self.expect_punct(',')?;
+        self.skip_eol();
+        let ptr_ty = self.parse_type()?;
+        if !is_pointer(&self.module.types, ptr_ty) {
+            return Err(Error::parse_at(
+                "getelementptr constant expression base must be a pointer",
+                span,
+            ));
+        }
+        let ptr_const = self.parse_constant(ptr_ty)?;
+        let ptr = Operand::constant(ptr_ty, ptr_const);
+        let mut indices = Vec::new();
+        while self.eat_punct(',') {
+            let index_ty = self.parse_type()?;
+            let index = self.parse_constant(index_ty)?;
+            indices.push(GepIndex {
+                ty: index_ty,
+                value: Operand::constant(index_ty, index),
+            });
+        }
+        self.expect_punct(')')?;
+        let zero_offset = inrange.is_none()
+            && indices.iter().all(|index| match index.value.kind() {
+                OperandKind::Const(id) => {
+                    matches!(self.module.constant(id).kind, ConstKind::Int(0))
+                }
+                _ => false,
+            });
+        if inrange.is_none() && (indices.is_empty() || zero_offset) {
+            return Ok(ptr_const);
+        }
+        let result_ty = if self.module.types.is_valid(result_ty) {
+            result_ty
+        } else {
+            let mut ty = ptr.ty;
+            if !matches!(self.module.types.get(ty), Type::Vector { .. })
+                && let Some((len, scalable)) =
+                    indices
+                        .iter()
+                        .find_map(|index| match self.module.types.get(index.ty) {
+                            Type::Vector { len, scalable, .. } => Some((*len, *scalable)),
+                            _ => None,
+                        })
+            {
+                ty = self.module.types.vector(ty, len, scalable);
+            }
+            ty
+        };
+        self.module
+            .normalize_gep_indices(source_ty, result_ty, &mut indices);
+        Ok(self.module.add_constant(Constant::new(
+            result_ty,
+            ConstKind::Expr(ConstExpr::Gep(Box::new(GepExpr {
+                flags,
+                inrange,
+                source_ty,
+                ptr,
+                indices,
+            }))),
+        )))
+    }
+
+    fn parse_const_binary(&mut self, result_ty: TypeId, op: BinOp, span: Span) -> Result<ConstId> {
+        let mut flags = 0;
+        loop {
+            if self.eat_ident("nuw") || self.eat_ident("exact") {
+                flags |= 1;
+            } else if self.eat_ident("nsw") {
+                flags |= 2;
+            } else {
+                break;
+            }
+        }
+        self.skip_eol();
+        self.expect_punct('(')?;
+        let lhs_ty = self.parse_type()?;
+        let lhs = self.parse_constant(lhs_ty)?;
+        self.expect_punct(',')?;
+        self.skip_eol();
+        let rhs_ty = self.parse_type()?;
+        let rhs = self.parse_constant(rhs_ty)?;
+        self.expect_punct(')')?;
+        let result_ty = if self.module.types.is_valid(result_ty) {
+            if lhs_ty != result_ty || rhs_ty != result_ty {
+                return Err(Error::parse_at(
+                    "constant expression operand type does not match its result",
+                    span,
+                ));
+            }
+            result_ty
+        } else {
+            lhs_ty
+        };
+        Ok(self.module.add_constant(Constant::new(
+            result_ty,
+            ConstKind::Expr(ConstExpr::Binary {
+                op,
+                lhs: Operand::constant(lhs_ty, lhs),
+                rhs: Operand::constant(rhs_ty, rhs),
+                flags,
+            }),
+        )))
+    }
+
+    fn parse_const_cast(&mut self, result_ty: TypeId, op: CastOp, span: Span) -> Result<ConstId> {
+        self.skip_eol();
+        self.expect_punct('(')?;
+        self.skip_eol();
+        let value_ty = self.parse_type()?;
+        let value = self.parse_constant(value_ty)?;
+        self.skip_eol();
+        self.expect_ident_is("to")?;
+        self.skip_eol();
+        let declared_ty = self.parse_type()?;
+        self.skip_eol();
+        self.expect_punct(')')?;
+        let result_ty = if self.module.types.is_valid(result_ty) {
+            if declared_ty != result_ty {
+                return Err(Error::parse_at(
+                    "constant expression result type does not match its use",
+                    span,
+                ));
+            }
+            result_ty
+        } else {
+            declared_ty
+        };
+        Ok(self.module.add_constant(Constant::new(
+            result_ty,
+            ConstKind::Expr(ConstExpr::Cast {
+                op,
+                value: Operand::constant(value_ty, value),
+            }),
+        )))
+    }
+
+    fn const_aggregate(&mut self, ty: TypeId, elems: Vec<ConstId>) -> ConstId {
+        let vector_of_pointers = matches!(
+            self.module.types.get(ty),
+            Type::Vector { elem, .. } if matches!(self.module.types.get(*elem), Type::Pointer(_))
+        );
+        if vector_of_pointers
+            && !elems.is_empty()
+            && elems.iter().all(|elem| {
+                matches!(
+                    self.module.constant(*elem).kind,
+                    ConstKind::Null | ConstKind::ZeroInitializer
+                )
+            })
+        {
+            return self.module.const_null(ty);
+        }
+        if !elems.is_empty() && elems.iter().all(|elem| self.is_zero_constant(*elem)) {
+            self.module.const_zero(ty)
+        } else {
+            self.module.const_aggregate(ty, elems)
+        }
+    }
+
+    fn is_zero_constant(&self, id: ConstId) -> bool {
+        match &self.module.constant(id).kind {
+            ConstKind::Int(0)
+            | ConstKind::Float(0)
+            | ConstKind::Null
+            | ConstKind::ZeroInitializer => true,
+            ConstKind::Aggregate(elems) => elems.iter().all(|elem| self.is_zero_constant(*elem)),
+            _ => false,
+        }
+    }
+
+    fn parse_struct_constant(&mut self, ty: TypeId) -> Result<ConstId> {
+        if self.module.types.struct_body(ty).is_none() {
+            return Err(self.error("struct constant used with a non-struct type"));
+        }
+        let mut elems = Vec::new();
+        if !self.eat_punct('}') {
+            let mut index = 0;
+            loop {
+                let _ = self.parse_type()?;
+                let field_ty = self
+                    .module
+                    .types
+                    .struct_body(ty)
+                    .and_then(|(fields, _)| fields.get(index).copied())
+                    .unwrap_or(ty);
+                elems.push(self.parse_constant(field_ty)?);
+                index += 1;
+                if !self.eat_punct(',') {
+                    break;
+                }
+            }
+            self.expect_punct('}')?;
+        }
+        Ok(if elems.is_empty() {
+            self.module.const_zero(ty)
+        } else {
+            self.const_aggregate(ty, elems)
+        })
+    }
+
+    fn parse_value(&mut self, function: &mut Function, ty: TypeId) -> Result<Operand> {
+        let operand = self.parse_value_inner(function, ty)?;
+        self.record_operand_use(operand)?;
+        Ok(operand)
+    }
+
+    fn parse_value_inner(&mut self, function: &mut Function, ty: TypeId) -> Result<Operand> {
+        if matches!(self.peek_kind(), TokenKind::Local(_)) {
+            let (name, numeric, span) = self.expect_local()?;
+            let local = self
+                .local_lookup(&name, numeric)
+                .ok_or_else(|| self.error(format!("use of undefined local value %{name}")))?;
+            let local_ty = function.local_type(local);
+            if local_ty == INVALID_TYPE {
+                function.set_local_type(local, ty);
+                return Ok(Operand::local(ty, local));
+            }
+            if local_ty != ty {
+                return Err(Error::parse_at(
+                    format!(
+                        "`%{}` defined with type '{}' but expected '{}'",
+                        name,
+                        self.module.types.display_bounded(local_ty, 512),
+                        self.module.types.display_bounded(ty, 512)
+                    ),
+                    span,
+                ));
+            }
+            return Ok(Operand::local(local_ty, local));
+        }
+        if matches!(self.peek_kind(), TokenKind::Global(_)) {
+            let (name, span, quoted) = self.expect_global()?;
+            let symbol = self.reference_symbol(&name, quoted, span)?;
+            if let Some(id) = self.module.global_named(symbol)
+                && self.module.types.is_valid(self.module.globals[id].ty)
+            {
+                return Ok(Operand::global(ty, id));
+            }
+            return Ok(if let Some(id) = self.module.function_named(symbol) {
+                Operand::function(ty, id)
+            } else {
+                let id = self.module.global_or_insert(symbol);
+                Operand::global(ty, id)
+            });
+        }
+        let id = self.parse_constant(ty)?;
+        Ok(Operand::constant(ty, id))
+    }
+
+    fn parse_value_forward(&mut self, function: &mut Function, ty: TypeId) -> Result<Operand> {
+        if matches!(self.peek_kind(), TokenKind::Local(_)) {
+            let (name, numeric, span) = self.expect_local()?;
+            let local = match self.local_lookup(&name, numeric) {
+                Some(local) => local,
+                None => {
+                    let symbol = self.local_reference_symbol(&name, numeric);
+                    let local = function.forward_local(symbol, ty);
+                    self.local_bind(name.clone(), numeric, local);
+                    self.saw_forward_local = true;
+                    local
+                }
+            };
+            if numeric {
+                function.set_local_name_is_slot(local, true);
+            }
+            let local_ty = function.local_type(local);
+            let local_ty = if local_ty == INVALID_TYPE {
+                function.set_local_type(local, ty);
+                ty
+            } else {
+                if local_ty != ty {
+                    return Err(Error::parse_at(
+                        format!(
+                            "`%{}` defined with type '{}' but expected '{}'",
+                            name,
+                            self.module.types.display_bounded(local_ty, 512),
+                            self.module.types.display_bounded(ty, 512)
+                        ),
+                        span,
+                    ));
+                }
+                local_ty
+            };
+            let operand = Operand::local(local_ty, local);
+            self.record_operand_use(operand)?;
+            return Ok(operand);
+        }
+        self.parse_value(function, ty)
+    }
+
+    fn parse_phi_value(&mut self, function: &mut Function, ty: TypeId) -> Result<Operand> {
+        if matches!(self.peek_kind(), TokenKind::Local(_)) {
+            let (name, numeric, _) = self.expect_local()?;
+            let local = match self.local_lookup(&name, numeric) {
+                Some(local) => local,
+                None => {
+                    let symbol = self.local_reference_symbol(&name, numeric);
+                    let local = function.forward_local(symbol, ty);
+                    self.local_bind(name, numeric, local);
+                    self.saw_forward_local = true;
+                    local
+                }
+            };
+            if numeric {
+                function.set_local_name_is_slot(local, true);
+            }
+            let operand = Operand::local(function.local_type(local), local);
+            self.record_operand_use(operand)?;
+            return Ok(operand);
+        }
+        self.parse_value(function, ty)
+    }
+
+    fn parse_phi_block(&mut self, function: &mut Function) -> Result<BlockId> {
+        let token = self.take();
+        let (name, slot) = match token.kind {
+            TokenKind::Local(name) => {
+                let slot = !token.quoted && name.bytes().all(|byte| byte.is_ascii_digit());
+                (name, slot)
+            }
+            TokenKind::Int(value) => (Cow::Owned(value.to_string()), true),
+            _ => {
+                return Err(Error::parse_at(
+                    "expected a phi predecessor block",
+                    token.span,
+                ));
+            }
+        };
+        let symbol = self.block_symbol(&name, slot);
+        Ok(function.block_or_insert(symbol))
+    }
+
+    fn parse_block_ref(&mut self, function: &mut Function) -> Result<BlockId> {
+        self.expect_ident_is("label")?;
+        let token = self.take();
+        let (name, slot) = match token.kind {
+            TokenKind::Local(name) => {
+                let slot = !token.quoted && name.bytes().all(|byte| byte.is_ascii_digit());
+                (name, slot)
+            }
+            TokenKind::Int(value) => (Cow::Owned(value.to_string()), true),
+            _ => {
+                return Err(Error::parse_at(
+                    "expected a basic block reference",
+                    token.span,
+                ));
+            }
+        };
+        let symbol = self.block_symbol(&name, slot);
+        Ok(function.block_or_insert(symbol))
+    }
+
+    fn queue_callee_addrspace(
+        &mut self,
+        callee: Operand,
+        addrspace: Option<u32>,
+        span: Span,
+    ) -> Result<()> {
+        if addrspace.is_some_and(|addrspace| addrspace != 0) {
+            self.saw_nonzero_addrspace = true;
+        }
+        match callee.kind() {
+            OperandKind::Function(id) => {
+                self.pending_callee_addrspaces.push(PendingCalleeAddrspace {
+                    symbol: self.module.functions[id].name,
+                    addrspace,
+                    span,
+                })
+            }
+            OperandKind::Global(id) => {
+                self.pending_callee_addrspaces.push(PendingCalleeAddrspace {
+                    symbol: self.module.globals[id].name,
+                    addrspace,
+                    span,
+                })
+            }
+            OperandKind::Local(local) => {
+                self.pending_local_callee_addrspaces
+                    .push(PendingLocalCalleeAddrspace {
+                        local,
+                        addrspace,
+                        span,
+                    });
+            }
+            OperandKind::Const(id) => {
+                let dso_value = match &self.module.constant(id).kind {
+                    ConstKind::Expr(ConstExpr::DsoLocalEquivalent { value }) => Some(*value),
+                    ConstKind::InlineAsm { .. } => return Ok(()),
+                    _ => None,
+                };
+                if let Some(value) = dso_value {
+                    return self.queue_callee_addrspace(value, addrspace, span);
+                }
+                self.check_operand_callee_addrspace(callee, addrspace, span)?;
+            }
+            _ => self.check_operand_callee_addrspace(callee, addrspace, span)?,
+        }
+        Ok(())
+    }
+
+    fn check_operand_callee_addrspace(
+        &self,
+        callee: Operand,
+        addrspace: Option<u32>,
+        span: Span,
+    ) -> Result<()> {
+        let expected = addrspace.unwrap_or_else(|| self.program_address_space());
+        if self.module.types.is_valid(callee.ty)
+            && let Type::Pointer(actual) = self.module.types.get(callee.ty)
+            && *actual != expected
+        {
+            return Err(Error::parse_at(
+                format!("call uses pointer address space {expected}, but the callee uses {actual}"),
+                span,
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_pending_local_callee_addrspaces(&self, function: &Function) -> Result<()> {
+        for pending in &self.pending_local_callee_addrspaces {
+            let ty = function.local_type(pending.local);
+            if !self.module.types.is_valid(ty) {
+                continue;
+            }
+            let Type::Pointer(actual) = self.module.types.get(ty) else {
+                return Err(Error::parse_at(
+                    "call callee must have pointer type",
+                    pending.span,
+                ));
+            };
+            let expected = pending
+                .addrspace
+                .unwrap_or_else(|| self.program_address_space());
+            if *actual != expected {
+                return Err(Error::parse_at(
+                    format!(
+                        "call uses pointer address space {expected}, but the callee uses {actual}"
+                    ),
+                    pending.span,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_pending_callee_addrspaces(&self) -> Result<()> {
+        if self.program_address_space() == 0 && !self.saw_nonzero_addrspace {
+            return Ok(());
+        }
+        for pending in &self.pending_callee_addrspaces {
+            let actual = if let Some(global) = self.module.global_named(pending.symbol)
+                && self.module.types.is_valid(self.module.globals[global].ty)
+            {
+                Some(self.module.globals[global].addrspace)
+            } else {
+                self.module
+                    .function_named(pending.symbol)
+                    .map(|function| self.module.functions[function].addrspace)
+            };
+            let expected = pending
+                .addrspace
+                .unwrap_or_else(|| self.program_address_space());
+            if let Some(actual) = actual
+                && actual != expected
+            {
+                return Err(Error::parse_at(
+                    format!(
+                        "call uses address space {expected}, but @{} is in address space {actual}",
+                        self.module.name(pending.symbol)
+                    ),
+                    pending.span,
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_callee(&mut self, function: &mut Function, addrspace: Option<u32>) -> Result<Operand> {
+        match self.peek_kind().clone() {
+            TokenKind::Ident(text) if &*text == "asm" => {
+                let constant = self.parse_inline_asm(INVALID_TYPE)?;
+                let ty = self.module.types.pointer();
+                Ok(Operand::constant(ty, constant))
+            }
+            TokenKind::Ident(text) if matches!(&*text, "undef" | "poison" | "null") => {
+                self.advance();
+                let ty = self.module.types.pointer();
+                let constant = match &*text {
+                    "undef" => self.module.const_undef(ty),
+                    "poison" => self.module.const_poison(ty),
+                    _ => self.module.const_null(ty),
+                };
+                Ok(Operand::constant(ty, constant))
+            }
+            TokenKind::Ident(text) if &*text == "getelementptr" => {
+                let span = self.peek().span;
+                self.advance();
+                let constant = self.parse_const_gep(INVALID_TYPE, span)?;
+                let ty = self.module.constant(constant).ty;
+                Ok(Operand::constant(ty, constant))
+            }
+            TokenKind::Ident(text) if &*text == "dso_local_equivalent" => {
+                self.advance();
+                let (ty, value) =
+                    self.parse_global_value_operand("dso_local_equivalent", addrspace)?;
+                let constant = self.module.add_constant(Constant::new(
+                    ty,
+                    ConstKind::Expr(ConstExpr::DsoLocalEquivalent { value }),
+                ));
+                Ok(Operand::constant(ty, constant))
+            }
+            TokenKind::Ident(text) if &*text == "no_cfi" => {
+                self.advance();
+                let (ty, value) = self.parse_global_value_operand("no_cfi", addrspace)?;
+                let constant = self.module.add_constant(Constant::new(
+                    ty,
+                    ConstKind::Expr(ConstExpr::NoCfi { value }),
+                ));
+                Ok(Operand::constant(ty, constant))
+            }
+            TokenKind::Global(name) => {
+                let span = self.peek().span;
+                let quoted = self.peek().quoted;
+                self.advance();
+                let symbol = self.reference_symbol(&name, quoted, span)?;
+                if let Some(id) = self.module.function_named(symbol)
+                    && self.module.types.is_valid(self.module.functions[id].ty)
+                {
+                    Ok(Operand::function(self.module.functions[id].ty, id))
+                } else if let Some(id) = self.module.global_named(symbol)
+                    && self.module.types.is_valid(self.module.globals[id].ty)
+                {
+                    Ok(Operand::global(self.module.globals[id].ty, id))
+                } else if let Some(id) = self.module.function_named(symbol) {
+                    Ok(Operand::function(INVALID_TYPE, id))
+                } else {
+                    let id = self.module.function_or_insert(symbol);
+                    self.implicit_functions.insert(id, symbol);
+                    let name = self.module.name(symbol);
+                    if name.starts_with("llvm.") && !crate::intrinsics::is_known_intrinsic(name) {
+                        self.implicit_intrinsics.entry(symbol).or_insert(span);
+                    }
+                    Ok(Operand::function(INVALID_TYPE, id))
+                }
+            }
+            TokenKind::Local(_) => {
+                let (name, numeric, _) = self.expect_local()?;
+                let callee_ty = self
+                    .module
+                    .types
+                    .pointer_in(addrspace.unwrap_or_else(|| self.program_address_space()));
+                let local = match self.local_lookup(&name, numeric) {
+                    Some(local) => local,
+                    None => {
+                        let symbol = self.local_reference_symbol(&name, numeric);
+                        let local = function.forward_local(symbol, callee_ty);
+                        self.local_bind(name, numeric, local);
+                        self.saw_forward_local = true;
+                        local
+                    }
+                };
+                if numeric {
+                    function.set_local_name_is_slot(local, true);
+                }
+                if function.local_type(local) == INVALID_TYPE {
+                    function.set_local_type(local, callee_ty);
+                }
+                Ok(Operand::local(function.local_type(local), local))
+            }
+            _ => {
+                let ty = self.parse_type()?;
+                self.parse_value(function, ty)
+            }
+        }
+    }
+
+    fn parse_global_value_operand(
+        &mut self,
+        what: &str,
+        expected_addrspace: Option<u32>,
+    ) -> Result<(TypeId, Operand)> {
+        let token = self.take();
+        let (name, quoted, span) = match token.kind {
+            TokenKind::Global(name) => (name, token.quoted, token.span),
+            other => {
+                return Err(Error::parse_at(
+                    format!("expected a global after {what}, found {other:?}"),
+                    token.span,
+                ));
+            }
+        };
+        let symbol = self.reference_symbol(&name, quoted, span)?;
+        if let Some(id) = self.module.function_named(symbol) {
+            let ty = self
+                .module
+                .types
+                .pointer_in(self.module.functions[id].addrspace);
+            let operand = Operand::function(ty, id);
+            self.record_operand_use(operand)?;
+            Ok((ty, operand))
+        } else if let Some(id) = self.module.global_named(symbol) {
+            let ty = self
+                .module
+                .types
+                .pointer_in(self.module.globals[id].addrspace);
+            let operand = Operand::global(ty, id);
+            self.record_operand_use(operand)?;
+            Ok((ty, operand))
+        } else {
+            let id = self.module.function_or_insert(symbol);
+            self.implicit_functions.insert(id, symbol);
+            let addrspace = expected_addrspace.unwrap_or_else(|| self.program_address_space());
+            let ty = self.module.types.pointer_in(addrspace);
+            let operand = Operand::function(ty, id);
+            self.record_operand_use(operand)?;
+            Ok((ty, operand))
+        }
+    }
+
+    fn parse_inline_asm(&mut self, fn_ty: TypeId) -> Result<ConstId> {
+        self.expect_ident_is("asm")?;
+        let mut sideeffect = false;
+        let mut alignstack = false;
+        let mut inteldialect = false;
+        let mut unwind = false;
+        loop {
+            match self.peek_kind() {
+                TokenKind::Ident(text) if &**text == "sideeffect" => {
+                    sideeffect = true;
+                    self.advance();
+                }
+                TokenKind::Ident(text) if &**text == "alignstack" => {
+                    alignstack = true;
+                    self.advance();
+                }
+                TokenKind::Ident(text) if &**text == "inteldialect" => {
+                    inteldialect = true;
+                    self.advance();
+                }
+                TokenKind::Ident(text) if &**text == "unwind" => {
+                    unwind = true;
+                    self.advance();
+                }
+                _ => break,
+            }
+        }
+        let asm = self.expect_string_bytes()?;
+        self.expect_punct(',')?;
+        let constraints = self.expect_string_bytes()?;
+        let ty = self.module.types.pointer();
+        Ok(self.module.add_constant(Constant::new(
+            ty,
+            ConstKind::InlineAsm(Box::new(InlineAsmData {
+                fn_ty,
+                asm,
+                constraints,
+                sideeffect,
+                alignstack,
+                inteldialect,
+                unwind,
+            })),
+        )))
+    }
+
+    fn parse_instruction(&mut self, function: &mut Function) -> Result<(InstKind, Option<TypeId>)> {
+        let mnemonic = match self.peek_kind() {
+            TokenKind::Ident(text) => text.clone(),
+            other => return Err(self.error(format!("expected an instruction, found {other:?}"))),
+        };
+        if let Some(op) = BinOp::parse(&mnemonic) {
+            self.advance();
+            let mut flags = IntFlags::default();
+            let mut fastmath = FastMath::default();
+            if op.is_float() {
+                fastmath = self.parse_fastmath()?;
+            } else {
+                while let TokenKind::Ident(text) = self.peek_kind() {
+                    let text = text.clone();
+                    match &*text {
+                        "nsw" => flags.nsw = true,
+                        "nuw" => flags.nuw = true,
+                        "exact" => flags.exact = true,
+                        "disjoint" => flags.disjoint = true,
+                        _ => break,
+                    }
+                    self.advance();
+                }
+            }
+            let ty = self.parse_type()?;
+            let lhs = self.parse_value_forward(function, ty)?;
+            self.expect_punct(',')?;
+            let rhs = self.parse_value_forward(function, ty)?;
+            return Ok((
+                InstKind::Binary {
+                    op,
+                    flags,
+                    fastmath,
+                    lhs,
+                    rhs,
+                },
+                Some(ty),
+            ));
+        }
+        match &*mnemonic {
+            "fneg" => {
+                self.advance();
+                let flags = self.parse_fastmath()?;
+                let ty = self.parse_type()?;
+                let value = self.parse_value_forward(function, ty)?;
+                Ok((InstKind::FNeg { flags, value }, Some(ty)))
+            }
+            "icmp" => {
+                self.advance();
+                let mut samesign = false;
+                let mut pred_text = self.expect_ident()?;
+                if pred_text == "samesign" {
+                    samesign = true;
+                    pred_text = self.expect_ident()?;
+                }
+                let pred = IcmpPred::parse(&pred_text)
+                    .ok_or_else(|| self.error(format!("unknown icmp predicate `{pred_text}`")))?;
+                let ty = self.parse_type()?;
+                let lhs = self.parse_value_forward(function, ty)?;
+                self.expect_punct(',')?;
+                let rhs = self.parse_value_forward(function, ty)?;
+                let result_ty = self.comparison_result_type(ty);
+                Ok((
+                    InstKind::ICmp {
+                        pred,
+                        samesign,
+                        lhs,
+                        rhs,
+                    },
+                    Some(result_ty),
+                ))
+            }
+            "fcmp" => {
+                self.advance();
+                let flags = self.parse_fastmath()?;
+                let pred_text = self.expect_ident()?;
+                let pred = FcmpPred::parse(&pred_text)
+                    .ok_or_else(|| self.error(format!("unknown fcmp predicate `{pred_text}`")))?;
+                let ty = self.parse_type()?;
+                let lhs = self.parse_value_forward(function, ty)?;
+                self.expect_punct(',')?;
+                let rhs = self.parse_value_forward(function, ty)?;
+                let result_ty = self.comparison_result_type(ty);
+                Ok((
+                    InstKind::FCmp {
+                        pred,
+                        flags,
+                        lhs,
+                        rhs,
+                    },
+                    Some(result_ty),
+                ))
+            }
+            "alloca" => {
+                self.advance();
+                let mut inalloca = false;
+                let mut swifterror = false;
+                loop {
+                    if self.eat_ident("inalloca") {
+                        inalloca = true;
+                    } else if self.eat_ident("swifterror") {
+                        swifterror = true;
+                    } else {
+                        break;
+                    }
+                }
+                let elem_ty = self.parse_type()?;
+                if !self.module.is_sized_type(elem_ty) {
+                    return Err(self.error("alloca of unsized type"));
+                }
+                let mut count = None;
+                let mut align = None;
+                let mut addrspace = alloca_address_space(&self.module);
+                let mut saw_addrspace = false;
+                while self.eat_punct(',') {
+                    if matches!(self.peek_kind(), TokenKind::Meta(_)) {
+                        break;
+                    }
+                    if self.at_eol() || self.at_eof() {
+                        return Err(self.error("expected metadata after comma"));
+                    }
+                    if self.eat_ident("align") {
+                        if saw_addrspace {
+                            return Err(self.error("expected metadata after comma"));
+                        }
+                        align = Some(self.expect_u64("alignment")?);
+                    } else if self.eat_ident("addrspace") {
+                        if saw_addrspace {
+                            return Err(self.error("expected metadata after comma"));
+                        }
+                        self.expect_punct('(')?;
+                        let value = self.expect_int()?;
+                        addrspace = self.parse_addrspace(value)?;
+                        self.expect_punct(')')?;
+                        saw_addrspace = true;
+                    } else {
+                        if saw_addrspace {
+                            return Err(self.error("expected metadata after comma"));
+                        }
+                        let count_ty = self.parse_type()?;
+                        count = Some(self.parse_value_forward(function, count_ty)?);
+                    }
+                }
+                if align.is_none() {
+                    align = Some(self.alignment(elem_ty, true));
+                }
+                let ptr = self.module.types.pointer_in(addrspace);
+                Ok((
+                    InstKind::Alloca {
+                        elem_ty,
+                        count,
+                        align: self.checked_alignment(align)?,
+                        inalloca,
+                        swifterror,
+                        addrspace,
+                    },
+                    Some(ptr),
+                ))
+            }
+            "load" => {
+                self.advance();
+                let atomic = self.eat_ident("atomic");
+                let volatile = self.eat_ident("volatile");
+                let ty = self.parse_type()?;
+                if !self.module.is_sized_type(ty) {
+                    return Err(self.error("load of unsized type"));
+                }
+                self.expect_punct(',')?;
+                let ptr_ty = self.parse_type()?;
+                let ptr = self.parse_value_forward(function, ptr_ty)?;
+                let (syncscope, ordering) = if atomic {
+                    let syncscope = self.parse_syncscope()?;
+                    let ordering = self.parse_atomic_ordering()?;
+                    if !ordering.is_load_valid() {
+                        return Err(self.error("invalid atomic load ordering"));
+                    }
+                    (syncscope, ordering)
+                } else {
+                    (SyncScope::System, AtomicOrdering::NotAtomic)
+                };
+                let mut align = self.parse_optional_align()?;
+                if atomic && align.is_none() {
+                    return Err(self.error("atomic load requires an explicit alignment"));
+                }
+                if align.is_none() {
+                    align = Some(self.alignment(ty, false));
+                }
+                Ok((
+                    InstKind::Load {
+                        ty,
+                        ptr,
+                        align: self.checked_alignment(align)?,
+                        volatile,
+                        ordering,
+                        syncscope,
+                    },
+                    Some(ty),
+                ))
+            }
+            "store" => {
+                self.advance();
+                let atomic = self.eat_ident("atomic");
+                let volatile = self.eat_ident("volatile");
+                let ty = self.parse_type()?;
+                if !self.module.is_sized_type(ty) {
+                    return Err(self.error("store of unsized type"));
+                }
+                let value = self.parse_value_forward(function, ty)?;
+                self.expect_punct(',')?;
+                let ptr_ty = self.parse_type()?;
+                let ptr = self.parse_value_forward(function, ptr_ty)?;
+                let (syncscope, ordering) = if atomic {
+                    let syncscope = self.parse_syncscope()?;
+                    let ordering = self.parse_atomic_ordering()?;
+                    if !ordering.is_store_valid() {
+                        return Err(self.error("invalid atomic store ordering"));
+                    }
+                    (syncscope, ordering)
+                } else {
+                    (SyncScope::System, AtomicOrdering::NotAtomic)
+                };
+                let mut align = self.parse_optional_align()?;
+                if atomic && align.is_none() {
+                    return Err(self.error("atomic store requires an explicit alignment"));
+                }
+                if align.is_none() {
+                    align = Some(self.alignment(ty, false));
+                }
+                Ok((
+                    InstKind::Store {
+                        value,
+                        ptr,
+                        align: self.checked_alignment(align)?,
+                        volatile,
+                        ordering,
+                        syncscope,
+                    },
+                    None,
+                ))
+            }
+            "atomicrmw" => {
+                self.advance();
+                let volatile = self.eat_ident("volatile");
+                let elementwise = self.eat_ident("elementwise");
+                let op_text = self.expect_ident()?;
+                let op = AtomicRmwOp::parse(&op_text).ok_or_else(|| {
+                    self.error(format!("unknown atomicrmw operation `{op_text}`"))
+                })?;
+                let ptr_ty = self.parse_type()?;
+                let ptr = self.parse_value_forward(function, ptr_ty)?;
+                self.expect_punct(',')?;
+                let ty = self.parse_type()?;
+                if !self.module.is_sized_type(ty) {
+                    return Err(self.error("atomicrmw of unsized type"));
+                }
+                let value = self.parse_value_forward(function, ty)?;
+                let syncscope = self.parse_syncscope()?;
+                let ordering = self.parse_atomic_ordering()?;
+                if !ordering.is_rmw_valid() {
+                    return Err(self.error("invalid atomicrmw ordering"));
+                }
+                if elementwise && ordering == AtomicOrdering::SequentiallyConsistent {
+                    return Err(
+                        self.error("atomicrmw elementwise cannot be sequentially consistent")
+                    );
+                }
+                let explicit_align = self.parse_optional_align()?;
+                let inferred = explicit_align
+                    .is_none()
+                    .then(|| self.atomic_implicit_alignment(ty))
+                    .flatten();
+                let align = self.checked_atomic_alignment(explicit_align, inferred)?;
+                Ok((
+                    InstKind::AtomicRmw {
+                        op,
+                        elementwise,
+                        ptr,
+                        value,
+                        align,
+                        volatile,
+                        ordering,
+                        syncscope,
+                    },
+                    Some(ty),
+                ))
+            }
+            "cmpxchg" => {
+                self.advance();
+                let weak = self.eat_ident("weak");
+                let volatile = self.eat_ident("volatile");
+                let ptr_ty = self.parse_type()?;
+                let ptr = self.parse_value_forward(function, ptr_ty)?;
+                self.expect_punct(',')?;
+                let ty = self.parse_type()?;
+                if !self.module.is_sized_type(ty) {
+                    return Err(self.error("cmpxchg of unsized type"));
+                }
+                let cmp = self.parse_value_forward(function, ty)?;
+                self.expect_punct(',')?;
+                let new_ty = self.parse_type()?;
+                if new_ty != ty {
+                    return Err(
+                        self.error("cmpxchg compare and new values must have the same type")
+                    );
+                }
+                let new = self.parse_value_forward(function, new_ty)?;
+                let syncscope = self.parse_syncscope()?;
+                let success = self.parse_atomic_ordering()?;
+                let failure = self.parse_atomic_ordering()?;
+                if !success.is_cmpxchg_success_valid() {
+                    return Err(self.error("invalid cmpxchg success ordering"));
+                }
+                if !failure.is_cmpxchg_failure_valid() {
+                    return Err(self.error("invalid cmpxchg failure ordering"));
+                }
+                let explicit_align = self.parse_optional_align()?;
+                let inferred = explicit_align
+                    .is_none()
+                    .then(|| self.atomic_implicit_alignment(ty))
+                    .flatten();
+                let align = self.checked_atomic_alignment(explicit_align, inferred)?;
+                let i1 = self.module.types.int(1);
+                let result_ty = self.module.types.intern(Type::Struct {
+                    name: None,
+                    fields: vec![ty, i1],
+                    packed: false,
+                });
+                Ok((
+                    InstKind::CmpXchg {
+                        data: Box::new(CmpXchgData {
+                            ptr,
+                            cmp,
+                            new,
+                            align,
+                            volatile,
+                            success,
+                            failure,
+                            syncscope,
+                            weak,
+                        }),
+                    },
+                    Some(result_ty),
+                ))
+            }
+            "getelementptr" => {
+                self.advance();
+                let flags = self.parse_gep_flags();
+                let source_ty = self.parse_type()?;
+                self.expect_punct(',')?;
+                let ptr_ty = self.parse_type()?;
+                let ptr = self.parse_value_forward(function, ptr_ty)?;
+                let mut indices = Vec::new();
+                while self.eat_punct(',') {
+                    let idx_ty = self.parse_type()?;
+                    let value = self.parse_value_forward(function, idx_ty)?;
+                    indices.push(GepIndex { ty: idx_ty, value });
+                }
+                let result_ty = match self.module.types.get(ptr_ty) {
+                    Type::Vector { .. } => ptr_ty,
+                    _ => indices
+                        .iter()
+                        .find_map(|index| match self.module.types.get(index.ty) {
+                            Type::Vector { len, scalable, .. } => Some((*len, *scalable)),
+                            _ => None,
+                        })
+                        .map(|(len, scalable)| self.module.types.vector(ptr_ty, len, scalable))
+                        .unwrap_or(ptr_ty),
+                };
+                Ok((
+                    InstKind::Gep {
+                        flags: flags as u8,
+                        source_ty,
+                        ptr,
+                        indices: indices.into_boxed_slice(),
+                    },
+                    Some(result_ty),
+                ))
+            }
+            "call" => self.parse_call(function, TailKind::None),
+            "callbr" => self.parse_callbr(function),
+            "invoke" => self.parse_invoke(function),
+            "landingpad" => self.parse_landingpad(function),
+            "resume" => {
+                self.advance();
+                let ty = self.parse_type()?;
+                let value = self.parse_value_forward(function, ty)?;
+                Ok((InstKind::Resume { value }, None))
+            }
+            "catchswitch" => self.parse_catchswitch(function),
+            "catchpad" => self.parse_catchpad(function),
+            "cleanuppad" => self.parse_cleanuppad(function),
+            "catchret" => self.parse_catchret(function),
+            "cleanupret" => self.parse_cleanupret(function),
+            "tail" | "musttail" | "notail" => {
+                let tail = match &*mnemonic {
+                    "tail" => TailKind::Tail,
+                    "musttail" => TailKind::MustTail,
+                    _ => TailKind::NoTail,
+                };
+                self.advance();
+                self.parse_call(function, tail)
+            }
+            "phi" => {
+                self.advance();
+                let fastmath = self.parse_fastmath()?;
+                let ty = self.parse_type()?;
+                let mut incoming = Vec::new();
+                if self.at_punct('[') {
+                    loop {
+                        self.expect_punct('[')?;
+                        let value = self.parse_phi_value(function, ty)?;
+                        self.expect_punct(',')?;
+                        let block = self.parse_phi_block(function)?;
+                        self.expect_punct(']')?;
+                        incoming.push((value, block));
+                        if !self.eat_punct(',') {
+                            break;
+                        }
+                    }
+                }
+                Ok((InstKind::Phi { incoming, fastmath }, Some(ty)))
+            }
+            "select" => {
+                self.advance();
+                let fastmath = self.parse_fastmath()?;
+                let cond_ty = self.parse_type()?;
+                let cond = self.parse_value_forward(function, cond_ty)?;
+                self.expect_punct(',')?;
+                self.skip_eol();
+                let ty = self.parse_type()?;
+                let on_true = self.parse_value_forward(function, ty)?;
+                self.expect_punct(',')?;
+                self.skip_eol();
+                let ty2 = self.parse_type()?;
+                let on_false = self.parse_value_forward(function, ty2)?;
+                Ok((
+                    InstKind::Select {
+                        cond,
+                        on_true,
+                        on_false,
+                        fastmath,
+                    },
+                    Some(ty),
+                ))
+            }
+            "ret" => {
+                self.advance();
+                let value = if self.at_ident("void")
+                    && !matches!(self.peek_kind_at(1), TokenKind::Punct('('))
+                {
+                    self.advance();
+                    None
+                } else {
+                    let ty = self.parse_type()?;
+                    Some(self.parse_value_forward(function, ty)?)
+                };
+                Ok((InstKind::Ret { value }, None))
+            }
+            "br" => {
+                self.advance();
+                if self.at_ident("label") {
+                    let dest = self.parse_block_ref(function)?;
+                    Ok((InstKind::Br { dest }, None))
+                } else {
+                    let ty = self.parse_type()?;
+                    let cond = self.parse_value_forward(function, ty)?;
+                    self.expect_punct(',')?;
+                    let then_block = self.parse_block_ref(function)?;
+                    self.expect_punct(',')?;
+                    let else_block = self.parse_block_ref(function)?;
+                    Ok((
+                        InstKind::CondBr {
+                            cond,
+                            then_block,
+                            else_block,
+                        },
+                        None,
+                    ))
+                }
+            }
+            "switch" => {
+                self.advance();
+                let ty = self.parse_type()?;
+                let value = self.parse_value_forward(function, ty)?;
+                self.expect_punct(',')?;
+                let default = self.parse_block_ref(function)?;
+                self.expect_punct('[')?;
+                let mut cases = Vec::new();
+                self.skip_eol();
+                if !self.eat_punct(']') {
+                    loop {
+                        self.skip_eol();
+                        let case_ty = self.parse_type()?;
+                        let case_value = self.parse_constant(case_ty)?;
+                        self.expect_punct(',')?;
+                        let block = self.parse_block_ref(function)?;
+                        cases.push((case_value, block));
+                        self.skip_eol();
+                        if self.at_punct(']') {
+                            break;
+                        }
+                    }
+                    self.expect_punct(']')?;
+                }
+                Ok((
+                    InstKind::Switch {
+                        value,
+                        default,
+                        cases: cases.into_boxed_slice(),
+                    },
+                    None,
+                ))
+            }
+            "extractvalue" => {
+                self.advance();
+                let aggregate_ty = self.parse_type()?;
+                let aggregate = self.parse_value_forward(function, aggregate_ty)?;
+                let aggregate_ty =
+                    self.require_operand_type(aggregate, aggregate_ty, "extractvalue aggregate")?;
+                let indices = self.parse_aggregate_indices()?;
+                let result_ty = self
+                    .module
+                    .types
+                    .aggregate_indexed(aggregate_ty, &indices)
+                    .ok_or_else(|| self.error("invalid extractvalue indices"))?;
+                Ok((
+                    InstKind::ExtractValue {
+                        aggregate,
+                        indices: indices.into_boxed_slice(),
+                    },
+                    Some(result_ty),
+                ))
+            }
+            "insertvalue" => {
+                self.advance();
+                let aggregate_ty = self.parse_type()?;
+                let aggregate = self.parse_value_forward(function, aggregate_ty)?;
+                let aggregate_ty =
+                    self.require_operand_type(aggregate, aggregate_ty, "insertvalue aggregate")?;
+                self.expect_punct(',')?;
+                let value_ty = self.parse_type()?;
+                let value = self.parse_value_forward(function, value_ty)?;
+                let value_ty = self.require_operand_type(value, value_ty, "insertvalue value")?;
+                let indices = self.parse_aggregate_indices()?;
+                let expected = self
+                    .module
+                    .types
+                    .aggregate_indexed(aggregate_ty, &indices)
+                    .ok_or_else(|| self.error("invalid insertvalue indices"))?;
+                if expected != value_ty {
+                    return Err(self.error("insertvalue element type does not match the index"));
+                }
+                Ok((
+                    InstKind::InsertValue {
+                        data: Box::new(InsertValueData {
+                            aggregate,
+                            value,
+                            indices,
+                        }),
+                    },
+                    Some(aggregate_ty),
+                ))
+            }
+            "extractelement" => {
+                self.advance();
+                let vector_ty = self.parse_type()?;
+                let vector = self.parse_value_forward(function, vector_ty)?;
+                let vector_ty =
+                    self.require_operand_type(vector, vector_ty, "extractelement vector")?;
+                self.expect_punct(',')?;
+                let index_ty = self.parse_type()?;
+                let index = self.parse_value_forward(function, index_ty)?;
+                let index_ty =
+                    self.require_operand_type(index, index_ty, "extractelement index")?;
+                if !matches!(self.module.types.get(index_ty), Type::Int(_)) {
+                    return Err(self.error("extractelement index is not an integer"));
+                }
+                let result_ty = self
+                    .module
+                    .types
+                    .vector_element(vector_ty)
+                    .ok_or_else(|| self.error("extractelement requires a vector operand"))?;
+                Ok((InstKind::ExtractElement { vector, index }, Some(result_ty)))
+            }
+            "insertelement" => {
+                self.advance();
+                let vector_ty = self.parse_type()?;
+                let vector = self.parse_value_forward(function, vector_ty)?;
+                let vector_ty =
+                    self.require_operand_type(vector, vector_ty, "insertelement vector")?;
+                self.expect_punct(',')?;
+                let value_ty = self.parse_type()?;
+                let value = self.parse_value_forward(function, value_ty)?;
+                let value_ty = self.require_operand_type(value, value_ty, "insertelement value")?;
+                self.expect_punct(',')?;
+                let index_ty = self.parse_type()?;
+                let index = self.parse_value_forward(function, index_ty)?;
+                let index_ty = self.require_operand_type(index, index_ty, "insertelement index")?;
+                if !matches!(self.module.types.get(index_ty), Type::Int(_)) {
+                    return Err(self.error("insertelement index is not an integer"));
+                }
+                if self.module.types.vector_element(vector_ty) != Some(value_ty) {
+                    return Err(self.error("insertelement value type does not match the vector"));
+                }
+                Ok((
+                    InstKind::InsertElement {
+                        vector,
+                        value,
+                        index,
+                    },
+                    Some(vector_ty),
+                ))
+            }
+            "shufflevector" => {
+                self.advance();
+                let first_ty = self.parse_type()?;
+                let first = self.parse_value_forward(function, first_ty)?;
+                let first_ty =
+                    self.require_operand_type(first, first_ty, "shufflevector first vector")?;
+                self.expect_punct(',')?;
+                self.skip_eol();
+                let second_ty = self.parse_type()?;
+                let second = self.parse_value_forward(function, second_ty)?;
+                let second_ty =
+                    self.require_operand_type(second, second_ty, "shufflevector second vector")?;
+                self.expect_punct(',')?;
+                self.skip_eol();
+                let mask_ty = self.parse_type()?;
+                let mask = self.parse_value_forward(function, mask_ty)?;
+                let mask_ty = self.require_operand_type(mask, mask_ty, "shufflevector mask")?;
+                if !matches!(mask.kind(), OperandKind::Const(_)) {
+                    return Err(self.error("shufflevector mask must be a constant"));
+                }
+                let mask = self.canonicalize_shuffle_mask(mask);
+                let (first_elem, _, first_scalable) = self
+                    .module
+                    .types
+                    .vector_info(first_ty)
+                    .ok_or_else(|| self.error("shufflevector first operand is not a vector"))?;
+                if second_ty != first_ty {
+                    return Err(self.error("shufflevector operands must have the same type"));
+                }
+                let (mask_elem, mask_len, mask_scalable) =
+                    self.module
+                        .types
+                        .vector_info(mask_ty)
+                        .ok_or_else(|| self.error("shufflevector mask is not a vector"))?;
+                if first_scalable != mask_scalable {
+                    return Err(
+                        self.error("shufflevector operands and mask must agree on scalability")
+                    );
+                }
+                if !matches!(self.module.types.get(mask_elem), Type::Int(32)) {
+                    return Err(self.error("shufflevector mask element type must be i32"));
+                }
+                let result_ty = self
+                    .module
+                    .types
+                    .vector(first_elem, mask_len, mask_scalable);
+                Ok((
+                    InstKind::ShuffleVector {
+                        first,
+                        second,
+                        mask,
+                    },
+                    Some(result_ty),
+                ))
+            }
+            "freeze" => {
+                self.advance();
+                let ty = self.parse_type()?;
+                let value = self.parse_value_forward(function, ty)?;
+                let ty = self.require_operand_type(value, ty, "freeze value")?;
+                Ok((InstKind::Freeze { value }, Some(ty)))
+            }
+            "fence" => {
+                self.advance();
+                let syncscope = self.parse_syncscope()?;
+                let ordering = self.parse_atomic_ordering()?;
+                if !ordering.is_fence_valid() {
+                    return Err(self.error("fence requires acquire, release, acq_rel, or seq_cst"));
+                }
+                Ok((
+                    InstKind::Fence {
+                        ordering,
+                        syncscope,
+                    },
+                    None,
+                ))
+            }
+            "va_arg" => {
+                self.advance();
+                let list_ty = self.parse_type()?;
+                let list = self.parse_value_forward(function, list_ty)?;
+                if !matches!(self.module.types.get(list_ty), Type::Pointer(_)) {
+                    return Err(self.error("va_arg list is not a pointer"));
+                }
+                self.expect_punct(',')?;
+                let ty = self.parse_type()?;
+                Ok((InstKind::VaArg { list, ty }, Some(ty)))
+            }
+            "indirectbr" => {
+                self.advance();
+                let address_ty = self.parse_type()?;
+                let address = self.parse_value_forward(function, address_ty)?;
+                if !matches!(self.module.types.get(address_ty), Type::Pointer(_)) {
+                    return Err(self.error("indirectbr address is not a pointer"));
+                }
+                self.expect_punct(',')?;
+                self.expect_punct('[')?;
+                let mut destinations = Vec::new();
+                if !self.eat_punct(']') {
+                    loop {
+                        destinations.push(self.parse_block_ref(function)?);
+                        if !self.eat_punct(',') {
+                            break;
+                        }
+                    }
+                    self.expect_punct(']')?;
+                }
+                Ok((
+                    InstKind::IndirectBr {
+                        address,
+                        destinations: destinations.into_boxed_slice(),
+                    },
+                    None,
+                ))
+            }
+            "unreachable" => {
+                self.advance();
+                Ok((InstKind::Unreachable, None))
+            }
+            other => {
+                if let Some(op) = CastOp::parse(other) {
+                    self.advance();
+                    let flags = if op == CastOp::Trunc {
+                        let mut flags = 0;
+                        loop {
+                            if self.eat_ident("nuw") {
+                                flags |= 1;
+                            } else if self.eat_ident("nsw") {
+                                flags |= 2;
+                            } else {
+                                break;
+                            }
+                        }
+                        flags
+                    } else if op == CastOp::ZExt {
+                        u32::from(self.eat_ident("nneg"))
+                    } else if op == CastOp::UIToFP {
+                        let fastmath = self.parse_fastmath()?;
+                        let nneg = u32::from(self.eat_ident("nneg"));
+                        ((fastmath.to_bits() as u32) << 1) | nneg
+                    } else if op.is_fp_cast() {
+                        self.parse_fastmath()?.to_bits() as u32
+                    } else {
+                        0
+                    };
+                    let ty = self.parse_type()?;
+                    let value = self.parse_value_forward(function, ty)?;
+                    self.expect_ident_is("to")?;
+                    let to = self.parse_type()?;
+                    Ok((
+                        InstKind::Cast {
+                            op,
+                            value,
+                            to,
+                            flags,
+                        },
+                        Some(to),
+                    ))
+                } else {
+                    Err(self.error(format!("unsupported instruction `{other}`")))
+                }
+            }
+        }
+    }
+
+    fn canonicalize_shuffle_mask(&mut self, mask: Operand) -> Operand {
+        let OperandKind::Const(id) = mask.kind() else {
+            return mask;
+        };
+        let ty = mask.ty;
+        let kind = &self.module.constant(id).kind;
+        match kind {
+            ConstKind::Undef => Operand::constant(ty, self.module.const_poison(ty)),
+            ConstKind::Aggregate(elems) => {
+                if !elems
+                    .iter()
+                    .any(|&elem| matches!(self.module.constant(elem).kind, ConstKind::Undef))
+                {
+                    return mask;
+                }
+                let elems = elems.clone();
+                let mut canonical = Vec::with_capacity(elems.len());
+                for elem in elems {
+                    let elem_ty = self.module.constant(elem).ty;
+                    if matches!(self.module.constant(elem).kind, ConstKind::Undef) {
+                        canonical.push(self.module.const_poison(elem_ty));
+                    } else {
+                        canonical.push(elem);
+                    }
+                }
+                Operand::constant(ty, self.module.const_aggregate(ty, canonical))
+            }
+            _ => mask,
+        }
+    }
+
+    fn comparison_result_type(&mut self, ty: TypeId) -> TypeId {
+        let vector = match self.module.types.get(ty) {
+            Type::Vector { len, scalable, .. } => Some((*len, *scalable)),
+            _ => None,
+        };
+        let i1 = self.module.types.int(1);
+        match vector {
+            Some((len, scalable)) => self.module.types.vector(i1, len, scalable),
+            None => i1,
+        }
+    }
+
+    fn parse_syncscope(&mut self) -> Result<SyncScope> {
+        if !self.eat_ident("syncscope") {
+            return Ok(SyncScope::System);
+        }
+        self.expect_punct('(')?;
+        let name = self.expect_name_string()?;
+        self.expect_punct(')')?;
+        match name.as_str() {
+            "" => Ok(SyncScope::System),
+            "singlethread" => Ok(SyncScope::SingleThread),
+            _ => self
+                .module
+                .intern_sync_scope(&name)
+                .map(SyncScope::Custom)
+                .ok_or_else(|| self.error("too many custom synchronization scopes")),
+        }
+    }
+
+    fn parse_atomic_ordering(&mut self) -> Result<AtomicOrdering> {
+        let text = self.expect_ident()?;
+        AtomicOrdering::parse(&text)
+            .ok_or_else(|| self.error(format!("unknown atomic ordering `{text}`")))
+    }
+
+    fn resolved_operand_type(&mut self, operand: Operand) -> TypeId {
+        match operand.kind() {
+            OperandKind::Global(_) | OperandKind::Function(_) => self.module.types.pointer(),
+            _ => operand.ty,
+        }
+    }
+
+    fn require_operand_type(
+        &mut self,
+        operand: Operand,
+        written: TypeId,
+        what: &str,
+    ) -> Result<TypeId> {
+        let actual = self.resolved_operand_type(operand);
+        if actual != written {
+            return Err(self.error(format!("{what} type does not match the operand")));
+        }
+        Ok(actual)
+    }
+
+    fn parse_aggregate_indices(&mut self) -> Result<Vec<u32>> {
+        let mut indices = Vec::new();
+        loop {
+            self.skip_eol();
+            if !self.eat_punct(',') {
+                break;
+            }
+            self.skip_eol();
+            let index = self.expect_int()?;
+            indices.push(
+                u32::try_from(index).map_err(|_| self.error("aggregate index is out of range"))?,
+            );
+        }
+        if indices.is_empty() {
+            return Err(self.error("aggregate instruction requires at least one index"));
+        }
+        Ok(indices)
+    }
+
+    fn parse_call(
+        &mut self,
+        function: &mut Function,
+        tail: TailKind,
+    ) -> Result<(InstKind, Option<TypeId>)> {
+        let call = self.parse_call_common(function, "call")?;
+        if tail == TailKind::MustTail {
+            let function_varargs = matches!(
+                self.module.types.get(function.ty),
+                Type::Function { varargs: true, .. }
+            );
+            if function_varargs && !call.varargs {
+                return Err(self.error(
+                    "expected '...' at end of argument list for musttail call in varargs function",
+                ));
+            }
+            if !function_varargs && call.varargs {
+                return Err(self.error(
+                    "unexpected ellipsis in argument list for musttail call in non-varargs function",
+                ));
+            }
+        }
+        let result_ty = if self.module.types.get(call.ret_ty).is_void() {
+            None
+        } else {
+            Some(call.ret_ty)
+        };
+        Ok((
+            InstKind::Call {
+                tail,
+                data: Box::new(CallData {
+                    ret_ty: call.ret_ty,
+                    fn_ty: call.fn_ty,
+                    callee: call.callee,
+                    args: call.args,
+                    arg_attrs: call.arg_attrs,
+                    fastmath: call.fastmath,
+                    calling_conv: call.calling_conv,
+                    operand_bundles: call.operand_bundles,
+                    ret_attrs: into_attributes(call.ret_attrs),
+                    attrs: into_attributes(call.attrs),
+                    attr_group: None,
+                }),
+            },
+            result_ty,
+        ))
+    }
+
+    fn parse_callbr(&mut self, function: &mut Function) -> Result<(InstKind, Option<TypeId>)> {
+        let call = self.parse_call_common(function, "callbr")?;
+        self.skip_eol();
+        self.expect_ident_is("to")?;
+        let default_dest = self.parse_block_ref(function)?;
+        self.expect_punct('[')?;
+        let mut indirect_dests = Vec::new();
+        if !self.eat_punct(']') {
+            loop {
+                indirect_dests.push(self.parse_block_ref(function)?);
+                if !self.eat_punct(',') {
+                    break;
+                }
+            }
+            self.expect_punct(']')?;
+        }
+        let result_ty = if self.module.types.get(call.ret_ty).is_void() {
+            None
+        } else {
+            Some(call.ret_ty)
+        };
+        Ok((
+            InstKind::CallBr {
+                data: Box::new(CallData {
+                    ret_ty: call.ret_ty,
+                    fn_ty: call.fn_ty,
+                    callee: call.callee,
+                    args: call.args,
+                    arg_attrs: call.arg_attrs,
+                    fastmath: call.fastmath,
+                    calling_conv: call.calling_conv,
+                    operand_bundles: call.operand_bundles,
+                    ret_attrs: into_attributes(call.ret_attrs),
+                    attrs: into_attributes(call.attrs),
+                    attr_group: None,
+                }),
+                default_dest,
+                indirect_dests: indirect_dests.into_boxed_slice(),
+            },
+            result_ty,
+        ))
+    }
+
+    fn parse_invoke(&mut self, function: &mut Function) -> Result<(InstKind, Option<TypeId>)> {
+        let call = self.parse_call_common(function, "invoke")?;
+        self.skip_eol();
+        self.expect_ident_is("to")?;
+        let normal_dest = self.parse_block_ref(function)?;
+        self.skip_eol();
+        self.expect_ident_is("unwind")?;
+        let unwind_dest = self.parse_block_ref(function)?;
+        let result_ty = if self.module.types.get(call.ret_ty).is_void() {
+            None
+        } else {
+            Some(call.ret_ty)
+        };
+        Ok((
+            InstKind::Invoke {
+                data: Box::new(CallData {
+                    ret_ty: call.ret_ty,
+                    fn_ty: call.fn_ty,
+                    callee: call.callee,
+                    args: call.args,
+                    arg_attrs: call.arg_attrs,
+                    fastmath: call.fastmath,
+                    calling_conv: call.calling_conv,
+                    operand_bundles: call.operand_bundles,
+                    ret_attrs: into_attributes(call.ret_attrs),
+                    attrs: into_attributes(call.attrs),
+                    attr_group: None,
+                }),
+                normal_dest,
+                unwind_dest,
+            },
+            result_ty,
+        ))
+    }
+
+    fn parse_landingpad(&mut self, function: &mut Function) -> Result<(InstKind, Option<TypeId>)> {
+        self.advance();
+        let ty = self.parse_type()?;
+        self.skip_eol();
+        let cleanup = self.eat_ident("cleanup");
+        let mut clauses = Vec::new();
+        loop {
+            self.skip_eol();
+            let clause = if self.eat_ident("catch") {
+                LandingPadClause::Catch
+            } else if self.eat_ident("filter") {
+                LandingPadClause::Filter
+            } else {
+                break;
+            };
+            let clause_ty = self.parse_type()?;
+            let value = self.parse_value(function, clause_ty)?;
+            clauses.push((clause, value));
+        }
+        Ok((
+            InstKind::LandingPad {
+                ty,
+                cleanup,
+                clauses,
+            },
+            Some(ty),
+        ))
+    }
+
+    fn parse_parent_pad(&mut self, function: &mut Function) -> Result<Option<Operand>> {
+        self.skip_eol();
+        self.expect_ident_is("within")?;
+        self.skip_eol();
+        if self.eat_ident("none") {
+            return Ok(None);
+        }
+        let ty = self.module.types.intern(Type::Token);
+        Ok(Some(self.parse_value_forward(function, ty)?))
+    }
+
+    fn parse_unwind_dest(&mut self, function: &mut Function) -> Result<Option<BlockId>> {
+        self.skip_eol();
+        self.expect_ident_is("unwind")?;
+        self.skip_eol();
+        if self.eat_ident("to") {
+            self.skip_eol();
+            self.expect_ident_is("caller")?;
+            return Ok(None);
+        }
+        Ok(Some(self.parse_block_ref(function)?))
+    }
+
+    fn parse_catchswitch(&mut self, function: &mut Function) -> Result<(InstKind, Option<TypeId>)> {
+        self.advance();
+        let parent_pad = self.parse_parent_pad(function)?;
+        self.skip_eol();
+        self.expect_punct('[')?;
+        let mut handlers = Vec::new();
+        loop {
+            self.skip_eol();
+            if self.eat_punct(']') {
+                break;
+            }
+            handlers.push(self.parse_block_ref(function)?);
+            self.skip_eol();
+            if self.eat_punct(']') {
+                break;
+            }
+            self.expect_punct(',')?;
+        }
+        let unwind_dest = self.parse_unwind_dest(function)?;
+        let ty = self.module.types.intern(Type::Token);
+        Ok((
+            InstKind::CatchSwitch {
+                data: Box::new(crate::inst::CatchSwitchData {
+                    parent_pad,
+                    handlers,
+                    unwind_dest,
+                }),
+            },
+            Some(ty),
+        ))
+    }
+
+    fn parse_pad_args(&mut self, function: &mut Function) -> Result<Vec<Operand>> {
+        self.skip_eol();
+        self.expect_punct('[')?;
+        let mut args = Vec::new();
+        loop {
+            self.skip_eol();
+            if self.eat_punct(']') {
+                break;
+            }
+            let ty = self.parse_type()?;
+            args.push(self.parse_value_forward(function, ty)?);
+            self.skip_eol();
+            if self.eat_punct(']') {
+                break;
+            }
+            self.expect_punct(',')?;
+        }
+        Ok(args)
+    }
+
+    fn parse_catchpad(&mut self, function: &mut Function) -> Result<(InstKind, Option<TypeId>)> {
+        self.advance();
+        let parent_pad = self.parse_parent_pad(function)?;
+        let args = self.parse_pad_args(function)?;
+        let ty = self.module.types.intern(Type::Token);
+        Ok((
+            InstKind::CatchPad {
+                parent_pad,
+                args: args.into_boxed_slice(),
+            },
+            Some(ty),
+        ))
+    }
+
+    fn parse_cleanuppad(&mut self, function: &mut Function) -> Result<(InstKind, Option<TypeId>)> {
+        self.advance();
+        let parent_pad = self.parse_parent_pad(function)?;
+        let args = self.parse_pad_args(function)?;
+        let ty = self.module.types.intern(Type::Token);
+        Ok((
+            InstKind::CleanupPad {
+                parent_pad,
+                args: args.into_boxed_slice(),
+            },
+            Some(ty),
+        ))
+    }
+
+    fn parse_catchret(&mut self, function: &mut Function) -> Result<(InstKind, Option<TypeId>)> {
+        self.advance();
+        self.skip_eol();
+        self.expect_ident_is("from")?;
+        let ty = self.module.types.intern(Type::Token);
+        let catch_pad = self.parse_value_forward(function, ty)?;
+        self.skip_eol();
+        self.expect_ident_is("to")?;
+        let successor = self.parse_block_ref(function)?;
+        Ok((
+            InstKind::CatchRet {
+                catch_pad,
+                successor,
+            },
+            None,
+        ))
+    }
+
+    fn parse_cleanupret(&mut self, function: &mut Function) -> Result<(InstKind, Option<TypeId>)> {
+        self.advance();
+        self.skip_eol();
+        self.expect_ident_is("from")?;
+        let ty = self.module.types.intern(Type::Token);
+        let cleanup_pad = self.parse_value_forward(function, ty)?;
+        let unwind_dest = self.parse_unwind_dest(function)?;
+        Ok((
+            InstKind::CleanupRet {
+                cleanup_pad,
+                unwind_dest,
+            },
+            None,
+        ))
+    }
+
+    fn parse_call_common(&mut self, function: &mut Function, mnemonic: &str) -> Result<ParsedCall> {
+        self.expect_ident_is(mnemonic)?;
+        let fastmath = self.parse_fastmath()?;
+        let mut attrs = Vec::new();
+        let mut calling_conv = 0;
+        if let TokenKind::Ident(text) = self.peek_kind() {
+            if &**text == "cc" {
+                self.advance();
+                let value = self.expect_int()?;
+                calling_conv = u32::try_from(value)
+                    .map_err(|_| self.error("calling convention is out of range"))?;
+            } else if &**text == "ccc" {
+                self.advance();
+                calling_conv = 0;
+            } else if let Some(digits) = text
+                .strip_prefix("cc")
+                .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+            {
+                calling_conv = digits
+                    .parse()
+                    .map_err(|_| self.error("calling convention is out of range"))?;
+                self.advance();
+            } else if &**text == "riscv_vls_cc" {
+                self.advance();
+                let vlen = if self.eat_punct('(') {
+                    let value = self.expect_int()?;
+                    self.expect_punct(')')?;
+                    u32::try_from(value)
+                        .map_err(|_| self.error("RISC-V ABI VLEN is out of range"))?
+                } else {
+                    128
+                };
+                calling_conv = crate::riscv_vls_cc_from_vlen(vlen)
+                    .ok_or_else(|| self.error("unknown RISC-V ABI VLEN"))?;
+            } else if let Some(value) = crate::parse_calling_conv(text) {
+                calling_conv = value;
+                self.advance();
+            }
+        }
+        let mut ret_attrs = Vec::new();
+        let mut callee_addrspace = None;
+        loop {
+            if matches!(self.peek_kind(), TokenKind::Ident(text) if &**text == "addrspace") {
+                let span = self.peek().span;
+                if mnemonic == "callbr" {
+                    return Err(Error::parse_at(
+                        "callbr does not support an address space modifier",
+                        span,
+                    ));
+                }
+                self.advance();
+                self.expect_punct('(')?;
+                let addrspace = u32::try_from(self.expect_int()?)
+                    .map_err(|_| self.error("call address space is out of range"))?;
+                self.expect_punct(')')?;
+                if callee_addrspace.replace(addrspace).is_some() {
+                    return Err(Error::parse_at("duplicate call address space", span));
+                }
+                continue;
+            }
+            match self.peek_kind().clone() {
+                TokenKind::Ident(text) if is_value_attr_keyword(&text) => {
+                    ret_attrs.push(self.parse_attribute()?);
+                }
+                TokenKind::Str(_) => ret_attrs.push(self.parse_attribute_token()?),
+                _ => break,
+            }
+        }
+        let ty = self.parse_type()?;
+        let ret_ty = match self.module.types.get(ty) {
+            Type::Function { ret, .. } => *ret,
+            _ => ty,
+        };
+        let mut callee = self.parse_callee(function, callee_addrspace)?;
+        self.queue_callee_addrspace(callee, callee_addrspace, self.peek().span)?;
+        self.expect_punct('(')?;
+        self.skip_eol();
+        let mut args = Vec::new();
+        let mut arg_attrs: Vec<Arc<Vec<Attribute>>> = Vec::new();
+        let mut varargs = false;
+        if !self.at_punct(')') {
+            loop {
+                if self.eat_ellipsis() {
+                    varargs = true;
+                    break;
+                }
+                let arg_ty = self.parse_type()?;
+                if matches!(self.module.types.get(arg_ty), Type::Metadata) {
+                    let metadata = self.parse_metadata_operand(Some(function))?;
+                    let id = match metadata {
+                        MetadataOperand::Inline(id) | MetadataOperand::Node(id) => id,
+                        MetadataOperand::Null => {
+                            return Err(
+                                self.error("null metadata call arguments are not supported")
+                            );
+                        }
+                    };
+                    args.push(Operand::metadata(arg_ty, id));
+                } else {
+                    let attrs = self.parse_param_attrs()?;
+                    if !attrs.is_empty() {
+                        while arg_attrs.len() < args.len() {
+                            arg_attrs.push(empty_attributes());
+                        }
+                        arg_attrs.push(into_attributes(attrs));
+                    }
+                    args.push(self.parse_value_forward(function, arg_ty)?);
+                }
+                if !self.eat_punct(',') {
+                    break;
+                }
+                self.skip_eol();
+            }
+        }
+        while arg_attrs.len() < args.len() {
+            arg_attrs.push(empty_attributes());
+        }
+        self.skip_eol();
+        self.expect_punct(')')?;
+        if let OperandKind::Function(id) = callee.kind() {
+            let name = self.module.name(self.module.functions[id].name).to_string();
+            if matches!(
+                name.as_str(),
+                "llvm.umax" | "llvm.umin" | "llvm.smax" | "llvm.smin"
+            ) && let Some(arg) = args.first()
+                && let Some(suffix) =
+                    minmax_type_suffix(&self.module.types, self.module.types.get(arg.ty))
+            {
+                let mangled = self.module.intern(&format!("{name}.{suffix}"));
+                if self.module.function_named(mangled).is_none() {
+                    self.module.rename_function(id, mangled);
+                } else {
+                    let existing = self.module.function_named(mangled).unwrap();
+                    callee = Operand::function(self.module.functions[existing].ty, existing);
+                }
+            }
+            if name.starts_with("llvm.ctlz.") || name.starts_with("llvm.cttz.") {
+                if args.len() == 1 {
+                    let i1 = self.module.types.int(1);
+                    let zero = self.module.const_int(i1, 0);
+                    args.push(Operand::constant(i1, zero));
+                    arg_attrs.push(empty_attributes());
+                }
+                self.module.move_function_to_end(id);
+            }
+        }
+        self.parse_call_attrs(&mut attrs)?;
+        let operand_bundles = self.parse_operand_bundles(function)?;
+        let fn_ty = if matches!(self.module.types.get(ty), Type::Function { .. }) {
+            ty
+        } else if let OperandKind::Function(id) = callee.kind() {
+            let declared = self.module.functions[id].ty;
+            if !self.module.types.is_valid(declared) {
+                let params: Vec<TypeId> = args.iter().map(|arg| arg.ty).collect();
+                let fn_ty = self.module.types.function(ret_ty, params.clone(), false);
+                self.module.functions[id].ty = fn_ty;
+                self.module.functions[id].is_declaration = true;
+                debug_assert_eq!(self.module.functions[id].param_count(), 0);
+                for ty in params {
+                    self.module.functions[id].add_param(None, ty, empty_attributes());
+                }
+                return Ok(ParsedCall {
+                    fastmath,
+                    calling_conv,
+                    attrs,
+                    operand_bundles,
+                    ret_attrs,
+                    ret_ty,
+                    fn_ty,
+                    callee,
+                    args,
+                    arg_attrs,
+                    varargs,
+                });
+            }
+            match self.module.types.get(declared) {
+                Type::Function {
+                    ret,
+                    params,
+                    varargs,
+                } if *ret == ret_ty && params.len() == args.len() => declared,
+                Type::Function { varargs, .. } => {
+                    let varargs = *varargs;
+                    let params: Vec<TypeId> = args.iter().map(|arg| arg.ty).collect();
+                    self.module.types.function(ret_ty, params, varargs)
+                }
+                _ => {
+                    let params: Vec<TypeId> = args.iter().map(|arg| arg.ty).collect();
+                    self.module.types.function(ret_ty, params, false)
+                }
+            }
+        } else {
+            let params: Vec<TypeId> = args.iter().map(|arg| arg.ty).collect();
+            self.module.types.function(ret_ty, params, false)
+        };
+        if let OperandKind::Const(id) = callee.kind()
+            && let ConstKind::InlineAsm(data) = &mut self.module.constants[id].kind
+        {
+            data.fn_ty = fn_ty;
+        }
+        if let OperandKind::Function(id) = callee.kind() {
+            let name = self.module.name(self.module.functions[id].name);
+            if name.starts_with("llvm.")
+                && !self.module.types.is_valid(self.module.functions[id].ty)
+            {
+                let params = match self.module.types.get(fn_ty) {
+                    Type::Function { params, .. } => params.clone(),
+                    _ => Vec::new(),
+                };
+                let function = &mut self.module.functions[id];
+                function.ty = fn_ty;
+                function.is_declaration = true;
+                if function.param_count() == 0 {
+                    for ty in params {
+                        function.add_param(None, ty, empty_attributes());
+                    }
+                }
+            }
+        }
+        Ok(ParsedCall {
+            fastmath,
+            calling_conv,
+            attrs,
+            operand_bundles,
+            ret_attrs,
+            ret_ty,
+            fn_ty,
+            callee,
+            args,
+            arg_attrs,
+            varargs,
+        })
+    }
+
+    fn parse_call_attrs(&mut self, attrs: &mut Vec<Attribute>) -> Result<()> {
+        loop {
+            match self.peek_kind().clone() {
+                TokenKind::Eol | TokenKind::Eof => return Ok(()),
+                TokenKind::Punct('}') => return Ok(()),
+                TokenKind::AttrGroup(value) => {
+                    self.advance();
+                    attrs.push(Attribute(format!("#{value}")));
+                }
+                TokenKind::Str(_) => attrs.push(self.parse_attribute_token()?),
+                TokenKind::Ident(text) if is_attr_keyword(&text) => {
+                    attrs.push(self.parse_attribute()?);
+                }
+                TokenKind::Punct(',') if matches!(self.peek_kind_at(1), TokenKind::Meta(_)) => {
+                    return Ok(());
+                }
+                TokenKind::Punct(',') => self.advance(),
+                TokenKind::Meta(_) => return Ok(()),
+                TokenKind::Punct('!') => self.skip_line(),
+                _ => return Ok(()),
+            }
+        }
+    }
+
+    fn parse_operand_bundles(&mut self, function: &mut Function) -> Result<Vec<OperandBundle>> {
+        let mut bundles = Vec::new();
+        if !self.at_punct('[') {
+            return Ok(bundles);
+        }
+        self.expect_punct('[')?;
+        self.skip_eol();
+        if self.eat_punct(']') {
+            return Ok(bundles);
+        }
+        loop {
+            let tag = self.expect_name_string()?;
+            self.expect_punct('(')?;
+            self.skip_eol();
+            let mut inputs = Vec::new();
+            if !self.at_punct(')') {
+                loop {
+                    let ty = self.parse_type()?;
+                    if matches!(self.module.types.get(ty), Type::Metadata) {
+                        let operand = self.parse_metadata_operand(Some(function))?;
+                        let id = match operand {
+                            MetadataOperand::Inline(id) | MetadataOperand::Node(id) => id,
+                            MetadataOperand::Null => {
+                                return Err(self.error(
+                                    "null metadata operand bundle values are not supported",
+                                ));
+                            }
+                        };
+                        inputs.push(Operand::metadata(ty, id));
+                    } else {
+                        inputs.push(self.parse_value_forward(function, ty)?);
+                    }
+                    if !self.eat_punct(',') {
+                        break;
+                    }
+                    self.skip_eol();
+                }
+            }
+            self.skip_eol();
+            self.expect_punct(')')?;
+            bundles.push(OperandBundle { tag, inputs });
+            self.skip_eol();
+            if !self.eat_punct(',') {
+                break;
+            }
+            self.skip_eol();
+        }
+        self.skip_eol();
+        self.expect_punct(']')?;
+        Ok(bundles)
+    }
+
+    fn parse_fastmath(&mut self) -> Result<FastMath> {
+        let mut flags = FastMath::default();
+        loop {
+            match self.peek_kind() {
+                TokenKind::Ident(text) if flags.set(text) => self.advance(),
+                _ => return Ok(flags),
+            }
+        }
+    }
+
+    fn validate_alignment(&self, value: u64) -> Result<()> {
+        if value == 0 {
+            return Err(self.error("alignment must be non-zero"));
+        }
+        if !value.is_power_of_two() {
+            return Err(self.error("alignment is not a power of two"));
+        }
+        if value > MAX_ALIGNMENT {
+            return Err(self.error("huge alignments are not supported yet"));
+        }
+        Ok(())
+    }
+
+    fn checked_alignment(&self, align: Option<u64>) -> Result<Alignment> {
+        match align {
+            Some(0) => Err(self.error("alignment must be non-zero")),
+            Some(value) if !value.is_power_of_two() => {
+                Err(self.error("alignment is not a power of two"))
+            }
+            Some(value) if value > MAX_ALIGNMENT => {
+                Err(self.error("huge alignments are not supported yet"))
+            }
+            Some(value) => Ok(alignment(Some(value))),
+            None => Ok(None),
+        }
+    }
+
+    fn atomic_implicit_alignment(&self, ty: TypeId) -> Option<u64> {
+        let scalar = match self.module.types.get(ty) {
+            Type::Vector { elem, .. } => *elem,
+            _ => ty,
+        };
+        if !matches!(
+            self.module.types.get(scalar),
+            Type::Int(_) | Type::Float(_) | Type::Pointer(_)
+        ) {
+            return None;
+        }
+        self.module.type_bit_width(ty).map(|bits| bits.div_ceil(8))
+    }
+
+    fn checked_atomic_alignment(
+        &self,
+        explicit: Option<u64>,
+        inferred: Option<u64>,
+    ) -> Result<Alignment> {
+        let align = match explicit {
+            Some(value) => value,
+            None => inferred.ok_or_else(|| {
+                self.error("atomic alignment cannot be inferred for this operand type")
+            })?,
+        };
+        if align == 0 {
+            return Err(self.error("alignment must be non-zero"));
+        }
+        if explicit.is_some() && !align.is_power_of_two() {
+            return Err(self.error("alignment is not a power of two"));
+        }
+        if align > MAX_ALIGNMENT {
+            return Err(self.error("huge alignments are not supported yet"));
+        }
+        Ok(alignment(Some(align)))
+    }
+
+    fn parse_optional_align(&mut self) -> Result<Option<u64>> {
+        if !self.eat_punct(',') {
+            return Ok(None);
+        }
+        self.expect_ident_is("align")?;
+        let align = self.expect_u64("alignment")?;
+        if align == 0 || !align.is_power_of_two() {
+            return Err(self.error("alignment is not a power of two"));
+        }
+        if align > MAX_ALIGNMENT {
+            return Err(self.error("huge alignments are not supported yet"));
+        }
+        Ok(Some(align))
+    }
+
+    #[inline(always)]
+    fn peek(&self) -> &Token<'a> {
+        self.tokens.front()
+    }
+
+    #[inline(always)]
+    fn peek_kind(&self) -> &TokenKind<'a> {
+        &self.peek().kind
+    }
+
+    #[inline(always)]
+    fn peek_kind_at(&self, offset: usize) -> &TokenKind<'a> {
+        &self.tokens.get(offset).kind
+    }
+
+    #[inline(always)]
+    fn advance(&mut self) {
+        if self.tokens.len() > 1 {
+            self.tokens.pop_front();
+        }
+        self.ensure(2);
+    }
+
+    #[inline(always)]
+    fn take(&mut self) -> Token<'a> {
+        if self.tokens.len() > 1 {
+            let token = self.tokens.pop_front();
+            self.ensure(2);
+            token
+        } else {
+            self.peek().clone()
+        }
+    }
+
+    #[inline(always)]
+    fn at_eol(&self) -> bool {
+        matches!(self.peek_kind(), TokenKind::Eol)
+    }
+
+    #[inline(always)]
+    fn at_eof(&self) -> bool {
+        matches!(self.peek_kind(), TokenKind::Eof)
+    }
+
+    #[inline(always)]
+    fn at_punct(&self, ch: char) -> bool {
+        matches!(self.peek_kind(), TokenKind::Punct(found) if *found == ch)
+    }
+
+    #[inline(always)]
+    fn at_ident(&self, text: &str) -> bool {
+        matches!(self.peek_kind(), TokenKind::Ident(found) if &**found == text)
+    }
+
+    fn at_debug_tag(&self) -> bool {
+        matches!(self.peek_kind(), TokenKind::Meta(name) if !self.peek().numeric && debug::is_tag(name))
+    }
+
+    #[inline(always)]
+    fn eat_punct(&mut self, ch: char) -> bool {
+        if self.at_punct(ch) {
+            if ch == ',' && matches!(self.peek_kind_at(1), TokenKind::Meta(_)) {
+                return false;
+            }
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline(always)]
+    fn eat_ident(&mut self, text: &str) -> bool {
+        if self.at_ident(text) {
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn eat_ellipsis(&mut self) -> bool {
+        if matches!(self.peek_kind(), TokenKind::Ellipsis) {
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_punct(&mut self, ch: char) -> Result<()> {
+        if self.eat_punct(ch) {
+            Ok(())
+        } else {
+            Err(self.error(format!("expected `{ch}`")))
+        }
+    }
+
+    fn expect_ident(&mut self) -> Result<String> {
+        let token = self.take();
+        match token.kind {
+            TokenKind::Ident(text) => Ok(text.into_owned()),
+            other => Err(Error::parse_at(
+                format!("expected an identifier, found {other:?}"),
+                token.span,
+            )),
+        }
+    }
+
+    #[inline(always)]
+    fn expect_ident_is(&mut self, expected: &str) -> Result<()> {
+        if self.at_ident(expected) {
+            self.advance();
+            return Ok(());
+        }
+        Err(self.error(format!(
+            "expected `{expected}`, found {:?}",
+            self.peek_kind()
+        )))
+    }
+
+    fn expect_local(&mut self) -> Result<(Cow<'a, str>, bool, Span)> {
+        let token = self.take();
+        match token.kind {
+            TokenKind::Local(name) => {
+                if name.as_bytes().contains(&0) {
+                    return Err(Error::parse_at(
+                        "NUL character is not allowed in names",
+                        token.span,
+                    ));
+                }
+                Ok((name, token.numeric, token.span))
+            }
+            other => Err(Error::parse_at(
+                format!("expected a local name, found {other:?}"),
+                token.span,
+            )),
+        }
+    }
+
+    /// Resolves a definition's symbol and advances the shared global/function
+    /// numbered-definition sequence. References do not call this.
+    fn definition_symbol(
+        &mut self,
+        name: &str,
+        quoted: bool,
+        kind: &str,
+        span: Span,
+    ) -> Result<Symbol> {
+        if !is_unnamed_symbol(name, quoted) {
+            return Ok(self.module.intern(name));
+        }
+        if name.is_empty() {
+            let slot = u32::try_from(self.next_unnamed)
+                .map_err(|_| Error::parse_at(format!("too many unnamed {kind}s"), span))?;
+            self.next_unnamed += 1;
+            return Ok(self.unnamed_slot_symbol(slot));
+        }
+        let slot: u32 = name.parse().map_err(|_| {
+            Error::parse_at(format!("invalid unnamed {kind} number `{name}`"), span)
+        })?;
+        if u64::from(slot) < self.next_unnamed {
+            return Err(Error::parse_at(
+                format!(
+                    "{kind} expected to be numbered '@{}' or greater",
+                    self.next_unnamed
+                ),
+                span,
+            ));
+        }
+        self.next_unnamed = u64::from(slot) + 1;
+        Ok(self.unnamed_slot_symbol(slot))
+    }
+
+    /// Resolves a forward reference without consuming a definition slot.
+    fn reference_symbol(&mut self, name: &str, quoted: bool, span: Span) -> Result<Symbol> {
+        if !is_unnamed_symbol(name, quoted) {
+            return Ok(self.module.intern(name));
+        }
+        if name.is_empty() {
+            return Err(Error::parse_at("use of undefined value '@'", span));
+        }
+        let slot: u32 = name.parse().map_err(|_| {
+            Error::parse_at(format!("invalid unnamed symbol number `{name}`"), span)
+        })?;
+        Ok(self.unnamed_slot_symbol(slot))
+    }
+
+    fn unnamed_slot_symbol(&mut self, slot: u32) -> Symbol {
+        if let Some(symbol) = self.unnamed_symbols.get(&slot) {
+            return *symbol;
+        }
+        let symbol = self.module.intern(&format!("\0unnamed{slot}"));
+        self.unnamed_symbols.insert(slot, symbol);
+        symbol
+    }
+
+    fn expect_global(&mut self) -> Result<(Cow<'a, str>, Span, bool)> {
+        let token = self.take();
+        match token.kind {
+            TokenKind::Global(name) => {
+                if name.as_bytes().contains(&0) {
+                    return Err(Error::parse_at(
+                        "NUL character is not allowed in names",
+                        token.span,
+                    ));
+                }
+                Ok((name, token.span, token.quoted))
+            }
+            other => Err(Error::parse_at(
+                format!("expected a global name, found {other:?}"),
+                token.span,
+            )),
+        }
+    }
+
+    fn expect_comdat(&mut self) -> Result<(Cow<'a, str>, Span)> {
+        let token = self.take();
+        match token.kind {
+            TokenKind::Comdat(name) => Ok((name, token.span)),
+            other => Err(Error::parse_at(
+                format!("expected a comdat name, found {other:?}"),
+                token.span,
+            )),
+        }
+    }
+
+    #[inline(always)]
+    fn expect_int(&mut self) -> Result<u128> {
+        let token = self.take();
+        match token.kind {
+            TokenKind::Int(value) => Ok(value),
+            other => Err(Error::parse_at(
+                format!("expected an integer, found {other:?}"),
+                token.span,
+            )),
+        }
+    }
+
+    #[inline(always)]
+    fn expect_u64(&mut self, what: &str) -> Result<u64> {
+        let token = self.take();
+        match token.kind {
+            TokenKind::Int(value) => u64::try_from(value)
+                .map_err(|_| Error::parse_at(format!("{what} is out of range"), token.span)),
+            other => Err(Error::parse_at(
+                format!("expected an integer, found {other:?}"),
+                token.span,
+            )),
+        }
+    }
+
+    fn expect_string(&mut self) -> Result<String> {
+        match self.peek_kind().clone() {
+            TokenKind::Str(bytes) => {
+                self.advance();
+                String::from_utf8(bytes.into_owned())
+                    .map_err(|_| self.error("string literal is not valid UTF-8"))
+            }
+            other => Err(self.error(format!("expected a string, found {other:?}"))),
+        }
+    }
+
+    fn expect_rc_string(&mut self) -> Result<Arc<str>> {
+        let token = self.take();
+        let TokenKind::Str(bytes) = token.kind else {
+            return Err(Error::parse_at(
+                format!("expected a string, found {:?}", token.kind),
+                token.span,
+            ));
+        };
+        match bytes {
+            Cow::Borrowed(bytes) => {
+                let text = core::str::from_utf8(bytes).map_err(|_| {
+                    Error::parse_at("string literal is not valid UTF-8", token.span)
+                })?;
+                Ok(Arc::from(text))
+            }
+            Cow::Owned(bytes) => {
+                let text = String::from_utf8(bytes).map_err(|_| {
+                    Error::parse_at("string literal is not valid UTF-8", token.span)
+                })?;
+                Ok(Arc::from(text))
+            }
+        }
+    }
+
+    fn expect_name_string(&mut self) -> Result<String> {
+        let bytes = self.expect_string_bytes()?;
+        Ok(decode_name_bytes(&bytes))
+    }
+
+    fn expect_string_bytes(&mut self) -> Result<Vec<u8>> {
+        let token = self.take();
+        match token.kind {
+            TokenKind::Str(bytes) => Ok(bytes.into_owned()),
+            other => Err(Error::parse_at(
+                format!("expected a string, found {other:?}"),
+                token.span,
+            )),
+        }
+    }
+
+    fn expect_eol(&mut self) -> Result<()> {
+        if self.at_eol() {
+            self.advance();
+            Ok(())
+        } else if self.at_eof() {
+            Ok(())
+        } else {
+            Err(self.error("expected end of line"))
+        }
+    }
+
+    #[inline(always)]
+    fn skip_eol(&mut self) {
+        while self.at_eol() {
+            self.advance();
+        }
+    }
+
+    fn skip_line(&mut self) {
+        while !self.at_eol() && !self.at_eof() {
+            self.advance();
+        }
+    }
+
+    fn parse_summary_line(&mut self) -> Result<()> {
+        self.advance();
+        let slot = u32::try_from(self.expect_int()?)
+            .map_err(|_| self.error("summary slot is out of range"))?;
+        self.expect_punct('=')?;
+        let label = self.expect_ident()?;
+        self.expect_punct(':')?;
+        match label.as_str() {
+            "flags" => {
+                self.summary_text.flags = self.expect_u64("summary flags")?;
+                self.summary_text.saw_flags = true;
+                self.skip_eol();
+            }
+            "blockcount" => {
+                self.summary_text.block_count = self.expect_u64("summary block count")?;
+                self.summary_text.saw_block_count = true;
+                self.skip_eol();
+            }
+            "module" => self.parse_summary_module(slot)?,
+            "gv" => self.parse_summary_gv(slot)?,
+            "typeid" => self.parse_summary_type_id(slot)?,
+            "typeidCompatibleVTable" => self.parse_summary_vtable(slot)?,
+            other => {
+                return Err(self.error(format!(
+                    "expected 'gv', 'module', 'typeid', 'typeidCompatibleVTable', 'flags' or 'blockcount' at the start of summary entry, found `{other}`"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_summary_module(&mut self, slot: u32) -> Result<()> {
+        self.expect_punct('(')?;
+        self.expect_ident_is("path")?;
+        self.expect_punct(':')?;
+        let path = self.expect_string()?;
+        self.expect_punct(',')?;
+        self.expect_ident_is("hash")?;
+        self.expect_punct(':')?;
+        self.expect_punct('(')?;
+        let mut hash = [0u32; 5];
+        for (index, word) in hash.iter_mut().enumerate() {
+            if index != 0 {
+                self.expect_punct(',')?;
+            }
+            *word = u32::try_from(self.expect_int()?)
+                .map_err(|_| self.error("summary module hash is out of range"))?;
+        }
+        self.expect_punct(')')?;
+        self.expect_punct(')')?;
+        self.summary_text
+            .modules
+            .push((slot, SummaryModule { path, hash }));
+        self.skip_eol();
+        Ok(())
+    }
+
+    fn parse_summary_gv(&mut self, slot: u32) -> Result<()> {
+        self.summary_gv_ids.insert(slot);
+        self.expect_punct('(')?;
+        let mut guid = None;
+        let mut name = None;
+        let mut summaries = Vec::new();
+        loop {
+            if self.eat_punct(')') {
+                break;
+            }
+            let key = self.expect_ident()?;
+            self.expect_punct(':')?;
+            match key.as_str() {
+                "guid" => guid = Some(self.expect_u64("summary GUID")?),
+                "name" => name = Some(self.expect_string_bytes()?),
+                "summaries" => {
+                    self.expect_punct('(')?;
+                    if !self.at_punct(')') {
+                        loop {
+                            summaries.push(self.parse_summary_value()?);
+                            if !self.eat_punct(',') {
+                                break;
+                            }
+                        }
+                    }
+                    self.expect_punct(')')?;
+                }
+                other => return Err(self.error(format!("unknown summary gv field `{other}`"))),
+            }
+            if self.eat_punct(',') {
+                continue;
+            }
+            self.expect_punct(')')?;
+            break;
+        }
+        self.summary_text.gvs.push(SummaryGvText {
+            slot,
+            guid,
+            name,
+            summaries,
+        });
+        self.skip_eol();
+        Ok(())
+    }
+
+    fn parse_summary_value(&mut self) -> Result<SummaryValueText> {
+        let kind = self.expect_ident()?;
+        if !matches!(kind.as_str(), "function" | "variable" | "alias") {
+            return Err(self.error(format!("unknown summary kind `{kind}`")));
+        }
+        self.expect_punct(':')?;
+        self.expect_punct('(')?;
+        let mut value = SummaryValueText {
+            kind,
+            ..SummaryValueText::default()
+        };
+        loop {
+            if self.eat_punct(')') {
+                break;
+            }
+            let key = self.expect_ident()?;
+            self.expect_punct(':')?;
+            match key.as_str() {
+                "module" => value.module_slot = Some(self.parse_summary_slot()?),
+                "flags" => value.flags = self.parse_summary_flags()?,
+                "insts" => value.insts = self.expect_u64("summary inst count")?,
+                "funcFlags" => value.func_flags = self.parse_summary_func_flags()?,
+                "refs" => value.refs = self.parse_summary_refs()?,
+                "calls" => value.calls = self.parse_summary_calls()?,
+                "varFlags" => self.parse_summary_var_flags(&mut value)?,
+                "vTableFuncs" => value.vtable_funcs = self.parse_summary_vtable_funcs()?,
+                "aliasee" => {
+                    value.aliasee = if self.eat_ident("null") {
+                        None
+                    } else {
+                        Some(self.parse_summary_slot()?)
+                    }
+                }
+                "typeIdInfo" => self.parse_summary_type_id_info(&mut value)?,
+                "allocs" => value.allocs = self.parse_summary_allocs()?,
+                "callsites" => value.callsites = self.parse_summary_callsites()?,
+                other => return Err(self.error(format!("unknown summary field `{other}`"))),
+            }
+            if self.eat_punct(',') {
+                continue;
+            }
+            self.expect_punct(')')?;
+            break;
+        }
+        if value.module_slot.is_none() {
+            return Err(self.error("summary value is missing its module"));
+        }
+        Ok(value)
+    }
+
+    fn parse_summary_slot(&mut self) -> Result<u32> {
+        self.expect_punct('^')?;
+        u32::try_from(self.expect_int()?).map_err(|_| self.error("summary slot is out of range"))
+    }
+
+    fn parse_summary_linkage(&mut self) -> Result<Linkage> {
+        let name = self.expect_ident()?;
+        Ok(match name.as_str() {
+            "external" => Linkage::External,
+            "available_externally" => Linkage::AvailableExternally,
+            "linkonce" => Linkage::LinkOnce,
+            "linkonce_odr" => Linkage::LinkOnceOdr,
+            "weak" => Linkage::Weak,
+            "weak_odr" => Linkage::WeakOdr,
+            "appending" => Linkage::Appending,
+            "internal" => Linkage::Internal,
+            "private" => Linkage::Private,
+            "extern_weak" => Linkage::ExternWeak,
+            "common" => Linkage::Common,
+            other => return Err(self.error(format!("unknown summary linkage `{other}`"))),
+        })
+    }
+
+    fn parse_summary_visibility(&mut self) -> Result<Visibility> {
+        let name = self.expect_ident()?;
+        Ok(match name.as_str() {
+            "default" => Visibility::Default,
+            "hidden" => Visibility::Hidden,
+            "protected" => Visibility::Protected,
+            other => return Err(self.error(format!("unknown summary visibility `{other}`"))),
+        })
+    }
+
+    fn parse_summary_flags(&mut self) -> Result<SummaryFlags> {
+        self.expect_punct('(')?;
+        let mut flags = SummaryFlags::default();
+        loop {
+            if self.eat_punct(')') {
+                break;
+            }
+            let key = self.expect_ident()?;
+            self.expect_punct(':')?;
+            match key.as_str() {
+                "linkage" => flags.linkage = self.parse_summary_linkage()?,
+                "visibility" => flags.visibility = self.parse_summary_visibility()?,
+                "notEligibleToImport" => {
+                    flags.not_eligible_to_import = self.expect_summary_bool()?
+                }
+                "live" => flags.live = self.expect_summary_bool()?,
+                "dsoLocal" => flags.dso_local = self.expect_summary_bool()?,
+                "canAutoHide" => flags.can_auto_hide = self.expect_summary_bool()?,
+                "importType" => {
+                    let name = self.expect_ident()?;
+                    flags.import_type = match name.as_str() {
+                        "definition" => ImportType::Definition,
+                        "declaration" => ImportType::Declaration,
+                        other => {
+                            return Err(
+                                self.error(format!("unknown summary import type `{other}`"))
+                            );
+                        }
+                    };
+                }
+                "noRenameOnPromotion" => {
+                    flags.no_rename_on_promotion = self.expect_summary_bool()?
+                }
+                other => return Err(self.error(format!("unknown summary flag `{other}`"))),
+            }
+            if self.eat_punct(',') {
+                continue;
+            }
+            self.expect_punct(')')?;
+            break;
+        }
+        Ok(flags)
+    }
+
+    fn expect_summary_bool(&mut self) -> Result<bool> {
+        Ok(match self.expect_int()? {
+            0 => false,
+            1 => true,
+            _ => return Err(self.error("summary boolean must be 0 or 1")),
+        })
+    }
+
+    fn parse_summary_func_flags(&mut self) -> Result<u64> {
+        self.expect_punct('(')?;
+        let mut flags = 0u64;
+        loop {
+            if self.eat_punct(')') {
+                break;
+            }
+            let key = self.expect_ident()?;
+            self.expect_punct(':')?;
+            let value = self.expect_summary_bool()?;
+            let bit = match key.as_str() {
+                "readNone" => 0,
+                "readOnly" => 1,
+                "noRecurse" => 2,
+                "returnDoesNotAlias" => 3,
+                "noInline" => 4,
+                "alwaysInline" => 5,
+                "noUnwind" => 6,
+                "mayThrow" => 7,
+                "hasUnknownCall" => 8,
+                "mustBeUnreachable" => 9,
+                other => return Err(self.error(format!("unknown function summary flag `{other}`"))),
+            };
+            if value {
+                flags |= 1 << bit;
+            }
+            if self.eat_punct(',') {
+                continue;
+            }
+            self.expect_punct(')')?;
+            break;
+        }
+        Ok(flags)
+    }
+
+    fn parse_summary_var_flags(&mut self, value: &mut SummaryValueText) -> Result<()> {
+        self.expect_punct('(')?;
+        loop {
+            if self.eat_punct(')') {
+                break;
+            }
+            let key = self.expect_ident()?;
+            self.expect_punct(':')?;
+            match key.as_str() {
+                "readonly" => value.var_readonly = self.expect_summary_bool()?,
+                "writeonly" => value.var_writeonly = self.expect_summary_bool()?,
+                "constant" => value.var_constant = self.expect_summary_bool()?,
+                "vcall_visibility" => {
+                    value.vcall_visibility = u8::try_from(self.expect_int()?)
+                        .map_err(|_| self.error("vcall visibility is out of range"))?;
+                }
+                other => return Err(self.error(format!("unknown variable summary flag `{other}`"))),
+            }
+            if self.eat_punct(',') {
+                continue;
+            }
+            self.expect_punct(')')?;
+            break;
+        }
+        Ok(())
+    }
+
+    fn parse_summary_vtable_funcs(&mut self) -> Result<Vec<(u32, u64)>> {
+        self.expect_punct('(')?;
+        let mut funcs = Vec::new();
+        loop {
+            if self.eat_punct(')') {
+                break;
+            }
+            self.expect_punct('(')?;
+            self.expect_ident_is("virtFunc")?;
+            self.expect_punct(':')?;
+            let slot = self.parse_summary_slot()?;
+            self.expect_punct(',')?;
+            self.expect_ident_is("offset")?;
+            self.expect_punct(':')?;
+            let offset = self.expect_u64("vtable offset")?;
+            self.expect_punct(')')?;
+            funcs.push((slot, offset));
+            if self.eat_punct(',') {
+                continue;
+            }
+            self.expect_punct(')')?;
+            break;
+        }
+        Ok(funcs)
+    }
+
+    fn parse_summary_refs(&mut self) -> Result<Vec<(u32, RefKind)>> {
+        self.expect_punct('(')?;
+        let mut refs = Vec::new();
+        loop {
+            if self.eat_punct(')') {
+                break;
+            }
+            let kind = if self.eat_ident("readonly") {
+                RefKind::ReadOnly
+            } else if self.eat_ident("writeonly") {
+                RefKind::WriteOnly
+            } else {
+                RefKind::Normal
+            };
+            refs.push((self.parse_summary_slot()?, kind));
+            if self.eat_punct(',') {
+                continue;
+            }
+            self.expect_punct(')')?;
+            break;
+        }
+        Ok(refs)
+    }
+
+    fn parse_summary_calls(&mut self) -> Result<Vec<(u32, u8, bool)>> {
+        self.expect_punct('(')?;
+        let mut calls = Vec::new();
+        loop {
+            if self.eat_punct(')') {
+                break;
+            }
+            self.expect_punct('(')?;
+            self.expect_ident_is("callee")?;
+            self.expect_punct(':')?;
+            let slot = self.parse_summary_slot()?;
+            let mut hotness = 0;
+            let mut tail = false;
+            while self.eat_punct(',') {
+                let key = self.expect_ident()?;
+                self.expect_punct(':')?;
+                match key.as_str() {
+                    "hotness" => {
+                        let name = self.expect_ident()?;
+                        hotness = match name.as_str() {
+                            "unknown" => 0,
+                            "cold" => 1,
+                            "none" => 2,
+                            "hot" => 3,
+                            "critical" => 4,
+                            other => {
+                                return Err(
+                                    self.error(format!("unknown summary hotness `{other}`"))
+                                );
+                            }
+                        };
+                    }
+                    "relbf" => {
+                        self.expect_u64("relative block frequency")?;
+                    }
+                    "tail" => tail = self.expect_summary_bool()?,
+                    other => return Err(self.error(format!("unknown call field `{other}`"))),
+                }
+            }
+            self.expect_punct(')')?;
+            calls.push((slot, hotness, tail));
+            if self.eat_punct(',') {
+                continue;
+            }
+            self.expect_punct(')')?;
+            break;
+        }
+        Ok(calls)
+    }
+
+    fn parse_summary_vfunc_id(&mut self) -> Result<(u32, u64)> {
+        self.expect_ident_is("vFuncId")?;
+        self.expect_punct(':')?;
+        self.expect_punct('(')?;
+        let slot = self.parse_summary_slot()?;
+        self.expect_punct(',')?;
+        self.expect_ident_is("offset")?;
+        self.expect_punct(':')?;
+        let offset = self.expect_u64("vfunc offset")?;
+        self.expect_punct(')')?;
+        Ok((slot, offset))
+    }
+
+    fn parse_summary_type_id_info(&mut self, value: &mut SummaryValueText) -> Result<()> {
+        self.expect_punct('(')?;
+        loop {
+            if self.eat_punct(')') {
+                break;
+            }
+            let key = self.expect_ident()?;
+            self.expect_punct(':')?;
+            self.expect_punct('(')?;
+            match key.as_str() {
+                "typeTests" => {
+                    if !self.at_punct(')') {
+                        loop {
+                            value.type_tests.push(self.parse_summary_slot()?);
+                            if !self.eat_punct(',') {
+                                break;
+                            }
+                        }
+                    }
+                }
+                "typeTestAssumeVCalls" => {
+                    if !self.at_punct(')') {
+                        loop {
+                            value
+                                .type_test_assume_vcalls
+                                .push(self.parse_summary_vfunc_id()?);
+                            if !self.eat_punct(',') {
+                                break;
+                            }
+                        }
+                    }
+                }
+                "typeCheckedLoadVCalls" => {
+                    if !self.at_punct(')') {
+                        loop {
+                            value
+                                .type_checked_load_vcalls
+                                .push(self.parse_summary_vfunc_id()?);
+                            if !self.eat_punct(',') {
+                                break;
+                            }
+                        }
+                    }
+                }
+                "typeTestAssumeConstVCalls" => {
+                    if !self.at_punct(')') {
+                        loop {
+                            value
+                                .type_test_assume_const_vcalls
+                                .push(self.parse_summary_const_vcall()?);
+                            if !self.eat_punct(',') {
+                                break;
+                            }
+                        }
+                    }
+                }
+                "typeCheckedLoadConstVCalls" => {
+                    if !self.at_punct(')') {
+                        loop {
+                            value
+                                .type_checked_load_const_vcalls
+                                .push(self.parse_summary_const_vcall()?);
+                            if !self.eat_punct(',') {
+                                break;
+                            }
+                        }
+                    }
+                }
+                other => return Err(self.error(format!("unknown type id info `{other}`"))),
+            }
+            self.expect_punct(')')?;
+            if self.eat_punct(',') {
+                continue;
+            }
+            self.expect_punct(')')?;
+            break;
+        }
+        Ok(())
+    }
+
+    fn parse_summary_const_vcall(&mut self) -> Result<(u32, u64, Vec<u64>)> {
+        self.expect_punct('(')?;
+        let (slot, offset) = self.parse_summary_vfunc_id()?;
+        let mut args = Vec::new();
+        if self.eat_punct(',') {
+            self.expect_ident_is("args")?;
+            self.expect_punct(':')?;
+            args = self.parse_summary_u64_list()?;
+        }
+        self.expect_punct(')')?;
+        Ok((slot, offset, args))
+    }
+
+    fn parse_summary_u64_list(&mut self) -> Result<Vec<u64>> {
+        self.expect_punct('(')?;
+        let mut values = Vec::new();
+        if !self.at_punct(')') {
+            loop {
+                values.push(self.expect_u64("summary value")?);
+                if !self.eat_punct(',') {
+                    break;
+                }
+            }
+        }
+        self.expect_punct(')')?;
+        Ok(values)
+    }
+
+    fn parse_summary_alloc_type(&mut self) -> Result<u8> {
+        let name = self.expect_ident()?;
+        Ok(match name.as_str() {
+            "none" => 0,
+            "notcold" => 1,
+            "cold" => 2,
+            "hot" => 4,
+            other => return Err(self.error(format!("unknown allocation type `{other}`"))),
+        })
+    }
+
+    fn parse_summary_allocs(&mut self) -> Result<Vec<AllocInfo>> {
+        self.expect_punct('(')?;
+        let mut allocs = Vec::new();
+        loop {
+            if self.eat_punct(')') {
+                break;
+            }
+            self.expect_punct('(')?;
+            self.expect_ident_is("versions")?;
+            self.expect_punct(':')?;
+            self.expect_punct('(')?;
+            let mut versions = Vec::new();
+            if !self.at_punct(')') {
+                loop {
+                    versions.push(self.parse_summary_alloc_type()?);
+                    if !self.eat_punct(',') {
+                        break;
+                    }
+                }
+            }
+            self.expect_punct(')')?;
+            self.expect_punct(',')?;
+            self.expect_ident_is("memProf")?;
+            self.expect_punct(':')?;
+            self.expect_punct('(')?;
+            let mut mibs = Vec::new();
+            loop {
+                if self.eat_punct(')') {
+                    break;
+                }
+                self.expect_punct('(')?;
+                self.expect_ident_is("type")?;
+                self.expect_punct(':')?;
+                let alloc_type = self.parse_summary_alloc_type()?;
+                self.expect_punct(',')?;
+                self.expect_ident_is("stackIds")?;
+                self.expect_punct(':')?;
+                let stack_ids = self.parse_summary_u64_list()?;
+                self.expect_punct(')')?;
+                mibs.push(MibInfo {
+                    alloc_type,
+                    stack_ids,
+                });
+                if self.eat_punct(',') {
+                    continue;
+                }
+                self.expect_punct(')')?;
+                break;
+            }
+            self.expect_punct(')')?;
+            allocs.push(AllocInfo { versions, mibs });
+            if self.eat_punct(',') {
+                continue;
+            }
+            self.expect_punct(')')?;
+            break;
+        }
+        Ok(allocs)
+    }
+
+    fn parse_summary_callsites(&mut self) -> Result<Vec<SummaryCallsiteText>> {
+        self.expect_punct('(')?;
+        let mut sites = Vec::new();
+        loop {
+            if self.eat_punct(')') {
+                break;
+            }
+            self.expect_punct('(')?;
+            self.expect_ident_is("callee")?;
+            self.expect_punct(':')?;
+            let callee = if self.eat_ident("null") {
+                None
+            } else {
+                Some(self.parse_summary_slot()?)
+            };
+            self.expect_punct(',')?;
+            self.expect_ident_is("clones")?;
+            self.expect_punct(':')?;
+            let clones = self.parse_summary_u64_list()?;
+            self.expect_punct(',')?;
+            self.expect_ident_is("stackIds")?;
+            self.expect_punct(':')?;
+            let stack_ids = self.parse_summary_u64_list()?;
+            self.expect_punct(')')?;
+            sites.push(SummaryCallsiteText {
+                callee,
+                clones,
+                stack_ids,
+            });
+            if self.eat_punct(',') {
+                continue;
+            }
+            self.expect_punct(')')?;
+            break;
+        }
+        Ok(sites)
+    }
+
+    fn parse_summary_type_id(&mut self, slot: u32) -> Result<()> {
+        self.expect_punct('(')?;
+        self.expect_ident_is("name")?;
+        self.expect_punct(':')?;
+        let name = self.expect_string_bytes()?;
+        self.expect_punct(',')?;
+        self.expect_ident_is("summary")?;
+        self.expect_punct(':')?;
+        self.expect_punct('(')?;
+        self.expect_ident_is("typeTestRes")?;
+        self.expect_punct(':')?;
+        self.expect_punct('(')?;
+        let mut kind = 0u8;
+        let mut size_m1_bit_width = 0;
+        let mut align_log2 = 0;
+        let mut size_m1 = 0;
+        let mut bit_mask = 0;
+        let mut inline_bits = 0;
+        loop {
+            if self.eat_punct(')') {
+                break;
+            }
+            let key = self.expect_ident()?;
+            self.expect_punct(':')?;
+            match key.as_str() {
+                "kind" => {
+                    let name = self.expect_ident()?;
+                    kind = match name.as_str() {
+                        "unsat" => 0,
+                        "byteArray" => 1,
+                        "inline" => 2,
+                        "single" => 3,
+                        "allOnes" => 4,
+                        other => {
+                            return Err(self.error(format!("unknown type test kind `{other}`")));
+                        }
+                    };
+                }
+                "sizeM1BitWidth" => size_m1_bit_width = self.expect_u64("sizeM1BitWidth")?,
+                "alignLog2" => align_log2 = self.expect_u64("alignLog2")?,
+                "sizeM1" => size_m1 = self.expect_u64("sizeM1")?,
+                "bitMask" => bit_mask = self.expect_u64("bitMask")?,
+                "inlineBits" => inline_bits = self.expect_u64("inlineBits")?,
+                other => return Err(self.error(format!("unknown type test field `{other}`"))),
+            }
+            if self.eat_punct(',') {
+                continue;
+            }
+            self.expect_punct(')')?;
+            break;
+        }
+        let mut wpd = Vec::new();
+        if self.eat_punct(',') {
+            self.expect_ident_is("wpdResolutions")?;
+            self.expect_punct(':')?;
+            self.expect_punct('(')?;
+            loop {
+                if self.eat_punct(')') {
+                    break;
+                }
+                wpd.push(self.parse_summary_wpd_resolution()?);
+                if self.eat_punct(',') {
+                    continue;
+                }
+                self.expect_punct(')')?;
+                break;
+            }
+        }
+        self.expect_punct(')')?;
+        self.expect_punct(')')?;
+        self.summary_text.type_ids.push(SummaryTypeIdText {
+            slot,
+            name,
+            kind,
+            size_m1_bit_width,
+            align_log2,
+            size_m1,
+            bit_mask,
+            inline_bits,
+            wpd,
+        });
+        self.skip_eol();
+        Ok(())
+    }
+
+    fn parse_summary_wpd_resolution(&mut self) -> Result<WpdResolution> {
+        self.expect_punct('(')?;
+        self.expect_ident_is("offset")?;
+        self.expect_punct(':')?;
+        let offset = self.expect_u64("wpd offset")?;
+        self.expect_punct(',')?;
+        self.expect_ident_is("wpdRes")?;
+        self.expect_punct(':')?;
+        self.expect_punct('(')?;
+        self.expect_ident_is("kind")?;
+        self.expect_punct(':')?;
+        let kind_name = self.expect_ident()?;
+        let mut wpd = WpdResolution {
+            offset,
+            kind: match kind_name.as_str() {
+                "indir" => 0,
+                "singleImpl" => 1,
+                "branchFunnel" => 2,
+                other => return Err(self.error(format!("unknown wpd kind `{other}`"))),
+            },
+            ..WpdResolution::default()
+        };
+        while self.eat_punct(',') {
+            let key = self.expect_ident()?;
+            self.expect_punct(':')?;
+            match key.as_str() {
+                "singleImplName" => {
+                    wpd.single_impl_name = Some(self.expect_string()?);
+                }
+                "resByArg" => {
+                    self.expect_punct('(')?;
+                    loop {
+                        if self.eat_punct(')') {
+                            break;
+                        }
+                        wpd.by_arg.push(self.parse_summary_wpd_by_arg()?);
+                        if self.eat_punct(',') {
+                            continue;
+                        }
+                        self.expect_punct(')')?;
+                        break;
+                    }
+                }
+                other => return Err(self.error(format!("unknown wpd field `{other}`"))),
+            }
+        }
+        self.expect_punct(')')?;
+        self.expect_punct(')')?;
+        Ok(wpd)
+    }
+
+    fn parse_summary_wpd_by_arg(&mut self) -> Result<WpdByArg> {
+        self.expect_ident_is("args")?;
+        self.expect_punct(':')?;
+        let args = self.parse_summary_u64_list()?;
+        self.expect_punct(',')?;
+        self.expect_ident_is("byArg")?;
+        self.expect_punct(':')?;
+        self.expect_punct('(')?;
+        self.expect_ident_is("kind")?;
+        self.expect_punct(':')?;
+        let kind_name = self.expect_ident()?;
+        let mut by_arg = WpdByArg {
+            args,
+            kind: match kind_name.as_str() {
+                "indir" => 0,
+                "uniformRetVal" => 1,
+                "uniqueRetVal" => 2,
+                "virtualConstProp" => 3,
+                other => return Err(self.error(format!("unknown wpd by-arg kind `{other}`"))),
+            },
+            ..WpdByArg::default()
+        };
+        while self.eat_punct(',') {
+            let key = self.expect_ident()?;
+            self.expect_punct(':')?;
+            match key.as_str() {
+                "info" => by_arg.info = self.expect_u64("wpd info")?,
+                "byte" => by_arg.byte = self.expect_u64("wpd byte")?,
+                "bit" => by_arg.bit = self.expect_u64("wpd bit")?,
+                other => return Err(self.error(format!("unknown wpd by-arg field `{other}`"))),
+            }
+        }
+        self.expect_punct(')')?;
+        Ok(by_arg)
+    }
+
+    fn parse_summary_vtable(&mut self, slot: u32) -> Result<()> {
+        self.expect_punct('(')?;
+        self.expect_ident_is("name")?;
+        self.expect_punct(':')?;
+        let name = self.expect_string_bytes()?;
+        self.expect_punct(',')?;
+        self.expect_ident_is("summary")?;
+        self.expect_punct(':')?;
+        self.expect_punct('(')?;
+        let mut entries = Vec::new();
+        loop {
+            if self.eat_punct(')') {
+                break;
+            }
+            self.expect_punct('(')?;
+            self.expect_ident_is("offset")?;
+            self.expect_punct(':')?;
+            let offset = self.expect_u64("vtable offset")?;
+            self.expect_punct(',')?;
+            let ref_slot = self.parse_summary_slot()?;
+            self.expect_punct(')')?;
+            entries.push((offset, ref_slot));
+            if self.eat_punct(',') {
+                continue;
+            }
+            self.expect_punct(')')?;
+            break;
+        }
+        self.expect_punct(')')?;
+        self.summary_text.vtables.push(SummaryVtableText {
+            slot,
+            name,
+            entries,
+        });
+        self.skip_eol();
+        Ok(())
+    }
+
+    fn finalize_summary(&mut self) -> Result<()> {
+        let text = std::mem::take(&mut self.summary_text);
+        if text.modules.is_empty()
+            && text.gvs.is_empty()
+            && text.type_ids.is_empty()
+            && text.vtables.is_empty()
+            && !text.saw_flags
+            && !text.saw_block_count
+        {
+            return Ok(());
+        }
+        let mut modules = text.modules;
+        modules.sort_by(|a, b| a.1.path.cmp(&b.1.path));
+        let module_slots: FastHashMap<u32, u32> = modules
+            .iter()
+            .enumerate()
+            .map(|(index, (slot, _))| (*slot, index as u32))
+            .collect();
+        let modules: Vec<SummaryModule> = modules.into_iter().map(|(_, module)| module).collect();
+
+        let mut slot_guids: FastHashMap<u32, u64> = FastHashMap::default();
+        for gv in &text.gvs {
+            let guid = if let Some(guid) = gv.guid {
+                guid
+            } else if let Some(name) = &gv.name {
+                let name = decode_name_bytes(name);
+                let linkage = gv
+                    .summaries
+                    .first()
+                    .map(|summary| summary.flags.linkage)
+                    .unwrap_or(Linkage::External);
+                self.summary_guid_for_name(&name, linkage)
+            } else {
+                gv.slot as u64
+            };
+            slot_guids.insert(gv.slot, guid);
+        }
+        let mut type_slot_guids: FastHashMap<u32, u64> = FastHashMap::default();
+        for type_id in &text.type_ids {
+            type_slot_guids.insert(
+                type_id.slot,
+                crate::summary::guid(&decode_name_bytes(&type_id.name)),
+            );
+        }
+        for vtable in &text.vtables {
+            type_slot_guids.insert(
+                vtable.slot,
+                crate::summary::guid(&decode_name_bytes(&vtable.name)),
+            );
+        }
+
+        let mut entries: Vec<GlobalSummary> = Vec::new();
+        let mut entry_by_guid: FastHashMap<u64, usize> = FastHashMap::default();
+        for gv in &text.gvs {
+            let guid = slot_guids[&gv.slot];
+            let index = *entry_by_guid.entry(guid).or_insert_with(|| {
+                entries.push(GlobalSummary {
+                    guid,
+                    name: None,
+                    summaries: Vec::new(),
+                });
+                entries.len() - 1
+            });
+            if let Some(name) = &gv.name {
+                let name = decode_name_bytes(name);
+                entries[index].name = Some(self.module.intern(&name));
+            }
+            for raw in &gv.summaries {
+                let module = module_slots
+                    .get(&raw.module_slot.unwrap_or(u32::MAX))
+                    .copied()
+                    .ok_or_else(|| self.error("summary references an unknown module"))?;
+                let kind = match raw.kind.as_str() {
+                    "function" => SummaryKind::Function { insts: raw.insts },
+                    "variable" => SummaryKind::Variable {
+                        readonly: raw.var_readonly,
+                        writeonly: raw.var_writeonly,
+                        constant: raw.var_constant,
+                        vcall_visibility: raw.vcall_visibility,
+                        vtable_funcs: raw
+                            .vtable_funcs
+                            .iter()
+                            .map(|(slot, offset)| {
+                                Ok((
+                                    *slot_guids.get(slot).ok_or_else(|| {
+                                        self.error("vtable references an unknown summary")
+                                    })?,
+                                    *offset,
+                                ))
+                            })
+                            .collect::<Result<Vec<_>>>()?,
+                    },
+                    "alias" => SummaryKind::Alias {
+                        aliasee: raw
+                            .aliasee
+                            .map(|slot| {
+                                slot_guids.get(&slot).copied().ok_or_else(|| {
+                                    self.error("alias references an unknown summary")
+                                })
+                            })
+                            .transpose()?,
+                    },
+                    other => unreachable!("validated summary kind {other}"),
+                };
+                let mut refs = raw
+                    .refs
+                    .iter()
+                    .map(|(slot, kind)| {
+                        Ok(SummaryRef {
+                            guid: *slot_guids.get(slot).ok_or_else(|| {
+                                self.error("summary ref references an unknown value")
+                            })?,
+                            kind: *kind,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                refs.sort_by_key(|reference| match reference.kind {
+                    RefKind::Normal => 0,
+                    RefKind::ReadOnly => 1,
+                    RefKind::WriteOnly => 2,
+                });
+                let calls = raw
+                    .calls
+                    .iter()
+                    .map(|(slot, hotness, tail)| {
+                        Ok(SummaryCall {
+                            guid: *slot_guids.get(slot).ok_or_else(|| {
+                                self.error("summary call references an unknown value")
+                            })?,
+                            hotness: *hotness,
+                            tail: *tail,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let resolve_type = |slot: &u32| -> Result<u64> {
+                    type_slot_guids
+                        .get(slot)
+                        .copied()
+                        .ok_or_else(|| self.error("summary references an unknown type id"))
+                };
+                let type_tests = raw
+                    .type_tests
+                    .iter()
+                    .map(resolve_type)
+                    .collect::<Result<Vec<_>>>()?;
+                let type_test_assume_vcalls = raw
+                    .type_test_assume_vcalls
+                    .iter()
+                    .map(|(slot, offset)| Ok((resolve_type(slot)?, *offset)))
+                    .collect::<Result<Vec<_>>>()?;
+                let type_checked_load_vcalls = raw
+                    .type_checked_load_vcalls
+                    .iter()
+                    .map(|(slot, offset)| Ok((resolve_type(slot)?, *offset)))
+                    .collect::<Result<Vec<_>>>()?;
+                let type_test_assume_const_vcalls = raw
+                    .type_test_assume_const_vcalls
+                    .iter()
+                    .map(|(slot, offset, args)| Ok((resolve_type(slot)?, *offset, args.clone())))
+                    .collect::<Result<Vec<_>>>()?;
+                let type_checked_load_const_vcalls = raw
+                    .type_checked_load_const_vcalls
+                    .iter()
+                    .map(|(slot, offset, args)| Ok((resolve_type(slot)?, *offset, args.clone())))
+                    .collect::<Result<Vec<_>>>()?;
+                let callsites = raw
+                    .callsites
+                    .iter()
+                    .map(|site| {
+                        Ok(CallsiteInfo {
+                            callee: site
+                                .callee
+                                .map(|slot| {
+                                    slot_guids.get(&slot).copied().ok_or_else(|| {
+                                        self.error("callsite references an unknown value")
+                                    })
+                                })
+                                .transpose()?,
+                            clones: site.clones.clone(),
+                            stack_ids: site.stack_ids.clone(),
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                entries[index].summaries.push(ValueSummary {
+                    module,
+                    flags: raw.flags,
+                    kind,
+                    refs,
+                    func_flags: raw.func_flags,
+                    calls,
+                    type_tests,
+                    type_test_assume_vcalls,
+                    type_checked_load_vcalls,
+                    type_test_assume_const_vcalls,
+                    type_checked_load_const_vcalls,
+                    allocs: raw.allocs.clone(),
+                    callsites,
+                });
+            }
+        }
+
+        let type_ids = text
+            .type_ids
+            .iter()
+            .map(|type_id| TypeIdSummary {
+                guid: type_slot_guids[&type_id.slot],
+                name: decode_name_bytes(&type_id.name),
+                kind: type_id.kind,
+                size_m1_bit_width: type_id.size_m1_bit_width,
+                align_log2: type_id.align_log2,
+                size_m1: type_id.size_m1,
+                bit_mask: type_id.bit_mask,
+                inline_bits: type_id.inline_bits,
+                wpd: type_id.wpd.clone(),
+            })
+            .collect();
+        let type_id_vtables = text
+            .vtables
+            .iter()
+            .map(|vtable| {
+                Ok(TypeIdCompatibleVtable {
+                    guid: type_slot_guids[&vtable.slot],
+                    name: decode_name_bytes(&vtable.name),
+                    entries: vtable
+                        .entries
+                        .iter()
+                        .map(|(offset, slot)| {
+                            Ok((
+                                *offset,
+                                *slot_guids.get(slot).ok_or_else(|| {
+                                    self.error("typeidCompatibleVTable references an unknown value")
+                                })?,
+                            ))
+                        })
+                        .collect::<Result<Vec<_>>>()?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let combined = self.module.globals.is_empty() && self.module.functions.is_empty();
+        for entry in &entries {
+            let Some(name) = entry.name else {
+                continue;
+            };
+            let function = self.module.function_named(name);
+            let global = self.module.global_named(name);
+            if function.is_none() && global.is_none() {
+                return Err(self.error(format!(
+                    "reference to undefined global \"{}\"",
+                    self.module.name(name)
+                )));
+            }
+            if !combined && entry.summaries.is_empty() {
+                let defined = function
+                    .is_some_and(|id| !self.module.functions[id].blocks.is_empty())
+                    || global.is_some_and(|id| self.module.globals[id].init.is_some());
+                if defined {
+                    return Err(self.error(format!(
+                        "expected definition \"{}\" to have a summary",
+                        self.module.name(name)
+                    )));
+                }
+            }
+        }
+        self.module.summary = Some(ModuleSummary {
+            modules,
+            flags: text.flags,
+            block_count: text.block_count,
+            entries,
+            type_ids,
+            type_id_vtables,
+            combined,
+        });
+        Ok(())
+    }
+
+    fn summary_guid_for_name(&mut self, name: &str, linkage: Linkage) -> u64 {
+        let symbol = self.module.intern(name);
+        if let Some(global) = self.module.global_named(symbol) {
+            if let Some(guid) = self
+                .guid_from_attachments(self.module.globals[global].metadata())
+                .filter(|guid| *guid != 0)
+            {
+                return guid;
+            }
+        } else if let Some(function) = self.module.function_named(symbol) {
+            if let Some(guid) = self
+                .guid_from_attachments(self.module.functions[function].metadata())
+                .filter(|guid| *guid != 0)
+            {
+                return guid;
+            }
+        }
+        crate::summary::global_guid(name, linkage, self.module.source_filename.as_deref())
+    }
+
+    fn guid_from_attachments(&self, attachments: &[MetadataAttachment]) -> Option<u64> {
+        let attachment = attachments
+            .iter()
+            .find(|attachment| attachment.kind == "guid")?;
+        let Metadata::Node { operands, .. } = self.module.metadata(attachment.node) else {
+            return None;
+        };
+        let operand = operands.first()?;
+        let id = match operand {
+            MetadataOperand::Inline(id) | MetadataOperand::Node(id) => *id,
+            MetadataOperand::Null => return None,
+        };
+        let Metadata::Value { value, .. } = self.module.metadata(id) else {
+            return None;
+        };
+        match self.module.constant(*value).kind {
+            ConstKind::Int(value) => Some(value as u64),
+            _ => None,
+        }
+    }
+
+    fn skip_balanced_line(&mut self) {
+        let mut depth = 0i32;
+        while !self.at_eof() {
+            match self.peek_kind() {
+                TokenKind::Eol if depth == 0 => {
+                    self.advance();
+                    return;
+                }
+                TokenKind::Punct('(' | '[' | '{' | '<') => depth += 1,
+                TokenKind::Punct(')' | ']' | '}' | '>') => depth -= 1,
+                _ => {}
+            }
+            self.advance();
+        }
+    }
+
+    fn parse_metadata_attachment(&mut self) -> Result<MetadataAttachment> {
+        let token = self.take();
+        let kind = match token.kind {
+            TokenKind::Meta(kind) => {
+                if token.numeric {
+                    return Err(Error::parse_at(
+                        "metadata attachment kind must be a name",
+                        token.span,
+                    ));
+                }
+                if token.quoted {
+                    decode_name_bytes(kind.as_bytes())
+                } else {
+                    unescape_lexed_name(&kind)
+                }
+            }
+            TokenKind::MetaStr(bytes) => decode_name_bytes(&bytes),
+            _ => {
+                return Err(Error::parse_at(
+                    "expected a metadata attachment kind",
+                    token.span,
+                ));
+            }
+        };
+        let operand = self.parse_metadata_operand(None)?;
+        let node = match operand {
+            MetadataOperand::Inline(id) | MetadataOperand::Node(id) => id,
+            MetadataOperand::Null => {
+                return Err(Error::parse_at(
+                    "metadata attachment must be a metadata node",
+                    token.span,
+                ));
+            }
+        };
+        if !matches!(
+            self.module.metadata(node),
+            Metadata::Node { .. } | Metadata::Debug(_) | Metadata::Placeholder
+        ) {
+            return Err(Error::parse_at(
+                "metadata attachment must be a metadata node",
+                token.span,
+            ));
+        }
+        Ok(MetadataAttachment { kind, node })
+    }
+
+    fn skip_metadata_attachment(&mut self) {
+        if matches!(self.peek_kind(), TokenKind::Meta(_)) {
+            self.advance();
+        }
+        match self.peek_kind() {
+            TokenKind::Meta(_) => {
+                self.advance();
+                if self.at_punct('(') {
+                    self.skip_balanced_group();
+                }
+            }
+            TokenKind::Punct('!') => {
+                self.advance();
+                self.skip_balanced_group();
+            }
+            _ => {}
+        }
+    }
+
+    fn skip_balanced_group(&mut self) {
+        let mut depth = 0i32;
+        loop {
+            match self.peek_kind() {
+                TokenKind::Punct('(' | '[' | '{' | '<') => {
+                    depth += 1;
+                    self.advance();
+                }
+                TokenKind::Punct(')' | ']' | '}' | '>') => {
+                    depth -= 1;
+                    self.advance();
+                    if depth <= 0 {
+                        return;
+                    }
+                }
+                TokenKind::Eof => return,
+                _ => {
+                    self.advance();
+                }
+            }
+        }
+    }
+
+    fn error(&self, message: impl Into<String>) -> Error {
+        Error::parse_at(message, self.peek().span)
+    }
+}
+
+fn is_debug_typed_value_start(text: &str) -> bool {
+    if let Some(bits) = text.strip_prefix('i')
+        && !bits.is_empty()
+        && bits.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return true;
+    }
+    matches!(
+        text,
+        "ptr"
+            | "float"
+            | "double"
+            | "half"
+            | "bfloat"
+            | "x86_fp80"
+            | "fp128"
+            | "ppc_fp128"
+            | "label"
+            | "token"
+            | "metadata"
+            | "x86_mmx"
+            | "x86_amx"
+    )
+}
+
+fn is_debug_intrinsic(module: &Module, kind: &InstKind) -> bool {
+    let InstKind::Call { data, .. } = kind else {
+        return false;
+    };
+    let OperandKind::Function(id) = data.callee.kind() else {
+        return false;
+    };
+    module.functions.try_get(id).is_some_and(|function| {
+        matches!(
+            module.name(function.name),
+            "llvm.dbg.addr"
+                | "llvm.dbg.assign"
+                | "llvm.dbg.declare"
+                | "llvm.dbg.label"
+                | "llvm.dbg.value"
+        )
+    })
+}
+
+fn mask_int(value: u128, bits: u32) -> u128 {
+    if bits == 0 {
+        0
+    } else if bits >= 128 {
+        value
+    } else {
+        value & ((1u128 << bits) - 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{print_module, verify_module};
+
+    #[test]
+    fn atomic_explicit_alignment_skips_struct_layout() {
+        let source = r#"
+target datalayout = "i32:0"
+define void @rmw(ptr %p) {
+entry:
+  %a = atomicrmw xchg ptr %p, { i32 } zeroinitializer seq_cst, align 4
+  ret void
+}
+define void @cmpxchg_fn(ptr %p) {
+entry:
+  %r = cmpxchg ptr %p, { i32 } zeroinitializer, { i32 } zeroinitializer seq_cst seq_cst, align 4
+  ret void
+}
+"#;
+        let module = parse_module(source).expect("explicit alignment skips struct layout");
+        verify_module(&module).expect_err("struct atomics must fail verification");
+    }
+
+    #[test]
+    fn rejects_zero_alloca_alignment() {
+        let source = "define void @f() {\nentry:\n  %p = alloca i32, align 0\n  ret void\n}\n";
+        let error = parse_module(source).expect_err("zero alignment must fail");
+        assert!(
+            error.message.contains("alignment must be non-zero"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_zero_inferred_alloca_alignment() {
+        let source = "target datalayout = \"i32:0\"\ndefine void @f() {\nentry:\n  %p = alloca i32\n  ret void\n}\n";
+        let error = parse_module(source).expect_err("zero inferred alignment must fail");
+        assert!(error.message.contains("alignment"), "{error:?}");
+    }
+
+    #[test]
+    fn rejects_zero_inferred_atomic_alignment() {
+        let source = "define void @f(ptr %p) {\nentry:\n  atomicrmw xchg ptr %p, [0 x i8] zeroinitializer seq_cst\n  ret void\n}\n";
+        let error = parse_module(source).expect_err("zero atomic alignment must fail");
+        assert!(error.message.contains("alignment"), "{error:?}");
+    }
+
+    #[test]
+    fn lexes_attribute_groups() {
+        let tokens = Lexer::new("attributes #0 = { nounwind }\n")
+            .tokenize()
+            .expect("lex");
+        assert_eq!(
+            tokens[0].kind,
+            TokenKind::Ident(Cow::Borrowed("attributes"))
+        );
+        assert_eq!(tokens[1].kind, TokenKind::AttrGroup(0));
+    }
+
+    #[test]
+    fn canonicalizes_splat_constants() {
+        let source = r#"
+@f0 = global <4 x i32> splat (i32 0)
+@f5 = global <4 x i32> splat (i32 5)
+@fp = global <4 x i32> splat (i32 poison)
+@fu = global <4 x i32> splat (i32 undef)
+@fn = global <4 x ptr> splat (ptr null)
+@fz = global <4 x ptr> zeroinitializer
+@fd = global <4 x double> splat (double 0.0)
+
+define <vscale x 4 x i32> @s0() {
+  ret <vscale x 4 x i32> splat (i32 0)
+}
+
+define <vscale x 4 x i32> @s5() {
+  ret <vscale x 4 x i32> splat (i32 5)
+}
+
+define <vscale x 4 x i32> @sp() {
+  ret <vscale x 4 x i32> splat (i32 poison)
+}
+"#;
+        let module = parse_module(source).expect("parse splats");
+        let text = print_module(&module);
+        assert!(
+            text.contains("@f0 = global <4 x i32> zeroinitializer"),
+            "{text}"
+        );
+        assert!(
+            text.contains("@f5 = global <4 x i32> splat (i32 5)"),
+            "{text}"
+        );
+        assert!(text.contains("@fp = global <4 x i32> poison"), "{text}");
+        assert!(text.contains("@fu = global <4 x i32> undef"), "{text}");
+        assert!(
+            text.contains("@fn = global <4 x ptr> splat (ptr null)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("@fz = global <4 x ptr> splat (ptr null)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("@fd = global <4 x double> zeroinitializer"),
+            "{text}"
+        );
+        assert!(
+            text.contains("ret <vscale x 4 x i32> zeroinitializer"),
+            "{text}"
+        );
+        assert!(
+            text.contains("ret <vscale x 4 x i32> splat (i32 5)"),
+            "{text}"
+        );
+        assert!(text.contains("ret <vscale x 4 x i32> poison"), "{text}");
+    }
+
+    #[test]
+    fn accepts_scalable_shufflevector() {
+        let source = r#"
+define <vscale x 8 x i32> @widen(<vscale x 4 x i32> %a, <vscale x 4 x i32> %b) {
+entry:
+  %r = shufflevector <vscale x 4 x i32> %a, <vscale x 4 x i32> %b, <vscale x 8 x i32> zeroinitializer
+  ret <vscale x 8 x i32> %r
+}
+"#;
+        let module = parse_module(source).expect("parse scalable shuffle");
+        assert!(verify_module(&module).is_ok());
+        assert!(print_module(&module).contains(
+            "shufflevector <vscale x 4 x i32> %a, <vscale x 4 x i32> %b, <vscale x 8 x i32> zeroinitializer"
+        ));
+
+        let mixed = r#"
+define <vscale x 4 x i32> @bad(<vscale x 4 x i32> %a, <vscale x 4 x i32> %b) {
+entry:
+  %r = shufflevector <vscale x 4 x i32> %a, <vscale x 4 x i32> %b, <4 x i32> zeroinitializer
+  ret <vscale x 4 x i32> %r
+}
+"#;
+        let error = parse_module(mixed).expect_err("mixed scalability must fail");
+        assert!(
+            error.to_string().contains("agree on scalability"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn renames_legacy_vector_intrinsics() {
+        let source = r#"
+declare <4 x i8> @llvm.experimental.vector.extract.v4i8.nxv16i8(<vscale x 16 x i8>, i64)
+declare <vscale x 16 x i8> @llvm.experimental.vector.insert.nxv16i8.v4i8(<vscale x 16 x i8>, <4 x i8>, i64)
+
+define <4 x i8> @extract(<vscale x 16 x i8> %a) {
+entry:
+  %r = call <4 x i8> @llvm.experimental.vector.extract.v4i8.nxv16i8(<vscale x 16 x i8> %a, i64 0)
+  ret <4 x i8> %r
+}
+"#;
+        let module = parse_module(source).expect("parse legacy vector intrinsics");
+        let printed = print_module(&module);
+        assert!(printed.contains("@llvm.vector.extract.v4i8.nxv16i8"));
+        assert!(printed.contains("@llvm.vector.insert.nxv16i8.v4i8"));
+        assert!(!printed.contains("experimental.vector"));
+    }
+
+    #[test]
+    fn accepts_nonzero_address_spaces() {
+        let module = parse_module("@g = addrspace(1) global i32 0\n").expect("parse global");
+        assert_eq!(module.globals.iter().next().unwrap().1.addrspace, 1);
+        let source = "define ptr addrspace(1) @f(ptr addrspace(1) %p) {\nentry:\n  ret ptr addrspace(1) %p\n}\n";
+        parse_module(source).expect("parse function");
+    }
+
+    #[test]
+    fn forward_references_do_not_consume_definition_slots() {
+        let source = r#"
+@x = global ptr @1
+@"" = global i32 11
+@1 = global i32 22
+@"" = global i32 33
+@q = global ptr @2
+"#;
+        let module = parse_module(source).expect("parse");
+        let q = module
+            .globals
+            .iter()
+            .find_map(|(_, global)| (module.name(global.name) == "q").then_some(global))
+            .expect("q global");
+        let ConstKind::Global(target) = module.constant(q.init.expect("q initializer")).kind else {
+            panic!("q should reference a global");
+        };
+        let target = &module.globals[target];
+        let value = module.constant(target.init.expect("target initializer"));
+        assert_eq!(value.kind, ConstKind::Int(33));
+        assert!(print_module(&module).contains("@q = global ptr @2"));
+    }
+
+    #[test]
+    fn rejects_reused_and_exhausted_numbered_slots() {
+        let reused = parse_module("@0 = global i32 1\n@0 = global i32 2\n")
+            .expect_err("reused slot must fail");
+        assert!(
+            reused
+                .to_string()
+                .contains("expected to be numbered '@1' or greater"),
+            "{reused}"
+        );
+
+        let exhausted = parse_module(
+            "@4294967294 = global i32 0\n@\"\" = global i32 1\n@\"\" = global i32 2\n",
+        )
+        .expect_err("exhausted slot space must fail");
+        assert!(
+            exhausted.to_string().contains("too many unnamed globals"),
+            "{exhausted}"
+        );
+
+        let empty_reference =
+            parse_module("@x = global ptr @\"\"\n").expect_err("empty reference must fail");
+        assert!(
+            empty_reference.to_string().contains("undefined value '@'"),
+            "{empty_reference}"
+        );
+    }
+
+    #[test]
+    fn parses_quoted_type_attributes() {
+        let source = r#"
+%"a b" = type { i64 }
+%ab = type { i8 }
+
+declare void @take(ptr byval(%"a b"), ptr byval([8 x i8]))
+declare void @other(ptr byval(%ab))
+declare void @aligned() #0
+
+attributes #0 = { memory(none) alignstack=16 }
+"#;
+        let module = parse_module(source).expect("parse");
+        assert!(verify_module(&module).is_ok());
+        let printed = print_module(&module);
+        assert!(printed.contains(r#"byval(%"a b")"#));
+        assert!(printed.contains("byval([8 x i8])"));
+        assert!(printed.contains("byval(%ab)"));
+        assert!(printed.contains("attributes #0 = { memory(none) alignstack=16 }"));
+        assert!(printed.contains("; Function Attrs: memory(none) alignstack(16)"));
+    }
+
+    #[test]
+    fn resolves_forward_global_reference() {
+        let source = r#"
+@g = global ptr @later
+@later = global i32 7
+"#;
+        let module = parse_module(source).expect("parse");
+        assert!(verify_module(&module).is_ok());
+        let printed = print_module(&module);
+        assert!(printed.contains("@g = global ptr @later"));
+        assert!(printed.contains("@later = global i32 7"));
+    }
+
+    #[test]
+    fn resolves_forward_function_operand() {
+        let source = r#"
+define ptr @ret_fn() {
+entry:
+  ret ptr @f
+}
+
+define void @f() {
+entry:
+  ret void
+}
+"#;
+        let module = parse_module(source).expect("parse");
+        assert!(verify_module(&module).is_ok());
+        let printed = print_module(&module);
+        assert!(printed.contains("ret ptr @f"), "{printed}");
+    }
+
+    #[test]
+    fn resolves_forward_local_in_call_argument() {
+        let source = r#"
+declare void @g(i32)
+
+define void @f() {
+entry:
+  br label %def
+use:
+  call void @g(i32 %x)
+  ret void
+def:
+  %x = add i32 1, 2
+  br label %use
+}
+"#;
+        let module = parse_module(source).expect("parse forward call argument");
+        assert!(verify_module(&module).is_ok());
+        let printed = print_module(&module);
+        assert!(printed.contains("call void @g(i32 %x)"), "{printed}");
+        assert!(printed.contains("%x = add i32 1, 2"), "{printed}");
+        parse_module(&printed).expect("reparse forward call argument");
+    }
+
+    #[test]
+    fn forward_dso_initializer_uses_function_address_space() {
+        let source = r#"
+target datalayout = "P1"
+@d = global ptr addrspace(1) dso_local_equivalent @f
+
+define void @f() addrspace(1) {
+entry:
+  ret void
+}
+"#;
+        let module = parse_module(source).expect("parse forward dso initializer");
+        assert!(verify_module(&module).is_ok());
+        let d = module
+            .globals
+            .iter()
+            .find_map(|(_, global)| (module.name(global.name) == "d").then_some(global))
+            .expect("d global");
+        let init = module.constant(d.init.expect("d initializer"));
+        assert!(matches!(module.types.get(init.ty), Type::Pointer(1)));
+        let ConstKind::Expr(ConstExpr::DsoLocalEquivalent { value }) = init.kind else {
+            panic!("d should use dso_local_equivalent");
+        };
+        assert!(matches!(module.types.get(value.ty), Type::Pointer(1)));
+        assert!(
+            print_module(&module).contains("@d = global ptr addrspace(1) dso_local_equivalent @f")
+        );
+    }
+
+    #[test]
+    fn preserves_group_align_and_raw_attribute_bytes() {
+        let source = r#"
+attributes #0 = { align=16 "key"="\FF" }
+
+declare void @f() #0
+"#;
+        let module = parse_module(source).expect("parse");
+        let printed = print_module(&module);
+        assert!(printed.contains("align 16"), "{printed}");
+        assert!(printed.contains(r#""key"="\FF""#), "{printed}");
+    }
+
+    #[test]
+    fn parses_addressed_call_return_attributes() {
+        let source = r#"
+declare i32 @g() addrspace(1)
+
+define void @f() {
+entry:
+  %v = call zeroext addrspace(1) i32 @g()
+  ret void
+}
+"#;
+        let module = parse_module(source).expect("parse addressed call");
+        let printed = print_module(&module);
+        assert!(
+            printed.contains("call zeroext addrspace(1) i32 @g()"),
+            "{printed}"
+        );
+        parse_module(&printed).expect("reparse addressed call");
+    }
+
+    #[test]
+    fn forward_pointer_and_call_share_function_address_space() {
+        let source = r#"
+define void @caller(ptr addrspace(1) %slot) {
+entry:
+  store ptr addrspace(1) @g, ptr addrspace(1) %slot
+  call addrspace(1) void @g()
+  ret void
+}
+
+define void @g() addrspace(1) {
+entry:
+  ret void
+}
+"#;
+        let module = parse_module(source).expect("parse shared forward function");
+        let printed = print_module(&module);
+        assert!(printed.contains("call addrspace(1) void @g()"), "{printed}");
+        parse_module(&printed).expect("reparse shared forward function");
+    }
+
+    #[test]
+    fn nonzero_alias_address_space_survives_print() {
+        let source = r#"
+target datalayout = "P1"
+
+define void @f() addrspace(1) {
+entry:
+  ret void
+}
+
+@a = alias void (), ptr addrspace(1) @f
+
+define void @caller() {
+entry:
+  call addrspace(1) void @a()
+  call addrspace(1) void dso_local_equivalent @a()
+  ret void
+}
+"#;
+        let module = parse_module(source).expect("parse nonzero alias address space");
+        let printed = print_module(&module);
+        assert!(printed.contains("call addrspace(1) void @a()"), "{printed}");
+        assert!(
+            printed.contains("call addrspace(1) void dso_local_equivalent @a()"),
+            "{printed}"
+        );
+        assert!(
+            !printed.contains("call addrspace(0) void @a()"),
+            "{printed}"
+        );
+        parse_module(&printed).expect("reparse nonzero alias address space");
+    }
+
+    #[test]
+    fn rejects_implicit_call_address_space_mismatch() {
+        let source = r#"
+target datalayout = "P1"
+
+declare void @g() addrspace(0)
+
+define void @caller() {
+entry:
+  call void @g()
+  ret void
+}
+"#;
+        let error = parse_module(source).expect_err("implicit call address space mismatch");
+        assert!(error.message.contains("address space"), "{error:?}");
+    }
+
+    #[test]
+    fn rejects_implicit_indirect_call_address_space_mismatch() {
+        let source = r#"
+target datalayout = "P1"
+
+define void @caller(ptr %fp) {
+entry:
+  call void %fp()
+  ret void
+}
+"#;
+        let error =
+            parse_module(source).expect_err("implicit indirect call address space mismatch");
+        assert!(error.message.contains("address space"), "{error:?}");
+
+        let valid = source.replace("ptr %fp", "ptr addrspace(1) %fp");
+        parse_module(&valid).expect("matching indirect call address space");
+    }
+
+    #[test]
+    fn accepts_inline_asm_call_under_program_address_space() {
+        let source = r#"
+target datalayout = "P1"
+
+define void @caller() {
+entry:
+  call void asm sideeffect "nop", ""()
+  call addrspace(1) void asm sideeffect "nop", ""()
+  ret void
+}
+"#;
+        let module = parse_module(source).expect("parse inline asm call");
+        let printed = print_module(&module);
+        parse_module(&printed).expect("reparse inline asm call");
+    }
+
+    #[test]
+    fn rejects_forward_indirect_call_address_space_mismatch() {
+        let source = r#"
+target datalayout = "P1"
+
+define void @caller() {
+entry:
+  br label %def
+call:
+  call void %fp()
+  ret void
+def:
+  %fp = load ptr, ptr null
+  br label %call
+}
+"#;
+        let error = parse_module(source).expect_err("forward indirect call address space mismatch");
+        assert!(error.message.contains("type"), "{error:?}");
+
+        let valid = source.replace(
+            "%fp = load ptr, ptr null",
+            "%fp = load ptr addrspace(1), ptr null",
+        );
+        let module = parse_module(&valid).expect("matching forward indirect call address space");
+        verify_module(&module).expect("verify matching forward indirect call");
+    }
+
+    #[test]
+    fn rejects_nonpointer_forward_callee() {
+        let source = r#"
+define void @caller() {
+entry:
+  br label %def
+call:
+  call void %fp()
+  ret void
+def:
+  %fp = load i32, ptr null
+  br label %call
+}
+"#;
+        let error = parse_module(source).expect_err("non-pointer forward callee");
+        assert!(error.message.contains("type"), "{error:?}");
+    }
+
+    #[test]
+    fn callbr_program_address_space_round_trips() {
+        let source = r#"
+target datalayout = "P1"
+
+define void @jump() {
+entry:
+  callbr void asm sideeffect "nop", "!i"()
+          to label %fallthrough [label %indirect]
+fallthrough:
+  ret void
+indirect:
+  ret void
+}
+"#;
+        let module = parse_module(source).expect("parse callbr under P1");
+        let printed = print_module(&module);
+        assert!(!printed.contains("callbr addrspace"), "{printed}");
+        parse_module(&printed).expect("reparse callbr under P1");
+    }
+
+    #[test]
+    fn rejects_callbr_address_space_modifier() {
+        let source = r#"
+define void @jump() {
+entry:
+  callbr addrspace(1) void asm sideeffect "nop", ""()
+          to label %fallthrough [label %indirect]
+fallthrough:
+  ret void
+indirect:
+  ret void
+}
+"#;
+        let error = parse_module(source).expect_err("callbr address space modifier");
+        assert!(error.message.contains("callbr"), "{error:?}");
+    }
+
+    #[test]
+    fn rejects_untyped_boolean_alias_target_without_panicking() {
+        for source in [
+            "@a = alias i1, true",
+            "@a = alias i1, false",
+            "@a = ifunc i1, true",
+            "@a = ifunc i1, false",
+        ] {
+            let error = parse_module(source).expect_err("untyped boolean target");
+            assert!(error.message.contains("unsupported constant"), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_untyped_alias_target() {
+        for source in ["@a = alias i32, null", "@a = alias i32, i32 0"] {
+            let error = parse_module(source).expect_err("untyped alias target");
+            assert!(error.message.contains("pointer type"), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn uses_last_program_address_space_entry() {
+        let source = r#"
+target datalayout = "P1-P0"
+
+define void @f() {
+entry:
+  ret void
+}
+
+define void @g() addrspace(1) {
+entry:
+  ret void
+}
+"#;
+        let mut module = parse_module(source).expect("parse reversed program address space");
+        let f_name = module.intern("f");
+        let g_name = module.intern("g");
+        assert_eq!(
+            module.functions[module.function_named(f_name).unwrap()].addrspace,
+            0
+        );
+        assert_eq!(
+            module.functions[module.function_named(g_name).unwrap()].addrspace,
+            1
+        );
+        let printed = print_module(&module);
+        assert!(printed.contains("define void @f() {"), "{printed}");
+        assert!(
+            printed.contains("define void @g() addrspace(1)"),
+            "{printed}"
+        );
+        parse_module(&printed).expect("reparse reversed program address space");
+    }
+
+    #[test]
+    fn rejects_mismatched_call_address_space() {
+        let source = r#"
+declare i32 @g()
+
+define void @f() {
+entry:
+  %v = call zeroext addrspace(1) i32 @g()
+  ret void
+}
+"#;
+        let error = parse_module(source).expect_err("mismatched call address space");
+        assert!(error.message.contains("address space"), "{error:?}");
+    }
+
+    #[test]
+    fn checks_forward_call_address_space_after_resolution() {
+        let valid = r#"
+define void @caller() {
+entry:
+  call addrspace(1) void @f()
+  ret void
+}
+
+define void @f() addrspace(1) {
+entry:
+  ret void
+}
+"#;
+        parse_module(valid).expect("matching forward call address space");
+        let invalid = valid.replace("define void @f() addrspace(1)", "define void @f()");
+        let error = parse_module(&invalid).expect_err("mismatched forward call address space");
+        assert!(error.message.contains("address space"), "{error:?}");
+    }
+
+    #[test]
+    fn applies_program_address_space_to_functions() {
+        let source = r#"
+target datalayout = "P1"
+
+define void @f() {
+entry:
+  ret void
+}
+
+define void @g() addrspace(0) {
+entry:
+  ret void
+}
+"#;
+        let mut module = parse_module(source).expect("parse program address space");
+        let f_name = module.intern("f");
+        let g_name = module.intern("g");
+        let f = module.function_named(f_name).expect("f");
+        let g = module.function_named(g_name).expect("g");
+        assert_eq!(module.functions[f].addrspace, 1);
+        assert_eq!(module.functions[g].addrspace, 0);
+        let printed = print_module(&module);
+        assert!(
+            printed.contains("define void @f() addrspace(1)"),
+            "{printed}"
+        );
+        assert!(
+            printed.contains("define void @g() addrspace(0)"),
+            "{printed}"
+        );
+        parse_module(&printed).expect("reparse program address space");
+    }
+
+    #[test]
+    fn forward_calls_bind_to_aliases() {
+        let source = r#"
+define void @caller() {
+entry:
+  call void @a()
+  ret void
+}
+
+@a = alias void (), ptr @g
+
+define void @g() {
+entry:
+  ret void
+}
+
+define void @later_caller() {
+entry:
+  call void @a()
+  ret void
+}
+"#;
+        let module = parse_module(source).expect("parse forward alias call");
+        let printed = print_module(&module);
+        assert!(printed.contains("@a = alias void (), ptr @g"), "{printed}");
+        assert!(printed.contains("call void @a()"), "{printed}");
+        assert!(!printed.contains("declare void @a()"), "{printed}");
+        assert_eq!(printed.matches("call void @a()").count(), 2, "{printed}");
+        parse_module(&printed).expect("reparse forward alias call");
+    }
+
+    #[test]
+    fn forward_calls_bind_to_ifuncs() {
+        let source = r#"
+define void @caller() {
+entry:
+  call void @foo()
+  ret void
+}
+
+@foo = ifunc void (), ptr @resolver
+
+define ptr @resolver() {
+entry:
+  ret ptr @foo
+}
+"#;
+        let module = parse_module(source).expect("parse forward ifunc call");
+        let printed = print_module(&module);
+        assert!(
+            printed.contains("@foo = ifunc void (), ptr @resolver"),
+            "{printed}"
+        );
+        assert!(printed.contains("call void @foo()"), "{printed}");
+        assert!(!printed.contains("declare void @foo()"), "{printed}");
+        parse_module(&printed).expect("reparse forward ifunc call");
+    }
+
+    #[test]
+    fn forward_prefix_and_prologue_bind_to_functions() {
+        let source = r#"
+define void @f() prefix ptr @later prologue ptr @later {
+entry:
+  ret void
+}
+
+define void @later() {
+entry:
+  ret void
+}
+"#;
+        let module = parse_module(source).expect("parse forward prefix");
+        let printed = print_module(&module);
+        assert!(printed.contains("prefix ptr @later"), "{printed}");
+        assert!(printed.contains("prologue ptr @later"), "{printed}");
+        parse_module(&printed).expect("reparse forward prefix");
+    }
+
+    #[test]
+    fn quoted_alignment_text_is_not_extracted() {
+        let source = r#"
+attributes #0 = { "custom"="keep align 16 here" align=16 }
+
+define void @f() #0 {
+entry:
+  ret void
+}
+"#;
+        let module = parse_module(source).expect("parse");
+        let printed = print_module(&module);
+        assert!(
+            printed.contains(r#""custom"="keep align 16 here""#),
+            "{printed}"
+        );
+        let id = module.ordered_functions()[0];
+        assert_eq!(module.functions[id].align(), Some(16));
+        let reparsed = parse_module(&printed).expect("reparse");
+        assert_eq!(print_module(&reparsed), printed);
+    }
+
+    #[test]
+    fn ppc_special_text_matches_oracle() {
+        let source = r#"
+@q = global ppc_fp128 +qnan
+@n = global ppc_fp128 +nan(0x1)
+@s = global ppc_fp128 +snan(0x1)
+@i = global ppc_fp128 -inf
+"#;
+        let module = parse_module(source).expect("parse ppc specials");
+        let printed = print_module(&module);
+        assert!(printed.contains("@q = global ppc_fp128 +qnan"), "{printed}");
+        assert!(printed.contains("@n = global ppc_fp128 +qnan"), "{printed}");
+        assert!(printed.contains("@s = global ppc_fp128 +qnan"), "{printed}");
+        assert!(printed.contains("@i = global ppc_fp128 -inf"), "{printed}");
+    }
+
+    #[test]
+    fn decimal_float_overflow_and_underflow_match_llvm() {
+        for source in [
+            "@x = global half 1.0e-20",
+            "@x = global bfloat 1.0e-50",
+            "@x = global half 2.9802322387695312e-8",
+            "@x = global half 65520.0",
+            "@x = global float 3.4028236e38",
+            "@x = global fp128 1.0e-4967",
+            "@x = global fp128 1.0e4933",
+            "@x = global x86_fp80 1.1897314953572318e4932",
+            "@x = global ppc_fp128 1.0e309",
+        ] {
+            parse_module(source).expect_err("decimal constant must not overflow or underflow");
+        }
+        for source in [
+            "@x = global half 2.99e-8",
+            "@x = global fp128 6.5e-4966",
+            "@x = global fp128 1.0e4932",
+        ] {
+            parse_module(source).expect("decimal constant is representable");
+        }
+    }
+
+    #[test]
+    fn rounds_half_and_bfloat_literals() {
+        let source = r#"
+@below_h = global half 1.0014648437499998
+@mid_h = global half 1.00146484375
+@above_h = global half 1.0014648437500002
+@below_b = global bfloat 1.0039062499999998
+@mid_b = global bfloat 1.00390625
+@above_b = global bfloat 1.0039062500000002
+"#;
+        let module = parse_module(source).expect("parse");
+        let printed = print_module(&module);
+        assert!(
+            printed.contains("@below_h = global half 1.000980e+00"),
+            "{printed}"
+        );
+        assert!(
+            printed.contains("@mid_h = global half 1.001950e+00"),
+            "{printed}"
+        );
+        assert!(
+            printed.contains("@above_h = global half 1.001950e+00"),
+            "{printed}"
+        );
+        assert!(
+            printed.contains("@below_b = global bfloat 1.000000e+00"),
+            "{printed}"
+        );
+        assert!(
+            printed.contains("@mid_b = global bfloat 1.000000e+00"),
+            "{printed}"
+        );
+        assert!(
+            printed.contains("@above_b = global bfloat 1.007810e+00"),
+            "{printed}"
+        );
+    }
+
+    #[test]
+    fn accepts_self_and_forward_local_references() {
+        let source = r#"
+define void @self() {
+entry:
+  %x = add i32 %x, 1
+  ret void
+}
+
+define void @forward() {
+entry:
+  %p = getelementptr i32, ptr null, i32 %n
+  %n = load i32, ptr %p
+  ret void
+}
+"#;
+        let module = parse_module(source).expect("parse");
+        assert!(verify_module(&module).is_ok());
+    }
+
+    #[test]
+    fn parses_switch_cases() {
+        let source = r#"
+define i32 @g(i32 %x) {
+entry:
+  switch i32 %x, label %d [ i32 0, label %a i32 1, label %b ]
+a:
+  ret i32 1
+b:
+  ret i32 2
+d:
+  ret i32 3
+}
+"#;
+        let module = parse_module(source).expect("parse");
+        assert!(verify_module(&module).is_ok());
+        let printed = print_module(&module);
+        println!("{printed}");
+        assert!(
+            printed.contains(
+                "switch i32 %x, label %d [\n    i32 0, label %a\n    i32 1, label %b\n  ]"
+            )
+        );
+    }
+
+    #[test]
+    fn separates_numbered_and_quoted_locals() {
+        let cases = [
+            r#"
+define i32 @f(i32 %0, i32 %"0") {
+entry:
+  %1 = add i32 %0, %"0"
+  ret i32 %1
+}
+"#,
+            r#"
+define i32 @f(i32 %65536, i32 %"65536") {
+entry:
+  %65537 = add i32 %65536, %"65536"
+  ret i32 %65537
+}
+"#,
+        ];
+        for source in cases {
+            let module = parse_module(source).expect("parse numbered and quoted locals");
+            assert!(verify_module(&module).is_ok());
+            let id = module.ordered_functions()[0];
+            let function = &module.functions[id];
+            assert_eq!(function.param_count(), 2);
+            let block = function.blocks.iter().next().expect("entry block").1;
+            let inst = function.insts.get(block.insts[0]);
+            match &inst.kind {
+                InstKind::Binary { lhs, rhs, .. } => {
+                    assert_eq!(lhs.kind(), OperandKind::Local(0));
+                    assert_eq!(rhs.kind(), OperandKind::Local(1));
+                }
+                other => panic!("unexpected instruction: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn keeps_quoted_numeric_names_distinct_across_round_trip() {
+        let source = r#"
+define i32 @f(i32 %"+0", i32 %"+00") {
+entry:
+  ret i32 %"+0"
+}
+"#;
+        let module = parse_module(source).expect("parse quoted numeric parameters");
+        assert!(verify_module(&module).is_ok());
+        let id = module.ordered_functions()[0];
+        let function = &module.functions[id];
+        let first = function.local_name(0).expect("first parameter name");
+        let second = function.local_name(1).expect("second parameter name");
+        assert_ne!(first, second);
+        assert_eq!(module.name(first), "+0");
+        assert_eq!(module.name(second), "+00");
+        let block = function.blocks.iter().next().expect("entry block").1;
+        match &function.insts.get(block.insts[0]).kind {
+            InstKind::Ret { value: Some(value) } => assert_eq!(value.kind(), OperandKind::Local(0)),
+            other => panic!("unexpected terminator: {other:?}"),
+        }
+
+        let printed = print_module(&module);
+        assert!(printed.contains("%\"+0\""));
+        assert!(printed.contains("%\"+00\""));
+        let reparsed = parse_module(&printed).expect("reparse printed module");
+        let id = reparsed.ordered_functions()[0];
+        let function = &reparsed.functions[id];
+        let block = function.blocks.iter().next().expect("entry block").1;
+        match &function.insts.get(block.insts[0]).kind {
+            InstKind::Ret { value: Some(value) } => assert_eq!(value.kind(), OperandKind::Local(0)),
+            other => panic!("unexpected reparsed terminator: {other:?}"),
+        }
+    }
+    #[test]
+    fn keeps_quoted_digit_names_distinct_from_numbered_slots() {
+        let source = r#"
+define i32 @f(i32 %0, i32 %"0") {
+entry:
+  ret i32 %"0"
+}
+"#;
+        let module = parse_module(source).expect("parse quoted digit parameter");
+        let id = module.ordered_functions()[0];
+        let function = &module.functions[id];
+        let slot = function.local_name(0).expect("numbered parameter");
+        let quoted = function.local_name(1).expect("quoted parameter");
+        assert_ne!(slot, quoted);
+        assert_eq!(module.name(slot), "\u{1}0");
+        assert_eq!(module.name(quoted), "0");
+        assert!(function.local_name_is_slot(0));
+        assert!(!function.local_name_is_slot(1));
+
+        let printed = print_module(&module);
+        assert!(printed.contains("i32 %0, i32 %\"0\""), "{printed}");
+        assert!(printed.contains("ret i32 %\"0\""), "{printed}");
+        let reparsed = parse_module(&printed).expect("reparse printed module");
+        let id = reparsed.ordered_functions()[0];
+        let function = &reparsed.functions[id];
+        assert_ne!(
+            function.local_name(0).expect("numbered parameter"),
+            function.local_name(1).expect("quoted parameter")
+        );
+        assert!(function.local_name_is_slot(0));
+        assert!(!function.local_name_is_slot(1));
+    }
+
+    #[test]
+    fn keeps_control_prefixed_quoted_name_distinct_from_slot() {
+        let source = r#"
+define i32 @f(i32 %0, i32 %"\010") {
+entry:
+  ret i32 %0
+}
+"#;
+        let module = parse_module(source).expect("parse control-prefixed parameter");
+        let id = module.ordered_functions()[0];
+        let function = &module.functions[id];
+        assert!(function.local_name_is_slot(0));
+        assert!(!function.local_name_is_slot(1));
+
+        let printed = print_module(&module);
+        assert!(printed.contains(r#"i32 %0, i32 %"\010""#), "{printed}");
+        let reparsed = parse_module(&printed).expect("reparse printed module");
+        let id = reparsed.ordered_functions()[0];
+        let function = &reparsed.functions[id];
+        assert!(function.local_name_is_slot(0));
+        assert!(!function.local_name_is_slot(1));
+    }
+
+    #[test]
+    fn debug_enumerator_keeps_positive_wide_literals() {
+        let source = r#"
+!named = !{!0, !1}
+!0 = !DIEnumerator(name: "large", value: 170141183460469231731687303715884105728, isUnsigned: true)
+!1 = !DIEnumerator(name: "max", value: 340282366920938463463374607431768211455, isUnsigned: true)
+"#;
+        let module = parse_module(source).expect("parse unsigned wide enumerators");
+        let printed = print_module(&module);
+        assert!(
+            printed.contains(
+                "!DIEnumerator(name: \"large\", value: 170141183460469231731687303715884105728, isUnsigned: true)"
+            ),
+            "{printed}"
+        );
+        assert!(
+            printed.contains(
+                "!DIEnumerator(name: \"max\", value: 340282366920938463463374607431768211455, isUnsigned: true)"
+            ),
+            "{printed}"
+        );
+    }
+
+    #[test]
+    fn debug_enumerator_accepts_positive_signed_wide_literal() {
+        let source = r#"
+!named = !{!0}
+!0 = !DIEnumerator(name: "large", value: 170141183460469231731687303715884105728)
+"#;
+        let module = parse_module(source).expect("parse positive 128-bit signed enumerator");
+        let printed = print_module(&module);
+        assert!(
+            printed.contains(
+                "!DIEnumerator(name: \"large\", value: 170141183460469231731687303715884105728)"
+            ),
+            "{printed}"
+        );
+    }
+
+    #[test]
+    fn debug_enumerator_accepts_i128_minimum() {
+        let source = r#"
+!named = !{!0}
+!0 = !DIEnumerator(name: "min", value: -170141183460469231731687303715884105728)
+"#;
+        let module = parse_module(source).expect("parse i128 minimum enumerator");
+        let printed = print_module(&module);
+        assert!(
+            printed.contains(
+                "!DIEnumerator(name: \"min\", value: -170141183460469231731687303715884105728)"
+            ),
+            "{printed}"
+        );
+    }
+
+    #[test]
+    fn parses_wide_and_hex_float_literals_in_target_format() {
+        let source = r#"
+@fp128_hex = global fp128 +0x1.0p0
+@half_mid = global half +0x1.002p0
+@half_above = global half +0x1.0020000000000001p0
+"#;
+        let module = parse_module(source).expect("parse target-width floats");
+        let printed = print_module(&module);
+        assert!(
+            printed.contains("@fp128_hex = global fp128 1.000000e+00"),
+            "{printed}"
+        );
+        assert!(
+            printed.contains("@half_mid = global half 1.000000e+00"),
+            "{printed}"
+        );
+        assert!(
+            printed.contains("@half_above = global half 1.000980e+00"),
+            "{printed}"
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_f0x_widths() {
+        for source in [
+            "@g = global half f0x13C00",
+            "@g = global half f0x1",
+            "@g = global float f0x1234567",
+        ] {
+            parse_module(source).expect_err("f0x width must match the float type");
+        }
+        let module = parse_module("@g = global half f0x3C00").expect("valid half f0x");
+        assert!(print_module(&module).contains("@g = global half 1.000000e+00"));
+    }
+
+    #[test]
+    fn signaling_nan_payload_clears_the_quiet_bit() {
+        let module = parse_module("@g = global float +snan(0x400000)").expect("parse snan");
+        let printed = print_module(&module);
+        assert!(
+            printed.contains("@g = global float +snan(0x200000)"),
+            "{printed}"
+        );
+    }
+
+    #[test]
+    fn x87_pseudo_denormals_print_canonically() {
+        let source = r#"
+@positive = global x86_fp80 f0x00008000000000000000
+@negative = global x86_fp80 f0x80008000000000000000
+"#;
+        let module = parse_module(source).expect("parse x87 pseudo-denormals");
+        let printed = print_module(&module);
+        assert!(
+            printed.contains("@positive = global x86_fp80 f0x00018000000000000000"),
+            "{printed}"
+        );
+        assert!(
+            printed.contains("@negative = global x86_fp80 f0x80018000000000000000"),
+            "{printed}"
+        );
+    }
+
+    #[test]
+    fn comments_adjacent_to_numbers_lex_separately() {
+        let source = "@g = global i32 7/* note */\n@h = global i32 8\n";
+        let module = parse_module(source).expect("parse adjacent comment");
+        assert_eq!(module.globals.len(), 2);
+        parse_module("@g = global i32 7 /* ends at eof */").expect("comment ending at eof");
+        let error = parse_module("@g = global i32 7\n/*/\n").expect_err("unterminated comment");
+        assert!(error.message.contains("unterminated"), "{error:?}");
+    }
+
+    #[test]
+    fn rejects_zero_width_integer_and_byte_types() {
+        for source in ["@g = global b0 0", "@g = global i0 0"] {
+            let error = parse_module(source).expect_err("zero width type");
+            assert!(error.message.contains("invalid"), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn atomic_byte_loads_and_stores_verify() {
+        let source = r#"
+define b8 @load_b8(ptr %p) {
+entry:
+  %v = load atomic b8, ptr %p monotonic, align 1
+  ret b8 %v
+}
+define void @store_b8(ptr %p, b8 %v) {
+entry:
+  store atomic b8 %v, ptr %p monotonic, align 1
+  ret void
+}
+define <2 x b8> @load_v2b8(ptr %p) {
+entry:
+  %v = load atomic <2 x b8>, ptr %p monotonic, align 2
+  ret <2 x b8> %v
+}
+"#;
+        let module = parse_module(source).expect("parse atomic bytes");
+        verify_module(&module).expect("verify atomic bytes");
+    }
+
+    #[test]
+    fn atomic_byte_access_widths_match_llvm() {
+        let valid = r#"
+define <2 x b4> @load_v2b4(ptr %p) {
+entry:
+  %v = load atomic <2 x b4>, ptr %p monotonic, align 1
+  ret <2 x b4> %v
+}
+"#;
+        verify_module(&parse_module(valid).expect("parse 8-bit byte vector"))
+            .expect("8-bit atomic");
+
+        for source in [
+            r#"
+define void @store_b24(ptr %p, b24 %v) {
+entry:
+  store atomic b24 %v, ptr %p monotonic, align 4
+  ret void
+}
+"#,
+            r#"
+define <3 x b8> @load_v3b8(ptr %p) {
+entry:
+  %v = load atomic <3 x b8>, ptr %p monotonic, align 4
+  ret <3 x b8> %v
+}
+"#,
+            r#"
+define b4 @load_b4(ptr %p) {
+entry:
+  %v = load atomic b4, ptr %p monotonic, align 1
+  ret b4 %v
+}
+"#,
+            r#"
+define <3 x b4> @load_v3b4(ptr %p) {
+entry:
+  %v = load atomic <3 x b4>, ptr %p monotonic, align 2
+  ret <3 x b4> %v
+}
+"#,
+        ] {
+            let module = parse_module(source).expect("parse non-power-of-two atomic");
+            verify_module(&module).expect_err("non-power-of-two atomic must fail");
+        }
+    }
+
+    #[test]
+    fn short_local_keys_mix_suffix_bits() {
+        let mut buckets = std::collections::HashSet::new();
+        for index in 1..=1000 {
+            let key = short_name_key(&format!("add{index}")).expect("short key");
+            buckets.insert(key & 2047);
+        }
+        assert!(buckets.len() > 700, "only {} buckets", buckets.len());
+    }
+
+    #[test]
+    fn release_callback_reports_consumed_source() {
+        let source = "define i32 @f() {\nentry:\n  ret i32 0\n}\n";
+        let mut calls = 0;
+        let module = parse_module_with_release(source, |_| {
+            calls += 1;
+        })
+        .expect("parse with release callback");
+        assert!(calls > 0);
+        assert_eq!(module.functions.len(), 1);
+    }
+
+    #[test]
+    fn global_attributes_form_first_use_groups() {
+        let source = r#"
+@g1 = global i32 7 "key" = "value" "key2" = "value2"
+@g2 = global i32 2, align 4 "key3" = "value3"
+@g3 = global i32 2 #0
+@g4 = global i32 2, align 4 "key5" = "value5" #0
+
+attributes #0 = { "string" = "value" nobuiltin norecurse }
+"#;
+        let module = parse_module(source).expect("parse global attributes");
+        let groups: Vec<Option<u32>> = module.globals.iter().map(|(_, g)| g.attr_group).collect();
+        assert_eq!(groups, [Some(1), Some(2), Some(0), Some(3)]);
+        let texts: Vec<&str> = groups
+            .iter()
+            .map(|group| module.attr_group_text(group.unwrap()).unwrap())
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                r#""key"="value" "key2"="value2""#,
+                r#""key3"="value3""#,
+                r#""string"="value" nobuiltin norecurse"#,
+                r#"nobuiltin norecurse "key5"="value5" "string"="value""#,
+            ]
+        );
+    }
+
+    #[test]
+    fn unsuffixed_minmax_intrinsics_are_mangled() {
+        let source = r#"
+define i16 @f(i8 %x, i8 %y) {
+entry:
+  %a = zext i8 %x to i16
+  %b = zext i8 %y to i16
+  %r = call i16 @llvm.umax(i16 %a, i16 %b)
+  ret i16 %r
+}
+"#;
+        let mut module = parse_module(source).expect("parse minmax intrinsic");
+        let name = module.intern("llvm.umax.i16");
+        assert!(module.function_named(name).is_some());
+    }
+}

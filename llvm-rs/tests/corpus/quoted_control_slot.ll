@@ -1,0 +1,4 @@
+define i32 @f(i32 %0, i32 %"\010") {
+entry:
+  ret i32 %0
+}

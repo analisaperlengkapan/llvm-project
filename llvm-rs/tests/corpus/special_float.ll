@@ -1,0 +1,14 @@
+@h1 = global half +inf
+@h2 = global half -qnan
+@h3 = global half +snan(0x1)
+@b1 = global bfloat +qnan
+@f1 = global float +inf
+@f2 = global float -snan(0x1)
+@d1 = global double +nan(0xDEADBEEF)
+@x1 = global x86_fp80 +inf
+@x2 = global x86_fp80 -qnan
+@l1 = global fp128 +nan(0xDEADBEEF)
+@l2 = global fp128 -inf
+@p1 = global ppc_fp128 +inf
+@p2 = global ppc_fp128 -qnan
+@p3 = global ppc_fp128 +nan(0x1)

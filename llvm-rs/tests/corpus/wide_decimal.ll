@@ -1,0 +1,17 @@
+@next = global fp128 1.0000000000000000000000000000000002
+@tenth = global fp128 0.1
+@one = global fp128 1.0
+@half_above = global half 1.0004882812500000000000001
+@ppc_tenth = global ppc_fp128 0.1
+@ppc_negative_tenth = global ppc_fp128 -0.1
+@double_long = global double 1.00000000000000011102230246251565404239
+@fp128_long = global fp128 1.0000000000000000000000000000000000962965
+@half_below_midpoint = global half 8.9406967e-8
+@half_at_midpoint = global half 8.9406967163085938e-8
+@ppc_below_two = global ppc_fp128 1.9999999999999999
+@ppc_below_two_negative = global ppc_fp128 -1.9999999999999999
+@ppc_below_one = global ppc_fp128 0.99999999999999999
+@ppc_below_one_negative = global ppc_fp128 -0.99999999999999999
+@ppc_tiny = global ppc_fp128 9.0e-324
+@ppc_subnormal_below_midpoint = global ppc_fp128 7.4109846876186975e-324
+@ppc_subnormal_below_midpoint_negative = global ppc_fp128 -7.4109846876186975e-324

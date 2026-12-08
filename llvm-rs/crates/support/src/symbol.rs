@@ -1,0 +1,320 @@
+//! String interning for names that appear many times.
+
+use core::fmt;
+use core::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+
+use crate::FastHashMap;
+
+/// Returns true when `name` can be printed without quotes.
+pub fn is_unquoted_name(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    if name.bytes().all(|byte| byte.is_ascii_digit()) {
+        return true;
+    }
+    let mut bytes = name.bytes();
+    let first = bytes.next().expect("checked non-empty");
+    if !is_name_start(first) {
+        return false;
+    }
+    bytes.all(is_name_char)
+}
+
+fn is_name_start(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || matches!(byte, b'-' | b'.' | b'_')
+}
+
+fn is_name_char(byte: u8) -> bool {
+    is_name_start(byte) || byte.is_ascii_digit()
+}
+
+/// A handle to an interned string.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Symbol(u32);
+
+impl Symbol {
+    /// Creates a handle from a raw index.
+    ///
+    /// The caller is responsible for using an index from the same interner.
+    pub const fn from_raw(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    /// Returns the raw index.
+    pub const fn raw(self) -> u32 {
+        self.0
+    }
+}
+
+/// Interner that keeps names in one byte arena.
+///
+/// The open-addressed table stores symbol indices rather than owned keys, so
+/// interning a name allocates only when the arena grows.
+pub struct Interner {
+    storage: String,
+    names: Vec<(u32, u32)>,
+    buckets: Vec<u32>,
+    shared: Mutex<FastHashMap<Symbol, Arc<str>>>,
+    short_cache: [Option<(u64, Symbol)>; SHORT_CACHE_LEN],
+    unquoted: Vec<AtomicU8>,
+}
+
+const SHORT_CACHE_LEN: usize = 256;
+const UNCLASSIFIED: u8 = 0;
+const QUOTED: u8 = 1;
+const UNQUOTED: u8 = 2;
+
+impl Default for Interner {
+    fn default() -> Self {
+        Self {
+            storage: String::new(),
+            names: Vec::new(),
+            buckets: Vec::new(),
+            shared: Mutex::new(FastHashMap::default()),
+            short_cache: [None; SHORT_CACHE_LEN],
+            unquoted: Vec::new(),
+        }
+    }
+}
+
+#[inline]
+fn short_name_key(name: &str) -> Option<u64> {
+    let bytes = name.as_bytes();
+    if bytes.len() > 7 {
+        return None;
+    }
+    let mut key = (bytes.len() as u64) << 56;
+    for (index, &byte) in bytes.iter().enumerate() {
+        key |= u64::from(byte) << (index * 8);
+    }
+    Some(key)
+}
+
+#[inline]
+fn short_cache_index(key: u64) -> usize {
+    let mixed = key.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(23);
+    (mixed as usize) & (SHORT_CACHE_LEN - 1)
+}
+
+const HASH_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const HASH_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+#[inline]
+fn hash_name(name: &str) -> u64 {
+    let mut hash = HASH_OFFSET;
+    for &byte in name.as_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(HASH_PRIME);
+    }
+    hash
+}
+
+impl Interner {
+    /// Creates an empty interner.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Interns `name` and returns its handle.
+    #[inline]
+    pub fn intern(&mut self, name: &str) -> Symbol {
+        let short = short_name_key(name);
+        if let Some(key) = short
+            && let Some((cached_key, symbol)) = self.short_cache[short_cache_index(key)]
+            && cached_key == key
+        {
+            return symbol;
+        }
+        self.ensure_capacity();
+        let hash = hash_name(name);
+        if let Some(symbol) = self.find(name, hash) {
+            if let Some(key) = short {
+                self.short_cache[short_cache_index(key)] = Some((key, symbol));
+            }
+            return symbol;
+        }
+        let offset = u32::try_from(self.storage.len()).expect("symbol storage exceeds 4 GiB");
+        let len = u32::try_from(name.len()).expect("symbol exceeds 4 GiB");
+        self.storage.push_str(name);
+        let symbol = Symbol(u32::try_from(self.names.len()).expect("too many interned symbols"));
+        self.names.push((offset, len));
+        self.unquoted.push(AtomicU8::new(UNCLASSIFIED));
+        self.insert(symbol, hash);
+        if let Some(key) = short {
+            self.short_cache[short_cache_index(key)] = Some((key, symbol));
+        }
+        symbol
+    }
+
+    /// Returns whether the symbol prints without quotes, classifying lazily.
+    #[inline]
+    pub fn is_unquoted(&self, symbol: Symbol) -> bool {
+        let state = &self.unquoted[symbol.0 as usize];
+        match state.load(Ordering::Relaxed) {
+            UNQUOTED => true,
+            QUOTED => false,
+            _ => {
+                let unquoted = is_unquoted_name(self.resolve(symbol));
+                state.store(if unquoted { UNQUOTED } else { QUOTED }, Ordering::Relaxed);
+                unquoted
+            }
+        }
+    }
+
+    /// Resolves a handle back to its string.
+    #[inline]
+    pub fn resolve(&self, symbol: Symbol) -> &str {
+        let (offset, len) = self.names[symbol.0 as usize];
+        let offset = offset as usize;
+        &self.storage[offset..offset + len as usize]
+    }
+
+    /// Resolves a handle into a shared string allocation.
+    ///
+    /// The allocation is created on the first lookup and reused afterwards.
+    pub fn resolve_shared(&self, symbol: Symbol) -> Arc<str> {
+        let mut shared = self.shared.lock().expect("interner shared lock");
+        if let Some(existing) = shared.get(&symbol) {
+            return Arc::clone(existing);
+        }
+        let value: Arc<str> = Arc::from(self.resolve(symbol));
+        shared.insert(symbol, Arc::clone(&value));
+        value
+    }
+
+    /// Returns the number of distinct strings.
+    pub fn len(&self) -> usize {
+        self.names.len()
+    }
+
+    /// Returns true when nothing has been interned.
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    /// Removes every string. Existing handles become invalid.
+    pub fn clear(&mut self) {
+        self.storage.clear();
+        self.names.clear();
+        self.buckets.clear();
+        self.shared.get_mut().expect("interner shared lock").clear();
+        self.short_cache = [None; SHORT_CACHE_LEN];
+        self.unquoted.clear();
+    }
+
+    fn ensure_capacity(&mut self) {
+        if self.buckets.is_empty() {
+            self.buckets.resize(64, 0);
+        } else if (self.names.len() + 1) * 4 >= self.buckets.len() * 3 {
+            self.rehash(self.buckets.len() * 2);
+        }
+    }
+
+    fn rehash(&mut self, capacity: usize) {
+        self.buckets.clear();
+        self.buckets.resize(capacity, 0);
+        for index in 0..self.names.len() {
+            let symbol = Symbol(index as u32);
+            let hash = hash_name(self.resolve(symbol));
+            self.insert(symbol, hash);
+        }
+    }
+
+    #[inline]
+    fn find(&self, name: &str, hash: u64) -> Option<Symbol> {
+        let mask = self.buckets.len() - 1;
+        let mut index = hash as usize & mask;
+        loop {
+            let slot = self.buckets[index];
+            if slot == 0 {
+                return None;
+            }
+            let symbol = Symbol(slot - 1);
+            if self.resolve(symbol) == name {
+                return Some(symbol);
+            }
+            index = (index + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, symbol: Symbol, hash: u64) {
+        let mask = self.buckets.len() - 1;
+        let mut index = hash as usize & mask;
+        while self.buckets[index] != 0 {
+            index = (index + 1) & mask;
+        }
+        self.buckets[index] = symbol.0 + 1;
+    }
+}
+
+impl fmt::Debug for Interner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list()
+            .entries(self.names.iter().map(|&(offset, len)| {
+                let offset = offset as usize;
+                &self.storage[offset..offset + len as usize]
+            }))
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deduplicates_names() {
+        let mut interner = Interner::new();
+        let a = interner.intern("add");
+        let b = interner.intern("sub");
+        let c = interner.intern("add");
+        assert_eq!(a, c);
+        assert_ne!(a, b);
+        assert_eq!(interner.len(), 2);
+        assert_eq!(interner.resolve(a), "add");
+        assert_eq!(interner.resolve(b), "sub");
+    }
+
+    #[test]
+    fn clear_invalidates_contents() {
+        let mut interner = Interner::new();
+        interner.intern("x");
+        interner.clear();
+        assert!(interner.is_empty());
+    }
+
+    #[test]
+    fn shared_lookup_reuses_allocation() {
+        let mut interner = Interner::new();
+        let symbol = interner.intern("shared");
+        let first = interner.resolve_shared(symbol);
+        let second = interner.resolve_shared(symbol);
+        assert!(Arc::ptr_eq(&first, &second));
+    }
+
+    #[test]
+    fn shared_names_are_stored_lazily() {
+        let mut interner = Interner::new();
+        let symbol = interner.intern("lazy");
+        assert!(interner.shared.lock().expect("lock").is_empty());
+        let _ = interner.resolve_shared(symbol);
+        assert_eq!(interner.shared.lock().expect("lock").len(), 1);
+    }
+    #[test]
+    fn grows_across_rehashes() {
+        let mut interner = Interner::new();
+        for index in 0..1000 {
+            let name = format!("name{index}");
+            assert_eq!(interner.intern(&name), interner.intern(&name));
+        }
+        for index in 0..1000 {
+            assert_eq!(
+                interner.resolve(Symbol(index)).to_string(),
+                format!("name{index}")
+            );
+        }
+    }
+}

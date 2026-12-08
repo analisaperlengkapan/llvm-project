@@ -1,0 +1,9 @@
+!llvm.dbg.cu = !{!0}
+!0 = distinct !DICompileUnit(language: DW_LANG_C, file: !1, producer: "test", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug, imports: !2)
+!1 = !DIFile(filename: "a.c", directory: "/")
+!2 = !{!3}
+!3 = !DIImportedEntity(tag: DW_TAG_imported_module, name: "ns", scope: !0, entity: !4, file: !1, line: 3, elements: !5)
+!4 = !DINamespace(scope: !0, name: "ns", exportSymbols: true)
+!5 = !{}
+!llvm.module.flags = !{!6}
+!6 = !{i32 2, !"Debug Info Version", i32 3}
