@@ -1,0 +1,7 @@
+[alias]
+xtask = "run --quiet --package xtask --"
+
+[build]
+# Relative to llvm-rs/: keeps build output in the git-ignored /build tree where
+# utils/rust-native/rn_lit.py and rn_bench.py look for the binaries.
+target-dir = "../build/llvm-rs-target"

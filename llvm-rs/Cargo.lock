@@ -29,3 +29,7 @@ dependencies = [
  "llvm-rust-ir",
  "llvm-rust-support",
 ]
+
+[[package]]
+name = "xtask"
+version = "0.1.0"

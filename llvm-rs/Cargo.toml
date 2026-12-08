@@ -5,6 +5,7 @@ members = [
     "crates/ir",
     "crates/bitcode",
     "crates/tools",
+    "xtask",
 ]
 
 [workspace.package]

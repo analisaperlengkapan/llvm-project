@@ -1,0 +1,346 @@
+//! `cargo xtask <command>`: developer commands for the rust-native branch.
+//!
+//! Every gate in `/AGENTS.md` (rule R2) has a command here, so agents and CI
+//! run exactly the same steps. The heavy lifting for lit, benchmarks, the tree
+//! audit and the upstream delta lives in `utils/rust-native/*.py` because it
+//! drives LLVM's Python-based lit and git.
+
+use std::env;
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+const USAGE: &str = "\
+usage: cargo xtask <command> [args]
+
+  ci              fmt --check, clippy -D warnings, tests, determinism, tree audit
+  oracle          configure and build the C++ oracle (build/oracle-assert, build/oracle-perf)
+  diff            differential corpus against build/oracle-assert
+  lit [args]      unmodified llvm/test with Rust tools swapped in (rn_lit.py; --check/--update)
+  bench [args]    tool performance against build/oracle-perf (rn_bench.py; --update)
+  determinism     same output twice and with 1 vs N threads
+  audit           tree layout and rule R1 (audit_tree.py)
+  upstream-delta [args]  upstream commits to port (upstream_delta.py; --write)
+";
+
+/// Tools the oracle must provide for lit, the differential check and the benchmarks.
+const PERF_TOOLS: &[&str] = &[
+    "llvm-as",
+    "llvm-dis",
+    "llvm-bcanalyzer",
+    "opt",
+    "llc",
+    "llvm-mc",
+];
+
+fn main() -> ExitCode {
+    let mut args = env::args_os().skip(1);
+    let Some(command) = args.next() else {
+        eprint!("{USAGE}");
+        return ExitCode::FAILURE;
+    };
+    let rest: Vec<OsString> = args.collect();
+    let result = match command.to_str().unwrap_or("") {
+        "ci" => ci(),
+        "oracle" => oracle(),
+        "diff" => diff(),
+        "lit" => lit(&rest),
+        "bench" => bench(&rest),
+        "determinism" => determinism(),
+        "audit" => python("audit_tree.py", &rest),
+        "upstream-delta" => python("upstream_delta.py", &rest),
+        "help" | "-h" | "--help" => {
+            print!("{USAGE}");
+            Ok(())
+        }
+        other => Err(format!("unknown command `{other}`\n{USAGE}")),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            eprintln!("xtask: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+type Result<T = ()> = std::result::Result<T, String>;
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("xtask lives in llvm-rs/xtask")
+        .to_path_buf()
+}
+
+fn repo_root() -> PathBuf {
+    workspace_root()
+        .parent()
+        .expect("llvm-rs lives in the repository root")
+        .to_path_buf()
+}
+
+fn target_dir() -> PathBuf {
+    env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| repo_root().join("build/llvm-rs-target"))
+}
+
+fn run(command: &mut Command) -> Result {
+    let shown = format!("{command:?}");
+    let status = command
+        .status()
+        .map_err(|error| format!("cannot run {shown}: {error}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("command failed ({status}): {shown}"))
+    }
+}
+
+fn cargo() -> Command {
+    let mut command = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
+    command.current_dir(workspace_root());
+    command
+}
+
+fn python(script: &str, args: &[OsString]) -> Result {
+    run(Command::new("python3")
+        .arg(repo_root().join("utils/rust-native").join(script))
+        .args(args)
+        .current_dir(repo_root()))
+}
+
+fn build_release_tools() -> Result {
+    run(cargo().args(["build", "--release", "-p", "llvm-rust-tools"]))
+}
+
+fn ci() -> Result {
+    run(cargo().args(["fmt", "--all", "--check"]))?;
+    run(cargo().args([
+        "clippy",
+        "--workspace",
+        "--all-targets",
+        "--",
+        "-D",
+        "warnings",
+    ]))?;
+    run(cargo().args(["test", "--workspace"]))?;
+    determinism()?;
+    python("audit_tree.py", &[])?;
+    println!("xtask ci: all gates passed");
+    Ok(())
+}
+
+/// Pick a CMake new enough for LLVM (3.31+), preferring the isolated venv
+/// that `docs/rust-native/TESTING.md` describes.
+fn cmake_and_generator() -> Result<(PathBuf, &'static str, Option<PathBuf>)> {
+    let venv = repo_root().join("build/tools-venv/bin");
+    let cmake = if venv.join("cmake").exists() {
+        venv.join("cmake")
+    } else {
+        PathBuf::from("cmake")
+    };
+    let version = Command::new(&cmake)
+        .arg("--version")
+        .output()
+        .map_err(|error| format!("cmake not found ({error}); see TESTING.md"))?;
+    let text = String::from_utf8_lossy(&version.stdout);
+    let numbers: Vec<u32> = text
+        .split_whitespace()
+        .nth(2)
+        .unwrap_or("0")
+        .split('.')
+        .filter_map(|part| part.parse().ok())
+        .collect();
+    if numbers.as_slice() < [3, 31].as_slice() {
+        return Err(format!(
+            "LLVM needs CMake 3.31 or newer, found `{}`. Create an isolated one:\n  \
+             python3 -m venv build/tools-venv && build/tools-venv/bin/pip install cmake ninja",
+            text.lines().next().unwrap_or("?")
+        ));
+    }
+    let ninja = if venv.join("ninja").exists() {
+        Some(venv.join("ninja"))
+    } else {
+        None
+    };
+    let generator = if ninja.is_some()
+        || Command::new("ninja")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    {
+        "Ninja"
+    } else {
+        "Unix Makefiles"
+    };
+    Ok((cmake, generator, ninja))
+}
+
+fn oracle() -> Result {
+    let (cmake, generator, ninja) = cmake_and_generator()?;
+    let root = repo_root();
+    let configs: [(&str, &[&str], Option<&[&str]>); 2] = [
+        (
+            "build/oracle-assert",
+            &["-DLLVM_ENABLE_ASSERTIONS=ON"],
+            None, // everything: lit needs FileCheck, not, count, opt, ...
+        ),
+        (
+            "build/oracle-perf",
+            &["-DLLVM_ENABLE_ASSERTIONS=OFF", "-DLLVM_INCLUDE_TESTS=OFF"],
+            Some(PERF_TOOLS),
+        ),
+    ];
+    for (dir, extra, targets) in configs {
+        let build = root.join(dir);
+        if !build.join("CMakeCache.txt").exists() {
+            let mut configure = Command::new(&cmake);
+            configure
+                .current_dir(&root)
+                .args(["-S", "llvm", "-B", dir, "-G", generator])
+                .args([
+                    "-DCMAKE_BUILD_TYPE=Release",
+                    "-DLLVM_TARGETS_TO_BUILD=X86;AArch64",
+                    "-DLLVM_INCLUDE_BENCHMARKS=OFF",
+                    "-DLLVM_INCLUDE_EXAMPLES=OFF",
+                    "-DLLVM_ENABLE_ZSTD=OFF",
+                    "-DLLVM_PARALLEL_LINK_JOBS=12",
+                ])
+                .args(extra);
+            if let Some(ninja) = &ninja {
+                configure.arg(format!("-DCMAKE_MAKE_PROGRAM={}", ninja.display()));
+            }
+            run(&mut configure)?;
+        }
+        let mut build_cmd = Command::new(&cmake);
+        build_cmd.current_dir(&root).args(["--build", dir]);
+        if let Some(targets) = targets {
+            build_cmd.arg("--target").args(targets);
+        }
+        run(&mut build_cmd)?;
+    }
+    println!("xtask oracle: build/oracle-assert and build/oracle-perf are up to date");
+    Ok(())
+}
+
+fn oracle_bin(kind: &str) -> Result<PathBuf> {
+    let bin = repo_root().join(format!("build/oracle-{kind}/bin"));
+    if bin.join("llvm-as").exists() {
+        Ok(bin)
+    } else {
+        Err(format!(
+            "{} not built; run `cargo xtask oracle` first",
+            bin.display()
+        ))
+    }
+}
+
+fn diff() -> Result {
+    let bin = oracle_bin("assert")?;
+    run(Command::new("bash")
+        .arg(workspace_root().join("tests/differential.sh"))
+        .env("LLVM_BIN", &bin)
+        .env("CARGO_TARGET_DIR", target_dir())
+        .current_dir(workspace_root()))
+}
+
+fn lit(args: &[OsString]) -> Result {
+    oracle_bin("assert")?;
+    build_release_tools()?;
+    let mut all = vec![
+        OsString::from("--rust-bin"),
+        target_dir().join("release").into_os_string(),
+    ];
+    all.extend_from_slice(args);
+    python("rn_lit.py", &all)
+}
+
+fn bench(args: &[OsString]) -> Result {
+    oracle_bin("perf")?;
+    build_release_tools()?;
+    let corpus = repo_root().join("build/bench-corpus/mixed-1000.ll");
+    if !corpus.exists() {
+        fs::create_dir_all(corpus.parent().expect("corpus has a parent"))
+            .map_err(|error| error.to_string())?;
+        run(Command::new("python3")
+            .arg("-I")
+            .arg(workspace_root().join("tests/bench.py"))
+            .arg("--emit")
+            .arg(&corpus)
+            .arg("--emit-only"))?;
+    }
+    let mut all = vec![
+        OsString::from("--rust-bin"),
+        target_dir().join("release").into_os_string(),
+        OsString::from("--corpus"),
+        corpus.into_os_string(),
+    ];
+    all.extend_from_slice(args);
+    python("rn_bench.py", &all)
+}
+
+/// Rule R2: identical output across repeated runs and across thread counts.
+/// The tools size their thread pools with `available_parallelism`, which
+/// follows the CPU affinity mask, so `taskset -c 0` forces one thread.
+fn determinism() -> Result {
+    build_release_tools()?;
+    let release = target_dir().join("release");
+    let scratch = target_dir().join("determinism");
+    fs::create_dir_all(&scratch).map_err(|error| error.to_string())?;
+    let corpus = workspace_root().join("tests/corpus");
+    let mut inputs: Vec<PathBuf> = fs::read_dir(&corpus)
+        .map_err(|error| format!("{}: {error}", corpus.display()))?
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|path| matches!(path.extension().and_then(|e| e.to_str()), Some("ll" | "bc")))
+        .collect();
+    inputs.sort();
+    let mut checked = 0;
+    let mut failures = Vec::new();
+    for input in &inputs {
+        let tool = if input.extension().is_some_and(|e| e == "ll") {
+            "llvm-as-rust"
+        } else {
+            "llvm-dis-rust"
+        };
+        let mut outputs = Vec::new();
+        for (index, pinned) in [false, false, true].into_iter().enumerate() {
+            let out = scratch.join(format!("out{index}"));
+            let mut command = if pinned {
+                let mut c = Command::new("taskset");
+                c.args(["-c", "0"]).arg(release.join(tool));
+                c
+            } else {
+                Command::new(release.join(tool))
+            };
+            let status = command
+                .arg(input)
+                .arg("-o")
+                .arg(&out)
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map_err(|error| error.to_string())?;
+            outputs.push(status.success().then(|| fs::read(&out).unwrap_or_default()));
+        }
+        // Inputs the tool rejects are skipped; rejection itself must be stable.
+        if outputs.iter().all(Option::is_none) {
+            continue;
+        }
+        checked += 1;
+        if !(outputs[0] == outputs[1] && outputs[1] == outputs[2]) {
+            failures.push(input.display().to_string());
+        }
+    }
+    if failures.is_empty() {
+        println!("xtask determinism: {checked} inputs identical across 2 runs and 1 vs N threads");
+        Ok(())
+    } else {
+        Err(format!(
+            "non-deterministic output for {} inputs:\n  {}",
+            failures.len(),
+            failures.join("\n  ")
+        ))
+    }
+}
