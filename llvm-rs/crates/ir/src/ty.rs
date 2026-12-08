@@ -464,7 +464,20 @@ impl TypeTable {
 
     /// Returns a display wrapper that resolves nested type handles.
     pub fn display(&self, id: TypeId) -> TypeDisplay<'_> {
-        TypeDisplay { table: self, id }
+        TypeDisplay {
+            table: self,
+            id,
+            limit: usize::MAX,
+        }
+    }
+
+    /// Returns a display wrapper that stops after `limit` bytes.
+    pub fn display_bounded(&self, id: TypeId, limit: usize) -> TypeDisplay<'_> {
+        TypeDisplay {
+            table: self,
+            id,
+            limit,
+        }
     }
 
     /// Convenience constructors.
@@ -779,95 +792,152 @@ pub fn write_u64(out: &mut String, mut value: u64) {
 pub struct TypeDisplay<'a> {
     table: &'a TypeTable,
     id: TypeId,
+    limit: usize,
+}
+
+const TYPE_DISPLAY_MAX_DEPTH: usize = 64;
+
+struct LimitedWriter<'a, 'b> {
+    inner: &'a mut fmt::Formatter<'b>,
+    remaining: usize,
+}
+
+impl fmt::Write for LimitedWriter<'_, '_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        if self.remaining == 0 {
+            return Ok(());
+        }
+        if text.len() <= self.remaining {
+            self.remaining -= text.len();
+            return self.inner.write_str(text);
+        }
+        let available = self.remaining.saturating_sub(3);
+        let mut end = 0;
+        for (index, ch) in text.char_indices() {
+            let next = index + ch.len_utf8();
+            if next > available {
+                break;
+            }
+            end = next;
+        }
+        self.inner.write_str(&text[..end])?;
+        self.remaining = 0;
+        self.inner.write_str("...")
+    }
+}
+
+fn fmt_type(
+    table: &TypeTable,
+    id: TypeId,
+    out: &mut LimitedWriter<'_, '_>,
+    depth: usize,
+) -> fmt::Result {
+    if out.remaining == 0 {
+        return Ok(());
+    }
+    if depth >= TYPE_DISPLAY_MAX_DEPTH {
+        return out.write_str("...");
+    }
+    match table.get(id) {
+        Type::Void => out.write_str("void"),
+        Type::Label => out.write_str("label"),
+        Type::Token => out.write_str("token"),
+        Type::X86Mmx => out.write_str("x86_mmx"),
+        Type::Metadata => out.write_str("metadata"),
+        Type::Opaque => out.write_str("opaque"),
+        Type::Int(bits) => write!(out, "i{bits}"),
+        Type::Byte(bits) => write!(out, "b{bits}"),
+        Type::Float(kind) => out.write_str(kind.as_str()),
+        Type::Pointer(0) => out.write_str("ptr"),
+        Type::Pointer(addrspace) => write!(out, "ptr addrspace({addrspace})"),
+        Type::Array { elem, len } => {
+            write!(out, "[{len} x ")?;
+            fmt_type(table, *elem, out, depth + 1)?;
+            out.write_str("]")
+        }
+        Type::Vector {
+            elem,
+            len,
+            scalable,
+        } => {
+            if *scalable {
+                write!(out, "<vscale x {len} x ")?;
+            } else {
+                write!(out, "<{len} x ")?;
+            }
+            fmt_type(table, *elem, out, depth + 1)?;
+            out.write_str(">")
+        }
+        Type::Target { name, types, ints } => {
+            write!(out, "target(\"{name}\"")?;
+            for ty in types {
+                out.write_str(", ")?;
+                fmt_type(table, *ty, out, depth + 1)?;
+            }
+            for value in ints {
+                write!(out, ", {value}")?;
+            }
+            out.write_str(")")
+        }
+        Type::Struct {
+            name: Some(name), ..
+        } => {
+            out.write_char('%')?;
+            write_name(out, name)
+        }
+        Type::Struct {
+            fields,
+            packed,
+            name: None,
+        } => {
+            if *packed {
+                out.write_str("<{ ")?;
+            } else {
+                out.write_str("{ ")?;
+            }
+            for (index, field) in fields.iter().enumerate() {
+                if index > 0 {
+                    out.write_str(", ")?;
+                }
+                fmt_type(table, *field, out, depth + 1)?;
+            }
+            if *packed {
+                out.write_str(" }>")
+            } else {
+                out.write_str(" }")
+            }
+        }
+        Type::Function {
+            ret,
+            params,
+            varargs,
+        } => {
+            fmt_type(table, *ret, out, depth + 1)?;
+            out.write_str(" (")?;
+            for (index, param) in params.iter().enumerate() {
+                if index > 0 {
+                    out.write_str(", ")?;
+                }
+                fmt_type(table, *param, out, depth + 1)?;
+            }
+            if *varargs {
+                if !params.is_empty() {
+                    out.write_str(", ")?;
+                }
+                out.write_str("...")?;
+            }
+            out.write_char(')')
+        }
+    }
 }
 
 impl fmt::Display for TypeDisplay<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.table.get(self.id) {
-            Type::Void => f.write_str("void"),
-            Type::Label => f.write_str("label"),
-            Type::Token => f.write_str("token"),
-            Type::X86Mmx => f.write_str("x86_mmx"),
-            Type::Metadata => f.write_str("metadata"),
-            Type::Opaque => f.write_str("opaque"),
-            Type::Int(bits) => write!(f, "i{bits}"),
-            Type::Byte(bits) => write!(f, "b{bits}"),
-            Type::Float(kind) => f.write_str(kind.as_str()),
-            Type::Pointer(0) => f.write_str("ptr"),
-            Type::Pointer(addrspace) => write!(f, "ptr addrspace({addrspace})"),
-            Type::Array { elem, len } => {
-                write!(f, "[{len} x {}]", self.table.display(*elem))
-            }
-            Type::Vector {
-                elem,
-                len,
-                scalable,
-            } => {
-                if *scalable {
-                    write!(f, "<vscale x {len} x {}>", self.table.display(*elem))
-                } else {
-                    write!(f, "<{len} x {}>", self.table.display(*elem))
-                }
-            }
-            Type::Target { name, types, ints } => {
-                write!(f, "target(\"{name}\"")?;
-                for ty in types {
-                    write!(f, ", {}", self.table.display(*ty))?;
-                }
-                for value in ints {
-                    write!(f, ", {value}")?;
-                }
-                f.write_str(")")
-            }
-            Type::Struct {
-                name: Some(name), ..
-            } => {
-                f.write_char('%')?;
-                write_name(f, name)
-            }
-            Type::Struct {
-                fields,
-                packed,
-                name: None,
-            } => {
-                if *packed {
-                    f.write_str("<{ ")?;
-                } else {
-                    f.write_str("{ ")?;
-                }
-                for (index, field) in fields.iter().enumerate() {
-                    if index > 0 {
-                        f.write_str(", ")?;
-                    }
-                    write!(f, "{}", self.table.display(*field))?;
-                }
-                if *packed {
-                    f.write_str(" }>")
-                } else {
-                    f.write_str(" }")
-                }
-            }
-            Type::Function {
-                ret,
-                params,
-                varargs,
-            } => {
-                write!(f, "{} (", self.table.display(*ret))?;
-                for (index, param) in params.iter().enumerate() {
-                    if index > 0 {
-                        f.write_str(", ")?;
-                    }
-                    write!(f, "{}", self.table.display(*param))?;
-                }
-                if *varargs {
-                    if !params.is_empty() {
-                        f.write_str(", ")?;
-                    }
-                    f.write_str("...")?;
-                }
-                f.write_char(')')
-            }
-        }
+        let mut out = LimitedWriter {
+            inner: f,
+            remaining: self.limit,
+        };
+        fmt_type(self.table, self.id, &mut out, 0)
     }
 }
 

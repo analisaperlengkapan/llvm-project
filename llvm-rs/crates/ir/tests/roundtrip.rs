@@ -6401,3 +6401,57 @@ fn parser_rejects_mistyped_uses_of_forward_callees() {
         "{error:?}"
     );
 }
+
+#[test]
+fn parser_bounds_huge_type_diagnostics() {
+    let mut source = String::from("%t0 = type { i8, i8 }\n");
+    for index in 1..=32 {
+        source.push_str(&format!(
+            "%t{index} = type [1 x {{ %t{}, %t{} }}]\n",
+            index - 1,
+            index - 1
+        ));
+    }
+    source.push_str(
+        "declare void @f(%t32)\ndefine void @g(i32 %x) {\nentry:\n  call void @f(%t32 %x)\n  ret void\n}\n",
+    );
+    let error = parse_module(&source).expect_err("mistyped aggregate argument must fail");
+    assert!(error.message.contains("defined with type 'i32'"), "{error}");
+    assert!(
+        error.message.len() < 1024,
+        "diagnostic length {}",
+        error.message.len()
+    );
+}
+
+#[test]
+fn nested_nonfoldable_insertelement_stays_a_constant_expression() {
+    let source = r#"
+@g = extern_weak global i32
+define <2 x i8> @f() {
+  ret <2 x i8> insertelement (<2 x i8> insertelement (<2 x i8> poison, i8 42, i32 ptrtoint (ptr @g to i32)), i8 7, i32 0)
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains(
+            "insertelement (<2 x i8> insertelement (<2 x i8> poison, i8 42, i32 ptrtoint (ptr @g to i32)), i8 7, i32 0)"
+        ),
+        "{printed}"
+    );
+}
+
+#[test]
+fn verifier_accepts_equivalent_byte_string_phi_edges() {
+    let source = "define void @f(i1 %c) {\nentry:\n  br i1 %c, label %join, label %join\njoin:\n  %p = phi [2 x i8] [ c\"AB\", %entry ], [ [i8 65, i8 66], %entry ]\n  ret void\n}\n";
+    roundtrip(source);
+
+    let conflict = "define void @f(i1 %c) {\nentry:\n  br i1 %c, label %join, label %join\njoin:\n  %p = phi [2 x i8] [ c\"AB\", %entry ], [ [i8 65, i8 67], %entry ]\n  ret void\n}\n";
+    let error = parse_module(conflict)
+        .and_then(|module| verify_module(&module).map_err(|errors| errors[0].clone()))
+        .expect_err("differing byte-array values must conflict");
+    assert!(
+        error.message.contains("different incoming values"),
+        "{error:?}"
+    );
+}

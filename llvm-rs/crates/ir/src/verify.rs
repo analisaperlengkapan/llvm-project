@@ -1083,8 +1083,8 @@ fn verify_cast(
     if from_len != to_len && op != CastOp::BitCast {
         errors.push(Error::verify(format!(
             "invalid cast opcode for cast from '{}' to '{}'",
-            module.types.display(from),
-            module.types.display(to)
+            module.types.display_bounded(from, 512),
+            module.types.display_bounded(to, 512)
         )));
         return;
     }
@@ -1148,8 +1148,8 @@ fn verify_cast(
     if !valid {
         errors.push(Error::verify(format!(
             "invalid cast opcode for cast from '{}' to '{}'",
-            module.types.display(from),
-            module.types.display(to)
+            module.types.display_bounded(from, 512),
+            module.types.display_bounded(to, 512)
         )));
     }
 }
@@ -2150,12 +2150,41 @@ fn operands_equivalent(module: &Module, lhs: Operand, rhs: Operand) -> bool {
     let (OperandKind::Const(lhs), OperandKind::Const(rhs)) = (lhs.kind(), rhs.kind()) else {
         return false;
     };
-    let lhs = module.constant(lhs);
-    let rhs = module.constant(rhs);
+    constants_equivalent(module, module.constant(lhs), module.constant(rhs))
+}
+
+fn constants_equivalent(
+    module: &Module,
+    lhs: &crate::constant::Constant,
+    rhs: &crate::constant::Constant,
+) -> bool {
     if lhs.ty != rhs.ty {
         return false;
     }
-    (constant_is_zero(module, lhs) && constant_is_zero(module, rhs)) || lhs == rhs
+    if lhs == rhs || (constant_is_zero(module, lhs) && constant_is_zero(module, rhs)) {
+        return true;
+    }
+    match (&lhs.kind, &rhs.kind) {
+        (ConstKind::String(lhs), ConstKind::String(rhs)) => lhs == rhs,
+        (ConstKind::String(bytes), ConstKind::Aggregate(elements))
+        | (ConstKind::Aggregate(elements), ConstKind::String(bytes)) => {
+            elements.len() == bytes.len()
+                && elements.iter().zip(bytes).all(|(element, byte)| {
+                    match module.constant(*element).kind {
+                        ConstKind::Int(value) => value == u128::from(*byte),
+                        ConstKind::ZeroInitializer => *byte == 0,
+                        _ => false,
+                    }
+                })
+        }
+        (ConstKind::Aggregate(lhs), ConstKind::Aggregate(rhs)) => {
+            lhs.len() == rhs.len()
+                && lhs.iter().zip(rhs).all(|(lhs, rhs)| {
+                    constants_equivalent(module, module.constant(*lhs), module.constant(*rhs))
+                })
+        }
+        _ => false,
+    }
 }
 
 fn constant_is_zero(module: &Module, constant: &crate::constant::Constant) -> bool {
@@ -2164,6 +2193,7 @@ fn constant_is_zero(module: &Module, constant: &crate::constant::Constant) -> bo
         ConstKind::Float(bits) => *bits == 0,
         ConstKind::Float128(bits) => *bits == 0,
         ConstKind::Null | ConstKind::ZeroInitializer => true,
+        ConstKind::String(bytes) => bytes.iter().all(|byte| *byte == 0),
         ConstKind::Aggregate(elements) => elements
             .iter()
             .all(|element| constant_is_zero(module, module.constant(*element))),

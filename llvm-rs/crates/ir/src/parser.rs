@@ -6291,8 +6291,8 @@ impl<'a> Parser<'a> {
             if actual_ty != ty && matches!(key, Some(UseKey::Local { .. })) {
                 return Err(self.error(format!(
                     "uselistorder type '{}' does not match the value type '{}'",
-                    self.module.types.display(ty),
-                    self.module.types.display(actual_ty)
+                    self.module.types.display_bounded(ty, 512),
+                    self.module.types.display_bounded(actual_ty, 512)
                 )));
             }
             key
@@ -10563,6 +10563,16 @@ impl<'a> Parser<'a> {
                 }),
             )));
         }
+        if matches!(self.module.constant(vector).kind, ConstKind::Expr(_)) {
+            return Ok(self.module.add_constant(Constant::new(
+                vector_ty,
+                ConstKind::Expr(ConstExpr::InsertElement {
+                    vector: Operand::constant(vector_ty, vector),
+                    value: Operand::constant(value_ty, value),
+                    index: Operand::constant(index_ty, index),
+                }),
+            )));
+        }
         let mut lanes = self.const_vector_lanes(vector, len, elem, span)?;
         let index = match self.module.constant(index).kind.clone() {
             ConstKind::Int(index) => index,
@@ -11197,8 +11207,8 @@ impl<'a> Parser<'a> {
                     format!(
                         "`%{}` defined with type '{}' but expected '{}'",
                         name,
-                        self.module.types.display(local_ty),
-                        self.module.types.display(ty)
+                        self.module.types.display_bounded(local_ty, 512),
+                        self.module.types.display_bounded(ty, 512)
                     ),
                     span,
                 ));
@@ -11250,8 +11260,8 @@ impl<'a> Parser<'a> {
                         format!(
                             "`%{}` defined with type '{}' but expected '{}'",
                             name,
-                            self.module.types.display(local_ty),
-                            self.module.types.display(ty)
+                            self.module.types.display_bounded(local_ty, 512),
+                            self.module.types.display_bounded(ty, 512)
                         ),
                         span,
                     ));
