@@ -4,12 +4,19 @@
 # irhasar/llvm-project@071ae221 .github/workflows/rustc-integration.yml.
 #
 # Runs when the oracle paths or the prune list change on rust-native (that
-# is, after an upstream sync), weekly, and on demand. `schedule` and
+# is, after an upstream sync), twice a week, and on demand. `schedule` and
 # `workflow_dispatch` only work while this file is on the default branch.
+#
+# LLVM's compiles go through ccache, kept in the Actions cache. A prebuilt
+# LLVM cannot replace them: rustc's download-ci-llvm is built from
+# rust-lang/llvm-project, so it would test rustc's LLVM, not this tree.
+# GitHub drops a cache entry unused for 7 days, so the schedule runs twice
+# a week to keep it warm.
 name: rn-rustc-integration
 
 permissions:
   contents: read
+  actions: write # delete superseded ccache entries
 
 on:
   push:
@@ -27,7 +34,7 @@ on:
       - 'utils/rust-native/oracle-paths.txt'
       - '.github/workflows/rn-rustc-integration.yml'
   schedule:
-    - cron: '0 3 * * 1'
+    - cron: '0 3 * * 1,4'
   workflow_dispatch:
     inputs:
       mode:
@@ -44,6 +51,12 @@ jobs:
   rustc:
     runs-on: ubuntu-24.04
     timeout-minutes: 330
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 4G
+      # Hash the compiler itself, not its mtime: runner images change.
+      CCACHE_COMPILERCHECK: content
+      CCACHE_KEY: rn-rustc-ccache-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - name: Checkout this tree
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -67,7 +80,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q clang ninja-build zlib1g-dev pkg-config libssl-dev
+          sudo apt-get install -y -q clang ninja-build zlib1g-dev pkg-config libssl-dev ccache
           # Ubuntu's CMake may be older than LLVM's minimum (3.31); pip refuses
           # --user installs on Ubuntu 24.04 (PEP 668), so use a venv.
           python3 -m venv "$RUNNER_TEMP/tools"
@@ -102,6 +115,7 @@ jobs:
           [build]
           submodules = false
           optimized-compiler-builtins = true
+          ccache = true
 
           [llvm]
           download-ci-llvm = false
@@ -113,13 +127,47 @@ jobs:
           download-rustc = false
           lld = true
           EOF
+      # The newest entry wins: keys carry the run id, restore takes the prefix.
+      - name: Restore the ccache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ccache
+          key: ${{ env.CCACHE_KEY }}
+          restore-keys: rn-rustc-ccache-
+      - name: Reset ccache statistics
+        run: ccache --zero-stats
+      # Step timeouts leave the job time to save the cache even after a timeout.
       - name: Build rustc_llvm (quick)
         if: inputs.mode != 'full'
+        timeout-minutes: 290
         working-directory: rust
         run: ./x.py build --stage 1 compiler/rustc_llvm
       - name: Build stage 1 and run codegen tests (full)
         if: inputs.mode == 'full'
+        timeout-minutes: 290
         working-directory: rust
         run: |
           ./x.py build --stage 1
           ./x.py test --stage 1 tests/codegen-llvm --no-fail-fast
+      - name: ccache statistics
+        if: always()
+        run: ccache --show-stats
+      - name: Save the ccache
+        if: always()
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ccache
+          key: ${{ env.CCACHE_KEY }}
+      # Keep only the entry just saved, once it exists: each one is about a
+      # gigabyte, and the repository's 10 GB cache quota also holds the oracle.
+      - name: Delete older ccache entries
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          keys=$(gh cache list -R "$GITHUB_REPOSITORY" --key rn-rustc-ccache- --limit 100 --json key --jq '.[].key')
+          if ! grep -qxF "$CCACHE_KEY" <<<"$keys"; then
+            echo "::warning::$CCACHE_KEY was not saved; keeping the older entries"
+            exit 0
+          fi
+          grep -vxF "$CCACHE_KEY" <<<"$keys" | xargs -r -n1 gh cache delete -R "$GITHUB_REPOSITORY" || true
