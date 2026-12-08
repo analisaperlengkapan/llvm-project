@@ -7,7 +7,7 @@
 use core::fmt;
 use core::fmt::Write as _;
 use llvm_rust_support::FastHashMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::names::write_name;
 
@@ -81,10 +81,10 @@ pub enum Type {
     Struct {
         fields: Vec<TypeId>,
         packed: bool,
-        name: Option<Rc<str>>,
+        name: Option<Arc<str>>,
     },
     Target {
-        name: Rc<str>,
+        name: Arc<str>,
         types: Vec<TypeId>,
         ints: Vec<u32>,
     },
@@ -130,8 +130,8 @@ enum TypeKey {
     Array(TypeId, u64),
     Vector(TypeId, u32, bool),
     Struct(Vec<TypeId>, bool),
-    Named(Rc<str>),
-    Target(Rc<str>, Vec<TypeId>, Vec<u32>),
+    Named(Arc<str>),
+    Target(Arc<str>, Vec<TypeId>, Vec<u32>),
     Function(TypeId, Vec<TypeId>, bool),
 }
 
@@ -156,14 +156,14 @@ impl TypeKey {
             } => Self::Vector(*elem, *len, *scalable),
             Type::Struct {
                 name: Some(name), ..
-            } => Self::Named(Rc::clone(name)),
+            } => Self::Named(Arc::clone(name)),
             Type::Struct {
                 fields,
                 packed,
                 name: None,
             } => Self::Struct(fields.clone(), *packed),
             Type::Target { name, types, ints } => {
-                Self::Target(Rc::clone(name), types.clone(), ints.clone())
+                Self::Target(Arc::clone(name), types.clone(), ints.clone())
             }
             Type::Function {
                 ret,
@@ -181,7 +181,7 @@ pub struct TypeTable {
     defined: Vec<bool>,
     opaque: Vec<bool>,
     map: FastHashMap<TypeKey, TypeId>,
-    named: FastHashMap<Rc<str>, TypeId>,
+    named: FastHashMap<Arc<str>, TypeId>,
     int_cache: Vec<Option<TypeId>>,
     byte_cache: Vec<Option<TypeId>>,
     float_cache: [Option<TypeId>; 7],
@@ -260,7 +260,7 @@ impl TypeTable {
         let named = match &ty {
             Type::Struct {
                 name: Some(name), ..
-            } => Some(Rc::clone(name)),
+            } => Some(Arc::clone(name)),
             _ => None,
         };
         let key = TypeKey::from_type(&ty);
@@ -308,16 +308,16 @@ impl TypeTable {
         if let Some(&id) = self.named.get(name) {
             return id;
         }
-        let stored: Rc<str> = Rc::from(name);
+        let stored: Arc<str> = Arc::from(name);
         let id = u32::try_from(self.types.len()).expect("too many types");
         self.types.push(Type::Struct {
             fields: Vec::new(),
             packed: false,
-            name: Some(Rc::clone(&stored)),
+            name: Some(Arc::clone(&stored)),
         });
         self.defined.push(false);
         self.opaque.push(false);
-        self.map.insert(TypeKey::Named(Rc::clone(&stored)), id);
+        self.map.insert(TypeKey::Named(Arc::clone(&stored)), id);
         self.named.insert(stored, id);
         id
     }
@@ -344,7 +344,7 @@ impl TypeTable {
         self.types[id as usize] = Type::Struct {
             fields,
             packed,
-            name: Some(Rc::from(name)),
+            name: Some(Arc::from(name)),
         };
         self.defined[id as usize] = true;
         self.opaque[id as usize] = false;
@@ -379,18 +379,18 @@ impl TypeTable {
 
     /// Renames an identified struct, updating both lookup maps.
     pub fn rename_named(&mut self, id: TypeId, name: &str) {
-        let Some(old) = self.name(id).map(Rc::from) else {
+        let Some(old) = self.name(id).map(Arc::from) else {
             return;
         };
         if self.named.get(&old).copied() == Some(id) {
             self.named.remove(&old);
         }
-        self.map.remove(&TypeKey::Named(Rc::clone(&old)));
-        let new: Rc<str> = Rc::from(name);
+        self.map.remove(&TypeKey::Named(Arc::clone(&old)));
+        let new: Arc<str> = Arc::from(name);
         if let Type::Struct { name: stored, .. } = &mut self.types[id as usize] {
-            *stored = Some(Rc::clone(&new));
+            *stored = Some(Arc::clone(&new));
         }
-        self.map.insert(TypeKey::Named(Rc::clone(&new)), id);
+        self.map.insert(TypeKey::Named(Arc::clone(&new)), id);
         self.named.insert(new, id);
     }
 

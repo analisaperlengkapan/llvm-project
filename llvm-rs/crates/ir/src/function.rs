@@ -1,6 +1,5 @@
 //! Functions, parameters, basic blocks, and local value slots.
 
-use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
 use llvm_rust_support::{Arena, FastHashMap, Idx, Symbol};
@@ -221,8 +220,8 @@ struct FunctionExtras {
     align: Option<u64>,
     comdat: Option<Symbol>,
     dll_storage: Option<DllStorageClass>,
-    section: Option<Rc<str>>,
-    partition: Option<Rc<str>>,
+    section: Option<Arc<str>>,
+    partition: Option<Arc<str>>,
     preferred_align: Option<u64>,
     gc: Option<String>,
     attr_group: Option<u32>,
@@ -373,7 +372,7 @@ impl Function {
 
     /// Returns the section name.
     #[inline]
-    pub fn section(&self) -> Option<&Rc<str>> {
+    pub fn section(&self) -> Option<&Arc<str>> {
         self.extras
             .as_ref()
             .and_then(|extras| extras.section.as_ref())
@@ -381,13 +380,13 @@ impl Function {
 
     /// Sets the section name.
     #[inline]
-    pub fn set_section(&mut self, section: Option<Rc<str>>) {
+    pub fn set_section(&mut self, section: Option<Arc<str>>) {
         self.set_extra(section, |extras| &mut extras.section);
     }
 
     /// Returns the partition name.
     #[inline]
-    pub fn partition(&self) -> Option<&Rc<str>> {
+    pub fn partition(&self) -> Option<&Arc<str>> {
         self.extras
             .as_ref()
             .and_then(|extras| extras.partition.as_ref())
@@ -395,7 +394,7 @@ impl Function {
 
     /// Sets the partition name.
     #[inline]
-    pub fn set_partition(&mut self, partition: Option<Rc<str>>) {
+    pub fn set_partition(&mut self, partition: Option<Arc<str>>) {
         self.set_extra(partition, |extras| &mut extras.partition);
     }
 

@@ -54,11 +54,21 @@ pub use module::{
 };
 pub use names::{decode_name_bytes, encode_name_bytes};
 pub use parser::{
-    ParseError, lex_count, mangle_type, parse_module, parse_module_with_release,
-    upgrade_annotation_intrinsics, upgrade_bf16_intrinsics, upgrade_intrinsic_declarations,
-    upgrade_legacy_intrinsic_names, upgrade_mem_intrinsics,
+    ParseError, PrefixParse, lex_count, mangle_type, metadata_suffix_start, parse_metadata_chunk,
+    parse_module, parse_module_with_release, parse_prefix, upgrade_annotation_intrinsics,
+    upgrade_bf16_intrinsics, upgrade_intrinsic_declarations, upgrade_legacy_intrinsic_names,
+    upgrade_mem_intrinsics,
 };
 pub use print::{print_module, print_module_chunks};
 pub use ty::{FloatKind, Type, TypeId, TypeTable, UNNAMED_TYPE_PREFIX};
 pub use value::{Operand, OperandKind};
-pub use verify::{VerifyError, verify_module};
+pub use verify::{
+    VerifyError, verify_function_errors, verify_module, verify_module_globals, verify_module_tail,
+};
+
+// Parallel parsing, verification, and codegen rely on immutable module reads
+// being shareable across threads.
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Module>();
+};

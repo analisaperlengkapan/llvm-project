@@ -1,8 +1,8 @@
 //! String interning for names that appear many times.
 
-use core::cell::{Cell, RefCell};
 use core::fmt;
-use std::rc::Rc;
+use core::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::FastHashMap;
 
@@ -56,9 +56,9 @@ pub struct Interner {
     storage: String,
     names: Vec<(u32, u32)>,
     buckets: Vec<u32>,
-    shared: RefCell<FastHashMap<Symbol, Rc<str>>>,
+    shared: Mutex<FastHashMap<Symbol, Arc<str>>>,
     short_cache: [Option<(u64, Symbol)>; SHORT_CACHE_LEN],
-    unquoted: Vec<Cell<u8>>,
+    unquoted: Vec<AtomicU8>,
 }
 
 const SHORT_CACHE_LEN: usize = 256;
@@ -72,7 +72,7 @@ impl Default for Interner {
             storage: String::new(),
             names: Vec::new(),
             buckets: Vec::new(),
-            shared: RefCell::new(FastHashMap::default()),
+            shared: Mutex::new(FastHashMap::default()),
             short_cache: [None; SHORT_CACHE_LEN],
             unquoted: Vec::new(),
         }
@@ -140,7 +140,7 @@ impl Interner {
         self.storage.push_str(name);
         let symbol = Symbol(u32::try_from(self.names.len()).expect("too many interned symbols"));
         self.names.push((offset, len));
-        self.unquoted.push(Cell::new(UNCLASSIFIED));
+        self.unquoted.push(AtomicU8::new(UNCLASSIFIED));
         self.insert(symbol, hash);
         if let Some(key) = short {
             self.short_cache[short_cache_index(key)] = Some((key, symbol));
@@ -152,12 +152,12 @@ impl Interner {
     #[inline]
     pub fn is_unquoted(&self, symbol: Symbol) -> bool {
         let state = &self.unquoted[symbol.0 as usize];
-        match state.get() {
+        match state.load(Ordering::Relaxed) {
             UNQUOTED => true,
             QUOTED => false,
             _ => {
                 let unquoted = is_unquoted_name(self.resolve(symbol));
-                state.set(if unquoted { UNQUOTED } else { QUOTED });
+                state.store(if unquoted { UNQUOTED } else { QUOTED }, Ordering::Relaxed);
                 unquoted
             }
         }
@@ -174,13 +174,14 @@ impl Interner {
     /// Resolves a handle into a shared string allocation.
     ///
     /// The allocation is created on the first lookup and reused afterwards.
-    pub fn resolve_shared(&self, symbol: Symbol) -> Rc<str> {
-        if let Some(shared) = self.shared.borrow().get(&symbol) {
-            return Rc::clone(shared);
+    pub fn resolve_shared(&self, symbol: Symbol) -> Arc<str> {
+        let mut shared = self.shared.lock().expect("interner shared lock");
+        if let Some(existing) = shared.get(&symbol) {
+            return Arc::clone(existing);
         }
-        let shared: Rc<str> = Rc::from(self.resolve(symbol));
-        self.shared.borrow_mut().insert(symbol, Rc::clone(&shared));
-        shared
+        let value: Arc<str> = Arc::from(self.resolve(symbol));
+        shared.insert(symbol, Arc::clone(&value));
+        value
     }
 
     /// Returns the number of distinct strings.
@@ -198,7 +199,7 @@ impl Interner {
         self.storage.clear();
         self.names.clear();
         self.buckets.clear();
-        self.shared.get_mut().clear();
+        self.shared.get_mut().expect("interner shared lock").clear();
         self.short_cache = [None; SHORT_CACHE_LEN];
         self.unquoted.clear();
     }
@@ -291,16 +292,16 @@ mod tests {
         let symbol = interner.intern("shared");
         let first = interner.resolve_shared(symbol);
         let second = interner.resolve_shared(symbol);
-        assert!(Rc::ptr_eq(&first, &second));
+        assert!(Arc::ptr_eq(&first, &second));
     }
 
     #[test]
     fn shared_names_are_stored_lazily() {
         let mut interner = Interner::new();
         let symbol = interner.intern("lazy");
-        assert!(interner.shared.borrow().is_empty());
+        assert!(interner.shared.lock().expect("lock").is_empty());
         let _ = interner.resolve_shared(symbol);
-        assert_eq!(interner.shared.borrow().len(), 1);
+        assert_eq!(interner.shared.lock().expect("lock").len(), 1);
     }
     #[test]
     fn grows_across_rehashes() {

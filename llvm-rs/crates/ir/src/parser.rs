@@ -9,7 +9,6 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
-use std::rc::Rc;
 use std::sync::Arc;
 
 use llvm_rust_support::{Error, FastHashMap, FastHashSet, FastHasher, Result, Span, Symbol};
@@ -57,6 +56,92 @@ pub fn parse_module(source: &str) -> core::result::Result<Module, ParseError> {
     parse_module_with_release(source, |_| {})
 }
 
+/// Finds a trailing top-level block that contains only metadata definitions.
+pub fn metadata_suffix_start(source: &str) -> Option<usize> {
+    let mut offset = 0;
+    let mut start = None;
+    for line in source.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('!') {
+            start.get_or_insert(offset);
+        } else if !trimmed.is_empty() && !trimmed.starts_with(';') {
+            start = None;
+        }
+        offset += line.len();
+    }
+    let start = start?;
+    let prefix = &source[..start];
+    if !prefix.contains("define ") && !prefix.contains("declare ") {
+        return None;
+    }
+    Some(start)
+}
+
+/// A parsed function/global prefix waiting for metadata chunks.
+pub struct PrefixParse<'a> {
+    parser: Parser<'a>,
+}
+
+pub fn parse_prefix(source: &str) -> core::result::Result<PrefixParse<'_>, ParseError> {
+    let mut parser = Parser::new(Lexer::new(source));
+    parser
+        .module
+        .functions
+        .reserve((source.len() / 512).clamp(4, 1 << 20));
+    parser
+        .module
+        .constants
+        .reserve((source.len() / 128).clamp(16, 1 << 22));
+    parser.ensure(2);
+    parser.parse_top_level()?;
+    if let Some(error) = parser.lex_error {
+        return Err(error);
+    }
+    for id in &parser.summary_vtable_refs {
+        if !parser.summary_gv_ids.contains(id) {
+            return Err(parser.error(format!("use of undefined summary '^{id}'")));
+        }
+    }
+    Ok(PrefixParse { parser })
+}
+
+impl PrefixParse<'_> {
+    /// Merges raw metadata chunks and finishes the module pipeline.
+    pub fn merge_chunks_and_finish(
+        mut self,
+        chunks: &[(Module, Vec<(u32, MetadataId)>)],
+    ) -> core::result::Result<Module, ParseError> {
+        if !self.parser.metadata_redirects.is_empty() {
+            return Err(Error::parse("split metadata merge is unsupported"));
+        }
+        let dest_slots: Vec<(u32, MetadataId)> = self.parser.metadata_slots.iter().collect();
+        let (slots, redirects) = self
+            .parser
+            .module
+            .merge_metadata_chunks(chunks, &dest_slots)
+            .ok_or_else(|| Error::parse("split metadata merge is unsupported"))?;
+        for (number, id) in slots {
+            self.parser.metadata_slots.set(number, id);
+        }
+        self.parser.metadata_redirects.extend(redirects);
+        finish_parsed_module(self.parser, true)
+    }
+}
+
+/// Parses one raw metadata chunk. Cross-chunk references stay as placeholders.
+pub fn parse_metadata_chunk(
+    source: &str,
+) -> core::result::Result<(Module, Vec<(u32, MetadataId)>), ParseError> {
+    let mut parser = Parser::new(Lexer::new(source));
+    parser.ensure(2);
+    parser.parse_top_level()?;
+    if let Some(error) = parser.lex_error {
+        return Err(error);
+    }
+    let slots = parser.metadata_slots.iter().collect();
+    Ok((parser.module, slots))
+}
+
 /// Parses a module and reports how much of the source has been consumed.
 ///
 /// The callback runs after each top-level construct. It lets a memory-mapped
@@ -86,10 +171,19 @@ pub fn parse_module_with_release<'a>(
             return Err(parser.error(format!("use of undefined summary '^{id}'")));
         }
     }
+    finish_parsed_module(parser, true)
+}
+
+fn finish_parsed_module(
+    mut parser: Parser<'_>,
+    uniquify: bool,
+) -> core::result::Result<Module, ParseError> {
     parser.resolve_block_addresses()?;
     parser.finish_metadata()?;
     parser.finalize_summary()?;
-    parser.module.uniquify_metadata();
+    if uniquify {
+        parser.module.uniquify_metadata();
+    }
     parser.module.resolve_forward_references();
     parser.module.resolve_forward_operands()?;
     if let Some(layout) = parser.module.data_layout.clone() {
@@ -6652,7 +6746,7 @@ impl<'a> Parser<'a> {
             };
             let existing = self
                 .module
-                .define_metadata_string(id, Rc::from(bytes.into_owned()));
+                .define_metadata_string(id, Arc::from(bytes.into_owned()));
             if existing != id {
                 self.metadata_redirects.insert(id, existing);
                 self.metadata_slots.set(number, existing);
@@ -8607,12 +8701,12 @@ impl<'a> Parser<'a> {
                     "section" => {
                         self.advance();
                         let text = self.expect_rc_string()?;
-                        section = Some(Rc::from(canonicalize_section_name(&text).as_ref()));
+                        section = Some(Arc::from(canonicalize_section_name(&text).as_ref()));
                     }
                     "partition" => {
                         self.advance();
                         let bytes = self.expect_string_bytes()?;
-                        partition = Some(Rc::from(decode_name_bytes(&bytes).as_str()));
+                        partition = Some(Arc::from(decode_name_bytes(&bytes).as_str()));
                     }
                     "code_model" => {
                         if kind.is_alias() {
@@ -9945,7 +10039,7 @@ impl<'a> Parser<'a> {
             return Err(self.error(message));
         }
         Ok(self.module.types.intern(Type::Target {
-            name: std::rc::Rc::from(name.as_str()),
+            name: Arc::from(name.as_str()),
             types,
             ints,
         }))
@@ -13530,7 +13624,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn expect_rc_string(&mut self) -> Result<Rc<str>> {
+    fn expect_rc_string(&mut self) -> Result<Arc<str>> {
         let token = self.take();
         let TokenKind::Str(bytes) = token.kind else {
             return Err(Error::parse_at(
@@ -13543,13 +13637,13 @@ impl<'a> Parser<'a> {
                 let text = core::str::from_utf8(bytes).map_err(|_| {
                     Error::parse_at("string literal is not valid UTF-8", token.span)
                 })?;
-                Ok(Rc::from(text))
+                Ok(Arc::from(text))
             }
             Cow::Owned(bytes) => {
                 let text = String::from_utf8(bytes).map_err(|_| {
                     Error::parse_at("string literal is not valid UTF-8", token.span)
                 })?;
-                Ok(Rc::from(text))
+                Ok(Arc::from(text))
             }
         }
     }

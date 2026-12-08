@@ -16,7 +16,6 @@ use llvm_rust_ir::{
 };
 use llvm_rust_support::{Error, FastHashMap, FastHashSet, Result, Symbol};
 use std::fs::File;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::attrs::{
@@ -343,8 +342,8 @@ fn ensure_token_none(module: &mut Module) {
 
 fn intern_shared(
     strtab: &mut Vec<u8>,
-    str_offsets: &mut FastHashMap<Rc<str>, u32>,
-    text: Rc<str>,
+    str_offsets: &mut FastHashMap<Arc<str>, u32>,
+    text: Arc<str>,
 ) -> u32 {
     if let Some(offset) = str_offsets.get(&*text) {
         return *offset;
@@ -358,8 +357,8 @@ fn intern_shared(
 
 fn intern_shared_bytes(
     strtab: &mut Vec<u8>,
-    offsets: &mut FastHashMap<Rc<str>, u32>,
-    text: Rc<str>,
+    offsets: &mut FastHashMap<Arc<str>, u32>,
+    text: Arc<str>,
 ) -> u32 {
     if let Some(offset) = offsets.get(&*text) {
         return *offset;
@@ -372,15 +371,15 @@ fn intern_shared_bytes(
 }
 
 fn intern_section(
-    sections: &mut Vec<Rc<str>>,
-    section_ids: &mut FastHashMap<Rc<str>, u32>,
-    section: Rc<str>,
+    sections: &mut Vec<Arc<str>>,
+    section_ids: &mut FastHashMap<Arc<str>, u32>,
+    section: Arc<str>,
 ) -> u32 {
     if let Some(id) = section_ids.get(&*section) {
         return *id;
     }
     let id = sections.len() as u32 + 1;
-    section_ids.insert(Rc::clone(&section), id);
+    section_ids.insert(Arc::clone(&section), id);
     sections.push(section);
     id
 }
@@ -472,12 +471,12 @@ struct Writer<'a> {
     functions: Vec<u32>,
     base_local: u32,
     strtab: Vec<u8>,
-    str_offsets: FastHashMap<Rc<str>, u32>,
-    partition_offsets: FastHashMap<Rc<str>, u32>,
+    str_offsets: FastHashMap<Arc<str>, u32>,
+    partition_offsets: FastHashMap<Arc<str>, u32>,
     i32_one: Option<ConstId>,
     token_none: Option<ConstId>,
-    sections: Vec<Rc<str>>,
-    section_ids: FastHashMap<Rc<str>, u32>,
+    sections: Vec<Arc<str>>,
+    section_ids: FastHashMap<Arc<str>, u32>,
     operand_bundle_tags: Vec<String>,
     operand_bundle_ids: FastHashMap<String, u32>,
     sync_scope_names: Vec<String>,
@@ -634,33 +633,33 @@ impl<'a> Writer<'a> {
         for &id in &global_ids {
             let global = &module.globals[id];
             if let Some(section) = &global.section {
-                intern_section(&mut sections, &mut section_ids, Rc::clone(section));
+                intern_section(&mut sections, &mut section_ids, Arc::clone(section));
             }
         }
         for &id in &function_ids {
             let function = &module.functions[id];
             if let Some(section) = function.section() {
-                intern_section(&mut sections, &mut section_ids, Rc::clone(section));
+                intern_section(&mut sections, &mut section_ids, Arc::clone(section));
             }
         }
         for &id in &global_ids {
             if let Some(partition) = &module.globals[id].partition {
-                intern_shared_bytes(&mut strtab, &mut partition_offsets, Rc::clone(partition));
+                intern_shared_bytes(&mut strtab, &mut partition_offsets, Arc::clone(partition));
             }
         }
         for &id in &alias_ids {
             if let Some(partition) = &module.globals[id].partition {
-                intern_shared_bytes(&mut strtab, &mut partition_offsets, Rc::clone(partition));
+                intern_shared_bytes(&mut strtab, &mut partition_offsets, Arc::clone(partition));
             }
         }
         for &id in &ifunc_ids {
             if let Some(partition) = &module.globals[id].partition {
-                intern_shared_bytes(&mut strtab, &mut partition_offsets, Rc::clone(partition));
+                intern_shared_bytes(&mut strtab, &mut partition_offsets, Arc::clone(partition));
             }
         }
         for &id in &function_ids {
             if let Some(partition) = module.functions[id].partition() {
-                intern_shared_bytes(&mut strtab, &mut partition_offsets, Rc::clone(partition));
+                intern_shared_bytes(&mut strtab, &mut partition_offsets, Arc::clone(partition));
             }
         }
         let mut sync_scope_names = vec!["singlethread".to_string(), String::new()];
@@ -4363,7 +4362,7 @@ impl<'a> Writer<'a> {
     }
 
     fn summary_strtab(&mut self, text: &str) -> u32 {
-        intern_shared(&mut self.strtab, &mut self.str_offsets, Rc::from(text))
+        intern_shared(&mut self.strtab, &mut self.str_offsets, Arc::from(text))
     }
 
     fn summary_module_value_id(&self, entry: &GlobalSummary) -> Option<u32> {

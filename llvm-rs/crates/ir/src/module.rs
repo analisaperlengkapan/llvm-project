@@ -2,7 +2,8 @@
 
 use llvm_rust_support::FastHashSet;
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 use llvm_rust_support::{Arena, Error, FastHashMap, Idx, Interner, Result, Symbol};
 
@@ -112,8 +113,8 @@ pub struct Global {
     pub externally_initialized: bool,
     pub addrspace: u32,
     pub align: Option<u64>,
-    pub section: Option<Rc<str>>,
-    pub partition: Option<Rc<str>>,
+    pub section: Option<Arc<str>>,
+    pub partition: Option<Arc<str>>,
     pub code_model: CodeModel,
     pub no_sanitize_address: bool,
     pub no_sanitize_hwaddress: bool,
@@ -304,7 +305,7 @@ pub enum Metadata {
     /// Forward reference slot filled while parsing or reading.
     Placeholder,
     /// A metadata string, spelled `!"..."`.
-    String(Rc<[u8]>),
+    String(Arc<[u8]>),
     /// A typed constant wrapped as metadata, spelled `i32 3`.
     Value { ty: TypeId, value: ConstId },
     /// A function-local value wrapped as metadata, spelled `i32 %x`.
@@ -554,7 +555,7 @@ pub struct Module {
     pub metadata: Arena<Metadata>,
     pub metadata_nodes: Vec<MetadataId>,
     pub named_metadata: Vec<(Symbol, Vec<MetadataId>)>,
-    metadata_strings: FastHashMap<Rc<[u8]>, MetadataId>,
+    metadata_strings: FastHashMap<Arc<[u8]>, MetadataId>,
     metadata_values: FastHashMap<(TypeId, ConstId), MetadataId>,
     metadata_redirects: FastHashMap<MetadataId, MetadataId>,
     metadata_definition_order: FastHashMap<MetadataId, u32>,
@@ -721,7 +722,7 @@ impl Module {
         if let Some(&id) = self.metadata_strings.get(bytes.as_slice()) {
             return id;
         }
-        self.add_metadata_string_rc(Rc::from(bytes))
+        self.add_metadata_string_rc(Arc::from(bytes))
     }
 
     /// Looks up an existing metadata string without allocating a copy.
@@ -729,19 +730,236 @@ impl Module {
         self.metadata_strings.get(bytes).copied()
     }
 
+    /// Merges metadata-only chunks into this module.
+    ///
+    /// Each chunk may contain placeholders for numbers defined by another
+    /// chunk. Returns every numbered slot and the redirects produced by
+    /// string interning or duplicate destinations.
+    pub(crate) fn merge_metadata_chunks(
+        &mut self,
+        chunks: &[(Module, Vec<(u32, MetadataId)>)],
+        dest_slots: &[(u32, MetadataId)],
+    ) -> Option<(Vec<(u32, MetadataId)>, FastHashMap<MetadataId, MetadataId>)> {
+        let mut targets: FastHashMap<u32, MetadataId> = dest_slots.iter().copied().collect();
+        for (_, slots) in chunks {
+            for &(number, _) in slots {
+                targets.entry(number).or_insert_with(|| {
+                    let id = self.add_metadata(Metadata::Placeholder);
+                    id
+                });
+            }
+        }
+        let mut redirects: FastHashMap<MetadataId, MetadataId> = FastHashMap::default();
+        let mut defined: FastHashSet<u32> = FastHashSet::default();
+        for (chunk, slots) in chunks {
+            let mut type_map: Vec<Option<TypeId>> = vec![None; chunk.types.len()];
+            let mut const_map: Vec<Option<ConstId>> = vec![None; chunk.constants.len()];
+            let mut map: Vec<Option<MetadataId>> = vec![None; chunk.metadata.len()];
+            for &(number, src_id) in slots {
+                let target = *targets.get(&number)?;
+                let mapped = match chunk.metadata(src_id) {
+                    Metadata::String(text) => {
+                        let id = self.intern_metadata_string(text);
+                        if id != target {
+                            redirects.insert(target, id);
+                            *self.metadata.get_mut(target) = Metadata::Node {
+                                distinct: false,
+                                operands: Vec::new(),
+                            };
+                        }
+                        id
+                    }
+                    Metadata::Placeholder => target,
+                    Metadata::LocalValue { .. } => return None,
+                    _ => {
+                        if !defined.insert(number) {
+                            return None;
+                        }
+                        target
+                    }
+                };
+                map[src_id.index()] = Some(mapped);
+            }
+            for (id, metadata) in chunk.metadata.iter() {
+                if map[id.index()].is_some() {
+                    continue;
+                }
+                map[id.index()] = Some(match metadata {
+                    Metadata::String(text) => self.intern_metadata_string(text),
+                    Metadata::Placeholder | Metadata::LocalValue { .. } => return None,
+                    _ => self.add_metadata(Metadata::Placeholder),
+                });
+            }
+            for (id, metadata) in chunk.metadata.iter() {
+                let target = map[id.index()]?;
+                match metadata {
+                    Metadata::String(_) | Metadata::Placeholder => {}
+                    Metadata::LocalValue { .. } => return None,
+                    Metadata::Value { ty, value } => {
+                        let dest_ty = self.merge_metadata_type(chunk, *ty, &mut type_map)?;
+                        let dest_value = self.merge_metadata_constant(
+                            chunk,
+                            *value,
+                            &mut type_map,
+                            &mut const_map,
+                        )?;
+                        *self.metadata.get_mut(target) = Metadata::Value {
+                            ty: dest_ty,
+                            value: dest_value,
+                        };
+                    }
+                    Metadata::Node { distinct, operands } => {
+                        let mut mapped = Vec::with_capacity(operands.len());
+                        for operand in operands {
+                            mapped.push(match operand {
+                                MetadataOperand::Null => MetadataOperand::Null,
+                                MetadataOperand::Inline(child) => {
+                                    MetadataOperand::Inline(map[child.index()]?)
+                                }
+                                MetadataOperand::Node(child) => {
+                                    MetadataOperand::Node(map[child.index()]?)
+                                }
+                            });
+                        }
+                        *self.metadata.get_mut(target) = Metadata::Node {
+                            distinct: *distinct,
+                            operands: mapped,
+                        };
+                    }
+                    Metadata::Debug(node) => {
+                        let mut node = node.clone();
+                        node.remap_metadata_refs(|child| {
+                            map.get(child.index()).copied().flatten().unwrap_or(child)
+                        });
+                        *self.metadata.get_mut(target) = Metadata::Debug(node);
+                    }
+                }
+            }
+            let mut seen: FastHashSet<MetadataId> = self.metadata_nodes.iter().copied().collect();
+            for &id in &chunk.metadata_nodes {
+                let Some(target) = map[id.index()] else {
+                    continue;
+                };
+                if !matches!(chunk.metadata(id), Metadata::Placeholder) && seen.insert(target) {
+                    self.metadata_nodes.push(target);
+                }
+            }
+            for (&id, &order) in &chunk.metadata_definition_order {
+                if matches!(chunk.metadata(id), Metadata::Placeholder) {
+                    continue;
+                }
+                if let Some(Some(target)) = map.get(id.index()) {
+                    self.metadata_definition_order
+                        .entry(*target)
+                        .or_insert(order);
+                }
+            }
+            for (name, roots) in &chunk.named_metadata {
+                let name_text = chunk.name(*name).to_string();
+                let mut mapped_roots = Vec::with_capacity(roots.len());
+                for root in roots {
+                    mapped_roots.push(map[root.index()]?);
+                }
+                if let Some(index) = self
+                    .named_metadata
+                    .iter()
+                    .position(|(existing, _)| self.name(*existing) == name_text)
+                {
+                    self.named_metadata[index].1.extend(mapped_roots);
+                } else {
+                    let symbol = self.intern(&name_text);
+                    self.named_metadata.push((symbol, mapped_roots));
+                }
+            }
+        }
+        Some((targets.into_iter().collect(), redirects))
+    }
+
+    fn merge_metadata_type(
+        &mut self,
+        src: &Module,
+        ty: TypeId,
+        map: &mut [Option<TypeId>],
+    ) -> Option<TypeId> {
+        if let Some(id) = map.get(ty as usize).copied().flatten() {
+            return Some(id);
+        }
+        let dest = match src.types.get(ty) {
+            Type::Void => self.types.void(),
+            Type::Label => self.types.intern(Type::Label),
+            Type::Token => self.types.token(),
+            Type::Metadata => self.types.intern(Type::Metadata),
+            Type::X86Mmx => self.types.x86_mmx(),
+            Type::Opaque => self.types.intern(Type::Opaque),
+            Type::Int(bits) => self.types.int(*bits),
+            Type::Byte(bits) => self.types.byte(*bits),
+            Type::Float(kind) => self.types.float(*kind),
+            Type::Pointer(addrspace) => self.types.pointer_in(*addrspace),
+            Type::Array { .. }
+            | Type::Vector { .. }
+            | Type::Struct { .. }
+            | Type::Target { .. }
+            | Type::Function { .. } => return None,
+        };
+        map[ty as usize] = Some(dest);
+        Some(dest)
+    }
+
+    fn merge_metadata_constant(
+        &mut self,
+        src: &Module,
+        value: ConstId,
+        type_map: &mut [Option<TypeId>],
+        const_map: &mut [Option<ConstId>],
+    ) -> Option<ConstId> {
+        if let Some(id) = const_map.get(value.index()).copied().flatten() {
+            return Some(id);
+        }
+        let ty = self.merge_metadata_type(src, src.constants[value].ty, type_map)?;
+        let dest = match &src.constants[value].kind {
+            ConstKind::Int(bits) => self.const_int(ty, *bits),
+            ConstKind::Float(bits) => self.const_float_bits(ty, *bits),
+            ConstKind::Float128(bits) => self.const_float128(ty, *bits),
+            ConstKind::Null => self.const_null(ty),
+            ConstKind::Undef => self.const_undef(ty),
+            ConstKind::Poison => self.const_poison(ty),
+            ConstKind::ZeroInitializer => self.const_zero(ty),
+            ConstKind::String(bytes) => {
+                self.add_constant(Constant::new(ty, ConstKind::String(bytes.clone())))
+            }
+            ConstKind::MetadataString(bytes) => {
+                self.add_constant(Constant::new(ty, ConstKind::MetadataString(bytes.clone())))
+            }
+            ConstKind::Aggregate(elements) => {
+                let mut mapped = Vec::with_capacity(elements.len());
+                for element in elements {
+                    mapped.push(self.merge_metadata_constant(src, *element, type_map, const_map)?);
+                }
+                self.const_aggregate(ty, mapped)
+            }
+            ConstKind::Expr(_)
+            | ConstKind::Global(_)
+            | ConstKind::Function(_)
+            | ConstKind::BlockAddress { .. }
+            | ConstKind::InlineAsm(_) => return None,
+        };
+        const_map[value.index()] = Some(dest);
+        Some(dest)
+    }
+
     pub fn intern_metadata_string(&mut self, bytes: &[u8]) -> MetadataId {
         if let Some(&id) = self.metadata_strings.get(bytes) {
             return id;
         }
-        self.add_metadata_string_rc(Rc::from(bytes))
+        self.add_metadata_string_rc(Arc::from(bytes))
     }
 
     /// Fills `id` with a metadata string, reusing an existing identical string.
-    pub fn define_metadata_string(&mut self, id: MetadataId, text: Rc<[u8]>) -> MetadataId {
+    pub fn define_metadata_string(&mut self, id: MetadataId, text: Arc<[u8]>) -> MetadataId {
         if let Some(&existing) = self.metadata_strings.get(text.as_ref()) {
             return existing;
         }
-        self.metadata_strings.insert(Rc::clone(&text), id);
+        self.metadata_strings.insert(Arc::clone(&text), id);
         *self.metadata.get_mut(id) = Metadata::String(text);
         id
     }
@@ -777,11 +995,11 @@ impl Module {
         }
     }
 
-    fn add_metadata_string_rc(&mut self, text: Rc<[u8]>) -> MetadataId {
+    fn add_metadata_string_rc(&mut self, text: Arc<[u8]>) -> MetadataId {
         if let Some(&id) = self.metadata_strings.get(text.as_ref()) {
             return id;
         }
-        let id = self.metadata.alloc(Metadata::String(Rc::clone(&text)));
+        let id = self.metadata.alloc(Metadata::String(Arc::clone(&text)));
         self.metadata_strings.insert(text, id);
         id
     }
@@ -1106,8 +1324,8 @@ impl Module {
                     node.remap_metadata_refs(|child| resolved_metadata_id(canonical, child));
                 }
             }
-            let mut seen: FastHashMap<&crate::debug::DebugKind, MetadataId> =
-                FastHashMap::default();
+            let mut seen: FastHashMap<u64, MetadataId> = FastHashMap::default();
+            let mut chain: FastHashMap<MetadataId, MetadataId> = FastHashMap::default();
             let mut odr_seen: FastHashMap<crate::debug::DebugKind, MetadataId> =
                 FastHashMap::default();
             let mut changed = false;
@@ -1127,13 +1345,30 @@ impl Module {
                 if refs.contains(&id) {
                     continue;
                 }
-                if let Some(&existing) = seen.get(&node.kind) {
+                let mut hasher = llvm_rust_support::FastHasher::default();
+                node.kind.hash(&mut hasher);
+                let hash = hasher.finish();
+                let mut equal = None;
+                let mut cursor = seen.get(&hash).copied();
+                while let Some(existing) = cursor {
+                    let Metadata::Debug(existing_node) = self.metadata(existing) else {
+                        break;
+                    };
+                    if existing_node.kind == node.kind {
+                        equal = Some(existing);
+                        break;
+                    }
+                    cursor = chain.get(&existing).copied();
+                }
+                if let Some(existing) = equal {
                     canonical.insert(id, existing);
                     merged.insert(id);
                     changed = true;
                     continue;
                 }
-                seen.insert(&node.kind, id);
+                if let Some(existing) = seen.insert(hash, id) {
+                    chain.insert(id, existing);
+                }
                 let Some(key) = self.odr_member_key(node, canonical) else {
                     continue;
                 };
@@ -1358,7 +1593,7 @@ impl Module {
         child: MetadataId,
         time: usize,
         redirects: &FastHashMap<MetadataId, (MetadataId, usize)>,
-        historical_groups: &FastHashMap<MetadataId, Rc<[MetadataId]>>,
+        historical_groups: &FastHashMap<MetadataId, Arc<[MetadataId]>>,
         order: &FastHashMap<MetadataId, usize>,
     ) -> MetadataId {
         let key = |id: MetadataId| (order.get(&id).copied().unwrap_or(id.index()), id.index());
@@ -1411,7 +1646,7 @@ impl Module {
         raw: &[MetadataOperand],
         time: usize,
         redirects: &FastHashMap<MetadataId, (MetadataId, usize)>,
-        historical_groups: &FastHashMap<MetadataId, Rc<[MetadataId]>>,
+        historical_groups: &FastHashMap<MetadataId, Arc<[MetadataId]>>,
         order: &FastHashMap<MetadataId, usize>,
     ) -> Vec<MetadataOperand> {
         raw.iter()
@@ -1475,14 +1710,14 @@ impl Module {
                 .or_default()
                 .push(id);
         }
-        let mut historical_groups: FastHashMap<MetadataId, Rc<[MetadataId]>> =
+        let mut historical_groups: FastHashMap<MetadataId, Arc<[MetadataId]>> =
             FastHashMap::default();
         for members in groups.values_mut() {
             if members.len() < 2 {
                 continue;
             }
             members.sort_unstable_by_key(|id| order.get(id).copied().unwrap_or(id.index()));
-            let members: Rc<[MetadataId]> = members.clone().into();
+            let members: Arc<[MetadataId]> = members.clone().into();
             for &id in members.iter() {
                 historical_groups.insert(id, members.clone());
             }
@@ -3122,7 +3357,7 @@ impl Module {
     }
 
     /// Resolves a name into a shared allocation reused across lookups.
-    pub fn name_shared(&self, symbol: Symbol) -> Rc<str> {
+    pub fn name_shared(&self, symbol: Symbol) -> Arc<str> {
         self.interner.resolve_shared(symbol)
     }
 

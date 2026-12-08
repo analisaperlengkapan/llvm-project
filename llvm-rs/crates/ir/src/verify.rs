@@ -7,7 +7,7 @@ use llvm_rust_support::{Error, Symbol};
 use crate::attrs::{is_absent_vscale_range, parse_u32_pair};
 use crate::constant::{ConstExpr, ConstKind};
 use crate::debug::{DebugKind, DebugNode};
-use crate::function::{Function, LocalId};
+use crate::function::{FuncId, Function, LocalId};
 use crate::inst::{
     AtomicOrdering, AtomicRmwOp, Attribute, CallData, CastOp, CmpXchgData, GepIndex,
     InsertValueData, InstKind, Instruction, LandingPadClause, MetadataAttachment,
@@ -26,6 +26,15 @@ fn is_debug_type(module: &Module, id: MetadataId) -> bool {
 
 /// Verifies module structure. Returns every error found.
 pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
+    let mut errors = verify_module_globals(module);
+    for (id, function) in module.functions.iter() {
+        verify_function_entry(module, id, function, &mut errors);
+    }
+    verify_module_tail(module, errors)
+}
+
+/// Verifies every module-level table except function bodies.
+pub fn verify_module_globals(module: &Module) -> Vec<VerifyError> {
     let mut errors = Vec::new();
 
     for (id, ty) in module.types.iter() {
@@ -202,87 +211,108 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
         }
     }
 
-    for (id, function) in module.functions.iter() {
-        if function.is_placeholder && module.name(function.name).starts_with(".remangle.") {
-            continue;
-        }
-        if !module.types.is_valid(function.ty) {
-            if module.global_named(function.name).is_some()
-                || module.name(function.name).starts_with("llvm.")
-            {
-                continue;
-            }
-            errors.push(Error::verify(format!(
-                "function @{} is referenced but never defined",
-                module.name(function.name)
-            )));
-            continue;
-        }
-        let Some((ret, params, _)) = module.function_type(id) else {
-            errors.push(Error::verify(format!(
-                "function @{} does not have a function type",
-                module.name(function.name)
-            )));
-            continue;
-        };
-        verify_symbol_visibility(
-            module,
-            "function",
-            function.name,
-            function.linkage,
-            function.visibility,
-            &mut errors,
-        );
-        if params.len() != function.param_count() {
-            errors.push(Error::verify(format!(
-                "function @{} parameter count does not match its type",
-                module.name(function.name)
-            )));
-        } else {
-            for (index, expected) in params.iter().enumerate() {
-                if function.local_type(index as u32) != *expected {
-                    errors.push(Error::verify(format!(
-                        "parameter {index} of @{} does not match the function type",
-                        module.name(function.name)
-                    )));
-                }
-                if matches!(module.types.get(*expected), Type::Void | Type::Label) {
-                    errors.push(Error::verify(format!(
-                        "invalid type for function argument in @{}",
-                        module.name(function.name)
-                    )));
-                }
-            }
-        }
-        if let Some(comdat) = function.comdat()
-            && module.comdat_named(comdat).is_none()
+    errors
+}
+
+/// Verifies one function and its body. Errors stay in the function's source order.
+pub fn verify_function_errors(module: &Module, id: FuncId) -> Vec<VerifyError> {
+    let mut errors = Vec::new();
+    if let Some(function) = module.functions.try_get(id) {
+        verify_function_entry(module, id, function, &mut errors);
+    }
+    errors
+}
+
+fn verify_function_entry(
+    module: &Module,
+    id: FuncId,
+    function: &Function,
+    errors: &mut Vec<VerifyError>,
+) {
+    if function.is_placeholder && module.name(function.name).starts_with(".remangle.") {
+        return;
+    }
+    if !module.types.is_valid(function.ty) {
+        if module.global_named(function.name).is_some()
+            || module.name(function.name).starts_with("llvm.")
         {
-            errors.push(Error::verify(format!(
-                "function @{} uses undefined comdat `${}`",
-                module.name(function.name),
-                module.name(comdat)
-            )));
+            return;
         }
-        verify_function_attributes(module, function, ret, &params, &mut errors);
-        verify_intrinsic_signature(module, function, ret, &params, &mut errors);
-        if function.is_declaration {
-            if function.comdat().is_some() {
+        errors.push(Error::verify(format!(
+            "function @{} is referenced but never defined",
+            module.name(function.name)
+        )));
+        return;
+    }
+    let Some((ret, params, _)) = module.function_type(id) else {
+        errors.push(Error::verify(format!(
+            "function @{} does not have a function type",
+            module.name(function.name)
+        )));
+        return;
+    };
+    verify_symbol_visibility(
+        module,
+        "function",
+        function.name,
+        function.linkage,
+        function.visibility,
+        errors,
+    );
+    if params.len() != function.param_count() {
+        errors.push(Error::verify(format!(
+            "function @{} parameter count does not match its type",
+            module.name(function.name)
+        )));
+    } else {
+        for (index, expected) in params.iter().enumerate() {
+            if function.local_type(index as u32) != *expected {
                 errors.push(Error::verify(format!(
-                    "declaration @{} may not be in a comdat",
+                    "parameter {index} of @{} does not match the function type",
                     module.name(function.name)
                 )));
             }
-            continue;
+            if matches!(module.types.get(*expected), Type::Void | Type::Label) {
+                errors.push(Error::verify(format!(
+                    "invalid type for function argument in @{}",
+                    module.name(function.name)
+                )));
+            }
         }
-        if function.entry().is_none() {
+    }
+    if let Some(comdat) = function.comdat()
+        && module.comdat_named(comdat).is_none()
+    {
+        errors.push(Error::verify(format!(
+            "function @{} uses undefined comdat `${}`",
+            module.name(function.name),
+            module.name(comdat)
+        )));
+    }
+    verify_function_attributes(module, function, ret, &params, errors);
+    verify_intrinsic_signature(module, function, ret, &params, errors);
+    if function.is_declaration {
+        if function.comdat().is_some() {
             errors.push(Error::verify(format!(
-                "function @{} has a body but no entry block",
+                "declaration @{} may not be in a comdat",
                 module.name(function.name)
             )));
         }
-        verify_function(module, function, ret, &mut errors);
+        return;
     }
+    if function.entry().is_none() {
+        errors.push(Error::verify(format!(
+            "function @{} has a body but no entry block",
+            module.name(function.name)
+        )));
+    }
+    verify_function(module, function, ret, errors);
+}
 
+pub fn verify_module_tail(
+    module: &Module,
+    mut errors: Vec<VerifyError>,
+) -> Result<(), Vec<VerifyError>> {
     verify_metadata(module, &mut errors);
 
     if errors.is_empty() {

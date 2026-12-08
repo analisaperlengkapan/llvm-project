@@ -5,9 +5,11 @@ use std::path::{Path, PathBuf};
 use std::process::exit;
 
 use llvm_rust_bitcode::{write_bitcode, write_bitcode_to_file};
-use llvm_rust_ir::{Module, parse_module_with_release, verify_module};
+use llvm_rust_ir::Module;
 use llvm_rust_support::{Error, Result};
 use llvm_rust_tools::mmap_source::MappedSource;
+use llvm_rust_tools::parallel::parse_module_parallel;
+use llvm_rust_tools::verify::verify_module_parallel;
 
 fn main() {
     if let Err(error) = run() {
@@ -216,12 +218,11 @@ fn run() -> Result<()> {
         None => owned_source.as_deref().expect("stdin source"),
     };
 
-    let mut module = parse_module_with_release(source, |consumed| {
-        if let Some(mapped) = &mapped {
-            mapped.release(consumed);
-        }
-    })
-    .map_err(|error| Error::parse(error.render(&path, source)))?;
+    let mut module =
+        parse_module_parallel(source).map_err(|error| Error::parse(error.render(&path, source)))?;
+    if let Some(mapped) = &mapped {
+        mapped.release(source.len());
+    }
     if module.source_filename.is_none() && from_file {
         module.source_filename = Some(path.clone());
     }
@@ -229,7 +230,7 @@ fn run() -> Result<()> {
     let stream_output = source.len() >= 32 * 1024 * 1024;
     drop(mapped);
     drop(owned_source);
-    if let Err(errors) = verify_module(&module) {
+    if let Err(errors) = verify_module_parallel(&module) {
         for error in &errors {
             eprintln!("{}: {}", path, error.message);
         }

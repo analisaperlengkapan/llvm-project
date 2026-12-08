@@ -1,7 +1,6 @@
 //! LLVM bitcode reader for the Track B IR subset.
 
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
 use std::sync::Arc;
 
 use llvm_rust_ir::debug::{self, DebugKind, DebugNode, DebugRecord, DebugRecordKind};
@@ -727,7 +726,7 @@ struct PendingTypeInfo {
 struct Reader {
     module: Module,
     strtab: Vec<u8>,
-    sections: Vec<Rc<str>>,
+    sections: Vec<Arc<str>>,
     gc_names: Vec<String>,
     module_version: u64,
     old_pointer_elements: HashMap<usize, TypeId>,
@@ -859,7 +858,7 @@ impl Reader {
                 MODULE_SECTIONNAME => {
                     let name = bytes_to_utf8(&record.operands)
                         .ok_or_else(|| Error::bitcode("section name is not valid UTF-8"))?;
-                    self.sections.push(Rc::from(name));
+                    self.sections.push(Arc::from(name));
                 }
                 MODULE_GCNAME => {
                     let name = bytes_to_utf8(&record.operands)
@@ -1925,7 +1924,7 @@ impl Reader {
                         .map(|value| *value as u32)
                         .collect();
                     let id = self.module.types.intern(Type::Target {
-                        name: std::rc::Rc::from(name.as_str()),
+                        name: Arc::from(name.as_str()),
                         types,
                         ints,
                     });
@@ -3097,7 +3096,7 @@ impl Reader {
         let align = decode_align(record.operands.get(4).copied().unwrap_or(0));
         let section = self
             .section_at(record.operands.get(5).copied().unwrap_or(0))
-            .map(|section| Rc::from(canonicalize_section_name(&section).as_ref()));
+            .map(|section| Arc::from(canonicalize_section_name(&section).as_ref()));
         let visibility = decode_visibility(record.operands.get(6).copied().unwrap_or(0));
         let tls_model = ThreadLocal::from_bitcode(record.operands.get(7).copied().unwrap_or(0));
         let unnamed_code = record.operands.get(8).copied().unwrap_or(0);
@@ -3163,7 +3162,7 @@ impl Reader {
         let align = decode_align(record.operands.get(6).copied().unwrap_or(0));
         let section = self
             .section_at(record.operands.get(7).copied().unwrap_or(0))
-            .map(|section| Rc::from(canonicalize_section_name(&section).as_ref()));
+            .map(|section| Arc::from(canonicalize_section_name(&section).as_ref()));
         let visibility = decode_visibility(record.operands.get(8).copied().unwrap_or(0));
         let dll_storage =
             DllStorageClass::from_bitcode(record.operands.get(12).copied().unwrap_or(0));
@@ -3736,7 +3735,7 @@ impl Reader {
                         }
                     });
                     if let Some(section) = implicit_section {
-                        function.set_section(Some(Rc::from(section.as_str())));
+                        function.set_section(Some(Arc::from(section.as_str())));
                     }
                     let attrs = Arc::new(attrs);
                     function.attrs = attrs.clone();
@@ -5338,7 +5337,7 @@ impl Reader {
                         .iter()
                         .map(|byte| *byte as u8)
                         .collect::<Vec<_>>();
-                    self.push_metadata(Metadata::String(Rc::from(text)))?;
+                    self.push_metadata(Metadata::String(Arc::from(text)))?;
                 }
                 METADATA_STRINGS => self.read_metadata_strings(record)?,
                 METADATA_KIND => {
@@ -5783,7 +5782,7 @@ impl Reader {
             if end > chars.len() {
                 return Err(Error::bitcode("truncated metadata string"));
             }
-            self.push_metadata(Metadata::String(Rc::from(chars[position..end].to_vec())))?;
+            self.push_metadata(Metadata::String(Arc::from(chars[position..end].to_vec())))?;
             position = end;
         }
         Ok(())
@@ -7283,14 +7282,14 @@ impl Reader {
             .map_err(|_| Error::bitcode("bitcode name is not valid UTF-8"))
     }
 
-    fn section_at(&self, index: u64) -> Option<Rc<str>> {
+    fn section_at(&self, index: u64) -> Option<Arc<str>> {
         if index == 0 {
             return None;
         }
         self.sections.get((index - 1) as usize).cloned()
     }
 
-    fn partition_at(&self, offset: u64, size: u64) -> Result<Option<Rc<str>>> {
+    fn partition_at(&self, offset: u64, size: u64) -> Result<Option<Arc<str>>> {
         if offset == 0 && size == 0 {
             return Ok(None);
         }
@@ -7309,7 +7308,7 @@ impl Reader {
         if start == end {
             return Ok(None);
         }
-        Ok(Some(Rc::from(
+        Ok(Some(Arc::from(
             decode_name_bytes(&self.strtab[start..end]).as_str(),
         )))
     }
@@ -11345,10 +11344,10 @@ mod tests {
     fn metadata_call_ids_decode_to_one_based_slots() {
         let mut reader = test_reader(Vec::new());
         let first = reader
-            .push_metadata(Metadata::String(Rc::from(&b"a"[..])))
+            .push_metadata(Metadata::String(Arc::from(&b"a"[..])))
             .expect("first metadata");
         let second = reader
-            .push_metadata(Metadata::String(Rc::from(&b"b"[..])))
+            .push_metadata(Metadata::String(Arc::from(&b"b"[..])))
             .expect("second metadata");
 
         let mut operands = crate::bitstream::Operands::new();
@@ -11382,13 +11381,13 @@ mod tests {
     fn function_metadata_ids_restart_after_each_body() {
         let mut reader = test_reader(Vec::new());
         let first = reader
-            .push_metadata(Metadata::String(Rc::from(b"type_a".as_slice())))
+            .push_metadata(Metadata::String(Arc::from(b"type_a".as_slice())))
             .expect("first function metadata");
         assert_eq!(reader.metadata_slot(1).expect("first slot"), first);
         reader.reset_function_metadata(0);
         assert!(reader.metadata_ids.is_empty());
         let second = reader
-            .push_metadata(Metadata::String(Rc::from(b"type_b".as_slice())))
+            .push_metadata(Metadata::String(Arc::from(b"type_b".as_slice())))
             .expect("second function metadata");
         assert_ne!(first, second);
         assert_eq!(reader.metadata_slot(1).expect("second slot"), second);

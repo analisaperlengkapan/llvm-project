@@ -5,8 +5,10 @@ use std::process::exit;
 use std::time::Instant;
 
 use llvm_rust_bitcode::{read_bitcode, write_bitcode};
-use llvm_rust_ir::{lex_count, parse_module, print_module, verify_module};
+use llvm_rust_ir::{lex_count, parse_module, print_module};
 use llvm_rust_support::{Error, Result};
+use llvm_rust_tools::parallel::parse_module_parallel;
+use llvm_rust_tools::verify::verify_module_parallel;
 
 fn main() {
     if let Err(error) = run() {
@@ -20,6 +22,7 @@ enum Mode {
     LexOnly,
     ParseAndPrint,
     ParseOnly,
+    ParseParallel,
     PrintOnly,
     Assemble,
     BitcodeWrite,
@@ -45,6 +48,7 @@ fn run() -> Result<()> {
             }
             "--lex-only" => mode = Mode::LexOnly,
             "--parse-only" => mode = Mode::ParseOnly,
+            "--parse-parallel" => mode = Mode::ParseParallel,
             "--print-only" => mode = Mode::PrintOnly,
             "--assemble" => mode = Mode::Assemble,
             "--bitcode-write" => mode = Mode::BitcodeWrite,
@@ -89,6 +93,11 @@ fn run() -> Result<()> {
                 bytes = 0;
                 black_box(module);
             }
+            Mode::ParseParallel => {
+                let module = parse_module_parallel(black_box(&source))?;
+                bytes = 0;
+                black_box(module);
+            }
             Mode::PrintOnly => {
                 let text = print_module(parsed.as_ref().expect("parsed module"));
                 bytes = text.len();
@@ -101,14 +110,14 @@ fn run() -> Result<()> {
                 black_box(text);
             }
             Mode::Assemble => {
-                let mut module = parse_module(black_box(&source))?;
+                let mut module = parse_module_parallel(black_box(&source))?;
                 let bitcode = write_bitcode(&mut module)?;
                 bytes = bitcode.len();
                 black_box(bitcode);
             }
             Mode::AssembleVerify => {
-                let mut module = parse_module(black_box(&source))?;
-                if let Err(errors) = verify_module(&module) {
+                let mut module = parse_module_parallel(black_box(&source))?;
+                if let Err(errors) = verify_module_parallel(&module) {
                     return Err(Error::verify(format!(
                         "module failed verification with {} error(s)",
                         errors.len()
@@ -136,7 +145,7 @@ fn run() -> Result<()> {
             }
             Mode::Verify => {
                 let module = parse_module(black_box(&source))?;
-                bytes = match verify_module(&module) {
+                bytes = match verify_module_parallel(&module) {
                     Ok(()) => 0,
                     Err(errors) => errors.len(),
                 };
