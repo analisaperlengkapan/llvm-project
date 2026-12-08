@@ -1,0 +1,14 @@
+# Generated status
+
+Files here are produced by tools. They are the only source for pass rates and
+performance numbers in any document or commit message (rule R4). Do not edit
+them by hand; regenerate them.
+
+| File | Producer | Content |
+| --- | --- | --- |
+| `lit-ledger.json` | `cargo xtask lit --update` | result of every lit test in the ledger suites, and whether it exercises a Rust tool |
+| `perf-baseline.json` | `cargo xtask bench --update` | tool timings and peak RSS vs `build/oracle-perf` |
+| `upstream-backlog.md` | `cargo xtask upstream-delta --write` | upstream commits touching ported components since their `synced_upstream` |
+| `m0-rebaseline.md` | M0 (one-off record) | what changed when the oracle became the in-tree build |
+
+Each file records the upstream base commit it was produced against.

@@ -1,0 +1,73 @@
+{
+ "schema": 1,
+ "generated_by": "utils/rust-native/rn_bench.py",
+ "upstream_base": "334b050eeef1a1c15e4dca6e111d042ae339c195",
+ "rust_native_head": "ba63301757c21c379dc37ab45f20fedb6995ee8f",
+ "machine": {
+  "cpu": "x86_64",
+  "nproc": 48,
+  "loadavg_at_start": 2.1015625
+ },
+ "protocol": {
+  "runs": 11,
+  "warmup": 3,
+  "pin": "taskset -c 0",
+  "cpp_build": "oracle-perf: Release, no assertions, static, same upstream commit",
+  "rust_build": "cargo --release (thin LTO, codegen-units 16), no PGO"
+ },
+ "corpus": {
+  "path": "build/bench-corpus/mixed-1000.ll",
+  "bytes": 1308925,
+  "generator": "python3 llvm-rs/tests/bench.py --emit <path> --emit-only (mixed, 1000 functions)"
+ },
+ "results": {
+  "assemble": {
+   "cpp": {
+    "wall_ms": {
+     "median": 76.14,
+     "min": 73.17,
+     "max": 79.38
+    },
+    "cpu_ms_median": 74.52,
+    "peak_rss_kib": 18180,
+    "noisy_samples": 0
+   },
+   "rust": {
+    "wall_ms": {
+     "median": 35.48,
+     "min": 34.11,
+     "max": 35.93
+    },
+    "cpu_ms_median": 34.03,
+    "peak_rss_kib": 10240,
+    "noisy_samples": 0
+   },
+   "speedup_wall": 2.15,
+   "rss_ratio_rust_over_cpp": 0.56
+  },
+  "disassemble (C++ bitcode)": {
+   "cpp": {
+    "wall_ms": {
+     "median": 49.66,
+     "min": 47.85,
+     "max": 53.08
+    },
+    "cpu_ms_median": 48.25,
+    "peak_rss_kib": 14976,
+    "noisy_samples": 0
+   },
+   "rust": {
+    "wall_ms": {
+     "median": 25.78,
+     "min": 25.26,
+     "max": 26.68
+    },
+    "cpu_ms_median": 24.55,
+    "peak_rss_kib": 9984,
+    "noisy_samples": 0
+   },
+   "speedup_wall": 1.93,
+   "rss_ratio_rust_over_cpp": 0.67
+  }
+ }
+}
