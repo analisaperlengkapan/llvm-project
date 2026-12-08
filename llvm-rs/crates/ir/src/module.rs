@@ -2343,10 +2343,7 @@ impl Module {
                 {
                     let callee = &self.functions[callee];
                     if !callee.is_declaration
-                        && !matches!(
-                            callee.linkage,
-                            crate::linkage::Linkage::Weak | crate::linkage::Linkage::WeakOdr
-                        )
+                        && !callee.linkage.is_interposable()
                         && callee.metadata().iter().any(|attachment| {
                             attachment.kind == "dbg"
                                 && matches!(
@@ -2429,7 +2426,8 @@ impl Module {
             }
             if line_of(&node.kind) != 0
                 && file_of(&node.kind).is_none()
-                && !matches!(node.kind, crate::debug::DebugKind::ImportedEntity { .. })
+                && (node.kind.is_type()
+                    || matches!(node.kind, crate::debug::DebugKind::Subprogram { .. }))
             {
                 return true;
             }
@@ -2867,6 +2865,18 @@ impl Module {
                     })
                     .map(|attachment| attachment.node),
             );
+            for operand in [
+                function.personality(),
+                function.prefix(),
+                function.prologue(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let OperandKind::Metadata(id) = operand.kind() {
+                    protected_stack.push(id);
+                }
+            }
             for inst in function.insts.values() {
                 protected_stack.extend(
                     inst.metadata()
@@ -2876,6 +2886,24 @@ impl Module {
                         })
                         .map(|attachment| attachment.node),
                 );
+                let data = match &inst.kind {
+                    InstKind::Call { data, .. }
+                    | InstKind::Invoke { data, .. }
+                    | InstKind::CallBr { data, .. } => data,
+                    _ => continue,
+                };
+                for arg in &data.args {
+                    if let OperandKind::Metadata(id) = arg.kind() {
+                        protected_stack.push(id);
+                    }
+                }
+                for bundle in &data.operand_bundles {
+                    for input in &bundle.inputs {
+                        if let OperandKind::Metadata(id) = input.kind() {
+                            protected_stack.push(id);
+                        }
+                    }
+                }
             }
         }
         while let Some(id) = protected_stack.pop() {

@@ -3828,3 +3828,40 @@ attributes #1 = { noreturn }
     );
     assert!(!printed.contains("nounwind"), "{printed}");
 }
+
+#[test]
+fn debug_cleanup_keeps_interposable_calls_line_only_globals_and_alias_scopes() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus");
+    for (name, needles) in [
+        (
+            "debug_linkonce_call.ll",
+            vec![
+                "define void @caller() !dbg",
+                "define linkonce void @callee() !dbg",
+            ],
+        ),
+        (
+            "debug_global_line_no_file.ll",
+            vec!["@g = global i32 0, !dbg", "line: 1"],
+        ),
+        (
+            "alias_scope_call.ll",
+            vec![
+                "metadata !0",
+                "!GenericDINode(tag: DW_TAG_namespace, header: \"scope\"",
+            ],
+        ),
+    ] {
+        let source = fs::read_to_string(root.join(name)).expect("read fixture");
+        let mut module = parse_module(&source).expect("parse fixture");
+        let bytes = write_bitcode(&mut module).expect("write fixture");
+        let read = read_bitcode(&bytes).expect("read fixture");
+        let printed = print_module(&read);
+        for needle in needles {
+            assert!(
+                printed.contains(needle),
+                "{name}: missing {needle}\n{printed}"
+            );
+        }
+    }
+}

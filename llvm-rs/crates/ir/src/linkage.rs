@@ -35,6 +35,14 @@ impl Linkage {
         }
     }
 
+    /// Whether the definition may be replaced by non-equivalent code at link time.
+    pub const fn is_interposable(self) -> bool {
+        matches!(
+            self,
+            Self::Weak | Self::LinkOnce | Self::Common | Self::ExternWeak
+        )
+    }
+
     /// Parses a linkage keyword.
     pub fn parse(text: &str) -> Option<Self> {
         Some(match text {
@@ -92,6 +100,29 @@ impl Visibility {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interposable_linkages_match_llvm() {
+        for linkage in [
+            Linkage::Weak,
+            Linkage::LinkOnce,
+            Linkage::Common,
+            Linkage::ExternWeak,
+        ] {
+            assert!(linkage.is_interposable(), "{linkage:?}");
+        }
+        for linkage in [
+            Linkage::External,
+            Linkage::Private,
+            Linkage::Internal,
+            Linkage::AvailableExternally,
+            Linkage::Appending,
+            Linkage::LinkOnceOdr,
+            Linkage::WeakOdr,
+        ] {
+            assert!(!linkage.is_interposable(), "{linkage:?}");
+        }
+    }
 
     #[test]
     fn round_trips_keywords() {
