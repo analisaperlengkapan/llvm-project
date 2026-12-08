@@ -81,11 +81,19 @@ jobs:
           cd llvm-project
           grep -v '^[[:space:]]*#' utils/rust-native/oracle-paths.txt | sed '/^[[:space:]]*$/d' |
             xargs -I{} cp -a --parents {} ../rust/src/llvm-project/
-      - name: Check out rustc's other submodules (full mode)
-        if: inputs.mode == 'full'
+      # `submodules = false` stops bootstrap from touching src/llvm-project, so
+      # it checks out nothing itself. library/backtrace is always required
+      # (std and the main Cargo workspace); full mode takes the rest too.
+      - name: Check out rustc's other submodules
+        env:
+          MODE: ${{ inputs.mode }}
         run: |
-          git -C rust -c submodule.src/llvm-project.update=none -c submodule.src/gcc.update=none \
-            submodule update --init --depth 1 --jobs 4
+          if [ "$MODE" = full ]; then
+            git -C rust -c submodule.src/llvm-project.update=none -c submodule.src/gcc.update=none \
+              submodule update --init --depth 1 --jobs 4
+          else
+            git -C rust submodule update --init --depth 1 library/backtrace
+          fi
       - name: Configure rustc to build LLVM, LLD and compiler-rt from this tree
         run: |
           cat > rust/bootstrap.toml <<'EOF'
@@ -98,6 +106,8 @@ jobs:
           [llvm]
           download-ci-llvm = false
           assertions = true
+          # 16 GB runners: keep LLVM's parallel links low.
+          link-jobs = 2
 
           [rust]
           download-rustc = false
