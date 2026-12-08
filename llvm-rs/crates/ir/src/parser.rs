@@ -8,10 +8,11 @@
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::cmp::Ordering;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use llvm_rust_support::{Error, FastHashMap, FastHashSet, Result, Span, Symbol};
+use llvm_rust_support::{Error, FastHashMap, FastHashSet, FastHasher, Result, Span, Symbol};
 
 use crate::constant::{ConstExpr, ConstId, ConstKind, Constant, GepExpr, InlineAsmData};
 use crate::debug::{self, DebugKind, DebugNode, DebugRecord, DebugRecordKind};
@@ -76,12 +77,7 @@ pub fn parse_module_with_release<'a>(
         .constants
         .reserve((source.len() / 128).clamp(16, 1 << 22));
     parser.ensure(2);
-    let timing = std::env::var_os("LLVM_RUST_TIMING").is_some();
-    let start = std::time::Instant::now();
     parser.parse_top_level()?;
-    if timing {
-        eprintln!("TIMING parse_top_level {:?}", start.elapsed());
-    }
     if let Some(error) = parser.lex_error {
         return Err(error);
     }
@@ -90,24 +86,12 @@ pub fn parse_module_with_release<'a>(
             return Err(parser.error(format!("use of undefined summary '^{id}'")));
         }
     }
-    let start = std::time::Instant::now();
     parser.resolve_block_addresses()?;
     parser.finish_metadata()?;
     parser.finalize_summary()?;
-    if timing {
-        eprintln!("TIMING metadata_finalize {:?}", start.elapsed());
-    }
-    let start = std::time::Instant::now();
     parser.module.uniquify_metadata();
-    if timing {
-        eprintln!("TIMING uniquify {:?}", start.elapsed());
-    }
-    let start = std::time::Instant::now();
     parser.module.resolve_forward_references();
     parser.module.resolve_forward_operands()?;
-    if timing {
-        eprintln!("TIMING forward_refs {:?}", start.elapsed());
-    }
     if let Some(layout) = parser.module.data_layout.clone() {
         parser.module.data_layout = Some(crate::canonicalize_data_layout(
             &layout,
@@ -702,6 +686,20 @@ fn normalize_function_aligns(module: &mut crate::module::Module) {
             function.set_align(align);
         }
     }
+}
+
+#[inline]
+fn hash_metadata_operands(operands: &[MetadataOperand]) -> u64 {
+    let mut hasher = FastHasher::default();
+    operands.hash(&mut hasher);
+    hasher.finish()
+}
+
+#[inline]
+fn hash_debug_node(node: &DebugNode) -> u64 {
+    let mut hasher = FastHasher::default();
+    node.hash(&mut hasher);
+    hasher.finish()
 }
 
 const LOCAL_CACHE_LEN: usize = 256;
@@ -6010,8 +6008,8 @@ struct Parser<'a> {
     next_unnamed: u64,
     unnamed_symbols: FastHashMap<u32, Symbol>,
     metadata_slots: MetadataSlots,
-    metadata_node_cache: FastHashMap<Vec<MetadataOperand>, MetadataId>,
-    debug_node_cache: FastHashMap<DebugNode, MetadataId>,
+    metadata_node_cache: FastHashMap<u64, MetadataId>,
+    debug_node_cache: FastHashMap<u64, MetadataId>,
     metadata_operand_scratch: Vec<MetadataOperand>,
     metadata_line_cache: FastHashMap<&'a str, MetadataId>,
     metadata_redirects: FastHashMap<MetadataId, MetadataId>,
@@ -6608,8 +6606,13 @@ impl<'a> Parser<'a> {
             }
             let resolved = self.metadata_operands_resolved(&operands);
             if resolved {
-                if let Some(&existing) = self.metadata_node_cache.get(operands.as_slice())
+                let hash = hash_metadata_operands(&operands);
+                if let Some(&existing) = self.metadata_node_cache.get(&hash)
                     && existing != id
+                    && matches!(
+                        self.module.metadata(existing),
+                        Metadata::Node { operands: cached, .. } if cached == &operands
+                    )
                 {
                     self.metadata_redirects.insert(id, existing);
                     self.metadata_slots.set(number, existing);
@@ -6621,7 +6624,7 @@ impl<'a> Parser<'a> {
                     self.metadata_operand_scratch = operands;
                     return Ok(());
                 }
-                self.metadata_node_cache.insert(operands.clone(), id);
+                self.metadata_node_cache.entry(hash).or_insert(id);
             }
             *self.module.metadata.get_mut(id) = Metadata::Node {
                 distinct: false,
@@ -6665,7 +6668,7 @@ impl<'a> Parser<'a> {
             if let Metadata::Debug(node) = &metadata
                 && !node.distinct
             {
-                if let Some(&existing) = self.debug_node_cache.get(node.as_ref()) {
+                if let Some(existing) = self.cached_debug_node(node) {
                     self.metadata_redirects.insert(id, existing);
                     self.metadata_slots.set(number, existing);
                     *self.module.metadata.get_mut(id) = Metadata::Node {
@@ -6674,7 +6677,7 @@ impl<'a> Parser<'a> {
                     };
                     return Ok(());
                 }
-                self.debug_node_cache.insert((**node).clone(), id);
+                self.cache_debug_node(node, id);
             }
             metadata
         } else {
@@ -6683,6 +6686,21 @@ impl<'a> Parser<'a> {
         *self.module.metadata.get_mut(id) = metadata;
         self.module.metadata_nodes.push(id);
         Ok(())
+    }
+
+    fn cached_debug_node(&self, node: &DebugNode) -> Option<MetadataId> {
+        let existing = *self.debug_node_cache.get(&hash_debug_node(node))?;
+        matches!(
+            self.module.metadata(existing),
+            Metadata::Debug(cached) if cached.as_ref() == node
+        )
+        .then_some(existing)
+    }
+
+    fn cache_debug_node(&mut self, node: &DebugNode, id: MetadataId) {
+        self.debug_node_cache
+            .entry(hash_debug_node(node))
+            .or_insert(id);
     }
 
     fn parse_named_metadata_list(&mut self) -> Result<Vec<MetadataId>> {
@@ -6702,7 +6720,7 @@ impl<'a> Parser<'a> {
                 let (node, _) = self.parse_debug_node(&name, false)?;
                 if let Metadata::Debug(debug_node) = &node
                     && !debug_node.distinct
-                    && let Some(&existing) = self.debug_node_cache.get(debug_node.as_ref())
+                    && let Some(existing) = self.cached_debug_node(debug_node)
                 {
                     nodes.push(existing);
                     continue;
@@ -6711,7 +6729,8 @@ impl<'a> Parser<'a> {
                 if let Metadata::Debug(debug_node) = &self.module.metadata(id)
                     && !debug_node.distinct
                 {
-                    self.debug_node_cache.insert((**debug_node).clone(), id);
+                    let hash = hash_debug_node(debug_node);
+                    self.debug_node_cache.entry(hash).or_insert(id);
                 }
                 self.mark_metadata_resolved(id);
                 nodes.push(id);

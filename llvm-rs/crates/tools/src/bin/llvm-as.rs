@@ -226,7 +226,7 @@ fn run() -> Result<()> {
         module.source_filename = Some(path.clone());
     }
     // Streaming pays a seek per block-size patch; keep small outputs in memory.
-    let stream_output = source.len() >= 2 * 1024 * 1024;
+    let stream_output = source.len() >= 32 * 1024 * 1024;
     drop(mapped);
     drop(owned_source);
     if let Err(errors) = verify_module(&module) {

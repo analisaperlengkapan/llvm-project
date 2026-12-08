@@ -882,32 +882,11 @@ impl Module {
         for (index, id) in self.metadata_nodes.iter().enumerate() {
             order.entry(*id).or_insert(index);
         }
-        let timing = std::env::var_os("LLVM_RUST_TIMING").is_some();
-        let start = std::time::Instant::now();
         self.canonicalize_metadata(&ids, &mut canonical, &mut nodes, &mut values, &order);
-        if timing {
-            eprintln!("TIMING   canonicalize {:?}", start.elapsed());
-        }
-        let start = std::time::Instant::now();
         self.mark_self_referential_metadata_distinct(&canonical);
-        if timing {
-            eprintln!("TIMING   self_ref {:?}", start.elapsed());
-        }
-        let start = std::time::Instant::now();
         self.uniquify_acyclic_metadata_nodes(&ids, &mut canonical);
-        if timing {
-            eprintln!("TIMING   acyclic {:?}", start.elapsed());
-        }
-        let start = std::time::Instant::now();
         self.uniquify_debug_metadata(&ids, &mut canonical);
-        if timing {
-            eprintln!("TIMING   debug {:?}", start.elapsed());
-        }
-        let start = std::time::Instant::now();
         self.uniquify_generic_debug_metadata(&ids, &mut canonical);
-        if timing {
-            eprintln!("TIMING   generic {:?}", start.elapsed());
-        }
         if canonical.iter().all(|(id, target)| id == target) {
             return;
         }
@@ -1079,14 +1058,14 @@ impl Module {
         node: &DebugNode,
         canonical: &FastHashMap<MetadataId, MetadataId>,
     ) -> Option<DebugKind> {
-        let (scope, mut key) = match &node.kind {
-            kind @ DebugKind::DerivedType { scope, .. } => (scope, kind.clone()),
-            kind @ DebugKind::Subprogram { scope, .. } => (scope, kind.clone()),
+        let scope = match &node.kind {
+            DebugKind::DerivedType { scope, .. } | DebugKind::Subprogram { scope, .. } => (*scope)?,
             _ => return None,
         };
-        if !self.is_identified_composite(resolved_metadata_id(canonical, (*scope)?)) {
+        if !self.is_identified_composite(resolved_metadata_id(canonical, scope)) {
             return None;
         }
+        let mut key = node.kind.clone();
         match &mut key {
             DebugKind::DerivedType { file, line, .. }
             | DebugKind::Subprogram { file, line, .. } => {
@@ -1109,6 +1088,7 @@ impl Module {
         canonical: &mut FastHashMap<MetadataId, MetadataId>,
     ) {
         let mut refs = Vec::new();
+        let mut merged: FastHashSet<MetadataId> = FastHashSet::default();
         loop {
             for &id in ids {
                 let target = resolved_metadata_id(canonical, id);
@@ -1124,6 +1104,7 @@ impl Module {
             let mut odr_seen: FastHashMap<crate::debug::DebugKind, MetadataId> =
                 FastHashMap::default();
             let mut changed = false;
+            merged.clear();
             for &id in ids {
                 if resolved_metadata_id(canonical, id) != id {
                     continue;
@@ -1141,6 +1122,7 @@ impl Module {
                 }
                 if let Some(&existing) = seen.get(&node.kind) {
                     canonical.insert(id, existing);
+                    merged.insert(id);
                     changed = true;
                     continue;
                 }
@@ -1150,15 +1132,42 @@ impl Module {
                 };
                 if let Some(&existing) = odr_seen.get(&key) {
                     canonical.insert(id, existing);
+                    merged.insert(id);
                     changed = true;
                 } else {
                     odr_seen.insert(key, id);
                 }
             }
-            if !changed {
+            if !changed || !self.debug_merge_has_parents(ids, canonical, &merged, &mut refs) {
                 break;
             }
         }
+    }
+
+    fn debug_merge_has_parents(
+        &self,
+        ids: &[MetadataId],
+        canonical: &FastHashMap<MetadataId, MetadataId>,
+        merged: &FastHashSet<MetadataId>,
+        refs: &mut Vec<MetadataId>,
+    ) -> bool {
+        if merged.is_empty() {
+            return false;
+        }
+        for &id in ids {
+            if resolved_metadata_id(canonical, id) != id {
+                continue;
+            }
+            let Metadata::Debug(node) = self.metadata(id) else {
+                continue;
+            };
+            refs.clear();
+            node.push_metadata_refs(refs);
+            if refs.iter().any(|child| merged.contains(child)) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Merges non-distinct acyclic nodes by their resolved operands.
@@ -1307,6 +1316,7 @@ impl Module {
         canonical: &FastHashMap<MetadataId, MetadataId>,
     ) {
         let ids: Vec<MetadataId> = self.metadata.iter().map(|(id, _)| id).collect();
+        let mut refs = Vec::new();
         for id in ids {
             if resolved_metadata_id(canonical, id) != id {
                 continue;
@@ -1320,10 +1330,10 @@ impl Module {
                     )
                 }),
                 Metadata::Debug(node) => {
-                    let mut refs = Vec::new();
+                    refs.clear();
                     node.push_metadata_refs(&mut refs);
-                    refs.into_iter()
-                        .any(|child| resolved_metadata_id(canonical, child) == id)
+                    refs.iter()
+                        .any(|child| resolved_metadata_id(canonical, *child) == id)
                 }
                 _ => false,
             };
@@ -1806,11 +1816,7 @@ impl Module {
                         }
                     }
                 }
-                Metadata::Debug(node) => {
-                    let mut refs = Vec::new();
-                    node.push_metadata_refs(&mut refs);
-                    stack.extend(refs);
-                }
+                Metadata::Debug(node) => node.push_metadata_refs(&mut stack),
                 _ => {}
             }
         }
@@ -1844,13 +1850,17 @@ impl Module {
                 }
             }
             Metadata::Debug(node) => {
-                let mut refs = Vec::new();
-                node.push_metadata_refs(&mut refs);
-                for child in refs.into_iter().rev() {
-                    if self.is_printable_metadata(child) {
-                        stack.push(child);
+                let start = stack.len();
+                node.push_metadata_refs(stack);
+                stack[start..].reverse();
+                let mut write = start;
+                for read in start..stack.len() {
+                    if self.is_printable_metadata(stack[read]) {
+                        stack[write] = stack[read];
+                        write += 1;
                     }
                 }
+                stack.truncate(write);
             }
             _ => {}
         }
@@ -1898,6 +1908,7 @@ impl Module {
             }
         }
         let mut function_roots = Vec::new();
+        let mut refs = Vec::new();
         for id in self.ordered_functions() {
             let function = &self.functions[id];
             for attachment in function.metadata() {
@@ -1907,9 +1918,9 @@ impl Module {
             }
             for (_, inst) in function.insts.iter() {
                 for record in inst.debug_records() {
-                    let mut refs = Vec::new();
+                    refs.clear();
                     record.push_metadata_refs(&mut refs);
-                    for id in refs {
+                    for &id in &refs {
                         if self.is_printable_metadata(id) {
                             function_roots.push(id);
                         }
@@ -2859,11 +2870,7 @@ impl Module {
                         }
                     }
                 }
-                Metadata::Debug(node) => {
-                    let mut refs = Vec::new();
-                    node.push_metadata_refs(&mut refs);
-                    stack.extend(refs);
-                }
+                Metadata::Debug(node) => node.push_metadata_refs(&mut stack),
                 _ => {}
             }
         }
@@ -2943,9 +2950,7 @@ impl Module {
             match self.metadata(id) {
                 Metadata::Debug(node) => {
                     protected.insert(id);
-                    let mut refs = Vec::new();
-                    node.push_metadata_refs(&mut refs);
-                    protected_stack.extend(refs);
+                    node.push_metadata_refs(&mut protected_stack);
                 }
                 Metadata::Node { operands, .. } => {
                     protected.insert(id);
@@ -6343,6 +6348,53 @@ mod tests {
         assert_eq!(half_bits(1.0), 0x3c00);
         assert_eq!(half_bits(-2.0), 0xc000);
         assert_eq!(half_bits(0.0), 0);
+    }
+    #[test]
+    fn debug_uniquify_reprocesses_parents_after_child_merge() {
+        let mut module = Module::new();
+        let expression = |module: &mut Module| {
+            module.add_metadata(Metadata::Debug(Box::new(DebugNode {
+                distinct: false,
+                kind: crate::debug::DebugKind::Expression {
+                    elements: Vec::new(),
+                },
+            })))
+        };
+        let first_expression = expression(&mut module);
+        let second_expression = expression(&mut module);
+        let location = |module: &mut Module, scope| {
+            module.add_metadata(Metadata::Debug(Box::new(DebugNode {
+                distinct: false,
+                kind: crate::debug::DebugKind::Location {
+                    line: 1,
+                    column: 1,
+                    scope: Some(scope),
+                    inlined_at: None,
+                    implicit_code: false,
+                    atom_group: 0,
+                    atom_rank: 0,
+                },
+            })))
+        };
+        let first_location = location(&mut module, first_expression);
+        let second_location = location(&mut module, second_expression);
+        let root = module.add_metadata(Metadata::Node {
+            distinct: false,
+            operands: vec![
+                MetadataOperand::Node(first_location),
+                MetadataOperand::Node(second_location),
+            ],
+        });
+        let name = module.intern("n");
+        module.named_metadata.push((name, vec![root]));
+        module.uniquify_metadata();
+        let Metadata::Node { operands, .. } = module.metadata(root) else {
+            panic!("root metadata changed kind");
+        };
+        assert_eq!(
+            operands[0], operands[1],
+            "parents must share after child merge"
+        );
     }
 }
 

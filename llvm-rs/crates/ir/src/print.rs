@@ -55,6 +55,7 @@ pub fn print_module(module: &Module) -> String {
         .sum();
     let mut result = String::with_capacity(
         instruction_count.saturating_mul(48)
+            + module.metadata.len().saturating_mul(96)
             + module.globals.len().saturating_mul(64)
             + module.named_types.len().saturating_mul(32)
             + 4096,
