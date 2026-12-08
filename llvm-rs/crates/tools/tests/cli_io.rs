@@ -209,3 +209,47 @@ fn stdin_assembly_records_stdin_as_source_filename() {
     assert!(text.contains("source_filename = \"<stdin>\""), "{text}");
     std::fs::remove_file(output_path).unwrap();
 }
+
+#[test]
+fn disassembles_several_inputs_to_default_names() {
+    let mut bitcode = Vec::new();
+    for name in ["first", "second"] {
+        let input = temp_path(&format!("{name}.ll"));
+        std::fs::write(
+            &input,
+            format!("define void @{name}() {{\n  ret void\n}}\n"),
+        )
+        .unwrap();
+        let status = Command::new(env!("CARGO_BIN_EXE_llvm-as-rust"))
+            .arg(&input)
+            .status()
+            .expect("run llvm-as-rust");
+        assert!(status.success());
+        std::fs::remove_file(&input).unwrap();
+        // No -o: llvm-as writes <input minus .ll>.bc.
+        bitcode.push((name, input.with_extension("bc")));
+    }
+    let rejected = Command::new(env!("CARGO_BIN_EXE_llvm-dis-rust"))
+        .args([&bitcode[0].1, &bitcode[1].1])
+        .args(["-o", "-"])
+        .output()
+        .expect("run llvm-dis-rust");
+    assert!(!rejected.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&rejected.stderr),
+        "error: output file name cannot be set for multiple input files\n"
+    );
+    let status = Command::new(env!("CARGO_BIN_EXE_llvm-dis-rust"))
+        .args([&bitcode[0].1, &bitcode[1].1])
+        .status()
+        .expect("run llvm-dis-rust");
+    assert!(status.success());
+    for (name, path) in bitcode {
+        // No -o: llvm-dis writes <input minus .bc>.ll next to each input.
+        let text_path = path.with_extension("ll");
+        let text = std::fs::read_to_string(&text_path).expect("read default output");
+        assert!(text.contains(&format!("define void @{name}()")), "{text}");
+        std::fs::remove_file(text_path).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+}

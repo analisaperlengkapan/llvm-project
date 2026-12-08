@@ -56,18 +56,17 @@ fn run(argv0: &str) -> Result<(), String> {
     } else if inputs.len() > 1 && !output.is_empty() {
         return Err("error: output file name cannot be set for multiple input files\n".into());
     }
-    // Each module is dropped when the next one replaces it; the last one is
-    // still alive at exit, so the kernel reclaims it instead of a walk over
-    // the arena and every owned string (about 3% of a disassembly).
-    let mut _last = None;
-    for input in &inputs {
-        _last = Some(disassemble(
-            argv0,
-            input,
-            output,
-            args.flag("disable-output"),
-        )?);
+    let dont_print = args.flag("disable-output");
+    let (last, earlier) = inputs.split_last().expect("at least one input");
+    // Drop each earlier module before decoding the next, so only one is in
+    // memory at a time.
+    for input in earlier {
+        drop(disassemble(argv0, input, output, dont_print)?);
     }
+    // The last module is still alive at exit, so the kernel reclaims it
+    // instead of a walk over the arena and every owned string (about 3% of
+    // a disassembly).
+    let _module = disassemble(argv0, last, output, dont_print)?;
     std::process::exit(0);
 }
 
