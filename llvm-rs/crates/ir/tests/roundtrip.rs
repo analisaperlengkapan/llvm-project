@@ -6391,3 +6391,13 @@ fn verifier_rejects_duplicate_zero_switch_cases() {
         .expect_err("numeric zero and zeroinitializer are the same switch case");
     assert!(error.message.contains("duplicate case"), "{error:?}");
 }
+
+#[test]
+fn parser_rejects_mistyped_uses_of_forward_callees() {
+    let source = "define void @caller() {\nentry:\n  br label %def\ncall:\n  call void %fp(i32 %fp)\n  ret void\ndef:\n  %fp = load ptr, ptr null\n  br label %call\n}\n";
+    let error = parse_module(source).expect_err("forward callee type must not be inferred");
+    assert!(
+        error.message.contains("defined with type 'ptr'"),
+        "{error:?}"
+    );
+}

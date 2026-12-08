@@ -11183,7 +11183,7 @@ impl<'a> Parser<'a> {
 
     fn parse_value_inner(&mut self, function: &mut Function, ty: TypeId) -> Result<Operand> {
         if matches!(self.peek_kind(), TokenKind::Local(_)) {
-            let (name, numeric, _) = self.expect_local()?;
+            let (name, numeric, span) = self.expect_local()?;
             let local = self
                 .local_lookup(&name, numeric)
                 .ok_or_else(|| self.error(format!("use of undefined local value %{name}")))?;
@@ -11191,6 +11191,17 @@ impl<'a> Parser<'a> {
             if local_ty == INVALID_TYPE {
                 function.set_local_type(local, ty);
                 return Ok(Operand::local(ty, local));
+            }
+            if local_ty != ty {
+                return Err(Error::parse_at(
+                    format!(
+                        "`%{}` defined with type '{}' but expected '{}'",
+                        name,
+                        self.module.types.display(local_ty),
+                        self.module.types.display(ty)
+                    ),
+                    span,
+                ));
             }
             return Ok(Operand::local(local_ty, local));
         }
