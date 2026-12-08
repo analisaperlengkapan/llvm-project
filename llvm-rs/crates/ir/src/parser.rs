@@ -6108,6 +6108,7 @@ struct Parser<'a> {
     metadata_node_cache: FastHashMap<u64, MetadataId>,
     debug_node_cache: FastHashMap<u64, MetadataId>,
     empty_di_expression: Option<MetadataId>,
+    di_expression_cache: FastHashMap<&'a str, MetadataId>,
     debug_fields: Vec<(&'a str, DebugFieldValue)>,
     metadata_operand_scratch: Vec<MetadataOperand>,
     metadata_line_cache: FastHashMap<&'a str, MetadataId>,
@@ -6166,6 +6167,7 @@ impl<'a> Parser<'a> {
             metadata_node_cache: FastHashMap::default(),
             debug_node_cache: FastHashMap::default(),
             empty_di_expression: None,
+            di_expression_cache: FastHashMap::default(),
             debug_fields: Vec::new(),
             metadata_operand_scratch: Vec::new(),
             metadata_line_cache: FastHashMap::default(),
@@ -7110,11 +7112,10 @@ impl<'a> Parser<'a> {
                 elements.push(value);
                 self.advance();
             } else if let TokenKind::Ident(name) = self.peek_kind() {
-                let name = name.clone().into_owned();
-                self.advance();
-                let value = debug::parse_expression_op(&name)
-                    .or_else(|| debug::parse_attribute_encoding(&name))
+                let value = debug::parse_expression_op(name)
+                    .or_else(|| debug::parse_attribute_encoding(name))
                     .ok_or_else(|| self.error(format!("unknown DIExpression element `{name}`")))?;
+                self.advance();
                 elements.push(value);
             } else {
                 return Err(self.error("expected a DIExpression element"));
@@ -8014,6 +8015,27 @@ impl<'a> Parser<'a> {
                     return Ok(MetadataOperand::Inline(id));
                 }
                 if debug::is_tag(&name) {
+                    let expression_text = if &*name == "DIExpression" && self.at_punct('(') {
+                        let source: &'a str = self.lexer.source;
+                        let start = self.peek().span.start as usize;
+                        source[start + 1..]
+                            .find(')')
+                            .map(|offset| &source[start..start + offset + 2])
+                            .filter(|text| !text.contains(';') && !text.contains('"'))
+                    } else {
+                        None
+                    };
+                    if let Some(text) = expression_text
+                        && let Some(&id) = self.di_expression_cache.get(text)
+                    {
+                        self.expect_punct('(')?;
+                        while !self.at_punct(')') {
+                            self.advance();
+                        }
+                        self.expect_punct(')')?;
+                        self.mark_metadata_resolved(id);
+                        return Ok(MetadataOperand::Inline(id));
+                    }
                     if &*name == "DIExpression"
                         && self.at_punct('(')
                         && matches!(self.peek_kind_at(1), TokenKind::Punct(')'))
@@ -8021,11 +8043,17 @@ impl<'a> Parser<'a> {
                         self.advance();
                         self.advance();
                         let id = self.empty_di_expression();
+                        if let Some(text) = expression_text {
+                            self.di_expression_cache.insert(text, id);
+                        }
                         self.mark_metadata_resolved(id);
                         return Ok(MetadataOperand::Inline(id));
                     }
                     let (node, _) = self.parse_debug_node(&name, false)?;
                     let id = self.module.add_metadata(node);
+                    if let Some(text) = expression_text {
+                        self.di_expression_cache.insert(text, id);
+                    }
                     self.mark_metadata_resolved(id);
                     return Ok(MetadataOperand::Inline(id));
                 }
