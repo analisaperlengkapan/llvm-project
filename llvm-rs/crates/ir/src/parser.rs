@@ -109,7 +109,7 @@ impl PrefixParse<'_> {
     /// Merges raw metadata chunks and finishes the module pipeline.
     pub fn merge_chunks_and_finish(
         mut self,
-        chunks: &[(Module, Vec<(u32, MetadataId)>)],
+        chunks: Vec<(Module, Vec<(u32, MetadataId)>)>,
     ) -> core::result::Result<Module, ParseError> {
         if !self.parser.metadata_redirects.is_empty() {
             return Err(Error::parse("split metadata merge is unsupported"));

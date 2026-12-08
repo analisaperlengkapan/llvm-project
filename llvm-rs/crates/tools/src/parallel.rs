@@ -62,7 +62,7 @@ pub fn parse_module_parallel(source: &str) -> Result<Module> {
                 .map_err(|_| Error::parse("metadata parser thread panicked"))?;
             chunks.push(chunk?);
         }
-        prefix?.merge_chunks_and_finish(&chunks)
+        prefix?.merge_chunks_and_finish(chunks)
     });
     match result {
         Ok(module) => Ok(module),

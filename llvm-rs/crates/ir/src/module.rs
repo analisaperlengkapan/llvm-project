@@ -737,11 +737,11 @@ impl Module {
     /// string interning or duplicate destinations.
     pub(crate) fn merge_metadata_chunks(
         &mut self,
-        chunks: &[(Module, Vec<(u32, MetadataId)>)],
+        chunks: Vec<(Module, Vec<(u32, MetadataId)>)>,
         dest_slots: &[(u32, MetadataId)],
     ) -> Option<(Vec<(u32, MetadataId)>, FastHashMap<MetadataId, MetadataId>)> {
         let mut targets: FastHashMap<u32, MetadataId> = dest_slots.iter().copied().collect();
-        for (_, slots) in chunks {
+        for (_, slots) in &chunks {
             for &(number, _) in slots {
                 targets.entry(number).or_insert_with(|| {
                     let id = self.add_metadata(Metadata::Placeholder);
@@ -751,11 +751,11 @@ impl Module {
         }
         let mut redirects: FastHashMap<MetadataId, MetadataId> = FastHashMap::default();
         let mut defined: FastHashSet<u32> = FastHashSet::default();
-        for (chunk, slots) in chunks {
+        for (mut chunk, slots) in chunks {
             let mut type_map: Vec<Option<TypeId>> = vec![None; chunk.types.len()];
             let mut const_map: Vec<Option<ConstId>> = vec![None; chunk.constants.len()];
             let mut map: Vec<Option<MetadataId>> = vec![None; chunk.metadata.len()];
-            for &(number, src_id) in slots {
+            for &(number, src_id) in &slots {
                 let target = *targets.get(&number)?;
                 let mapped = match chunk.metadata(src_id) {
                     Metadata::String(text) => {
@@ -780,6 +780,10 @@ impl Module {
                 };
                 map[src_id.index()] = Some(mapped);
             }
+            let mut defined = vec![false; chunk.metadata.len()];
+            for (id, metadata) in chunk.metadata.iter() {
+                defined[id.index()] = !matches!(metadata, Metadata::Placeholder);
+            }
             for (id, metadata) in chunk.metadata.iter() {
                 if map[id.index()].is_some() {
                     continue;
@@ -790,15 +794,50 @@ impl Module {
                     _ => self.add_metadata(Metadata::Placeholder),
                 });
             }
-            for (id, metadata) in chunk.metadata.iter() {
+            let metadata_ids: Vec<MetadataId> = chunk.metadata.iter().map(|(id, _)| id).collect();
+            for id in metadata_ids {
                 let target = map[id.index()]?;
-                match metadata {
+                if matches!(chunk.metadata(id), Metadata::Debug(_)) {
+                    let Metadata::Debug(mut node) =
+                        std::mem::replace(chunk.metadata.get_mut(id), Metadata::Placeholder)
+                    else {
+                        unreachable!("debug metadata changed during merge");
+                    };
+                    node.remap_metadata_refs(|child| {
+                        map.get(child.index()).copied().flatten().unwrap_or(child)
+                    });
+                    *self.metadata.get_mut(target) = Metadata::Debug(node);
+                    continue;
+                }
+                if matches!(chunk.metadata(id), Metadata::Node { .. }) {
+                    let Metadata::Node {
+                        distinct,
+                        mut operands,
+                    } = std::mem::replace(chunk.metadata.get_mut(id), Metadata::Placeholder)
+                    else {
+                        unreachable!("node metadata changed during merge");
+                    };
+                    for operand in &mut operands {
+                        *operand = match *operand {
+                            MetadataOperand::Null => MetadataOperand::Null,
+                            MetadataOperand::Inline(child) => {
+                                MetadataOperand::Inline(map[child.index()]?)
+                            }
+                            MetadataOperand::Node(child) => {
+                                MetadataOperand::Node(map[child.index()]?)
+                            }
+                        };
+                    }
+                    *self.metadata.get_mut(target) = Metadata::Node { distinct, operands };
+                    continue;
+                }
+                match chunk.metadata(id) {
                     Metadata::String(_) | Metadata::Placeholder => {}
                     Metadata::LocalValue { .. } => return None,
                     Metadata::Value { ty, value } => {
-                        let dest_ty = self.merge_metadata_type(chunk, *ty, &mut type_map)?;
+                        let dest_ty = self.merge_metadata_type(&chunk, *ty, &mut type_map)?;
                         let dest_value = self.merge_metadata_constant(
-                            chunk,
+                            &chunk,
                             *value,
                             &mut type_map,
                             &mut const_map,
@@ -808,30 +847,8 @@ impl Module {
                             value: dest_value,
                         };
                     }
-                    Metadata::Node { distinct, operands } => {
-                        let mut mapped = Vec::with_capacity(operands.len());
-                        for operand in operands {
-                            mapped.push(match operand {
-                                MetadataOperand::Null => MetadataOperand::Null,
-                                MetadataOperand::Inline(child) => {
-                                    MetadataOperand::Inline(map[child.index()]?)
-                                }
-                                MetadataOperand::Node(child) => {
-                                    MetadataOperand::Node(map[child.index()]?)
-                                }
-                            });
-                        }
-                        *self.metadata.get_mut(target) = Metadata::Node {
-                            distinct: *distinct,
-                            operands: mapped,
-                        };
-                    }
-                    Metadata::Debug(node) => {
-                        let mut node = node.clone();
-                        node.remap_metadata_refs(|child| {
-                            map.get(child.index()).copied().flatten().unwrap_or(child)
-                        });
-                        *self.metadata.get_mut(target) = Metadata::Debug(node);
+                    Metadata::Node { .. } | Metadata::Debug(_) => {
+                        unreachable!("handled above")
                     }
                 }
             }
@@ -840,12 +857,12 @@ impl Module {
                 let Some(target) = map[id.index()] else {
                     continue;
                 };
-                if !matches!(chunk.metadata(id), Metadata::Placeholder) && seen.insert(target) {
+                if defined[id.index()] && seen.insert(target) {
                     self.metadata_nodes.push(target);
                 }
             }
             for (&id, &order) in &chunk.metadata_definition_order {
-                if matches!(chunk.metadata(id), Metadata::Placeholder) {
+                if !defined[id.index()] {
                     continue;
                 }
                 if let Some(Some(target)) = map.get(id.index()) {
