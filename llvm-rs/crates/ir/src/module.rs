@@ -1880,7 +1880,22 @@ impl Module {
                         }
                     }
                 }
-                for attachment in inst.metadata() {
+                // LLVM numbers intrinsic metadata operands before attachments.
+                if let InstKind::Call { data, .. } = &inst.kind
+                    && let OperandKind::Function(callee) = data.callee.kind()
+                    && self.name(self.functions[callee].name).starts_with("llvm.")
+                {
+                    for arg in &data.args {
+                        if let OperandKind::Metadata(id) = arg.kind()
+                            && matches!(self.metadata(id), Metadata::Node { .. })
+                        {
+                            function_roots.push(id);
+                        }
+                    }
+                }
+                let mut attachments: Vec<_> = inst.metadata().iter().collect();
+                attachments.sort_by_key(|attachment| u8::from(attachment.kind != "dbg"));
+                for attachment in attachments {
                     if self.is_printable_metadata(attachment.node) {
                         function_roots.push(attachment.node);
                     }
@@ -1891,13 +1906,6 @@ impl Module {
                     | InstKind::CallBr { data, .. } => data,
                     _ => continue,
                 };
-                for arg in &data.args {
-                    if let OperandKind::Metadata(id) = arg.kind()
-                        && matches!(self.metadata(id), Metadata::Node { .. })
-                    {
-                        function_roots.push(id);
-                    }
-                }
                 for bundle in &data.operand_bundles {
                     for input in &bundle.inputs {
                         if let OperandKind::Metadata(id) = input.kind()

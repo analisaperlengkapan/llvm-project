@@ -4929,6 +4929,83 @@ fn validates_debug_expression_and_subrange_numeric_limits() {
 }
 
 #[test]
+fn rejects_invalid_alias_scope_metadata() {
+    let cases = [
+        r#"define void @f(ptr %p) {
+entry:
+  %v = load i64, ptr %p, !alias.scope !0
+  ret void
+}
+!0 = !{!"scope"}
+"#,
+        r#"define void @f(ptr %p) {
+entry:
+  %v = load i64, ptr %p, !noalias !0
+  ret void
+}
+!0 = !{!1}
+!1 = distinct !{!1}
+"#,
+        r#"define void @f(ptr %p) {
+entry:
+  %v = load i64, ptr %p, !alias.scope !0
+  ret void
+}
+!0 = !{!1}
+!1 = distinct !{!1, !"domain"}
+"#,
+        r#"define void @f(ptr %p) {
+entry:
+  %v = load i64, ptr %p, !alias.scope !0
+  ret void
+}
+!0 = !{!1}
+!1 = distinct !{!1, !2, !"scope"}
+!2 = distinct !{!2, i32 0}
+"#,
+        r#"declare void @llvm.experimental.noalias.scope.decl(metadata)
+
+define void @f() {
+entry:
+  call void @llvm.experimental.noalias.scope.decl(metadata !0)
+  ret void
+}
+!0 = !{!1, !2}
+!1 = distinct !{!1, !3, !"s1"}
+!2 = distinct !{!2, !3, !"s2"}
+!3 = distinct !{!3, !"domain"}
+"#,
+    ];
+    for source in cases {
+        assert!(
+            rejects_or_fails_verification(source),
+            "expected rejection for:\n{source}"
+        );
+    }
+}
+
+#[test]
+fn accepts_valid_alias_scope_metadata() {
+    roundtrip(
+        r#"declare void @llvm.experimental.noalias.scope.decl(metadata)
+
+define void @f(ptr %p) {
+entry:
+  call void @llvm.experimental.noalias.scope.decl(metadata !0)
+  %v = load i64, ptr %p, !alias.scope !0, !noalias !1
+  ret void
+}
+!0 = !{!2}
+!1 = !{!3}
+!2 = distinct !{!2, !4, !"f: %p"}
+!3 = distinct !{!3, !5, !"f: %v"}
+!4 = distinct !{!4, !"f"}
+!5 = distinct !{!5, !"f"}
+"#,
+    );
+}
+
+#[test]
 fn ignores_unreachable_debug_expression() {
     let module =
         parse_module("!0 = !DIExpression(0, 1, 9, 7, 2)\n").expect("parse unused expression");
