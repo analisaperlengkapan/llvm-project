@@ -106,4 +106,64 @@ entry:
             write_bitcode(&mut serial).expect("serial bitcode")
         );
     }
+
+    #[test]
+    fn chunked_metadata_preserves_forward_redirects() {
+        let source = r#"define void @f() {
+entry:
+  ret void
+}
+
+!seed = !{!DIExpression(DW_OP_deref)}
+!keep = !{!0}
+!0 = !DIExpression(DW_OP_deref)
+"#;
+        let serial = parse_module(source).expect("serial parse");
+        let split = metadata_suffix_start(source).expect("metadata suffix");
+        let prefix = parse_prefix(&source[..split]).expect("prefix parse");
+        let chunk = parse_metadata_chunk(&source[split..]).expect("chunk parse");
+        assert!(!chunk.2.is_empty(), "expected a chunk redirect");
+        let merged = prefix
+            .merge_chunks_and_finish(vec![chunk])
+            .expect("merge redirects");
+        let printed = print_module(&merged);
+        assert_eq!(print_module(&serial), printed);
+        assert!(
+            printed.contains("!keep = !{!DIExpression(DW_OP_deref)}"),
+            "{printed}"
+        );
+        assert_eq!(
+            print_module(&parse_module_parallel(source).expect("parallel parse")),
+            print_module(&serial)
+        );
+    }
+
+    #[test]
+    fn split_parser_rejects_duplicate_numbered_metadata() {
+        let source = r#"!0 = !{i32 1}
+
+define void @f() {
+entry:
+  ret void
+}
+
+!0 = !{i32 2}
+!named = !{!0}
+"#;
+        let error = parse_module_parallel(source).expect_err("duplicate metadata must fail");
+        assert!(error.message.contains("redefinition"), "{error:?}");
+
+        let strings = r#"!0 = !"first"
+
+define void @f() {
+entry:
+  ret void
+}
+
+!0 = !"second"
+!named = !{!0}
+"#;
+        let error = parse_module_parallel(strings).expect_err("duplicate string must fail");
+        assert!(error.message.contains("redefinition"), "{error:?}");
+    }
 }

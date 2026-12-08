@@ -3865,3 +3865,51 @@ fn debug_cleanup_keeps_interposable_calls_line_only_globals_and_alias_scopes() {
         }
     }
 }
+
+#[test]
+fn reads_cpp_noipa_call_without_debug_location() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/debug_noipa_call.bc");
+    let bytes = fs::read(path).expect("read C++ noipa debug fixture");
+    let module = read_bitcode(&bytes).expect("read C++ noipa debug fixture");
+    verify_module(&module).expect("verify C++ noipa debug fixture");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("!DICompileUnit")
+            && printed.contains("!DISubprogram(name: \"callee\"")
+            && printed.contains("!DISubprogram(name: \"caller\"")
+            && printed.contains("noipa"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn reads_cpp_entry_value_with_poison_location() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/debug_entry_value.bc");
+    let bytes = fs::read(path).expect("read C++ entry-value debug fixture");
+    let module = read_bitcode(&bytes).expect("read C++ entry-value debug fixture");
+    verify_module(&module).expect("verify C++ entry-value debug fixture");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("#dbg_value(i32 poison")
+            && printed.contains("DW_OP_LLVM_entry_value")
+            && printed.contains("!DICompileUnit"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn reads_cpp_semantic_interposition_call() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/debug_semantic_interposition.bc");
+    let bytes = fs::read(path).expect("read C++ semantic-interposition fixture");
+    let module = read_bitcode(&bytes).expect("read C++ semantic-interposition fixture");
+    verify_module(&module).expect("verify C++ semantic-interposition fixture");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("!\"SemanticInterposition\"")
+            && printed.contains("!DICompileUnit")
+            && printed.contains("!DISubprogram(name: \"callee\""),
+        "{printed}"
+    );
+}

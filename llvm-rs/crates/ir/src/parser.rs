@@ -110,7 +110,11 @@ impl PrefixParse<'_> {
     /// Merges raw metadata chunks and finishes the module pipeline.
     pub fn merge_chunks_and_finish(
         mut self,
-        chunks: Vec<(Module, Vec<(u32, MetadataId)>)>,
+        chunks: Vec<(
+            Module,
+            Vec<(u32, MetadataId)>,
+            FastHashMap<MetadataId, MetadataId>,
+        )>,
     ) -> core::result::Result<Module, ParseError> {
         if !self.parser.metadata_redirects.is_empty() {
             return Err(Error::parse("split metadata merge is unsupported"));
@@ -132,7 +136,14 @@ impl PrefixParse<'_> {
 /// Parses one raw metadata chunk. Cross-chunk references stay as placeholders.
 pub fn parse_metadata_chunk(
     source: &str,
-) -> core::result::Result<(Module, Vec<(u32, MetadataId)>), ParseError> {
+) -> core::result::Result<
+    (
+        Module,
+        Vec<(u32, MetadataId)>,
+        FastHashMap<MetadataId, MetadataId>,
+    ),
+    ParseError,
+> {
     let mut parser = Parser::new(Lexer::new(source));
     parser.record_uses = false;
     parser.ensure(2);
@@ -141,7 +152,8 @@ pub fn parse_metadata_chunk(
         return Err(error);
     }
     let slots = parser.metadata_slots.iter().collect();
-    Ok((parser.module, slots))
+    let redirects = std::mem::take(&mut parser.metadata_redirects);
+    Ok((parser.module, slots, redirects))
 }
 
 /// Parses a module and reports how much of the source has been consumed.

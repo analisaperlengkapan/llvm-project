@@ -6455,3 +6455,95 @@ fn verifier_accepts_equivalent_byte_string_phi_edges() {
         "{error:?}"
     );
 }
+
+#[test]
+fn obsolete_debug_info_keeps_loop_hints_without_locations() {
+    let source = r#"
+define void @f() !dbg !4 {
+entry:
+  br label %loop, !llvm.loop !5
+
+loop:
+  br i1 true, label %loop, label %exit, !llvm.loop !5
+
+exit:
+  ret void
+}
+
+!llvm.dbg.cu = !{!0}
+!llvm.module.flags = !{!2, !3}
+!0 = distinct !DICompileUnit(language: DW_LANG_C, file: !1, producer: "clang", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)
+!1 = !DIFile(filename: "a.c", directory: "/")
+!2 = !{i32 7, !"Dwarf Version", i32 5}
+!3 = !{i32 2, !"Debug Info Version", i32 2}
+!4 = distinct !DISubprogram(name: "f", scope: !1, file: !1, line: 1, type: !8, spFlags: DISPFlagDefinition, unit: !0)
+!5 = distinct !{!5, !6, !7}
+!6 = !DILocation(line: 1, column: 1, scope: !4)
+!7 = !{!"llvm.loop.unroll.disable"}
+!8 = !DISubroutineType(types: !9)
+!9 = !{null}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("llvm.loop.unroll.disable"), "{printed}");
+    assert!(!printed.contains("DILocation"), "{printed}");
+}
+
+#[test]
+fn obsolete_debug_info_drops_location_only_loop_metadata() {
+    let source = r#"
+define void @f() !dbg !4 {
+entry:
+  br label %loop, !llvm.loop !5
+
+loop:
+  br i1 true, label %loop, label %exit, !llvm.loop !5
+
+exit:
+  ret void
+}
+
+!llvm.dbg.cu = !{!0}
+!llvm.module.flags = !{!2, !3}
+!0 = distinct !DICompileUnit(language: DW_LANG_C, file: !1, producer: "clang", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)
+!1 = !DIFile(filename: "a.c", directory: "/")
+!2 = !{i32 7, !"Dwarf Version", i32 5}
+!3 = !{i32 2, !"Debug Info Version", i32 2}
+!4 = distinct !DISubprogram(name: "f", scope: !1, file: !1, line: 1, type: !8, spFlags: DISPFlagDefinition, unit: !0)
+!5 = distinct !{!5, !6}
+!6 = !DILocation(line: 1, column: 1, scope: !4)
+!8 = !DISubroutineType(types: !9)
+!9 = !{null}
+"#;
+    let printed = roundtrip(source);
+    assert!(!printed.contains("llvm.loop"), "{printed}");
+    assert!(!printed.contains("DILocation"), "{printed}");
+}
+
+#[test]
+fn cyclic_inline_scope_is_rejected_as_debug_info() {
+    let source = r#"
+define void @caller() !dbg !4 {
+entry:
+  %x = add i32 0, 0, !dbg !5
+  ret void
+}
+
+!llvm.dbg.cu = !{!0}
+!llvm.module.flags = !{!2, !3}
+!0 = distinct !DICompileUnit(language: DW_LANG_C, file: !1, producer: "clang", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)
+!1 = !DIFile(filename: "a.c", directory: "/")
+!2 = !{i32 7, !"Dwarf Version", i32 5}
+!3 = !{i32 2, !"Debug Info Version", i32 3}
+!4 = distinct !DISubprogram(name: "caller", scope: !1, file: !1, line: 1, type: !11, spFlags: DISPFlagDefinition, unit: !0)
+!5 = !DILocation(line: 1, column: 1, scope: !10, inlinedAt: !6)
+!6 = !DILocation(line: 2, column: 1, scope: !7)
+!7 = !DILexicalBlock(scope: !8, file: !1, line: 1)
+!8 = !DILexicalBlock(scope: !7, file: !1, line: 1)
+!10 = distinct !DISubprogram(name: "callee", scope: !1, file: !1, line: 1, type: !11, spFlags: DISPFlagDefinition, unit: !0)
+!11 = !DISubroutineType(types: !12)
+!12 = !{null}
+"#;
+    let printed = roundtrip(source);
+    assert!(!printed.contains("DILocation"), "{printed}");
+    assert!(!printed.contains("DICompileUnit"), "{printed}");
+}

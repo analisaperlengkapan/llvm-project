@@ -804,11 +804,15 @@ impl Module {
     /// string interning or duplicate destinations.
     pub(crate) fn merge_metadata_chunks(
         &mut self,
-        chunks: Vec<(Module, Vec<(u32, MetadataId)>)>,
+        chunks: Vec<(
+            Module,
+            Vec<(u32, MetadataId)>,
+            FastHashMap<MetadataId, MetadataId>,
+        )>,
         dest_slots: &[(u32, MetadataId)],
     ) -> Option<(Vec<(u32, MetadataId)>, FastHashMap<MetadataId, MetadataId>)> {
         let mut targets: FastHashMap<u32, MetadataId> = dest_slots.iter().copied().collect();
-        for (_, slots) in &chunks {
+        for (_, slots, _) in &chunks {
             for &(number, _) in slots {
                 targets.entry(number).or_insert_with(|| {
                     let id = self.add_metadata(Metadata::Placeholder);
@@ -817,14 +821,39 @@ impl Module {
             }
         }
         let mut redirects: FastHashMap<MetadataId, MetadataId> = FastHashMap::default();
-        let mut defined: FastHashSet<u32> = FastHashSet::default();
-        for (mut chunk, slots) in chunks {
+        let mut defined: FastHashSet<u32> = dest_slots
+            .iter()
+            .filter(|(_, id)| !matches!(self.metadata(*id), Metadata::Placeholder))
+            .map(|(number, _)| *number)
+            .collect();
+        for (mut chunk, slots, chunk_redirects) in chunks {
             let mut type_map: Vec<Option<TypeId>> = vec![None; chunk.types.len()];
             let mut const_map: Vec<Option<ConstId>> = vec![None; chunk.constants.len()];
             let mut map: Vec<Option<MetadataId>> = vec![None; chunk.metadata.len()];
+            let mut resolve: Vec<MetadataId> = chunk.metadata.iter().map(|(id, _)| id).collect();
+            for (&from, &to) in &chunk_redirects {
+                if from.index() >= resolve.len() || to.index() >= resolve.len() {
+                    return None;
+                }
+                let mut target = to;
+                let mut steps = 0;
+                while let Some(&next) = chunk_redirects.get(&target) {
+                    target = next;
+                    steps += 1;
+                    if steps > chunk_redirects.len() {
+                        return None;
+                    }
+                }
+                resolve[from.index()] = target;
+            }
             for &(number, src_id) in &slots {
                 let target = *targets.get(&number)?;
-                let mapped = match chunk.metadata(src_id) {
+                let canonical = *resolve.get(src_id.index())?;
+                let metadata = chunk.metadata(canonical);
+                if !matches!(metadata, Metadata::Placeholder) && !defined.insert(number) {
+                    return None;
+                }
+                let mapped = match metadata {
                     Metadata::String(text) => {
                         let id = self.intern_metadata_string(text);
                         if id != target {
@@ -838,21 +867,18 @@ impl Module {
                     }
                     Metadata::Placeholder => target,
                     Metadata::LocalValue { .. } => return None,
-                    _ => {
-                        if !defined.insert(number) {
-                            return None;
-                        }
-                        target
-                    }
+                    _ => target,
                 };
                 map[src_id.index()] = Some(mapped);
+                map[canonical.index()] = Some(mapped);
             }
-            let mut defined = vec![false; chunk.metadata.len()];
+            let mut is_defined = vec![false; chunk.metadata.len()];
             for (id, metadata) in chunk.metadata.iter() {
-                defined[id.index()] = !matches!(metadata, Metadata::Placeholder);
+                is_defined[id.index()] = !matches!(metadata, Metadata::Placeholder)
+                    && !chunk_redirects.contains_key(&id);
             }
             for (id, metadata) in chunk.metadata.iter() {
-                if map[id.index()].is_some() {
+                if map[id.index()].is_some() || chunk_redirects.contains_key(&id) {
                     continue;
                 }
                 map[id.index()] = Some(match metadata {
@@ -861,8 +887,19 @@ impl Module {
                     _ => self.add_metadata(Metadata::Placeholder),
                 });
             }
+            for (&src, _) in &chunk_redirects {
+                let canonical = *resolve.get(src.index())?;
+                map[src.index()] = Some(*map.get(canonical.index())?.as_ref()?);
+            }
+            let remap = |child: MetadataId, map: &[Option<MetadataId>]| -> Option<MetadataId> {
+                let canonical = *resolve.get(child.index())?;
+                map.get(canonical.index()).copied().flatten()
+            };
             let metadata_ids: Vec<MetadataId> = chunk.metadata.iter().map(|(id, _)| id).collect();
             for id in metadata_ids {
+                if chunk_redirects.contains_key(&id) {
+                    continue;
+                }
                 let target = map[id.index()]?;
                 if matches!(chunk.metadata(id), Metadata::Debug(_)) {
                     let Metadata::Debug(mut node) =
@@ -870,9 +907,7 @@ impl Module {
                     else {
                         unreachable!("debug metadata changed during merge");
                     };
-                    node.remap_metadata_refs(|child| {
-                        map.get(child.index()).copied().flatten().unwrap_or(child)
-                    });
+                    node.remap_metadata_refs(|child| remap(child, &map).unwrap_or(child));
                     *self.metadata.get_mut(target) = Metadata::Debug(node);
                     continue;
                 }
@@ -888,10 +923,10 @@ impl Module {
                         *operand = match *operand {
                             MetadataOperand::Null => MetadataOperand::Null,
                             MetadataOperand::Inline(child) => {
-                                MetadataOperand::Inline(map[child.index()]?)
+                                MetadataOperand::Inline(remap(child, &map)?)
                             }
                             MetadataOperand::Node(child) => {
-                                MetadataOperand::Node(map[child.index()]?)
+                                MetadataOperand::Node(remap(child, &map)?)
                             }
                         };
                     }
@@ -921,15 +956,18 @@ impl Module {
             }
             let mut seen: FastHashSet<MetadataId> = self.metadata_nodes.iter().copied().collect();
             for &id in &chunk.metadata_nodes {
+                if chunk_redirects.contains_key(&id) {
+                    continue;
+                }
                 let Some(target) = map[id.index()] else {
                     continue;
                 };
-                if defined[id.index()] && seen.insert(target) {
+                if is_defined[id.index()] && seen.insert(target) {
                     self.metadata_nodes.push(target);
                 }
             }
             for (&id, &order) in &chunk.metadata_definition_order {
-                if !defined[id.index()] {
+                if !is_defined[id.index()] {
                     continue;
                 }
                 if let Some(Some(target)) = map.get(id.index()) {
@@ -942,7 +980,8 @@ impl Module {
                 let name_text = chunk.name(*name).to_string();
                 let mut mapped_roots = Vec::with_capacity(roots.len());
                 for root in roots {
-                    mapped_roots.push(map[root.index()]?);
+                    let canonical = *resolve.get(root.index())?;
+                    mapped_roots.push(*map.get(canonical.index())?.as_ref()?);
                 }
                 if let Some(index) = self
                     .named_metadata
@@ -2453,8 +2492,8 @@ impl Module {
         true
     }
 
-    /// Returns the `"Debug Info Version"` module flag, if present.
-    pub fn debug_info_version(&self) -> Option<u128> {
+    /// Returns the integer value of a `llvm.module.flags` entry.
+    fn module_flag_value(&self, key: &[u8]) -> Option<u128> {
         for (name, roots) in &self.named_metadata {
             if self.name(*name) != "llvm.module.flags" {
                 continue;
@@ -2466,14 +2505,14 @@ impl Module {
                 if operands.len() < 3 {
                     continue;
                 }
-                let key = match operands[1] {
+                let key_id = match operands[1] {
                     MetadataOperand::Inline(key) | MetadataOperand::Node(key) => key,
                     MetadataOperand::Null => continue,
                 };
-                let Metadata::String(key) = self.metadata(key) else {
+                let Metadata::String(flag_key) = self.metadata(key_id) else {
                     continue;
                 };
-                if key.as_ref() != b"Debug Info Version" {
+                if flag_key.as_ref() != key {
                     continue;
                 }
                 let value = match operands[2] {
@@ -2488,6 +2527,47 @@ impl Module {
             }
         }
         None
+    }
+
+    /// Returns the `"Debug Info Version"` module flag, if present.
+    pub fn debug_info_version(&self) -> Option<u128> {
+        self.module_flag_value(b"Debug Info Version")
+    }
+
+    fn semantic_interposition(&self) -> bool {
+        self.module_flag_value(b"SemanticInterposition") == Some(1)
+    }
+
+    fn function_has_attribute(&self, function: &Function, name: &str) -> bool {
+        if function.attrs.iter().any(|attr| attr.0.trim() == name) {
+            return true;
+        }
+        let group_has = |group: u32| {
+            self.attr_group_text(group).is_some_and(|text| {
+                text.split_whitespace()
+                    .any(|token| token.trim_matches(|ch| matches!(ch, '{' | '}' | ',')) == name)
+            })
+        };
+        function.attr_group().is_some_and(group_has)
+            || function.attrs.iter().any(|attr| {
+                attr.0
+                    .trim()
+                    .strip_prefix('#')
+                    .and_then(|id| id.parse().ok())
+                    .is_some_and(group_has)
+            })
+    }
+
+    fn function_is_dso_local(&self, function: &Function) -> bool {
+        function.dso_local
+            || matches!(function.linkage, Linkage::Private | Linkage::Internal)
+            || (function.visibility.implies_dso_local() && function.linkage != Linkage::ExternWeak)
+    }
+
+    fn function_is_interposable(&self, function: &Function, semantic_interposition: bool) -> bool {
+        (!function.is_declaration && self.function_has_attribute(function, "noipa"))
+            || function.linkage.is_interposable()
+            || (!self.function_is_dso_local(function) && semantic_interposition)
     }
 
     /// Inserts the external-linkage GUID that newer `cfi.functions` entries
@@ -2577,6 +2657,7 @@ impl Module {
             }
         }
         let live = self.live_metadata_bitset_all();
+        let semantic_interposition = self.semantic_interposition();
         for (id, metadata) in self.metadata.iter() {
             if !live[id.index()] {
                 continue;
@@ -2696,7 +2777,12 @@ impl Module {
             _ => 0,
         };
         let scope_subprogram = |mut id: MetadataId| -> Option<MetadataId> {
+            let mut seen = Vec::new();
             loop {
+                if seen.contains(&id) {
+                    return None;
+                }
+                seen.push(id);
                 match self.metadata(id) {
                     Metadata::Debug(node) => match &node.kind {
                         crate::debug::DebugKind::Subprogram { .. } => return Some(id),
@@ -2789,13 +2875,23 @@ impl Module {
                                     attrs.iter().any(|attr| attr.0.contains("swiftasync"))
                                 })
                         }
+                        Some(Metadata::Value { value, .. }) => matches!(
+                            self.constant(*value).kind,
+                            ConstKind::Undef | ConstKind::Poison
+                        ),
                         _ => false,
                     };
                     if !valid {
                         return true;
                     }
                 }
-                if let crate::inst::InstKind::Call { data, .. } = &inst.kind
+                let call_data = match &inst.kind {
+                    crate::inst::InstKind::Call { data, .. }
+                    | crate::inst::InstKind::Invoke { data, .. }
+                    | crate::inst::InstKind::CallBr { data, .. } => Some(data),
+                    _ => None,
+                };
+                if let Some(data) = call_data
                     && !inst
                         .metadata()
                         .iter()
@@ -2804,7 +2900,7 @@ impl Module {
                 {
                     let callee = &self.functions[callee];
                     if !callee.is_declaration
-                        && !callee.linkage.is_interposable()
+                        && !self.function_is_interposable(callee, semantic_interposition)
                         && callee.metadata().iter().any(|attachment| {
                             attachment.kind == "dbg"
                                 && matches!(
@@ -3229,6 +3325,86 @@ impl Module {
         }
     }
 
+    fn is_debug_location(&self, id: MetadataId) -> bool {
+        matches!(
+            self.metadata(id),
+            Metadata::Debug(node)
+                if matches!(node.kind, crate::debug::DebugKind::Location { .. })
+        )
+    }
+
+    /// Removes debug locations from one loop-metadata graph.
+    ///
+    /// Returns false when no optimization hint remains and the attachment
+    /// should be dropped, matching `stripDebugLocFromLoopID`.
+    fn strip_loop_debug_locations(
+        &mut self,
+        id: MetadataId,
+        visited: &mut FastHashSet<MetadataId>,
+    ) -> bool {
+        if !visited.insert(id) {
+            return true;
+        }
+        let (distinct, operands) = match self.metadata(id) {
+            Metadata::Node { distinct, operands } => (*distinct, operands.clone()),
+            _ => return false,
+        };
+        let mut kept = Vec::with_capacity(operands.len());
+        let mut has_hint = false;
+        for (index, operand) in operands.iter().enumerate() {
+            let child = match operand {
+                MetadataOperand::Null => {
+                    kept.push(MetadataOperand::Null);
+                    continue;
+                }
+                MetadataOperand::Inline(child) | MetadataOperand::Node(child) => *child,
+            };
+            if index == 0 && child == id {
+                kept.push(operand.clone());
+                continue;
+            }
+            if self.is_debug_location(child) {
+                continue;
+            }
+            if matches!(self.metadata(child), Metadata::Node { .. }) {
+                if self.strip_loop_debug_locations(child, visited) {
+                    kept.push(operand.clone());
+                    has_hint = true;
+                }
+            } else {
+                kept.push(operand.clone());
+                has_hint = true;
+            }
+        }
+        if !has_hint {
+            return false;
+        }
+        *self.metadata.get_mut(id) = Metadata::Node {
+            distinct,
+            operands: kept,
+        };
+        true
+    }
+
+    fn strip_all_loop_debug_locations(&mut self) -> FastHashSet<MetadataId> {
+        let roots: Vec<MetadataId> = self
+            .functions
+            .values()
+            .flat_map(|function| function.insts.values())
+            .flat_map(|inst| inst.metadata())
+            .filter(|attachment| attachment.kind == "llvm.loop")
+            .map(|attachment| attachment.node)
+            .collect();
+        let mut removed = FastHashSet::default();
+        for root in roots {
+            let mut visited = FastHashSet::default();
+            if !self.strip_loop_debug_locations(root, &mut visited) {
+                removed.insert(root);
+            }
+        }
+        removed
+    }
+
     pub fn drop_invalid_debug_info(&mut self, missing_version_is_invalid: bool) {
         if self.debug_info_version() == Some(3) && !self.debug_info_has_issues() {
             return;
@@ -3253,8 +3429,11 @@ impl Module {
             .collect();
         self.named_metadata
             .retain(|(name, _)| !dbg_names.contains(name));
+        let removed_loops = self.strip_all_loop_debug_locations();
         let keep = |attachment: &&MetadataAttachment| {
-            attachment.kind != "dbg" && attachment.kind != "DIAssignID"
+            attachment.kind != "dbg"
+                && attachment.kind != "DIAssignID"
+                && !(attachment.kind == "llvm.loop" && removed_loops.contains(&attachment.node))
         };
         for global in self.globals.values_mut() {
             let attachments = global.metadata().iter().filter(keep).cloned().collect();
