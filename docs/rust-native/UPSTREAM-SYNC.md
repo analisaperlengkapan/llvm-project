@@ -90,7 +90,8 @@ changes headers that nearly every file includes. Measured on 48 cores
 | After the sync `334b050eeef1..b7b29373cb3a` (44 commits, touches `llvm/ADT/SmallVector.h`) | 2.6% | 15.3 min | 627 min |
 
 On a free 4-vCPU runner, a scheduled run therefore takes minutes. The run
-after a sync still rebuilds nearly all of LLVM, which takes about three hours.
+after a sync still rebuilds nearly all of LLVM. Run 48089881346 on 2026-12-08
+(1.85% hits) built it in 65 minutes, and the whole job took 68 minutes.
 
 ## Automation on GitHub
 
