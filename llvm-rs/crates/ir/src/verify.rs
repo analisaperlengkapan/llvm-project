@@ -2025,7 +2025,7 @@ fn verify_function(
                 errors,
             );
             if let InstKind::Phi { incoming, .. } = &inst.kind {
-                verify_phi_predecessors(block_id, incoming, &predecessors, errors);
+                verify_phi_predecessors(module, block_id, incoming, &predecessors, errors);
             }
         }
     }
@@ -2102,6 +2102,7 @@ fn collect_predecessors(function: &Function) -> Vec<Vec<crate::function::BlockId
 }
 
 fn verify_phi_predecessors(
+    module: &Module,
     block: crate::function::BlockId,
     incoming: &[(Operand, crate::function::BlockId)],
     predecessors: &[Vec<crate::function::BlockId>],
@@ -2110,13 +2111,70 @@ fn verify_phi_predecessors(
     let Some(expected) = predecessors.get(block.index()) else {
         return;
     };
-    for (_, predecessor) in incoming {
-        if !expected.contains(predecessor) {
-            errors.push(Error::verify("PHI node entries do not match predecessors"));
+    let mut expected = expected.clone();
+    expected.sort_unstable();
+    let mut values: Vec<_> = incoming
+        .iter()
+        .map(|(value, block)| (*block, *value))
+        .collect();
+    values.sort_by_key(|(block, _)| *block);
+
+    let mut mismatch = values.len() != expected.len();
+    let mut conflicting = false;
+    for (index, (block, value)) in values.iter().enumerate() {
+        if expected.get(index) != Some(block) {
+            mismatch = true;
+        }
+        if index > 0 {
+            let (previous_block, previous_value) = values[index - 1];
+            if previous_block == *block && !operands_equivalent(module, previous_value, *value) {
+                conflicting = true;
+            }
         }
     }
-    if incoming.len() != expected.len() {
+    if conflicting {
+        errors.push(Error::verify(
+            "PHI node has multiple entries for the same basic block with different incoming values",
+        ));
+    }
+    if mismatch {
         errors.push(Error::verify("PHI node entries do not match predecessors"));
+    }
+}
+
+fn operands_equivalent(module: &Module, lhs: Operand, rhs: Operand) -> bool {
+    if lhs == rhs {
+        return true;
+    }
+    let (OperandKind::Const(lhs), OperandKind::Const(rhs)) = (lhs.kind(), rhs.kind()) else {
+        return false;
+    };
+    let lhs = module.constant(lhs);
+    let rhs = module.constant(rhs);
+    if lhs.ty != rhs.ty {
+        return false;
+    }
+    (constant_is_zero(module, lhs) && constant_is_zero(module, rhs)) || lhs == rhs
+}
+
+fn constant_is_zero(module: &Module, constant: &crate::constant::Constant) -> bool {
+    match &constant.kind {
+        ConstKind::Int(value) => *value == 0,
+        ConstKind::Float(bits) => *bits == 0,
+        ConstKind::Float128(bits) => *bits == 0,
+        ConstKind::Null | ConstKind::ZeroInitializer => true,
+        ConstKind::Aggregate(elements) => elements
+            .iter()
+            .all(|element| constant_is_zero(module, module.constant(*element))),
+        _ => false,
+    }
+}
+
+fn switch_case_key(module: &Module, case: crate::constant::ConstId) -> Option<u128> {
+    match module.constant(case).kind {
+        ConstKind::Int(value) => Some(value),
+        ConstKind::ZeroInitializer => Some(0),
+        _ => None,
     }
 }
 
@@ -2698,9 +2756,14 @@ fn verify_instruction(
         } => {
             check_operand(module, function, *value, errors, "switch value");
             check_block(function, *default, errors, "switch default");
-            let mut seen = HashSet::with_capacity(cases.len());
+            let mut seen_ints = HashSet::with_capacity(cases.len());
+            let mut seen_ids = HashSet::with_capacity(cases.len());
             for (case, block) in cases {
-                if !seen.insert(*case) {
+                let duplicate = match switch_case_key(module, *case) {
+                    Some(key) => !seen_ints.insert(key),
+                    None => !seen_ids.insert(*case),
+                };
+                if duplicate {
                     errors.push(Error::verify("duplicate case value in switch"));
                 }
                 let constant = module.constant(*case);

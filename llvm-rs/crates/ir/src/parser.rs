@@ -11512,11 +11512,15 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Local(_) => {
                 let (name, numeric, _) = self.expect_local()?;
+                let callee_ty = self
+                    .module
+                    .types
+                    .pointer_in(addrspace.unwrap_or_else(|| self.program_address_space()));
                 let local = match self.local_lookup(&name, numeric) {
                     Some(local) => local,
                     None => {
                         let symbol = self.local_reference_symbol(&name, numeric);
-                        let local = function.forward_local(symbol, INVALID_TYPE);
+                        let local = function.forward_local(symbol, callee_ty);
                         self.local_bind(name, numeric, local);
                         self.saw_forward_local = true;
                         local
@@ -11524,6 +11528,9 @@ impl<'a> Parser<'a> {
                 };
                 if numeric {
                     function.set_local_name_is_slot(local, true);
+                }
+                if function.local_type(local) == INVALID_TYPE {
+                    function.set_local_type(local, callee_ty);
                 }
                 Ok(Operand::local(function.local_type(local), local))
             }
@@ -15309,7 +15316,7 @@ def:
 }
 "#;
         let error = parse_module(source).expect_err("forward indirect call address space mismatch");
-        assert!(error.message.contains("address space"), "{error:?}");
+        assert!(error.message.contains("type"), "{error:?}");
 
         let valid = source.replace(
             "%fp = load ptr, ptr null",
@@ -15334,7 +15341,7 @@ def:
 }
 "#;
         let error = parse_module(source).expect_err("non-pointer forward callee");
-        assert!(error.message.contains("pointer"), "{error:?}");
+        assert!(error.message.contains("type"), "{error:?}");
     }
 
     #[test]

@@ -6358,3 +6358,36 @@ fn parser_rejects_invalid_global_declarations() {
         parse_module(source).expect("valid declaration");
     }
 }
+
+#[test]
+fn verifier_rejects_phi_edge_multiset_mismatches() {
+    let missing = "define i32 @f(i1 %c) {\nentry:\n  br i1 %c, label %a, label %b\na:\n  br label %join\nb:\n  br label %join\njoin:\n  %p = phi i32 [ 1, %a ], [ 1, %a ]\n  ret i32 %p\n}\n";
+    let error = parse_module(missing)
+        .and_then(|module| verify_module(&module).map_err(|errors| errors[0].clone()))
+        .expect_err("phi with a missing predecessor edge must fail");
+    assert!(error.message.contains("predecessors"), "{error:?}");
+
+    let conflict = "define i32 @f(i1 %c) {\nentry:\n  br label %a\na:\n  br i1 %c, label %join, label %join\njoin:\n  %p = phi i32 [ 1, %a ], [ 2, %a ]\n  ret i32 %p\n}\n";
+    let error = parse_module(conflict)
+        .and_then(|module| verify_module(&module).map_err(|errors| errors[0].clone()))
+        .expect_err("parallel phi edges with different values must fail");
+    assert!(
+        error.message.contains("different incoming values"),
+        "{error:?}"
+    );
+
+    let valid = "define i32 @f(i1 %c) {\nentry:\n  br label %a\na:\n  br i1 %c, label %join, label %join\njoin:\n  %p = phi i32 [ 1, %a ], [ 1, %a ]\n  ret i32 %p\n}\n";
+    roundtrip(valid);
+
+    let float_zero = "define float @f(i1 %c) {\nentry:\n  br label %a\na:\n  br i1 %c, label %join, label %join\njoin:\n  %p = phi float [ zeroinitializer, %a ], [ 0.0, %a ]\n  ret float %p\n}\n";
+    roundtrip(float_zero);
+}
+
+#[test]
+fn verifier_rejects_duplicate_zero_switch_cases() {
+    let source = "define void @f(i32 %x) {\nentry:\n  switch i32 %x, label %d [ i32 0, label %a i32 zeroinitializer, label %b ]\na:\n  ret void\nb:\n  ret void\nd:\n  ret void\n}\n";
+    let error = parse_module(source)
+        .and_then(|module| verify_module(&module).map_err(|errors| errors[0].clone()))
+        .expect_err("numeric zero and zeroinitializer are the same switch case");
+    assert!(error.message.contains("duplicate case"), "{error:?}");
+}
