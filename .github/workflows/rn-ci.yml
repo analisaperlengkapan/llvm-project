@@ -21,19 +21,18 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
-      - name: Fetch enough history for the upstream merge base
+      - name: Fetch history back to the upstream merge base
         run: |
           # audit_tree.py compares oracle paths with `git merge-base HEAD main`.
-          git fetch --no-tags --depth=1000 origin main "${GITHUB_SHA}"
-          git branch -f main origin/main
-          git merge-base HEAD main
+          bash utils/rust-native/ci-fetch-base.sh origin main refs/remotes/origin/main
+          git branch -f main refs/remotes/origin/main
       - name: Install the pinned toolchain
         working-directory: llvm-rs
         run: rustup show active-toolchain || rustup toolchain install
-      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry

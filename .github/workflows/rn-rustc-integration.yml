@@ -1,13 +1,31 @@
 # Prove that the pruned tree still builds rustc with C++ LLVM: vendor this
-# checkout as rust-lang/rust's src/llvm-project and build rustc_llvm (quick)
-# or stage 1 plus the codegen tests (full). Adapted from
+# checkout's oracle paths as rust-lang/rust's src/llvm-project and build
+# rustc_llvm (quick) or stage 1 plus the codegen tests (full). Adapted from
 # irhasar/llvm-project@071ae221 .github/workflows/rustc-integration.yml.
+#
+# Runs when the oracle paths or the prune list change on rust-native (that
+# is, after an upstream sync), weekly, and on demand. `schedule` and
+# `workflow_dispatch` only work while this file is on the default branch.
 name: rn-rustc-integration
 
 permissions:
   contents: read
 
 on:
+  push:
+    branches: [rust-native]
+    paths:
+      - 'llvm/**'
+      - 'lld/**'
+      - 'compiler-rt/**'
+      - 'libunwind/**'
+      - 'libc/**'
+      - 'cmake/**'
+      - 'runtimes/**'
+      - 'third-party/**'
+      - 'utils/rust-native/prune-list.txt'
+      - 'utils/rust-native/oracle-paths.txt'
+      - '.github/workflows/rn-rustc-integration.yml'
   schedule:
     - cron: '0 3 * * 1'
   workflow_dispatch:
@@ -25,18 +43,18 @@ concurrency:
 jobs:
   rustc:
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
+    timeout-minutes: 330
     steps:
       - name: Checkout this tree
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
           path: llvm-project
       - name: Resolve rust-lang/rust main
         id: rust
-        run: echo "sha=$(git ls-remote https://github.com/rust-lang/rust main | cut -f1)" >> "$GITHUB_OUTPUT"
+        run: echo "sha=$(git ls-remote https://github.com/rust-lang/rust refs/heads/main | cut -f1)" >> "$GITHUB_OUTPUT"
       - name: Checkout rustc
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: rust-lang/rust
           ref: ${{ steps.rust.outputs.sha }}
@@ -48,21 +66,31 @@ jobs:
           df -h /
       - name: Install build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y clang cmake ninja-build zlib1g-dev pkg-config libssl-dev
-          pip install --user 'cmake>=3.31'
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          sudo apt-get update -q
+          sudo apt-get install -y -q clang ninja-build zlib1g-dev pkg-config libssl-dev
+          # Ubuntu's CMake may be older than LLVM's minimum (3.31); pip refuses
+          # --user installs on Ubuntu 24.04 (PEP 668), so use a venv.
+          python3 -m venv "$RUNNER_TEMP/tools"
+          "$RUNNER_TEMP/tools/bin/pip" install -q 'cmake>=3.31'
+          echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
       - name: Vendor this tree as src/llvm-project
         run: |
           rm -rf rust/src/llvm-project
           mkdir rust/src/llvm-project
-          # Only the oracle paths: llvm-rs/ and docs are not part of rustc's LLVM.
+          # Only the oracle paths: llvm-rs/ and the docs are not part of rustc's LLVM.
           cd llvm-project
           grep -v '^[[:space:]]*#' utils/rust-native/oracle-paths.txt | sed '/^[[:space:]]*$/d' |
             xargs -I{} cp -a --parents {} ../rust/src/llvm-project/
+      - name: Check out rustc's other submodules (full mode)
+        if: inputs.mode == 'full'
+        run: |
+          git -C rust -c submodule.src/llvm-project.update=none -c submodule.src/gcc.update=none \
+            submodule update --init --depth 1 --jobs 4
       - name: Configure rustc to build LLVM, LLD and compiler-rt from this tree
         run: |
           cat > rust/bootstrap.toml <<'EOF'
+          change-id = "ignore"
+
           [build]
           submodules = false
           optimized-compiler-builtins = true
@@ -76,11 +104,11 @@ jobs:
           lld = true
           EOF
       - name: Build rustc_llvm (quick)
-        if: github.event_name == 'schedule' || inputs.mode != 'full'
+        if: inputs.mode != 'full'
         working-directory: rust
         run: ./x.py build --stage 1 compiler/rustc_llvm
       - name: Build stage 1 and run codegen tests (full)
-        if: github.event_name == 'workflow_dispatch' && inputs.mode == 'full'
+        if: inputs.mode == 'full'
         working-directory: rust
         run: |
           ./x.py build --stage 1

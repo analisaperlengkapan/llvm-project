@@ -71,5 +71,27 @@ missing.
 `utils/rust-native/check_rustc_wrapper.py` compiles rustc's C++ LLVM wrapper
 (`compiler/rustc_llvm/llvm-wrapper`) against the oracle headers in syntax-only
 mode. It shows when an upstream API change would break rustc's own LLVM
-backend. Run it after each sync. The `rn-rustc-wrapper` workflow runs it
-weekly against rustc `main`.
+backend. Run it after each sync. The `rn-oracle-gates` workflow runs it on
+every push and PR against rustc `main`. The `rn-rustc-integration` workflow
+goes further: it vendors the oracle paths as rustc's `src/llvm-project` and
+builds `rustc_llvm` whenever the oracle paths or the prune list change (that
+is, after each sync), or stage 1 and `tests/codegen-llvm` on demand.
+
+## Automation on GitHub
+
+- **Mirror.** On GitHub this repository is a fork of `llvm/llvm-project`, so
+  "Sync fork" on the `main` branch page, or
+  `gh api -X POST repos/<owner>/llvm-project/merge-upstream -f branch=main`,
+  fast-forwards the mirror. The weekly `rn-upstream-sync` workflow does it
+  when the `RN_MIRROR_TOKEN` secret holds a fine-grained token with Contents
+  and Workflows write access to this repository. `GITHUB_TOKEN` cannot do it:
+  it may not write files under `.github/workflows/`, which upstream changes
+  often. The workflow then dry-runs the merge into `rust-native` against
+  `llvm/llvm-project` directly and lists conflicts outside pruned paths.
+- **Default branch.** GitHub runs `schedule` and `workflow_dispatch` triggers
+  only for workflow files on the default branch. `main` is a pure mirror and
+  cannot carry them, so the default branch must be `rust-native` for the
+  weekly jobs and the "Run workflow" button to exist.
+- **Shallow CI clones.** Workflows fetch with `ci-fetch-base.sh`, which
+  deepens the clone in steps until `HEAD` and the mirror share a merge base,
+  instead of a fixed depth that breaks once upstream is a few weeks ahead.
