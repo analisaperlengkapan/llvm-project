@@ -363,6 +363,75 @@ enum MetadataOperandKey {
     Forward(MetadataId),
 }
 
+const EMPTY_CANONICAL: MetadataId = MetadataId::from_raw(u32::MAX);
+
+trait MetadataLookup {
+    fn lookup(&self, id: MetadataId) -> Option<MetadataId>;
+}
+
+impl MetadataLookup for FastHashMap<MetadataId, MetadataId> {
+    fn lookup(&self, id: MetadataId) -> Option<MetadataId> {
+        self.get(&id).copied()
+    }
+}
+
+/// Dense metadata redirect table. Metadata ids are arena indices, so a vector
+/// is cheaper than hashing every lookup in the uniquing passes.
+struct CanonicalMap {
+    entries: Vec<MetadataId>,
+}
+
+impl CanonicalMap {
+    fn new(len: usize, redirects: FastHashMap<MetadataId, MetadataId>) -> Self {
+        let mut entries = vec![EMPTY_CANONICAL; len];
+        for (from, to) in redirects {
+            entries[from.index()] = to;
+        }
+        Self { entries }
+    }
+
+    #[inline]
+    fn get(&self, id: MetadataId) -> Option<MetadataId> {
+        let target = *self.entries.get(id.index())?;
+        (target != EMPTY_CANONICAL).then_some(target)
+    }
+
+    #[inline]
+    fn insert(&mut self, id: MetadataId, target: MetadataId) -> Option<MetadataId> {
+        let slot = &mut self.entries[id.index()];
+        let previous = *slot;
+        *slot = target;
+        (previous != EMPTY_CANONICAL).then_some(previous)
+    }
+
+    #[inline]
+    fn contains_key(&self, id: MetadataId) -> bool {
+        self.get(id).is_some()
+    }
+
+    fn all_identity(&self) -> bool {
+        self.entries
+            .iter()
+            .enumerate()
+            .all(|(index, &target)| target == EMPTY_CANONICAL || target.index() == index)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (MetadataId, MetadataId)> + '_ {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &target)| {
+                (target != EMPTY_CANONICAL).then_some((MetadataId::from_raw(index as u32), target))
+            })
+    }
+}
+
+impl MetadataLookup for CanonicalMap {
+    fn lookup(&self, id: MetadataId) -> Option<MetadataId> {
+        self.get(id)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum MetadataNodeKey {
     Empty,
@@ -374,7 +443,7 @@ enum MetadataNodeKey {
 impl MetadataNodeKey {
     fn new(
         operands: &[MetadataOperand],
-        canonical: &FastHashMap<MetadataId, MetadataId>,
+        canonical: &CanonicalMap,
         order: &FastHashMap<MetadataId, usize>,
         id: MetadataId,
         metadata: &Arena<Metadata>,
@@ -435,10 +504,7 @@ impl MetadataNodeKey {
         }
     }
 
-    fn resolved(
-        operands: &[MetadataOperand],
-        canonical: &FastHashMap<MetadataId, MetadataId>,
-    ) -> Self {
+    fn resolved(operands: &[MetadataOperand], canonical: &CanonicalMap) -> Self {
         let operand_key = |operand: &MetadataOperand| match operand {
             MetadataOperand::Null => MetadataOperandKey::Null,
             MetadataOperand::Inline(child) | MetadataOperand::Node(child) => {
@@ -1114,7 +1180,10 @@ impl Module {
             .map(|(id, _)| id)
             .filter(|id| !self.metadata_redirects.contains_key(id))
             .collect();
-        let mut canonical = std::mem::take(&mut self.metadata_redirects);
+        let mut canonical = CanonicalMap::new(
+            self.metadata.len(),
+            std::mem::take(&mut self.metadata_redirects),
+        );
         let mut nodes: FastHashMap<MetadataNodeKey, MetadataId> = FastHashMap::default();
         let mut values: FastHashMap<MetadataValueKey, MetadataId> = FastHashMap::default();
         let mut order: FastHashMap<MetadataId, usize> = self
@@ -1130,7 +1199,7 @@ impl Module {
         self.uniquify_acyclic_metadata_nodes(&ids, &mut canonical);
         self.uniquify_debug_metadata(&ids, &mut canonical);
         self.uniquify_generic_debug_metadata(&ids, &mut canonical);
-        if canonical.iter().all(|(id, target)| id == target) {
+        if canonical.all_identity() {
             return;
         }
 
@@ -1217,7 +1286,7 @@ impl Module {
     fn uniquify_generic_debug_metadata(
         &mut self,
         ids: &[MetadataId],
-        canonical: &mut FastHashMap<MetadataId, MetadataId>,
+        canonical: &mut CanonicalMap,
     ) {
         let empty = ids.iter().copied().find(|&id| {
             matches!(
@@ -1296,11 +1365,7 @@ impl Module {
     /// Members of an ODR-identified composite type are uniqued without their
     /// file and line, so the same field from another translation unit keeps
     /// one identity.
-    fn odr_member_key(
-        &self,
-        node: &DebugNode,
-        canonical: &FastHashMap<MetadataId, MetadataId>,
-    ) -> Option<DebugKind> {
+    fn odr_member_key(&self, node: &DebugNode, canonical: &CanonicalMap) -> Option<DebugKind> {
         let scope = match &node.kind {
             DebugKind::DerivedType { scope, .. } | DebugKind::Subprogram { scope, .. } => (*scope)?,
             _ => return None,
@@ -1325,11 +1390,7 @@ impl Module {
     /// LLVM uniquifies every non-distinct `MDNode`, including the specialized
     /// subclasses. Children are resolved before comparing, and the loop runs to
     /// a fixed point so a merge can expose two newly equal parents.
-    fn uniquify_debug_metadata(
-        &mut self,
-        ids: &[MetadataId],
-        canonical: &mut FastHashMap<MetadataId, MetadataId>,
-    ) {
+    fn uniquify_debug_metadata(&mut self, ids: &[MetadataId], canonical: &mut CanonicalMap) {
         let mut refs = Vec::new();
         let mut merged: FastHashSet<MetadataId> = FastHashSet::default();
         loop {
@@ -1407,7 +1468,7 @@ impl Module {
     fn debug_merge_has_parents(
         &self,
         ids: &[MetadataId],
-        canonical: &FastHashMap<MetadataId, MetadataId>,
+        canonical: &CanonicalMap,
         merged: &FastHashSet<MetadataId>,
         refs: &mut Vec<MetadataId>,
     ) -> bool {
@@ -1439,7 +1500,7 @@ impl Module {
     fn uniquify_acyclic_metadata_nodes(
         &mut self,
         ids: &[MetadataId],
-        canonical: &mut FastHashMap<MetadataId, MetadataId>,
+        canonical: &mut CanonicalMap,
     ) {
         let has_node_children = ids.iter().any(|&id| {
             let target = resolved_metadata_id(canonical, id);
@@ -1571,10 +1632,7 @@ impl Module {
     /// LLVM makes a tuple distinct as soon as substitution creates a self
     /// reference. Redirects can expose that self reference only after the
     /// first canonicalization pass, so mark it before acyclic sharing runs.
-    fn mark_self_referential_metadata_distinct(
-        &mut self,
-        canonical: &FastHashMap<MetadataId, MetadataId>,
-    ) {
+    fn mark_self_referential_metadata_distinct(&mut self, canonical: &CanonicalMap) {
         let ids: Vec<MetadataId> = self.metadata.iter().map(|(id, _)| id).collect();
         let mut refs = Vec::new();
         for id in ids {
@@ -1695,7 +1753,7 @@ impl Module {
     fn canonicalize_metadata(
         &mut self,
         ids: &[MetadataId],
-        canonical: &mut FastHashMap<MetadataId, MetadataId>,
+        canonical: &mut CanonicalMap,
         nodes: &mut FastHashMap<MetadataNodeKey, MetadataId>,
         values: &mut FastHashMap<MetadataValueKey, MetadataId>,
         order: &FastHashMap<MetadataId, usize>,
@@ -1746,7 +1804,7 @@ impl Module {
         // at the later tuple's creation order.
         let mut redirect_times: FastHashMap<MetadataId, (MetadataId, usize)> = canonical
             .iter()
-            .map(|(&from, &to)| (from, (to, order.get(&from).copied().unwrap_or(usize::MAX))))
+            .map(|(from, to)| (from, (to, order.get(&from).copied().unwrap_or(usize::MAX))))
             .collect();
         let mut distinct_nodes: FastHashSet<MetadataId> = ids
             .iter()
@@ -1759,7 +1817,7 @@ impl Module {
             while let Some(frame) = stack.pop() {
                 match frame {
                     Frame::Enter(id) => {
-                        if canonical.contains_key(&id) {
+                        if canonical.contains_key(id) {
                             continue;
                         }
                         if !matches!(self.metadata(id), Metadata::Node { .. }) {
@@ -1794,9 +1852,9 @@ impl Module {
                         visiting[id.index()] = true;
                         let schedule = |child: MetadataId,
                                         stack: &mut Vec<Frame>,
-                                        canonical: &FastHashMap<MetadataId, MetadataId>,
+                                        canonical: &CanonicalMap,
                                         visiting: &[bool]| {
-                            if !canonical.contains_key(&child) && !visiting[child.index()] {
+                            if !canonical.contains_key(child) && !visiting[child.index()] {
                                 stack.push(Frame::Enter(child));
                             }
                         };
@@ -6740,11 +6798,11 @@ mod tests {
     }
 }
 
-fn resolved_metadata_id(
-    canonical: &FastHashMap<MetadataId, MetadataId>,
+fn resolved_metadata_id<M: MetadataLookup + ?Sized>(
+    canonical: &M,
     mut id: MetadataId,
 ) -> MetadataId {
-    while let Some(&next) = canonical.get(&id) {
+    while let Some(next) = canonical.lookup(id) {
         if next == id {
             break;
         }
@@ -6753,7 +6811,7 @@ fn resolved_metadata_id(
     id
 }
 
-fn remap_operand_metadata(operand: &mut Operand, canonical: &FastHashMap<MetadataId, MetadataId>) {
+fn remap_operand_metadata<M: MetadataLookup + ?Sized>(operand: &mut Operand, canonical: &M) {
     if let OperandKind::Metadata(id) = operand.kind() {
         operand.set_kind(OperandKind::Metadata(resolved_metadata_id(canonical, id)));
     }
