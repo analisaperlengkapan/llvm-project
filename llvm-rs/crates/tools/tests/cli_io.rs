@@ -184,3 +184,28 @@ fn large_output_to_pipe_stdout_does_not_seek() {
     assert!(output.stdout.len() > 256 * 1024);
     std::fs::remove_file(input_path).unwrap();
 }
+
+#[test]
+fn stdin_assembly_records_stdin_as_source_filename() {
+    // C++ names a stdin module `<stdin>` and writes that source file name,
+    // so a later disassembly from disk does not substitute the .bc path.
+    let output_path = temp_path("named-stdin.bc");
+    let output = run_with_stdin(
+        env!("CARGO_BIN_EXE_llvm-as-rust"),
+        &["-", "-o", output_path.to_str().unwrap()],
+        b"define internal void @helper() {\n  ret void\n}\n",
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let disassembled = Command::new(env!("CARGO_BIN_EXE_llvm-dis-rust"))
+        .arg(&output_path)
+        .args(["-o", "-"])
+        .output()
+        .expect("run llvm-dis-rust");
+    let text = String::from_utf8_lossy(&disassembled.stdout);
+    assert!(text.contains("source_filename = \"<stdin>\""), "{text}");
+    std::fs::remove_file(output_path).unwrap();
+}

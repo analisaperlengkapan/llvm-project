@@ -268,7 +268,10 @@ fn run(argv0: &str) -> std::result::Result<(), String> {
     if let Some(mapped) = &mapped {
         mapped.release(source.len());
     }
-    if module.source_filename.is_none() && input.is_some() {
+    // C++ creates the module with the buffer name as its identifier and
+    // source file name: the input path, or `<stdin>`. An explicit
+    // `source_filename`, even an empty one, wins.
+    if module.source_filename.is_none() {
         module.source_filename = Some(buffer.clone());
     }
     // Streaming pays a seek per block-size patch; keep small outputs in memory.
