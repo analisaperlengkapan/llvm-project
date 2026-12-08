@@ -2854,13 +2854,20 @@ fn reads_cpp_legacy_debug_intrinsics() {
     let module = read_bitcode(&bytes).expect("read C++ debug intrinsic fixture");
     verify_module(&module).expect("verify C++ debug intrinsic fixture");
     let printed = print_module(&module);
+    // The fixture predates MODULE_CODE_GUIDLIST, so the reader assigns @f a
+    // `!guid` (as C++ does), which shifts the later metadata numbers.
     assert!(
-        printed
-            .contains("#dbg_assign(i32 %x, !8, !DIExpression(), !10, ptr %p, !DIExpression(), !9)"),
+        printed.contains("define i32 @f(i32 %x) !dbg !4 !guid !8 {"),
         "{printed}"
     );
     assert!(
-        printed.contains("#dbg_value(ptr %p, !8, !DIExpression(DW_OP_deref), !9)"),
+        printed.contains(
+            "#dbg_assign(i32 %x, !9, !DIExpression(), !11, ptr %p, !DIExpression(), !10)"
+        ),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("#dbg_value(ptr %p, !9, !DIExpression(DW_OP_deref), !10)"),
         "{printed}"
     );
 }
@@ -2873,14 +2880,21 @@ fn reads_cpp_debug_records_from_function_records() {
     let module = read_bitcode(&bytes).expect("read C++ debug record fixture");
     verify_module(&module).expect("verify C++ debug record fixture");
     let printed = print_module(&module);
+    // The fixture predates MODULE_CODE_GUIDLIST, so the reader assigns @f a
+    // `!guid` (as C++ does), which shifts the later metadata numbers.
+    assert!(
+        printed.contains("define i32 @f(i32 %x) !dbg !4 !guid !8 {"),
+        "{printed}"
+    );
     assert!(printed.contains("#dbg_declare(ptr %p"), "{printed}");
     assert!(printed.contains("#dbg_value(i32 %x"), "{printed}");
     assert!(
-        printed
-            .contains("#dbg_assign(i32 %x, !8, !DIExpression(), !10, ptr %p, !DIExpression(), !9)"),
+        printed.contains(
+            "#dbg_assign(i32 %x, !9, !DIExpression(), !11, ptr %p, !DIExpression(), !10)"
+        ),
         "{printed}"
     );
-    assert!(printed.contains("#dbg_label(!11, !9)"), "{printed}");
+    assert!(printed.contains("#dbg_label(!12, !10)"), "{printed}");
 }
 
 #[test]
