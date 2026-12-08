@@ -11,6 +11,8 @@ on:
     branches: [rust-native, 'rn/**']
   pull_request:
     branches: [rust-native]
+  # rn-upstream-sync starts it after its pushes, which start no workflows.
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -27,8 +29,9 @@ jobs:
       - name: Fetch history back to the upstream merge base
         run: |
           # audit_tree.py compares oracle paths with `git merge-base HEAD main`.
-          bash utils/rust-native/ci-fetch-base.sh origin main refs/remotes/origin/main
-          git branch -f main refs/remotes/origin/main
+          # Straight from llvm/llvm-project: this fork's main mirror may lag.
+          bash utils/rust-native/ci-fetch-base.sh https://github.com/llvm/llvm-project.git main refs/remotes/upstream/main
+          git branch -f main refs/remotes/upstream/main
       - name: Install the pinned toolchain
         working-directory: llvm-rs
         run: rustup show active-toolchain || rustup toolchain install

@@ -1,32 +1,42 @@
 # Daily at 03:00 WIB (20:00 UTC) and on demand: merge upstream LLVM into
-# rust-native. Upstream lands dozens of commits a day; small daily merges keep
-# each triage small.
+# rust-native through a pull request. Upstream lands about 200 commits a day;
+# small daily merges keep each triage small.
 #
-#  1. Fast-forward the `main` mirror from llvm/llvm-project.
-#  2. Merge it with sync-upstream.sh, which re-applies the pruning and runs
-#     the tree audit (R1).
-#  3. Build the oracle for the new upstream commit and run the gate a merge
-#     can break: the lit ledger ratchet. llvm-rs itself does not change. The
-#     oracle goes to the Actions cache, so the CI of the push restores it.
-#  4. Green: record the lit ledger and the upstream backlog, push rust-native.
-#     Otherwise rust-native stays as it was, the merge goes to the branch
-#     rn/upstream-sync, and a pull request asks for triage (skills
-#     rn-upstream-sync and rn-lit-triage). While that pull request is open,
-#     later runs merge upstream into its branch instead, keeping the fixes
-#     pushed there.
+#  1. Merge llvm/llvm-project main with sync-upstream.sh, which re-applies the
+#     pruning and runs the tree audit (R1).
+#  2. Build the oracle for the new upstream commit and run the gate a merge can
+#     break: the lit ledger ratchet. llvm-rs itself does not change. The
+#     oracle goes to the Actions cache, so the CI after the merge restores it.
+#  3. Record the lit ledger and the upstream backlog, push the branch
+#     rn/upstream-sync and open a pull request with the results.
+#  4. Green: merge the pull request into rust-native, then start rn-ci,
+#     rn-oracle-gates and rn-rustc-integration there. Pushes made with
+#     GITHUB_TOKEN start no workflows, so this job starts them.
+#     Failed: the pull request stays open as "needs triage" (skills
+#     rn-upstream-sync and rn-lit-triage), with CI started on its branch.
+#     While it is open, later runs merge upstream into its branch, keeping
+#     the fixes pushed there, and leave the merge to a human.
 #
-# Needs the RN_MIRROR_TOKEN secret: a fine-grained token for this repository
-# only, with Contents, Workflows and Pull requests write access. GITHUB_TOKEN
-# cannot do this job: upstream commits change files under .github/workflows,
-# and pushes made with GITHUB_TOKEN start no workflows, so the push would skip
-# CI. Without the secret, the job only dry-runs the merge.
+# GITHUB_TOKEN is enough: GitHub refuses its pushes only when they change
+# files under .github/workflows between the old and the new commit of a
+# branch (a new branch: against the default branch). Upstream's workflows are
+# pruned, so the sync merge never changes them, even when upstream commits in
+# its history do (tested with a probe workflow, 2026-12-08). The `main` mirror
+# is different: its workflow files do change, so on those days GITHUB_TOKEN
+# cannot fast-forward it. Nothing depends on it, because CI reads the
+# upstream base from llvm/llvm-project directly. The optional RN_MIRROR_TOKEN
+# secret (fine-grained, Contents and Workflows write) keeps it current.
 #
-# GitHub starts scheduled runs late when it is busy, and runs `schedule` and
-# `workflow_dispatch` only while this file is on the default branch.
+# Needs "Allow GitHub Actions to create and approve pull requests" in the
+# repository's Actions settings. GitHub starts scheduled runs late when it is
+# busy, and runs `schedule` and `workflow_dispatch` only while this file is on
+# the default branch.
 name: rn-upstream-sync
 
 permissions:
-  contents: read
+  contents: write # push rn/upstream-sync, merge into rust-native
+  pull-requests: write # open and comment on the sync pull request
+  actions: write # start CI after pushes made with GITHUB_TOKEN
 
 on:
   schedule:
@@ -42,64 +52,71 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 330
     env:
-      HAVE_TOKEN: ${{ secrets.RN_MIRROR_TOKEN != '' }}
-      GH_TOKEN: ${{ secrets.RN_MIRROR_TOKEN }}
-      TRIAGE_BRANCH: rn/upstream-sync
+      GH_TOKEN: ${{ github.token }}
+      SYNC_BRANCH: rn/upstream-sync
+      SUMMARY: ${{ github.workspace }}/../sync-summary.md
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: rust-native
           fetch-depth: 1
-          # Kept in the git config, so `git push` below uses it.
-          token: ${{ secrets.RN_MIRROR_TOKEN || github.token }}
-
-      - name: Dry run only (RN_MIRROR_TOKEN is not set)
-        if: env.HAVE_TOKEN != 'true'
+      - name: Free disk space
         run: |
-          echo "::notice::RN_MIRROR_TOKEN is not set: dry run only, nothing is merged or pushed."
-          bash utils/rust-native/ci-fetch-base.sh https://github.com/llvm/llvm-project.git main refs/remotes/upstream/main
-          bash utils/rust-native/sync-upstream.sh --dry-run refs/remotes/upstream/main
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
 
-      - name: Fast-forward the main mirror
-        if: env.HAVE_TOKEN == 'true'
-        # The API refuses non-fast-forward updates, so main stays a pure mirror.
-        run: gh api --method POST "repos/${GITHUB_REPOSITORY}/merge-upstream" -f branch=main
+      - name: Fast-forward the main mirror (best effort)
+        env:
+          GH_TOKEN: ${{ secrets.RN_MIRROR_TOKEN || github.token }}
+        run: |
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/merge-upstream" -f branch=main ||
+            echo "::notice::main mirror not updated (upstream changed workflow files); use 'Sync fork' or set RN_MIRROR_TOKEN. Nothing depends on it."
 
-      - name: Merge main
+      - name: Merge upstream
         id: merge
-        if: env.HAVE_TOKEN == 'true'
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          # Continue an open triage pull request instead of starting over.
-          pr=$(gh pr list --head "$TRIAGE_BRANCH" --base rust-native --state open --json number --jq '.[0].number // empty')
+          # Continue an open sync pull request instead of starting over.
+          pr=$(gh pr list --head "$SYNC_BRANCH" --base rust-native --state open --json number --jq '.[0].number // empty')
           if [ -n "$pr" ]; then
-            echo "Continuing triage pull request #$pr"
-            git fetch --quiet --no-tags --depth=1 origin "$TRIAGE_BRANCH"
-            git checkout -q -B "$TRIAGE_BRANCH" FETCH_HEAD
+            echo "Continuing pull request #$pr"
+            git fetch --quiet --no-tags --depth=1 origin "$SYNC_BRANCH"
+            git checkout -q -B "$SYNC_BRANCH" FETCH_HEAD
             export RN_SYNC_ANY_BRANCH=1
           fi
           before=$(git rev-parse HEAD)
-          bash utils/rust-native/ci-fetch-base.sh origin main refs/remotes/origin/main >/dev/null
-          git branch -f main refs/remotes/origin/main
+          bash utils/rust-native/ci-fetch-base.sh https://github.com/llvm/llvm-project.git main refs/remotes/upstream/main >/dev/null
+          git branch -f main refs/remotes/upstream/main
           bash utils/rust-native/sync-upstream.sh main
           merged=false
           [ "$(git rev-parse HEAD)" = "$before" ] || merged=true
           {
             echo "pr=$pr"
             echo "merged=$merged"
+            echo "before=$before"
             echo "upstream=$(git rev-parse main)"
           } >> "$GITHUB_OUTPUT"
+          {
+            echo "Merges llvm/llvm-project@$(git rev-parse main) ($(git rev-list --count "$before..main") new upstream commits)."
+            echo
+          } > "$SUMMARY"
 
-      - name: Push to the open triage pull request
+      - name: Push to the open sync pull request
         if: steps.merge.outputs.merged == 'true' && steps.merge.outputs.pr != ''
         env:
           PR: ${{ steps.merge.outputs.pr }}
         run: |
-          git push origin "HEAD:refs/heads/$TRIAGE_BRANCH"
-          echo "::notice::Merged upstream into pull request #$PR; its CI runs the gates."
+          git push origin "HEAD:refs/heads/$SYNC_BRANCH"
+          gh workflow run rn-ci.yml --ref "$SYNC_BRANCH"
+          gh workflow run rn-oracle-gates.yml --ref "$SYNC_BRANCH"
+          gh pr comment "$PR" --body-file - <<EOF
+          $(cat "$SUMMARY")
+          Merged into this branch by the daily sync ($RUN_URL); rn-ci and rn-oracle-gates started on it. Merge once they pass.
+          EOF
 
-      # From here on: a fresh merge on rust-native.
+      # From here on: a fresh merge on top of rust-native.
       - name: Tools and the oracle for the new upstream commit
         if: steps.merge.outputs.merged == 'true' && steps.merge.outputs.pr == ''
         uses: ./.github/actions/rn-oracle
@@ -116,14 +133,20 @@ jobs:
       - name: lit ledger ratchet
         if: steps.merge.outputs.merged == 'true' && steps.merge.outputs.pr == ''
         working-directory: llvm-rs
-        run: cargo xtask lit --check
+        run: |
+          set -o pipefail
+          cargo xtask lit --check 2>&1 | tee "$RUNNER_TEMP/lit.log"
       - name: rustc llvm-wrapper (not blocking)
         if: steps.merge.outputs.merged == 'true' && steps.merge.outputs.pr == ''
         continue-on-error: true
         run: |
-          python3 utils/rust-native/check_rustc_wrapper.py --rust-ref main ||
-            { echo "::warning::rustc's llvm-wrapper (rust-lang/rust main) no longer compiles against this upstream LLVM"; exit 1; }
-
+          if python3 utils/rust-native/check_rustc_wrapper.py --rust-ref main; then
+            echo "- rustc llvm-wrapper (rust-lang/rust main): compiles" >> "$SUMMARY"
+          else
+            echo "- rustc llvm-wrapper (rust-lang/rust main): **does not compile** (warning only)" >> "$SUMMARY"
+            echo "::warning::rustc's llvm-wrapper (rust-lang/rust main) no longer compiles against this upstream LLVM"
+            exit 1
+          fi
       - name: Record the lit ledger and the upstream backlog
         if: steps.merge.outputs.merged == 'true' && steps.merge.outputs.pr == ''
         env:
@@ -134,7 +157,7 @@ jobs:
           for sha in $(sed -n 's/^synced_upstream = "\([0-9a-f]\{40\}\)"$/\1/p' docs/rust-native/port-map.toml | sort -u); do
             for round in $(seq 20); do
               git merge-base --is-ancestor "$sha" main 2>/dev/null && break
-              git fetch --quiet --no-tags --deepen=2000 origin main
+              git fetch --quiet --no-tags --deepen=2000 https://github.com/llvm/llvm-project.git main
             done
           done
           (cd llvm-rs && cargo xtask upstream-delta --write) ||
@@ -143,19 +166,47 @@ jobs:
           git diff --cached --quiet ||
             git commit -q -m "rust-native: update status after upstream ${UPSTREAM:0:12}" \
               -m "Generated by rn-upstream-sync: cargo xtask lit --update, cargo xtask upstream-delta --write."
-      - name: Push rust-native
-        if: steps.merge.outputs.merged == 'true' && steps.merge.outputs.pr == ''
-        run: git push origin HEAD:rust-native
 
-      - name: Open a triage pull request
+      - name: Open the pull request and merge it
+        if: steps.merge.outputs.merged == 'true' && steps.merge.outputs.pr == ''
+        env:
+          UPSTREAM: ${{ steps.merge.outputs.upstream }}
+        run: |
+          {
+            grep -E '^rn_lit: ' "$RUNNER_TEMP/lit.log" | sed 's/^/- /'
+            echo
+            echo "Gates passed in $RUN_URL; merged by the daily sync."
+          } >> "$SUMMARY"
+          # A new branch: GitHub compares its workflow files with rust-native's.
+          git push --quiet origin --delete "$SYNC_BRANCH" 2>/dev/null || true
+          git push origin "HEAD:refs/heads/$SYNC_BRANCH"
+          gh pr create --base rust-native --head "$SYNC_BRANCH" \
+            --title "rust-native: merge upstream ${UPSTREAM:0:12}" --body-file "$SUMMARY"
+          # Fast-forward rust-native to the branch; GitHub then marks the pull
+          # request as merged. If rust-native moved meanwhile, merge it instead.
+          if ! git push origin HEAD:rust-native; then
+            gh pr merge "$SYNC_BRANCH" --merge
+          fi
+          for workflow in rn-ci.yml rn-oracle-gates.yml rn-rustc-integration.yml; do
+            gh workflow run "$workflow" --ref rust-native
+          done
+
+      - name: Open a pull request for triage
         if: failure() && steps.merge.outputs.merged == 'true' && steps.merge.outputs.pr == ''
         env:
           UPSTREAM: ${{ steps.merge.outputs.upstream }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          git push --force origin "HEAD:refs/heads/$TRIAGE_BRANCH"
-          gh pr create --base rust-native --head "$TRIAGE_BRANCH" \
-            --title "rust-native: merge upstream ${UPSTREAM:0:12} (needs triage)" \
-            --body "The daily upstream sync merged llvm/llvm-project@${UPSTREAM}, but a gate failed: ${RUN_URL}
-
-          rust-native was not changed. Triage with the rn-upstream-sync and rn-lit-triage skills: port the upstream change in llvm-rs or record why it does not apply, push the fixes to this branch, then merge. Until then, the daily sync merges upstream into this branch."
+          {
+            if [ -f "$RUNNER_TEMP/lit.log" ]; then
+              grep -E '^(REGRESSION|rn_lit: )' "$RUNNER_TEMP/lit.log" | head -60 | sed 's/^/- /'
+            fi
+            echo
+            echo "A gate failed in $RUN_URL, so rust-native was not changed."
+            echo "Triage with the rn-upstream-sync and rn-lit-triage skills: port the upstream change in llvm-rs or record why it does not apply, push the fixes to this branch, and merge once CI passes. Until then the daily sync merges upstream into this branch."
+          } >> "$SUMMARY"
+          git push --quiet origin --delete "$SYNC_BRANCH" 2>/dev/null || true
+          git push origin "HEAD:refs/heads/$SYNC_BRANCH"
+          gh pr create --base rust-native --head "$SYNC_BRANCH" \
+            --title "rust-native: merge upstream ${UPSTREAM:0:12} (needs triage)" --body-file "$SUMMARY"
+          gh workflow run rn-ci.yml --ref "$SYNC_BRANCH"
+          gh workflow run rn-oracle-gates.yml --ref "$SYNC_BRANCH"

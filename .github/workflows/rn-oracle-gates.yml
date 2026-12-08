@@ -44,8 +44,9 @@ jobs:
       - name: Fetch history back to the upstream merge base
         id: base
         run: |
-          sha=$(bash utils/rust-native/ci-fetch-base.sh origin main refs/remotes/origin/main)
-          git branch -f main refs/remotes/origin/main
+          # Straight from llvm/llvm-project: this fork's main mirror may lag.
+          sha=$(bash utils/rust-native/ci-fetch-base.sh https://github.com/llvm/llvm-project.git main refs/remotes/upstream/main)
+          git branch -f main refs/remotes/upstream/main
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
       - name: Tree audit (R1)
         run: python3 utils/rust-native/audit_tree.py
