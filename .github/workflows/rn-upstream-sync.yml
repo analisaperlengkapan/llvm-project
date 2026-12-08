@@ -1,4 +1,4 @@
-# Daily at 03:00 WIB (20:00 UTC) and on demand: merge upstream LLVM into
+# Daily at 03:17 WIB (20:17 UTC) and on demand: merge upstream LLVM into
 # rust-native through a pull request. Upstream lands about 200 commits a day;
 # small daily merges keep each triage small.
 #
@@ -40,7 +40,9 @@ permissions:
 
 on:
   schedule:
-    - cron: '0 20 * * *'
+    # Not on the hour: GitHub delays scheduled runs at the start of an hour
+    # and drops some under load. The 20:00 UTC slot never ran (2026-12-08).
+    - cron: '17 20 * * *'
   workflow_dispatch:
 
 concurrency:

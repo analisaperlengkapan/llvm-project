@@ -34,7 +34,8 @@ on:
       - 'utils/rust-native/oracle-paths.txt'
       - '.github/workflows/rn-rustc-integration.yml'
   schedule:
-    - cron: '0 3 * * 1,4'
+    # Off the hour, like rn-upstream-sync: on-the-hour runs get dropped.
+    - cron: '23 3 * * 1,4'
   workflow_dispatch:
     inputs:
       mode:

@@ -99,7 +99,9 @@ On a free 4-vCPU runner, on 2026-12-08:
 
 ## Automation on GitHub
 
-- **Daily merge.** `rn-upstream-sync` runs every day at 20:00 UTC (03:00 WIB).
+- **Daily merge.** `rn-upstream-sync` runs every day at 20:17 UTC (03:17 WIB).
+  The minute is deliberate: GitHub delays scheduled runs at the start of an
+  hour and drops some under load, and the first 20:00 UTC slot never ran.
   Upstream lands about 200 commits a day, so daily merges keep each triage
   small. Each run takes these steps:
 
