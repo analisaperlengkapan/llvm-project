@@ -75,7 +75,22 @@ backend. Run it after each sync. The `rn-oracle-gates` workflow runs it on
 every push and PR against rustc `main`. The `rn-rustc-integration` workflow
 goes further: it vendors the oracle paths as rustc's `src/llvm-project` and
 builds `rustc_llvm` whenever the oracle paths or the prune list change (that
-is, after each sync), or stage 1 and `tests/codegen-llvm` on demand.
+is, after each sync), or stage 1 and `tests/codegen-llvm` on demand. Its
+Monday and Thursday runs check a newer rustc `main` against the same tree.
+
+LLVM's compiles go through ccache, kept in the Actions cache (about 0.2 GB per
+tree). It only pays off while the tree stays the same, because upstream
+changes headers that nearly every file includes. Measured on 48 cores
+(2026-12-08, rustc `4eff78e21974`, quick mode):
+
+| Run | Hits | Wall | CPU |
+| --- | --- | --- | --- |
+| Empty cache | 0% | 15.4 min | 628 min |
+| Same tree | 100% | 2.1 min | 17 min |
+| After the sync `334b050eeef1..b7b29373cb3a` (44 commits, touches `llvm/ADT/SmallVector.h`) | 2.6% | 15.3 min | 627 min |
+
+On a free 4-vCPU runner, a scheduled run therefore takes minutes. The run
+after a sync still rebuilds nearly all of LLVM, which takes about three hours.
 
 ## Automation on GitHub
 
