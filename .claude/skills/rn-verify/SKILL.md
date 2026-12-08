@@ -1,0 +1,30 @@
+---
+name: rn-verify
+description: Run the full rust-native gate (rule R2) locally before a commit or PR - tree audit, fmt, clippy, tests, determinism, differential, lit ledger ratchet and the perf smoke check - and report the results. Use before committing llvm-rs changes or when asked whether the branch is green.
+---
+
+# Run the rust-native gate
+
+Run in this order and stop at the first failure. Report each step's result.
+
+```sh
+python3 utils/rust-native/audit_tree.py     # layout + R1 (oracle identical to upstream)
+cd llvm-rs
+cargo xtask ci                              # fmt, clippy -D warnings, tests, determinism, audit
+cargo xtask diff                            # differential corpus vs build/oracle-assert
+cargo xtask lit --check                     # no regression in status/lit-ledger.json
+cargo xtask bench                           # compare with status/perf-baseline.json (>3% = regression)
+```
+
+Prerequisites: `build/oracle-assert` and `build/oracle-perf` exist
+(`cargo xtask oracle`, run in the background; about 5 minutes on 48 cores).
+
+Interpretation:
+- `lit --check` reporting newly passing tests is good: run `cargo xtask lit --update`
+  and commit the ledger with the change.
+- A `NOISY` benchmark line means the machine was busy: rerun before concluding.
+- `diff` failures in M1 are expected until the backlog is done; compare the
+  PASS count with the last recorded run, not with zero.
+
+Never "fix" a gate by editing a ledger by hand, loosening a lint, or skipping a
+test. If a gate is wrong, propose an ADR.
