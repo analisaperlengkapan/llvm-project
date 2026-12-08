@@ -1,7 +1,7 @@
 {
  "schema": 1,
  "generated_by": "utils/rust-native/rn_lit.py",
- "upstream_base": "334b050eeef1a1c15e4dca6e111d042ae339c195",
+ "upstream_base": "ab38c8d053733571f501373c68c66725826cdfff",
  "substitutions": {
   "llvm-as": "llvm-as-rust",
   "llvm-dis": "llvm-dis-rust"
@@ -13,13 +13,13 @@
  ],
  "summary": {
   "all": {
-   "FAIL": 741,
+   "FAIL": 742,
    "PASS": 568,
    "UNSUPPORTED": 35,
    "XFAIL": 1
   },
   "exercising_rust_tools": {
-   "FAIL": 737,
+   "FAIL": 738,
    "PASS": 390,
    "UNSUPPORTED": 33,
    "XFAIL": 1
@@ -4075,6 +4075,10 @@
    "rust": false
   },
   "Verifier/callee-type-metadata.ll": {
+   "code": "FAIL",
+   "rust": true
+  },
+  "Verifier/callees-inline-asm.ll": {
    "code": "FAIL",
    "rust": true
   },
