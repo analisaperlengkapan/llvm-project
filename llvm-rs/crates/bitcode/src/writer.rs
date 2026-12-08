@@ -2691,14 +2691,14 @@ impl<'a> Writer<'a> {
     }
 
     fn write_metadata_strings(&mut self) {
-        let strings: Vec<&[u8]> = self
-            .metadata_order
-            .iter()
-            .filter_map(|id| match self.module.metadata(*id) {
-                Metadata::String(text) => Some(&text[..]),
-                _ => None,
-            })
-            .collect();
+        // `enumerate_metadata_ids` places every string before the other kinds.
+        let mut strings = Vec::new();
+        for id in &self.metadata_order {
+            let Metadata::String(text) = self.module.metadata(*id) else {
+                break;
+            };
+            strings.push(&text[..]);
+        }
         if strings.is_empty() {
             return;
         }
@@ -3308,13 +3308,14 @@ impl<'a> Writer<'a> {
     fn collect_local_metadata(&mut self, function: &Function) -> Result<()> {
         self.local_metadata_ids.clear();
         self.local_metadata_order.clear();
+        let mut refs = Vec::new();
         for (_, block) in function.blocks_in_order() {
             for inst_id in &block.insts {
                 let inst = function.insts.get(*inst_id);
                 for record in inst.debug_records() {
-                    let mut refs = Vec::new();
+                    refs.clear();
                     record.push_metadata_refs(&mut refs);
-                    for id in refs {
+                    for &id in &refs {
                         self.note_local_metadata_id(id)?;
                     }
                 }
