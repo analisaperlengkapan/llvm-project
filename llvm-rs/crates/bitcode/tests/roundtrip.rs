@@ -1545,14 +1545,16 @@ define void @f() !dbg !4 {
 !1 = !DIFile(filename: "a.c", directory: "/")
 !3 = !{i32 2, !"Debug Info Version", i32 3}
 !4 = distinct !DISubprogram(name: "f", scope: !1, file: !1, type: !6, spFlags: DISPFlagDefinition, unit: !0)
-!5 = !DISubprogram(name: "decl", scope: !1, file: !1, type: !6, spFlags: 0)
+!5 = !DISubprogram(name: "decl", scope: !1, file: !1, type: !6, containingType: !8, spFlags: 0)
 !6 = !DISubroutineType(types: !7)
 !7 = !{}
+!8 = !DICompositeType(tag: DW_TAG_structure_type, name: "S", scope: !1, file: !1, size: 32)
 "#;
     let mut module = parse_module(source).expect("parse retained subprogram");
     let parsed = print_module(&module);
     assert!(parsed.contains("retainedTypes: !"), "{parsed}");
     assert!(parsed.contains("DISubprogram(name: \"decl\""), "{parsed}");
+    assert!(parsed.contains("containingType: !"), "{parsed}");
     assert!(parsed.contains("define void @f() !dbg !"), "{parsed}");
     verify_module(&module).expect("verify retained subprogram");
     let bytes = write_bitcode(&mut module).expect("write retained subprogram");
@@ -1561,7 +1563,36 @@ define void @f() !dbg !4 {
     let text = print_module(&read);
     assert!(text.contains("retainedTypes: !"), "{text}");
     assert!(text.contains("DISubprogram(name: \"decl\""), "{text}");
+    assert!(text.contains("containingType: !"), "{text}");
     assert!(text.contains("define void @f() !dbg !"), "{text}");
+}
+
+#[test]
+fn retained_subprogram_with_invalid_containing_type_drops_debug_info() {
+    let source = r#"
+define void @f() !dbg !4 {
+  ret void
+}
+!llvm.dbg.cu = !{!0}
+!llvm.module.flags = !{!3}
+!0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !1, retainedTypes: !{!5})
+!1 = !DIFile(filename: "a.c", directory: "/")
+!3 = !{i32 2, !"Debug Info Version", i32 3}
+!4 = distinct !DISubprogram(name: "f", scope: !1, file: !1, type: !6, spFlags: DISPFlagDefinition, unit: !0)
+!5 = !DISubprogram(name: "decl", scope: !1, file: !1, type: !6, containingType: !1, spFlags: 0)
+!6 = !DISubroutineType(types: !7)
+!7 = !{}
+"#;
+    let mut module = parse_module(source).expect("parse invalid containing type");
+    let parsed = print_module(&module);
+    assert!(!parsed.contains("retainedTypes:"), "{parsed}");
+    assert!(!parsed.contains("define void @f() !dbg"), "{parsed}");
+    let bytes = write_bitcode(&mut module).expect("write invalid containing type");
+    let read = read_bitcode(&bytes).expect("read invalid containing type");
+    verify_module(&read).expect("verify invalid containing type");
+    let text = print_module(&read);
+    assert!(!text.contains("retainedTypes:"), "{text}");
+    assert!(!text.contains("define void @f() !dbg"), "{text}");
 }
 
 #[test]
@@ -3047,6 +3078,9 @@ define %struct.S @f(ptr %A) {
 
 #[test]
 fn expands_unsupported_phi_const_expr_through_edge_block() {
+    // `%entry` and `%nonconst` each have two parallel edges to `%cont`.
+    // LLVM only collapses duplicate incoming entries for an edge that is
+    // redirected through a constexpr block; unsplit predecessors keep both.
     let source = r#"
 @foo = global i32 0
 

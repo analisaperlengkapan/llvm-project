@@ -451,6 +451,20 @@ pub fn is_tag(name: &str) -> bool {
 }
 
 impl DebugKind {
+    /// Whether this node derives from `DIType` in LLVM's metadata hierarchy.
+    pub fn is_type(&self) -> bool {
+        matches!(
+            self,
+            DebugKind::BasicType { .. }
+                | DebugKind::StringType { .. }
+                | DebugKind::SubroutineType { .. }
+                | DebugKind::DerivedType { .. }
+                | DebugKind::CompositeType { .. }
+                | DebugKind::FixedPointType { .. }
+                | DebugKind::SubrangeType { .. }
+        )
+    }
+
     /// Rewrites every metadata reference in place.
     pub fn remap_metadata_refs(&mut self, f: impl Fn(MetadataId) -> MetadataId + Copy) {
         macro_rules! remap {

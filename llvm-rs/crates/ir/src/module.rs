@@ -2149,17 +2149,7 @@ impl Module {
         let is_type = |id: MetadataId| {
             matches!(
                 self.metadata(id),
-                Metadata::Debug(node)
-                    if matches!(
-                        node.kind,
-                        crate::debug::DebugKind::BasicType { .. }
-                            | crate::debug::DebugKind::StringType { .. }
-                            | crate::debug::DebugKind::SubroutineType { .. }
-                            | crate::debug::DebugKind::DerivedType { .. }
-                            | crate::debug::DebugKind::CompositeType { .. }
-                            | crate::debug::DebugKind::FixedPointType { .. }
-                            | crate::debug::DebugKind::SubrangeType { .. }
-                    )
+                Metadata::Debug(node) if node.kind.is_type()
             )
         };
         let is_subrange_bound = |id: MetadataId| {
@@ -2535,6 +2525,7 @@ impl Module {
                     unit,
                     sp_flags,
                     declaration,
+                    containing_type,
                     thrown_types,
                     ..
                 } => {
@@ -2546,6 +2537,9 @@ impl Module {
                         return true;
                     }
                     if !definition && declaration.is_some() {
+                        return true;
+                    }
+                    if containing_type.is_some_and(|id| !is_type(id)) {
                         return true;
                     }
                     let Some(ty) = *ty else {
@@ -3826,6 +3820,9 @@ impl Module {
                 let mut rewritten = Vec::with_capacity(incoming.len());
                 for (value, pred) in incoming.drain(..) {
                     let pred = if pred == old { new } else { pred };
+                    // The edge block carries every edge from `old` to `target`,
+                    // so rewritten entries collapse to one. Unsplit predecessors
+                    // keep one entry per edge, matching LLVM's BitcodeReader.
                     if pred == new && rewritten.iter().any(|(_, seen)| *seen == new) {
                         continue;
                     }

@@ -11,12 +11,16 @@ use crate::inst::{
     InsertValueData, InstKind, Instruction, LandingPadClause, MetadataAttachment,
 };
 use crate::linkage::{Linkage, Visibility};
-use crate::module::{Global, GlobalKind, Metadata, MetadataOperand, Module};
+use crate::module::{Global, GlobalKind, Metadata, MetadataId, MetadataOperand, Module};
 use crate::ty::{Type, TypeId, TypeTable};
 use crate::value::{Operand, OperandKind};
 
 /// Verification error type.
 pub type VerifyError = Error;
+
+fn is_debug_type(module: &Module, id: MetadataId) -> bool {
+    matches!(module.metadata(id), Metadata::Debug(node) if node.kind.is_type())
+}
 
 /// Verifies module structure. Returns every error found.
 pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
@@ -494,9 +498,19 @@ fn verify_debug_node(module: &Module, node: &DebugNode, errors: &mut Vec<VerifyE
                 errors.push(Error::verify("value for 'emissionKind' too large"));
             }
         }
-        DebugKind::Subprogram { ty, sp_flags, .. } => {
+        DebugKind::Subprogram {
+            ty,
+            sp_flags,
+            containing_type,
+            ..
+        } => {
             if ty.is_none() {
                 errors.push(Error::verify("'type' cannot be null on !DISubprogram"));
+            }
+            if let Some(containing_type) = *containing_type
+                && !is_debug_type(module, containing_type)
+            {
+                errors.push(Error::verify("invalid containing type on !DISubprogram"));
             }
             if *sp_flags & (1 << 3) != 0 && !node.distinct {
                 errors.push(Error::verify(
