@@ -8,6 +8,14 @@ description: Merge upstream LLVM (the main mirror) into rust-native, re-apply pr
 Procedure from `docs/rust-native/UPSTREAM-SYNC.md`. Do not push without
 the user's confirmation.
 
+On GitHub the daily `rn-upstream-sync` workflow merges upstream by itself.
+Work by hand only in two cases:
+- When it opened the "needs triage" pull request from `rn/upstream-sync`:
+  check out that branch, run steps 5–6 below there, push the fixes to it,
+  and merge the pull request once CI is green.
+- When the merge stopped on a conflict or the tree audit (the job failed
+  without a pull request): run the steps below locally.
+
 1. Update the mirror (`main` must stay a pure upstream mirror):
    ```sh
    git fetch upstream main     # remote: https://github.com/llvm/llvm-project.git

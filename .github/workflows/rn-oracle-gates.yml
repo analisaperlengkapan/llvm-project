@@ -3,8 +3,9 @@
 #
 # Runs on a free GitHub-hosted runner (public repository: 4 vCPU, 16 GB RAM,
 # 6 h per job). The oracle depends only on the upstream commit rust-native is
-# based on, so it is built once per upstream sync (204 CPU-minutes, about an
-# hour on 4 vCPU) and restored from the Actions cache on every other run.
+# based on, so it is built once per upstream sync (45 minutes on 4 vCPU,
+# usually by the daily rn-upstream-sync job) and restored from the Actions
+# cache on every other run (.github/actions/rn-oracle).
 #
 # The perf guard compares the base and head revisions in this job by
 # instructions executed (cachegrind) and peak RSS, not wall time: wall time on
@@ -28,12 +29,6 @@ concurrency:
   # Never cancel: a run may be building the oracle for the cache.
   cancel-in-progress: false
 
-env:
-  # Bump when `cargo xtask oracle assert` changes its CMake options.
-  ORACLE_CACHE_VERSION: v1
-  # Parallel LLVM links; each needs 1-2 GB, and the runner has 16 GB.
-  RN_ORACLE_LINK_JOBS: 2
-
 jobs:
   oracle-gates:
     runs-on: ubuntu-24.04
@@ -54,39 +49,10 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
       - name: Tree audit (R1)
         run: python3 utils/rust-native/audit_tree.py
-      - name: Install build tools
-        run: |
-          sudo apt-get update -q
-          # zlib and libxml2 as in the build that recorded the lit ledger
-          # (tests with `REQUIRES: zlib` would otherwise turn UNSUPPORTED).
-          sudo apt-get install -y -q valgrind zlib1g-dev libxml2-dev
-          python3 -m venv build/tools-venv
-          build/tools-venv/bin/pip install -q 'cmake>=3.31' ninja
-      - name: Install the pinned Rust toolchain
-        working-directory: llvm-rs
-        run: rustup show active-toolchain || rustup toolchain install
-
-      - name: Restore the oracle for this upstream commit
-        id: oracle
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Tools and the oracle for this upstream commit
+        uses: ./.github/actions/rn-oracle
         with:
-          path: build/oracle-assert
-          key: rn-oracle-assert-${{ steps.base.outputs.sha }}-${{ env.ORACLE_CACHE_VERSION }}
-      - name: Build the oracle (only after an upstream sync)
-        if: steps.oracle.outputs.cache-hit != 'true'
-        working-directory: llvm-rs
-        run: |
-          cargo xtask oracle assert
-          # Keep binaries, generated headers and the lit config; objects and
-          # static libraries are only needed to rebuild.
-          find ../build/oracle-assert \( -name '*.o' -o -name '*.a' \) -delete
-          du -sh ../build/oracle-assert
-      - name: Save the oracle
-        if: steps.oracle.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: build/oracle-assert
-          key: ${{ steps.oracle.outputs.cache-primary-key }}
+          base: ${{ steps.base.outputs.sha }}
 
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -114,5 +80,11 @@ jobs:
           fi
           git fetch --quiet --no-tags --depth=1 origin "$BASE"
           cargo xtask perf-guard "$BASE"
+      # Not blocking: rustc pins its own LLVM, so upstream API changes can
+      # break its C++ wrapper until rustc catches up, and nothing on this
+      # branch can fix that (R1). A failure is a warning for M5 planning.
       - name: rustc llvm-wrapper compiles against the oracle
-        run: python3 utils/rust-native/check_rustc_wrapper.py --rust-ref main
+        continue-on-error: true
+        run: |
+          python3 utils/rust-native/check_rustc_wrapper.py --rust-ref main ||
+            { echo "::warning::rustc's llvm-wrapper (rust-lang/rust main) no longer compiles against this upstream LLVM"; exit 1; }

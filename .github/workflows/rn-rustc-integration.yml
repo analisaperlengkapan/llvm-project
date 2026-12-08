@@ -4,7 +4,7 @@
 # irhasar/llvm-project@071ae221 .github/workflows/rustc-integration.yml.
 #
 # Runs when the oracle paths or the prune list change on rust-native (that
-# is, after an upstream sync), twice a week, and on demand. `schedule` and
+# is, after each daily upstream sync), twice a week, and on demand. `schedule` and
 # `workflow_dispatch` only work while this file is on the default branch.
 #
 # LLVM's compiles go through ccache, kept in the Actions cache. A prebuilt

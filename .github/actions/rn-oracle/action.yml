@@ -1,0 +1,61 @@
+# Install the build tools and the pinned Rust toolchain, then restore the C++
+# oracle (build/oracle-assert) for the upstream commit this tree is based on,
+# or build it and save it to the Actions cache. Shared by rn-oracle-gates and
+# rn-upstream-sync so that both use the same cache key: the daily sync builds
+# the oracle once, and the CI of the push that follows restores it.
+#
+# Composite actions cannot run the post step of actions/cache, so this uses
+# the explicit restore and save actions only.
+name: rn-oracle
+description: Restore or build the same-revision C++ oracle (ADR-0003)
+inputs:
+  base:
+    description: Upstream commit this tree is based on (its merge base with main)
+    required: true
+outputs:
+  built:
+    description: "'true' when the oracle was built in this job"
+    value: ${{ steps.oracle.outputs.cache-hit != 'true' }}
+runs:
+  using: composite
+  steps:
+    - name: Install build tools
+      shell: bash
+      run: |
+        sudo apt-get update -q
+        # zlib and libxml2 as in the build that recorded the lit ledger
+        # (tests with `REQUIRES: zlib` would otherwise turn UNSUPPORTED);
+        # valgrind for the perf guard.
+        sudo apt-get install -y -q valgrind zlib1g-dev libxml2-dev
+        python3 -m venv build/tools-venv
+        build/tools-venv/bin/pip install -q 'cmake>=3.31' ninja
+    - name: Install the pinned Rust toolchain
+      shell: bash
+      working-directory: llvm-rs
+      run: rustup show active-toolchain || rustup toolchain install
+    - name: Restore the oracle for this upstream commit
+      id: oracle
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: build/oracle-assert
+        # Bump the suffix when `cargo xtask oracle assert` changes its CMake options.
+        key: rn-oracle-assert-${{ inputs.base }}-v1
+    - name: Build the oracle (only after an upstream sync)
+      if: steps.oracle.outputs.cache-hit != 'true'
+      shell: bash
+      working-directory: llvm-rs
+      env:
+        # Parallel LLVM links; each needs 1-2 GB, and the runner has 16 GB.
+        RN_ORACLE_LINK_JOBS: '2'
+      run: |
+        cargo xtask oracle assert
+        # Keep binaries, generated headers and the lit config; objects and
+        # static libraries are only needed to rebuild.
+        find ../build/oracle-assert \( -name '*.o' -o -name '*.a' \) -delete
+        du -sh ../build/oracle-assert
+    - name: Save the oracle
+      if: steps.oracle.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: build/oracle-assert
+        key: ${{ steps.oracle.outputs.cache-primary-key }}

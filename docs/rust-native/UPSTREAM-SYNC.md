@@ -8,7 +8,7 @@
 | `rust-native` | pruned tree + `llvm-rs/` + docs + CI | PRs and `sync-upstream.sh` |
 | `rn/<milestone>-<topic>` | work branches | merged into `rust-native` by PR |
 
-## Sync procedure (weekly, or before a milestone gate)
+## Sync procedure (daily on GitHub; by hand when the daily job needs triage)
 
 ```sh
 # once: git remote add upstream https://github.com/llvm/llvm-project.git
@@ -94,19 +94,47 @@ after a sync still rebuilds nearly all of LLVM, which takes about three hours.
 
 ## Automation on GitHub
 
-- **Mirror.** On GitHub this repository is a fork of `llvm/llvm-project`, so
-  "Sync fork" on the `main` branch page, or
-  `gh api -X POST repos/<owner>/llvm-project/merge-upstream -f branch=main`,
-  fast-forwards the mirror. The weekly `rn-upstream-sync` workflow does it
-  when the `RN_MIRROR_TOKEN` secret holds a fine-grained token with Contents
-  and Workflows write access to this repository. `GITHUB_TOKEN` cannot do it:
-  it may not write files under `.github/workflows/`, which upstream changes
-  often. The workflow then dry-runs the merge into `rust-native` against
-  `llvm/llvm-project` directly and lists conflicts outside pruned paths.
+- **Daily merge.** `rn-upstream-sync` runs every day at 20:00 UTC (03:00 WIB).
+  Upstream lands dozens of commits a day, so daily merges keep each triage
+  small. It runs these steps:
+
+  1. Fast-forward the `main` mirror.
+  2. Merge it into `rust-native` with `sync-upstream.sh`.
+  3. Build the oracle for the new upstream commit (about 45 minutes on the
+     free runner). It goes to the Actions cache, so the CI of the push restores
+     it instead of building it again.
+  4. Run the lit ledger ratchet.
+  5. If the ratchet passes, commit the regenerated `status/lit-ledger.json`
+     and `status/upstream-backlog.md` and push `rust-native`.
+  6. If the merge or a gate fails, `rust-native` stays as it was. The merge
+     goes to the branch `rn/upstream-sync` with a pull request "needs triage".
+     While that pull request is open, later runs merge upstream into its
+     branch, so fixes pushed there are kept. Merge the pull request once its
+     CI is green.
+- **Token.** The job needs the `RN_MIRROR_TOKEN` secret. This is a
+  fine-grained token for this repository only, with these permissions set to
+  write:
+  - Contents
+  - Workflows
+  - Pull requests
+
+  `GITHUB_TOKEN` cannot do the job, for two reasons:
+  - It may not push commits that change files under `.github/workflows/`, and
+    upstream changes them often.
+  - Pushes made with it start no workflows, so the merge would skip CI.
+
+  Without the secret, the job only dry-runs the merge against
+  `llvm/llvm-project` and lists conflicts outside pruned paths. To update the
+  mirror by hand, use "Sync fork" on the `main` branch page, or
+  `gh api -X POST repos/<owner>/llvm-project/merge-upstream -f branch=main`.
+- **rustc wrapper.** `check_rustc_wrapper.py` does not block. rustc pins its
+  own LLVM, so an upstream API change can break its C++ wrapper until rustc
+  catches up, and nothing on this branch can fix that (R1). A failure is a
+  warning to plan M5 around.
 - **Default branch.** GitHub runs `schedule` and `workflow_dispatch` triggers
   only for workflow files on the default branch. `main` is a pure mirror and
   cannot carry them, so the default branch must be `rust-native` for the
-  weekly jobs and the "Run workflow" button to exist.
+  scheduled jobs and the "Run workflow" button to exist.
 - **Shallow CI clones.** Workflows fetch with `ci-fetch-base.sh`, which
   deepens the clone in steps until `HEAD` and the mirror share a merge base,
   instead of a fixed depth that breaks once upstream is a few weeks ahead.
