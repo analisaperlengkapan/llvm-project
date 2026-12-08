@@ -107,6 +107,58 @@ fn output_dev_stdout_redirected_to_regular_file() {
 }
 
 #[test]
+fn assembles_unused_malformed_debug_expression() {
+    let input_path = temp_path("unused-expression.ll");
+    let bitcode_path = temp_path("unused-expression.bc");
+    let output_path = temp_path("unused-expression.out.ll");
+    let source = br#"define void @f() !dbg !4 {
+entry:
+  ret void
+}
+!llvm.dbg.cu = !{!0}
+!llvm.module.flags = !{!3}
+!0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !1, retainedTypes: !{!5})
+!1 = !DIFile(filename: "a.c", directory: "/")
+!3 = !{i32 2, !"Debug Info Version", i32 3}
+!4 = distinct !DISubprogram(name: "f", scope: !1, file: !1, type: !6, spFlags: DISPFlagDefinition, unit: !0)
+!5 = !DISubprogram(name: "decl", scope: !1, file: !1, type: !6, spFlags: 0)
+!6 = !DISubroutineType(types: !7)
+!7 = !{}
+!8 = !DIExpression(DW_OP_plus_uconst)
+"#;
+    std::fs::write(&input_path, source).unwrap();
+    let assembled = Command::new(env!("CARGO_BIN_EXE_llvm-as-rust"))
+        .arg(&input_path)
+        .arg("-o")
+        .arg(&bitcode_path)
+        .output()
+        .expect("assemble unused expression");
+    assert!(
+        assembled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&assembled.stderr)
+    );
+    let disassembled = Command::new(env!("CARGO_BIN_EXE_llvm-dis-rust"))
+        .arg(&bitcode_path)
+        .arg("-o")
+        .arg(&output_path)
+        .output()
+        .expect("disassemble unused expression");
+    assert!(
+        disassembled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&disassembled.stderr)
+    );
+    let text = std::fs::read_to_string(&output_path).unwrap();
+    assert!(text.contains("!llvm.dbg.cu"), "{text}");
+    assert!(text.contains("define void @f() !dbg !"), "{text}");
+    assert!(!text.contains("DW_OP_plus_uconst"), "{text}");
+    std::fs::remove_file(input_path).unwrap();
+    std::fs::remove_file(bitcode_path).unwrap();
+    std::fs::remove_file(output_path).unwrap();
+}
+
+#[test]
 fn large_output_to_pipe_stdout_does_not_seek() {
     let input_path = temp_path("large.ll");
     let mut source = String::new();

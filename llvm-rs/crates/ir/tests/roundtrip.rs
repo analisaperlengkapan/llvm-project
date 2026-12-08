@@ -4914,7 +4914,7 @@ fn validates_debug_expression_and_subrange_numeric_limits() {
         "!0 = !DISubrange(count: 9223372036854775808)\n",
         "!0 = !DISubrange(count: 30, lowerBound: 9223372036854775808)\n",
         "!0 = !DISubrange(count: 30, lowerBound: -9223372036854775809)\n",
-        "!0 = !DIExpression(0, 1, 9, 7, 2)\n",
+        "!named = !{!0}\n!0 = !DIExpression(0, 1, 9, 7, 2)\n",
     ] {
         assert!(
             rejects_or_fails_verification(source),
@@ -4926,6 +4926,14 @@ fn validates_debug_expression_and_subrange_numeric_limits() {
     roundtrip("!0 = !DIExpression(4096, 0, 32)\n");
     roundtrip("!0 = !DIExpression(159)\n");
     roundtrip("!0 = !DISubrange(count: 9223372036854775807, lowerBound: -9223372036854775808)\n");
+}
+
+#[test]
+fn ignores_unreachable_debug_expression() {
+    let module =
+        parse_module("!0 = !DIExpression(0, 1, 9, 7, 2)\n").expect("parse unused expression");
+    verify_module(&module).expect("unreachable expression is not verified");
+    assert!(!print_module(&module).contains("DIExpression"));
 }
 
 #[test]

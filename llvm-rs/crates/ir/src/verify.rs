@@ -596,7 +596,7 @@ fn verify_debug_node(
             }
         }
         DebugKind::Expression { elements } => {
-            if !valid_di_expression(elements) {
+            if reachable && !valid_di_expression(elements) {
                 errors.push(Error::verify("invalid expression"));
             }
         }
