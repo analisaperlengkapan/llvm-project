@@ -11491,4 +11491,44 @@ mod tests {
             assert_eq!(value, expected);
         }
     }
+    #[test]
+    fn legacy_subrange_zero_lower_bound_is_explicit() {
+        let mut reader = test_reader(Vec::new());
+        let mut operands = crate::bitstream::Operands::new();
+        operands.push(0);
+        operands.push(4);
+        operands.push(0);
+        let record = Record {
+            code: METADATA_SUBRANGE,
+            operands,
+            blob: None,
+        };
+        reader
+            .read_debug_subrange(&record, false)
+            .expect("read legacy subrange");
+        let (lower_bound, is_zero) = reader
+            .module
+            .metadata
+            .iter()
+            .filter_map(|(_, metadata)| {
+                let Metadata::Debug(node) = metadata else {
+                    return None;
+                };
+                let DebugKind::Subrange { lower_bound, .. } = &node.kind else {
+                    return None;
+                };
+                let lower_bound = (*lower_bound)?;
+                let Metadata::Value { value, .. } = reader.module.metadata(lower_bound) else {
+                    return None;
+                };
+                let value = match &reader.module.constant(*value).kind {
+                    ConstKind::Int(value) => *value,
+                    _ => return None,
+                };
+                Some((true, value == 0))
+            })
+            .last()
+            .expect("legacy subrange metadata");
+        assert!(lower_bound && is_zero);
+    }
 }

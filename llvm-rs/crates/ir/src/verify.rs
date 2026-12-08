@@ -491,7 +491,13 @@ fn metadata_operands(module: &Module, id: MetadataId) -> Option<Vec<MetadataOper
                 header, operands, ..
             } => {
                 let mut view = Vec::with_capacity(1 + operands.len());
-                view.push(header.map_or(MetadataOperand::Null, MetadataOperand::Inline));
+                view.push(match *header {
+                    Some(id) if matches!(module.metadata(id), Metadata::String(_)) => {
+                        MetadataOperand::Inline(id)
+                    }
+                    Some(_) => return None,
+                    None => MetadataOperand::Null,
+                });
                 view.extend(operands.iter().copied().map(|id| {
                     if matches!(
                         module.metadata(id),

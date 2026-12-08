@@ -4975,6 +4975,15 @@ entry:
 !2 = distinct !{!2, !3, !"s2"}
 !3 = distinct !{!3, !"domain"}
 "#,
+        r#"define void @f(ptr %p) {
+entry:
+  %v = load i64, ptr %p, !alias.scope !0
+  ret void
+}
+!0 = !{!1}
+!1 = distinct !GenericDINode(tag: DW_TAG_namespace, header: !1, operands: {!2})
+!2 = !{!"domain"}
+"#,
     ];
     for source in cases {
         assert!(

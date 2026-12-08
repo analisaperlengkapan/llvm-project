@@ -3785,3 +3785,22 @@ fn debug_global_definition_type_survives_bitcode() {
     let read = read_bitcode(&bytes).expect("read unversioned global");
     assert!(!print_module(&read).contains("!dbg"));
 }
+
+#[test]
+fn indirect_function_drops_debug_attachment() {
+    let source = r#"define ptr @resolver() {
+entry:
+  ret ptr @f
+}
+@f = ifunc i32 (), ptr @resolver, !dbg !0
+!llvm.module.flags = !{!1}
+!0 = !DIGlobalVariableExpression(var: !2, expr: !DIExpression())
+!2 = !DIGlobalVariable(name: "g", scope: null, type: !3, isDefinition: true)
+!3 = !DIBasicType(name: "i32", size: 32, encoding: DW_ATE_signed)
+!1 = !{i32 2, !"Debug Info Version", i32 3}
+"#;
+    let mut module = parse_module(source).expect("parse ifunc debug attachment");
+    let bytes = write_bitcode(&mut module).expect("write ifunc debug attachment");
+    let read = read_bitcode(&bytes).expect("read ifunc debug attachment");
+    assert!(!print_module(&read).contains("!dbg"));
+}

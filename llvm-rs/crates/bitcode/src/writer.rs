@@ -1890,7 +1890,7 @@ impl<'a> Writer<'a> {
             let attachments: Vec<_> = self.module.globals[id]
                 .metadata()
                 .iter()
-                .filter(|attachment| Self::global_attachment_is_live(self.module, attachment))
+                .filter(|attachment| attachment.kind != "dbg")
                 .cloned()
                 .collect();
             if !attachments.is_empty() {
