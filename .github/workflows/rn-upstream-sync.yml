@@ -1,0 +1,40 @@
+# Weekly: fast-forward the `main` mirror from llvm/llvm-project, then dry-run
+# the merge into rust-native and report conflicts outside pruned paths.
+# The real merge stays manual (rn-upstream-sync skill): it needs an oracle
+# rebuild and lit triage (UPSTREAM-SYNC.md).
+name: rn-upstream-sync
+
+permissions:
+  contents: write   # fast-forward main only; never force-pushed
+
+on:
+  schedule:
+    - cron: '0 1 * * 1'
+  workflow_dispatch:
+
+jobs:
+  mirror-and-dry-run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: rust-native
+          fetch-depth: 1
+      - name: Fast-forward the main mirror (fork sync API)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Works when this repository is a GitHub fork of llvm/llvm-project;
+          # otherwise update main manually (UPSTREAM-SYNC.md). A non-fast-forward
+          # update is refused by the API, which keeps main a pure mirror.
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/merge-upstream" -f branch=main
+      - name: Fetch history for the merge
+        run: |
+          git fetch --no-tags --depth=2000 origin main rust-native
+          git branch -f main origin/main
+      - name: Dry-run merge into rust-native
+        run: |
+          git config user.name "rn-upstream-sync"
+          git config user.email "rn-upstream-sync@users.noreply.github.com"
+          bash utils/rust-native/sync-upstream.sh --dry-run main

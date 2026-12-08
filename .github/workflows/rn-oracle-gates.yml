@@ -1,0 +1,57 @@
+# Gates that need the same-revision C++ oracle (ADR-0003): differential
+# corpus, lit ledger ratchet, perf guard and the rustc wrapper check.
+#
+# Runs on a self-hosted runner labelled `rn-oracle`: building LLVM on a hosted
+# 4-core runner takes hours, and hosted runners are too noisy for the perf
+# guard (BENCHMARKING.md). The runner keeps build/ between runs, so the oracle
+# is rebuilt incrementally after an upstream sync.
+name: rn-oracle-gates
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [rust-native]
+  pull_request:
+    branches: [rust-native]
+  schedule:
+    - cron: '0 2 * * 1'   # weekly: also catches rustc main changes to llvm-wrapper
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  oracle-gates:
+    runs-on: [self-hosted, rn-oracle]
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 1
+          clean: false        # keep build/ (oracle builds, cargo target)
+      - name: Fetch enough history for the upstream merge base
+        run: |
+          git fetch --no-tags --depth=1000 origin main "${GITHUB_SHA}"
+          git branch -f main origin/main
+      - name: Tree audit (R1)
+        run: python3 utils/rust-native/audit_tree.py
+      - name: Build or update the oracle
+        working-directory: llvm-rs
+        run: cargo xtask oracle
+      - name: Differential corpus
+        working-directory: llvm-rs
+        # Not yet a hard gate: M1 starts with known failures
+        # (status/m0-rebaseline.md). Becomes blocking at the M1 exit gate.
+        continue-on-error: true
+        run: cargo xtask diff
+      - name: lit ledger ratchet
+        working-directory: llvm-rs
+        run: cargo xtask lit --check
+      - name: Perf guard (3%)
+        working-directory: llvm-rs
+        run: cargo xtask bench --check
+      - name: rustc llvm-wrapper compiles against the oracle
+        run: python3 utils/rust-native/check_rustc_wrapper.py --rust-ref main

@@ -1,0 +1,44 @@
+# Fast gate for every push and PR on the rust-native branches (rule R2):
+# tree audit (R1), fmt, clippy -D warnings, tests, determinism.
+# Gates that need the C++ oracle run in rn-oracle-gates.yml.
+name: rn-ci
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [rust-native, 'rn/**']
+  pull_request:
+    branches: [rust-native]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 1
+      - name: Fetch enough history for the upstream merge base
+        run: |
+          # audit_tree.py compares oracle paths with `git merge-base HEAD main`.
+          git fetch --no-tags --depth=1000 origin main "${GITHUB_SHA}"
+          git branch -f main origin/main
+          git merge-base HEAD main
+      - name: Install the pinned toolchain
+        working-directory: llvm-rs
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.cargo/registry
+            build/llvm-rs-target
+          key: rn-ci-${{ hashFiles('llvm-rs/Cargo.lock', 'llvm-rs/rust-toolchain.toml') }}
+      - name: cargo xtask ci
+        working-directory: llvm-rs
+        run: cargo xtask ci

@@ -1,0 +1,87 @@
+# Prove that the pruned tree still builds rustc with C++ LLVM: vendor this
+# checkout as rust-lang/rust's src/llvm-project and build rustc_llvm (quick)
+# or stage 1 plus the codegen tests (full). Adapted from
+# irhasar/llvm-project@071ae221 .github/workflows/rustc-integration.yml.
+name: rn-rustc-integration
+
+permissions:
+  contents: read
+
+on:
+  schedule:
+    - cron: '0 3 * * 1'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "quick builds rustc_llvm; full builds stage 1 and runs tests/codegen-llvm"
+        type: choice
+        options: [quick, full]
+        default: quick
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rustc:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - name: Checkout this tree
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 1
+          path: llvm-project
+      - name: Resolve rust-lang/rust main
+        id: rust
+        run: echo "sha=$(git ls-remote https://github.com/rust-lang/rust main | cut -f1)" >> "$GITHUB_OUTPUT"
+      - name: Checkout rustc
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: rust-lang/rust
+          ref: ${{ steps.rust.outputs.sha }}
+          fetch-depth: 1
+          path: rust
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build zlib1g-dev pkg-config libssl-dev
+          pip install --user 'cmake>=3.31'
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Vendor this tree as src/llvm-project
+        run: |
+          rm -rf rust/src/llvm-project
+          mkdir rust/src/llvm-project
+          # Only the oracle paths: llvm-rs/ and docs are not part of rustc's LLVM.
+          cd llvm-project
+          grep -v '^[[:space:]]*#' utils/rust-native/oracle-paths.txt | sed '/^[[:space:]]*$/d' |
+            xargs -I{} cp -a --parents {} ../rust/src/llvm-project/
+      - name: Configure rustc to build LLVM, LLD and compiler-rt from this tree
+        run: |
+          cat > rust/bootstrap.toml <<'EOF'
+          [build]
+          submodules = false
+          optimized-compiler-builtins = true
+
+          [llvm]
+          download-ci-llvm = false
+          assertions = true
+
+          [rust]
+          download-rustc = false
+          lld = true
+          EOF
+      - name: Build rustc_llvm (quick)
+        if: github.event_name == 'schedule' || inputs.mode != 'full'
+        working-directory: rust
+        run: ./x.py build --stage 1 compiler/rustc_llvm
+      - name: Build stage 1 and run codegen tests (full)
+        if: github.event_name == 'workflow_dispatch' && inputs.mode == 'full'
+        working-directory: rust
+        run: |
+          ./x.py build --stage 1
+          ./x.py test --stage 1 tests/codegen-llvm --no-fail-fast
