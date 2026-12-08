@@ -1,10 +1,16 @@
 # Gates that need the same-revision C++ oracle (ADR-0003): differential
-# corpus, lit ledger ratchet, perf guard and the rustc wrapper check.
+# corpus, lit ledger ratchet, perf guard and the rustc llvm-wrapper check.
 #
-# Runs on a self-hosted runner labelled `rn-oracle`: building LLVM on a hosted
-# 4-core runner takes hours, and hosted runners are too noisy for the perf
-# guard (BENCHMARKING.md). The runner keeps build/ between runs, so the oracle
-# is rebuilt incrementally after an upstream sync.
+# Runs on a free GitHub-hosted runner (public repository: 4 vCPU, 16 GB RAM,
+# 6 h per job). The oracle depends only on the upstream commit rust-native is
+# based on, so it is built once per upstream sync (204 CPU-minutes, about an
+# hour on 4 vCPU) and restored from the Actions cache on every other run.
+#
+# The perf guard compares the base and head revisions in this job by
+# instructions executed (cachegrind) and peak RSS, not wall time: wall time on
+# a shared VM varies by more than the 3% threshold. Wall-time comparisons with
+# C++ LLVM are made with `cargo xtask bench` on a quiet machine
+# (docs/rust-native/BENCHMARKING.md).
 name: rn-oracle-gates
 
 permissions:
@@ -15,43 +21,98 @@ on:
     branches: [rust-native]
   pull_request:
     branches: [rust-native]
-  schedule:
-    - cron: '0 2 * * 1'   # weekly: also catches rustc main changes to llvm-wrapper
   workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
+  # Never cancel: a run may be building the oracle for the cache.
   cancel-in-progress: false
+
+env:
+  # Bump when `cargo xtask oracle assert` changes its CMake options.
+  ORACLE_CACHE_VERSION: v1
+  # Parallel LLVM links; each needs 1-2 GB, and the runner has 16 GB.
+  RN_ORACLE_LINK_JOBS: 2
 
 jobs:
   oracle-gates:
-    runs-on: [self-hosted, rn-oracle]
-    timeout-minutes: 240
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 1
-          clean: false        # keep build/ (oracle builds, cargo target)
-      - name: Fetch enough history for the upstream merge base
+      - name: Free disk space
         run: |
-          git fetch --no-tags --depth=1000 origin main "${GITHUB_SHA}"
-          git branch -f main origin/main
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: Fetch history back to the upstream merge base
+        id: base
+        run: |
+          sha=$(bash utils/rust-native/ci-fetch-base.sh origin main refs/remotes/origin/main)
+          git branch -f main refs/remotes/origin/main
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
       - name: Tree audit (R1)
         run: python3 utils/rust-native/audit_tree.py
-      - name: Build or update the oracle
+      - name: Install build tools
+        run: |
+          sudo apt-get update -q
+          # zlib and libxml2 as in the build that recorded the lit ledger
+          # (tests with `REQUIRES: zlib` would otherwise turn UNSUPPORTED).
+          sudo apt-get install -y -q valgrind zlib1g-dev libxml2-dev
+          python3 -m venv build/tools-venv
+          build/tools-venv/bin/pip install -q 'cmake>=3.31' ninja
+      - name: Install the pinned Rust toolchain
         working-directory: llvm-rs
-        run: cargo xtask oracle
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Restore the oracle for this upstream commit
+        id: oracle
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/oracle-assert
+          key: rn-oracle-assert-${{ steps.base.outputs.sha }}-${{ env.ORACLE_CACHE_VERSION }}
+      - name: Build the oracle (only after an upstream sync)
+        if: steps.oracle.outputs.cache-hit != 'true'
+        working-directory: llvm-rs
+        run: |
+          cargo xtask oracle assert
+          # Keep binaries, generated headers and the lit config; objects and
+          # static libraries are only needed to rebuild.
+          find ../build/oracle-assert \( -name '*.o' -o -name '*.a' \) -delete
+          du -sh ../build/oracle-assert
+      - name: Save the oracle
+        if: steps.oracle.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/oracle-assert
+          key: ${{ steps.oracle.outputs.cache-primary-key }}
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            build/llvm-rs-target
+          key: rn-gates-${{ hashFiles('llvm-rs/Cargo.lock', 'llvm-rs/rust-toolchain.toml') }}
       - name: Differential corpus
         working-directory: llvm-rs
-        # Not yet a hard gate: M1 starts with known failures
+        # Not yet blocking: M1 starts with known failures
         # (status/m0-rebaseline.md). Becomes blocking at the M1 exit gate.
         continue-on-error: true
         run: cargo xtask diff
       - name: lit ledger ratchet
         working-directory: llvm-rs
         run: cargo xtask lit --check
-      - name: Perf guard (3%)
+      - name: Perf guard (3%, instructions and peak RSS vs the base revision)
         working-directory: llvm-rs
-        run: cargo xtask bench --check
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ -z "$BASE" ] || [ "$BASE" = 0000000000000000000000000000000000000000 ]; then
+            echo "No base revision for this event; perf guard skipped."
+            exit 0
+          fi
+          git fetch --quiet --no-tags --depth=1 origin "$BASE"
+          cargo xtask perf-guard "$BASE"
       - name: rustc llvm-wrapper compiles against the oracle
         run: python3 utils/rust-native/check_rustc_wrapper.py --rust-ref main

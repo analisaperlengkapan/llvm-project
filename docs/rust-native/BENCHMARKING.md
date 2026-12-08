@@ -77,9 +77,30 @@ A 2x faster backend does not make `cargo build` 2x faster: the rustc
 frontend is unchanged. Always report backend time (from `-Zself-profile`)
 next to end-to-end build time.
 
-## CI perf guard
+## Perf guard (rule R2)
 
-A small smoke benchmark runs on every PR on a self-hosted runner. More than
-3% regression on median wall or RSS fails the job; improvements need
-`--update` to move the baseline (ratchet). Hosted CI runners are too noisy
-for gates: use them only for smoke checks.
+`cargo xtask perf-guard <base-rev>` builds the tools at `<base-rev>` in a
+scratch worktree and compares them with the working tree's tools, on the same
+machine and in the same run, by two metrics:
+
+- **instructions executed**, counted by valgrind's cachegrind (median of 3);
+  rustc-perf uses the same metric for its CI;
+- **peak RSS** from `/usr/bin/time` (median of 3).
+
+Both run under `taskset -c 0`, so the tools use one thread and the result does
+not depend on the core count. More than 3% on either metric fails. The
+`rn-oracle-gates` workflow runs it on every push and PR against the base
+revision, on a free hosted runner.
+
+Why not wall time: shared CI machines vary by more than 3% from run to run,
+so a wall-time gate would fail at random. Instruction counts of identical
+binaries repeat to a small fraction of a percent. They are a proxy, though:
+they miss cache and branch-prediction effects, so a change that is faster
+with more instructions can trip the guard. Say so in the PR and back it with
+wall-time numbers from `cargo xtask bench` on a quiet machine.
+
+Wall time and RSS against C++ LLVM (`cargo xtask bench`, recorded in
+`status/perf-baseline.json` with `--update`) are measured on a quiet,
+dedicated machine, never on a hosted runner. `bench --check` compares with
+that recorded baseline and is only meaningful on the machine that recorded
+it.

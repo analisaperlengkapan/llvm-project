@@ -13,16 +13,20 @@ cd llvm-rs
 cargo xtask ci                              # fmt, clippy -D warnings, tests, determinism, audit
 cargo xtask diff                            # differential corpus vs build/oracle-assert
 cargo xtask lit --check                     # no regression in status/lit-ledger.json
-cargo xtask bench                           # compare with status/perf-baseline.json (>3% = regression)
+cargo xtask perf-guard rust-native         # instructions + peak RSS vs the base branch (>3% = regression)
 ```
 
-Prerequisites: `build/oracle-assert` and `build/oracle-perf` exist
-(`cargo xtask oracle`, run in the background; about 5 minutes on 48 cores).
+Prerequisites: `build/oracle-assert` exists (`cargo xtask oracle assert`, run
+in the background), and valgrind is installed for `perf-guard`. CI runs the
+same gates (`rn-ci`, `rn-oracle-gates`). For wall-time numbers against C++
+LLVM, use the `rn-bench` skill on a quiet machine.
 
 Interpretation:
 - `lit --check` reporting newly passing tests is good: run `cargo xtask lit --update`
   and commit the ledger with the change.
-- A `NOISY` benchmark line means the machine was busy: rerun before concluding.
+- A `perf-guard` REGRESSION in instructions on a change meant to be faster
+  can be a proxy artefact (cache or branch effects): confirm with
+  `cargo xtask bench` wall-time numbers before arguing it in the PR.
 - `diff` failures in M1 are expected until the backlog is done; compare the
   PASS count with the last recorded run, not with zero.
 

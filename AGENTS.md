@@ -68,14 +68,16 @@ cd llvm-rs && cargo xtask ci                       # fmt, clippy, tests
 cargo xtask oracle                                 # build the C++ oracle (once)
 cargo xtask diff                                   # differential vs oracle
 cargo xtask lit --check                            # llvm/test ledger ratchet
-cargo xtask bench                                  # perf vs same-revision C++
+cargo xtask perf-guard <base-rev>                  # perf guard: instructions + RSS vs base (3%)
+cargo xtask bench                                  # wall time + RSS vs same-revision C++
 cargo xtask upstream-delta                         # upstream changes to port
 ```
 
 Upstream's `.gitignore` (an oracle path, so unchanged) ignores `AGENTS.md`,
 `/CLAUDE.md` and `.claude/` ("coding assistants' stuff"). On this branch they
-are project files, tracked with `git add -f`. Once tracked, edits show up
-normally; only a **new** file under `.claude/` needs `git add -f` again.
+are project files, tracked with `git add -f`. Once tracked, edits show up in
+`git status`, but `git add <path>` still refuses them as ignored: stage them
+with `git add -u` (edits) or `git add -f` (new files).
 
 Build output goes to `build/` (git-ignored): `build/oracle-assert`,
 `build/oracle-perf`, `build/llvm-rs-target`. Do not build all of LLVM for a

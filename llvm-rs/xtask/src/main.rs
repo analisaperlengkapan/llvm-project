@@ -15,10 +15,14 @@ const USAGE: &str = "\
 usage: cargo xtask <command> [args]
 
   ci              fmt --check, clippy -D warnings, tests, determinism, tree audit
-  oracle          configure and build the C++ oracle (build/oracle-assert, build/oracle-perf)
+  oracle [assert|perf]  configure and build the C++ oracle (build/oracle-assert,
+                  build/oracle-perf; both by default). RN_ORACLE_LINK_JOBS
+                  sets parallel links (default 12; use 2 on a 16 GB machine)
   diff            differential corpus against build/oracle-assert
   lit [args]      unmodified llvm/test with Rust tools swapped in (rn_lit.py; --check/--update)
-  bench [args]    tool performance against build/oracle-perf (rn_bench.py; --update)
+  bench [args]    tool performance against build/oracle-perf (rn_bench.py; --update/--check)
+  perf-guard <rev>  instructions and peak RSS, tools at <rev> vs the working tree
+                  (rn_perf_guard.py; needs valgrind and build/oracle-assert)
   determinism     same output twice and with 1 vs N threads
   audit           tree layout and rule R1 (audit_tree.py)
   upstream-delta [args]  upstream commits to port (upstream_delta.py; --write)
@@ -43,10 +47,11 @@ fn main() -> ExitCode {
     let rest: Vec<OsString> = args.collect();
     let result = match command.to_str().unwrap_or("") {
         "ci" => ci(),
-        "oracle" => oracle(),
+        "oracle" => oracle(&rest),
         "diff" => diff(),
         "lit" => lit(&rest),
         "bench" => bench(&rest),
+        "perf-guard" => perf_guard(&rest),
         "determinism" => determinism(),
         "audit" => python("audit_tree.py", &rest),
         "upstream-delta" => python("upstream_delta.py", &rest),
@@ -179,7 +184,13 @@ fn cmake_and_generator() -> Result<(PathBuf, &'static str, Option<PathBuf>)> {
     Ok((cmake, generator, ninja))
 }
 
-fn oracle() -> Result {
+fn oracle(args: &[OsString]) -> Result {
+    let only = match args {
+        [] => None,
+        [kind] if kind == "assert" || kind == "perf" => kind.to_str(),
+        _ => return Err(format!("usage: cargo xtask oracle [assert|perf]\n{USAGE}")),
+    };
+    let link_jobs = env::var("RN_ORACLE_LINK_JOBS").unwrap_or_else(|_| "12".into());
     let (cmake, generator, ninja) = cmake_and_generator()?;
     let root = repo_root();
     let configs: [(&str, &[&str], Option<&[&str]>); 2] = [
@@ -195,6 +206,9 @@ fn oracle() -> Result {
         ),
     ];
     for (dir, extra, targets) in configs {
+        if only.is_some_and(|kind| !dir.ends_with(kind)) {
+            continue;
+        }
         let build = root.join(dir);
         if !build.join("CMakeCache.txt").exists() {
             let mut configure = Command::new(&cmake);
@@ -207,8 +221,8 @@ fn oracle() -> Result {
                     "-DLLVM_INCLUDE_BENCHMARKS=OFF",
                     "-DLLVM_INCLUDE_EXAMPLES=OFF",
                     "-DLLVM_ENABLE_ZSTD=OFF",
-                    "-DLLVM_PARALLEL_LINK_JOBS=12",
                 ])
+                .arg(format!("-DLLVM_PARALLEL_LINK_JOBS={link_jobs}"))
                 .args(extra);
             if let Some(ninja) = &ninja {
                 configure.arg(format!("-DCMAKE_MAKE_PROGRAM={}", ninja.display()));
@@ -222,7 +236,10 @@ fn oracle() -> Result {
         }
         run(&mut build_cmd)?;
     }
-    println!("xtask oracle: build/oracle-assert and build/oracle-perf are up to date");
+    match only {
+        Some(kind) => println!("xtask oracle: build/oracle-{kind} is up to date"),
+        None => println!("xtask oracle: build/oracle-assert and build/oracle-perf are up to date"),
+    }
     Ok(())
 }
 
@@ -258,9 +275,8 @@ fn lit(args: &[OsString]) -> Result {
     python("rn_lit.py", &all)
 }
 
-fn bench(args: &[OsString]) -> Result {
-    oracle_bin("perf")?;
-    build_release_tools()?;
+/// The generated benchmark input (tests/bench.py), shared by bench and perf-guard.
+fn bench_corpus() -> Result<PathBuf> {
     let corpus = repo_root().join("build/bench-corpus/mixed-1000.ll");
     if !corpus.exists() {
         fs::create_dir_all(corpus.parent().expect("corpus has a parent"))
@@ -272,6 +288,13 @@ fn bench(args: &[OsString]) -> Result {
             .arg(&corpus)
             .arg("--emit-only"))?;
     }
+    Ok(corpus)
+}
+
+fn bench(args: &[OsString]) -> Result {
+    oracle_bin("perf")?;
+    build_release_tools()?;
+    let corpus = bench_corpus()?;
     let mut all = vec![
         OsString::from("--rust-bin"),
         target_dir().join("release").into_os_string(),
@@ -280,6 +303,56 @@ fn bench(args: &[OsString]) -> Result {
     ];
     all.extend_from_slice(args);
     python("rn_bench.py", &all)
+}
+
+/// Rule R2 perf guard: build the tools at `<rev>` in a scratch worktree and
+/// compare instructions and peak RSS with the working tree's tools.
+fn perf_guard(args: &[OsString]) -> Result {
+    let [rev] = args else {
+        return Err(format!("usage: cargo xtask perf-guard <base-rev>\n{USAGE}"));
+    };
+    let llvm_as = oracle_bin("assert")?.join("llvm-as");
+    build_release_tools()?;
+    let corpus = bench_corpus()?;
+
+    let root = repo_root();
+    let worktree = root.join("build/perf-guard-base");
+    if worktree.exists() {
+        run(Command::new("git")
+            .current_dir(&root)
+            .args(["worktree", "remove", "--force"])
+            .arg(&worktree))?;
+    }
+    run(Command::new("git")
+        .current_dir(&root)
+        .args(["worktree", "add", "--detach", "--quiet"])
+        .arg(&worktree)
+        .arg(rev))?;
+    // A separate target directory, kept between runs, so repeated local
+    // comparisons against the same base rebuild little.
+    let base_target = root.join("build/llvm-rs-target-perf-base");
+    run(cargo()
+        .current_dir(worktree.join("llvm-rs"))
+        .env("CARGO_TARGET_DIR", &base_target)
+        .args(["build", "--release", "-p", "llvm-rust-tools"]))?;
+    let guard = python(
+        "rn_perf_guard.py",
+        &[
+            "--base-bin".into(),
+            base_target.join("release").into_os_string(),
+            "--head-bin".into(),
+            target_dir().join("release").into_os_string(),
+            "--corpus".into(),
+            corpus.into_os_string(),
+            "--llvm-as".into(),
+            llvm_as.into_os_string(),
+        ],
+    );
+    run(Command::new("git")
+        .current_dir(&root)
+        .args(["worktree", "remove", "--force"])
+        .arg(&worktree))?;
+    guard
 }
 
 /// Rule R2: identical output across repeated runs and across thread counts.
