@@ -199,7 +199,8 @@ pub fn global_guid(name: &str, linkage: Linkage, source_filename: Option<&str>) 
     let name = name.strip_prefix('\u{1}').unwrap_or(name);
     if matches!(linkage, Linkage::Private | Linkage::Internal) {
         let file = source_filename.unwrap_or("<unknown>");
-        guid(&format!("{file}\u{1}{name}"))
+        // GlobalIdentifierDelimiter (llvm/IR/GlobalValue.h).
+        guid(&format!("{file};{name}"))
     } else {
         guid(name)
     }
@@ -345,7 +346,8 @@ fn md5(input: &[u8]) -> [u8; 16] {
 
 #[cfg(test)]
 mod tests {
-    use super::{guid, md5};
+    use super::{global_guid, guid, md5};
+    use crate::linkage::Linkage;
 
     #[test]
     fn md5_matches_reference_vectors() {
@@ -362,6 +364,20 @@ mod tests {
                 0x90, 0x01, 0x50, 0x98, 0x3c, 0xd2, 0x4f, 0xb0, 0xd6, 0x96, 0x3f, 0x7d, 0x28, 0xe1,
                 0x7f, 0x72
             ]
+        );
+    }
+
+    #[test]
+    fn local_guids_use_the_llvm_delimiter() {
+        // llvm/test/Bitcode/legacy-guid-upgrade.ll: `@h` is internal in
+        // "legacy-guid.ll", so its identifier is "legacy-guid.ll;h".
+        assert_eq!(
+            global_guid("h", Linkage::Internal, Some("legacy-guid.ll")) as i64,
+            3784812239522636055
+        );
+        assert_eq!(
+            global_guid("\u{1}foo", Linkage::External, Some("x.c")),
+            guid("foo")
         );
     }
 
