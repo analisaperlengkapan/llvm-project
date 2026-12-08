@@ -64,11 +64,19 @@ branch=$(git symbolic-ref --quiet --short HEAD || true)
 
 git merge --no-ff --no-commit "$target" >/dev/null 2>&1 || true
 
-# Remove every upstream file under the pruned paths (this also resolves
-# modify/delete conflicts there).
-git ls-tree -r -z --name-only "$target" -- "${prune[@]}" |
-    git rm -q -r --cached --ignore-unmatch --pathspec-from-file=- --pathspec-file-nul >/dev/null
-git ls-tree -r -z --name-only "$target" -- "${prune[@]}" | xargs -0 -r rm -f --
+# Remove the upstream files that the merge brought back under the pruned paths
+# (added upstream, or modify/delete conflicts). Only the intersection of the
+# index and upstream's tree is passed to `git rm`: its pathspec matching is
+# quadratic, and all upstream files under the pruned paths number ~100k.
+mapfile -d '' -t brought < <(LC_ALL=C comm -z -12 \
+    <(git ls-files -z -- "${prune[@]}" | LC_ALL=C sort -zu) \
+    <(git ls-tree -r -z --name-only "$target" -- "${prune[@]}" | LC_ALL=C sort -zu))
+if [ "${#brought[@]}" -gt 0 ]; then
+    printf '%s\0' "${brought[@]}" |
+        GIT_LITERAL_PATHSPECS=1 git rm -q --cached --ignore-unmatch --pathspec-from-file=- --pathspec-file-nul >/dev/null
+    printf '%s\0' "${brought[@]}" | xargs -0 -r rm -f --
+fi
+echo "sync-upstream: removed ${#brought[@]} upstream files under pruned paths"
 # The merge checkout recreates directories for upstream files it touched;
 # drop the ones left empty (only empty directories, never our own files).
 for path in "${prune[@]}"; do
