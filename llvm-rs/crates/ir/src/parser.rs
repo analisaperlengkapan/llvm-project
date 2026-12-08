@@ -6107,6 +6107,7 @@ struct Parser<'a> {
     metadata_slots: MetadataSlots,
     metadata_node_cache: FastHashMap<u64, MetadataId>,
     debug_node_cache: FastHashMap<u64, MetadataId>,
+    empty_di_expression: Option<MetadataId>,
     debug_fields: Vec<(&'a str, DebugFieldValue)>,
     metadata_operand_scratch: Vec<MetadataOperand>,
     metadata_line_cache: FastHashMap<&'a str, MetadataId>,
@@ -6164,6 +6165,7 @@ impl<'a> Parser<'a> {
             metadata_slots: MetadataSlots::default(),
             metadata_node_cache: FastHashMap::default(),
             debug_node_cache: FastHashMap::default(),
+            empty_di_expression: None,
             debug_fields: Vec::new(),
             metadata_operand_scratch: Vec::new(),
             metadata_line_cache: FastHashMap::default(),
@@ -6785,6 +6787,22 @@ impl<'a> Parser<'a> {
         *self.module.metadata.get_mut(id) = metadata;
         self.module.metadata_nodes.push(id);
         Ok(())
+    }
+
+    fn empty_di_expression(&mut self) -> MetadataId {
+        if let Some(id) = self.empty_di_expression {
+            return id;
+        }
+        let id = self
+            .module
+            .add_metadata(Metadata::Debug(Box::new(DebugNode {
+                distinct: false,
+                kind: DebugKind::Expression {
+                    elements: Vec::new(),
+                },
+            })));
+        self.empty_di_expression = Some(id);
+        id
     }
 
     fn cached_debug_node(&self, node: &DebugNode) -> Option<MetadataId> {
@@ -7996,6 +8014,16 @@ impl<'a> Parser<'a> {
                     return Ok(MetadataOperand::Inline(id));
                 }
                 if debug::is_tag(&name) {
+                    if &*name == "DIExpression"
+                        && self.at_punct('(')
+                        && matches!(self.peek_kind_at(1), TokenKind::Punct(')'))
+                    {
+                        self.advance();
+                        self.advance();
+                        let id = self.empty_di_expression();
+                        self.mark_metadata_resolved(id);
+                        return Ok(MetadataOperand::Inline(id));
+                    }
                     let (node, _) = self.parse_debug_node(&name, false)?;
                     let id = self.module.add_metadata(node);
                     self.mark_metadata_resolved(id);
