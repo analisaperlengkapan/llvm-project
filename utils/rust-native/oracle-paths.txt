@@ -1,0 +1,31 @@
+# Oracle paths on the `rust-native` branch.
+#
+# These paths are the C++ LLVM reference implementation, its tests and its
+# specification (llvm/docs/LangRef.md, BitCodeFormat.md, ...). On
+# `rust-native` they must stay byte-identical to the upstream commit that was
+# last merged from `main`. Only utils/rust-native/sync-upstream.sh changes them.
+#
+# Read by: utils/rust-native/audit_tree.py (CI rule R1),
+#          utils/rust-native/guard-oracle.py (Claude Code PreToolUse hook).
+
+llvm
+lld
+compiler-rt
+libunwind
+libc
+cmake
+runtimes
+third-party
+utils/docs
+.clang-format
+.clang-format-ignore
+.clang-tidy
+.gitattributes
+.git-blame-ignore-revs
+.gitignore
+.mailmap
+CODE_OF_CONDUCT.md
+CONTRIBUTING.md
+LICENSE.TXT
+SECURITY.md
+pyproject.toml

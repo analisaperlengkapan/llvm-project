@@ -1,0 +1,37 @@
+# Paths removed on the `rust-native` branch.
+#
+# Rule: every file that the upstream mirror (`main`) has under one of these
+# paths is deleted on `rust-native`. Files that only exist on `rust-native`
+# (for example our own `.github/workflows/rn-*.yml`) are never touched, because
+# they are not in upstream.
+#
+# Cross-checked against rust-lang/rust:
+#   compiler/rustc_llvm/build.rs          (LLVM components rustc links)
+#   src/bootstrap/src/core/build_steps/llvm.rs (LLVM, LLD, compiler-rt, libunwind)
+# Optional rustc features that would need a path back: clang (cross-language
+# LTO tests), polly (llvm.polly), openmp+offload (llvm.offload), bolt (dist
+# optimisation in rustc CI). See docs/rust-native/adr/0001-scope-compat-contract.md.
+#
+# Edit this list only together with the ADR. utils/rust-native/audit_tree.py
+# and utils/rust-native/sync-upstream.sh read it.
+
+.ci
+.github
+bolt
+clang
+clang-tools-extra
+cross-project-tests
+flang
+flang-rt
+libclc
+libcxx
+libcxxabi
+libsycl
+lldb
+llvm-libgcc
+mlir
+offload
+openmp
+orc-rt
+polly
+utils/bazel
