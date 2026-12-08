@@ -84,6 +84,7 @@ pub struct PrefixParse<'a> {
 
 pub fn parse_prefix(source: &str) -> core::result::Result<PrefixParse<'_>, ParseError> {
     let mut parser = Parser::new(Lexer::new(source));
+    parser.record_uses = source.contains("uselistorder");
     parser
         .module
         .functions
@@ -133,6 +134,7 @@ pub fn parse_metadata_chunk(
     source: &str,
 ) -> core::result::Result<(Module, Vec<(u32, MetadataId)>), ParseError> {
     let mut parser = Parser::new(Lexer::new(source));
+    parser.record_uses = false;
     parser.ensure(2);
     parser.parse_top_level()?;
     if let Some(error) = parser.lex_error {
@@ -152,6 +154,7 @@ pub fn parse_module_with_release<'a>(
     release: impl FnMut(usize) + 'a,
 ) -> core::result::Result<Module, ParseError> {
     let mut parser = Parser::new(Lexer::new(source));
+    parser.record_uses = source.contains("uselistorder");
     parser.release = Some(Box::new(release));
     parser
         .module
