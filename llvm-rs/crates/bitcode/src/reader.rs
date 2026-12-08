@@ -10466,7 +10466,7 @@ fn upgrade_debug_expression(version: u64, elements: &[u64]) -> Result<Vec<u64>> 
 fn decode_signed(value: u64) -> i64 {
     if value & 1 == 0 {
         (value >> 1) as i64
-    } else if value == 1 || value == u64::MAX {
+    } else if value == 1 {
         i64::MIN
     } else {
         -((value >> 1) as i64)

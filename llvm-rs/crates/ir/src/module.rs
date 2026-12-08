@@ -1834,8 +1834,12 @@ impl Module {
         let mut seen = FastHashSet::default();
         let mut stack = Vec::new();
         let mut global_roots = Vec::new();
-        for (_, global) in self.globals.iter() {
-            for attachment in global.metadata() {
+        for id in self
+            .ordered_globals()
+            .into_iter()
+            .chain(self.ordered_ifuncs())
+        {
+            for attachment in self.globals[id].metadata() {
                 if self.is_printable_metadata(attachment.node) {
                     global_roots.push(attachment.node);
                 }
@@ -1864,7 +1868,8 @@ impl Module {
             }
         }
         let mut function_roots = Vec::new();
-        for (_, function) in self.functions.iter() {
+        for id in self.ordered_functions() {
+            let function = &self.functions[id];
             for attachment in function.metadata() {
                 if self.is_printable_metadata(attachment.node) {
                     function_roots.push(attachment.node);
@@ -2444,11 +2449,6 @@ impl Module {
                         if !is_subrange_bound(*value) {
                             return true;
                         }
-                    }
-                }
-                crate::debug::DebugKind::GlobalVariable { scope, .. } => {
-                    if scope.is_none() {
-                        return true;
                     }
                 }
                 crate::debug::DebugKind::File {

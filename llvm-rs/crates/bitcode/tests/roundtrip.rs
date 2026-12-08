@@ -1899,6 +1899,44 @@ entry:
 }
 
 #[test]
+fn sign_rotated_i64_constants_near_minint_survive_bitcode() {
+    let source = r#"
+@g = global i64 -9223372036854775807
+@h = global i64 -9223372036854775808
+define i64 @f(ptr %p) {
+  %a = load i64, ptr %p, !range !0
+  %b = load i64, ptr %p, !range !1
+  %c = add i64 %a, %b
+  ret i64 %c
+}
+!0 = !{i64 0, i64 -9223372036854775807}
+!1 = !{i64 0, i64 -9223372036854775808}
+"#;
+    let mut module = parse_module(source).expect("parse i64 min constants");
+    verify_module(&module).expect("verify i64 min constants");
+    let bytes = write_bitcode(&mut module).expect("write i64 min constants");
+    let read = read_bitcode(&bytes).expect("read i64 min constants");
+    verify_module(&read).expect("verify read i64 min constants");
+    let printed = print_module(&read);
+    assert!(
+        printed.contains("@g = global i64 -9223372036854775807"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("@h = global i64 -9223372036854775808"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("!0 = !{i64 0, i64 -9223372036854775807}"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("!1 = !{i64 0, i64 -9223372036854775808}"),
+        "{printed}"
+    );
+}
+
+#[test]
 fn duplicate_metadata_attachments_keep_last() {
     let source = r#"
 define void @f() {
