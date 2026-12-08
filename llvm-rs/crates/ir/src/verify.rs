@@ -1957,9 +1957,40 @@ fn verify_function(
             )));
             continue;
         }
+        let mut saw_non_phi = false;
+        let mut saw_eh_pad = false;
         for (index, &inst_id) in block.insts.iter().enumerate() {
             let inst = &function.insts[inst_id];
             let is_last = index + 1 == block.insts.len();
+            let is_phi = matches!(inst.kind, InstKind::Phi { .. });
+            let is_eh_pad = matches!(
+                inst.kind,
+                InstKind::LandingPad { .. }
+                    | InstKind::CatchPad { .. }
+                    | InstKind::CleanupPad { .. }
+                    | InstKind::CatchSwitch { .. }
+            );
+            if is_phi {
+                if saw_non_phi {
+                    errors.push(Error::verify("PHI nodes not grouped at top of basic block"));
+                }
+            } else {
+                if is_eh_pad {
+                    if function.entry() == Some(block_id) {
+                        errors.push(Error::verify("EH pad cannot be in entry block"));
+                    }
+                    if saw_non_phi {
+                        errors.push(Error::verify(
+                            "EH pad is not the first non-PHI instruction in the block",
+                        ));
+                    }
+                    if saw_eh_pad {
+                        errors.push(Error::verify("multiple EH pads in one block"));
+                    }
+                    saw_eh_pad = true;
+                }
+                saw_non_phi = true;
+            }
             if !is_last && inst.kind.is_terminator() {
                 errors.push(Error::verify(format!(
                     "instruction after terminator in @{}",

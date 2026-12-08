@@ -6322,3 +6322,18 @@ fn verifier_rejects_select_phi_and_switch_inconsistencies() {
         .expect_err("duplicate switch cases must fail");
     assert!(error.message.contains("duplicate case"), "{error:?}");
 }
+
+#[test]
+fn verifier_rejects_misplaced_phi_and_eh_pads() {
+    let phi = "define i32 @f(i32 %a) {\nentry:\n  %x = add i32 %a, 1\n  %p = phi i32 [ 0, %entry ]\n  ret i32 %p\n}\n";
+    let error = parse_module(phi)
+        .and_then(|module| verify_module(&module).map_err(|errors| errors[0].clone()))
+        .expect_err("phi after a non-phi must fail");
+    assert!(error.message.contains("PHI nodes not grouped"), "{error:?}");
+
+    let landingpad = "declare i32 @__gxx_personality_v0(...)\ndefine void @f() personality ptr @__gxx_personality_v0 {\nentry:\n  %lp = landingpad { ptr, i32 } cleanup\n  ret void\n}\n";
+    let error = parse_module(landingpad)
+        .and_then(|module| verify_module(&module).map_err(|errors| errors[0].clone()))
+        .expect_err("landingpad in the entry block must fail");
+    assert!(error.message.contains("EH pad"), "{error:?}");
+}
