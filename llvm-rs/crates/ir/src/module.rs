@@ -2254,7 +2254,7 @@ impl Module {
     fn ordered_metadata_with_live(&self) -> (Vec<MetadataId>, FastHashSet<MetadataId>) {
         let mut live_stack = Vec::new();
         let mut ordered = Vec::with_capacity(self.metadata_nodes.len());
-        let mut seen = FastHashSet::default();
+        let mut seen = vec![false; self.metadata.len()];
         let mut stack = Vec::new();
         let mut global_roots = Vec::new();
         for id in self
@@ -2271,9 +2271,10 @@ impl Module {
         }
         stack.extend(global_roots.into_iter().rev());
         while let Some(id) = stack.pop() {
-            if !seen.insert(id) {
+            if seen[id.index()] {
                 continue;
             }
+            seen[id.index()] = true;
             ordered.push(id);
             self.push_printable_metadata_children(id, &mut stack);
         }
@@ -2285,9 +2286,10 @@ impl Module {
                 }
             }
             while let Some(id) = stack.pop() {
-                if !seen.insert(id) {
+                if seen[id.index()] {
                     continue;
                 }
+                seen[id.index()] = true;
                 ordered.push(id);
                 self.push_printable_metadata_children(id, &mut stack);
             }
@@ -2390,20 +2392,23 @@ impl Module {
         let live = self.live_metadata_from_stack(live_stack);
         stack.extend(function_roots.into_iter().rev());
         while let Some(id) = stack.pop() {
-            if !seen.insert(id) {
+            if seen[id.index()] {
                 continue;
             }
+            seen[id.index()] = true;
             ordered.push(id);
             self.push_printable_metadata_children(id, &mut stack);
         }
         for id in &self.metadata_nodes {
-            if live.contains(id)
-                && seen.insert(*id)
-                && (self.is_printable_metadata(*id)
-                    || matches!(
-                        self.metadata(*id),
-                        Metadata::String(_) | Metadata::Value { .. }
-                    ))
+            if !live.contains(id) || seen[id.index()] {
+                continue;
+            }
+            seen[id.index()] = true;
+            if self.is_printable_metadata(*id)
+                || matches!(
+                    self.metadata(*id),
+                    Metadata::String(_) | Metadata::Value { .. }
+                )
             {
                 ordered.push(*id);
             }
@@ -2425,9 +2430,10 @@ impl Module {
             }
         }
         while let Some(id) = inline.pop() {
-            if !seen.insert(id) {
+            if seen[id.index()] {
                 continue;
             }
+            seen[id.index()] = true;
             ordered.push(id);
             self.push_printable_metadata_children(id, &mut inline);
         }
