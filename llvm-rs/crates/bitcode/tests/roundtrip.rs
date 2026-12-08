@@ -3804,3 +3804,27 @@ entry:
     let read = read_bitcode(&bytes).expect("read ifunc debug attachment");
     assert!(!print_module(&read).contains("!dbg"));
 }
+
+#[test]
+fn call_attribute_groups_follow_emitted_function_order() {
+    let source = r#"declare void @llvm.dbg.value(metadata, metadata, metadata) #0
+declare void @g() #1
+define void @f() {
+entry:
+  call void @g() #1
+  ret void
+}
+attributes #0 = { nounwind }
+attributes #1 = { noreturn }
+"#;
+    let mut module = parse_module(source).expect("parse attribute group order");
+    let bytes = write_bitcode(&mut module).expect("write attribute group order");
+    let read = read_bitcode(&bytes).expect("read attribute group order");
+    let printed = print_module(&read);
+    assert!(printed.contains("call void @g() #0"), "{printed}");
+    assert!(
+        printed.contains("attributes #0 = { noreturn }"),
+        "{printed}"
+    );
+    assert!(!printed.contains("nounwind"), "{printed}");
+}

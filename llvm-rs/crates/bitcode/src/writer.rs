@@ -1106,14 +1106,14 @@ impl<'a> Writer<'a> {
     }
 
     fn write_attributes(&mut self) -> Result<()> {
-        let functions: Vec<FuncId> = self.module.functions.iter().map(|(id, _)| id).collect();
+        let functions = self.function_ids.clone();
         let group_hint = functions.len().saturating_mul(4).min(262_144);
         self.paramattr_groups.reserve(group_hint);
         self.paramattr_group_ids.reserve(group_hint);
         let list_hint = functions.len().min(262_144);
         self.paramattr_lists.reserve(list_hint);
         self.paramattr_list_ids.reserve(list_hint);
-        let globals: Vec<GlobalId> = self.module.globals.iter().map(|(id, _)| id).collect();
+        let globals = self.global_ids.clone();
         for global_id in globals {
             self.write_attributes_for_global(global_id)?;
         }

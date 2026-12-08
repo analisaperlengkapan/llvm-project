@@ -217,7 +217,10 @@ fn print_module_into(
             }
         }
         for (_, inst) in function.insts.iter() {
-            if let InstKind::Call { data, .. } = &inst.kind {
+            if let InstKind::Call { data, .. }
+            | InstKind::CallBr { data, .. }
+            | InstKind::Invoke { data, .. } = &inst.kind
+            {
                 if let Some(raw) = data.attr_group {
                     referenced.insert(raw);
                 }

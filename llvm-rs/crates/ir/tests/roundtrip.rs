@@ -6237,3 +6237,36 @@ fn validates_debug_global_definition_type() {
     assert!(!printed.contains("!dbg"), "{printed}");
     assert!(!printed.contains("DIGlobalVariable"), "{printed}");
 }
+
+#[test]
+fn invoke_and_callbr_keep_call_site_attribute_groups() {
+    let source = r#"declare void @callee() #0
+declare i32 @__gxx_personality_v0(...)
+
+define void @f() personality ptr @__gxx_personality_v0 {
+entry:
+  invoke void @callee() #0 to label %normal unwind label %cleanup
+
+normal:
+  callbr void asm sideeffect "jmp ${0:l}", "!i"() #0 to label %done [label %other]
+
+other:
+  br label %done
+
+done:
+  ret void
+
+cleanup:
+  %lp = landingpad { ptr, i32 } cleanup
+  resume { ptr, i32 } %lp
+}
+attributes #0 = { cold }
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.contains("invoke void @callee() #0"), "{printed}");
+    assert!(
+        printed.contains("callbr void asm sideeffect \"jmp ${0:l}\", \"!i\"() #0"),
+        "{printed}"
+    );
+    assert!(printed.contains("attributes #0 = { cold }"), "{printed}");
+}
