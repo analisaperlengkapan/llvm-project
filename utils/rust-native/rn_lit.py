@@ -190,15 +190,24 @@ def main() -> int:
         if not args.ledger.exists():
             sys.exit(f"rn_lit: no ledger at {args.ledger}; run with --update first")
         old = json.loads(args.ledger.read_text())["tests"]
+        # A test upstream deleted is not a regression, unless so many vanish
+        # that discovery itself is broken.
+        removed = [name for name in old if name not in results]
+        for name in removed[:50]:
+            print(f"REMOVED-UPSTREAM {name}: {old[name]['code']}")
+        if len(removed) > max(20, len(old) // 20):
+            sys.exit(f"rn_lit: {len(removed)} of {len(old)} ledger tests were not found; lit discovery is broken")
         regressions = [name for name, entry in old.items()
-                       if entry["code"] in PASSING and results.get(name) not in PASSING]
+                       if name in results and entry["code"] in PASSING and results[name] not in PASSING]
         fixed = [name for name, entry in old.items()
                  if entry["code"] not in PASSING and results.get(name) in PASSING]
         for name in regressions[:50]:
             print(f"REGRESSION {name}: {old[name]['code']} -> {results.get(name, 'MISSING')}")
         for name in fixed[:50]:
             print(f"NEWLY-PASSING {name}: {old[name]['code']} -> {results[name]}")
-        print(f"rn_lit: {len(regressions)} regressions, {len(fixed)} newly passing")
+        new = [name for name in results if name not in old]
+        print(f"rn_lit: {len(regressions)} regressions, {len(fixed)} newly passing, "
+              f"{len(new)} new upstream tests, {len(removed)} removed upstream")
         if fixed:
             print("rn_lit: ratchet: run with --update to record the newly passing tests")
         return 1 if regressions else 0
