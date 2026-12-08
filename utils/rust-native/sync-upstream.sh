@@ -69,6 +69,11 @@ git merge --no-ff --no-commit "$target" >/dev/null 2>&1 || true
 git ls-tree -r -z --name-only "$target" -- "${prune[@]}" |
     git rm -q -r --cached --ignore-unmatch --pathspec-from-file=- --pathspec-file-nul >/dev/null
 git ls-tree -r -z --name-only "$target" -- "${prune[@]}" | xargs -0 -r rm -f --
+# The merge checkout recreates directories for upstream files it touched;
+# drop the ones left empty (only empty directories, never our own files).
+for path in "${prune[@]}"; do
+    [ -d "$path" ] && find "$path" -depth -type d -empty -delete
+done
 
 mapfile -t remaining < <(git diff --name-only --diff-filter=U)
 if [ "${#remaining[@]}" -gt 0 ]; then
