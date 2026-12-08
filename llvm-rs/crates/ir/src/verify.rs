@@ -2238,6 +2238,35 @@ fn switch_case_key(module: &Module, case: crate::constant::ConstId) -> Option<u1
     }
 }
 
+/// `Verifier::verifyInlineAsmCall`, for calls, invokes and callbrs whose
+/// callee is inline asm. Ported so far: the `!callees` rule (upstream
+/// 198656e89). The constraint checks are still missing.
+fn verify_inline_asm_call(module: &Module, inst: &Instruction, errors: &mut Vec<VerifyError>) {
+    let data = match &inst.kind {
+        InstKind::Call { data, .. }
+        | InstKind::CallBr { data, .. }
+        | InstKind::Invoke { data, .. } => data,
+        _ => return,
+    };
+    let OperandKind::Const(callee) = data.callee.kind() else {
+        return;
+    };
+    let is_inline_asm = module
+        .constants
+        .try_get(callee)
+        .is_some_and(|constant| matches!(constant.kind, ConstKind::InlineAsm(..)));
+    if is_inline_asm
+        && inst
+            .metadata()
+            .iter()
+            .any(|attachment| attachment.kind == "callees")
+    {
+        errors.push(Error::verify(
+            "!callees metadata is not allowed on inline asm calls",
+        ));
+    }
+}
+
 fn verify_instruction(
     module: &Module,
     function: &Function,
@@ -2252,6 +2281,7 @@ fn verify_instruction(
             .get(local as usize)
             .map(|_| function.local_type(local))
     });
+    verify_inline_asm_call(module, inst, errors);
     match &inst.kind {
         InstKind::Binary { lhs, rhs, .. } => {
             check_operand(module, function, *lhs, errors, "operand");
