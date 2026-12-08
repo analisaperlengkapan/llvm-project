@@ -76,7 +76,7 @@ if [ "${#remaining[@]}" -gt 0 ]; then
     die "conflicts outside pruned paths; resolve them, run audit_tree.py, then commit (or git merge --abort)"
 fi
 
-python3 utils/rust-native/audit_tree.py --upstream "$target" ||
+python3 utils/rust-native/audit_tree.py --base "$target" ||
     die "tree audit failed; the merge is staged but not committed"
 
 git commit -q -m "rust-native: merge upstream ${target:0:12}" \

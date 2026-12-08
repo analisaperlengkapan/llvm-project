@@ -103,6 +103,9 @@ def git(*args: str) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--upstream", default="main", help="upstream mirror ref (default: main)")
+    parser.add_argument("--base", help="upstream commit to compare oracle paths with, instead of "
+                        "merge-base(HEAD, --upstream); sync-upstream.sh passes the commit it is "
+                        "merging, because HEAD is still the pre-merge commit at that point")
     args = parser.parse_args()
 
     failures: list[str] = []
@@ -110,7 +113,10 @@ def main() -> int:
     oracle = read_list("oracle-paths.txt")
 
     try:
-        base = git("merge-base", "HEAD", args.upstream).strip()
+        if args.base:
+            base = git("rev-parse", "--verify", f"{args.base}^{{commit}}").strip()
+        else:
+            base = git("merge-base", "HEAD", args.upstream).strip()
     except subprocess.CalledProcessError as error:
         print(f"audit: cannot find merge-base with {args.upstream}: "
               f"{error.stderr.decode().strip()}", file=sys.stderr)
