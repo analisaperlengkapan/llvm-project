@@ -3730,3 +3730,58 @@ fn objc_property_accessors_keep_bitcode_order() {
         "{printed}"
     );
 }
+
+#[test]
+fn call_metadata_arguments_stay_numbered_across_bitcode() {
+    let source = r#"declare void @g(metadata)
+define void @f() {
+entry:
+  call void @g(metadata !{i32 1, i32 2})
+  ret void
+}
+"#;
+    let mut module = parse_module(source).expect("parse call metadata argument");
+    let printed = print_module(&module);
+    assert!(printed.contains("metadata !0"), "{printed}");
+    let bytes = write_bitcode(&mut module).expect("write call metadata argument");
+    let read = read_bitcode(&bytes).expect("read call metadata argument");
+    assert_eq!(printed, print_module(&read));
+}
+
+#[test]
+fn debug_global_definition_type_survives_bitcode() {
+    let typed = r#"@g = global i32 0, !dbg !0
+!llvm.module.flags = !{!1}
+!0 = !DIGlobalVariableExpression(var: !2, expr: !DIExpression())
+!2 = !DIGlobalVariable(name: "g", scope: null, type: !3, isDefinition: true)
+!3 = !DIBasicType(name: "i32", size: 32, encoding: DW_ATE_signed)
+!1 = !{i32 2, !"Debug Info Version", i32 3}
+"#;
+    let mut module = parse_module(typed).expect("parse typed global");
+    let bytes = write_bitcode(&mut module).expect("write typed global");
+    let read = read_bitcode(&bytes).expect("read typed global");
+    let printed = print_module(&read);
+    assert!(printed.contains("!dbg !"), "{printed}");
+    assert!(printed.contains("type: !"), "{printed}");
+
+    let typeless = r#"@g = global i32 0, !dbg !0
+!llvm.module.flags = !{!1}
+!0 = !DIGlobalVariableExpression(var: !2, expr: !DIExpression())
+!2 = !DIGlobalVariable(name: "g", scope: null, isDefinition: true)
+!1 = !{i32 2, !"Debug Info Version", i32 3}
+"#;
+    let mut module = parse_module(typeless).expect("parse typeless global");
+    let bytes = write_bitcode(&mut module).expect("write typeless global");
+    let read = read_bitcode(&bytes).expect("read typeless global");
+    assert!(!print_module(&read).contains("!dbg"));
+
+    let no_version = r#"@g = global i32 0, !dbg !0
+!0 = !DIGlobalVariableExpression(var: !2, expr: !DIExpression())
+!2 = !DIGlobalVariable(name: "g", scope: null, type: !3, isDefinition: true)
+!3 = !DIBasicType(name: "i32", size: 32, encoding: DW_ATE_signed)
+"#;
+    let mut module = parse_module(no_version).expect("parse unversioned global");
+    let bytes = write_bitcode(&mut module).expect("write unversioned global");
+    let read = read_bitcode(&bytes).expect("read unversioned global");
+    assert!(!print_module(&read).contains("!dbg"));
+}

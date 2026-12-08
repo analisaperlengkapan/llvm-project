@@ -3902,14 +3902,11 @@ impl Reader {
         Ok(Some(self.module.add_metadata_value(ty, value)))
     }
 
-    fn debug_signed_metadata(&mut self, encoded: u64) -> Result<Option<MetadataId>> {
-        if encoded == 0 {
-            return Ok(None);
-        }
+    fn debug_legacy_signed_metadata(&mut self, encoded: u64) -> Result<MetadataId> {
         let ty = self.module.types.int(64);
-        let value = decode_signed(encoded) as i128 as u128;
+        let value = decode_legacy_signed(encoded) as i128 as u128;
         let value = self.module.const_int(ty, value);
-        Ok(Some(self.module.add_metadata_value(ty, value)))
+        Ok(self.module.add_metadata_value(ty, value))
     }
 
     fn debug_u32(value: u64) -> u32 {
@@ -4388,11 +4385,16 @@ impl Reader {
             return Err(Error::bitcode("invalid DIEnumerator record"));
         }
         let mut limbs = [0u64; 3];
+        let decode = if is_big_int {
+            decode_signed
+        } else {
+            decode_legacy_signed
+        };
         for (index, word) in record.operands[value_index..value_index + word_count]
             .iter()
             .enumerate()
         {
-            limbs[index] = decode_signed(*word) as u64;
+            limbs[index] = decode(*word) as u64;
         }
         let (value, value_high) = debug::mask_wide(
             u128::from(limbs[0]) | (u128::from(limbs[1]) << 64),
@@ -4540,7 +4542,7 @@ impl Reader {
             } else {
                 self.debug_metadata_opt(record.operands[1])?
             };
-            let lower_bound = self.debug_signed_metadata(record.operands[2])?;
+            let lower_bound = Some(self.debug_legacy_signed_metadata(record.operands[2])?);
             (count, lower_bound, None, None)
         } else {
             if record.operands.len() < 5 {
@@ -10473,6 +10475,15 @@ fn decode_signed(value: u64) -> i64 {
     }
 }
 
+/// Legacy debug records complement the magnitude instead of rotating the sign.
+fn decode_legacy_signed(value: u64) -> i64 {
+    if value & 1 == 0 {
+        (value >> 1) as i64
+    } else {
+        !(value >> 1) as i64
+    }
+}
+
 fn metadata_kind_rank(kind: &str) -> usize {
     const ORDER: &[&str] = &[
         "dbg",
@@ -11422,5 +11433,62 @@ mod tests {
         let decoded = read_bitcode_with_release(&bytes, |_| calls += 1).expect("decode");
         assert!(calls > 0);
         assert_eq!(decoded.functions.len(), 1);
+    }
+
+    #[test]
+    fn legacy_debug_signed_encodings_complement_the_magnitude() {
+        assert_eq!(decode_legacy_signed(0), 0);
+        assert_eq!(decode_legacy_signed(1), -1);
+        assert_eq!(decode_legacy_signed(2), 1);
+        assert_eq!(decode_legacy_signed(u64::MAX), i64::MIN);
+    }
+
+    #[test]
+    fn legacy_subrange_and_enumerator_values_use_legacy_encoding() {
+        let mut reader = test_reader(Vec::new());
+        for (word, expected) in [(u64::MAX, i64::MIN), (1, -1), (0, 0)] {
+            let id = reader
+                .debug_legacy_signed_metadata(word)
+                .expect("decode legacy lower bound");
+            let Metadata::Value { value, .. } = reader.module.metadata(id) else {
+                panic!("legacy lower bound is not a value");
+            };
+            let value = match &reader.module.constant(*value).kind {
+                ConstKind::Int(value) => *value,
+                _ => panic!("legacy lower bound is not an integer"),
+            };
+            assert_eq!(value as i64, expected);
+        }
+
+        for (word, expected) in [(u64::MAX, i64::MIN), (1, -1)] {
+            let mut operands = crate::bitstream::Operands::new();
+            operands.push(0);
+            operands.push(word);
+            operands.push(0);
+            let record = Record {
+                code: METADATA_ENUMERATOR,
+                operands,
+                blob: None,
+            };
+            reader
+                .read_debug_enumerator(&record)
+                .expect("read legacy enumerator");
+            let value = reader
+                .module
+                .metadata
+                .iter()
+                .filter_map(|(_, metadata)| {
+                    let Metadata::Debug(node) = metadata else {
+                        return None;
+                    };
+                    let DebugKind::Enumerator { value, .. } = &node.kind else {
+                        return None;
+                    };
+                    Some(*value as i64)
+                })
+                .last()
+                .expect("legacy enumerator metadata");
+            assert_eq!(value, expected);
+        }
     }
 }

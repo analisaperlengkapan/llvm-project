@@ -1885,11 +1885,21 @@ impl Module {
                         }
                     }
                 }
+                let call_data = match &inst.kind {
+                    InstKind::Call { data, .. }
+                    | InstKind::Invoke { data, .. }
+                    | InstKind::CallBr { data, .. } => Some(data),
+                    _ => None,
+                };
+                let intrinsic = call_data.is_some_and(|data| {
+                    matches!(
+                        data.callee.kind(),
+                        OperandKind::Function(callee)
+                            if self.name(self.functions[callee].name).starts_with("llvm.")
+                    )
+                });
                 // LLVM numbers intrinsic metadata operands before attachments.
-                if let InstKind::Call { data, .. } = &inst.kind
-                    && let OperandKind::Function(callee) = data.callee.kind()
-                    && self.name(self.functions[callee].name).starts_with("llvm.")
-                {
+                if intrinsic && let Some(data) = call_data {
                     for arg in &data.args {
                         if let OperandKind::Metadata(id) = arg.kind()
                             && matches!(self.metadata(id), Metadata::Node { .. })
@@ -1905,12 +1915,18 @@ impl Module {
                         function_roots.push(attachment.node);
                     }
                 }
-                let data = match &inst.kind {
-                    InstKind::Call { data, .. }
-                    | InstKind::Invoke { data, .. }
-                    | InstKind::CallBr { data, .. } => data,
-                    _ => continue,
+                let Some(data) = call_data else {
+                    continue;
                 };
+                if !intrinsic {
+                    for arg in &data.args {
+                        if let OperandKind::Metadata(id) = arg.kind()
+                            && matches!(self.metadata(id), Metadata::Node { .. })
+                        {
+                            function_roots.push(id);
+                        }
+                    }
+                }
                 for bundle in &data.operand_bundles {
                     for input in &bundle.inputs {
                         if let OperandKind::Metadata(id) = input.kind()
@@ -2449,6 +2465,18 @@ impl Module {
                         if !is_subrange_bound(*value) {
                             return true;
                         }
+                    }
+                }
+                crate::debug::DebugKind::GlobalVariable {
+                    ty, is_definition, ..
+                } => {
+                    if *is_definition && ty.is_none() {
+                        return true;
+                    }
+                    if let Some(ty) = ty
+                        && !is_type(*ty)
+                    {
+                        return true;
                     }
                 }
                 crate::debug::DebugKind::File {

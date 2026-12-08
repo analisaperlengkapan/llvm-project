@@ -481,13 +481,42 @@ fn metadata_operand_string(module: &Module, operand: &MetadataOperand) -> bool {
     }
 }
 
+/// Returns metadata operands in LLVM order for tuple and specialized nodes.
+fn metadata_operands(module: &Module, id: MetadataId) -> Option<Vec<MetadataOperand>> {
+    match module.metadata(id) {
+        Metadata::Node { operands, .. } => Some(operands.clone()),
+        Metadata::Debug(node) => match &node.kind {
+            crate::debug::DebugKind::Expression { .. } => Some(Vec::new()),
+            crate::debug::DebugKind::Generic {
+                header, operands, ..
+            } => {
+                let mut view = Vec::with_capacity(1 + operands.len());
+                view.push(header.map_or(MetadataOperand::Null, MetadataOperand::Inline));
+                view.extend(operands.iter().copied().map(|id| {
+                    if matches!(
+                        module.metadata(id),
+                        Metadata::Node { .. } | Metadata::Debug(_)
+                    ) {
+                        MetadataOperand::Node(id)
+                    } else {
+                        MetadataOperand::Inline(id)
+                    }
+                }));
+                Some(view)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn verify_alias_scope_list(
     module: &Module,
     id: MetadataId,
     single_scope: bool,
     errors: &mut Vec<VerifyError>,
 ) {
-    let Metadata::Node { operands, .. } = module.metadata(id) else {
+    let Some(operands) = metadata_operands(module, id) else {
         errors.push(Error::verify("scope list must be a metadata node"));
         return;
     };
@@ -496,7 +525,7 @@ fn verify_alias_scope_list(
             "!id.scope.list must point to a list with a single scope",
         ));
     }
-    for operand in operands {
+    for operand in &operands {
         let Some(scope) = metadata_operand_node(module, operand) else {
             errors.push(Error::verify("scope list must consist of MDNodes"));
             continue;
@@ -506,7 +535,7 @@ fn verify_alias_scope_list(
 }
 
 fn verify_alias_scope(module: &Module, id: MetadataId, errors: &mut Vec<VerifyError>) {
-    let Metadata::Node { operands, .. } = module.metadata(id) else {
+    let Some(operands) = metadata_operands(module, id) else {
         errors.push(Error::verify("scope must have two or three operands"));
         return;
     };
@@ -514,8 +543,10 @@ fn verify_alias_scope(module: &Module, id: MetadataId, errors: &mut Vec<VerifyEr
         errors.push(Error::verify("scope must have two or three operands"));
         return;
     }
-    let first_ok = matches!(&operands[0], MetadataOperand::Node(operand) if *operand == id)
-        || metadata_operand_string(module, &operands[0]);
+    let first_ok = matches!(
+        &operands[0],
+        MetadataOperand::Node(operand) | MetadataOperand::Inline(operand) if *operand == id
+    ) || metadata_operand_string(module, &operands[0]);
     if !first_ok {
         errors.push(Error::verify(
             "first scope operand must be self-referential or string",
@@ -530,11 +561,7 @@ fn verify_alias_scope(module: &Module, id: MetadataId, errors: &mut Vec<VerifyEr
         errors.push(Error::verify("second scope operand must be MDNode"));
         return;
     };
-    let Metadata::Node {
-        operands: domain_operands,
-        ..
-    } = module.metadata(domain)
-    else {
+    let Some(domain_operands) = metadata_operands(module, domain) else {
         errors.push(Error::verify("domain must have one or two operands"));
         return;
     };
@@ -542,8 +569,10 @@ fn verify_alias_scope(module: &Module, id: MetadataId, errors: &mut Vec<VerifyEr
         errors.push(Error::verify("domain must have one or two operands"));
         return;
     }
-    let first_ok = matches!(&domain_operands[0], MetadataOperand::Node(operand) if *operand == domain)
-        || metadata_operand_string(module, &domain_operands[0]);
+    let first_ok = matches!(
+        &domain_operands[0],
+        MetadataOperand::Node(operand) | MetadataOperand::Inline(operand) if *operand == domain
+    ) || metadata_operand_string(module, &domain_operands[0]);
     if !first_ok {
         errors.push(Error::verify(
             "first domain operand must be self-referential or string",

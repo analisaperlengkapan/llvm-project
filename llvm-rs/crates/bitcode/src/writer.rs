@@ -1757,6 +1757,12 @@ impl<'a> Writer<'a> {
                 .any(|(name, _)| module.name(*name) == "llvm.dbg.cu")
     }
 
+    /// Global `dbg` attachments do not need a compile unit; LLVM keeps them
+    /// whenever the module carries a valid debug-info version.
+    fn global_attachment_is_live(module: &Module, attachment: &MetadataAttachment) -> bool {
+        attachment.kind != "dbg" || module.debug_info_version() == Some(3)
+    }
+
     fn debug_loc_uses_record(module: &Module, attachment: &MetadataAttachment) -> bool {
         if attachment.kind != "dbg" {
             return false;
@@ -1884,7 +1890,7 @@ impl<'a> Writer<'a> {
             let attachments: Vec<_> = self.module.globals[id]
                 .metadata()
                 .iter()
-                .filter(|attachment| Self::attachment_is_live(self.module, attachment))
+                .filter(|attachment| Self::global_attachment_is_live(self.module, attachment))
                 .cloned()
                 .collect();
             if !attachments.is_empty() {
@@ -1897,7 +1903,7 @@ impl<'a> Writer<'a> {
             let attachments: Vec<_> = self.module.globals[id]
                 .metadata()
                 .iter()
-                .filter(|attachment| Self::attachment_is_live(self.module, attachment))
+                .filter(|attachment| Self::global_attachment_is_live(self.module, attachment))
                 .cloned()
                 .collect();
             if !attachments.is_empty() {

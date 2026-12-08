@@ -5685,8 +5685,9 @@ fn keeps_debug_info_with_local_globals_in_compile_unit() {
 !1 = !DIFile(filename: "a.c", directory: "/")
 !2 = !{!3}
 !3 = !DIGlobalVariableExpression(var: !4, expr: !DIExpression())
-!4 = distinct !DIGlobalVariable(name: "a", scope: !0, file: !1, line: 1, isLocal: true, isDefinition: true)
+!4 = distinct !DIGlobalVariable(name: "a", scope: !0, file: !1, line: 1, type: !6, isLocal: true, isDefinition: true)
 !5 = !{i32 2, !"Debug Info Version", i32 3}
+!6 = !DIBasicType(name: "i32", size: 32, encoding: DW_ATE_signed)
 "#,
     );
     assert!(printed.contains("!llvm.dbg.cu = !{!0}"), "{printed}");
@@ -6175,4 +6176,55 @@ fn parameterless_vector_splice_declaration_is_dropped() {
         parse_module("declare void @llvm.vector.splice()\n").expect("parameterless vector splice");
     let printed = print_module(&module);
     assert!(!printed.contains("llvm.vector.splice"), "{printed}");
+}
+
+#[test]
+fn accepts_specialized_alias_metadata() {
+    roundtrip(
+        r#"define void @f(ptr %p) {
+entry:
+  %v = load i64, ptr %p, !noalias !DIExpression()
+  ret void
+}
+"#,
+    );
+    roundtrip(
+        r#"define void @f(ptr %p) {
+entry:
+  %v = load i64, ptr %p, !alias.scope !0
+  ret void
+}
+!0 = !{!1}
+!1 = !GenericDINode(tag: DW_TAG_namespace, header: "scope", operands: {!2})
+!2 = !GenericDINode(tag: DW_TAG_namespace, header: "domain")
+"#,
+    );
+}
+
+#[test]
+fn validates_debug_global_definition_type() {
+    let typed = r#"@g = global i32 0, !dbg !0
+!llvm.module.flags = !{!1}
+!0 = !DIGlobalVariableExpression(var: !2, expr: !DIExpression())
+!2 = !DIGlobalVariable(name: "g", scope: null, type: !3, isDefinition: true)
+!3 = !DIBasicType(name: "i32", size: 32, encoding: DW_ATE_signed)
+!1 = !{i32 2, !"Debug Info Version", i32 3}
+"#;
+    let module = parse_module(typed).expect("parse typed scope-less global");
+    verify_module(&module).expect("verify typed scope-less global");
+    let printed = print_module(&module);
+    assert!(printed.contains("!dbg !"), "{printed}");
+    assert!(printed.contains("DIGlobalVariable"), "{printed}");
+
+    let typeless = r#"@g = global i32 0, !dbg !0
+!llvm.module.flags = !{!1}
+!0 = !DIGlobalVariableExpression(var: !2, expr: !DIExpression())
+!2 = !DIGlobalVariable(name: "g", scope: null, isDefinition: true)
+!1 = !{i32 2, !"Debug Info Version", i32 3}
+"#;
+    let module = parse_module(typeless).expect("parse typeless global");
+    verify_module(&module).expect("verify typeless global after debug cleanup");
+    let printed = print_module(&module);
+    assert!(!printed.contains("!dbg"), "{printed}");
+    assert!(!printed.contains("DIGlobalVariable"), "{printed}");
 }
