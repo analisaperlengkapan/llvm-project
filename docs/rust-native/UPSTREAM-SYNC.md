@@ -79,8 +79,9 @@ is, after each sync), or stage 1 and `tests/codegen-llvm` on demand. Its
 Monday and Thursday runs check a newer rustc `main` against the same tree.
 
 LLVM's compiles go through ccache, kept in the Actions cache (about 0.2 GB per
-tree). It only pays off while the tree stays the same, because upstream
-changes headers that nearly every file includes. Measured on 48 cores
+tree). It pays off when the upstream delta leaves widely included headers
+alone. That holds for most small daily syncs, but not for a sync that changes
+a header such as `llvm/ADT/SmallVector.h`. Measured on 48 cores
 (2026-12-08, rustc `4eff78e21974`, quick mode):
 
 | Run | Hits | Wall | CPU |
@@ -89,9 +90,12 @@ changes headers that nearly every file includes. Measured on 48 cores
 | Same tree | 100% | 2.1 min | 17 min |
 | After the sync `334b050eeef1..b7b29373cb3a` (44 commits, touches `llvm/ADT/SmallVector.h`) | 2.6% | 15.3 min | 627 min |
 
-On a free 4-vCPU runner, a scheduled run therefore takes minutes. The run
-after a sync still rebuilds nearly all of LLVM. Run 48089881346 on 2026-12-08
-(1.85% hits) built it in 65 minutes, and the whole job took 68 minutes.
+On a free 4-vCPU runner, on 2026-12-08:
+
+| Run | Hits | Build | Job |
+| --- | --- | --- | --- |
+| 48089881346: sync to `ab38c8d05373` (62 commits, after a cache for another tree) | 1.85% | 65 min | 68 min |
+| 48106006548: daily sync `ab38c8d05373..ef06fe5930a5` (5 commits) | 99.88% | 4.4 min | 8.4 min |
 
 ## Automation on GitHub
 
