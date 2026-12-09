@@ -25,7 +25,9 @@ Keep it short: details live in `docs/rust-native/`.
   `-D warnings`, tests), the differential check, the lit ledger ratchet (no test
   that passed may fail), determinism (same output twice, 1 vs N threads),
   the perf guard (no regression over 3%), and the unsafe ratchet (`unsafe_code`
-  is forbidden; exceptions need an ADR).
+  is forbidden; exceptions need an ADR). Changes reach `rust-native` only
+  through pull requests from `rn/*` branches, merged once `gate` and
+  `oracle-gates` pass (repository ruleset, `utils/rust-native/rulesets/`).
 - **R3: Every ported component has an entry** in `docs/rust-native/port-map.toml`
   (C++ paths, test dirs, last synced upstream commit).
 - **R4: No hand-written parity or performance claims.** Quote only generated
