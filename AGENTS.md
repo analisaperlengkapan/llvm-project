@@ -78,6 +78,7 @@ cargo xtask lit --check                            # llvm/test ledger ratchet
 cargo xtask perf-guard <base-rev>                  # perf guard: instructions + RSS vs base (3%)
 cargo xtask bench                                  # wall time + RSS vs same-revision C++
 cargo xtask upstream-delta                         # upstream changes to port
+cargo xtask fuzz all --keep-going                  # fuzz targets (R7), nightly + cargo-fuzz
 ```
 
 Upstream's `.gitignore` (an oracle path, so unchanged) ignores `AGENTS.md`,

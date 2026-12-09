@@ -1,0 +1,5 @@
+# cargo-fuzz defaults; `cargo xtask fuzz` writes to build/fuzz instead.
+/artifacts/
+/corpus/
+/coverage/
+/target/

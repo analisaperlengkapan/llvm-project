@@ -76,16 +76,49 @@ Later milestones compare objects with `llvm-readobj --all` and
 
 ## 4. Fuzzing (from M1)
 
-`llvm-rs/fuzz/` (cargo-fuzz, nightly; rule R6 allows this) has:
+```sh
+cargo xtask fuzz all --seconds 300 --jobs 16 --keep-going   # every target, every crash
+cargo xtask fuzz assemble --minimize build/fuzz/artifacts/assemble/crash-...
+```
 
-- crash fuzzing: lexer, parser, bitcode reader, verifier, later the assembler
-  parser and object readers;
+`llvm-rs/fuzz/` is a cargo-fuzz project. It is its own workspace, built with
+the nightly pinned in its `rust-toolchain.toml` (rule R6 allows this). The
+targets are thin wrappers around `llvm_rust_tools::fuzz`:
+
+| Target | Code path | A finding is |
+| --- | --- | --- |
+| `assemble` | llvm-as: parse, verify, print | a panic, hang (>10 s) or >2 GB |
+| `disassemble` | llvm-dis: read bitcode, verify, print | the same |
+| `roundtrip` | modules that verify: print → parse → print gives the same text; a second bitcode write/read cycle changes nothing | the same, or a difference |
+
+Details:
+- **Seeds:** the `.ll` and `.bc` files of `llvm/test/{Assembler,Bitcode,
+  Verifier,Feature}` and `tests/corpus`, plus `fuzz/regressions/<target>/`.
+- **Output:** the corpus grows in `build/fuzz/corpus`, and findings go to
+  `build/fuzz/artifacts`.
+- **No sanitizer:** the core forbids `unsafe`, so the targets build without
+  one (`-s none`). They keep debug assertions and overflow checks, so integer
+  overflow is a finding too.
+
+`rn-fuzz.yml` runs every target:
+- daily for 15 minutes each, with the corpus cached across runs;
+- for 2 minutes on pull requests that touch the crates.
+
+A finding fails the run and uploads its inputs.
+
+Every crash becomes a test (rule R7):
+1. minimize the input;
+2. fix the bug;
+3. add the input to `fuzz/regressions/<target>/`. `cargo test` replays those
+   inputs with the stable toolchain (`crates/tools/tests/fuzz_regressions.rs`).
+
+The M1 exit gate asks for 24 hours without a finding.
+
+Still to come:
 - differential fuzzing: generated IR (`llvm-stress` from the oracle, mutated
   corpus) through both implementations, comparing results;
 - execution fuzzing for codegen (M4+): csmith and yarpgen programs compiled by
   both back ends and executed; outputs must match.
-
-Every crash becomes a corpus file and a test.
 
 ## 5. Translation validation for optimisations (from M6)
 

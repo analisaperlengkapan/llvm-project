@@ -25,6 +25,11 @@ usage: cargo xtask <command> [args]
   perf-guard <rev>  instructions and peak RSS, tools at <rev> vs the working tree
                   (rn_perf_guard.py; needs valgrind and build/oracle-assert)
   determinism     same output twice and with 1 vs N threads
+  fuzz [target|all] [--seconds N] [--jobs N] [--keep-going] [--minimize FILE]
+                  cargo-fuzz targets in llvm-rs/fuzz (rule R7), seeded from
+                  llvm/test and tests/corpus; output in build/fuzz. --keep-going
+                  collects every crash instead of stopping at the first. Needs
+                  cargo-fuzz and the nightly in fuzz/rust-toolchain.toml
   audit           tree layout and rule R1 (audit_tree.py)
   upstream-delta [args]  upstream commits to port (upstream_delta.py; --write)
 ";
@@ -54,6 +59,7 @@ fn main() -> ExitCode {
         "bench" => bench(&rest),
         "perf-guard" => perf_guard(&rest),
         "determinism" => determinism(),
+        "fuzz" => fuzz(&rest),
         "audit" => python("audit_tree.py", &rest),
         "upstream-delta" => python("upstream_delta.py", &rest),
         "help" | "-h" | "--help" => {
@@ -421,4 +427,224 @@ fn determinism() -> Result {
             failures.join("\n  ")
         ))
     }
+}
+
+/// Seed directories (relative to the repository root) and file extensions
+/// per fuzz target. The targets are `llvm_rust_tools::fuzz::TARGETS`.
+const FUZZ_SEEDS: &[(&str, &[(&str, &str)])] = &[
+    ("assemble", LL_SEEDS),
+    ("roundtrip", LL_SEEDS),
+    (
+        "disassemble",
+        &[("llvm/test/Bitcode", "bc"), ("llvm-rs/tests/corpus", "bc")],
+    ),
+];
+
+const LL_SEEDS: &[(&str, &str)] = &[
+    ("llvm/test/Assembler", "ll"),
+    ("llvm/test/Bitcode", "ll"),
+    ("llvm/test/Verifier", "ll"),
+    ("llvm/test/Feature", "ll"),
+    ("llvm-rs/tests/corpus", "ll"),
+];
+
+/// Largest input, in bytes, for seeds and for libFuzzer's mutations.
+const FUZZ_MAX_LEN: u64 = 256 * 1024;
+
+/// Rule R7: runs the cargo-fuzz targets. The corpus in build/fuzz/corpus
+/// keeps growing across runs; crashes go to build/fuzz/artifacts/<target>.
+fn fuzz(args: &[OsString]) -> Result {
+    let mut targets: Vec<&str> = Vec::new();
+    let mut seconds = 60u64;
+    let mut jobs = 1u64;
+    let mut keep_going = false;
+    let mut minimize = None;
+    let mut args = args.iter().map(|arg| arg.to_string_lossy().into_owned());
+    while let Some(arg) = args.next() {
+        let mut number = |name: &str| -> Result<u64> {
+            args.next()
+                .and_then(|value| value.parse().ok())
+                .ok_or_else(|| format!("{name} needs a number"))
+        };
+        match arg.as_str() {
+            "--seconds" => seconds = number("--seconds")?,
+            "--jobs" => jobs = number("--jobs")?.max(1),
+            "--keep-going" => keep_going = true,
+            "--minimize" => {
+                minimize = Some(PathBuf::from(args.next().ok_or("--minimize needs a file")?))
+            }
+            "all" => targets.extend(FUZZ_SEEDS.iter().map(|(name, _)| *name)),
+            name => match FUZZ_SEEDS.iter().find(|(target, _)| *target == name) {
+                Some((target, _)) => targets.push(target),
+                None => return Err(format!("unknown fuzz target or option `{name}`\n{USAGE}")),
+            },
+        }
+    }
+    if targets.is_empty() {
+        targets.extend(FUZZ_SEEDS.iter().map(|(name, _)| *name));
+    }
+    let toolchain = fuzz_toolchain()?;
+    let fuzz_dir = repo_root().join("build/fuzz");
+    let cargo_fuzz = || {
+        let mut command = Command::new("cargo");
+        // `cargo xtask` runs under the core's stable toolchain, and rustup
+        // passes that down; the fuzz targets need their pinned nightly.
+        command
+            .env("RUSTUP_TOOLCHAIN", &toolchain)
+            .current_dir(workspace_root())
+            .arg("fuzz");
+        command
+    };
+    if cargo_fuzz()
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .status()
+        .map_or(true, |status| !status.success())
+    {
+        return Err(format!(
+            "cargo-fuzz is missing; install it with\n  rustup toolchain install {toolchain} --profile minimal\n  cargo install cargo-fuzz --locked"
+        ));
+    }
+    let target_dir = fuzz_dir.join("target");
+
+    if let Some(input) = minimize {
+        let [target] = targets[..] else {
+            return Err("--minimize needs exactly one target".into());
+        };
+        return run(cargo_fuzz()
+            .args(["tmin", "-s", "none", "--target-dir"])
+            .arg(&target_dir)
+            .arg(target)
+            .arg(input));
+    }
+
+    let mut crashed = Vec::new();
+    for target in targets {
+        let corpus = fuzz_dir.join("corpus").join(target);
+        let artifacts = fuzz_dir.join("artifacts").join(target);
+        fs::create_dir_all(&artifacts).map_err(|error| error.to_string())?;
+        let findings_before = count_files(&artifacts);
+        let seeded = seed_fuzz_corpus(target, &corpus)?;
+        println!("xtask fuzz: {target}: {seeded} seeds, {seconds} s, {jobs} job(s)");
+        let mut command = cargo_fuzz();
+        command
+            .args(["run", "-s", "none", "--target-dir"])
+            .arg(&target_dir)
+            .arg(target)
+            .arg(&corpus);
+        // Fixed crashes are seeds too: mutations of them find near misses.
+        let regressions = workspace_root().join("fuzz/regressions").join(target);
+        if regressions.is_dir() {
+            command.arg(regressions);
+        }
+        command
+            .arg("--")
+            .arg(format!("-max_total_time={seconds}"))
+            .arg(format!("-max_len={FUZZ_MAX_LEN}"))
+            // A slow input is a finding too: quadratic behaviour is a
+            // denial of service on untrusted input.
+            .arg("-timeout=10")
+            .arg("-rss_limit_mb=2048")
+            .arg(format!("-artifact_prefix={}/", artifacts.display()))
+            .arg("-print_final_stats=1");
+        if keep_going {
+            // Fork mode restarts after a crash, a timeout or running out of
+            // memory and saves each input; the run fails below if any was found.
+            command.args([
+                format!("-fork={jobs}").as_str(),
+                "-ignore_crashes=1",
+                "-ignore_timeouts=1",
+                "-ignore_ooms=1",
+            ]);
+        } else if jobs > 1 {
+            command.arg(format!("-fork={jobs}"));
+        }
+        let result = run(&mut command);
+        let findings = count_files(&artifacts).saturating_sub(findings_before);
+        if let Err(error) = result {
+            eprintln!("xtask fuzz: {target} failed: {error}");
+            crashed.push(target);
+        } else if findings > 0 {
+            eprintln!(
+                "xtask fuzz: {target}: {findings} new inputs in {}",
+                artifacts.display()
+            );
+            crashed.push(target);
+        }
+    }
+    if crashed.is_empty() {
+        println!("xtask fuzz: no crash");
+        Ok(())
+    } else {
+        Err(format!(
+            "crashes in {}; inputs in {}/artifacts. Minimize one with \
+             `cargo xtask fuzz <target> --minimize <file>`, fix it, and add it to \
+             llvm-rs/fuzz/regressions/<target>/",
+            crashed.join(", "),
+            fuzz_dir.display()
+        ))
+    }
+}
+
+/// The nightly channel pinned in llvm-rs/fuzz/rust-toolchain.toml.
+fn fuzz_toolchain() -> Result<String> {
+    let path = workspace_root().join("fuzz/rust-toolchain.toml");
+    let text = fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    text.lines()
+        .find_map(|line| {
+            let value = line
+                .trim()
+                .strip_prefix("channel")?
+                .trim()
+                .strip_prefix('=')?;
+            Some(value.trim().trim_matches('"').to_string())
+        })
+        .ok_or_else(|| format!("{}: no `channel`", path.display()))
+}
+
+/// Copies the seed files of `target` into `corpus`, named after their path.
+/// Existing files are kept, so the corpus grows across runs.
+fn seed_fuzz_corpus(target: &str, corpus: &Path) -> Result<usize> {
+    fs::create_dir_all(corpus).map_err(|error| error.to_string())?;
+    let (_, sources) = FUZZ_SEEDS
+        .iter()
+        .find(|(name, _)| *name == target)
+        .ok_or_else(|| format!("no seeds for {target}"))?;
+    let root = repo_root();
+    let mut seeded = 0;
+    for (dir, extension) in *sources {
+        let mut pending = vec![root.join(dir)];
+        while let Some(dir) = pending.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(metadata) = entry.metadata() else {
+                    continue;
+                };
+                if metadata.is_dir() {
+                    pending.push(path);
+                    continue;
+                }
+                if path.extension().is_none_or(|e| e != *extension) || metadata.len() > FUZZ_MAX_LEN
+                {
+                    continue;
+                }
+                let relative = path.strip_prefix(&root).unwrap_or(&path);
+                let name = relative.to_string_lossy().replace('/', "__");
+                let destination = corpus.join(name);
+                if !destination.exists() {
+                    fs::copy(&path, &destination)
+                        .map_err(|error| format!("{}: {error}", path.display()))?;
+                }
+                seeded += 1;
+            }
+        }
+    }
+    Ok(seeded)
+}
+
+fn count_files(dir: &Path) -> usize {
+    fs::read_dir(dir).map_or(0, |entries| entries.flatten().count())
 }

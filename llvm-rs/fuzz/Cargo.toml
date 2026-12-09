@@ -1,0 +1,44 @@
+# Fuzz targets for the llvm-rs core (rule R7; docs/rust-native/TESTING.md).
+# A separate workspace on a pinned nightly (rule R6 allows nightly here).
+# libfuzzer-sys is a fuzzing tool, not a core dependency (rule R5).
+# Run through `cargo xtask fuzz`, which seeds the corpus and keeps all
+# output in build/fuzz/.
+[package]
+name = "llvm-rust-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0 WITH LLVM-exception"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+llvm-rust-tools = { path = "../crates/tools" }
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "assemble"
+path = "fuzz_targets/assemble.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "disassemble"
+path = "fuzz_targets/disassemble.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "roundtrip"
+path = "fuzz_targets/roundtrip.rs"
+test = false
+doc = false
+bench = false

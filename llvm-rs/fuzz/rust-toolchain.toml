@@ -1,0 +1,6 @@
+# Nightly for cargo-fuzz (rule R6 allows it in llvm-rs/fuzz/ only). Pinned so
+# that fuzz builds are reproducible; it must be at least the core's
+# `rust-version` (llvm-rs/Cargo.toml).
+[toolchain]
+channel = "nightly-2026-12-08"
+profile = "minimal"
