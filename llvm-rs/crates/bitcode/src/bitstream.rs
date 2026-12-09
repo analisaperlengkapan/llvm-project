@@ -739,6 +739,10 @@ impl<'a> BitReader<'a> {
         if chunk_bits == 6 {
             return self.read_vbr6();
         }
+        // read_abbrev keeps widths in 1..=32, as LLVM's MaxChunkSize does.
+        if !(1..=32).contains(&chunk_bits) {
+            return Err(Error::bitcode("invalid VBR chunk width"));
+        }
         let data_bits = chunk_bits - 1;
         let data_mask = (1u64 << data_bits) - 1;
         let continuation = 1u64 << data_bits;
@@ -751,7 +755,8 @@ impl<'a> BitReader<'a> {
                 return Ok(value);
             }
             shift += data_bits;
-            if shift > 64 {
+            // ReadVBR64: "Unterminated VBR". Shifting by 64 would overflow.
+            if shift >= 64 {
                 return Err(Error::bitcode("VBR value too large"));
             }
         }
@@ -1358,6 +1363,9 @@ fn read_unabbreviated(reader: &mut BitReader<'_>) -> Result<Record> {
 
 fn read_abbrev(reader: &mut BitReader<'_>) -> Result<Abbrev> {
     let count = reader.read_vbr(5)? as usize;
+    if count == 0 {
+        return Err(Error::bitcode("Abbrev record with no operands"));
+    }
     if count > reader.remaining_bits() {
         return Err(Error::bitcode(
             "abbreviation field count exceeds the input size",
@@ -1371,8 +1379,22 @@ fn read_abbrev(reader: &mut BitReader<'_>) -> Result<Abbrev> {
         } else {
             let encoding = reader.read_bits(3)?;
             flat.push(match encoding {
-                1 => AbbrevOp::Fixed(reader.read_vbr(5)? as u32),
-                2 => AbbrevOp::Vbr(reader.read_vbr(5)? as u32),
+                1 | 2 => {
+                    // BitstreamCursor::readAbbrevRecord: a zero width is a
+                    // literal zero, and widths above MaxChunkSize are errors.
+                    let width = reader.read_vbr(5)?;
+                    if width == 0 {
+                        AbbrevOp::Literal(0)
+                    } else if width > 32 {
+                        return Err(Error::bitcode(
+                            "Fixed or VBR abbrev record with size > MaxChunkData",
+                        ));
+                    } else if encoding == 1 {
+                        AbbrevOp::Fixed(width as u32)
+                    } else {
+                        AbbrevOp::Vbr(width as u32)
+                    }
+                }
                 3 => AbbrevOp::Array(Box::new(AbbrevOp::Fixed(0))),
                 4 => AbbrevOp::Char6,
                 5 => AbbrevOp::Blob,

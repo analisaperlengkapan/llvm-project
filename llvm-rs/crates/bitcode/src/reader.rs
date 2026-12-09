@@ -29,6 +29,34 @@ use crate::attrs::{
 };
 use crate::bitstream::{Block, Item, ModuleStream, Record};
 
+/// Checked access to the operands of a record. A record read from the input
+/// may be shorter than its code requires; that is an error, never a panic
+/// (rule R7).
+pub(crate) trait OperandsExt {
+    fn at(&self, index: usize) -> Result<u64>;
+    fn slice<R: core::slice::SliceIndex<[u64], Output = [u64]>>(&self, range: R) -> Result<&[u64]>;
+}
+
+impl OperandsExt for [u64] {
+    #[inline]
+    fn at(&self, index: usize) -> Result<u64> {
+        match self.get(index) {
+            Some(value) => Ok(*value),
+            None => Err(invalid_record()),
+        }
+    }
+
+    #[inline]
+    fn slice<R: core::slice::SliceIndex<[u64], Output = [u64]>>(&self, range: R) -> Result<&[u64]> {
+        self.get(range).ok_or_else(invalid_record)
+    }
+}
+
+#[cold]
+fn invalid_record() -> Error {
+    Error::bitcode("Invalid record")
+}
+
 fn keeps_align(types: &llvm_rust_ir::ty::TypeTable, ty: TypeId) -> bool {
     match types.get(ty) {
         llvm_rust_ir::Type::Pointer(_) => true,
@@ -379,25 +407,27 @@ struct FuncState {
     param_pointees: Vec<Option<TypeId>>,
 }
 
+/// BitcodeReader.cpp `initStream`: the checks before the stream is read.
+/// Returns the stream and its offset in `bytes`.
 fn unwrap_bitcode_wrapper(bytes: &[u8]) -> Result<(usize, &[u8])> {
     const WRAPPER_MAGIC: [u8; 4] = [0xde, 0xc0, 0x17, 0x0b];
-    if bytes.len() < 20 || bytes[..4] != WRAPPER_MAGIC {
+    if bytes.len() & 3 != 0 {
+        return Err(Error::bitcode("Invalid bitcode signature"));
+    }
+    if !bytes.starts_with(&WRAPPER_MAGIC) {
         return Ok((0, bytes));
     }
-    let word = |offset: usize| {
-        u32::from_le_bytes([
-            bytes[offset],
-            bytes[offset + 1],
-            bytes[offset + 2],
-            bytes[offset + 3],
-        ]) as usize
+    // SkipBitcodeWrapperHeader: the offset and size fields must be present,
+    // and the stream they describe must lie within the file.
+    let field = |at: usize| -> Option<usize> {
+        let word: [u8; 4] = bytes.get(at..at + 4)?.try_into().ok()?;
+        Some(u32::from_le_bytes(word) as usize)
     };
-    let offset = word(8);
-    let size = word(12);
-    if offset < 20 || offset > bytes.len() {
-        return Err(Error::bitcode("invalid bitcode wrapper offset"));
-    }
-    let end = offset.saturating_add(size).min(bytes.len());
+    let (offset, end) = field(8)
+        .zip(field(12))
+        .and_then(|(offset, size)| Some((offset, offset.checked_add(size)?)))
+        .filter(|(_, end)| *end <= bytes.len())
+        .ok_or_else(|| Error::bitcode("Invalid bitcode wrapper header"))?;
     Ok((offset, &bytes[offset..end]))
 }
 
@@ -934,7 +964,7 @@ impl Reader {
             match record.code {
                 MST_CODE_ENTRY => {
                     let id = record.operands.first().copied().unwrap_or(u64::MAX);
-                    let path = bytes_to_utf8(&record.operands[1..])
+                    let path = bytes_to_utf8(record.operands.slice(1..)?)
                         .ok_or_else(|| Error::bitcode("module path is not valid UTF-8"))?;
                     self.summary_modules
                         .push((id, SummaryModule { path, hash: [0; 5] }));
@@ -1152,8 +1182,8 @@ impl Reader {
                     let mut vtable_funcs = Vec::new();
                     let mut slot = 4 + num_refs;
                     while slot + 1 < operands.len() {
-                        let callee = self.summary_guid(operands[slot])?;
-                        let offset = operands[slot + 1];
+                        let callee = self.summary_guid(operands.at(slot)?)?;
+                        let offset = operands.at(slot + 1)?;
                         vtable_funcs.push((callee, offset));
                         slot += 2;
                     }
@@ -1361,18 +1391,18 @@ impl Reader {
                 FS_TYPE_TEST_ASSUME_CONST_VCALL => {
                     if operands.len() >= 2 {
                         pending_type_info.type_test_assume_const_vcalls.push((
-                            operands[0],
-                            operands[1],
-                            operands[2..].to_vec(),
+                            operands.at(0)?,
+                            operands.at(1)?,
+                            operands.slice(2..)?.to_vec(),
                         ));
                     }
                 }
                 FS_TYPE_CHECKED_LOAD_CONST_VCALL => {
                     if operands.len() >= 2 {
                         pending_type_info.type_checked_load_const_vcalls.push((
-                            operands[0],
-                            operands[1],
-                            operands[2..].to_vec(),
+                            operands.at(0)?,
+                            operands.at(1)?,
+                            operands.slice(2..)?.to_vec(),
                         ));
                     }
                 }
@@ -1388,8 +1418,8 @@ impl Reader {
                 }
                 FS_COMBINED_CALLSITE_INFO => {
                     if operands.len() >= 3 {
-                        let num_stack_ids = operands[1] as usize;
-                        let num_versions = operands[2] as usize;
+                        let num_stack_ids = operands.at(1)? as usize;
+                        let num_versions = operands.at(2)? as usize;
                         let available = operands.len().saturating_sub(3);
                         if num_stack_ids
                             .checked_add(num_versions)
@@ -1411,10 +1441,10 @@ impl Reader {
                             clones.push(operands.get(cursor).copied().unwrap_or(0));
                             cursor += 1;
                         }
-                        let callee = if operands[0] == 0 {
+                        let callee = if operands.at(0)? == 0 {
                             None
                         } else {
-                            Some(self.summary_guid(operands[0])?)
+                            Some(self.summary_guid(operands.at(0)?)?)
                         };
                         let info = CallsiteInfo {
                             callee,
@@ -1432,8 +1462,8 @@ impl Reader {
                 }
                 FS_COMBINED_ALLOC_INFO | FS_COMBINED_ALLOC_INFO_NO_CONTEXT => {
                     if operands.len() >= 2 {
-                        let num_mibs = operands[0] as usize;
-                        let num_versions = operands[1] as usize;
+                        let num_mibs = operands.at(0)? as usize;
+                        let num_versions = operands.at(1)? as usize;
                         let available = operands.len().saturating_sub(2);
                         if num_mibs > available || num_versions > available.saturating_sub(num_mibs)
                         {
@@ -1655,8 +1685,8 @@ impl Reader {
         let name = self.strtab_string(operands, 0)?;
         let mut slot = 2;
         while slot + 1 < operands.len() {
-            let offset = operands[slot];
-            let value_guid = self.summary_guid(operands[slot + 1])?;
+            let offset = operands.at(slot)?;
+            let value_guid = self.summary_guid(operands.at(slot + 1)?)?;
             let table = if let Some(table) = self
                 .summary_type_id_vtables
                 .iter_mut()
@@ -1687,17 +1717,17 @@ impl Reader {
         let mut type_id = TypeIdSummary {
             guid: guid(&name),
             name,
-            kind: u8::try_from(operands[2]).unwrap_or(0),
-            size_m1_bit_width: operands[3],
-            align_log2: operands[4],
-            size_m1: operands[5],
-            bit_mask: operands[6],
-            inline_bits: operands[7],
+            kind: u8::try_from(operands.at(2)?).unwrap_or(0),
+            size_m1_bit_width: operands.at(3)?,
+            align_log2: operands.at(4)?,
+            size_m1: operands.at(5)?,
+            bit_mask: operands.at(6)?,
+            inline_bits: operands.at(7)?,
             wpd: Vec::new(),
         };
         let mut slot = 8;
         while slot < operands.len() {
-            let offset = operands[slot];
+            let offset = operands.at(slot)?;
             let kind = u8::try_from(operands.get(slot + 1).copied().unwrap_or(0)).unwrap_or(0);
             let single_impl_name = if kind == 1 {
                 Some(self.strtab_string(operands, slot + 2)?)
@@ -1980,7 +2010,7 @@ impl Reader {
                             >= self.types.len();
                     if forward_pointer {
                         let slot = self.types.len();
-                        let elem_index = record.operands[0] as usize;
+                        let elem_index = record.operands.at(0)? as usize;
                         if elem_index != slot + 1 {
                             return Err(Error::bitcode(format!(
                                 "unsupported forward type index {elem_index} at {slot}"
@@ -1991,7 +2021,7 @@ impl Reader {
                         let ty = self.read_type(code, record)?;
                         let id = self.module.types.intern(ty);
                         self.types[slot] = id;
-                        let elem = self.type_at(record.operands[0])?;
+                        let elem = self.type_at(record.operands.at(0)?)?;
                         self.old_pointer_elements.insert(slot, elem);
                         self.old_type_elements.insert(slot, elem_index);
                     } else {
@@ -2108,11 +2138,11 @@ impl Reader {
                 if record.operands.len() < 2 {
                     return Err(Error::bitcode("Invalid vector type record"));
                 }
-                if record.operands[0] == 0 {
+                if record.operands.at(0)? == 0 {
                     return Err(Error::bitcode("Invalid vector length"));
                 }
                 // VectorType::get takes an `unsigned`, as this conversion does.
-                let len = record.operands[0] as u32;
+                let len = record.operands.at(0)? as u32;
                 let elem = self.type_at(*record.operands.get(1).unwrap_or(&0))?;
                 let scalable = record.operands.get(2).copied().unwrap_or(0) != 0;
                 Type::Vector {
@@ -2162,13 +2192,13 @@ impl Reader {
 
     fn read_comdat(&mut self, record: &Record) -> Result<()> {
         let operands = &record.operands;
-        let (name, selection) = if operands.len() > 3 && operands[2] > 0x1f {
+        let (name, selection) = if operands.len() > 3 && operands.at(2)? > 0x1f {
             let selection = operands
                 .first()
                 .copied()
                 .and_then(ComdatSelection::from_bitcode)
                 .ok_or_else(|| Error::bitcode("invalid comdat selection kind"))?;
-            let size = usize::try_from(operands[1])
+            let size = usize::try_from(operands.at(1)?)
                 .map_err(|_| Error::bitcode("comdat name size overflow"))?;
             let end = 2usize
                 .checked_add(size)
@@ -2176,7 +2206,7 @@ impl Reader {
             if end > operands.len() {
                 return Err(Error::bitcode("comdat name size exceeds record"));
             }
-            let name = bytes_to_utf8(&operands[2..end])
+            let name = bytes_to_utf8(operands.slice(2..end)?)
                 .ok_or_else(|| Error::bitcode("comdat name is not valid UTF-8"))?;
             (name, selection)
         } else {
@@ -3108,7 +3138,7 @@ impl Reader {
         let (linkage, dll_storage) = if record.operands.len() > 10 {
             (
                 decode_linkage(raw_linkage),
-                DllStorageClass::from_bitcode(record.operands[10]),
+                DllStorageClass::from_bitcode(record.operands.at(10)?),
             )
         } else {
             (
@@ -3120,7 +3150,7 @@ impl Reader {
                 },
             )
         };
-        let align = decode_align(record.operands.get(4).copied().unwrap_or(0));
+        let align = decode_align(record.operands.get(4).copied().unwrap_or(0))?;
         let section = self
             .section_at(record.operands.get(5).copied().unwrap_or(0))
             .map(|section| Arc::from(canonicalize_section_name(&section).as_ref()));
@@ -3186,7 +3216,7 @@ impl Reader {
         let is_const = flags & 1 != 0;
         let init = record.operands.get(4).copied().unwrap_or(0);
         let linkage = decode_linkage(record.operands.get(5).copied().unwrap_or(0));
-        let align = decode_align(record.operands.get(6).copied().unwrap_or(0));
+        let align = decode_align(record.operands.get(6).copied().unwrap_or(0))?;
         let section = self
             .section_at(record.operands.get(7).copied().unwrap_or(0))
             .map(|section| Arc::from(canonicalize_section_name(&section).as_ref()));
@@ -3361,11 +3391,11 @@ impl Reader {
         if record.operands.len() < 4 {
             return Err(Error::bitcode("invalid alias record"));
         }
-        let ty = self.type_at(record.operands[0])?;
-        let addrspace = u32::try_from(record.operands[1])
+        let ty = self.type_at(record.operands.at(0)?)?;
+        let addrspace = u32::try_from(record.operands.at(1)?)
             .map_err(|_| Error::bitcode("alias address space is out of range"))?;
-        let aliasee = record.operands[2] as u32;
-        let raw_linkage = record.operands[3];
+        let aliasee = record.operands.at(2)? as u32;
+        let raw_linkage = record.operands.at(3)?;
         let ifunc = record.code == MODULE_IFUNC;
         let visibility = decode_visibility(record.operands.get(4).copied().unwrap_or(0));
         let (dll_storage, tls_model, unnamed_code, dso_local, partition_a, partition_b) = if ifunc {
@@ -3430,7 +3460,7 @@ impl Reader {
         if record.operands.len() < 3 {
             return Err(Error::bitcode("invalid old alias record"));
         }
-        let ptr_index = record.operands[0];
+        let ptr_index = record.operands.at(0)?;
         let ptr_ty = self.type_at(ptr_index)?;
         let addrspace = match self.module.types.get(ptr_ty) {
             Type::Pointer(addrspace) => *addrspace,
@@ -3441,11 +3471,11 @@ impl Reader {
             .get(&(ptr_index as usize))
             .copied()
             .unwrap_or(ptr_ty);
-        let aliasee = record.operands[1] as u32;
-        let raw_linkage = record.operands[2];
+        let aliasee = record.operands.at(1)? as u32;
+        let raw_linkage = record.operands.at(2)?;
         let linkage = decode_linkage(raw_linkage);
         let dll_storage = if record.operands.len() > 4 {
-            DllStorageClass::from_bitcode(record.operands[4])
+            DllStorageClass::from_bitcode(record.operands.at(4)?)
         } else {
             match raw_linkage {
                 5 => DllStorageClass::Import,
@@ -3564,7 +3594,7 @@ impl Reader {
         let (linkage, dll_storage) = if record.operands.len() > 11 {
             (
                 decode_linkage(raw_linkage),
-                DllStorageClass::from_bitcode(record.operands[11]),
+                DllStorageClass::from_bitcode(record.operands.at(11)?),
             )
         } else {
             (
@@ -3579,7 +3609,7 @@ impl Reader {
         function.linkage = linkage;
         function.set_dll_storage(dll_storage);
         function.visibility = decode_visibility(record.operands.get(7).copied().unwrap_or(0));
-        function.set_align(decode_align(record.operands.get(5).copied().unwrap_or(0)));
+        function.set_align(decode_align(record.operands.get(5).copied().unwrap_or(0))?);
         function.set_section(self.section_at(record.operands.get(6).copied().unwrap_or(0)));
         function.set_gc(self.gc_at(record.operands.get(8).copied().unwrap_or(0)));
         let unnamed_code = record.operands.get(9).copied().unwrap_or(0);
@@ -3692,7 +3722,7 @@ impl Reader {
         let calling_conv = record.operands.get(3).copied().unwrap_or(0) as u32;
         let is_declaration = record.operands.get(4).copied().unwrap_or(0) != 0;
         let linkage = decode_linkage(record.operands.get(5).copied().unwrap_or(0));
-        let align = decode_align(record.operands.get(7).copied().unwrap_or(0));
+        let align = decode_align(record.operands.get(7).copied().unwrap_or(0))?;
         let section = self.section_at(record.operands.get(8).copied().unwrap_or(0));
         let gc = self.gc_at(record.operands.get(10).copied().unwrap_or(0));
         let visibility = decode_visibility(record.operands.get(9).copied().unwrap_or(0));
@@ -3733,7 +3763,7 @@ impl Reader {
         )? {
             function.set_partition(Some(partition));
         }
-        function.set_preferred_align(decode_align(record.operands.get(21).copied().unwrap_or(0)));
+        function.set_preferred_align(decode_align(record.operands.get(21).copied().unwrap_or(0))?);
         if let Type::Function { params, .. } = self.module.types.get(ty) {
             for &param in params {
                 function.add_param(None, param, Vec::new());
@@ -3951,25 +3981,27 @@ impl Reader {
         if record.operands.len() < 5 {
             return Err(Error::bitcode("invalid DILocation record"));
         }
-        let distinct = record.operands[0] & 1 != 0;
-        let line = Self::debug_u32(record.operands[1]);
-        let column = Self::debug_u32(record.operands[2]);
+        let distinct = record.operands.at(0)? & 1 != 0;
+        let line = Self::debug_u32(record.operands.at(1)?);
+        let column = Self::debug_u32(record.operands.at(2)?);
         let scope = Some(
             self.metadata_slot(
-                record.operands[3]
+                record
+                    .operands
+                    .at(3)?
                     .checked_add(1)
                     .ok_or_else(|| Error::bitcode("DILocation scope id overflow"))?,
             )?,
         );
-        let inlined_at = self.debug_metadata_opt(record.operands[4])?;
-        let implicit_code = record.operands.len() >= 6 && record.operands[5] != 0;
+        let inlined_at = self.debug_metadata_opt(record.operands.at(4)?)?;
+        let implicit_code = record.operands.len() >= 6 && record.operands.at(5)? != 0;
         let atom_group = if record.operands.len() >= 8 {
-            record.operands[6]
+            record.operands.at(6)?
         } else {
             0
         };
         let atom_rank = if record.operands.len() >= 8 {
-            record.operands[7] as u8
+            record.operands.at(7)? as u8
         } else {
             0
         };
@@ -4006,20 +4038,22 @@ impl Reader {
         if record.operands.len() != 3 && record.operands.len() != 5 && record.operands.len() != 6 {
             return Err(Error::bitcode("invalid DIFile record"));
         }
-        let distinct = record.operands[0] != 0;
-        let filename = self.debug_metadata_opt(record.operands[1])?;
-        let directory = self.debug_metadata_opt(record.operands[2])?;
-        let (checksum_kind, checksum) =
-            if record.operands.len() > 4 && record.operands[3] != 0 && record.operands[4] != 0 {
-                (
-                    Self::debug_u32(record.operands[3]),
-                    self.debug_metadata_opt(record.operands[4])?,
-                )
-            } else {
-                (0, None)
-            };
+        let distinct = record.operands.at(0)? != 0;
+        let filename = self.debug_metadata_opt(record.operands.at(1)?)?;
+        let directory = self.debug_metadata_opt(record.operands.at(2)?)?;
+        let (checksum_kind, checksum) = if record.operands.len() > 4
+            && record.operands.at(3)? != 0
+            && record.operands.at(4)? != 0
+        {
+            (
+                Self::debug_u32(record.operands.at(3)?),
+                self.debug_metadata_opt(record.operands.at(4)?)?,
+            )
+        } else {
+            (0, None)
+        };
         let source = if record.operands.len() > 5 {
-            self.debug_metadata_opt(record.operands[5])?
+            self.debug_metadata_opt(record.operands.at(5)?)?
         } else {
             None
         };
@@ -4039,11 +4073,11 @@ impl Reader {
         if record.operands.len() != 5 {
             return Err(Error::bitcode("invalid DIMacro record"));
         }
-        let distinct = record.operands[0] != 0;
-        let macinfo = Self::debug_u32(record.operands[1]);
-        let line = Self::debug_u32(record.operands[2]);
-        let name = self.debug_metadata_opt(record.operands[3])?;
-        let value = self.debug_metadata_opt(record.operands[4])?;
+        let distinct = record.operands.at(0)? != 0;
+        let macinfo = Self::debug_u32(record.operands.at(1)?);
+        let line = Self::debug_u32(record.operands.at(2)?);
+        let name = self.debug_metadata_opt(record.operands.at(3)?)?;
+        let value = self.debug_metadata_opt(record.operands.at(4)?)?;
         self.push_debug(
             distinct,
             DebugKind::Macro {
@@ -4059,11 +4093,11 @@ impl Reader {
         if record.operands.len() != 5 {
             return Err(Error::bitcode("invalid DIMacroFile record"));
         }
-        let distinct = record.operands[0] != 0;
-        let macinfo = Self::debug_u32(record.operands[1]);
-        let line = Self::debug_u32(record.operands[2]);
-        let file = self.debug_metadata_opt(record.operands[3])?;
-        let nodes = self.debug_metadata_opt(record.operands[4])?;
+        let distinct = record.operands.at(0)? != 0;
+        let macinfo = Self::debug_u32(record.operands.at(1)?);
+        let line = Self::debug_u32(record.operands.at(2)?);
+        let file = self.debug_metadata_opt(record.operands.at(3)?)?;
+        let nodes = self.debug_metadata_opt(record.operands.at(4)?)?;
         self.push_debug(
             distinct,
             DebugKind::MacroFile {
@@ -4079,9 +4113,9 @@ impl Reader {
         if record.operands.len() < 3 {
             return Err(Error::bitcode("invalid DITemplateTypeParameter record"));
         }
-        let distinct = record.operands[0] != 0;
-        let name = self.debug_metadata_opt(record.operands[1])?;
-        let ty = self.debug_metadata_opt(record.operands[2])?;
+        let distinct = record.operands.at(0)? != 0;
+        let name = self.debug_metadata_opt(record.operands.at(1)?)?;
+        let ty = self.debug_metadata_opt(record.operands.at(2)?)?;
         let defaulted = record.operands.get(3).copied().unwrap_or(0) != 0;
         self.push_debug(
             distinct,
@@ -4097,17 +4131,17 @@ impl Reader {
         if record.operands.len() < 5 {
             return Err(Error::bitcode("invalid DITemplateValueParameter record"));
         }
-        let distinct = record.operands[0] != 0;
-        let tag = Self::debug_u32(record.operands[1]);
-        let name = self.debug_metadata_opt(record.operands[2])?;
-        let ty = self.debug_metadata_opt(record.operands[3])?;
+        let distinct = record.operands.at(0)? != 0;
+        let tag = Self::debug_u32(record.operands.at(1)?);
+        let name = self.debug_metadata_opt(record.operands.at(2)?)?;
+        let ty = self.debug_metadata_opt(record.operands.at(3)?)?;
         let (defaulted, value) = if record.operands.len() == 6 {
             (
-                record.operands[4] != 0,
-                self.debug_metadata_opt(record.operands[5])?,
+                record.operands.at(4)? != 0,
+                self.debug_metadata_opt(record.operands.at(5)?)?,
             )
         } else {
-            (false, self.debug_metadata_opt(record.operands[4])?)
+            (false, self.debug_metadata_opt(record.operands.at(4)?)?)
         };
         self.push_debug(
             distinct,
@@ -4125,12 +4159,12 @@ impl Reader {
         if record.operands.len() < 3 {
             return Err(Error::bitcode("invalid DINamespace record"));
         }
-        let distinct = record.operands[0] & 1 != 0;
-        let export_symbols = record.operands[0] & 2 != 0;
+        let distinct = record.operands.at(0)? & 1 != 0;
+        let export_symbols = record.operands.at(0)? & 2 != 0;
         let (scope, name) = if record.operands.len() == 3 {
-            (record.operands[1], record.operands[2])
+            (record.operands.at(1)?, record.operands.at(2)?)
         } else {
-            (record.operands[1], record.operands[3])
+            (record.operands.at(1)?, record.operands.at(3)?)
         };
         let scope = self.debug_metadata_opt(scope)?;
         let name = self.debug_metadata_opt(name)?;
@@ -4149,24 +4183,24 @@ impl Reader {
             return Err(Error::bitcode("invalid DIImportedEntity record"));
         }
         let operands = &record.operands;
-        let distinct = operands[0] != 0;
-        let tag = Self::debug_u32(operands[1]);
-        let scope = self.debug_metadata_opt(operands[2])?;
-        let entity = self.debug_metadata_opt(operands[3])?;
+        let distinct = operands.at(0)? != 0;
+        let tag = Self::debug_u32(operands.at(1)?);
+        let scope = self.debug_metadata_opt(operands.at(2)?)?;
+        let entity = self.debug_metadata_opt(operands.at(3)?)?;
         let has_file = operands.len() >= 7;
         let line = if has_file {
-            Self::debug_u32(operands[4])
+            Self::debug_u32(operands.at(4)?)
         } else {
             0
         };
-        let name = self.debug_metadata_opt(operands[5])?;
+        let name = self.debug_metadata_opt(operands.at(5)?)?;
         let file = if has_file {
-            self.debug_metadata_opt(operands[6])?
+            self.debug_metadata_opt(operands.at(6)?)?
         } else {
             None
         };
         let elements = if operands.len() >= 8 {
-            self.debug_metadata_opt(operands[7])?
+            self.debug_metadata_opt(operands.at(7)?)?
         } else {
             None
         };
@@ -4189,29 +4223,29 @@ impl Reader {
         if operands.len() < 11 || operands.len() > 13 {
             return Err(Error::bitcode("invalid DIGlobalVariable record"));
         }
-        let distinct = operands[0] & 1 != 0;
-        let version = operands[0] >> 1;
+        let distinct = operands.at(0)? & 1 != 0;
+        let version = operands.at(0)? >> 1;
         if version > 2 {
             return Err(Error::bitcode("unsupported DIGlobalVariable version"));
         }
-        let scope = self.debug_metadata_opt(operands[1])?;
-        let name = self.debug_metadata_opt(operands[2])?;
-        let linkage_name = self.debug_metadata_opt(operands[3])?;
-        let file = self.debug_metadata_opt(operands[4])?;
-        let line = Self::debug_u32(operands[5]);
-        let ty = self.debug_metadata_opt(operands[6])?;
-        let is_local = operands[7] != 0;
-        let is_definition = operands[8] != 0;
+        let scope = self.debug_metadata_opt(operands.at(1)?)?;
+        let name = self.debug_metadata_opt(operands.at(2)?)?;
+        let linkage_name = self.debug_metadata_opt(operands.at(3)?)?;
+        let file = self.debug_metadata_opt(operands.at(4)?)?;
+        let line = Self::debug_u32(operands.at(5)?);
+        let ty = self.debug_metadata_opt(operands.at(6)?)?;
+        let is_local = operands.at(7)? != 0;
+        let is_definition = operands.at(8)? != 0;
         let (declaration, template_params, align, annotations) = if version == 2 {
             (
-                self.debug_metadata_opt(operands[9])?,
-                self.debug_metadata_opt(operands[10])?,
-                Self::debug_u32(operands[11]),
+                self.debug_metadata_opt(operands.at(9)?)?,
+                self.debug_metadata_opt(operands.at(10)?)?,
+                Self::debug_u32(operands.at(11)?),
                 self.debug_metadata_opt(operands.get(12).copied().unwrap_or(0))?,
             )
         } else {
             (
-                self.debug_metadata_opt(operands[10])?,
+                self.debug_metadata_opt(operands.at(10)?)?,
                 None,
                 operands.get(11).copied().map(Self::debug_u32).unwrap_or(0),
                 None,
@@ -4235,7 +4269,7 @@ impl Reader {
             return self.push_debug(distinct, kind);
         }
         self.need_upgrade_to_dgve = true;
-        let mut expression = self.debug_metadata_opt(operands[9])?;
+        let mut expression = self.debug_metadata_opt(operands.at(9)?)?;
         let mut attach = None;
         if let Some(id) = expression
             && let Metadata::Value { value, .. } = self.module.metadata(id)
@@ -4315,9 +4349,9 @@ impl Reader {
         if record.operands.len() != 3 {
             return Err(Error::bitcode("invalid DIGlobalVariableExpression record"));
         }
-        let distinct = record.operands[0] != 0;
-        let variable = self.debug_metadata_opt(record.operands[1])?;
-        let expression = self.debug_metadata_opt(record.operands[2])?;
+        let distinct = record.operands.at(0)? != 0;
+        let variable = self.debug_metadata_opt(record.operands.at(1)?)?;
+        let expression = self.debug_metadata_opt(record.operands.at(2)?)?;
         self.push_debug(
             distinct,
             DebugKind::GlobalVariableExpression {
@@ -4332,19 +4366,19 @@ impl Reader {
             return Err(Error::bitcode("invalid DIDerivedType record"));
         }
         let operands = &record.operands;
-        let distinct = operands[0] & 1 != 0;
-        let size_is_metadata = operands[0] & 2 != 0;
-        let tag = Self::debug_u32(operands[1]);
-        let name = self.debug_metadata_opt(operands[2])?;
-        let file = self.debug_metadata_opt(operands[3])?;
-        let line = Self::debug_u32(operands[4]);
-        let scope = self.debug_metadata_opt(operands[5])?;
-        let base_type = self.debug_metadata_opt(operands[6])?;
-        let size = self.debug_metadata_or_int(operands[7], size_is_metadata)?;
-        let align = Self::debug_u32(operands[8]);
-        let offset = self.debug_metadata_or_int(operands[9], size_is_metadata)?;
-        let flags = Self::debug_u32(operands[10]);
-        let extra_data = self.debug_metadata_opt(operands[11])?;
+        let distinct = operands.at(0)? & 1 != 0;
+        let size_is_metadata = operands.at(0)? & 2 != 0;
+        let tag = Self::debug_u32(operands.at(1)?);
+        let name = self.debug_metadata_opt(operands.at(2)?)?;
+        let file = self.debug_metadata_opt(operands.at(3)?)?;
+        let line = Self::debug_u32(operands.at(4)?);
+        let scope = self.debug_metadata_opt(operands.at(5)?)?;
+        let base_type = self.debug_metadata_opt(operands.at(6)?)?;
+        let size = self.debug_metadata_or_int(operands.at(7)?, size_is_metadata)?;
+        let align = Self::debug_u32(operands.at(8)?);
+        let offset = self.debug_metadata_or_int(operands.at(9)?, size_is_metadata)?;
+        let flags = Self::debug_u32(operands.at(10)?);
+        let extra_data = self.debug_metadata_opt(operands.at(11)?)?;
         let address_space = operands
             .get(12)
             .copied()
@@ -4377,14 +4411,14 @@ impl Reader {
         if record.operands.len() < 3 {
             return Err(Error::bitcode("invalid DIEnumerator record"));
         }
-        let distinct = record.operands[0] & 1 != 0;
-        let is_unsigned = record.operands[0] & 2 != 0;
-        let is_big_int = record.operands[0] & 4 != 0;
+        let distinct = record.operands.at(0)? & 1 != 0;
+        let is_unsigned = record.operands.at(0)? & 2 != 0;
+        let is_big_int = record.operands.at(0)? & 4 != 0;
         let (bit_width, name_index, value_index) = if is_big_int {
             if record.operands.len() < 4 {
                 return Err(Error::bitcode("invalid DIEnumerator record"));
             }
-            (Self::debug_u32(record.operands[1]), 2, 3)
+            (Self::debug_u32(record.operands.at(1)?), 2, 3)
         } else {
             (64, 2, 1)
         };
@@ -4415,7 +4449,9 @@ impl Reader {
         } else {
             decode_legacy_signed
         };
-        for (index, word) in record.operands[value_index..value_index + word_count]
+        for (index, word) in record
+            .operands
+            .slice(value_index..value_index + word_count)?
             .iter()
             .enumerate()
         {
@@ -4427,7 +4463,7 @@ impl Reader {
             bit_width,
             !is_unsigned,
         );
-        let name = self.debug_metadata_opt(record.operands[name_index])?;
+        let name = self.debug_metadata_opt(record.operands.at(name_index)?)?;
         self.push_debug(
             distinct,
             DebugKind::Enumerator {
@@ -4445,24 +4481,24 @@ impl Reader {
             return Err(Error::bitcode("invalid DIFixedPointType record"));
         }
         let operands = &record.operands;
-        let distinct = operands[0] & 1 != 0;
-        let size_is_metadata = operands[0] & 2 != 0;
-        let tag = Self::debug_u32(operands[1]);
-        let name = self.debug_metadata_opt(operands[2])?;
-        let size = self.debug_metadata_or_int(operands[3], size_is_metadata)?;
-        let align = Self::debug_u32(operands[4]);
-        let encoding = Self::debug_u32(operands[5]);
-        let flags = Self::debug_u32(operands[6]);
-        let kind = Self::debug_u32(operands[7]);
-        let factor = operands[8];
+        let distinct = operands.at(0)? & 1 != 0;
+        let size_is_metadata = operands.at(0)? & 2 != 0;
+        let tag = Self::debug_u32(operands.at(1)?);
+        let name = self.debug_metadata_opt(operands.at(2)?)?;
+        let size = self.debug_metadata_or_int(operands.at(3)?, size_is_metadata)?;
+        let align = Self::debug_u32(operands.at(4)?);
+        let encoding = Self::debug_u32(operands.at(5)?);
+        let flags = Self::debug_u32(operands.at(6)?);
+        let kind = Self::debug_u32(operands.at(7)?);
+        let factor = operands.at(8)?;
         let mut offset = 9;
         let numerator = Self::read_wide_apint(operands, &mut offset)?;
         let denominator = Self::read_wide_apint(operands, &mut offset)?;
         let (file, line, scope) = if offset + 3 == operands.len() {
             (
-                self.debug_metadata_opt(operands[offset])?,
-                Self::debug_u32(operands[offset + 1]),
-                self.debug_metadata_opt(operands[offset + 2])?,
+                self.debug_metadata_opt(operands.at(offset)?)?,
+                Self::debug_u32(operands.at(offset + 1)?),
+                self.debug_metadata_opt(operands.at(offset + 2)?)?,
             )
         } else if offset == operands.len() {
             (None, 0, None)
@@ -4500,7 +4536,8 @@ impl Reader {
         }
         let mut value = 0u128;
         for index in 0..words {
-            value |= u128::from(decode_signed(operands[*offset + index]) as u64) << (64 * index);
+            value |=
+                u128::from(decode_signed(operands.at(*offset + index)?) as u64) << (64 * index);
         }
         *offset += words;
         Ok(value)
@@ -4511,20 +4548,20 @@ impl Reader {
             return Err(Error::bitcode("invalid DISubrangeType record"));
         }
         let operands = &record.operands;
-        let distinct = operands[0] & 1 != 0;
-        let size_is_metadata = operands[0] & 2 != 0;
-        let name = self.debug_metadata_opt(operands[1])?;
-        let file = self.debug_metadata_opt(operands[2])?;
-        let line = Self::debug_u32(operands[3]);
-        let scope = self.debug_metadata_opt(operands[4])?;
-        let size = self.debug_metadata_or_int(operands[5], size_is_metadata)?;
-        let align = Self::debug_u32(operands[6]);
-        let flags = Self::debug_u32(operands[7]);
-        let base_type = self.debug_metadata_opt(operands[8])?;
-        let lower_bound = self.debug_metadata_opt(operands[9])?;
-        let upper_bound = self.debug_metadata_opt(operands[10])?;
-        let stride = self.debug_metadata_opt(operands[11])?;
-        let bias = self.debug_metadata_opt(operands[12])?;
+        let distinct = operands.at(0)? & 1 != 0;
+        let size_is_metadata = operands.at(0)? & 2 != 0;
+        let name = self.debug_metadata_opt(operands.at(1)?)?;
+        let file = self.debug_metadata_opt(operands.at(2)?)?;
+        let line = Self::debug_u32(operands.at(3)?);
+        let scope = self.debug_metadata_opt(operands.at(4)?)?;
+        let size = self.debug_metadata_or_int(operands.at(5)?, size_is_metadata)?;
+        let align = Self::debug_u32(operands.at(6)?);
+        let flags = Self::debug_u32(operands.at(7)?);
+        let base_type = self.debug_metadata_opt(operands.at(8)?)?;
+        let lower_bound = self.debug_metadata_opt(operands.at(9)?)?;
+        let upper_bound = self.debug_metadata_opt(operands.at(10)?)?;
+        let stride = self.debug_metadata_opt(operands.at(11)?)?;
+        let bias = self.debug_metadata_opt(operands.at(12)?)?;
         self.push_debug(
             distinct,
             DebugKind::SubrangeType {
@@ -4552,8 +4589,8 @@ impl Reader {
                 "invalid DISubrange record"
             }));
         }
-        let version = record.operands[0] >> 1;
-        let distinct = record.operands[0] & 1 != 0;
+        let version = record.operands.at(0)? >> 1;
+        let distinct = record.operands.at(0)? & 1 != 0;
         if generic {
             if record.operands.len() < 5 {
                 return Err(Error::bitcode("invalid DIGenericSubrange record"));
@@ -4563,21 +4600,21 @@ impl Reader {
         }
         let (count, lower_bound, upper_bound, stride) = if !generic && version < 2 {
             let count = if version == 0 {
-                self.debug_unsigned_metadata(record.operands[1])?
+                self.debug_unsigned_metadata(record.operands.at(1)?)?
             } else {
-                self.debug_metadata_opt(record.operands[1])?
+                self.debug_metadata_opt(record.operands.at(1)?)?
             };
-            let lower_bound = Some(self.debug_legacy_signed_metadata(record.operands[2])?);
+            let lower_bound = Some(self.debug_legacy_signed_metadata(record.operands.at(2)?)?);
             (count, lower_bound, None, None)
         } else {
             if record.operands.len() < 5 {
                 return Err(Error::bitcode("invalid DISubrange record"));
             }
             (
-                self.debug_metadata_opt(record.operands[1])?,
-                self.debug_metadata_opt(record.operands[2])?,
-                self.debug_metadata_opt(record.operands[3])?,
-                self.debug_metadata_opt(record.operands[4])?,
+                self.debug_metadata_opt(record.operands.at(1)?)?,
+                self.debug_metadata_opt(record.operands.at(2)?)?,
+                self.debug_metadata_opt(record.operands.at(3)?)?,
+                self.debug_metadata_opt(record.operands.at(4)?)?,
             )
         };
         self.push_debug(
@@ -4605,23 +4642,23 @@ impl Reader {
             return Err(Error::bitcode("invalid DICompositeType record"));
         }
         let operands = &record.operands;
-        let distinct = operands[0] & 1 != 0;
-        let size_is_metadata = operands[0] & 4 != 0;
-        let tag = Self::debug_u32(operands[1]);
-        let name = self.debug_metadata_opt(operands[2])?;
-        let file = self.debug_metadata_opt(operands[3])?;
-        let line = Self::debug_u32(operands[4]);
-        let scope = self.debug_metadata_opt(operands[5])?;
-        let base_type = self.debug_metadata_opt(operands[6])?;
-        let size = self.debug_metadata_or_int(operands[7], size_is_metadata)?;
-        let align = Self::debug_u32(operands[8]);
-        let offset = self.debug_metadata_or_int(operands[9], size_is_metadata)?;
-        let flags = Self::debug_u32(operands[10]);
-        let elements = self.debug_metadata_opt(operands[11])?;
-        let runtime_lang = Self::debug_u32(operands[12]);
-        let vtable_holder = self.debug_metadata_opt(operands[13])?;
-        let template_params = self.debug_metadata_opt(operands[14])?;
-        let identifier = self.debug_metadata_opt(operands[15])?;
+        let distinct = operands.at(0)? & 1 != 0;
+        let size_is_metadata = operands.at(0)? & 4 != 0;
+        let tag = Self::debug_u32(operands.at(1)?);
+        let name = self.debug_metadata_opt(operands.at(2)?)?;
+        let file = self.debug_metadata_opt(operands.at(3)?)?;
+        let line = Self::debug_u32(operands.at(4)?);
+        let scope = self.debug_metadata_opt(operands.at(5)?)?;
+        let base_type = self.debug_metadata_opt(operands.at(6)?)?;
+        let size = self.debug_metadata_or_int(operands.at(7)?, size_is_metadata)?;
+        let align = Self::debug_u32(operands.at(8)?);
+        let offset = self.debug_metadata_or_int(operands.at(9)?, size_is_metadata)?;
+        let flags = Self::debug_u32(operands.at(10)?);
+        let elements = self.debug_metadata_opt(operands.at(11)?)?;
+        let runtime_lang = Self::debug_u32(operands.at(12)?);
+        let vtable_holder = self.debug_metadata_opt(operands.at(13)?)?;
+        let template_params = self.debug_metadata_opt(operands.at(14)?)?;
+        let identifier = self.debug_metadata_opt(operands.at(15)?)?;
         let opt = |index: usize| operands.get(index).copied().unwrap_or(0);
         let discriminator = self.debug_metadata_opt(opt(16))?;
         let data_location = self.debug_metadata_opt(opt(17))?;
@@ -4631,8 +4668,8 @@ impl Reader {
         let annotations = self.debug_metadata_opt(opt(21))?;
         let num_extra_inhabitants = opt(22) as u32;
         let specification = self.debug_metadata_opt(opt(23))?;
-        let enum_kind =
-            (operands.len() > 24 && operands[24] != u64::from(u32::MAX)).then(|| opt(24) as u32);
+        let enum_kind = (operands.len() > 24 && operands.at(24)? != u64::from(u32::MAX))
+            .then(|| opt(24) as u32);
         let bit_stride = self.debug_metadata_opt(opt(25))?;
         self.push_debug(
             distinct,
@@ -4670,41 +4707,43 @@ impl Reader {
         if record.operands.len() < 6 {
             return Err(Error::bitcode("invalid DIBasicType record"));
         }
-        let distinct = record.operands[0] & 1 != 0;
-        let size_is_metadata = record.operands[0] & 2 != 0;
-        let tag = Self::debug_u32(record.operands[1]);
-        let name = self.debug_metadata_opt(record.operands[2])?;
+        let distinct = record.operands.at(0)? & 1 != 0;
+        let size_is_metadata = record.operands.at(0)? & 2 != 0;
+        let tag = Self::debug_u32(record.operands.at(1)?);
+        let name = self.debug_metadata_opt(record.operands.at(2)?)?;
         let size = if size_is_metadata {
-            self.debug_metadata_opt(record.operands[3])?
-        } else if record.operands[3] == 0 {
+            self.debug_metadata_opt(record.operands.at(3)?)?
+        } else if record.operands.at(3)? == 0 {
             None
         } else {
             let ty = self.module.types.int(64);
-            let value = self.module.const_int(ty, u128::from(record.operands[3]));
+            let value = self
+                .module
+                .const_int(ty, u128::from(record.operands.at(3)?));
             Some(self.module.add_metadata_value(ty, value))
         };
-        let align = Self::debug_u32(record.operands[4]);
-        let encoding = Self::debug_u32(record.operands[5]);
+        let align = Self::debug_u32(record.operands.at(4)?);
+        let encoding = Self::debug_u32(record.operands.at(5)?);
         let flags = if record.operands.len() > 6 {
-            Self::debug_u32(record.operands[6])
+            Self::debug_u32(record.operands.at(6)?)
         } else {
             0
         };
         let extra_inhabitants = if record.operands.len() > 7 {
-            Self::debug_u32(record.operands[7])
+            Self::debug_u32(record.operands.at(7)?)
         } else {
             0
         };
         let data_size = if record.operands.len() > 8 {
-            Self::debug_u32(record.operands[8])
+            Self::debug_u32(record.operands.at(8)?)
         } else {
             0
         };
         let (file, line, scope) = if record.operands.len() > 11 {
             (
-                self.debug_metadata_opt(record.operands[9])?,
-                Self::debug_u32(record.operands[10]),
-                self.debug_metadata_opt(record.operands[11])?,
+                self.debug_metadata_opt(record.operands.at(9)?)?,
+                Self::debug_u32(record.operands.at(10)?),
+                self.debug_metadata_opt(record.operands.at(11)?)?,
             )
         } else {
             (None, 0, None)
@@ -4731,34 +4770,34 @@ impl Reader {
         if record.operands.len() < 8 || record.operands.len() > 10 {
             return Err(Error::bitcode("invalid DIStringType record"));
         }
-        let distinct = record.operands[0] & 1 != 0;
-        let size_is_metadata = record.operands[0] & 2 != 0;
+        let distinct = record.operands.at(0)? & 1 != 0;
+        let size_is_metadata = record.operands.at(0)? & 2 != 0;
         let string_location_present = record.operands.len() > 8;
         let size_offset = if string_location_present { 6 } else { 5 };
-        let tag = Self::debug_u32(record.operands[1]);
-        let name = self.debug_metadata_opt(record.operands[2])?;
-        let string_length = self.debug_metadata_opt(record.operands[3])?;
-        let string_length_exp = self.debug_metadata_opt(record.operands[4])?;
+        let tag = Self::debug_u32(record.operands.at(1)?);
+        let name = self.debug_metadata_opt(record.operands.at(2)?)?;
+        let string_length = self.debug_metadata_opt(record.operands.at(3)?)?;
+        let string_length_exp = self.debug_metadata_opt(record.operands.at(4)?)?;
         let string_location_exp = if string_location_present {
-            self.debug_metadata_opt(record.operands[5])?
+            self.debug_metadata_opt(record.operands.at(5)?)?
         } else {
             None
         };
         let size = if size_is_metadata {
-            self.debug_metadata_opt(record.operands[size_offset])?
-        } else if record.operands[size_offset] == 0 {
+            self.debug_metadata_opt(record.operands.at(size_offset)?)?
+        } else if record.operands.at(size_offset)? == 0 {
             None
         } else {
             let ty = self.module.types.int(64);
             let value = self
                 .module
-                .const_int(ty, u128::from(record.operands[size_offset]));
+                .const_int(ty, u128::from(record.operands.at(size_offset)?));
             Some(self.module.add_metadata_value(ty, value))
         };
-        let align = Self::debug_u32(record.operands[size_offset + 1]);
-        let encoding = Self::debug_u32(record.operands[size_offset + 2]);
+        let align = Self::debug_u32(record.operands.at(size_offset + 1)?);
+        let encoding = Self::debug_u32(record.operands.at(size_offset + 2)?);
         let char_type = if record.operands.len() == 10 {
-            self.debug_metadata_opt(record.operands[9])?
+            self.debug_metadata_opt(record.operands.at(9)?)?
         } else {
             None
         };
@@ -4782,11 +4821,11 @@ impl Reader {
         if record.operands.len() < 3 {
             return Err(Error::bitcode("invalid DISubroutineType record"));
         }
-        let distinct = record.operands[0] & 1 != 0;
-        let flags = Self::debug_u32(record.operands[1]);
-        let types = self.debug_metadata_opt(record.operands[2])?;
+        let distinct = record.operands.at(0)? & 1 != 0;
+        let flags = Self::debug_u32(record.operands.at(1)?);
+        let types = self.debug_metadata_opt(record.operands.at(2)?)?;
         let cc = if record.operands.len() > 3 {
-            Self::debug_u32(record.operands[3])
+            Self::debug_u32(record.operands.at(3)?)
         } else {
             0
         };
@@ -4798,53 +4837,57 @@ impl Reader {
             return Err(Error::bitcode("invalid DICompileUnit record"));
         }
         let operands = &record.operands;
-        let language = operands[1];
-        let file = self.debug_metadata_opt(operands[2])?;
-        let producer = self.debug_metadata_opt(operands[3])?;
-        let is_optimized = operands[4] != 0;
-        let flags = self.debug_metadata_opt(operands[5])?;
-        let runtime_version = Self::debug_u32(operands[6]);
-        let split_debug_filename = self.debug_metadata_opt(operands[7])?;
-        let emission_kind = Self::debug_u32(operands[8]);
-        let enums = self.debug_metadata_opt(operands[9])?;
-        let retained_types = self.debug_metadata_opt(operands[10])?;
-        let subprograms = self.debug_metadata_opt(operands[11])?;
-        let globals = self.debug_metadata_opt(operands[12])?;
-        let imports = self.debug_metadata_opt(operands[13])?;
-        let dwo_id = if operands.len() > 14 { operands[14] } else { 0 };
-        let macros = if operands.len() > 15 {
-            self.debug_metadata_opt(operands[15])?
-        } else {
-            None
-        };
-        let split_debug_inlining = operands.len() <= 16 || operands[16] != 0;
-        let debug_info_for_profiling = operands.len() > 17 && operands[17] != 0;
-        let name_table_kind = if operands.len() > 18 {
-            Self::debug_u32(operands[18])
+        let language = operands.at(1)?;
+        let file = self.debug_metadata_opt(operands.at(2)?)?;
+        let producer = self.debug_metadata_opt(operands.at(3)?)?;
+        let is_optimized = operands.at(4)? != 0;
+        let flags = self.debug_metadata_opt(operands.at(5)?)?;
+        let runtime_version = Self::debug_u32(operands.at(6)?);
+        let split_debug_filename = self.debug_metadata_opt(operands.at(7)?)?;
+        let emission_kind = Self::debug_u32(operands.at(8)?);
+        let enums = self.debug_metadata_opt(operands.at(9)?)?;
+        let retained_types = self.debug_metadata_opt(operands.at(10)?)?;
+        let subprograms = self.debug_metadata_opt(operands.at(11)?)?;
+        let globals = self.debug_metadata_opt(operands.at(12)?)?;
+        let imports = self.debug_metadata_opt(operands.at(13)?)?;
+        let dwo_id = if operands.len() > 14 {
+            operands.at(14)?
         } else {
             0
         };
-        let ranges_base_address = operands.len() > 19 && operands[19] != 0;
+        let macros = if operands.len() > 15 {
+            self.debug_metadata_opt(operands.at(15)?)?
+        } else {
+            None
+        };
+        let split_debug_inlining = operands.len() <= 16 || operands.at(16)? != 0;
+        let debug_info_for_profiling = operands.len() > 17 && operands.at(17)? != 0;
+        let name_table_kind = if operands.len() > 18 {
+            Self::debug_u32(operands.at(18)?)
+        } else {
+            0
+        };
+        let ranges_base_address = operands.len() > 19 && operands.at(19)? != 0;
         let sysroot = if operands.len() > 20 {
-            self.debug_metadata_opt(operands[20])?
+            self.debug_metadata_opt(operands.at(20)?)?
         } else {
             None
         };
         let sdk = if operands.len() > 21 {
-            self.debug_metadata_opt(operands[21])?
+            self.debug_metadata_opt(operands.at(21)?)?
         } else {
             None
         };
         let source_language_version = if operands.len() > 22 && language & (1u64 << 63) != 0 {
-            Self::debug_u32(operands[22])
+            Self::debug_u32(operands.at(22)?)
         } else {
             0
         };
         let dialect = if operands.len() > 23 {
-            if operands[23] > 2 {
+            if operands.at(23)? > 2 {
                 return Err(Error::bitcode("invalid DICompileUnit dialect value"));
             }
-            operands[23] as u16
+            operands.at(23)? as u16
         } else {
             0
         };
@@ -4886,44 +4929,44 @@ impl Reader {
             return Err(Error::bitcode("invalid DISubprogram record"));
         }
         let operands = &record.operands;
-        let has_unit = operands[0] & 2 != 0;
-        let has_sp_flags = operands[0] & 4 != 0;
+        let has_unit = operands.at(0)? & 2 != 0;
+        let has_sp_flags = operands.at(0)? & 4 != 0;
         if !has_sp_flags && self.module.debug_info_version().unwrap_or(0) < 5 {
             let mut sp_flags = 0;
-            if operands[7] != 0 {
+            if operands.at(7)? != 0 {
                 sp_flags |= 4;
             }
-            if operands[8] != 0 {
+            if operands.at(8)? != 0 {
                 sp_flags |= 8;
             }
-            if operands.len() > 14 && operands[14] != 0 {
+            if operands.len() > 14 && operands.at(14)? != 0 {
                 sp_flags |= 16;
             }
-            let mut flags = Self::debug_u32(operands[13]);
+            let mut flags = Self::debug_u32(operands.at(13)?);
             if flags & (1 << 21) != 0 {
                 flags &= !(1 << 21);
                 sp_flags |= 1 << 8;
             }
-            let scope = self.debug_metadata_opt(operands[1])?;
-            let name = self.debug_metadata_opt(operands[2])?;
-            let linkage_name = self.debug_metadata_opt(operands[3])?;
-            let file = self.debug_metadata_opt(operands[4])?;
-            let line = Self::debug_u32(operands[5]);
-            let ty = self.debug_metadata_opt(operands[6])?;
-            let scope_line = Self::debug_u32(operands[9]);
-            let containing_type = self.debug_metadata_opt(operands[10])?;
-            let virtual_index = Self::debug_u32(operands[12]);
+            let scope = self.debug_metadata_opt(operands.at(1)?)?;
+            let name = self.debug_metadata_opt(operands.at(2)?)?;
+            let linkage_name = self.debug_metadata_opt(operands.at(3)?)?;
+            let file = self.debug_metadata_opt(operands.at(4)?)?;
+            let line = Self::debug_u32(operands.at(5)?);
+            let ty = self.debug_metadata_opt(operands.at(6)?)?;
+            let scope_line = Self::debug_u32(operands.at(9)?);
+            let containing_type = self.debug_metadata_opt(operands.at(10)?)?;
+            let virtual_index = Self::debug_u32(operands.at(12)?);
             let offset_b = if operands.len() >= 19 { 3 } else { 2 };
             let has_function = !has_unit && operands.len() >= 19;
             let unit = if has_unit {
-                self.debug_metadata_opt(operands[12 + offset_b])?
+                self.debug_metadata_opt(operands.at(12 + offset_b)?)?
             } else {
                 None
             };
-            let template_params = self.debug_metadata_opt(operands[13 + offset_b])?;
-            let declaration = self.debug_metadata_opt(operands[14 + offset_b])?;
-            let retained_nodes = self.debug_metadata_opt(operands[15 + offset_b])?;
-            let distinct = operands[0] & 1 != 0 || sp_flags & 8 != 0;
+            let template_params = self.debug_metadata_opt(operands.at(13 + offset_b)?)?;
+            let declaration = self.debug_metadata_opt(operands.at(14 + offset_b)?)?;
+            let retained_nodes = self.debug_metadata_opt(operands.at(15 + offset_b)?)?;
+            let distinct = operands.at(0)? & 1 != 0 || sp_flags & 8 != 0;
             let sp = self.push_debug_id(
                 distinct,
                 DebugKind::Subprogram {
@@ -4950,17 +4993,14 @@ impl Reader {
                 },
             )?;
             if has_function {
-                let function =
-                    self.debug_metadata_opt(operands[15])?.and_then(|metadata| {
-                        match self.module.metadata(metadata) {
-                            Metadata::Value { value, .. } => {
-                                match self.module.constants[*value].kind {
-                                    ConstKind::Function(function) => Some(function),
-                                    _ => None,
-                                }
-                            }
+                let function = self
+                    .debug_metadata_opt(operands.at(15)?)?
+                    .and_then(|metadata| match self.module.metadata(metadata) {
+                        Metadata::Value { value, .. } => match self.module.constants[*value].kind {
+                            ConstKind::Function(function) => Some(function),
                             _ => None,
-                        }
+                        },
+                        _ => None,
                     });
                 if let Some(function) = function {
                     let mut attachments = self.module.functions[function].metadata().to_vec();
@@ -4974,64 +5014,67 @@ impl Reader {
             return Ok(());
         }
         let (mut flags, mut sp_flags) = if has_sp_flags {
-            (Self::debug_u32(operands[11]), Self::debug_u32(operands[9]))
+            (
+                Self::debug_u32(operands.at(11)?),
+                Self::debug_u32(operands.at(9)?),
+            )
         } else {
             let mut sp_flags = 0;
-            if operands[7] != 0 {
+            if operands.at(7)? != 0 {
                 sp_flags |= 4;
             }
-            if operands[8] != 0 {
+            if operands.at(8)? != 0 {
                 sp_flags |= 8;
             }
-            if operands.len() > 14 && operands[14] != 0 {
+            if operands.len() > 14 && operands.at(14)? != 0 {
                 sp_flags |= 16;
             }
-            (Self::debug_u32(operands[13]), sp_flags)
+            (Self::debug_u32(operands.at(13)?), sp_flags)
         };
         if flags & (1 << 21) != 0 {
             flags &= !(1 << 21);
             sp_flags |= 1 << 8;
         }
         let offset_b = if has_sp_flags || !has_unit { 0 } else { 1 };
-        let scope = self.debug_metadata_opt(operands[1])?;
-        let name = self.debug_metadata_opt(operands[2])?;
-        let linkage_name = self.debug_metadata_opt(operands[3])?;
-        let file = self.debug_metadata_opt(operands[4])?;
-        let line = Self::debug_u32(operands[5]);
-        let ty = self.debug_metadata_opt(operands[6])?;
-        let scope_line = Self::debug_u32(operands[7]);
-        let containing_type = self.debug_metadata_opt(operands[8])?;
-        let virtual_index = Self::debug_u32(operands[10]);
+        let scope = self.debug_metadata_opt(operands.at(1)?)?;
+        let name = self.debug_metadata_opt(operands.at(2)?)?;
+        let linkage_name = self.debug_metadata_opt(operands.at(3)?)?;
+        let file = self.debug_metadata_opt(operands.at(4)?)?;
+        let line = Self::debug_u32(operands.at(5)?);
+        let ty = self.debug_metadata_opt(operands.at(6)?)?;
+        let scope_line = Self::debug_u32(operands.at(7)?);
+        let containing_type = self.debug_metadata_opt(operands.at(8)?)?;
+        let virtual_index = Self::debug_u32(operands.at(10)?);
         let unit = if has_unit {
-            self.debug_metadata_opt(operands[12 + offset_b])?
+            self.debug_metadata_opt(operands.at(12 + offset_b)?)?
         } else {
             None
         };
-        let template_params = self.debug_metadata_opt(operands[13 + offset_b])?;
-        let declaration = self.debug_metadata_opt(operands[14 + offset_b])?;
-        let retained_nodes = self.debug_metadata_opt(operands[15 + offset_b])?;
+        let template_params = self.debug_metadata_opt(operands.at(13 + offset_b)?)?;
+        let declaration = self.debug_metadata_opt(operands.at(14 + offset_b)?)?;
+        let retained_nodes = self.debug_metadata_opt(operands.at(15 + offset_b)?)?;
         let this_adjustment = if operands.len() > 16 + offset_b {
-            operands[16 + offset_b] as i64
+            operands.at(16 + offset_b)? as i64
         } else {
             0
         };
         let thrown_types = if operands.len() > 17 + offset_b {
-            self.debug_metadata_opt(operands[17 + offset_b])?
+            self.debug_metadata_opt(operands.at(17 + offset_b)?)?
         } else {
             None
         };
         let annotations = if operands.len() > 18 + offset_b {
-            self.debug_metadata_opt(operands[18 + offset_b])?
+            self.debug_metadata_opt(operands.at(18 + offset_b)?)?
         } else {
             None
         };
         let target_func_name = if operands.len() > 19 + offset_b {
-            self.debug_metadata_opt(operands[19 + offset_b])?
+            self.debug_metadata_opt(operands.at(19 + offset_b)?)?
         } else {
             None
         };
-        let key_instructions = operands.len() > 20 && operands[20] != 0;
-        let distinct = operands[0] & 1 != 0 || sp_flags & 8 != 0;
+        let key_instructions = operands.len() > 20 && operands.at(20)? != 0;
+        let distinct = operands.at(0)? & 1 != 0 || sp_flags & 8 != 0;
         self.push_debug(
             distinct,
             DebugKind::Subprogram {
@@ -5064,8 +5107,8 @@ impl Reader {
             return Err(Error::bitcode("invalid DILocalVariable record"));
         }
         let operands = &record.operands;
-        let distinct = operands[0] & 1 != 0;
-        let has_alignment = operands[0] & 2 != 0;
+        let distinct = operands.at(0)? & 1 != 0;
+        let has_alignment = operands.at(0)? & 2 != 0;
         let base = if has_alignment {
             0
         } else if operands.len() > 8 {
@@ -5073,20 +5116,20 @@ impl Reader {
         } else {
             0
         };
-        let scope = self.debug_metadata_opt(operands[1 + base])?;
-        let name = self.debug_metadata_opt(operands[2 + base])?;
-        let file = self.debug_metadata_opt(operands[3 + base])?;
-        let line = Self::debug_u32(operands[4 + base]);
-        let ty = self.debug_metadata_opt(operands[5 + base])?;
-        let arg = Self::debug_u32(operands[6 + base]);
-        let flags = Self::debug_u32(operands[7 + base]);
+        let scope = self.debug_metadata_opt(operands.at(1 + base)?)?;
+        let name = self.debug_metadata_opt(operands.at(2 + base)?)?;
+        let file = self.debug_metadata_opt(operands.at(3 + base)?)?;
+        let line = Self::debug_u32(operands.at(4 + base)?);
+        let ty = self.debug_metadata_opt(operands.at(5 + base)?)?;
+        let arg = Self::debug_u32(operands.at(6 + base)?);
+        let flags = Self::debug_u32(operands.at(7 + base)?);
         let align = if has_alignment && operands.len() > 8 {
-            Self::debug_u32(operands[8])
+            Self::debug_u32(operands.at(8)?)
         } else {
             0
         };
         let annotations = if has_alignment && operands.len() > 9 {
-            self.debug_metadata_opt(operands[9])?
+            self.debug_metadata_opt(operands.at(9)?)?
         } else {
             None
         };
@@ -5110,11 +5153,11 @@ impl Reader {
         if record.operands.len() != 5 {
             return Err(Error::bitcode("invalid DILexicalBlock record"));
         }
-        let distinct = record.operands[0] != 0;
-        let scope = self.debug_metadata_opt(record.operands[1])?;
-        let file = self.debug_metadata_opt(record.operands[2])?;
-        let line = Self::debug_u32(record.operands[3]);
-        let column = Self::debug_u32(record.operands[4]);
+        let distinct = record.operands.at(0)? != 0;
+        let scope = self.debug_metadata_opt(record.operands.at(1)?)?;
+        let file = self.debug_metadata_opt(record.operands.at(2)?)?;
+        let line = Self::debug_u32(record.operands.at(3)?);
+        let column = Self::debug_u32(record.operands.at(4)?);
         self.push_debug(
             distinct,
             DebugKind::LexicalBlock {
@@ -5130,10 +5173,10 @@ impl Reader {
         if record.operands.len() != 4 {
             return Err(Error::bitcode("invalid DILexicalBlockFile record"));
         }
-        let distinct = record.operands[0] != 0;
-        let scope = self.debug_metadata_opt(record.operands[1])?;
-        let file = self.debug_metadata_opt(record.operands[2])?;
-        let discriminator = Self::debug_u32(record.operands[3]);
+        let distinct = record.operands.at(0)? != 0;
+        let scope = self.debug_metadata_opt(record.operands.at(1)?)?;
+        let file = self.debug_metadata_opt(record.operands.at(2)?)?;
+        let discriminator = Self::debug_u32(record.operands.at(3)?);
         self.push_debug(
             distinct,
             DebugKind::LexicalBlockFile {
@@ -5148,9 +5191,9 @@ impl Reader {
         if record.operands.is_empty() {
             return Err(Error::bitcode("invalid DIExpression record"));
         }
-        let distinct = record.operands[0] & 1 != 0;
-        let version = record.operands[0] >> 1;
-        let elements = upgrade_debug_expression(version, &record.operands[1..])?;
+        let distinct = record.operands.at(0)? & 1 != 0;
+        let version = record.operands.at(0)? >> 1;
+        let elements = upgrade_debug_expression(version, record.operands.slice(1..)?)?;
         self.push_debug(distinct, DebugKind::Expression { elements })
     }
 
@@ -5179,19 +5222,19 @@ impl Reader {
         if record.operands.len() < 5 || record.operands.len() > 7 {
             return Err(Error::bitcode("invalid DILabel record"));
         }
-        let distinct = record.operands[0] & 1 != 0;
-        let is_artificial = record.operands[0] & 2 != 0;
-        let scope = self.debug_metadata_opt(record.operands[1])?;
-        let name = self.debug_metadata_opt(record.operands[2])?;
-        let file = self.debug_metadata_opt(record.operands[3])?;
-        let line = Self::debug_u32(record.operands[4]);
+        let distinct = record.operands.at(0)? & 1 != 0;
+        let is_artificial = record.operands.at(0)? & 2 != 0;
+        let scope = self.debug_metadata_opt(record.operands.at(1)?)?;
+        let name = self.debug_metadata_opt(record.operands.at(2)?)?;
+        let file = self.debug_metadata_opt(record.operands.at(3)?)?;
+        let line = Self::debug_u32(record.operands.at(4)?);
         let column = if record.operands.len() > 5 {
-            Self::debug_u32(record.operands[5])
+            Self::debug_u32(record.operands.at(5)?)
         } else {
             0
         };
         let coro_suspend_idx = if record.operands.len() > 6 {
-            let raw = record.operands[6];
+            let raw = record.operands.at(6)?;
             if raw == u64::MAX {
                 None
             } else if raw > u64::from(u32::MAX) {
@@ -5220,19 +5263,19 @@ impl Reader {
         if record.operands.is_empty() {
             return Err(Error::bitcode("invalid DIAssignID record"));
         }
-        self.push_debug(record.operands[0] != 0, DebugKind::AssignId)
+        self.push_debug(record.operands.at(0)? != 0, DebugKind::AssignId)
     }
 
     fn read_debug_common_block(&mut self, record: &Record) -> Result<()> {
         if record.operands.len() != 6 {
             return Err(Error::bitcode("invalid DICommonBlock record"));
         }
-        let distinct = record.operands[0] != 0;
-        let scope = self.debug_metadata_opt(record.operands[1])?;
-        let declaration = self.debug_metadata_opt(record.operands[2])?;
-        let name = self.debug_metadata_opt(record.operands[3])?;
-        let file = self.debug_metadata_opt(record.operands[4])?;
-        let line = Self::debug_u32(record.operands[5]);
+        let distinct = record.operands.at(0)? != 0;
+        let scope = self.debug_metadata_opt(record.operands.at(1)?)?;
+        let declaration = self.debug_metadata_opt(record.operands.at(2)?)?;
+        let name = self.debug_metadata_opt(record.operands.at(3)?)?;
+        let file = self.debug_metadata_opt(record.operands.at(4)?)?;
+        let line = Self::debug_u32(record.operands.at(5)?);
         self.push_debug(
             distinct,
             DebugKind::CommonBlock {
@@ -5250,20 +5293,20 @@ impl Reader {
         if !(5..=9).contains(&operands.len()) {
             return Err(Error::bitcode("invalid DIModule record"));
         }
-        let distinct = operands[0] != 0;
+        let distinct = operands.at(0)? != 0;
         let offset = if operands.len() >= 8 { 2 } else { 1 };
         let file = if operands.len() >= 8 {
-            self.debug_metadata_opt(operands[1])?
+            self.debug_metadata_opt(operands.at(1)?)?
         } else {
             None
         };
-        let scope = self.debug_metadata_opt(operands[offset])?;
-        let name = self.debug_metadata_opt(operands[offset + 1])?;
-        let config_macros = self.debug_metadata_opt(operands[offset + 2])?;
-        let include_path = self.debug_metadata_opt(operands[offset + 3])?;
-        let apinotes = self.debug_metadata_opt(operands[offset + 4])?;
+        let scope = self.debug_metadata_opt(operands.at(offset)?)?;
+        let name = self.debug_metadata_opt(operands.at(offset + 1)?)?;
+        let config_macros = self.debug_metadata_opt(operands.at(offset + 2)?)?;
+        let include_path = self.debug_metadata_opt(operands.at(offset + 3)?)?;
+        let apinotes = self.debug_metadata_opt(operands.at(offset + 4)?)?;
         let line = if operands.len() > 7 {
-            Self::debug_u32(operands[7])
+            Self::debug_u32(operands.at(7)?)
         } else {
             0
         };
@@ -5287,14 +5330,14 @@ impl Reader {
         if record.operands.len() != 8 {
             return Err(Error::bitcode("invalid DIObjCProperty record"));
         }
-        let distinct = record.operands[0] != 0;
-        let name = self.debug_metadata_opt(record.operands[1])?;
-        let file = self.debug_metadata_opt(record.operands[2])?;
-        let line = Self::debug_u32(record.operands[3]);
-        let setter = self.debug_metadata_opt(record.operands[4])?;
-        let getter = self.debug_metadata_opt(record.operands[5])?;
-        let attributes = Self::debug_u32(record.operands[6]);
-        let ty = self.debug_metadata_opt(record.operands[7])?;
+        let distinct = record.operands.at(0)? != 0;
+        let name = self.debug_metadata_opt(record.operands.at(1)?)?;
+        let file = self.debug_metadata_opt(record.operands.at(2)?)?;
+        let line = Self::debug_u32(record.operands.at(3)?);
+        let setter = self.debug_metadata_opt(record.operands.at(4)?)?;
+        let getter = self.debug_metadata_opt(record.operands.at(5)?)?;
+        let attributes = Self::debug_u32(record.operands.at(6)?);
+        let ty = self.debug_metadata_opt(record.operands.at(7)?)?;
         self.push_debug(
             distinct,
             DebugKind::ObjCProperty {
@@ -5313,10 +5356,10 @@ impl Reader {
         if record.operands.len() < 3 {
             return Err(Error::bitcode("invalid GenericDINode record"));
         }
-        let distinct = record.operands[0] & 1 != 0;
-        let tag = Self::debug_u32(record.operands[1]);
+        let distinct = record.operands.at(0)? & 1 != 0;
+        let tag = Self::debug_u32(record.operands.at(1)?);
         let header = if record.operands.len() > 3 {
-            self.debug_metadata_opt(record.operands[3])?
+            self.debug_metadata_opt(record.operands.at(3)?)?
         } else {
             None
         };
@@ -5370,8 +5413,10 @@ impl Reader {
                     if record.operands.len() < 2 {
                         return Err(Error::bitcode("invalid metadata kind record"));
                     }
-                    let id = record.operands[0];
-                    let bytes = record.operands[1..]
+                    let id = record.operands.at(0)?;
+                    let bytes = record
+                        .operands
+                        .slice(1..)?
                         .iter()
                         .map(|operand| *operand as u8)
                         .collect::<Vec<_>>();
@@ -5381,8 +5426,8 @@ impl Reader {
                     if record.operands.len() != 2 {
                         return Err(Error::bitcode("invalid metadata value record"));
                     }
-                    let ty = self.type_at(record.operands[0])?;
-                    let value_id = u32::try_from(record.operands[1])
+                    let ty = self.type_at(record.operands.at(0)?)?;
+                    let value_id = u32::try_from(record.operands.at(1)?)
                         .map_err(|_| Error::bitcode("metadata value id is out of range"))?;
                     let metadata = if let Some(state) = function.as_deref_mut() {
                         let operand = self.resolve_value(state, value_id)?;
@@ -5436,14 +5481,17 @@ impl Reader {
                 }
                 METADATA_OLD_FN_NODE => {
                     let metadata = if record.operands.len() == 2 {
-                        let ty = self.type_at(record.operands[0])?;
+                        let ty = self.type_at(record.operands.at(0)?)?;
                         let is_value_type =
                             !matches!(self.module.types.get(ty), Type::Metadata | Type::Void);
                         if is_value_type {
                             if let Some(state) = function.as_deref_mut() {
-                                let value_id = u32::try_from(record.operands[1]).map_err(|_| {
-                                    Error::bitcode("old function metadata value is out of range")
-                                })?;
+                                let value_id =
+                                    u32::try_from(record.operands.at(1)?).map_err(|_| {
+                                        Error::bitcode(
+                                            "old function metadata value is out of range",
+                                        )
+                                    })?;
                                 let operand = self.resolve_value(state, value_id)?;
                                 Some(match operand.kind() {
                                     OperandKind::Local(local) => Metadata::LocalValue {
@@ -5649,13 +5697,13 @@ impl Reader {
         if record.operands.is_empty() || record.operands.len().is_multiple_of(2) {
             return Err(Error::bitcode("invalid global metadata attachment record"));
         }
-        let value = usize::try_from(record.operands[0])
+        let value = usize::try_from(record.operands.at(0)?)
             .map_err(|_| Error::bitcode("global metadata attachment value is out of range"))?;
         let target =
             self.values.get(value).copied().ok_or_else(|| {
                 Error::bitcode("global metadata attachment value is out of range")
             })?;
-        let attachments = self.decode_attachment_pairs(&record.operands[1..])?;
+        let attachments = self.decode_attachment_pairs(record.operands.slice(1..)?)?;
         match target {
             ValueRef::Global(id) => {
                 let mut all = self.module.globals[id].metadata().to_vec();
@@ -5697,7 +5745,7 @@ impl Reader {
                 self.module.functions[state.id].set_metadata(all);
                 continue;
             }
-            let ordinal = usize::try_from(record.operands[0])
+            let ordinal = usize::try_from(record.operands.at(0)?)
                 .map_err(|_| Error::bitcode("metadata attachment instruction overflow"))?;
             let ordinal = u32::try_from(ordinal)
                 .map_err(|_| Error::bitcode("metadata attachment instruction overflow"))?;
@@ -5706,7 +5754,7 @@ impl Reader {
                 .insts
                 .try_get(inst)
                 .ok_or_else(|| Error::bitcode("metadata attachment instruction is out of range"))?;
-            let attachments = self.decode_attachment_pairs(&record.operands[1..])?;
+            let attachments = self.decode_attachment_pairs(record.operands.slice(1..)?)?;
             let mut all = self.module.functions[state.id].insts[inst]
                 .metadata()
                 .to_vec();
@@ -5760,9 +5808,9 @@ impl Reader {
             if record.operands.len() < 2 {
                 return Err(Error::bitcode("invalid metadata kind record"));
             }
-            let id = record.operands[0];
+            let id = record.operands.at(0)?;
             let mut bytes = Vec::with_capacity(record.operands.len() - 1);
-            for &operand in &record.operands[1..] {
+            for &operand in record.operands.slice(1..)? {
                 bytes.push(operand as u8);
             }
             let name = decode_name_bytes(&bytes);
@@ -5775,9 +5823,9 @@ impl Reader {
         if record.operands.len() < 2 {
             return Err(Error::bitcode("invalid metadata strings record"));
         }
-        let count = usize::try_from(record.operands[0])
+        let count = usize::try_from(record.operands.at(0)?)
             .map_err(|_| Error::bitcode("metadata string count overflow"))?;
-        let offset = usize::try_from(record.operands[1])
+        let offset = usize::try_from(record.operands.at(1)?)
             .map_err(|_| Error::bitcode("metadata string offset overflow"))?;
         if (count as u128) * 6 > (offset as u128) * 8 {
             return Err(Error::bitcode(
@@ -6581,14 +6629,14 @@ impl Reader {
                 if !matches!(self.module.types.get(ty), Type::Pointer(_)) {
                     return Err(Error::bitcode("inline asm type is not a pointer"));
                 }
-                let fn_ty = self.type_at(record.operands[0])?;
+                let fn_ty = self.type_at(record.operands.at(0)?)?;
                 if !matches!(self.module.types.get(fn_ty), Type::Function { .. }) {
                     return Err(Error::bitcode(format!(
                         "inline asm type is not a function type (ty={ty:?}, fn={fn_ty:?})"
                     )));
                 }
-                let flags = record.operands[1];
-                let asm_len = usize::try_from(record.operands[2])
+                let flags = record.operands.at(1)?;
+                let asm_len = usize::try_from(record.operands.at(2)?)
                     .map_err(|_| Error::bitcode("inline asm string length overflow"))?;
                 let asm_start: usize = 3;
                 let asm_end = asm_start
@@ -6597,7 +6645,7 @@ impl Reader {
                 if asm_end >= record.operands.len() {
                     return Err(Error::bitcode("truncated inline asm string"));
                 }
-                let constraints_len = usize::try_from(record.operands[asm_end])
+                let constraints_len = usize::try_from(record.operands.at(asm_end)?)
                     .map_err(|_| Error::bitcode("inline asm constraint length overflow"))?;
                 let constraints_start = asm_end + 1;
                 let constraints_end = constraints_start
@@ -6606,7 +6654,9 @@ impl Reader {
                 if constraints_end > record.operands.len() {
                     return Err(Error::bitcode("truncated inline asm constraints"));
                 }
-                let mut asm: Vec<u8> = record.operands[asm_start..asm_end]
+                let mut asm: Vec<u8> = record
+                    .operands
+                    .slice(asm_start..asm_end)?
                     .iter()
                     .map(|byte| *byte as u8)
                     .collect();
@@ -6614,7 +6664,9 @@ impl Reader {
                 ConstKind::InlineAsm(Box::new(InlineAsmData {
                     fn_ty,
                     asm,
-                    constraints: record.operands[constraints_start..constraints_end]
+                    constraints: record
+                        .operands
+                        .slice(constraints_start..constraints_end)?
                         .iter()
                         .map(|byte| *byte as u8)
                         .collect(),
@@ -6639,8 +6691,8 @@ impl Reader {
                 if !matches!(self.module.types.get(fn_ty), Type::Function { .. }) {
                     return Err(Error::bitcode("inline asm type is not a function type"));
                 }
-                let flags = record.operands[0];
-                let asm_len = usize::try_from(record.operands[1])
+                let flags = record.operands.at(0)?;
+                let asm_len = usize::try_from(record.operands.at(1)?)
                     .map_err(|_| Error::bitcode("inline asm string length overflow"))?;
                 let asm_start: usize = 2;
                 let asm_end = asm_start
@@ -6649,7 +6701,7 @@ impl Reader {
                 if asm_end >= record.operands.len() {
                     return Err(Error::bitcode("truncated inline asm string"));
                 }
-                let constraints_len = usize::try_from(record.operands[asm_end])
+                let constraints_len = usize::try_from(record.operands.at(asm_end)?)
                     .map_err(|_| Error::bitcode("inline asm constraint length overflow"))?;
                 let constraints_start = asm_end + 1;
                 let constraints_end = constraints_start
@@ -6658,7 +6710,9 @@ impl Reader {
                 if constraints_end > record.operands.len() {
                     return Err(Error::bitcode("truncated inline asm constraints"));
                 }
-                let mut asm: Vec<u8> = record.operands[asm_start..asm_end]
+                let mut asm: Vec<u8> = record
+                    .operands
+                    .slice(asm_start..asm_end)?
                     .iter()
                     .map(|byte| *byte as u8)
                     .collect();
@@ -6666,7 +6720,9 @@ impl Reader {
                 ConstKind::InlineAsm(Box::new(InlineAsmData {
                     fn_ty,
                     asm,
-                    constraints: record.operands[constraints_start..constraints_end]
+                    constraints: record
+                        .operands
+                        .slice(constraints_start..constraints_end)?
                         .iter()
                         .map(|byte| *byte as u8)
                         .collect(),
@@ -6683,7 +6739,7 @@ impl Reader {
                 if !matches!(self.module.types.get(ty), Type::Pointer(_)) {
                     return Err(Error::bitcode("blockaddress type is not a pointer"));
                 }
-                pending = Some((record.operands[1] as u32, record.operands[2] as u32));
+                pending = Some((record.operands.at(1)? as u32, record.operands.at(2)? as u32));
                 ConstKind::BlockAddress {
                     function: FuncId::from_raw(0),
                     block: BlockId::from_raw(0),
@@ -6760,8 +6816,9 @@ impl Reader {
                 if record.operands.len() < 2 {
                     return Err(Error::bitcode("invalid dso_local_equivalent record"));
                 }
-                let value_ty = self.type_at(record.operands[0])?;
-                let value = self.resolve_const_in(record.operands[1] as u32, locals, local_base)?;
+                let value_ty = self.type_at(record.operands.at(0)?)?;
+                let value =
+                    self.resolve_const_in(record.operands.at(1)? as u32, locals, local_base)?;
                 ConstKind::Expr(ConstExpr::DsoLocalEquivalent {
                     value: Operand::constant(value_ty, value),
                 })
@@ -6770,8 +6827,9 @@ impl Reader {
                 if record.operands.len() < 2 {
                     return Err(Error::bitcode("invalid no_cfi record"));
                 }
-                let value_ty = self.type_at(record.operands[0])?;
-                let value = self.resolve_const_in(record.operands[1] as u32, locals, local_base)?;
+                let value_ty = self.type_at(record.operands.at(0)?)?;
+                let value =
+                    self.resolve_const_in(record.operands.at(1)? as u32, locals, local_base)?;
                 ConstKind::Expr(ConstExpr::NoCfi {
                     value: Operand::constant(value_ty, value),
                 })
@@ -6781,9 +6839,11 @@ impl Reader {
                     return Err(Error::bitcode("invalid binary constant expression record"));
                 }
                 let is_float = matches!(self.module.types.get(ty), Type::Float(_));
-                let op = binop_from_code(record.operands[0] as u32, is_float)?;
-                let lhs = self.resolve_const_in(record.operands[1] as u32, locals, local_base)?;
-                let rhs = self.resolve_const_in(record.operands[2] as u32, locals, local_base)?;
+                let op = binop_from_code(record.operands.at(0)? as u32, is_float)?;
+                let lhs =
+                    self.resolve_const_in(record.operands.at(1)? as u32, locals, local_base)?;
+                let rhs =
+                    self.resolve_const_in(record.operands.at(2)? as u32, locals, local_base)?;
                 let flags = record.operands.get(3).copied().unwrap_or(0) as u32;
                 if flags == 0
                     && let Type::Int(width) = *self.module.types.get(ty)
@@ -6804,9 +6864,10 @@ impl Reader {
                 if record.operands.len() < 2 {
                     return Err(Error::bitcode("invalid unary constant expression record"));
                 }
-                let value = self.resolve_const_in(record.operands[1] as u32, locals, local_base)?;
+                let value =
+                    self.resolve_const_in(record.operands.at(1)? as u32, locals, local_base)?;
                 ConstKind::Expr(ConstExpr::Unary {
-                    op: record.operands[0] as u32,
+                    op: record.operands.at(0)? as u32,
                     value: Operand::constant(ty, value),
                 })
             }
@@ -6814,11 +6875,12 @@ impl Reader {
                 if record.operands.len() < 3 {
                     return Err(Error::bitcode("invalid select constant expression record"));
                 }
-                let cond = self.resolve_const_in(record.operands[0] as u32, locals, local_base)?;
+                let cond =
+                    self.resolve_const_in(record.operands.at(0)? as u32, locals, local_base)?;
                 let true_value =
-                    self.resolve_const_in(record.operands[1] as u32, locals, local_base)?;
+                    self.resolve_const_in(record.operands.at(1)? as u32, locals, local_base)?;
                 let false_value =
-                    self.resolve_const_in(record.operands[2] as u32, locals, local_base)?;
+                    self.resolve_const_in(record.operands.at(2)? as u32, locals, local_base)?;
                 let cond_ty = self.module.constant(cond).ty;
                 ConstKind::Expr(ConstExpr::Select {
                     cond: Operand::constant(cond_ty, cond),
@@ -6830,7 +6892,7 @@ impl Reader {
                 if record.operands.len() < 4 {
                     return Err(Error::bitcode("invalid cmp constant expression record"));
                 }
-                let operand_ty = self.type_at(record.operands[0])?;
+                let operand_ty = self.type_at(record.operands.at(0)?)?;
                 let is_float = match self.module.types.get(operand_ty) {
                     Type::Float(_) => true,
                     Type::Vector { elem, .. } => {
@@ -6838,9 +6900,11 @@ impl Reader {
                     }
                     _ => false,
                 };
-                let lhs = self.resolve_const_in(record.operands[1] as u32, locals, local_base)?;
-                let rhs = self.resolve_const_in(record.operands[2] as u32, locals, local_base)?;
-                let pred = record.operands[3] as u32;
+                let lhs =
+                    self.resolve_const_in(record.operands.at(1)? as u32, locals, local_base)?;
+                let rhs =
+                    self.resolve_const_in(record.operands.at(2)? as u32, locals, local_base)?;
+                let pred = record.operands.at(3)? as u32;
                 let pred = if is_float {
                     pred
                 } else {
@@ -6857,10 +6921,11 @@ impl Reader {
                 if record.operands.len() < 3 {
                     return Err(Error::bitcode("invalid cast constant expression record"));
                 }
-                let op = decode_cast_op(record.operands[0])
+                let op = decode_cast_op(record.operands.at(0)?)
                     .ok_or_else(|| Error::bitcode("unknown cast constant expression opcode"))?;
-                let operand_ty = self.type_at(record.operands[1])?;
-                let value = self.resolve_const_in(record.operands[2] as u32, locals, local_base)?;
+                let operand_ty = self.type_at(record.operands.at(1)?)?;
+                let value =
+                    self.resolve_const_in(record.operands.at(2)? as u32, locals, local_base)?;
                 if op == CastOp::BitCast
                     && let Some(kind) = self.fold_bitcast(ty, operand_ty, value)
                 {
@@ -6875,17 +6940,17 @@ impl Reader {
                 if record.operands.len() < 3 {
                     return Err(Error::bitcode("invalid extractelement constant expression"));
                 }
-                let vector_ty = self.type_at(record.operands[0])?;
+                let vector_ty = self.type_at(record.operands.at(0)?)?;
                 let vector =
-                    self.resolve_const_in(record.operands[1] as u32, locals, local_base)?;
+                    self.resolve_const_in(record.operands.at(1)? as u32, locals, local_base)?;
                 let (index_ty, index) = if record.operands.len() >= 4 {
-                    let index_ty = self.type_at(record.operands[2])?;
+                    let index_ty = self.type_at(record.operands.at(2)?)?;
                     let index =
-                        self.resolve_const_in(record.operands[3] as u32, locals, local_base)?;
+                        self.resolve_const_in(record.operands.at(3)? as u32, locals, local_base)?;
                     (index_ty, index)
                 } else {
                     let index =
-                        self.resolve_const_in(record.operands[2] as u32, locals, local_base)?;
+                        self.resolve_const_in(record.operands.at(2)? as u32, locals, local_base)?;
                     (self.module.constant(index).ty, index)
                 };
                 ConstKind::Expr(ConstExpr::ExtractElement {
@@ -6896,16 +6961,16 @@ impl Reader {
             CST_CE_INSERTELT => {
                 let operand_at = |reader: &mut Self, index: usize| -> Result<Operand> {
                     let id = reader.resolve_const_in(
-                        record.operands[index] as u32,
+                        record.operands.at(index)? as u32,
                         locals,
                         local_base,
                     )?;
                     Ok(Operand::constant(reader.module.constant(id).ty, id))
                 };
                 let (vector, value, index) = if record.operands.len() >= 4 {
-                    let index_ty = self.type_at(record.operands[2])?;
+                    let index_ty = self.type_at(record.operands.at(2)?)?;
                     let index =
-                        self.resolve_const_in(record.operands[3] as u32, locals, local_base)?;
+                        self.resolve_const_in(record.operands.at(3)? as u32, locals, local_base)?;
                     (
                         operand_at(self, 0)?,
                         operand_at(self, 1)?,
@@ -6945,10 +7010,13 @@ impl Reader {
                 if record.operands.len() < 4 {
                     return Err(Error::bitcode("invalid shufflevector constant expression"));
                 }
-                let input_ty = self.type_at(record.operands[0])?;
-                let lhs = self.resolve_const_in(record.operands[1] as u32, locals, local_base)?;
-                let rhs = self.resolve_const_in(record.operands[2] as u32, locals, local_base)?;
-                let mask = self.resolve_const_in(record.operands[3] as u32, locals, local_base)?;
+                let input_ty = self.type_at(record.operands.at(0)?)?;
+                let lhs =
+                    self.resolve_const_in(record.operands.at(1)? as u32, locals, local_base)?;
+                let rhs =
+                    self.resolve_const_in(record.operands.at(2)? as u32, locals, local_base)?;
+                let mask =
+                    self.resolve_const_in(record.operands.at(3)? as u32, locals, local_base)?;
                 ConstKind::Expr(ConstExpr::ShuffleVector {
                     lhs: Operand::constant(input_ty, lhs),
                     rhs: Operand::constant(input_ty, rhs),
@@ -6969,14 +7037,14 @@ impl Reader {
                         "invalid getelementptr inrange constant expression record",
                     ));
                 }
-                let source_ty = self.type_at(record.operands[0])?;
-                let flags = record.operands[1];
-                let bit_width = record.operands[2];
+                let source_ty = self.type_at(record.operands.at(0)?)?;
+                let flags = record.operands.at(1)?;
+                let bit_width = record.operands.at(2)?;
                 let (inrange, mut index) = if bit_width <= 64 {
                     (
                         Some((
-                            i128::from(decode_signed(record.operands[3])),
-                            i128::from(decode_signed(record.operands[4])),
+                            i128::from(decode_signed(record.operands.at(3)?)),
+                            i128::from(decode_signed(record.operands.at(4)?)),
                         )),
                         5,
                     )
@@ -6985,9 +7053,9 @@ impl Reader {
                 };
                 let mut operands = Vec::new();
                 while index + 1 < record.operands.len() {
-                    let operand_ty = self.type_at(record.operands[index])?;
+                    let operand_ty = self.type_at(record.operands.at(index)?)?;
                     let value = self.resolve_const_in(
-                        record.operands[index + 1] as u32,
+                        record.operands.at(index + 1)? as u32,
                         locals,
                         local_base,
                     )?;
@@ -7016,15 +7084,19 @@ impl Reader {
                     if record.operands.len() < 3 {
                         return Err(Error::bitcode("invalid old inrange getelementptr record"));
                     }
-                    (self.type_at(record.operands[0])?, record.operands[1] & 1, 2)
+                    (
+                        self.type_at(record.operands.at(0)?)?,
+                        record.operands.at(1)? & 1,
+                        2,
+                    )
                 } else if record.operands.len() % 2 == 1 {
                     (
-                        self.type_at(record.operands[0])?,
+                        self.type_at(record.operands.at(0)?)?,
                         u64::from(code == CST_CE_INBOUNDS_GEP),
                         1,
                     )
                 } else {
-                    let base_ty = self.type_at(record.operands[0])?;
+                    let base_ty = self.type_at(record.operands.at(0)?)?;
                     let source_ty = self
                         .old_pointee(base_ty)
                         .ok_or_else(|| Error::bitcode("old getelementptr without a source type"))?;
@@ -7045,9 +7117,9 @@ impl Reader {
                 }
                 let mut operands = Vec::new();
                 while index < record.operands.len() {
-                    let operand_ty = self.type_at(record.operands[index])?;
+                    let operand_ty = self.type_at(record.operands.at(index)?)?;
                     let value = self.resolve_const_in(
-                        record.operands[index + 1] as u32,
+                        record.operands.at(index + 1)? as u32,
                         locals,
                         local_base,
                     )?;
@@ -7077,8 +7149,8 @@ impl Reader {
                         "invalid getelementptr constant expression record",
                     ));
                 }
-                let source_ty = self.type_at(record.operands[0])?;
-                let flags = record.operands[1];
+                let source_ty = self.type_at(record.operands.at(0)?)?;
+                let flags = record.operands.at(1)?;
                 if flags & !0b111 != 0 {
                     return Err(Error::bitcode(format!(
                         "unsupported getelementptr constant expression flags {flags}"
@@ -7099,9 +7171,9 @@ impl Reader {
                 let mut operands = Vec::new();
                 let mut index = 2;
                 while index < record.operands.len() {
-                    let operand_ty = self.type_at(record.operands[index])?;
+                    let operand_ty = self.type_at(record.operands.at(index)?)?;
                     let value = self.resolve_const_in(
-                        record.operands[index + 1] as u32,
+                        record.operands.at(index + 1)? as u32,
                         locals,
                         local_base,
                     )?;
@@ -7480,7 +7552,16 @@ impl Reader {
                     }
                     if record.code == FUNC_DECLAREBLOCKS {
                         saw_declare_blocks = true;
-                        let count = record.operands.first().copied().unwrap_or(0) as usize;
+                        // C++ rejects a missing or zero count. Every block needs
+                        // a terminator, so a count above the number of records
+                        // leaves a block empty: C++ prints IR that does not parse,
+                        // or exhausts memory on a large count. Divergence D-0003.
+                        let count = match record.operands.first() {
+                            Some(&count) if count != 0 && count <= inst_count as u64 => {
+                                count as usize
+                            }
+                            _ => return Err(Error::bitcode("Invalid declareblocks record")),
+                        };
                         let function = &mut self.module.functions[id];
                         function.is_declaration = false;
                         for _ in 0..count {
@@ -7520,6 +7601,15 @@ impl Reader {
                 return Err(Error::bitcode("phi result type mismatch"));
             }
             self.module.functions[id].insts[inst].kind = kind;
+        }
+        // BitcodeReader::parseFunctionBody: a forward reference that no
+        // instruction defined is still a placeholder.
+        let function = &self.module.functions[id];
+        if state.locals.iter().any(|local| {
+            matches!(local, LocalRef::Local(local)
+                if !function.local(*local).is_param() && function.local(*local).def().is_none())
+        }) {
+            return Err(Error::bitcode("Never resolved value found in function"));
         }
         if saw_declare_blocks {
             self.assign_unnamed_slots(state.id)?;
@@ -7754,8 +7844,8 @@ impl Reader {
             if record.operands.len() <= name_start {
                 continue;
             }
-            let value = record.operands[0] as usize;
-            let name = self.intern_value_name(&record.operands[name_start..])?;
+            let value = record.operands.at(0)? as usize;
+            let name = self.intern_value_name(record.operands.slice(name_start..)?)?;
             match self.values.get(value).copied() {
                 Some(ValueRef::Global(id)) => {
                     self.module.rename_global(id, name);
@@ -7794,7 +7884,7 @@ impl Reader {
             let symbol = if record.operands.len() <= 1 {
                 None
             } else {
-                Some(self.intern_value_name(&record.operands[1..])?)
+                Some(self.intern_value_name(record.operands.slice(1..)?)?)
             };
             entries.push((value, symbol));
         }
@@ -7819,7 +7909,7 @@ impl Reader {
                     let symbol = if record.operands.len() <= 1 {
                         None
                     } else {
-                        Some(self.intern_value_name(&record.operands[1..])?)
+                        Some(self.intern_value_name(record.operands.slice(1..)?)?)
                     };
                     let function = &mut self.module.functions[state.id];
                     function.blocks[block].set_name(symbol);
@@ -8098,18 +8188,18 @@ impl Reader {
             if record.operands.len() < 4 {
                 return Err(Error::bitcode("invalid DEBUG_LOC record"));
             }
-            let scope = self.metadata_slot(record.operands[2])?;
-            let inlined_at = self.debug_metadata_opt(record.operands[3])?;
-            let line = Self::debug_u32(record.operands[0]);
-            let column = Self::debug_u32(record.operands[1]);
-            let implicit_code = record.operands.len() > 4 && record.operands[4] != 0;
+            let scope = self.metadata_slot(record.operands.at(2)?)?;
+            let inlined_at = self.debug_metadata_opt(record.operands.at(3)?)?;
+            let line = Self::debug_u32(record.operands.at(0)?);
+            let column = Self::debug_u32(record.operands.at(1)?);
+            let implicit_code = record.operands.len() > 4 && record.operands.at(4)? != 0;
             let atom_group = if record.operands.len() == 7 {
-                record.operands[5]
+                record.operands.at(5)?
             } else {
                 0
             };
             let atom_rank = if record.operands.len() == 7 {
-                record.operands[6] as u8
+                record.operands.at(6)? as u8
             } else {
                 0
             };
@@ -8162,7 +8252,7 @@ impl Reader {
             let mut inputs = Vec::new();
             let mut index = 1;
             while index < record.operands.len() {
-                let (input, next) = if record.operands[index] == OB_METADATA {
+                let (input, next) = if record.operands.at(index)? == OB_METADATA {
                     self.decode_metadata_value(record, index + 1, state.next_value)?
                 } else {
                     self.decode_typed_value(record, index, state.next_value, state)?
@@ -8381,8 +8471,8 @@ impl Reader {
                 return Err(Error::bitcode("invalid dbg_label record"));
             }
             let mut out = DebugRecord::new(DebugRecordKind::Label);
-            out.debug_loc = self.debug_record_metadata(operands[0])?;
-            out.label = self.debug_record_metadata(operands[1])?;
+            out.debug_loc = self.debug_record_metadata(operands.at(0)?)?;
+            out.label = self.debug_record_metadata(operands.at(1)?)?;
             return self.attach_debug_record(state, out);
         }
         if operands.len() < 4 {
@@ -8396,23 +8486,23 @@ impl Reader {
             _ => return Err(Error::bitcode("unknown debug record code")),
         };
         let mut out = DebugRecord::new(kind);
-        out.debug_loc = self.debug_record_metadata(operands[0])?;
-        out.variable = self.debug_record_metadata(operands[1])?;
-        out.expression = self.debug_record_metadata(operands[2])?;
+        out.debug_loc = self.debug_record_metadata(operands.at(0)?)?;
+        out.variable = self.debug_record_metadata(operands.at(1)?)?;
+        out.expression = self.debug_record_metadata(operands.at(2)?)?;
         if record.code == FUNC_DEBUG_RECORD_VALUE_SIMPLE {
             let next_value = state.next_value;
             let (operand, _) = self.decode_typed_value(record, 3, next_value, state)?;
             out.location = Some(self.metadata_for_operand(state, operand)?);
         } else {
-            out.location = self.debug_record_metadata(operands[3])?;
+            out.location = self.debug_record_metadata(operands.at(3)?)?;
         }
         if record.code == FUNC_DEBUG_RECORD_ASSIGN {
             if operands.len() < 7 {
                 return Err(Error::bitcode("invalid dbg_assign record"));
             }
-            out.assign_id = self.debug_record_metadata(operands[4])?;
-            out.address_expression = self.debug_record_metadata(operands[5])?;
-            out.address = self.debug_record_metadata(operands[6])?;
+            out.assign_id = self.debug_record_metadata(operands.at(4)?)?;
+            out.address_expression = self.debug_record_metadata(operands.at(5)?)?;
+            out.address = self.debug_record_metadata(operands.at(6)?)?;
         }
         self.attach_debug_record(state, out)
     }
@@ -8455,10 +8545,10 @@ impl Reader {
     ) -> Result<(InstKind, Option<TypeId>)> {
         const SWITCH_INST_MAGIC: u64 = 0x4b5;
         let (value_ty, value_index, default_index) =
-            if record.operands[0] >> 16 == SWITCH_INST_MAGIC {
-                (record.operands[1], 2, 3)
+            if record.operands.at(0)? >> 16 == SWITCH_INST_MAGIC {
+                (record.operands.at(1)?, 2, 3)
             } else {
-                (record.operands[0], 1, 2)
+                (record.operands.at(0)?, 1, 2)
             };
         let value_ty = self.type_at(value_ty)?;
         let (mut value, _) = self.decode_value(record, value_index, inst_id, state)?;
@@ -8468,10 +8558,10 @@ impl Reader {
                 self.module.functions[state.id].set_local_type(id, value_ty);
             }
         }
-        let default = self.block_at(state, record.operands[default_index] as usize)?;
+        let default = self.block_at(state, record.operands.at(default_index)? as usize)?;
         let mut cases = Vec::new();
-        if record.operands[0] >> 16 == SWITCH_INST_MAGIC {
-            let num_cases = record.operands[4] as usize;
+        if record.operands.at(0)? >> 16 == SWITCH_INST_MAGIC {
+            let num_cases = record.operands.at(4)? as usize;
             let mut cursor = 5;
             let bits = match self.module.types.get(value_ty) {
                 Type::Int(bits) | Type::Byte(bits) => *bits,
@@ -8483,18 +8573,19 @@ impl Reader {
                 (1u128 << bits) - 1
             };
             for _ in 0..num_cases {
-                let num_items = record.operands[cursor] as usize;
+                let num_items = record.operands.at(cursor)? as usize;
                 cursor += 1;
                 let mut values = Vec::new();
                 for _ in 0..num_items {
-                    let single = record.operands[cursor] != 0;
+                    let single = record.operands.at(cursor)? != 0;
                     cursor += 1;
-                    let low = decode_signed(record.operands[cursor]) as u64 & (mask as u64);
+                    let low = decode_signed(record.operands.at(cursor)?) as u64 & (mask as u64);
                     cursor += 1;
                     if single {
                         values.push(low as u128 & mask);
                     } else {
-                        let high = decode_signed(record.operands[cursor]) as u64 & (mask as u64);
+                        let high =
+                            decode_signed(record.operands.at(cursor)?) as u64 & (mask as u64);
                         cursor += 1;
                         let mut current = low;
                         while current <= high {
@@ -8506,7 +8597,7 @@ impl Reader {
                         }
                     }
                 }
-                let block = self.block_at(state, record.operands[cursor] as usize)?;
+                let block = self.block_at(state, record.operands.at(cursor)? as usize)?;
                 cursor += 1;
                 for value in values {
                     let case = self.module.add_constant(Constant {
@@ -8519,9 +8610,9 @@ impl Reader {
         } else {
             let mut index = 3;
             while index + 1 < record.operands.len() {
-                let case = self.resolve_const_state(record.operands[index] as u32, state)?;
+                let case = self.resolve_const_state(record.operands.at(index)? as u32, state)?;
                 index += 1;
-                let block = self.block_at(state, record.operands[index] as usize)?;
+                let block = self.block_at(state, record.operands.at(index)? as usize)?;
                 index += 1;
                 cases.push((case, block));
             }
@@ -8547,7 +8638,7 @@ impl Reader {
                 let (lhs, mut index) = self.decode_typed_value(record, 0, inst_id, state)?;
                 let (rhs, next) = self.decode_value_as(record, index, inst_id, state, lhs.ty)?;
                 index = next;
-                let opcode = record.operands[index] as u32;
+                let opcode = record.operands.at(index)? as u32;
                 index += 1;
                 let flags = record.operands.get(index).copied().unwrap_or(0);
                 let is_float = self.is_float_type(lhs.ty);
@@ -8595,7 +8686,7 @@ impl Reader {
                 let (lhs, mut index) = self.decode_typed_value(record, 0, inst_id, state)?;
                 let (rhs, next) = self.decode_value_as(record, index, inst_id, state, lhs.ty)?;
                 index = next;
-                let predicate = record.operands[index] as u32;
+                let predicate = record.operands.at(index)? as u32;
                 index += 1;
                 let flags = record.operands.get(index).copied().unwrap_or(0);
                 let result_ty = self.comparison_result_type(lhs.ty)?;
@@ -8617,19 +8708,40 @@ impl Reader {
                 Ok((kind, Some(result_ty)))
             }
             FUNC_INST_ALLOCA => {
-                let packed = record.operands[3];
+                if !matches!(record.operands.len(), 4 | 5) {
+                    return Err(Error::bitcode("Invalid alloca record"));
+                }
+                let packed = record.operands.at(3)?;
                 let explicit_type = packed & (1 << 6) != 0;
-                let ptr_ty = self.type_at(record.operands[0])?;
+                let ptr_ty = self.type_at(record.operands.at(0)?)?;
                 let elem_ty = if explicit_type {
                     ptr_ty
                 } else {
                     self.old_pointer_elements
-                        .get(&(record.operands[0] as usize))
+                        .get(&(record.operands.at(0)? as usize))
                         .copied()
                         .or_else(|| self.old_pointee(ptr_ty))
                         .ok_or_else(|| Error::bitcode("alloca without an element type"))?
                 };
-                let size = self.resolve_value(state, record.operands[2] as u32)?;
+                // getFnValueByID(Record[2], OpTy): a forward reference takes
+                // the explicit type, and a value of another type is invalid.
+                let size_ty = self.type_at(record.operands.at(1)?).ok();
+                let mut size = self.resolve_value(state, record.operands.at(2)? as u32)?;
+                match size_ty {
+                    Some(size_ty) if size.ty == INVALID_TYPE => {
+                        size.ty = size_ty;
+                        if let OperandKind::Local(id) = size.kind() {
+                            self.module.functions[state.id].set_local_type(id, size_ty);
+                        }
+                    }
+                    Some(size_ty) if size.ty != size_ty => {
+                        return Err(Error::bitcode("Invalid alloca record"));
+                    }
+                    None if size.ty == INVALID_TYPE => {
+                        return Err(Error::bitcode("Invalid alloca record"));
+                    }
+                    _ => {}
+                }
                 let i32_ty = self.module.types.int(32);
                 let count = match size.kind() {
                     OperandKind::Const(id)
@@ -8643,10 +8755,9 @@ impl Reader {
                 let inalloca = packed & (1 << 5) != 0;
                 let swifterror = packed & (1 << 7) != 0;
                 let encoded = (packed & 0x1f) | (((packed >> 8) & 0x7) << 5);
-                let align = if encoded == 0 {
-                    Some(self.module.preferred_alignment(elem_ty))
-                } else {
-                    Some(1u64 << (encoded - 1))
+                let align = match decode_align(encoded)? {
+                    None => Some(self.module.preferred_alignment(elem_ty)),
+                    align => align,
                 };
                 let addrspace = record
                     .operands
@@ -8673,11 +8784,11 @@ impl Reader {
                 let (mut ptr, mut index) = self.decode_typed_value(record, 0, inst_id, state)?;
                 let remaining = record.operands.len() - index;
                 let ty = if remaining >= 3 {
-                    let ty = self.type_at(record.operands[index])?;
+                    let ty = self.type_at(record.operands.at(index)?)?;
                     index += 1;
                     ty
                 } else {
-                    let ptr_value = inst_id.wrapping_sub(record.operands[0] as u32);
+                    let ptr_value = inst_id.wrapping_sub(record.operands.at(0)? as u32);
                     self.loaded_pointee(ptr_value, &ptr, state)
                         .ok_or_else(|| Error::bitcode("load without a value type"))?
                 };
@@ -8687,7 +8798,7 @@ impl Reader {
                         self.module.functions[state.id].set_local_type(id, ptr.ty);
                     }
                 }
-                let align = decode_align(record.operands[index])
+                let align = decode_align(record.operands.at(index)?)?
                     .or_else(|| Some(self.module.preferred_alignment(ty)));
                 index += 1;
                 let volatile = record.operands.get(index).copied().unwrap_or(0) != 0;
@@ -8710,22 +8821,22 @@ impl Reader {
                     return Err(Error::bitcode("invalid atomic load record"));
                 }
                 let ty = if remaining == 5 {
-                    let ty = self.type_at(record.operands[index])?;
+                    let ty = self.type_at(record.operands.at(index)?)?;
                     index += 1;
                     ty
                 } else {
-                    let ptr_value = inst_id.wrapping_sub(record.operands[0] as u32);
+                    let ptr_value = inst_id.wrapping_sub(record.operands.at(0)? as u32);
                     self.loaded_pointee(ptr_value, &ptr, state)
                         .ok_or_else(|| Error::bitcode("atomic load without a value type"))?
                 };
-                let align = decode_align(record.operands[index]);
+                let align = decode_align(record.operands.at(index)?)?;
                 index += 1;
-                let volatile = record.operands[index] != 0;
+                let volatile = record.operands.at(index)? != 0;
                 index += 1;
-                let ordering = AtomicOrdering::from_code(record.operands[index])
+                let ordering = AtomicOrdering::from_code(record.operands.at(index)?)
                     .ok_or_else(|| Error::bitcode("invalid atomic load ordering"))?;
                 index += 1;
-                let syncscope = self.sync_scope_at(record.operands[index])?;
+                let syncscope = self.sync_scope_at(record.operands.at(index)?)?;
                 if align.is_none() || !ordering.is_load_valid() {
                     return Err(Error::bitcode("invalid atomic load"));
                 }
@@ -8762,7 +8873,7 @@ impl Reader {
                         self.module.functions[state.id].set_local_type(id, ty);
                     }
                 }
-                let align = decode_align(record.operands[index])
+                let align = decode_align(record.operands.at(index)?)?
                     .or_else(|| val_ty.map(|ty| self.module.abi_alignment(ty)));
                 index += 1;
                 let volatile = record.operands.get(index).copied().unwrap_or(0) != 0;
@@ -8793,7 +8904,7 @@ impl Reader {
                     Type::Vector { .. } => ptr.ty,
                     _ => self.module.types.pointer(),
                 };
-                let base_value = inst_id.wrapping_sub(record.operands[0] as u32);
+                let base_value = inst_id.wrapping_sub(record.operands.at(0)? as u32);
                 Ok((
                     InstKind::Gep {
                         flags: u8::from(record.code == FUNC_INST_INBOUNDS_GEP_OLD),
@@ -8839,7 +8950,7 @@ impl Reader {
                 let (ptr, mut index) = self.decode_typed_value(record, 0, inst_id, state)?;
                 let (value, next) = self.decode_typed_value(record, index, inst_id, state)?;
                 index = next;
-                let align = decode_align(record.operands[index])
+                let align = decode_align(record.operands.at(index)?)?
                     .or_else(|| Some(self.module.abi_alignment(value.ty)));
                 index += 1;
                 let volatile = record.operands.get(index).copied().unwrap_or(0) != 0;
@@ -8868,14 +8979,14 @@ impl Reader {
                 if record.operands.len() != index + 4 && record.operands.len() != index + 5 {
                     return Err(Error::bitcode("invalid old atomic store record"));
                 }
-                let align = decode_align(record.operands[index]);
+                let align = decode_align(record.operands.at(index)?)?;
                 index += 1;
-                let volatile = record.operands[index] != 0;
+                let volatile = record.operands.at(index)? != 0;
                 index += 1;
-                let ordering = AtomicOrdering::from_code(record.operands[index])
+                let ordering = AtomicOrdering::from_code(record.operands.at(index)?)
                     .ok_or_else(|| Error::bitcode("invalid atomic store ordering"))?;
                 index += 1;
-                let syncscope = self.sync_scope_at(record.operands[index])?;
+                let syncscope = self.sync_scope_at(record.operands.at(index)?)?;
                 if align.is_none() || !ordering.is_store_valid() {
                     return Err(Error::bitcode("invalid atomic store"));
                 }
@@ -8898,14 +9009,14 @@ impl Reader {
                 if record.operands.len() != index + 4 {
                     return Err(Error::bitcode("invalid atomic store record"));
                 }
-                let align = decode_align(record.operands[index]);
+                let align = decode_align(record.operands.at(index)?)?;
                 index += 1;
-                let volatile = record.operands[index] != 0;
+                let volatile = record.operands.at(index)? != 0;
                 index += 1;
-                let ordering = AtomicOrdering::from_code(record.operands[index])
+                let ordering = AtomicOrdering::from_code(record.operands.at(index)?)
                     .ok_or_else(|| Error::bitcode("invalid atomic store ordering"))?;
                 index += 1;
-                let syncscope = self.sync_scope_at(record.operands[index])?;
+                let syncscope = self.sync_scope_at(record.operands.at(index)?)?;
                 if align.is_none() || !ordering.is_store_valid() {
                     return Err(Error::bitcode("invalid atomic store"));
                 }
@@ -9069,7 +9180,9 @@ impl Reader {
                     .operands
                     .get(index)
                     .copied()
-                    .and_then(decode_align)
+                    .map(decode_align)
+                    .transpose()?
+                    .flatten()
                     .or_else(|| Some(self.module.abi_alignment(val_ty)));
                 if !ordering.is_rmw_valid() {
                     return Err(Error::bitcode("invalid atomicrmw"));
@@ -9095,19 +9208,19 @@ impl Reader {
                 if record.operands.len() != index + 5 {
                     return Err(Error::bitcode("invalid atomicrmw record"));
                 }
-                let op_code = record.operands[index];
+                let op_code = record.operands.at(index)?;
                 let elementwise = op_code & 32 != 0;
                 let op = AtomicRmwOp::from_code(op_code & !32)
                     .ok_or_else(|| Error::bitcode("unsupported atomicrmw operation"))?;
                 index += 1;
-                let volatile = record.operands[index] != 0;
+                let volatile = record.operands.at(index)? != 0;
                 index += 1;
-                let ordering = AtomicOrdering::from_code(record.operands[index])
+                let ordering = AtomicOrdering::from_code(record.operands.at(index)?)
                     .ok_or_else(|| Error::bitcode("invalid atomicrmw ordering"))?;
                 index += 1;
-                let syncscope = self.sync_scope_at(record.operands[index])?;
+                let syncscope = self.sync_scope_at(record.operands.at(index)?)?;
                 index += 1;
-                let align = decode_align(record.operands[index]);
+                let align = decode_align(record.operands.at(index)?)?;
                 if !ordering.is_rmw_valid() {
                     return Err(Error::bitcode("invalid atomicrmw"));
                 }
@@ -9140,23 +9253,25 @@ impl Reader {
                 if record.operands.len() != index + 6 && record.operands.len() != index + 5 {
                     return Err(Error::bitcode("invalid cmpxchg record"));
                 }
-                let volatile = record.operands[index] != 0;
+                let volatile = record.operands.at(index)? != 0;
                 index += 1;
-                let success = AtomicOrdering::from_code(record.operands[index])
+                let success = AtomicOrdering::from_code(record.operands.at(index)?)
                     .ok_or_else(|| Error::bitcode("invalid cmpxchg success ordering"))?;
                 index += 1;
-                let syncscope = self.sync_scope_at(record.operands[index])?;
+                let syncscope = self.sync_scope_at(record.operands.at(index)?)?;
                 index += 1;
-                let failure = AtomicOrdering::from_code(record.operands[index])
+                let failure = AtomicOrdering::from_code(record.operands.at(index)?)
                     .ok_or_else(|| Error::bitcode("invalid cmpxchg failure ordering"))?;
                 index += 1;
-                let weak = record.operands[index] != 0;
+                let weak = record.operands.at(index)? != 0;
                 index += 1;
                 let align = record
                     .operands
                     .get(index)
                     .copied()
-                    .and_then(decode_align)
+                    .map(decode_align)
+                    .transpose()?
+                    .flatten()
                     .or_else(|| Some(self.module.abi_alignment(cmp.ty)));
                 if !success.is_cmpxchg_success_valid() || !failure.is_cmpxchg_failure_valid() {
                     return Err(Error::bitcode("invalid cmpxchg"));
@@ -9188,7 +9303,7 @@ impl Reader {
                 // LLVM ignores unknown GEP flag bits; only the three defined
                 // bits participate in the no-wrap semantics.
                 let flags = (record.operands.first().copied().unwrap_or(0) & 0b111) as u8;
-                let source_ty = self.type_at(record.operands[1])?;
+                let source_ty = self.type_at(record.operands.at(1)?)?;
                 let (ptr, mut index) = self.decode_typed_value(record, 2, inst_id, state)?;
                 let mut indices = Vec::new();
                 while index < record.operands.len() {
@@ -9378,7 +9493,7 @@ impl Reader {
                 } else {
                     FastMath::default()
                 };
-                let fn_ty = self.type_at(record.operands[index])?;
+                let fn_ty = self.type_at(record.operands.at(index)?)?;
                 index += 1;
                 let (callee, next) = self.decode_typed_value(record, index, inst_id, state)?;
                 index = next;
@@ -9844,7 +9959,7 @@ impl Reader {
                 }
                 let token = self.module.types.token();
                 let (catch_pad, _) = self.decode_value_as(record, 0, inst_id, state, token)?;
-                let successor = self.block_at(state, record.operands[1] as usize)?;
+                let successor = self.block_at(state, record.operands.at(1)? as usize)?;
                 Ok((
                     InstKind::CatchRet {
                         catch_pad,
@@ -9862,7 +9977,7 @@ impl Reader {
                 let token = self.module.types.token();
                 let (cleanup_pad, _) = self.decode_value_as(record, 0, inst_id, state, token)?;
                 let unwind_dest = if record.operands.len() == 2 {
-                    Some(self.block_at(state, record.operands[1] as usize)?)
+                    Some(self.block_at(state, record.operands.at(1)? as usize)?)
                 } else {
                     None
                 };
@@ -9925,13 +10040,13 @@ impl Reader {
                 ))
             }
             FUNC_INST_PHI => {
-                let ty = self.type_at(record.operands[0])?;
+                let ty = self.type_at(record.operands.at(0)?)?;
                 let mut incoming = Vec::new();
                 let mut index = 1;
                 while index + 1 < record.operands.len() {
-                    let diff = decode_signed(record.operands[index]);
+                    let diff = decode_signed(record.operands.at(index)?);
                     index += 1;
-                    let block = self.block_at(state, record.operands[index] as usize)?;
+                    let block = self.block_at(state, record.operands.at(index)? as usize)?;
                     index += 1;
                     let value = (inst_id as i64 - diff) as u32;
                     let mut value = self.resolve_value(state, value)?;
@@ -9970,9 +10085,9 @@ impl Reader {
             }
             FUNC_INST_CAST => {
                 let (value, mut index) = self.decode_typed_value(record, 0, inst_id, state)?;
-                let to = self.type_at(record.operands[index])?;
+                let to = self.type_at(record.operands.at(index)?)?;
                 index += 1;
-                let opcode = record.operands[index] as u32;
+                let opcode = record.operands.at(index)? as u32;
                 let flags = record.operands.get(index + 1).copied().unwrap_or(0) as u32;
                 Ok((
                     InstKind::Cast {
@@ -9994,11 +10109,11 @@ impl Reader {
             }
             FUNC_INST_BR => {
                 if record.operands.len() <= 1 {
-                    let dest = self.block_at(state, record.operands[0] as usize)?;
+                    let dest = self.block_at(state, record.operands.at(0)? as usize)?;
                     Ok((InstKind::Br { dest }, None))
                 } else {
-                    let then_block = self.block_at(state, record.operands[0] as usize)?;
-                    let else_block = self.block_at(state, record.operands[1] as usize)?;
+                    let then_block = self.block_at(state, record.operands.at(0)? as usize)?;
+                    let else_block = self.block_at(state, record.operands.at(1)? as usize)?;
                     let i1 = self.module.types.int(1);
                     let (cond, _) = self.decode_value_as(record, 2, inst_id, state, i1)?;
                     Ok((
@@ -10015,16 +10130,17 @@ impl Reader {
                 self.decode_old_switch(record, inst_id, state)
             }
             FUNC_INST_SWITCH => {
-                let value_ty = self.type_at(record.operands[0])?;
+                let value_ty = self.type_at(record.operands.at(0)?)?;
                 let (value, mut index) =
                     self.decode_value_as(record, 1, inst_id, state, value_ty)?;
-                let default = self.block_at(state, record.operands[index] as usize)?;
+                let default = self.block_at(state, record.operands.at(index)? as usize)?;
                 index += 1;
                 let mut cases = Vec::new();
                 while index + 1 < record.operands.len() {
-                    let case = self.resolve_const_state(record.operands[index] as u32, state)?;
+                    let case =
+                        self.resolve_const_state(record.operands.at(index)? as u32, state)?;
                     index += 1;
-                    let block = self.block_at(state, record.operands[index] as usize)?;
+                    let block = self.block_at(state, record.operands.at(index)? as usize)?;
                     index += 1;
                     cases.push((case, block));
                 }
@@ -10169,12 +10285,12 @@ impl Reader {
                 if record.operands.len() != 2 {
                     return Err(Error::bitcode("invalid fence record"));
                 }
-                let ordering = AtomicOrdering::from_code(record.operands[0])
+                let ordering = AtomicOrdering::from_code(record.operands.at(0)?)
                     .ok_or_else(|| Error::bitcode("invalid fence ordering"))?;
                 if !ordering.is_fence_valid() {
                     return Err(Error::bitcode("invalid fence ordering"));
                 }
-                let syncscope = self.sync_scope_at(record.operands[1])?;
+                let syncscope = self.sync_scope_at(record.operands.at(1)?)?;
                 Ok((
                     InstKind::Fence {
                         ordering,
@@ -10187,10 +10303,10 @@ impl Reader {
                 if record.operands.len() < 2 {
                     return Err(Error::bitcode("invalid indirectbr record"));
                 }
-                let op_ty = self.type_at(record.operands[0])?;
+                let op_ty = self.type_at(record.operands.at(0)?)?;
                 let (address, index) = self.decode_value_as(record, 1, inst_id, state, op_ty)?;
                 let mut destinations = Vec::new();
-                for block in &record.operands[index..] {
+                for block in record.operands.slice(index..)? {
                     destinations.push(self.block_at(state, *block as usize)?);
                 }
                 Ok((
@@ -10205,12 +10321,12 @@ impl Reader {
                 if record.operands.len() != 3 {
                     return Err(Error::bitcode("invalid va_arg record"));
                 }
-                let list_ty = self.type_at(record.operands[0])?;
+                let list_ty = self.type_at(record.operands.at(0)?)?;
                 let (list, index) = self.decode_value_as(record, 1, inst_id, state, list_ty)?;
                 if index != 2 {
                     return Err(Error::bitcode("invalid va_arg record"));
                 }
-                let ty = self.type_at(record.operands[2])?;
+                let ty = self.type_at(record.operands.at(2)?)?;
                 Ok((InstKind::VaArg { list, ty }, Some(ty)))
             }
             FUNC_INST_UNREACHABLE => Ok((InstKind::Unreachable, None)),
@@ -10224,7 +10340,7 @@ impl Reader {
         let mut indices = Vec::new();
         while index < record.operands.len() {
             indices.push(
-                u32::try_from(record.operands[index])
+                u32::try_from(record.operands.at(index)?)
                     .map_err(|_| Error::bitcode("aggregate index is out of range"))?,
             );
             index += 1;
@@ -10699,12 +10815,15 @@ fn decode_visibility(value: u64) -> Visibility {
     }
 }
 
-fn decode_align(value: u64) -> Option<u64> {
-    value.checked_sub(1).and_then(|shift| {
-        u32::try_from(shift)
-            .ok()
-            .and_then(|shift| 1u64.checked_shl(shift))
-    })
+/// BitcodeReader::parseAlignmentValue: alignments are stored as log2 + 1,
+/// with 0 for "none", and an exponent above Value::MaxAlignmentExponent + 1
+/// (32 + 1) is an error.
+fn decode_align(value: u64) -> Result<Option<u64>> {
+    match value {
+        0 => Ok(None),
+        1..=33 => Ok(Some(1u64 << (value - 1))),
+        _ => Err(Error::bitcode("Invalid alignment value")),
+    }
 }
 
 fn constant_refs(kind: &ConstKind) -> Vec<ConstId> {
@@ -11191,11 +11310,19 @@ mod tests {
 
     #[test]
     fn alignment_codes_are_range_checked() {
-        assert_eq!(decode_align(0), None);
-        assert_eq!(decode_align(1), Some(1));
-        assert_eq!(decode_align(4), Some(8));
-        assert_eq!(decode_align(65), None);
-        assert_eq!(decode_align(u64::MAX), None);
+        // BitcodeReader::parseAlignmentValue: exponents up to
+        // MaxAlignmentExponent + 1 (33) are valid, larger ones are errors.
+        assert_eq!(decode_align(0).unwrap(), None);
+        assert_eq!(decode_align(1).unwrap(), Some(1));
+        assert_eq!(decode_align(4).unwrap(), Some(8));
+        assert_eq!(decode_align(33).unwrap(), Some(1 << 32));
+        for invalid in [34, 65, u64::MAX] {
+            let error = decode_align(invalid).expect_err("out of range");
+            assert!(
+                error.to_string().contains("Invalid alignment value"),
+                "{error}"
+            );
+        }
     }
 
     #[test]

@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use llvm_rust_bitcode::{read_bitcode, write_bitcode};
 use llvm_rust_ir::{
-    ConstKind, DebugKind, InstKind, Metadata, MetadataAttachment, parse_module, print_module,
-    verify_module,
+    ConstKind, DebugKind, InstKind, Instruction, Metadata, MetadataAttachment, parse_module,
+    print_module, verify_module,
 };
 
 fn corpus() -> Vec<PathBuf> {
@@ -811,6 +811,9 @@ entry:
     module.functions[function].blocks[entry].set_name_is_slot(false);
     let unnamed = module.functions[function].add_block(Some(symbol));
     module.functions[function].blocks[unnamed].set_name_is_slot(true);
+    // Every block needs a terminator: the reader rejects a function that
+    // declares more blocks than it has records (divergence D-0003).
+    module.functions[function].add_inst(unnamed, Instruction::new(InstKind::Unreachable));
     let global_name = module.intern("a");
     let global = module.global_named(global_name).expect("global");
     let initializer = module.globals[global].init.expect("initializer");
@@ -3956,4 +3959,111 @@ fn constant_gep_source_type_is_in_type_table() {
         printed.contains("getelementptr ({ i8, i8 }, ptr @base, i64 0, i32 1)"),
         "{printed}"
     );
+}
+
+fn read_error(bytes: &[u8]) -> String {
+    match read_bitcode(bytes) {
+        Ok(module) => panic!("read:\n{}", print_module(&module)),
+        Err(error) => error.to_string(),
+    }
+}
+
+#[test]
+fn the_stream_size_and_wrapper_are_checked_as_in_init_stream() {
+    let mut module = parse_module("define void @f() {\n  ret void\n}\n").expect("parse");
+    let bytes = write_bitcode(&mut module).expect("write");
+    let mut odd = bytes.clone();
+    odd.push(0);
+    assert!(read_error(&odd).contains("Invalid bitcode signature"));
+
+    // Wrapper: magic, version, offset, size, CPU type, then the stream.
+    let wrap = |offset: u32, size: u32| {
+        let mut wrapped = vec![0xde, 0xc0, 0x17, 0x0b];
+        for field in [0, offset, size, 0] {
+            wrapped.extend(u32::to_le_bytes(field));
+        }
+        wrapped.extend(&bytes);
+        wrapped
+    };
+    let size = u32::try_from(bytes.len()).expect("small module");
+    read_bitcode(&wrap(20, size)).expect("a wrapped module reads");
+    for (offset, size) in [(20, size + 4), (u32::MAX, 4)] {
+        let error = read_error(&wrap(offset, size));
+        assert!(error.contains("Invalid bitcode wrapper header"), "{error}");
+    }
+}
+
+#[test]
+fn a_function_that_declares_more_blocks_than_records_is_rejected() {
+    // divergence D-0003: C++ prints an empty block, which llvm-as rejects, and
+    // runs out of memory on a count near 2^32.
+    let mut module =
+        parse_module("define void @f() {\nentry:\n  ret void\n}\n").expect("parse blocks");
+    let name = module.intern("f");
+    let function = module.function_named(name).expect("function");
+    module.functions[function].add_block(None);
+    let bytes = write_bitcode(&mut module).expect("write an empty block");
+    let error = read_error(&bytes);
+    assert!(error.contains("Invalid declareblocks record"), "{error}");
+}
+
+#[test]
+fn fuzz_regressions_are_rejected_with_their_diagnostics() {
+    // Inputs from `cargo xtask fuzz disassemble`, named after the code that
+    // panicked on them. A file can now be rejected before it reaches that
+    // code; the message is what the reader reports today. divergence D-0003
+    // covers the block count near 2^32.
+    // vbr-chunk-width-zero.bc: C++ skips the malformed block and reads an
+    // empty module; Rust parses it and rejects it (backlog).
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/regressions/disassemble");
+    let expected = [
+        ("alloca-alignment-overflow.bc", "Invalid alignment value"),
+        (
+            "declareblocks-count-near-2-pow-32.bc",
+            "Invalid declareblocks record",
+        ),
+        (
+            "never-resolved-value.bc",
+            "Never resolved value found in function",
+        ),
+        ("short-alloca-record.bc", "Invalid alloca record"),
+        ("short-binop-record.bc", "Invalid record"),
+        ("short-br-record.bc", "Abbrev record with no operands"),
+        ("short-call-record.bc", "Invalid record"),
+        ("short-cast-record.bc", "Invalid record"),
+        ("short-constant-record.bc", "Invalid record"),
+        (
+            "size-not-a-multiple-of-four.bc",
+            "Invalid bitcode signature",
+        ),
+        (
+            "vbr-chunk-width-too-wide.bc",
+            "Fixed or VBR abbrev record with size > MaxChunkData",
+        ),
+        ("vbr-chunk-width-zero.bc", "invalid abbreviation encoding"),
+        ("vbr-shift-overflow.bc", "VBR value too large"),
+        (
+            "wrapper-size-past-the-end.bc",
+            "Invalid bitcode wrapper header",
+        ),
+    ];
+    let mut files: Vec<String> = fs::read_dir(&root)
+        .expect("regressions")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|name| name.ends_with(".bc"))
+        .collect();
+    files.sort();
+    let listed: Vec<&str> = expected.iter().map(|(name, _)| *name).collect();
+    assert_eq!(files, listed, "every regression has an expected message");
+    for (name, message) in expected {
+        let bytes = fs::read(root.join(name)).expect("read regression");
+        let error = read_error(&bytes);
+        assert!(error.contains(message), "{name}: {error}");
+    }
 }
