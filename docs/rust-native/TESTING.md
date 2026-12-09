@@ -94,8 +94,12 @@ targets are thin wrappers around `llvm_rust_tools::fuzz`:
 Details:
 - **Seeds:** the `.ll` and `.bc` files of `llvm/test/{Assembler,Bitcode,
   Verifier,Feature}` and `tests/corpus`, plus `fuzz/regressions/<target>/`.
-- **Output:** the corpus grows in `build/fuzz/corpus`, and findings go to
-  `build/fuzz/artifacts`.
+- **Output:** the corpus grows in `build/fuzz/corpus`. Each campaign writes
+  its findings to a directory of its own,
+  `build/fuzz/artifacts/<target>/<time>-<pid>/`. libFuzzer names an input
+  after its hash, and with `--keep-going` it exits with its last child's
+  status. A crash that an earlier campaign already found would otherwise
+  overwrite the old file and go uncounted.
 - **No sanitizer:** the core forbids `unsafe`, so the targets build without
   one (`-s none`). They keep debug assertions and overflow checks, so integer
   overflow is a finding too.

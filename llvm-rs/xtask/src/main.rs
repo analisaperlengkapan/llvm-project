@@ -526,8 +526,6 @@ fn fuzz(args: &[OsString]) -> Result {
     for target in targets {
         let corpus = fuzz_dir.join("corpus").join(target);
         let artifacts = fuzz_dir.join("artifacts").join(target);
-        fs::create_dir_all(&artifacts).map_err(|error| error.to_string())?;
-        let findings_before = count_files(&artifacts);
         let seeded = seed_fuzz_corpus(target, &corpus)?;
         println!("xtask fuzz: {target}: {seeded} seeds, {seconds} s, {jobs} job(s)");
         let mut command = cargo_fuzz();
@@ -549,7 +547,6 @@ fn fuzz(args: &[OsString]) -> Result {
             // denial of service on untrusted input.
             .arg("-timeout=10")
             .arg("-rss_limit_mb=2048")
-            .arg(format!("-artifact_prefix={}/", artifacts.display()))
             .arg("-print_final_stats=1");
         if keep_going {
             // Fork mode restarts after a crash, a timeout or running out of
@@ -563,16 +560,18 @@ fn fuzz(args: &[OsString]) -> Result {
         } else if jobs > 1 {
             command.arg(format!("-fork={jobs}"));
         }
-        let result = run(&mut command);
-        let findings = count_files(&artifacts).saturating_sub(findings_before);
-        if let Err(error) = result {
+        let campaign = run_campaign(&mut command, &artifacts)?;
+        if let Err(error) = &campaign.status {
             eprintln!("xtask fuzz: {target} failed: {error}");
-            crashed.push(target);
-        } else if findings > 0 {
+        }
+        if campaign.findings > 0 {
             eprintln!(
-                "xtask fuzz: {target}: {findings} new inputs in {}",
-                artifacts.display()
+                "xtask fuzz: {target}: {} inputs in {}",
+                campaign.findings,
+                campaign.dir.display()
             );
+        }
+        if campaign.failed() {
             crashed.push(target);
         }
     }
@@ -651,4 +650,129 @@ fn seed_fuzz_corpus(target: &str, corpus: &Path) -> Result<usize> {
 
 fn count_files(dir: &Path) -> usize {
     fs::read_dir(dir).map_or(0, |entries| entries.flatten().count())
+}
+
+/// The outcome of one libFuzzer campaign.
+struct Campaign {
+    /// Where this campaign, and only this one, wrote its inputs.
+    dir: PathBuf,
+    findings: usize,
+    status: Result,
+}
+
+impl Campaign {
+    fn failed(&self) -> bool {
+        self.findings > 0 || self.status.is_err()
+    }
+}
+
+/// Runs `command` (a libFuzzer run) with its own artifact directory under
+/// `artifacts`, and counts what it wrote there.
+///
+/// libFuzzer names an input after its hash, so finding an input again
+/// overwrites the earlier file, and in fork mode with `-ignore_*` it exits
+/// with the status of its last child. Counting the files of a directory
+/// shared with earlier campaigns would miss a repeated crash; a directory
+/// per campaign does not. Earlier campaigns' directories stay for triage.
+fn run_campaign(command: &mut Command, artifacts: &Path) -> Result<Campaign> {
+    let dir = new_campaign_dir(artifacts)?;
+    command.arg(format!("-artifact_prefix={}/", dir.display()));
+    let status = run(command);
+    let findings = count_files(&dir);
+    if findings == 0 {
+        // Keep only the directories that hold something.
+        let _ = fs::remove_dir(&dir);
+    }
+    Ok(Campaign {
+        dir,
+        findings,
+        status,
+    })
+}
+
+/// Creates `artifacts/<UTC time>-<pid>[-n]`, a directory no other campaign
+/// uses.
+fn new_campaign_dir(artifacts: &Path) -> Result<PathBuf> {
+    fs::create_dir_all(artifacts).map_err(|error| format!("{}: {error}", artifacts.display()))?;
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let base = format!("{seconds}-{}", std::process::id());
+    for attempt in 0..1000 {
+        let name = if attempt == 0 {
+            base.clone()
+        } else {
+            format!("{base}-{attempt}")
+        };
+        let dir = artifacts.join(name);
+        match fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(format!("{}: {error}", dir.display())),
+        }
+    }
+    Err(format!(
+        "no free campaign directory in {}",
+        artifacts.display()
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stand-in for libFuzzer: writes `crash-abc` under the
+    /// `-artifact_prefix` it is given, then exits with `status`.
+    fn fake_fuzzer(status: u8) -> Command {
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            "for arg; do case $arg in -artifact_prefix=*) prefix=${arg#-artifact_prefix=};; esac; done; \
+             : > \"${prefix}crash-abc\"; exit \"$0\"",
+            &status.to_string(),
+        ]);
+        command
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!("xtask-fuzz-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn a_crash_found_again_with_a_successful_exit_still_fails_the_campaign() {
+        let artifacts = scratch("repeat");
+        // An earlier campaign found the same input.
+        let earlier = new_campaign_dir(&artifacts).expect("earlier campaign");
+        fs::write(earlier.join("crash-abc"), b"").expect("earlier finding");
+        // libFuzzer in fork mode with -ignore_crashes exits 0 after it.
+        let campaign = run_campaign(&mut fake_fuzzer(0), &artifacts).expect("campaign");
+        assert_ne!(campaign.dir, earlier);
+        assert_eq!(campaign.findings, 1);
+        assert!(campaign.failed());
+        assert!(earlier.join("crash-abc").is_file(), "earlier findings stay");
+        let _ = fs::remove_dir_all(&artifacts);
+    }
+
+    #[test]
+    fn a_clean_campaign_passes_and_leaves_no_directory() {
+        let artifacts = scratch("clean");
+        let mut command = Command::new("true");
+        let campaign = run_campaign(&mut command, &artifacts).expect("campaign");
+        assert_eq!(campaign.findings, 0);
+        assert!(!campaign.failed());
+        assert!(!campaign.dir.exists());
+        let _ = fs::remove_dir_all(&artifacts);
+    }
+
+    #[test]
+    fn a_failing_exit_without_inputs_fails_the_campaign() {
+        let artifacts = scratch("exit");
+        let mut command = Command::new("false");
+        let campaign = run_campaign(&mut command, &artifacts).expect("campaign");
+        assert_eq!(campaign.findings, 0);
+        assert!(campaign.failed());
+        let _ = fs::remove_dir_all(&artifacts);
+    }
 }
