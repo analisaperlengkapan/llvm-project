@@ -1587,7 +1587,7 @@ fn verify_immarg_ranges(
     for (index, arg) in data.args.iter().enumerate() {
         let mut texts = Vec::new();
         collect_effective_attribute_texts(module, function.param_attrs(index), 0, &mut texts);
-        if !texts.iter().any(|text| text == "immarg") {
+        if !texts.contains(&"immarg") {
             continue;
         }
         let Some((_, lower, upper)) = texts.iter().find_map(|text| range_attribute_bounds(text))
@@ -1648,7 +1648,7 @@ fn verify_attribute_slot(
 ) {
     let mut texts = Vec::new();
     collect_effective_attribute_texts(module, attrs, 0, &mut texts);
-    let immarg_incompatible = texts.iter().any(|text| text == "immarg")
+    let immarg_incompatible = texts.contains(&"immarg")
         && texts.iter().any(|text| {
             let name = text.split(['(', ' ', '=']).next().unwrap_or("");
             name != "immarg" && name != "range"
@@ -1742,7 +1742,7 @@ fn verify_attribute_slot(
                     errors.push(Error::verify(format!(
                         "'range' is only valid on parameters and returns in {context}"
                     )));
-                } else if let Some(bitwidth) = range_attribute_bitwidth(&text) {
+                } else if let Some(bitwidth) = range_attribute_bitwidth(text) {
                     let actual = ty.and_then(|ty| integer_or_vector_element_bits(module, ty));
                     if actual != Some(bitwidth) {
                         errors.push(Error::verify(format!(
@@ -1756,43 +1756,44 @@ fn verify_attribute_slot(
     }
 }
 
-fn collect_effective_attribute_texts(
-    module: &Module,
-    attrs: &[Attribute],
+fn collect_effective_attribute_texts<'a>(
+    module: &'a Module,
+    attrs: &'a [Attribute],
     depth: usize,
-    out: &mut Vec<String>,
+    out: &mut Vec<&'a str>,
 ) {
     if depth > 8 {
         return;
     }
     for attr in attrs {
-        if !is_group_ref(attr) {
-            out.push(attr.0.trim().to_string());
+        if !is_group_ref(&attr.0) {
+            out.push(attr.0.trim());
         }
     }
     for attr in attrs {
-        if !is_group_ref(attr) {
-            continue;
+        if let Some(number) = group_ref_number(&attr.0) {
+            collect_group_texts(module, number, depth + 1, out);
         }
-        let Some(number) = attr
-            .0
-            .trim()
-            .strip_prefix('#')
-            .and_then(|value| value.parse().ok())
-        else {
-            continue;
-        };
-        let Some(group) = module.attr_group_text(number) else {
-            continue;
-        };
-        let parts = split_attribute_text(group)
-            .into_iter()
-            .map(Attribute)
-            .collect::<Vec<_>>();
-        collect_effective_attribute_texts(module, &parts, depth + 1, out);
     }
 }
 
+/// The texts of group `number` and of the groups it names, in the order of
+/// collect_effective_attribute_texts.
+fn collect_group_texts<'a>(module: &'a Module, number: u32, depth: usize, out: &mut Vec<&'a str>) {
+    if depth > 8 {
+        return;
+    }
+    let Some(Ok(parts)) = module.attr_group_parts(number) else {
+        return;
+    };
+    // Parts are trimmed.
+    out.extend(parts.clone().filter(|part| !part.starts_with('#')));
+    for part in parts {
+        if let Some(Ok(number)) = part.strip_prefix('#').map(str::parse) {
+            collect_group_texts(module, number, depth + 1, out);
+        }
+    }
+}
 fn range_attribute_bitwidth(text: &str) -> Option<u32> {
     text.trim()
         .strip_prefix("range(i")?
@@ -1896,20 +1897,19 @@ fn collect_effective_attribute(
         return;
     }
     for attr in attrs {
-        if !is_group_ref(attr) {
-            apply_effective_attribute(attr, name, current);
+        if !is_group_ref(&attr.0) {
+            apply_effective_attribute(&attr.0, name, current);
         }
     }
     for attr in attrs {
-        if is_group_ref(attr) {
-            expand_effective_group(module, attr, name, depth + 1, current);
+        if let Some(number) = group_ref_number(&attr.0) {
+            expand_effective_group(module, number, name, depth + 1, current);
         }
     }
 }
-
 fn expand_effective_group(
     module: &Module,
-    attr: &Attribute,
+    number: u32,
     name: &str,
     depth: usize,
     current: &mut Option<String>,
@@ -1917,33 +1917,33 @@ fn expand_effective_group(
     if depth > 8 {
         return;
     }
-    let Some(number) = attr
-        .0
-        .trim()
-        .strip_prefix('#')
-        .and_then(|value| value.parse().ok())
-    else {
+    let Some(Ok(parts)) = module.attr_group_parts(number) else {
         return;
     };
-    let Some(group) = module.attr_group_text(number) else {
-        return;
-    };
-    for part in split_attribute_text(group) {
-        let part = Attribute(part);
-        if is_group_ref(&part) {
-            expand_effective_group(module, &part, name, depth + 1, current);
-        } else {
-            apply_effective_attribute(&part, name, current);
+    // Parts are trimmed; most are not references.
+    for part in parts {
+        match part.strip_prefix('#') {
+            None => apply_trimmed_effective_attribute(part, name, current),
+            Some(number) => {
+                if let Ok(number) = number.parse() {
+                    expand_effective_group(module, number, name, depth + 1, current);
+                }
+            }
         }
     }
 }
-
-fn is_group_ref(attr: &Attribute) -> bool {
-    attr.0.trim_start().starts_with('#')
+fn is_group_ref(text: &str) -> bool {
+    text.trim_start().starts_with('#')
 }
 
-fn apply_effective_attribute(attr: &Attribute, name: &str, current: &mut Option<String>) {
-    let text = attr.0.trim();
+fn group_ref_number(text: &str) -> Option<u32> {
+    text.trim().strip_prefix('#')?.parse().ok()
+}
+fn apply_effective_attribute(text: &str, name: &str, current: &mut Option<String>) {
+    apply_trimmed_effective_attribute(text.trim(), name, current);
+}
+
+fn apply_trimmed_effective_attribute(text: &str, name: &str, current: &mut Option<String>) {
     let Some(rest) = text.strip_prefix(name) else {
         return;
     };
@@ -1954,49 +1954,6 @@ fn apply_effective_attribute(attr: &Attribute, name: &str, current: &mut Option<
         return;
     }
     *current = Some(text.to_string());
-}
-
-fn split_attribute_text(text: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let mut current = String::new();
-    let mut quoted = false;
-    let mut escaped = false;
-    let mut depth = 0usize;
-    for ch in text.chars() {
-        if escaped {
-            current.push(ch);
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' if quoted => {
-                current.push(ch);
-                escaped = true;
-            }
-            '"' => {
-                quoted = !quoted;
-                current.push(ch);
-            }
-            '(' if !quoted => {
-                depth += 1;
-                current.push(ch);
-            }
-            ')' if !quoted => {
-                depth = depth.saturating_sub(1);
-                current.push(ch);
-            }
-            ch if ch.is_whitespace() && !quoted && depth == 0 => {
-                if !current.is_empty() {
-                    parts.push(std::mem::take(&mut current));
-                }
-            }
-            _ => current.push(ch),
-        }
-    }
-    if !current.is_empty() {
-        parts.push(current);
-    }
-    parts
 }
 
 fn verify_function(

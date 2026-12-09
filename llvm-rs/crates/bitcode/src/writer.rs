@@ -482,6 +482,10 @@ struct Writer<'a> {
     function_attr_lists: FastHashMap<FuncId, u32>,
     function_aligns: FastHashMap<FuncId, u64>,
     group_attr_lists: FastHashMap<u32, (u32, Option<u64>)>,
+    /// Function and call-site attributes as written (`#0`, usually) to their
+    /// expansion. Expanding them for each function and call made writing
+    /// quadratic in the size of the module when they name a large group.
+    function_attr_expansions: FastHashMap<Box<[Attribute]>, Arc<Vec<Attribute>>>,
     global_attr_lists: FastHashMap<GlobalId, u32>,
     call_attr_lists: FastHashMap<(FuncId, InstId), u32>,
     type_text_cache: std::cell::RefCell<FastHashMap<String, u32>>,
@@ -772,6 +776,7 @@ impl<'a> Writer<'a> {
             function_attr_lists: FastHashMap::default(),
             function_aligns: FastHashMap::default(),
             group_attr_lists: FastHashMap::default(),
+            function_attr_expansions: FastHashMap::default(),
             global_attr_lists: FastHashMap::default(),
             call_attr_lists: FastHashMap::default(),
             type_text_cache: std::cell::RefCell::new(FastHashMap::default()),
@@ -1298,6 +1303,23 @@ impl<'a> Writer<'a> {
         id
     }
 
+    /// `expand_function_attributes`, once for each distinct list.
+    fn expand_function_attributes_cached(
+        &mut self,
+        attrs: &[Attribute],
+    ) -> Result<Arc<Vec<Attribute>>> {
+        if attrs.is_empty() {
+            return Ok(Arc::default());
+        }
+        if let Some(expanded) = self.function_attr_expansions.get(attrs) {
+            return Ok(Arc::clone(expanded));
+        }
+        let expanded = Arc::new(expand_function_attributes(self.module, attrs)?);
+        self.function_attr_expansions
+            .insert(attrs.into(), Arc::clone(&expanded));
+        Ok(expanded)
+    }
+
     fn write_attributes_for_global(&mut self, global_id: GlobalId) -> Result<()> {
         let Some(group) = self.module.globals[global_id].attr_group else {
             return Ok(());
@@ -1372,21 +1394,26 @@ impl<'a> Writer<'a> {
                     }
                 }
             }
-            let mut function_attrs = expand_function_attributes(self.module, &function.attrs)?;
+            let mut function_attrs = self.expand_function_attributes_cached(&function.attrs)?;
             let mut function_align = None;
-            function_attrs.retain(|attr| {
-                if let Some(value) = parse_align_attribute(&attr.0) {
-                    function_align = Some(value);
-                    false
-                } else {
-                    true
-                }
-            });
+            if function_attrs
+                .iter()
+                .any(|attr| parse_align_attribute(&attr.0).is_some())
+            {
+                Arc::make_mut(&mut function_attrs).retain(|attr| {
+                    if let Some(value) = parse_align_attribute(&attr.0) {
+                        function_align = Some(value);
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
             if let Some(value) = function_align {
                 self.function_aligns.insert(function_id, value);
             }
             if !function_attrs.is_empty() {
-                entries.push((function_attr_index(), Arc::new(function_attrs)));
+                entries.push((function_attr_index(), function_attrs));
             }
             let list = self.add_attr_list(&mut entries);
             if list != 0 {
@@ -1433,9 +1460,9 @@ impl<'a> Writer<'a> {
                     entries.push((index as u32 + 1, attrs.into()));
                 }
             }
-            let attrs = expand_function_attributes(self.module, attrs)?;
+            let attrs = self.expand_function_attributes_cached(attrs)?;
             if !attrs.is_empty() {
-                entries.push((function_attr_index(), Arc::new(attrs)));
+                entries.push((function_attr_index(), attrs));
             }
             let list = self.add_attr_list(&mut entries);
             if list != 0 {

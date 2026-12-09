@@ -53,7 +53,16 @@ fn expand_attribute(
     depth: usize,
     out: &mut Vec<Attribute>,
 ) -> Result<()> {
-    let text = attr.0.trim();
+    expand_attribute_text(module, &attr.0, depth, out)
+}
+
+fn expand_attribute_text(
+    module: &Module,
+    text: &str,
+    depth: usize,
+    out: &mut Vec<Attribute>,
+) -> Result<()> {
+    let text = text.trim();
     let Some(number) = text.strip_prefix('#') else {
         out.push(Attribute(text.to_string()));
         return Ok(());
@@ -64,67 +73,18 @@ fn expand_attribute(
     let number = number
         .parse::<u32>()
         .map_err(|_| Error::bitcode(format!("invalid attribute group `{text}`")))?;
-    let Some(group) = module.attr_group_text(number) else {
-        return Ok(());
+    // Split once per module: splitting the text for each reference made
+    // writing quadratic in the size of the module.
+    let parts = match module.attr_group_parts(number) {
+        None => return Ok(()),
+        Some(Err(error)) => return Err(Error::bitcode(error)),
+        Some(Ok(parts)) => parts,
     };
-    for part in split_attributes(group)? {
-        expand_attribute(module, &Attribute(part), depth + 1, out)?;
+    out.reserve(parts.len());
+    for part in parts {
+        expand_attribute_text(module, part, depth + 1, out)?;
     }
     Ok(())
-}
-
-/// Splits a textual attribute group into individual attribute spellings.
-fn split_attributes(text: &str) -> Result<Vec<String>> {
-    let mut parts = Vec::new();
-    let mut current = String::new();
-    let mut quoted = false;
-    let mut depth = 0usize;
-    for ch in text.chars() {
-        match ch {
-            '"' => {
-                quoted = !quoted;
-                current.push(ch);
-            }
-            '(' if !quoted => {
-                depth += 1;
-                current.push(ch);
-            }
-            ')' if !quoted => {
-                depth = depth
-                    .checked_sub(1)
-                    .ok_or_else(|| Error::bitcode("unbalanced attribute parentheses"))?;
-                current.push(ch);
-            }
-            ch if ch.is_whitespace() && !quoted && depth == 0 => {
-                if !current.is_empty() {
-                    parts.push(std::mem::take(&mut current));
-                }
-            }
-            _ => current.push(ch),
-        }
-    }
-    if quoted || depth != 0 {
-        return Err(Error::bitcode("unterminated attribute group"));
-    }
-    if !current.is_empty() {
-        parts.push(current);
-    }
-
-    let mut joined = Vec::with_capacity(parts.len());
-    let mut index = 0;
-    while index < parts.len() {
-        if parts[index] == "align" && index + 1 < parts.len() {
-            joined.push(format!("align {}", parts[index + 1]));
-            index += 2;
-        } else if let Some(value) = parts[index].strip_prefix("align=") {
-            joined.push(format!("align {value}"));
-            index += 1;
-        } else {
-            joined.push(parts[index].clone());
-            index += 1;
-        }
-    }
-    Ok(joined)
 }
 
 /// Identity used when LLVM merges two attribute groups for the same slot.

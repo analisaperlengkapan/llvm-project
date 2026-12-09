@@ -611,6 +611,89 @@ pub struct ModuleAsm {
 }
 
 /// One LLVM module.
+/// An attribute group's text, split as `parser::split_attribute_body` splits
+/// it, with the error the bitcode writer reports for text that does not.
+#[derive(Debug)]
+struct SplitAttrGroup {
+    spans: Box<[(u32, u32)]>,
+    error: Option<&'static str>,
+}
+
+impl SplitAttrGroup {
+    fn new(text: &str) -> Self {
+        let mut spans = Vec::new();
+        let mut error = None;
+        let mut start = 0;
+        let mut depth = 0usize;
+        let mut in_string = false;
+        let mut escaped = false;
+        let push = |spans: &mut Vec<(u32, u32)>, from: usize, to: usize| {
+            let part = &text[from..to];
+            let trimmed = part.trim_start();
+            let begin = from + (part.len() - trimmed.len());
+            let end = begin + trimmed.trim_end().len();
+            if end > begin {
+                spans.push((begin as u32, end as u32));
+            }
+        };
+        for (offset, ch) in text.char_indices() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => in_string = true,
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => match depth.checked_sub(1) {
+                    Some(value) => depth = value,
+                    None => error = error.or(Some("unbalanced attribute parentheses")),
+                },
+                _ if ch.is_whitespace() && depth == 0 => {
+                    push(&mut spans, start, offset);
+                    start = offset + ch.len_utf8();
+                }
+                _ => {}
+            }
+        }
+        push(&mut spans, start, text.len());
+        if error.is_none() && (in_string || depth != 0) {
+            error = Some("unterminated attribute group");
+        }
+        Self {
+            spans: spans.into_boxed_slice(),
+            error,
+        }
+    }
+}
+
+/// The attributes of one attribute group, as slices of its text.
+#[derive(Clone, Debug)]
+pub struct AttrGroupParts<'a> {
+    text: &'a str,
+    spans: std::slice::Iter<'a, (u32, u32)>,
+}
+
+impl<'a> Iterator for AttrGroupParts<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        let &(start, end) = self.spans.next()?;
+        Some(&self.text[start as usize..end as usize])
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.spans.size_hint()
+    }
+}
+
+impl ExactSizeIterator for AttrGroupParts<'_> {}
+
 #[derive(Debug, Default)]
 pub struct Module {
     pub source_filename: Option<String>,
@@ -642,6 +725,11 @@ pub struct Module {
     /// Group ids come from untrusted textual IR. RandomState prevents an input
     /// from choosing colliding ids for every group.
     attr_group_index: HashMap<u32, usize>,
+    /// Each group's text split into attributes, built on first use and
+    /// dropped when a group changes. C++ keeps a group as one uniqued
+    /// AttributeSet; without this, every reference to a group would split
+    /// its text again, which is quadratic in the size of the module.
+    attr_group_parts: OnceLock<Vec<SplitAttrGroup>>,
     global_names: FastHashMap<Symbol, GlobalId>,
     function_names: FastHashMap<Symbol, FuncId>,
     comdat_names: FastHashMap<Symbol, u32>,
@@ -708,6 +796,7 @@ impl Module {
     /// LLVM accepts duplicate `attributes #N` definitions; the last one wins
     /// but the group keeps its original position.
     pub fn push_attr_group(&mut self, id: u32, text: String) {
+        self.attr_group_parts = OnceLock::new();
         if let Some(index) = self.attr_group_index.get(&id).copied() {
             self.attr_groups[index].1 = text;
             return;
@@ -722,6 +811,7 @@ impl Module {
         update: impl FnOnce(&mut Vec<(u32, String)>) -> R,
     ) -> R {
         let result = update(&mut self.attr_groups);
+        self.attr_group_parts = OnceLock::new();
         self.rebuild_attr_group_index();
         result
     }
@@ -737,6 +827,32 @@ impl Module {
     pub fn attr_group_text(&self, id: u32) -> Option<&str> {
         let index = *self.attr_group_index.get(&id)?;
         self.attr_groups.get(index).map(|(_, text)| text.as_str())
+    }
+
+    /// Returns the attributes of the group with `id`, split once for the
+    /// module, or the reason its text does not split.
+    pub fn attr_group_parts(
+        &self,
+        id: u32,
+    ) -> Option<std::result::Result<AttrGroupParts<'_>, &'static str>> {
+        let index = *self.attr_group_index.get(&id)?;
+        let text = self.attr_groups.get(index)?.1.as_str();
+        let split = &self
+            .attr_group_parts
+            .get_or_init(|| {
+                self.attr_groups
+                    .iter()
+                    .map(|(_, text)| SplitAttrGroup::new(text))
+                    .collect()
+            })
+            .get(index)?;
+        Some(match split.error {
+            Some(error) => Err(error),
+            None => Ok(AttrGroupParts {
+                text,
+                spans: split.spans.iter(),
+            }),
+        })
     }
 
     /// Interns a name.
@@ -6535,6 +6651,48 @@ mod tests {
         assert_ne!(module.const_int(i64_ty, 7), first);
         let wide = module.const_int(i32_ty, 300);
         assert_eq!(module.const_int(i32_ty, 300), wide);
+    }
+
+    #[test]
+    fn splits_each_attribute_group_once_and_again_after_a_change() {
+        fn parts(module: &Module, id: u32) -> Option<std::result::Result<Vec<&str>, &'static str>> {
+            module
+                .attr_group_parts(id)
+                .map(|parts| parts.map(Iterator::collect))
+        }
+        let mut module = Module::new();
+        module.push_attr_group(
+            0,
+            r#"noinline "a b"="c d" memory(argmem: read, inaccessiblemem: write) #1"#.to_string(),
+        );
+        module.push_attr_group(1, "  nounwind   uwtable(sync) ".to_string());
+        assert_eq!(
+            parts(&module, 0),
+            Some(Ok(vec![
+                "noinline",
+                r#""a b"="c d""#,
+                "memory(argmem: read, inaccessiblemem: write)",
+                "#1",
+            ]))
+        );
+        assert_eq!(
+            parts(&module, 1),
+            Some(Ok(vec!["nounwind", "uwtable(sync)"]))
+        );
+        assert_eq!(parts(&module, 2), None);
+
+        // Text that does not split reports what the bitcode writer reports.
+        module.push_attr_group(1, "nounwind)".to_string());
+        assert_eq!(
+            parts(&module, 1),
+            Some(Err("unbalanced attribute parentheses"))
+        );
+        module.update_attr_groups(|groups| groups[1].1 = "memory(read".to_string());
+        assert_eq!(parts(&module, 1), Some(Err("unterminated attribute group")));
+        module.update_attr_groups(|groups| groups[1].1 = r#""a"="b"#.to_string());
+        assert_eq!(parts(&module, 1), Some(Err("unterminated attribute group")));
+        module.update_attr_groups(|groups| groups[1].1 = "cold".to_string());
+        assert_eq!(parts(&module, 1), Some(Ok(vec!["cold"])));
     }
 
     #[test]
