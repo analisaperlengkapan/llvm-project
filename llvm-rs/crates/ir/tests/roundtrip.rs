@@ -4454,9 +4454,9 @@ fn rejects_invalid_casts_and_geps() {
 #[test]
 fn allows_valid_casts_and_geps() {
     let cases = [
-        r#"define i64 @f(ptr %p) {
-  %r = bitcast ptr %p to i64
-  ret i64 %r
+        r#"define b64 @f(ptr %p) {
+  %r = bitcast ptr %p to b64
+  ret b64 %r
 }"#,
         r#"define <2 x float> @f(i64 %x) {
   %r = bitcast i64 %x to <2 x float>

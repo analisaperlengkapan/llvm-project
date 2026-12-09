@@ -16638,6 +16638,12 @@ entry:
         );
         assert!(at.starts_with("ptrtoint ("), "{at:?}");
 
+        // A bitcast between a pointer and an integer: only bytes may hold
+        // pointer bits.
+        let (message, _) =
+            error_site("define i64 @f(ptr %p) {\n  %x = bitcast ptr %p to i64\n  ret i64 %x\n}\n");
+        assert_eq!(message, "invalid cast opcode for cast from 'ptr' to 'i64'");
+
         // Valid casts still parse.
         parse_module("define i64 @f(ptr %p) {\n  %x = ptrtoint ptr %p to i64\n  ret i64 %x\n}\n")
             .expect("a valid cast parses");
@@ -16669,5 +16675,40 @@ entry:
 
         parse_module("@g = internal global i32 0\n@h = hidden global i32 0\n")
             .expect("default visibility on a local symbol parses");
+    }
+
+    #[test]
+    fn casts_to_recursive_structs_are_rejected_without_sizing_them() {
+        // castIsValid rejects aggregates first; sizing `%S` would recurse
+        // until the stack ran out.
+        let (message, at) = error_site(
+            "%S = type <{ %S }>\ndefine void @f() {\n  %x = trunc i32 1 to %S\n  ret void\n}\n",
+        );
+        assert_eq!(message, "invalid cast opcode for cast from 'i32' to '%S'");
+        assert!(at.starts_with("i32 1 to %S"), "{at:?}");
+        let (message, _) =
+            error_site("%S = type { %S }\n@g = global i32 bitcast (%S zeroinitializer to i32)\n");
+        assert_eq!(message, "invalid cast opcode for cast from '%S' to 'i32'");
+    }
+
+    #[test]
+    fn pointer_byte_bitcasts_parse_and_the_verifier_checks_their_size() {
+        // castIsValid accepts a pointer to or from a byte of any width; only
+        // the verifier compares sizes, under the module's data layout.
+        let source = "@g = global b32 bitcast (ptr null to b32)\n\
+                      define b64 @f(ptr %p) {\n  %x = bitcast ptr %p to b64\n  ret b64 %x\n}\n\
+                      define b32 @h(ptr %p) {\n  %x = bitcast ptr %p to b32\n  ret b32 %x\n}\n";
+        let module = parse_module(source).expect("pointer/byte bitcasts parse");
+        let errors = verify_module(&module).expect_err("32-bit bytes do not hold a 64-bit pointer");
+        let invalid = errors
+            .iter()
+            .filter(|error| error.message == "Invalid bitcast")
+            .count();
+        assert_eq!(invalid, 2, "{errors:?}");
+
+        let source = "target datalayout = \"e-p:32:32\"\n\
+                      define b32 @h(ptr %p) {\n  %x = bitcast ptr %p to b32\n  ret b32 %x\n}\n";
+        let module = parse_module(source).expect("pointer/byte bitcast parses");
+        assert!(verify_module(&module).is_ok());
     }
 }
