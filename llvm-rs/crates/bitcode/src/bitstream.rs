@@ -1112,6 +1112,7 @@ impl<'a> ModuleStream<'a> {
                             child,
                             item_pool.pop().unwrap_or_default(),
                             &mut item_pool,
+                            1,
                         )?;
                         let item = Item::Block(block);
                         visit(&item)?;
@@ -1220,6 +1221,14 @@ struct BlockHeader {
     size: u32,
 }
 
+/// The deepest sub-block that is read into the tree. The reader interprets
+/// three levels (the module, a function, and a function's constants,
+/// metadata or symbol table); C++ skips every block it does not interpret,
+/// by its length, without reading it. Deeper blocks are skipped the same
+/// way, so their nesting costs neither stack nor memory: 30,000 nested
+/// blocks (8 bytes each) overflowed the stack.
+const MAX_READ_BLOCK_DEPTH: usize = 8;
+
 fn read_block_header(reader: &mut BitReader<'_>) -> Result<BlockHeader> {
     let id = reader.read_vbr(BLOCK_ID_WIDTH)? as u32;
     let code_len = reader.read_vbr(CODE_LEN_WIDTH)? as u32;
@@ -1246,7 +1255,7 @@ fn parse_block_body(
     header: BlockHeader,
 ) -> Result<Block> {
     let mut item_pool = Vec::new();
-    parse_block_body_with_items(reader, blockinfo, header, Vec::new(), &mut item_pool)
+    parse_block_body_with_items(reader, blockinfo, header, Vec::new(), &mut item_pool, 0)
 }
 
 fn recycle_block_items(block: &mut Block, pool: &mut Vec<Vec<Item>>) {
@@ -1266,6 +1275,7 @@ fn parse_block_body_with_items(
     header: BlockHeader,
     mut items: Vec<Item>,
     item_pool: &mut Vec<Vec<Item>>,
+    depth: usize,
 ) -> Result<Block> {
     let id = header.id;
     let is_blockinfo = id == 0;
@@ -1288,12 +1298,17 @@ fn parse_block_body_with_items(
             }
             1 => {
                 let header = read_block_header(reader)?;
+                if depth >= MAX_READ_BLOCK_DEPTH {
+                    skip_block(reader, header.size)?;
+                    continue;
+                }
                 let child = parse_block_body_with_items(
                     reader,
                     blockinfo,
                     header,
                     item_pool.pop().unwrap_or_default(),
                     item_pool,
+                    depth + 1,
                 )?;
                 items.push(Item::Block(child));
             }
@@ -1600,6 +1615,26 @@ fn vbr_bits(mut value: u64, width: u32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deeply_nested_blocks_are_skipped_instead_of_recursed() {
+        // 30,000 nested module (8) or string table (23) blocks overflowed the
+        // stack. C++ skips blocks it does not interpret and reads both files
+        // as an empty module.
+        for block_id in [8, 23] {
+            let mut writer = BitWriter::new();
+            for _ in 0..30_000 {
+                writer.enter_subblock(block_id, 2);
+            }
+            for _ in 0..30_000 {
+                writer.exit_block();
+            }
+            let bytes = writer.finish();
+            let module = crate::read_bitcode(&bytes).expect("reads like C++");
+            assert_eq!(module.functions.len(), 0);
+            assert_eq!(module.globals.len(), 0);
+        }
+    }
 
     #[test]
     fn file_patch_after_flush_preserves_pending_bytes() {
