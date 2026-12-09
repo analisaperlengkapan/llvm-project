@@ -1120,21 +1120,27 @@ fn verify_cast(
     }
     // Verifier::visitBitCastInst: the sizes under the module's data layout,
     // which castIsValid does not look at (a pointer and a byte may differ).
-    if op == CastOp::BitCast && module.type_bit_width(from) != module.type_bit_width(to) {
+    // A TypeSize is a minimum width and a scalable flag; both must match.
+    if op == CastOp::BitCast
+        && (module.type_bit_width(from) != module.type_bit_width(to)
+            || scalar_and_scalable(module, from).1 != scalar_and_scalable(module, to).1)
+    {
         errors.push(Error::verify("Invalid bitcast"));
     }
 }
 
-/// The scalar type and LLVM's `ElementCount` of `ty`: `(0, false)` for a
-/// scalar, `(len, scalable)` for a vector.
-fn element_count(module: &Module, ty: TypeId) -> (TypeId, (u32, bool)) {
+/// The scalar type and LLVM's `ElementCount` of `ty`: `None` for a scalar,
+/// `Some((len, scalable))` for a vector. LLVM encodes a scalar as a fixed
+/// count of 0, which is only sound because it rejects zero-lane vectors;
+/// keeping the shapes apart does not depend on every reader doing so.
+fn element_count(module: &Module, ty: TypeId) -> (TypeId, Option<(u32, bool)>) {
     match module.types.get(ty) {
         Type::Vector {
             elem,
             len,
             scalable,
-        } => (*elem, (*len, *scalable)),
-        _ => (ty, (0, false)),
+        } => (*elem, Some((*len, *scalable))),
+        _ => (ty, None),
     }
 }
 
@@ -1212,18 +1218,18 @@ pub(crate) fn cast_is_valid(module: &Module, op: CastOp, from: TypeId, to: TypeI
             match (src, dst) {
                 (Type::Pointer(src_as), Type::Pointer(dst_as)) => {
                     src_as == dst_as
-                        && match (src_ec.0 != 0, dst_ec.0 != 0) {
-                            (true, true) => src_ec == dst_ec,
-                            (true, false) => src_ec == (1, false),
-                            (false, true) => dst_ec == (1, false),
-                            (false, false) => true,
+                        && match (src_ec, dst_ec) {
+                            (Some(_), Some(_)) => src_ec == dst_ec,
+                            (Some(ec), None) | (None, Some(ec)) => ec == (1, false),
+                            (None, None) => true,
                         }
                 }
                 (Type::Pointer(_), _) | (_, Type::Pointer(_)) => false,
                 // getPrimitiveSizeInBits of the whole types, scalable or not.
                 _ => {
-                    let total = |bits: u32, (len, scalable): (u32, bool)| {
-                        (u64::from(bits) * u64::from(len.max(1)), scalable)
+                    let total = |bits: u32, ec: Option<(u32, bool)>| {
+                        let (len, scalable) = ec.unwrap_or((1, false));
+                        (u64::from(bits) * u64::from(len), scalable)
                     };
                     total(src_bits(), src_ec) == total(dst_bits(), dst_ec)
                 }

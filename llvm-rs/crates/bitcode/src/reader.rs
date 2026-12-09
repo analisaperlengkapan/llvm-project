@@ -2105,7 +2105,14 @@ impl Reader {
                 Type::Array { elem, len }
             }
             TYPE_VECTOR => {
-                let len = record.operands.first().copied().unwrap_or(0) as u32;
+                if record.operands.len() < 2 {
+                    return Err(Error::bitcode("Invalid vector type record"));
+                }
+                if record.operands[0] == 0 {
+                    return Err(Error::bitcode("Invalid vector length"));
+                }
+                // VectorType::get takes an `unsigned`, as this conversion does.
+                let len = record.operands[0] as u32;
                 let elem = self.type_at(*record.operands.get(1).unwrap_or(&0))?;
                 let scalable = record.operands.get(2).copied().unwrap_or(0) != 0;
                 Type::Vector {
@@ -11569,6 +11576,30 @@ mod tests {
                 "summary counts must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn vector_type_records_need_a_length_and_an_element() {
+        let record = |operands: Vec<u64>| Record {
+            code: TYPE_VECTOR,
+            operands: operands.into(),
+            blob: None,
+        };
+        let mut reader = test_reader(Vec::new());
+        let error = reader
+            .read_type(TYPE_VECTOR, &record(vec![0, 0]))
+            .expect_err("zero lanes");
+        assert!(
+            error.to_string().contains("Invalid vector length"),
+            "{error}"
+        );
+        let error = reader
+            .read_type(TYPE_VECTOR, &record(vec![4]))
+            .expect_err("no element type");
+        assert!(
+            error.to_string().contains("Invalid vector type record"),
+            "{error}"
+        );
     }
 
     #[test]

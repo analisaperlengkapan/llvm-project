@@ -10345,10 +10345,18 @@ impl<'a> Parser<'a> {
                     if scalable {
                         self.expect_ident_is("x")?;
                     }
-                    let len = self.expect_int()? as u32;
+                    let size_span = self.peek().span;
+                    let size = self.expect_int()?;
                     self.expect_ident_is("x")?;
                     let elem = self.parse_type()?;
                     self.expect_punct('>')?;
+                    // LLParser::parseArrayVectorType checks these after `>`.
+                    if size == 0 {
+                        return Err(Error::parse_at("zero element vector is illegal", size_span));
+                    }
+                    let Ok(len) = u32::try_from(size) else {
+                        return Err(Error::parse_at("size too large for vector", size_span));
+                    };
                     self.module.types.vector(elem, len, scalable)
                 }
             }
@@ -16746,5 +16754,32 @@ entry:
         );
         // A pointer round trip through a byte folds back to the pointer.
         assert!(printed.contains("@a = global ptr @g\n"), "{printed}");
+    }
+
+    #[test]
+    fn bitcasts_compare_scalability_as_well_as_width() {
+        let source = "define <vscale x 4 x b32> @f(<2 x ptr> %p) {\n  \
+                      %x = bitcast <2 x ptr> %p to <vscale x 4 x b32>\n  \
+                      ret <vscale x 4 x b32> %x\n}\n";
+        let module = parse_module(source).expect("the bitcast parses");
+        let errors = verify_module(&module).expect_err("128 bits is not 128 x vscale bits");
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.message == "Invalid bitcast"),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn vector_lengths_are_checked_where_llparser_checks_them() {
+        let (message, at) = error_site(
+            "define void @f(i32 %x) {\n  %r = trunc i32 %x to <0 x i8>\n  ret void\n}\n",
+        );
+        assert_eq!(message, "zero element vector is illegal");
+        assert!(at.starts_with("0 x i8>"), "{at:?}");
+        let (message, at) = error_site("define void @f(<4294967297 x i8> %v) {\n  ret void\n}\n");
+        assert_eq!(message, "size too large for vector");
+        assert!(at.starts_with("4294967297 x"), "{at:?}");
     }
 }
