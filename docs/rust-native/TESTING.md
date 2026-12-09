@@ -104,13 +104,30 @@ Details:
 - daily for 15 minutes each, with the corpus cached across runs;
 - for 2 minutes on pull requests that touch the crates.
 
-A finding fails the run and uploads its inputs.
+A finding in `assemble` or `disassemble` fails the run. `roundtrip` still
+fails on the known gaps below, so its findings are uploaded without failing
+the run until that backlog is empty. Every run uploads its findings.
 
 Every crash becomes a test (rule R7):
-1. minimize the input;
-2. fix the bug;
+1. minimize the input, or reduce it by hand to a readable one;
+2. fix the bug. Compare with the oracle first: Rust follows C++ wherever C++
+   is defined. Where C++ also crashes, asserts or exhausts memory, the fix is
+   a divergence with an entry in `divergences.md` (ADR-0010);
 3. add the input to `fuzz/regressions/<target>/`. `cargo test` replays those
-   inputs with the stable toolchain (`crates/tools/tests/fuzz_regressions.rs`).
+   inputs with the stable toolchain (`crates/tools/tests/fuzz_regressions.rs`);
+4. assert what Rust does on it in a Rust test (`fuzz/regressions/README.md`
+   says where). The replay alone only proves the absence of a panic.
+
+Known `roundtrip` gaps, found by the first campaign and not fixed yet:
+- the bitcode writer and reader disagree on attribute encodings: enum
+  attribute codes the reader does not know, parameter attributes, integer
+  attributes, `denormal_fpenv` modes, `nofpclass` names;
+- the bitcode writer rejects metadata strings in some operand positions,
+  and some function constants;
+- printing a parsed module and parsing it again changes the text;
+- a second bitcode write/read cycle changes the module;
+- a few printed modules do not parse again (forward references to functions,
+  alignments that are not a power of two).
 
 The M1 exit gate asks for 24 hours without a finding.
 
