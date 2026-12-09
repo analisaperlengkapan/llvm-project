@@ -5931,6 +5931,26 @@ impl Module {
         id
     }
 
+    /// Whether `bitcast (bitcast (src to mid) to dst)` may become one
+    /// `bitcast (src to dst)`: case 18 of `CastInst::isEliminableCastPair`
+    /// without a data layout, as `foldConstantCastPair` calls it. A pointer
+    /// that goes through a byte to an integer or to another address space
+    /// keeps both casts.
+    fn bitcast_pair_folds(&self, src: TypeId, dst: TypeId) -> bool {
+        let scalar = |ty: TypeId| match self.types.get(ty) {
+            Type::Vector { elem, .. } => self.types.get(*elem),
+            other => other,
+        };
+        let (src, dst) = (scalar(src), scalar(dst));
+        match (src, dst) {
+            (Type::Pointer(src_as), Type::Pointer(dst_as)) => src_as == dst_as,
+            (Type::Pointer(_), _) | (_, Type::Pointer(_)) => {
+                matches!(src, Type::Byte(_)) || matches!(dst, Type::Byte(_))
+            }
+            _ => true,
+        }
+    }
+
     fn fold_const_expr(&mut self, ty: TypeId, expr: &ConstExpr) -> Option<ConstId> {
         match expr {
             ConstExpr::Binary {
@@ -6051,9 +6071,11 @@ impl Module {
                             value: inner,
                         }) = self.constant(value).kind.clone()
                             && let Some(inner_id) = operand_const_id(inner)
-                            && self.type_store_size(self.constant(inner_id).ty)
-                                == self.type_store_size(ty)
+                            && self.bitcast_pair_folds(self.constant(inner_id).ty, ty)
                         {
+                            if self.constant(inner_id).ty == ty {
+                                return Some(inner_id);
+                            }
                             return Some(self.add_constant(Constant::new(
                                 ty,
                                 ConstKind::Expr(ConstExpr::Cast {

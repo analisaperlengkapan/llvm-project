@@ -16721,4 +16721,30 @@ entry:
             "{errors:?}"
         );
     }
+
+    #[test]
+    fn bitcast_pairs_fold_only_as_llvm_folds_them() {
+        // foldConstantCastPair without a data layout: a pointer that goes
+        // through a byte to an integer or another address space keeps both
+        // casts, and the module still verifies.
+        let source = "@g = global i32 0\n\
+                      @x = global i64 bitcast (b64 bitcast (ptr @g to b64) to i64)\n\
+                      @y = global ptr addrspace(1) bitcast (b64 bitcast (ptr @g to b64) to ptr addrspace(1))\n\
+                      @a = global ptr bitcast (b64 bitcast (ptr @g to b64) to ptr)\n";
+        let module = parse_module(source).expect("nested bitcasts parse");
+        verify_module(&module).expect("nested bitcasts verify");
+        let printed = crate::print_module(&module);
+        assert!(
+            printed.contains("@x = global i64 bitcast (b64 bitcast (ptr @g to b64) to i64)"),
+            "{printed}"
+        );
+        assert!(
+            printed.contains(
+                "@y = global ptr addrspace(1) bitcast (b64 bitcast (ptr @g to b64) to ptr addrspace(1))"
+            ),
+            "{printed}"
+        );
+        // A pointer round trip through a byte folds back to the pointer.
+        assert!(printed.contains("@a = global ptr @g\n"), "{printed}");
+    }
 }
