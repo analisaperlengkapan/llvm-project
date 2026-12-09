@@ -6072,6 +6072,16 @@ impl Module {
                         }) = self.constant(value).kind.clone()
                             && let Some(inner_id) = operand_const_id(inner)
                             && self.bitcast_pair_folds(self.constant(inner_id).ty, ty)
+                            // Case 18 also allows a pointer to a pointer
+                            // vector of several lanes, which castIsValid
+                            // rejects; LLVM then fails an assertion in
+                            // ConstantExpr::getCast. Keep the pair instead.
+                            && crate::verify::cast_is_valid(
+                                self,
+                                CastOp::BitCast,
+                                self.constant(inner_id).ty,
+                                ty,
+                            )
                         {
                             if self.constant(inner_id).ty == ty {
                                 return Some(inner_id);
