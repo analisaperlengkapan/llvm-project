@@ -15,6 +15,7 @@ const USAGE: &str = "\
 usage: cargo xtask <command> [args]
 
   ci              fmt --check, clippy -D warnings, tests, determinism, tree audit
+                  (with its unit tests)
   oracle [assert|perf]  configure and build the C++ oracle (build/oracle-assert,
                   build/oracle-perf; both by default). RN_ORACLE_LINK_JOBS
                   sets parallel links (default 12; use 2 on a 16 GB machine)
@@ -133,6 +134,10 @@ fn ci() -> Result {
     ]))?;
     run(cargo().args(["test", "--workspace"]))?;
     determinism()?;
+    // Unit tests of the Python gate scripts, then the tree audit itself.
+    run(Command::new("python3")
+        .args(["-m", "unittest", "discover", "-q", "-p", "test_*.py", "-s"])
+        .arg(repo_root().join("utils/rust-native")))?;
     python("audit_tree.py", &[])?;
     println!("xtask ci: all gates passed");
     Ok(())

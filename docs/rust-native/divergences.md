@@ -10,14 +10,24 @@ C++ does one of these:
 
 Every other difference is a bug.
 
-Each entry is cited, as `divergence D-NNNN`, by at least one test in
-`llvm-rs/`. `utils/rust-native/audit_tree.py` checks this in both directions.
+Each open entry is cited, as `divergence D-NNNN`, by at least one test in
+`llvm-rs/`. A test is one of these:
+- a file under a `tests/` directory, including `.ll` files of the
+  differential corpus;
+- a file in `fuzz/regressions/`;
+- the inline `#[cfg(test)] mod` of a Rust source.
+
+Citations in implementation code are welcome, but they do not count as a
+test. `utils/rust-native/audit_tree.py` checks both directions: every cited
+id has an entry, and every open entry has a test citation.
 At every upstream sync, `rn-upstream-sync` re-runs the reproductions against
 the new oracle. Once C++ behaves correctly, llvm-rs follows it and the entry
 moves to "Closed".
 
 Entry format: a `## D-NNNN: title` heading, then input, C++ (with the oracle
-revision), Rust, reason, and upstream report.
+revision), Rust, reason, and upstream report. A closed entry moves under
+`## Closed` with a `### D-NNNN: title` heading. Its citations may stay, and it
+needs no test.
 
 ## D-0001: bitcast pair folded through a byte into a pointer vector
 

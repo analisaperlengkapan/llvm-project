@@ -13,8 +13,9 @@ Checks, in order:
      upstream commit last merged into this branch. This includes uncommitted
      changes in the working tree.
   4. The LLVM pieces rustc needs are present (targets, tools, files).
-  5. ADR-0010: every `divergence D-NNNN` cited in llvm-rs/ has an entry in
-     docs/rust-native/divergences.md, and every entry is cited.
+  5. ADR-0010: every `divergence D-NNNN` cited in llvm-rs/ (Rust sources
+     and `.ll` test files) has an entry in docs/rust-native/divergences.md,
+     and every open entry is cited by a test, not only by implementation code.
 
 Adapted from irhasar/llvm-project@071ae221 .github/scripts/audit_tree.py.
 The upstream base is `git merge-base HEAD <upstream>`; `<upstream>` defaults
@@ -35,6 +36,67 @@ REPO_ROOT = HERE.parents[1]
 # ADR-0010 registry of deliberate behaviour differences, and how code cites it.
 DIVERGENCES = "docs/rust-native/divergences.md"
 DIVERGENCE_CITE = re.compile(r"\bdivergence (D-\d{4})\b")
+# Text formats a citation can appear in: Rust sources and IR test files (the
+# differential corpus). Binary fixtures such as `.bc` are not scanned.
+CITING_EXTENSIONS = (".rs", ".ll")
+# The start of an inline test module: `#[cfg(test)]`, maybe more attributes,
+# then `mod name {`. A `#[cfg(test)]` on a helper function does not count.
+TEST_MODULE = re.compile(
+    r"#\[cfg\(test\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{")
+
+
+def is_test_citation(path: str, text: str, offset: int) -> bool:
+    """Whether the citation at `offset` of `path` is in a test: a file under
+    a `tests` directory or in fuzz/regressions, or a Rust source after the
+    start of its inline test module (`#[cfg(test)] mod ... {`, which comes
+    last in a file in this code base)."""
+    if "tests" in path.split("/")[:-1] or path.startswith("llvm-rs/fuzz/regressions/"):
+        return True
+    if path.endswith(".rs"):
+        module = TEST_MODULE.search(text)
+        return module is not None and offset > module.start()
+    return False
+
+
+def check_divergences(registry: str, sources: dict[str, str]) -> tuple[list[str], int]:
+    """ADR-0010: `registry` is divergences.md, `sources` maps llvm-rs/ paths
+    to their text. Returns the failures and the number of open entries.
+
+    Open entries are `## D-NNNN:` headings before `## Closed`; closed ones are
+    `##` or `###` headings after it. Every citation must name an entry, and
+    every open entry needs a citation in a test."""
+    head, _, tail = registry.partition("\n## Closed")
+    open_entries = set(re.findall(r"^## (D-\d{4}):", head, re.MULTILINE))
+    closed = set(re.findall(r"^#{2,3} (D-\d{4}):", tail, re.MULTILINE))
+    failures: list[str] = []
+    tested: set[str] = set()
+    for path, text in sorted(sources.items()):
+        for match in DIVERGENCE_CITE.finditer(text):
+            entry = match.group(1)
+            if entry not in open_entries and entry not in closed:
+                message = f"divergence {entry} cited in {path} has no entry in {DIVERGENCES}"
+                if message not in failures:
+                    failures.append(message)
+            elif is_test_citation(path, text, match.start()):
+                tested.add(entry)
+    for entry in sorted(open_entries - tested):
+        failures.append(f"divergence {entry} in {DIVERGENCES} is cited by no test in llvm-rs/ "
+                        f"(add `divergence {entry}` to the test that covers it)")
+    return failures, len(open_entries)
+
+
+def read_sources(root: Path, paths: list[str]) -> dict[str, str]:
+    """The text of each path under llvm-rs/ that can cite a divergence. A
+    file deleted from the working tree but not from the index is skipped."""
+    sources = {}
+    for path in paths:
+        if not path.startswith("llvm-rs/") or not path.endswith(CITING_EXTENSIONS):
+            continue
+        try:
+            sources[path] = (root / path).read_text(errors="replace")
+        except (FileNotFoundError, IsADirectoryError):
+            continue
+    return sources
 
 # Entries owned by the rust-native branch. `utils` is mixed: utils/docs is an
 # oracle path, utils/rust-native is owned.
@@ -170,23 +232,14 @@ def main() -> int:
         if not (REPO_ROOT / relative).is_file():
             failures.append(f"required file missing: {relative}")
 
-    # 5. ADR-0010: the divergence registry and the code cite each other.
+    # 5. ADR-0010: the divergence registry and the tests cite each other.
+    # New files count before they are added, so the check works locally too.
     registry = REPO_ROOT / DIVERGENCES
-    entries = set(re.findall(r"^## (D-\d{4}):", registry.read_text(), re.MULTILINE)) \
-        if registry.is_file() else set()
-    cited: dict[str, str] = {}
-    for path in sorted(tracked):
-        if not path.startswith("llvm-rs/") or not path.endswith(".rs"):
-            continue
-        source = (REPO_ROOT / path).read_text(errors="replace")
-        for entry in DIVERGENCE_CITE.findall(source):
-            cited.setdefault(entry, path)
-    for entry, path in sorted(cited.items()):
-        if entry not in entries:
-            failures.append(f"divergence {entry} cited in {path} has no entry in {DIVERGENCES}")
-    for entry in sorted(entries - cited.keys()):
-        failures.append(f"divergence {entry} in {DIVERGENCES} is cited by no file in llvm-rs/ "
-                        "(add a test that says `divergence " + entry + "`)")
+    candidates = sorted(tracked | set(filter(None, git(
+        "ls-files", "--others", "--exclude-standard", "-z", "--", "llvm-rs").split("\0"))))
+    divergence_failures, entries = check_divergences(
+        registry.read_text() if registry.is_file() else "", read_sources(REPO_ROOT, candidates))
+    failures.extend(divergence_failures)
 
     if failures:
         print("rust-native tree audit FAILED:", file=sys.stderr)
@@ -197,7 +250,7 @@ def main() -> int:
     print(f"rust-native tree audit passed (upstream base {base[:12]}): "
           f"{len(prune)} pruned paths clean, {len(oracle)} oracle paths identical (R1), "
           f"{len(RUSTC_TARGETS)} rustc targets and {len(REQUIRED_TOOLS)} tools present, "
-          f"{len(entries)} divergences registered and cited.")
+          f"{entries} open divergences cited by tests.")
     return 0
 
 

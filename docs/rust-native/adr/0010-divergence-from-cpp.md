@@ -118,9 +118,12 @@ records:
 - the upstream report, or "not reported".
 
 It also has a test whose source mentions the entry's id (`divergence D-NNNN`).
-`utils/rust-native/audit_tree.py` checks the link in both directions: every
-id cited in `llvm-rs/` has an entry, and every entry is cited by at least one
-file. The `rn-upstream-sync` skill re-runs each entry's reproduction against
+`utils/rust-native/audit_tree.py` checks the link in both directions:
+- every id cited in `llvm-rs/` (Rust sources and `.ll` test files) has an
+  entry;
+- every open entry is cited by at least one test.
+
+A citation in implementation code alone does not count. The `rn-upstream-sync` skill re-runs each entry's reproduction against
 the new oracle. When C++ behaviour changes, Rust follows it and the entry is
 closed.
 
