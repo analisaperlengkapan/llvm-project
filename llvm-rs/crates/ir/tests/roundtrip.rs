@@ -1,6 +1,6 @@
 use llvm_rust_ir::{
-    InstKind, Metadata, Operand, Type, parse_module, print_module, upgrade_bf16_intrinsics,
-    verify_module,
+    InstKind, Metadata, Operand, Type, canonicalize_data_layout, parse_module, print_module,
+    upgrade_bf16_intrinsics, verify_module,
 };
 
 fn roundtrip(source: &str) -> String {
@@ -2149,6 +2149,23 @@ entry:
 
 #[test]
 fn data_layout_canonicalization_matches_llvm_target_rules() {
+    // UpgradeDataLayoutString, which the bitcode reader applies.
+    assert_eq!(
+        canonicalize_data_layout(
+            "e-m:e-p:32:32-i64:64-n8:16:32-S128",
+            Some("i386-unknown-linux-gnu")
+        ),
+        "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n8:16:32-S128"
+    );
+    assert_eq!(
+        canonicalize_data_layout(
+            "e-m:e-p:32:32-i64:64-n32-S128",
+            Some("riscv32-unknown-linux-gnu")
+        ),
+        "e-m:e-p:32:32-i64:64-n32-S128"
+    );
+
+    // LLParser does not upgrade: textual IR keeps the layout it spells.
     let x86 = r#"
 target datalayout = "e-m:e-p:32:32-i64:64-n8:16:32-S128"
 target triple = "i386-unknown-linux-gnu"
@@ -2156,20 +2173,7 @@ target triple = "i386-unknown-linux-gnu"
     let module = parse_module(x86).expect("parse x86 module");
     let text = print_module(&module);
     assert!(
-        text.contains(
-            r#"target datalayout = "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n8:16:32-S128""#
-        ),
-        "{text}"
-    );
-
-    let riscv = r#"
-target datalayout = "e-m:e-p:32:32-i64:64-n32-S128"
-target triple = "riscv32-unknown-linux-gnu"
-"#;
-    let module = parse_module(riscv).expect("parse riscv module");
-    let text = print_module(&module);
-    assert!(
-        text.contains(r#"target datalayout = "e-m:e-p:32:32-i64:64-n32-S128""#),
+        text.contains(r#"target datalayout = "e-m:e-p:32:32-i64:64-n8:16:32-S128""#),
         "{text}"
     );
 }
@@ -4454,9 +4458,9 @@ fn rejects_invalid_casts_and_geps() {
 #[test]
 fn allows_valid_casts_and_geps() {
     let cases = [
-        r#"define i64 @f(ptr %p) {
-  %r = bitcast ptr %p to i64
-  ret i64 %r
+        r#"define b64 @f(ptr %p) {
+  %r = bitcast ptr %p to b64
+  ret b64 %r
 }"#,
         r#"define <2 x float> @f(i64 %x) {
   %r = bitcast i64 %x to <2 x float>

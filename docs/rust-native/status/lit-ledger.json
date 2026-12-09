@@ -13,14 +13,14 @@
  ],
  "summary": {
   "all": {
-   "FAIL": 617,
-   "PASS": 693,
+   "FAIL": 543,
+   "PASS": 767,
    "UNSUPPORTED": 35,
    "XFAIL": 1
   },
   "exercising_rust_tools": {
-   "FAIL": 613,
-   "PASS": 515,
+   "FAIL": 539,
+   "PASS": 589,
    "UNSUPPORTED": 33,
    "XFAIL": 1
   }
@@ -231,11 +231,11 @@
    "rust": true
   },
   "Assembler/2007-01-16-CrashOnBadCast.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/2007-01-16-CrashOnBadCast2.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/2007-03-18-InvalidNumberedVar.ll": {
@@ -439,11 +439,11 @@
    "rust": true
   },
   "Assembler/alloca-addrspace-parse-error-0.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/alloca-addrspace-parse-error-1.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/alloca-addrspace0.ll": {
@@ -747,7 +747,7 @@
    "rust": true
   },
   "Assembler/dbg-record-invalid-1.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/dbg-record-invalid-2.ll": {
@@ -755,7 +755,7 @@
    "rust": true
   },
   "Assembler/dbg-record-invalid-3.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/dbg-record-invalid-4.ll": {
@@ -803,7 +803,7 @@
    "rust": true
   },
   "Assembler/dicompileunit-conflicting-language-fields.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/dicompileunit-invalid-language-version.ll": {
@@ -911,7 +911,7 @@
    "rust": true
   },
   "Assembler/dll-storage-class-local-linkage.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/dllimport-dsolocal-diag.ll": {
@@ -1159,27 +1159,27 @@
    "rust": true
   },
   "Assembler/internal-hidden-alias.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/internal-hidden-function.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/internal-hidden-variable.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/internal-protected-alias.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/internal-protected-function.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/internal-protected-variable.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-addrspace.ll": {
@@ -1263,7 +1263,7 @@
    "rust": true
   },
   "Assembler/invalid-dicompileunit-emissionkind-bad.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-dicompileunit-language-bad.ll": {
@@ -1271,15 +1271,15 @@
    "rust": true
   },
   "Assembler/invalid-dicompileunit-language-overflow.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-dicompileunit-missing-language.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-dicompileunit-null-file.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-dicompileunit-uniqued.ll": {
@@ -1287,23 +1287,23 @@
    "rust": true
   },
   "Assembler/invalid-dicompositetype-missing-tag.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-diderivedtype-missing-basetype.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-diderivedtype-missing-tag.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-dienumerator-missing-name.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-dienumerator-missing-value.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-diexpression-arg-negative.ll": {
@@ -1327,63 +1327,63 @@
    "rust": true
   },
   "Assembler/invalid-difile-missing-directory.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-difile-missing-filename.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-diflag-bad.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-diglobalvariable-empty-name.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-diimportedentity-missing-scope.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-diimportedentity-missing-tag.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-dilexicalblock-missing-scope.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-dilexicalblock-null-scope.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-dilexicalblockfile-missing-discriminator.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-dilexicalblockfile-missing-scope.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-dilexicalblockfile-null-scope.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-dilocalvariable-arg-large.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-dilocalvariable-arg-negative.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-dilocalvariable-missing-scope.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-dilocalvariable-null-scope.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-dilocation-field-bad.ll": {
@@ -1391,31 +1391,31 @@
    "rust": true
   },
   "Assembler/invalid-dilocation-field-twice.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-dilocation-missing-scope-2.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-dilocation-missing-scope.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-dilocation-null-scope.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-dilocation-overflow-column.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-dilocation-overflow-line.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-dinamespace-missing-namespace.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-disubprogram-uniqued-definition.ll": {
@@ -1423,7 +1423,7 @@
    "rust": true
   },
   "Assembler/invalid-disubrange-count-large.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-disubrange-count-negative.ll": {
@@ -1435,23 +1435,23 @@
    "rust": true
   },
   "Assembler/invalid-disubrange-lowerBound-max.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-disubrange-lowerBound-min.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-disubroutinetype-missing-types.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-ditemplatetypeparameter-missing-type.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-ditemplatevalueparameter-missing-value.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-fp80hex.ll": {
@@ -1459,19 +1459,19 @@
    "rust": true
   },
   "Assembler/invalid-generic-debug-node-tag-bad.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-generic-debug-node-tag-missing.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-generic-debug-node-tag-overflow.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-generic-debug-node-tag-wrong-type.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-gep-missing-explicit-type.ll": {
@@ -1703,7 +1703,7 @@
    "rust": true
   },
   "Assembler/invalid_cast4.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid_denormal_fpenv.ll": {
@@ -1947,27 +1947,27 @@
    "rust": true
   },
   "Assembler/private-hidden-alias.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/private-hidden-function.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/private-hidden-variable.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/private-protected-alias.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/private-protected-function.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/private-protected-variable.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/ptrauth-const.ll": {
@@ -3947,19 +3947,19 @@
    "rust": false
   },
   "Verifier/bitcast-address-space-nested-global-cycle.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/bitcast-address-space-nested-global.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/bitcast-address-space-through-constant-inttoptr-inside-gep-instruction.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/bitcast-address-space-through-constant-inttoptr.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/bitcast-address-space-through-gep-2.ll": {
@@ -3967,19 +3967,19 @@
    "rust": true
   },
   "Verifier/bitcast-address-space-through-gep.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/bitcast-address-space-through-inttoptr.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/bitcast-address-spaces.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/bitcast-alias-address-space.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/bitcast-byte-constexpr-neg.ll": {
@@ -3999,7 +3999,7 @@
    "rust": false
   },
   "Verifier/bitcast-pointer-vector-neg.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/bitcast-unsupported-type-neg.ll": {
@@ -4007,15 +4007,15 @@
    "rust": true
   },
   "Verifier/bitcast-vector-pointer-as-neg.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/bitcast-vector-pointer-as.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/bitcast-vector-pointer-neg.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/bitcast-vector-pointer-pos.ll": {

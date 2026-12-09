@@ -1102,15 +1102,15 @@ fn verify_cast(
     op: CastOp,
     errors: &mut Vec<VerifyError>,
 ) {
-    let Some((from_scalar, from_len)) = scalar_shape(module, from) else {
+    if scalar_shape(module, from).is_none() {
         errors.push(Error::verify("cast source type is invalid"));
         return;
-    };
-    let Some((to_scalar, to_len)) = scalar_shape(module, to) else {
+    }
+    if scalar_shape(module, to).is_none() {
         errors.push(Error::verify("cast target type is invalid"));
         return;
-    };
-    if from_len != to_len && op != CastOp::BitCast {
+    }
+    if !cast_is_valid(module, op, from, to) {
         errors.push(Error::verify(format!(
             "invalid cast opcode for cast from '{}' to '{}'",
             module.types.display_bounded(from, 512),
@@ -1118,69 +1118,127 @@ fn verify_cast(
         )));
         return;
     }
-    let from_ty = module.types.get(from_scalar);
-    let to_ty = module.types.get(to_scalar);
-    let from_bits = module.type_bit_width(from_scalar);
-    let to_bits = module.type_bit_width(to_scalar);
-    let valid = match op {
-        CastOp::Trunc => {
-            from_ty.is_integer()
-                && to_ty.is_integer()
-                && from_bits.zip(to_bits).is_some_and(|(a, b)| a > b)
-        }
+    // Verifier::visitBitCastInst: the sizes under the module's data layout,
+    // which castIsValid does not look at (a pointer and a byte may differ).
+    // A TypeSize is a minimum width and a scalable flag; both must match.
+    if op == CastOp::BitCast
+        && (module.type_bit_width(from) != module.type_bit_width(to)
+            || scalar_and_scalable(module, from).1 != scalar_and_scalable(module, to).1)
+    {
+        errors.push(Error::verify("Invalid bitcast"));
+    }
+}
+
+/// The scalar type and LLVM's `ElementCount` of `ty`: `None` for a scalar,
+/// `Some((len, scalable))` for a vector. LLVM encodes a scalar as a fixed
+/// count of 0, which is only sound because it rejects zero-lane vectors;
+/// keeping the shapes apart does not depend on every reader doing so.
+fn element_count(module: &Module, ty: TypeId) -> (TypeId, Option<(u32, bool)>) {
+    match module.types.get(ty) {
+        Type::Vector {
+            elem,
+            len,
+            scalable,
+        } => (*elem, Some((*len, *scalable))),
+        _ => (ty, None),
+    }
+}
+
+/// `Type::getPrimitiveSizeInBits` of a scalar: 0 for pointers and other
+/// types without a fixed primitive size. It never consults the data layout.
+fn primitive_scalar_bits(module: &Module, scalar: TypeId) -> u32 {
+    match module.types.get(scalar) {
+        Type::Int(bits) | Type::Byte(bits) => *bits,
+        Type::Float(kind) => kind.bits(),
+        Type::X86Mmx => 64,
+        _ => 0,
+    }
+}
+
+/// `CastInst::castIsValid`: whether `op` may convert a `from` value to
+/// `to`. Like LLVM's, it does not depend on the data layout, so the parser
+/// can apply it before the layout is final; the verifier adds the size
+/// check for bitcasts. It rejects aggregates before looking at any size,
+/// so a self-referential struct is never measured.
+pub(crate) fn cast_is_valid(module: &Module, op: CastOp, from: TypeId, to: TypeId) -> bool {
+    let types = &module.types;
+    if !types.is_valid(from) || !types.is_valid(to) {
+        return false;
+    }
+    // isFirstClassType() && !isAggregateType().
+    let simple = |ty: &Type| {
+        !matches!(
+            ty,
+            Type::Void
+                | Type::Function { .. }
+                | Type::Struct { .. }
+                | Type::Opaque
+                | Type::Array { .. }
+        )
+    };
+    if !simple(types.get(from)) || !simple(types.get(to)) {
+        return false;
+    }
+    let (src_scalar, src_ec) = element_count(module, from);
+    let (dst_scalar, dst_ec) = element_count(module, to);
+    let src = types.get(src_scalar);
+    let dst = types.get(dst_scalar);
+    let int = |ty: &Type| matches!(ty, Type::Int(_));
+    let fp = |ty: &Type| matches!(ty, Type::Float(_));
+    let ptr = |ty: &Type| matches!(ty, Type::Pointer(_));
+    let src_bits = || primitive_scalar_bits(module, src_scalar);
+    let dst_bits = || primitive_scalar_bits(module, dst_scalar);
+    match op {
+        CastOp::Trunc => int(src) && int(dst) && src_ec == dst_ec && src_bits() > dst_bits(),
         CastOp::ZExt | CastOp::SExt => {
-            from_ty.is_integer()
-                && to_ty.is_integer()
-                && from_bits.zip(to_bits).is_some_and(|(a, b)| a < b)
+            int(src) && int(dst) && src_ec == dst_ec && src_bits() < dst_bits()
         }
-        CastOp::FPTrunc => {
-            matches!(from_ty, Type::Float(_))
-                && matches!(to_ty, Type::Float(_))
-                && from_bits.zip(to_bits).is_some_and(|(a, b)| a > b)
-        }
-        CastOp::FPExt => {
-            matches!(from_ty, Type::Float(_))
-                && matches!(to_ty, Type::Float(_))
-                && from_bits.zip(to_bits).is_some_and(|(a, b)| a < b)
-        }
-        CastOp::FPToUI | CastOp::FPToSI => matches!(from_ty, Type::Float(_)) && to_ty.is_integer(),
-        CastOp::UIToFP | CastOp::SIToFP => from_ty.is_integer() && matches!(to_ty, Type::Float(_)),
-        CastOp::PtrToInt | CastOp::PtrToAddr => {
-            matches!(from_ty, Type::Pointer(_)) && to_ty.is_integer()
-        }
-        CastOp::IntToPtr => from_ty.is_integer() && matches!(to_ty, Type::Pointer(_)),
+        CastOp::FPTrunc => fp(src) && fp(dst) && src_ec == dst_ec && src_bits() > dst_bits(),
+        CastOp::FPExt => fp(src) && fp(dst) && src_ec == dst_ec && src_bits() < dst_bits(),
+        CastOp::UIToFP | CastOp::SIToFP => int(src) && fp(dst) && src_ec == dst_ec,
+        CastOp::FPToUI | CastOp::FPToSI => fp(src) && int(dst) && src_ec == dst_ec,
+        CastOp::PtrToAddr | CastOp::PtrToInt => src_ec == dst_ec && ptr(src) && int(dst),
+        CastOp::IntToPtr => src_ec == dst_ec && int(src) && ptr(dst),
         CastOp::BitCast => {
-            let first_class = |ty: &Type| {
+            // isSingleValueType() and not a target extension type.
+            let single = |ty: &Type| {
                 matches!(
                     ty,
-                    Type::Int(_)
-                        | Type::Byte(_)
-                        | Type::Float(_)
-                        | Type::Pointer(_)
-                        | Type::Vector { .. }
-                        | Type::X86Mmx
+                    Type::Int(_) | Type::Byte(_) | Type::Float(_) | Type::Pointer(_) | Type::X86Mmx
                 )
             };
-            first_class(from_ty)
-                && first_class(to_ty)
-                && module
-                    .type_bit_width(from)
-                    .zip(module.type_bit_width(to))
-                    .is_some_and(|(a, b)| a == b)
+            if !single(src) || !single(dst) {
+                return false;
+            }
+            let byte = |ty: &Type| matches!(ty, Type::Byte(_));
+            // Pointers convert to and from bytes of any width here.
+            if (ptr(src) && byte(dst)) || (byte(src) && ptr(dst)) {
+                return true;
+            }
+            match (src, dst) {
+                (Type::Pointer(src_as), Type::Pointer(dst_as)) => {
+                    src_as == dst_as
+                        && match (src_ec, dst_ec) {
+                            (Some(_), Some(_)) => src_ec == dst_ec,
+                            (Some(ec), None) | (None, Some(ec)) => ec == (1, false),
+                            (None, None) => true,
+                        }
+                }
+                (Type::Pointer(_), _) | (_, Type::Pointer(_)) => false,
+                // getPrimitiveSizeInBits of the whole types, scalable or not.
+                _ => {
+                    let total = |bits: u32, ec: Option<(u32, bool)>| {
+                        let (len, scalable) = ec.unwrap_or((1, false));
+                        (u64::from(bits) * u64::from(len), scalable)
+                    };
+                    total(src_bits(), src_ec) == total(dst_bits(), dst_ec)
+                }
+            }
         }
-        CastOp::AddrSpaceCast => {
-            matches!(
-                (&from_ty, &to_ty),
-                (Type::Pointer(a), Type::Pointer(b)) if a != b
-            )
-        }
-    };
-    if !valid {
-        errors.push(Error::verify(format!(
-            "invalid cast opcode for cast from '{}' to '{}'",
-            module.types.display_bounded(from, 512),
-            module.types.display_bounded(to, 512)
-        )));
+        CastOp::AddrSpaceCast => match (src, dst) {
+            (Type::Pointer(src_as), Type::Pointer(dst_as)) => src_as != dst_as && src_ec == dst_ec,
+            _ => false,
+        },
     }
 }
 

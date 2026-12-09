@@ -201,12 +201,6 @@ fn finish_parsed_module(
     }
     parser.module.resolve_forward_references();
     parser.module.resolve_forward_operands()?;
-    if let Some(layout) = parser.module.data_layout.clone() {
-        parser.module.data_layout = Some(crate::canonicalize_data_layout(
-            &layout,
-            parser.module.target_triple.as_deref(),
-        ));
-    }
     let program_addrspace = parser.module.program_address_space();
     let explicit_addrspaces = std::mem::take(&mut parser.explicit_function_addrspaces);
     for function in parser.module.functions.values_mut() {
@@ -5894,6 +5888,24 @@ enum DebugName {
     Number(u64),
 }
 
+/// Where one field of a specialized metadata node was written, for
+/// diagnostics at the positions LLParser reports them.
+#[derive(Clone, Copy)]
+struct DebugFieldSpan {
+    value: Span,
+    /// The field's flag names in `Parser::debug_name_spans`.
+    names: (u32, u32),
+}
+
+/// The node whose fields are being validated: field spans start at
+/// `fields` in `Parser::debug_field_spans`.
+#[derive(Clone, Copy, Default)]
+struct DebugNodeSpans {
+    tag: Span,
+    close: Span,
+    fields: usize,
+}
+
 fn debug_field<'a>(
     fields: &'a [(&str, DebugFieldValue)],
     name: &str,
@@ -6116,6 +6128,11 @@ struct Parser<'a> {
     empty_di_expression: Option<MetadataId>,
     di_expression_cache: FastHashMap<&'a str, MetadataId>,
     debug_fields: Vec<(&'a str, DebugFieldValue)>,
+    /// Stacks (nested nodes push above their parent and pop when done) of
+    /// field and flag-name positions, parallel to `debug_fields`.
+    debug_field_spans: Vec<DebugFieldSpan>,
+    debug_name_spans: Vec<Span>,
+    debug_node: DebugNodeSpans,
     metadata_operand_scratch: Vec<MetadataOperand>,
     metadata_line_cache: FastHashMap<&'a str, MetadataId>,
     metadata_redirects: FastHashMap<MetadataId, MetadataId>,
@@ -6175,6 +6192,9 @@ impl<'a> Parser<'a> {
             empty_di_expression: None,
             di_expression_cache: FastHashMap::default(),
             debug_fields: Vec::new(),
+            debug_field_spans: Vec::new(),
+            debug_name_spans: Vec::new(),
+            debug_node: DebugNodeSpans::default(),
             metadata_operand_scratch: Vec::new(),
             metadata_line_cache: FastHashMap::default(),
             metadata_redirects: FastHashMap::default(),
@@ -6842,7 +6862,7 @@ impl<'a> Parser<'a> {
                 let TokenKind::Meta(name) = token.kind else {
                     unreachable!("debug tag token changed");
                 };
-                let (node, _) = self.parse_debug_node(&name, false)?;
+                let (node, _) = self.parse_debug_node(&name, token.span, false)?;
                 if let Metadata::Debug(debug_node) = &node
                     && !debug_node.distinct
                     && let Some(existing) = self.cached_debug_node(debug_node)
@@ -6899,7 +6919,12 @@ impl<'a> Parser<'a> {
         Ok(nodes)
     }
 
-    fn parse_debug_node(&mut self, tag: &str, distinct: bool) -> Result<(Metadata, bool)> {
+    fn parse_debug_node(
+        &mut self,
+        tag: &str,
+        tag_span: Span,
+        distinct: bool,
+    ) -> Result<(Metadata, bool)> {
         self.expect_punct('(')?;
         self.skip_eol();
         if tag == "DIExpression" {
@@ -6914,6 +6939,8 @@ impl<'a> Parser<'a> {
         }
         let mut fields = std::mem::take(&mut self.debug_fields);
         fields.clear();
+        let span_base = self.debug_field_spans.len();
+        let name_base = self.debug_name_spans.len();
         while !self.at_punct(')') {
             let token = self.take();
             let TokenKind::Ident(name) = token.kind else {
@@ -6928,14 +6955,21 @@ impl<'a> Parser<'a> {
                     token.span,
                 ));
             };
-            self.expect_punct(':')?;
             if fields.iter().any(|(field, _)| *field == name) {
-                return Err(
-                    self.error(format!("field '{name}' cannot be specified more than once"))
-                );
+                return Err(Error::parse_at(
+                    format!("field '{name}' cannot be specified more than once"),
+                    token.span,
+                ));
             }
+            self.expect_punct(':')?;
+            let value_span = self.peek().span;
+            let names_start = self.debug_name_spans.len() as u32;
             let value = self.parse_debug_field_value()?;
             fields.push((name, value));
+            self.debug_field_spans.push(DebugFieldSpan {
+                value: value_span,
+                names: (names_start, self.debug_name_spans.len() as u32),
+            });
             self.skip_eol();
             if self.eat_punct(',') {
                 self.skip_eol();
@@ -6943,9 +6977,19 @@ impl<'a> Parser<'a> {
             }
             break;
         }
+        let close = self.peek().span;
         self.expect_punct(')')?;
+        // Nested nodes have popped their spans: the ones above the bases
+        // belong to this node.
+        self.debug_node = DebugNodeSpans {
+            tag: tag_span,
+            close,
+            fields: span_base,
+        };
         self.validate_debug_fields(tag, &fields)?;
         let kind = self.build_debug_kind(tag, &fields)?;
+        self.debug_field_spans.truncate(span_base);
+        self.debug_name_spans.truncate(name_base);
         self.debug_fields = fields;
         Ok((
             Metadata::Debug(Box::new(DebugNode { distinct, kind })),
@@ -7031,6 +7075,7 @@ impl<'a> Parser<'a> {
         }
         if let TokenKind::Int(value) = self.peek_kind() {
             let raw_value = *value;
+            let int_span = self.peek().span;
             self.advance();
             if negative {
                 let signed = if explicit_negative {
@@ -7063,6 +7108,7 @@ impl<'a> Parser<'a> {
             };
             if self.at_punct('|') {
                 let mut names = vec![DebugName::Number(value)];
+                self.debug_name_spans.push(int_span);
                 while self.eat_punct('|') {
                     names.push(self.parse_debug_flag_name()?);
                 }
@@ -7079,6 +7125,7 @@ impl<'a> Parser<'a> {
                 unreachable!("debug field name token changed");
             };
             let mut names = vec![DebugName::Ident(first.into_owned())];
+            self.debug_name_spans.push(token.span);
             while self.eat_punct('|') {
                 names.push(self.parse_debug_flag_name()?);
             }
@@ -7088,6 +7135,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_debug_flag_name(&mut self) -> Result<DebugName> {
+        self.debug_name_spans.push(self.peek().span);
         if let TokenKind::Int(value) = self.peek_kind() {
             let value = *value;
             self.advance();
@@ -7136,17 +7184,59 @@ impl<'a> Parser<'a> {
         Ok(elements)
     }
 
+    /// Where field `name` of the node being validated was written.
+    fn debug_field_span(
+        &self,
+        fields: &[(&str, DebugFieldValue)],
+        name: &str,
+    ) -> Option<DebugFieldSpan> {
+        let index = fields.iter().position(|(field, _)| *field == name)?;
+        self.debug_field_spans
+            .get(self.debug_node.fields + index)
+            .copied()
+    }
+
+    /// An error at the value of field `name`, where LLParser reports
+    /// invalid values; at the closing parenthesis if the field is absent.
+    fn debug_value_error(
+        &self,
+        fields: &[(&str, DebugFieldValue)],
+        name: &str,
+        message: impl Into<String>,
+    ) -> Error {
+        let span = self
+            .debug_field_span(fields, name)
+            .map_or(self.debug_node.close, |span| span.value);
+        Error::parse_at(message, span)
+    }
+
+    /// An error at the node's `!DI...` keyword, where LLParser reports
+    /// checks that involve several fields.
+    fn debug_node_error(&self, message: impl Into<String>) -> Error {
+        Error::parse_at(message, self.debug_node.tag)
+    }
+
+    fn debug_missing_field(&self, name: &str) -> Error {
+        // REQUIRE_FIELD in LLParser: at the closing parenthesis.
+        Error::parse_at(
+            format!("missing required field '{name}'"),
+            self.debug_node.close,
+        )
+    }
+
     fn debug_required(&self, fields: &[(&str, DebugFieldValue)], name: &str) -> Result<()> {
         if debug_field(fields, name).is_none() {
-            return Err(self.error(format!("missing required field '{name}'")));
+            return Err(self.debug_missing_field(name));
         }
         Ok(())
     }
 
     fn debug_required_nonnull(&self, fields: &[(&str, DebugFieldValue)], name: &str) -> Result<()> {
         match debug_field(fields, name) {
-            None => Err(self.error(format!("missing required field '{name}'"))),
-            Some(DebugFieldValue::Null) => Err(self.error(format!("'{name}' cannot be null"))),
+            None => Err(self.debug_missing_field(name)),
+            Some(DebugFieldValue::Null) => {
+                Err(self.debug_value_error(fields, name, format!("'{name}' cannot be null")))
+            }
             Some(_) => Ok(()),
         }
     }
@@ -7163,14 +7253,23 @@ impl<'a> Parser<'a> {
             Some(DebugFieldValue::Signed(value)) if *value >= 0 && (*value as u64) <= limit => {
                 Ok(())
             }
-            Some(DebugFieldValue::Signed(value)) if *value < 0 => {
-                Err(self.error(format!("expected unsigned integer for '{name}'")))
-            }
-            Some(DebugFieldValue::Int(_) | DebugFieldValue::Signed(_)) => {
-                Err(self.error(format!("value for '{name}' too large, limit is {limit}")))
-            }
+            Some(DebugFieldValue::Signed(value)) if *value < 0 => Err(self.debug_value_error(
+                fields,
+                name,
+                format!("expected unsigned integer for '{name}'"),
+            )),
+            Some(DebugFieldValue::Int(_) | DebugFieldValue::Signed(_)) => Err(self
+                .debug_value_error(
+                    fields,
+                    name,
+                    format!("value for '{name}' too large, limit is {limit}"),
+                )),
             Some(DebugFieldValue::Names(_)) => Ok(()),
-            Some(_) => Err(self.error(format!("expected unsigned integer for '{name}'"))),
+            Some(_) => Err(self.debug_value_error(
+                fields,
+                name,
+                format!("expected unsigned integer for '{name}'"),
+            )),
         }
     }
 
@@ -7178,13 +7277,21 @@ impl<'a> Parser<'a> {
         self.debug_required_nonnull(fields, name)?;
         match debug_field(fields, name) {
             Some(DebugFieldValue::Names(names)) => {
-                for name in names {
-                    match name {
-                        DebugName::Ident(name) if debug::parse_tag(name).is_none() => {
-                            return Err(self.error(format!("invalid DWARF tag '{name}'")));
+                for value in names {
+                    match value {
+                        DebugName::Ident(tag) if debug::parse_tag(tag).is_none() => {
+                            return Err(self.debug_value_error(
+                                fields,
+                                name,
+                                format!("invalid DWARF tag '{tag}'"),
+                            ));
                         }
                         DebugName::Number(value) if *value > 0xffff => {
-                            return Err(self.error("value for 'tag' too large, limit is 65535"));
+                            return Err(self.debug_value_error(
+                                fields,
+                                name,
+                                "value for 'tag' too large, limit is 65535",
+                            ));
                         }
                         _ => {}
                     }
@@ -7193,10 +7300,10 @@ impl<'a> Parser<'a> {
             }
             Some(DebugFieldValue::Int(value)) if *value <= 0xffff => Ok(()),
             Some(DebugFieldValue::Signed(value)) if *value >= 0 && *value <= 0xffff => Ok(()),
-            Some(DebugFieldValue::Int(_) | DebugFieldValue::Signed(_)) => {
-                Err(self.error("value for 'tag' too large, limit is 65535"))
-            }
-            Some(_) => Err(self.error("expected DWARF tag")),
+            Some(DebugFieldValue::Int(_) | DebugFieldValue::Signed(_)) => Err(
+                self.debug_value_error(fields, name, "value for 'tag' too large, limit is 65535")
+            ),
+            Some(_) => Err(self.debug_value_error(fields, name, "expected DWARF tag")),
             None => unreachable!("required field checked above"),
         }
     }
@@ -7210,11 +7317,23 @@ impl<'a> Parser<'a> {
         let Some(DebugFieldValue::Names(names)) = debug_field(fields, name) else {
             return Ok(());
         };
-        for name in names {
-            if let DebugName::Ident(name) = name
-                && parse(name).is_none()
+        let spans = self.debug_field_span(fields, name).map(|span| span.names);
+        for (index, flag) in names.iter().enumerate() {
+            if let DebugName::Ident(flag) = flag
+                && parse(flag).is_none()
             {
-                return Err(self.error(format!("invalid debug info flag '{name}'")));
+                let message = format!("invalid debug info flag '{flag}'");
+                // At the flag itself, like LLParser's parseFlag.
+                let span = spans.and_then(|(start, end)| {
+                    let at = start as usize + index;
+                    (at < end as usize)
+                        .then(|| self.debug_name_spans.get(at).copied())
+                        .flatten()
+                });
+                return Err(match span {
+                    Some(span) => Error::parse_at(message, span),
+                    None => self.debug_value_error(fields, name, message),
+                });
             }
         }
         Ok(())
@@ -7272,29 +7391,45 @@ impl<'a> Parser<'a> {
             "DITemplateValueParameter" => self.debug_required(fields, "value")?,
             "DISubrange" | "DIGenericSubrange" => {
                 if matches!(debug_field(fields, "count"), Some(DebugFieldValue::Null)) {
-                    return Err(self.error("'count' cannot be null"));
+                    return Err(self.debug_value_error(fields, "count", "'count' cannot be null"));
                 }
                 for name in ["count", "lowerBound"] {
                     match debug_field(fields, name) {
                         Some(DebugFieldValue::Int(value)) if *value > i64::MAX as u64 => {
-                            return Err(self.error(format!(
-                                "value for '{name}' too large, limit is 9223372036854775807"
-                            )));
+                            return Err(self.debug_value_error(
+                                fields,
+                                name,
+                                format!(
+                                    "value for '{name}' too large, limit is 9223372036854775807"
+                                ),
+                            ));
                         }
                         Some(DebugFieldValue::WideInt(_)) => {
-                            return Err(self.error(format!(
-                                "value for '{name}' too large, limit is 9223372036854775807"
-                            )));
+                            return Err(self.debug_value_error(
+                                fields,
+                                name,
+                                format!(
+                                    "value for '{name}' too large, limit is 9223372036854775807"
+                                ),
+                            ));
                         }
                         Some(DebugFieldValue::WideSigned(value)) if *value > i64::MAX as i128 => {
-                            return Err(self.error(format!(
-                                "value for '{name}' too large, limit is 9223372036854775807"
-                            )));
+                            return Err(self.debug_value_error(
+                                fields,
+                                name,
+                                format!(
+                                    "value for '{name}' too large, limit is 9223372036854775807"
+                                ),
+                            ));
                         }
                         Some(DebugFieldValue::WideSigned(value)) if *value < i64::MIN as i128 => {
-                            return Err(self.error(format!(
-                                "value for '{name}' too small, limit is -9223372036854775808"
-                            )));
+                            return Err(self.debug_value_error(
+                                fields,
+                                name,
+                                format!(
+                                    "value for '{name}' too small, limit is -9223372036854775808"
+                                ),
+                            ));
                         }
                         _ => {}
                     }
@@ -7313,7 +7448,7 @@ impl<'a> Parser<'a> {
             && tag == "DIGlobalVariable"
             && bytes.is_empty()
         {
-            return Err(self.error("'name' cannot be empty"));
+            return Err(self.debug_value_error(fields, "name", "'name' cannot be empty"));
         }
         self.debug_flags_valid(fields, "flags", debug::parse_di_flag)?;
         self.debug_flags_valid(fields, "spFlags", debug::parse_subprogram_flag)?;
@@ -7570,7 +7705,7 @@ impl<'a> Parser<'a> {
                 let language_field = debug_field(fields, "language");
                 let source_name = debug_field(fields, "sourceLanguageName");
                 if language_field.is_some() && source_name.is_some() {
-                    return Err(self.error(
+                    return Err(self.debug_node_error(
                         "can only specify one of 'language' and 'sourceLanguageName' on !DICompileUnit",
                     ));
                 }
@@ -7585,12 +7720,12 @@ impl<'a> Parser<'a> {
                             })?;
                     value | (1u64 << 63)
                 } else {
-                    return Err(self.error(
-                        "missing one of 'language' or 'sourceLanguageName' on !DICompileUnit",
+                    return Err(self.debug_node_error(
+                        "missing one of 'language' or 'sourceLanguageName', required for !DICompileUnit",
                     ));
                 };
                 if debug_field(fields, "sourceLanguageVersion").is_some() && source_name.is_none() {
-                    return Err(self.error(
+                    return Err(self.debug_node_error(
                         "'sourceLanguageVersion' requires an associated 'sourceLanguageName' on !DICompileUnit",
                     ));
                 }
@@ -7912,8 +8047,9 @@ impl<'a> Parser<'a> {
             && debug::is_tag(name)
         {
             let tag = name.to_string();
+            let tag_span = self.peek().span;
             self.advance();
-            return self.parse_debug_node(&tag, distinct);
+            return self.parse_debug_node(&tag, tag_span, distinct);
         }
         self.expect_punct('!')?;
         let mut operands = Vec::new();
@@ -8055,7 +8191,7 @@ impl<'a> Parser<'a> {
                         self.mark_metadata_resolved(id);
                         return Ok(MetadataOperand::Inline(id));
                     }
-                    let (node, _) = self.parse_debug_node(&name, false)?;
+                    let (node, _) = self.parse_debug_node(&name, span, false)?;
                     let id = self.module.add_metadata(node);
                     if let Some(text) = expression_text {
                         self.di_expression_cache.insert(text, id);
@@ -8287,10 +8423,16 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn parse_debug_record(&mut self, function: &mut Function, name: &str) -> Result<DebugRecord> {
+    fn parse_debug_record(
+        &mut self,
+        function: &mut Function,
+        name: &str,
+        record_span: Span,
+    ) -> Result<DebugRecord> {
         if self.saw_debug_intrinsic {
-            return Err(self.error(
+            return Err(Error::parse_at(
                 "debug record should not appear in a module containing debug info intrinsics",
+                record_span,
             ));
         }
         self.saw_debug_record = true;
@@ -8685,6 +8827,8 @@ impl<'a> Parser<'a> {
             return Err(self
                 .error("expected `global`, `constant`, `alias`, or `ifunc` in global definition"));
         }
+        // LLParser checks these before the type, at the symbol's name.
+        check_local_linkage(linkage, visibility, dll_storage, span)?;
         let (ty, init) = if kind.is_alias() {
             let value_ty = self.parse_type()?;
             self.expect_punct(',')?;
@@ -8937,6 +9081,8 @@ impl<'a> Parser<'a> {
         let mut local_unnamed_addr = false;
         let mut calling_conv = 0;
         let mut ret_attrs = Vec::new();
+        // LLParser's LinkageLoc: the first token of the function header.
+        let linkage_loc = self.peek().span;
         loop {
             let text = match self.peek_kind() {
                 TokenKind::Ident(text) => text.clone(),
@@ -9024,6 +9170,7 @@ impl<'a> Parser<'a> {
             }
         }
         let ret_ty = self.parse_type()?;
+        check_local_linkage(linkage, visibility, dll_storage, linkage_loc)?;
         let (name, span, quoted) = self.expect_global()?;
         let symbol = self.definition_symbol(&name, quoted, "function", span)?;
         self.implicit_intrinsics.remove(&symbol);
@@ -9839,8 +9986,13 @@ impl<'a> Parser<'a> {
             }
             if let TokenKind::DbgRecord(name) = self.peek_kind() {
                 let name = name.clone();
+                let record_span = self.peek().span;
                 self.advance();
-                pending_debug_records.push(self.parse_debug_record(function, &name)?);
+                pending_debug_records.push(self.parse_debug_record(
+                    function,
+                    &name,
+                    record_span,
+                )?);
                 continue;
             }
             if self.is_label_start() {
@@ -9886,6 +10038,9 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
+            // LLParser's CallLoc: the token after the instruction keyword
+            // (`call`, or the `call` of `tail call`).
+            let call_loc = self.tokens.get(1).span;
             let (kind, result_ty) = self.parse_instruction(function)?;
             let mut attachments = Vec::new();
             loop {
@@ -9901,8 +10056,9 @@ impl<'a> Parser<'a> {
             }
             if is_debug_intrinsic(&self.module, &kind) {
                 if self.saw_debug_record {
-                    return Err(self.error(
+                    return Err(Error::parse_at(
                         "llvm.dbg intrinsic should not appear in a module using non-intrinsic debug info",
+                        call_loc,
                     ));
                 }
                 self.saw_debug_intrinsic = true;
@@ -10189,10 +10345,18 @@ impl<'a> Parser<'a> {
                     if scalable {
                         self.expect_ident_is("x")?;
                     }
-                    let len = self.expect_int()? as u32;
+                    let size_span = self.peek().span;
+                    let size = self.expect_int()?;
                     self.expect_ident_is("x")?;
                     let elem = self.parse_type()?;
                     self.expect_punct('>')?;
+                    // LLParser::parseArrayVectorType checks these after `>`.
+                    if size == 0 {
+                        return Err(Error::parse_at("zero element vector is illegal", size_span));
+                    }
+                    let Ok(len) = u32::try_from(size) else {
+                        return Err(Error::parse_at("size too large for vector", size_span));
+                    };
                     self.module.types.vector(elem, len, scalable)
                 }
             }
@@ -11302,6 +11466,8 @@ impl<'a> Parser<'a> {
         let declared_ty = self.parse_type()?;
         self.skip_eol();
         self.expect_punct(')')?;
+        // At the constant expression's keyword, like LLParser's ID.Loc.
+        self.check_cast(op, value_ty, declared_ty, span)?;
         let result_ty = if self.module.types.is_valid(result_ty) {
             if declared_ty != result_ty {
                 return Err(Error::parse_at(
@@ -11320,6 +11486,20 @@ impl<'a> Parser<'a> {
                 value: Operand::constant(value_ty, value),
             }),
         )))
+    }
+
+    fn check_cast(&self, op: CastOp, from: TypeId, to: TypeId, span: Span) -> Result<()> {
+        if crate::verify::cast_is_valid(&self.module, op, from, to) {
+            return Ok(());
+        }
+        Err(Error::parse_at(
+            format!(
+                "invalid cast opcode for cast from '{}' to '{}'",
+                self.module.types.display_bounded(from, 512),
+                self.module.types.display_bounded(to, 512)
+            ),
+            span,
+        ))
     }
 
     fn const_aggregate(&mut self, ty: TypeId, elems: Vec<ConstId>) -> ConstId {
@@ -11969,27 +12149,21 @@ impl<'a> Parser<'a> {
                     if matches!(self.peek_kind(), TokenKind::Meta(_)) {
                         break;
                     }
-                    if self.at_eol() || self.at_eof() {
+                    // Only metadata may follow `addrspace(N),`. LLParser
+                    // reports it at the next token, past a line break.
+                    if saw_addrspace || self.at_eol() || self.at_eof() {
+                        self.skip_eol();
                         return Err(self.error("expected metadata after comma"));
                     }
                     if self.eat_ident("align") {
-                        if saw_addrspace {
-                            return Err(self.error("expected metadata after comma"));
-                        }
                         align = Some(self.expect_u64("alignment")?);
                     } else if self.eat_ident("addrspace") {
-                        if saw_addrspace {
-                            return Err(self.error("expected metadata after comma"));
-                        }
                         self.expect_punct('(')?;
                         let value = self.expect_int()?;
                         addrspace = self.parse_addrspace(value)?;
                         self.expect_punct(')')?;
                         saw_addrspace = true;
                     } else {
-                        if saw_addrspace {
-                            return Err(self.error("expected metadata after comma"));
-                        }
                         let count_ty = self.parse_type()?;
                         count = Some(self.parse_value_forward(function, count_ty)?);
                     }
@@ -12609,10 +12783,13 @@ impl<'a> Parser<'a> {
                     } else {
                         0
                     };
+                    // parseCast reports an invalid cast at the operand.
+                    let loc = self.peek().span;
                     let ty = self.parse_type()?;
                     let value = self.parse_value_forward(function, ty)?;
                     self.expect_ident_is("to")?;
                     let to = self.parse_type()?;
+                    self.check_cast(op, ty, to, loc)?;
                     Ok((
                         InstKind::Cast {
                             op,
@@ -14998,6 +15175,32 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// LLParser's isValidVisibilityForLinkage and
+/// isValidDLLStorageClassForLinkage.
+fn check_local_linkage(
+    linkage: Linkage,
+    visibility: Visibility,
+    dll_storage: DllStorageClass,
+    span: Span,
+) -> Result<()> {
+    if !matches!(linkage, Linkage::Private | Linkage::Internal) {
+        return Ok(());
+    }
+    if visibility != Visibility::Default {
+        return Err(Error::parse_at(
+            "symbol with local linkage must have default visibility",
+            span,
+        ));
+    }
+    if dll_storage != DllStorageClass::None {
+        return Err(Error::parse_at(
+            "symbol with local linkage cannot have a DLL storage class",
+            span,
+        ));
+    }
+    Ok(())
+}
+
 fn is_debug_typed_value_start(text: &str) -> bool {
     if let Some(bits) = text.strip_prefix('i')
         && !bits.is_empty()
@@ -16354,5 +16557,248 @@ entry:
         let mut module = parse_module(source).expect("parse minmax intrinsic");
         let name = module.intern("llvm.umax.i16");
         assert!(module.function_named(name).is_some());
+    }
+
+    /// Parses `source`, expecting an error, and returns the error's message
+    /// and the source text from its position on.
+    fn error_site(source: &str) -> (String, &str) {
+        let error = parse_module(source).expect_err("source must not parse");
+        let span = error.span.expect("parse errors carry a span");
+        (error.message.clone(), &source[span.start as usize..])
+    }
+
+    #[test]
+    fn debug_field_errors_point_where_llparser_reports_them() {
+        // REQUIRE_FIELD: at the closing parenthesis.
+        let (message, at) = error_site("!0 = !DIFile(filename: \"a\")\n");
+        assert_eq!(message, "missing required field 'directory'");
+        assert!(at.starts_with(")\n"), "{at:?}");
+
+        // An invalid value: at the value.
+        let (message, at) = error_site("!0 = !DILocation(line: 1, column: 70000, scope: !1)\n");
+        assert_eq!(message, "value for 'column' too large, limit is 65535");
+        assert!(at.starts_with("70000"), "{at:?}");
+
+        // An invalid flag: at the flag, not at the field.
+        let (message, at) =
+            error_site("!0 = !DIBasicType(name: \"x\", flags: DIFlagPublic | DIFlagNope)\n");
+        assert_eq!(message, "invalid debug info flag 'DIFlagNope'");
+        assert!(at.starts_with("DIFlagNope)"), "{at:?}");
+
+        // A repeated field: at its second name.
+        let (message, at) =
+            error_site("!0 = !DIFile(filename: \"a\", filename: \"b\", directory: \"c\")\n");
+        assert_eq!(
+            message,
+            "field 'filename' cannot be specified more than once"
+        );
+        assert!(at.starts_with("filename: \"b\""), "{at:?}");
+
+        // A check on several fields: at the node keyword.
+        let (message, at) = error_site(
+            "!0 = distinct !DICompileUnit(language: DW_LANG_C, sourceLanguageName: DW_LNAME_C, file: !DIFile(filename: \"a\", directory: \"b\"))\n",
+        );
+        assert_eq!(
+            message,
+            "can only specify one of 'language' and 'sourceLanguageName' on !DICompileUnit"
+        );
+        assert!(at.starts_with("!DICompileUnit("), "{at:?}");
+    }
+
+    #[test]
+    fn debug_field_errors_after_a_nested_node_keep_their_position() {
+        // The nested !DIFile pushes and pops its own field spans; the outer
+        // node's `column` must still map to its own value.
+        let (message, at) = error_site(
+            "!0 = !DILocation(line: 1, scope: !DIFile(filename: \"a\", directory: \"b\"), column: 70000)\n",
+        );
+        assert_eq!(message, "value for 'column' too large, limit is 65535");
+        assert!(at.starts_with("70000)"), "{at:?}");
+
+        // An error inside the nested node points into it.
+        let (message, at) =
+            error_site("!0 = !DILocation(line: 1, scope: !DIFile(filename: \"a\"), column: 2)\n");
+        assert_eq!(message, "missing required field 'directory'");
+        assert!(at.starts_with("), column: 2)"), "{at:?}");
+    }
+
+    #[test]
+    fn invalid_casts_are_parse_errors_where_llparser_reports_them() {
+        // An instruction: at the operand's type.
+        let (message, at) =
+            error_site("define void @f(ptr %p) {\n  %x = bitcast ptr %p to i32\n  ret void\n}\n");
+        assert_eq!(message, "invalid cast opcode for cast from 'ptr' to 'i32'");
+        assert!(at.starts_with("ptr %p to i32"), "{at:?}");
+
+        // A constant expression: at its keyword.
+        let (message, at) = error_site(
+            "@g = global i32 0\n@h = global i32 ptrtoint (<2 x ptr> <ptr @g, ptr @g> to i32)\n",
+        );
+        assert_eq!(
+            message,
+            "invalid cast opcode for cast from '<2 x ptr>' to 'i32'"
+        );
+        assert!(at.starts_with("ptrtoint ("), "{at:?}");
+
+        // A bitcast between a pointer and an integer: only bytes may hold
+        // pointer bits.
+        let (message, _) =
+            error_site("define i64 @f(ptr %p) {\n  %x = bitcast ptr %p to i64\n  ret i64 %x\n}\n");
+        assert_eq!(message, "invalid cast opcode for cast from 'ptr' to 'i64'");
+
+        // Valid casts still parse.
+        parse_module("define i64 @f(ptr %p) {\n  %x = ptrtoint ptr %p to i64\n  ret i64 %x\n}\n")
+            .expect("a valid cast parses");
+    }
+
+    #[test]
+    fn local_symbols_reject_visibility_and_dll_storage_at_parse_time() {
+        // Globals and aliases: at the name.
+        let (message, at) = error_site("@g = internal hidden global i32 0\n");
+        assert_eq!(
+            message,
+            "symbol with local linkage must have default visibility"
+        );
+        assert!(at.starts_with("@g = "), "{at:?}");
+        let (message, at) = error_site("@g = private dllexport global i32 0\n");
+        assert_eq!(
+            message,
+            "symbol with local linkage cannot have a DLL storage class"
+        );
+        assert!(at.starts_with("@g = "), "{at:?}");
+
+        // Functions: at the first token of the header (LinkageLoc).
+        let (message, at) = error_site("define internal protected void @f() {\n  ret void\n}\n");
+        assert_eq!(
+            message,
+            "symbol with local linkage must have default visibility"
+        );
+        assert!(at.starts_with("internal protected"), "{at:?}");
+
+        parse_module("@g = internal global i32 0\n@h = hidden global i32 0\n")
+            .expect("default visibility on a local symbol parses");
+    }
+
+    #[test]
+    fn casts_to_recursive_structs_are_rejected_without_sizing_them() {
+        // castIsValid rejects aggregates first; sizing `%S` would recurse
+        // until the stack ran out.
+        let (message, at) = error_site(
+            "%S = type <{ %S }>\ndefine void @f() {\n  %x = trunc i32 1 to %S\n  ret void\n}\n",
+        );
+        assert_eq!(message, "invalid cast opcode for cast from 'i32' to '%S'");
+        assert!(at.starts_with("i32 1 to %S"), "{at:?}");
+        let (message, _) =
+            error_site("%S = type { %S }\n@g = global i32 bitcast (%S zeroinitializer to i32)\n");
+        assert_eq!(message, "invalid cast opcode for cast from '%S' to 'i32'");
+    }
+
+    #[test]
+    fn pointer_byte_bitcasts_parse_and_the_verifier_checks_their_size() {
+        // castIsValid accepts a pointer to or from a byte of any width; only
+        // the verifier compares sizes, under the module's data layout.
+        let source = "@g = global b32 bitcast (ptr null to b32)\n\
+                      define b64 @f(ptr %p) {\n  %x = bitcast ptr %p to b64\n  ret b64 %x\n}\n\
+                      define b32 @h(ptr %p) {\n  %x = bitcast ptr %p to b32\n  ret b32 %x\n}\n";
+        let module = parse_module(source).expect("pointer/byte bitcasts parse");
+        let errors = verify_module(&module).expect_err("32-bit bytes do not hold a 64-bit pointer");
+        let invalid = errors
+            .iter()
+            .filter(|error| error.message == "Invalid bitcast")
+            .count();
+        assert_eq!(invalid, 2, "{errors:?}");
+
+        let source = "target datalayout = \"e-p:32:32\"\n\
+                      define b32 @h(ptr %p) {\n  %x = bitcast ptr %p to b32\n  ret b32 %x\n}\n";
+        let module = parse_module(source).expect("pointer/byte bitcast parses");
+        assert!(verify_module(&module).is_ok());
+
+        // LLParser does not upgrade the data layout, so with a legacy x86-64
+        // layout `addrspace(270)` is still 64 bits wide when llvm-as
+        // verifies: C++ reports "Invalid bitcast" here too.
+        let source = "target datalayout = \"e-m:e-i64:64\"\n\
+                      target triple = \"x86_64-unknown-linux-gnu\"\n\
+                      define b32 @f(ptr addrspace(270) %p) {\n  \
+                      %x = bitcast ptr addrspace(270) %p to b32\n  ret b32 %x\n}\n";
+        let module = parse_module(source).expect("pointer/byte bitcast parses");
+        let errors = verify_module(&module).expect_err("p270 is 64 bits in this layout");
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.message == "Invalid bitcast"),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn bitcast_pairs_fold_only_as_llvm_folds_them() {
+        // foldConstantCastPair without a data layout: a pointer that goes
+        // through a byte to an integer or another address space keeps both
+        // casts, and the module still verifies.
+        let source = "@g = global i32 0\n\
+                      @x = global i64 bitcast (b64 bitcast (ptr @g to b64) to i64)\n\
+                      @y = global ptr addrspace(1) bitcast (b64 bitcast (ptr @g to b64) to ptr addrspace(1))\n\
+                      @a = global ptr bitcast (b64 bitcast (ptr @g to b64) to ptr)\n";
+        let module = parse_module(source).expect("nested bitcasts parse");
+        verify_module(&module).expect("nested bitcasts verify");
+        let printed = crate::print_module(&module);
+        assert!(
+            printed.contains("@x = global i64 bitcast (b64 bitcast (ptr @g to b64) to i64)"),
+            "{printed}"
+        );
+        assert!(
+            printed.contains(
+                "@y = global ptr addrspace(1) bitcast (b64 bitcast (ptr @g to b64) to ptr addrspace(1))"
+            ),
+            "{printed}"
+        );
+        // A pointer round trip through a byte folds back to the pointer.
+        assert!(printed.contains("@a = global ptr @g\n"), "{printed}");
+        // Case 18 would fold a pointer through a byte into a pointer vector,
+        // a cast castIsValid rejects (C++ fails an assertion). The pair
+        // stays, so the printed module parses again even unverified.
+        let source = "@g = global i32 0\n\
+                      @x = global <2 x ptr> bitcast (b64 bitcast (ptr @g to b64) to <2 x ptr>)\n\
+                      @y = global <1 x ptr> bitcast (b64 bitcast (ptr @g to b64) to <1 x ptr>)\n";
+        let module = parse_module(source).expect("the pairs parse");
+        let printed = crate::print_module(&module);
+        assert!(
+            printed.contains(
+                "@x = global <2 x ptr> bitcast (b64 bitcast (ptr @g to b64) to <2 x ptr>)"
+            ),
+            "{printed}"
+        );
+        assert!(
+            printed.contains("@y = global <1 x ptr> bitcast (ptr @g to <1 x ptr>)"),
+            "{printed}"
+        );
+        parse_module(&printed).expect("the printed module parses again");
+    }
+
+    #[test]
+    fn bitcasts_compare_scalability_as_well_as_width() {
+        let source = "define <vscale x 4 x b32> @f(<2 x ptr> %p) {\n  \
+                      %x = bitcast <2 x ptr> %p to <vscale x 4 x b32>\n  \
+                      ret <vscale x 4 x b32> %x\n}\n";
+        let module = parse_module(source).expect("the bitcast parses");
+        let errors = verify_module(&module).expect_err("128 bits is not 128 x vscale bits");
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.message == "Invalid bitcast"),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn vector_lengths_are_checked_where_llparser_checks_them() {
+        let (message, at) = error_site(
+            "define void @f(i32 %x) {\n  %r = trunc i32 %x to <0 x i8>\n  ret void\n}\n",
+        );
+        assert_eq!(message, "zero element vector is illegal");
+        assert!(at.starts_with("0 x i8>"), "{at:?}");
+        let (message, at) = error_site("define void @f(<4294967297 x i8> %v) {\n  ret void\n}\n");
+        assert_eq!(message, "size too large for vector");
+        assert!(at.starts_with("4294967297 x"), "{at:?}");
     }
 }
