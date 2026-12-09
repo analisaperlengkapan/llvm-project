@@ -37,6 +37,7 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
 pub fn verify_module_globals(module: &Module) -> Vec<VerifyError> {
     let mut errors = Vec::new();
 
+    let reaches_cycle = types_reaching_a_cycle(&module.types);
     for (id, ty) in module.types.iter() {
         if let Type::Struct {
             name: Some(name), ..
@@ -46,7 +47,7 @@ pub fn verify_module_globals(module: &Module) -> Vec<VerifyError> {
                 errors.push(Error::verify(format!(
                     "type %{name} is referenced but never defined"
                 )));
-            } else if type_has_direct_cycle(&module.types, id, &mut Vec::new(), &mut Vec::new()) {
+            } else if reaches_cycle[id as usize] {
                 errors.push(Error::verify(format!(
                     "identified structure type '{name}' is recursive"
                 )));
@@ -893,33 +894,60 @@ fn is_fp_scalar_or_vector(module: &Module, ty: TypeId) -> bool {
     }
 }
 
-fn type_has_direct_cycle(
-    types: &TypeTable,
-    ty: TypeId,
-    active: &mut Vec<TypeId>,
-    done: &mut Vec<TypeId>,
-) -> bool {
-    if done.contains(&ty) {
-        return false;
-    }
-    if active.contains(&ty) {
-        return true;
-    }
-    active.push(ty);
-    let cycle = match types.get(ty) {
-        Type::Array { elem, .. } | Type::Vector { elem, .. } => {
-            type_has_direct_cycle(types, *elem, active, done)
-        }
-        Type::Struct { fields, .. } => fields
-            .iter()
-            .any(|field| type_has_direct_cycle(types, *field, active, done)),
-        _ => false,
+/// For every type, whether it reaches a cycle through what it contains
+/// directly (array and vector elements, struct fields). One depth-first walk
+/// with an explicit stack covers every type: asking each named struct on its
+/// own was cubic in the length of a chain of structs (8,000 took 8.9 s), and
+/// recursion would overflow the stack on a long one.
+fn types_reaching_a_cycle(types: &TypeTable) -> Vec<bool> {
+    const UNSEEN: u8 = 0;
+    const ON_STACK: u8 = 1;
+    const DONE: u8 = 2;
+    let child = |ty: TypeId, index: usize| match types.get(ty) {
+        Type::Array { elem, .. } | Type::Vector { elem, .. } => (index == 0).then_some(*elem),
+        Type::Struct { fields, .. } => fields.get(index).copied(),
+        _ => None,
     };
-    active.pop();
-    if !cycle {
-        done.push(ty);
+    let mut state = vec![UNSEEN; types.len()];
+    let mut reaches = vec![false; types.len()];
+    // (type, next child, reaches a cycle so far)
+    let mut stack: Vec<(TypeId, usize, bool)> = Vec::new();
+    for (root, _) in types.iter() {
+        if state[root as usize] != UNSEEN {
+            continue;
+        }
+        state[root as usize] = ON_STACK;
+        stack.push((root, 0, false));
+        while let Some(frame) = stack.last_mut() {
+            let (ty, next, _) = *frame;
+            match child(ty, next) {
+                Some(field) => {
+                    frame.1 += 1;
+                    match state.get(field as usize) {
+                        Some(&UNSEEN) => {
+                            state[field as usize] = ON_STACK;
+                            stack.push((field, 0, false));
+                        }
+                        // A back edge: `field` contains `ty`.
+                        Some(&ON_STACK) => frame.2 = true,
+                        Some(_) => frame.2 |= reaches[field as usize],
+                        None => {}
+                    }
+                }
+                None => {
+                    let Some((ty, _, cycle)) = stack.pop() else {
+                        break;
+                    };
+                    state[ty as usize] = DONE;
+                    reaches[ty as usize] = cycle;
+                    if let Some(parent) = stack.last_mut() {
+                        parent.2 |= cycle;
+                    }
+                }
+            }
+        }
     }
-    cycle
+    reaches
 }
 
 fn intrinsic_base_is(name: &str, base: &str) -> bool {

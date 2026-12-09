@@ -449,3 +449,45 @@ fn attribute_argument_lists_keep_their_spelling() {
         assert!(printed.contains(expected), "{expected}:\n{printed}");
     }
 }
+
+#[test]
+fn recursive_structs_are_found_in_one_walk() {
+    fn recursive(source: &str) -> Vec<String> {
+        let module = parse_module(source).expect("parses");
+        let mut names: Vec<String> = verify_module(&module)
+            .err()
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|error| {
+                let rest = error.message.strip_prefix("identified structure type '")?;
+                Some(rest.strip_suffix("' is recursive")?.to_string())
+            })
+            .collect();
+        names.sort();
+        names
+    }
+    // Every struct that reaches a cycle through what it contains directly.
+    assert_eq!(
+        recursive("%a = type { %b }\n%b = type { [2 x %a] }\n"),
+        ["a", "b"]
+    );
+    assert_eq!(
+        recursive("%c = type { %a }\n%a = type { %b }\n%b = type { <1 x %a> }\n"),
+        ["a", "b", "c"]
+    );
+    assert_eq!(recursive("%a = type { %a }\n"), ["a"]);
+    assert_eq!(
+        recursive("%a = type { %b }\n%b = type { ptr }\n%c = type { [0 x %c] }\n"),
+        ["c"]
+    );
+    assert!(recursive("%a = type { ptr, <2 x i8> }\n%b = type { %a, [3 x %a] }\n").is_empty());
+
+    // A chain of 20,000 structs: the check per struct was cubic in its
+    // length (8,000 took 8.9 s), and a recursive walk would overflow.
+    let mut source = String::new();
+    for index in 0..20_000 {
+        source.push_str(&format!("%s{index} = type {{ %s{} }}\n", index + 1));
+    }
+    source.push_str("%s20000 = type { i8 }\n");
+    assert!(recursive(&source).is_empty());
+}
