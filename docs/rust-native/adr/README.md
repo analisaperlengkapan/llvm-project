@@ -15,6 +15,7 @@ decision; write a new ADR that supersedes it.
 | [0006](0006-dependency-policy.md) | Dependency policy | Accepted |
 | [0007](0007-performance-targets.md) | Performance targets per optimisation level | Accepted |
 | [0008](0008-history-import.md) | Importing Track B with history | Accepted |
+| [0009](0009-standalone-repository-contingency.md) | A standalone repository if Actions is blocked on the fork | Accepted (contingency) |
 
 ## Template
 

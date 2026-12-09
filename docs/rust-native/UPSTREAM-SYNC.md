@@ -183,7 +183,9 @@ On a free 4-vCPU runner, on 2026-12-08:
     collaborator (it does nothing while the count is 0). Nobody bypasses it,
     administrators and the sync job included. In an emergency, an
     administrator sets the ruleset to "Disabled" in the repository settings,
-    then back to "Active".
+    then back to "Active". A block of GitHub Actions on the repository is
+    such an emergency, because no required check can arrive. If it happens
+    again, the project moves to a standalone repository (ADR-0009).
   - `main` refuses force pushes and deletion. Fast-forwards still work, so
     "Sync fork" and the sync job keep the mirror current.
 
