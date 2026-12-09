@@ -69,6 +69,14 @@ fn an_nvvm_upgrade_that_reads_a_missing_argument_rejects_the_module() {
              }\n",
             "call to @llvm.nvvm.cp.async.bulk.global.to.shared.cluster has no argument 0",
         ),
+        (
+            "declare i32 @llvm.nvvm.ldg.global.i.i32.p0(ptr)\n\
+             define i32 @f(ptr %p) {\n\
+               %r = call i32 @llvm.nvvm.ldg.global.i.i32.p0(ptr %p)\n\
+               ret i32 %r\n\
+             }\n",
+            "call to @llvm.nvvm.ldg.global.i.i32.p0 has no argument 1",
+        ),
     ];
     for (source, expected) in cases {
         let error = parse_error(source);
@@ -105,6 +113,107 @@ fn a_vp_strided_declaration_without_parameters_keeps_its_name() {
                   }\n";
     let module = parse_module(source).expect("parses");
     assert!(print_module(&module).contains("@llvm.experimental.vp.strided.load.v4i32.i64()"));
+}
+
+fn nvvm_call(ret: &str, name: &str, params: &str, args: &str) -> String {
+    format!(
+        "declare {ret} @llvm.nvvm.{name}({params})\n\
+         define {ret} @f(ptr %p, i32 %a) {{\n  \
+           %r = call {ret} @llvm.nvvm.{name}({args})\n  \
+           ret {ret} %r\n}}\n"
+    )
+}
+
+#[test]
+fn an_nvvm_upgrade_to_an_alignment_that_is_not_a_power_of_two_rejects_the_module() {
+    // divergence D-0004: C++ fails an assertion on each of these.
+    let cases = [
+        (
+            nvvm_call(
+                "i24",
+                "atomic.add.gen.i.sys.i24",
+                "ptr, i24",
+                "ptr %p, i24 1",
+            ),
+            "call to @llvm.nvvm.atomic.add.gen.i.sys.i24 upgrades to an alignment of 3, \
+             which is not a power of two",
+        ),
+        (
+            nvvm_call(
+                "{}",
+                "atomic.add.gen.i.sys.s",
+                "ptr, {}",
+                "ptr %p, {} zeroinitializer",
+            ),
+            "upgrades to an alignment of 0, which is not a power of two",
+        ),
+        (
+            nvvm_call("i32", "ldg.global.i.i32.p0", "ptr, i32", "ptr %p, i32 3"),
+            "call to @llvm.nvvm.ldg.global.i.i32.p0 upgrades to an alignment of 3",
+        ),
+        (
+            nvvm_call("i32", "ldg.global.i.i32.p0", "ptr, i32", "ptr %p, i32 %a"),
+            "call to @llvm.nvvm.ldg.global.i.i32.p0 takes a constant alignment",
+        ),
+    ];
+    for (source, expected) in cases {
+        let error = parse_error(&source);
+        assert!(error.contains(expected), "{source}: {error}");
+    }
+}
+
+#[test]
+fn an_nvvm_upgrade_whose_value_type_is_not_the_call_type_rejects_the_module() {
+    // divergence D-0005: C++ fails an assertion in replaceAllUsesWith. Rust
+    // rejects the call even when its result has no uses.
+    let source = nvvm_call(
+        "double",
+        "atomic.load.add.f64.p0",
+        "ptr, i1",
+        "ptr %p, i1 false",
+    );
+    let error = parse_error(&source);
+    assert!(
+        error.contains(
+            "call to @llvm.nvvm.atomic.load.add.f64.p0 returns double, but its upgrade produces i1"
+        ),
+        "{error}"
+    );
+    let unused = "declare double @llvm.nvvm.atomic.load.add.f64.p0(ptr, i1)\n\
+                  define void @f(ptr %p) {\n\
+                    %r = call double @llvm.nvvm.atomic.load.add.f64.p0(ptr %p, i1 false)\n\
+                    ret void\n\
+                  }\n";
+    let error = parse_error(unused);
+    assert!(
+        error.contains("returns double, but its upgrade produces i1"),
+        "{error}"
+    );
+}
+
+#[test]
+fn nvvm_upgrades_align_to_the_store_size_as_in_cxx() {
+    // IRBuilder aligns the upgraded atomics to DL.getTypeStoreSize, which is
+    // 1 for i1 (the fuzz input computed 0 and panicked); ldg.global with an
+    // alignment of 0 loads with align 1.
+    for (source, expected) in [
+        (
+            nvvm_call("i1", "atomic.load.inc.32.p0", "ptr, i1", "ptr %p, i1 true"),
+            "atomicrmw uinc_wrap ptr %p, i1 true syncscope(\"device\") monotonic, align 1",
+        ),
+        (
+            nvvm_call("i32", "atomic.load.inc.32.p0", "ptr, i32", "ptr %p, i32 %a"),
+            "atomicrmw uinc_wrap ptr %p, i32 %a syncscope(\"device\") monotonic, align 4",
+        ),
+        (
+            nvvm_call("i32", "ldg.global.i.i32.p0", "ptr, i32", "ptr %p, i32 0"),
+            "load i32, ptr addrspace(1) %1, align 1, !invariant.load !0",
+        ),
+    ] {
+        let module = parse_module(&source).expect("parses");
+        let printed = print_module(&module);
+        assert!(printed.contains(expected), "{printed}");
+    }
 }
 
 #[test]

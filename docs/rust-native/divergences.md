@@ -98,6 +98,60 @@ needs no test.
 - **Reason:** ADR-0010 exceptions 2 and 3.
 - **Upstream:** not reported yet. Found by `cargo xtask fuzz disassemble`.
 
+## D-0004: NVVM intrinsic upgrade to an alignment that is not a power of two
+
+- **Input:** `llvm-as` on
+  ```llvm
+  declare i24 @llvm.nvvm.atomic.add.gen.i.sys.i24(ptr, i24)
+  define i24 @f(ptr %p) {
+    %r = call i24 @llvm.nvvm.atomic.add.gen.i.sys.i24(ptr %p, i24 1)
+    ret i24 %r
+  }
+  ```
+  Also a value type whose store size is 0 (`{}`), and
+  `llvm.nvvm.ldg.global.*` with an alignment argument of 3 or one that is
+  not a constant.
+- **C++** (oracle at upstream 4dd1446f1649, assertions on):
+  - The atomics upgrade to `atomicrmw` and `cmpxchg` aligned to the store
+    size of the value type. `Align` fails the assertion `Alignment is not a
+    power of 2` for 3 bytes, and `Align::Align(uint64_t)` fails on 0.
+  - `ldg.global` reads its second argument with
+    `cast<ConstantInt>(...)->getAlignValue()`: a non-constant fails the
+    `cast` assertion, and 3 fails the power-of-two assertion. An argument
+    of 0 means `align 1`.
+  - Without assertions, it builds an instruction with an invalid alignment.
+- **Rust:** rejects the module: `call to @llvm.nvvm.atomic.add.gen.i.sys.i24
+  upgrades to an alignment of 3, which is not a power of two`, or `call to
+  @llvm.nvvm.ldg.global.i.i32.p0 takes a constant alignment`. Store sizes
+  and alignments that C++ accepts (`i1` and `i8` give `align 1`; `ldg` with
+  0 gives `align 1`) upgrade as in C++.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found by `cargo xtask fuzz assemble` (an
+  `i1` operand, for which Rust computed an alignment of 0 and panicked).
+
+## D-0005: NVVM intrinsic upgrade whose value type is not the call's type
+
+- **Input:** `llvm-as` on
+  ```llvm
+  declare double @llvm.nvvm.atomic.load.add.f64.p0(ptr, i1)
+  define double @f(ptr %p) {
+    %r = call double @llvm.nvvm.atomic.load.add.f64.p0(ptr %p, i1 false)
+    ret double %r
+  }
+  ```
+  The upgrade builds an `atomicrmw` of the value operand's type, `i1`, for
+  a call that returns `double`.
+- **C++** (oracle at upstream 4dd1446f1649, assertions on):
+  `UpgradeIntrinsicCall` passes the new value to `replaceAllUsesWith`, which
+  fails the assertion `replaceAllUses of value with new value of different
+  type!`. Without assertions, the uses see a value of the wrong type, and
+  the verifier rejects them if there are any.
+- **Rust:** rejects the module, whether or not the result has uses:
+  `call to @llvm.nvvm.atomic.load.add.f64.p0 returns double, but its upgrade
+  produces i1`.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found by `cargo xtask fuzz assemble`.
+
 ## Closed
 
 None yet.
