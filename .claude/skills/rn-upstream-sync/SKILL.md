@@ -38,7 +38,10 @@ the job included, pushes to `rust-native` directly. Work by hand only in two cas
 5. Run `cargo xtask lit --check` and `cargo xtask diff`. For each new
    failure, use `rn-lit-triage`: is it a new upstream feature (backlog) or a
    regression in llvm-rs (fix now)?
-6. `cargo xtask upstream-delta --write` writes `status/upstream-backlog.md`.
+6. Re-run the reproduction of every open entry in
+   `docs/rust-native/divergences.md` with the new oracle. If C++ now behaves
+   correctly, make llvm-rs follow it and move the entry to "Closed" (ADR-0010).
+7. `cargo xtask upstream-delta --write` writes `status/upstream-backlog.md`.
    Summarise it per component and milestone for the user.
-7. Commit the regenerated status files:
+8. Commit the regenerated status files:
    `rust-native: update status after upstream <sha>`.

@@ -16756,7 +16756,8 @@ entry:
         assert!(printed.contains("@a = global ptr @g\n"), "{printed}");
         // Case 18 would fold a pointer through a byte into a pointer vector,
         // a cast castIsValid rejects (C++ fails an assertion). The pair
-        // stays, so the printed module parses again even unverified.
+        // stays, so the printed module parses again even unverified:
+        // divergence D-0001.
         let source = "@g = global i32 0\n\
                       @x = global <2 x ptr> bitcast (b64 bitcast (ptr @g to b64) to <2 x ptr>)\n\
                       @y = global <1 x ptr> bitcast (b64 bitcast (ptr @g to b64) to <1 x ptr>)\n";

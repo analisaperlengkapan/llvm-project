@@ -6075,7 +6075,8 @@ impl Module {
                             // Case 18 also allows a pointer to a pointer
                             // vector of several lanes, which castIsValid
                             // rejects; LLVM then fails an assertion in
-                            // ConstantExpr::getCast. Keep the pair instead.
+                            // ConstantExpr::getCast. Keep the pair instead:
+                            // divergence D-0001 (docs/rust-native/divergences.md).
                             && crate::verify::cast_is_valid(
                                 self,
                                 CastOp::BitCast,
