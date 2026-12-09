@@ -1102,27 +1102,40 @@ fn verify_cast(
     op: CastOp,
     errors: &mut Vec<VerifyError>,
 ) {
-    let Some((from_scalar, from_len)) = scalar_shape(module, from) else {
+    if scalar_shape(module, from).is_none() {
         errors.push(Error::verify("cast source type is invalid"));
         return;
-    };
-    let Some((to_scalar, to_len)) = scalar_shape(module, to) else {
+    }
+    if scalar_shape(module, to).is_none() {
         errors.push(Error::verify("cast target type is invalid"));
         return;
-    };
-    if from_len != to_len && op != CastOp::BitCast {
+    }
+    if !cast_is_valid(module, op, from, to) {
         errors.push(Error::verify(format!(
             "invalid cast opcode for cast from '{}' to '{}'",
             module.types.display_bounded(from, 512),
             module.types.display_bounded(to, 512)
         )));
-        return;
+    }
+}
+
+/// `CastInst::castIsValid`: whether `op` may convert a `from` value to
+/// `to`. The parser applies it as LLParser does, the verifier to IR from
+/// other sources.
+pub(crate) fn cast_is_valid(module: &Module, op: CastOp, from: TypeId, to: TypeId) -> bool {
+    let (Some((from_scalar, from_len)), Some((to_scalar, to_len))) =
+        (scalar_shape(module, from), scalar_shape(module, to))
+    else {
+        return false;
+    };
+    if from_len != to_len && op != CastOp::BitCast {
+        return false;
     }
     let from_ty = module.types.get(from_scalar);
     let to_ty = module.types.get(to_scalar);
     let from_bits = module.type_bit_width(from_scalar);
     let to_bits = module.type_bit_width(to_scalar);
-    let valid = match op {
+    match op {
         CastOp::Trunc => {
             from_ty.is_integer()
                 && to_ty.is_integer()
@@ -1174,13 +1187,6 @@ fn verify_cast(
                 (Type::Pointer(a), Type::Pointer(b)) if a != b
             )
         }
-    };
-    if !valid {
-        errors.push(Error::verify(format!(
-            "invalid cast opcode for cast from '{}' to '{}'",
-            module.types.display_bounded(from, 512),
-            module.types.display_bounded(to, 512)
-        )));
     }
 }
 

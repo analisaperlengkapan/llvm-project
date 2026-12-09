@@ -8833,6 +8833,8 @@ impl<'a> Parser<'a> {
             return Err(self
                 .error("expected `global`, `constant`, `alias`, or `ifunc` in global definition"));
         }
+        // LLParser checks these before the type, at the symbol's name.
+        check_local_linkage(linkage, visibility, dll_storage, span)?;
         let (ty, init) = if kind.is_alias() {
             let value_ty = self.parse_type()?;
             self.expect_punct(',')?;
@@ -9085,6 +9087,8 @@ impl<'a> Parser<'a> {
         let mut local_unnamed_addr = false;
         let mut calling_conv = 0;
         let mut ret_attrs = Vec::new();
+        // LLParser's LinkageLoc: the first token of the function header.
+        let linkage_loc = self.peek().span;
         loop {
             let text = match self.peek_kind() {
                 TokenKind::Ident(text) => text.clone(),
@@ -9172,6 +9176,7 @@ impl<'a> Parser<'a> {
             }
         }
         let ret_ty = self.parse_type()?;
+        check_local_linkage(linkage, visibility, dll_storage, linkage_loc)?;
         let (name, span, quoted) = self.expect_global()?;
         let symbol = self.definition_symbol(&name, quoted, "function", span)?;
         self.implicit_intrinsics.remove(&symbol);
@@ -11459,6 +11464,8 @@ impl<'a> Parser<'a> {
         let declared_ty = self.parse_type()?;
         self.skip_eol();
         self.expect_punct(')')?;
+        // At the constant expression's keyword, like LLParser's ID.Loc.
+        self.check_cast(op, value_ty, declared_ty, span)?;
         let result_ty = if self.module.types.is_valid(result_ty) {
             if declared_ty != result_ty {
                 return Err(Error::parse_at(
@@ -11477,6 +11484,20 @@ impl<'a> Parser<'a> {
                 value: Operand::constant(value_ty, value),
             }),
         )))
+    }
+
+    fn check_cast(&self, op: CastOp, from: TypeId, to: TypeId, span: Span) -> Result<()> {
+        if crate::verify::cast_is_valid(&self.module, op, from, to) {
+            return Ok(());
+        }
+        Err(Error::parse_at(
+            format!(
+                "invalid cast opcode for cast from '{}' to '{}'",
+                self.module.types.display_bounded(from, 512),
+                self.module.types.display_bounded(to, 512)
+            ),
+            span,
+        ))
     }
 
     fn const_aggregate(&mut self, ty: TypeId, elems: Vec<ConstId>) -> ConstId {
@@ -12760,10 +12781,13 @@ impl<'a> Parser<'a> {
                     } else {
                         0
                     };
+                    // parseCast reports an invalid cast at the operand.
+                    let loc = self.peek().span;
                     let ty = self.parse_type()?;
                     let value = self.parse_value_forward(function, ty)?;
                     self.expect_ident_is("to")?;
                     let to = self.parse_type()?;
+                    self.check_cast(op, ty, to, loc)?;
                     Ok((
                         InstKind::Cast {
                             op,
@@ -15149,6 +15173,32 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// LLParser's isValidVisibilityForLinkage and
+/// isValidDLLStorageClassForLinkage.
+fn check_local_linkage(
+    linkage: Linkage,
+    visibility: Visibility,
+    dll_storage: DllStorageClass,
+    span: Span,
+) -> Result<()> {
+    if !matches!(linkage, Linkage::Private | Linkage::Internal) {
+        return Ok(());
+    }
+    if visibility != Visibility::Default {
+        return Err(Error::parse_at(
+            "symbol with local linkage must have default visibility",
+            span,
+        ));
+    }
+    if dll_storage != DllStorageClass::None {
+        return Err(Error::parse_at(
+            "symbol with local linkage cannot have a DLL storage class",
+            span,
+        ));
+    }
+    Ok(())
+}
+
 fn is_debug_typed_value_start(text: &str) -> bool {
     if let Some(bits) = text.strip_prefix('i')
         && !bits.is_empty()
@@ -16568,5 +16618,56 @@ entry:
             error_site("!0 = !DILocation(line: 1, scope: !DIFile(filename: \"a\"), column: 2)\n");
         assert_eq!(message, "missing required field 'directory'");
         assert!(at.starts_with("), column: 2)"), "{at:?}");
+    }
+
+    #[test]
+    fn invalid_casts_are_parse_errors_where_llparser_reports_them() {
+        // An instruction: at the operand's type.
+        let (message, at) =
+            error_site("define void @f(ptr %p) {\n  %x = bitcast ptr %p to i32\n  ret void\n}\n");
+        assert_eq!(message, "invalid cast opcode for cast from 'ptr' to 'i32'");
+        assert!(at.starts_with("ptr %p to i32"), "{at:?}");
+
+        // A constant expression: at its keyword.
+        let (message, at) = error_site(
+            "@g = global i32 0\n@h = global i32 ptrtoint (<2 x ptr> <ptr @g, ptr @g> to i32)\n",
+        );
+        assert_eq!(
+            message,
+            "invalid cast opcode for cast from '<2 x ptr>' to 'i32'"
+        );
+        assert!(at.starts_with("ptrtoint ("), "{at:?}");
+
+        // Valid casts still parse.
+        parse_module("define i64 @f(ptr %p) {\n  %x = ptrtoint ptr %p to i64\n  ret i64 %x\n}\n")
+            .expect("a valid cast parses");
+    }
+
+    #[test]
+    fn local_symbols_reject_visibility_and_dll_storage_at_parse_time() {
+        // Globals and aliases: at the name.
+        let (message, at) = error_site("@g = internal hidden global i32 0\n");
+        assert_eq!(
+            message,
+            "symbol with local linkage must have default visibility"
+        );
+        assert!(at.starts_with("@g = "), "{at:?}");
+        let (message, at) = error_site("@g = private dllexport global i32 0\n");
+        assert_eq!(
+            message,
+            "symbol with local linkage cannot have a DLL storage class"
+        );
+        assert!(at.starts_with("@g = "), "{at:?}");
+
+        // Functions: at the first token of the header (LinkageLoc).
+        let (message, at) = error_site("define internal protected void @f() {\n  ret void\n}\n");
+        assert_eq!(
+            message,
+            "symbol with local linkage must have default visibility"
+        );
+        assert!(at.starts_with("internal protected"), "{at:?}");
+
+        parse_module("@g = internal global i32 0\n@h = hidden global i32 0\n")
+            .expect("default visibility on a local symbol parses");
     }
 }
