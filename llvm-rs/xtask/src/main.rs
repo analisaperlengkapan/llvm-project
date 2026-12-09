@@ -511,6 +511,10 @@ fn fuzz(args: &[OsString]) -> Result {
         let [target] = targets[..] else {
             return Err("--minimize needs exactly one target".into());
         };
+        // cargo-fuzz runs in llvm-rs/; a path relative to the caller's
+        // directory would not resolve there.
+        let input =
+            fs::canonicalize(&input).map_err(|error| format!("{}: {error}", input.display()))?;
         return run(cargo_fuzz()
             .args(["tmin", "-s", "none", "--target-dir"])
             .arg(&target_dir)
