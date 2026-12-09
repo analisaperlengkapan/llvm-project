@@ -73,8 +73,9 @@ in parallel with M3–M5.
   1. Split `crates/ir` into `adt`, `ir` (data model), `asmparser`, `asmwriter`,
      `verifier`, `autoupgrade`, and rename packages to `llvm-rs-*`. This is a
      pure refactor: ledger and differential results must not change.
-  2. Re-baseline against upstream (M0 found that `main` writes `!guid`
-     metadata on every global and has new verifier rules). Port those changes.
+  2. Re-baseline against upstream (M0 found that `main` writes a GUID list
+     record, reads bitcode without one as legacy and attaches `!guid` to every
+     definition, and has new verifier rules). Port those changes.
   3. Tool CLI compatibility for the flags `llvm/test` uses (`-disable-output`,
      `--disable-verify`, `-o -`, multi-module output, ...) and diagnostic texts
      checked by lit.

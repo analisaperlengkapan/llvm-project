@@ -21,6 +21,31 @@ fn roundtrip(source: &str) -> String {
 }
 
 #[test]
+fn verifier_rejects_callees_metadata_on_inline_asm_calls() {
+    // llvm/test/Verifier/callees-inline-asm.ll (upstream 198656e89).
+    let module = parse_module(
+        r#"
+define void @f() {
+  call void asm sideeffect "", ""(), !callees !0
+  call void @g(), !callees !0
+  ret void
+}
+declare void @g()
+!0 = !{ptr @g}
+"#,
+    )
+    .expect("parse callees module");
+    let errors = verify_module(&module).expect_err("inline asm call with !callees");
+    assert_eq!(
+        errors
+            .iter()
+            .map(|error| error.message.as_str())
+            .collect::<Vec<_>>(),
+        ["!callees metadata is not allowed on inline asm calls"]
+    );
+}
+
+#[test]
 fn verifier_rejects_nonpointer_call_callee() {
     let mut module = parse_module(
         r#"

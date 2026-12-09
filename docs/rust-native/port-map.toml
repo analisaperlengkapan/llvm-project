@@ -26,7 +26,7 @@ status = "partial"
 cpp = ["llvm/include/llvm/ADT", "llvm/lib/Support/APInt.cpp", "llvm/lib/Support/APFloat.cpp", "llvm/lib/Support/StringMap.cpp"]
 tests = ["llvm/unittests/ADT"]
 rust = ["llvm-rs/crates/support", "llvm-rs/crates/ir/src/float.rs"]
-synced_upstream = "334b050eeef1a1c15e4dca6e111d042ae339c195"
+synced_upstream = "ef06fe5930a5a61971b02cef591ac1532fdea02d"
 notes = "arena, symbols, diagnostics; APFloat formatting partial"
 
 [[component]]
@@ -36,8 +36,8 @@ status = "partial"
 cpp = ["llvm/lib/IR/Module.cpp", "llvm/lib/IR/Function.cpp", "llvm/lib/IR/Instructions.cpp", "llvm/lib/IR/Constants.cpp", "llvm/lib/IR/Type.cpp", "llvm/lib/IR/Attributes.cpp", "llvm/lib/IR/Metadata.cpp", "llvm/lib/IR/DebugInfoMetadata.cpp", "llvm/include/llvm/IR"]
 tests = ["llvm/test/Assembler", "llvm/unittests/IR"]
 rust = ["llvm-rs/crates/ir/src/module.rs", "llvm-rs/crates/ir/src/function.rs", "llvm-rs/crates/ir/src/inst.rs", "llvm-rs/crates/ir/src/constant.rs", "llvm-rs/crates/ir/src/ty.rs", "llvm-rs/crates/ir/src/attrs.rs", "llvm-rs/crates/ir/src/debug.rs", "llvm-rs/crates/ir/src/value.rs"]
-synced_upstream = "334b050eeef1a1c15e4dca6e111d042ae339c195"
-notes = "missing: !guid metadata on global values (AssignGUID, found in M0)"
+synced_upstream = "ef06fe5930a5a61971b02cef591ac1532fdea02d"
+notes = "GUIDs: Module::assigned_*_guid (getGUIDIfAssigned); 198656e89 adds no IR-level behaviour beyond the verifier rule"
 
 [[component]]
 id = "asmparser"
@@ -66,8 +66,8 @@ status = "partial"
 cpp = ["llvm/lib/IR/Verifier.cpp"]
 tests = ["llvm/test/Verifier"]
 rust = ["llvm-rs/crates/ir/src/verify.rs", "llvm-rs/crates/tools/src/verify.rs"]
-synced_upstream = "334b050eeef1a1c15e4dca6e111d042ae339c195"
-notes = "missing rules found in M0: captures(ret:) on non-pointer returns, aggregate va_arg, alias-scope domain operand"
+synced_upstream = "ef06fe5930a5a61971b02cef591ac1532fdea02d"
+notes = "verifyInlineAsmCall: only the !callees rule; missing rules found in M0: captures(ret:) on non-pointer returns, aggregate va_arg, alias-scope domain operand"
 
 [[component]]
 id = "autoupgrade"
@@ -76,7 +76,7 @@ status = "partial"
 cpp = ["llvm/lib/IR/AutoUpgrade.cpp"]
 tests = ["llvm/test/Bitcode", "llvm/test/Assembler"]
 rust = ["llvm-rs/crates/ir/src/sve.rs", "llvm-rs/crates/ir/src/nvvm.rs", "llvm-rs/crates/ir/src/intrinsics.rs"]
-synced_upstream = "334b050eeef1a1c15e4dca6e111d042ae339c195"
+synced_upstream = "ef06fe5930a5a61971b02cef591ac1532fdea02d"
 notes = "upgrade code is spread over parser.rs too; consolidate in the M1 split"
 
 [[component]]
@@ -116,6 +116,7 @@ cpp = ["llvm/lib/Bitcode/Reader", "llvm/include/llvm/Bitcode/BitcodeReader.h", "
 tests = ["llvm/test/Bitcode"]
 rust = ["llvm-rs/crates/bitcode/src/reader.rs", "llvm-rs/crates/bitcode/src/attrs.rs"]
 synced_upstream = "334b050eeef1a1c15e4dca6e111d042ae339c195"
+notes = "legacy GUID upgrade (upgradeGUIDs) for bitcode without a GUID list; single-module files only"
 
 [[component]]
 id = "bitcode-writer"
@@ -125,7 +126,7 @@ cpp = ["llvm/lib/Bitcode/Writer", "llvm/include/llvm/Bitcode/BitcodeWriter.h", "
 tests = ["llvm/test/Bitcode"]
 rust = ["llvm-rs/crates/bitcode/src/writer.rs", "llvm-rs/crates/bitcode/src/attrs.rs"]
 synced_upstream = "334b050eeef1a1c15e4dca6e111d042ae339c195"
-notes = "missing: !guid emission (M0 re-baseline)"
+notes = "writes MODULE_CODE_GUIDLIST for every module (writeGUIDList), without its abbreviation"
 
 [[component]]
 id = "tool-llvm-as"

@@ -5557,6 +5557,66 @@ impl Module {
         self.invalidate_unnamed_slots();
     }
 
+    /// The GUID a `!guid` attachment records (`GlobalValue::getGUIDMetadata`):
+    /// a node whose first operand is an integer constant.
+    pub fn guid_attachment(&self, attachments: &[MetadataAttachment]) -> Option<u64> {
+        let attachment = attachments
+            .iter()
+            .find(|attachment| attachment.kind == "guid")?;
+        let Metadata::Node { operands, .. } = self.metadata(attachment.node) else {
+            return None;
+        };
+        let id = match operands.first()? {
+            MetadataOperand::Inline(id) | MetadataOperand::Node(id) => *id,
+            MetadataOperand::Null => return None,
+        };
+        let Metadata::Value { value, .. } = self.metadata(id) else {
+            return None;
+        };
+        match self.constant(*value).kind {
+            ConstKind::Int(value) => Some(value as u64),
+            _ => None,
+        }
+    }
+
+    /// `GlobalValue::getGUIDIfAssigned` for a global variable, alias or
+    /// ifunc: the `!guid` attachment, else the name hash for declarations,
+    /// aliases and `llvm.*` names. Definitions without an attachment have no
+    /// GUID: C++ would consult the module's GUID map, which only lazy bitcode
+    /// loading fills.
+    pub fn assigned_global_guid(&self, id: GlobalId) -> Option<u64> {
+        let global = &self.globals[id];
+        if let Some(guid) = self.guid_attachment(global.metadata()) {
+            return Some(guid);
+        }
+        let declaration = global.kind == GlobalKind::Variable && global.init.is_none();
+        let name = if self.is_unnamed_global(id) {
+            ""
+        } else {
+            self.name(global.name)
+        };
+        (declaration || global.kind == GlobalKind::Alias || name.starts_with("llvm.")).then(|| {
+            crate::summary::global_guid(name, global.linkage, self.source_filename.as_deref())
+        })
+    }
+
+    /// `GlobalValue::getGUIDIfAssigned` for a function (see
+    /// [`Module::assigned_global_guid`]).
+    pub fn assigned_function_guid(&self, id: FuncId) -> Option<u64> {
+        let function = &self.functions[id];
+        if let Some(guid) = self.guid_attachment(function.metadata()) {
+            return Some(guid);
+        }
+        let name = if self.is_unnamed_function(id) {
+            ""
+        } else {
+            self.name(function.name)
+        };
+        (function.is_declaration || name.starts_with("llvm.")).then(|| {
+            crate::summary::global_guid(name, function.linkage, self.source_filename.as_deref())
+        })
+    }
+
     /// Returns true when the global was written as an unnamed slot.
     pub fn is_unnamed_global(&self, id: GlobalId) -> bool {
         self.unnamed_globals.contains(&id)

@@ -5,21 +5,17 @@ Each entry is an upstream commit that touches a ported component's C++ or
 test paths after the commit its port is synced to. Port it, or note why it
 does not apply, then move `synced_upstream` in port-map.toml (UPSTREAM-SYNC.md).
 
-## adt-support (M1, 1 commits)
+## adt-support (M1, 0 commits)
 
-Synced to `334b050eeef1`. Paths: `llvm/include/llvm/ADT`, `llvm/lib/Support/APInt.cpp`, `llvm/lib/Support/APFloat.cpp`, `llvm/lib/Support/StringMap.cpp`
+Synced to `ef06fe5930a5`. Paths: `llvm/include/llvm/ADT`, `llvm/lib/Support/APInt.cpp`, `llvm/lib/Support/APFloat.cpp`, `llvm/lib/Support/StringMap.cpp`
 
-| Commit | Date | Subject |
-| --- | --- | --- |
-| `f426b7205` | 2026-12-08 | [ADT] Add DepthFirstTraversal, return it from depth_first (NFC). (#248029) |
+Up to date.
 
-## ir-core (M1, 1 commits)
+## ir-core (M1, 0 commits)
 
-Synced to `334b050eeef1`. Paths: `llvm/lib/IR/Module.cpp`, `llvm/lib/IR/Function.cpp`, `llvm/lib/IR/Instructions.cpp`, `llvm/lib/IR/Constants.cpp`, `llvm/lib/IR/Type.cpp`, `llvm/lib/IR/Attributes.cpp`, `llvm/lib/IR/Metadata.cpp`, `llvm/lib/IR/DebugInfoMetadata.cpp`, `llvm/include/llvm/IR`
+Synced to `ef06fe5930a5`. Paths: `llvm/lib/IR/Module.cpp`, `llvm/lib/IR/Function.cpp`, `llvm/lib/IR/Instructions.cpp`, `llvm/lib/IR/Constants.cpp`, `llvm/lib/IR/Type.cpp`, `llvm/lib/IR/Attributes.cpp`, `llvm/lib/IR/Metadata.cpp`, `llvm/lib/IR/DebugInfoMetadata.cpp`, `llvm/include/llvm/IR`
 
-| Commit | Date | Subject |
-| --- | --- | --- |
-| `198656e89` | 2026-12-08 | [IR] Define !callees for empty lists and non-function operands (#221550) |
+Up to date.
 
 ## asmparser (M1, 0 commits)
 
@@ -33,21 +29,17 @@ Synced to `334b050eeef1`. Paths: `llvm/lib/IR/AsmWriter.cpp`
 
 Up to date.
 
-## verifier (M1, 1 commits)
+## verifier (M1, 0 commits)
 
-Synced to `334b050eeef1`. Paths: `llvm/lib/IR/Verifier.cpp`
+Synced to `ef06fe5930a5`. Paths: `llvm/lib/IR/Verifier.cpp`
 
-| Commit | Date | Subject |
-| --- | --- | --- |
-| `198656e89` | 2026-12-08 | [IR] Define !callees for empty lists and non-function operands (#221550) |
+Up to date.
 
-## autoupgrade (M1, 1 commits)
+## autoupgrade (M1, 0 commits)
 
-Synced to `334b050eeef1`. Paths: `llvm/lib/IR/AutoUpgrade.cpp`
+Synced to `ef06fe5930a5`. Paths: `llvm/lib/IR/AutoUpgrade.cpp`
 
-| Commit | Date | Subject |
-| --- | --- | --- |
-| `20dcdc311` | 2026-12-08 | [AArch64][Autoupgrade] Remove stray dbgs debug. (#250203) |
+Up to date.
 
 ## intrinsics (M2, 1 commits)
 
@@ -55,7 +47,7 @@ Synced to `334b050eeef1`. Paths: `llvm/include/llvm/IR/Intrinsics.td`, `llvm/inc
 
 | Commit | Date | Subject |
 | --- | --- | --- |
-| `198656e89` | 2026-12-08 | [IR] Define !callees for empty lists and non-function operands (#221550) |
+| `198656e897` | 2026-12-08 | [IR] Define !callees for empty lists and non-function operands (#221550) |
 
 ## module-summary (M8, 2 commits)
 
@@ -63,8 +55,8 @@ Synced to `334b050eeef1`. Paths: `llvm/lib/IR/ModuleSummaryIndex.cpp`, `llvm/lib
 
 | Commit | Date | Subject |
 | --- | --- | --- |
-| `198656e89` | 2026-12-08 | [IR] Define !callees for empty lists and non-function operands (#221550) |
-| `b7b29373c` | 2026-12-08 | [Analysis] Use make_isa_range to improve code (NFC) (#249820) |
+| `198656e897` | 2026-12-08 | [IR] Define !callees for empty lists and non-function operands (#221550) |
+| `b7b29373cb` | 2026-12-08 | [Analysis] Use make_isa_range to improve code (NFC) (#249820) |
 
 ## bitstream (M1, 0 commits)
 
