@@ -201,12 +201,6 @@ fn finish_parsed_module(
     }
     parser.module.resolve_forward_references();
     parser.module.resolve_forward_operands()?;
-    if let Some(layout) = parser.module.data_layout.clone() {
-        parser.module.data_layout = Some(crate::canonicalize_data_layout(
-            &layout,
-            parser.module.target_triple.as_deref(),
-        ));
-    }
     let program_addrspace = parser.module.program_address_space();
     let explicit_addrspaces = std::mem::take(&mut parser.explicit_function_addrspaces);
     for function in parser.module.functions.values_mut() {
@@ -16710,5 +16704,21 @@ entry:
                       define b32 @h(ptr %p) {\n  %x = bitcast ptr %p to b32\n  ret b32 %x\n}\n";
         let module = parse_module(source).expect("pointer/byte bitcast parses");
         assert!(verify_module(&module).is_ok());
+
+        // LLParser does not upgrade the data layout, so with a legacy x86-64
+        // layout `addrspace(270)` is still 64 bits wide when llvm-as
+        // verifies: C++ reports "Invalid bitcast" here too.
+        let source = "target datalayout = \"e-m:e-i64:64\"\n\
+                      target triple = \"x86_64-unknown-linux-gnu\"\n\
+                      define b32 @f(ptr addrspace(270) %p) {\n  \
+                      %x = bitcast ptr addrspace(270) %p to b32\n  ret b32 %x\n}\n";
+        let module = parse_module(source).expect("pointer/byte bitcast parses");
+        let errors = verify_module(&module).expect_err("p270 is 64 bits in this layout");
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.message == "Invalid bitcast"),
+            "{errors:?}"
+        );
     }
 }
