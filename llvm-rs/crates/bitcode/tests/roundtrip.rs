@@ -2834,6 +2834,19 @@ fn legacy_debug_intrinsics_upgrade_to_debug_records() {
 }
 
 #[test]
+fn written_bitcode_carries_a_guid_list() {
+    // C++ treats bitcode without MODULE_CODE_GUIDLIST as legacy and attaches
+    // `!guid` to every definition; our own output must not trigger that.
+    let mut module = parse_module(
+        "source_filename = \"g.c\"\n@g = global i32 0\ndefine internal void @f() {\n  ret void\n}\n",
+    )
+    .expect("parse module");
+    let bytes = write_bitcode(&mut module).expect("write bitcode");
+    let read = read_bitcode(&bytes).expect("read bitcode");
+    assert!(!print_module(&read).contains("!guid"));
+}
+
+#[test]
 fn reads_cpp_legacy_debug_intrinsics() {
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/debug_intrinsics.bc");
@@ -2841,13 +2854,20 @@ fn reads_cpp_legacy_debug_intrinsics() {
     let module = read_bitcode(&bytes).expect("read C++ debug intrinsic fixture");
     verify_module(&module).expect("verify C++ debug intrinsic fixture");
     let printed = print_module(&module);
+    // The fixture predates MODULE_CODE_GUIDLIST, so the reader assigns @f a
+    // `!guid` (as C++ does), which shifts the later metadata numbers.
     assert!(
-        printed
-            .contains("#dbg_assign(i32 %x, !8, !DIExpression(), !10, ptr %p, !DIExpression(), !9)"),
+        printed.contains("define i32 @f(i32 %x) !dbg !4 !guid !8 {"),
         "{printed}"
     );
     assert!(
-        printed.contains("#dbg_value(ptr %p, !8, !DIExpression(DW_OP_deref), !9)"),
+        printed.contains(
+            "#dbg_assign(i32 %x, !9, !DIExpression(), !11, ptr %p, !DIExpression(), !10)"
+        ),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("#dbg_value(ptr %p, !9, !DIExpression(DW_OP_deref), !10)"),
         "{printed}"
     );
 }
@@ -2860,14 +2880,21 @@ fn reads_cpp_debug_records_from_function_records() {
     let module = read_bitcode(&bytes).expect("read C++ debug record fixture");
     verify_module(&module).expect("verify C++ debug record fixture");
     let printed = print_module(&module);
+    // The fixture predates MODULE_CODE_GUIDLIST, so the reader assigns @f a
+    // `!guid` (as C++ does), which shifts the later metadata numbers.
+    assert!(
+        printed.contains("define i32 @f(i32 %x) !dbg !4 !guid !8 {"),
+        "{printed}"
+    );
     assert!(printed.contains("#dbg_declare(ptr %p"), "{printed}");
     assert!(printed.contains("#dbg_value(i32 %x"), "{printed}");
     assert!(
-        printed
-            .contains("#dbg_assign(i32 %x, !8, !DIExpression(), !10, ptr %p, !DIExpression(), !9)"),
+        printed.contains(
+            "#dbg_assign(i32 %x, !9, !DIExpression(), !11, ptr %p, !DIExpression(), !10)"
+        ),
         "{printed}"
     );
-    assert!(printed.contains("#dbg_label(!11, !9)"), "{printed}");
+    assert!(printed.contains("#dbg_label(!12, !10)"), "{printed}");
 }
 
 #[test]

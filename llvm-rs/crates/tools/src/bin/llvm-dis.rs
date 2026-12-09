@@ -4,59 +4,97 @@ use std::io::{self, BufWriter, Read, Write};
 use std::path::Path;
 use std::process::exit;
 
-use llvm_rust_bitcode::read_bitcode_with_release;
-use llvm_rust_ir::print_module_chunks;
-use llvm_rust_support::{Error, Result};
+use llvm_rust_bitcode::read_bitcode_named;
+use llvm_rust_ir::{Module, print_module_chunks};
+use llvm_rust_tools::cli::{self, Spec};
 use llvm_rust_tools::mmap_source::MappedSource;
 
+const SPECS: &[Spec] = &[
+    Spec::value("o"),
+    Spec::flag("f"),
+    Spec::flag("disable-output"),
+];
+
+const USAGE: &str = "OVERVIEW: llvm .bc -> .ll disassembler
+
+USAGE: llvm-dis [options] [input bitcode]...
+
+OPTIONS:
+  -f            - Enable binary output on terminals
+  -o <filename> - Override output filename
+";
+
 fn main() {
-    if let Err(error) = run() {
-        eprintln!("{error}");
+    let argv0 = env::args().next().unwrap_or_else(|| "llvm-dis".to_string());
+    if let Err(message) = run(&argv0) {
+        eprint!("{message}");
         exit(1);
     }
 }
 
-fn run() -> Result<()> {
-    let mut input = None;
-    let mut output = None;
-    let mut args = env::args().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "-o" => {
-                output = Some(
-                    args.next()
-                        .ok_or_else(|| Error::io("missing argument to -o"))?,
-                );
-            }
-            "-h" | "--help" => {
-                println!("usage: llvm-dis-rust [input.bc] [-o output.ll]");
-                return Ok(());
-            }
-            other if other.starts_with('-') => {
-                return Err(Error::io(format!("unknown option `{other}`")));
-            }
-            other => input = Some(other.to_string()),
-        }
+/// `std::io::Error` text without Rust's ` (os error N)` suffix, which is what
+/// LLVM's `std::error_code::message()` prints.
+fn io_message(error: &io::Error) -> String {
+    let text = error.to_string();
+    match text.find(" (os error ") {
+        Some(index) => text[..index].to_string(),
+        None => text,
     }
+}
 
-    let (owned, mapped) = match input {
-        Some(ref path) => (None, Some(MappedSource::open(Path::new(path))?)),
-        None => {
-            let mut bytes = Vec::new();
-            io::stdin().read_to_end(&mut bytes)?;
-            (Some(bytes), None)
-        }
+fn run(argv0: &str) -> Result<(), String> {
+    let args = cli::parse(argv0, env::args().skip(1), SPECS, None)
+        .map_err(|message| format!("{message}\n"))?;
+    if args.help {
+        print!("{USAGE}");
+        return Ok(());
+    }
+    let output = args.value("o").unwrap_or("");
+    let mut inputs = args.positionals.clone();
+    if inputs.is_empty() {
+        inputs.push("-".to_string());
+    } else if inputs.len() > 1 && !output.is_empty() {
+        return Err("error: output file name cannot be set for multiple input files\n".into());
+    }
+    let dont_print = args.flag("disable-output");
+    let (last, earlier) = inputs.split_last().expect("at least one input");
+    // Drop each earlier module before decoding the next, so only one is in
+    // memory at a time.
+    for input in earlier {
+        drop(disassemble(argv0, input, output, dont_print)?);
+    }
+    // The last module is still alive at exit, so the kernel reclaims it
+    // instead of a walk over the arena and every owned string (about 3% of
+    // a disassembly).
+    let _module = disassemble(argv0, last, output, dont_print)?;
+    std::process::exit(0);
+}
+
+fn disassemble(argv0: &str, input: &str, output: &str, dont_print: bool) -> Result<Module, String> {
+    let from_stdin = input == "-";
+    let (owned, mapped) = if from_stdin {
+        let mut bytes = Vec::new();
+        io::stdin()
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("error: {input}: {}\n", io_message(&error)))?;
+        (Some(bytes), None)
+    } else {
+        let mapped = MappedSource::open(Path::new(input))
+            .map_err(|error| format!("error: {input}: {}\n", io_message(&error)))?;
+        (None, Some(mapped))
     };
     let bytes = match &mapped {
         Some(mapped) => mapped.as_bytes(),
         None => owned.as_deref().expect("stdin bytes"),
     };
-    let mut module = read_bitcode_with_release(bytes, |consumed| {
+    let module_id = if from_stdin { "<stdin>" } else { input };
+    // `ExitOnErr` with the banner "<argv0>: error: ".
+    let mut module = read_bitcode_named(bytes, Some(module_id), |consumed| {
         if let Some(mapped) = &mapped {
             mapped.release(consumed);
         }
-    })?;
-    let module_id = input.as_deref().unwrap_or("<stdin>");
+    })
+    .map_err(|error| format!("{argv0}: error: {}\n", error.message))?;
     if module.source_filename.is_none() {
         module.source_filename = Some(module_id.to_string());
     }
@@ -65,24 +103,28 @@ fn run() -> Result<()> {
     }
     drop(mapped);
     drop(owned);
-    let mut writer: BufWriter<Box<dyn Write>> = BufWriter::with_capacity(
-        1 << 20,
-        match output.as_deref() {
-            Some("-") | None => Box::new(io::stdout()),
-            Some(path) => Box::new(fs::File::create(path)?),
-        },
-    );
-    writeln!(writer, "; ModuleID = '{module_id}'")?;
-    if module.source_filename.is_none()
-        && module.data_layout.is_none()
-        && module.target_triple.is_none()
-        && module.has_body()
-    {
-        writer.write_all(b"\n")?;
+    if dont_print {
+        return Ok(module);
     }
-    print_module_chunks(&module, &mut |chunk| writer.write_all(chunk.as_bytes()))?;
-    writer.flush()?;
-    // The process is exiting; let the kernel reclaim the module allocations
-    // instead of walking the arena and every owned string.
-    std::process::exit(0);
+
+    let path = if !output.is_empty() {
+        output.to_string()
+    } else if from_stdin {
+        "-".to_string()
+    } else {
+        cli::derive_output_name(input, ".bc", ".ll")
+    };
+    let sink: Box<dyn Write> = if path == "-" {
+        Box::new(io::stdout())
+    } else {
+        Box::new(fs::File::create(&path).map_err(|error| format!("{}\n", io_message(&error)))?)
+    };
+    let mut writer = BufWriter::with_capacity(1 << 20, sink);
+    let written = (|| -> io::Result<()> {
+        writeln!(writer, "; ModuleID = '{module_id}'")?;
+        print_module_chunks(&module, &mut |chunk| writer.write_all(chunk.as_bytes()))?;
+        writer.flush()
+    })();
+    written.map_err(|error| format!("{}\n", io_message(&error)))?;
+    Ok(module)
 }

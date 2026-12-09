@@ -1,21 +1,64 @@
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::exit;
 
 use llvm_rust_bitcode::{write_bitcode, write_bitcode_to_file};
-use llvm_rust_ir::{Module, parse_module};
+use llvm_rust_ir::{Module, parse_module, print_module_chunks};
 use llvm_rust_support::{Error, Result};
+use llvm_rust_tools::cli::{self, Spec};
+use llvm_rust_tools::diag;
 use llvm_rust_tools::mmap_source::MappedSource;
 use llvm_rust_tools::parallel::parse_module_parallel;
 use llvm_rust_tools::verify::verify_module_parallel;
 
+const SPECS: &[Spec] = &[
+    Spec::value("o"),
+    Spec::flag("f"),
+    Spec::flag("disable-output"),
+    Spec::flag("d"),
+    Spec::flag("disable-verify"),
+];
+
+const USAGE: &str = "OVERVIEW: llvm .ll -> .bc assembler
+
+USAGE: llvm-as [options] <input .ll file>
+
+OPTIONS:
+  -d               - Print assembly as parsed
+  --disable-output - Disable output
+  --disable-verify - Do not run verifier on input LLVM (dangerous!)
+  -f               - Enable binary output on terminals
+  -o <filename>    - Override output filename
+";
+
 fn main() {
-    if let Err(error) = run() {
-        eprintln!("{error}");
+    let argv0 = env::args().next().unwrap_or_else(|| "llvm-as".to_string());
+    if let Err(message) = run(&argv0) {
+        eprint!("{message}");
         exit(1);
     }
+}
+
+/// `std::io::Error` text without Rust's ` (os error N)` suffix, which is what
+/// LLVM's `std::error_code::message()` prints.
+fn io_message(error: &io::Error) -> String {
+    let text = error.to_string();
+    match text.find(" (os error ") {
+        Some(index) => text[..index].to_string(),
+        None => text,
+    }
+}
+
+/// An output-side failure, printed like `errs() << EC.message()`.
+fn output_failure(error: Error) -> String {
+    let message = error.message;
+    let message = match message.find(" (os error ") {
+        Some(index) => message[..index].to_string(),
+        None => message,
+    };
+    format!("{message}\n")
 }
 
 fn is_descriptor_path(path: &Path) -> bool {
@@ -176,45 +219,41 @@ fn create_temporary_sibling(path: &Path) -> Result<(PathBuf, File)> {
     Err(Error::io("could not create a temporary output file"))
 }
 
-fn run() -> Result<()> {
-    let mut input = None;
-    let mut output = None;
-    let mut args = env::args().skip(1);
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "-o" => {
-                output = Some(
-                    args.next()
-                        .ok_or_else(|| Error::io("missing argument to -o"))?,
-                );
-            }
-            "-h" | "--help" => {
-                println!("usage: llvm-as-rust [input.ll] [-o output.bc]");
-                return Ok(());
-            }
-            other if other.starts_with('-') => {
-                return Err(Error::io(format!("unknown option `{other}`")));
-            }
-            other => input = Some(other.to_string()),
-        }
+fn run(argv0: &str) -> std::result::Result<(), String> {
+    let args = cli::parse(argv0, env::args().skip(1), SPECS, Some(1))
+        .map_err(|message| format!("{message}\n"))?;
+    if args.help {
+        print!("{USAGE}");
+        return Ok(());
     }
+    let input = args.positionals.first().cloned().filter(|path| path != "-");
+    let buffer = diag::buffer_name(input.as_deref()).to_string();
 
-    let from_file = input.is_some();
-    let (path, owned_source, mapped) = match input {
+    let (owned_source, mapped) = match &input {
         Some(path) => {
-            let mapped = MappedSource::open(Path::new(&path))?;
-            (path, None, Some(mapped))
+            let mapped = MappedSource::open(Path::new(path)).map_err(|error| {
+                format!(
+                    "{argv0}: {buffer}: error: Could not open input file: {}\n",
+                    io_message(&error)
+                )
+            })?;
+            (None, Some(mapped))
         }
         None => {
             let mut source = String::new();
-            io::stdin().read_to_string(&mut source)?;
-            ("<stdin>".to_string(), Some(source), None)
+            io::stdin().read_to_string(&mut source).map_err(|error| {
+                format!(
+                    "{argv0}: {buffer}: error: Could not open input file: {}\n",
+                    io_message(&error)
+                )
+            })?;
+            (Some(source), None)
         }
     };
     let source = match &mapped {
         Some(mapped) => mapped
             .as_str()
-            .map_err(|_| Error::io("source is not valid UTF-8"))?,
+            .map_err(|_| format!("{argv0}: {buffer}: error: source is not valid UTF-8\n"))?,
         None => owned_source.as_deref().expect("stdin source"),
     };
 
@@ -225,38 +264,78 @@ fn run() -> Result<()> {
     } else {
         parse_module(source)
     }
-    .map_err(|error| Error::parse(error.render(&path, source)))?;
+    .map_err(|error| diag::render_source_error(argv0, &buffer, source, &error))?;
     if let Some(mapped) = &mapped {
         mapped.release(source.len());
     }
-    if module.source_filename.is_none() && from_file {
-        module.source_filename = Some(path.clone());
+    // C++ creates the module with the buffer name as its identifier and
+    // source file name: the input path, or `<stdin>`. An explicit
+    // `source_filename`, even an empty one, wins.
+    if module.source_filename.is_none() {
+        module.source_filename = Some(buffer.clone());
     }
     // Streaming pays a seek per block-size patch; keep small outputs in memory.
     let stream_output = source.len() >= 32 * 1024 * 1024;
     drop(mapped);
     drop(owned_source);
     module.cache_metadata_liveness();
-    if let Err(errors) = verify_module_parallel(&module) {
+    if !args.flag("disable-verify")
+        && let Err(errors) = verify_module_parallel(&module)
+    {
+        let mut message = format!("{argv0}: assembly parsed, but does not verify as correct!\n");
         for error in &errors {
-            eprintln!("{}: {}", path, error.message);
+            message.push_str(&error.message);
+            message.push('\n');
         }
-        return Err(Error::verify("module failed verification"));
+        return Err(message);
     }
-    match output.as_deref() {
-        Some(path) if path != "-" => {
-            write_output(Path::new(path), &mut module, stream_output)?;
-        }
-        _ => {
-            let bytes = write_bitcode(&mut module)?;
-            io::stdout().write_all(&bytes)?;
-        }
+    if args.flag("d") {
+        let mut text = String::from("Here's the assembly:\n");
+        print_module_chunks(&module, &mut |chunk| {
+            text.push_str(chunk);
+            Ok(())
+        })
+        .map_err(|error| format!("{}\n", io_message(&error)))?;
+        eprint!("{text}");
     }
-    io::stdout().flush()?;
+    if args.flag("disable-output") {
+        // As below: exit without dropping the module.
+        std::process::exit(0);
+    }
+
+    let output = match args.value("o") {
+        Some(path) if !path.is_empty() => path.to_string(),
+        _ => match &input {
+            Some(path) => cli::derive_output_name(path, ".ll", ".bc"),
+            None => "-".to_string(),
+        },
+    };
+    if output == "-" {
+        if !args.flag("f") && io::stdout().is_terminal() {
+            eprint!("{BITCODE_TO_CONSOLE}");
+            std::process::exit(0);
+        }
+        let bytes = write_bitcode(&mut module).map_err(output_failure)?;
+        let mut stdout = io::stdout().lock();
+        stdout
+            .write_all(&bytes)
+            .and_then(|()| stdout.flush())
+            .map_err(|error| format!("{}\n", io_message(&error)))?;
+    } else {
+        write_output(Path::new(&output), &mut module, stream_output).map_err(output_failure)?;
+    }
     // The process is exiting; let the kernel reclaim the module and output
     // allocations instead of walking hundreds of thousands of arena entries.
     std::process::exit(0);
 }
+
+/// `CheckBitcodeOutputToConsole` (llvm/lib/Support/SystemUtils.cpp).
+const BITCODE_TO_CONSOLE: &str = "WARNING: You're attempting to print out a bitcode file.
+This is inadvisable as it may cause display problems. If
+you REALLY want to taste LLVM bitcode first-hand, you
+can force output with the `-f' option.
+
+";
 
 #[cfg(test)]
 mod tests {

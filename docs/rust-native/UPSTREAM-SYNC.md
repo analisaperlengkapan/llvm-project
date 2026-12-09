@@ -54,10 +54,13 @@ component. `--write` writes `status/upstream-backlog.md`. The
 3. Sets `synced_upstream` to the merged commit once the component's tests pass
    again.
 
-Example from M0: upstream started writing `!guid` metadata for every global
-value (the AssignGUID change) and added verifier rules. The differential
-harness showed it at once (109 failures with a `!guid`-only diff), and it
-became the first backlog item of M1.
+Example from M0: upstream started writing a GUID list record
+(`MODULE_CODE_GUIDLIST`) in every module, and its reader treats bitcode
+without one as legacy and attaches `!guid` metadata to every definition. The
+Rust writer did not write the record, so the C++ `llvm-dis` printed `!guid`
+on everything it read. The differential harness showed it at once (109
+failures with a `!guid`-only diff), and it became the first backlog item of
+M1.
 
 ## Shallow clones
 

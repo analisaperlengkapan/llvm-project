@@ -13,10 +13,16 @@ unchanged (651 unit and integration tests pass).
 
 | Cause | Failures | Backlog item (M1) |
 | --- | ---: | --- |
-| Upstream writes `!guid` metadata on every global value; the diff is `!guid` only | 109 | port AssignGUID behaviour into the writer and IR model |
+| Upstream writes `!guid` metadata on every global value; the diff is `!guid` only | 109 | port AssignGUID behaviour into the writer and IR model (M1 found the real cause: see below) |
 | Other diffs, mostly debug-info and metadata numbering (partly shifted by `!guid` nodes) | 28 | re-check after `!guid`; then triage |
 | Fixtures the in-tree C++ verifier now rejects | 11 | update fixtures and port the verifier rules |
 | Writer case without a diff body | 1 | triage |
+
+Correction (M1, 2026-12-09): the C++ writer does not put `!guid` on globals.
+It writes a `MODULE_CODE_GUIDLIST` record in every module, and the C++ reader
+treats bitcode without that record as legacy and attaches `!guid` to every
+definition. The Rust writer wrote no record, so the oracle's `llvm-dis`
+added `!guid` when it read Rust output.
 
 New verifier rules seen in the rejected fixtures:
 

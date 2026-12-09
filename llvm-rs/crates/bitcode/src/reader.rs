@@ -408,7 +408,19 @@ pub fn read_bitcode(bytes: &[u8]) -> Result<Module> {
 
 /// Decodes a module and reports the byte offset reached while replaying the
 /// module block. A memory-mapped caller can release pages behind the reader.
-pub fn read_bitcode_with_release(bytes: &[u8], mut release: impl FnMut(usize)) -> Result<Module> {
+pub fn read_bitcode_with_release(bytes: &[u8], release: impl FnMut(usize)) -> Result<Module> {
+    read_bitcode_named(bytes, None, release)
+}
+
+/// [`read_bitcode_with_release`] for a module with an identifier, which C++
+/// LLVM uses as the source file name when the bitcode records none (the
+/// buffer name: the input path, or `<stdin>`). The name matters before the
+/// caller sees the module: legacy GUIDs of local symbols include it.
+pub fn read_bitcode_named(
+    bytes: &[u8],
+    module_id: Option<&str>,
+    mut release: impl FnMut(usize),
+) -> Result<Module> {
     let (wrapper_offset, bytes) = unwrap_bitcode_wrapper(bytes)?;
     let mut stream = ModuleStream::open(bytes)?;
     if !stream.has_module() {
@@ -460,6 +472,8 @@ pub fn read_bitcode_with_release(bytes: &[u8], mut release: impl FnMut(usize)) -
         value_name_cache: [None; 256],
         long_value_name_cache: [None; 128],
         guid_list: Vec::new(),
+        saw_guid_list: false,
+        saw_module_vst: false,
         summary_modules: Vec::new(),
         summary_value_guids: FastHashMap::default(),
         summary_flags: 0,
@@ -478,6 +492,11 @@ pub fn read_bitcode_with_release(bytes: &[u8], mut release: impl FnMut(usize)) -
         release(wrapper_offset + position.saturating_sub(64 * 1024));
     })?;
     reader.finish_metadata()?;
+    if reader.module.source_filename.is_none()
+        && let Some(module_id) = module_id
+    {
+        reader.module.source_filename = Some(module_id.to_string());
+    }
     reader.module.upgrade_clang_arc_use();
     reader.module.upgrade_pointer_vector_bitcasts();
     if reader.module.has_named_objc_marker() {
@@ -491,6 +510,9 @@ pub fn read_bitcode_with_release(bytes: &[u8], mut release: impl FnMut(usize)) -
     reader.validate_constant_cycles()?;
     reader.resolve_personalities()?;
     reader.resolve_globals()?;
+    // After resolve_globals, which sets initializers (a variable without one
+    // is a declaration), and before upgrades that rename globals.
+    reader.upgrade_legacy_guids();
     reader.resolve_block_addresses()?;
     reader.fill_legacy_type_attributes();
     reader.upgrade_x86_intrcc_byval();
@@ -765,6 +787,10 @@ struct Reader {
     value_name_cache: [Option<(u64, Symbol)>; 256],
     long_value_name_cache: [Option<(u64, Symbol)>; 128],
     guid_list: Vec<u64>,
+    /// A MODULE_CODE_GUIDLIST record was read, even an empty one.
+    saw_guid_list: bool,
+    /// A module-level value symbol table was read.
+    saw_module_vst: bool,
     summary_modules: Vec<(u64, SummaryModule)>,
     summary_value_guids: FastHashMap<u64, u64>,
     summary_flags: u64,
@@ -871,6 +897,7 @@ impl Reader {
                 }
                 MODULE_ALIAS_OLD => self.read_alias_old(record)?,
                 MODULE_CODE_GUIDLIST => {
+                    self.saw_guid_list = true;
                     for pair in record.operands.as_chunks::<2>().0 {
                         self.guid_list.push((pair[0] << 32) | pair[1]);
                     }
@@ -7640,7 +7667,77 @@ impl Reader {
                 .all(|(&name, &value)| name == value as u8)
     }
 
+    /// `BitcodeReader::upgradeGUIDs` and `attachUpgradedGUIDMetadata`:
+    /// bitcode without a GUID list predates GUID assignment, so every global
+    /// variable and function definition gets a `!guid` attachment with the
+    /// GUID of its original name and linkage. Names exist only with a string
+    /// table (version 2) or a module value symbol table.
+    fn upgrade_legacy_guids(&mut self) {
+        if self.saw_guid_list || !(self.module_version >= 2 || self.saw_module_vst) {
+            return;
+        }
+        let i64_ty = self.module.types.int(64);
+        let mut nodes: FastHashMap<u64, MetadataId> = FastHashMap::default();
+        let mut guid_node = |module: &mut Module, guid: u64| {
+            *nodes.entry(guid).or_insert_with(|| {
+                let value = module.const_int(i64_ty, u128::from(guid));
+                let operand = module.add_metadata_value(i64_ty, value);
+                module.add_metadata(Metadata::Node {
+                    distinct: false,
+                    operands: vec![MetadataOperand::Inline(operand)],
+                })
+            })
+        };
+        let source = self.module.source_filename.clone();
+        let global_ids: Vec<GlobalId> = self.module.ordered_globals().into_iter().collect();
+        for id in global_ids {
+            let global = &self.module.globals[id];
+            if global.kind != GlobalKind::Variable
+                || global.init.is_none()
+                || global.metadata().iter().any(|a| a.kind == "guid")
+            {
+                continue;
+            }
+            let name = if self.module.is_unnamed_global(id) {
+                ""
+            } else {
+                self.module.name(global.name)
+            };
+            let guid = global_guid(name, global.linkage, source.as_deref());
+            let node = guid_node(&mut self.module, guid);
+            let mut attachments = self.module.globals[id].metadata().to_vec();
+            attachments.push(MetadataAttachment {
+                kind: "guid".to_string(),
+                node,
+            });
+            attachments.sort_by_key(|attachment| metadata_kind_rank(&attachment.kind));
+            self.module.globals[id].set_metadata(attachments);
+        }
+        let function_ids: Vec<FuncId> = self.module.ordered_functions().into_iter().collect();
+        for id in function_ids {
+            let function = &self.module.functions[id];
+            if function.is_declaration || function.metadata().iter().any(|a| a.kind == "guid") {
+                continue;
+            }
+            let name = if self.module.is_unnamed_function(id) {
+                ""
+            } else {
+                self.module.name(function.name)
+            };
+            let guid = global_guid(name, function.linkage, source.as_deref());
+            let node = guid_node(&mut self.module, guid);
+            let mut attachments = self.module.functions[id].metadata().to_vec();
+            attachments.push(MetadataAttachment {
+                kind: "guid".to_string(),
+                node,
+            });
+            attachments.sort_by_key(|attachment| metadata_kind_rank(&attachment.kind));
+            self.module.functions[id].set_metadata(attachments);
+        }
+    }
+
     fn read_module_vst(&mut self, block: &Block) -> Result<()> {
+        self.saw_module_vst = true;
         for record in block.records() {
             let name_start = match record.code {
                 VST_ENTRY => 1,
@@ -10503,43 +10600,72 @@ fn decode_legacy_signed(value: u64) -> i64 {
     }
 }
 
+/// The order C++ gives a value's attachments: `getAllMetadata` sorts them by
+/// kind ID. Fixed kinds have the IDs of `llvm/IR/FixedMetadataKinds.def`;
+/// custom kinds rank after every fixed kind. A `match` rather than a table
+/// search: the reader ranks every attachment it decodes.
 fn metadata_kind_rank(kind: &str) -> usize {
-    const ORDER: &[&str] = &[
-        "dbg",
-        "tbaa",
-        "prof",
-        "fpmath",
-        "range",
-        "tbaa.struct",
-        "invariant.load",
-        "alias.scope",
-        "noalias",
-        "nontemporal",
-        "llvm.mem.parallel_loop_access",
-        "nonnull",
-        "dereferenceable",
-        "dereferenceable_or_null",
-        "make.implicit",
-        "unpredictable",
-        "invariant.group",
-        "align",
-        "llvm.loop",
-        "type",
-        "section_prefix",
-        "associated",
-        "callback",
-        "pcsections",
-        "kcfi_type",
-        "nosanitize",
-        "nosanitize_address",
-        "noundef",
-        "captures",
-        "nofree",
-    ];
-    ORDER
-        .iter()
-        .position(|name| *name == kind)
-        .unwrap_or(ORDER.len())
+    match kind {
+        "dbg" => 0,
+        "tbaa" => 1,
+        "prof" => 2,
+        "fpmath" => 3,
+        "range" => 4,
+        "tbaa.struct" => 5,
+        "invariant.load" => 6,
+        "alias.scope" => 7,
+        "noalias" => 8,
+        "nontemporal" => 9,
+        "llvm.mem.parallel_loop_access" => 10,
+        "nonnull" => 11,
+        "dereferenceable" => 12,
+        "dereferenceable_or_null" => 13,
+        "make.implicit" => 14,
+        "unpredictable" => 15,
+        "invariant.group" => 16,
+        "align" => 17,
+        "llvm.loop" => 18,
+        "type" => 19,
+        "section_prefix" => 20,
+        "absolute_symbol" => 21,
+        "associated" => 22,
+        "callees" => 23,
+        "irr_loop" => 24,
+        "llvm.access.group" => 25,
+        "callback" => 26,
+        "llvm.preserve.access.index" => 27,
+        "vcall_visibility" => 28,
+        "noundef" => 29,
+        "annotation" => 30,
+        "nosanitize" => 31,
+        "func_sanitize" => 32,
+        "exclude" => 33,
+        "memprof" => 34,
+        "callsite" => 35,
+        "kcfi_type" => 36,
+        "pcsections" => 37,
+        "DIAssignID" => 38,
+        "coro.outside.frame" => 39,
+        "mmra" => 40,
+        "noalias.addrspace" => 41,
+        "callee_type" => 42,
+        "nofreeobj" => 43,
+        "captures" => 44,
+        "alloc_token" => 45,
+        "implicit.ref" => 46,
+        "nofpclass" => 47,
+        "call_target" => 48,
+        "inline_history" => 49,
+        "elf_section_properties" => 50,
+        "guid" => 51,
+        "mem.cache_hint" => 52,
+        "block.uniformity.profile" => 53,
+        "callgraph" => 54,
+        "metadata_section_kind" => 55,
+        "atomic.ignore.denormal.mode" => 56,
+        "flmd" => 57,
+        _ => 58,
+    }
 }
 
 fn decode_linkage(value: u64) -> Linkage {
@@ -10778,6 +10904,8 @@ mod tests {
             value_name_cache: [None; 256],
             long_value_name_cache: [None; 128],
             guid_list: Vec::new(),
+            saw_guid_list: false,
+            saw_module_vst: false,
             summary_modules: Vec::new(),
             summary_value_guids: FastHashMap::default(),
             summary_flags: 0,
