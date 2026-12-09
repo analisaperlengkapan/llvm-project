@@ -90,7 +90,11 @@ machine and in the same run, by two metrics:
 Both run under `taskset -c 0`, so the tools use one thread and the result does
 not depend on the core count. More than 3% on either metric fails. The
 `rn-oracle-gates` workflow runs it on every push and PR against the base
-revision, on a free hosted runner.
+revision, on a free hosted runner. A manual or scripted dispatch takes the
+base from its `base` input. Without it, the base is the first parent on
+`rust-native` and the merge base with `rust-native` elsewhere. The guard
+never skips, because `oracle-gates` is a required check for merges into
+`rust-native`.
 
 Why not wall time: shared CI machines vary by more than 3% from run to run,
 so a wall-time gate would fail at random. Instruction counts of identical

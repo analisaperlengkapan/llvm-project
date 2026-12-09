@@ -9,7 +9,10 @@
 #
 # The perf guard compares the base and head revisions in this job by
 # instructions executed (cachegrind) and peak RSS, not wall time: wall time on
-# a shared VM varies by more than the 3% threshold. Wall-time comparisons with
+# a shared VM varies by more than the 3% threshold. It never skips, because
+# the rust-native ruleset requires this job before a merge: a dispatch without
+# the `base` input compares with the first parent on rust-native, and with the
+# merge base with rust-native on any other branch. Wall-time comparisons with
 # C++ LLVM are made with `cargo xtask bench` on a quiet machine
 # (docs/rust-native/BENCHMARKING.md).
 name: rn-oracle-gates
@@ -23,6 +26,13 @@ on:
   pull_request:
     branches: [rust-native]
   workflow_dispatch:
+    inputs:
+      base:
+        description: >-
+          Perf guard base revision. Default: the first parent of the head on
+          rust-native, the merge base with rust-native elsewhere.
+        type: string
+        default: ''
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -73,13 +83,30 @@ jobs:
       - name: Perf guard (3%, instructions and peak RSS vs the base revision)
         working-directory: llvm-rs
         env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          # pull_request: the base branch tip (the head is the merge commit);
+          # push: the previous tip; workflow_dispatch: the `base` input.
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before || inputs.base }}
+          GH_TOKEN: ${{ github.token }}
         run: |
+          head=$(git rev-parse HEAD)
           if [ -z "$BASE" ] || [ "$BASE" = 0000000000000000000000000000000000000000 ]; then
-            echo "No base revision for this event; perf guard skipped."
-            exit 0
+            if [ "$GITHUB_REF" = refs/heads/rust-native ]; then
+              BASE=$(gh api "repos/$GITHUB_REPOSITORY/commits/$head" --jq '.parents[0].sha // empty')
+            else
+              BASE=$(gh api "repos/$GITHUB_REPOSITORY/compare/rust-native...$head" --jq '.merge_base_commit.sha // empty')
+            fi
+          fi
+          if [ -z "$BASE" ]; then
+            echo "::error::No base revision for the perf guard; dispatch with the base input."
+            exit 1
           fi
           git fetch --quiet --no-tags --depth=1 origin "$BASE"
+          BASE=$(git rev-parse FETCH_HEAD)
+          echo "Perf guard base: $BASE"
+          if [ "$BASE" = "$head" ]; then
+            echo "The head is the base revision: no change to measure."
+            exit 0
+          fi
           cargo xtask perf-guard "$BASE"
       # Not blocking: rustc pins its own LLVM, so upstream API changes can
       # break its C++ wrapper until rustc catches up, and nothing on this

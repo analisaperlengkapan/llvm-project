@@ -9,7 +9,8 @@
 #     oracle goes to the Actions cache, so the CI after the merge restores it.
 #  3. Record the lit ledger and the upstream backlog, push the branch
 #     rn/upstream-sync and open a pull request with the results.
-#  4. Green: start rn-ci and rn-oracle-gates on the branch, turn on
+#  4. Green: start rn-ci and rn-oracle-gates on the branch (the perf guard
+#     against the rust-native commit the merge started from), turn on
 #     auto-merge and wait. The rust-native ruleset
 #     (utils/rust-native/rulesets/rust-native.json) accepts the merge only
 #     once their jobs (gate, oracle-gates) pass, so the bot cannot push to
@@ -118,6 +119,8 @@ jobs:
         run: |
           git push origin "HEAD:refs/heads/$SYNC_BRANCH"
           gh workflow run rn-ci.yml --ref "$SYNC_BRANCH"
+          # No base input: the perf guard compares with the merge base with
+          # rust-native, which is what this pull request changes.
           gh workflow run rn-oracle-gates.yml --ref "$SYNC_BRANCH"
           gh pr comment "$PR" --body-file - <<EOF
           $(cat "$SUMMARY")
@@ -180,6 +183,7 @@ jobs:
         if: steps.merge.outputs.merged == 'true' && steps.merge.outputs.pr == ''
         env:
           UPSTREAM: ${{ steps.merge.outputs.upstream }}
+          BEFORE: ${{ steps.merge.outputs.before }}
         run: |
           {
             grep -E '^rn_lit: ' "$RUNNER_TEMP/lit.log" | sed 's/^/- /'
@@ -195,9 +199,10 @@ jobs:
           echo "pr=$pr" >> "$GITHUB_OUTPUT"
           # A pull request opened with GITHUB_TOKEN starts no workflows. These
           # runs report the required checks on the branch head, which is the
-          # pull request head.
+          # pull request head. BEFORE, the rust-native commit this merge
+          # started from, is the base for the perf guard.
           gh workflow run rn-ci.yml --ref "$SYNC_BRANCH"
-          gh workflow run rn-oracle-gates.yml --ref "$SYNC_BRANCH"
+          gh workflow run rn-oracle-gates.yml --ref "$SYNC_BRANCH" -f base="$BEFORE"
           # Without the ruleset nothing is pending, auto-merge cannot be turned
           # on, and the pull request merges at once, as before the ruleset.
           gh pr merge "$pr" --auto --merge || gh pr merge "$pr" --merge
