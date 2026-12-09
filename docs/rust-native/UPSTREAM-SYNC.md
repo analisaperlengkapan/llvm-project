@@ -119,13 +119,23 @@ On a free 4-vCPU runner, on 2026-12-08:
   5. Push the branch `rn/upstream-sync` and open a pull request with the
      results.
 
-  If the ratchet passed, the job merges the pull request itself: it
-  fast-forwards `rust-native`, and GitHub marks the pull request merged. It
-  then starts `rn-ci`, `rn-oracle-gates` and `rn-rustc-integration` on
-  `rust-native`, because pushes made with `GITHUB_TOKEN` start no workflows.
+  If the ratchet passed, the job starts `rn-ci` and `rn-oracle-gates` on the
+  branch, because a pull request opened with `GITHUB_TOKEN` starts no
+  workflows. The perf guard there compares with the `rust-native` commit
+  the merge started from. Once their jobs pass, about 40 minutes later, the
+  job merges the pull request (`utils/rust-native/wait-for-merge.sh
+  --merge`): the `rust-native` ruleset (see "Branch protection" below)
+  accepts nothing earlier. It then starts `rn-ci`, `rn-oracle-gates` and
+  `rn-rustc-integration` on `rust-native`. If the checks take longer than
+  90 minutes, the job stops waiting with a warning. Auto-merge, which the
+  job also turns on, then merges the pull request later, and CI on
+  `rust-native` has to be started by hand. The merge does not depend on
+  auto-merge: without the "Allow auto-merge" setting the job only warns.
 
-  If a gate failed, the pull request stays open as "needs triage", with CI
-  started on its branch. While it is open, later runs merge upstream into
+  If a gate failed, here or in a required check on the branch, the pull
+  request stays open as "needs triage", with auto-merge off and CI started
+  on its branch. Its comment says whether a check failed or the job itself
+  did. While it is open, later runs merge upstream into
   its branch, which keeps the fixes pushed there, and they leave the merge to
   a human. A conflict outside pruned paths, or a failed tree audit, fails
   the job before any pull request is opened. GitHub then sends a failure
@@ -154,6 +164,35 @@ On a free 4-vCPU runner, on 2026-12-08:
   only for workflow files on the default branch. `main` is a pure mirror and
   cannot carry them, so the default branch must be `rust-native` for the
   scheduled jobs and the "Run workflow" button to exist.
+- **Branch protection.** Two repository rulesets, kept in
+  `utils/rust-native/rulesets/` and applied by a repository admin with
+  `utils/rust-native/apply-rulesets.sh`. For `rust-native` the script also
+  turns on the repository settings "Allow merge commits" and "Allow
+  auto-merge".
+
+  - `rust-native` accepts changes only through a pull request, once the
+    required checks `gate` (rn-ci) and `oracle-gates` (rn-oracle-gates)
+    pass on its head and its review threads are resolved. Force pushes and
+    deletion are refused. Only merge commits are allowed: squashing or
+    rebasing a sync pull request would drop the upstream history that the
+    next merge needs as its merge base. No approval is required, because
+    the project has one maintainer; raise
+    `required_approving_review_count` when it has more. GitHub then also
+    applies its default `require_extra_approval_for_unattributed_changes`:
+    one more approval for pull requests that Copilot opens without a human
+    collaborator (it does nothing while the count is 0). Nobody bypasses it,
+    administrators and the sync job included. In an emergency, an
+    administrator sets the ruleset to "Disabled" in the repository settings,
+    then back to "Active".
+  - `main` refuses force pushes and deletion. Fast-forwards still work, so
+    "Sync fork" and the sync job keep the mirror current.
+
+  Checks count only when GitHub Actions reports them. A commit status with
+  the same name from another source does not satisfy the ruleset. The
+  required checks are job names. A pull request that renames the `gate` or
+  `oracle-gates` job also updates `rulesets/rust-native.json`, and the
+  script runs again when it merges. Otherwise every pull request waits for
+  a check that never comes.
 - **Shallow CI clones.** Workflows fetch with `ci-fetch-base.sh`, which
   deepens the clone in steps until `HEAD` and upstream `main` share a merge base,
   instead of a fixed depth that breaks once upstream is a few weeks ahead.

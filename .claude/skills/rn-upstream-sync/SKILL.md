@@ -9,8 +9,9 @@ Procedure from `docs/rust-native/UPSTREAM-SYNC.md`. Do not push without
 the user's confirmation.
 
 On GitHub the daily `rn-upstream-sync` workflow merges upstream by itself,
-through a pull request from `rn/upstream-sync` that it merges when the gates
-pass. Work by hand only in two cases:
+through a pull request from `rn/upstream-sync` with auto-merge on: the
+`rust-native` ruleset merges it once `gate` and `oracle-gates` pass. Nobody,
+the job included, pushes to `rust-native` directly. Work by hand only in two cases:
 - When its pull request stays open as "needs triage": check out
   `rn/upstream-sync`, run steps 5–6 below there, push the fixes to it, and
   merge the pull request once CI is green.
