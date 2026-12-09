@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from audit_tree import check_divergences, read_sources
+from audit_tree import check_divergences, read_sources, test_module_spans
 
 REGISTRY = """# Observable divergences
 
@@ -65,12 +65,29 @@ class CheckDivergences(unittest.TestCase):
     def test_a_tests_directory_counts(self):
         self.assertEqual(self.check({"llvm-rs/crates/ir/tests/roundtrip.rs": IMPLEMENTATION}), [])
 
-    def test_an_ir_corpus_file_counts(self):
+    def test_an_ir_corpus_file_is_checked_but_is_not_evidence(self):
+        # The differential suite runs Rust only on fixtures the oracle
+        # accepts, so a reproduction of an oracle crash there tests nothing.
         source = "; divergence D-0001\ndefine void @f() {\n  ret void\n}\n"
-        self.assertEqual(self.check({"llvm-rs/tests/corpus/fold.ll": source}), [])
+        failures = self.check({"llvm-rs/tests/corpus/fold.ll": source})
+        self.assertEqual(len(failures), 1)
+        self.assertIn("cited by no test", failures[0])
+
+    def test_a_fuzz_regression_is_not_evidence(self):
+        # The replay only checks that nothing panics, not Rust's result.
+        failures = self.check({"llvm-rs/fuzz/regressions/assemble/fold.rs": IMPLEMENTATION})
+        self.assertEqual(len(failures), 1)
+
+    def test_implementation_after_a_test_module_is_not_a_test(self):
+        source = INLINE_TEST.replace("    // divergence D-0001\n", "") + (
+            "\npub fn after() {\n    // divergence D-0001\n}\n")
+        failures = self.check({"llvm-rs/crates/ir/src/function.rs": source})
+        self.assertEqual(len(failures), 1)
+        self.assertIn("cited by no test", failures[0])
 
     def test_an_unknown_id_in_an_ir_file_fails(self):
         sources = {
+            "llvm-rs/crates/ir/tests/roundtrip.rs": "// divergence D-0001\n",
             "llvm-rs/tests/corpus/fold.ll": "; divergence D-0001\n; divergence D-0002\n",
         }
         failures = self.check(sources)
@@ -84,6 +101,28 @@ class CheckDivergences(unittest.TestCase):
             "llvm-rs/crates/ir/tests/roundtrip.rs": "// divergence D-0001\n// divergence D-0009\n",
         }
         self.assertEqual(self.check(sources), [])
+
+
+class TestModuleSpans(unittest.TestCase):
+    def test_braces_in_comments_strings_and_chars_do_not_end_the_module(self):
+        source = """fn a() {}
+
+#[cfg(test)]
+mod tests {
+    // } a brace in a comment
+    /* and } in /* a nested */ block comment */
+    const S: &str = "} in a string \\" still";
+    const R: &str = r#"} in a "raw" string"#;
+    const C: char = '}';
+    const E: char = '\\'';
+    fn f<'a>(x: &'a str) -> &'a str { x }
+}
+
+pub fn after() {}
+"""
+        [(start, end)] = test_module_spans(source)
+        self.assertEqual(source[start:].split("\n", 1)[0], "#[cfg(test)]")
+        self.assertEqual(source[end:], "\n\npub fn after() {}\n")
 
 
 class ReadSources(unittest.TestCase):

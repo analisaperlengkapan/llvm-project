@@ -15,7 +15,8 @@ Checks, in order:
   4. The LLVM pieces rustc needs are present (targets, tools, files).
   5. ADR-0010: every `divergence D-NNNN` cited in llvm-rs/ (Rust sources
      and `.ll` test files) has an entry in docs/rust-native/divergences.md,
-     and every open entry is cited by a test, not only by implementation code.
+     and every open entry is cited by a Rust test: a `.rs` file under a
+     `tests/` directory or the body of an inline `#[cfg(test)] mod`.
 
 Adapted from irhasar/llvm-project@071ae221 .github/scripts/audit_tree.py.
 The upstream base is `git merge-base HEAD <upstream>`; `<upstream>` defaults
@@ -37,7 +38,10 @@ REPO_ROOT = HERE.parents[1]
 DIVERGENCES = "docs/rust-native/divergences.md"
 DIVERGENCE_CITE = re.compile(r"\bdivergence (D-\d{4})\b")
 # Text formats a citation can appear in: Rust sources and IR test files (the
-# differential corpus). Binary fixtures such as `.bc` are not scanned.
+# differential corpus). Binary fixtures such as `.bc` are not scanned. Only
+# Rust tests count as evidence: the differential suite needs the oracle to
+# accept a fixture before it runs Rust, so a reproduction of an oracle crash
+# there would never test Rust.
 CITING_EXTENSIONS = (".rs", ".ll")
 # The start of an inline test module: `#[cfg(test)]`, maybe more attributes,
 # then `mod name {`. A `#[cfg(test)]` on a helper function does not count.
@@ -45,17 +49,74 @@ TEST_MODULE = re.compile(
     r"#\[cfg\(test\)\]\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{")
 
 
+def rust_block_end(text: str, open_brace: int) -> int:
+    """The offset just past the `}` that closes the `{` at `open_brace`,
+    skipping braces in comments, strings, raw strings and char literals.
+    Returns len(text) if the block is not closed."""
+    depth = 0
+    i = open_brace
+    n = len(text)
+    while i < n:
+        c = text[i]
+        if text.startswith("//", i):
+            i = text.find("\n", i)
+            if i == -1:
+                return n
+        elif text.startswith("/*", i):
+            nesting = 1
+            i += 2
+            while i < n and nesting:
+                if text.startswith("/*", i):
+                    nesting += 1
+                    i += 2
+                elif text.startswith("*/", i):
+                    nesting -= 1
+                    i += 2
+                else:
+                    i += 1
+            continue
+        elif c == "r" and re.match(r'r#*"', text[i:i + 66]) and not (i and (text[i - 1].isalnum() or text[i - 1] == "_")):
+            hashes = len(re.match(r'r(#*)"', text[i:]).group(1))
+            end = text.find('"' + "#" * hashes, i + 2 + hashes)
+            i = n if end == -1 else end + 1 + hashes
+            continue
+        elif c == '"':
+            i += 1
+            while i < n and text[i] != '"':
+                i += 2 if text[i] == "\\" else 1
+        elif c == "'":
+            # A char literal ('x', '\n', '\u{..}') or a lifetime ('a).
+            literal = re.match(r"'(?:\\(?:u\{[0-9a-fA-F]*\}|.)|[^\\'])'", text[i:i + 12])
+            if literal:
+                i += literal.end()
+                continue
+        elif c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return n
+
+
+def test_module_spans(text: str) -> list[tuple[int, int]]:
+    """The extents of the inline test modules of a Rust source."""
+    spans = []
+    for module in TEST_MODULE.finditer(text):
+        spans.append((module.start(), rust_block_end(text, module.end() - 1)))
+    return spans
+
+
 def is_test_citation(path: str, text: str, offset: int) -> bool:
-    """Whether the citation at `offset` of `path` is in a test: a file under
-    a `tests` directory or in fuzz/regressions, or a Rust source after the
-    start of its inline test module (`#[cfg(test)] mod ... {`, which comes
-    last in a file in this code base)."""
-    if "tests" in path.split("/")[:-1] or path.startswith("llvm-rs/fuzz/regressions/"):
+    """Whether the citation at `offset` of `path` is in a Rust test: a `.rs`
+    file under a `tests` directory, or inside the body of an inline
+    `#[cfg(test)] mod`."""
+    if not path.endswith(".rs"):
+        return False
+    if "tests" in path.split("/")[:-1]:
         return True
-    if path.endswith(".rs"):
-        module = TEST_MODULE.search(text)
-        return module is not None and offset > module.start()
-    return False
+    return any(start <= offset < end for start, end in test_module_spans(text))
 
 
 def check_divergences(registry: str, sources: dict[str, str]) -> tuple[list[str], int]:

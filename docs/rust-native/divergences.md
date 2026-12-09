@@ -10,16 +10,21 @@ C++ does one of these:
 
 Every other difference is a bug.
 
-Each open entry is cited, as `divergence D-NNNN`, by at least one test in
-`llvm-rs/`. A test is one of these:
-- a file under a `tests/` directory, including `.ll` files of the
-  differential corpus;
-- a file in `fuzz/regressions/`;
-- the inline `#[cfg(test)] mod` of a Rust source.
+Each open entry is cited, as `divergence D-NNNN`, by at least one Rust test
+in `llvm-rs/` that asserts what Rust does on the input. A Rust test is one of
+these:
+- a `.rs` file under a `tests/` directory;
+- the body of the inline `#[cfg(test)] mod` of a Rust source.
 
-Citations in implementation code are welcome, but they do not count as a
-test. `utils/rust-native/audit_tree.py` checks both directions: every cited
-id has an entry, and every open entry has a test citation.
+Two kinds of citation do not count as evidence:
+- citations in implementation code, and in `.ll` fixtures, whose ids are
+  still checked. The differential suite runs Rust only on fixtures that the
+  oracle accepts, so a reproduction of an oracle crash there would never
+  test Rust;
+- fuzz regressions, which only check that nothing panics.
+
+`utils/rust-native/audit_tree.py` checks both directions: every cited id has
+an entry, and every open entry has a Rust test citation.
 At every upstream sync, `rn-upstream-sync` re-runs the reproductions against
 the new oracle. Once C++ behaves correctly, llvm-rs follows it and the entry
 moves to "Closed".

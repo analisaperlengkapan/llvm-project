@@ -121,9 +121,12 @@ It also has a test whose source mentions the entry's id (`divergence D-NNNN`).
 `utils/rust-native/audit_tree.py` checks the link in both directions:
 - every id cited in `llvm-rs/` (Rust sources and `.ll` test files) has an
   entry;
-- every open entry is cited by at least one test.
+- every open entry is cited by at least one Rust test: a `.rs` file under
+  `tests/`, or the body of an inline `#[cfg(test)] mod`.
 
-A citation in implementation code alone does not count. The `rn-upstream-sync` skill re-runs each entry's reproduction against
+Citations in implementation code or in `.ll` fixtures do not count. The
+differential suite skips Rust when the oracle rejects a fixture, so a
+fixture cannot test a case where C++ crashes. The `rn-upstream-sync` skill re-runs each entry's reproduction against
 the new oracle. When C++ behaviour changes, Rust follows it and the entry is
 closed.
 
