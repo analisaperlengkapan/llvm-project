@@ -118,17 +118,21 @@ On a free 4-vCPU runner, on 2026-12-08:
 
   If the ratchet passed, the job starts `rn-ci` and `rn-oracle-gates` on the
   branch, because a pull request opened with `GITHUB_TOKEN` starts no
-  workflows, and turns on auto-merge. The `rust-native` ruleset (see
-  "Branch protection" below) merges it once their jobs pass,
-  about 40 minutes later. The job waits for the merge
-  (`utils/rust-native/wait-for-merge.sh`), then starts `rn-ci`,
-  `rn-oracle-gates` and `rn-rustc-integration` on `rust-native`. If the
-  checks take longer than 90 minutes, the job stops waiting with a warning:
-  auto-merge stays on, and CI on `rust-native` has to be started by hand.
+  workflows. The perf guard there compares with the `rust-native` commit
+  the merge started from. Once their jobs pass, about 40 minutes later, the
+  job merges the pull request (`utils/rust-native/wait-for-merge.sh
+  --merge`): the `rust-native` ruleset (see "Branch protection" below)
+  accepts nothing earlier. It then starts `rn-ci`, `rn-oracle-gates` and
+  `rn-rustc-integration` on `rust-native`. If the checks take longer than
+  90 minutes, the job stops waiting with a warning. Auto-merge, which the
+  job also turns on, then merges the pull request later, and CI on
+  `rust-native` has to be started by hand. The merge does not depend on
+  auto-merge: without the "Allow auto-merge" setting the job only warns.
 
   If a gate failed, here or in a required check on the branch, the pull
   request stays open as "needs triage", with auto-merge off and CI started
-  on its branch. While it is open, later runs merge upstream into
+  on its branch. Its comment says whether a check failed or the job itself
+  did. While it is open, later runs merge upstream into
   its branch, which keeps the fixes pushed there, and they leave the merge to
   a human. A conflict outside pruned paths, or a failed tree audit, fails
   the job before any pull request is opened. GitHub then sends a failure
@@ -159,7 +163,9 @@ On a free 4-vCPU runner, on 2026-12-08:
   scheduled jobs and the "Run workflow" button to exist.
 - **Branch protection.** Two repository rulesets, kept in
   `utils/rust-native/rulesets/` and applied by a repository admin with
-  `utils/rust-native/apply-rulesets.sh`:
+  `utils/rust-native/apply-rulesets.sh`. For `rust-native` the script also
+  turns on the repository settings "Allow merge commits" and "Allow
+  auto-merge".
 
   - `rust-native` accepts changes only through a pull request, once the
     required checks `gate` (rn-ci) and `oracle-gates` (rn-oracle-gates)

@@ -8,7 +8,10 @@
 #
 # Usage: apply-rulesets.sh [--dry-run] [ruleset ...]
 # A ruleset is a file name without .json (main, rust-native); the default is
-# all of them. Needs `gh` logged in as a repository admin. The repository is
+# all of them. With rust-native it also turns on the repository settings that
+# ruleset relies on: "Allow merge commits" (its only merge method) and "Allow
+# auto-merge" (used by rn-upstream-sync). Needs `gh` logged in as a
+# repository admin. The repository is
 # $RN_REPO (owner/name), or the one `gh` resolves from the current directory.
 set -euo pipefail
 
@@ -28,6 +31,16 @@ else
         files+=("$dir/$name.json")
     done
 fi
+
+for file in "${files[@]}"; do
+    [ "$(basename "$file")" = rust-native.json ] || continue
+    for setting in allow_merge_commit allow_auto_merge; do
+        if [ "$(gh api "repos/$repo" --jq ".$setting")" != true ]; then
+            echo "turn on repository setting $setting"
+            $dry_run || gh api --method PATCH "repos/$repo" -F "$setting=true" >/dev/null
+        fi
+    done
+done
 
 for file in "${files[@]}"; do
     name=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["name"])' "$file")
