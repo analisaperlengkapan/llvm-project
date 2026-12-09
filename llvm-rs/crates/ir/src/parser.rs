@@ -8698,9 +8698,19 @@ impl<'a> Parser<'a> {
             if self.at_eof() {
                 return Err(self.error("unterminated attribute group"));
             }
+            // LLParser::parseFnAttributeValuePairs with InAttrGrp: a string,
+            // or a keyword that names an attribute; anything else ends the
+            // group early.
             let attr = match self.peek_kind() {
-                TokenKind::Str(_) | TokenKind::AttrGroup(_) => self.parse_attribute_token()?,
-                _ => self.parse_attribute()?,
+                TokenKind::Str(_) => self.parse_attribute_token()?,
+                TokenKind::AttrGroup(_) => {
+                    return Err(self
+                        .error("cannot have an attribute group reference in an attribute group"));
+                }
+                TokenKind::Ident(name) if crate::attrs::is_attribute_keyword(name) => {
+                    self.parse_attribute()?
+                }
+                _ => return Err(self.error("unterminated attribute group")),
             };
             attrs.push(normalize_group_attribute(attr));
         }

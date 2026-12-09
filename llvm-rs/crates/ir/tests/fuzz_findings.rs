@@ -106,3 +106,42 @@ fn a_vp_strided_declaration_without_parameters_keeps_its_name() {
     let module = parse_module(source).expect("parses");
     assert!(print_module(&module).contains("@llvm.experimental.vp.strided.load.v4i32.i64()"));
 }
+
+#[test]
+fn an_attribute_group_ends_at_a_token_that_is_not_an_attribute() {
+    // LLParser::parseFnAttributeValuePairs: in a group, a keyword that
+    // tokenToAttribute does not know reports an unterminated group. The fuzz
+    // inputs had a group run into the rest of the file, which the verifier
+    // then expanded for every reference to it.
+    for (source, expected) in [
+        (
+            "attributes #0 = { noinline foo }\n",
+            "unterminated attribute group",
+        ),
+        (
+            "attributes #0 = { noinline\ndefine void @f() {\n  ret void\n}\n",
+            "unterminated attribute group",
+        ),
+        (
+            // Removed in favour of captures(none); C++ no longer knows it.
+            "attributes #0 = { nocapture }\n",
+            "unterminated attribute group",
+        ),
+        (
+            "attributes #0 = { #1 }\nattributes #1 = { noinline }\n",
+            "cannot have an attribute group reference in an attribute group",
+        ),
+    ] {
+        let error = parse_error(source);
+        assert!(error.contains(expected), "{source}: {error}");
+    }
+    let source = "define void @f() #0 {\n  ret void\n}\n\
+                  attributes #0 = { noinline readonly \"k\"=\"v\" }\n";
+    let module = parse_module(source).expect("parses");
+    verify_module(&module).expect("verifies");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("attributes #0 = { noinline memory(read) \"k\"=\"v\" }"),
+        "{printed}"
+    );
+}
