@@ -26,6 +26,16 @@ The `rn-port` skill follows this procedure. Humans should too.
   tables.
 - Decide what is computed on demand (use lists, analyses) and what is stored.
 - If the design departs from an ADR, write a new ADR first.
+- Classify the change by ADR-0010 and plan its evidence:
+  - class 1: internal structure;
+  - class 2: output that differs by design;
+  - class 3: observable behaviour.
+- Before merging or dropping a C++ special case, find why it exists (a lit
+  test, the upstream commit, LangRef) and keep a test for it. Simplifying
+  must not lose a rule.
+- If C++ crashes or produces invalid output on an input, do not copy it. Add
+  an entry to `divergences.md` and cite it from a test
+  (`divergence D-NNNN`).
 
 ## 3. Implement in small, verified steps
 

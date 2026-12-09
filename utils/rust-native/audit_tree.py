@@ -13,6 +13,8 @@ Checks, in order:
      upstream commit last merged into this branch. This includes uncommitted
      changes in the working tree.
   4. The LLVM pieces rustc needs are present (targets, tools, files).
+  5. ADR-0010: every `divergence D-NNNN` cited in llvm-rs/ has an entry in
+     docs/rust-native/divergences.md, and every entry is cited.
 
 Adapted from irhasar/llvm-project@071ae221 .github/scripts/audit_tree.py.
 The upstream base is `git merge-base HEAD <upstream>`; `<upstream>` defaults
@@ -22,12 +24,17 @@ to `main`, the read-only mirror of llvm/llvm-project.
 from __future__ import annotations
 
 import argparse
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
+
+# ADR-0010 registry of deliberate behaviour differences, and how code cites it.
+DIVERGENCES = "docs/rust-native/divergences.md"
+DIVERGENCE_CITE = re.compile(r"\bdivergence (D-\d{4})\b")
 
 # Entries owned by the rust-native branch. `utils` is mixed: utils/docs is an
 # oracle path, utils/rust-native is owned.
@@ -163,6 +170,24 @@ def main() -> int:
         if not (REPO_ROOT / relative).is_file():
             failures.append(f"required file missing: {relative}")
 
+    # 5. ADR-0010: the divergence registry and the code cite each other.
+    registry = REPO_ROOT / DIVERGENCES
+    entries = set(re.findall(r"^## (D-\d{4}):", registry.read_text(), re.MULTILINE)) \
+        if registry.is_file() else set()
+    cited: dict[str, str] = {}
+    for path in sorted(tracked):
+        if not path.startswith("llvm-rs/") or not path.endswith(".rs"):
+            continue
+        source = (REPO_ROOT / path).read_text(errors="replace")
+        for entry in DIVERGENCE_CITE.findall(source):
+            cited.setdefault(entry, path)
+    for entry, path in sorted(cited.items()):
+        if entry not in entries:
+            failures.append(f"divergence {entry} cited in {path} has no entry in {DIVERGENCES}")
+    for entry in sorted(entries - cited.keys()):
+        failures.append(f"divergence {entry} in {DIVERGENCES} is cited by no file in llvm-rs/ "
+                        "(add a test that says `divergence " + entry + "`)")
+
     if failures:
         print("rust-native tree audit FAILED:", file=sys.stderr)
         for message in failures:
@@ -171,7 +196,8 @@ def main() -> int:
 
     print(f"rust-native tree audit passed (upstream base {base[:12]}): "
           f"{len(prune)} pruned paths clean, {len(oracle)} oracle paths identical (R1), "
-          f"{len(RUSTC_TARGETS)} rustc targets and {len(REQUIRED_TOOLS)} tools present.")
+          f"{len(RUSTC_TARGETS)} rustc targets and {len(REQUIRED_TOOLS)} tools present, "
+          f"{len(entries)} divergences registered and cited.")
     return 0
 
 

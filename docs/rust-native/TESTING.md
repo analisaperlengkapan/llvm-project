@@ -26,6 +26,8 @@ have hidden that drift.
 The assertions build also finds bugs in C++ LLVM: in M0,
 `tests/corpus/debug_composite.ll` triggered an assertion failure in
 `cast_if_present<DINode>`. Report such cases upstream; do not paper over them.
+Where llvm-rs must behave differently on such input, record it in
+`divergences.md` (ADR-0010).
 
 ## 1. Unit and property tests
 
@@ -52,7 +54,9 @@ whether it exercises a Rust tool. With `--check`, a test that passed in the
 ledger and fails now is a regression and fails CI. The pass count only goes
 up (ratchet). A test that cannot pass for a principled reason (for example it
 checks a C++-only debug flag) is listed with a reason in the ledger notes
-during triage (`rn-lit-triage` skill).
+during triage (`rn-lit-triage` skill). From M6 on, this includes tests that
+check exact output a heuristic produces differently by design (ADR-0010,
+class 2), once Alive2 or execution evidence covers the same code.
 
 Control run: mapping each tool to itself
 (`--rust-bin build/oracle-assert/bin --map llvm-as=llvm-as ...`) must give

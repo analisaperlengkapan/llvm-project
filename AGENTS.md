@@ -48,6 +48,11 @@ Keep it short: details live in `docs/rust-native/`.
   intrusive lists. See `docs/rust-native/ARCHITECTURE.md`.
 - Match LLVM observable behaviour: text IR, bitcode, objects, DWARF, tool
   flags and diagnostics that lit tests check. `llvm/docs/LangRef.md` is the spec.
+- ADR-0010 sets how far a change may diverge and the evidence it needs:
+  internal structure is free; output that differs by design (heuristics)
+  needs Alive2, execution and performance evidence; observable behaviour
+  differs only where C++ crashes or emits invalid output, with an entry in
+  `docs/rust-native/divergences.md`.
 - Optimise only after measuring (`docs/rust-native/BENCHMARKING.md`), and keep
   every optimisation behind the correctness gate.
 - Do not start a milestone before the previous one's exit gate passes.
