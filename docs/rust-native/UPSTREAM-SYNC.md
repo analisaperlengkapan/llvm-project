@@ -168,7 +168,10 @@ On a free 4-vCPU runner, on 2026-12-08:
     rebasing a sync pull request would drop the upstream history that the
     next merge needs as its merge base. No approval is required, because
     the project has one maintainer; raise
-    `required_approving_review_count` when it has more. Nobody bypasses it,
+    `required_approving_review_count` when it has more. GitHub then also
+    applies its default `require_extra_approval_for_unattributed_changes`:
+    one more approval for pull requests that Copilot opens without a human
+    collaborator (it does nothing while the count is 0). Nobody bypasses it,
     administrators and the sync job included. In an emergency, an
     administrator sets the ruleset to "Disabled" in the repository settings,
     then back to "Active".
