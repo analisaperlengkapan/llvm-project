@@ -80,7 +80,8 @@ entry:
 
     #[test]
     fn parallel_verification_keeps_error_order() {
-        let mut source = String::from("declare void @allocate() captures(bogus)\n");
+        // The parser accepts this; the verifier rejects it, as in C++.
+        let mut source = String::from("declare ptr @allocate() allocsize(5)\n");
         for index in 0..8 {
             source.push_str(&format!(
                 "define void @f{index}() {{\nentry:\n  ret void\n}}\n"

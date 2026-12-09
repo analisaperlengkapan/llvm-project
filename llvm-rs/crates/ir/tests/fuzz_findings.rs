@@ -254,3 +254,198 @@ fn an_attribute_group_ends_at_a_token_that_is_not_an_attribute() {
         "{printed}"
     );
 }
+
+#[test]
+fn attribute_argument_lists_follow_the_cxx_grammar() {
+    // LLParser::parseEnumAttribute: each attribute that takes an argument
+    // list parses it with a grammar of its own. Rust used to take any
+    // balanced tokens, so a list could run into the rest of the file (fuzz
+    // inputs of 18 and 76 KB, 1.5 s and 40 s, where C++ stops at once).
+    // Expected messages and columns are the oracle's.
+    let cases: &[(&str, usize, &str)] = &[
+        (
+            "define void @f() denormal_fpenv(preservesign| i32) {",
+            47,
+            "expected denormal behavior kind (ieee, preservesign, positivezero, dynamic)",
+        ),
+        (
+            "define void @f() denormal_fpenv(float preservesign) {",
+            39,
+            "expected ':' before float denormal_fpenv",
+        ),
+        (
+            "define void @f() denormal_fpenv(ieee float: dynamic) {",
+            38,
+            "expected ',' before float:",
+        ),
+        (
+            "define void @f() denormal_fpenv(double: dynamic) {",
+            39,
+            "expected float:",
+        ),
+        (
+            "define void @f() denormal_fpenv(ieee, float: dynamic, ieee) {",
+            53,
+            "unterminated denormal_fpenv",
+        ),
+        (
+            "define void @f(float nofpclass(nan, inf) %x) {",
+            35,
+            "expected nofpclass test mask",
+        ),
+        (
+            "define void @f(float nofpclass(0) %x) {",
+            33,
+            "invalid mask value for 'nofpclass'",
+        ),
+        (
+            "define void @f(float nofpclass(1024) %x) {",
+            36,
+            "invalid mask value for 'nofpclass'",
+        ),
+        (
+            "define void @f(float nofpclass(nan 3) %x) {",
+            36,
+            "expected nofpclass test mask",
+        ),
+        (
+            "define void @f(float nofpclass(3 nan) %x) {",
+            34,
+            "expected ')'",
+        ),
+        (
+            "define void @f(ptr captures(none, address) %p) {",
+            35,
+            "cannot use 'none' with other component",
+        ),
+        (
+            "define void @f(ptr captures(address, none) %p) {",
+            42,
+            "cannot use 'none' with other component",
+        ),
+        (
+            "define void @f(ptr captures(ret: address, ret: none) %p) {",
+            48,
+            "duplicate 'ret' location",
+        ),
+        (
+            "define void @f(ptr captures(address provenance) %p) {",
+            37,
+            "expected ',' or ')'",
+        ),
+        (
+            "define void @f(ptr captures(full) %p) {",
+            29,
+            "expected one of 'none', 'address', 'address_is_null', 'provenance' or 'read_provenance'",
+        ),
+        (
+            "define void @f(ptr dereferenceable(0) %p) {",
+            36,
+            "byte count specified must be non-zero",
+        ),
+        (
+            "define void @f(ptr dereferenceable %p) {",
+            36,
+            "expected '('",
+        ),
+        (
+            "define void @f(ptr dereferenceable(-1) %p) {",
+            36,
+            "expected integer",
+        ),
+        (
+            "define void @f(ptr dereferenceable_or_null(8 %p) {",
+            46,
+            "expected ')'",
+        ),
+        (
+            "define void @f(ptr dead_on_return(0) %p) {",
+            35,
+            "byte count specified must be non-zero",
+        ),
+        (
+            "define void @f() uwtable(full) {",
+            26,
+            "expected unwind table kind",
+        ),
+        ("define void @f() uwtable(sync {", 31, "expected ')'"),
+        (
+            "define void @f() alignstack(3) {",
+            29,
+            "stack alignment is not a power of two",
+        ),
+        (
+            "define void @f() alignstack(4294967296) {",
+            29,
+            "expected 32-bit integer (too large)",
+        ),
+        ("define void @f() alignstack {", 29, "expected '('"),
+        (
+            "define void @f(ptr align(3) %p) {",
+            25,
+            "alignment is not a power of two",
+        ),
+        ("define void @f(ptr align(8 %p) {", 25, "expected ')'"),
+        (
+            "define void @f() noinline(foo bar) {",
+            26,
+            "expected '{' in function body",
+        ),
+        (
+            "declare void @f() noinline(foo)",
+            27,
+            "expected top-level entity",
+        ),
+        (
+            "define void @f() noinline =",
+            27,
+            "expected '{' in function body",
+        ),
+        (
+            "declare void @f() noinline =",
+            28,
+            "expected top-level entity",
+        ),
+    ];
+    for &(first_line, column, expected) in cases {
+        let source = if first_line.starts_with("define") {
+            format!("{first_line}\n  ret void\n}}\n")
+        } else {
+            format!("{first_line}\n")
+        };
+        let error = match parse_module(&source) {
+            Ok(_) => panic!("{first_line}: parsed"),
+            Err(error) => error,
+        };
+        assert_eq!(error.message, expected, "{first_line}");
+        let span = error.span.expect("a parse error has a span");
+        assert_eq!(span.start as usize + 1, column, "{first_line}: column");
+    }
+}
+
+#[test]
+fn attribute_argument_lists_keep_their_spelling() {
+    // The printer and the bitcode writer read the text that
+    // consume_balanced_text spelled; the grammars keep it. (The printer
+    // still shows `align(8)` and `nofpclass(3)` as written, where C++ prints
+    // `align 8` and `nofpclass(nan)`; llvm-dis, through bitcode, matches.)
+    let source = "define ptr @f(ptr dereferenceable(8) %q, ptr dead_on_return(32) %t, \
+                  ptr captures(ret: address, provenance) %u, float nofpclass(nan inf) %x) \
+                  uwtable(sync) denormal_fpenv(preservesign|ieee, float: dynamic) #0 {\n  \
+                    ret ptr null\n}\n\
+                  attributes #0 = { alignstack=16 }\n";
+    let module = parse_module(source).expect("parses");
+    verify_module(&module).expect("verifies");
+    let printed = print_module(&module);
+    for expected in [
+        "ptr dereferenceable(8) %q",
+        "ptr dead_on_return(32) %t",
+        "ptr captures(ret: address, provenance) %u",
+        "float nofpclass(nan inf) %x",
+        "denormal_fpenv(preservesign|ieee, float: dynamic)",
+        "uwtable(sync)",
+        "alignstack=16",
+    ] {
+        assert!(printed.contains(expected), "{expected}:\n{printed}");
+    }
+}

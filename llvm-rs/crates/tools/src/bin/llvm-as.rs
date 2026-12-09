@@ -355,13 +355,17 @@ mod tests {
     }
 
     fn invalid_module() -> Module {
-        let mut source = String::from("declare void @allocate() captures(bogus)\n");
+        let mut source = String::from("declare void @allocate() #0\n");
         for index in 0..2000 {
             source.push_str(&format!(
                 "define void @f{index}() {{\nentry:\n  ret void\n}}\n"
             ));
         }
-        llvm_rust_ir::parse_module(&source).expect("parse module")
+        source.push_str("attributes #0 = { nounwind }\n");
+        let mut module = llvm_rust_ir::parse_module(&source).expect("parse module");
+        // A group the writer cannot encode; the parser never builds one.
+        module.update_attr_groups(|groups| groups[0].1 = "nounwind)".to_string());
+        module
     }
 
     fn assert_no_staging_files(directory: &Path) {

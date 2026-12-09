@@ -3866,8 +3866,10 @@ attributes #0 = { "custom"="keep align 16 here" }
 define void @g() #0 {
   ret void
 }
-attributes #0 = { "custom"="keep align 16 here" align 16 }
+attributes #0 = { "custom"="keep align 16 here" align=16 }
 "#;
+    // In a group, LLParser takes `align=N` and rejects `align N` ("expected
+    // '=' here").
     let module = parse_module(combined).expect("parse quoted text with real alignment");
     assert_eq!(
         module.attr_group_text(0),

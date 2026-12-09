@@ -5590,6 +5590,22 @@ fn token_text(kind: &TokenKind<'_>) -> String {
     }
 }
 
+/// Appends one token of an attribute argument list: `, ` and `: ` after
+/// their punctuation, and a space between two other tokens.
+fn push_attr_arg(out: &mut String, kind: &TokenKind<'_>) {
+    match kind {
+        TokenKind::Punct(',') => out.push_str(", "),
+        TokenKind::Punct(':') => out.push_str(": "),
+        TokenKind::Punct(ch @ ('(' | ')' | '|')) => out.push(*ch),
+        other => {
+            if !matches!(out.as_bytes().last(), Some(b'(' | b')' | b'|' | b' ')) {
+                out.push(' ');
+            }
+            out.push_str(&token_text(other));
+        }
+    }
+}
+
 fn is_function_only_attr(text: &str) -> bool {
     matches!(text, "allocsize" | "vscale_range" | "allockind")
 }
@@ -8707,6 +8723,14 @@ impl<'a> Parser<'a> {
                     return Err(self
                         .error("cannot have an attribute group reference in an attribute group"));
                 }
+                // parseEnumAttribute with InAttrGroup: `align=N`, `alignstack=N`.
+                TokenKind::Ident(name)
+                    if matches!(&**name, "align" | "alignstack")
+                        && !matches!(self.peek_kind_at(1), TokenKind::Punct('=')) =>
+                {
+                    self.advance();
+                    return Err(self.error("expected '=' here"));
+                }
                 TokenKind::Ident(name) if crate::attrs::is_attribute_keyword(name) => {
                     self.parse_attribute()?
                 }
@@ -9520,9 +9544,12 @@ impl<'a> Parser<'a> {
                     function.set_metadata(metadata);
                 }
                 TokenKind::Punct('!') => self.skip_metadata_attachment(),
-                other => {
-                    return Err(self.error(format!("unexpected token {other:?} in attributes")));
+                // parseFnAttributeValuePairs stops here; then parseDefine
+                // wants the body and the top-level loop the next entity.
+                _ if function.is_declaration => {
+                    return Err(self.error("expected top-level entity"));
                 }
+                _ => return Err(self.error("expected '{' in function body")),
             }
         }
     }
@@ -9732,13 +9759,32 @@ impl<'a> Parser<'a> {
             text.push(')');
             return Ok(Attribute(text));
         }
-        if self.at_punct('(') {
+        // LLParser::parseEnumAttribute: these take an argument list with a
+        // grammar of their own. Any other attribute leaves a following `(`
+        // to its caller, so a list never runs into the rest of the file.
+        let parse_args = |parser: &mut Self, args: fn(&mut Self, &mut String) -> Result<()>| {
             let mut text = String::with_capacity(name.len() + 16);
             text.push_str(&name);
-            self.consume_balanced_text(&mut text)?;
-            return Ok(Attribute(text));
+            args(parser, &mut text).map(|()| Attribute(text))
+        };
+        match name.as_ref() {
+            "denormal_fpenv" => return parse_args(self, Self::parse_denormal_fpenv_args),
+            "nofpclass" => return parse_args(self, Self::parse_nofpclass_args),
+            "captures" => return parse_args(self, Self::parse_captures_args),
+            "dereferenceable" | "dereferenceable_or_null" => {
+                return parse_args(self, Self::parse_attr_bytes_args);
+            }
+            "dead_on_return" if self.at_punct('(') => {
+                return parse_args(self, Self::parse_attr_bytes_args);
+            }
+            "uwtable" if self.at_punct('(') => return parse_args(self, Self::parse_uwtable_args),
+            "alignstack" if !self.at_punct('=') => {
+                return parse_args(self, Self::parse_stack_alignment_args);
+            }
+            "align" if self.at_punct('(') => return parse_args(self, Self::parse_alignment_args),
+            _ => {}
         }
-        if self.at_punct('=') {
+        if self.at_punct('=') && matches!(name.as_ref(), "align" | "alignstack") {
             self.advance();
             let value = self.expect_u64(name.as_ref())?;
             if name.as_ref() == "align" {
@@ -9821,47 +9867,297 @@ impl<'a> Parser<'a> {
         self.expect_punct('(')?;
         out.push('(');
         let mut depth = 1usize;
-        let mut previous_was_punct = true;
-        while depth > 0 {
+        loop {
+            self.skip_eol();
             if self.at_eof() {
                 return Err(self.error("unterminated attribute argument list"));
             }
             let token = self.take();
             match token.kind {
-                TokenKind::Punct('(') => {
-                    depth += 1;
-                    out.push('(');
-                    previous_was_punct = true;
-                }
+                TokenKind::Punct('(') => depth += 1,
                 TokenKind::Punct(')') => {
                     depth -= 1;
-                    if depth > 0 {
+                    if depth == 0 {
                         out.push(')');
+                        return Ok(());
                     }
-                    previous_was_punct = true;
                 }
-                TokenKind::Punct(',') => {
-                    out.push_str(", ");
-                    previous_was_punct = true;
+                _ => {}
+            }
+            push_attr_arg(out, &token.kind);
+        }
+    }
+
+    // The argument lists of LLParser::parseEnumAttribute. C++ treats line
+    // ends as white space there; the text keeps consume_balanced_text's
+    // spelling, which the printer and the bitcode writer read.
+
+    /// Skips line ends and reports whether the next token is `ch`.
+    fn at_attr_punct(&mut self, ch: char) -> bool {
+        self.skip_eol();
+        self.at_punct(ch)
+    }
+
+    /// Skips line ends and reports whether the next token is one of `words`.
+    fn at_attr_word(&mut self, words: &[&str]) -> bool {
+        self.skip_eol();
+        matches!(self.peek_kind(), TokenKind::Ident(word) if words.contains(&&**word))
+    }
+
+    /// Appends the next token to `text` and consumes it.
+    fn take_attr_arg(&mut self, text: &mut String) {
+        self.skip_eol();
+        let token = self.take();
+        push_attr_arg(text, &token.kind);
+    }
+
+    /// `parseToken(ch, message)`: the message points at the token found.
+    fn expect_attr_punct(&mut self, ch: char, message: &str, text: &mut String) -> Result<()> {
+        if !self.at_attr_punct(ch) {
+            return Err(self.error(message));
+        }
+        self.take_attr_arg(text);
+        Ok(())
+    }
+
+    /// `parseUInt64`, with getLimitedValue's clamp; returns the value and
+    /// where it was.
+    fn take_attr_u64(&mut self, text: &mut String) -> Result<(u64, Span)> {
+        self.skip_eol();
+        let token = self.peek();
+        let (TokenKind::Int(value), false) = (&token.kind, token.negative) else {
+            return Err(self.error("expected integer"));
+        };
+        let value = u64::try_from(*value).unwrap_or(u64::MAX);
+        let span = token.span;
+        self.take_attr_arg(text);
+        Ok((value, span))
+    }
+
+    /// LLParser::parseDenormalFPEnvAttr.
+    fn parse_denormal_fpenv_args(&mut self, text: &mut String) -> Result<()> {
+        self.expect_attr_punct('(', "expected '('", text)?;
+        let mut has_default = false;
+        if !self.at_lexer_type() {
+            self.parse_denormal_fpenv_entry(text)?;
+            has_default = true;
+        }
+        let has_comma = self.at_attr_punct(',');
+        if has_comma {
+            self.take_attr_arg(text);
+        }
+        if self.at_lexer_type() {
+            if has_default && !has_comma {
+                return Err(self.error("expected ',' before float:"));
+            }
+            let ty = self.parse_type()?;
+            if !matches!(self.module.types.get(ty), Type::Float(FloatKind::Float)) {
+                self.skip_eol();
+                return Err(self.error("expected float:"));
+            }
+            push_attr_arg(text, &TokenKind::Ident(Cow::Borrowed("float")));
+            self.expect_attr_punct(':', "expected ':' before float denormal_fpenv", text)?;
+            self.parse_denormal_fpenv_entry(text)?;
+        }
+        self.expect_attr_punct(')', "unterminated denormal_fpenv", text)
+    }
+
+    /// LLParser::parseDenormalFPEnvEntry: a mode, or two joined by `|`.
+    fn parse_denormal_fpenv_entry(&mut self, text: &mut String) -> Result<()> {
+        const KINDS: &[&str] = &["ieee", "preservesign", "positivezero", "dynamic"];
+        const EXPECTED: &str =
+            "expected denormal behavior kind (ieee, preservesign, positivezero, dynamic)";
+        if !self.at_attr_word(KINDS) {
+            return Err(self.error(EXPECTED));
+        }
+        self.take_attr_arg(text);
+        if self.at_attr_punct('|') {
+            self.take_attr_arg(text);
+            if !self.at_attr_word(KINDS) {
+                return Err(self.error(EXPECTED));
+            }
+            self.take_attr_arg(text);
+        }
+        Ok(())
+    }
+
+    /// Whether the next token is one LLLexer returns as `lltok::Type`: a
+    /// primitive type keyword or an integer type.
+    fn at_lexer_type(&mut self) -> bool {
+        self.skip_eol();
+        let TokenKind::Ident(word) = self.peek_kind() else {
+            return false;
+        };
+        matches!(
+            &**word,
+            "void"
+                | "half"
+                | "bfloat"
+                | "float"
+                | "double"
+                | "x86_fp80"
+                | "fp128"
+                | "ppc_fp128"
+                | "label"
+                | "metadata"
+                | "x86_amx"
+                | "token"
+                | "ptr"
+        ) || word
+            .strip_prefix('i')
+            .is_some_and(|bits| !bits.is_empty() && bits.bytes().all(|byte| byte.is_ascii_digit()))
+    }
+
+    /// LLParser::parseNoFPClassAttr: test names, or one mask.
+    fn parse_nofpclass_args(&mut self, text: &mut String) -> Result<()> {
+        const TESTS: &[&str] = &[
+            "all", "nan", "snan", "qnan", "inf", "ninf", "pinf", "norm", "nnorm", "pnorm", "sub",
+            "nsub", "psub", "zero", "nzero", "pzero",
+        ];
+        /// fcAllFlags.
+        const ALL_FLAGS: u64 = 0x3ff;
+        self.expect_attr_punct('(', "expected '('", text)?;
+        let mut seen_test = false;
+        loop {
+            if self.at_attr_word(TESTS) {
+                seen_test = true;
+            } else if !seen_test
+                && matches!(self.peek_kind(), TokenKind::Int(_))
+                && !self.peek().negative
+            {
+                let (value, _) = self.take_attr_u64(text)?;
+                if value == 0 || value & !ALL_FLAGS != 0 {
+                    self.skip_eol();
+                    return Err(self.error("invalid mask value for 'nofpclass'"));
                 }
-                TokenKind::Punct(':') => {
-                    out.push_str(": ");
-                    previous_was_punct = true;
-                }
-                TokenKind::Punct('|') => {
-                    out.push('|');
-                    previous_was_punct = true;
-                }
-                other => {
-                    if !previous_was_punct {
-                        out.push(' ');
-                    }
-                    out.push_str(&token_text(&other));
-                    previous_was_punct = false;
-                }
+                return self.expect_attr_punct(')', "expected ')'", text);
+            } else {
+                return Err(self.error("expected nofpclass test mask"));
+            }
+            self.take_attr_arg(text);
+            if self.at_attr_punct(')') {
+                self.take_attr_arg(text);
+                return Ok(());
             }
         }
-        out.push(')');
+    }
+
+    /// LLParser::parseCapturesAttr.
+    fn parse_captures_args(&mut self, text: &mut String) -> Result<()> {
+        const COMPONENTS: &[&str] = &[
+            "address_is_null",
+            "address",
+            "provenance",
+            "read_provenance",
+        ];
+        const NONE_WITH_OTHER: &str = "cannot use 'none' with other component";
+        self.expect_attr_punct('(', "expected '('", text)?;
+        let mut seen_ret = false;
+        // capturesNothing(*Current) and SeenComponent.
+        let mut captures_nothing = true;
+        let mut seen_component = false;
+        loop {
+            if self.at_attr_word(&["ret"]) {
+                self.take_attr_arg(text);
+                self.expect_attr_punct(':', "expected ':'", text)?;
+                if seen_ret {
+                    self.skip_eol();
+                    return Err(self.error("duplicate 'ret' location"));
+                }
+                seen_ret = true;
+                captures_nothing = true;
+                seen_component = false;
+            }
+            if self.at_attr_word(&["none"]) {
+                self.take_attr_arg(text);
+                if seen_component {
+                    self.skip_eol();
+                    return Err(self.error(NONE_WITH_OTHER));
+                }
+                captures_nothing = true;
+            } else {
+                if seen_component && captures_nothing {
+                    return Err(self.error(NONE_WITH_OTHER));
+                }
+                if !self.at_attr_word(COMPONENTS) {
+                    return Err(self.error(
+                        "expected one of 'none', 'address', 'address_is_null', 'provenance' or \
+                         'read_provenance'",
+                    ));
+                }
+                self.take_attr_arg(text);
+                captures_nothing = false;
+            }
+            seen_component = true;
+            if self.at_attr_punct(')') {
+                self.take_attr_arg(text);
+                return Ok(());
+            }
+            self.expect_attr_punct(',', "expected ',' or ')'", text)?;
+        }
+    }
+
+    /// LLParser::parseOptionalAttrBytes with parentheses: `(` bytes `)`.
+    fn parse_attr_bytes_args(&mut self, text: &mut String) -> Result<()> {
+        self.expect_attr_punct('(', "expected '('", text)?;
+        let (bytes, span) = self.take_attr_u64(text)?;
+        self.expect_attr_punct(')', "expected ')'", text)?;
+        if bytes == 0 {
+            return Err(Error::parse_at(
+                "byte count specified must be non-zero",
+                span,
+            ));
+        }
+        Ok(())
+    }
+
+    /// LLParser::parseOptionalUWTableKind after `(`.
+    fn parse_uwtable_args(&mut self, text: &mut String) -> Result<()> {
+        self.take_attr_arg(text);
+        if !self.at_attr_word(&["sync", "async"]) {
+            return Err(self.error("expected unwind table kind"));
+        }
+        self.take_attr_arg(text);
+        self.expect_attr_punct(')', "expected ')'", text)
+    }
+
+    /// LLParser::parseOptionalStackAlignment: `(` uint32 `)`.
+    fn parse_stack_alignment_args(&mut self, text: &mut String) -> Result<()> {
+        self.expect_attr_punct('(', "expected '('", text)?;
+        self.skip_eol();
+        let (alignment, span) = self.take_attr_u64(text)?;
+        if alignment > u64::from(u32::MAX) {
+            return Err(Error::parse_at("expected 32-bit integer (too large)", span));
+        }
+        self.expect_attr_punct(')', "expected ')'", text)?;
+        if !alignment.is_power_of_two() {
+            return Err(Error::parse_at(
+                "stack alignment is not a power of two",
+                span,
+            ));
+        }
+        Ok(())
+    }
+
+    /// LLParser::parseOptionalAlignment with parentheses.
+    fn parse_alignment_args(&mut self, text: &mut String) -> Result<()> {
+        // AlignLoc and ParenLoc are both the `(`.
+        let paren = self.peek().span;
+        self.take_attr_arg(text);
+        let (alignment, _) = self.take_attr_u64(text)?;
+        if !self.at_attr_punct(')') {
+            return Err(Error::parse_at("expected ')'", paren));
+        }
+        self.take_attr_arg(text);
+        if !alignment.is_power_of_two() {
+            return Err(Error::parse_at("alignment is not a power of two", paren));
+        }
+        if alignment > MAX_ALIGNMENT {
+            return Err(Error::parse_at(
+                "huge alignments are not supported yet",
+                paren,
+            ));
+        }
         Ok(())
     }
 

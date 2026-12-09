@@ -13,14 +13,14 @@
  ],
  "summary": {
   "all": {
-   "FAIL": 543,
-   "PASS": 767,
+   "FAIL": 535,
+   "PASS": 775,
    "UNSUPPORTED": 35,
    "XFAIL": 1
   },
   "exercising_rust_tools": {
-   "FAIL": 539,
-   "PASS": 589,
+   "FAIL": 531,
+   "PASS": 597,
    "UNSUPPORTED": 33,
    "XFAIL": 1
   }
@@ -415,15 +415,15 @@
    "rust": true
   },
   "Assembler/align-param-attr-error0.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/align-param-attr-error1.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/align-param-attr-error2.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/align-param-attr-format.ll": {
@@ -675,7 +675,7 @@
    "rust": true
   },
   "Assembler/captures-errors.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/captures.ll": {
@@ -1823,7 +1823,7 @@
    "rust": true
   },
   "Assembler/mustprogress-parse-error-2.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/musttail-invalid-1.ll": {
@@ -1855,7 +1855,7 @@
    "rust": true
   },
   "Assembler/nofpclass-invalid.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/nofpclass.ll": {
@@ -2203,11 +2203,11 @@
    "rust": false
   },
   "Assembler/uwtable-1.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/uwtable-2.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/vbool-cmp.ll": {
