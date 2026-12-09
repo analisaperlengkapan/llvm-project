@@ -3395,7 +3395,14 @@ fn verify_ifunc_resolver(
         )));
         return;
     };
-    let Some(function) = module.functions.try_get(function) else {
+    // A placeholder from a reference that was never defined has no type.
+    // LLParser rejects it ("use of undefined value"); without the type there
+    // is nothing more to check.
+    let Some(function) = module
+        .functions
+        .try_get(function)
+        .filter(|function| module.types.is_valid(function.ty))
+    else {
         errors.push(Error::verify(format!(
             "ifunc @{name} resolver is undefined"
         )));

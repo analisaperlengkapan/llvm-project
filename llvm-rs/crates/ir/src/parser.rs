@@ -261,7 +261,7 @@ fn finish_parsed_module(
     upgrade_amdgpu_wmma(&mut parser.module);
     upgrade_amdgpu_atomics(&mut parser.module);
     crate::sve::upgrade_aarch64_intrinsics(&mut parser.module);
-    crate::nvvm::upgrade_nvvm_intrinsics(&mut parser.module);
+    crate::nvvm::upgrade_nvvm_intrinsics(&mut parser.module)?;
     upgrade_ptest_intrinsics(&mut parser.module);
     upgrade_mem_intrinsics(&mut parser.module);
     upgrade_module_flags(&mut parser.module);
@@ -2643,7 +2643,11 @@ pub fn upgrade_legacy_intrinsic_names(module: &mut Module) {
             } else {
                 return None;
             };
-            let addrspace = addrspace_of(module, function.local_type(pointer))?;
+            // The pointer is a parameter; a declaration may have fewer.
+            if pointer >= function.param_count() {
+                return None;
+            }
+            let addrspace = addrspace_of(module, function.local_type(pointer as LocalId))?;
             let mut parts: Vec<&str> = name.split('.').collect();
             let before_last = parts.len().checked_sub(2)?;
             if parts[before_last].strip_prefix('p').is_some_and(|digits| {
@@ -8834,10 +8838,15 @@ impl<'a> Parser<'a> {
             self.expect_punct(',')?;
             // Constant expressions are self-typed in this position; LLVM omits
             // the pointer type before them.
-            let aliasee_ty = if self.at_type_start() {
-                self.parse_type()?
-            } else {
+            // LLParser::parseAliasOrIFunc: only these four keywords may
+            // start an aliasee without its type; anything else must be a type.
+            let aliasee_ty = if ["bitcast", "getelementptr", "addrspacecast", "inttoptr"]
+                .iter()
+                .any(|keyword| self.at_ident(keyword))
+            {
                 INVALID_TYPE
+            } else {
+                self.parse_type()?
             };
             if self.module.types.is_valid(aliasee_ty)
                 && !matches!(self.module.types.get(aliasee_ty), Type::Pointer(_))
@@ -10187,36 +10196,6 @@ impl<'a> Parser<'a> {
             TokenKind::Ident(_) | TokenKind::Int(_) | TokenKind::Str(_) | TokenKind::Comdat(_) => {
                 matches!(self.peek_kind_at(1), TokenKind::Punct(':'))
             }
-            _ => false,
-        }
-    }
-
-    fn at_type_start(&self) -> bool {
-        match self.peek_kind() {
-            TokenKind::Ident(text) => {
-                matches!(
-                    &**text,
-                    "void"
-                        | "label"
-                        | "token"
-                        | "x86_mmx"
-                        | "target"
-                        | "metadata"
-                        | "opaque"
-                        | "ptr"
-                        | "half"
-                        | "bfloat"
-                        | "float"
-                        | "double"
-                        | "fp128"
-                        | "x86_fp80"
-                        | "ppc_fp128"
-                ) || text
-                    .strip_prefix('i')
-                    .is_some_and(|bits| bits.parse::<u32>().is_ok())
-            }
-            TokenKind::Local(_) => true,
-            TokenKind::Punct('[') | TokenKind::Punct('<') | TokenKind::Punct('{') => true,
             _ => false,
         }
     }
@@ -15819,17 +15798,18 @@ indirect:
             "@a = ifunc i1, true",
             "@a = ifunc i1, false",
         ] {
+            // LLParser::parseAliasOrIFunc: "expected type".
             let error = parse_module(source).expect_err("untyped boolean target");
-            assert!(error.message.contains("unsupported constant"), "{error:?}");
+            assert!(error.message.contains("expected a type"), "{error:?}");
         }
     }
 
     #[test]
     fn rejects_untyped_alias_target() {
-        for source in ["@a = alias i32, null", "@a = alias i32, i32 0"] {
-            let error = parse_module(source).expect_err("untyped alias target");
-            assert!(error.message.contains("pointer type"), "{error:?}");
-        }
+        let error = parse_module("@a = alias i32, null").expect_err("untyped alias target");
+        assert!(error.message.contains("expected a type"), "{error:?}");
+        let error = parse_module("@a = alias i32, i32 0").expect_err("integer alias target");
+        assert!(error.message.contains("pointer type"), "{error:?}");
     }
 
     #[test]

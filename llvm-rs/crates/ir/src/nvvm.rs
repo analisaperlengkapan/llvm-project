@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use llvm_rust_support::{FastHashSet, Symbol};
+use llvm_rust_support::{Error, FastHashSet, Result, Symbol};
 
 use crate::constant::ConstKind;
 use crate::function::{BlockId, FuncId, Function, LOCAL_SLOT_PREFIX, LocalId, empty_attributes};
@@ -196,17 +196,24 @@ fn has_callers(module: &Module, callee: FuncId) -> bool {
     })
 }
 
-fn is_old(name: &str) -> bool {
+/// Whether `name`, declared with `param_count` parameters, is an NVVM
+/// intrinsic that AutoUpgrade.cpp replaces (upgradeIntrinsicFunction1).
+fn is_old(name: &str, param_count: usize) -> bool {
     let Some(rest) = name.strip_prefix("llvm.nvvm.") else {
         return false;
     };
+    // The intrinsics that match an LLVM intrinsic exactly are upgraded only
+    // when the declaration has that intrinsic's arity; otherwise they are
+    // left alone.
+    match rest {
+        "brev32" | "brev64" | "clz.i" | "popc.i" => return param_count == 1,
+        "max.s" | "max.i" | "max.ll" | "max.us" | "max.ui" | "max.ull" | "min.s" | "min.i"
+        | "min.ll" | "min.us" | "min.ui" | "min.ull" => return param_count == 2,
+        _ => {}
+    }
     matches!(
         rest,
-        "brev32"
-            | "brev64"
-            | "clz.i"
-            | "clz.ll"
-            | "popc.i"
+        "clz.ll"
             | "popc.ll"
             | "h2f"
             | "abs.i"
@@ -215,18 +222,6 @@ fn is_old(name: &str) -> bool {
             | "fabs.ftz.f"
             | "fabs.d"
             | "tanh.approx.f32"
-            | "max.s"
-            | "max.i"
-            | "max.ll"
-            | "max.us"
-            | "max.ui"
-            | "max.ull"
-            | "min.s"
-            | "min.i"
-            | "min.ll"
-            | "min.us"
-            | "min.ui"
-            | "min.ull"
             | "bitcast.f2i"
             | "bitcast.i2f"
             | "bitcast.d2ll"
@@ -288,7 +283,7 @@ fn finish_call(
     replace(&mut module.functions[function], block, old_inst, &[call]);
 }
 
-pub(crate) fn upgrade_nvvm_intrinsics(module: &mut Module) {
+pub(crate) fn upgrade_nvvm_intrinsics(module: &mut Module) -> Result<()> {
     struct Work {
         function: FuncId,
         block: BlockId,
@@ -310,7 +305,7 @@ pub(crate) fn upgrade_nvvm_intrinsics(module: &mut Module) {
                     continue;
                 };
                 let name = module.name(module.functions[callee].name).to_string();
-                if !is_old(&name) {
+                if !is_old(&name, module.functions[callee].param_count()) {
                     continue;
                 }
                 work.push(Work {
@@ -344,6 +339,18 @@ pub(crate) fn upgrade_nvvm_intrinsics(module: &mut Module) {
         };
         let result = item.result;
         let args = item.data.args.clone();
+        // The intrinsic's name fixes which arguments the upgrade reads, and
+        // a declaration may have fewer. C++ fails an assertion there
+        // (CallBase::getArgOperand); Rust rejects the module, so a partial
+        // upgrade is never seen: divergence D-0002.
+        macro_rules! arg {
+            ($index:expr) => {
+                match args.get($index) {
+                    Some(arg) => *arg,
+                    None => return Err(missing_argument(&item.name, $index)),
+                }
+            };
+        }
 
         if rest == "brev32" || rest == "brev64" {
             let ty = item.data.ret_ty;
@@ -381,7 +388,7 @@ pub(crate) fn upgrade_nvvm_intrinsics(module: &mut Module) {
                 "llvm.ctlz.i32",
                 ty,
                 &[ty, i1_ty],
-                vec![args[0], false_value],
+                vec![arg!(0), false_value],
                 FastMath::default(),
                 false,
                 &mut retire,
@@ -404,7 +411,7 @@ pub(crate) fn upgrade_nvvm_intrinsics(module: &mut Module) {
                 target,
                 target_ty,
                 i64_ty,
-                vec![args[0], false_value],
+                vec![arg!(0), false_value],
                 None,
                 FastMath::default(),
             );
@@ -503,7 +510,7 @@ pub(crate) fn upgrade_nvvm_intrinsics(module: &mut Module) {
                 item.function,
                 item.block,
                 CastOp::BitCast,
-                args[0],
+                arg!(0),
                 half_ty,
                 None,
             );
@@ -544,7 +551,7 @@ pub(crate) fn upgrade_nvvm_intrinsics(module: &mut Module) {
                 &name,
                 ty,
                 &[ty, i1_ty],
-                vec![args[0], true_value],
+                vec![arg!(0), true_value],
                 FastMath::default(),
                 false,
                 &mut retire,
@@ -642,7 +649,7 @@ pub(crate) fn upgrade_nvvm_intrinsics(module: &mut Module) {
                 item.function,
                 item.block,
                 CastOp::BitCast,
-                args[0],
+                arg!(0),
                 item.data.ret_ty,
                 result,
             );
@@ -669,7 +676,7 @@ pub(crate) fn upgrade_nvvm_intrinsics(module: &mut Module) {
                 target,
                 target_ty,
                 i32_ty,
-                vec![args[0], args[0], args[1]],
+                vec![arg!(0), arg!(0), arg!(1)],
                 Some(old_result),
                 FastMath::default(),
             );
@@ -692,7 +699,7 @@ pub(crate) fn upgrade_nvvm_intrinsics(module: &mut Module) {
                 item.function,
                 item.block,
                 CastOp::ZExt,
-                args[1],
+                arg!(1),
                 i64_ty,
                 None,
             );
@@ -709,7 +716,7 @@ pub(crate) fn upgrade_nvvm_intrinsics(module: &mut Module) {
                 target,
                 target_ty,
                 i64_ty,
-                vec![args[0], args[0], Operand::local(i64_ty, shift_local)],
+                vec![arg!(0), arg!(0), Operand::local(i64_ty, shift_local)],
                 Some(old_result),
                 FastMath::default(),
             );
@@ -737,7 +744,7 @@ pub(crate) fn upgrade_nvvm_intrinsics(module: &mut Module) {
                 target,
                 target_ty,
                 i64_ty,
-                vec![args[0], args[0], Operand::constant(i64_ty, shift)],
+                vec![arg!(0), arg!(0), Operand::constant(i64_ty, shift)],
                 Some(old_result),
                 FastMath::default(),
             );
@@ -758,7 +765,7 @@ pub(crate) fn upgrade_nvvm_intrinsics(module: &mut Module) {
                 item.function,
                 item.block,
                 CastOp::AddrSpaceCast,
-                args[0],
+                arg!(0),
                 item.data.ret_ty,
                 result,
             );
@@ -782,15 +789,15 @@ pub(crate) fn upgrade_nvvm_intrinsics(module: &mut Module) {
                 .unwrap_or(0) as u64;
             let global_ptr_ty = module.types.pointer_in(1);
             let mut new_insts = Vec::new();
-            let ptr = if args[0].ty == global_ptr_ty {
-                args[0]
+            let ptr = if arg!(0).ty == global_ptr_ty {
+                arg!(0)
             } else {
                 let cast = add_cast(
                     module,
                     item.function,
                     item.block,
                     CastOp::AddrSpaceCast,
-                    args[0],
+                    arg!(0),
                     global_ptr_ty,
                     None,
                 );
@@ -838,7 +845,7 @@ pub(crate) fn upgrade_nvvm_intrinsics(module: &mut Module) {
             let Some(old_result) = result else {
                 continue;
             };
-            let value_ty = args[1].ty;
+            let value_ty = arg!(1).ty;
             let size = type_size(&module.types, value_ty);
             let gen_name = rest.strip_prefix("atomic.").unwrap_or(rest);
             let (op, scope_name, is_cas) = if rest.starts_with("atomic.load.inc.") {
@@ -927,9 +934,9 @@ pub(crate) fn upgrade_nvvm_intrinsics(module: &mut Module) {
                     item.block,
                     Instruction::new(InstKind::CmpXchg {
                         data: Box::new(CmpXchgData {
-                            ptr: args[0],
-                            cmp: args[1],
-                            new: args[2],
+                            ptr: arg!(0),
+                            cmp: arg!(1),
+                            new: arg!(2),
                             align: alignment(Some(size)),
                             volatile: false,
                             success: AtomicOrdering::Monotonic,
@@ -963,8 +970,8 @@ pub(crate) fn upgrade_nvvm_intrinsics(module: &mut Module) {
                     Instruction::new(InstKind::AtomicRmw {
                         op,
                         elementwise: false,
-                        ptr: args[0],
-                        value: args[1],
+                        ptr: arg!(0),
+                        value: arg!(1),
                         align: alignment(Some(size)),
                         volatile: false,
                         ordering: AtomicOrdering::Monotonic,
@@ -988,7 +995,7 @@ pub(crate) fn upgrade_nvvm_intrinsics(module: &mut Module) {
             let arg = if rest == "barrier0" {
                 Operand::constant(i32_ty, module.const_int(i32_ty, 0))
             } else {
-                args[0]
+                arg!(0)
             };
             finish_call(
                 module,
@@ -1079,7 +1086,7 @@ pub(crate) fn upgrade_nvvm_intrinsics(module: &mut Module) {
                 Instruction::new(InstKind::ICmp {
                     pred: IcmpPred::Ne,
                     samesign: false,
-                    lhs: args[0],
+                    lhs: arg!(0),
                     rhs: zero,
                 }),
             );
@@ -1173,7 +1180,7 @@ pub(crate) fn upgrade_nvvm_intrinsics(module: &mut Module) {
             };
             let cluster_ptr_ty = module.types.pointer_in(7);
             let old_ret = item.data.ret_ty;
-            let params = vec![args[0].ty, i32_ty];
+            let params = vec![arg!(0).ty, i32_ty];
             let (target, target_ty) = ensure_decl(module, &item.name, cluster_ptr_ty, &params);
             in_place.insert(item.callee);
             let call = add_call(
@@ -1212,6 +1219,7 @@ pub(crate) fn upgrade_nvvm_intrinsics(module: &mut Module) {
             || rest == "cp.async.bulk.shared.cta.to.cluster"
         {
             let cluster_ptr_ty = module.types.pointer_in(7);
+            let first = arg!(0);
             let mut params: Vec<TypeId> = item.data.args.iter().map(|arg| arg.ty).collect();
             params[0] = cluster_ptr_ty;
             let (target, target_ty) = ensure_decl(module, &item.name, void_ty, &params);
@@ -1221,7 +1229,7 @@ pub(crate) fn upgrade_nvvm_intrinsics(module: &mut Module) {
                 item.function,
                 item.block,
                 CastOp::AddrSpaceCast,
-                args[0],
+                first,
                 cluster_ptr_ty,
                 None,
             );
@@ -1252,6 +1260,7 @@ pub(crate) fn upgrade_nvvm_intrinsics(module: &mut Module) {
 
         if rest.starts_with("cp.async.bulk.tensor.g2s.") {
             let cluster_ptr_ty = module.types.pointer_in(7);
+            let first = arg!(0);
             let mut params: Vec<TypeId> = item.data.args.iter().map(|arg| arg.ty).collect();
             params[0] = cluster_ptr_ty;
             params.push(i32_ty);
@@ -1262,7 +1271,7 @@ pub(crate) fn upgrade_nvvm_intrinsics(module: &mut Module) {
                 item.function,
                 item.block,
                 CastOp::AddrSpaceCast,
-                args[0],
+                first,
                 cluster_ptr_ty,
                 None,
             );
@@ -1297,7 +1306,7 @@ pub(crate) fn upgrade_nvvm_intrinsics(module: &mut Module) {
     let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
     for id in ids {
         let name = module.name(module.functions[id].name).to_string();
-        if is_old(&name) && !in_place.contains(&id) {
+        if is_old(&name, module.functions[id].param_count()) && !in_place.contains(&id) {
             retire.insert(id);
         }
     }
@@ -1306,4 +1315,12 @@ pub(crate) fn upgrade_nvvm_intrinsics(module: &mut Module) {
             module.retire_function(id);
         }
     }
+    Ok(())
+}
+
+#[cold]
+fn missing_argument(name: &str, index: usize) -> Error {
+    Error::parse(format!(
+        "call to @{name} has no argument {index}, which its upgrade reads"
+    ))
 }
