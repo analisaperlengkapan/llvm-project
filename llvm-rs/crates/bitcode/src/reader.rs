@@ -10048,7 +10048,9 @@ impl Reader {
                     index += 1;
                     let block = self.block_at(state, record.operands.at(index)? as usize)?;
                     index += 1;
-                    let value = (inst_id as i64 - diff) as u32;
+                    // getValueSigned: `InstNum - (unsigned)decodeSignRotatedValue`,
+                    // in wrapping 32-bit arithmetic.
+                    let value = inst_id.wrapping_sub(diff as u32);
                     let mut value = self.resolve_value(state, value)?;
                     if value.ty == INVALID_TYPE {
                         value.ty = ty;

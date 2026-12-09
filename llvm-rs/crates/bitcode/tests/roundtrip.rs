@@ -4026,6 +4026,10 @@ fn fuzz_regressions_are_rejected_with_their_diagnostics() {
             "never-resolved-value.bc",
             "Never resolved value found in function",
         ),
+        (
+            "phi-relative-id-overflow.bc",
+            "Never resolved value found in function",
+        ),
         ("short-alloca-record.bc", "Invalid alloca record"),
         ("short-binop-record.bc", "Invalid record"),
         ("short-br-record.bc", "Abbrev record with no operands"),
