@@ -233,6 +233,14 @@ impl Global {
     pub fn set_metadata(&mut self, attachments: Vec<MetadataAttachment>) {
         self.metadata = (!attachments.is_empty()).then(|| Box::new(attachments));
     }
+
+    /// Appends a metadata attachment, keeping any earlier one of the same
+    /// kind, as `GlobalObject::addMetadata` does.
+    pub fn push_metadata(&mut self, attachment: MetadataAttachment) {
+        self.metadata
+            .get_or_insert_with(Default::default)
+            .push(attachment);
+    }
 }
 
 /// COMDAT selection kind.

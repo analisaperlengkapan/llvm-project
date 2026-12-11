@@ -526,6 +526,15 @@ impl Function {
         self.set_extra(attachments, |extras| &mut extras.metadata);
     }
 
+    /// Appends a metadata attachment, keeping any earlier one of the same
+    /// kind, as `GlobalObject::addMetadata` does.
+    pub fn push_metadata(&mut self, attachment: MetadataAttachment) {
+        self.extras_mut()
+            .metadata
+            .get_or_insert_with(Vec::new)
+            .push(attachment);
+    }
+
     /// Creates an empty function with room for a typical body.
     pub fn with_capacity(
         name: Symbol,
