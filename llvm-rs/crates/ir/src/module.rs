@@ -694,6 +694,81 @@ impl<'a> Iterator for AttrGroupParts<'a> {
 
 impl ExactSizeIterator for AttrGroupParts<'_> {}
 
+/// The module's named metadata in definition order, indexed by name like
+/// C++ `Module::NamedMDSymTab`. It reads as a slice; every change goes
+/// through a method that keeps the index, so a lookup by name never scans.
+/// Checking each new name against every earlier one was quadratic.
+#[derive(Debug, Default)]
+pub struct NamedMetadataList {
+    entries: Vec<(Symbol, Vec<MetadataId>)>,
+    index: FastHashMap<Symbol, usize>,
+}
+
+impl NamedMetadataList {
+    /// The position of the entry named `name`.
+    pub fn position_of(&self, name: Symbol) -> Option<usize> {
+        self.index.get(&name).copied()
+    }
+
+    /// Appends an entry. Returns false, and changes nothing, when an entry
+    /// of that name exists.
+    pub fn insert(&mut self, name: Symbol, roots: Vec<MetadataId>) -> bool {
+        if self.index.contains_key(&name) {
+            return false;
+        }
+        self.index.insert(name, self.entries.len());
+        self.entries.push((name, roots));
+        true
+    }
+
+    /// The roots of the entry at `index`.
+    pub fn roots_mut(&mut self, index: usize) -> &mut Vec<MetadataId> {
+        &mut self.entries[index].1
+    }
+
+    /// The roots of every entry, in order.
+    pub fn all_roots_mut(&mut self) -> impl Iterator<Item = &mut Vec<MetadataId>> {
+        self.entries.iter_mut().map(|(_, roots)| roots)
+    }
+
+    /// Removes the entry at `index`.
+    pub fn remove(&mut self, index: usize) -> (Symbol, Vec<MetadataId>) {
+        let entry = self.entries.remove(index);
+        self.reindex();
+        entry
+    }
+
+    /// Keeps the entries for which `keep` returns true.
+    pub fn retain(&mut self, keep: impl FnMut(&(Symbol, Vec<MetadataId>)) -> bool) {
+        self.entries.retain(keep);
+        self.reindex();
+    }
+
+    fn reindex(&mut self) {
+        self.index.clear();
+        for (position, (name, _)) in self.entries.iter().enumerate() {
+            self.index.insert(*name, position);
+        }
+    }
+}
+
+impl core::ops::Deref for NamedMetadataList {
+    type Target = [(Symbol, Vec<MetadataId>)];
+
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+impl<'a> IntoIterator for &'a NamedMetadataList {
+    type Item = &'a (Symbol, Vec<MetadataId>);
+    type IntoIter = core::slice::Iter<'a, (Symbol, Vec<MetadataId>)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.iter()
+    }
+}
+
 /// Names for the blocks and locals that constant-expression expansion adds
 /// to one function: `base`, then `base1`, `base2`, ..., the first one not in
 /// use. Trying each suffix against every block or local of the function
@@ -747,7 +822,7 @@ pub struct Module {
     pub module_asm: Vec<ModuleAsm>,
     pub metadata: Arena<Metadata>,
     pub metadata_nodes: Vec<MetadataId>,
-    pub named_metadata: Vec<(Symbol, Vec<MetadataId>)>,
+    pub named_metadata: NamedMetadataList,
     /// Set while `expand_removed_const_exprs` works on a function.
     expansion_names: Option<ExpansionNames>,
     metadata_liveness_cache: OnceLock<(Vec<MetadataId>, FastHashSet<MetadataId>)>,
@@ -1149,10 +1224,10 @@ impl Module {
                     .iter()
                     .position(|(existing, _)| self.name(*existing) == name_text)
                 {
-                    self.named_metadata[index].1.extend(mapped_roots);
+                    self.named_metadata.roots_mut(index).extend(mapped_roots);
                 } else {
                     let symbol = self.intern(&name_text);
-                    self.named_metadata.push((symbol, mapped_roots));
+                    self.named_metadata.insert(symbol, mapped_roots);
                 }
             }
         }
@@ -1314,7 +1389,7 @@ impl Module {
 
         // Keep operand slots unresolved until uniquification so tuples can
         // distinguish references that were redirected before substitution.
-        for (_, roots) in &mut self.named_metadata {
+        for roots in self.named_metadata.all_roots_mut() {
             for root in roots {
                 if let Some(&new) = redirects.get(root) {
                     *root = new;
@@ -1432,7 +1507,7 @@ impl Module {
                 _ => {}
             }
         }
-        for (_, roots) in &mut self.named_metadata {
+        for roots in self.named_metadata.all_roots_mut() {
             for root in roots {
                 *root = resolved_metadata_id(&canonical, *root);
             }
@@ -2642,15 +2717,7 @@ impl Module {
 
     /// Adds named metadata, rejecting a duplicate name.
     pub fn add_named_metadata(&mut self, name: Symbol, nodes: Vec<MetadataId>) -> bool {
-        if self
-            .named_metadata
-            .iter()
-            .any(|(existing, _)| *existing == name)
-        {
-            return false;
-        }
-        self.named_metadata.push((name, nodes));
-        true
+        self.named_metadata.insert(name, nodes)
     }
 
     /// Returns the integer value of a `llvm.module.flags` entry.
@@ -4320,11 +4387,7 @@ impl Module {
     /// `"clang.arc.retainAutoreleasedReturnValueMarker"` module flag.
     pub fn upgrade_objc_marker(&mut self) {
         let old_name = self.intern("clang.arc.retainAutoreleasedReturnValueMarker");
-        let Some(index) = self
-            .named_metadata
-            .iter()
-            .position(|(name, _)| *name == old_name)
-        else {
+        let Some(index) = self.named_metadata.position_of(old_name) else {
             return;
         };
         let roots = self.named_metadata[index].1.clone();
@@ -4366,12 +4429,8 @@ impl Module {
             return;
         }
         let flags_name = self.intern("llvm.module.flags");
-        if let Some((_, existing)) = self
-            .named_metadata
-            .iter_mut()
-            .find(|(name, _)| *name == flags_name)
-        {
-            existing.extend(flags);
+        if let Some(index) = self.named_metadata.position_of(flags_name) {
+            self.named_metadata.roots_mut(index).extend(flags);
         } else {
             self.add_named_metadata(flags_name, flags);
         }
@@ -6721,6 +6780,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn named_metadata_keeps_its_index_through_every_change() {
+        let mut module = Module::new();
+        let [a, b, c, d] = ["a", "b", "c", "d"].map(|name| module.intern(name));
+        assert!(module.add_named_metadata(a, Vec::new()));
+        assert!(module.add_named_metadata(b, Vec::new()));
+        assert!(!module.add_named_metadata(a, Vec::new()), "duplicate name");
+        assert!(module.add_named_metadata(c, Vec::new()));
+        module.named_metadata.retain(|(name, _)| *name != a);
+        assert_eq!(module.named_metadata.position_of(a), None);
+        assert_eq!(module.named_metadata.position_of(b), Some(0));
+        assert_eq!(module.named_metadata.position_of(c), Some(1));
+        assert!(module.add_named_metadata(a, Vec::new()), "a was removed");
+        module.named_metadata.remove(0);
+        assert_eq!(module.named_metadata.position_of(c), Some(0));
+        assert_eq!(module.named_metadata.position_of(a), Some(1));
+        assert!(module.add_named_metadata(d, Vec::new()));
+        let names: Vec<Symbol> = module
+            .named_metadata
+            .iter()
+            .map(|(name, _)| *name)
+            .collect();
+        assert_eq!(names, [c, a, d]);
+    }
+
+    #[test]
     fn expansion_names_take_the_first_free_suffix() {
         let mut interner = Interner::default();
         let taken = ["constexpr", "constexpr1", "constexpr3"].map(|name| interner.intern(name));
@@ -7334,7 +7418,7 @@ mod tests {
             ],
         });
         let name = module.intern("n");
-        module.named_metadata.push((name, vec![root]));
+        module.named_metadata.insert(name, vec![root]);
         module.uniquify_metadata();
         let Metadata::Node { operands, .. } = module.metadata(root) else {
             panic!("root metadata changed kind");

@@ -4728,7 +4728,7 @@ fn upgrade_module_flags(module: &mut Module) {
             minor as u128,
         ));
     }
-    module.named_metadata[index].1.extend(appended);
+    module.named_metadata.roots_mut(index).extend(appended);
 }
 
 fn module_flag_node(
