@@ -4186,6 +4186,30 @@ fn function_attribute_sets_differing_only_in_order_share_one_group() {
 }
 
 #[test]
+fn typed_pointer_records_take_the_element_type_of_their_own_pointer() {
+    // Old records that take a value's type from a pointer (a load without a
+    // type, the value of an atomic store) use that pointer's own type slot.
+    // Here the pointer is a loaded `i32*` and the lowest pointer slot of the
+    // type table an unrelated `i64*`: taking the element type from the
+    // opaque pointer type read `i64`. The fixtures come from
+    // `typed_pointer_bitcode.py`; the `.ll` files are the C++ oracle's.
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let body = |text: &str| {
+        text.lines()
+            .skip_while(|line| !line.starts_with("define"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    for name in ["typed_pointer_store", "typed_pointer_load"] {
+        let bytes = fs::read(fixtures.join(format!("{name}.bc"))).expect("fixture");
+        let expected = fs::read_to_string(fixtures.join(format!("{name}.ll"))).expect("C++ output");
+        let read = read_bitcode(&bytes).expect("read");
+        verify_module(&read).expect("verify");
+        assert_eq!(body(&print_module(&read)), body(&expected), "{name}");
+    }
+}
+
+#[test]
 fn a_later_group_replaces_an_earlier_value_of_the_same_kind() {
     // In LLParser's group merge a later group replaces an earlier value of
     // the same kind: `@f` asks for `preservesign` and `@g` for `ieee`. With

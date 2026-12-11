@@ -403,8 +403,29 @@ struct FuncState {
     deferred_phis: Vec<(InstId, Record, u32, TypeId)>,
     pending_bundles: Vec<OperandBundle>,
     last_debug_loc: Option<MetadataId>,
-    pointees: FastHashMap<u32, TypeId>,
-    param_pointees: Vec<Option<TypeId>>,
+    /// The type ID of each function value, for typed-pointer bitcode
+    /// (`OldTypeIds`).
+    type_ids: FastHashMap<u32, u32>,
+    /// The type ID of the value the instruction being decoded defines.
+    result_type_id: u32,
+}
+
+/// Each constant's type ID is the type set before it (`CurTyID` in C++).
+fn note_constant_type_ids(block: &Block, base: u32, type_ids: &mut FastHashMap<u32, u32>) {
+    let mut current = NO_TYPE_ID;
+    let mut value = base;
+    for record in block.records() {
+        if record.code == CST_SETTYPE {
+            current = record
+                .operands
+                .first()
+                .and_then(|id| u32::try_from(*id).ok())
+                .unwrap_or(NO_TYPE_ID);
+        } else {
+            type_ids.insert(value, current);
+            value = value.wrapping_add(1);
+        }
+    }
 }
 
 /// BitcodeReader.cpp `initStream`: the checks before the stream is read.
@@ -471,6 +492,7 @@ pub fn read_bitcode_named(
         old_function_param_types: HashMap::new(),
         old_function_param_types_by_id: HashMap::new(),
         function_param_pointees: HashMap::new(),
+        old_type_ids: OldTypeIds::default(),
         constant_type_index: None,
         asm_features: None,
         asm_cpu: None,
@@ -773,6 +795,36 @@ struct PendingTypeInfo {
     type_checked_load_const_vcalls: Vec<(u64, u64, Vec<u64>)>,
 }
 
+/// No type ID: C++ BitcodeReader's `InvalidTypeID`.
+const NO_TYPE_ID: u32 = u32::MAX;
+
+/// C++ BitcodeReader's type IDs, kept for typed-pointer bitcode only.
+///
+/// Pointer types are opaque once read, so `i32*` and `i64*` share one
+/// `TypeId`. An old record that takes a type from a pointer (a load, store,
+/// GEP or call without an explicit type) needs that pointer's own element
+/// type, which C++ finds from the type ID each value carries: a slot of the
+/// type table, or a virtual ID for a type the table does not have (the result
+/// of a GEP or alloca). The reader does the same, so no element type is
+/// guessed from the opaque type.
+#[derive(Default)]
+struct OldTypeIds {
+    /// Whether the type table has typed pointers. Nothing else is kept
+    /// otherwise.
+    enabled: bool,
+    /// `ContainedTypeIDs`: the type IDs inside each type ID (element, fields,
+    /// or return then parameter types).
+    contained: FastHashMap<u32, Box<[u32]>>,
+    /// The type of each virtual ID; virtual ID `n` is `types.len() + n`.
+    virtual_types: Vec<TypeId>,
+    /// `VirtualTypeIDs`: virtual IDs by type and first contained ID.
+    virtual_ids: FastHashMap<(TypeId, u32), u32>,
+    /// The type ID of each module-level value.
+    values: FastHashMap<u32, u32>,
+    /// The function type ID of each function.
+    functions: FastHashMap<FuncId, u32>,
+}
+
 struct Reader {
     module: Module,
     strtab: Vec<u8>,
@@ -790,6 +842,7 @@ struct Reader {
     old_function_param_types: HashMap<usize, Vec<TypeId>>,
     old_function_param_types_by_id: HashMap<TypeId, Vec<TypeId>>,
     function_param_pointees: HashMap<FuncId, Vec<Option<TypeId>>>,
+    old_type_ids: OldTypeIds,
     constant_type_index: Option<u64>,
     asm_features: Option<String>,
     asm_cpu: Option<String>,
@@ -931,16 +984,30 @@ impl Reader {
                     self.gc_names.push(name);
                 }
                 MODULE_COMDAT => self.read_comdat(record)?,
-                MODULE_GLOBALVAR => self.read_global(record)?,
-                MODULE_FUNCTION => self.read_function(record)?,
+                MODULE_GLOBALVAR => {
+                    let value = self.values.len();
+                    self.read_global(record)?;
+                    self.note_module_value_type_id(record, value);
+                }
+                MODULE_FUNCTION => {
+                    let value = self.values.len();
+                    self.read_function(record)?;
+                    self.note_module_value_type_id(record, value);
+                }
                 MODULE_ALIAS | MODULE_IFUNC => {
+                    let value = self.values.len();
                     if self.module_version <= 1 {
                         self.read_alias_v1(record)?
                     } else {
                         self.read_alias(record)?
                     }
+                    self.note_module_value_type_id(record, value);
                 }
-                MODULE_ALIAS_OLD => self.read_alias_old(record)?,
+                MODULE_ALIAS_OLD => {
+                    let value = self.values.len();
+                    self.read_alias_old(record)?;
+                    self.note_module_value_type_id(record, value);
+                }
                 MODULE_CODE_GUIDLIST => {
                     self.saw_guid_list = true;
                     for pair in record.operands.as_chunks::<2>().0 {
@@ -1953,6 +2020,208 @@ impl Reader {
         )))
     }
 
+    /// `ContainedTypeIDs` of the type table, for typed-pointer bitcode. Each
+    /// record that defines a type is the next slot, as in C++.
+    fn note_old_type_ids(&mut self, records: &[&Record]) {
+        if !records.iter().any(|record| record.code == TYPE_POINTER) {
+            return;
+        }
+        let ids = &mut self.old_type_ids;
+        let mut slot = 0u32;
+        for record in records {
+            let (skip, take) = match record.code {
+                1 | TYPE_STRUCT_NAME => continue,
+                TYPE_POINTER => (0, 1),
+                TYPE_FUNCTION_OLD => (2, usize::MAX),
+                TYPE_FUNCTION | TYPE_STRUCT_ANON | TYPE_STRUCT_NAMED => (1, usize::MAX),
+                TYPE_ARRAY | TYPE_VECTOR => (1, 1),
+                _ => (0, 0),
+            };
+            let children: Box<[u32]> = record
+                .operands
+                .iter()
+                .skip(skip)
+                .take(take)
+                .map(|id| u32::try_from(*id).unwrap_or(NO_TYPE_ID))
+                .collect();
+            if !children.is_empty() {
+                ids.contained.insert(slot, children);
+            }
+            slot += 1;
+        }
+        // The slots must be the reader's: otherwise keep nothing, and the
+        // records that need an element type fail rather than guess.
+        ids.enabled = slot as usize == self.types.len();
+        if !ids.enabled {
+            ids.contained = FastHashMap::default();
+        }
+    }
+
+    /// The type of type ID `id`: a type-table slot or a virtual ID.
+    fn old_type_id_type(&self, id: u32) -> Option<TypeId> {
+        let index = id as usize;
+        match self.types.get(index) {
+            Some(&ty) => (ty != INVALID_TYPE).then_some(ty),
+            None => self
+                .old_type_ids
+                .virtual_types
+                .get(index.checked_sub(self.types.len())?)
+                .copied(),
+        }
+    }
+
+    /// C++ `getContainedTypeID`.
+    fn contained_type_id(&self, id: u32, index: usize) -> u32 {
+        self.old_type_ids
+            .contained
+            .get(&id)
+            .and_then(|children| children.get(index))
+            .copied()
+            .unwrap_or(NO_TYPE_ID)
+    }
+
+    /// C++ `getVirtualTypeID`: the ID of a type the table does not have,
+    /// such as a pointer to a GEP's result element.
+    fn virtual_type_id(&mut self, ty: TypeId, children: &[u32]) -> u32 {
+        let ids = &mut self.old_type_ids;
+        let key = (ty, children.first().copied().unwrap_or(NO_TYPE_ID));
+        if let Some(&id) = ids.virtual_ids.get(&key) {
+            return id;
+        }
+        let Ok(id) = u32::try_from(self.types.len() + ids.virtual_types.len()) else {
+            return NO_TYPE_ID;
+        };
+        ids.virtual_types.push(ty);
+        if !children.is_empty() {
+            ids.contained.insert(id, children.into());
+        }
+        ids.virtual_ids.insert(key, id);
+        id
+    }
+
+    /// The type ID of a value: C++ `ValueList.getTypeID`.
+    fn value_type_id(&self, state: &FuncState, value: u32) -> u32 {
+        let ids = if (value as usize) < self.values.len() {
+            &self.old_type_ids.values
+        } else {
+            &state.type_ids
+        };
+        ids.get(&value).copied().unwrap_or(NO_TYPE_ID)
+    }
+
+    /// The element type of the typed pointer `value`, from its own type ID.
+    fn value_pointee(&self, state: &FuncState, value: u32) -> Option<TypeId> {
+        self.old_type_id_type(self.contained_type_id(self.value_type_id(state, value), 0))
+    }
+
+    /// The type ID of the typed operand at `index` of `record`.
+    fn operand_type_id(
+        &self,
+        record: &Record,
+        index: usize,
+        inst_id: u32,
+        state: &FuncState,
+    ) -> u32 {
+        record.operands.get(index).map_or(NO_TYPE_ID, |relative| {
+            self.value_type_id(state, inst_id.wrapping_sub(*relative as u32))
+        })
+    }
+
+    /// The type ID of a GEP's result: a pointer (or vector of pointers) to
+    /// the element its indices reach, as `parseFunctionBody` gives it.
+    fn gep_result_type_id(
+        &mut self,
+        source_id: u32,
+        source_ty: TypeId,
+        indices: &[llvm_rust_ir::GepIndex],
+        result_ty: TypeId,
+    ) -> u32 {
+        let mut id = source_id;
+        let mut ty = source_ty;
+        for index in indices.iter().skip(1) {
+            let (child, next) = match self.module.types.get(ty) {
+                Type::Struct { fields, .. } => {
+                    let field = match index.value.kind() {
+                        OperandKind::Const(constant) => self
+                            .constant_int(constant)
+                            .and_then(|field| usize::try_from(field).ok()),
+                        _ => None,
+                    };
+                    let Some(field) = field else {
+                        return NO_TYPE_ID;
+                    };
+                    (field, fields.get(field).copied())
+                }
+                Type::Array { elem, .. } | Type::Vector { elem, .. } => (0, Some(*elem)),
+                _ => (0, None),
+            };
+            let Some(next) = next else {
+                return NO_TYPE_ID;
+            };
+            id = self.contained_type_id(id, child);
+            ty = next;
+        }
+        match self.module.types.get(result_ty) {
+            Type::Vector { elem, .. } => {
+                let elem = *elem;
+                let id = self.virtual_type_id(elem, &[id]);
+                self.virtual_type_id(result_ty, &[id])
+            }
+            _ => self.virtual_type_id(result_ty, &[id]),
+        }
+    }
+
+    /// The type ID of the module value `value` that `record` just defined,
+    /// as `parseGlobalVarRecord`, `parseFunctionRecord` and
+    /// `parseGlobalIndirectSymbolRecord` give it: a pointer to the value type.
+    fn note_module_value_type_id(&mut self, record: &Record, value: usize) {
+        if !self.old_type_ids.enabled || self.values.len() != value + 1 {
+            return;
+        }
+        let base = if self.module_version <= 1 { 0 } else { 2 };
+        let type_id = |index: usize| {
+            record
+                .operands
+                .get(index)
+                .and_then(|id| u32::try_from(*id).ok())
+                .unwrap_or(NO_TYPE_ID)
+        };
+        let (pointee, addrspace) = match self.values[value] {
+            ValueRef::Global(id) => {
+                let id_at = type_id(base);
+                let pointee = match record.code {
+                    MODULE_GLOBALVAR => {
+                        let flags = record.operands.get(base + 1).copied().unwrap_or(0);
+                        if flags & 2 == 0 {
+                            self.contained_type_id(id_at, 0)
+                        } else {
+                            id_at
+                        }
+                    }
+                    MODULE_ALIAS_OLD => self.contained_type_id(id_at, 0),
+                    _ => id_at,
+                };
+                (pointee, self.module.globals[id].addrspace)
+            }
+            ValueRef::Function(id) => {
+                let mut fn_id = type_id(base);
+                if matches!(
+                    self.old_type_id_type(fn_id)
+                        .map(|ty| self.module.types.get(ty)),
+                    Some(Type::Pointer(_))
+                ) {
+                    fn_id = self.contained_type_id(fn_id, 0);
+                }
+                self.old_type_ids.functions.insert(id, fn_id);
+                (fn_id, self.module.functions[id].addrspace)
+            }
+            ValueRef::Constant(_) => return,
+        };
+        let ptr = self.module.types.pointer_in(addrspace);
+        let id = self.virtual_type_id(ptr, &[pointee]);
+        self.old_type_ids.values.insert(value as u32, id);
+    }
+
     fn read_types(&mut self, block: &Block) -> Result<()> {
         let records: Vec<&Record> = block.records().collect();
         let mut pending_name: Option<String> = None;
@@ -2091,6 +2360,7 @@ impl Reader {
                 }
             }
         }
+        self.note_old_type_ids(&records);
         Ok(())
     }
 
@@ -3964,6 +4234,10 @@ impl Reader {
             .iter()
             .map(|(_, ty, _, _)| self.module.add_constant_slot(*ty))
             .collect();
+        if self.old_type_ids.enabled {
+            let base = self.values.len() as u32;
+            note_constant_type_ids(block, base, &mut self.old_type_ids.values);
+        }
         self.values
             .extend(ids.iter().copied().map(ValueRef::Constant));
         for (index, (code, ty, record, type_index)) in records.iter().enumerate() {
@@ -6767,7 +7041,6 @@ impl Reader {
                 let fn_ty = self
                     .constant_type_index
                     .and_then(|index| self.old_pointer_elements.get(&(index as usize)).copied())
-                    .or_else(|| self.old_pointee(ty))
                     .ok_or_else(|| Error::bitcode("inline asm without a function type"))?;
                 if !matches!(self.module.types.get(fn_ty), Type::Function { .. }) {
                     return Err(Error::bitcode("inline asm type is not a function type"));
@@ -7178,10 +7451,9 @@ impl Reader {
                     )
                 } else {
                     let base_slot = record.operands.at(0)?;
-                    let base_ty = self.type_at(base_slot)?;
+                    self.type_at(base_slot)?;
                     let source_ty = self
                         .slot_pointee(base_slot)
-                        .or_else(|| self.old_pointee(base_ty))
                         .ok_or_else(|| Error::bitcode("old getelementptr without a source type"))?;
                     (source_ty, u64::from(code == CST_CE_INBOUNDS_GEP), 0)
                 };
@@ -7630,13 +7902,23 @@ impl Reader {
             deferred_phis: Vec::new(),
             pending_bundles: Vec::new(),
             last_debug_loc: None,
-            pointees: FastHashMap::default(),
-            param_pointees: self
-                .function_param_pointees
-                .get(&id)
-                .cloned()
-                .unwrap_or_default(),
+            type_ids: FastHashMap::default(),
+            result_type_id: NO_TYPE_ID,
         };
+        if self.old_type_ids.enabled {
+            // `parseFunctionBody`: each argument's type ID is its parameter's
+            // in the function type.
+            let fn_type_id = self
+                .old_type_ids
+                .functions
+                .get(&id)
+                .copied()
+                .unwrap_or(NO_TYPE_ID);
+            for param in 0..param_count {
+                let type_id = self.contained_type_id(fn_type_id, param as usize + 1);
+                state.type_ids.insert(base + param, type_id);
+            }
+        }
         self.module.functions[id].reserve_insts(inst_count);
         let mut saw_declare_blocks = false;
         for item in &block.items {
@@ -7672,6 +7954,9 @@ impl Reader {
                     CONSTANTS_BLOCK => {
                         let local_base = state.next_value;
                         let ids = self.read_function_constants(child, local_base)?;
+                        if self.old_type_ids.enabled {
+                            note_constant_type_ids(child, local_base, &mut state.type_ids);
+                        }
                         state.next_value = state
                             .next_value
                             .checked_add(ids.len() as u32)
@@ -8221,23 +8506,36 @@ impl Reader {
         Ok((Operand::metadata(ty, id), index + 1))
     }
 
+    /// The element type of the pointer `ptr` (value `ptr_value`), for an old
+    /// record that takes its value type from the pointer.
     fn loaded_pointee(&self, ptr_value: u32, ptr: &Operand, state: &FuncState) -> Option<TypeId> {
-        state
-            .pointees
-            .get(&ptr_value)
-            .copied()
-            .or_else(|| match ptr.kind() {
-                OperandKind::Local(id) => state.param_pointees.get(id as usize).copied().flatten(),
-                OperandKind::Global(id) => Some(self.module.globals[id].ty),
-                OperandKind::Function(id) => Some(self.module.functions[id].ty),
-                OperandKind::Const(id) => match self.module.constant(id).kind {
-                    ConstKind::Global(global) => Some(self.module.globals[global].ty),
-                    ConstKind::Function(function) => Some(self.module.functions[function].ty),
+        if self.old_type_ids.enabled {
+            // The pointer's own type ID, never another pointer's that shares
+            // its opaque type.
+            return self.value_pointee(state, ptr_value);
+        }
+        // Without typed pointers only an alloca or a global has one.
+        match ptr.kind() {
+            OperandKind::Local(id) => {
+                let function = &self.module.functions[state.id];
+                match function
+                    .local(id)
+                    .def()
+                    .map(|def| &function.insts[def].kind)
+                {
+                    Some(InstKind::Alloca { elem_ty, .. }) => Some(*elem_ty),
                     _ => None,
-                },
+                }
+            }
+            OperandKind::Global(id) => Some(self.module.globals[id].ty),
+            OperandKind::Function(id) => Some(self.module.functions[id].ty),
+            OperandKind::Const(id) => match self.module.constant(id).kind {
+                ConstKind::Global(global) => Some(self.module.globals[global].ty),
+                ConstKind::Function(function) => Some(self.module.functions[function].ty),
                 _ => None,
-            })
-            .or_else(|| self.old_pointee(ptr.ty))
+            },
+            _ => None,
+        }
     }
 
     fn decode_typed_value(
@@ -8266,10 +8564,12 @@ impl Reader {
             if let OperandKind::Local(id) = operand.kind() {
                 self.module.functions[state.id].set_local_type(id, operand.ty);
             }
-            // The explicit type names the typed pointer's own slot: keep its
-            // element type for the records that use it.
-            if let Some(pointee) = self.slot_pointee(type_index) {
-                state.pointees.insert(value, pointee);
+            // A forward reference takes the explicit type's ID until its
+            // definition gives the value its own.
+            if self.old_type_ids.enabled {
+                state
+                    .type_ids
+                    .insert(value, u32::try_from(type_index).unwrap_or(NO_TYPE_ID));
             }
             next += 1;
         }
@@ -8368,8 +8668,12 @@ impl Reader {
             .blocks
             .get(state.current_block)
             .ok_or_else(|| Error::bitcode("instruction after the last block"))?;
+        state.result_type_id = NO_TYPE_ID;
         if record.code == FUNC_INST_CMPXCHG_OLD && record.operands.len() < 8 {
             let (kind, result_ty) = self.decode_instruction(record, inst_id, state)?;
+            if self.old_type_ids.enabled {
+                state.type_ids.insert(inst_id, state.result_type_id);
+            }
             let result_ty =
                 result_ty.ok_or_else(|| Error::bitcode("cmpxchg without a result type"))?;
             let value_ty = match self.module.types.get(result_ty) {
@@ -8448,9 +8752,16 @@ impl Reader {
             state
                 .deferred_phis
                 .push((inst, record.clone(), inst_id, ty));
+            if self.old_type_ids.enabled {
+                let type_id = u32::try_from(record.operands.at(0)?).unwrap_or(NO_TYPE_ID);
+                state.type_ids.insert(inst_id, type_id);
+            }
             return Ok(());
         }
         let (kind, result_ty) = self.decode_instruction(record, inst_id, state)?;
+        if self.old_type_ids.enabled && result_ty.is_some() {
+            state.type_ids.insert(inst_id, state.result_type_id);
+        }
         if let InstKind::Cast {
             op: CastOp::BitCast,
             value,
@@ -8820,7 +9131,6 @@ impl Reader {
                     self.old_pointer_elements
                         .get(&(record.operands.at(0)? as usize))
                         .copied()
-                        .or_else(|| self.old_pointee(ptr_ty))
                         .ok_or_else(|| Error::bitcode("alloca without an element type"))?
                 };
                 // getFnValueByID(Record[2], OpTy): a forward reference takes
@@ -8867,7 +9177,13 @@ impl Reader {
                 let addrspace = u32::try_from(addrspace)
                     .map_err(|_| Error::bitcode("alloca address space is out of range"))?;
                 let ptr_ty = self.module.types.pointer_in(addrspace);
-                state.pointees.insert(inst_id, elem_ty);
+                if self.old_type_ids.enabled {
+                    let mut elem_id = u32::try_from(record.operands.at(0)?).unwrap_or(NO_TYPE_ID);
+                    if !explicit_type {
+                        elem_id = self.contained_type_id(elem_id, 0);
+                    }
+                    state.result_type_id = self.virtual_type_id(ptr_ty, &[elem_id]);
+                }
                 Ok((
                     InstKind::Alloca {
                         elem_ty,
@@ -8885,10 +9201,18 @@ impl Reader {
                 let remaining = record.operands.len() - index;
                 let ty = if remaining >= 3 {
                     let ty = self.type_at(record.operands.at(index)?)?;
+                    if self.old_type_ids.enabled {
+                        state.result_type_id =
+                            u32::try_from(record.operands.at(index)?).unwrap_or(NO_TYPE_ID);
+                    }
                     index += 1;
                     ty
                 } else {
                     let ptr_value = inst_id.wrapping_sub(record.operands.at(0)? as u32);
+                    if self.old_type_ids.enabled {
+                        state.result_type_id =
+                            self.contained_type_id(self.value_type_id(state, ptr_value), 0);
+                    }
                     self.loaded_pointee(ptr_value, &ptr, state)
                         .ok_or_else(|| Error::bitcode("load without a value type"))?
                 };
@@ -8922,10 +9246,18 @@ impl Reader {
                 }
                 let ty = if remaining == 5 {
                     let ty = self.type_at(record.operands.at(index)?)?;
+                    if self.old_type_ids.enabled {
+                        state.result_type_id =
+                            u32::try_from(record.operands.at(index)?).unwrap_or(NO_TYPE_ID);
+                    }
                     index += 1;
                     ty
                 } else {
                     let ptr_value = inst_id.wrapping_sub(record.operands.at(0)? as u32);
+                    if self.old_type_ids.enabled {
+                        state.result_type_id =
+                            self.contained_type_id(self.value_type_id(state, ptr_value), 0);
+                    }
                     self.loaded_pointee(ptr_value, &ptr, state)
                         .ok_or_else(|| Error::bitcode("atomic load without a value type"))?
                 };
@@ -9007,41 +9339,34 @@ impl Reader {
                     _ => self.module.types.pointer(),
                 };
                 let base_value = inst_id.wrapping_sub(record.operands.at(0)? as u32);
+                let source_ty = if self.old_type_ids.enabled {
+                    // The base pointer's own element type, through a vector
+                    // of pointers to its element.
+                    let mut source_id =
+                        self.contained_type_id(self.value_type_id(state, base_value), 0);
+                    if matches!(self.module.types.get(ptr.ty), Type::Vector { .. }) {
+                        source_id = self.contained_type_id(source_id, 0);
+                    }
+                    let source_ty = self
+                        .old_type_id_type(source_id)
+                        .ok_or_else(|| Error::bitcode("old getelementptr without a source type"))?;
+                    state.result_type_id =
+                        self.gep_result_type_id(source_id, source_ty, &indices, result_ty);
+                    source_ty
+                } else {
+                    self.loaded_pointee(base_value, &ptr, state)
+                        .or_else(|| {
+                            indices
+                                .first()
+                                .map(|index| index.ty)
+                                .filter(|ty| *ty != INVALID_TYPE)
+                        })
+                        .unwrap_or(result_ty)
+                };
                 Ok((
                     InstKind::Gep {
                         flags: u8::from(record.code == FUNC_INST_INBOUNDS_GEP_OLD),
-                        source_ty: state
-                            .pointees
-                            .get(&base_value)
-                            .copied()
-                            .or_else(|| match ptr.kind() {
-                                OperandKind::Local(local) => {
-                                    state.param_pointees.get(local as usize).copied().flatten()
-                                }
-                                OperandKind::Global(global) => Some(self.module.globals[global].ty),
-                                OperandKind::Function(function) => {
-                                    Some(self.module.functions[function].ty)
-                                }
-                                OperandKind::Const(constant) => {
-                                    match self.module.constant(constant).kind {
-                                        ConstKind::Global(global) => {
-                                            Some(self.module.globals[global].ty)
-                                        }
-                                        ConstKind::Function(function) => {
-                                            Some(self.module.functions[function].ty)
-                                        }
-                                        _ => None,
-                                    }
-                                }
-                                _ => None,
-                            })
-                            .or_else(|| {
-                                indices
-                                    .first()
-                                    .map(|index| index.ty)
-                                    .filter(|ty| *ty != INVALID_TYPE)
-                            })
-                            .unwrap_or(result_ty),
+                        source_ty,
                         ptr,
                         indices: indices.into_boxed_slice(),
                     },
@@ -9225,6 +9550,16 @@ impl Reader {
                     fields: vec![val_ty, i1],
                     packed: false,
                 });
+                if self.old_type_ids.enabled {
+                    // Before weak cmpxchg the result was the loaded value.
+                    let cmp_id = self.contained_type_id(self.value_type_id(state, ptr_value), 0);
+                    state.result_type_id = if record.operands.len() < 8 {
+                        cmp_id
+                    } else {
+                        let i1_id = self.virtual_type_id(i1, &[]);
+                        self.virtual_type_id(result_ty, &[cmp_id, i1_id])
+                    };
+                }
                 Ok((
                     InstKind::CmpXchg {
                         data: Box::new(CmpXchgData {
@@ -9251,6 +9586,10 @@ impl Reader {
                     .then_some(value.ty)
                     .or_else(|| self.loaded_pointee(ptr_value, &ptr, state))
                     .ok_or_else(|| Error::bitcode("atomicrmw without a pointee type"))?;
+                if self.old_type_ids.enabled {
+                    state.result_type_id =
+                        self.contained_type_id(self.value_type_id(state, ptr_value), 0);
+                }
                 if ptr.ty == INVALID_TYPE {
                     ptr.ty = self.module.types.pointer();
                     if let OperandKind::Local(id) = ptr.kind() {
@@ -9320,6 +9659,9 @@ impl Reader {
             FUNC_INST_ATOMICRMW => {
                 let (ptr, mut index) = self.decode_typed_value(record, 0, inst_id, state)?;
                 let (value, next) = self.decode_typed_value(record, index, inst_id, state)?;
+                if self.old_type_ids.enabled {
+                    state.result_type_id = self.operand_type_id(record, index, inst_id, state);
+                }
                 index = next;
                 if record.operands.len() != index + 5 {
                     return Err(Error::bitcode("invalid atomicrmw record"));
@@ -9356,6 +9698,7 @@ impl Reader {
             }
             FUNC_INST_CMPXCHG => {
                 let (ptr, mut index) = self.decode_typed_value(record, 0, inst_id, state)?;
+                let cmp_index = index;
                 let (cmp, next) = self.decode_typed_value(record, index, inst_id, state)?;
                 index = next;
                 let (mut new, next) = self.decode_value(record, index, inst_id, state)?;
@@ -9398,6 +9741,11 @@ impl Reader {
                     fields: vec![cmp.ty, i1],
                     packed: false,
                 });
+                if self.old_type_ids.enabled {
+                    let cmp_id = self.operand_type_id(record, cmp_index, inst_id, state);
+                    let i1_id = self.virtual_type_id(i1, &[]);
+                    state.result_type_id = self.virtual_type_id(result_ty, &[cmp_id, i1_id]);
+                }
                 Ok((
                     InstKind::CmpXchg {
                         data: Box::new(CmpXchgData {
@@ -9441,6 +9789,11 @@ impl Reader {
                         .map(|(len, scalable)| self.module.types.vector(ptr.ty, len, scalable))
                         .unwrap_or(ptr.ty),
                 };
+                if self.old_type_ids.enabled {
+                    let source_id = u32::try_from(record.operands.at(1)?).unwrap_or(NO_TYPE_ID);
+                    state.result_type_id =
+                        self.gep_result_type_id(source_id, source_ty, &indices, result_ty);
+                }
                 Ok((
                     InstKind::Gep {
                         flags,
@@ -9483,17 +9836,22 @@ impl Reader {
                 };
                 let calling_conv = ((flags >> 1) & 0x3ff) as u32;
                 let (callee, mut index) = self.decode_typed_value(record, 2, inst_id, state)?;
-                let fn_ty = match callee.kind() {
-                    OperandKind::Function(id) => self.module.functions[id].ty,
-                    OperandKind::Const(id) => match self.module.constant(id).kind {
-                        ConstKind::InlineAsm(ref data) => data.fn_ty,
-                        _ => self
-                            .old_pointee(callee.ty)
-                            .ok_or_else(|| Error::bitcode("call without a function type"))?,
-                    },
-                    _ => self
-                        .old_pointee(callee.ty)
-                        .ok_or_else(|| Error::bitcode("call without a function type"))?,
+                let fn_ty = if self.old_type_ids.enabled {
+                    // The callee's own element type, as C++ takes it.
+                    let fn_id =
+                        self.contained_type_id(self.operand_type_id(record, 2, inst_id, state), 0);
+                    state.result_type_id = self.contained_type_id(fn_id, 0);
+                    self.old_type_id_type(fn_id)
+                        .ok_or_else(|| Error::bitcode("call without a function type"))?
+                } else {
+                    match callee.kind() {
+                        OperandKind::Function(id) => self.module.functions[id].ty,
+                        OperandKind::Const(id) => match self.module.constant(id).kind {
+                            ConstKind::InlineAsm(ref data) => data.fn_ty,
+                            _ => return Err(Error::bitcode("call without a function type")),
+                        },
+                        _ => return Err(Error::bitcode("call without a function type")),
+                    }
                 };
                 let (ret_ty, params, varargs) = match self.module.types.get(fn_ty) {
                     Type::Function {
@@ -9610,6 +9968,10 @@ impl Reader {
                     FastMath::default()
                 };
                 let fn_ty = self.type_at(record.operands.at(index)?)?;
+                if self.old_type_ids.enabled {
+                    let fn_id = u32::try_from(record.operands.at(index)?).unwrap_or(NO_TYPE_ID);
+                    state.result_type_id = self.contained_type_id(fn_id, 0);
+                }
                 index += 1;
                 let (callee, next) = self.decode_typed_value(record, index, inst_id, state)?;
                 index = next;
@@ -9744,13 +10106,16 @@ impl Reader {
                     index += 1;
                     indirect_dests.push(self.block_at(state, destination as usize)?);
                 }
-                let fn_ty = self.type_at(
-                    record
-                        .operands
-                        .get(index)
-                        .copied()
-                        .ok_or_else(|| Error::bitcode("callbr record has no function type"))?,
-                )?;
+                let fn_slot = record
+                    .operands
+                    .get(index)
+                    .copied()
+                    .ok_or_else(|| Error::bitcode("callbr record has no function type"))?;
+                let fn_ty = self.type_at(fn_slot)?;
+                if self.old_type_ids.enabled {
+                    let fn_id = u32::try_from(fn_slot).unwrap_or(NO_TYPE_ID);
+                    state.result_type_id = self.contained_type_id(fn_id, 0);
+                }
                 index += 1;
                 let (callee, next) = self.decode_typed_value(record, index, inst_id, state)?;
                 index = next;
@@ -9898,24 +10263,42 @@ impl Reader {
                     )?;
                 index += 1;
                 let explicit_fn_ty = if explicit_fn_ty {
-                    let ty =
-                        self.type_at(record.operands.get(index).copied().ok_or_else(|| {
-                            Error::bitcode("invoke record has no function type")
-                        })?)?;
+                    let slot = record
+                        .operands
+                        .get(index)
+                        .copied()
+                        .ok_or_else(|| Error::bitcode("invoke record has no function type"))?;
                     index += 1;
-                    Some(ty)
+                    Some((
+                        self.type_at(slot)?,
+                        u32::try_from(slot).unwrap_or(NO_TYPE_ID),
+                    ))
                 } else {
                     None
                 };
+                let callee_index = index;
                 let (callee, next) = self.decode_typed_value(record, index, inst_id, state)?;
                 index = next;
                 let fn_ty = match explicit_fn_ty {
-                    Some(ty) => ty,
+                    Some((ty, fn_id)) => {
+                        if self.old_type_ids.enabled {
+                            state.result_type_id = self.contained_type_id(fn_id, 0);
+                        }
+                        ty
+                    }
+                    None if self.old_type_ids.enabled => {
+                        // The callee's own element type, as C++ takes it.
+                        let fn_id = self.contained_type_id(
+                            self.operand_type_id(record, callee_index, inst_id, state),
+                            0,
+                        );
+                        state.result_type_id = self.contained_type_id(fn_id, 0);
+                        self.old_type_id_type(fn_id)
+                            .ok_or_else(|| Error::bitcode("invoke without a function type"))?
+                    }
                     None => match callee.kind() {
                         OperandKind::Function(id) => self.module.functions[id].ty,
-                        _ => self
-                            .old_pointee(callee.ty)
-                            .ok_or_else(|| Error::bitcode("invoke without a function type"))?,
+                        _ => return Err(Error::bitcode("invoke without a function type")),
                     },
                 };
                 let (ret_ty, fixed, varargs) = match self.module.types.get(fn_ty) {
@@ -10114,6 +10497,10 @@ impl Reader {
                         .copied()
                         .ok_or_else(|| Error::bitcode("landingpad record has no type"))?,
                 )?;
+                if self.old_type_ids.enabled {
+                    state.result_type_id =
+                        u32::try_from(record.operands.at(0)?).unwrap_or(NO_TYPE_ID);
+                }
                 index += 1;
                 if record.code == FUNC_INST_LANDINGPAD_OLD {
                     let (personality, next) =
@@ -10157,9 +10544,6 @@ impl Reader {
             }
             FUNC_INST_PHI => {
                 let ty = self.type_at(record.operands.at(0)?)?;
-                if let Some(pointee) = self.slot_pointee(record.operands.at(0)?) {
-                    state.pointees.insert(inst_id, pointee);
-                }
                 let mut incoming = Vec::new();
                 let mut index = 1;
                 while index + 1 < record.operands.len() {
@@ -10188,6 +10572,9 @@ impl Reader {
             }
             FUNC_INST_VSELECT | FUNC_INST_SELECT_OLD => {
                 let (on_true, mut index) = self.decode_typed_value(record, 0, inst_id, state)?;
+                if self.old_type_ids.enabled {
+                    state.result_type_id = self.operand_type_id(record, 0, inst_id, state);
+                }
                 let (on_false, next) =
                     self.decode_value_as(record, index, inst_id, state, on_true.ty)?;
                 index = next;
@@ -10208,8 +10595,8 @@ impl Reader {
                 let (value, mut index) = self.decode_typed_value(record, 0, inst_id, state)?;
                 let to_slot = record.operands.at(index)?;
                 let to = self.type_at(to_slot)?;
-                if let Some(pointee) = self.slot_pointee(to_slot) {
-                    state.pointees.insert(inst_id, pointee);
+                if self.old_type_ids.enabled {
+                    state.result_type_id = u32::try_from(to_slot).unwrap_or(NO_TYPE_ID);
                 }
                 index += 1;
                 let opcode = record.operands.at(index)? as u32;
@@ -10290,6 +10677,24 @@ impl Reader {
                     .types
                     .aggregate_indexed(aggregate.ty, &indices)
                     .ok_or_else(|| Error::bitcode("invalid extractvalue indices"))?;
+                if self.old_type_ids.enabled {
+                    // A struct field is its own contained ID, an array's
+                    // element the first.
+                    let mut id = self.operand_type_id(record, 0, inst_id, state);
+                    let mut ty = aggregate.ty;
+                    for &field in &indices {
+                        let (child, next) = match self.module.types.get(ty) {
+                            Type::Struct { fields, .. } => {
+                                (field as usize, fields.get(field as usize).copied())
+                            }
+                            Type::Array { elem, .. } => (0, Some(*elem)),
+                            _ => (0, None),
+                        };
+                        id = self.contained_type_id(id, child);
+                        ty = next.unwrap_or(INVALID_TYPE);
+                    }
+                    state.result_type_id = id;
+                }
                 Ok((
                     InstKind::ExtractValue {
                         aggregate,
@@ -10300,6 +10705,9 @@ impl Reader {
             }
             FUNC_INST_INSERTVAL => {
                 let (aggregate, index) = self.decode_typed_value(record, 0, inst_id, state)?;
+                if self.old_type_ids.enabled {
+                    state.result_type_id = self.operand_type_id(record, 0, inst_id, state);
+                }
                 let (value, index) = self.decode_typed_value(record, index, inst_id, state)?;
                 let indices = self.decode_aggregate_indices(record, index)?;
                 let expected = self
@@ -10325,6 +10733,10 @@ impl Reader {
             }
             FUNC_INST_EXTRACTELT => {
                 let (vector, index) = self.decode_typed_value(record, 0, inst_id, state)?;
+                if self.old_type_ids.enabled {
+                    let vector_id = self.operand_type_id(record, 0, inst_id, state);
+                    state.result_type_id = self.contained_type_id(vector_id, 0);
+                }
                 let (index, _) = self.decode_typed_value(record, index, inst_id, state)?;
                 let result =
                     self.module.types.vector_element(vector.ty).ok_or_else(|| {
@@ -10334,6 +10746,9 @@ impl Reader {
             }
             FUNC_INST_INSERTELT => {
                 let (vector, index) = self.decode_typed_value(record, 0, inst_id, state)?;
+                if self.old_type_ids.enabled {
+                    state.result_type_id = self.operand_type_id(record, 0, inst_id, state);
+                }
                 let element_ty = self
                     .module
                     .types
@@ -10390,6 +10805,11 @@ impl Reader {
                     ));
                 }
                 let result = self.module.types.vector(elem, mask_len, mask_scalable);
+                if self.old_type_ids.enabled {
+                    let first_id = self.operand_type_id(record, 0, inst_id, state);
+                    let elem_id = self.contained_type_id(first_id, 0);
+                    state.result_type_id = self.virtual_type_id(result, &[elem_id]);
+                }
                 Ok((
                     InstKind::ShuffleVector {
                         first,
@@ -10401,6 +10821,9 @@ impl Reader {
             }
             FUNC_INST_FREEZE => {
                 let (value, index) = self.decode_typed_value(record, 0, inst_id, state)?;
+                if self.old_type_ids.enabled {
+                    state.result_type_id = self.operand_type_id(record, 0, inst_id, state);
+                }
                 if index != record.operands.len() {
                     return Err(Error::bitcode("invalid freeze record"));
                 }
@@ -10452,6 +10875,10 @@ impl Reader {
                     return Err(Error::bitcode("invalid va_arg record"));
                 }
                 let ty = self.type_at(record.operands.at(2)?)?;
+                if self.old_type_ids.enabled {
+                    state.result_type_id =
+                        u32::try_from(record.operands.at(2)?).unwrap_or(NO_TYPE_ID);
+                }
                 Ok((InstKind::VaArg { list, ty }, Some(ty)))
             }
             FUNC_INST_UNREACHABLE => Ok((InstKind::Unreachable, None)),
@@ -11124,6 +11551,7 @@ mod tests {
             old_function_param_types: HashMap::new(),
             old_function_param_types_by_id: HashMap::new(),
             function_param_pointees: HashMap::new(),
+            old_type_ids: OldTypeIds::default(),
             constant_type_index: None,
             types: Vec::new(),
             named_type_slots: FastHashSet::default(),
@@ -11534,8 +11962,8 @@ mod tests {
             deferred_phis: Vec::new(),
             pending_bundles: Vec::new(),
             last_debug_loc: None,
-            pointees: FastHashMap::default(),
-            param_pointees: Vec::new(),
+            type_ids: FastHashMap::default(),
+            result_type_id: NO_TYPE_ID,
         };
         let error = reader
             .resolve_value(&mut state, 0)
@@ -11562,8 +11990,8 @@ mod tests {
             deferred_phis: Vec::new(),
             pending_bundles: Vec::new(),
             last_debug_loc: None,
-            pointees: FastHashMap::default(),
-            param_pointees: Vec::new(),
+            type_ids: FastHashMap::default(),
+            result_type_id: NO_TYPE_ID,
         };
         let record = Record {
             code: FUNC_INST_VAARG,
@@ -11612,8 +12040,8 @@ mod tests {
             deferred_phis: Vec::new(),
             pending_bundles: Vec::new(),
             last_debug_loc: None,
-            pointees: FastHashMap::default(),
-            param_pointees: Vec::new(),
+            type_ids: FastHashMap::default(),
+            result_type_id: NO_TYPE_ID,
         };
         let record = Record {
             code: FUNC_INST_CMPXCHG_OLD,
@@ -11651,8 +12079,8 @@ mod tests {
             deferred_phis: Vec::new(),
             pending_bundles: Vec::new(),
             last_debug_loc: None,
-            pointees: FastHashMap::default(),
-            param_pointees: Vec::new(),
+            type_ids: FastHashMap::default(),
+            result_type_id: NO_TYPE_ID,
         };
         for code in [
             FUNC_INST_EXTRACTVAL,
