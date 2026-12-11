@@ -3223,7 +3223,7 @@ impl Reader {
         };
         let align = decode_align(record.operands.get(4).copied().unwrap_or(0))?;
         let section = self
-            .section_at(record.operands.get(5).copied().unwrap_or(0))
+            .section_at(record.operands.get(5).copied().unwrap_or(0))?
             .map(|section| Arc::from(canonicalize_section_name(&section).as_ref()));
         let visibility = decode_visibility(record.operands.get(6).copied().unwrap_or(0));
         let tls_model = ThreadLocal::from_bitcode(record.operands.get(7).copied().unwrap_or(0));
@@ -3289,7 +3289,7 @@ impl Reader {
         let linkage = decode_linkage(record.operands.get(5).copied().unwrap_or(0));
         let align = decode_align(record.operands.get(6).copied().unwrap_or(0))?;
         let section = self
-            .section_at(record.operands.get(7).copied().unwrap_or(0))
+            .section_at(record.operands.get(7).copied().unwrap_or(0))?
             .map(|section| Arc::from(canonicalize_section_name(&section).as_ref()));
         let visibility = decode_visibility(record.operands.get(8).copied().unwrap_or(0));
         let dll_storage =
@@ -3681,8 +3681,8 @@ impl Reader {
         function.set_dll_storage(dll_storage);
         function.visibility = decode_visibility(record.operands.get(7).copied().unwrap_or(0));
         function.set_align(decode_align(record.operands.get(5).copied().unwrap_or(0))?);
-        function.set_section(self.section_at(record.operands.get(6).copied().unwrap_or(0)));
-        function.set_gc(self.gc_at(record.operands.get(8).copied().unwrap_or(0)));
+        function.set_section(self.section_at(record.operands.get(6).copied().unwrap_or(0))?);
+        function.set_gc(self.gc_at(record.operands.get(8).copied().unwrap_or(0))?);
         let unnamed_code = record.operands.get(9).copied().unwrap_or(0);
         function.unnamed_addr = unnamed_code == 1;
         function.local_unnamed_addr = unnamed_code == 2;
@@ -3794,8 +3794,8 @@ impl Reader {
         let is_declaration = record.operands.get(4).copied().unwrap_or(0) != 0;
         let linkage = decode_linkage(record.operands.get(5).copied().unwrap_or(0));
         let align = decode_align(record.operands.get(7).copied().unwrap_or(0))?;
-        let section = self.section_at(record.operands.get(8).copied().unwrap_or(0));
-        let gc = self.gc_at(record.operands.get(10).copied().unwrap_or(0));
+        let section = self.section_at(record.operands.get(8).copied().unwrap_or(0))?;
+        let gc = self.gc_at(record.operands.get(10).copied().unwrap_or(0))?;
         let visibility = decode_visibility(record.operands.get(9).copied().unwrap_or(0));
         let dll_storage =
             DllStorageClass::from_bitcode(record.operands.get(13).copied().unwrap_or(0));
@@ -7460,11 +7460,17 @@ impl Reader {
             .map_err(|_| Error::bitcode("bitcode name is not valid UTF-8"))
     }
 
-    fn section_at(&self, index: u64) -> Option<Arc<str>> {
+    /// The section a global or function record names: none for zero, and
+    /// an error past the section table, as in C++.
+    fn section_at(&self, index: u64) -> Result<Option<Arc<str>>> {
         if index == 0 {
-            return None;
+            return Ok(None);
         }
-        self.sections.get((index - 1) as usize).cloned()
+        self.sections
+            .get((index - 1) as usize)
+            .cloned()
+            .map(Some)
+            .ok_or_else(|| Error::bitcode("Invalid ID"))
     }
 
     fn partition_at(&self, offset: u64, size: u64) -> Result<Option<Arc<str>>> {
@@ -7491,11 +7497,17 @@ impl Reader {
         )))
     }
 
-    fn gc_at(&self, index: u64) -> Option<String> {
+    /// The GC a function record names: none for zero, and an error past the
+    /// GC name table, as in C++.
+    fn gc_at(&self, index: u64) -> Result<Option<String>> {
         if index == 0 {
-            return None;
+            return Ok(None);
         }
-        self.gc_names.get((index - 1) as usize).cloned()
+        self.gc_names
+            .get((index - 1) as usize)
+            .cloned()
+            .map(Some)
+            .ok_or_else(|| Error::bitcode("Invalid ID"))
     }
 
     fn upgrade_global_ctors_dtors(&mut self) {
@@ -11153,6 +11165,25 @@ mod tests {
             saw_module_strtab: false,
             summary_type_ids: Vec::new(),
             summary_type_id_vtables: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn section_and_gc_indices_past_their_tables_are_invalid() {
+        let mut reader = test_reader(Vec::new());
+        reader.sections.push(Arc::from(".text"));
+        reader.gc_names.push("shadow-stack".to_string());
+        assert_eq!(reader.section_at(0).expect("none"), None);
+        assert_eq!(
+            reader.section_at(1).expect("first").as_deref(),
+            Some(".text")
+        );
+        assert_eq!(
+            reader.gc_at(1).expect("first").as_deref(),
+            Some("shadow-stack")
+        );
+        for error in [reader.section_at(2).err(), reader.gc_at(2).err()] {
+            assert_eq!(error.expect("past the table").message, "Invalid ID");
         }
     }
 

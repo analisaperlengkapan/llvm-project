@@ -4087,7 +4087,8 @@ fn fuzz_regressions_are_rejected_with_their_diagnostics() {
     // empty module; Rust parses it and rejects it (backlog).
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/regressions/disassemble");
     let expected = [
-        ("alloca-alignment-overflow.bc", "Invalid alignment value"),
+        // A section or GC index past its table: C++ gives the same message.
+        ("alloca-alignment-overflow.bc", "Invalid ID"),
         (
             "declareblocks-count-near-2-pow-32.bc",
             "Invalid declareblocks record",
@@ -4095,10 +4096,8 @@ fn fuzz_regressions_are_rejected_with_their_diagnostics() {
         // An old store of a forward value with no pointee type: C++ gives
         // the same message.
         ("never-resolved-value.bc", "Invalid store record"),
-        (
-            "old-store-forward-value-without-pointee.bc",
-            "Invalid store record",
-        ),
+        // A section or GC index past its table, as above.
+        ("old-store-forward-value-without-pointee.bc", "Invalid ID"),
         (
             "phi-relative-id-overflow.bc",
             "Never resolved value found in function",
