@@ -11128,6 +11128,18 @@ impl<'a> Parser<'a> {
                     "none" => ConstKind::Null,
                     "undef" => ConstKind::Undef,
                     "poison" => ConstKind::Poison,
+                    // Constant::getNullValue: an integer's null value is
+                    // the integer 0, as the bitcode reader builds it, so code
+                    // reading an integer constant sees one spelling.
+                    "zeroinitializer"
+                        if self.module.types.is_valid(ty)
+                            && matches!(
+                                self.module.types.get(ty),
+                                Type::Int(_) | Type::Byte(_)
+                            ) =>
+                    {
+                        ConstKind::Int(0)
+                    }
                     "zeroinitializer" => ConstKind::ZeroInitializer,
                     other => {
                         return Err(self.error(format!("unsupported constant `{other}`")));

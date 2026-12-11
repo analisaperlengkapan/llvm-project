@@ -575,3 +575,24 @@ fn layout_of_a_recursive_struct_terminates() {
     let _ = module.type_alloc_size(t);
     let _ = module.preferred_alignment(t);
 }
+
+#[test]
+fn an_integer_zeroinitializer_is_the_integer_zero() {
+    // C++ parses `i32 zeroinitializer` as ConstantInt 0: the NVVM ldg
+    // upgrade takes it as an alignment, like `i32 0`.
+    for zero in ["0", "zeroinitializer"] {
+        let source = format!(
+            "declare i32 @llvm.nvvm.ldg.global.i.i32.p0(ptr, i32)\n\
+             define i32 @f(ptr %p) {{\n\
+             \x20 %r = call i32 @llvm.nvvm.ldg.global.i.i32.p0(ptr %p, i32 {zero})\n\
+             \x20 ret i32 %r\n\
+             }}\n"
+        );
+        let module = parse_module(&source).unwrap_or_else(|error| panic!("{zero}: {error}"));
+        let printed = print_module(&module);
+        assert!(
+            printed.contains("load i32, ptr addrspace(1) %1, align 1, !invariant.load"),
+            "{zero}:\n{printed}"
+        );
+    }
+}
