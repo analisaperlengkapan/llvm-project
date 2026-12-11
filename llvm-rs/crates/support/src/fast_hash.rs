@@ -122,6 +122,9 @@ pub trait ClearForReuse {
     fn clear_for_reuse(&mut self);
 }
 
+// The one place that may clear a table in place: clippy.toml disallows it
+// elsewhere.
+#[allow(clippy::disallowed_methods)]
 impl<K, V, S: Default> ClearForReuse for HashMap<K, V, S> {
     fn clear_for_reuse(&mut self) {
         if self.capacity() > REUSE_MIN_CAPACITY.max(self.len().saturating_mul(4)) {
@@ -132,6 +135,7 @@ impl<K, V, S: Default> ClearForReuse for HashMap<K, V, S> {
     }
 }
 
+#[allow(clippy::disallowed_methods)]
 impl<T, S: Default> ClearForReuse for HashSet<T, S> {
     fn clear_for_reuse(&mut self) {
         if self.capacity() > REUSE_MIN_CAPACITY.max(self.len().saturating_mul(4)) {

@@ -753,7 +753,7 @@ impl NamedMetadataList {
     }
 
     fn reindex(&mut self) {
-        self.index.clear();
+        self.index.clear_for_reuse();
         for (position, (name, _)) in self.entries.iter().enumerate() {
             self.index.insert(*name, position);
         }
@@ -948,7 +948,7 @@ impl Module {
     }
 
     fn rebuild_attr_group_index(&mut self) {
-        self.attr_group_index.clear();
+        self.attr_group_index.clear_for_reuse();
         for (index, (id, _)) in self.attr_groups.iter().enumerate() {
             self.attr_group_index.entry(*id).or_insert(index);
         }
@@ -1695,7 +1695,7 @@ impl Module {
             let mut odr_seen: FastHashMap<crate::debug::DebugKind, MetadataId> =
                 FastHashMap::default();
             let mut changed = false;
-            merged.clear();
+            merged.clear_for_reuse();
             for &id in &candidates {
                 if resolved_metadata_id(canonical, id) != id {
                     continue;
@@ -5966,15 +5966,15 @@ impl Module {
     }
 
     fn invalidate_unnamed_slots(&mut self) {
-        self.unnamed_global_slots.clear();
-        self.unnamed_function_slots.clear();
+        self.unnamed_global_slots.clear_for_reuse();
+        self.unnamed_function_slots.clear_for_reuse();
     }
 
     /// Assigns unnamed slots in the order the printer and bitcode writer emit
     /// definitions: variables, aliases, ifuncs, then functions.
     pub fn assign_unnamed_slots(&mut self) {
-        self.unnamed_global_slots.clear();
-        self.unnamed_function_slots.clear();
+        self.unnamed_global_slots.clear_for_reuse();
+        self.unnamed_function_slots.clear_for_reuse();
         if self.unnamed_globals.is_empty() && self.unnamed_functions.is_empty() {
             return;
         }
