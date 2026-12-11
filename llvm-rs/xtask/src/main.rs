@@ -24,6 +24,9 @@ usage: cargo xtask <command> [args]
   bench [args]    tool performance against build/oracle-perf (rn_bench.py; --update/--check)
   perf-guard <rev>  instructions and peak RSS, tools at <rev> vs the working tree
                   (rn_perf_guard.py; needs valgrind and build/oracle-assert)
+  scale [--cxx] [args]  every tool linear in its input: each of ~60 shapes at N and
+                  8N (rn_scale.py; --check fails on more than 24x growth;
+                  --cxx adds C++ columns from build/oracle-perf)
   determinism     same output twice and with 1 vs N threads
   fuzz [target|all] [--seconds N] [--jobs N] [--keep-going] [--minimize FILE]
                   cargo-fuzz targets in llvm-rs/fuzz (rule R7), seeded from
@@ -58,6 +61,7 @@ fn main() -> ExitCode {
         "lit" => lit(&rest),
         "bench" => bench(&rest),
         "perf-guard" => perf_guard(&rest),
+        "scale" => scale(&rest),
         "determinism" => determinism(),
         "fuzz" => fuzz(&rest),
         "audit" => python("audit_tree.py", &rest),
@@ -314,6 +318,27 @@ fn bench(args: &[OsString]) -> Result {
     ];
     all.extend_from_slice(args);
     python("rn_bench.py", &all)
+}
+
+/// Rule R2 scaling probe: a tool that is quadratic in some construct passes
+/// the perf guard's fixed corpus, so each construct is measured at N and 8N.
+fn scale(args: &[OsString]) -> Result {
+    build_release_tools()?;
+    let mut all = vec![
+        OsString::from("--rust-bin"),
+        target_dir().join("release").into_os_string(),
+        OsString::from("--out"),
+        repo_root().join("build/scale").into_os_string(),
+    ];
+    for arg in args {
+        if arg == "--cxx" {
+            all.push("--cxx-bin".into());
+            all.push(oracle_bin("perf")?.into_os_string());
+        } else {
+            all.push(arg.clone());
+        }
+    }
+    python("rn_scale.py", &all)
 }
 
 /// Rule R2 perf guard: build the tools at `<rev>` in a scratch worktree and

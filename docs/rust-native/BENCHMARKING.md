@@ -103,6 +103,29 @@ they miss cache and branch-prediction effects, so a change that is faster
 with more instructions can trip the guard. Say so in the PR and back it with
 wall-time numbers from `cargo xtask bench` on a quiet machine.
 
+## Scaling probe (rule R2)
+
+The perf guard measures one fixed corpus, so a tool that is quadratic in
+some construct passes it as long as the corpus has few of them; a fuzzer
+then finds it as a timeout. `cargo xtask scale --check`
+(`utils/rust-native/rn_scale.py`) writes each of about 60 shapes (blocks,
+phi operands, attribute groups, named types, named metadata, debug records,
+...) with N and with 8N copies of the construct, and measures the CPU time of
+`llvm-as-rust` (with and without the verifier) and `llvm-dis-rust`, best of
+3, with each tool pinned to one CPU. A linear tool takes 5 to 10 times as
+long on the larger module and a quadratic one about 64 times. More than 24
+times fails, when the larger module takes at least 25 ms (below that,
+process start-up dominates), and only if a second measurement with 9 runs
+agrees: on a loaded machine one measurement of a linear shape reached 17
+times. Ratios of CPU time on the same machine in the same run do not depend
+on its speed, so `rn-oracle-gates` runs the probe on every push and PR.
+`--cxx` adds C++ `llvm-as` and `llvm-dis` columns from `build/oracle-perf`
+for comparison.
+
+Add a shape for any construct a change makes a tool loop over. A shape that
+C++ cannot parse (an input only the Rust parser accepts, to reach a reader
+path) is marked Rust-only.
+
 Wall time and RSS against C++ LLVM (`cargo xtask bench`, recorded in
 `status/perf-baseline.json` with `--update`) are measured on a quiet,
 dedicated machine, never on a hosted runner. `bench --check` compares with
