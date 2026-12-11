@@ -486,6 +486,7 @@ pub fn read_bitcode_named(
         next_body: 0,
         attr_groups: FastHashMap::default(),
         attr_group_texts: HashMap::default(),
+        list_attr_groups: FastHashMap::default(),
         attr_lists: Vec::new(),
         need_upgrade_to_dgve: false,
         cu_subprograms: Vec::new(),
@@ -808,6 +809,9 @@ struct Reader {
     /// Attribute text comes from untrusted bitcode. RandomState prevents an
     /// input from choosing colliding bodies for every group.
     attr_group_texts: HashMap<String, u32>,
+    /// The group of each shared function attribute list, kept with the list
+    /// so that its address stays its own (see `list_attribute_group`).
+    list_attr_groups: FastHashMap<usize, (Arc<Vec<Attribute>>, u32)>,
     attr_lists: Vec<AttributeList>,
     need_upgrade_to_dgve: bool,
     cu_subprograms: Vec<(MetadataId, MetadataId)>,
@@ -1884,6 +1888,19 @@ impl Reader {
         Ok(group)
     }
 
+    /// `attribute_group` for a list that many functions share: the text is
+    /// joined once per list, not once per function.
+    fn list_attribute_group(&mut self, attrs: &Arc<Vec<Attribute>>) -> Result<u32> {
+        let key = Arc::as_ptr(attrs) as usize;
+        if let Some((_, group)) = self.list_attr_groups.get(&key) {
+            return Ok(*group);
+        }
+        let group = self.attribute_group(attrs)?;
+        self.list_attr_groups
+            .insert(key, (Arc::clone(attrs), group));
+        Ok(group)
+    }
+
     fn attribute_list(&self, id: u64) -> Result<AttributeList> {
         if id == 0 {
             return Ok(Arc::new(Vec::new()));
@@ -2843,6 +2860,13 @@ impl Reader {
         let functions: Vec<FuncId> = self.module.functions.iter().map(|(id, _)| id).collect();
         for fid in functions {
             let attrs = Arc::clone(&self.module.functions[fid].attrs);
+            // Copy the list only for a function that has the attributes.
+            if !attrs.iter().any(|attr| {
+                string_attribute_value(&attr.0, "denormal-fp-math").is_some()
+                    || string_attribute_value(&attr.0, "denormal-fp-math-f32").is_some()
+            }) {
+                continue;
+            }
             let mut base = None;
             let mut f32_mode = None;
             let mut removed = false;
@@ -2889,6 +2913,12 @@ impl Reader {
                 continue;
             }
             let attrs = Arc::clone(&self.module.functions[fid].attrs);
+            if !attrs
+                .iter()
+                .any(|attr| string_attribute_value(&attr.0, "amdgpu-unsafe-fp-atomics").is_some())
+            {
+                continue;
+            }
             let mut enabled = false;
             let mut removed = false;
             let mut retained = Vec::with_capacity(attrs.len());
@@ -3817,6 +3847,18 @@ impl Reader {
         for (index, attrs) in attr_list.iter() {
             match *index {
                 0 => function.ret_attrs = attrs.clone(),
+                u32::MAX
+                    if !attrs
+                        .iter()
+                        .any(|attr| attr.0.starts_with("\"implicit-section-name\"=\"")) =>
+                {
+                    // Functions share the list: neither copy it nor join its
+                    // text per function.
+                    function.attrs = Arc::clone(attrs);
+                    if !attrs.is_empty() {
+                        function.set_attr_group(Some(self.list_attribute_group(attrs)?));
+                    }
+                }
                 u32::MAX => {
                     let mut attrs = attrs.as_ref().clone();
                     let mut implicit_section = None;
@@ -11080,6 +11122,7 @@ mod tests {
             next_body: 0,
             attr_groups,
             attr_group_texts: HashMap::default(),
+            list_attr_groups: FastHashMap::default(),
             asm_cpu: None,
             asm_features: None,
             attr_lists: Vec::new(),

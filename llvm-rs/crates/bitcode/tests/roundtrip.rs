@@ -4144,3 +4144,44 @@ fn fuzz_regressions_are_rejected_with_their_diagnostics() {
         assert!(error.contains(message), "{name}: {error}");
     }
 }
+
+#[test]
+fn function_attribute_sets_differing_only_in_order_share_one_group() {
+    // C++ keeps attribute sets sorted and unique: `#0 #1` and `#1 #0` are
+    // one set. Writing each order as its own group copied a long string
+    // attribute once per function (4,000 functions of a 256 KiB group gave
+    // 1.5 GB of bitcode, C++ 580 KB).
+    let long = "x".repeat(4096);
+    let mut source = format!("attributes #0 = {{ \"long\"=\"{long}\" }}\n");
+    source.push_str("attributes #1 = { nounwind }\nattributes #2 = { \"a\" }\n");
+    for (index, refs) in ["#0 #1 #2", "#2 #1 #0", "#1 #0 #2", "#0 #2 #1"]
+        .iter()
+        .enumerate()
+    {
+        source.push_str(&format!(
+            "define void @f{index}() {refs} {{\n  ret void\n}}\n"
+        ));
+    }
+    let mut module = parse_module(&source).expect("parse");
+    let bytes = write_bitcode(&mut module).expect("write");
+    assert!(
+        bytes.len() < 2 * long.len(),
+        "the long attribute is written more than once: {} bytes",
+        bytes.len()
+    );
+    let read = read_bitcode(&bytes).expect("read");
+    let printed = print_module(&read);
+    assert_eq!(printed.matches("\"long\"=").count(), 1, "{printed}");
+    // The reader shares one list among the functions that use it.
+    let lists: Vec<_> = read
+        .functions
+        .iter()
+        .map(|(_, f)| f.attrs.clone())
+        .collect();
+    assert!(
+        lists
+            .windows(2)
+            .all(|pair| std::sync::Arc::ptr_eq(&pair[0], &pair[1])),
+        "each function has its own copy"
+    );
+}
