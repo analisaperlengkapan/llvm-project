@@ -694,6 +694,50 @@ impl<'a> Iterator for AttrGroupParts<'a> {
 
 impl ExactSizeIterator for AttrGroupParts<'_> {}
 
+/// Names for the blocks and locals that constant-expression expansion adds
+/// to one function: `base`, then `base1`, `base2`, ..., the first one not in
+/// use. Trying each suffix against every block or local of the function
+/// made a phi with N such operands cubic (4,000 took 58 s).
+#[derive(Debug)]
+struct ExpansionNames {
+    function: FuncId,
+    blocks: Option<UniqueNames>,
+    locals: Option<UniqueNames>,
+}
+
+#[derive(Debug)]
+struct UniqueNames {
+    used: FastHashSet<Symbol>,
+    next: FastHashMap<&'static str, u32>,
+}
+
+impl UniqueNames {
+    fn new(used: impl Iterator<Item = Symbol>) -> Self {
+        Self {
+            used: used.collect(),
+            next: FastHashMap::default(),
+        }
+    }
+
+    fn pick(&mut self, interner: &mut Interner, base: &'static str) -> Symbol {
+        // Expansion only adds names, so every suffix below the last one
+        // picked for `base` is still in use.
+        let mut index = self.next.get(base).copied().unwrap_or(0);
+        loop {
+            let symbol = if index == 0 {
+                interner.intern(base)
+            } else {
+                interner.intern(&format!("{base}{index}"))
+            };
+            index += 1;
+            if self.used.insert(symbol) {
+                self.next.insert(base, index);
+                return symbol;
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Module {
     pub source_filename: Option<String>,
@@ -704,6 +748,8 @@ pub struct Module {
     pub metadata: Arena<Metadata>,
     pub metadata_nodes: Vec<MetadataId>,
     pub named_metadata: Vec<(Symbol, Vec<MetadataId>)>,
+    /// Set while `expand_removed_const_exprs` works on a function.
+    expansion_names: Option<ExpansionNames>,
     metadata_liveness_cache: OnceLock<(Vec<MetadataId>, FastHashSet<MetadataId>)>,
     metadata_strings: FastHashMap<Arc<[u8]>, MetadataId>,
     metadata_values: FastHashMap<(TypeId, ConstId), MetadataId>,
@@ -4511,6 +4557,11 @@ impl Module {
             if self.functions[fid].is_declaration {
                 continue;
             }
+            self.expansion_names = Some(ExpansionNames {
+                function: fid,
+                blocks: None,
+                locals: None,
+            });
             let blocks: Vec<BlockId> = self.functions[fid]
                 .blocks_in_order()
                 .map(|(block, _)| block)
@@ -4543,6 +4594,7 @@ impl Module {
             }
             self.expand_phi_const_exprs(fid);
         }
+        self.expansion_names = None;
     }
 
     fn expand_phi_const_exprs(&mut self, fid: FuncId) {
@@ -4550,7 +4602,9 @@ impl Module {
             .blocks_in_order()
             .map(|(block, _)| block)
             .collect();
+        // Edge blocks in the order they are made, and by (predecessor, target).
         let mut edges: Vec<((BlockId, BlockId), BlockId)> = Vec::new();
+        let mut edge_of: FastHashMap<(BlockId, BlockId), BlockId> = FastHashMap::default();
         for target in blocks {
             let phis: Vec<InstId> = self.functions[fid].blocks[target]
                 .insts
@@ -4568,13 +4622,12 @@ impl Module {
                     _ => continue,
                 };
                 let mut updated = Vec::with_capacity(incoming.len());
-                let mut seen: Vec<(BlockId, Operand)> = Vec::new();
+                // The first value from each predecessor. Searching a list of
+                // them was quadratic in the number of incoming values.
+                let mut seen: FastHashMap<BlockId, Operand> = FastHashMap::default();
                 for (operand, pred) in incoming {
-                    let edge = edges
-                        .iter()
-                        .find(|((from, to), _)| *from == pred && *to == target)
-                        .map(|(_, edge)| *edge);
-                    if let Some((_, previous)) = seen.iter().find(|(seen, _)| *seen == pred) {
+                    let edge = edge_of.get(&(pred, target)).copied();
+                    if let Some(previous) = seen.get(&pred) {
                         // LLVM keeps a duplicate incoming only while the edge
                         // has not been split off into a constexpr block.
                         if edge.is_none() {
@@ -4589,6 +4642,7 @@ impl Module {
                                 let name = self.unique_block_symbol(fid, "phi.constexpr");
                                 let edge = self.functions[fid].add_block(Some(name));
                                 edges.push(((pred, target), edge));
+                                edge_of.insert((pred, target), edge);
                                 edge
                             }
                         };
@@ -4612,7 +4666,7 @@ impl Module {
                     } else {
                         operand
                     };
-                    seen.push((pred, value));
+                    seen.insert(pred, value);
                     updated.push((value, pred));
                 }
                 self.functions[fid].insts[phi].kind = InstKind::Phi {
@@ -4621,32 +4675,55 @@ impl Module {
                 };
             }
         }
-        for ((from, to), edge) in edges {
+        if edges.is_empty() {
+            return;
+        }
+        // Each target's phis are rewritten once for all of its edge blocks,
+        // and the blocks are reordered once: per edge, both were linear.
+        let mut redirects: FastHashMap<BlockId, FastHashMap<BlockId, BlockId>> =
+            FastHashMap::default();
+        let mut moves = Vec::with_capacity(edges.len());
+        for &((from, to), edge) in &edges {
             self.functions[fid].add_inst(edge, Instruction::new(InstKind::Br { dest: to }));
             self.replace_successor(fid, from, to, edge);
-            self.replace_phi_uses(fid, to, from, edge);
-            self.functions[fid].move_block_before(edge, to);
+            redirects.entry(to).or_default().insert(from, edge);
+            moves.push((edge, to));
         }
+        for (target, redirect) in &redirects {
+            self.redirect_phi_predecessors(fid, *target, redirect);
+        }
+        self.functions[fid].move_blocks_before(&moves);
     }
 
-    fn replace_phi_uses(&mut self, fid: FuncId, target: BlockId, old: BlockId, new: BlockId) {
+    /// Replaces, in the phis of `target`, each predecessor in `redirect` by
+    /// its edge block.
+    fn redirect_phi_predecessors(
+        &mut self,
+        fid: FuncId,
+        target: BlockId,
+        redirect: &FastHashMap<BlockId, BlockId>,
+    ) {
         let phis: Vec<InstId> = self.functions[fid].blocks[target]
             .insts
             .iter()
             .copied()
             .filter(|inst| matches!(self.functions[fid].insts[*inst].kind, InstKind::Phi { .. }))
             .collect();
+        let mut kept: FastHashSet<BlockId> = FastHashSet::default();
         for phi in phis {
             if let InstKind::Phi { incoming, .. } = &mut self.functions[fid].insts[phi].kind {
+                kept.clear();
                 let mut rewritten = Vec::with_capacity(incoming.len());
                 for (value, pred) in incoming.drain(..) {
-                    let pred = if pred == old { new } else { pred };
-                    // The edge block carries every edge from `old` to `target`,
-                    // so rewritten entries collapse to one. Unsplit predecessors
-                    // keep one entry per edge, matching LLVM's BitcodeReader.
-                    if pred == new && rewritten.iter().any(|(_, seen)| *seen == new) {
-                        continue;
-                    }
+                    // An edge block carries every edge from its predecessor
+                    // to `target`, so its entries collapse to one. Unsplit
+                    // predecessors keep one entry per edge, matching LLVM's
+                    // BitcodeReader.
+                    let pred = match redirect.get(&pred) {
+                        Some(&edge) if !kept.insert(edge) => continue,
+                        Some(&edge) => edge,
+                        None => pred,
+                    };
                     rewritten.push((value, pred));
                 }
                 *incoming = rewritten;
@@ -4717,23 +4794,31 @@ impl Module {
         }
     }
 
-    fn unique_block_symbol(&mut self, fid: FuncId, base: &str) -> Symbol {
-        let mut index = 0;
-        loop {
-            let text = if index == 0 {
-                base.to_string()
-            } else {
-                format!("{base}{index}")
-            };
-            let symbol = self.interner.intern(&text);
-            let used = self.functions[fid]
-                .blocks_in_order()
-                .any(|(_, block)| block.name() == Some(symbol));
-            if !used {
-                return symbol;
-            }
-            index += 1;
-        }
+    fn unique_block_symbol(&mut self, fid: FuncId, base: &'static str) -> Symbol {
+        let mut names = self.expansion_names_for(fid);
+        let function = &self.functions[fid];
+        let blocks = names.blocks.get_or_insert_with(|| {
+            UniqueNames::new(
+                function
+                    .blocks_in_order()
+                    .filter_map(|(_, block)| block.name()),
+            )
+        });
+        let symbol = blocks.pick(&mut self.interner, base);
+        self.expansion_names = Some(names);
+        symbol
+    }
+
+    /// The expansion names of `fid`, taken out of the module.
+    fn expansion_names_for(&mut self, fid: FuncId) -> ExpansionNames {
+        self.expansion_names
+            .take()
+            .filter(|names| names.function == fid)
+            .unwrap_or(ExpansionNames {
+                function: fid,
+                blocks: None,
+                locals: None,
+            })
     }
 
     fn replace_successor(&mut self, fid: FuncId, block: BlockId, old: BlockId, new: BlockId) {
@@ -5090,23 +5175,17 @@ impl Module {
         Operand::local(ty, local)
     }
 
-    fn unique_local_symbol(&mut self, fid: FuncId, base: &str) -> Symbol {
-        let mut index = 0;
-        loop {
-            let text = if index == 0 {
-                base.to_string()
-            } else {
-                format!("{base}{index}")
-            };
-            let symbol = self.interner.intern(&text);
-            let function = &self.functions[fid];
-            let used = (0..function.locals.len())
-                .any(|local| function.local_name(local as u32) == Some(symbol));
-            if !used {
-                return symbol;
-            }
-            index += 1;
-        }
+    fn unique_local_symbol(&mut self, fid: FuncId, base: &'static str) -> Symbol {
+        let mut names = self.expansion_names_for(fid);
+        let function = &self.functions[fid];
+        let locals = names.locals.get_or_insert_with(|| {
+            UniqueNames::new(
+                (0..function.locals.len()).filter_map(|local| function.local_name(local as u32)),
+            )
+        });
+        let symbol = locals.pick(&mut self.interner, base);
+        self.expansion_names = Some(names);
+        symbol
     }
 
     /// Upgrades the legacy `clang.arc.use` runtime function to its intrinsic
@@ -6640,6 +6719,25 @@ fn half_bits(value: f64) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expansion_names_take_the_first_free_suffix() {
+        let mut interner = Interner::default();
+        let taken = ["constexpr", "constexpr1", "constexpr3"].map(|name| interner.intern(name));
+        let mut names = UniqueNames::new(taken.into_iter());
+        let picked: Vec<String> = (0..4)
+            .map(|_| {
+                let symbol = names.pick(&mut interner, "constexpr");
+                interner.resolve(symbol).to_string()
+            })
+            .collect();
+        assert_eq!(
+            picked,
+            ["constexpr2", "constexpr4", "constexpr5", "constexpr6"]
+        );
+        let other = names.pick(&mut interner, "phi.constexpr");
+        assert_eq!(interner.resolve(other), "phi.constexpr");
+    }
 
     #[test]
     fn caches_small_i32_constants() {

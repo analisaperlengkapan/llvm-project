@@ -3177,6 +3177,46 @@ define %struct.S @f(ptr %A) {
 }
 
 #[test]
+fn expands_a_wide_phi_of_removed_const_exprs_in_linear_time() {
+    // One edge block and one instruction per incoming value (`or x, 0`
+    // would fold, so the operands start at 1). Naming each
+    // by trying every suffix against every block and local was cubic: 4,000
+    // incoming values took 58 s in a release build.
+    const N: usize = 3_000;
+    let mut source = String::from("@foo = global i32 0\n\ndefine i32 @test(i32 %arg) {\nentry:\n");
+    source.push_str("  switch i32 %arg, label %cont [");
+    for k in 0..N {
+        source.push_str(&format!(" i32 {k}, label %p{k}"));
+    }
+    source.push_str(" ]\n");
+    for k in 0..N {
+        source.push_str(&format!("p{k}:\n  br label %cont\n"));
+    }
+    source.push_str("cont:\n  %res = phi i32 [ 0, %entry ]");
+    for k in 0..N {
+        source.push_str(&format!(
+            ", [ or (i32 ptrtoint (ptr @foo to i32), i32 {}), %p{k} ]",
+            k + 1
+        ));
+    }
+    source.push_str("\n  ret i32 %res\n}\n");
+    let mut module = parse_module(&source).expect("parse wide phi");
+    let bytes = write_bitcode(&mut module).expect("write wide phi");
+    let read = read_bitcode(&bytes).expect("read wide phi");
+    verify_module(&read).expect("verify wide phi");
+    let text = print_module(&read);
+    for k in 0..N {
+        let block = if k == 0 {
+            "phi.constexpr:".to_string()
+        } else {
+            format!("phi.constexpr{k}:")
+        };
+        assert!(text.contains(&format!("\n{block}")), "missing {block}");
+    }
+    assert!(text.contains(&format!("%constexpr{} = or i32", N - 1)));
+}
+
+#[test]
 fn expands_unsupported_phi_const_expr_through_edge_block() {
     // `%entry` and `%nonconst` each have two parallel edges to `%cont`.
     // LLVM only collapses duplicate incoming entries for an edge that is
