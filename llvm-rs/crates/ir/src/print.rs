@@ -246,6 +246,11 @@ fn print_module_into(
     for id in &ordered_functions {
         let function = &module.functions[*id];
         if let Some(raw) = function.attr_group() {
+            // Functions share groups: normalize each group's text once, not
+            // once per function (the text can be long).
+            if group_map.contains_key(&raw) {
+                continue;
+            }
             if let Some(text) = module.attr_group_text(raw) {
                 let text = group_body_text(text);
                 let printed = *group_positions.entry(text.clone()).or_insert_with(|| {
@@ -258,6 +263,7 @@ fn print_module_into(
         } else {
             for attr in function.attrs.iter() {
                 if let Some(raw) = parse_group_ref(&attr.0)
+                    && !group_map.contains_key(&raw)
                     && let Some(text) = module.attr_group_text(raw)
                 {
                     let text = group_body_text(text);
@@ -355,13 +361,21 @@ fn print_module_into(
     }
 
     let mut first_function = true;
+    // The "Function Attrs" comment of each printed group, made once.
+    let mut group_comments: Vec<Option<Option<String>>> = vec![None; group_texts.len()];
     for id in ordered_functions {
         let function = &module.functions[id];
         if !first_function {
             out.push('\n');
         }
         first_function = false;
-        if let Some(text) = function_attr_text(function, &group_map, &group_texts) {
+        let comment = match function.attr_group().and_then(|raw| group_map.get(&raw)) {
+            Some(&printed) => group_comments[printed as usize]
+                .get_or_insert_with(|| function_attr_text(function, &group_map, &group_texts))
+                .clone(),
+            None => function_attr_text(function, &group_map, &group_texts),
+        };
+        if let Some(text) = comment {
             let _ = writeln!(out, "; Function Attrs: {text}");
         }
         if function.is_declaration {
