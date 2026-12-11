@@ -464,8 +464,10 @@ pub fn read_bitcode_named(
         gc_names: Vec::new(),
         module_version: 1,
         old_pointer_elements: HashMap::new(),
+        old_pointee_by_type: FastHashMap::default(),
         old_type_elements: HashMap::new(),
         old_function_param_pointees: HashMap::new(),
+        old_function_slot_by_type: FastHashMap::default(),
         old_function_param_types: HashMap::new(),
         old_function_param_types_by_id: HashMap::new(),
         function_param_pointees: HashMap::new(),
@@ -777,8 +779,13 @@ struct Reader {
     gc_names: Vec<String>,
     module_version: u64,
     old_pointer_elements: HashMap<usize, TypeId>,
+    /// The lowest typed pointer slot of each opaque pointer type, and its
+    /// element type (see `old_pointee`).
+    old_pointee_by_type: FastHashMap<TypeId, (usize, TypeId)>,
     old_type_elements: HashMap<usize, usize>,
     old_function_param_pointees: HashMap<usize, Vec<Option<TypeId>>>,
+    /// The lowest old function type slot of each opaque function type.
+    old_function_slot_by_type: FastHashMap<TypeId, usize>,
     old_function_param_types: HashMap<usize, Vec<TypeId>>,
     old_function_param_types_by_id: HashMap<TypeId, Vec<TypeId>>,
     function_param_pointees: HashMap<FuncId, Vec<Option<TypeId>>>,
@@ -2021,7 +2028,7 @@ impl Reader {
                         let id = self.module.types.intern(ty);
                         self.types[slot] = id;
                         let elem = self.type_at(record.operands.at(0)?)?;
-                        self.old_pointer_elements.insert(slot, elem);
+                        self.record_old_pointer(slot, elem);
                         self.old_type_elements.insert(slot, elem_index);
                     } else {
                         let ty = self.read_type(code, record)?;
@@ -2030,7 +2037,7 @@ impl Reader {
                         if code == TYPE_POINTER {
                             let elem_index = record.operands.first().copied().unwrap_or(0) as usize;
                             let elem = self.type_at(elem_index as u64)?;
-                            self.old_pointer_elements.insert(self.types.len() - 1, elem);
+                            self.record_old_pointer(self.types.len() - 1, elem);
                             self.old_type_elements
                                 .insert(self.types.len() - 1, elem_index);
                         } else if code == TYPE_VECTOR {
@@ -2052,8 +2059,7 @@ impl Reader {
                                     })
                                 })
                                 .collect();
-                            self.old_function_param_pointees
-                                .insert(self.types.len() - 1, params);
+                            self.record_old_function_pointees(self.types.len() - 1, params);
                             let param_types = record
                                 .operands
                                 .iter()
@@ -2238,12 +2244,51 @@ impl Reader {
             .ok_or_else(|| Error::bitcode("invalid comdat ID"))
     }
 
-    fn old_pointee(&self, ptr_ty: TypeId) -> Option<TypeId> {
-        self.old_pointer_elements
-            .iter()
-            .find_map(|(&index, &pointee)| {
-                (self.type_at(index as u64).ok() == Some(ptr_ty)).then_some(pointee)
+    /// Records that type slot `slot`, a typed pointer, points to `elem`.
+    fn record_old_pointer(&mut self, slot: usize, elem: TypeId) {
+        self.old_pointer_elements.insert(slot, elem);
+        let ty = self.types[slot];
+        self.old_pointee_by_type
+            .entry(ty)
+            .and_modify(|lowest| {
+                if slot < lowest.0 {
+                    *lowest = (slot, elem);
+                }
             })
+            .or_insert((slot, elem));
+    }
+
+    /// Records the parameter pointees of the old function type at `slot`.
+    fn record_old_function_pointees(&mut self, slot: usize, params: Vec<Option<TypeId>>) {
+        let ty = self.types[slot];
+        self.old_function_slot_by_type
+            .entry(ty)
+            .and_modify(|lowest| *lowest = (*lowest).min(slot))
+            .or_insert(slot);
+        self.old_function_param_pointees.insert(slot, params);
+    }
+
+    /// The element type of the typed pointer at type slot `slot`, or of the
+    /// pointers in the vector at that slot.
+    fn slot_pointee(&self, slot: u64) -> Option<TypeId> {
+        let slot = usize::try_from(slot).ok()?;
+        self.old_pointer_elements.get(&slot).copied().or_else(|| {
+            self.old_type_elements
+                .get(&slot)
+                .and_then(|elem| self.old_pointer_elements.get(elem))
+                .copied()
+        })
+    }
+
+    /// The element type of a typed pointer known only by its opaque type.
+    ///
+    /// Typed pointers to different elements share one opaque type. C++ knows
+    /// each value's own type slot; the reader keeps a value's slot where the
+    /// record gives it (`slot_pointee`, `FuncState::pointees`) and otherwise
+    /// takes the lowest slot of the type, so the answer is one lookup and
+    /// does not depend on hash order.
+    fn old_pointee(&self, ptr_ty: TypeId) -> Option<TypeId> {
+        self.old_pointee_by_type.get(&ptr_ty).map(|&(_, elem)| elem)
     }
 
     fn fill_pointer_type_attributes(
@@ -3003,14 +3048,11 @@ impl Reader {
     }
 
     fn inline_asm_pointee(&self, fn_ty: TypeId, position: usize, arg: Operand) -> Option<TypeId> {
-        for (index, pointees) in &self.old_function_param_pointees {
-            if self.type_at(*index as u64).ok() == Some(fn_ty)
-                && let Some(Some(pointee)) = pointees.get(position)
-            {
-                return Some(*pointee);
-            }
-        }
-        self.old_pointee(arg.ty)
+        self.old_function_slot_by_type
+            .get(&fn_ty)
+            .and_then(|slot| self.old_function_param_pointees.get(slot))
+            .and_then(|pointees| pointees.get(position).copied().flatten())
+            .or_else(|| self.old_pointee(arg.ty))
     }
 
     /// Old inline asm operands used typed pointers; modern IR records the
@@ -7090,9 +7132,11 @@ impl Reader {
                         1,
                     )
                 } else {
-                    let base_ty = self.type_at(record.operands.at(0)?)?;
+                    let base_slot = record.operands.at(0)?;
+                    let base_ty = self.type_at(base_slot)?;
                     let source_ty = self
-                        .old_pointee(base_ty)
+                        .slot_pointee(base_slot)
+                        .or_else(|| self.old_pointee(base_ty))
                         .ok_or_else(|| Error::bitcode("old getelementptr without a source type"))?;
                     (source_ty, u64::from(code == CST_CE_INBOUNDS_GEP), 0)
                 };
@@ -8165,6 +8209,11 @@ impl Reader {
             if let OperandKind::Local(id) = operand.kind() {
                 self.module.functions[state.id].set_local_type(id, operand.ty);
             }
+            // The explicit type names the typed pointer's own slot: keep its
+            // element type for the records that use it.
+            if let Some(pointee) = self.slot_pointee(type_index) {
+                state.pointees.insert(value, pointee);
+            }
             next += 1;
         }
         Ok((operand, next))
@@ -8848,11 +8897,12 @@ impl Reader {
             }
             FUNC_INST_STORE_OLD => {
                 let (mut ptr, mut index) = self.decode_typed_value(record, 0, inst_id, state)?;
+                let ptr_value = inst_id.wrapping_sub(record.operands.at(0)? as u32);
                 let (mut value, next) = self.decode_value(record, index, inst_id, state)?;
                 index = next;
                 let val_ty = (value.ty != INVALID_TYPE)
                     .then_some(value.ty)
-                    .or_else(|| self.old_pointee(ptr.ty));
+                    .or_else(|| self.loaded_pointee(ptr_value, &ptr, state));
                 if ptr.ty == INVALID_TYPE {
                     ptr.ty = self.module.types.pointer();
                     if let OperandKind::Local(id) = ptr.kind() {
@@ -8963,6 +9013,7 @@ impl Reader {
             }
             FUNC_INST_STOREATOMIC_OLD => {
                 let (ptr, mut index) = self.decode_typed_value(record, 0, inst_id, state)?;
+                let ptr_value = inst_id.wrapping_sub(record.operands.at(0)? as u32);
                 let relative = *record
                     .operands
                     .get(index)
@@ -8974,7 +9025,7 @@ impl Reader {
                     // As for STORE_OLD: a forward reference takes the
                     // pointer's element type, or the record is invalid.
                     let ty = self
-                        .old_pointee(ptr.ty)
+                        .loaded_pointee(ptr_value, &ptr, state)
                         .ok_or_else(|| Error::bitcode("Invalid store atomic record"))?;
                     value.ty = ty;
                     if let OperandKind::Local(id) = value.kind() {
@@ -9052,6 +9103,7 @@ impl Reader {
         match code {
             FUNC_INST_CMPXCHG_OLD => {
                 let (mut ptr, mut index) = self.decode_typed_value(record, 0, inst_id, state)?;
+                let ptr_value = inst_id.wrapping_sub(record.operands.at(0)? as u32);
                 let (mut cmp, next) = self.decode_value(record, index, inst_id, state)?;
                 index = next;
                 let (mut new, next) = self.decode_value(record, index, inst_id, state)?;
@@ -9061,7 +9113,7 @@ impl Reader {
                 } else if new.ty != INVALID_TYPE {
                     new.ty
                 } else {
-                    self.old_pointee(ptr.ty)
+                    self.loaded_pointee(ptr_value, &ptr, state)
                         .ok_or_else(|| Error::bitcode("cmpxchg without a pointee type"))?
                 };
                 for operand in [&mut ptr, &mut cmp, &mut new] {
@@ -9135,11 +9187,12 @@ impl Reader {
             }
             FUNC_INST_ATOMICRMW_OLD => {
                 let (mut ptr, mut index) = self.decode_typed_value(record, 0, inst_id, state)?;
+                let ptr_value = inst_id.wrapping_sub(record.operands.at(0)? as u32);
                 let (mut value, next) = self.decode_value(record, index, inst_id, state)?;
                 index = next;
                 let val_ty = (value.ty != INVALID_TYPE)
                     .then_some(value.ty)
-                    .or_else(|| self.old_pointee(ptr.ty))
+                    .or_else(|| self.loaded_pointee(ptr_value, &ptr, state))
                     .ok_or_else(|| Error::bitcode("atomicrmw without a pointee type"))?;
                 if ptr.ty == INVALID_TYPE {
                     ptr.ty = self.module.types.pointer();
@@ -10047,6 +10100,9 @@ impl Reader {
             }
             FUNC_INST_PHI => {
                 let ty = self.type_at(record.operands.at(0)?)?;
+                if let Some(pointee) = self.slot_pointee(record.operands.at(0)?) {
+                    state.pointees.insert(inst_id, pointee);
+                }
                 let mut incoming = Vec::new();
                 let mut index = 1;
                 while index + 1 < record.operands.len() {
@@ -10093,7 +10149,11 @@ impl Reader {
             }
             FUNC_INST_CAST => {
                 let (value, mut index) = self.decode_typed_value(record, 0, inst_id, state)?;
-                let to = self.type_at(record.operands.at(index)?)?;
+                let to_slot = record.operands.at(index)?;
+                let to = self.type_at(to_slot)?;
+                if let Some(pointee) = self.slot_pointee(to_slot) {
+                    state.pointees.insert(inst_id, pointee);
+                }
                 index += 1;
                 let opcode = record.operands.at(index)? as u32;
                 let flags = record.operands.get(index + 1).copied().unwrap_or(0) as u32;
@@ -11000,8 +11060,10 @@ mod tests {
             gc_names: Vec::new(),
             module_version: 1,
             old_pointer_elements: HashMap::new(),
+            old_pointee_by_type: FastHashMap::default(),
             old_type_elements: HashMap::new(),
             old_function_param_pointees: HashMap::new(),
+            old_function_slot_by_type: FastHashMap::default(),
             old_function_param_types: HashMap::new(),
             old_function_param_types_by_id: HashMap::new(),
             function_param_pointees: HashMap::new(),
@@ -11048,6 +11110,53 @@ mod tests {
             saw_module_strtab: false,
             summary_type_ids: Vec::new(),
             summary_type_id_vtables: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn old_pointees_do_not_depend_on_the_order_slots_were_read() {
+        for order in [[0, 1], [1, 0]] {
+            let mut reader = test_reader(Vec::new());
+            let i8_ty = reader.module.types.int(8);
+            let i32_ty = reader.module.types.int(32);
+            let ptr = reader.module.types.pointer();
+            reader.types = vec![i8_ty, i32_ty, ptr, ptr];
+            let elems = [i8_ty, i32_ty];
+            for k in order {
+                reader.record_old_pointer(2 + k, elems[k]);
+            }
+            // Each slot keeps its own element type, and the shared opaque
+            // type always answers with the lowest slot's.
+            assert_eq!(reader.slot_pointee(2), Some(i8_ty));
+            assert_eq!(reader.slot_pointee(3), Some(i32_ty));
+            assert_eq!(reader.old_pointee(ptr), Some(i8_ty));
+        }
+    }
+
+    #[test]
+    fn old_function_pointees_come_from_the_lowest_slot_of_the_type() {
+        for order in [[0, 1], [1, 0]] {
+            let mut reader = test_reader(Vec::new());
+            let i8_ty = reader.module.types.int(8);
+            let i32_ty = reader.module.types.int(32);
+            let ptr = reader.module.types.pointer();
+            let void = reader.module.types.void();
+            let fn_ty = reader.module.types.intern(Type::Function {
+                ret: void,
+                params: vec![ptr, ptr],
+                varargs: false,
+            });
+            reader.types = vec![fn_ty, fn_ty];
+            let params = [
+                vec![Some(i8_ty), Some(i32_ty)],
+                vec![Some(i8_ty), Some(i8_ty)],
+            ];
+            for k in order {
+                reader.record_old_function_pointees(k, params[k].clone());
+            }
+            let arg = Operand::local(ptr, 0);
+            assert_eq!(reader.inline_asm_pointee(fn_ty, 0, arg), Some(i8_ty));
+            assert_eq!(reader.inline_asm_pointee(fn_ty, 1, arg), Some(i32_ty));
         }
     }
 
