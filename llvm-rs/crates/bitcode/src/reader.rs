@@ -2141,12 +2141,9 @@ impl Reader {
         for index in indices.iter().skip(1) {
             let (child, next) = match self.module.types.get(ty) {
                 Type::Struct { fields, .. } => {
-                    let field = match index.value.kind() {
-                        OperandKind::Const(constant) => self
-                            .constant_int(constant)
-                            .and_then(|field| usize::try_from(field).ok()),
-                        _ => None,
-                    };
+                    // A vector index selects one field in every lane.
+                    let field = llvm_rust_ir::verify::gep_struct_index(&self.module, &index.value)
+                        .and_then(|field| usize::try_from(field).ok());
                     let Some(field) = field else {
                         return NO_TYPE_ID;
                     };

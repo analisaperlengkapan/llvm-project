@@ -1270,14 +1270,18 @@ pub(crate) fn cast_is_valid(module: &Module, op: CastOp, from: TypeId, to: TypeI
     }
 }
 
-fn gep_struct_index(module: &Module, operand: &Operand, vector: bool) -> Option<u128> {
+/// The field a GEP struct index selects: a constant integer, or a vector
+/// whose lanes all select the same field (an integer splat, a
+/// `zeroinitializer`, or equal elements), as C++ takes a splat's value.
+/// The verifier and the bitcode reader's type IDs share it.
+pub fn gep_struct_index(module: &Module, operand: &Operand) -> Option<u128> {
     let OperandKind::Const(id) = operand.kind() else {
         return None;
     };
     match &module.constant(id).kind {
-        ConstKind::Int(value) if !vector => Some(*value),
-        ConstKind::ZeroInitializer if vector => Some(0),
-        ConstKind::Aggregate(values) if vector => {
+        ConstKind::Int(value) => Some(*value),
+        ConstKind::ZeroInitializer => Some(0),
+        ConstKind::Aggregate(values) => {
             let mut result = None;
             for value in values {
                 let ConstKind::Int(value) = module.constant(*value).kind else {
@@ -1360,8 +1364,7 @@ fn verify_gep(
                     errors.push(Error::verify("invalid getelementptr indices"));
                     return;
                 }
-                let Some(value) = gep_struct_index(module, &index.value, index_len.is_some())
-                else {
+                let Some(value) = gep_struct_index(module, &index.value) else {
                     errors.push(Error::verify(
                         "getelementptr struct index is not a constant integer",
                     ));

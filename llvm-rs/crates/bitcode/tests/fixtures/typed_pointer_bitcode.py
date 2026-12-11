@@ -4,10 +4,14 @@ longer produce: LLVM 3.x records that take a value's type from a pointer.
 usage: typed_pointer_bitcode.py OUT VARIANT
 VARIANT store: an atomic store of a forward value through a loaded i32*.
 VARIANT load:  an old-form load through a loaded i32*.
+VARIANT vector_gep_zero, vector_gep_data, vector_gep_splat: an old-form
+    load through a lane of a GEP over a vector of pointers to { i32, i64 },
+    whose struct index is a vector: zeroinitializer (field 0, i32), a data
+    vector <i32 1, i32 1> or an integer splat of 1 (field 1, i64).
 
-In both, the lowest pointer slot of the type table is an unrelated i64*, so
-a reader that takes the element type from the opaque pointer type instead of
-the pointer's own type slot reads i64. The expected `.ll` files are
+In every variant the lowest pointer slot of the type table is an unrelated
+i64*, so a reader that takes the element type from the opaque pointer type
+instead of the pointer's own type ID reads i64. The expected `.ll` files are
 `llvm-dis` output from the C++ oracle.
 """
 import sys
@@ -68,6 +72,52 @@ class Writer:
             self.vbr(op, 6)
 
 
+# The struct index of each vector_gep variant: a constant record.
+VECTOR_INDEX = {
+    "vector_gep_zero": (2, []),  # NULL
+    "vector_gep_data": (22, [1, 1]),  # DATA
+    "vector_gep_splat": (4, [2]),  # INTEGER 1 (signed VBR), a splat
+}
+
+
+def vector_gep(w, index):
+    w.enter(17, 4)  # TYPE_BLOCK_NEW
+    types = [
+        (7, [32]),  # 0 i32
+        (7, [64]),  # 1 i64
+        (8, [1, 0]),  # 2 i64*   (the lowest pointer slot)
+        (8, [0, 0]),  # 3 i32*
+        (18, [0, 0, 1]),  # 4 { i32, i64 }
+        (8, [4, 0]),  # 5 { i32, i64 }*
+        (12, [2, 5]),  # 6 <2 x { i32, i64 }*>
+        (12, [2, 0]),  # 7 <2 x i32>
+        (2, []),  # 8 void
+        (21, [0, 8, 6]),  # 9 void (<2 x { i32, i64 }*>)
+        (8, [9, 0]),  # 10 void (<2 x { i32, i64 }*>)*
+    ]
+    w.record(1, [len(types)])  # NUMENTRY
+    for code, ops in types:
+        w.record(code, ops)
+    w.end()
+    w.record(8, [10, 0, 0, 0, 0, 0, 0, 0])  # FUNCTION
+    w.enter(12, 4)  # FUNCTION_BLOCK; @0 = 0, %v = 1
+    w.record(1, [1])  # DECLAREBLOCKS
+    w.enter(11, 4)  # CONSTANTS_BLOCK
+    w.record(1, [7])  # SETTYPE <2 x i32>
+    w.record(*index)  # the struct index (value 2)
+    w.record(1, [0])  # SETTYPE i32
+    w.record(2, [])  # NULL: i32 0 (value 3)
+    w.end()
+    # %4 = getelementptr { i32, i64 }, %v, i32 0, <2 x i32> index
+    w.record(43, [0, 4, 3, 1, 2])
+    # %5 = extractelement %4, i32 0
+    w.record(6, [1, 2])
+    # %6 = load i32* %5, or i64*
+    w.record(20, [1, 3, 0])
+    w.record(10, [])
+    w.end()
+
+
 def main():
     out, variant = sys.argv[1], sys.argv[2]
     w = Writer()
@@ -75,6 +125,13 @@ def main():
         w.emit(byte, 8)
     w.enter(8, 3)  # MODULE_BLOCK
     w.record(1, [1])  # VERSION 1: relative value ids
+    if variant in VECTOR_INDEX:
+        vector_gep(w, VECTOR_INDEX[variant])
+        w.end()
+        w.align32()
+        with open(out, "wb") as f:
+            f.write(bytes(w.out))
+        return
     w.enter(17, 4)  # TYPE_BLOCK_NEW
     types = [
         (7, [32]),  # 0 i32

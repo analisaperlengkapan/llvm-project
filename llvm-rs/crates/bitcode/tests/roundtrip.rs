@@ -4191,8 +4191,11 @@ fn typed_pointer_records_take_the_element_type_of_their_own_pointer() {
     // type, the value of an atomic store) use that pointer's own type slot.
     // Here the pointer is a loaded `i32*` and the lowest pointer slot of the
     // type table an unrelated `i64*`: taking the element type from the
-    // opaque pointer type read `i64`. The fixtures come from
-    // `typed_pointer_bitcode.py`; the `.ll` files are the C++ oracle's.
+    // opaque pointer type read `i64`. In the `vector_gep` fixtures the
+    // pointer is a lane of a GEP whose struct index is a vector (zero, equal
+    // elements, an integer splat): every lane selects one field. The fixtures
+    // come from `typed_pointer_bitcode.py`; the `.ll` files are the C++
+    // oracle's.
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let body = |text: &str| {
         text.lines()
@@ -4200,7 +4203,13 @@ fn typed_pointer_records_take_the_element_type_of_their_own_pointer() {
             .collect::<Vec<_>>()
             .join("\n")
     };
-    for name in ["typed_pointer_store", "typed_pointer_load"] {
+    for name in [
+        "typed_pointer_store",
+        "typed_pointer_load",
+        "typed_pointer_vector_gep_zero",
+        "typed_pointer_vector_gep_data",
+        "typed_pointer_vector_gep_splat",
+    ] {
         let bytes = fs::read(fixtures.join(format!("{name}.bc"))).expect("fixture");
         let expected = fs::read_to_string(fixtures.join(format!("{name}.ll"))).expect("C++ output");
         let read = read_bitcode(&bytes).expect("read");
