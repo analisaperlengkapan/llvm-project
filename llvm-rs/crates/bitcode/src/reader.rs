@@ -3760,6 +3760,9 @@ impl Reader {
                 .map_err(|_| Error::bitcode("prologue value id is out of range"))?;
             self.pending_prologues.push((id, prologue));
         }
+        // Named by the value symbol table, if at all: a function it does not
+        // name prints as a numbered slot, as for a global.
+        self.module.mark_unnamed_function(id);
         self.values.push(ValueRef::Function(id));
         let pointees = self
             .old_function_param_pointees
