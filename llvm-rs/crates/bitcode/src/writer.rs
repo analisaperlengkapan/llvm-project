@@ -474,6 +474,10 @@ struct Writer<'a> {
     token_none: Option<ConstId>,
     sections: Vec<Arc<str>>,
     section_ids: FastHashMap<Arc<str>, u32>,
+    /// GC names in the order functions first use them; a function record
+    /// gives its GC as the 1-based index into this list, 0 for none.
+    gc_names: Vec<String>,
+    gc_ids: FastHashMap<String, u64>,
     operand_bundle_tags: Vec<String>,
     operand_bundle_ids: FastHashMap<String, u32>,
     sync_scope_names: Vec<String>,
@@ -663,6 +667,16 @@ impl<'a> Writer<'a> {
                 intern_shared_bytes(&mut strtab, &mut partition_offsets, Arc::clone(partition));
             }
         }
+        let mut gc_names: Vec<String> = Vec::new();
+        let mut gc_ids: FastHashMap<String, u64> = FastHashMap::default();
+        for &id in &function_ids {
+            if let Some(gc) = module.functions[id].gc()
+                && !gc_ids.contains_key(gc.as_str())
+            {
+                gc_ids.insert(gc.clone(), gc_names.len() as u64 + 1);
+                gc_names.push(gc.clone());
+            }
+        }
         let mut sync_scope_names = vec!["singlethread".to_string(), String::new()];
         let mut operand_bundle_tags = Vec::new();
         let mut operand_bundle_ids = FastHashMap::default();
@@ -768,6 +782,8 @@ impl<'a> Writer<'a> {
             token_none,
             sections,
             section_ids,
+            gc_names,
+            gc_ids,
             operand_bundle_tags,
             operand_bundle_ids,
             sync_scope_names,
@@ -918,33 +934,10 @@ impl<'a> Writer<'a> {
     }
 
     fn write_gc_names(&mut self) {
-        let mut seen: Vec<String> = Vec::new();
-        for index in 0..self.function_ids.len() {
-            let id = self.function_ids[index];
-            if let Some(gc) = self.module.functions[id].gc()
-                && !seen.contains(gc)
-            {
-                seen.push(gc.clone());
-                let operands: Vec<u64> = gc.bytes().map(|b| b as u64).collect();
-                self.stream.emit_record(MODULE_GCNAME, &operands);
-            }
+        for gc in &self.gc_names {
+            let operands: Vec<u64> = gc.bytes().map(u64::from).collect();
+            self.stream.emit_record(MODULE_GCNAME, &operands);
         }
-    }
-
-    fn gc_index(&self, gc: &str) -> u64 {
-        let mut seen: Vec<&str> = Vec::new();
-        for index in 0..self.function_ids.len() {
-            let id = self.function_ids[index];
-            if let Some(name) = self.module.functions[id].gc()
-                && !seen.contains(&name.as_str())
-            {
-                seen.push(name.as_str());
-            }
-        }
-        seen.iter()
-            .position(|name| *name == gc)
-            .map(|index| index as u64 + 1)
-            .unwrap_or(0)
     }
 
     fn write_comdats(&mut self) -> Result<()> {
@@ -1656,9 +1649,11 @@ impl<'a> Writer<'a> {
         self.stream.begin_deferred_records(DEFERRED_FUNCTIONS);
         for index in 0..self.function_ids.len() {
             let function_id = self.function_ids[index];
+            // Numbering the names again for each function was cubic in
+            // their number: 3,200 took 31 s.
             let gc_id = self.module.functions[function_id]
                 .gc()
-                .map(|gc| self.gc_index(gc))
+                .and_then(|gc| self.gc_ids.get(gc.as_str()).copied())
                 .unwrap_or(0);
             let function = self.take_function(function_id);
             let result = self.write_function_record(function_id, &function, gc_id);

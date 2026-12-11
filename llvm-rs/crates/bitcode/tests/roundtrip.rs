@@ -272,6 +272,36 @@ lpad:
 }
 
 #[test]
+fn round_trips_gc_names_numbered_by_first_use() {
+    // MODULE_GCNAME records list each name once, in the order functions
+    // first use it; a function record gives its 1-based index, 0 for none.
+    let source = r#"
+declare void @a() gc "second"
+define void @b() gc "first" {
+  ret void
+}
+declare void @c()
+define void @d() gc "second" {
+  ret void
+}
+declare void @e() gc "first"
+"#;
+    let mut module = parse_module(source).expect("parse gc names");
+    let bytes = write_bitcode(&mut module).expect("write gc names");
+    let read = read_bitcode(&bytes).expect("read gc names");
+    let text = print_module(&read);
+    for expected in [
+        "declare void @a() gc \"second\"",
+        "define void @b() gc \"first\" {",
+        "declare void @c()\n",
+        "define void @d() gc \"second\" {",
+        "declare void @e() gc \"first\"",
+    ] {
+        assert!(text.contains(expected), "missing `{expected}` in\n{text}");
+    }
+}
+
+#[test]
 fn round_trips_windows_exception_handling() {
     let source = r#"
 declare void @may_throw()
