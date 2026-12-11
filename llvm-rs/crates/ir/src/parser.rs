@@ -11,7 +11,9 @@ use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use llvm_rust_support::{Error, FastHashMap, FastHashSet, FastHasher, Result, Span, Symbol};
+use llvm_rust_support::{
+    ClearForReuse, Error, FastHashMap, FastHashSet, FastHasher, Result, Span, Symbol,
+};
 
 use crate::constant::{ConstExpr, ConstId, ConstKind, Constant, GepExpr, InlineAsmData};
 use crate::debug::{self, DebugKind, DebugNode, DebugRecord, DebugRecordKind};
@@ -9138,11 +9140,13 @@ impl<'a> Parser<'a> {
 
     fn parse_function(&mut self, is_declaration: bool) -> Result<()> {
         self.advance();
-        self.local_names.clear();
-        self.short_locals.clear();
+        // Per-function tables: see `ClearForReuse` (one large function
+        // must not make every later small one pay for its size).
+        self.local_names.clear_for_reuse();
+        self.short_locals.clear_for_reuse();
         self.local_generation = self.local_generation.wrapping_add(1);
         self.slot_locals.clear();
-        self.large_slot_locals.clear();
+        self.large_slot_locals.clear_for_reuse();
         self.pending_local_callee_addrspaces.clear();
         self.saw_forward_local = false;
         self.next_value = 0;
@@ -10301,7 +10305,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_body(&mut self, function: &mut Function) -> Result<()> {
-        self.block_ids.clear();
+        self.block_ids.clear_for_reuse();
         let mut current: Option<BlockId> = None;
         let mut current_terminated = false;
         let mut pending_debug_records = Vec::new();

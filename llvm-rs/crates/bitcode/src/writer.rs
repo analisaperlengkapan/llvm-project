@@ -14,7 +14,9 @@ use llvm_rust_ir::{
     MetadataAttachment, MetadataId, MetadataOperand, Module, Operand, OperandKind, TailKind, Type,
     TypeId, UseListOrder, UseListTarget, Visibility,
 };
-use llvm_rust_support::{Error, FastHashMap, FastHashSet, FastHasher, Result, Symbol};
+use llvm_rust_support::{
+    ClearForReuse, Error, FastHashMap, FastHashSet, FastHasher, Result, Symbol,
+};
 use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -3349,7 +3351,7 @@ impl<'a> Writer<'a> {
     }
 
     fn collect_local_metadata(&mut self, function: &Function) -> Result<()> {
-        self.local_metadata_ids.clear();
+        self.local_metadata_ids.clear_for_reuse();
         self.local_metadata_order.clear();
         let mut refs = Vec::new();
         for (_, block) in function.blocks_in_order() {

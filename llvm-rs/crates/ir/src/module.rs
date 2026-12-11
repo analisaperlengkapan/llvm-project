@@ -1,6 +1,6 @@
 //! The IR module: types, globals, functions, and constants.
 
-use llvm_rust_support::FastHashSet;
+use llvm_rust_support::{ClearForReuse, FastHashSet};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
@@ -3188,7 +3188,7 @@ impl Module {
                     }
                     attach_stack.clear();
                     attach_stack.push(attachment.node);
-                    attach_visited.clear();
+                    attach_visited.clear_for_reuse();
                     while let Some(id) = attach_stack.pop() {
                         if !attach_visited.insert(id) {
                             continue;
@@ -4793,7 +4793,7 @@ impl Module {
         let mut kept: FastHashSet<BlockId> = FastHashSet::default();
         for phi in phis {
             if let InstKind::Phi { incoming, .. } = &mut self.functions[fid].insts[phi].kind {
-                kept.clear();
+                kept.clear_for_reuse();
                 let mut rewritten = Vec::with_capacity(incoming.len());
                 for (value, pred) in incoming.drain(..) {
                     // An edge block carries every edge from its predecessor

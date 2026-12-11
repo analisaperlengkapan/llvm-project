@@ -463,6 +463,27 @@ def global_ctors(n):
     return s + "]\n"
 
 
+@shape(4000)
+def big_then_small_functions(n):
+    # One function of n blocks, then n one-block functions: per-function
+    # tables cleared in place made each small function pay for the big one.
+    s = "define void @big() {\nb0:\n"
+    s += "".join(f"  %v{k} = add i32 0, 0\n  br label %b{k}\nb{k}:\n" for k in range(1, n))
+    s += "  ret void\n}\n"
+    return s + "".join(
+        f"define void @f{k}(i32 %a) {{\n  %x = add i32 %a, 1\n  ret void\n}}\n"
+        for k in range(n)
+    )
+
+
+@shape(1000)
+def shared_long_attribute(n):
+    # n functions sharing one group whose string grows with n: work done
+    # per function on the group's text is quadratic.
+    s = f'attributes #0 = {{ "long"="{"x" * (64 * n)}" }}\n'
+    return s + "".join(f"define void @f{k}() #0 {{\n  ret void\n}}\n" for k in range(n))
+
+
 @shape(2000)
 def gc_names(n):
     return "".join(f'define void @f{k}() gc "g{k}" {{\n  ret void\n}}\n' for k in range(n))
