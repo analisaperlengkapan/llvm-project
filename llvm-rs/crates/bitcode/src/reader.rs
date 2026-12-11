@@ -5002,12 +5002,10 @@ impl Reader {
                         _ => None,
                     });
                 if let Some(function) = function {
-                    let mut attachments = self.module.functions[function].metadata().to_vec();
-                    attachments.push(MetadataAttachment {
+                    self.module.functions[function].push_metadata(MetadataAttachment {
                         kind: "dbg".to_string(),
                         node: sp,
                     });
-                    self.module.functions[function].set_metadata(attachments);
                 }
             }
             return Ok(());
@@ -5703,20 +5701,18 @@ impl Reader {
                 Error::bitcode("global metadata attachment value is out of range")
             })?;
         let attachments = self.decode_attachment_pairs(record.operands.slice(1..)?)?;
+        // Appended in place: copying the list for each record was quadratic
+        // in the records for one global.
         match target {
             ValueRef::Global(id) => {
-                let mut all = self.module.globals[id].metadata().to_vec();
                 for attachment in attachments {
-                    append_metadata_attachment(&mut all, attachment);
+                    self.module.globals[id].push_metadata(attachment);
                 }
-                self.module.globals[id].set_metadata(all);
             }
             ValueRef::Function(id) => {
-                let mut all = self.module.functions[id].metadata().to_vec();
                 for attachment in attachments {
-                    append_metadata_attachment(&mut all, attachment);
+                    self.module.functions[id].push_metadata(attachment);
                 }
-                self.module.functions[id].set_metadata(all);
             }
             ValueRef::Constant(_) => {
                 return Err(Error::bitcode(
@@ -5737,11 +5733,9 @@ impl Reader {
             }
             if record.operands.len().is_multiple_of(2) {
                 let attachments = self.decode_attachment_pairs(&record.operands)?;
-                let mut all = self.module.functions[state.id].metadata().to_vec();
                 for attachment in attachments {
-                    append_metadata_attachment(&mut all, attachment);
+                    self.module.functions[state.id].push_metadata(attachment);
                 }
-                self.module.functions[state.id].set_metadata(all);
                 continue;
             }
             let ordinal = usize::try_from(record.operands.at(0)?)
@@ -5754,11 +5748,12 @@ impl Reader {
                 .try_get(inst)
                 .ok_or_else(|| Error::bitcode("metadata attachment instruction is out of range"))?;
             let attachments = self.decode_attachment_pairs(record.operands.slice(1..)?)?;
-            let mut all = self.module.functions[state.id].insts[inst]
-                .metadata()
-                .to_vec();
+            // Merged in place: copying the list for each record was
+            // quadratic in the records for one instruction.
+            let inst = &mut self.module.functions[state.id].insts[inst];
+            let mut all = inst.metadata.take().map(|all| *all).unwrap_or_default();
             merge_metadata_attachments(&mut all, attachments);
-            self.module.functions[state.id].insts[inst].set_metadata(all);
+            inst.set_metadata(all);
         }
         Ok(())
     }
