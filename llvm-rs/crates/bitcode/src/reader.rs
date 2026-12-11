@@ -8865,9 +8865,10 @@ impl Reader {
                         self.module.functions[state.id].set_local_type(id, ptr.ty);
                     }
                 }
-                if let Some(ty) = val_ty
-                    && value.ty == INVALID_TYPE
-                {
+                if value.ty == INVALID_TYPE {
+                    // C++ types a forward reference by the pointer's element
+                    // type, and rejects the record when there is none.
+                    let ty = val_ty.ok_or_else(|| Error::bitcode("Invalid store record"))?;
                     value.ty = ty;
                     if let OperandKind::Local(id) = value.kind() {
                         self.module.functions[state.id].set_local_type(id, ty);
@@ -8974,7 +8975,18 @@ impl Reader {
                     .ok_or_else(|| Error::bitcode("missing atomic store value"))?
                     as u32;
                 let value_id = inst_id.wrapping_sub(relative);
-                let value = self.resolve_value(state, value_id)?;
+                let mut value = self.resolve_value(state, value_id)?;
+                if value.ty == INVALID_TYPE {
+                    // As for STORE_OLD: a forward reference takes the
+                    // pointer's element type, or the record is invalid.
+                    let ty = self
+                        .old_pointee(ptr.ty)
+                        .ok_or_else(|| Error::bitcode("Invalid store atomic record"))?;
+                    value.ty = ty;
+                    if let OperandKind::Local(id) = value.kind() {
+                        self.module.functions[state.id].set_local_type(id, ty);
+                    }
+                }
                 index += 1;
                 if record.operands.len() != index + 4 && record.operands.len() != index + 5 {
                     return Err(Error::bitcode("invalid old atomic store record"));

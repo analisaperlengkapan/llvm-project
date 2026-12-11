@@ -4022,9 +4022,12 @@ fn fuzz_regressions_are_rejected_with_their_diagnostics() {
             "declareblocks-count-near-2-pow-32.bc",
             "Invalid declareblocks record",
         ),
+        // An old store of a forward value with no pointee type: C++ gives
+        // the same message.
+        ("never-resolved-value.bc", "Invalid store record"),
         (
-            "never-resolved-value.bc",
-            "Never resolved value found in function",
+            "old-store-forward-value-without-pointee.bc",
+            "Invalid store record",
         ),
         (
             "phi-relative-id-overflow.bc",
