@@ -246,7 +246,7 @@ fn print_module_into(
     for id in &ordered_functions {
         let function = &module.functions[*id];
         if let Some(raw) = function.attr_group() {
-            if let Some((_, text)) = groups.iter().find(|(id, _)| *id == raw) {
+            if let Some(text) = module.attr_group_text(raw) {
                 let text = group_body_text(text);
                 let printed = *group_positions.entry(text.clone()).or_insert_with(|| {
                     let index = group_texts.len() as u32;
@@ -258,7 +258,7 @@ fn print_module_into(
         } else {
             for attr in function.attrs.iter() {
                 if let Some(raw) = parse_group_ref(&attr.0)
-                    && let Some((_, text)) = groups.iter().find(|(id, _)| *id == raw)
+                    && let Some(text) = module.attr_group_text(raw)
                 {
                     let text = group_body_text(text);
                     let printed = *group_positions.entry(text.clone()).or_insert_with(|| {
