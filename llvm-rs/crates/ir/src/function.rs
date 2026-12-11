@@ -885,11 +885,20 @@ impl Function {
     ///
     /// Forward branches are resolved by this placeholder and filled in when
     /// the label is parsed.
+    ///
+    /// This scans every block: a caller that resolves many names (the
+    /// parser) keeps its own map and calls `add_block_placeholder`.
     #[inline]
     pub fn block_or_insert(&mut self, name: Symbol) -> BlockId {
         if let Some(id) = self.block_lookup(name) {
             return id;
         }
+        self.add_block_placeholder(name)
+    }
+
+    /// Adds a named block that is not defined yet, without looking for an
+    /// existing block of that name.
+    pub fn add_block_placeholder(&mut self, name: Symbol) -> BlockId {
         let mut block = Block {
             name_and_slot: 0,
             order: BLOCK_ORDER_UNDEFINED,
@@ -935,13 +944,12 @@ impl Function {
     }
 
     /// Returns the definition-order position of a defined block.
+    ///
+    /// Each defined block stores its position, which `define_block` and
+    /// `move_blocks_before` keep equal to its index in `block_order`.
     pub fn block_position(&self, id: BlockId) -> Option<usize> {
-        if let Some(extras) = &self.extras
-            && self.blocks_reordered
-        {
-            return extras.block_order.iter().position(|block| *block == id);
-        }
-        (id.index() < self.defined_blocks as usize).then_some(id.index())
+        let block = self.blocks.try_get(id)?;
+        block.is_defined().then_some(block.order as usize)
     }
 
     /// Returns a block by definition-order position.

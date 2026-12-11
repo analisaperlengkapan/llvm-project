@@ -6133,6 +6133,9 @@ struct Parser<'a> {
     finished: bool,
     module: Module,
     local_names: FastHashMap<Cow<'a, str>, LocalId>,
+    /// The blocks of the function being parsed, by name. Looking each label
+    /// up in the function was quadratic in its number of blocks.
+    block_ids: FastHashMap<Symbol, BlockId>,
     short_locals: FastHashMap<u64, LocalId>,
     local_cache: [LocalCacheEntry; LOCAL_CACHE_LEN],
     local_generation: u32,
@@ -6197,6 +6200,7 @@ impl<'a> Parser<'a> {
             finished: false,
             module: Module::new(),
             local_names: FastHashMap::with_capacity_and_hasher(64, Default::default()),
+            block_ids: FastHashMap::default(),
             short_locals: FastHashMap::default(),
             local_cache: [LocalCacheEntry::default(); LOCAL_CACHE_LEN],
             local_generation: 1,
@@ -8539,17 +8543,25 @@ impl<'a> Parser<'a> {
 
     fn resolve_block_addresses(&mut self) -> Result<()> {
         let pending = core::mem::take(&mut self.pending_block_addresses);
+        // One map of block names per function: looking each blockaddress up
+        // in its function was quadratic.
+        let mut names: FastHashMap<FuncId, FastHashMap<Symbol, BlockId>> = FastHashMap::default();
         for (constant, function, name) in pending {
-            let block = self
-                .module
-                .functions
-                .try_get_mut(function)
-                .map(|function| {
-                    function
-                        .block_named(name)
-                        .unwrap_or_else(|| function.block_or_insert(name))
-                })
-                .ok_or_else(|| Error::parse("blockaddress function is undefined"))?;
+            let Some(body) = self.module.functions.try_get_mut(function) else {
+                return Err(Error::parse("blockaddress function is undefined"));
+            };
+            let blocks = names.entry(function).or_insert_with(|| {
+                let mut blocks = FastHashMap::default();
+                for (id, block) in body.blocks.iter() {
+                    if let Some(name) = block.name() {
+                        blocks.entry(name).or_insert(id);
+                    }
+                }
+                blocks
+            });
+            let block = *blocks
+                .entry(name)
+                .or_insert_with(|| body.add_block_placeholder(name));
             if let ConstKind::BlockAddress { block: slot, .. } =
                 &mut self.module.constants[constant].kind
             {
@@ -10266,6 +10278,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_body(&mut self, function: &mut Function) -> Result<()> {
+        self.block_ids.clear();
         let mut current: Option<BlockId> = None;
         let mut current_terminated = false;
         let mut pending_debug_records = Vec::new();
@@ -10312,7 +10325,7 @@ impl<'a> Parser<'a> {
             }
             if self.is_label_start() {
                 let (name, is_slot) = self.parse_label_name()?;
-                let block = function.block_or_insert(name);
+                let block = self.block_or_insert(function, name);
                 function.blocks[block].set_name_is_slot(is_slot);
                 function.mark_block_defined(block);
                 current = Some(block);
@@ -10322,7 +10335,7 @@ impl<'a> Parser<'a> {
             let block = match current {
                 Some(_block) if current_terminated => {
                     let name = self.auto_block_name();
-                    let block = function.block_or_insert(name);
+                    let block = self.block_or_insert(function, name);
                     function.blocks[block].set_name_is_slot(true);
                     function.mark_block_defined(block);
                     current = Some(block);
@@ -10332,7 +10345,7 @@ impl<'a> Parser<'a> {
                 Some(block) => block,
                 None => {
                     let name = self.auto_block_name();
-                    let block = function.block_or_insert(name);
+                    let block = self.block_or_insert(function, name);
                     function.blocks[block].set_name_is_slot(true);
                     function.mark_block_defined(block);
                     current = Some(block);
@@ -10487,6 +10500,13 @@ impl<'a> Parser<'a> {
         let value = self.next_value;
         self.next_value += 1;
         self.block_symbol(&value.to_string(), true)
+    }
+
+    fn block_or_insert(&mut self, function: &mut Function, name: Symbol) -> BlockId {
+        *self
+            .block_ids
+            .entry(name)
+            .or_insert_with(|| function.add_block_placeholder(name))
     }
 
     fn block_symbol(&mut self, name: &str, slot: bool) -> Symbol {
@@ -11980,7 +12000,7 @@ impl<'a> Parser<'a> {
             }
         };
         let symbol = self.block_symbol(&name, slot);
-        Ok(function.block_or_insert(symbol))
+        Ok(self.block_or_insert(function, symbol))
     }
 
     fn parse_block_ref(&mut self, function: &mut Function) -> Result<BlockId> {
@@ -12000,7 +12020,7 @@ impl<'a> Parser<'a> {
             }
         };
         let symbol = self.block_symbol(&name, slot);
-        Ok(function.block_or_insert(symbol))
+        Ok(self.block_or_insert(function, symbol))
     }
 
     fn queue_callee_addrspace(
