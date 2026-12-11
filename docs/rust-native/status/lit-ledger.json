@@ -13,14 +13,14 @@
  ],
  "summary": {
   "all": {
-   "FAIL": 535,
-   "PASS": 775,
+   "FAIL": 532,
+   "PASS": 778,
    "UNSUPPORTED": 35,
    "XFAIL": 1
   },
   "exercising_rust_tools": {
-   "FAIL": 531,
-   "PASS": 597,
+   "FAIL": 528,
+   "PASS": 600,
    "UNSUPPORTED": 33,
    "XFAIL": 1
   }
@@ -1839,7 +1839,7 @@
    "rust": true
   },
   "Assembler/mutually-recursive-types.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/named-metadata.ll": {
@@ -2187,7 +2187,7 @@
    "rust": true
   },
   "Assembler/unsized-recursive-type.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/unsupported-constexprs.ll": {
@@ -2331,7 +2331,7 @@
    "rust": true
   },
   "Bitcode/PR23310.test": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Bitcode/aarch64-addp-upgrade.ll": {
