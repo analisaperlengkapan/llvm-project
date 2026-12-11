@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use llvm_rust_bitcode::{read_bitcode, write_bitcode};
 use llvm_rust_ir::{
-    ConstKind, DebugKind, InstKind, Metadata, MetadataAttachment, parse_module, print_module,
-    verify_module,
+    ConstKind, DebugKind, InstKind, Instruction, Metadata, MetadataAttachment, parse_module,
+    print_module, verify_module,
 };
 
 fn corpus() -> Vec<PathBuf> {
@@ -269,6 +269,36 @@ lpad:
         "{text}"
     );
     assert!(text.contains("resume { ptr, i32 } %lp"), "{text}");
+}
+
+#[test]
+fn round_trips_gc_names_numbered_by_first_use() {
+    // MODULE_GCNAME records list each name once, in the order functions
+    // first use it; a function record gives its 1-based index, 0 for none.
+    let source = r#"
+declare void @a() gc "second"
+define void @b() gc "first" {
+  ret void
+}
+declare void @c()
+define void @d() gc "second" {
+  ret void
+}
+declare void @e() gc "first"
+"#;
+    let mut module = parse_module(source).expect("parse gc names");
+    let bytes = write_bitcode(&mut module).expect("write gc names");
+    let read = read_bitcode(&bytes).expect("read gc names");
+    let text = print_module(&read);
+    for expected in [
+        "declare void @a() gc \"second\"",
+        "define void @b() gc \"first\" {",
+        "declare void @c()\n",
+        "define void @d() gc \"second\" {",
+        "declare void @e() gc \"first\"",
+    ] {
+        assert!(text.contains(expected), "missing `{expected}` in\n{text}");
+    }
 }
 
 #[test]
@@ -811,6 +841,9 @@ entry:
     module.functions[function].blocks[entry].set_name_is_slot(false);
     let unnamed = module.functions[function].add_block(Some(symbol));
     module.functions[function].blocks[unnamed].set_name_is_slot(true);
+    // Every block needs a terminator: the reader rejects a function that
+    // declares more blocks than it has records (divergence D-0003).
+    module.functions[function].add_inst(unnamed, Instruction::new(InstKind::Unreachable));
     let global_name = module.intern("a");
     let global = module.global_named(global_name).expect("global");
     let initializer = module.globals[global].init.expect("initializer");
@@ -3174,6 +3207,46 @@ define %struct.S @f(ptr %A) {
 }
 
 #[test]
+fn expands_a_wide_phi_of_removed_const_exprs_in_linear_time() {
+    // One edge block and one instruction per incoming value (`or x, 0`
+    // would fold, so the operands start at 1). Naming each
+    // by trying every suffix against every block and local was cubic: 4,000
+    // incoming values took 58 s in a release build.
+    const N: usize = 3_000;
+    let mut source = String::from("@foo = global i32 0\n\ndefine i32 @test(i32 %arg) {\nentry:\n");
+    source.push_str("  switch i32 %arg, label %cont [");
+    for k in 0..N {
+        source.push_str(&format!(" i32 {k}, label %p{k}"));
+    }
+    source.push_str(" ]\n");
+    for k in 0..N {
+        source.push_str(&format!("p{k}:\n  br label %cont\n"));
+    }
+    source.push_str("cont:\n  %res = phi i32 [ 0, %entry ]");
+    for k in 0..N {
+        source.push_str(&format!(
+            ", [ or (i32 ptrtoint (ptr @foo to i32), i32 {}), %p{k} ]",
+            k + 1
+        ));
+    }
+    source.push_str("\n  ret i32 %res\n}\n");
+    let mut module = parse_module(&source).expect("parse wide phi");
+    let bytes = write_bitcode(&mut module).expect("write wide phi");
+    let read = read_bitcode(&bytes).expect("read wide phi");
+    verify_module(&read).expect("verify wide phi");
+    let text = print_module(&read);
+    for k in 0..N {
+        let block = if k == 0 {
+            "phi.constexpr:".to_string()
+        } else {
+            format!("phi.constexpr{k}:")
+        };
+        assert!(text.contains(&format!("\n{block}")), "missing {block}");
+    }
+    assert!(text.contains(&format!("%constexpr{} = or i32", N - 1)));
+}
+
+#[test]
 fn expands_unsupported_phi_const_expr_through_edge_block() {
     // `%entry` and `%nonconst` each have two parallel edges to `%cont`.
     // LLVM only collapses duplicate incoming entries for an edge that is
@@ -3956,4 +4029,244 @@ fn constant_gep_source_type_is_in_type_table() {
         printed.contains("getelementptr ({ i8, i8 }, ptr @base, i64 0, i32 1)"),
         "{printed}"
     );
+}
+
+fn read_error(bytes: &[u8]) -> String {
+    match read_bitcode(bytes) {
+        Ok(module) => panic!("read:\n{}", print_module(&module)),
+        Err(error) => error.to_string(),
+    }
+}
+
+#[test]
+fn the_stream_size_and_wrapper_are_checked_as_in_init_stream() {
+    let mut module = parse_module("define void @f() {\n  ret void\n}\n").expect("parse");
+    let bytes = write_bitcode(&mut module).expect("write");
+    let mut odd = bytes.clone();
+    odd.push(0);
+    assert!(read_error(&odd).contains("Invalid bitcode signature"));
+
+    // Wrapper: magic, version, offset, size, CPU type, then the stream.
+    let wrap = |offset: u32, size: u32| {
+        let mut wrapped = vec![0xde, 0xc0, 0x17, 0x0b];
+        for field in [0, offset, size, 0] {
+            wrapped.extend(u32::to_le_bytes(field));
+        }
+        wrapped.extend(&bytes);
+        wrapped
+    };
+    let size = u32::try_from(bytes.len()).expect("small module");
+    read_bitcode(&wrap(20, size)).expect("a wrapped module reads");
+    for (offset, size) in [(20, size + 4), (u32::MAX, 4)] {
+        let error = read_error(&wrap(offset, size));
+        assert!(error.contains("Invalid bitcode wrapper header"), "{error}");
+    }
+}
+
+#[test]
+fn a_function_that_declares_more_blocks_than_records_is_rejected() {
+    // divergence D-0003: C++ prints an empty block, which llvm-as rejects, and
+    // runs out of memory on a count near 2^32.
+    let mut module =
+        parse_module("define void @f() {\nentry:\n  ret void\n}\n").expect("parse blocks");
+    let name = module.intern("f");
+    let function = module.function_named(name).expect("function");
+    module.functions[function].add_block(None);
+    let bytes = write_bitcode(&mut module).expect("write an empty block");
+    let error = read_error(&bytes);
+    assert!(error.contains("Invalid declareblocks record"), "{error}");
+}
+
+#[test]
+fn fuzz_regressions_are_rejected_with_their_diagnostics() {
+    // Inputs from `cargo xtask fuzz disassemble`, named after the code that
+    // panicked on them. A file can now be rejected before it reaches that
+    // code; the message is what the reader reports today. divergence D-0003
+    // covers the block count near 2^32.
+    // vbr-chunk-width-zero.bc: C++ skips the malformed block and reads an
+    // empty module; Rust parses it and rejects it (backlog).
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/regressions/disassemble");
+    let expected = [
+        // A section or GC index past its table: C++ gives the same message.
+        ("alloca-alignment-overflow.bc", "Invalid ID"),
+        (
+            "declareblocks-count-near-2-pow-32.bc",
+            "Invalid declareblocks record",
+        ),
+        // An old store of a forward value with no pointee type: C++ gives
+        // the same message.
+        ("never-resolved-value.bc", "Invalid store record"),
+        // A section or GC index past its table, as above.
+        ("old-store-forward-value-without-pointee.bc", "Invalid ID"),
+        (
+            "phi-relative-id-overflow.bc",
+            "Never resolved value found in function",
+        ),
+        ("short-alloca-record.bc", "Invalid alloca record"),
+        ("short-binop-record.bc", "Invalid record"),
+        ("short-br-record.bc", "Abbrev record with no operands"),
+        ("short-call-record.bc", "Invalid record"),
+        ("short-cast-record.bc", "Invalid record"),
+        ("short-constant-record.bc", "Invalid record"),
+        (
+            "size-not-a-multiple-of-four.bc",
+            "Invalid bitcode signature",
+        ),
+        (
+            "vbr-chunk-width-too-wide.bc",
+            "Fixed or VBR abbrev record with size > MaxChunkData",
+        ),
+        ("vbr-chunk-width-zero.bc", "invalid abbreviation encoding"),
+        ("vbr-shift-overflow.bc", "VBR value too large"),
+        (
+            "wrapper-size-past-the-end.bc",
+            "Invalid bitcode wrapper header",
+        ),
+    ];
+    let mut files: Vec<String> = fs::read_dir(&root)
+        .expect("regressions")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|name| name.ends_with(".bc"))
+        .collect();
+    files.sort();
+    let listed: Vec<&str> = expected.iter().map(|(name, _)| *name).collect();
+    assert_eq!(files, listed, "every regression has an expected message");
+    for (name, message) in expected {
+        let bytes = fs::read(root.join(name)).expect("read regression");
+        let error = read_error(&bytes);
+        assert!(error.contains(message), "{name}: {error}");
+    }
+}
+
+#[test]
+fn function_attribute_sets_differing_only_in_order_share_one_group() {
+    // C++ keeps attribute sets sorted and unique: `#0 #1` and `#1 #0` are
+    // one set. Writing each order as its own group copied a long string
+    // attribute once per function (4,000 functions of a 256 KiB group gave
+    // 1.5 GB of bitcode, C++ 580 KB).
+    let long = "x".repeat(4096);
+    let mut source = format!("attributes #0 = {{ \"long\"=\"{long}\" }}\n");
+    source.push_str("attributes #1 = { nounwind }\nattributes #2 = { \"a\" }\n");
+    for (index, refs) in ["#0 #1 #2", "#2 #1 #0", "#1 #0 #2", "#0 #2 #1"]
+        .iter()
+        .enumerate()
+    {
+        source.push_str(&format!(
+            "define void @f{index}() {refs} {{\n  ret void\n}}\n"
+        ));
+    }
+    let mut module = parse_module(&source).expect("parse");
+    let bytes = write_bitcode(&mut module).expect("write");
+    assert!(
+        bytes.len() < 2 * long.len(),
+        "the long attribute is written more than once: {} bytes",
+        bytes.len()
+    );
+    let read = read_bitcode(&bytes).expect("read");
+    let printed = print_module(&read);
+    assert_eq!(printed.matches("\"long\"=").count(), 1, "{printed}");
+    // The reader shares one list among the functions that use it.
+    let lists: Vec<_> = read
+        .functions
+        .iter()
+        .map(|(_, f)| f.attrs.clone())
+        .collect();
+    assert!(
+        lists
+            .windows(2)
+            .all(|pair| std::sync::Arc::ptr_eq(&pair[0], &pair[1])),
+        "each function has its own copy"
+    );
+}
+
+#[test]
+fn typed_pointer_records_take_the_element_type_of_their_own_pointer() {
+    // Old records that take a value's type from a pointer (a load without a
+    // type, the value of an atomic store) use that pointer's own type slot.
+    // Here the pointer is a loaded `i32*` and the lowest pointer slot of the
+    // type table an unrelated `i64*`: taking the element type from the
+    // opaque pointer type read `i64`. In the `vector_gep` fixtures the
+    // pointer is a lane of a GEP whose struct index is a vector (zero, equal
+    // elements, an integer splat): every lane selects one field. The fixtures
+    // come from `utils/rust-native/rn_typed_bitcode.py`; the `.ll` files are
+    // the C++ oracle's.
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let body = |text: &str| {
+        text.lines()
+            .skip_while(|line| !line.starts_with("define"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    for name in [
+        "typed_pointer_store",
+        "typed_pointer_load",
+        "typed_pointer_vector_gep_zero",
+        "typed_pointer_vector_gep_data",
+        "typed_pointer_vector_gep_splat",
+    ] {
+        let bytes = fs::read(fixtures.join(format!("{name}.bc"))).expect("fixture");
+        let expected = fs::read_to_string(fixtures.join(format!("{name}.ll"))).expect("C++ output");
+        let read = read_bitcode(&bytes).expect("read");
+        verify_module(&read).expect("verify");
+        assert_eq!(body(&print_module(&read)), body(&expected), "{name}");
+    }
+}
+
+#[test]
+fn a_shared_zero_aggregate_is_checked_once() {
+    // 64 nested `[2 x ...]` levels of zero, each level one constant that the
+    // next uses twice: checking every path for zero took 2^64 steps, where
+    // C++ reads each level as a `ConstantAggregateZero`. From
+    // `rn_typed_bitcode.py zero_dag`; the `.ll` file is the C++ oracle's.
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let bytes = fs::read(fixtures.join("typed_pointer_zero_dag.bc")).expect("fixture");
+    let expected =
+        fs::read_to_string(fixtures.join("typed_pointer_zero_dag.ll")).expect("C++ output");
+    let global = |text: &str| {
+        text.lines()
+            .find(|line| line.starts_with('@'))
+            .map(str::to_owned)
+    };
+    let read = read_bitcode(&bytes).expect("read");
+    assert_eq!(global(&print_module(&read)), global(&expected));
+}
+
+#[test]
+fn a_later_group_replaces_an_earlier_value_of_the_same_kind() {
+    // In LLParser's group merge a later group replaces an earlier value of
+    // the same kind: `@f` asks for `preservesign` and `@g` for `ieee`. With
+    // both values kept, `#0 #1` and `#1 #0` looked like one set and `@g`
+    // took `@f`'s group, so it decoded as `preservesign`.
+    let source = "define void @f() #0 #1 {\n  ret void\n}\n\
+                  define void @g() #1 #0 {\n  ret void\n}\n\
+                  attributes #0 = { denormal_fpenv(ieee) }\n\
+                  attributes #1 = { denormal_fpenv(preservesign) }\n";
+    let mut module = parse_module(source).expect("parse");
+    let read = read_bitcode(&write_bitcode(&mut module).expect("write")).expect("read");
+    let printed = print_module(&read);
+    let group_of = |name: &str| {
+        let line = printed
+            .lines()
+            .find(|line| line.starts_with(&format!("define void @{name}() #")))
+            .unwrap_or_else(|| panic!("no @{name}: {printed}"));
+        let group = line
+            .rsplit('#')
+            .next()
+            .and_then(|rest| rest.split_whitespace().next())
+            .expect("group number");
+        let prefix = format!("attributes #{group} = ");
+        printed
+            .lines()
+            .find_map(|line| line.strip_prefix(&prefix))
+            .unwrap_or_else(|| panic!("no group #{group}: {printed}"))
+            .to_string()
+    };
+    assert_eq!(group_of("f"), "{ denormal_fpenv(preservesign) }");
+    assert_eq!(group_of("g"), "{ denormal_fpenv(ieee) }");
 }

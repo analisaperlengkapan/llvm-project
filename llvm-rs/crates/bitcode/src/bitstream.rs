@@ -739,6 +739,10 @@ impl<'a> BitReader<'a> {
         if chunk_bits == 6 {
             return self.read_vbr6();
         }
+        // read_abbrev keeps widths in 1..=32, as LLVM's MaxChunkSize does.
+        if !(1..=32).contains(&chunk_bits) {
+            return Err(Error::bitcode("invalid VBR chunk width"));
+        }
         let data_bits = chunk_bits - 1;
         let data_mask = (1u64 << data_bits) - 1;
         let continuation = 1u64 << data_bits;
@@ -751,7 +755,8 @@ impl<'a> BitReader<'a> {
                 return Ok(value);
             }
             shift += data_bits;
-            if shift > 64 {
+            // ReadVBR64: "Unterminated VBR". Shifting by 64 would overflow.
+            if shift >= 64 {
                 return Err(Error::bitcode("VBR value too large"));
             }
         }
@@ -1107,6 +1112,7 @@ impl<'a> ModuleStream<'a> {
                             child,
                             item_pool.pop().unwrap_or_default(),
                             &mut item_pool,
+                            1,
                         )?;
                         let item = Item::Block(block);
                         visit(&item)?;
@@ -1215,6 +1221,14 @@ struct BlockHeader {
     size: u32,
 }
 
+/// The deepest sub-block that is read into the tree. The reader interprets
+/// three levels (the module, a function, and a function's constants,
+/// metadata or symbol table); C++ skips every block it does not interpret,
+/// by its length, without reading it. Deeper blocks are skipped the same
+/// way, so their nesting costs neither stack nor memory: 30,000 nested
+/// blocks (8 bytes each) overflowed the stack.
+const MAX_READ_BLOCK_DEPTH: usize = 8;
+
 fn read_block_header(reader: &mut BitReader<'_>) -> Result<BlockHeader> {
     let id = reader.read_vbr(BLOCK_ID_WIDTH)? as u32;
     let code_len = reader.read_vbr(CODE_LEN_WIDTH)? as u32;
@@ -1241,7 +1255,7 @@ fn parse_block_body(
     header: BlockHeader,
 ) -> Result<Block> {
     let mut item_pool = Vec::new();
-    parse_block_body_with_items(reader, blockinfo, header, Vec::new(), &mut item_pool)
+    parse_block_body_with_items(reader, blockinfo, header, Vec::new(), &mut item_pool, 0)
 }
 
 fn recycle_block_items(block: &mut Block, pool: &mut Vec<Vec<Item>>) {
@@ -1261,6 +1275,7 @@ fn parse_block_body_with_items(
     header: BlockHeader,
     mut items: Vec<Item>,
     item_pool: &mut Vec<Vec<Item>>,
+    depth: usize,
 ) -> Result<Block> {
     let id = header.id;
     let is_blockinfo = id == 0;
@@ -1283,12 +1298,17 @@ fn parse_block_body_with_items(
             }
             1 => {
                 let header = read_block_header(reader)?;
+                if depth >= MAX_READ_BLOCK_DEPTH {
+                    skip_block(reader, header.size)?;
+                    continue;
+                }
                 let child = parse_block_body_with_items(
                     reader,
                     blockinfo,
                     header,
                     item_pool.pop().unwrap_or_default(),
                     item_pool,
+                    depth + 1,
                 )?;
                 items.push(Item::Block(child));
             }
@@ -1358,6 +1378,9 @@ fn read_unabbreviated(reader: &mut BitReader<'_>) -> Result<Record> {
 
 fn read_abbrev(reader: &mut BitReader<'_>) -> Result<Abbrev> {
     let count = reader.read_vbr(5)? as usize;
+    if count == 0 {
+        return Err(Error::bitcode("Abbrev record with no operands"));
+    }
     if count > reader.remaining_bits() {
         return Err(Error::bitcode(
             "abbreviation field count exceeds the input size",
@@ -1371,8 +1394,22 @@ fn read_abbrev(reader: &mut BitReader<'_>) -> Result<Abbrev> {
         } else {
             let encoding = reader.read_bits(3)?;
             flat.push(match encoding {
-                1 => AbbrevOp::Fixed(reader.read_vbr(5)? as u32),
-                2 => AbbrevOp::Vbr(reader.read_vbr(5)? as u32),
+                1 | 2 => {
+                    // BitstreamCursor::readAbbrevRecord: a zero width is a
+                    // literal zero, and widths above MaxChunkSize are errors.
+                    let width = reader.read_vbr(5)?;
+                    if width == 0 {
+                        AbbrevOp::Literal(0)
+                    } else if width > 32 {
+                        return Err(Error::bitcode(
+                            "Fixed or VBR abbrev record with size > MaxChunkData",
+                        ));
+                    } else if encoding == 1 {
+                        AbbrevOp::Fixed(width as u32)
+                    } else {
+                        AbbrevOp::Vbr(width as u32)
+                    }
+                }
                 3 => AbbrevOp::Array(Box::new(AbbrevOp::Fixed(0))),
                 4 => AbbrevOp::Char6,
                 5 => AbbrevOp::Blob,
@@ -1578,6 +1615,26 @@ fn vbr_bits(mut value: u64, width: u32) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deeply_nested_blocks_are_skipped_instead_of_recursed() {
+        // 30,000 nested module (8) or string table (23) blocks overflowed the
+        // stack. C++ skips blocks it does not interpret and reads both files
+        // as an empty module.
+        for block_id in [8, 23] {
+            let mut writer = BitWriter::new();
+            for _ in 0..30_000 {
+                writer.enter_subblock(block_id, 2);
+            }
+            for _ in 0..30_000 {
+                writer.exit_block();
+            }
+            let bytes = writer.finish();
+            let module = crate::read_bitcode(&bytes).expect("reads like C++");
+            assert_eq!(module.functions.len(), 0);
+            assert_eq!(module.globals.len(), 0);
+        }
+    }
 
     #[test]
     fn file_patch_after_flush_preserves_pending_bytes() {

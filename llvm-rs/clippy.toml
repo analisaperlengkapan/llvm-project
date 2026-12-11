@@ -1,0 +1,5 @@
+# Lints for the rule R2 linear-time patterns, docs/rust-native/notes/linear-time.md.
+disallowed-methods = [
+    { path = "std::collections::HashMap::clear", reason = "costs the capacity, so a table reused across items pays for the largest one each time: use llvm_rust_support::ClearForReuse::clear_for_reuse" },
+    { path = "std::collections::HashSet::clear", reason = "costs the capacity, so a table reused across items pays for the largest one each time: use llvm_rust_support::ClearForReuse::clear_for_reuse" },
+]

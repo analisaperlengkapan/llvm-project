@@ -1,0 +1,85 @@
+# Fuzzing (rule R7; docs/rust-native/TESTING.md, layer 4): the cargo-fuzz
+# targets in llvm-rs/fuzz run on the llvm-as and llvm-dis code paths. Not a
+# required check. A crash, hang or blown memory limit fails the run, and the
+# inputs are uploaded as the `fuzz-findings` artifact. The corpus grows
+# across runs through the cache.
+name: rn-fuzz
+
+permissions:
+  contents: read
+
+on:
+  # 05:41 WIB, after the daily upstream sync (03:17 WIB).
+  schedule:
+    - cron: '41 22 * * *'
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds per target
+        default: '900'
+  pull_request:
+    branches: [rust-native]
+    paths:
+      - 'llvm-rs/crates/**'
+      - 'llvm-rs/fuzz/**'
+      - 'llvm-rs/xtask/**'
+      - '.github/workflows/rn-fuzz.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          # The seeds come from these llvm/test directories (cargo xtask fuzz).
+          sparse-checkout: |
+            llvm-rs
+            llvm/test/Assembler
+            llvm/test/Bitcode
+            llvm/test/Verifier
+            llvm/test/Feature
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/cargo-fuzz
+            ~/.cargo/registry
+            build/fuzz/target
+            build/llvm-rs-target
+          key: rn-fuzz-${{ hashFiles('llvm-rs/Cargo.lock', 'llvm-rs/rust-toolchain.toml', 'llvm-rs/fuzz/Cargo.lock', 'llvm-rs/fuzz/rust-toolchain.toml') }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/fuzz/corpus
+          key: rn-fuzz-corpus-${{ github.run_id }}
+          restore-keys: rn-fuzz-corpus-
+      - name: Install the toolchains and cargo-fuzz
+        run: |
+          (cd llvm-rs && rustup show active-toolchain || rustup toolchain install)
+          (cd llvm-rs/fuzz && rustup show active-toolchain || rustup toolchain install)
+          command -v cargo-fuzz || cargo install cargo-fuzz --locked --version 0.13.2
+      - name: Fuzz assemble and disassemble
+        working-directory: llvm-rs
+        env:
+          SECONDS_PER_TARGET: ${{ github.event_name == 'pull_request' && '120' || inputs.seconds || '900' }}
+        run: cargo xtask fuzz assemble disassemble --seconds "$SECONDS_PER_TARGET" --jobs "$(nproc)" --keep-going
+      # The roundtrip property still fails on known writer, reader and printer
+      # gaps (docs/rust-native/TESTING.md section 4). Until they are fixed, its
+      # findings are uploaded without failing the job.
+      - name: Fuzz roundtrip (known backlog, does not fail the job)
+        continue-on-error: true
+        working-directory: llvm-rs
+        env:
+          SECONDS_PER_TARGET: ${{ github.event_name == 'pull_request' && '120' || inputs.seconds || '900' }}
+        run: cargo xtask fuzz roundtrip --seconds "$SECONDS_PER_TARGET" --jobs "$(nproc)" --keep-going
+      - name: Upload the inputs that failed
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-findings
+          path: build/fuzz/artifacts
+          if-no-files-found: ignore

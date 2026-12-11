@@ -53,6 +53,105 @@ needs no test.
 - **Reason:** ADR-0010 exceptions 1 and 2.
 - **Upstream:** not reported yet.
 
+## D-0002: NVVM intrinsic upgrade of a call with too few arguments
+
+- **Input:** `llvm-as` on
+  ```llvm
+  declare float @llvm.nvvm.atomic.add.gen.f.sys.f32(ptr)
+  define float @f(ptr %p) {
+    %r = call float @llvm.nvvm.atomic.add.gen.f.sys.f32(ptr %p)
+    ret float %r
+  }
+  ```
+  Also `llvm.nvvm.atomic.cas.gen.*` with two arguments, and
+  `llvm.nvvm.cp.async.bulk.global.to.shared.cluster` without arguments.
+- **C++** (oracle at upstream 4dd1446f1649, assertions on):
+  - `upgradeIntrinsicFunction1` picks these upgrades by name alone. The
+    upgrade then reads the missing argument and fails the assertion
+    `Out of bounds!` in `CallBase::getArgOperand`.
+  - For the cluster intrinsic, the assertion `getParamType() out of range`
+    fails in `FunctionType::getParamType`.
+  - Without assertions, it reads past the operand list.
+- **Rust:** rejects the module: `call to @llvm.nvvm.atomic.add.gen.f.sys.f32
+  has no argument 1, which its upgrade reads`. The upgrades that C++ gates
+  on arity (`brev32`, `brev64`, `clz.i`, `popc.i` with one parameter;
+  `min.*` and `max.*` with two) leave other calls alone, as in C++.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found by `cargo xtask fuzz assemble`.
+
+## D-0003: bitcode function that declares more blocks than it has records
+
+- **Input:** `llvm-dis` on a function block whose `DECLAREBLOCKS` count is
+  above the number of records in the block. Every block needs a terminator,
+  so one of the declared blocks stays empty. The writer emits such a count
+  for a module built through the API with an empty block.
+- **C++** (oracle at upstream 4dd1446f1649):
+  - `parseFunctionBody` creates every declared block
+    (`FunctionBBs.resize(Record[0])`).
+  - With a small count, `llvm-dis` prints an empty `0:` block, and `llvm-as`
+    rejects that output with `expected instruction opcode`.
+  - With a count near 2^32 (fuzz input
+    `oom-e9a52e47d9000ad488cb5a56ebd153b6c83b3aa8`), it stops with
+    `LLVM ERROR: out of memory`.
+- **Rust:** rejects the count with `Invalid declareblocks record`, the
+  message C++ gives for a count of zero.
+- **Reason:** ADR-0010 exceptions 2 and 3.
+- **Upstream:** not reported yet. Found by `cargo xtask fuzz disassemble`.
+
+## D-0004: NVVM intrinsic upgrade to an alignment that is not a power of two
+
+- **Input:** `llvm-as` on
+  ```llvm
+  declare i24 @llvm.nvvm.atomic.add.gen.i.sys.i24(ptr, i24)
+  define i24 @f(ptr %p) {
+    %r = call i24 @llvm.nvvm.atomic.add.gen.i.sys.i24(ptr %p, i24 1)
+    ret i24 %r
+  }
+  ```
+  Also a value type whose store size is 0 (`{}`), and
+  `llvm.nvvm.ldg.global.*` with an alignment argument of 3 or one that is
+  not a constant.
+- **C++** (oracle at upstream 4dd1446f1649, assertions on):
+  - The atomics upgrade to `atomicrmw` and `cmpxchg` aligned to the store
+    size of the value type. `Align` fails the assertion `Alignment is not a
+    power of 2` for 3 bytes, and `Align::Align(uint64_t)` fails on 0.
+  - `ldg.global` reads its second argument with
+    `cast<ConstantInt>(...)->getAlignValue()`: a non-constant fails the
+    `cast` assertion, and 3 fails the power-of-two assertion. An argument
+    of 0 means `align 1`.
+  - Without assertions, it builds an instruction with an invalid alignment.
+- **Rust:** rejects the module: `call to @llvm.nvvm.atomic.add.gen.i.sys.i24
+  upgrades to an alignment of 3, which is not a power of two`, or `call to
+  @llvm.nvvm.ldg.global.i.i32.p0 takes a constant alignment`. Store sizes
+  and alignments that C++ accepts (`i1` and `i8` give `align 1`; `ldg` with
+  0 gives `align 1`) upgrade as in C++.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found by `cargo xtask fuzz assemble` (an
+  `i1` operand, for which Rust computed an alignment of 0 and panicked).
+
+## D-0005: NVVM intrinsic upgrade whose value type is not the call's type
+
+- **Input:** `llvm-as` on
+  ```llvm
+  declare double @llvm.nvvm.atomic.load.add.f64.p0(ptr, i1)
+  define double @f(ptr %p) {
+    %r = call double @llvm.nvvm.atomic.load.add.f64.p0(ptr %p, i1 false)
+    ret double %r
+  }
+  ```
+  The upgrade builds an `atomicrmw` of the value operand's type, `i1`, for
+  a call that returns `double`.
+- **C++** (oracle at upstream 4dd1446f1649, assertions on):
+  `UpgradeIntrinsicCall` passes the new value to `replaceAllUsesWith`, which
+  fails the assertion `replaceAllUses of value with new value of different
+  type!`. Without assertions, the uses see a value of the wrong type, and
+  the verifier rejects them if there are any.
+- **Rust:** rejects the module, whether or not the result has uses:
+  `call to @llvm.nvvm.atomic.load.add.f64.p0 returns double, but its upgrade
+  produces i1`.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found by `cargo xtask fuzz assemble`.
+
 ## Closed
 
 None yet.

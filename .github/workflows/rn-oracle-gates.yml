@@ -108,6 +108,9 @@ jobs:
             exit 0
           fi
           cargo xtask perf-guard "$BASE"
+      - name: Scaling probe (every tool linear in its input, N vs 8N)
+        working-directory: llvm-rs
+        run: cargo xtask scale --check
       # Not blocking: rustc pins its own LLVM, so upstream API changes can
       # break its C++ wrapper until rustc catches up, and nothing on this
       # branch can fix that (R1). A failure is a warning for M5 planning.

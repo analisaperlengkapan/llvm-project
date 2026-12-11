@@ -1,6 +1,6 @@
 //! The IR module: types, globals, functions, and constants.
 
-use llvm_rust_support::FastHashSet;
+use llvm_rust_support::{ClearForReuse, FastHashSet};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, OnceLock};
@@ -232,6 +232,14 @@ impl Global {
     #[inline]
     pub fn set_metadata(&mut self, attachments: Vec<MetadataAttachment>) {
         self.metadata = (!attachments.is_empty()).then(|| Box::new(attachments));
+    }
+
+    /// Appends a metadata attachment, keeping any earlier one of the same
+    /// kind, as `GlobalObject::addMetadata` does.
+    pub fn push_metadata(&mut self, attachment: MetadataAttachment) {
+        self.metadata
+            .get_or_insert_with(Default::default)
+            .push(attachment);
     }
 }
 
@@ -611,6 +619,208 @@ pub struct ModuleAsm {
 }
 
 /// One LLVM module.
+/// An attribute group's text, split as `parser::split_attribute_body` splits
+/// it, with the error the bitcode writer reports for text that does not.
+#[derive(Debug)]
+struct SplitAttrGroup {
+    spans: Box<[(u32, u32)]>,
+    error: Option<&'static str>,
+}
+
+impl SplitAttrGroup {
+    fn new(text: &str) -> Self {
+        let mut spans = Vec::new();
+        let mut error = None;
+        let mut start = 0;
+        let mut depth = 0usize;
+        let mut in_string = false;
+        let mut escaped = false;
+        let push = |spans: &mut Vec<(u32, u32)>, from: usize, to: usize| {
+            let part = &text[from..to];
+            let trimmed = part.trim_start();
+            let begin = from + (part.len() - trimmed.len());
+            let end = begin + trimmed.trim_end().len();
+            if end > begin {
+                spans.push((begin as u32, end as u32));
+            }
+        };
+        for (offset, ch) in text.char_indices() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            match ch {
+                '"' => in_string = true,
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => match depth.checked_sub(1) {
+                    Some(value) => depth = value,
+                    None => error = error.or(Some("unbalanced attribute parentheses")),
+                },
+                _ if ch.is_whitespace() && depth == 0 => {
+                    push(&mut spans, start, offset);
+                    start = offset + ch.len_utf8();
+                }
+                _ => {}
+            }
+        }
+        push(&mut spans, start, text.len());
+        if error.is_none() && (in_string || depth != 0) {
+            error = Some("unterminated attribute group");
+        }
+        Self {
+            spans: spans.into_boxed_slice(),
+            error,
+        }
+    }
+}
+
+/// The attributes of one attribute group, as slices of its text.
+#[derive(Clone, Debug)]
+pub struct AttrGroupParts<'a> {
+    text: &'a str,
+    spans: std::slice::Iter<'a, (u32, u32)>,
+}
+
+impl<'a> Iterator for AttrGroupParts<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        let &(start, end) = self.spans.next()?;
+        Some(&self.text[start as usize..end as usize])
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.spans.size_hint()
+    }
+}
+
+impl ExactSizeIterator for AttrGroupParts<'_> {}
+
+/// The module's named metadata in definition order, indexed by name like
+/// C++ `Module::NamedMDSymTab`. It reads as a slice; every change goes
+/// through a method that keeps the index, so a lookup by name never scans.
+/// Checking each new name against every earlier one was quadratic.
+#[derive(Debug, Default)]
+pub struct NamedMetadataList {
+    entries: Vec<(Symbol, Vec<MetadataId>)>,
+    index: FastHashMap<Symbol, usize>,
+}
+
+impl NamedMetadataList {
+    /// The position of the entry named `name`.
+    pub fn position_of(&self, name: Symbol) -> Option<usize> {
+        self.index.get(&name).copied()
+    }
+
+    /// Appends an entry. Returns false, and changes nothing, when an entry
+    /// of that name exists.
+    pub fn insert(&mut self, name: Symbol, roots: Vec<MetadataId>) -> bool {
+        if self.index.contains_key(&name) {
+            return false;
+        }
+        self.index.insert(name, self.entries.len());
+        self.entries.push((name, roots));
+        true
+    }
+
+    /// The roots of the entry at `index`.
+    pub fn roots_mut(&mut self, index: usize) -> &mut Vec<MetadataId> {
+        &mut self.entries[index].1
+    }
+
+    /// The roots of every entry, in order.
+    pub fn all_roots_mut(&mut self) -> impl Iterator<Item = &mut Vec<MetadataId>> {
+        self.entries.iter_mut().map(|(_, roots)| roots)
+    }
+
+    /// Removes the entry at `index`.
+    pub fn remove(&mut self, index: usize) -> (Symbol, Vec<MetadataId>) {
+        let entry = self.entries.remove(index);
+        self.reindex();
+        entry
+    }
+
+    /// Keeps the entries for which `keep` returns true.
+    pub fn retain(&mut self, keep: impl FnMut(&(Symbol, Vec<MetadataId>)) -> bool) {
+        self.entries.retain(keep);
+        self.reindex();
+    }
+
+    fn reindex(&mut self) {
+        self.index.clear_for_reuse();
+        for (position, (name, _)) in self.entries.iter().enumerate() {
+            self.index.insert(*name, position);
+        }
+    }
+}
+
+impl core::ops::Deref for NamedMetadataList {
+    type Target = [(Symbol, Vec<MetadataId>)];
+
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+impl<'a> IntoIterator for &'a NamedMetadataList {
+    type Item = &'a (Symbol, Vec<MetadataId>);
+    type IntoIter = core::slice::Iter<'a, (Symbol, Vec<MetadataId>)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.iter()
+    }
+}
+
+/// Names for the blocks and locals that constant-expression expansion adds
+/// to one function: `base`, then `base1`, `base2`, ..., the first one not in
+/// use. Trying each suffix against every block or local of the function
+/// made a phi with N such operands cubic (4,000 took 58 s).
+#[derive(Debug)]
+struct ExpansionNames {
+    function: FuncId,
+    blocks: Option<UniqueNames>,
+    locals: Option<UniqueNames>,
+}
+
+#[derive(Debug)]
+struct UniqueNames {
+    used: FastHashSet<Symbol>,
+    next: FastHashMap<&'static str, u32>,
+}
+
+impl UniqueNames {
+    fn new(used: impl Iterator<Item = Symbol>) -> Self {
+        Self {
+            used: used.collect(),
+            next: FastHashMap::default(),
+        }
+    }
+
+    fn pick(&mut self, interner: &mut Interner, base: &'static str) -> Symbol {
+        // Expansion only adds names, so every suffix below the last one
+        // picked for `base` is still in use.
+        let mut index = self.next.get(base).copied().unwrap_or(0);
+        loop {
+            let symbol = if index == 0 {
+                interner.intern(base)
+            } else {
+                interner.intern(&format!("{base}{index}"))
+            };
+            index += 1;
+            if self.used.insert(symbol) {
+                self.next.insert(base, index);
+                return symbol;
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Module {
     pub source_filename: Option<String>,
@@ -620,7 +830,9 @@ pub struct Module {
     pub module_asm: Vec<ModuleAsm>,
     pub metadata: Arena<Metadata>,
     pub metadata_nodes: Vec<MetadataId>,
-    pub named_metadata: Vec<(Symbol, Vec<MetadataId>)>,
+    pub named_metadata: NamedMetadataList,
+    /// Set while `expand_removed_const_exprs` works on a function.
+    expansion_names: Option<ExpansionNames>,
     metadata_liveness_cache: OnceLock<(Vec<MetadataId>, FastHashSet<MetadataId>)>,
     metadata_strings: FastHashMap<Arc<[u8]>, MetadataId>,
     metadata_values: FastHashMap<(TypeId, ConstId), MetadataId>,
@@ -637,11 +849,18 @@ pub struct Module {
     last_constant: Option<(ConstantKey, ConstId)>,
     small_int32: Vec<Option<ConstId>>,
     pub named_types: Vec<TypeId>,
+    /// The members of `named_types`, so registering one is O(1).
+    named_type_set: FastHashSet<TypeId>,
     type_aliases: FastHashMap<Symbol, TypeId>,
     attr_groups: Vec<(u32, String)>,
     /// Group ids come from untrusted textual IR. RandomState prevents an input
     /// from choosing colliding ids for every group.
     attr_group_index: HashMap<u32, usize>,
+    /// Each group's text split into attributes, built on first use and
+    /// dropped when a group changes. C++ keeps a group as one uniqued
+    /// AttributeSet; without this, every reference to a group would split
+    /// its text again, which is quadratic in the size of the module.
+    attr_group_parts: OnceLock<Vec<SplitAttrGroup>>,
     global_names: FastHashMap<Symbol, GlobalId>,
     function_names: FastHashMap<Symbol, FuncId>,
     comdat_names: FastHashMap<Symbol, u32>,
@@ -708,6 +927,7 @@ impl Module {
     /// LLVM accepts duplicate `attributes #N` definitions; the last one wins
     /// but the group keeps its original position.
     pub fn push_attr_group(&mut self, id: u32, text: String) {
+        self.attr_group_parts = OnceLock::new();
         if let Some(index) = self.attr_group_index.get(&id).copied() {
             self.attr_groups[index].1 = text;
             return;
@@ -722,12 +942,13 @@ impl Module {
         update: impl FnOnce(&mut Vec<(u32, String)>) -> R,
     ) -> R {
         let result = update(&mut self.attr_groups);
+        self.attr_group_parts = OnceLock::new();
         self.rebuild_attr_group_index();
         result
     }
 
     fn rebuild_attr_group_index(&mut self) {
-        self.attr_group_index.clear();
+        self.attr_group_index.clear_for_reuse();
         for (index, (id, _)) in self.attr_groups.iter().enumerate() {
             self.attr_group_index.entry(*id).or_insert(index);
         }
@@ -737,6 +958,32 @@ impl Module {
     pub fn attr_group_text(&self, id: u32) -> Option<&str> {
         let index = *self.attr_group_index.get(&id)?;
         self.attr_groups.get(index).map(|(_, text)| text.as_str())
+    }
+
+    /// Returns the attributes of the group with `id`, split once for the
+    /// module, or the reason its text does not split.
+    pub fn attr_group_parts(
+        &self,
+        id: u32,
+    ) -> Option<std::result::Result<AttrGroupParts<'_>, &'static str>> {
+        let index = *self.attr_group_index.get(&id)?;
+        let text = self.attr_groups.get(index)?.1.as_str();
+        let split = &self
+            .attr_group_parts
+            .get_or_init(|| {
+                self.attr_groups
+                    .iter()
+                    .map(|(_, text)| SplitAttrGroup::new(text))
+                    .collect()
+            })
+            .get(index)?;
+        Some(match split.error {
+            Some(error) => Err(error),
+            None => Ok(AttrGroupParts {
+                text,
+                spans: split.spans.iter(),
+            }),
+        })
     }
 
     /// Interns a name.
@@ -987,10 +1234,10 @@ impl Module {
                     .iter()
                     .position(|(existing, _)| self.name(*existing) == name_text)
                 {
-                    self.named_metadata[index].1.extend(mapped_roots);
+                    self.named_metadata.roots_mut(index).extend(mapped_roots);
                 } else {
                     let symbol = self.intern(&name_text);
-                    self.named_metadata.push((symbol, mapped_roots));
+                    self.named_metadata.insert(symbol, mapped_roots);
                 }
             }
         }
@@ -1152,7 +1399,7 @@ impl Module {
 
         // Keep operand slots unresolved until uniquification so tuples can
         // distinguish references that were redirected before substitution.
-        for (_, roots) in &mut self.named_metadata {
+        for roots in self.named_metadata.all_roots_mut() {
             for root in roots {
                 if let Some(&new) = redirects.get(root) {
                     *root = new;
@@ -1270,7 +1517,7 @@ impl Module {
                 _ => {}
             }
         }
-        for (_, roots) in &mut self.named_metadata {
+        for roots in self.named_metadata.all_roots_mut() {
             for root in roots {
                 *root = resolved_metadata_id(&canonical, *root);
             }
@@ -1448,7 +1695,7 @@ impl Module {
             let mut odr_seen: FastHashMap<crate::debug::DebugKind, MetadataId> =
                 FastHashMap::default();
             let mut changed = false;
-            merged.clear();
+            merged.clear_for_reuse();
             for &id in &candidates {
                 if resolved_metadata_id(canonical, id) != id {
                     continue;
@@ -2478,17 +2725,21 @@ impl Module {
         (ordered, live)
     }
 
+    /// Records a named struct type in definition order, once. Searching
+    /// `named_types` for each definition was quadratic in their number.
+    pub fn register_named_type(&mut self, id: TypeId) {
+        if self.named_type_set.len() != self.named_types.len() {
+            // Someone pushed to `named_types` directly.
+            self.named_type_set = self.named_types.iter().copied().collect();
+        }
+        if self.named_type_set.insert(id) {
+            self.named_types.push(id);
+        }
+    }
+
     /// Adds named metadata, rejecting a duplicate name.
     pub fn add_named_metadata(&mut self, name: Symbol, nodes: Vec<MetadataId>) -> bool {
-        if self
-            .named_metadata
-            .iter()
-            .any(|(existing, _)| *existing == name)
-        {
-            return false;
-        }
-        self.named_metadata.push((name, nodes));
-        true
+        self.named_metadata.insert(name, nodes)
     }
 
     /// Returns the integer value of a `llvm.module.flags` entry.
@@ -2937,7 +3188,7 @@ impl Module {
                     }
                     attach_stack.clear();
                     attach_stack.push(attachment.node);
-                    attach_visited.clear();
+                    attach_visited.clear_for_reuse();
                     while let Some(id) = attach_stack.pop() {
                         if !attach_visited.insert(id) {
                             continue;
@@ -4158,11 +4409,7 @@ impl Module {
     /// `"clang.arc.retainAutoreleasedReturnValueMarker"` module flag.
     pub fn upgrade_objc_marker(&mut self) {
         let old_name = self.intern("clang.arc.retainAutoreleasedReturnValueMarker");
-        let Some(index) = self
-            .named_metadata
-            .iter()
-            .position(|(name, _)| *name == old_name)
-        else {
+        let Some(index) = self.named_metadata.position_of(old_name) else {
             return;
         };
         let roots = self.named_metadata[index].1.clone();
@@ -4204,12 +4451,8 @@ impl Module {
             return;
         }
         let flags_name = self.intern("llvm.module.flags");
-        if let Some((_, existing)) = self
-            .named_metadata
-            .iter_mut()
-            .find(|(name, _)| *name == flags_name)
-        {
-            existing.extend(flags);
+        if let Some(index) = self.named_metadata.position_of(flags_name) {
+            self.named_metadata.roots_mut(index).extend(flags);
         } else {
             self.add_named_metadata(flags_name, flags);
         }
@@ -4395,6 +4638,11 @@ impl Module {
             if self.functions[fid].is_declaration {
                 continue;
             }
+            self.expansion_names = Some(ExpansionNames {
+                function: fid,
+                blocks: None,
+                locals: None,
+            });
             let blocks: Vec<BlockId> = self.functions[fid]
                 .blocks_in_order()
                 .map(|(block, _)| block)
@@ -4427,6 +4675,7 @@ impl Module {
             }
             self.expand_phi_const_exprs(fid);
         }
+        self.expansion_names = None;
     }
 
     fn expand_phi_const_exprs(&mut self, fid: FuncId) {
@@ -4434,7 +4683,9 @@ impl Module {
             .blocks_in_order()
             .map(|(block, _)| block)
             .collect();
+        // Edge blocks in the order they are made, and by (predecessor, target).
         let mut edges: Vec<((BlockId, BlockId), BlockId)> = Vec::new();
+        let mut edge_of: FastHashMap<(BlockId, BlockId), BlockId> = FastHashMap::default();
         for target in blocks {
             let phis: Vec<InstId> = self.functions[fid].blocks[target]
                 .insts
@@ -4452,13 +4703,12 @@ impl Module {
                     _ => continue,
                 };
                 let mut updated = Vec::with_capacity(incoming.len());
-                let mut seen: Vec<(BlockId, Operand)> = Vec::new();
+                // The first value from each predecessor. Searching a list of
+                // them was quadratic in the number of incoming values.
+                let mut seen: FastHashMap<BlockId, Operand> = FastHashMap::default();
                 for (operand, pred) in incoming {
-                    let edge = edges
-                        .iter()
-                        .find(|((from, to), _)| *from == pred && *to == target)
-                        .map(|(_, edge)| *edge);
-                    if let Some((_, previous)) = seen.iter().find(|(seen, _)| *seen == pred) {
+                    let edge = edge_of.get(&(pred, target)).copied();
+                    if let Some(previous) = seen.get(&pred) {
                         // LLVM keeps a duplicate incoming only while the edge
                         // has not been split off into a constexpr block.
                         if edge.is_none() {
@@ -4473,6 +4723,7 @@ impl Module {
                                 let name = self.unique_block_symbol(fid, "phi.constexpr");
                                 let edge = self.functions[fid].add_block(Some(name));
                                 edges.push(((pred, target), edge));
+                                edge_of.insert((pred, target), edge);
                                 edge
                             }
                         };
@@ -4496,7 +4747,7 @@ impl Module {
                     } else {
                         operand
                     };
-                    seen.push((pred, value));
+                    seen.insert(pred, value);
                     updated.push((value, pred));
                 }
                 self.functions[fid].insts[phi].kind = InstKind::Phi {
@@ -4505,32 +4756,55 @@ impl Module {
                 };
             }
         }
-        for ((from, to), edge) in edges {
+        if edges.is_empty() {
+            return;
+        }
+        // Each target's phis are rewritten once for all of its edge blocks,
+        // and the blocks are reordered once: per edge, both were linear.
+        let mut redirects: FastHashMap<BlockId, FastHashMap<BlockId, BlockId>> =
+            FastHashMap::default();
+        let mut moves = Vec::with_capacity(edges.len());
+        for &((from, to), edge) in &edges {
             self.functions[fid].add_inst(edge, Instruction::new(InstKind::Br { dest: to }));
             self.replace_successor(fid, from, to, edge);
-            self.replace_phi_uses(fid, to, from, edge);
-            self.functions[fid].move_block_before(edge, to);
+            redirects.entry(to).or_default().insert(from, edge);
+            moves.push((edge, to));
         }
+        for (target, redirect) in &redirects {
+            self.redirect_phi_predecessors(fid, *target, redirect);
+        }
+        self.functions[fid].move_blocks_before(&moves);
     }
 
-    fn replace_phi_uses(&mut self, fid: FuncId, target: BlockId, old: BlockId, new: BlockId) {
+    /// Replaces, in the phis of `target`, each predecessor in `redirect` by
+    /// its edge block.
+    fn redirect_phi_predecessors(
+        &mut self,
+        fid: FuncId,
+        target: BlockId,
+        redirect: &FastHashMap<BlockId, BlockId>,
+    ) {
         let phis: Vec<InstId> = self.functions[fid].blocks[target]
             .insts
             .iter()
             .copied()
             .filter(|inst| matches!(self.functions[fid].insts[*inst].kind, InstKind::Phi { .. }))
             .collect();
+        let mut kept: FastHashSet<BlockId> = FastHashSet::default();
         for phi in phis {
             if let InstKind::Phi { incoming, .. } = &mut self.functions[fid].insts[phi].kind {
+                kept.clear_for_reuse();
                 let mut rewritten = Vec::with_capacity(incoming.len());
                 for (value, pred) in incoming.drain(..) {
-                    let pred = if pred == old { new } else { pred };
-                    // The edge block carries every edge from `old` to `target`,
-                    // so rewritten entries collapse to one. Unsplit predecessors
-                    // keep one entry per edge, matching LLVM's BitcodeReader.
-                    if pred == new && rewritten.iter().any(|(_, seen)| *seen == new) {
-                        continue;
-                    }
+                    // An edge block carries every edge from its predecessor
+                    // to `target`, so its entries collapse to one. Unsplit
+                    // predecessors keep one entry per edge, matching LLVM's
+                    // BitcodeReader.
+                    let pred = match redirect.get(&pred) {
+                        Some(&edge) if !kept.insert(edge) => continue,
+                        Some(&edge) => edge,
+                        None => pred,
+                    };
                     rewritten.push((value, pred));
                 }
                 *incoming = rewritten;
@@ -4601,23 +4875,31 @@ impl Module {
         }
     }
 
-    fn unique_block_symbol(&mut self, fid: FuncId, base: &str) -> Symbol {
-        let mut index = 0;
-        loop {
-            let text = if index == 0 {
-                base.to_string()
-            } else {
-                format!("{base}{index}")
-            };
-            let symbol = self.interner.intern(&text);
-            let used = self.functions[fid]
-                .blocks_in_order()
-                .any(|(_, block)| block.name() == Some(symbol));
-            if !used {
-                return symbol;
-            }
-            index += 1;
-        }
+    fn unique_block_symbol(&mut self, fid: FuncId, base: &'static str) -> Symbol {
+        let mut names = self.expansion_names_for(fid);
+        let function = &self.functions[fid];
+        let blocks = names.blocks.get_or_insert_with(|| {
+            UniqueNames::new(
+                function
+                    .blocks_in_order()
+                    .filter_map(|(_, block)| block.name()),
+            )
+        });
+        let symbol = blocks.pick(&mut self.interner, base);
+        self.expansion_names = Some(names);
+        symbol
+    }
+
+    /// The expansion names of `fid`, taken out of the module.
+    fn expansion_names_for(&mut self, fid: FuncId) -> ExpansionNames {
+        self.expansion_names
+            .take()
+            .filter(|names| names.function == fid)
+            .unwrap_or(ExpansionNames {
+                function: fid,
+                blocks: None,
+                locals: None,
+            })
     }
 
     fn replace_successor(&mut self, fid: FuncId, block: BlockId, old: BlockId, new: BlockId) {
@@ -4974,23 +5256,17 @@ impl Module {
         Operand::local(ty, local)
     }
 
-    fn unique_local_symbol(&mut self, fid: FuncId, base: &str) -> Symbol {
-        let mut index = 0;
-        loop {
-            let text = if index == 0 {
-                base.to_string()
-            } else {
-                format!("{base}{index}")
-            };
-            let symbol = self.interner.intern(&text);
-            let function = &self.functions[fid];
-            let used = (0..function.locals.len())
-                .any(|local| function.local_name(local as u32) == Some(symbol));
-            if !used {
-                return symbol;
-            }
-            index += 1;
-        }
+    fn unique_local_symbol(&mut self, fid: FuncId, base: &'static str) -> Symbol {
+        let mut names = self.expansion_names_for(fid);
+        let function = &self.functions[fid];
+        let locals = names.locals.get_or_insert_with(|| {
+            UniqueNames::new(
+                (0..function.locals.len()).filter_map(|local| function.local_name(local as u32)),
+            )
+        });
+        let symbol = locals.pick(&mut self.interner, base);
+        self.expansion_names = Some(names);
+        symbol
     }
 
     /// Upgrades the legacy `clang.arc.use` runtime function to its intrinsic
@@ -5690,15 +5966,15 @@ impl Module {
     }
 
     fn invalidate_unnamed_slots(&mut self) {
-        self.unnamed_global_slots.clear();
-        self.unnamed_function_slots.clear();
+        self.unnamed_global_slots.clear_for_reuse();
+        self.unnamed_function_slots.clear_for_reuse();
     }
 
     /// Assigns unnamed slots in the order the printer and bitcode writer emit
     /// definitions: variables, aliases, ifuncs, then functions.
     pub fn assign_unnamed_slots(&mut self) {
-        self.unnamed_global_slots.clear();
-        self.unnamed_function_slots.clear();
+        self.unnamed_global_slots.clear_for_reuse();
+        self.unnamed_function_slots.clear_for_reuse();
         if self.unnamed_globals.is_empty() && self.unnamed_functions.is_empty() {
             return;
         }
@@ -6526,6 +6802,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn named_metadata_keeps_its_index_through_every_change() {
+        let mut module = Module::new();
+        let [a, b, c, d] = ["a", "b", "c", "d"].map(|name| module.intern(name));
+        assert!(module.add_named_metadata(a, Vec::new()));
+        assert!(module.add_named_metadata(b, Vec::new()));
+        assert!(!module.add_named_metadata(a, Vec::new()), "duplicate name");
+        assert!(module.add_named_metadata(c, Vec::new()));
+        module.named_metadata.retain(|(name, _)| *name != a);
+        assert_eq!(module.named_metadata.position_of(a), None);
+        assert_eq!(module.named_metadata.position_of(b), Some(0));
+        assert_eq!(module.named_metadata.position_of(c), Some(1));
+        assert!(module.add_named_metadata(a, Vec::new()), "a was removed");
+        module.named_metadata.remove(0);
+        assert_eq!(module.named_metadata.position_of(c), Some(0));
+        assert_eq!(module.named_metadata.position_of(a), Some(1));
+        assert!(module.add_named_metadata(d, Vec::new()));
+        let names: Vec<Symbol> = module
+            .named_metadata
+            .iter()
+            .map(|(name, _)| *name)
+            .collect();
+        assert_eq!(names, [c, a, d]);
+    }
+
+    #[test]
+    fn expansion_names_take_the_first_free_suffix() {
+        let mut interner = Interner::default();
+        let taken = ["constexpr", "constexpr1", "constexpr3"].map(|name| interner.intern(name));
+        let mut names = UniqueNames::new(taken.into_iter());
+        let picked: Vec<String> = (0..4)
+            .map(|_| {
+                let symbol = names.pick(&mut interner, "constexpr");
+                interner.resolve(symbol).to_string()
+            })
+            .collect();
+        assert_eq!(
+            picked,
+            ["constexpr2", "constexpr4", "constexpr5", "constexpr6"]
+        );
+        let other = names.pick(&mut interner, "phi.constexpr");
+        assert_eq!(interner.resolve(other), "phi.constexpr");
+    }
+
+    #[test]
     fn caches_small_i32_constants() {
         let mut module = Module::new();
         let i32_ty = module.types.int(32);
@@ -6535,6 +6855,48 @@ mod tests {
         assert_ne!(module.const_int(i64_ty, 7), first);
         let wide = module.const_int(i32_ty, 300);
         assert_eq!(module.const_int(i32_ty, 300), wide);
+    }
+
+    #[test]
+    fn splits_each_attribute_group_once_and_again_after_a_change() {
+        fn parts(module: &Module, id: u32) -> Option<std::result::Result<Vec<&str>, &'static str>> {
+            module
+                .attr_group_parts(id)
+                .map(|parts| parts.map(Iterator::collect))
+        }
+        let mut module = Module::new();
+        module.push_attr_group(
+            0,
+            r#"noinline "a b"="c d" memory(argmem: read, inaccessiblemem: write) #1"#.to_string(),
+        );
+        module.push_attr_group(1, "  nounwind   uwtable(sync) ".to_string());
+        assert_eq!(
+            parts(&module, 0),
+            Some(Ok(vec![
+                "noinline",
+                r#""a b"="c d""#,
+                "memory(argmem: read, inaccessiblemem: write)",
+                "#1",
+            ]))
+        );
+        assert_eq!(
+            parts(&module, 1),
+            Some(Ok(vec!["nounwind", "uwtable(sync)"]))
+        );
+        assert_eq!(parts(&module, 2), None);
+
+        // Text that does not split reports what the bitcode writer reports.
+        module.push_attr_group(1, "nounwind)".to_string());
+        assert_eq!(
+            parts(&module, 1),
+            Some(Err("unbalanced attribute parentheses"))
+        );
+        module.update_attr_groups(|groups| groups[1].1 = "memory(read".to_string());
+        assert_eq!(parts(&module, 1), Some(Err("unterminated attribute group")));
+        module.update_attr_groups(|groups| groups[1].1 = r#""a"="b"#.to_string());
+        assert_eq!(parts(&module, 1), Some(Err("unterminated attribute group")));
+        module.update_attr_groups(|groups| groups[1].1 = "cold".to_string());
+        assert_eq!(parts(&module, 1), Some(Ok(vec!["cold"])));
     }
 
     #[test]
@@ -7078,7 +7440,7 @@ mod tests {
             ],
         });
         let name = module.intern("n");
-        module.named_metadata.push((name, vec![root]));
+        module.named_metadata.insert(name, vec![root]);
         module.uniquify_metadata();
         let Metadata::Node { operands, .. } = module.metadata(root) else {
             panic!("root metadata changed kind");
@@ -7611,6 +7973,10 @@ impl Module {
                 TargetLayout::Void => 0,
             },
             Type::Struct { fields, packed, .. } => {
+                // A recursive struct (invalid IR, rejected by the verifier)
+                // must not recurse without end: while its fields are
+                // measured, it measures as zero.
+                cache.store_size.insert(ty, 0);
                 let mut offset = 0u64;
                 let mut align = 1u64;
                 for field in fields {
@@ -7742,6 +8108,9 @@ impl Module {
                 if *packed && !preferred {
                     1
                 } else {
+                    // As in `type_store_size_cached`: a recursive struct
+                    // aligns to 1 while its fields are measured.
+                    cache.set_alignment(ty, preferred, 1);
                     let layout = if *packed {
                         1
                     } else {

@@ -14,5 +14,5 @@ pub mod symbol;
 pub use arena::{Arena, Idx};
 pub use diag::{Diagnostic, Diagnostics, Severity, Span};
 pub use error::{Error, ErrorKind, Result};
-pub use fast_hash::{FastHashMap, FastHashSet, FastHasher};
+pub use fast_hash::{ClearForReuse, FastHashMap, FastHashSet, FastHasher};
 pub use symbol::{Interner, Symbol, is_unquoted_name};

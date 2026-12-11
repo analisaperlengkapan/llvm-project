@@ -24,7 +24,8 @@ Keep it short: details live in `docs/rust-native/`.
 - **R2: Every change passes the gate**: `cargo xtask ci` (fmt, clippy
   `-D warnings`, tests), the differential check, the lit ledger ratchet (no test
   that passed may fail), determinism (same output twice, 1 vs N threads),
-  the perf guard (no regression over 3%), and the unsafe ratchet (`unsafe_code`
+  the perf guard (no regression over 3%), the scaling probe (no tool grows
+  faster than its input), and the unsafe ratchet (`unsafe_code`
   is forbidden; exceptions need an ADR). Changes reach `rust-native` only
   through pull requests from `rn/*` branches, merged once `gate` and
   `oracle-gates` pass (repository ruleset, `utils/rust-native/rulesets/`).
@@ -55,6 +56,10 @@ Keep it short: details live in `docs/rust-native/`.
   `docs/rust-native/divergences.md`.
 - Optimise only after measuring (`docs/rust-native/BENCHMARKING.md`), and keep
   every optimisation behind the correctness gate.
+- Keep every tool linear in its input: no search, copy, rebuild or clear per
+  element over something that grows, and no recursion on input depth. A
+  construct a tool loops over gets an `rn_scale.py` shape. Patterns and fixes:
+  `docs/rust-native/notes/linear-time.md`.
 - Do not start a milestone before the previous one's exit gate passes.
 
 ## Layout
@@ -76,8 +81,10 @@ cargo xtask oracle                                 # build the C++ oracle (once)
 cargo xtask diff                                   # differential vs oracle
 cargo xtask lit --check                            # llvm/test ledger ratchet
 cargo xtask perf-guard <base-rev>                  # perf guard: instructions + RSS vs base (3%)
+cargo xtask scale --check                          # every tool linear: N vs 8N per construct
 cargo xtask bench                                  # wall time + RSS vs same-revision C++
 cargo xtask upstream-delta                         # upstream changes to port
+cargo xtask fuzz all --keep-going                  # fuzz targets (R7), nightly + cargo-fuzz
 ```
 
 Upstream's `.gitignore` (an oracle path, so unchanged) ignores `AGENTS.md`,

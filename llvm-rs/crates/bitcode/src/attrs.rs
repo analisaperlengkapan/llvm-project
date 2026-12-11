@@ -53,7 +53,16 @@ fn expand_attribute(
     depth: usize,
     out: &mut Vec<Attribute>,
 ) -> Result<()> {
-    let text = attr.0.trim();
+    expand_attribute_text(module, &attr.0, depth, out)
+}
+
+fn expand_attribute_text(
+    module: &Module,
+    text: &str,
+    depth: usize,
+    out: &mut Vec<Attribute>,
+) -> Result<()> {
+    let text = text.trim();
     let Some(number) = text.strip_prefix('#') else {
         out.push(Attribute(text.to_string()));
         return Ok(());
@@ -64,70 +73,27 @@ fn expand_attribute(
     let number = number
         .parse::<u32>()
         .map_err(|_| Error::bitcode(format!("invalid attribute group `{text}`")))?;
-    let Some(group) = module.attr_group_text(number) else {
-        return Ok(());
+    // Split once per module: splitting the text for each reference made
+    // writing quadratic in the size of the module.
+    let parts = match module.attr_group_parts(number) {
+        None => return Ok(()),
+        Some(Err(error)) => return Err(Error::bitcode(error)),
+        Some(Ok(parts)) => parts,
     };
-    for part in split_attributes(group)? {
-        expand_attribute(module, &Attribute(part), depth + 1, out)?;
+    out.reserve(parts.len());
+    for part in parts {
+        expand_attribute_text(module, part, depth + 1, out)?;
     }
     Ok(())
 }
 
-/// Splits a textual attribute group into individual attribute spellings.
-fn split_attributes(text: &str) -> Result<Vec<String>> {
-    let mut parts = Vec::new();
-    let mut current = String::new();
-    let mut quoted = false;
-    let mut depth = 0usize;
-    for ch in text.chars() {
-        match ch {
-            '"' => {
-                quoted = !quoted;
-                current.push(ch);
-            }
-            '(' if !quoted => {
-                depth += 1;
-                current.push(ch);
-            }
-            ')' if !quoted => {
-                depth = depth
-                    .checked_sub(1)
-                    .ok_or_else(|| Error::bitcode("unbalanced attribute parentheses"))?;
-                current.push(ch);
-            }
-            ch if ch.is_whitespace() && !quoted && depth == 0 => {
-                if !current.is_empty() {
-                    parts.push(std::mem::take(&mut current));
-                }
-            }
-            _ => current.push(ch),
-        }
-    }
-    if quoted || depth != 0 {
-        return Err(Error::bitcode("unterminated attribute group"));
-    }
-    if !current.is_empty() {
-        parts.push(current);
-    }
-
-    let mut joined = Vec::with_capacity(parts.len());
-    let mut index = 0;
-    while index < parts.len() {
-        if parts[index] == "align" && index + 1 < parts.len() {
-            joined.push(format!("align {}", parts[index + 1]));
-            index += 2;
-        } else if let Some(value) = parts[index].strip_prefix("align=") {
-            joined.push(format!("align {value}"));
-            index += 1;
-        } else {
-            joined.push(parts[index].clone());
-            index += 1;
-        }
-    }
-    Ok(joined)
-}
-
 /// Identity used when LLVM merges two attribute groups for the same slot.
+///
+/// Two attributes share a key exactly when they encode to the same kind, so a
+/// merged list holds each kind once and its order does not change what it
+/// means (the writer shares one group between such lists). Every
+/// parameterised kind needs a key here, or its values would all survive a
+/// merge; `keys_follow_the_encoded_kind` checks each one.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum AttributeKey {
     Enum(u64),
@@ -143,7 +109,7 @@ enum AttributeKey {
 fn attribute_key(attr: &Attribute) -> AttributeKey {
     let text = attr.0.trim();
     if text.starts_with('"') {
-        if let Ok(Some((kind, _))) = parse_string_attribute(text) {
+        if let Some(kind) = string_attribute_kind(text) {
             return AttributeKey::String(kind);
         }
         return AttributeKey::Raw(text.to_string());
@@ -201,6 +167,10 @@ fn int_attribute_code(text: &str) -> Option<u64> {
         Some(82)
     } else if text == "dead_on_return" || text.starts_with("dead_on_return(") {
         Some(103)
+    } else if text.starts_with("captures(") {
+        Some(102)
+    } else if text.starts_with("denormal_fpenv(") {
+        Some(106)
     } else {
         None
     }
@@ -235,6 +205,17 @@ pub(crate) fn merge_attributes(existing: &mut Vec<Attribute>, incoming: &[Attrib
         .enumerate()
         .map(|(index, attr)| (attribute_key(attr), index))
         .collect();
+    merge_attributes_at(existing, &mut positions, incoming);
+}
+
+/// `merge_attributes` with the caller keeping the positions of the keys
+/// in `existing`: merging many lists in turn then costs their total length,
+/// not the length of `existing` once per list.
+fn merge_attributes_at(
+    existing: &mut Vec<Attribute>,
+    positions: &mut FastHashMap<AttributeKey, usize>,
+    incoming: &[Attribute],
+) {
     for attr in incoming {
         if is_absent_attribute(attr) {
             continue;
@@ -925,6 +906,38 @@ fn parse_fpclass(text: &str) -> Result<u64> {
 
 type ParsedStringAttribute = Option<(Vec<u8>, Option<Vec<u8>>)>;
 
+/// The kind of a string attribute that `parse_string_attribute` accepts.
+/// The value is checked but not unescaped: keying an attribute must not
+/// copy a long value.
+fn string_attribute_kind(text: &str) -> Option<Vec<u8>> {
+    let end = text.get(1..)?.find('"')? + 1;
+    let kind = unescape_bytes(&text[1..end])?;
+    let rest = text[end + 1..].trim();
+    if rest.is_empty() {
+        return Some(kind);
+    }
+    let rest = rest.strip_prefix('=')?.trim();
+    if !rest.starts_with('"') || !rest.ends_with('"') || rest.len() < 2 {
+        return None;
+    }
+    escapes_are_valid(&rest.as_bytes()[1..rest.len() - 1]).then_some(kind)
+}
+
+/// Whether `unescape_bytes` accepts `bytes`: every `\` starts two hex digits.
+fn escapes_are_valid(bytes: &[u8]) -> bool {
+    let mut index = 0;
+    while let Some(offset) = bytes[index..].iter().position(|&byte| byte == b'\\') {
+        let at = index + offset;
+        match bytes.get(at + 1..at + 3) {
+            Some([high, low]) if high.is_ascii_hexdigit() && low.is_ascii_hexdigit() => {
+                index = at + 3;
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 fn parse_string_attribute(text: &str) -> Result<ParsedStringAttribute> {
     if !text.starts_with('"') {
         return Ok(None);
@@ -1352,6 +1365,7 @@ pub(crate) fn expand_function_attributes(
     attrs: &[Attribute],
 ) -> Result<Vec<Attribute>> {
     let mut expanded = Vec::new();
+    let mut positions = FastHashMap::default();
     let inline: Vec<Attribute> = attrs
         .iter()
         .filter(|attr| !attr.0.trim_start().starts_with('#'))
@@ -1359,7 +1373,7 @@ pub(crate) fn expand_function_attributes(
         .collect();
     if !inline.is_empty() {
         let resolved = resolve_function_attributes(inline, module.target_triple.as_deref())?;
-        merge_attributes(&mut expanded, &resolved);
+        merge_attributes_at(&mut expanded, &mut positions, &resolved);
     }
     for attr in attrs {
         if !attr.0.trim_start().starts_with('#') {
@@ -1368,7 +1382,7 @@ pub(crate) fn expand_function_attributes(
         let mut group_attrs = Vec::new();
         expand_attribute(module, attr, 0, &mut group_attrs)?;
         let resolved = resolve_function_attributes(group_attrs, module.target_triple.as_deref())?;
-        merge_attributes(&mut expanded, &resolved);
+        merge_attributes_at(&mut expanded, &mut positions, &resolved);
     }
     Ok(expanded)
 }
@@ -1863,6 +1877,100 @@ fn decode_int_attribute(code: u64, value: u64) -> Result<Attribute> {
 /// The index used for function-level attributes in a PARAMATTR list.
 pub(crate) const fn function_attr_index() -> u32 {
     FUNCTION_INDEX
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+
+    #[test]
+    fn string_attribute_kinds_accept_what_parsing_accepts() {
+        for text in [
+            "\"a\"",
+            "\"a\"=\"v\"",
+            "\"a\" = \"x\\41y\"",
+            "\"a\"=\"\\5C\\5c\"",
+            "\"a\"=\"\\4\"",
+            "\"a\"=\"\\\"",
+            "\"a\"=\"\\zz\"",
+            "\"a\"=v",
+            "\"a\"=\"",
+            "\"\\61\"=\"\"",
+            "\"unterminated",
+        ] {
+            let parsed = parse_string_attribute(text)
+                .ok()
+                .flatten()
+                .map(|(kind, _)| kind);
+            assert_eq!(string_attribute_kind(text), parsed, "{text}");
+        }
+    }
+
+    /// The kind an attribute encodes to: its key bytes for a string
+    /// attribute, its attribute code otherwise.
+    fn encoded_kind(text: &str) -> Vec<u64> {
+        let operands = encode_attribute(&Attribute(text.to_string()))
+            .unwrap_or_else(|error| panic!("{text}: {error}"));
+        match operands[0] {
+            3 | 4 => operands[1..]
+                .iter()
+                .copied()
+                .take_while(|byte| *byte != 0)
+                .collect(),
+            _ => vec![u64::MAX, operands[1]],
+        }
+    }
+
+    #[test]
+    fn keys_follow_the_encoded_kind() {
+        // Two values of every kind the encoder handles, and an enum.
+        let samples = [
+            "\"a\"",
+            "\"a\"=\"v\"",
+            "\"b\"=\"v\"",
+            "align 8",
+            "align(16)",
+            "alignstack(8)",
+            "alignstack=16",
+            "allocsize(0)",
+            "allocsize(0,1)",
+            "vscale_range(1,16)",
+            "vscale_range(2)",
+            "dereferenceable(8)",
+            "dereferenceable(16)",
+            "dereferenceable_or_null(8)",
+            "dereferenceable_or_null(4)",
+            "uwtable",
+            "uwtable(sync)",
+            "nofpclass(nan)",
+            "nofpclass(inf)",
+            "allockind(\"alloc\")",
+            "allockind(\"free\")",
+            "range(i32 0, 10)",
+            "range(i8 1, 5)",
+            "initializes((0, 4))",
+            "initializes((0, 8), (12, 16))",
+            "memory(none)",
+            "memory(read)",
+            "captures(none)",
+            "captures(address)",
+            "denormal_fpenv(ieee)",
+            "denormal_fpenv(preservesign)",
+            "denormal_fpenv(dynamic, float: preservesign|ieee)",
+            "dead_on_return",
+            "dead_on_return(8)",
+            "noundef",
+            "nounwind",
+        ];
+        for a in samples {
+            for b in samples {
+                let same_kind = encoded_kind(a) == encoded_kind(b);
+                let same_key = attribute_key(&Attribute(a.to_string()))
+                    == attribute_key(&Attribute(b.to_string()));
+                assert_eq!(same_key, same_kind, "`{a}` and `{b}`");
+            }
+        }
+    }
 }
 
 #[cfg(test)]

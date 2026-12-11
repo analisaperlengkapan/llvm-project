@@ -37,6 +37,7 @@ pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
 pub fn verify_module_globals(module: &Module) -> Vec<VerifyError> {
     let mut errors = Vec::new();
 
+    let reaches_cycle = types_reaching_a_cycle(&module.types);
     for (id, ty) in module.types.iter() {
         if let Type::Struct {
             name: Some(name), ..
@@ -46,7 +47,7 @@ pub fn verify_module_globals(module: &Module) -> Vec<VerifyError> {
                 errors.push(Error::verify(format!(
                     "type %{name} is referenced but never defined"
                 )));
-            } else if type_has_direct_cycle(&module.types, id, &mut Vec::new(), &mut Vec::new()) {
+            } else if reaches_cycle[id as usize] {
                 errors.push(Error::verify(format!(
                     "identified structure type '{name}' is recursive"
                 )));
@@ -893,33 +894,60 @@ fn is_fp_scalar_or_vector(module: &Module, ty: TypeId) -> bool {
     }
 }
 
-fn type_has_direct_cycle(
-    types: &TypeTable,
-    ty: TypeId,
-    active: &mut Vec<TypeId>,
-    done: &mut Vec<TypeId>,
-) -> bool {
-    if done.contains(&ty) {
-        return false;
-    }
-    if active.contains(&ty) {
-        return true;
-    }
-    active.push(ty);
-    let cycle = match types.get(ty) {
-        Type::Array { elem, .. } | Type::Vector { elem, .. } => {
-            type_has_direct_cycle(types, *elem, active, done)
-        }
-        Type::Struct { fields, .. } => fields
-            .iter()
-            .any(|field| type_has_direct_cycle(types, *field, active, done)),
-        _ => false,
+/// For every type, whether it reaches a cycle through what it contains
+/// directly (array and vector elements, struct fields). One depth-first walk
+/// with an explicit stack covers every type: asking each named struct on its
+/// own was cubic in the length of a chain of structs (8,000 took 8.9 s), and
+/// recursion would overflow the stack on a long one.
+fn types_reaching_a_cycle(types: &TypeTable) -> Vec<bool> {
+    const UNSEEN: u8 = 0;
+    const ON_STACK: u8 = 1;
+    const DONE: u8 = 2;
+    let child = |ty: TypeId, index: usize| match types.get(ty) {
+        Type::Array { elem, .. } | Type::Vector { elem, .. } => (index == 0).then_some(*elem),
+        Type::Struct { fields, .. } => fields.get(index).copied(),
+        _ => None,
     };
-    active.pop();
-    if !cycle {
-        done.push(ty);
+    let mut state = vec![UNSEEN; types.len()];
+    let mut reaches = vec![false; types.len()];
+    // (type, next child, reaches a cycle so far)
+    let mut stack: Vec<(TypeId, usize, bool)> = Vec::new();
+    for (root, _) in types.iter() {
+        if state[root as usize] != UNSEEN {
+            continue;
+        }
+        state[root as usize] = ON_STACK;
+        stack.push((root, 0, false));
+        while let Some(frame) = stack.last_mut() {
+            let (ty, next, _) = *frame;
+            match child(ty, next) {
+                Some(field) => {
+                    frame.1 += 1;
+                    match state.get(field as usize) {
+                        Some(&UNSEEN) => {
+                            state[field as usize] = ON_STACK;
+                            stack.push((field, 0, false));
+                        }
+                        // A back edge: `field` contains `ty`.
+                        Some(&ON_STACK) => frame.2 = true,
+                        Some(_) => frame.2 |= reaches[field as usize],
+                        None => {}
+                    }
+                }
+                None => {
+                    let Some((ty, _, cycle)) = stack.pop() else {
+                        break;
+                    };
+                    state[ty as usize] = DONE;
+                    reaches[ty as usize] = cycle;
+                    if let Some(parent) = stack.last_mut() {
+                        parent.2 |= cycle;
+                    }
+                }
+            }
+        }
     }
-    cycle
+    reaches
 }
 
 fn intrinsic_base_is(name: &str, base: &str) -> bool {
@@ -1242,14 +1270,18 @@ pub(crate) fn cast_is_valid(module: &Module, op: CastOp, from: TypeId, to: TypeI
     }
 }
 
-fn gep_struct_index(module: &Module, operand: &Operand, vector: bool) -> Option<u128> {
+/// The field a GEP struct index selects: a constant integer, or a vector
+/// whose lanes all select the same field (an integer splat, a
+/// `zeroinitializer`, or equal elements), as C++ takes a splat's value.
+/// The verifier and the bitcode reader's type IDs share it.
+pub fn gep_struct_index(module: &Module, operand: &Operand) -> Option<u128> {
     let OperandKind::Const(id) = operand.kind() else {
         return None;
     };
     match &module.constant(id).kind {
-        ConstKind::Int(value) if !vector => Some(*value),
-        ConstKind::ZeroInitializer if vector => Some(0),
-        ConstKind::Aggregate(values) if vector => {
+        ConstKind::Int(value) => Some(*value),
+        ConstKind::ZeroInitializer => Some(0),
+        ConstKind::Aggregate(values) => {
             let mut result = None;
             for value in values {
                 let ConstKind::Int(value) = module.constant(*value).kind else {
@@ -1332,8 +1364,7 @@ fn verify_gep(
                     errors.push(Error::verify("invalid getelementptr indices"));
                     return;
                 }
-                let Some(value) = gep_struct_index(module, &index.value, index_len.is_some())
-                else {
+                let Some(value) = gep_struct_index(module, &index.value) else {
                     errors.push(Error::verify(
                         "getelementptr struct index is not a constant integer",
                     ));
@@ -1587,7 +1618,7 @@ fn verify_immarg_ranges(
     for (index, arg) in data.args.iter().enumerate() {
         let mut texts = Vec::new();
         collect_effective_attribute_texts(module, function.param_attrs(index), 0, &mut texts);
-        if !texts.iter().any(|text| text == "immarg") {
+        if !texts.contains(&"immarg") {
             continue;
         }
         let Some((_, lower, upper)) = texts.iter().find_map(|text| range_attribute_bounds(text))
@@ -1648,7 +1679,7 @@ fn verify_attribute_slot(
 ) {
     let mut texts = Vec::new();
     collect_effective_attribute_texts(module, attrs, 0, &mut texts);
-    let immarg_incompatible = texts.iter().any(|text| text == "immarg")
+    let immarg_incompatible = texts.contains(&"immarg")
         && texts.iter().any(|text| {
             let name = text.split(['(', ' ', '=']).next().unwrap_or("");
             name != "immarg" && name != "range"
@@ -1742,7 +1773,7 @@ fn verify_attribute_slot(
                     errors.push(Error::verify(format!(
                         "'range' is only valid on parameters and returns in {context}"
                     )));
-                } else if let Some(bitwidth) = range_attribute_bitwidth(&text) {
+                } else if let Some(bitwidth) = range_attribute_bitwidth(text) {
                     let actual = ty.and_then(|ty| integer_or_vector_element_bits(module, ty));
                     if actual != Some(bitwidth) {
                         errors.push(Error::verify(format!(
@@ -1756,43 +1787,44 @@ fn verify_attribute_slot(
     }
 }
 
-fn collect_effective_attribute_texts(
-    module: &Module,
-    attrs: &[Attribute],
+fn collect_effective_attribute_texts<'a>(
+    module: &'a Module,
+    attrs: &'a [Attribute],
     depth: usize,
-    out: &mut Vec<String>,
+    out: &mut Vec<&'a str>,
 ) {
     if depth > 8 {
         return;
     }
     for attr in attrs {
-        if !is_group_ref(attr) {
-            out.push(attr.0.trim().to_string());
+        if !is_group_ref(&attr.0) {
+            out.push(attr.0.trim());
         }
     }
     for attr in attrs {
-        if !is_group_ref(attr) {
-            continue;
+        if let Some(number) = group_ref_number(&attr.0) {
+            collect_group_texts(module, number, depth + 1, out);
         }
-        let Some(number) = attr
-            .0
-            .trim()
-            .strip_prefix('#')
-            .and_then(|value| value.parse().ok())
-        else {
-            continue;
-        };
-        let Some(group) = module.attr_group_text(number) else {
-            continue;
-        };
-        let parts = split_attribute_text(group)
-            .into_iter()
-            .map(Attribute)
-            .collect::<Vec<_>>();
-        collect_effective_attribute_texts(module, &parts, depth + 1, out);
     }
 }
 
+/// The texts of group `number` and of the groups it names, in the order of
+/// collect_effective_attribute_texts.
+fn collect_group_texts<'a>(module: &'a Module, number: u32, depth: usize, out: &mut Vec<&'a str>) {
+    if depth > 8 {
+        return;
+    }
+    let Some(Ok(parts)) = module.attr_group_parts(number) else {
+        return;
+    };
+    // Parts are trimmed.
+    out.extend(parts.clone().filter(|part| !part.starts_with('#')));
+    for part in parts {
+        if let Some(Ok(number)) = part.strip_prefix('#').map(str::parse) {
+            collect_group_texts(module, number, depth + 1, out);
+        }
+    }
+}
 fn range_attribute_bitwidth(text: &str) -> Option<u32> {
     text.trim()
         .strip_prefix("range(i")?
@@ -1896,20 +1928,19 @@ fn collect_effective_attribute(
         return;
     }
     for attr in attrs {
-        if !is_group_ref(attr) {
-            apply_effective_attribute(attr, name, current);
+        if !is_group_ref(&attr.0) {
+            apply_effective_attribute(&attr.0, name, current);
         }
     }
     for attr in attrs {
-        if is_group_ref(attr) {
-            expand_effective_group(module, attr, name, depth + 1, current);
+        if let Some(number) = group_ref_number(&attr.0) {
+            expand_effective_group(module, number, name, depth + 1, current);
         }
     }
 }
-
 fn expand_effective_group(
     module: &Module,
-    attr: &Attribute,
+    number: u32,
     name: &str,
     depth: usize,
     current: &mut Option<String>,
@@ -1917,33 +1948,33 @@ fn expand_effective_group(
     if depth > 8 {
         return;
     }
-    let Some(number) = attr
-        .0
-        .trim()
-        .strip_prefix('#')
-        .and_then(|value| value.parse().ok())
-    else {
+    let Some(Ok(parts)) = module.attr_group_parts(number) else {
         return;
     };
-    let Some(group) = module.attr_group_text(number) else {
-        return;
-    };
-    for part in split_attribute_text(group) {
-        let part = Attribute(part);
-        if is_group_ref(&part) {
-            expand_effective_group(module, &part, name, depth + 1, current);
-        } else {
-            apply_effective_attribute(&part, name, current);
+    // Parts are trimmed; most are not references.
+    for part in parts {
+        match part.strip_prefix('#') {
+            None => apply_trimmed_effective_attribute(part, name, current),
+            Some(number) => {
+                if let Ok(number) = number.parse() {
+                    expand_effective_group(module, number, name, depth + 1, current);
+                }
+            }
         }
     }
 }
-
-fn is_group_ref(attr: &Attribute) -> bool {
-    attr.0.trim_start().starts_with('#')
+fn is_group_ref(text: &str) -> bool {
+    text.trim_start().starts_with('#')
 }
 
-fn apply_effective_attribute(attr: &Attribute, name: &str, current: &mut Option<String>) {
-    let text = attr.0.trim();
+fn group_ref_number(text: &str) -> Option<u32> {
+    text.trim().strip_prefix('#')?.parse().ok()
+}
+fn apply_effective_attribute(text: &str, name: &str, current: &mut Option<String>) {
+    apply_trimmed_effective_attribute(text.trim(), name, current);
+}
+
+fn apply_trimmed_effective_attribute(text: &str, name: &str, current: &mut Option<String>) {
     let Some(rest) = text.strip_prefix(name) else {
         return;
     };
@@ -1954,49 +1985,6 @@ fn apply_effective_attribute(attr: &Attribute, name: &str, current: &mut Option<
         return;
     }
     *current = Some(text.to_string());
-}
-
-fn split_attribute_text(text: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let mut current = String::new();
-    let mut quoted = false;
-    let mut escaped = false;
-    let mut depth = 0usize;
-    for ch in text.chars() {
-        if escaped {
-            current.push(ch);
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' if quoted => {
-                current.push(ch);
-                escaped = true;
-            }
-            '"' => {
-                quoted = !quoted;
-                current.push(ch);
-            }
-            '(' if !quoted => {
-                depth += 1;
-                current.push(ch);
-            }
-            ')' if !quoted => {
-                depth = depth.saturating_sub(1);
-                current.push(ch);
-            }
-            ch if ch.is_whitespace() && !quoted && depth == 0 => {
-                if !current.is_empty() {
-                    parts.push(std::mem::take(&mut current));
-                }
-            }
-            _ => current.push(ch),
-        }
-    }
-    if !current.is_empty() {
-        parts.push(current);
-    }
-    parts
 }
 
 fn verify_function(
@@ -2619,11 +2607,6 @@ fn verify_instruction(
                     errors,
                     "callbr indirect destination",
                 );
-            }
-            for (index, destination) in indirect_dests.iter().enumerate() {
-                if indirect_dests[..index].contains(destination) {
-                    errors.push(Error::verify("callbr has a duplicate indirect destination"));
-                }
             }
             let supported_intrinsic = match callee.kind() {
                 OperandKind::Function(id) => module
@@ -3395,7 +3378,14 @@ fn verify_ifunc_resolver(
         )));
         return;
     };
-    let Some(function) = module.functions.try_get(function) else {
+    // A placeholder from a reference that was never defined has no type.
+    // LLParser rejects it ("use of undefined value"); without the type there
+    // is nothing more to check.
+    let Some(function) = module
+        .functions
+        .try_get(function)
+        .filter(|function| module.types.is_valid(function.ty))
+    else {
         errors.push(Error::verify(format!(
             "ifunc @{name} resolver is undefined"
         )));

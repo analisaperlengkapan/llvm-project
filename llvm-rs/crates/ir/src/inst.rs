@@ -4,6 +4,8 @@ use core::fmt;
 use core::num::NonZeroU64;
 use std::sync::Arc;
 
+use llvm_rust_support::FastHashMap;
+
 use crate::constant::ConstId;
 use crate::debug::DebugRecord;
 use crate::function::BlockId;
@@ -874,8 +876,29 @@ pub fn merge_metadata_attachments(
     attachments: &mut Vec<MetadataAttachment>,
     new: impl IntoIterator<Item = MetadataAttachment>,
 ) {
+    // A short list is searched; a long one gets an index by kind, since
+    // searching for each attachment was quadratic: 16,000 kinds on one
+    // instruction took 200 ms to parse and as long to read.
+    const SEARCHED: usize = 16;
+    let mut positions: Option<FastHashMap<String, usize>> = None;
     for attachment in new {
-        set_metadata_attachment(attachments, attachment);
+        if positions.is_none() && attachments.len() < SEARCHED {
+            set_metadata_attachment(attachments, attachment);
+            continue;
+        }
+        let positions = positions.get_or_insert_with(|| {
+            let mut positions = FastHashMap::default();
+            for (index, existing) in attachments.iter().enumerate() {
+                positions.entry(existing.kind.clone()).or_insert(index);
+            }
+            positions
+        });
+        if let Some(&index) = positions.get(attachment.kind.as_str()) {
+            attachments[index] = attachment;
+        } else {
+            positions.insert(attachment.kind.clone(), attachments.len());
+            attachments.push(attachment);
+        }
     }
 }
 
@@ -1186,7 +1209,35 @@ impl InstKind {
 
 #[cfg(test)]
 mod tests {
-    use super::{InstKind, Instruction};
+    use super::{
+        InstKind, Instruction, MetadataAttachment, merge_metadata_attachments,
+        set_metadata_attachment,
+    };
+    use crate::module::MetadataId;
+
+    #[test]
+    fn merging_a_long_list_matches_setting_one_at_a_time() {
+        let attachment = |kind: usize, node: u32| MetadataAttachment {
+            kind: format!("k{kind}"),
+            node: MetadataId::from_raw(node),
+        };
+        // A kind twice at the start (as on a global object), then more
+        // kinds than are searched, with repeats that replace earlier nodes.
+        let start = vec![attachment(0, 0), attachment(1, 1), attachment(0, 2)];
+        let new: Vec<MetadataAttachment> = (0..100)
+            .map(|index| attachment(index % 40, 10 + index as u32))
+            .collect();
+        let mut merged = start.clone();
+        merge_metadata_attachments(&mut merged, new.clone());
+        let mut one_at_a_time = start;
+        for attachment in new {
+            set_metadata_attachment(&mut one_at_a_time, attachment);
+        }
+        assert_eq!(merged, one_at_a_time);
+        assert_eq!(merged.len(), 41);
+        assert_eq!(merged[0], attachment(0, 90));
+        assert_eq!(merged[2], attachment(0, 2));
+    }
 
     #[test]
     #[cfg(target_pointer_width = "64")]

@@ -746,13 +746,15 @@ entry:
 
 %T = type { %T }
 "#;
-    let module = parse_module(recursive).expect("parse recursive atomicrmw");
-    let errors = verify_module(&module).expect_err("recursive atomicrmw must fail");
-    assert!(errors.iter().any(|error| {
+    // C++ rejects the argument type before it reaches %T; either way the
+    // module is rejected without sizing %T.
+    let error = parse_module(recursive).expect_err("recursive atomicrmw must fail");
+    assert!(
         error
             .message
-            .contains("atomicrmw operand type is not supported")
-    }));
+            .contains("identified structure type 'T' is recursive"),
+        "{error}"
+    );
 
     let recursive_cmpxchg = r#"
 define { %T, i1 } @bad(ptr %p, %T %c, %T %n) {
@@ -763,13 +765,13 @@ entry:
 
 %T = type { %T }
 "#;
-    let module = parse_module(recursive_cmpxchg).expect("parse recursive cmpxchg");
-    let errors = verify_module(&module).expect_err("recursive cmpxchg must fail");
-    assert!(errors.iter().any(|error| {
+    let error = parse_module(recursive_cmpxchg).expect_err("recursive cmpxchg must fail");
+    assert!(
         error
             .message
-            .contains("cmpxchg operand must have integer or pointer type")
-    }));
+            .contains("identified structure type 'T' is recursive"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -1004,6 +1006,27 @@ cont:
 "#;
     let printed = roundtrip(source);
     assert!(printed.contains("to label %cont []"), "{printed}");
+}
+
+#[test]
+fn callbr_allows_repeated_indirect_destinations() {
+    // The C++ verifier has no check for a repeated destination, and C++
+    // llvm-as accepts this module.
+    let source = r#"
+define void @f() {
+entry:
+  callbr void asm "", "!i,!i"() to label %d [label %a, label %a]
+d:
+  ret void
+a:
+  ret void
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains("to label %d [label %a, label %a]"),
+        "{printed}"
+    );
 }
 
 #[test]
@@ -2458,8 +2481,14 @@ define void @f() {
   ret void
 }
 "#;
+    // C++ rejects %T as its body is set, before the alloca.
     let error = parse_module(source).expect_err("recursive alloca must fail");
-    assert!(error.message.contains("unsized"), "{error}");
+    assert!(
+        error
+            .message
+            .contains("identified structure type 'T' is recursive"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -3866,8 +3895,10 @@ attributes #0 = { "custom"="keep align 16 here" }
 define void @g() #0 {
   ret void
 }
-attributes #0 = { "custom"="keep align 16 here" align 16 }
+attributes #0 = { "custom"="keep align 16 here" align=16 }
 "#;
+    // In a group, LLParser takes `align=N` and rejects `align N` ("expected
+    // '=' here").
     let module = parse_module(combined).expect("parse quoted text with real alignment");
     assert_eq!(
         module.attr_group_text(0),

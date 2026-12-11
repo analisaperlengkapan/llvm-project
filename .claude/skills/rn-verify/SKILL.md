@@ -14,6 +14,7 @@ cargo xtask ci                              # fmt, clippy -D warnings, tests, de
 cargo xtask diff                            # differential corpus vs build/oracle-assert
 cargo xtask lit --check                     # no regression in status/lit-ledger.json
 cargo xtask perf-guard rust-native         # instructions + peak RSS vs the base branch (>3% = regression)
+cargo xtask scale --check                   # every tool linear in its input (N vs 8N per construct)
 ```
 
 Prerequisites: `build/oracle-assert` exists (`cargo xtask oracle assert`, run
@@ -27,6 +28,9 @@ Interpretation:
 - A `perf-guard` REGRESSION in instructions on a change meant to be faster
   can be a proxy artefact (cache or branch effects): confirm with
   `cargo xtask bench` wall-time numbers before arguing it in the PR.
+- A `scale` failure names the shape and tool that grew more than 24x from N
+  to 8N: profile that shape (`--shape NAME`, inputs in build/scale) and
+  replace the scan, do not raise the threshold.
 - `diff` failures in M1 are expected until the backlog is done; compare the
   PASS count with the last recorded run, not with zero.
 

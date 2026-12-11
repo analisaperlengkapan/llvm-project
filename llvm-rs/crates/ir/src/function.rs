@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use llvm_rust_support::{Arena, FastHashMap, Idx, Symbol};
+use llvm_rust_support::{Arena, FastHashMap, FastHashSet, Idx, Symbol};
 
 use crate::inst::{Attribute, InstId, Instruction, MetadataAttachment};
 use crate::linkage::{Linkage, Visibility};
@@ -526,6 +526,15 @@ impl Function {
         self.set_extra(attachments, |extras| &mut extras.metadata);
     }
 
+    /// Appends a metadata attachment, keeping any earlier one of the same
+    /// kind, as `GlobalObject::addMetadata` does.
+    pub fn push_metadata(&mut self, attachment: MetadataAttachment) {
+        self.extras_mut()
+            .metadata
+            .get_or_insert_with(Vec::new)
+            .push(attachment);
+    }
+
     /// Creates an empty function with room for a typical body.
     pub fn with_capacity(
         name: Symbol,
@@ -885,11 +894,20 @@ impl Function {
     ///
     /// Forward branches are resolved by this placeholder and filled in when
     /// the label is parsed.
+    ///
+    /// This scans every block: a caller that resolves many names (the
+    /// parser) keeps its own map and calls `add_block_placeholder`.
     #[inline]
     pub fn block_or_insert(&mut self, name: Symbol) -> BlockId {
         if let Some(id) = self.block_lookup(name) {
             return id;
         }
+        self.add_block_placeholder(name)
+    }
+
+    /// Adds a named block that is not defined yet, without looking for an
+    /// existing block of that name.
+    pub fn add_block_placeholder(&mut self, name: Symbol) -> BlockId {
         let mut block = Block {
             name_and_slot: 0,
             order: BLOCK_ORDER_UNDEFINED,
@@ -935,13 +953,12 @@ impl Function {
     }
 
     /// Returns the definition-order position of a defined block.
+    ///
+    /// Each defined block stores its position, which `define_block` and
+    /// `move_blocks_before` keep equal to its index in `block_order`.
     pub fn block_position(&self, id: BlockId) -> Option<usize> {
-        if let Some(extras) = &self.extras
-            && self.blocks_reordered
-        {
-            return extras.block_order.iter().position(|block| *block == id);
-        }
-        (id.index() < self.defined_blocks as usize).then_some(id.index())
+        let block = self.blocks.try_get(id)?;
+        block.is_defined().then_some(block.order as usize)
     }
 
     /// Returns a block by definition-order position.
@@ -985,15 +1002,58 @@ impl Function {
         self.blocks[id].set_name(Some(name));
     }
 
-    /// Moves a block immediately before `before` in definition order.
-    pub fn move_block_before(&mut self, block: BlockId, before: BlockId) {
-        let mut order: Vec<BlockId> = self.blocks_in_order().map(|(id, _)| id).collect();
-        order.retain(|id| *id != block);
-        let position = order
-            .iter()
-            .position(|id| *id == before)
-            .unwrap_or(order.len());
-        order.insert(position, block);
+    /// Moves each `(block, before)` pair's block immediately before `before`
+    /// in definition order, as if moved one pair at a time: blocks moved
+    /// before the same block keep the order of `moves`, and a block moved
+    /// before a block that is not defined goes to the end.
+    ///
+    /// The order is rebuilt once. Moving each block on its own rebuilt it
+    /// per block, which was quadratic.
+    pub fn move_blocks_before(&mut self, moves: &[(BlockId, BlockId)]) {
+        let moved: FastHashSet<BlockId> = moves.iter().map(|(block, _)| *block).collect();
+        // A block moved twice, or moved before a block that moves too,
+        // depends on the order of the moves: apply them one at a time.
+        if moved.len() != moves.len() || moves.iter().any(|(_, before)| moved.contains(before)) {
+            for &(block, before) in moves {
+                let mut order: Vec<BlockId> = self.blocks_in_order().map(|(id, _)| id).collect();
+                order.retain(|id| *id != block);
+                let position = order
+                    .iter()
+                    .position(|id| *id == before)
+                    .unwrap_or(order.len());
+                order.insert(position, block);
+                self.set_block_order(order);
+            }
+            return;
+        }
+        let mut ahead: FastHashMap<BlockId, Vec<BlockId>> = FastHashMap::default();
+        for &(block, before) in moves {
+            ahead.entry(before).or_default().push(block);
+        }
+        let mut order = Vec::with_capacity(self.defined_blocks as usize + moves.len());
+        for (id, _) in self.blocks_in_order() {
+            if moved.contains(&id) {
+                continue;
+            }
+            if let Some(blocks) = ahead.remove(&id) {
+                order.extend(blocks);
+            }
+            order.push(id);
+        }
+        // Moved before a block that is not in the order: to the end.
+        for &(block, before) in moves {
+            if ahead.contains_key(&before) {
+                order.push(block);
+            }
+        }
+        self.set_block_order(order);
+    }
+
+    /// Replaces the definition order, keeping each block's position.
+    fn set_block_order(&mut self, order: Vec<BlockId>) {
+        for (index, id) in order.iter().enumerate() {
+            self.blocks[*id].order = index as u32;
+        }
         self.extras_mut().block_order = order;
         self.blocks_reordered = true;
     }
@@ -1292,6 +1352,46 @@ mod tests {
         assert!(function.blocks[block].name_is_slot());
         assert_eq!(function.blocks[block].name(), Some(Symbol::from_raw(9)));
     }
+    #[test]
+    fn moving_blocks_together_matches_moving_them_one_at_a_time() {
+        fn order(function: &Function) -> Vec<u32> {
+            function.blocks_in_order().map(|(id, _)| id.raw()).collect()
+        }
+        let cases: &[&[(u32, u32)]] = &[
+            // Edge blocks before their targets, two before the same one.
+            &[(6, 2), (7, 4), (8, 2)],
+            // A block moved twice, and one moved before a moving block.
+            &[(6, 2), (6, 4), (7, 6)],
+            // Before a block that is not defined: to the end.
+            &[(6, 9), (7, 0)],
+        ];
+        for moves in cases {
+            let build = || {
+                let mut function = Function::new(Symbol::default(), 0);
+                for _ in 0..9 {
+                    function.add_block(None);
+                }
+                function.block_or_insert(Symbol::from_raw(1));
+                function
+            };
+            let moves: Vec<(BlockId, BlockId)> = moves
+                .iter()
+                .map(|&(block, before)| (BlockId::from_raw(block), BlockId::from_raw(before)))
+                .collect();
+            let mut together = build();
+            together.move_blocks_before(&moves);
+            let mut one_by_one = build();
+            for &pair in &moves {
+                one_by_one.move_blocks_before(&[pair]);
+            }
+            assert_eq!(order(&together), order(&one_by_one), "{moves:?}");
+            for (position, (id, _)) in together.blocks_in_order().enumerate() {
+                assert_eq!(together.block_position(id), Some(position));
+                assert_eq!(together.block_at(position), Some(id));
+            }
+        }
+    }
+
     #[test]
     fn block_lookup_scans_current_names() {
         let mut function = Function::new(Symbol::default(), 0);

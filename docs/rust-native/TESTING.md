@@ -76,16 +76,73 @@ Later milestones compare objects with `llvm-readobj --all` and
 
 ## 4. Fuzzing (from M1)
 
-`llvm-rs/fuzz/` (cargo-fuzz, nightly; rule R6 allows this) has:
+```sh
+cargo xtask fuzz all --seconds 300 --jobs 16 --keep-going   # every target, every crash
+cargo xtask fuzz assemble --minimize build/fuzz/artifacts/assemble/crash-...
+```
 
-- crash fuzzing: lexer, parser, bitcode reader, verifier, later the assembler
-  parser and object readers;
+`llvm-rs/fuzz/` is a cargo-fuzz project. It is its own workspace, built with
+the nightly pinned in its `rust-toolchain.toml` (rule R6 allows this). The
+targets are thin wrappers around `llvm_rust_tools::fuzz`:
+
+| Target | Code path | A finding is |
+| --- | --- | --- |
+| `assemble` | llvm-as: parse, verify, print | a panic, hang (>10 s) or >2 GB |
+| `disassemble` | llvm-dis: read bitcode, verify, print | the same |
+| `roundtrip` | modules that verify: print → parse → print gives the same text; a second bitcode write/read cycle changes nothing | the same, or a difference |
+
+Details:
+- **Seeds:** the `.ll` and `.bc` files of `llvm/test/{Assembler,Bitcode,
+  Verifier,Feature}` and `tests/corpus`, plus `fuzz/regressions/<target>/`.
+- **Output:** the corpus grows in `build/fuzz/corpus`. Each campaign writes
+  its findings to a directory of its own,
+  `build/fuzz/artifacts/<target>/<time>-<pid>/`. libFuzzer names an input
+  after its hash, and with `--keep-going` it exits with its last child's
+  status. A crash that an earlier campaign already found would otherwise
+  overwrite the old file and go uncounted.
+- **No sanitizer:** the core forbids `unsafe`, so the targets build without
+  one (`-s none`). They keep debug assertions and overflow checks, so integer
+  overflow is a finding too. Without a sanitizer, a stack overflow kills
+  the process before libFuzzer can save the input. Fork mode still counts
+  it (`oom/timeout/crash: A/B/C`), and xtask fails a campaign whose last
+  count is not zero, whether or not an input was saved.
+
+`rn-fuzz.yml` runs every target:
+- daily for 15 minutes each, with the corpus cached across runs;
+- for 2 minutes on pull requests that touch the crates.
+
+A finding in `assemble` or `disassemble` fails the run. `roundtrip` still
+fails on the known gaps below, so its findings are uploaded without failing
+the run until that backlog is empty. Every run uploads its findings.
+
+Every crash becomes a test (rule R7):
+1. minimize the input, or reduce it by hand to a readable one;
+2. fix the bug. Compare with the oracle first: Rust follows C++ wherever C++
+   is defined. Where C++ also crashes, asserts or exhausts memory, the fix is
+   a divergence with an entry in `divergences.md` (ADR-0010);
+3. add the input to `fuzz/regressions/<target>/`. `cargo test` replays those
+   inputs with the stable toolchain (`crates/tools/tests/fuzz_regressions.rs`);
+4. assert what Rust does on it in a Rust test (`fuzz/regressions/README.md`
+   says where). The replay alone only proves the absence of a panic.
+
+Known `roundtrip` gaps, found by the first campaign and not fixed yet:
+- the bitcode writer and reader disagree on attribute encodings: enum
+  attribute codes the reader does not know, parameter attributes, integer
+  attributes, `denormal_fpenv` modes, `nofpclass` names;
+- the bitcode writer rejects metadata strings in some operand positions,
+  and some function constants;
+- printing a parsed module and parsing it again changes the text;
+- a second bitcode write/read cycle changes the module;
+- a few printed modules do not parse again (forward references to functions,
+  alignments that are not a power of two).
+
+The M1 exit gate asks for 24 hours without a finding.
+
+Still to come:
 - differential fuzzing: generated IR (`llvm-stress` from the oracle, mutated
   corpus) through both implementations, comparing results;
 - execution fuzzing for codegen (M4+): csmith and yarpgen programs compiled by
   both back ends and executed; outputs must match.
-
-Every crash becomes a corpus file and a test.
 
 ## 5. Translation validation for optimisations (from M6)
 

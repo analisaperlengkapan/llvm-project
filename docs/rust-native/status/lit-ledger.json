@@ -13,14 +13,14 @@
  ],
  "summary": {
   "all": {
-   "FAIL": 543,
-   "PASS": 767,
+   "FAIL": 532,
+   "PASS": 778,
    "UNSUPPORTED": 35,
    "XFAIL": 1
   },
   "exercising_rust_tools": {
-   "FAIL": 539,
-   "PASS": 589,
+   "FAIL": 528,
+   "PASS": 600,
    "UNSUPPORTED": 33,
    "XFAIL": 1
   }
@@ -415,15 +415,15 @@
    "rust": true
   },
   "Assembler/align-param-attr-error0.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/align-param-attr-error1.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/align-param-attr-error2.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/align-param-attr-format.ll": {
@@ -675,7 +675,7 @@
    "rust": true
   },
   "Assembler/captures-errors.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/captures.ll": {
@@ -1823,7 +1823,7 @@
    "rust": true
   },
   "Assembler/mustprogress-parse-error-2.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/musttail-invalid-1.ll": {
@@ -1839,7 +1839,7 @@
    "rust": true
   },
   "Assembler/mutually-recursive-types.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/named-metadata.ll": {
@@ -1855,7 +1855,7 @@
    "rust": true
   },
   "Assembler/nofpclass-invalid.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/nofpclass.ll": {
@@ -2187,7 +2187,7 @@
    "rust": true
   },
   "Assembler/unsized-recursive-type.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/unsupported-constexprs.ll": {
@@ -2203,11 +2203,11 @@
    "rust": false
   },
   "Assembler/uwtable-1.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/uwtable-2.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/vbool-cmp.ll": {
@@ -2331,7 +2331,7 @@
    "rust": true
   },
   "Bitcode/PR23310.test": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Bitcode/aarch64-addp-upgrade.ll": {
