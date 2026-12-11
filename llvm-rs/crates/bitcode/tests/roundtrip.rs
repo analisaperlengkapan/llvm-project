@@ -4219,6 +4219,25 @@ fn typed_pointer_records_take_the_element_type_of_their_own_pointer() {
 }
 
 #[test]
+fn a_shared_zero_aggregate_is_checked_once() {
+    // 64 nested `[2 x ...]` levels of zero, each level one constant that the
+    // next uses twice: checking every path for zero took 2^64 steps, where
+    // C++ reads each level as a `ConstantAggregateZero`. From
+    // `rn_typed_bitcode.py zero_dag`; the `.ll` file is the C++ oracle's.
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let bytes = fs::read(fixtures.join("typed_pointer_zero_dag.bc")).expect("fixture");
+    let expected =
+        fs::read_to_string(fixtures.join("typed_pointer_zero_dag.ll")).expect("C++ output");
+    let global = |text: &str| {
+        text.lines()
+            .find(|line| line.starts_with('@'))
+            .map(str::to_owned)
+    };
+    let read = read_bitcode(&bytes).expect("read");
+    assert_eq!(global(&print_module(&read)), global(&expected));
+}
+
+#[test]
 fn a_later_group_replaces_an_earlier_value_of_the_same_kind() {
     // In LLParser's group merge a later group replaces an earlier value of
     // the same kind: `@f` asks for `preservesign` and `@g` for `ieee`. With

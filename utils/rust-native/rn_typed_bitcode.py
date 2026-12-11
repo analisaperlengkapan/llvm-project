@@ -16,6 +16,8 @@ whose `.ll` files are `llvm-dis` output from the C++ oracle):
                     pointers to { i32, i64 }, whose struct index is a vector:
                     zeroinitializer (field 0, i32), a data vector
                     <i32 1, i32 1> or an integer splat of 1 (field 1, i64)
+  zero_dag          a global of 64 nested [2 x ...] arrays of zero, each
+                    level one constant used twice by the next
 In every pointer variant the lowest pointer slot of the type table is an
 unrelated i64*, so a reader that takes the element type from the opaque
 pointer type instead of the pointer's own type ID reads i64.
@@ -24,10 +26,10 @@ import sys
 
 # Block IDs, record codes and type codes from LLVMBitCodes.h.
 MODULE_BLOCK, CONSTANTS_BLOCK, FUNCTION_BLOCK, TYPE_BLOCK_NEW = 8, 11, 12, 17
-MODULE_VERSION, MODULE_FUNCTION = 1, 8
+MODULE_VERSION, MODULE_GLOBALVAR, MODULE_FUNCTION = 1, 7, 8
 TYPE_NUMENTRY, TYPE_VOID, TYPE_INTEGER, TYPE_POINTER = 1, 2, 7, 8
-TYPE_VECTOR, TYPE_STRUCT_ANON, TYPE_FUNCTION = 12, 18, 21
-CST_SETTYPE, CST_NULL, CST_INTEGER, CST_DATA = 1, 2, 4, 22
+TYPE_ARRAY, TYPE_VECTOR, TYPE_STRUCT_ANON, TYPE_FUNCTION = 11, 12, 18, 21
+CST_SETTYPE, CST_NULL, CST_INTEGER, CST_AGGREGATE, CST_DATA = 1, 2, 4, 7, 22
 INST_DECLAREBLOCKS, INST_CAST, INST_EXTRACTELT, INST_RET, INST_BR = 1, 3, 6, 10, 11
 INST_LOAD, INST_STOREATOMIC, INST_GEP = 20, 42, 43
 
@@ -200,10 +202,34 @@ def vector_gep(index) -> bytes:
     return module(body)
 
 
+def global_of(w, types, constants):
+    """`@0 = global` the last of `constants`, of the last of `types`.
+
+    Each constant is (type index, record code, operands); an aggregate's
+    operands are absolute value IDs, and value k + 1 is constant k.
+    """
+    pointer = len(types)
+    w.types(types + [(TYPE_POINTER, [pointer - 1, 0])])
+    # GLOBALVAR: [pointer type, isconst, initid + 1, linkage, align, section]
+    w.record(MODULE_GLOBALVAR, [pointer, 0, len(constants) + 1, 0, 0, 0])
+    w.enter(CONSTANTS_BLOCK, 4)
+    for ty, code, ops in constants:
+        w.record(CST_SETTYPE, [ty])
+        w.record(code, ops)
+    w.end()
+
+
+def zero_dag(depth=64) -> bytes:
+    types = [(TYPE_INTEGER, [32])] + [(TYPE_ARRAY, [2, k]) for k in range(depth)]
+    constants = [(0, CST_NULL, [])] + [(k + 1, CST_AGGREGATE, [k + 1, k + 1]) for k in range(depth)]
+    return module(lambda w: global_of(w, types, constants))
+
+
 FIXTURES = {
     "store": lambda: pointer_fixture("store"),
     "load": lambda: pointer_fixture("load"),
     **{name: (lambda index=index: vector_gep(index)) for name, index in VECTOR_INDEX.items()},
+    "zero_dag": zero_dag,
 }
 
 
