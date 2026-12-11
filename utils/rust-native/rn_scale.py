@@ -596,13 +596,21 @@ def measure(args, name: str, size: int, generate, rust_only: bool, runs: int) ->
     return times, errors
 
 
+def positive_int(text: str) -> int:
+    """An argparse type: a count of at least one, so a check measures."""
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be at least 1, not {value}")
+    return value
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--rust-bin", type=Path, required=True, help="directory with llvm-as-rust and llvm-dis-rust")
     parser.add_argument("--cxx-bin", type=Path, help="directory with C++ llvm-as and llvm-dis, for comparison")
     parser.add_argument("--out", type=Path, default=Path("build/scale"), help="where the generated inputs go")
     parser.add_argument("--shape", action="append", default=[], help="only this shape (repeatable)")
-    parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--runs", type=positive_int, default=3, help="runs per tool and size, best taken")
     parser.add_argument("--timeout", type=float, default=120.0, help="seconds per run")
     parser.add_argument("--max-growth", type=float, default=24.0)
     parser.add_argument("--min-ms", type=float, default=25.0)
@@ -637,13 +645,15 @@ def main() -> int:
             ]
 
         if too_fast_growing() and not small_errors and not large_errors:
-            # Confirm on a second, longer measurement; keep the best times.
+            # Confirm on a second, longer measurement, which replaces the
+            # first pair by pair: mixing the rounds (the best small time of
+            # one, the best large time of the other) can make a linear tool
+            # look super-linear.
             again_small, _ = measure(args, name, base, generate, rust_only, args.runs * 3)
             again_large, _ = measure(args, name, base * 8, generate, rust_only, args.runs * 3)
-            for times, again in ((small, again_small), (large, again_large)):
-                for key, seconds in again.items():
-                    if seconds is not None and times.get(key) is not None:
-                        times[key] = min(times[key], seconds)
+            for key in small:
+                if again_small.get(key) is not None and again_large.get(key) is not None:
+                    small[key], large[key] = again_small[key], again_large[key]
         cells = []
         flagged = []
         for key in small:

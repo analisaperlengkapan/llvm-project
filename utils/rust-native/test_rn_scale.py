@@ -79,6 +79,31 @@ class ScalingProbe(unittest.TestCase):
         code, output = self.probe(best_of)
         self.assertEqual(code, 0, output)
 
+    def test_a_linear_tool_does_not_fail_on_rounds_mixed_together(self):
+        # Round one: 1 ms and 30 ms (30x); round two: 2 ms and 28 ms (14x).
+        # The best of each size across rounds, 1 ms and 28 ms, is 28x.
+        def best_of(command, count, timeout):
+            large = source_size(command) > 500_000
+            if count == 3:
+                return (0.030 if large else 0.001), ""
+            return (0.028 if large else 0.002), ""
+
+        code, output = self.probe(best_of)
+        self.assertEqual(code, 0, output)
+        self.assertIn("2.0->28.0 ms", output)
+
+    def test_runs_must_be_at_least_one(self):
+        for runs in ["0", "-1"]:
+            with (
+                tempfile.TemporaryDirectory() as out,
+                mock.patch.object(sys, "argv", ["rn_scale.py", "--rust-bin", out, "--runs", runs, "--check"]),
+                contextlib.redirect_stderr(io.StringIO()) as stderr,
+                self.assertRaises(SystemExit) as exit,
+            ):
+                rn_scale.main()
+            self.assertEqual(exit.exception.code, 2)
+            self.assertIn("must be at least 1", stderr.getvalue())
+
     def test_a_failing_tool_fails(self):
         def best_of(command, count, timeout):
             if Path(command[0]).name == "llvm-dis-rust":
