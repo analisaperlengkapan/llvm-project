@@ -746,13 +746,15 @@ entry:
 
 %T = type { %T }
 "#;
-    let module = parse_module(recursive).expect("parse recursive atomicrmw");
-    let errors = verify_module(&module).expect_err("recursive atomicrmw must fail");
-    assert!(errors.iter().any(|error| {
+    // C++ rejects the argument type before it reaches %T; either way the
+    // module is rejected without sizing %T.
+    let error = parse_module(recursive).expect_err("recursive atomicrmw must fail");
+    assert!(
         error
             .message
-            .contains("atomicrmw operand type is not supported")
-    }));
+            .contains("identified structure type 'T' is recursive"),
+        "{error}"
+    );
 
     let recursive_cmpxchg = r#"
 define { %T, i1 } @bad(ptr %p, %T %c, %T %n) {
@@ -763,13 +765,13 @@ entry:
 
 %T = type { %T }
 "#;
-    let module = parse_module(recursive_cmpxchg).expect("parse recursive cmpxchg");
-    let errors = verify_module(&module).expect_err("recursive cmpxchg must fail");
-    assert!(errors.iter().any(|error| {
+    let error = parse_module(recursive_cmpxchg).expect_err("recursive cmpxchg must fail");
+    assert!(
         error
             .message
-            .contains("cmpxchg operand must have integer or pointer type")
-    }));
+            .contains("identified structure type 'T' is recursive"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -2479,8 +2481,14 @@ define void @f() {
   ret void
 }
 "#;
+    // C++ rejects %T as its body is set, before the alloca.
     let error = parse_module(source).expect_err("recursive alloca must fail");
-    assert!(error.message.contains("unsized"), "{error}");
+    assert!(
+        error
+            .message
+            .contains("identified structure type 'T' is recursive"),
+        "{error}"
+    );
 }
 
 #[test]

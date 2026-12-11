@@ -452,35 +452,35 @@ fn attribute_argument_lists_keep_their_spelling() {
 
 #[test]
 fn recursive_structs_are_found_in_one_walk() {
-    fn recursive(source: &str) -> Vec<String> {
-        let module = parse_module(source).expect("parses");
-        let mut names: Vec<String> = verify_module(&module)
-            .err()
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|error| {
-                let rest = error.message.strip_prefix("identified structure type '")?;
+    // The parser names the struct whose definition closed the first cycle.
+    fn first_recursive(source: &str) -> Option<String> {
+        match parse_module(source) {
+            Ok(module) => {
+                assert!(verify_module(&module).is_ok(), "{source}");
+                None
+            }
+            Err(error) => {
+                let rest = error
+                    .message
+                    .strip_prefix("identified structure type '")
+                    .unwrap_or_else(|| panic!("{source}: {error}"));
                 Some(rest.strip_suffix("' is recursive")?.to_string())
-            })
-            .collect();
-        names.sort();
-        names
+            }
+        }
     }
-    // Every struct that reaches a cycle through what it contains directly.
     assert_eq!(
-        recursive("%a = type { %b }\n%b = type { [2 x %a] }\n"),
-        ["a", "b"]
+        first_recursive("%a = type { %b }\n%b = type { [2 x %a] }\n").as_deref(),
+        Some("b")
+    );
+    assert_eq!(first_recursive("%a = type { %a }\n").as_deref(), Some("a"));
+    assert_eq!(
+        first_recursive("%a = type { %b }\n%b = type { ptr }\n%c = type { [0 x %c] }\n").as_deref(),
+        Some("c")
     );
     assert_eq!(
-        recursive("%c = type { %a }\n%a = type { %b }\n%b = type { <1 x %a> }\n"),
-        ["a", "b", "c"]
+        first_recursive("%a = type { ptr, <2 x i8> }\n%b = type { %a, [3 x %a] }\n"),
+        None
     );
-    assert_eq!(recursive("%a = type { %a }\n"), ["a"]);
-    assert_eq!(
-        recursive("%a = type { %b }\n%b = type { ptr }\n%c = type { [0 x %c] }\n"),
-        ["c"]
-    );
-    assert!(recursive("%a = type { ptr, <2 x i8> }\n%b = type { %a, [3 x %a] }\n").is_empty());
 
     // A chain of 20,000 structs: the check per struct was cubic in its
     // length (8,000 took 8.9 s), and a recursive walk would overflow.
@@ -489,5 +489,89 @@ fn recursive_structs_are_found_in_one_walk() {
         source.push_str(&format!("%s{index} = type {{ %s{} }}\n", index + 1));
     }
     source.push_str("%s20000 = type { i8 }\n");
-    assert!(recursive(&source).is_empty());
+    assert_eq!(first_recursive(&source), None);
+
+    // The verifier names every struct that reaches a cycle through what it
+    // contains directly, for modules the parser did not build.
+    let mut module = llvm_rust_ir::Module::new();
+    let types = &mut module.types;
+    let [a, b] = ["a", "b"].map(|name| types.named(name));
+    let vector = types.intern(llvm_rust_ir::Type::Vector {
+        elem: a,
+        len: 1,
+        scalable: false,
+    });
+    types.define_named("c", vec![a], false).unwrap();
+    types.define_named("a", vec![b], false).unwrap();
+    types.define_named("b", vec![vector], false).unwrap();
+    let mut names: Vec<String> = verify_module(&module)
+        .err()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|error| {
+            let rest = error.message.strip_prefix("identified structure type '")?;
+            Some(rest.strip_suffix("' is recursive")?.to_string())
+        })
+        .collect();
+    names.sort();
+    assert_eq!(names, ["a", "b", "c"]);
+}
+
+#[test]
+fn a_recursive_struct_is_rejected_where_its_definition_closes_the_cycle() {
+    // StructType::checkBody, as LLParser sets the body: the error names the
+    // struct whose definition closed the cycle, and comes before any later
+    // error. The NVVM upgrade used to size %T first, and overflowed the stack.
+    let cases = [
+        (
+            "%T = type { %T }\n\
+             declare %T @llvm.nvvm.atomic.load.add.f32.p0(ptr, %T)\n\
+             define %T @f(ptr %p, %T %v) {\n\
+             \x20 %r = call %T @llvm.nvvm.atomic.load.add.f32.p0(ptr %p, %T %v)\n\
+             \x20 ret %T %r\n\
+             }\n",
+            "'T'",
+        ),
+        (
+            "%rt1 = type { i32, { i8, %rt2, i8 }, i32 }\n\
+             %rt2 = type { i64, { i6, %rt3 } }\n\
+             %rt3 = type { %rt1 }\n\
+             define void @f(ptr %p) {\n\
+             \x20 %v = load %rt1, ptr %p\n\
+             \x20 ret void\n\
+             }\n",
+            "'rt3'",
+        ),
+        // A later parse error is never reached.
+        (
+            "%a = type { %b }\n%b = type { %a }\n@g = global i32 x\n",
+            "'b'",
+        ),
+    ];
+    for (source, name) in cases {
+        let error = parse_error(source);
+        assert!(
+            error.contains(&format!("identified structure type {name} is recursive")),
+            "{source}: {error}"
+        );
+    }
+    // The same error before the cycle closes stays the parse error.
+    let error = parse_error("%a = type { %b }\n@g = global i32 x\n%b = type { %a }\n");
+    assert!(!error.contains("recursive"), "{error}");
+}
+
+#[test]
+fn layout_of_a_recursive_struct_terminates() {
+    // The verifier rejects such a struct; layout queries made before it
+    // runs must still return.
+    let mut module = llvm_rust_ir::Module::new();
+    let t = module.types.named("T");
+    let i32_ty = module.types.int(32);
+    module
+        .types
+        .define_named("T", vec![i32_ty, t], false)
+        .unwrap();
+    let _ = module.type_store_size(t);
+    let _ = module.type_alloc_size(t);
+    let _ = module.preferred_alignment(t);
 }

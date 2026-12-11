@@ -6174,6 +6174,9 @@ struct Parser<'a> {
     pending_block_addresses: Vec<(ConstId, FuncId, Symbol)>,
     pending_deref_expressions: Vec<(MetadataId, MetadataId)>,
     implicit_intrinsics: FastHashMap<Symbol, Span>,
+    /// Named struct bodies in definition order, with where C++ would
+    /// report the struct recursive (see `parse_top_level`).
+    struct_definitions: Vec<(TypeId, Span)>,
     implicit_functions: FastHashMap<FuncId, Symbol>,
     release: Option<Box<dyn FnMut(usize) + 'a>>,
     // Once an operand names a local before its definition, definitions must
@@ -6237,6 +6240,7 @@ impl<'a> Parser<'a> {
             pending_block_addresses: Vec::new(),
             pending_deref_expressions: Vec::new(),
             implicit_intrinsics: FastHashMap::default(),
+            struct_definitions: Vec::new(),
             implicit_functions: FastHashMap::default(),
             release: None,
             saw_forward_local: false,
@@ -6313,6 +6317,27 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_top_level(&mut self) -> Result<()> {
+        let result = self.parse_top_level_entities();
+        // C++ rejects a recursive struct as the definition that closes the
+        // cycle is parsed, so nothing after it, and no later error, is seen.
+        let definitions: Vec<TypeId> = self.struct_definitions.iter().map(|&(id, _)| id).collect();
+        if let Some(index) = self.module.types.first_recursive_definition(&definitions) {
+            let (id, span) = self.struct_definitions[index];
+            let name = match self.module.types.get(id) {
+                Type::Struct {
+                    name: Some(name), ..
+                } => name.to_string(),
+                _ => String::new(),
+            };
+            return Err(Error::parse_at(
+                format!("identified structure type '{name}' is recursive"),
+                span,
+            ));
+        }
+        result
+    }
+
+    fn parse_top_level_entities(&mut self) -> Result<()> {
         loop {
             self.skip_eol();
             if self.at_eof() {
@@ -8692,6 +8717,7 @@ impl<'a> Parser<'a> {
                     .define_named(&name, fields, packed)
                     .map_err(|message| self.error(message))?;
                 self.module.register_named_type(id);
+                self.struct_definitions.push((id, self.peek().span));
             }
             Type::Opaque => {
                 let id = self.module.types.define_named_opaque(&name);
@@ -16985,16 +17011,16 @@ entry:
 
     #[test]
     fn casts_to_recursive_structs_are_rejected_without_sizing_them() {
-        // castIsValid rejects aggregates first; sizing `%S` would recurse
-        // until the stack ran out.
-        let (message, at) = error_site(
+        // C++ rejects `%S` as its body is set. The casts after it are still
+        // parsed here, and castIsValid must reject the aggregate before
+        // sizing it: sizing `%S` used to recurse until the stack ran out.
+        let (message, _) = error_site(
             "%S = type <{ %S }>\ndefine void @f() {\n  %x = trunc i32 1 to %S\n  ret void\n}\n",
         );
-        assert_eq!(message, "invalid cast opcode for cast from 'i32' to '%S'");
-        assert!(at.starts_with("i32 1 to %S"), "{at:?}");
+        assert_eq!(message, "identified structure type 'S' is recursive");
         let (message, _) =
             error_site("%S = type { %S }\n@g = global i32 bitcast (%S zeroinitializer to i32)\n");
-        assert_eq!(message, "invalid cast opcode for cast from '%S' to 'i32'");
+        assert_eq!(message, "identified structure type 'S' is recursive");
     }
 
     #[test]

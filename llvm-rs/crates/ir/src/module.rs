@@ -7973,6 +7973,10 @@ impl Module {
                 TargetLayout::Void => 0,
             },
             Type::Struct { fields, packed, .. } => {
+                // A recursive struct (invalid IR, rejected by the verifier)
+                // must not recurse without end: while its fields are
+                // measured, it measures as zero.
+                cache.store_size.insert(ty, 0);
                 let mut offset = 0u64;
                 let mut align = 1u64;
                 for field in fields {
@@ -8104,6 +8108,9 @@ impl Module {
                 if *packed && !preferred {
                     1
                 } else {
+                    // As in `type_store_size_cached`: a recursive struct
+                    // aligns to 1 while its fields are measured.
+                    cache.set_alignment(ty, preferred, 1);
                     let layout = if *packed {
                         1
                     } else {
