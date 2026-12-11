@@ -4185,3 +4185,37 @@ fn function_attribute_sets_differing_only_in_order_share_one_group() {
         "each function has its own copy"
     );
 }
+
+#[test]
+fn a_later_group_replaces_an_earlier_value_of_the_same_kind() {
+    // In LLParser's group merge a later group replaces an earlier value of
+    // the same kind: `@f` asks for `preservesign` and `@g` for `ieee`. With
+    // both values kept, `#0 #1` and `#1 #0` looked like one set and `@g`
+    // took `@f`'s group, so it decoded as `preservesign`.
+    let source = "define void @f() #0 #1 {\n  ret void\n}\n\
+                  define void @g() #1 #0 {\n  ret void\n}\n\
+                  attributes #0 = { denormal_fpenv(ieee) }\n\
+                  attributes #1 = { denormal_fpenv(preservesign) }\n";
+    let mut module = parse_module(source).expect("parse");
+    let read = read_bitcode(&write_bitcode(&mut module).expect("write")).expect("read");
+    let printed = print_module(&read);
+    let group_of = |name: &str| {
+        let line = printed
+            .lines()
+            .find(|line| line.starts_with(&format!("define void @{name}() #")))
+            .unwrap_or_else(|| panic!("no @{name}: {printed}"));
+        let group = line
+            .rsplit('#')
+            .next()
+            .and_then(|rest| rest.split_whitespace().next())
+            .expect("group number");
+        let prefix = format!("attributes #{group} = ");
+        printed
+            .lines()
+            .find_map(|line| line.strip_prefix(&prefix))
+            .unwrap_or_else(|| panic!("no group #{group}: {printed}"))
+            .to_string()
+    };
+    assert_eq!(group_of("f"), "{ denormal_fpenv(preservesign) }");
+    assert_eq!(group_of("g"), "{ denormal_fpenv(ieee) }");
+}

@@ -88,6 +88,12 @@ fn expand_attribute_text(
 }
 
 /// Identity used when LLVM merges two attribute groups for the same slot.
+///
+/// Two attributes share a key exactly when they encode to the same kind, so a
+/// merged list holds each kind once and its order does not change what it
+/// means (the writer shares one group between such lists). Every
+/// parameterised kind needs a key here, or its values would all survive a
+/// merge; `keys_follow_the_encoded_kind` checks each one.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum AttributeKey {
     Enum(u64),
@@ -161,6 +167,10 @@ fn int_attribute_code(text: &str) -> Option<u64> {
         Some(82)
     } else if text == "dead_on_return" || text.starts_with("dead_on_return(") {
         Some(103)
+    } else if text.starts_with("captures(") {
+        Some(102)
+    } else if text.starts_with("denormal_fpenv(") {
+        Some(106)
     } else {
         None
     }
@@ -1893,6 +1903,72 @@ mod key_tests {
                 .flatten()
                 .map(|(kind, _)| kind);
             assert_eq!(string_attribute_kind(text), parsed, "{text}");
+        }
+    }
+
+    /// The kind an attribute encodes to: its key bytes for a string
+    /// attribute, its attribute code otherwise.
+    fn encoded_kind(text: &str) -> Vec<u64> {
+        let operands = encode_attribute(&Attribute(text.to_string()))
+            .unwrap_or_else(|error| panic!("{text}: {error}"));
+        match operands[0] {
+            3 | 4 => operands[1..]
+                .iter()
+                .copied()
+                .take_while(|byte| *byte != 0)
+                .collect(),
+            _ => vec![u64::MAX, operands[1]],
+        }
+    }
+
+    #[test]
+    fn keys_follow_the_encoded_kind() {
+        // Two values of every kind the encoder handles, and an enum.
+        let samples = [
+            "\"a\"",
+            "\"a\"=\"v\"",
+            "\"b\"=\"v\"",
+            "align 8",
+            "align(16)",
+            "alignstack(8)",
+            "alignstack=16",
+            "allocsize(0)",
+            "allocsize(0,1)",
+            "vscale_range(1,16)",
+            "vscale_range(2)",
+            "dereferenceable(8)",
+            "dereferenceable(16)",
+            "dereferenceable_or_null(8)",
+            "dereferenceable_or_null(4)",
+            "uwtable",
+            "uwtable(sync)",
+            "nofpclass(nan)",
+            "nofpclass(inf)",
+            "allockind(\"alloc\")",
+            "allockind(\"free\")",
+            "range(i32 0, 10)",
+            "range(i8 1, 5)",
+            "initializes((0, 4))",
+            "initializes((0, 8), (12, 16))",
+            "memory(none)",
+            "memory(read)",
+            "captures(none)",
+            "captures(address)",
+            "denormal_fpenv(ieee)",
+            "denormal_fpenv(preservesign)",
+            "denormal_fpenv(dynamic, float: preservesign|ieee)",
+            "dead_on_return",
+            "dead_on_return(8)",
+            "noundef",
+            "nounwind",
+        ];
+        for a in samples {
+            for b in samples {
+                let same_kind = encoded_kind(a) == encoded_kind(b);
+                let same_key = attribute_key(&Attribute(a.to_string()))
+                    == attribute_key(&Attribute(b.to_string()));
+                assert_eq!(same_key, same_kind, "`{a}` and `{b}`");
+            }
         }
     }
 }
