@@ -20,7 +20,7 @@ use crate::inst::{
     Alignment, AtomicOrdering, AtomicRmwOp, Attribute, BinOp, CallData, CastOp, CmpXchgData,
     FastMath, FcmpPred, GepIndex, IcmpPred, InsertValueData, InstKind, Instruction, IntFlags,
     LandingPadClause, MetadataAttachment, OperandBundle, SyncScope, TailKind, alignment,
-    append_metadata_attachment, set_metadata_attachment,
+    append_metadata_attachment, merge_metadata_attachments,
 };
 use crate::linkage::{Linkage, Visibility};
 use crate::module::{
@@ -10367,7 +10367,7 @@ impl<'a> Parser<'a> {
             // (`call`, or the `call` of `tail call`).
             let call_loc = self.tokens.get(1).span;
             let (kind, result_ty) = self.parse_instruction(function)?;
-            let mut attachments = Vec::new();
+            let mut parsed = Vec::new();
             loop {
                 if self.at_punct(',') {
                     self.advance();
@@ -10376,9 +10376,10 @@ impl<'a> Parser<'a> {
                 if !matches!(self.peek_kind(), TokenKind::Meta(_)) {
                     break;
                 }
-                let attachment = self.parse_metadata_attachment()?;
-                set_metadata_attachment(&mut attachments, attachment);
+                parsed.push(self.parse_metadata_attachment()?);
             }
+            let mut attachments = Vec::new();
+            merge_metadata_attachments(&mut attachments, parsed);
             if is_debug_intrinsic(&self.module, &kind) {
                 if self.saw_debug_record {
                     return Err(Error::parse_at(
