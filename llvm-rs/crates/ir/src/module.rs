@@ -841,6 +841,8 @@ pub struct Module {
     last_constant: Option<(ConstantKey, ConstId)>,
     small_int32: Vec<Option<ConstId>>,
     pub named_types: Vec<TypeId>,
+    /// The members of `named_types`, so registering one is O(1).
+    named_type_set: FastHashSet<TypeId>,
     type_aliases: FastHashMap<Symbol, TypeId>,
     attr_groups: Vec<(u32, String)>,
     /// Group ids come from untrusted textual IR. RandomState prevents an input
@@ -2713,6 +2715,18 @@ impl Module {
             self.push_printable_metadata_children(id, &mut inline);
         }
         (ordered, live)
+    }
+
+    /// Records a named struct type in definition order, once. Searching
+    /// `named_types` for each definition was quadratic in their number.
+    pub fn register_named_type(&mut self, id: TypeId) {
+        if self.named_type_set.len() != self.named_types.len() {
+            // Someone pushed to `named_types` directly.
+            self.named_type_set = self.named_types.iter().copied().collect();
+        }
+        if self.named_type_set.insert(id) {
+            self.named_types.push(id);
+        }
     }
 
     /// Adds named metadata, rejecting a duplicate name.

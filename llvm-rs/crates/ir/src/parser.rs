@@ -8676,9 +8676,7 @@ impl<'a> Parser<'a> {
         self.expect_ident_is("type")?;
         if self.eat_ident("opaque") {
             let id = self.module.types.define_named_opaque(&name);
-            if !self.module.named_types.contains(&id) {
-                self.module.named_types.push(id);
-            }
+            self.module.register_named_type(id);
             return self.expect_eol();
         }
         let ty = self.parse_type()?;
@@ -8693,15 +8691,11 @@ impl<'a> Parser<'a> {
                     .types
                     .define_named(&name, fields, packed)
                     .map_err(|message| self.error(message))?;
-                if !self.module.named_types.contains(&id) {
-                    self.module.named_types.push(id);
-                }
+                self.module.register_named_type(id);
             }
             Type::Opaque => {
                 let id = self.module.types.define_named_opaque(&name);
-                if !self.module.named_types.contains(&id) {
-                    self.module.named_types.push(id);
-                }
+                self.module.register_named_type(id);
             }
             Type::Struct { name: Some(_), .. } => {
                 return Err(self.error("a named type cannot be defined as another named type"));
