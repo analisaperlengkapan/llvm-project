@@ -103,7 +103,7 @@ enum AttributeKey {
 fn attribute_key(attr: &Attribute) -> AttributeKey {
     let text = attr.0.trim();
     if text.starts_with('"') {
-        if let Ok(Some((kind, _))) = parse_string_attribute(text) {
+        if let Some(kind) = string_attribute_kind(text) {
             return AttributeKey::String(kind);
         }
         return AttributeKey::Raw(text.to_string());
@@ -195,6 +195,17 @@ pub(crate) fn merge_attributes(existing: &mut Vec<Attribute>, incoming: &[Attrib
         .enumerate()
         .map(|(index, attr)| (attribute_key(attr), index))
         .collect();
+    merge_attributes_at(existing, &mut positions, incoming);
+}
+
+/// `merge_attributes` with the caller keeping the positions of the keys
+/// in `existing`: merging many lists in turn then costs their total length,
+/// not the length of `existing` once per list.
+fn merge_attributes_at(
+    existing: &mut Vec<Attribute>,
+    positions: &mut FastHashMap<AttributeKey, usize>,
+    incoming: &[Attribute],
+) {
     for attr in incoming {
         if is_absent_attribute(attr) {
             continue;
@@ -885,6 +896,38 @@ fn parse_fpclass(text: &str) -> Result<u64> {
 
 type ParsedStringAttribute = Option<(Vec<u8>, Option<Vec<u8>>)>;
 
+/// The kind of a string attribute that `parse_string_attribute` accepts.
+/// The value is checked but not unescaped: keying an attribute must not
+/// copy a long value.
+fn string_attribute_kind(text: &str) -> Option<Vec<u8>> {
+    let end = text.get(1..)?.find('"')? + 1;
+    let kind = unescape_bytes(&text[1..end])?;
+    let rest = text[end + 1..].trim();
+    if rest.is_empty() {
+        return Some(kind);
+    }
+    let rest = rest.strip_prefix('=')?.trim();
+    if !rest.starts_with('"') || !rest.ends_with('"') || rest.len() < 2 {
+        return None;
+    }
+    escapes_are_valid(&rest.as_bytes()[1..rest.len() - 1]).then_some(kind)
+}
+
+/// Whether `unescape_bytes` accepts `bytes`: every `\` starts two hex digits.
+fn escapes_are_valid(bytes: &[u8]) -> bool {
+    let mut index = 0;
+    while let Some(offset) = bytes[index..].iter().position(|&byte| byte == b'\\') {
+        let at = index + offset;
+        match bytes.get(at + 1..at + 3) {
+            Some([high, low]) if high.is_ascii_hexdigit() && low.is_ascii_hexdigit() => {
+                index = at + 3;
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 fn parse_string_attribute(text: &str) -> Result<ParsedStringAttribute> {
     if !text.starts_with('"') {
         return Ok(None);
@@ -1312,6 +1355,7 @@ pub(crate) fn expand_function_attributes(
     attrs: &[Attribute],
 ) -> Result<Vec<Attribute>> {
     let mut expanded = Vec::new();
+    let mut positions = FastHashMap::default();
     let inline: Vec<Attribute> = attrs
         .iter()
         .filter(|attr| !attr.0.trim_start().starts_with('#'))
@@ -1319,7 +1363,7 @@ pub(crate) fn expand_function_attributes(
         .collect();
     if !inline.is_empty() {
         let resolved = resolve_function_attributes(inline, module.target_triple.as_deref())?;
-        merge_attributes(&mut expanded, &resolved);
+        merge_attributes_at(&mut expanded, &mut positions, &resolved);
     }
     for attr in attrs {
         if !attr.0.trim_start().starts_with('#') {
@@ -1328,7 +1372,7 @@ pub(crate) fn expand_function_attributes(
         let mut group_attrs = Vec::new();
         expand_attribute(module, attr, 0, &mut group_attrs)?;
         let resolved = resolve_function_attributes(group_attrs, module.target_triple.as_deref())?;
-        merge_attributes(&mut expanded, &resolved);
+        merge_attributes_at(&mut expanded, &mut positions, &resolved);
     }
     Ok(expanded)
 }
@@ -1823,6 +1867,34 @@ fn decode_int_attribute(code: u64, value: u64) -> Result<Attribute> {
 /// The index used for function-level attributes in a PARAMATTR list.
 pub(crate) const fn function_attr_index() -> u32 {
     FUNCTION_INDEX
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+
+    #[test]
+    fn string_attribute_kinds_accept_what_parsing_accepts() {
+        for text in [
+            "\"a\"",
+            "\"a\"=\"v\"",
+            "\"a\" = \"x\\41y\"",
+            "\"a\"=\"\\5C\\5c\"",
+            "\"a\"=\"\\4\"",
+            "\"a\"=\"\\\"",
+            "\"a\"=\"\\zz\"",
+            "\"a\"=v",
+            "\"a\"=\"",
+            "\"\\61\"=\"\"",
+            "\"unterminated",
+        ] {
+            let parsed = parse_string_attribute(text)
+                .ok()
+                .flatten()
+                .map(|(kind, _)| kind);
+            assert_eq!(string_attribute_kind(text), parsed, "{text}");
+        }
+    }
 }
 
 #[cfg(test)]

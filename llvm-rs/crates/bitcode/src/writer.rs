@@ -14,8 +14,9 @@ use llvm_rust_ir::{
     MetadataAttachment, MetadataId, MetadataOperand, Module, Operand, OperandKind, TailKind, Type,
     TypeId, UseListOrder, UseListTarget, Visibility,
 };
-use llvm_rust_support::{Error, FastHashMap, FastHashSet, Result, Symbol};
+use llvm_rust_support::{Error, FastHashMap, FastHashSet, FastHasher, Result, Symbol};
 use std::fs::File;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use crate::attrs::{
@@ -490,6 +491,10 @@ struct Writer<'a> {
     /// expansion. Expanding them for each function and call made writing
     /// quadratic in the size of the module when they name a large group.
     function_attr_expansions: FastHashMap<Box<[Attribute]>, Arc<Vec<Attribute>>>,
+    /// The distinct expanded function attribute sets, by a hash that does
+    /// not depend on their order: lists that differ only in order (`#0 #1`
+    /// and `#1 #0`) share the first one's storage and attribute group.
+    function_attr_sets: FastHashMap<u64, Vec<Arc<Vec<Attribute>>>>,
     global_attr_lists: FastHashMap<GlobalId, u32>,
     call_attr_lists: FastHashMap<(FuncId, InstId), u32>,
     type_text_cache: std::cell::RefCell<FastHashMap<String, u32>>,
@@ -793,6 +798,7 @@ impl<'a> Writer<'a> {
             function_aligns: FastHashMap::default(),
             group_attr_lists: FastHashMap::default(),
             function_attr_expansions: FastHashMap::default(),
+            function_attr_sets: FastHashMap::default(),
             global_attr_lists: FastHashMap::default(),
             call_attr_lists: FastHashMap::default(),
             type_text_cache: std::cell::RefCell::new(FastHashMap::default()),
@@ -1307,7 +1313,27 @@ impl<'a> Writer<'a> {
         if let Some(expanded) = self.function_attr_expansions.get(attrs) {
             return Ok(Arc::clone(expanded));
         }
-        let expanded = Arc::new(expand_function_attributes(self.module, attrs)?);
+        let expanded = expand_function_attributes(self.module, attrs)?;
+        let hash = expanded.iter().fold(0u64, |sum, attr| {
+            let mut hasher = FastHasher::default();
+            attr.hash(&mut hasher);
+            sum.wrapping_add(hasher.finish())
+        });
+        let same_set = |shared: &Arc<Vec<Attribute>>| {
+            shared.len() == expanded.len() && {
+                let members: FastHashSet<&Attribute> = shared.iter().collect();
+                expanded.iter().all(|attr| members.contains(attr))
+            }
+        };
+        let candidates = self.function_attr_sets.entry(hash).or_default();
+        let expanded = match candidates.iter().find(|shared| same_set(shared)) {
+            Some(shared) => Arc::clone(shared),
+            None => {
+                let shared = Arc::new(expanded);
+                candidates.push(Arc::clone(&shared));
+                shared
+            }
+        };
         self.function_attr_expansions
             .insert(attrs.into(), Arc::clone(&expanded));
         Ok(expanded)
