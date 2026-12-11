@@ -823,6 +823,9 @@ struct OldTypeIds {
     values: FastHashMap<u32, u32>,
     /// The function type ID of each function.
     functions: FastHashMap<FuncId, u32>,
+    /// The field each aggregate GEP struct index selects, if one: many GEPs
+    /// may share one vector index, and C++ keeps `isSplat` per constant.
+    struct_indices: FastHashMap<ConstId, Option<u128>>,
 }
 
 struct Reader {
@@ -2139,16 +2142,20 @@ impl Reader {
         let mut id = source_id;
         let mut ty = source_ty;
         for index in indices.iter().skip(1) {
+            let field = if matches!(self.module.types.get(ty), Type::Struct { .. }) {
+                // A vector index selects one field in every lane.
+                let field = self
+                    .struct_index(&index.value)
+                    .and_then(|field| usize::try_from(field).ok());
+                let Some(field) = field else {
+                    return NO_TYPE_ID;
+                };
+                field
+            } else {
+                0
+            };
             let (child, next) = match self.module.types.get(ty) {
-                Type::Struct { fields, .. } => {
-                    // A vector index selects one field in every lane.
-                    let field = llvm_rust_ir::verify::gep_struct_index(&self.module, &index.value)
-                        .and_then(|field| usize::try_from(field).ok());
-                    let Some(field) = field else {
-                        return NO_TYPE_ID;
-                    };
-                    (field, fields.get(field).copied())
-                }
+                Type::Struct { fields, .. } => (field, fields.get(field).copied()),
                 Type::Array { elem, .. } | Type::Vector { elem, .. } => (0, Some(*elem)),
                 _ => (0, None),
             };
@@ -2166,6 +2173,24 @@ impl Reader {
             }
             _ => self.virtual_type_id(result_ty, &[id]),
         }
+    }
+
+    /// The field a GEP struct index selects (`gep_struct_index`), with the
+    /// answer for an aggregate kept, so that one is scanned once however
+    /// many GEPs share it.
+    fn struct_index(&mut self, index: &Operand) -> Option<u128> {
+        let OperandKind::Const(id) = index.kind() else {
+            return None;
+        };
+        if !matches!(self.module.constant(id).kind, ConstKind::Aggregate(_)) {
+            return llvm_rust_ir::verify::gep_struct_index(&self.module, index);
+        }
+        if let Some(field) = self.old_type_ids.struct_indices.get(&id) {
+            return *field;
+        }
+        let field = llvm_rust_ir::verify::gep_struct_index(&self.module, index);
+        self.old_type_ids.struct_indices.insert(id, field);
+        field
     }
 
     /// The type ID of the module value `value` that `record` just defined,
