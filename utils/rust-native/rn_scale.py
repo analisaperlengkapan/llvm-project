@@ -463,6 +463,36 @@ def global_ctors(n):
     return s + "]\n"
 
 
+@shape(2000)
+def gc_names(n):
+    return "".join(f'define void @f{k}() gc "g{k}" {{\n  ret void\n}}\n' for k in range(n))
+
+
+@shape(2000)
+def metadata_kinds(n):
+    # Distinct kinds on one instruction.
+    s = "define void @f() {\n  ret void"
+    s += "".join(f", !k{k} !0" for k in range(n))
+    return s + "\n}\n!0 = !{}\n"
+
+
+@shape(2000)
+def function_attachments(n):
+    # Distinct kinds on one function definition.
+    s = "define void @f() " + " ".join(f"!k{k} !0" for k in range(n))
+    return s + " {\n  ret void\n}\n!0 = !{}\n"
+
+
+@shape(2000)
+def callbr_dests(n):
+    constraints = ",".join("!i" for _ in range(n))
+    s = f'define void @f() {{\nentry:\n  callbr void asm "", "{constraints}"() to label %d ['
+    s += ", ".join(f"label %i{k}" for k in range(n))
+    s += "]\nd:\n  ret void\n"
+    s += "".join(f"i{k}:\n  ret void\n" for k in range(n))
+    return s + "}\n"
+
+
 @shape(1000, rust_only=True)
 def phi_removed_constexprs(n):
     # `or` is no longer a constant expression: C++ rejects the text, while
