@@ -2605,11 +2605,6 @@ fn verify_instruction(
                     "callbr indirect destination",
                 );
             }
-            for (index, destination) in indirect_dests.iter().enumerate() {
-                if indirect_dests[..index].contains(destination) {
-                    errors.push(Error::verify("callbr has a duplicate indirect destination"));
-                }
-            }
             let supported_intrinsic = match callee.kind() {
                 OperandKind::Function(id) => module
                     .functions

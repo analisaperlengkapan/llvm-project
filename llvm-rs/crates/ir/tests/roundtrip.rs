@@ -1007,6 +1007,27 @@ cont:
 }
 
 #[test]
+fn callbr_allows_repeated_indirect_destinations() {
+    // The C++ verifier has no check for a repeated destination, and C++
+    // llvm-as accepts this module.
+    let source = r#"
+define void @f() {
+entry:
+  callbr void asm "", "!i,!i"() to label %d [label %a, label %a]
+d:
+  ret void
+a:
+  ret void
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains("to label %d [label %a, label %a]"),
+        "{printed}"
+    );
+}
+
+#[test]
 fn global_variable_fragments_keep_debug_info() {
     let source = r#"
 @g = common global i8 0, align 4, !dbg !0
