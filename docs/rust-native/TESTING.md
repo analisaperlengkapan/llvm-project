@@ -102,7 +102,10 @@ Details:
   overwrite the old file and go uncounted.
 - **No sanitizer:** the core forbids `unsafe`, so the targets build without
   one (`-s none`). They keep debug assertions and overflow checks, so integer
-  overflow is a finding too.
+  overflow is a finding too. Without a sanitizer, a stack overflow kills
+  the process before libFuzzer can save the input. Fork mode still counts
+  it (`oom/timeout/crash: A/B/C`), and xtask fails a campaign whose last
+  count is not zero, whether or not an input was saved.
 
 `rn-fuzz.yml` runs every target:
 - daily for 15 minutes each, with the corpus cached across runs;

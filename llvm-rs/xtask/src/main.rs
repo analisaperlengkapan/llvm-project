@@ -8,8 +8,9 @@
 use std::env;
 use std::ffi::OsString;
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 
 const USAGE: &str = "\
 usage: cargo xtask <command> [args]
@@ -596,6 +597,14 @@ fn fuzz(args: &[OsString]) -> Result {
                 campaign.dir.display()
             );
         }
+        if campaign.counted > campaign.findings as u64 {
+            eprintln!(
+                "xtask fuzz: {target}: libFuzzer counted {} crash(es), timeout(s) or OOM(s) \
+                 but saved {} input(s). Without a sanitizer a stack overflow kills the \
+                 process before it can save the input.",
+                campaign.counted, campaign.findings
+            );
+        }
         if campaign.failed() {
             crashed.push(target);
         }
@@ -682,12 +691,14 @@ struct Campaign {
     /// Where this campaign, and only this one, wrote its inputs.
     dir: PathBuf,
     findings: usize,
+    /// The last `oom/timeout/crash` total libFuzzer printed (fork mode).
+    counted: u64,
     status: Result,
 }
 
 impl Campaign {
     fn failed(&self) -> bool {
-        self.findings > 0 || self.status.is_err()
+        self.findings > 0 || self.counted > 0 || self.status.is_err()
     }
 }
 
@@ -699,10 +710,14 @@ impl Campaign {
 /// with the status of its last child. Counting the files of a directory
 /// shared with earlier campaigns would miss a repeated crash; a directory
 /// per campaign does not. Earlier campaigns' directories stay for triage.
+///
+/// Some crashes save nothing: without a sanitizer, a stack overflow kills
+/// the process before libFuzzer can write the input. Fork mode still
+/// counts them, so the campaign also fails when that count is not zero.
 fn run_campaign(command: &mut Command, artifacts: &Path) -> Result<Campaign> {
     let dir = new_campaign_dir(artifacts)?;
     command.arg(format!("-artifact_prefix={}/", dir.display()));
-    let status = run(command);
+    let (status, counted) = run_counting_findings(command);
     let findings = count_files(&dir);
     if findings == 0 {
         // Keep only the directories that hold something.
@@ -711,8 +726,54 @@ fn run_campaign(command: &mut Command, artifacts: &Path) -> Result<Campaign> {
     Ok(Campaign {
         dir,
         findings,
+        counted,
         status,
     })
+}
+
+/// Runs a libFuzzer command, passing its standard error through, and
+/// returns its status and the last `oom/timeout/crash` total it printed.
+fn run_counting_findings(command: &mut Command) -> (Result, u64) {
+    let shown = format!("{command:?}");
+    let mut child = match command.stderr(Stdio::piped()).spawn() {
+        Ok(child) => child,
+        Err(error) => return (Err(format!("cannot run {shown}: {error}")), 0),
+    };
+    let mut counted = 0;
+    if let Some(stderr) = child.stderr.take() {
+        for line in BufReader::new(stderr).split(b'\n') {
+            let Ok(line) = line else {
+                break;
+            };
+            let text = String::from_utf8_lossy(&line);
+            eprintln!("{text}");
+            if let Some(total) = finding_total(&text) {
+                counted = total;
+            }
+        }
+    }
+    let status = match child.wait() {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("command failed ({status}): {shown}")),
+        Err(error) => Err(format!("cannot wait for {shown}: {error}")),
+    };
+    (status, counted)
+}
+
+/// The sum of libFuzzer's `oom/timeout/crash: A/B/C` counter in `line`.
+fn finding_total(line: &str) -> Option<u64> {
+    let counts = line
+        .split("oom/timeout/crash: ")
+        .nth(1)?
+        .split_whitespace()
+        .next()?;
+    let mut total = 0u64;
+    let mut parts = 0;
+    for part in counts.split('/') {
+        total = total.checked_add(part.parse().ok()?)?;
+        parts += 1;
+    }
+    (parts == 3).then_some(total)
 }
 
 /// Creates `artifacts/<UTC time>-<pid>[-n]`, a directory no other campaign
@@ -789,6 +850,36 @@ mod tests {
         assert!(!campaign.failed());
         assert!(!campaign.dir.exists());
         let _ = fs::remove_dir_all(&artifacts);
+    }
+
+    #[test]
+    fn a_counted_crash_that_saved_no_input_fails_the_campaign() {
+        let artifacts = scratch("unsaved");
+        // Fork mode after a child died of a stack overflow: the counter
+        // says 1, no input was written, and the exit status is 0.
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            "echo '#100: cov: 5 ft: 5 corp: 3 exec/s: 50 oom/timeout/crash: 0/0/0 time: 1s job: 1' >&2; \
+             echo '#900: cov: 5 ft: 6 corp: 3 exec/s: 50 oom/timeout/crash: 0/0/1 time: 2s job: 2' >&2; \
+             exit 0",
+        ]);
+        let campaign = run_campaign(&mut command, &artifacts).expect("campaign");
+        assert_eq!(campaign.findings, 0);
+        assert_eq!(campaign.counted, 1);
+        assert!(campaign.failed());
+        let _ = fs::remove_dir_all(&artifacts);
+    }
+
+    #[test]
+    fn finding_totals_come_from_the_counter_only() {
+        assert_eq!(
+            finding_total("#2579187: cov: 24405 ft: 90385 oom/timeout/crash: 2/3/1 time: 299s"),
+            Some(6)
+        );
+        assert_eq!(finding_total("#1 INITED cov: 5 ft: 5 corp: 3"), None);
+        assert_eq!(finding_total("oom/timeout/crash: 1/2"), None);
+        assert_eq!(finding_total("oom/timeout/crash: x/0/0"), None);
     }
 
     #[test]
