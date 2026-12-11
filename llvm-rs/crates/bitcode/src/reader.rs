@@ -21,7 +21,7 @@ use llvm_rust_ir::{
     UseListOrder, UseListTarget, Visibility, append_metadata_attachment, canonicalize_section_name,
     decode_name_bytes, merge_metadata_attachments,
 };
-use llvm_rust_support::{Error, FastHashMap, Result, Symbol};
+use llvm_rust_support::{Error, FastHashMap, FastHashSet, Result, Symbol};
 
 use crate::attrs::{
     PARAMATTR_CODE_ENTRY, PARAMATTR_GRP_CODE_ENTRY, decode_attribute_group, deduplicate_attributes,
@@ -473,6 +473,7 @@ pub fn read_bitcode_named(
         asm_features: None,
         asm_cpu: None,
         types: Vec::new(),
+        named_type_slots: FastHashSet::default(),
         values: Vec::with_capacity((bytes.len() / 64).clamp(16, 1 << 22)),
         pending_globals: Vec::new(),
         pending_block_addresses: Vec::new(),
@@ -785,6 +786,9 @@ struct Reader {
     asm_features: Option<String>,
     asm_cpu: Option<String>,
     types: Vec<TypeId>,
+    /// The named structs in `types`. Searching `types` for each named struct
+    /// was quadratic in the size of the type table.
+    named_type_slots: FastHashSet<TypeId>,
     values: Vec<ValueRef>,
     pending_globals: Vec<(GlobalId, u32)>,
     pending_block_addresses: Vec<(ConstId, u32, u32)>,
@@ -1910,9 +1914,8 @@ impl Reader {
                 {
                     let id = self.module.types.named(&name);
                     self.types.push(id);
-                    if !self.module.named_types.contains(&id) {
-                        self.module.named_types.push(id);
-                    }
+                    self.named_type_slots.insert(id);
+                    self.module.register_named_type(id);
                     return Ok(());
                 }
                 return Err(Error::bitcode(format!(
@@ -1952,12 +1955,10 @@ impl Reader {
                         name
                     });
                     let id = self.module.types.define_named_opaque(&name);
-                    if !self.types.contains(&id) {
+                    if self.named_type_slots.insert(id) {
                         self.types.push(id);
                     }
-                    if !self.module.named_types.contains(&id) {
-                        self.module.named_types.push(id);
-                    }
+                    self.module.register_named_type(id);
                 }
                 TYPE_TARGET_TYPE => {
                     let name = pending_name
@@ -1988,7 +1989,7 @@ impl Reader {
                         name
                     });
                     let id = self.module.types.named(&name);
-                    if !self.types.contains(&id) {
+                    if self.named_type_slots.insert(id) {
                         self.types.push(id);
                     }
                     let packed = record.operands.first().copied().unwrap_or(0) != 0;
@@ -2000,9 +2001,7 @@ impl Reader {
                         .types
                         .define_named(&name, fields, packed)
                         .map_err(Error::bitcode)?;
-                    if !self.module.named_types.contains(&id) {
-                        self.module.named_types.push(id);
-                    }
+                    self.module.register_named_type(id);
                 }
                 code => {
                     let forward_pointer = code == TYPE_POINTER
@@ -11013,6 +11012,7 @@ mod tests {
             function_param_pointees: HashMap::new(),
             constant_type_index: None,
             types: Vec::new(),
+            named_type_slots: FastHashSet::default(),
             values: Vec::new(),
             pending_globals: Vec::new(),
             pending_personalities: Vec::new(),
