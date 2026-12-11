@@ -18,6 +18,13 @@ produce a ranked list of proposals with evidence. Follow
      reading the data structures used on the hot path (`Vec` growth,
      per-record `String`, clones). `heaptrack` may be used if installed.
    - Compare with the C++ tool on the same input (`perf` works on the oracle).
+   - Where `perf` is not permitted (`perf_event_paranoid` above 2), use
+     `valgrind --tool=callgrind` on a build with
+     `CARGO_PROFILE_RELEASE_LTO=off` and a separate `CARGO_TARGET_DIR`, and
+     `--tool=massif` for the peak heap.
+   - Growth: `cargo xtask scale --cxx`. A time that grows faster than its
+     input is a bug before it is a hot spot; match it against
+     `notes/linear-time.md`.
 3. Explain each hot spot in terms of the design rules
    (`docs/rust-native/ARCHITECTURE.md`, `notes/m1-performance-playbook.md`):
    allocation per item, hashing instead of dense ids, copies instead of

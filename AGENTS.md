@@ -56,6 +56,10 @@ Keep it short: details live in `docs/rust-native/`.
   `docs/rust-native/divergences.md`.
 - Optimise only after measuring (`docs/rust-native/BENCHMARKING.md`), and keep
   every optimisation behind the correctness gate.
+- Keep every tool linear in its input: no search, copy, rebuild or clear per
+  element over something that grows, and no recursion on input depth. A
+  construct a tool loops over gets an `rn_scale.py` shape. Patterns and fixes:
+  `docs/rust-native/notes/linear-time.md`.
 - Do not start a milestone before the previous one's exit gate passes.
 
 ## Layout

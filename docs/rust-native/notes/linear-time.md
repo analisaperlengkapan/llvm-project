@@ -1,0 +1,86 @@
+# Linear time: rules and the patterns M1 got wrong
+
+Every llvm-rs tool must take time and memory linear in its input (rule R2,
+the scaling probe). The perf guard cannot see a quadratic path: its corpus
+has fixed sizes, and a construct repeated a few times costs nothing.
+Fuzzing, review and `rn_scale.py` found many quadratic paths in M1; the
+ten patterns below cover them, each with the fix that replaced it. The
+commits named here hold the numbers.
+
+## How it is enforced
+
+| Where | What | When |
+| --- | --- | --- |
+| `utils/rust-native/rn_scale.py`, `cargo xtask scale --check` | every tool measured at N and 8N on one shape per construct; fails over 24x | `rn-oracle-gates` on every PR |
+| `llvm-rs/clippy.toml` | `HashMap::clear` and `HashSet::clear` are disallowed: use `ClearForReuse` | `cargo xtask ci` (clippy `-D warnings`) |
+| `rn-port` skill | a new looped construct gets a shape | while porting |
+| `rn-parity-reviewer`, `rn-perf-analyst` | review against the list below | before a commit |
+
+A probe shape that would have failed before a fix goes in with the fix.
+`--cxx` adds the C++ column: when C++ is quadratic too, Rust still must not
+be (ADR-0007), and the commit says so.
+
+## The patterns
+
+Each names the shape of input that triggers it. "n" is the count of the
+repeated construct.
+
+1. **A linear search per element over a growing list.** `Vec::contains`,
+   `iter().position`, `find` or a scan of every slot, once per record,
+   block, label or attribute: n². Use a map or a dense index built once.
+   - parser block labels (`look up block labels in O(1) while parsing`);
+   - metadata attachment kinds (`index long attachment lists by kind`);
+   - GC names (`number GC names once per module`);
+   - typed pointer element types (`type old pointers from their own
+     slot`): a scan of every pointer slot per record.
+2. **Copying a shared list to change one element.** `to_vec()` then set,
+   or `Arc::make_mut` on a list that many items share, per element: n².
+   Append in place (`append function attachments without copying the
+   list`), or share the `Arc` and copy only when the item needs its own
+   (`share function attribute lists while reading`).
+3. **Rebuilding an index per merge.** Building a key map of the whole
+   result for each list merged into it: n² over many lists. Keep one map
+   for all merges (`write a function attribute set once`).
+4. **Per-item work on shared data.** Normalizing, joining or hashing a
+   group's text once per function that uses it costs functions × group
+   size. Memoize by the shared id (`normalize each attribute group's text
+   once when printing`, `share function attribute lists while reading`).
+5. **Order-sensitive keys for sets.** `#0 #1` and `#1 #0` are one set in
+   C++. Keyed by the list, each order made its own copy and group: n
+   copies of a long attribute. Key sets by an order-free hash and compare
+   as sets.
+6. **Hashing or unescaping a long value to get a short key.** Keying a
+   string attribute by parsing its whole value. Read only the part the key
+   needs, and check the rest without copying it.
+7. **Clearing a table kept across items.** `HashMap::clear` costs the
+   capacity, not the length: after one large function, every later small
+   one paid for it. `ClearForReuse::clear_for_reuse` drops the storage
+   when the last use filled little of it (`clear reused tables without
+   paying for the largest use`). Clippy enforces this one.
+8. **Recursion on input-controlled depth.** A recursive walk of nested
+   types, constants or metadata overflows the stack on a deep input, and a
+   walk with no visited set loops on a cyclic one. Walk with an explicit
+   stack and a state per node (`types_reaching_a_cycle`,
+   `first_recursive_definition`); make queries that run before the
+   verifier safe on invalid input (`reject recursive structs where C++
+   does, and size them safely`).
+9. **Checking each definition against everything before it.** C++ walks
+   each new struct body's whole subtree (`StructType::checkBody`), which
+   is quadratic for a chain. Find the same answer in one linear pass, and
+   pay more only on the error path (one walk, then a binary search over
+   the definitions).
+10. **Letting hash order choose a result.** Taking "the first match" from
+    a `std` `HashMap` (random seed per process) both scans every entry and
+    gives a different answer from run to run. Keep the answer in a map
+    filled in input order, or pick by a stable rule (lowest index).
+
+## Before writing a loop over input
+
+- What does each iteration cost, as a function of the input? If it is
+  not O(1) or O(this element), where does the rest come from?
+- Does anything grow across iterations that an iteration scans, copies,
+  clears or rebuilds?
+- Is the depth of any recursion set by the input?
+- Is there a shape in `rn_scale.py` with many of this construct, and one
+  with a few large ones? Add it if not, and run
+  `cargo xtask scale --check --shape <name>`.

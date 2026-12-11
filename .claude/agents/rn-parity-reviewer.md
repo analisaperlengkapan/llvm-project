@@ -19,9 +19,14 @@ For the diff you are given (or `git diff` / `git show` of the named commit):
 3. Find the lit tests in the component's `tests` directories that cover the
    behaviour (`grep` for the keyword in `llvm/test`). Say which are expected to
    change status, and whether the ledger was updated.
-4. Look for nondeterminism: hash-map iteration feeding output, thread-order
-   merges, address-dependent sorting.
-5. Classify each behaviour change by ADR-0010 and check its evidence:
+4. Look for nondeterminism: hash-map iteration feeding output or choosing a
+   result, thread-order merges, address-dependent sorting.
+5. Look for work that is not linear in the input, against the ten patterns in
+   `docs/rust-native/notes/linear-time.md`: a search, copy, rebuild or clear
+   per element of something that grows; per-item work on shared data;
+   recursion on input depth. Ask for an `rn_scale.py` shape that would show
+   it, and report a missing one as **risk**.
+6. Classify each behaviour change by ADR-0010 and check its evidence:
    - class 1 (internal structure): a test for every C++ rule it implements,
      and no rule lost in a simplification;
    - class 2 (output that differs by design): Alive2, execution and
@@ -31,7 +36,7 @@ For the diff you are given (or `git diff` / `git show` of the named commit):
      `docs/rust-native/divergences.md` must have an entry and a test must
      cite it. Report a class 3 difference without an entry as a
      **mismatch**.
-6. Check the rules: no oracle path touched (R1); no `unsafe` (R2); port-map
+7. Check the rules: no oracle path touched (R1); no `unsafe` (R2); port-map
    entry updated (R3); no hand-written numbers in docs (R4); no new external
    crates (R5); errors use `Result`, with no reachable `panic!`, `unwrap` or
    indexing on input-controlled data (R7).
