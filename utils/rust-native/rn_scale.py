@@ -20,6 +20,14 @@ the machine matters little:
   rust dis (C++)   llvm-dis-rust on the bitcode C++ llvm-as wrote  (--cxx-bin)
   C++ as, C++ dis  the oracle, for comparison                      (--cxx-bin)
 
+A bitcode shape writes the bitcode itself (rn_typed_bitcode.py), for what
+no llvm-as writes: typed pointers, or one constant shared by many users.
+It is measured with llvm-dis only:
+
+  rust dis         llvm-dis-rust (reader and printer)
+  rust dis -d      llvm-dis-rust -disable-output (reader only)
+  C++ dis          the oracle, for comparison                      (--cxx-bin)
+
 --check fails when a Rust tool fails on a shape, or grows more than
 --max-growth times from N to 8N while taking at least --min-ms at 8N (below
 that, process start-up dominates). A shape over the limit is measured again
@@ -36,6 +44,8 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+
+import rn_typed_bitcode
 
 SHAPES = {}
 
@@ -531,6 +541,27 @@ def phi_removed_constexprs(n):
 CPU = min(os.sched_getaffinity(0))
 
 
+# Bitcode shapes: each generator returns bytes, not text.
+
+
+@shape(2000)
+def shared_vector_index(n):
+    """N typed-pointer GEPs share one N-lane vector struct index."""
+    return rn_typed_bitcode.shared_vector_index(n)
+
+
+@shape(2000)
+def shared_splat_elements(n):
+    """A global [N x <N x i32>] of one shared splat vector."""
+    return rn_typed_bitcode.shared_splat_elements(n)
+
+
+@shape(2000)
+def shared_zero_elements(n):
+    """A global [N x [N x i32]] of one shared zero array."""
+    return rn_typed_bitcode.shared_zero_elements(n)
+
+
 def pin_to_one_cpu() -> None:
     os.sched_setaffinity(0, {CPU})
 
@@ -571,10 +602,6 @@ def best_of(command: list[str], runs: int, timeout: float) -> tuple[float | None
 
 
 def measure(args, name: str, size: int, generate, rust_only: bool, runs: int) -> tuple[dict, dict]:
-    source = args.out / f"{name}-{size}.ll"
-    source.write_text(generate(size))
-    rust_bc = source.with_suffix(".r.bc")
-    cxx_bc = source.with_suffix(".c.bc")
     rust = args.rust_bin
     times: dict[str, float | None] = {}
     errors: dict[str, str] = {}
@@ -583,6 +610,20 @@ def measure(args, name: str, size: int, generate, rust_only: bool, runs: int) ->
         times[key], error = best_of(command, runs, args.timeout)
         if error:
             errors[key] = error
+
+    generated = generate(size)
+    if isinstance(generated, bytes):
+        bitcode = args.out / f"{name}-{size}.bc"
+        bitcode.write_bytes(generated)
+        record("rust dis", [str(rust / "llvm-dis-rust"), "-o", os.devnull, str(bitcode)])
+        record("rust dis -d", [str(rust / "llvm-dis-rust"), "-disable-output", str(bitcode)])
+        if args.cxx_bin and not rust_only:
+            record("C++ dis", [str(args.cxx_bin / "llvm-dis"), "-o", os.devnull, str(bitcode)])
+        return times, errors
+    source = args.out / f"{name}-{size}.ll"
+    source.write_text(generated)
+    rust_bc = source.with_suffix(".r.bc")
+    cxx_bc = source.with_suffix(".c.bc")
 
     record("rust as", [str(rust / "llvm-as-rust"), "-o", str(rust_bc), str(source)])
     record("rust as -nv", [str(rust / "llvm-as-rust"), "-disable-verify", "-o", os.devnull, str(source)])

@@ -45,6 +45,12 @@ repeated construct.
    group's text once per function that uses it costs functions × group
    size. Memoize by the shared id (`normalize each attribute group's text
    once when printing`, `share function attribute lists while reading`).
+   Bitcode shares constants that text must repeat: a scan of an
+   aggregate's elements per use (is it zero, a splat, one struct field)
+   costs users × lanes, and is exponential when nested aggregates share
+   elements. Keep the answer per `ConstId` (`scan a shared vector struct
+   index once`, `check each shared aggregate once when printing`). Only a
+   bitcode shape in `rn_scale.py` can show this.
 5. **Order-sensitive keys for sets.** `#0 #1` and `#1 #0` are one set in
    C++. Keyed by the list, each order made its own copy and group: n
    copies of a long attribute. Key sets by an order-free hash and compare
@@ -83,4 +89,5 @@ repeated construct.
 - Is the depth of any recursion set by the input?
 - Is there a shape in `rn_scale.py` with many of this construct, and one
   with a few large ones? Add it if not, and run
-  `cargo xtask scale --check --shape <name>`.
+  `cargo xtask scale --check --shape <name>`. If bitcode can share what
+  the construct uses, write a bitcode shape (`rn_typed_bitcode.py`).

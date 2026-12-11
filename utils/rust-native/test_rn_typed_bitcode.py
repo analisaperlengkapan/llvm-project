@@ -23,6 +23,13 @@ class TypedBitcode(unittest.TestCase):
                 expected = (FIXTURES / f"typed_pointer_{variant}.bc").read_bytes()
                 self.assertEqual(build(), expected)
 
+    def test_shapes_grow_with_n(self):
+        for name, build in rn_typed_bitcode.SHAPES.items():
+            with self.subTest(shape=name):
+                small, large = len(build(100)), len(build(800))
+                self.assertGreater(large, 4 * small)
+                self.assertLess(large, 12 * small)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -21,15 +21,15 @@ import rn_scale
 
 
 def source_size(command: list[str]) -> int:
-    """Size of the text a tool's input came from."""
+    """Size of the text a tool's input came from, or of a bitcode shape."""
     source = re.sub(r"\.[rc]\.bc$", ".ll", command[-1])
     return Path(source).stat().st_size
 
 
 class ScalingProbe(unittest.TestCase):
-    def probe(self, best_of) -> tuple[int, str]:
+    def probe(self, best_of, shape="functions") -> tuple[int, str]:
         with tempfile.TemporaryDirectory() as out:
-            argv = ["rn_scale.py", "--rust-bin", out, "--out", out, "--shape", "functions", "--check"]
+            argv = ["rn_scale.py", "--rust-bin", out, "--out", out, "--shape", shape, "--check"]
             stdout = io.StringIO()
             with (
                 mock.patch.object(rn_scale, "best_of", best_of),
@@ -39,10 +39,13 @@ class ScalingProbe(unittest.TestCase):
                 code = rn_scale.main()
         return code, stdout.getvalue()
 
-    def test_every_shape_writes_more_text_for_a_larger_size(self):
+    def test_every_shape_writes_more_for_a_larger_size(self):
         for name, (_, generate, _) in rn_scale.SHAPES.items():
             small, large = generate(2), generate(16)
-            self.assertTrue(small.endswith("\n"), name)
+            if isinstance(small, bytes):
+                self.assertTrue(small.startswith(b"BC\xc0\xde"), name)
+            else:
+                self.assertTrue(small.endswith("\n"), name)
             self.assertGreater(len(large), len(small), name)
 
     def test_linear_tools_pass_without_a_second_measurement(self):
@@ -113,6 +116,28 @@ class ScalingProbe(unittest.TestCase):
         code, output = self.probe(best_of)
         self.assertEqual(code, 1, output)
         self.assertIn("rust dis failed: exit 101: panicked", output)
+
+    def test_a_bitcode_shape_runs_only_the_disassembler(self):
+        tools = set()
+
+        def best_of(command, count, timeout):
+            tools.add(Path(command[0]).name)
+            self.assertTrue(command[-1].endswith(".bc"), command)
+            return source_size(command) * 1e-7, ""
+
+        code, output = self.probe(best_of, shape="shared_vector_index")
+        self.assertEqual(code, 0, output)
+        self.assertEqual(tools, {"llvm-dis-rust"})
+        self.assertIn("rust dis -d", output)
+
+    def test_a_quadratic_bitcode_shape_fails(self):
+        def best_of(command, count, timeout):
+            size = source_size(command)
+            return size * size * 1e-12, ""
+
+        code, output = self.probe(best_of, shape="shared_vector_index")
+        self.assertEqual(code, 1, output)
+        self.assertIn("rust dis grows", output)
 
 
 if __name__ == "__main__":

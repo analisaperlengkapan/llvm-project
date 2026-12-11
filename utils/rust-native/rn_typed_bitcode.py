@@ -3,9 +3,11 @@
 # See https://llvm.org/LICENSE.txt for license information.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 """Writes typed-pointer bitcode, which LLVM 18 and later can no longer
-produce: LLVM 3.x records that take a value's type from a pointer.
+produce: LLVM 3.x records that take a value's type from a pointer, and
+modules that share one constant between many users, as `llvm-as` never
+writes them for these shapes.
 
-usage: rn_typed_bitcode.py OUT VARIANT
+usage: rn_typed_bitcode.py OUT VARIANT [N]
 
 Fixtures (llvm-rs/crates/bitcode/tests/fixtures/typed_pointer_<VARIANT>.bc,
 whose `.ll` files are `llvm-dis` output from the C++ oracle):
@@ -21,6 +23,11 @@ whose `.ll` files are `llvm-dis` output from the C++ oracle):
 In every pointer variant the lowest pointer slot of the type table is an
 unrelated i64*, so a reader that takes the element type from the opaque
 pointer type instead of the pointer's own type ID reads i64.
+
+Scaling shapes (rn_scale.py), N given:
+  shared_vector_index   N GEPs share one N-lane struct index vector
+  shared_splat_elements a global [N x <N x i32>] of one shared splat vector
+  shared_zero_elements  a global [N x [N x i32]] of one shared zero array
 """
 import sys
 
@@ -202,6 +209,21 @@ def vector_gep(index) -> bytes:
     return module(body)
 
 
+def shared_vector_index(n) -> bytes:
+    def body(w):
+        gep_types(w, n)
+        w.enter(FUNCTION_BLOCK, 4)  # @0 = 0, %v = 1
+        w.record(INST_DECLAREBLOCKS, [1])
+        gep_constants(w, (CST_DATA, [1] * n))
+        # %(4+k) = getelementptr { i32, i64 }, %v, i32 0, <n x i32> <1, ...>
+        for k in range(n):
+            w.record(INST_GEP, [0, 4, 3 + k, 1 + k, 2 + k])
+        w.record(INST_RET, [])
+        w.end()
+
+    return module(body)
+
+
 def global_of(w, types, constants):
     """`@0 = global` the last of `constants`, of the last of `types`.
 
@@ -219,6 +241,18 @@ def global_of(w, types, constants):
     w.end()
 
 
+def shared_splat_elements(n) -> bytes:
+    types = [(TYPE_INTEGER, [32]), (TYPE_VECTOR, [n, 0]), (TYPE_ARRAY, [n, 1])]
+    constants = [(1, CST_DATA, [1] * n), (2, CST_AGGREGATE, [1] * n)]
+    return module(lambda w: global_of(w, types, constants))
+
+
+def shared_zero_elements(n) -> bytes:
+    types = [(TYPE_INTEGER, [32]), (TYPE_ARRAY, [n, 0]), (TYPE_ARRAY, [n, 1])]
+    constants = [(1, CST_DATA, [0] * n), (2, CST_AGGREGATE, [1] * n)]
+    return module(lambda w: global_of(w, types, constants))
+
+
 def zero_dag(depth=64) -> bytes:
     types = [(TYPE_INTEGER, [32])] + [(TYPE_ARRAY, [2, k]) for k in range(depth)]
     constants = [(0, CST_NULL, [])] + [(k + 1, CST_AGGREGATE, [k + 1, k + 1]) for k in range(depth)]
@@ -231,12 +265,20 @@ FIXTURES = {
     **{name: (lambda index=index: vector_gep(index)) for name, index in VECTOR_INDEX.items()},
     "zero_dag": zero_dag,
 }
+SHAPES = {
+    "shared_vector_index": shared_vector_index,
+    "shared_splat_elements": shared_splat_elements,
+    "shared_zero_elements": shared_zero_elements,
+}
 
 
 def main():
-    if len(sys.argv) != 3 or sys.argv[2] not in FIXTURES:
+    if len(sys.argv) == 3 and sys.argv[2] in FIXTURES:
+        data = FIXTURES[sys.argv[2]]()
+    elif len(sys.argv) == 4 and sys.argv[2] in SHAPES:
+        data = SHAPES[sys.argv[2]](int(sys.argv[3]))
+    else:
         sys.exit(__doc__)
-    data = FIXTURES[sys.argv[2]]()
     with open(sys.argv[1], "wb") as f:
         f.write(data)
 
