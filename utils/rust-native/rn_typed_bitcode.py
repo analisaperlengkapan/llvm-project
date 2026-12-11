@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+# Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+# See https://llvm.org/LICENSE.txt for license information.
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+"""Writes typed-pointer bitcode, which LLVM 18 and later can no longer
+produce: LLVM 3.x records that take a value's type from a pointer.
+
+usage: rn_typed_bitcode.py OUT VARIANT
+
+Fixtures (llvm-rs/crates/bitcode/tests/fixtures/typed_pointer_<VARIANT>.bc,
+whose `.ll` files are `llvm-dis` output from the C++ oracle):
+  store             an atomic store of a forward value through a loaded i32*
+  load              an old-form load through a loaded i32*
+  vector_gep_zero, vector_gep_data, vector_gep_splat
+                    an old-form load through a lane of a GEP over a vector of
+                    pointers to { i32, i64 }, whose struct index is a vector:
+                    zeroinitializer (field 0, i32), a data vector
+                    <i32 1, i32 1> or an integer splat of 1 (field 1, i64)
+In every pointer variant the lowest pointer slot of the type table is an
+unrelated i64*, so a reader that takes the element type from the opaque
+pointer type instead of the pointer's own type ID reads i64.
+"""
+import sys
+
+# Block IDs, record codes and type codes from LLVMBitCodes.h.
+MODULE_BLOCK, CONSTANTS_BLOCK, FUNCTION_BLOCK, TYPE_BLOCK_NEW = 8, 11, 12, 17
+MODULE_VERSION, MODULE_FUNCTION = 1, 8
+TYPE_NUMENTRY, TYPE_VOID, TYPE_INTEGER, TYPE_POINTER = 1, 2, 7, 8
+TYPE_VECTOR, TYPE_STRUCT_ANON, TYPE_FUNCTION = 12, 18, 21
+CST_SETTYPE, CST_NULL, CST_INTEGER, CST_DATA = 1, 2, 4, 22
+INST_DECLAREBLOCKS, INST_CAST, INST_EXTRACTELT, INST_RET, INST_BR = 1, 3, 6, 10, 11
+INST_LOAD, INST_STOREATOMIC, INST_GEP = 20, 42, 43
+
+
+class Writer:
+    def __init__(self):
+        self.width = 2
+        self.stack = []
+        self.out = bytearray()
+        self.cur = 0
+        self.nbits = 0
+
+    def emit(self, value, width):
+        for i in range(width):
+            if (value >> i) & 1:
+                self.cur |= 1 << self.nbits
+            self.nbits += 1
+            if self.nbits == 32:
+                self.out += self.cur.to_bytes(4, "little")
+                self.cur = 0
+                self.nbits = 0
+
+    def vbr(self, value, width):
+        hi = 1 << (width - 1)
+        while value >= hi:
+            self.emit((value & (hi - 1)) | hi, width)
+            value >>= width - 1
+        self.emit(value, width)
+
+    def align32(self):
+        if self.nbits:
+            self.emit(0, 32 - self.nbits)
+
+    def enter(self, block_id, width):
+        self.emit(1, self.width)
+        self.vbr(block_id, 8)
+        self.vbr(width, 4)
+        self.align32()
+        pos = len(self.out)
+        self.emit(0, 32)
+        self.stack.append((self.width, pos))
+        self.width = width
+
+    def end(self):
+        self.emit(0, self.width)
+        self.align32()
+        old, pos = self.stack.pop()
+        words = (len(self.out) - pos - 4) // 4
+        self.out[pos:pos + 4] = words.to_bytes(4, "little")
+        self.width = old
+
+    def record(self, code, ops):
+        self.emit(3, self.width)
+        self.vbr(code, 6)
+        self.vbr(len(ops), 6)
+        for op in ops:
+            self.vbr(op, 6)
+
+    def types(self, types):
+        self.enter(TYPE_BLOCK_NEW, 4)
+        self.record(TYPE_NUMENTRY, [len(types)])
+        for code, ops in types:
+            self.record(code, ops)
+        self.end()
+
+
+def module(body) -> bytes:
+    """A version 1 module (relative value IDs) whose blocks `body` writes."""
+    w = Writer()
+    for byte in b"BC\xc0\xde":
+        w.emit(byte, 8)
+    w.enter(MODULE_BLOCK, 3)
+    w.record(MODULE_VERSION, [1])
+    body(w)
+    w.end()
+    w.align32()
+    return bytes(w.out)
+
+
+def define(w, fn_ptr_type):
+    # FUNCTION: [type, cc, isproto, linkage, paramattr, align, section, visibility]
+    w.record(MODULE_FUNCTION, [fn_ptr_type, 0, 0, 0, 0, 0, 0, 0])
+
+
+def pointer_fixture(variant) -> bytes:
+    def body(w):
+        w.types([
+            (TYPE_INTEGER, [32]),  # 0 i32
+            (TYPE_INTEGER, [64]),  # 1 i64
+            (TYPE_POINTER, [1, 0]),  # 2 i64*   (the lowest pointer slot)
+            (TYPE_POINTER, [0, 0]),  # 3 i32*
+            (TYPE_POINTER, [3, 0]),  # 4 i32**
+            (TYPE_VOID, []),  # 5 void
+            (TYPE_FUNCTION, [0, 5, 2, 4]),  # 6 void (i64*, i32**)
+            (TYPE_POINTER, [6, 0]),  # 7 void (i64*, i32**)*
+        ])
+        define(w, 7)
+        w.enter(FUNCTION_BLOCK, 4)  # @0 = 0, %a = 1 (i64*), %pp = 2 (i32**)
+        w.record(INST_DECLAREBLOCKS, [3])
+        # entry: %q = load i32** %pp (value 3, an i32*); br bb2
+        w.record(INST_LOAD, [1, 3, 0])
+        w.record(INST_BR, [2])
+        if variant == "store":
+            # bb1: store atomic i32 %v, i32* %q seq_cst, %v (value 4) defined later
+            w.record(INST_STOREATOMIC, [1, 0, 3, 0, 6, 1])
+            w.record(INST_RET, [])
+            # bb2: %v = ptrtoint i64* %a to i32; br bb1
+            w.record(INST_CAST, [3, 0, 9])
+            w.record(INST_BR, [1])
+        else:
+            # bb1: ret void
+            w.record(INST_RET, [])
+            # bb2: %v = load i32* %q; br bb1
+            w.record(INST_LOAD, [1, 3, 0])
+            w.record(INST_BR, [1])
+        w.end()
+
+    return module(body)
+
+
+# The struct index of each vector_gep variant: a constant record.
+VECTOR_INDEX = {
+    "vector_gep_zero": (CST_NULL, []),
+    "vector_gep_data": (CST_DATA, [1, 1]),
+    "vector_gep_splat": (CST_INTEGER, [2]),  # 1 as a signed VBR: a splat
+}
+
+
+def gep_types(w, lanes):
+    w.types([
+        (TYPE_INTEGER, [32]),  # 0 i32
+        (TYPE_INTEGER, [64]),  # 1 i64
+        (TYPE_POINTER, [1, 0]),  # 2 i64*   (the lowest pointer slot)
+        (TYPE_POINTER, [0, 0]),  # 3 i32*
+        (TYPE_STRUCT_ANON, [0, 0, 1]),  # 4 { i32, i64 }
+        (TYPE_POINTER, [4, 0]),  # 5 { i32, i64 }*
+        (TYPE_VECTOR, [lanes, 5]),  # 6 <lanes x { i32, i64 }*>
+        (TYPE_VECTOR, [lanes, 0]),  # 7 <lanes x i32>
+        (TYPE_VOID, []),  # 8 void
+        (TYPE_FUNCTION, [0, 8, 6]),  # 9 void (<lanes x { i32, i64 }*>)
+        (TYPE_POINTER, [9, 0]),  # 10 a pointer to it
+    ])
+    define(w, 10)
+
+
+def gep_constants(w, index):
+    w.enter(CONSTANTS_BLOCK, 4)
+    w.record(CST_SETTYPE, [7])  # <lanes x i32>
+    w.record(*index)  # the struct index (value 2)
+    w.record(CST_SETTYPE, [0])  # i32
+    w.record(CST_NULL, [])  # i32 0 (value 3)
+    w.end()
+
+
+def vector_gep(index) -> bytes:
+    def body(w):
+        gep_types(w, 2)
+        w.enter(FUNCTION_BLOCK, 4)  # @0 = 0, %v = 1
+        w.record(INST_DECLAREBLOCKS, [1])
+        gep_constants(w, index)
+        # %4 = getelementptr { i32, i64 }, %v, i32 0, <2 x i32> index
+        w.record(INST_GEP, [0, 4, 3, 1, 2])
+        # %5 = extractelement %4, i32 0
+        w.record(INST_EXTRACTELT, [1, 2])
+        # %6 = load i32* %5, or i64*
+        w.record(INST_LOAD, [1, 3, 0])
+        w.record(INST_RET, [])
+        w.end()
+
+    return module(body)
+
+
+FIXTURES = {
+    "store": lambda: pointer_fixture("store"),
+    "load": lambda: pointer_fixture("load"),
+    **{name: (lambda index=index: vector_gep(index)) for name, index in VECTOR_INDEX.items()},
+}
+
+
+def main():
+    if len(sys.argv) != 3 or sys.argv[2] not in FIXTURES:
+        sys.exit(__doc__)
+    data = FIXTURES[sys.argv[2]]()
+    with open(sys.argv[1], "wb") as f:
+        f.write(data)
+
+
+if __name__ == "__main__":
+    main()

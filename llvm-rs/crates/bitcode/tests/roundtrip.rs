@@ -4194,8 +4194,8 @@ fn typed_pointer_records_take_the_element_type_of_their_own_pointer() {
     // opaque pointer type read `i64`. In the `vector_gep` fixtures the
     // pointer is a lane of a GEP whose struct index is a vector (zero, equal
     // elements, an integer splat): every lane selects one field. The fixtures
-    // come from `typed_pointer_bitcode.py`; the `.ll` files are the C++
-    // oracle's.
+    // come from `utils/rust-native/rn_typed_bitcode.py`; the `.ll` files are
+    // the C++ oracle's.
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let body = |text: &str| {
         text.lines()
