@@ -98,10 +98,23 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
+/// Where cargo puts the build, as an absolute path.
+///
+/// Cargo reads a relative `CARGO_TARGET_DIR` against the directory it runs
+/// in. xtask runs cargo in the workspace and the scripts in the repository
+/// root, so it resolves the variable once, against the directory
+/// `cargo xtask` ran in, and gives every child the absolute path.
 fn target_dir() -> PathBuf {
-    env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| repo_root().join("build/llvm-rs-target"))
+    let cwd = env::current_dir().unwrap_or_else(|_| repo_root());
+    resolve_target_dir(env::var_os("CARGO_TARGET_DIR"), &cwd)
+}
+
+fn resolve_target_dir(variable: Option<OsString>, cwd: &Path) -> PathBuf {
+    match variable.map(PathBuf::from) {
+        Some(dir) if dir.is_relative() => cwd.join(dir),
+        Some(dir) => dir,
+        None => repo_root().join("build/llvm-rs-target"),
+    }
 }
 
 fn run(command: &mut Command) -> Result {
@@ -118,7 +131,9 @@ fn run(command: &mut Command) -> Result {
 
 fn cargo() -> Command {
     let mut command = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
-    command.current_dir(workspace_root());
+    command
+        .current_dir(workspace_root())
+        .env("CARGO_TARGET_DIR", target_dir());
     command
 }
 
@@ -806,6 +821,23 @@ fn new_campaign_dir(artifacts: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_relative_target_dir_is_read_against_where_xtask_ran() {
+        let cwd = Path::new("/somewhere/else");
+        assert_eq!(
+            resolve_target_dir(Some("out/target".into()), cwd),
+            Path::new("/somewhere/else/out/target")
+        );
+        assert_eq!(
+            resolve_target_dir(Some("/abs/target".into()), cwd),
+            Path::new("/abs/target")
+        );
+        assert_eq!(
+            resolve_target_dir(None, cwd),
+            repo_root().join("build/llvm-rs-target")
+        );
+    }
 
     /// A stand-in for libFuzzer: writes `crash-abc` under the
     /// `-artifact_prefix` it is given, then exits with `status`.
