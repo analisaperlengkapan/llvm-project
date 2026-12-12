@@ -53,6 +53,212 @@ needs no test.
 - **Reason:** ADR-0010 exceptions 1 and 2.
 - **Upstream:** not reported yet.
 
+## D-0002: NVVM intrinsic upgrade of a call with too few arguments
+
+- **Input:** `llvm-as` on
+  ```llvm
+  declare float @llvm.nvvm.atomic.add.gen.f.sys.f32(ptr)
+  define float @f(ptr %p) {
+    %r = call float @llvm.nvvm.atomic.add.gen.f.sys.f32(ptr %p)
+    ret float %r
+  }
+  ```
+  Also `llvm.nvvm.atomic.cas.gen.*` with two arguments, and
+  `llvm.nvvm.cp.async.bulk.global.to.shared.cluster` without arguments.
+- **C++** (oracle at upstream 4dd1446f1649, assertions on):
+  - `upgradeIntrinsicFunction1` picks these upgrades by name alone. The
+    upgrade then reads the missing argument and fails the assertion
+    `Out of bounds!` in `CallBase::getArgOperand`.
+  - For the cluster intrinsic, the assertion `getParamType() out of range`
+    fails in `FunctionType::getParamType`.
+  - Without assertions, it reads past the operand list.
+- **Rust:** rejects the module: `call to @llvm.nvvm.atomic.add.gen.f.sys.f32
+  has no argument 1, which its upgrade reads`. The upgrades that C++ gates
+  on arity (`brev32`, `brev64`, `clz.i`, `popc.i` with one parameter;
+  `min.*` and `max.*` with two) leave other calls alone, as in C++.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found by `cargo xtask fuzz assemble`.
+
+## D-0003: bitcode function that declares more blocks than it has records
+
+- **Input:** `llvm-dis` on a function block whose `DECLAREBLOCKS` count is
+  above the number of records in the block. Every block needs a terminator,
+  so one of the declared blocks stays empty. The writer emits such a count
+  for a module built through the API with an empty block.
+- **C++** (oracle at upstream 4dd1446f1649):
+  - `parseFunctionBody` creates every declared block
+    (`FunctionBBs.resize(Record[0])`).
+  - With a small count, `llvm-dis` prints an empty `0:` block, and `llvm-as`
+    rejects that output with `expected instruction opcode`.
+  - With a count near 2^32 (fuzz input
+    `oom-e9a52e47d9000ad488cb5a56ebd153b6c83b3aa8`), it stops with
+    `LLVM ERROR: out of memory`.
+- **Rust:** rejects the count with `Invalid declareblocks record`, the
+  message C++ gives for a count of zero.
+- **Reason:** ADR-0010 exceptions 2 and 3.
+- **Upstream:** not reported yet. Found by `cargo xtask fuzz disassemble`.
+
+## D-0004: NVVM intrinsic upgrade to an alignment that is not a power of two
+
+- **Input:** `llvm-as` on
+  ```llvm
+  declare i24 @llvm.nvvm.atomic.add.gen.i.sys.i24(ptr, i24)
+  define i24 @f(ptr %p) {
+    %r = call i24 @llvm.nvvm.atomic.add.gen.i.sys.i24(ptr %p, i24 1)
+    ret i24 %r
+  }
+  ```
+  Also a value type whose store size is 0 (`{}`), and
+  `llvm.nvvm.ldg.global.*` with an alignment argument of 3 or one that is
+  not a constant.
+- **C++** (oracle at upstream 4dd1446f1649, assertions on):
+  - The atomics upgrade to `atomicrmw` and `cmpxchg` aligned to the store
+    size of the value type. `Align` fails the assertion `Alignment is not a
+    power of 2` for 3 bytes, and `Align::Align(uint64_t)` fails on 0.
+  - `ldg.global` reads its second argument with
+    `cast<ConstantInt>(...)->getAlignValue()`: a non-constant fails the
+    `cast` assertion, and 3 fails the power-of-two assertion. An argument
+    of 0 means `align 1`.
+  - Without assertions, it builds an instruction with an invalid alignment.
+- **Rust:** rejects the module: `call to @llvm.nvvm.atomic.add.gen.i.sys.i24
+  upgrades to an alignment of 3, which is not a power of two`, or `call to
+  @llvm.nvvm.ldg.global.i.i32.p0 takes a constant alignment`. Store sizes
+  and alignments that C++ accepts (`i1` and `i8` give `align 1`; `ldg` with
+  0 gives `align 1`) upgrade as in C++.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found by `cargo xtask fuzz assemble` (an
+  `i1` operand, for which Rust computed an alignment of 0 and panicked).
+
+## D-0005: NVVM intrinsic upgrade whose value type is not the call's type
+
+- **Input:** `llvm-as` on
+  ```llvm
+  declare double @llvm.nvvm.atomic.load.add.f64.p0(ptr, i1)
+  define double @f(ptr %p) {
+    %r = call double @llvm.nvvm.atomic.load.add.f64.p0(ptr %p, i1 false)
+    ret double %r
+  }
+  ```
+  The upgrade builds an `atomicrmw` of the value operand's type, `i1`, for
+  a call that returns `double`.
+- **C++** (oracle at upstream 4dd1446f1649, assertions on):
+  `UpgradeIntrinsicCall` passes the new value to `replaceAllUsesWith`, which
+  fails the assertion `replaceAllUses of value with new value of different
+  type!`. Without assertions, the uses see a value of the wrong type, and
+  the verifier rejects them if there are any.
+- **Rust:** rejects the module, whether or not the result has uses:
+  `call to @llvm.nvvm.atomic.load.add.f64.p0 returns double, but its upgrade
+  produces i1`.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found by `cargo xtask fuzz assemble`.
+
+## D-0006: metadata block that ends with an unresolved forward reference
+
+- **Input:** `llvm-dis` on a metadata block in which a record refers to a
+  metadata ID that no record of the block defines, as in `!0 = !{!1}` with
+  nothing at `!1` (`rn_typed_bitcode.py metadata_fwd_ref_block`). Fuzz inputs
+  of this kind also hid a type that is its own vtable holder behind the
+  reference.
+- **C++** (oracle at upstream 4dd1446f1649):
+  - At the end of every metadata block, `parseMetadata` resolves the forward
+    references left by lazy loading (`resolveForwardRefsAndPlaceholders`).
+  - Without a lazy-loading index (always, for `llvm-dis`) it fails the
+    assertion `ID < (MDStringRef.size()) + GlobalMetadataBitPosIndex.size()`
+    in `lazyLoadOneMetadata`.
+  - Without assertions, it reads past the index and crashes.
+- **Rust:** rejects the module at the end of the block: `Invalid metadata:
+  unresolved forward references at the end of the block`. References from
+  instructions, which C++ does check, get its messages: `Invalid function
+  metadata: outgoing forward refs` at the end of a function, and `Invalid
+  metadata: fwd refs into function blocks` when a function's metadata block
+  starts.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found by `cargo xtask fuzz disassemble`
+  with AddressSanitizer: the printer then recursed through the cycle.
+
+## D-0007: a 254th custom synchronization scope
+
+- **Input:** `llvm-as` on a module that uses 254 distinct custom scopes,
+  such as `fence syncscope("s0") seq_cst` up to `"s253"`; also an NVVM `.cta.`
+  atomic or an AMDGPU atomic whose upgrade adds the 254th scope (`block` or
+  `agent`).
+- **C++** (oracle at upstream 4dd1446f1649, assertions on):
+  `LLVMContextImpl::getOrInsertSyncScopeID` numbers scopes in a `uint8_t`
+  after `singlethread` (0) and the system scope (1), and fails the assertion
+  `Hit the maximum number of synchronization scopes allowed!` once 255 IDs
+  are taken. Without assertions the IDs wrap: of 256 scopes, two fences
+  print without theirs.
+- **Rust:** rejects the module: `too many custom synchronization scopes`, or
+  `call to @llvm.nvvm.atomic.add.gen.f.cta.f32 upgrades to a 254th custom
+  synchronization scope, past LLVM's limit` (`the AMDGPU atomic upgrade
+  needs ...`). The upgrades used to fall back to the system scope. The
+  bitcode reader adds a scope when an instruction uses it, so a name table
+  with more names than the module uses is accepted, where C++ adds every
+  name and fails the assertion.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found in review.
+
+## D-0008: inline asm constraints that C++ reads out of bounds
+
+- **Input:**
+  - In text IR, a constraint whose `^` or `@N` code asks for more letters
+    than are left, as in `"^R"`, or an `@` that no digit from 1 to 9
+    follows, as in `"@0r"`.
+  - In bitcode, an inline asm whose constraints do not fit its function
+    type, such as `"r,r"` with one parameter.
+  - In bitcode, a call that passes fewer arguments than its inline asm
+    takes: the call and the inline asm each have a function type.
+- **C++** (oracle at upstream 4dd1446f1649):
+  - `InlineAsm::ConstraintInfo::Parse` steps past the end of the constraint
+    for `^` and `@N`. The assertion build happens to report `failed to
+    parse constraints`; the release build reports it and then crashes
+    (`^R`: segmentation fault). For `@` it fails the assertion `Expected a
+    digit!` or `Found a zero letter constraint!`, and without assertions
+    it accepts `@0r`.
+  - The `InlineAsm` constructor checks the constraints with
+    `cantFail(InlineAsm::verify(...))` in assertion builds only, so
+    `llvm-dis` stops at `UNREACHABLE` there. The release build prints
+    `call void asm "", "r,r"(i32 0)`, which its parser rejects.
+  - `Verifier::verifyInlineAsmCall` reads the missing argument: the
+    assertion `Param index out of bounds!` in `paramHasAttr` (or `Out of
+    bounds!` in `getArgOperand`). Without assertions it accepts the call.
+- **Rust:**
+  - The parser reports `failed to parse constraints` for both kinds of
+    constraint.
+  - The bitcode reader rejects the inline asm with `InlineAsm::verify`'s
+    message, such as `number of input constraints does not match number of
+    parameters`.
+  - The verifier, and the reader's `elementtype` upgrade of old inline asm
+    calls (`propagateAttributeTypes`, which reads `ArgTyIDs` past the end),
+    check the arguments that exist, and accept the call as the release
+    build does.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found while porting the constraint
+  checks.
+
+## D-0009: old callbr whose blockaddress arguments cannot become labels
+
+- **Input:** `llvm-dis` on a callbr from before label constraints (its
+  inline asm has none) that cannot be upgraded:
+  - It passes fewer arguments than it has indirect destinations, as in
+    `callbr void asm "", ""() to label %a [label %b]`.
+  - Its blockaddress arguments become labels in front of an output, as in
+    `callbr i32 asm "", "=*m,=r"(ptr blockaddress(@f, %b))`.
+- **C++** (oracle at upstream 4dd1446f1649):
+  - `parseFunctionBody` computes the first blockaddress argument as
+    `Args.size() - IndirectDests.size()` in unsigned arithmetic and erases
+    from there: the assertion in `SmallVectorImpl::erase` fails, and the
+    release build crashes (segmentation fault).
+  - The new inline asm fails `InlineAsm::verify` (`output constraint occurs
+    after input, clobber or label constraint`). Builds with assertions stop
+    at `cantFail`; the release build prints `"!=*m,=r"`, which its parser
+    rejects.
+- **Rust:** rejects the module with `callbr argument does not match
+  indirect dest`, C++'s message for blockaddress arguments that are not
+  the destinations, or with `InlineAsm::verify`'s message.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found while porting the upgrade.
+
 ## Closed
 
 None yet.

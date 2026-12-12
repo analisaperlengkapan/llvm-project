@@ -455,6 +455,99 @@ impl TypeTable {
     }
 
     /// Iterates over all types and their handles.
+    /// C++ `StructType::checkBody` rejects a named struct whose body
+    /// reaches the struct itself, as the body is set. Given the named
+    /// structs in the order their bodies were defined, returns the index of
+    /// the first one whose definition closed a cycle.
+    ///
+    /// Checking each body as it is defined walks its whole subtree, which is
+    /// quadratic for a chain of structs. This finds the same struct with one
+    /// linear walk when there is no cycle, and a binary search over the
+    /// definitions, each step one walk, when there is.
+    pub fn first_recursive_definition(&self, definitions: &[TypeId]) -> Option<usize> {
+        let mut rank = vec![u32::MAX; self.types.len()];
+        for (index, &id) in definitions.iter().enumerate() {
+            if let Some(slot) = rank.get_mut(id as usize) {
+                *slot = index as u32;
+            }
+        }
+        let last = definitions.len().checked_sub(1)?;
+        if !self.has_cycle_through_definitions(&rank, last as u32) {
+            return None;
+        }
+        let (mut low, mut high) = (0, last);
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if self.has_cycle_through_definitions(&rank, mid as u32) {
+                high = mid;
+            } else {
+                low = mid + 1;
+            }
+        }
+        Some(low)
+    }
+
+    /// Whether the types reach a cycle when only the named structs of rank
+    /// at most `limit` have their bodies.
+    fn has_cycle_through_definitions(&self, rank: &[u32], limit: u32) -> bool {
+        const UNSEEN: u8 = 0;
+        const ON_STACK: u8 = 1;
+        const DONE: u8 = 2;
+        let child = |ty: TypeId, index: usize| -> Option<TypeId> {
+            match &self.types[ty as usize] {
+                Type::Array { elem, .. } | Type::Vector { elem, .. } => {
+                    (index == 0).then_some(*elem)
+                }
+                Type::Struct { fields, name, .. } => {
+                    if name.is_some() && rank[ty as usize] > limit {
+                        None
+                    } else {
+                        fields.get(index).copied()
+                    }
+                }
+                Type::Function { ret, params, .. } => {
+                    if index == 0 {
+                        Some(*ret)
+                    } else {
+                        params.get(index - 1).copied()
+                    }
+                }
+                Type::Target { types, .. } => types.get(index).copied(),
+                _ => None,
+            }
+        };
+        let mut state = vec![UNSEEN; self.types.len()];
+        let mut stack: Vec<(TypeId, usize)> = Vec::new();
+        for root in 0..self.types.len() as TypeId {
+            if state[root as usize] != UNSEEN {
+                continue;
+            }
+            state[root as usize] = ON_STACK;
+            stack.push((root, 0));
+            while let Some(frame) = stack.last_mut() {
+                let (ty, next) = *frame;
+                match child(ty, next) {
+                    Some(field) => {
+                        frame.1 += 1;
+                        match state.get(field as usize) {
+                            Some(&UNSEEN) => {
+                                state[field as usize] = ON_STACK;
+                                stack.push((field, 0));
+                            }
+                            Some(&ON_STACK) => return true,
+                            _ => {}
+                        }
+                    }
+                    None => {
+                        state[ty as usize] = DONE;
+                        stack.pop();
+                    }
+                }
+            }
+        }
+        false
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (TypeId, &Type)> {
         self.types
             .iter()
@@ -944,6 +1037,44 @@ impl fmt::Display for TypeDisplay<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_recursive_definition_is_the_one_that_closed_the_cycle() {
+        let mut types = TypeTable::new();
+        let i32_ty = types.int(32);
+        // %rt1 = { i32, { i8, %rt2 } }; %rt2 = { %rt3 }; %rt3 = { %rt1 }:
+        // the cycle closes when %rt3 is defined, as in C++.
+        let rt2 = types.named("rt2");
+        let rt3 = types.named("rt3");
+        let i8_ty = types.int(8);
+        let inner = types.intern(Type::Struct {
+            fields: vec![i8_ty, rt2],
+            packed: false,
+            name: None,
+        });
+        let rt1 = types
+            .define_named("rt1", vec![i32_ty, inner], false)
+            .unwrap();
+        types.define_named("rt2", vec![rt3], false).unwrap();
+        let rt1_again = types.named("rt1");
+        assert_eq!(rt1, rt1_again);
+        types.define_named("rt3", vec![rt1], false).unwrap();
+        assert_eq!(types.first_recursive_definition(&[rt1, rt2, rt3]), Some(2));
+        // Without %rt3's body there is no cycle.
+        assert_eq!(types.first_recursive_definition(&[rt1, rt2]), None);
+        // A struct through a target type's parameters, as `subtypes()`.
+        let t = types.named("t");
+        let target = types.intern(Type::Target {
+            name: "x".into(),
+            types: vec![t],
+            ints: Vec::new(),
+        });
+        types.define_named("t", vec![target], false).unwrap();
+        assert_eq!(
+            types.first_recursive_definition(&[rt1, t, rt2, rt3]),
+            Some(1)
+        );
+    }
 
     #[test]
     fn interns_equal_types() {

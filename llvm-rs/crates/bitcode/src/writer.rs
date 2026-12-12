@@ -14,8 +14,11 @@ use llvm_rust_ir::{
     MetadataAttachment, MetadataId, MetadataOperand, Module, Operand, OperandKind, TailKind, Type,
     TypeId, UseListOrder, UseListTarget, Visibility,
 };
-use llvm_rust_support::{Error, FastHashMap, FastHashSet, Result, Symbol};
+use llvm_rust_support::{
+    ClearForReuse, Error, FastHashMap, FastHashSet, FastHasher, Result, Symbol,
+};
 use std::fs::File;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use crate::attrs::{
@@ -474,6 +477,10 @@ struct Writer<'a> {
     token_none: Option<ConstId>,
     sections: Vec<Arc<str>>,
     section_ids: FastHashMap<Arc<str>, u32>,
+    /// GC names in the order functions first use them; a function record
+    /// gives its GC as the 1-based index into this list, 0 for none.
+    gc_names: Vec<String>,
+    gc_ids: FastHashMap<String, u64>,
     operand_bundle_tags: Vec<String>,
     operand_bundle_ids: FastHashMap<String, u32>,
     sync_scope_names: Vec<String>,
@@ -482,6 +489,14 @@ struct Writer<'a> {
     function_attr_lists: FastHashMap<FuncId, u32>,
     function_aligns: FastHashMap<FuncId, u64>,
     group_attr_lists: FastHashMap<u32, (u32, Option<u64>)>,
+    /// Function and call-site attributes as written (`#0`, usually) to their
+    /// expansion. Expanding them for each function and call made writing
+    /// quadratic in the size of the module when they name a large group.
+    function_attr_expansions: FastHashMap<Box<[Attribute]>, Arc<Vec<Attribute>>>,
+    /// The distinct expanded function attribute sets, by a hash that does
+    /// not depend on their order: lists that differ only in order (`#0 #1`
+    /// and `#1 #0`) share the first one's storage and attribute group.
+    function_attr_sets: FastHashMap<u64, Vec<Arc<Vec<Attribute>>>>,
     global_attr_lists: FastHashMap<GlobalId, u32>,
     call_attr_lists: FastHashMap<(FuncId, InstId), u32>,
     type_text_cache: std::cell::RefCell<FastHashMap<String, u32>>,
@@ -659,6 +674,16 @@ impl<'a> Writer<'a> {
                 intern_shared_bytes(&mut strtab, &mut partition_offsets, Arc::clone(partition));
             }
         }
+        let mut gc_names: Vec<String> = Vec::new();
+        let mut gc_ids: FastHashMap<String, u64> = FastHashMap::default();
+        for &id in &function_ids {
+            if let Some(gc) = module.functions[id].gc()
+                && !gc_ids.contains_key(gc.as_str())
+            {
+                gc_ids.insert(gc.clone(), gc_names.len() as u64 + 1);
+                gc_names.push(gc.clone());
+            }
+        }
         let mut sync_scope_names = vec!["singlethread".to_string(), String::new()];
         let mut operand_bundle_tags = Vec::new();
         let mut operand_bundle_ids = FastHashMap::default();
@@ -764,6 +789,8 @@ impl<'a> Writer<'a> {
             token_none,
             sections,
             section_ids,
+            gc_names,
+            gc_ids,
             operand_bundle_tags,
             operand_bundle_ids,
             sync_scope_names,
@@ -772,6 +799,8 @@ impl<'a> Writer<'a> {
             function_attr_lists: FastHashMap::default(),
             function_aligns: FastHashMap::default(),
             group_attr_lists: FastHashMap::default(),
+            function_attr_expansions: FastHashMap::default(),
+            function_attr_sets: FastHashMap::default(),
             global_attr_lists: FastHashMap::default(),
             call_attr_lists: FastHashMap::default(),
             type_text_cache: std::cell::RefCell::new(FastHashMap::default()),
@@ -913,33 +942,10 @@ impl<'a> Writer<'a> {
     }
 
     fn write_gc_names(&mut self) {
-        let mut seen: Vec<String> = Vec::new();
-        for index in 0..self.function_ids.len() {
-            let id = self.function_ids[index];
-            if let Some(gc) = self.module.functions[id].gc()
-                && !seen.contains(gc)
-            {
-                seen.push(gc.clone());
-                let operands: Vec<u64> = gc.bytes().map(|b| b as u64).collect();
-                self.stream.emit_record(MODULE_GCNAME, &operands);
-            }
+        for gc in &self.gc_names {
+            let operands: Vec<u64> = gc.bytes().map(u64::from).collect();
+            self.stream.emit_record(MODULE_GCNAME, &operands);
         }
-    }
-
-    fn gc_index(&self, gc: &str) -> u64 {
-        let mut seen: Vec<&str> = Vec::new();
-        for index in 0..self.function_ids.len() {
-            let id = self.function_ids[index];
-            if let Some(name) = self.module.functions[id].gc()
-                && !seen.contains(&name.as_str())
-            {
-                seen.push(name.as_str());
-            }
-        }
-        seen.iter()
-            .position(|name| *name == gc)
-            .map(|index| index as u64 + 1)
-            .unwrap_or(0)
     }
 
     fn write_comdats(&mut self) -> Result<()> {
@@ -1298,6 +1304,43 @@ impl<'a> Writer<'a> {
         id
     }
 
+    /// `expand_function_attributes`, once for each distinct list.
+    fn expand_function_attributes_cached(
+        &mut self,
+        attrs: &[Attribute],
+    ) -> Result<Arc<Vec<Attribute>>> {
+        if attrs.is_empty() {
+            return Ok(Arc::default());
+        }
+        if let Some(expanded) = self.function_attr_expansions.get(attrs) {
+            return Ok(Arc::clone(expanded));
+        }
+        let expanded = expand_function_attributes(self.module, attrs)?;
+        let hash = expanded.iter().fold(0u64, |sum, attr| {
+            let mut hasher = FastHasher::default();
+            attr.hash(&mut hasher);
+            sum.wrapping_add(hasher.finish())
+        });
+        let same_set = |shared: &Arc<Vec<Attribute>>| {
+            shared.len() == expanded.len() && {
+                let members: FastHashSet<&Attribute> = shared.iter().collect();
+                expanded.iter().all(|attr| members.contains(attr))
+            }
+        };
+        let candidates = self.function_attr_sets.entry(hash).or_default();
+        let expanded = match candidates.iter().find(|shared| same_set(shared)) {
+            Some(shared) => Arc::clone(shared),
+            None => {
+                let shared = Arc::new(expanded);
+                candidates.push(Arc::clone(&shared));
+                shared
+            }
+        };
+        self.function_attr_expansions
+            .insert(attrs.into(), Arc::clone(&expanded));
+        Ok(expanded)
+    }
+
     fn write_attributes_for_global(&mut self, global_id: GlobalId) -> Result<()> {
         let Some(group) = self.module.globals[global_id].attr_group else {
             return Ok(());
@@ -1372,21 +1415,26 @@ impl<'a> Writer<'a> {
                     }
                 }
             }
-            let mut function_attrs = expand_function_attributes(self.module, &function.attrs)?;
+            let mut function_attrs = self.expand_function_attributes_cached(&function.attrs)?;
             let mut function_align = None;
-            function_attrs.retain(|attr| {
-                if let Some(value) = parse_align_attribute(&attr.0) {
-                    function_align = Some(value);
-                    false
-                } else {
-                    true
-                }
-            });
+            if function_attrs
+                .iter()
+                .any(|attr| parse_align_attribute(&attr.0).is_some())
+            {
+                Arc::make_mut(&mut function_attrs).retain(|attr| {
+                    if let Some(value) = parse_align_attribute(&attr.0) {
+                        function_align = Some(value);
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
             if let Some(value) = function_align {
                 self.function_aligns.insert(function_id, value);
             }
             if !function_attrs.is_empty() {
-                entries.push((function_attr_index(), Arc::new(function_attrs)));
+                entries.push((function_attr_index(), function_attrs));
             }
             let list = self.add_attr_list(&mut entries);
             if list != 0 {
@@ -1433,9 +1481,9 @@ impl<'a> Writer<'a> {
                     entries.push((index as u32 + 1, attrs.into()));
                 }
             }
-            let attrs = expand_function_attributes(self.module, attrs)?;
+            let attrs = self.expand_function_attributes_cached(attrs)?;
             if !attrs.is_empty() {
-                entries.push((function_attr_index(), Arc::new(attrs)));
+                entries.push((function_attr_index(), attrs));
             }
             let list = self.add_attr_list(&mut entries);
             if list != 0 {
@@ -1629,9 +1677,11 @@ impl<'a> Writer<'a> {
         self.stream.begin_deferred_records(DEFERRED_FUNCTIONS);
         for index in 0..self.function_ids.len() {
             let function_id = self.function_ids[index];
+            // Numbering the names again for each function was cubic in
+            // their number: 3,200 took 31 s.
             let gc_id = self.module.functions[function_id]
                 .gc()
-                .map(|gc| self.gc_index(gc))
+                .and_then(|gc| self.gc_ids.get(gc.as_str()).copied())
                 .unwrap_or(0);
             let function = self.take_function(function_id);
             let result = self.write_function_record(function_id, &function, gc_id);
@@ -3301,7 +3351,7 @@ impl<'a> Writer<'a> {
     }
 
     fn collect_local_metadata(&mut self, function: &Function) -> Result<()> {
-        self.local_metadata_ids.clear();
+        self.local_metadata_ids.clear_for_reuse();
         self.local_metadata_order.clear();
         let mut refs = Vec::new();
         for (_, block) in function.blocks_in_order() {

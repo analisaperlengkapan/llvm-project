@@ -4,7 +4,7 @@ use core::fmt;
 use core::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::FastHashMap;
+use crate::{ClearForReuse, FastHashMap};
 
 /// Returns true when `name` can be printed without quotes.
 pub fn is_unquoted_name(name: &str) -> bool {
@@ -199,7 +199,10 @@ impl Interner {
         self.storage.clear();
         self.names.clear();
         self.buckets.clear();
-        self.shared.get_mut().expect("interner shared lock").clear();
+        self.shared
+            .get_mut()
+            .expect("interner shared lock")
+            .clear_for_reuse();
         self.short_cache = [None; SHORT_CACHE_LEN];
         self.unquoted.clear();
     }

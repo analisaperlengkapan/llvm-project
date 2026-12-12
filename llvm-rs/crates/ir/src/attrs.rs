@@ -1,6 +1,137 @@
 //! Shared textual attribute semantics used by the parser, verifier, and
 //! bitcode layer.
 
+/// The attribute keywords of `llvm/include/llvm/IR/Attributes.td` (enum, int,
+/// type and constant-range attributes): the identifiers `tokenToAttribute`
+/// in LLParser maps to an attribute. Sorted; `attribute_keywords_match_the_oracle`
+/// checks the list against the file.
+pub const ATTRIBUTE_KEYWORDS: &[&str] = &[
+    "align",
+    "alignstack",
+    "allocalign",
+    "allockind",
+    "allocptr",
+    "allocsize",
+    "alwaysinline",
+    "alwaysuniform",
+    "builtin",
+    "byref",
+    "byval",
+    "captures",
+    "cold",
+    "convergent",
+    "coro_elide_safe",
+    "coro_only_destroy_when_complete",
+    "dead_on_return",
+    "dead_on_unwind",
+    "denormal_fpenv",
+    "dereferenceable",
+    "dereferenceable_or_null",
+    "disable_sanitizer_instrumentation",
+    "elementtype",
+    "flatten",
+    "fn_ret_thunk_extern",
+    "hot",
+    "hybrid_patchable",
+    "immarg",
+    "inalloca",
+    "initializes",
+    "inlinehint",
+    "inreg",
+    "jumptable",
+    "likely_module_local",
+    "memory",
+    "minsize",
+    "mustprogress",
+    "naked",
+    "nest",
+    "noalias",
+    "nobuiltin",
+    "nocallback",
+    "nocf_check",
+    "nocreateundeforpoison",
+    "nodivergencesource",
+    "noduplicate",
+    "noext",
+    "nofpclass",
+    "nofree",
+    "nofreeobj",
+    "noimplicitfloat",
+    "noinline",
+    "noipa",
+    "nomerge",
+    "nonlazybind",
+    "nonnull",
+    "nooutline",
+    "noprofile",
+    "norecurse",
+    "noredzone",
+    "noreturn",
+    "nosanitize_bounds",
+    "nosanitize_coverage",
+    "nosync",
+    "noundef",
+    "nounwind",
+    "null_pointer_is_valid",
+    "optdebug",
+    "optforfuzzing",
+    "optnone",
+    "optsize",
+    "preallocated",
+    "presplitcoroutine",
+    "range",
+    "readnone",
+    "readonly",
+    "returned",
+    "returns_twice",
+    "safestack",
+    "sanitize_address",
+    "sanitize_alloc_token",
+    "sanitize_concurrency",
+    "sanitize_hwaddress",
+    "sanitize_memory",
+    "sanitize_memtag",
+    "sanitize_numerical_stability",
+    "sanitize_realtime",
+    "sanitize_realtime_blocking",
+    "sanitize_thread",
+    "sanitize_type",
+    "shadowcallstack",
+    "signext",
+    "skipprofile",
+    "speculatable",
+    "speculative_load_hardening",
+    "sret",
+    "ssp",
+    "sspreq",
+    "sspstrong",
+    "strictfp",
+    "swiftasync",
+    "swifterror",
+    "swiftself",
+    "uwtable",
+    "vscale_range",
+    "willreturn",
+    "writable",
+    "writeonly",
+    "zeroext",
+];
+
+/// Keywords that LLParser's `upgradeMemoryAttr` turns into `memory(...)`.
+pub const LEGACY_MEMORY_KEYWORDS: &[&str] = &[
+    "argmemonly",
+    "inaccessiblemem_or_argmemonly",
+    "inaccessiblememonly",
+    "readnone",
+    "readonly",
+    "writeonly",
+];
+
+/// Whether LLParser accepts `name` as an attribute keyword.
+pub fn is_attribute_keyword(name: &str) -> bool {
+    ATTRIBUTE_KEYWORDS.binary_search(&name).is_ok() || LEGACY_MEMORY_KEYWORDS.contains(&name)
+}
+
 /// Parses `name(first)` or `name(first, second)` into its integer operands.
 pub fn parse_u32_pair(text: &str, name: &str) -> Option<(u32, Option<u32>)> {
     let text = text.trim();
@@ -209,8 +340,55 @@ pub fn parse_memory_attribute_parts(text: &str) -> Option<ParsedMemory> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn attribute_keywords_match_the_oracle() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../llvm/include/llvm/IR/Attributes.td");
+        let Ok(td) = std::fs::read_to_string(&path) else {
+            // A sparse checkout without the oracle; CI checks out all of it.
+            eprintln!("skipped: {} is missing", path.display());
+            return;
+        };
+        // Definitions can span lines: scan the text with whitespace collapsed.
+        let td = td.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut names = Vec::new();
+        for definition in td.split(" def ").skip(1) {
+            let Some((_, class)) = definition.split_once(':') else {
+                continue;
+            };
+            let class = class.trim_start();
+            let is_keyword = [
+                "EnumAttr<",
+                "IntAttr<",
+                "TypeAttr<",
+                "ConstantRangeAttr<",
+                "ConstantRangeListAttr<",
+            ]
+            .iter()
+            .any(|prefix| class.starts_with(prefix));
+            if let Some(name) = class
+                .split_once('<')
+                .map(|(_, rest)| rest.trim_start())
+                .and_then(|rest| rest.strip_prefix('"'))
+                .and_then(|rest| rest.split_once('"'))
+                .map(|(name, _)| name)
+                .filter(|_| is_keyword)
+            {
+                names.push(name);
+            }
+        }
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(
+            names,
+            ATTRIBUTE_KEYWORDS,
+            "regenerate ATTRIBUTE_KEYWORDS from {}",
+            path.display()
+        );
+    }
+
     use super::{
-        ParsedMemory, allockind_text, is_absent_vscale_range, parse_allockind,
+        ATTRIBUTE_KEYWORDS, ParsedMemory, allockind_text, is_absent_vscale_range, parse_allockind,
         parse_memory_attribute_parts, parse_u32_pair,
     };
 

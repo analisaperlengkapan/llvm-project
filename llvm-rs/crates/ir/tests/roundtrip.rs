@@ -746,13 +746,15 @@ entry:
 
 %T = type { %T }
 "#;
-    let module = parse_module(recursive).expect("parse recursive atomicrmw");
-    let errors = verify_module(&module).expect_err("recursive atomicrmw must fail");
-    assert!(errors.iter().any(|error| {
+    // C++ rejects the argument type before it reaches %T; either way the
+    // module is rejected without sizing %T.
+    let error = parse_module(recursive).expect_err("recursive atomicrmw must fail");
+    assert!(
         error
             .message
-            .contains("atomicrmw operand type is not supported")
-    }));
+            .contains("identified structure type 'T' is recursive"),
+        "{error}"
+    );
 
     let recursive_cmpxchg = r#"
 define { %T, i1 } @bad(ptr %p, %T %c, %T %n) {
@@ -763,13 +765,13 @@ entry:
 
 %T = type { %T }
 "#;
-    let module = parse_module(recursive_cmpxchg).expect("parse recursive cmpxchg");
-    let errors = verify_module(&module).expect_err("recursive cmpxchg must fail");
-    assert!(errors.iter().any(|error| {
+    let error = parse_module(recursive_cmpxchg).expect_err("recursive cmpxchg must fail");
+    assert!(
         error
             .message
-            .contains("cmpxchg operand must have integer or pointer type")
-    }));
+            .contains("identified structure type 'T' is recursive"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -996,7 +998,7 @@ define <2 x i8> @f() {
 fn callbr_allows_no_indirect_destinations() {
     let source = r#"
 define void @f(ptr %p) {
-  callbr void asm "", "=*rm,r"(ptr elementtype(i32) %p)
+  callbr void asm "", "=*rm"(ptr elementtype(i32) %p)
           to label %cont []
 cont:
   ret void
@@ -1004,6 +1006,27 @@ cont:
 "#;
     let printed = roundtrip(source);
     assert!(printed.contains("to label %cont []"), "{printed}");
+}
+
+#[test]
+fn callbr_allows_repeated_indirect_destinations() {
+    // The C++ verifier has no check for a repeated destination, and C++
+    // llvm-as accepts this module.
+    let source = r#"
+define void @f() {
+entry:
+  callbr void asm "", "!i,!i"() to label %d [label %a, label %a]
+d:
+  ret void
+a:
+  ret void
+}
+"#;
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains("to label %d [label %a, label %a]"),
+        "{printed}"
+    );
 }
 
 #[test]
@@ -2458,8 +2481,14 @@ define void @f() {
   ret void
 }
 "#;
+    // C++ rejects %T as its body is set, before the alloca.
     let error = parse_module(source).expect_err("recursive alloca must fail");
-    assert!(error.message.contains("unsized"), "{error}");
+    assert!(
+        error
+            .message
+            .contains("identified structure type 'T' is recursive"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -3866,8 +3895,10 @@ attributes #0 = { "custom"="keep align 16 here" }
 define void @g() #0 {
   ret void
 }
-attributes #0 = { "custom"="keep align 16 here" align 16 }
+attributes #0 = { "custom"="keep align 16 here" align=16 }
 "#;
+    // In a group, LLParser takes `align=N` and rejects `align N` ("expected
+    // '=' here").
     let module = parse_module(combined).expect("parse quoted text with real alignment");
     assert_eq!(
         module.attr_group_text(0),
@@ -6575,4 +6606,206 @@ entry:
     let printed = roundtrip(source);
     assert!(!printed.contains("DILocation"), "{printed}");
     assert!(!printed.contains("DICompileUnit"), "{printed}");
+}
+
+/// Lines from the first `define` or `declare` on: what both printers share.
+fn body_of(printed: &str) -> String {
+    let start = printed
+        .find("define ")
+        .or_else(|| printed.find("declare "))
+        .expect("a function");
+    printed[start..].to_owned()
+}
+
+#[test]
+fn debug_nodes_passed_to_intrinsics_print_by_number() {
+    // MetadataNodeVisitor numbers every MDNode operand of an intrinsic call,
+    // debug nodes included, before the call's attachments. Only generic
+    // nodes were roots, so the location below printed inline. The expected
+    // text is the C++ oracle's (`llvm-as | llvm-dis`).
+    let source = r#"
+define void @f() {
+  call void @llvm.foo(metadata !0)
+  ret void
+}
+
+declare void @llvm.foo(metadata)
+
+!0 = !DILocation(line: 1, scope: !1)
+!1 = distinct !DISubprogram(name: "f", scope: !2, file: !2, type: !4, spFlags: DISPFlagDefinition, unit: !3)
+!2 = !DIFile(filename: "a.c", directory: "/")
+!3 = distinct !DICompileUnit(language: DW_LANG_C99, file: !2, emissionKind: FullDebug)
+!4 = !DISubroutineType(types: !{})
+"#;
+    let expected = r#"define void @f() {
+  call void @llvm.foo(metadata !0)
+  ret void
+}
+
+; Unknown intrinsic
+declare void @llvm.foo(metadata)
+
+!0 = !DILocation(line: 1, scope: !1)
+!1 = distinct !DISubprogram(name: "f", scope: !2, file: !2, type: !3, spFlags: DISPFlagDefinition, unit: !5)
+!2 = !DIFile(filename: "a.c", directory: "/")
+!3 = !DISubroutineType(types: !4)
+!4 = !{}
+!5 = distinct !DICompileUnit(language: DW_LANG_C99, file: !2, isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)
+"#;
+    assert_eq!(body_of(&roundtrip(source)), expected);
+}
+
+#[test]
+fn a_254th_custom_sync_scope_is_rejected() {
+    // divergence D-0007: LLVMContextImpl::getOrInsertSyncScopeID keeps scope
+    // IDs below 255 in a `uint8_t`, after `singlethread` and the system
+    // scope, and fails an assertion at a 254th custom scope. Without
+    // assertions the IDs wrap, and two of 256 fences lose their scope.
+    let fences = |count: usize| {
+        let mut source = String::from("define void @f() {\n");
+        for index in 0..count {
+            source.push_str(&format!("  fence syncscope(\"s{index}\") seq_cst\n"));
+        }
+        source.push_str("  ret void\n}\n");
+        source
+    };
+    let printed = roundtrip(&fences(253));
+    assert!(
+        printed.contains("fence syncscope(\"s252\") seq_cst"),
+        "{printed}"
+    );
+    let error = parse_module(&fences(254)).expect_err("a 254th scope");
+    assert!(
+        error
+            .to_string()
+            .contains("too many custom synchronization scopes"),
+        "{error}"
+    );
+}
+
+#[test]
+fn inline_asm_constraints_are_checked_where_llparser_checks_them() {
+    // InlineAsm::verify, once the call's function type is known; C++
+    // reports the failure at `asm`. The messages are the oracle's.
+    let call = |ret: &str, constraints: &str, args: &str| {
+        format!(
+            "define void @f() {{\n  call {ret} asm \"\", \"{constraints}\"({args})\n  ret void\n}}\n"
+        )
+    };
+    let cases = [
+        ("void", "~{x0},~x{21}", "", "failed to parse constraints"),
+        ("void", "r,", "i32 0", "failed to parse constraints"),
+        (
+            "void",
+            "r,=r",
+            "i32 0",
+            "output constraint occurs after input, clobber or label constraint",
+        ),
+        (
+            "void",
+            "~{x0},r",
+            "i32 0",
+            "input constraint occurs after clobber constraint",
+        ),
+        ("i32", "", "", "inline asm without outputs must return void"),
+        (
+            "{ i32 }",
+            "=r",
+            "",
+            "inline asm with one output cannot return struct",
+        ),
+        (
+            "{ i32 }",
+            "=r,=r",
+            "",
+            "number of output constraints does not match number of return struct elements",
+        ),
+        (
+            "void",
+            "r",
+            "",
+            "number of input constraints does not match number of parameters",
+        ),
+        (
+            "void",
+            "=*m",
+            "",
+            "number of input constraints does not match number of parameters",
+        ),
+        ("void (...)", "", "", "inline asm cannot be variadic"),
+        // divergence D-0008: C++ fails an assertion on `@` without a digit
+        // from 1 to 9, and reads past the constraint when `^` or `@N` asks
+        // for more letters than are left.
+        ("void", "@", "i32 0", "failed to parse constraints"),
+        ("void", "@0r", "i32 0", "failed to parse constraints"),
+        ("void", "^R", "i32 0", "failed to parse constraints"),
+        (
+            "void",
+            "@3ab,r",
+            "i32 0, i32 1",
+            "failed to parse constraints",
+        ),
+    ];
+    for (ret, constraints, args, message) in cases {
+        let source = call(ret, constraints, args);
+        let error = parse_module(&source).expect_err(constraints);
+        let rendered = error.render("test.ll", &source);
+        assert!(
+            rendered.starts_with(&format!(
+                "test.ll:2:{}: error: parse error: {message}\n",
+                9 + ret.len()
+            )),
+            "{constraints}: {rendered}"
+        );
+    }
+    for (ret, constraints, args) in [
+        ("void", "=*m,r", "ptr elementtype(i32) null, i32 0"),
+        ("i32", "=&r,0,^Rg,@2ab,~{memory}", "i32 0, i32 1, i32 2"),
+        ("{ i32, i32 }", "=r,=r,{ax}|{bx}", "i32 0"),
+        ("void", "", ""),
+    ] {
+        roundtrip(&call(ret, constraints, args));
+    }
+}
+
+#[test]
+fn inline_asm_calls_are_verified_as_verifyinlineasmcall_does() {
+    // Verifier::verifyInlineAsmCall and the `unwind` check of
+    // visitCallBrInst, which stop at the first failure of a call.
+    let cases = [
+        (
+            "call void asm \"\", \"=*rm,r\"(i32 %x, i32 %x)",
+            "Operand for indirect constraint must have pointer type",
+        ),
+        (
+            "call void asm \"\", \"=*rm,r\"(ptr %p, i32 %x)",
+            "Operand for indirect constraint must have elementtype attribute",
+        ),
+        (
+            "call void asm \"\", \"=*rm,r\"(ptr elementtype(i32) %p, ptr elementtype(i32) %p)",
+            "Elementtype attribute can only be applied for indirect constraints",
+        ),
+        (
+            "call void asm \"\", \"!i\"()",
+            "Label constraints can only be used with callbr",
+        ),
+        (
+            "callbr void asm \"\", \"!i\"()\n  to label %a [label %a, label %a]\na:",
+            "Number of label constraints does not match number of callbr dests",
+        ),
+        (
+            "callbr void asm unwind \"\", \"!i\"()\n  to label %a [label %a]\na:",
+            "Unwinding from Callbr is not allowed",
+        ),
+    ];
+    for (inst, message) in cases {
+        let source = format!("define void @f(ptr %p, i32 %x) {{\n  {inst}\n  ret void\n}}\n");
+        let module = parse_module(&source).expect(inst);
+        let errors = verify_module(&module).expect_err(inst);
+        let messages: Vec<String> = errors.iter().map(|error| error.message.clone()).collect();
+        assert_eq!(messages, [message], "{inst}");
+    }
+    roundtrip(
+        "define void @f(ptr %p, i32 %x) {\n  callbr void asm \"\", \"=*rm,r,!i,!i\"(ptr elementtype(i32) %p, i32 %x)\n  to label %a [label %a, label %a]\na:\n  ret void\n}\n",
+    );
 }

@@ -1,0 +1,643 @@
+//! Textual IR on which `cargo xtask fuzz assemble` found panics, reduced by
+//! hand. Each test asserts what Rust does; the files under
+//! `fuzz/regressions/assemble` only check that nothing panics.
+
+use llvm_rust_ir::{parse_module, print_module, verify_module};
+
+fn parse_error(source: &str) -> String {
+    match parse_module(source) {
+        Ok(module) => panic!("parsed:\n{}", print_module(&module)),
+        Err(error) => error.to_string(),
+    }
+}
+
+#[test]
+fn an_aliasee_needs_a_type_unless_it_starts_with_a_cast_or_gep() {
+    // LLParser::parseAliasOrIFunc omits the type only before bitcast,
+    // getelementptr, addrspacecast and inttoptr.
+    for source in [
+        "@r = linkonce alias i2, 2\n",
+        "@g = global i32 0\n@a = alias i32, @g\n",
+    ] {
+        let error = parse_error(source);
+        assert!(error.contains("expected a type"), "{source}: {error}");
+    }
+    let source = "@g = global [2 x i8] zeroinitializer\n\
+                  @a = alias i8, getelementptr (i8, ptr @g, i64 1)\n";
+    let module = parse_module(source).expect("a typeless gep aliasee parses");
+    verify_module(&module).expect("verifies");
+    assert!(print_module(&module).contains("@a = alias i8, getelementptr (i8, ptr @g, i64 1)"));
+}
+
+#[test]
+fn an_ifunc_with_an_undefined_resolver_does_not_verify() {
+    // LLParser rejects the reference ("use of undefined value '@i'"); the
+    // Rust parser leaves it to the verifier.
+    let module = parse_module("@t = ifunc void (), ptr @i\n").expect("parses");
+    let errors = verify_module(&module).expect_err("an undefined resolver");
+    assert!(
+        format!("{errors:?}").contains("ifunc @t resolver is undefined"),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn an_nvvm_upgrade_that_reads_a_missing_argument_rejects_the_module() {
+    // divergence D-0002: C++ fails an assertion on each of these.
+    let cases = [
+        (
+            "declare float @llvm.nvvm.atomic.add.gen.f.sys.f32(ptr)\n\
+             define float @f(ptr %p) {\n\
+               %r = call float @llvm.nvvm.atomic.add.gen.f.sys.f32(ptr %p)\n\
+               ret float %r\n\
+             }\n",
+            "call to @llvm.nvvm.atomic.add.gen.f.sys.f32 has no argument 1, which its upgrade reads",
+        ),
+        (
+            "declare i32 @llvm.nvvm.atomic.cas.gen.i.sys.i32(ptr, i32)\n\
+             define i32 @f(ptr %p) {\n\
+               %r = call i32 @llvm.nvvm.atomic.cas.gen.i.sys.i32(ptr %p, i32 1)\n\
+               ret i32 %r\n\
+             }\n",
+            "call to @llvm.nvvm.atomic.cas.gen.i.sys.i32 has no argument 2",
+        ),
+        (
+            "declare void @llvm.nvvm.cp.async.bulk.global.to.shared.cluster()\n\
+             define void @f() {\n\
+               call void @llvm.nvvm.cp.async.bulk.global.to.shared.cluster()\n\
+               ret void\n\
+             }\n",
+            "call to @llvm.nvvm.cp.async.bulk.global.to.shared.cluster has no argument 0",
+        ),
+        (
+            "declare i32 @llvm.nvvm.ldg.global.i.i32.p0(ptr)\n\
+             define i32 @f(ptr %p) {\n\
+               %r = call i32 @llvm.nvvm.ldg.global.i.i32.p0(ptr %p)\n\
+               ret i32 %r\n\
+             }\n",
+            "call to @llvm.nvvm.ldg.global.i.i32.p0 has no argument 1",
+        ),
+    ];
+    for (source, expected) in cases {
+        let error = parse_error(source);
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
+#[test]
+fn nvvm_upgrades_gated_on_arity_leave_other_declarations_alone() {
+    // AutoUpgrade.cpp maps brev32, brev64, clz.i and popc.i to an LLVM
+    // intrinsic only with one parameter, and min.* and max.* only with two.
+    for (declaration, call) in [
+        ("i32 @llvm.nvvm.brev32()", "i32 @llvm.nvvm.brev32()"),
+        ("i32 @llvm.nvvm.max.i(i32)", "i32 @llvm.nvvm.max.i(i32 1)"),
+    ] {
+        let source = format!(
+            "declare {declaration}\ndefine i32 @f() {{\n  %r = call {call}\n  ret i32 %r\n}}\n"
+        );
+        let module = parse_module(&source).expect("parses");
+        verify_module(&module).expect("verifies");
+        let printed = print_module(&module);
+        assert!(printed.contains(&format!("call {call}")), "{printed}");
+    }
+}
+
+#[test]
+fn a_vp_strided_declaration_without_parameters_keeps_its_name() {
+    // C++ remangles the name only when the signature matches the intrinsic
+    // (its verifier then reports the wrong number of arguments).
+    let source = "declare <4 x i32> @llvm.experimental.vp.strided.load.v4i32.i64()\n\
+                  define void @f() {\n\
+                    call <4 x i32> @llvm.experimental.vp.strided.load.v4i32.i64()\n\
+                    ret void\n\
+                  }\n";
+    let module = parse_module(source).expect("parses");
+    assert!(print_module(&module).contains("@llvm.experimental.vp.strided.load.v4i32.i64()"));
+}
+
+fn nvvm_call(ret: &str, name: &str, params: &str, args: &str) -> String {
+    format!(
+        "declare {ret} @llvm.nvvm.{name}({params})\n\
+         define {ret} @f(ptr %p, i32 %a) {{\n  \
+           %r = call {ret} @llvm.nvvm.{name}({args})\n  \
+           ret {ret} %r\n}}\n"
+    )
+}
+
+#[test]
+fn an_nvvm_upgrade_to_an_alignment_that_is_not_a_power_of_two_rejects_the_module() {
+    // divergence D-0004: C++ fails an assertion on each of these.
+    let cases = [
+        (
+            nvvm_call(
+                "i24",
+                "atomic.add.gen.i.sys.i24",
+                "ptr, i24",
+                "ptr %p, i24 1",
+            ),
+            "call to @llvm.nvvm.atomic.add.gen.i.sys.i24 upgrades to an alignment of 3, \
+             which is not a power of two",
+        ),
+        (
+            nvvm_call(
+                "{}",
+                "atomic.add.gen.i.sys.s",
+                "ptr, {}",
+                "ptr %p, {} zeroinitializer",
+            ),
+            "upgrades to an alignment of 0, which is not a power of two",
+        ),
+        (
+            nvvm_call("i32", "ldg.global.i.i32.p0", "ptr, i32", "ptr %p, i32 3"),
+            "call to @llvm.nvvm.ldg.global.i.i32.p0 upgrades to an alignment of 3",
+        ),
+        (
+            nvvm_call("i32", "ldg.global.i.i32.p0", "ptr, i32", "ptr %p, i32 %a"),
+            "call to @llvm.nvvm.ldg.global.i.i32.p0 takes a constant alignment",
+        ),
+    ];
+    for (source, expected) in cases {
+        let error = parse_error(&source);
+        assert!(error.contains(expected), "{source}: {error}");
+    }
+}
+
+#[test]
+fn an_nvvm_upgrade_whose_value_type_is_not_the_call_type_rejects_the_module() {
+    // divergence D-0005: C++ fails an assertion in replaceAllUsesWith. Rust
+    // rejects the call even when its result has no uses.
+    let source = nvvm_call(
+        "double",
+        "atomic.load.add.f64.p0",
+        "ptr, i1",
+        "ptr %p, i1 false",
+    );
+    let error = parse_error(&source);
+    assert!(
+        error.contains(
+            "call to @llvm.nvvm.atomic.load.add.f64.p0 returns double, but its upgrade produces i1"
+        ),
+        "{error}"
+    );
+    let unused = "declare double @llvm.nvvm.atomic.load.add.f64.p0(ptr, i1)\n\
+                  define void @f(ptr %p) {\n\
+                    %r = call double @llvm.nvvm.atomic.load.add.f64.p0(ptr %p, i1 false)\n\
+                    ret void\n\
+                  }\n";
+    let error = parse_error(unused);
+    assert!(
+        error.contains("returns double, but its upgrade produces i1"),
+        "{error}"
+    );
+}
+
+#[test]
+fn nvvm_upgrades_align_to_the_store_size_as_in_cxx() {
+    // IRBuilder aligns the upgraded atomics to DL.getTypeStoreSize, which is
+    // 1 for i1 (the fuzz input computed 0 and panicked); ldg.global with an
+    // alignment of 0 loads with align 1.
+    for (source, expected) in [
+        (
+            nvvm_call("i1", "atomic.load.inc.32.p0", "ptr, i1", "ptr %p, i1 true"),
+            "atomicrmw uinc_wrap ptr %p, i1 true syncscope(\"device\") monotonic, align 1",
+        ),
+        (
+            nvvm_call("i32", "atomic.load.inc.32.p0", "ptr, i32", "ptr %p, i32 %a"),
+            "atomicrmw uinc_wrap ptr %p, i32 %a syncscope(\"device\") monotonic, align 4",
+        ),
+        (
+            nvvm_call("i32", "ldg.global.i.i32.p0", "ptr, i32", "ptr %p, i32 0"),
+            "load i32, ptr addrspace(1) %1, align 1, !invariant.load !0",
+        ),
+    ] {
+        let module = parse_module(&source).expect("parses");
+        let printed = print_module(&module);
+        assert!(printed.contains(expected), "{printed}");
+    }
+}
+
+#[test]
+fn an_attribute_group_ends_at_a_token_that_is_not_an_attribute() {
+    // LLParser::parseFnAttributeValuePairs: in a group, a keyword that
+    // tokenToAttribute does not know reports an unterminated group. The fuzz
+    // inputs had a group run into the rest of the file, which the verifier
+    // then expanded for every reference to it.
+    for (source, expected) in [
+        (
+            "attributes #0 = { noinline foo }\n",
+            "unterminated attribute group",
+        ),
+        (
+            "attributes #0 = { noinline\ndefine void @f() {\n  ret void\n}\n",
+            "unterminated attribute group",
+        ),
+        (
+            // Removed in favour of captures(none); C++ no longer knows it.
+            "attributes #0 = { nocapture }\n",
+            "unterminated attribute group",
+        ),
+        (
+            "attributes #0 = { #1 }\nattributes #1 = { noinline }\n",
+            "cannot have an attribute group reference in an attribute group",
+        ),
+    ] {
+        let error = parse_error(source);
+        assert!(error.contains(expected), "{source}: {error}");
+    }
+    let source = "define void @f() #0 {\n  ret void\n}\n\
+                  attributes #0 = { noinline readonly \"k\"=\"v\" }\n";
+    let module = parse_module(source).expect("parses");
+    verify_module(&module).expect("verifies");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("attributes #0 = { noinline memory(read) \"k\"=\"v\" }"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn attribute_argument_lists_follow_the_cxx_grammar() {
+    // LLParser::parseEnumAttribute: each attribute that takes an argument
+    // list parses it with a grammar of its own. Rust used to take any
+    // balanced tokens, so a list could run into the rest of the file (fuzz
+    // inputs of 18 and 76 KB, 1.5 s and 40 s, where C++ stops at once).
+    // Expected messages and columns are the oracle's.
+    let cases: &[(&str, usize, &str)] = &[
+        (
+            "define void @f() denormal_fpenv(preservesign| i32) {",
+            47,
+            "expected denormal behavior kind (ieee, preservesign, positivezero, dynamic)",
+        ),
+        (
+            "define void @f() denormal_fpenv(float preservesign) {",
+            39,
+            "expected ':' before float denormal_fpenv",
+        ),
+        (
+            "define void @f() denormal_fpenv(ieee float: dynamic) {",
+            38,
+            "expected ',' before float:",
+        ),
+        (
+            "define void @f() denormal_fpenv(double: dynamic) {",
+            39,
+            "expected float:",
+        ),
+        (
+            "define void @f() denormal_fpenv(ieee, float: dynamic, ieee) {",
+            53,
+            "unterminated denormal_fpenv",
+        ),
+        (
+            "define void @f(float nofpclass(nan, inf) %x) {",
+            35,
+            "expected nofpclass test mask",
+        ),
+        (
+            "define void @f(float nofpclass(0) %x) {",
+            33,
+            "invalid mask value for 'nofpclass'",
+        ),
+        (
+            "define void @f(float nofpclass(1024) %x) {",
+            36,
+            "invalid mask value for 'nofpclass'",
+        ),
+        (
+            "define void @f(float nofpclass(nan 3) %x) {",
+            36,
+            "expected nofpclass test mask",
+        ),
+        (
+            "define void @f(float nofpclass(3 nan) %x) {",
+            34,
+            "expected ')'",
+        ),
+        (
+            "define void @f(ptr captures(none, address) %p) {",
+            35,
+            "cannot use 'none' with other component",
+        ),
+        (
+            "define void @f(ptr captures(address, none) %p) {",
+            42,
+            "cannot use 'none' with other component",
+        ),
+        (
+            "define void @f(ptr captures(ret: address, ret: none) %p) {",
+            48,
+            "duplicate 'ret' location",
+        ),
+        (
+            "define void @f(ptr captures(address provenance) %p) {",
+            37,
+            "expected ',' or ')'",
+        ),
+        (
+            "define void @f(ptr captures(full) %p) {",
+            29,
+            "expected one of 'none', 'address', 'address_is_null', 'provenance' or 'read_provenance'",
+        ),
+        (
+            "define void @f(ptr dereferenceable(0) %p) {",
+            36,
+            "byte count specified must be non-zero",
+        ),
+        (
+            "define void @f(ptr dereferenceable %p) {",
+            36,
+            "expected '('",
+        ),
+        (
+            "define void @f(ptr dereferenceable(-1) %p) {",
+            36,
+            "expected integer",
+        ),
+        (
+            "define void @f(ptr dereferenceable_or_null(8 %p) {",
+            46,
+            "expected ')'",
+        ),
+        (
+            "define void @f(ptr dead_on_return(0) %p) {",
+            35,
+            "byte count specified must be non-zero",
+        ),
+        (
+            "define void @f() uwtable(full) {",
+            26,
+            "expected unwind table kind",
+        ),
+        ("define void @f() uwtable(sync {", 31, "expected ')'"),
+        (
+            "define void @f() alignstack(3) {",
+            29,
+            "stack alignment is not a power of two",
+        ),
+        (
+            "define void @f() alignstack(4294967296) {",
+            29,
+            "expected 32-bit integer (too large)",
+        ),
+        ("define void @f() alignstack {", 29, "expected '('"),
+        (
+            "define void @f(ptr align(3) %p) {",
+            25,
+            "alignment is not a power of two",
+        ),
+        ("define void @f(ptr align(8 %p) {", 25, "expected ')'"),
+        (
+            "define void @f() noinline(foo bar) {",
+            26,
+            "expected '{' in function body",
+        ),
+        (
+            "declare void @f() noinline(foo)",
+            27,
+            "expected top-level entity",
+        ),
+        (
+            "define void @f() noinline =",
+            27,
+            "expected '{' in function body",
+        ),
+        (
+            "declare void @f() noinline =",
+            28,
+            "expected top-level entity",
+        ),
+    ];
+    for &(first_line, column, expected) in cases {
+        let source = if first_line.starts_with("define") {
+            format!("{first_line}\n  ret void\n}}\n")
+        } else {
+            format!("{first_line}\n")
+        };
+        let error = match parse_module(&source) {
+            Ok(_) => panic!("{first_line}: parsed"),
+            Err(error) => error,
+        };
+        assert_eq!(error.message, expected, "{first_line}");
+        let span = error.span.expect("a parse error has a span");
+        assert_eq!(span.start as usize + 1, column, "{first_line}: column");
+    }
+}
+
+#[test]
+fn attribute_argument_lists_keep_their_spelling() {
+    // The printer and the bitcode writer read the text that
+    // consume_balanced_text spelled; the grammars keep it. (The printer
+    // still shows `align(8)` and `nofpclass(3)` as written, where C++ prints
+    // `align 8` and `nofpclass(nan)`; llvm-dis, through bitcode, matches.)
+    let source = "define ptr @f(ptr dereferenceable(8) %q, ptr dead_on_return(32) %t, \
+                  ptr captures(ret: address, provenance) %u, float nofpclass(nan inf) %x) \
+                  uwtable(sync) denormal_fpenv(preservesign|ieee, float: dynamic) #0 {\n  \
+                    ret ptr null\n}\n\
+                  attributes #0 = { alignstack=16 }\n";
+    let module = parse_module(source).expect("parses");
+    verify_module(&module).expect("verifies");
+    let printed = print_module(&module);
+    for expected in [
+        "ptr dereferenceable(8) %q",
+        "ptr dead_on_return(32) %t",
+        "ptr captures(ret: address, provenance) %u",
+        "float nofpclass(nan inf) %x",
+        "denormal_fpenv(preservesign|ieee, float: dynamic)",
+        "uwtable(sync)",
+        "alignstack=16",
+    ] {
+        assert!(printed.contains(expected), "{expected}:\n{printed}");
+    }
+}
+
+#[test]
+fn recursive_structs_are_found_in_one_walk() {
+    // The parser names the struct whose definition closed the first cycle.
+    fn first_recursive(source: &str) -> Option<String> {
+        match parse_module(source) {
+            Ok(module) => {
+                assert!(verify_module(&module).is_ok(), "{source}");
+                None
+            }
+            Err(error) => {
+                let rest = error
+                    .message
+                    .strip_prefix("identified structure type '")
+                    .unwrap_or_else(|| panic!("{source}: {error}"));
+                Some(rest.strip_suffix("' is recursive")?.to_string())
+            }
+        }
+    }
+    assert_eq!(
+        first_recursive("%a = type { %b }\n%b = type { [2 x %a] }\n").as_deref(),
+        Some("b")
+    );
+    assert_eq!(first_recursive("%a = type { %a }\n").as_deref(), Some("a"));
+    assert_eq!(
+        first_recursive("%a = type { %b }\n%b = type { ptr }\n%c = type { [0 x %c] }\n").as_deref(),
+        Some("c")
+    );
+    assert_eq!(
+        first_recursive("%a = type { ptr, <2 x i8> }\n%b = type { %a, [3 x %a] }\n"),
+        None
+    );
+
+    // A chain of 20,000 structs: the check per struct was cubic in its
+    // length (8,000 took 8.9 s), and a recursive walk would overflow.
+    let mut source = String::new();
+    for index in 0..20_000 {
+        source.push_str(&format!("%s{index} = type {{ %s{} }}\n", index + 1));
+    }
+    source.push_str("%s20000 = type { i8 }\n");
+    assert_eq!(first_recursive(&source), None);
+
+    // The verifier names every struct that reaches a cycle through what it
+    // contains directly, for modules the parser did not build.
+    let mut module = llvm_rust_ir::Module::new();
+    let types = &mut module.types;
+    let [a, b] = ["a", "b"].map(|name| types.named(name));
+    let vector = types.intern(llvm_rust_ir::Type::Vector {
+        elem: a,
+        len: 1,
+        scalable: false,
+    });
+    types.define_named("c", vec![a], false).unwrap();
+    types.define_named("a", vec![b], false).unwrap();
+    types.define_named("b", vec![vector], false).unwrap();
+    let mut names: Vec<String> = verify_module(&module)
+        .err()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|error| {
+            let rest = error.message.strip_prefix("identified structure type '")?;
+            Some(rest.strip_suffix("' is recursive")?.to_string())
+        })
+        .collect();
+    names.sort();
+    assert_eq!(names, ["a", "b", "c"]);
+}
+
+#[test]
+fn a_recursive_struct_is_rejected_where_its_definition_closes_the_cycle() {
+    // StructType::checkBody, as LLParser sets the body: the error names the
+    // struct whose definition closed the cycle, and comes before any later
+    // error. The NVVM upgrade used to size %T first, and overflowed the stack.
+    let cases = [
+        (
+            "%T = type { %T }\n\
+             declare %T @llvm.nvvm.atomic.load.add.f32.p0(ptr, %T)\n\
+             define %T @f(ptr %p, %T %v) {\n\
+             \x20 %r = call %T @llvm.nvvm.atomic.load.add.f32.p0(ptr %p, %T %v)\n\
+             \x20 ret %T %r\n\
+             }\n",
+            "'T'",
+        ),
+        (
+            "%rt1 = type { i32, { i8, %rt2, i8 }, i32 }\n\
+             %rt2 = type { i64, { i6, %rt3 } }\n\
+             %rt3 = type { %rt1 }\n\
+             define void @f(ptr %p) {\n\
+             \x20 %v = load %rt1, ptr %p\n\
+             \x20 ret void\n\
+             }\n",
+            "'rt3'",
+        ),
+        // A later parse error is never reached.
+        (
+            "%a = type { %b }\n%b = type { %a }\n@g = global i32 x\n",
+            "'b'",
+        ),
+    ];
+    for (source, name) in cases {
+        let error = parse_error(source);
+        assert!(
+            error.contains(&format!("identified structure type {name} is recursive")),
+            "{source}: {error}"
+        );
+    }
+    // The same error before the cycle closes stays the parse error.
+    let error = parse_error("%a = type { %b }\n@g = global i32 x\n%b = type { %a }\n");
+    assert!(!error.contains("recursive"), "{error}");
+}
+
+#[test]
+fn layout_of_a_recursive_struct_terminates() {
+    // The verifier rejects such a struct; layout queries made before it
+    // runs must still return.
+    let mut module = llvm_rust_ir::Module::new();
+    let t = module.types.named("T");
+    let i32_ty = module.types.int(32);
+    module
+        .types
+        .define_named("T", vec![i32_ty, t], false)
+        .unwrap();
+    let _ = module.type_store_size(t);
+    let _ = module.type_alloc_size(t);
+    let _ = module.preferred_alignment(t);
+}
+
+#[test]
+fn an_integer_zeroinitializer_is_the_integer_zero() {
+    // C++ parses `i32 zeroinitializer` as ConstantInt 0: the NVVM ldg
+    // upgrade takes it as an alignment, like `i32 0`.
+    for zero in ["0", "zeroinitializer"] {
+        let source = format!(
+            "declare i32 @llvm.nvvm.ldg.global.i.i32.p0(ptr, i32)\n\
+             define i32 @f(ptr %p) {{\n\
+             \x20 %r = call i32 @llvm.nvvm.ldg.global.i.i32.p0(ptr %p, i32 {zero})\n\
+             \x20 ret i32 %r\n\
+             }}\n"
+        );
+        let module = parse_module(&source).unwrap_or_else(|error| panic!("{zero}: {error}"));
+        let printed = print_module(&module);
+        assert!(
+            printed.contains("load i32, ptr addrspace(1) %1, align 1, !invariant.load"),
+            "{zero}:\n{printed}"
+        );
+    }
+}
+
+#[test]
+fn an_upgrade_to_a_254th_custom_sync_scope_rejects_the_module() {
+    // divergence D-0007: the NVVM upgrade of a `.cta.` atomic interns the
+    // `block` scope, and the AMDGPU one `agent`. Past LLVM's limit of 253
+    // custom scopes the upgrades fell back to the system scope; C++ fails
+    // an assertion there.
+    let mut fences = String::from("define void @scopes() {\n");
+    for index in 0..253 {
+        fences.push_str(&format!("  fence syncscope(\"s{index}\") seq_cst\n"));
+    }
+    fences.push_str("  ret void\n}\n");
+    let nvvm = format!(
+        "{fences}{}",
+        nvvm_call(
+            "float",
+            "atomic.add.gen.f.cta.f32",
+            "ptr, float",
+            "ptr %p, float 1.0"
+        )
+    );
+    let error = parse_error(&nvvm);
+    assert!(
+        error.contains(
+            "call to @llvm.nvvm.atomic.add.gen.f.cta.f32 upgrades to a 254th custom \
+             synchronization scope, past LLVM's limit"
+        ),
+        "{error}"
+    );
+    let amdgpu = format!(
+        "{fences}declare float @llvm.amdgcn.global.atomic.fadd.f32.p1.f32(ptr addrspace(1), float)\n\
+         define float @f(ptr addrspace(1) %p) {{\n\
+           %r = call float @llvm.amdgcn.global.atomic.fadd.f32.p1.f32(ptr addrspace(1) %p, float 1.0)\n\
+           ret float %r\n\
+         }}\n"
+    );
+    let error = parse_error(&amdgpu);
+    assert!(
+        error.contains(
+            "the AMDGPU atomic upgrade needs a 254th custom synchronization scope, \
+             past LLVM's limit"
+        ),
+        "{error}"
+    );
+}

@@ -1,0 +1,731 @@
+#!/usr/bin/env python3
+# Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+# See https://llvm.org/LICENSE.txt for license information.
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+"""Scaling probe: does any tool grow faster than its input?
+
+Each shape writes a module with N and with 8N copies of one construct (blocks,
+phi operands, attribute groups, named metadata, ...). A tool that is linear in
+the input takes about 8 times as long on the larger module; a quadratic one
+takes 64 times as long. The perf guard (rn_perf_guard.py) measures one fixed
+corpus and cannot see this, and a fuzzer finds it only as a timeout.
+
+Measured per shape as CPU time (user + sys), best of --runs, with each tool
+pinned to one CPU, so that its thread pool has one thread and the load of
+the machine matters little:
+
+  rust as          llvm-as-rust, with the verifier
+  rust as -nv      llvm-as-rust -disable-verify (parser and writer only)
+  rust dis         llvm-dis-rust on the bitcode llvm-as-rust wrote
+  rust dis (C++)   llvm-dis-rust on the bitcode C++ llvm-as wrote  (--cxx-bin)
+  C++ as, C++ dis  the oracle, for comparison                      (--cxx-bin)
+
+A bitcode shape writes the bitcode itself (rn_typed_bitcode.py), for what
+no llvm-as writes: typed pointers, or one constant shared by many users.
+It is measured with llvm-dis only:
+
+  rust dis         llvm-dis-rust (reader and printer)
+  rust dis -d      llvm-dis-rust -disable-output (reader only)
+  C++ dis          the oracle, for comparison                      (--cxx-bin)
+
+--check fails when a Rust tool fails on a shape, or grows more than
+--max-growth times from N to 8N while taking at least --min-ms at 8N (below
+that, process start-up dominates). A shape over the limit is measured again
+with three times the runs before it counts: a linear tool grows 5 to 10
+times, a quadratic one about 64, and the second measurement keeps a noisy
+machine from failing the first kind.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import rn_typed_bitcode
+
+SHAPES = {}
+
+
+def shape(base, rust_only=False):
+    def wrap(fn):
+        SHAPES[fn.__name__.rstrip("_")] = (base, fn, rust_only)
+        return fn
+
+    return wrap
+
+
+@shape(4000)
+def functions(n):
+    return "".join(f"define void @f{k}() {{\n  ret void\n}}\n" for k in range(n))
+
+
+@shape(4000)
+def declarations(n):
+    return "".join(f"declare void @f{k}()\n" for k in range(n))
+
+
+@shape(4000)
+def globals_(n):
+    return "".join(f"@g{k} = global i32 {k}\n" for k in range(n))
+
+
+@shape(4000)
+def calls_to_distinct(n):
+    s = "".join(f"declare void @f{k}()\n" for k in range(n))
+    s += "define void @main() {\n"
+    s += "".join(f"  call void @f{k}()\n" for k in range(n))
+    return s + "  ret void\n}\n"
+
+
+@shape(4000)
+def blocks_chain(n):
+    s = "define void @f() {\nentry:\n  br label %b0\n"
+    for k in range(n):
+        s += f"b{k}:\n  br label %b{k + 1}\n"
+    return s + f"b{n}:\n  ret void\n}}\n"
+
+
+@shape(4000)
+def insts_chain(n):
+    s = "define i32 @f(i32 %a) {\n  %v0 = add i32 %a, 1\n"
+    for k in range(1, n):
+        s += f"  %v{k} = add i32 %v{k - 1}, 1\n"
+    return s + f"  ret i32 %v{n - 1}\n}}\n"
+
+
+@shape(4000)
+def insts_unnamed(n):
+    s = "define i32 @f(i32 %a) {\n  %1 = add i32 %a, 1\n"
+    for k in range(2, n + 1):
+        s += f"  %{k} = add i32 %{k - 1}, 1\n"
+    return s + f"  ret i32 %{n}\n}}\n"
+
+
+@shape(2000)
+def phi_wide(n):
+    s = "define i32 @f(i32 %x) {\nentry:\n  switch i32 %x, label %join ["
+    s += "".join(f" i32 {k}, label %p{k}" for k in range(n))
+    s += " ]\n"
+    for k in range(n):
+        s += f"p{k}:\n  br label %join\n"
+    s += "join:\n  %r = phi i32 [ -1, %entry ]"
+    s += "".join(f", [ {k}, %p{k} ]" for k in range(n))
+    return s + "\n  ret i32 %r\n}\n"
+
+
+@shape(2000)
+def phis_forward(n):
+    s = "define void @f(i1 %c) {\nentry:\n  br label %loop\nloop:\n"
+    for k in range(n):
+        s += f"  %p{k} = phi i32 [ 0, %entry ], [ %v{k}, %loop ]\n"
+    for k in range(n):
+        s += f"  %v{k} = add i32 %p{k}, 1\n"
+    return s + "  br i1 %c, label %loop, label %exit\nexit:\n  ret void\n}\n"
+
+
+@shape(4000)
+def switch_cases(n):
+    s = "define void @f(i32 %x) {\nentry:\n  switch i32 %x, label %d ["
+    s += "".join(f" i32 {k}, label %d" for k in range(n))
+    return s + " ]\nd:\n  ret void\n}\n"
+
+
+@shape(2000)
+def dominance_far_uses(n):
+    s = "define i32 @f(i32 %a) {\nentry:\n  %v0 = add i32 %a, 1\n  br label %b1\n"
+    for k in range(1, n):
+        s += f"b{k}:\n  %v{k} = add i32 %v{k - 1}, 1\n  br label %b{k + 1}\n"
+    s += f"b{n}:\n"
+    for k in range(n):
+        s += f"  %u{k} = add i32 %v{k}, %v{k}\n"
+    return s + f"  ret i32 %u{n - 1}\n}}\n"
+
+
+@shape(4000)
+def one_value_many_uses(n):
+    s = "define i32 @f(i32 %a) {\n"
+    s += "".join(f"  %u{k} = add i32 %a, {k}\n" for k in range(n))
+    return s + "  ret i32 %a\n}\n"
+
+
+@shape(2000)
+def global_many_users(n):
+    s = "@g = global i32 0\n"
+    s += "".join(f"define i32 @f{k}() {{\n  %v = load i32, ptr @g\n  ret i32 %v\n}}\n" for k in range(n))
+    return s
+
+
+@shape(2000)
+def struct_fields(n):
+    return "%s = type { " + ", ".join(["i32"] * n) + " }\n@g = global %s zeroinitializer\n"
+
+
+@shape(2000)
+def struct_chain(n):
+    s = "".join(f"%s{k} = type {{ %s{k + 1} }}\n" for k in range(n))
+    return s + f"%s{n} = type {{ i8 }}\n@g = global %s0 zeroinitializer\n"
+
+
+@shape(4000)
+def named_types_wide(n):
+    s = "".join(f"%t{k} = type {{ i32, i{k % 60 + 1} }}\n" for k in range(n))
+    return s + "".join(f"@g{k} = global %t{k} zeroinitializer\n" for k in range(n))
+
+
+@shape(4000)
+def array_types_distinct(n):
+    return "".join(f"@g{k} = global [{k + 1} x i8] zeroinitializer\n" for k in range(n))
+
+
+@shape(4000)
+def array_constant(n):
+    return f"@g = global [{n} x i32] [" + ", ".join(f"i32 {k}" for k in range(n)) + "]\n"
+
+
+@shape(4000)
+def struct_constant(n):
+    return "@g = global { " + ", ".join(["i32"] * n) + " } { " + ", ".join(f"i32 {k}" for k in range(n)) + " }\n"
+
+
+@shape(16000)
+def string_constant(n):
+    return f'@g = global [{n} x i8] c"' + "ab" * (n // 2) + '"\n'
+
+
+@shape(4000)
+def vector_constant(n):
+    return f"@g = global <{n} x i32> <" + ", ".join(f"i32 {k}" for k in range(n)) + ">\n"
+
+
+@shape(2000)
+def constexpr_globals(n):
+    s = "@base = global [16 x i8] zeroinitializer\n"
+    return s + "".join(f"@p{k} = global ptr getelementptr (i8, ptr @base, i64 {k})\n" for k in range(n))
+
+
+@shape(2000)
+def constexpr_operands(n):
+    s = "@base = global [16 x i8] zeroinitializer\n"
+    return s + "@a = global [%d x ptr] [" % n + ", ".join(f"ptr getelementptr (i8, ptr @base, i64 {k})" for k in range(n)) + "]\n"
+
+
+@shape(4000)
+def aliases(n):
+    return "@g = global i32 0\n" + "".join(f"@a{k} = alias i32, ptr @g\n" for k in range(n))
+
+
+@shape(2000)
+def comdats(n):
+    return "".join(f"$c{k} = comdat any\n@g{k} = global i32 0, comdat($c{k})\n" for k in range(n))
+
+
+@shape(2000)
+def params(n):
+    ps = ", ".join(f"i32 %a{k}" for k in range(n))
+    s = f"define i32 @f({ps}) {{\n  ret i32 %a0\n}}\n"
+    args = ", ".join(f"i32 {k}" for k in range(n))
+    return s + f"define i32 @g() {{\n  %r = call i32 @f({args})\n  ret i32 %r\n}}\n"
+
+
+@shape(2000)
+def indirectbr_dests(n):
+    s = "define void @f(ptr %p) {\nentry:\n  indirectbr ptr %p, ["
+    s += ", ".join(f"label %b{k}" for k in range(n))
+    s += "]\n"
+    return s + "".join(f"b{k}:\n  ret void\n" for k in range(n)) + "}\n"
+
+
+@shape(2000)
+def blockaddresses(n):
+    s = "@t = global [%d x ptr] [" % n + ", ".join(f"ptr blockaddress(@f, %b{k})" for k in range(n)) + "]\n"
+    s += "define void @f(ptr %p) {\nentry:\n  indirectbr ptr %p, ["
+    s += ", ".join(f"label %b{k}" for k in range(n))
+    s += "]\n"
+    return s + "".join(f"b{k}:\n  ret void\n" for k in range(n)) + "}\n"
+
+
+@shape(2000)
+def landingpad_clauses(n):
+    s = "".join(f"@ti{k} = external global ptr\n" for k in range(n))
+    s += "declare i32 @__gxx_personality_v0(...)\ndeclare void @g()\n"
+    s += "define void @f() personality ptr @__gxx_personality_v0 {\nentry:\n  invoke void @g() to label %ok unwind label %lp\nok:\n  ret void\nlp:\n  %x = landingpad { ptr, i32 }"
+    s += "".join(f" catch ptr @ti{k}" for k in range(n))
+    return s + "\n  resume { ptr, i32 } %x\n}\n"
+
+
+@shape(4000)
+def attribute_groups(n):
+    s = "".join(f"declare void @f{k}() #{k}\n" for k in range(n))
+    return s + "".join(f'attributes #{k} = {{ nounwind "k{k}"="v" }}\n' for k in range(n))
+
+
+@shape(2000)
+def attributes_in_one_group(n):
+    s = "declare void @f() #0\n"
+    return s + "attributes #0 = { " + " ".join(f'"k{k}"="v{k}"' for k in range(n)) + " }\n"
+
+
+@shape(2000)
+def call_site_attributes(n):
+    s = "declare void @g(i32)\ndefine void @f() {\n"
+    s += "".join(f"  call void @g(i32 noundef {k}) #{k % 50}\n" for k in range(n))
+    s += "  ret void\n}\n"
+    return s + "".join(f'attributes #{k} = {{ "c{k}" }}\n' for k in range(50))
+
+
+@shape(4000)
+def metadata_tuple_wide(n):
+    return "!n = !{!0}\n!0 = !{" + ", ".join(f"i32 {k}" for k in range(n)) + "}\n"
+
+
+@shape(4000)
+def metadata_nodes(n):
+    s = "!n = !{" + ", ".join(f"!{k}" for k in range(n)) + "}\n"
+    return s + "".join(f"!{k} = !{{i32 {k}}}\n" for k in range(n))
+
+
+@shape(4000)
+def metadata_named_many(n):
+    s = "".join(f"!n{k} = !{{!{k}}}\n" for k in range(n))
+    return s + "".join(f"!{k} = !{{!\"s{k}\"}}\n" for k in range(n))
+
+
+@shape(2000)
+def instruction_attachments(n):
+    s = "define void @f(ptr %p) {\n"
+    s += "".join(f"  store i32 {k}, ptr %p, !tag !{k}\n" for k in range(n))
+    s += "  ret void\n}\n"
+    return s + "".join(f"!{k} = !{{i32 {k}}}\n" for k in range(n))
+
+
+DEBUG_HEAD = """!llvm.dbg.cu = !{!0}
+!llvm.module.flags = !{!2, !3}
+!0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !1, producer: "x", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)
+!1 = !DIFile(filename: "a.c", directory: "/")
+!2 = !{i32 2, !"Debug Info Version", i32 3}
+!3 = !{i32 7, !"Dwarf Version", i32 5}
+!4 = distinct !DISubprogram(name: "f", scope: !1, file: !1, line: 1, type: !5, unit: !0, spFlags: DISPFlagDefinition)
+!5 = !DISubroutineType(types: !{})
+!6 = !DIBasicType(name: "int", size: 32, encoding: DW_ATE_signed)
+"""
+
+
+@shape(2000)
+def debug_locations(n):
+    s = "define void @f(ptr %p) !dbg !4 {\n"
+    s += "".join(f"  store i32 {k}, ptr %p, !dbg !{k + 10}\n" for k in range(n))
+    s += "  ret void\n}\n" + DEBUG_HEAD
+    return s + "".join(f"!{k + 10} = !DILocation(line: {k + 1}, column: 1, scope: !4)\n" for k in range(n))
+
+
+@shape(2000)
+def debug_records(n):
+    s = "define void @f(i32 %a) !dbg !4 {\n"
+    s += "".join(f"    #dbg_value(i32 {k}, !{k + 10}, !DIExpression(), !{n + k + 10})\n  store volatile i32 %a, ptr null\n" for k in range(n))
+    s += "  ret void\n}\n" + DEBUG_HEAD
+    s += "".join(f"!{k + 10} = !DILocalVariable(name: \"v{k}\", scope: !4, file: !1, line: {k + 1}, type: !6)\n" for k in range(n))
+    return s + "".join(f"!{n + k + 10} = !DILocation(line: {k + 1}, scope: !4)\n" for k in range(n))
+
+
+@shape(2000)
+def module_flags(n):
+    s = "!llvm.module.flags = !{" + ", ".join(f"!{k}" for k in range(n)) + "}\n"
+    return s + "".join(f"!{k} = !{{i32 1, !\"f{k}\", i32 {k}}}\n" for k in range(n))
+
+
+@shape(2000)
+def inline_asm_calls(n):
+    s = "define void @f() {\n"
+    s += "".join(f"  call void asm sideeffect \"nop # {k}\", \"\"()\n" for k in range(n))
+    return s + "  ret void\n}\n"
+
+
+@shape(4000)
+def allocas(n):
+    s = "define void @f() {\n"
+    s += "".join(f"  %a{k} = alloca i32\n" for k in range(n))
+    return s + "  ret void\n}\n"
+
+
+@shape(2000)
+def gep_fields(n):
+    s = "%s = type { " + ", ".join(["i32"] * n) + " }\ndefine void @f(ptr %p) {\n"
+    s += "".join(f"  %q{k} = getelementptr %s, ptr %p, i32 0, i32 {k}\n" for k in range(n))
+    return s + "  ret void\n}\n"
+
+
+@shape(16000)
+def long_name(n):
+    name = "x" * n
+    return f"@{name} = global i32 0\ndefine ptr @f() {{\n  ret ptr @{name}\n}}\n"
+
+
+@shape(2000)
+def similar_names(n):
+    s = "define void @f() {\n"
+    s += "".join(f"  %x{k} = alloca i32\n  %x.{k} = alloca i32\n" for k in range(n))
+    return s + "  ret void\n}\n"
+
+
+@shape(1000)
+def calls_with_bundles(n):
+    s = "declare void @g()\ndefine void @f(i32 %a) {\n"
+    s += "".join(f"  call void @g() [ \"b{k}\"(i32 %a) ]\n" for k in range(n))
+    return s + "  ret void\n}\n"
+
+
+@shape(2000)
+def type_uses_many_functions(n):
+    s = "%t = type { i32, ptr }\n"
+    return s + "".join(f"define %t @f{k}(%t %x) {{\n  ret %t %x\n}}\n" for k in range(n))
+
+
+@shape(2000)
+def sections(n):
+    return "".join(f'@g{k} = global i32 0, section "s{k}"\n' for k in range(n))
+
+
+@shape(2000)
+def partitions(n):
+    return "".join(f'@g{k} = global i32 0, partition "p{k}"\n' for k in range(n))
+
+
+@shape(4000)
+def module_asm_lines(n):
+    return "".join(f'module asm ".globl sym{k}"\n' for k in range(n))
+
+
+@shape(2000)
+def switch_same_target_phi(n):
+    # One edge per case into %c: the phi has an entry per edge, all from
+    # %entry and with the same value, which the verifier must accept.
+    s = "define i32 @f(i32 %x) {\nentry:\n  switch i32 %x, label %c ["
+    s += "".join(f" i32 {k}, label %c" for k in range(n))
+    s += " ]\nc:\n  %r = phi i32 " + ", ".join("[ 7, %entry ]" for _ in range(n + 1))
+    return s + "\n  ret i32 %r\n}\n"
+
+
+@shape(2000)
+def local_metadata_args(n):
+    s = "declare void @llvm.foo(metadata)\ndefine void @f(i32 %a) {\n"
+    for k in range(n):
+        s += f"  %v{k} = add i32 %a, {k}\n  call void @llvm.foo(metadata i32 %v{k})\n"
+    return s + "  ret void\n}\n"
+
+
+@shape(2000)
+def uselistorder_wide(n):
+    # %a has n uses; the directive gives them in reverse order.
+    s = "define i32 @f(i32 %a) {\nentry:\n"
+    for k in range(n):
+        s += f"  %v{k} = add i32 %a, {k}\n"
+    s += f"  ret i32 %v{n - 1}\n"
+    s += "  uselistorder i32 %a, { " + ", ".join(str(n - 1 - k) for k in range(n)) + " }\n}\n"
+    return s
+
+
+@shape(2000)
+def upgraded_intrinsic_calls(n):
+    # The old name is remangled for opaque pointers on every module load.
+    s = "declare void @llvm.memcpy.p0i8.p0i8.i64(ptr, ptr, i64, i1)\n"
+    for k in range(n):
+        s += f"define void @f{k}(ptr %d, ptr %s) {{\n"
+        s += "  call void @llvm.memcpy.p0i8.p0i8.i64(ptr %d, ptr %s, i64 8, i1 false)\n  ret void\n}\n"
+    return s
+
+
+@shape(1000)
+def upgraded_intrinsics_distinct(n):
+    # Many distinct old-style declarations, each with a call.
+    s = ""
+    for k in range(n):
+        w = 8 * (k + 1)
+        s += f"declare i{w} @llvm.ctlz.i{w}(i{w}, i1)\n"
+        s += f"define i{w} @f{k}(i{w} %x) {{\n  %r = call i{w} @llvm.ctlz.i{w}(i{w} %x, i1 false)\n  ret i{w} %r\n}}\n"
+    return s
+
+
+@shape(2000)
+def inline_string_attrs(n):
+    return "define void @f() " + " ".join(f'"k{k}"="v"' for k in range(n)) + " {\n  ret void\n}\n"
+
+
+@shape(2000)
+def metadata_strings_wide(n):
+    return "!named = !{!0}\n!0 = !{" + ", ".join(f'!"s{k}"' for k in range(n)) + "}\n"
+
+
+@shape(2000)
+def ifuncs(n):
+    s = "define ptr @r() {\n  ret ptr null\n}\n"
+    return s + "".join(f"@i{k} = ifunc void (), ptr @r\n" for k in range(n))
+
+
+@shape(2000)
+def global_ctors(n):
+    s = "".join(f"define void @c{k}() {{\n  ret void\n}}\n" for k in range(n))
+    s += f"@llvm.global_ctors = appending global [{n} x {{ i32, ptr, ptr }}] ["
+    s += ", ".join(f"{{ i32, ptr, ptr }} {{ i32 {k}, ptr @c{k}, ptr null }}" for k in range(n))
+    return s + "]\n"
+
+
+@shape(4000)
+def big_then_small_functions(n):
+    # One function of n blocks, then n one-block functions: per-function
+    # tables cleared in place made each small function pay for the big one.
+    s = "define void @big() {\nb0:\n"
+    s += "".join(f"  %v{k} = add i32 0, 0\n  br label %b{k}\nb{k}:\n" for k in range(1, n))
+    s += "  ret void\n}\n"
+    return s + "".join(
+        f"define void @f{k}(i32 %a) {{\n  %x = add i32 %a, 1\n  ret void\n}}\n"
+        for k in range(n)
+    )
+
+
+@shape(1000)
+def shared_long_attribute(n):
+    # n functions sharing one group whose string grows with n: work done
+    # per function on the group's text is quadratic.
+    s = f'attributes #0 = {{ "long"="{"x" * (64 * n)}" }}\n'
+    return s + "".join(f"define void @f{k}() #0 {{\n  ret void\n}}\n" for k in range(n))
+
+
+@shape(2000)
+def gc_names(n):
+    return "".join(f'define void @f{k}() gc "g{k}" {{\n  ret void\n}}\n' for k in range(n))
+
+
+@shape(2000)
+def metadata_kinds(n):
+    # Distinct kinds on one instruction.
+    s = "define void @f() {\n  ret void"
+    s += "".join(f", !k{k} !0" for k in range(n))
+    return s + "\n}\n!0 = !{}\n"
+
+
+@shape(2000)
+def function_attachments(n):
+    # Distinct kinds on one function definition.
+    s = "define void @f() " + " ".join(f"!k{k} !0" for k in range(n))
+    return s + " {\n  ret void\n}\n!0 = !{}\n"
+
+
+@shape(2000)
+def callbr_dests(n):
+    constraints = ",".join("!i" for _ in range(n))
+    s = f'define void @f() {{\nentry:\n  callbr void asm "", "{constraints}"() to label %d ['
+    s += ", ".join(f"label %i{k}" for k in range(n))
+    s += "]\nd:\n  ret void\n"
+    s += "".join(f"i{k}:\n  ret void\n" for k in range(n))
+    return s + "}\n"
+
+
+@shape(1000, rust_only=True)
+def phi_removed_constexprs(n):
+    # `or` is no longer a constant expression: C++ rejects the text, while
+    # llvm-as-rust accepts it so the reader's expansion can be tested. Each
+    # operand gets an edge block and an instruction (`or x, 0` would fold).
+    s = "@foo = global i32 0\ndefine i32 @f(i32 %x) {\nentry:\n  switch i32 %x, label %c ["
+    s += "".join(f" i32 {k}, label %p{k}" for k in range(n))
+    s += " ]\n" + "".join(f"p{k}:\n  br label %c\n" for k in range(n))
+    s += "c:\n  %r = phi i32 [ 0, %entry ]"
+    s += "".join(f", [ or (i32 ptrtoint (ptr @foo to i32), i32 {k + 1}), %p{k} ]" for k in range(n))
+    return s + "\n  ret i32 %r\n}\n"
+
+
+# The first CPU this process may use; every tool runs on it alone.
+CPU = min(os.sched_getaffinity(0))
+
+
+# Bitcode shapes: each generator returns bytes, not text.
+
+
+@shape(2000)
+def shared_vector_index(n):
+    """N typed-pointer GEPs share one N-lane vector struct index."""
+    return rn_typed_bitcode.shared_vector_index(n)
+
+
+@shape(2000)
+def shared_splat_elements(n):
+    """A global [N x <N x i32>] of one shared splat vector."""
+    return rn_typed_bitcode.shared_splat_elements(n)
+
+
+@shape(2000)
+def shared_zero_elements(n):
+    """A global [N x [N x i32]] of one shared zero array."""
+    return rn_typed_bitcode.shared_zero_elements(n)
+
+
+def pin_to_one_cpu() -> None:
+    os.sched_setaffinity(0, {CPU})
+
+
+def cpu_seconds(command: list[str], timeout: float) -> tuple[float | None, str]:
+    """CPU time of one run, or None and the reason it failed."""
+    process = subprocess.Popen(
+        command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, preexec_fn=pin_to_one_cpu
+    )
+    deadline = time.monotonic() + timeout
+    while True:
+        pid, status, usage = os.wait4(process.pid, os.WNOHANG)
+        if pid:
+            break
+        if time.monotonic() > deadline:
+            process.kill()
+            os.wait4(process.pid, 0)
+            return None, f"timed out after {timeout:.0f} s"
+        time.sleep(0.002)
+    error = process.stderr.read().decode(errors="replace").strip() if process.stderr else ""
+    if process.stderr:
+        process.stderr.close()
+    code = os.waitstatus_to_exitcode(status)
+    if code != 0:
+        last = error.splitlines()[-1] if error else ""
+        return None, f"exit {code}: {last[:160]}"
+    return usage.ru_utime + usage.ru_stime, ""
+
+
+def best_of(command: list[str], runs: int, timeout: float) -> tuple[float | None, str]:
+    best = None
+    for _ in range(runs):
+        seconds, error = cpu_seconds(command, timeout)
+        if seconds is None:
+            return None, error
+        best = seconds if best is None else min(best, seconds)
+    return best, ""
+
+
+def measure(args, name: str, size: int, generate, rust_only: bool, runs: int) -> tuple[dict, dict]:
+    rust = args.rust_bin
+    times: dict[str, float | None] = {}
+    errors: dict[str, str] = {}
+
+    def record(key, command):
+        times[key], error = best_of(command, runs, args.timeout)
+        if error:
+            errors[key] = error
+
+    generated = generate(size)
+    if isinstance(generated, bytes):
+        bitcode = args.out / f"{name}-{size}.bc"
+        bitcode.write_bytes(generated)
+        record("rust dis", [str(rust / "llvm-dis-rust"), "-o", os.devnull, str(bitcode)])
+        record("rust dis -d", [str(rust / "llvm-dis-rust"), "-disable-output", str(bitcode)])
+        if args.cxx_bin and not rust_only:
+            record("C++ dis", [str(args.cxx_bin / "llvm-dis"), "-o", os.devnull, str(bitcode)])
+        return times, errors
+    source = args.out / f"{name}-{size}.ll"
+    source.write_text(generated)
+    rust_bc = source.with_suffix(".r.bc")
+    cxx_bc = source.with_suffix(".c.bc")
+
+    record("rust as", [str(rust / "llvm-as-rust"), "-o", str(rust_bc), str(source)])
+    record("rust as -nv", [str(rust / "llvm-as-rust"), "-disable-verify", "-o", os.devnull, str(source)])
+    if "rust as" not in errors:
+        record("rust dis", [str(rust / "llvm-dis-rust"), "-o", os.devnull, str(rust_bc)])
+    if args.cxx_bin and not rust_only:
+        record("C++ as", [str(args.cxx_bin / "llvm-as"), "-o", str(cxx_bc), str(source)])
+        if "C++ as" not in errors:
+            record("C++ dis", [str(args.cxx_bin / "llvm-dis"), "-o", os.devnull, str(cxx_bc)])
+            record("rust dis (C++)", [str(rust / "llvm-dis-rust"), "-o", os.devnull, str(cxx_bc)])
+    return times, errors
+
+
+def positive_int(text: str) -> int:
+    """An argparse type: a count of at least one, so a check measures."""
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be at least 1, not {value}")
+    return value
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--rust-bin", type=Path, required=True, help="directory with llvm-as-rust and llvm-dis-rust")
+    parser.add_argument("--cxx-bin", type=Path, help="directory with C++ llvm-as and llvm-dis, for comparison")
+    parser.add_argument("--out", type=Path, default=Path("build/scale"), help="where the generated inputs go")
+    parser.add_argument("--shape", action="append", default=[], help="only this shape (repeatable)")
+    parser.add_argument("--runs", type=positive_int, default=3, help="runs per tool and size, best taken")
+    parser.add_argument("--timeout", type=float, default=120.0, help="seconds per run")
+    parser.add_argument("--max-growth", type=float, default=24.0)
+    parser.add_argument("--min-ms", type=float, default=25.0)
+    parser.add_argument("--check", action="store_true", help="exit 1 on a failure or super-linear growth")
+    parser.add_argument("--list", action="store_true", help="list the shapes and exit")
+    args = parser.parse_args()
+    if args.list:
+        for name, (base, _, rust_only) in SHAPES.items():
+            print(f"{name:28s} N={base}{'  (Rust only)' if rust_only else ''}")
+        return 0
+    unknown = [name for name in args.shape if name not in SHAPES]
+    if unknown:
+        parser.error(f"unknown shape(s): {', '.join(unknown)}; see --list")
+    args.out.mkdir(parents=True, exist_ok=True)
+
+    problems = []
+    for name, (base, generate, rust_only) in SHAPES.items():
+        if args.shape and name not in args.shape:
+            continue
+        small, small_errors = measure(args, name, base, generate, rust_only, args.runs)
+        large, large_errors = measure(args, name, base * 8, generate, rust_only, args.runs)
+
+        def too_fast_growing() -> list[str]:
+            return [
+                key
+                for key in small
+                if key.startswith("rust")
+                and small.get(key)
+                and large.get(key) is not None
+                and large[key] * 1000 >= args.min_ms
+                and large[key] / small[key] > args.max_growth
+            ]
+
+        if too_fast_growing() and not small_errors and not large_errors:
+            # Confirm on a second, longer measurement, which replaces the
+            # first pair by pair: mixing the rounds (the best small time of
+            # one, the best large time of the other) can make a linear tool
+            # look super-linear.
+            again_small, _ = measure(args, name, base, generate, rust_only, args.runs * 3)
+            again_large, _ = measure(args, name, base * 8, generate, rust_only, args.runs * 3)
+            for key in small:
+                if again_small.get(key) is not None and again_large.get(key) is not None:
+                    small[key], large[key] = again_small[key], again_large[key]
+        cells = []
+        flagged = []
+        for key in small:
+            error = small_errors.get(key) or large_errors.get(key)
+            if error:
+                cells.append(f"{key}: {error}")
+                if key.startswith("rust"):
+                    flagged.append(f"{key} failed: {error}")
+                continue
+            a, b = small.get(key), large.get(key)
+            if a is None or b is None:
+                # Not run at one size, because the input it reads failed.
+                continue
+            growth = b / a if a > 0 else float("inf")
+            cells.append(f"{key} {a * 1000:.1f}->{b * 1000:.1f} ms ({growth:.1f}x)")
+            if key in too_fast_growing():
+                flagged.append(f"{key} grows {growth:.0f}x from N to 8N")
+        print(f"{name} [N={base}]" + ("  <<< " + "; ".join(flagged) if flagged else ""))
+        for cell in cells:
+            print(f"    {cell}")
+        sys.stdout.flush()
+        problems.extend(f"{name}: {flag}" for flag in flagged)
+
+    if problems:
+        print(f"\nrn_scale: {len(problems)} problem(s):")
+        for problem in problems:
+            print(f"  {problem}")
+        return 1 if args.check else 0
+    print("\nrn_scale: every Rust tool is linear on every shape")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

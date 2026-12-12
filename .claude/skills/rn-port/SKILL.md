@@ -21,6 +21,7 @@ Follow `docs/rust-native/PORTING-GUIDE.md`. This is the checklist version.
   the failing ones in `status/lit-ledger.json`.
 - Earlier reasoning: `docs/rust-native/adr/`, `notes/m1-performance-playbook.md`,
   and `git log -- <rust path>`.
+- Linear time: `notes/linear-time.md`, the ten patterns M1 got wrong.
 
 ## 3. Loop, one small step at a time
 1. Make a test fail first (unit test, `llvm-rs/tests/corpus/` file, or a ledger
@@ -31,6 +32,9 @@ Follow `docs/rust-native/PORTING-GUIDE.md`. This is the checklist version.
    cd llvm-rs && cargo xtask ci && cargo xtask diff && cargo xtask lit --check
    ```
 4. If tests newly pass: `cargo xtask lit --update`.
+   For a construct the tool loops over (records, blocks, attributes, kinds,
+   operands), add a shape to `utils/rust-native/rn_scale.py`, many small and
+   a few large, and run `cargo xtask scale --check --shape <name>`.
 5. Commit: `llvm-rs(<crate>): <change>`, with numbers for any performance claim.
 
 Never edit oracle paths (R1); the hook blocks it. If C++ behaviour looks like a

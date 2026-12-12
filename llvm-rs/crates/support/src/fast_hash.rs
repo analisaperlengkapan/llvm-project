@@ -105,3 +105,66 @@ pub type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
 
 /// Hash set using [`FastHasher`].
 pub type FastHashSet<T> = HashSet<T, BuildHasherDefault<FastHasher>>;
+
+/// Below this capacity a reused table is always cleared in place.
+const REUSE_MIN_CAPACITY: usize = 64;
+
+/// Empties a hash table kept to be reused, as for each function of a module.
+///
+/// `clear` costs the table's capacity, not its length: after one large
+/// function, clearing for every later small one would cost the large one's
+/// size each time, a quadratic total. Once the capacity is past four times
+/// what the last use filled, the storage is dropped instead, so each clear
+/// costs at most a constant times the use before it.
+pub trait ClearForReuse {
+    /// Empties the table in place, or drops its storage when the last use
+    /// filled little of it.
+    fn clear_for_reuse(&mut self);
+}
+
+// The one place that may clear a table in place: clippy.toml disallows it
+// elsewhere.
+#[allow(clippy::disallowed_methods)]
+impl<K, V, S: Default> ClearForReuse for HashMap<K, V, S> {
+    fn clear_for_reuse(&mut self) {
+        if self.capacity() > REUSE_MIN_CAPACITY.max(self.len().saturating_mul(4)) {
+            *self = HashMap::default();
+        } else {
+            self.clear();
+        }
+    }
+}
+
+#[allow(clippy::disallowed_methods)]
+impl<T, S: Default> ClearForReuse for HashSet<T, S> {
+    fn clear_for_reuse(&mut self) {
+        if self.capacity() > REUSE_MIN_CAPACITY.max(self.len().saturating_mul(4)) {
+            *self = HashSet::default();
+        } else {
+            self.clear();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clearing_for_reuse_drops_storage_a_small_use_left_large() {
+        let mut map: FastHashMap<u32, u32> = FastHashMap::default();
+        map.extend((0..10_000).map(|key| (key, key)));
+        // The large use itself is cleared in place.
+        map.clear_for_reuse();
+        assert!(map.is_empty() && map.capacity() >= 10_000);
+        // A small use after it drops the storage.
+        map.insert(1, 1);
+        map.clear_for_reuse();
+        assert!(map.is_empty() && map.capacity() <= REUSE_MIN_CAPACITY);
+        let mut set: FastHashSet<u32> = (0..10_000).collect();
+        set.clear_for_reuse();
+        set.insert(1);
+        set.clear_for_reuse();
+        assert!(set.is_empty() && set.capacity() <= REUSE_MIN_CAPACITY);
+    }
+}

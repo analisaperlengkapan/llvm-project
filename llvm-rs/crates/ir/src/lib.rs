@@ -10,6 +10,7 @@ pub mod constant;
 pub mod debug;
 mod float;
 pub mod function;
+pub mod inline_asm;
 pub mod inst;
 mod intrinsic_attrs;
 mod intrinsics;
@@ -45,12 +46,12 @@ pub use inst::{
 };
 pub use linkage::{Linkage, Visibility};
 pub use module::{
-    CodeModel, Comdat, ComdatSelection, DllStorageClass, GLOBAL_SANITIZE_ADDRESS_DYNINIT,
-    GLOBAL_SANITIZE_ALL, GLOBAL_SANITIZE_MEMTAG, GLOBAL_SANITIZE_NO_ADDRESS,
-    GLOBAL_SANITIZE_NO_HWADDRESS, Global, GlobalId, GlobalKind, Metadata, MetadataId,
-    MetadataOperand, Module, ModuleAsm, ThreadLocal, UseListOrder, UseListTarget,
-    canonicalize_data_layout, canonicalize_section_name, upgrade_debug_intrinsics,
-    upgrade_landingpad_personality,
+    AttrGroupParts, CodeModel, Comdat, ComdatSelection, DllStorageClass,
+    GLOBAL_SANITIZE_ADDRESS_DYNINIT, GLOBAL_SANITIZE_ALL, GLOBAL_SANITIZE_MEMTAG,
+    GLOBAL_SANITIZE_NO_ADDRESS, GLOBAL_SANITIZE_NO_HWADDRESS, Global, GlobalId, GlobalKind,
+    Metadata, MetadataId, MetadataOperand, Module, ModuleAsm, NamedMetadataList, ThreadLocal,
+    UseListOrder, UseListTarget, canonicalize_data_layout, canonicalize_section_name,
+    upgrade_debug_intrinsics, upgrade_landingpad_personality,
 };
 pub use names::{decode_name_bytes, encode_name_bytes};
 pub use parser::{

@@ -8,8 +8,9 @@
 use std::env;
 use std::ffi::OsString;
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 
 const USAGE: &str = "\
 usage: cargo xtask <command> [args]
@@ -24,7 +25,15 @@ usage: cargo xtask <command> [args]
   bench [args]    tool performance against build/oracle-perf (rn_bench.py; --update/--check)
   perf-guard <rev>  instructions and peak RSS, tools at <rev> vs the working tree
                   (rn_perf_guard.py; needs valgrind and build/oracle-assert)
+  scale [--cxx] [args]  every tool linear in its input: each of ~60 shapes at N and
+                  8N (rn_scale.py; --check fails on more than 24x growth;
+                  --cxx adds C++ columns from build/oracle-perf)
   determinism     same output twice and with 1 vs N threads
+  fuzz [target|all] [--seconds N] [--jobs N] [--keep-going] [--minimize FILE]
+                  cargo-fuzz targets in llvm-rs/fuzz (rule R7), seeded from
+                  llvm/test and tests/corpus; output in build/fuzz. --keep-going
+                  collects every crash instead of stopping at the first. Needs
+                  cargo-fuzz and the nightly in fuzz/rust-toolchain.toml
   audit           tree layout and rule R1 (audit_tree.py)
   upstream-delta [args]  upstream commits to port (upstream_delta.py; --write)
 ";
@@ -53,7 +62,9 @@ fn main() -> ExitCode {
         "lit" => lit(&rest),
         "bench" => bench(&rest),
         "perf-guard" => perf_guard(&rest),
+        "scale" => scale(&rest),
         "determinism" => determinism(),
+        "fuzz" => fuzz(&rest),
         "audit" => python("audit_tree.py", &rest),
         "upstream-delta" => python("upstream_delta.py", &rest),
         "help" | "-h" | "--help" => {
@@ -87,10 +98,23 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
+/// Where cargo puts the build, as an absolute path.
+///
+/// Cargo reads a relative `CARGO_TARGET_DIR` against the directory it runs
+/// in. xtask runs cargo in the workspace and the scripts in the repository
+/// root, so it resolves the variable once, against the directory
+/// `cargo xtask` ran in, and gives every child the absolute path.
 fn target_dir() -> PathBuf {
-    env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| repo_root().join("build/llvm-rs-target"))
+    let cwd = env::current_dir().unwrap_or_else(|_| repo_root());
+    resolve_target_dir(env::var_os("CARGO_TARGET_DIR"), &cwd)
+}
+
+fn resolve_target_dir(variable: Option<OsString>, cwd: &Path) -> PathBuf {
+    match variable.map(PathBuf::from) {
+        Some(dir) if dir.is_relative() => cwd.join(dir),
+        Some(dir) => dir,
+        None => repo_root().join("build/llvm-rs-target"),
+    }
 }
 
 fn run(command: &mut Command) -> Result {
@@ -107,7 +131,9 @@ fn run(command: &mut Command) -> Result {
 
 fn cargo() -> Command {
     let mut command = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
-    command.current_dir(workspace_root());
+    command
+        .current_dir(workspace_root())
+        .env("CARGO_TARGET_DIR", target_dir());
     command
 }
 
@@ -310,6 +336,27 @@ fn bench(args: &[OsString]) -> Result {
     python("rn_bench.py", &all)
 }
 
+/// Rule R2 scaling probe: a tool that is quadratic in some construct passes
+/// the perf guard's fixed corpus, so each construct is measured at N and 8N.
+fn scale(args: &[OsString]) -> Result {
+    build_release_tools()?;
+    let mut all = vec![
+        OsString::from("--rust-bin"),
+        target_dir().join("release").into_os_string(),
+        OsString::from("--out"),
+        repo_root().join("build/scale").into_os_string(),
+    ];
+    for arg in args {
+        if arg == "--cxx" {
+            all.push("--cxx-bin".into());
+            all.push(oracle_bin("perf")?.into_os_string());
+        } else {
+            all.push(arg.clone());
+        }
+    }
+    python("rn_scale.py", &all)
+}
+
 /// Rule R2 perf guard: build the tools at `<rev>` in a scratch worktree and
 /// compare instructions and peak RSS with the working tree's tools.
 fn perf_guard(args: &[OsString]) -> Result {
@@ -420,5 +467,460 @@ fn determinism() -> Result {
             failures.len(),
             failures.join("\n  ")
         ))
+    }
+}
+
+/// Seed directories (relative to the repository root) and file extensions
+/// per fuzz target. The targets are `llvm_rust_tools::fuzz::TARGETS`.
+const FUZZ_SEEDS: &[(&str, &[(&str, &str)])] = &[
+    ("assemble", LL_SEEDS),
+    ("roundtrip", LL_SEEDS),
+    (
+        "disassemble",
+        &[("llvm/test/Bitcode", "bc"), ("llvm-rs/tests/corpus", "bc")],
+    ),
+];
+
+const LL_SEEDS: &[(&str, &str)] = &[
+    ("llvm/test/Assembler", "ll"),
+    ("llvm/test/Bitcode", "ll"),
+    ("llvm/test/Verifier", "ll"),
+    ("llvm/test/Feature", "ll"),
+    ("llvm-rs/tests/corpus", "ll"),
+];
+
+/// Largest input, in bytes, for seeds and for libFuzzer's mutations.
+const FUZZ_MAX_LEN: u64 = 256 * 1024;
+
+/// Rule R7: runs the cargo-fuzz targets. The corpus in build/fuzz/corpus
+/// keeps growing across runs; crashes go to build/fuzz/artifacts/<target>.
+fn fuzz(args: &[OsString]) -> Result {
+    let mut targets: Vec<&str> = Vec::new();
+    let mut seconds = 60u64;
+    let mut jobs = 1u64;
+    let mut keep_going = false;
+    let mut minimize = None;
+    let mut args = args.iter().map(|arg| arg.to_string_lossy().into_owned());
+    while let Some(arg) = args.next() {
+        let mut number = |name: &str| -> Result<u64> {
+            args.next()
+                .and_then(|value| value.parse().ok())
+                .ok_or_else(|| format!("{name} needs a number"))
+        };
+        match arg.as_str() {
+            "--seconds" => seconds = number("--seconds")?,
+            "--jobs" => jobs = number("--jobs")?.max(1),
+            "--keep-going" => keep_going = true,
+            "--minimize" => {
+                minimize = Some(PathBuf::from(args.next().ok_or("--minimize needs a file")?))
+            }
+            "all" => targets.extend(FUZZ_SEEDS.iter().map(|(name, _)| *name)),
+            name => match FUZZ_SEEDS.iter().find(|(target, _)| *target == name) {
+                Some((target, _)) => targets.push(target),
+                None => return Err(format!("unknown fuzz target or option `{name}`\n{USAGE}")),
+            },
+        }
+    }
+    if targets.is_empty() {
+        targets.extend(FUZZ_SEEDS.iter().map(|(name, _)| *name));
+    }
+    let toolchain = fuzz_toolchain()?;
+    let fuzz_dir = repo_root().join("build/fuzz");
+    let cargo_fuzz = || {
+        let mut command = Command::new("cargo");
+        // `cargo xtask` runs under the core's stable toolchain, and rustup
+        // passes that down; the fuzz targets need their pinned nightly.
+        command
+            .env("RUSTUP_TOOLCHAIN", &toolchain)
+            .current_dir(workspace_root())
+            .arg("fuzz");
+        command
+    };
+    if cargo_fuzz()
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .status()
+        .map_or(true, |status| !status.success())
+    {
+        return Err(format!(
+            "cargo-fuzz is missing; install it with\n  rustup toolchain install {toolchain} --profile minimal\n  cargo install cargo-fuzz --locked"
+        ));
+    }
+    let target_dir = fuzz_dir.join("target");
+
+    if let Some(input) = minimize {
+        let [target] = targets[..] else {
+            return Err("--minimize needs exactly one target".into());
+        };
+        // cargo-fuzz runs in llvm-rs/; a path relative to the caller's
+        // directory would not resolve there.
+        let input =
+            fs::canonicalize(&input).map_err(|error| format!("{}: {error}", input.display()))?;
+        return run(cargo_fuzz()
+            .args(["tmin", "-s", "none", "--target-dir"])
+            .arg(&target_dir)
+            .arg(target)
+            .arg(input));
+    }
+
+    let mut crashed = Vec::new();
+    for target in targets {
+        let corpus = fuzz_dir.join("corpus").join(target);
+        let artifacts = fuzz_dir.join("artifacts").join(target);
+        let seeded = seed_fuzz_corpus(target, &corpus)?;
+        println!("xtask fuzz: {target}: {seeded} seeds, {seconds} s, {jobs} job(s)");
+        let mut command = cargo_fuzz();
+        command
+            .args(["run", "-s", "none", "--target-dir"])
+            .arg(&target_dir)
+            .arg(target)
+            .arg(&corpus);
+        // Fixed crashes are seeds too: mutations of them find near misses.
+        let regressions = workspace_root().join("fuzz/regressions").join(target);
+        if regressions.is_dir() {
+            command.arg(regressions);
+        }
+        command
+            .arg("--")
+            .arg(format!("-max_total_time={seconds}"))
+            .arg(format!("-max_len={FUZZ_MAX_LEN}"))
+            // A slow input is a finding too: quadratic behaviour is a
+            // denial of service on untrusted input.
+            .arg("-timeout=10")
+            .arg("-rss_limit_mb=2048")
+            .arg("-print_final_stats=1");
+        if keep_going {
+            // Fork mode restarts after a crash, a timeout or running out of
+            // memory and saves each input; the run fails below if any was found.
+            command.args([
+                format!("-fork={jobs}").as_str(),
+                "-ignore_crashes=1",
+                "-ignore_timeouts=1",
+                "-ignore_ooms=1",
+            ]);
+        } else if jobs > 1 {
+            command.arg(format!("-fork={jobs}"));
+        }
+        let campaign = run_campaign(&mut command, &artifacts)?;
+        if let Err(error) = &campaign.status {
+            eprintln!("xtask fuzz: {target} failed: {error}");
+        }
+        if campaign.findings > 0 {
+            eprintln!(
+                "xtask fuzz: {target}: {} inputs in {}",
+                campaign.findings,
+                campaign.dir.display()
+            );
+        }
+        if campaign.counted > campaign.findings as u64 {
+            eprintln!(
+                "xtask fuzz: {target}: libFuzzer counted {} crash(es), timeout(s) or OOM(s) \
+                 but saved {} input(s). Without a sanitizer a stack overflow kills the \
+                 process before it can save the input.",
+                campaign.counted, campaign.findings
+            );
+        }
+        if campaign.failed() {
+            crashed.push(target);
+        }
+    }
+    if crashed.is_empty() {
+        println!("xtask fuzz: no crash");
+        Ok(())
+    } else {
+        Err(format!(
+            "crashes in {}; inputs in {}/artifacts. Minimize one with \
+             `cargo xtask fuzz <target> --minimize <file>`, fix it, and add it to \
+             llvm-rs/fuzz/regressions/<target>/",
+            crashed.join(", "),
+            fuzz_dir.display()
+        ))
+    }
+}
+
+/// The nightly channel pinned in llvm-rs/fuzz/rust-toolchain.toml.
+fn fuzz_toolchain() -> Result<String> {
+    let path = workspace_root().join("fuzz/rust-toolchain.toml");
+    let text = fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    text.lines()
+        .find_map(|line| {
+            let value = line
+                .trim()
+                .strip_prefix("channel")?
+                .trim()
+                .strip_prefix('=')?;
+            Some(value.trim().trim_matches('"').to_string())
+        })
+        .ok_or_else(|| format!("{}: no `channel`", path.display()))
+}
+
+/// Copies the seed files of `target` into `corpus`, named after their path.
+/// Existing files are kept, so the corpus grows across runs.
+fn seed_fuzz_corpus(target: &str, corpus: &Path) -> Result<usize> {
+    fs::create_dir_all(corpus).map_err(|error| error.to_string())?;
+    let (_, sources) = FUZZ_SEEDS
+        .iter()
+        .find(|(name, _)| *name == target)
+        .ok_or_else(|| format!("no seeds for {target}"))?;
+    let root = repo_root();
+    let mut seeded = 0;
+    for (dir, extension) in *sources {
+        let mut pending = vec![root.join(dir)];
+        while let Some(dir) = pending.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(metadata) = entry.metadata() else {
+                    continue;
+                };
+                if metadata.is_dir() {
+                    pending.push(path);
+                    continue;
+                }
+                if path.extension().is_none_or(|e| e != *extension) || metadata.len() > FUZZ_MAX_LEN
+                {
+                    continue;
+                }
+                let relative = path.strip_prefix(&root).unwrap_or(&path);
+                let name = relative.to_string_lossy().replace('/', "__");
+                let destination = corpus.join(name);
+                if !destination.exists() {
+                    fs::copy(&path, &destination)
+                        .map_err(|error| format!("{}: {error}", path.display()))?;
+                }
+                seeded += 1;
+            }
+        }
+    }
+    Ok(seeded)
+}
+
+fn count_files(dir: &Path) -> usize {
+    fs::read_dir(dir).map_or(0, |entries| entries.flatten().count())
+}
+
+/// The outcome of one libFuzzer campaign.
+struct Campaign {
+    /// Where this campaign, and only this one, wrote its inputs.
+    dir: PathBuf,
+    findings: usize,
+    /// The last `oom/timeout/crash` total libFuzzer printed (fork mode).
+    counted: u64,
+    status: Result,
+}
+
+impl Campaign {
+    fn failed(&self) -> bool {
+        self.findings > 0 || self.counted > 0 || self.status.is_err()
+    }
+}
+
+/// Runs `command` (a libFuzzer run) with its own artifact directory under
+/// `artifacts`, and counts what it wrote there.
+///
+/// libFuzzer names an input after its hash, so finding an input again
+/// overwrites the earlier file, and in fork mode with `-ignore_*` it exits
+/// with the status of its last child. Counting the files of a directory
+/// shared with earlier campaigns would miss a repeated crash; a directory
+/// per campaign does not. Earlier campaigns' directories stay for triage.
+///
+/// Some crashes save nothing: without a sanitizer, a stack overflow kills
+/// the process before libFuzzer can write the input. Fork mode still
+/// counts them, so the campaign also fails when that count is not zero.
+fn run_campaign(command: &mut Command, artifacts: &Path) -> Result<Campaign> {
+    let dir = new_campaign_dir(artifacts)?;
+    command.arg(format!("-artifact_prefix={}/", dir.display()));
+    let (status, counted) = run_counting_findings(command);
+    let findings = count_files(&dir);
+    if findings == 0 {
+        // Keep only the directories that hold something.
+        let _ = fs::remove_dir(&dir);
+    }
+    Ok(Campaign {
+        dir,
+        findings,
+        counted,
+        status,
+    })
+}
+
+/// Runs a libFuzzer command, passing its standard error through, and
+/// returns its status and the last `oom/timeout/crash` total it printed.
+fn run_counting_findings(command: &mut Command) -> (Result, u64) {
+    let shown = format!("{command:?}");
+    let mut child = match command.stderr(Stdio::piped()).spawn() {
+        Ok(child) => child,
+        Err(error) => return (Err(format!("cannot run {shown}: {error}")), 0),
+    };
+    let mut counted = 0;
+    if let Some(stderr) = child.stderr.take() {
+        for line in BufReader::new(stderr).split(b'\n') {
+            let Ok(line) = line else {
+                break;
+            };
+            let text = String::from_utf8_lossy(&line);
+            eprintln!("{text}");
+            if let Some(total) = finding_total(&text) {
+                counted = total;
+            }
+        }
+    }
+    let status = match child.wait() {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("command failed ({status}): {shown}")),
+        Err(error) => Err(format!("cannot wait for {shown}: {error}")),
+    };
+    (status, counted)
+}
+
+/// The sum of libFuzzer's `oom/timeout/crash: A/B/C` counter in `line`.
+fn finding_total(line: &str) -> Option<u64> {
+    let counts = line
+        .split("oom/timeout/crash: ")
+        .nth(1)?
+        .split_whitespace()
+        .next()?;
+    let mut total = 0u64;
+    let mut parts = 0;
+    for part in counts.split('/') {
+        total = total.checked_add(part.parse().ok()?)?;
+        parts += 1;
+    }
+    (parts == 3).then_some(total)
+}
+
+/// Creates `artifacts/<UTC time>-<pid>[-n]`, a directory no other campaign
+/// uses.
+fn new_campaign_dir(artifacts: &Path) -> Result<PathBuf> {
+    fs::create_dir_all(artifacts).map_err(|error| format!("{}: {error}", artifacts.display()))?;
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let base = format!("{seconds}-{}", std::process::id());
+    for attempt in 0..1000 {
+        let name = if attempt == 0 {
+            base.clone()
+        } else {
+            format!("{base}-{attempt}")
+        };
+        let dir = artifacts.join(name);
+        match fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(format!("{}: {error}", dir.display())),
+        }
+    }
+    Err(format!(
+        "no free campaign directory in {}",
+        artifacts.display()
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_relative_target_dir_is_read_against_where_xtask_ran() {
+        let cwd = Path::new("/somewhere/else");
+        assert_eq!(
+            resolve_target_dir(Some("out/target".into()), cwd),
+            Path::new("/somewhere/else/out/target")
+        );
+        assert_eq!(
+            resolve_target_dir(Some("/abs/target".into()), cwd),
+            Path::new("/abs/target")
+        );
+        assert_eq!(
+            resolve_target_dir(None, cwd),
+            repo_root().join("build/llvm-rs-target")
+        );
+    }
+
+    /// A stand-in for libFuzzer: writes `crash-abc` under the
+    /// `-artifact_prefix` it is given, then exits with `status`.
+    fn fake_fuzzer(status: u8) -> Command {
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            "for arg; do case $arg in -artifact_prefix=*) prefix=${arg#-artifact_prefix=};; esac; done; \
+             : > \"${prefix}crash-abc\"; exit \"$0\"",
+            &status.to_string(),
+        ]);
+        command
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = env::temp_dir().join(format!("xtask-fuzz-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn a_crash_found_again_with_a_successful_exit_still_fails_the_campaign() {
+        let artifacts = scratch("repeat");
+        // An earlier campaign found the same input.
+        let earlier = new_campaign_dir(&artifacts).expect("earlier campaign");
+        fs::write(earlier.join("crash-abc"), b"").expect("earlier finding");
+        // libFuzzer in fork mode with -ignore_crashes exits 0 after it.
+        let campaign = run_campaign(&mut fake_fuzzer(0), &artifacts).expect("campaign");
+        assert_ne!(campaign.dir, earlier);
+        assert_eq!(campaign.findings, 1);
+        assert!(campaign.failed());
+        assert!(earlier.join("crash-abc").is_file(), "earlier findings stay");
+        let _ = fs::remove_dir_all(&artifacts);
+    }
+
+    #[test]
+    fn a_clean_campaign_passes_and_leaves_no_directory() {
+        let artifacts = scratch("clean");
+        let mut command = Command::new("true");
+        let campaign = run_campaign(&mut command, &artifacts).expect("campaign");
+        assert_eq!(campaign.findings, 0);
+        assert!(!campaign.failed());
+        assert!(!campaign.dir.exists());
+        let _ = fs::remove_dir_all(&artifacts);
+    }
+
+    #[test]
+    fn a_counted_crash_that_saved_no_input_fails_the_campaign() {
+        let artifacts = scratch("unsaved");
+        // Fork mode after a child died of a stack overflow: the counter
+        // says 1, no input was written, and the exit status is 0.
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            "echo '#100: cov: 5 ft: 5 corp: 3 exec/s: 50 oom/timeout/crash: 0/0/0 time: 1s job: 1' >&2; \
+             echo '#900: cov: 5 ft: 6 corp: 3 exec/s: 50 oom/timeout/crash: 0/0/1 time: 2s job: 2' >&2; \
+             exit 0",
+        ]);
+        let campaign = run_campaign(&mut command, &artifacts).expect("campaign");
+        assert_eq!(campaign.findings, 0);
+        assert_eq!(campaign.counted, 1);
+        assert!(campaign.failed());
+        let _ = fs::remove_dir_all(&artifacts);
+    }
+
+    #[test]
+    fn finding_totals_come_from_the_counter_only() {
+        assert_eq!(
+            finding_total("#2579187: cov: 24405 ft: 90385 oom/timeout/crash: 2/3/1 time: 299s"),
+            Some(6)
+        );
+        assert_eq!(finding_total("#1 INITED cov: 5 ft: 5 corp: 3"), None);
+        assert_eq!(finding_total("oom/timeout/crash: 1/2"), None);
+        assert_eq!(finding_total("oom/timeout/crash: x/0/0"), None);
+    }
+
+    #[test]
+    fn a_failing_exit_without_inputs_fails_the_campaign() {
+        let artifacts = scratch("exit");
+        let mut command = Command::new("false");
+        let campaign = run_campaign(&mut command, &artifacts).expect("campaign");
+        assert_eq!(campaign.findings, 0);
+        assert!(campaign.failed());
+        let _ = fs::remove_dir_all(&artifacts);
     }
 }
