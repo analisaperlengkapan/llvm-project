@@ -1239,6 +1239,14 @@ impl InstMetadata {
         }
     }
 
+    /// Appends one debug record, in place, so attaching records one at a
+    /// time stays linear in their number.
+    pub fn push_debug_record(&mut self, id: InstId, record: DebugRecord) {
+        if let Some(extras) = self.extras_mut(id) {
+            extras.debug_records.push(record);
+        }
+    }
+
     /// Drops every attachment and debug record of `id`.
     pub fn clear(&mut self, id: InstId) {
         if id.index() >= self.slot_count() {

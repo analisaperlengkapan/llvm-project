@@ -9131,14 +9131,9 @@ impl Reader {
 
     fn attach_debug_record(&mut self, state: &FuncState, record: DebugRecord) -> Result<()> {
         let inst = self.last_instruction(state)?;
-        let mut records = self.module.functions[state.id]
-            .inst_metadata
-            .debug_records(inst)
-            .to_vec();
-        records.push(record);
         self.module.functions[state.id]
             .inst_metadata
-            .set_debug_records(inst, records);
+            .push_debug_record(inst, record);
         Ok(())
     }
 
