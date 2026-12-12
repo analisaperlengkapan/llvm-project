@@ -228,8 +228,10 @@ needs no test.
   - The bitcode reader rejects the inline asm with `InlineAsm::verify`'s
     message, such as `number of input constraints does not match number of
     parameters`.
-  - The verifier checks the arguments that exist, and accepts the call as
-    the release build does.
+  - The verifier, and the reader's `elementtype` upgrade of old inline asm
+    calls (`propagateAttributeTypes`, which reads `ArgTyIDs` past the end),
+    check the arguments that exist, and accept the call as the release
+    build does.
 - **Reason:** ADR-0010 exception 1.
 - **Upstream:** not reported yet. Found while porting the constraint
   checks.

@@ -26,6 +26,11 @@ whose `.ll` files are `llvm-dis` output from the C++ oracle):
   metadata_fwd_ref_call, metadata_fwd_ref_call_then_block
                     a call that passes metadata !5 before any record
                     defines it, then a ret, or a metadata block and a ret
+  inline_asm_elementtype
+                    calls to inline asm with indirect operands: of
+                    void (i32*, i8*) with an explicit type, of
+                    void (i8*, i32*) with the callee's (one opaque type),
+                    and "=r,*m", whose output takes no argument
 In every pointer variant the lowest pointer slot of the type table is an
 unrelated i64*, so a reader that takes the element type from the opaque
 pointer type instead of the pointer's own type ID reads i64.
@@ -44,6 +49,7 @@ MODULE_VERSION, MODULE_GLOBALVAR, MODULE_FUNCTION = 1, 7, 8
 TYPE_NUMENTRY, TYPE_VOID, TYPE_INTEGER, TYPE_POINTER = 1, 2, 7, 8
 TYPE_ARRAY, TYPE_VECTOR, TYPE_STRUCT_ANON, TYPE_FUNCTION = 11, 12, 18, 21
 CST_SETTYPE, CST_NULL, CST_INTEGER, CST_AGGREGATE, CST_DATA = 1, 2, 4, 7, 22
+CST_INLINEASM_OLD2, CALL_EXPLICIT_TYPE = 23, 1 << 15
 INST_DECLAREBLOCKS, INST_CAST, INST_EXTRACTELT, INST_RET, INST_BR = 1, 3, 6, 10, 11
 INST_LOAD, INST_STOREATOMIC, INST_GEP = 20, 42, 43
 
@@ -296,6 +302,50 @@ def metadata_fixture(variant) -> bytes:
     return module(body)
 
 
+def inline_asm_elementtype() -> bytes:
+    def asm(w, constraints):
+        # INLINEASM_OLD2: [flags, asm size, asm..., constraint size, constraints...]
+        w.record(CST_INLINEASM_OLD2, [1, 0, len(constraints)] + list(constraints))
+
+    def body(w):
+        w.types([
+            (TYPE_INTEGER, [32]),  # 0 i32
+            (TYPE_INTEGER, [64]),  # 1 i64
+            (TYPE_POINTER, [1, 0]),  # 2 i64*   (the lowest pointer slot)
+            (TYPE_POINTER, [0, 0]),  # 3 i32*
+            (TYPE_INTEGER, [8]),  # 4 i8
+            (TYPE_POINTER, [4, 0]),  # 5 i8*
+            (TYPE_VOID, []),  # 6 void
+            (TYPE_FUNCTION, [0, 6, 3, 5]),  # 7 void (i32*, i8*)
+            (TYPE_FUNCTION, [0, 6, 5, 3]),  # 8 void (i8*, i32*)
+            (TYPE_POINTER, [7, 0]),  # 9 void (i32*, i8*)*
+            (TYPE_POINTER, [8, 0]),  # 10 void (i8*, i32*)*
+            (TYPE_FUNCTION, [0, 0, 3]),  # 11 i32 (i32*)
+            (TYPE_POINTER, [11, 0]),  # 12 i32 (i32*)*
+        ])
+        define(w, 9)  # @0 = @f(i32* %a, i8* %b)
+        w.enter(CONSTANTS_BLOCK, 4)
+        w.record(CST_SETTYPE, [9])
+        asm(w, b"=*m,=*m")  # 1: asm of void (i32*, i8*)
+        w.record(CST_SETTYPE, [10])
+        asm(w, b"=*m,=*m")  # 2: asm of void (i8*, i32*)
+        w.record(CST_SETTYPE, [12])
+        asm(w, b"=r,*m")  # 3: asm of i32 (i32*)
+        w.end()
+        w.enter(FUNCTION_BLOCK, 4)  # %a = 4, %b = 5; IDs below relative to 6
+        w.record(INST_DECLAREBLOCKS, [1])
+        # CALL: [paramattrs, cc, fnty, callee, args]: call 1 (%a, %b)
+        w.record(INST_CALL, [0, CALL_EXPLICIT_TYPE, 7, 5, 2, 1])
+        # CALL: [paramattrs, cc, callee, args]: call 2 (%b, %a)
+        w.record(INST_CALL, [0, 0, 4, 1, 2])
+        # CALL: call 3 (%a)
+        w.record(INST_CALL, [0, CALL_EXPLICIT_TYPE, 11, 3, 2])
+        w.record(INST_RET, [])
+        w.end()
+
+    return module(body)
+
+
 FIXTURES = {
     "store": lambda: pointer_fixture("store"),
     "load": lambda: pointer_fixture("load"),
@@ -309,6 +359,7 @@ FIXTURES = {
             "metadata_fwd_ref_call_then_block",
         )
     },
+    "inline_asm_elementtype": inline_asm_elementtype,
 }
 SHAPES = {
     "shared_vector_index": shared_vector_index,

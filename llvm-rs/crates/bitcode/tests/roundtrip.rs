@@ -4210,9 +4210,13 @@ fn typed_pointer_records_take_the_element_type_of_their_own_pointer() {
     // type table an unrelated `i64*`: taking the element type from the
     // opaque pointer type read `i64`. In the `vector_gep` fixtures the
     // pointer is a lane of a GEP whose struct index is a vector (zero, equal
-    // elements, an integer splat): every lane selects one field. The fixtures
-    // come from `utils/rust-native/rn_typed_bitcode.py`; the `.ll` files are
-    // the C++ oracle's.
+    // elements, an integer splat): every lane selects one field. The
+    // `elementtype` of an indirect inline asm operand comes from the type of
+    // its own call (`void (i32*, i8*)` or `void (i8*, i32*)`), not from the
+    // lowest slot of their shared opaque type, and goes to the argument of
+    // its constraint (in `=r,*m`, the first). The fixtures come from
+    // `utils/rust-native/rn_typed_bitcode.py`; the `.ll` files are the C++
+    // oracle's.
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let body = |text: &str| {
         text.lines()
@@ -4226,6 +4230,7 @@ fn typed_pointer_records_take_the_element_type_of_their_own_pointer() {
         "typed_pointer_vector_gep_zero",
         "typed_pointer_vector_gep_data",
         "typed_pointer_vector_gep_splat",
+        "typed_pointer_inline_asm_elementtype",
     ] {
         let bytes = fs::read(fixtures.join(format!("{name}.bc"))).expect("fixture");
         let expected = fs::read_to_string(fixtures.join(format!("{name}.ll"))).expect("C++ output");
@@ -4467,4 +4472,30 @@ fn a_call_from_bitcode_with_fewer_arguments_than_its_inline_asm_takes_verifies()
     let read = read_bitcode(&bytes).expect("read");
     assert!(print_module(&read).contains("call void asm \"\", \"r,r\"(i32 0)"));
     verify_module(&read).expect("verifies");
+}
+
+#[test]
+fn an_indirect_inline_asm_operand_without_elementtype_is_rejected() {
+    // propagateAttributeTypes adds the `elementtype` of an indirect operand
+    // from its typed pointer; bitcode with opaque pointers has none, and
+    // C++ stops with this message. Rust left the operand without one.
+    let mut module = parse_module(
+        "define void @f(ptr %p) {\n  call void asm \"\", \"=*m\"(ptr elementtype(i32) %p)\n  ret void\n}\n",
+    )
+    .expect("parse");
+    for inst in module
+        .functions
+        .values_mut()
+        .flat_map(|function| function.insts.values_mut())
+    {
+        if let InstKind::Call { data, .. } = &mut inst.kind {
+            data.arg_attrs[0] = std::sync::Arc::new(Vec::new());
+        }
+    }
+    let bytes = write_bitcode(&mut module).expect("write");
+    let error = read_bitcode(&bytes).expect_err("no element type");
+    assert_eq!(
+        error.to_string(),
+        "bitcode error: Missing element type for inline asm upgrade"
+    );
 }

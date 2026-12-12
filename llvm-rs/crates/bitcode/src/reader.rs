@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use llvm_rust_ir::debug::{self, DebugKind, DebugNode, DebugRecord, DebugRecordKind};
+use llvm_rust_ir::inline_asm::parse_constraints;
 use llvm_rust_ir::inst::alignment;
 use llvm_rust_ir::summary::{
     AllocInfo, CallsiteInfo, GlobalSummary, ImportType, MibInfo, ModuleSummary, RefKind,
@@ -410,6 +411,32 @@ struct FuncState {
     result_type_id: u32,
 }
 
+/// The type ID of each argument of a call to inline asm, which only the
+/// `elementtype` upgrade reads: other calls keep none.
+struct ArgTypeIds {
+    keep: bool,
+    ids: Vec<u32>,
+}
+
+impl ArgTypeIds {
+    fn new(keep: bool) -> Self {
+        Self {
+            keep,
+            ids: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, id: impl FnOnce() -> u32) {
+        if self.keep {
+            self.ids.push(id());
+        }
+    }
+
+    fn truncate(&mut self, len: usize) {
+        self.ids.truncate(len);
+    }
+}
+
 /// Each constant's type ID is the type set before it (`CurTyID` in C++).
 fn note_constant_type_ids(block: &Block, base: u32, type_ids: &mut FastHashMap<u32, u32>) {
     let mut current = NO_TYPE_ID;
@@ -485,10 +512,8 @@ pub fn read_bitcode_named(
         gc_names: Vec::new(),
         module_version: 1,
         old_pointer_elements: HashMap::new(),
-        old_pointee_by_type: FastHashMap::default(),
         old_type_elements: HashMap::new(),
         old_function_param_pointees: HashMap::new(),
-        old_function_slot_by_type: FastHashMap::default(),
         old_function_param_types: HashMap::new(),
         old_function_param_types_by_id: HashMap::new(),
         function_param_pointees: HashMap::new(),
@@ -694,7 +719,6 @@ pub fn read_bitcode_named(
         }
     }
     reader.upgrade_v1_comdats();
-    reader.upgrade_inline_asm_elementtypes();
     llvm_rust_ir::upgrade_landingpad_personality(&mut reader.module);
     llvm_rust_ir::upgrade_debug_intrinsics(&mut reader.module);
     reader.upgrade_module_flags();
@@ -836,13 +860,8 @@ struct Reader {
     gc_names: Vec<String>,
     module_version: u64,
     old_pointer_elements: HashMap<usize, TypeId>,
-    /// The lowest typed pointer slot of each opaque pointer type, and its
-    /// element type (see `old_pointee`).
-    old_pointee_by_type: FastHashMap<TypeId, (usize, TypeId)>,
     old_type_elements: HashMap<usize, usize>,
     old_function_param_pointees: HashMap<usize, Vec<Option<TypeId>>>,
-    /// The lowest old function type slot of each opaque function type.
-    old_function_slot_by_type: FastHashMap<TypeId, usize>,
     old_function_param_types: HashMap<usize, Vec<TypeId>>,
     old_function_param_types_by_id: HashMap<TypeId, Vec<TypeId>>,
     function_param_pointees: HashMap<FuncId, Vec<Option<TypeId>>>,
@@ -2560,24 +2579,10 @@ impl Reader {
     /// Records that type slot `slot`, a typed pointer, points to `elem`.
     fn record_old_pointer(&mut self, slot: usize, elem: TypeId) {
         self.old_pointer_elements.insert(slot, elem);
-        let ty = self.types[slot];
-        self.old_pointee_by_type
-            .entry(ty)
-            .and_modify(|lowest| {
-                if slot < lowest.0 {
-                    *lowest = (slot, elem);
-                }
-            })
-            .or_insert((slot, elem));
     }
 
     /// Records the parameter pointees of the old function type at `slot`.
     fn record_old_function_pointees(&mut self, slot: usize, params: Vec<Option<TypeId>>) {
-        let ty = self.types[slot];
-        self.old_function_slot_by_type
-            .entry(ty)
-            .and_modify(|lowest| *lowest = (*lowest).min(slot))
-            .or_insert(slot);
         self.old_function_param_pointees.insert(slot, params);
     }
 
@@ -2591,17 +2596,6 @@ impl Reader {
                 .and_then(|elem| self.old_pointer_elements.get(elem))
                 .copied()
         })
-    }
-
-    /// The element type of a typed pointer known only by its opaque type.
-    ///
-    /// Typed pointers to different elements share one opaque type. C++ knows
-    /// each value's own type slot; the reader keeps a value's slot where the
-    /// record gives it (`slot_pointee`, `FuncState::pointees`) and otherwise
-    /// takes the lowest slot of the type, so the answer is one lookup and
-    /// does not depend on hash order.
-    fn old_pointee(&self, ptr_ty: TypeId) -> Option<TypeId> {
-        self.old_pointee_by_type.get(&ptr_ty).map(|&(_, elem)| elem)
     }
 
     fn fill_pointer_type_attributes(
@@ -3373,14 +3367,6 @@ impl Reader {
         }
     }
 
-    fn inline_asm_pointee(&self, fn_ty: TypeId, position: usize, arg: Operand) -> Option<TypeId> {
-        self.old_function_slot_by_type
-            .get(&fn_ty)
-            .and_then(|slot| self.old_function_param_pointees.get(slot))
-            .and_then(|pointees| pointees.get(position).copied().flatten())
-            .or_else(|| self.old_pointee(arg.ty))
-    }
-
     /// The constraint string of an inline asm record, which must fit the
     /// function type: in builds with assertions, C++ checks every inline asm
     /// it creates with `InlineAsm::verify` and stops at a failure; without
@@ -3393,60 +3379,66 @@ impl Reader {
         Ok(constraints)
     }
 
-    /// Old inline asm operands used typed pointers; modern IR records the
-    /// pointee with `elementtype` on indirect (`*`) operands.
-    fn upgrade_inline_asm_elementtypes(&mut self) {
-        let mut updates = Vec::new();
-        for (function_id, function) in self.module.functions.iter() {
-            for (inst_id, inst) in function.insts.iter() {
-                let data = match &inst.kind {
-                    InstKind::Call { data, .. }
-                    | InstKind::CallBr { data, .. }
-                    | InstKind::Invoke { data, .. } => data,
-                    _ => continue,
-                };
-                let constraints = match data.callee.kind() {
-                    OperandKind::Const(id) => match &self.module.constant(id).kind {
-                        ConstKind::InlineAsm(asm) => asm.constraints.clone(),
-                        _ => continue,
-                    },
-                    _ => continue,
-                };
-                let segments: Vec<&[u8]> = constraints.split(|byte| *byte == b',').collect();
-                for (position, arg) in data.args.iter().enumerate() {
-                    let Some(segment) = segments.get(position) else {
-                        continue;
-                    };
-                    if !segment.contains(&b'*') {
-                        continue;
-                    }
-                    if data.arg_attrs[position]
-                        .iter()
-                        .any(|attr| attr.0.starts_with("elementtype"))
-                    {
-                        continue;
-                    }
-                    let Some(pointee) = self.inline_asm_pointee(data.fn_ty, position, *arg) else {
-                        continue;
-                    };
-                    updates.push((function_id, inst_id, position, pointee));
-                }
-            }
+    /// `getPtrElementTypeByID`: the element type of the typed pointer type
+    /// `id`. A virtual type ID, such as a GEP result's, has none.
+    fn ptr_element_type_by_id(&self, id: u32) -> Option<TypeId> {
+        let ty = *self.types.get(id as usize)?;
+        if !self.module.types.is_valid(ty) || !matches!(self.module.types.get(ty), Type::Pointer(_))
+        {
+            return None;
         }
-        for (function_id, inst_id, position, pointee) in updates {
-            let mut text = String::from("elementtype(");
-            llvm_rust_ir::ty::write_type(&mut text, &self.module.types, pointee);
-            text.push(')');
-            if let InstKind::Call { data, .. }
-            | InstKind::CallBr { data, .. }
-            | InstKind::Invoke { data, .. } =
-                &mut self.module.functions[function_id].insts[inst_id].kind
+        self.old_type_id_type(self.contained_type_id(id, 0))
+    }
+
+    fn is_inline_asm(&self, callee: Operand) -> bool {
+        matches!(callee.kind(), OperandKind::Const(id)
+            if matches!(self.module.constant(id).kind, ConstKind::InlineAsm(_)))
+    }
+
+    /// `propagateAttributeTypes` for inline asm. Old bitcode gave an indirect
+    /// (`*`) operand a typed pointer; its element type becomes the operand's
+    /// `elementtype`. `arg_type_ids` holds C++'s `ArgTyIDs`: the call's own
+    /// parameter type IDs, then those of the variadic arguments. Bitcode
+    /// with opaque pointers has no element type, so an indirect operand
+    /// without `elementtype` is an error there.
+    fn upgrade_inline_asm_elementtypes(
+        &self,
+        callee: Operand,
+        arg_type_ids: &ArgTypeIds,
+        arg_attrs: &mut [Arc<Vec<Attribute>>],
+    ) -> Result<()> {
+        let OperandKind::Const(id) = callee.kind() else {
+            return Ok(());
+        };
+        let ConstKind::InlineAsm(asm) = &self.module.constant(id).kind else {
+            return Ok(());
+        };
+        let mut arg_no = 0;
+        for constraint in parse_constraints(&asm.constraints) {
+            if !constraint.has_arg() {
+                continue;
+            }
+            // A call can pass fewer arguments than its inline asm takes, and
+            // C++ then reads past them (divergence D-0008).
+            let (Some(attrs), Some(&type_id)) =
+                (arg_attrs.get_mut(arg_no), arg_type_ids.ids.get(arg_no))
+            else {
+                break;
+            };
+            if constraint.is_indirect
+                && !attrs.iter().any(|attr| attr.0.starts_with("elementtype("))
             {
-                let mut attrs = data.arg_attrs[position].as_ref().clone();
-                attrs.push(Attribute(text));
-                data.arg_attrs[position] = Arc::new(attrs);
+                let element = self
+                    .ptr_element_type_by_id(type_id)
+                    .ok_or_else(|| Error::bitcode("Missing element type for inline asm upgrade"))?;
+                let mut text = String::from("elementtype(");
+                llvm_rust_ir::ty::write_type(&mut text, &self.module.types, element);
+                text.push(')');
+                Arc::make_mut(attrs).push(Attribute(text));
             }
+            arg_no += 1;
         }
+        Ok(())
     }
 
     fn upgrade_v1_comdats(&mut self) {
@@ -9929,10 +9921,12 @@ impl Reader {
                 };
                 let calling_conv = ((flags >> 1) & 0x3ff) as u32;
                 let (callee, mut index) = self.decode_typed_value(record, 2, inst_id, state)?;
+                let mut fn_type_id = NO_TYPE_ID;
                 let fn_ty = if self.old_type_ids.enabled {
                     // The callee's own element type, as C++ takes it.
                     let fn_id =
                         self.contained_type_id(self.operand_type_id(record, 2, inst_id, state), 0);
+                    fn_type_id = fn_id;
                     state.result_type_id = self.contained_type_id(fn_id, 0);
                     self.old_type_id_type(fn_id)
                         .ok_or_else(|| Error::bitcode("call without a function type"))?
@@ -9965,12 +9959,14 @@ impl Reader {
                     }
                 };
                 let mut args = Vec::with_capacity(params.len());
+                let mut arg_type_ids = ArgTypeIds::new(self.is_inline_asm(callee));
                 for (position, param_ty) in params.iter().enumerate() {
                     let (mut arg, next) = if self.fixed_param_is_metadata(fn_ty, position) {
                         self.decode_metadata_value(record, index, inst_id)?
                     } else {
                         self.decode_value(record, index, inst_id, state)?
                     };
+                    arg_type_ids.push(|| self.contained_type_id(fn_type_id, position + 1));
                     index = next;
                     if arg.ty == INVALID_TYPE {
                         arg.ty = *param_ty;
@@ -9983,6 +9979,7 @@ impl Reader {
                 if varargs {
                     while index < record.operands.len() {
                         let (arg, next) = self.decode_typed_value(record, index, inst_id, state)?;
+                        arg_type_ids.push(|| self.operand_type_id(record, index, inst_id, state));
                         args.push(arg);
                         index = next;
                     }
@@ -10005,6 +10002,7 @@ impl Reader {
                         arg_attrs[slot] = attrs;
                     }
                 }
+                self.upgrade_inline_asm_elementtypes(callee, &arg_type_ids, &mut arg_attrs)?;
                 let result = if self.module.types.get(ret_ty).is_void() {
                     None
                 } else {
@@ -10061,9 +10059,9 @@ impl Reader {
                     FastMath::default()
                 };
                 let fn_ty = self.type_at(record.operands.at(index)?)?;
+                let fn_type_id = u32::try_from(record.operands.at(index)?).unwrap_or(NO_TYPE_ID);
                 if self.old_type_ids.enabled {
-                    let fn_id = u32::try_from(record.operands.at(index)?).unwrap_or(NO_TYPE_ID);
-                    state.result_type_id = self.contained_type_id(fn_id, 0);
+                    state.result_type_id = self.contained_type_id(fn_type_id, 0);
                 }
                 index += 1;
                 let (callee, next) = self.decode_typed_value(record, index, inst_id, state)?;
@@ -10077,6 +10075,7 @@ impl Reader {
                     _ => return Err(Error::bitcode("call with a non-function type")),
                 };
                 let mut args = Vec::new();
+                let mut arg_type_ids = ArgTypeIds::new(self.is_inline_asm(callee));
                 for position in 0..fixed {
                     let (arg, next) = if self.fixed_param_is_metadata(fn_ty, position) {
                         self.decode_metadata_value(record, index, inst_id)?
@@ -10086,12 +10085,14 @@ impl Reader {
                             .unwrap_or(INVALID_TYPE);
                         self.decode_value_as(record, index, inst_id, state, expected)?
                     };
+                    arg_type_ids.push(|| self.contained_type_id(fn_type_id, position + 1));
                     args.push(arg);
                     index = next;
                 }
                 if varargs {
                     while index < record.operands.len() {
                         let (arg, next) = self.decode_typed_value(record, index, inst_id, state)?;
+                        arg_type_ids.push(|| self.operand_type_id(record, index, inst_id, state));
                         args.push(arg);
                         index = next;
                     }
@@ -10114,6 +10115,7 @@ impl Reader {
                         })?;
                     *slot = attrs;
                 }
+                self.upgrade_inline_asm_elementtypes(callee, &arg_type_ids, &mut arg_attrs)?;
                 let tail = if flags & (1 << 14) != 0 {
                     TailKind::MustTail
                 } else if flags & 1 != 0 {
@@ -10205,9 +10207,9 @@ impl Reader {
                     .copied()
                     .ok_or_else(|| Error::bitcode("callbr record has no function type"))?;
                 let fn_ty = self.type_at(fn_slot)?;
+                let fn_type_id = u32::try_from(fn_slot).unwrap_or(NO_TYPE_ID);
                 if self.old_type_ids.enabled {
-                    let fn_id = u32::try_from(fn_slot).unwrap_or(NO_TYPE_ID);
-                    state.result_type_id = self.contained_type_id(fn_id, 0);
+                    state.result_type_id = self.contained_type_id(fn_type_id, 0);
                 }
                 index += 1;
                 let (callee, next) = self.decode_typed_value(record, index, inst_id, state)?;
@@ -10221,6 +10223,7 @@ impl Reader {
                     _ => return Err(Error::bitcode("callbr with a non-function type")),
                 };
                 let mut args = Vec::new();
+                let mut arg_type_ids = ArgTypeIds::new(self.is_inline_asm(callee));
                 for position in 0..fixed {
                     let (arg, next) = if self.fixed_param_is_metadata(fn_ty, position) {
                         self.decode_metadata_value(record, index, inst_id)?
@@ -10230,12 +10233,14 @@ impl Reader {
                             .unwrap_or(INVALID_TYPE);
                         self.decode_value_as(record, index, inst_id, state, expected)?
                     };
+                    arg_type_ids.push(|| self.contained_type_id(fn_type_id, position + 1));
                     args.push(arg);
                     index = next;
                 }
                 if varargs {
                     while index < record.operands.len() {
                         let (arg, next) = self.decode_typed_value(record, index, inst_id, state)?;
+                        arg_type_ids.push(|| self.operand_type_id(record, index, inst_id, state));
                         args.push(arg);
                         index = next;
                     }
@@ -10291,9 +10296,11 @@ impl Reader {
                             asm.constraints = segments.join(&b',');
                             args.truncate(args.len() - indirect_count);
                             arg_attrs.truncate(arg_attrs.len() - indirect_count);
+                            arg_type_ids.truncate(args.len());
                         }
                     }
                 }
+                self.upgrade_inline_asm_elementtypes(callee, &arg_type_ids, &mut arg_attrs)?;
                 let result = if self.module.types.get(ret_ty).is_void() {
                     None
                 } else {
@@ -10372,8 +10379,10 @@ impl Reader {
                 let callee_index = index;
                 let (callee, next) = self.decode_typed_value(record, index, inst_id, state)?;
                 index = next;
+                let mut fn_type_id = NO_TYPE_ID;
                 let fn_ty = match explicit_fn_ty {
                     Some((ty, fn_id)) => {
+                        fn_type_id = fn_id;
                         if self.old_type_ids.enabled {
                             state.result_type_id = self.contained_type_id(fn_id, 0);
                         }
@@ -10385,6 +10394,7 @@ impl Reader {
                             self.operand_type_id(record, callee_index, inst_id, state),
                             0,
                         );
+                        fn_type_id = fn_id;
                         state.result_type_id = self.contained_type_id(fn_id, 0);
                         self.old_type_id_type(fn_id)
                             .ok_or_else(|| Error::bitcode("invoke without a function type"))?
@@ -10403,6 +10413,7 @@ impl Reader {
                     _ => return Err(Error::bitcode("invoke with a non-function type")),
                 };
                 let mut args = Vec::new();
+                let mut arg_type_ids = ArgTypeIds::new(self.is_inline_asm(callee));
                 for position in 0..fixed {
                     let (arg, next) = if self.fixed_param_is_metadata(fn_ty, position) {
                         self.decode_metadata_value(record, index, inst_id)?
@@ -10412,12 +10423,14 @@ impl Reader {
                             .unwrap_or(INVALID_TYPE);
                         self.decode_value_as(record, index, inst_id, state, expected)?
                     };
+                    arg_type_ids.push(|| self.contained_type_id(fn_type_id, position + 1));
                     args.push(arg);
                     index = next;
                 }
                 if varargs {
                     while index < record.operands.len() {
                         let (arg, next) = self.decode_typed_value(record, index, inst_id, state)?;
+                        arg_type_ids.push(|| self.operand_type_id(record, index, inst_id, state));
                         args.push(arg);
                         index = next;
                     }
@@ -10440,6 +10453,7 @@ impl Reader {
                         })?;
                     *slot = attrs;
                 }
+                self.upgrade_inline_asm_elementtypes(callee, &arg_type_ids, &mut arg_attrs)?;
                 let result = if self.module.types.get(ret_ty).is_void() {
                     None
                 } else {
@@ -11637,10 +11651,8 @@ mod tests {
             gc_names: Vec::new(),
             module_version: 1,
             old_pointer_elements: HashMap::new(),
-            old_pointee_by_type: FastHashMap::default(),
             old_type_elements: HashMap::new(),
             old_function_param_pointees: HashMap::new(),
-            old_function_slot_by_type: FastHashMap::default(),
             old_function_param_types: HashMap::new(),
             old_function_param_types_by_id: HashMap::new(),
             function_param_pointees: HashMap::new(),
@@ -11724,38 +11736,10 @@ mod tests {
             for k in order {
                 reader.record_old_pointer(2 + k, elems[k]);
             }
-            // Each slot keeps its own element type, and the shared opaque
-            // type always answers with the lowest slot's.
+            // Each slot keeps its own element type, though both share one
+            // opaque type.
             assert_eq!(reader.slot_pointee(2), Some(i8_ty));
             assert_eq!(reader.slot_pointee(3), Some(i32_ty));
-            assert_eq!(reader.old_pointee(ptr), Some(i8_ty));
-        }
-    }
-
-    #[test]
-    fn old_function_pointees_come_from_the_lowest_slot_of_the_type() {
-        for order in [[0, 1], [1, 0]] {
-            let mut reader = test_reader(Vec::new());
-            let i8_ty = reader.module.types.int(8);
-            let i32_ty = reader.module.types.int(32);
-            let ptr = reader.module.types.pointer();
-            let void = reader.module.types.void();
-            let fn_ty = reader.module.types.intern(Type::Function {
-                ret: void,
-                params: vec![ptr, ptr],
-                varargs: false,
-            });
-            reader.types = vec![fn_ty, fn_ty];
-            let params = [
-                vec![Some(i8_ty), Some(i32_ty)],
-                vec![Some(i8_ty), Some(i8_ty)],
-            ];
-            for k in order {
-                reader.record_old_function_pointees(k, params[k].clone());
-            }
-            let arg = Operand::local(ptr, 0);
-            assert_eq!(reader.inline_asm_pointee(fn_ty, 0, arg), Some(i8_ty));
-            assert_eq!(reader.inline_asm_pointee(fn_ty, 1, arg), Some(i32_ty));
         }
     }
 
