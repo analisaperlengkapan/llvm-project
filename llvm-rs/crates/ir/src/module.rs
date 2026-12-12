@@ -2723,6 +2723,17 @@ impl Module {
             ordered.push(id);
             self.push_printable_metadata_children(id, &mut inline);
         }
+        // LLVM prints every node it reaches as `!N` (only DIExpression and
+        // DIArgList go inline), giving nodes no walk visited the IDs after
+        // the visited ones in creation order (MetadataIDRenumberer). A debug
+        // node behind an unrooted tuple would otherwise print inline, and
+        // forever if it refers to itself.
+        for (id, _) in self.metadata.iter() {
+            if !seen[id.index()] && live.contains(&id) && self.is_printable_metadata(id) {
+                seen[id.index()] = true;
+                ordered.push(id);
+            }
+        }
         (ordered, live)
     }
 

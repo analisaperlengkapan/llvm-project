@@ -4309,3 +4309,31 @@ declare void @llvm.foo(metadata)
 "#;
     assert_eq!(bitcode_body(source), expected);
 }
+
+#[test]
+fn a_debug_node_that_no_walk_reaches_still_prints_by_number() {
+    // C++ gives a node its visitor never reached an ID after the visited
+    // ones and prints it as `!N` like any other. Bundle operands are not
+    // roots, so this type had no number, printed inline, and recursed
+    // through its own vtable holder. The expected text is the C++ oracle's.
+    let source = r#"
+define void @f() {
+  call void @g() [ "foo"(metadata !0) ]
+  ret void
+}
+
+declare void @g()
+
+!0 = distinct !DICompositeType(tag: DW_TAG_structure_type, name: "t", vtableHolder: !0)
+"#;
+    let expected = r#"define void @f() {
+  call void @g() [ "foo"(metadata !0) ]
+  ret void
+}
+
+declare void @g()
+
+!0 = distinct !DICompositeType(tag: DW_TAG_structure_type, name: "t", vtableHolder: !0)
+"#;
+    assert_eq!(bitcode_body(source), expected);
+}
