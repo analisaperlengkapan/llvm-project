@@ -6259,7 +6259,8 @@ impl Reader {
                 .map_err(|_| Error::bitcode("metadata attachment instruction overflow"))?;
             let ordinal = u32::try_from(ordinal)
                 .map_err(|_| Error::bitcode("metadata attachment instruction overflow"))?;
-            let inst = llvm_rust_ir::InstId::from_raw(ordinal);
+            let inst = llvm_rust_ir::InstId::try_from_raw(ordinal)
+                .ok_or_else(|| Error::bitcode("metadata attachment instruction overflow"))?;
             self.module.functions[state.id]
                 .insts
                 .try_get(inst)
@@ -7016,7 +7017,8 @@ impl Reader {
             .iter()
             .map(|(code, _, _, _)| Self::constant_has_local_refs(*code))
             .collect();
-        let mut ids = vec![ConstId::from_raw(u32::MAX); records.len()];
+        // A placeholder: one of the two loops below sets every slot.
+        let mut ids = vec![ConstId::from_raw(0); records.len()];
         // Scalar records cannot refer to another local constant. Decode them
         // through the module cache so repeated integers do not each reserve a
         // permanent arena slot.
