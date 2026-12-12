@@ -141,6 +141,11 @@ impl<T> Arena<T> {
         self.items.reserve(additional);
     }
 
+    /// Reserves room for exactly `additional` more values.
+    pub fn reserve_exact(&mut self, additional: usize) {
+        self.items.reserve_exact(additional);
+    }
+
     /// Returns the allocated slot capacity.
     pub fn capacity(&self) -> usize {
         self.items.capacity()
