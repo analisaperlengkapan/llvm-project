@@ -10,7 +10,8 @@ Keep it short: details live in `docs/rust-native/`.
 
 - Goal: a Rust-native LLVM core that rustc can use. Priority order (ADR-0007):
   compile speed and memory at `opt-level=0` first, then O1–O3 with generated
-  code at least as fast as LLVM.
+  code at least as fast as LLVM. The ADR-0007 gates are floors, not goals:
+  lead LLVM by as wide a margin as measurements allow.
 - First target: x86-64 ELF only, until milestone M5 (`docs/rust-native/ROADMAP.md`).
 - Out of scope until their milestone: other targets, LTO, sanitizers, lld,
   compiler-rt, libunwind, libc, LLVM-C.
