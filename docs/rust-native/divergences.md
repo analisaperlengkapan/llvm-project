@@ -198,6 +198,42 @@ needs no test.
 - **Reason:** ADR-0010 exception 1.
 - **Upstream:** not reported yet. Found in review.
 
+## D-0008: inline asm constraints that C++ reads out of bounds
+
+- **Input:**
+  - In text IR, a constraint whose `^` or `@N` code asks for more letters
+    than are left, as in `"^R"`, or an `@` that no digit from 1 to 9
+    follows, as in `"@0r"`.
+  - In bitcode, an inline asm whose constraints do not fit its function
+    type, such as `"r,r"` with one parameter.
+  - In bitcode, a call that passes fewer arguments than its inline asm
+    takes: the call and the inline asm each have a function type.
+- **C++** (oracle at upstream 4dd1446f1649):
+  - `InlineAsm::ConstraintInfo::Parse` steps past the end of the constraint
+    for `^` and `@N`. The assertion build happens to report `failed to
+    parse constraints`; the release build reports it and then crashes
+    (`^R`: segmentation fault). For `@` it fails the assertion `Expected a
+    digit!` or `Found a zero letter constraint!`, and without assertions
+    it accepts `@0r`.
+  - The `InlineAsm` constructor checks the constraints with
+    `cantFail(InlineAsm::verify(...))` in assertion builds only, so
+    `llvm-dis` stops at `UNREACHABLE` there. The release build prints
+    `call void asm "", "r,r"(i32 0)`, which its parser rejects.
+  - `Verifier::verifyInlineAsmCall` reads the missing argument: the
+    assertion `Param index out of bounds!` in `paramHasAttr` (or `Out of
+    bounds!` in `getArgOperand`). Without assertions it accepts the call.
+- **Rust:**
+  - The parser reports `failed to parse constraints` for both kinds of
+    constraint.
+  - The bitcode reader rejects the inline asm with `InlineAsm::verify`'s
+    message, such as `number of input constraints does not match number of
+    parameters`.
+  - The verifier checks the arguments that exist, and accepts the call as
+    the release build does.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found while porting the constraint
+  checks.
+
 ## Closed
 
 None yet.

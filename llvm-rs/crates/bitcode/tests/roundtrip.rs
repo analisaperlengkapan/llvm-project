@@ -4406,3 +4406,65 @@ fn garbage_after_the_last_block_is_read_as_getbitcodefilecontents_does() {
         }
     }
 }
+
+/// The one inline asm constant of `module`.
+fn only_inline_asm(module: &llvm_rust_ir::Module) -> llvm_rust_ir::ConstId {
+    let asm: Vec<_> = module
+        .constants
+        .iter()
+        .filter(|(_, constant)| matches!(constant.kind, ConstKind::InlineAsm(_)))
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(asm.len(), 1);
+    asm[0]
+}
+
+#[test]
+fn bitcode_inline_asm_whose_constraints_do_not_fit_its_type_is_rejected() {
+    // divergence D-0008: with assertions, C++ checks every inline asm it
+    // creates (InlineAsm::verify) and stops; without them it prints
+    // `call void asm "", "r,r"(i32 0)`, which its parser rejects.
+    let mut module =
+        parse_module("define void @f() {\n  call void asm \"\", \"r\"(i32 0)\n  ret void\n}\n")
+            .expect("parse");
+    let asm = only_inline_asm(&module);
+    if let ConstKind::InlineAsm(data) = &mut module.constants[asm].kind {
+        data.constraints = b"r,r".to_vec();
+    }
+    let bytes = write_bitcode(&mut module).expect("write");
+    let error = read_bitcode(&bytes).expect_err("constraints that do not fit");
+    assert_eq!(
+        error.to_string(),
+        "bitcode error: number of input constraints does not match number of parameters"
+    );
+}
+
+#[test]
+fn a_call_from_bitcode_with_fewer_arguments_than_its_inline_asm_takes_verifies() {
+    // divergence D-0008: bitcode gives the call and its inline asm separate
+    // function types, so `r,r` can get one argument. The C++ verifier then
+    // asks for the attributes of argument 1 and fails the assertion in
+    // paramHasAttr; without assertions it accepts the call. Rust checks the
+    // arguments that exist.
+    let mut module = parse_module(
+        "define void @f() {\n  call void asm \"\", \"r,r\"(i32 0, i32 1)\n  ret void\n}\n",
+    )
+    .expect("parse");
+    let (void, i32) = (module.types.void(), module.types.int(32));
+    let one_param = module.types.function(void, vec![i32], false);
+    for inst in module
+        .functions
+        .values_mut()
+        .flat_map(|function| function.insts.values_mut())
+    {
+        if let InstKind::Call { data, .. } = &mut inst.kind {
+            data.args.truncate(1);
+            data.arg_attrs.truncate(1);
+            data.fn_ty = one_param;
+        }
+    }
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert!(print_module(&read).contains("call void asm \"\", \"r,r\"(i32 0)"));
+    verify_module(&read).expect("verifies");
+}

@@ -13628,6 +13628,7 @@ impl<'a> Parser<'a> {
             Type::Function { ret, .. } => *ret,
             _ => ty,
         };
+        let callee_span = self.peek().span;
         let mut callee = self.parse_callee(function, callee_addrspace)?;
         self.queue_callee_addrspace(callee, callee_addrspace, self.peek().span)?;
         self.expect_punct('(')?;
@@ -13754,6 +13755,10 @@ impl<'a> Parser<'a> {
             && let ConstKind::InlineAsm(data) = &mut self.module.constants[id].kind
         {
             data.fn_ty = fn_ty;
+            // LLParser checks the constraints once the call's function type
+            // is known (`InlineAsm::verify`), and reports them at `asm`.
+            crate::inline_asm::verify(&self.module.types, fn_ty, &data.constraints)
+                .map_err(|message| Error::parse_at(message, callee_span))?;
         }
         if let OperandKind::Function(id) = callee.kind() {
             let name = self.module.name(self.module.functions[id].name);

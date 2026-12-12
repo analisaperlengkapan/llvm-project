@@ -8,6 +8,7 @@ use crate::attrs::{is_absent_vscale_range, parse_u32_pair};
 use crate::constant::{ConstExpr, ConstKind};
 use crate::debug::{DebugKind, DebugNode};
 use crate::function::{FuncId, Function, LocalId};
+use crate::inline_asm::{ConstraintKind, parse_constraints};
 use crate::inst::{
     AtomicOrdering, AtomicRmwOp, Attribute, CallData, CastOp, CmpXchgData, GepIndex,
     InsertValueData, InstKind, Instruction, LandingPadClause, MetadataAttachment,
@@ -2285,8 +2286,8 @@ fn switch_case_key(module: &Module, case: crate::constant::ConstId) -> Option<u1
 }
 
 /// `Verifier::verifyInlineAsmCall`, for calls, invokes and callbrs whose
-/// callee is inline asm. Ported so far: the `!callees` rule (upstream
-/// 198656e89). The constraint checks are still missing.
+/// callee is inline asm, with the `unwind` check of `visitCallBrInst`. Like
+/// C++'s `Check`, it reports the first failure of a call and stops.
 fn verify_inline_asm_call(module: &Module, inst: &Instruction, errors: &mut Vec<VerifyError>) {
     let data = match &inst.kind {
         InstKind::Call { data, .. }
@@ -2297,19 +2298,67 @@ fn verify_inline_asm_call(module: &Module, inst: &Instruction, errors: &mut Vec<
     let OperandKind::Const(callee) = data.callee.kind() else {
         return;
     };
-    let is_inline_asm = module
+    let Some(ConstKind::InlineAsm(asm)) = module
         .constants
         .try_get(callee)
-        .is_some_and(|constant| matches!(constant.kind, ConstKind::InlineAsm(..)));
-    if is_inline_asm
-        && inst
-            .metadata()
+        .map(|constant| &constant.kind)
+    else {
+        return;
+    };
+    let mut fail = |message: &str| errors.push(Error::verify(message));
+    if asm.unwind && matches!(inst.kind, InstKind::CallBr { .. }) {
+        return fail("Unwinding from Callbr is not allowed");
+    }
+    let mut arg_no = 0;
+    let mut labels = 0;
+    for constraint in parse_constraints(&asm.constraints) {
+        if constraint.kind == ConstraintKind::Label {
+            labels += 1;
+            continue;
+        }
+        if !constraint.has_arg() {
+            continue;
+        }
+        // The parser checks the constraints against the arguments; bitcode
+        // is not checked, and C++ then reads past the arguments
+        // (divergence D-0008).
+        let Some(arg) = data.args.get(arg_no) else {
+            break;
+        };
+        let mut texts = Vec::new();
+        if let Some(attrs) = data.arg_attrs.get(arg_no) {
+            collect_effective_attribute_texts(module, attrs, 0, &mut texts);
+        }
+        let element_type = texts
             .iter()
-            .any(|attachment| attachment.kind == "callees")
+            .any(|text| text.split(['(', ' ', '=']).next() == Some("elementtype"));
+        if constraint.is_indirect {
+            if !module.types.is_valid(arg.ty)
+                || !matches!(module.types.get(arg.ty), Type::Pointer(_))
+            {
+                return fail("Operand for indirect constraint must have pointer type");
+            }
+            if !element_type {
+                return fail("Operand for indirect constraint must have elementtype attribute");
+            }
+        } else if element_type {
+            return fail("Elementtype attribute can only be applied for indirect constraints");
+        }
+        arg_no += 1;
+    }
+    if let InstKind::CallBr { indirect_dests, .. } = &inst.kind {
+        if labels != indirect_dests.len() {
+            return fail("Number of label constraints does not match number of callbr dests");
+        }
+    } else if labels != 0 {
+        return fail("Label constraints can only be used with callbr");
+    }
+    if inst
+        .metadata()
+        .iter()
+        .any(|attachment| attachment.kind == "callees")
     {
-        errors.push(Error::verify(
-            "!callees metadata is not allowed on inline asm calls",
-        ));
+        fail("!callees metadata is not allowed on inline asm calls");
     }
 }
 

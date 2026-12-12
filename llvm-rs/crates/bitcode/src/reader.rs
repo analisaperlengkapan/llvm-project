@@ -3381,6 +3381,18 @@ impl Reader {
             .or_else(|| self.old_pointee(arg.ty))
     }
 
+    /// The constraint string of an inline asm record, which must fit the
+    /// function type: in builds with assertions, C++ checks every inline asm
+    /// it creates with `InlineAsm::verify` and stops at a failure; without
+    /// them it reads a module that its own parser rejects (divergence
+    /// D-0008).
+    fn inline_asm_constraints(&self, fn_ty: TypeId, operands: &[u64]) -> Result<Vec<u8>> {
+        let constraints: Vec<u8> = operands.iter().map(|byte| *byte as u8).collect();
+        llvm_rust_ir::inline_asm::verify(&self.module.types, fn_ty, &constraints)
+            .map_err(Error::bitcode)?;
+        Ok(constraints)
+    }
+
     /// Old inline asm operands used typed pointers; modern IR records the
     /// pointee with `elementtype` on indirect (`*`) operands.
     fn upgrade_inline_asm_elementtypes(&mut self) {
@@ -7087,15 +7099,14 @@ impl Reader {
                     .map(|byte| *byte as u8)
                     .collect();
                 upgrade_inline_asm_string(&mut asm);
+                let constraints = self.inline_asm_constraints(
+                    fn_ty,
+                    record.operands.slice(constraints_start..constraints_end)?,
+                )?;
                 ConstKind::InlineAsm(Box::new(InlineAsmData {
                     fn_ty,
                     asm,
-                    constraints: record
-                        .operands
-                        .slice(constraints_start..constraints_end)?
-                        .iter()
-                        .map(|byte| *byte as u8)
-                        .collect(),
+                    constraints,
                     sideeffect: flags & 1 != 0,
                     alignstack: flags & 2 != 0,
                     inteldialect: flags & 4 != 0,
@@ -7142,15 +7153,14 @@ impl Reader {
                     .map(|byte| *byte as u8)
                     .collect();
                 upgrade_inline_asm_string(&mut asm);
+                let constraints = self.inline_asm_constraints(
+                    fn_ty,
+                    record.operands.slice(constraints_start..constraints_end)?,
+                )?;
                 ConstKind::InlineAsm(Box::new(InlineAsmData {
                     fn_ty,
                     asm,
-                    constraints: record
-                        .operands
-                        .slice(constraints_start..constraints_end)?
-                        .iter()
-                        .map(|byte| *byte as u8)
-                        .collect(),
+                    constraints,
                     sideeffect: flags & 1 != 0,
                     alignstack: flags & 2 != 0,
                     inteldialect: flags & 4 != 0,
