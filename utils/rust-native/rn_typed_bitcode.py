@@ -20,6 +20,12 @@ whose `.ll` files are `llvm-dis` output from the C++ oracle):
                     <i32 1, i32 1> or an integer splat of 1 (field 1, i64)
   zero_dag          a global of 64 nested [2 x ...] arrays of zero, each
                     level one constant used twice by the next
+  metadata_fwd_ref_block
+                    a metadata block whose only node refers to !1, which
+                    no record defines
+  metadata_fwd_ref_call, metadata_fwd_ref_call_then_block
+                    a call that passes metadata !5 before any record
+                    defines it, then a ret, or a metadata block and a ret
 In every pointer variant the lowest pointer slot of the type table is an
 unrelated i64*, so a reader that takes the element type from the opaque
 pointer type instead of the pointer's own type ID reads i64.
@@ -33,6 +39,7 @@ import sys
 
 # Block IDs, record codes and type codes from LLVMBitCodes.h.
 MODULE_BLOCK, CONSTANTS_BLOCK, FUNCTION_BLOCK, TYPE_BLOCK_NEW = 8, 11, 12, 17
+METADATA_BLOCK, METADATA_NODE, TYPE_METADATA, INST_CALL = 15, 3, 16, 34
 MODULE_VERSION, MODULE_GLOBALVAR, MODULE_FUNCTION = 1, 7, 8
 TYPE_NUMENTRY, TYPE_VOID, TYPE_INTEGER, TYPE_POINTER = 1, 2, 7, 8
 TYPE_ARRAY, TYPE_VECTOR, TYPE_STRUCT_ANON, TYPE_FUNCTION = 11, 12, 18, 21
@@ -259,11 +266,49 @@ def zero_dag(depth=64) -> bytes:
     return module(lambda w: global_of(w, types, constants))
 
 
+def metadata_fixture(variant) -> bytes:
+    def body(w):
+        if variant == "metadata_fwd_ref_block":
+            w.enter(METADATA_BLOCK, 3)
+            w.record(METADATA_NODE, [2])  # !0 = !{!1}: operands are one-based
+            w.end()
+            return
+        w.types([
+            (TYPE_VOID, []),  # 0 void
+            (TYPE_FUNCTION, [0, 0]),  # 1 void ()
+            (TYPE_POINTER, [1, 0]),  # 2 void ()*
+            (TYPE_METADATA, []),  # 3 metadata
+            (TYPE_FUNCTION, [0, 0, 3]),  # 4 void (metadata)
+            (TYPE_POINTER, [4, 0]),  # 5 void (metadata)*
+        ])
+        define(w, 2)  # @0, the body below
+        w.record(MODULE_FUNCTION, [5, 0, 1, 0, 0, 0, 0, 0])  # @1, a declaration
+        w.enter(FUNCTION_BLOCK, 4)  # the first instruction is value 2
+        w.record(INST_DECLAREBLOCKS, [1])
+        # CALL: [paramattrs, cc, callee, args], IDs relative to 2: @1 and !5
+        w.record(INST_CALL, [0, 0, 1, (2 - 5) & 0xFFFFFFFF])
+        if variant == "metadata_fwd_ref_call_then_block":
+            w.enter(METADATA_BLOCK, 3)
+            w.end()
+        w.record(INST_RET, [])
+        w.end()
+
+    return module(body)
+
+
 FIXTURES = {
     "store": lambda: pointer_fixture("store"),
     "load": lambda: pointer_fixture("load"),
     **{name: (lambda index=index: vector_gep(index)) for name, index in VECTOR_INDEX.items()},
     "zero_dag": zero_dag,
+    **{
+        name: (lambda name=name: metadata_fixture(name))
+        for name in (
+            "metadata_fwd_ref_block",
+            "metadata_fwd_ref_call",
+            "metadata_fwd_ref_call_then_block",
+        )
+    },
 }
 SHAPES = {
     "shared_vector_index": shared_vector_index,

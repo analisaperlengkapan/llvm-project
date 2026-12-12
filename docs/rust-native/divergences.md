@@ -152,6 +152,30 @@ needs no test.
 - **Reason:** ADR-0010 exception 1.
 - **Upstream:** not reported yet. Found by `cargo xtask fuzz assemble`.
 
+## D-0006: metadata block that ends with an unresolved forward reference
+
+- **Input:** `llvm-dis` on a metadata block in which a record refers to a
+  metadata ID that no record of the block defines, as in `!0 = !{!1}` with
+  nothing at `!1` (`rn_typed_bitcode.py metadata_fwd_ref_block`). Fuzz inputs
+  of this kind also hid a type that is its own vtable holder behind the
+  reference.
+- **C++** (oracle at upstream 4dd1446f1649):
+  - At the end of every metadata block, `parseMetadata` resolves the forward
+    references left by lazy loading (`resolveForwardRefsAndPlaceholders`).
+  - Without a lazy-loading index (always, for `llvm-dis`) it fails the
+    assertion `ID < (MDStringRef.size()) + GlobalMetadataBitPosIndex.size()`
+    in `lazyLoadOneMetadata`.
+  - Without assertions, it reads past the index and crashes.
+- **Rust:** rejects the module at the end of the block: `Invalid metadata:
+  unresolved forward references at the end of the block`. References from
+  instructions, which C++ does check, get its messages: `Invalid function
+  metadata: outgoing forward refs` at the end of a function, and `Invalid
+  metadata: fwd refs into function blocks` when a function's metadata block
+  starts.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found by `cargo xtask fuzz disassemble`
+  with AddressSanitizer: the printer then recursed through the cycle.
+
 ## Closed
 
 None yet.

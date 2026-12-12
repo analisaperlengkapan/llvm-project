@@ -4093,14 +4093,26 @@ fn fuzz_regressions_are_rejected_with_their_diagnostics() {
             "declareblocks-count-near-2-pow-32.bc",
             "Invalid declareblocks record",
         ),
+        // divergence D-0006: a type that refers to itself, or two that refer
+        // to each other, behind a reference to a node no record defines.
+        // Printing them recursed without end.
+        (
+            "metadata-self-referencing-type-behind-a-forward-ref.bc",
+            "Invalid metadata: unresolved forward references at the end of the block",
+        ),
+        (
+            "metadata-type-cycle-behind-a-forward-ref.bc",
+            "Invalid metadata: unresolved forward references at the end of the block",
+        ),
         // An old store of a forward value with no pointee type: C++ gives
         // the same message.
         ("never-resolved-value.bc", "Invalid store record"),
         // A section or GC index past its table, as above.
         ("old-store-forward-value-without-pointee.bc", "Invalid ID"),
+        // divergence D-0006: C++ fails an assertion in lazy loading.
         (
             "phi-relative-id-overflow.bc",
-            "Never resolved value found in function",
+            "Invalid metadata: unresolved forward references at the end of the block",
         ),
         ("short-alloca-record.bc", "Invalid alloca record"),
         ("short-binop-record.bc", "Invalid record"),
@@ -4336,4 +4348,36 @@ declare void @g()
 !0 = distinct !DICompositeType(tag: DW_TAG_structure_type, name: "t", vtableHolder: !0)
 "#;
     assert_eq!(bitcode_body(source), expected);
+}
+
+#[test]
+fn metadata_forward_references_are_resolved_where_cpp_checks_them() {
+    // From `rn_typed_bitcode.py`. C++ checks for unresolved forward
+    // references when a function body starts and ends and when a function's
+    // metadata block starts; the reader dropped a function's metadata IDs
+    // without looking. The messages are C++'s.
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    for (name, message) in [
+        // A call passes metadata !5, which nothing defines.
+        (
+            "typed_pointer_metadata_fwd_ref_call.bc",
+            "Invalid function metadata: outgoing forward refs",
+        ),
+        // The same call, then a metadata block in the function.
+        (
+            "typed_pointer_metadata_fwd_ref_call_then_block.bc",
+            "Invalid metadata: fwd refs into function blocks",
+        ),
+        // divergence D-0006: C++ resolves what a metadata block left by
+        // lazy loading, which fails an assertion (or crashes without
+        // assertions) when the block has no index for it.
+        (
+            "typed_pointer_metadata_fwd_ref_block.bc",
+            "Invalid metadata: unresolved forward references at the end of the block",
+        ),
+    ] {
+        let bytes = fs::read(fixtures.join(name)).expect("fixture");
+        let error = read_error(&bytes);
+        assert!(error.contains(message), "{name}: {error}");
+    }
 }

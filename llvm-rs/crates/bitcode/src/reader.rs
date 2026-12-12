@@ -517,6 +517,7 @@ pub fn read_bitcode_named(
         operand_bundle_tags: Vec::new(),
         sync_scope_names: Vec::new(),
         metadata_ids: Vec::new(),
+        metadata_forward_refs: Vec::new(),
         location_ids: FastHashMap::default(),
         metadata_kinds: FastHashMap::default(),
         next_metadata_id: 0,
@@ -876,6 +877,9 @@ struct Reader {
     operand_bundle_tags: Vec<String>,
     sync_scope_names: Vec<String>,
     metadata_ids: Vec<Option<MetadataId>>,
+    /// Indices into `metadata_ids` that a reference reached before their
+    /// record (BitcodeReaderMetadataList::ForwardReference).
+    metadata_forward_refs: Vec<usize>,
     location_ids: FastHashMap<LocationKey, MetadataId>,
     metadata_kinds: FastHashMap<u64, String>,
     next_metadata_id: u64,
@@ -5762,6 +5766,27 @@ impl Reader {
     fn read_metadata_block(
         &mut self,
         block: &Block,
+        function: Option<&mut FuncState>,
+    ) -> Result<()> {
+        if function.is_some() && self.has_metadata_forward_refs() {
+            return Err(Error::bitcode(
+                "Invalid metadata: fwd refs into function blocks",
+            ));
+        }
+        self.read_metadata_records(block, function)?;
+        // C++ resolves what is left by lazy loading, which fails an
+        // assertion when the block was not indexed for it (D-0006).
+        if self.has_metadata_forward_refs() {
+            return Err(Error::bitcode(
+                "Invalid metadata: unresolved forward references at the end of the block",
+            ));
+        }
+        Ok(())
+    }
+
+    fn read_metadata_records(
+        &mut self,
+        block: &Block,
         mut function: Option<&mut FuncState>,
     ) -> Result<()> {
         let records: Vec<&Record> = block.records().collect();
@@ -6240,6 +6265,29 @@ impl Reader {
     }
 
     fn metadata_slot(&mut self, bc_id: u64) -> Result<MetadataId> {
+        let (id, index, created) = self.metadata_slot_entry(bc_id)?;
+        if created {
+            self.metadata_forward_refs.push(index);
+        }
+        Ok(id)
+    }
+
+    /// MetadataList::hasFwdRefs. A passing check drops every entry, so each
+    /// forward reference is looked at once more after its definition.
+    fn has_metadata_forward_refs(&mut self) -> bool {
+        let ids = &self.metadata_ids;
+        let metadata = &self.module.metadata;
+        self.metadata_forward_refs.retain(|&index| {
+            ids.get(index)
+                .copied()
+                .flatten()
+                .is_some_and(|id| matches!(metadata.get(id), Metadata::Placeholder))
+        });
+        !self.metadata_forward_refs.is_empty()
+    }
+
+    /// Returns the entry for `bc_id`, its index and whether it is new.
+    fn metadata_slot_entry(&mut self, bc_id: u64) -> Result<(MetadataId, usize, bool)> {
         let index = usize::try_from(bc_id)
             .ok()
             .and_then(|value| value.checked_sub(1))
@@ -6251,11 +6299,11 @@ impl Reader {
             self.metadata_ids.resize(index + 1, None);
         }
         if let Some(id) = self.metadata_ids[index] {
-            return Ok(id);
+            return Ok((id, index, false));
         }
         let id = self.module.add_metadata(Metadata::Placeholder);
         self.metadata_ids[index] = Some(id);
-        Ok(id)
+        Ok((id, index, true))
     }
 
     fn store_old_metadata(
@@ -6282,7 +6330,8 @@ impl Reader {
             .next_metadata_id
             .checked_add(1)
             .ok_or_else(|| Error::bitcode("metadata id overflow"))?;
-        let id = self.metadata_slot(self.next_metadata_id)?;
+        // A definition, not a reference: it resolves its slot at once.
+        let (id, _, _) = self.metadata_slot_entry(self.next_metadata_id)?;
         let is_node = matches!(metadata, Metadata::Node { .. });
         *self.module.metadata.get_mut(id) = metadata;
         if is_node {
@@ -7882,6 +7931,13 @@ impl Reader {
             .get(self.body_index())
             .ok_or_else(|| Error::bitcode("function body without a declaration"))?;
         self.next_body += 1;
+        // BitcodeReader::parseFunctionBody checks this before and after the
+        // body; lazy loading crashes on these instead (D-0006).
+        if self.has_metadata_forward_refs() {
+            return Err(Error::bitcode(
+                "Invalid function metadata: incoming forward references",
+            ));
+        }
         let metadata_base = self.next_metadata_id;
         let base = self.values.len() as u32;
         let param_count = self.module.functions[id].param_count() as u32;
@@ -8012,6 +8068,11 @@ impl Reader {
                 if !function.local(*local).is_param() && function.local(*local).def().is_none())
         }) {
             return Err(Error::bitcode("Never resolved value found in function"));
+        }
+        if self.has_metadata_forward_refs() {
+            return Err(Error::bitcode(
+                "Invalid function metadata: outgoing forward refs",
+            ));
         }
         if saw_declare_blocks {
             self.assign_unnamed_slots(state.id)?;
@@ -11598,6 +11659,7 @@ mod tests {
             operand_bundle_tags: Vec::new(),
             sync_scope_names: Vec::new(),
             metadata_ids: Vec::new(),
+            metadata_forward_refs: Vec::new(),
             location_ids: FastHashMap::default(),
             metadata_kinds: FastHashMap::default(),
             next_metadata_id: 0,
