@@ -158,16 +158,18 @@ fn int_value(module: &Module, operand: Operand) -> Option<u128> {
     }
 }
 
-fn sync_scope(module: &mut Module, name: &str) -> SyncScope {
+fn sync_scope(module: &mut Module, name: &str, callee: &str) -> Result<SyncScope> {
     if name.is_empty() {
-        SyncScope::System
-    } else {
-        module
-            .intern_sync_scope(name)
-            .map(SyncScope::Custom)
-            .unwrap_or(SyncScope::System)
+        return Ok(SyncScope::System);
     }
+    module
+        .intern_sync_scope(name)
+        .map(SyncScope::Custom)
+        .ok_or_else(|| upgrade_error(callee, &format!("upgrades to {TOO_MANY_SCOPES}")))
 }
+
+/// What an upgrade reports for a 254th custom scope (divergence D-0007).
+pub(crate) const TOO_MANY_SCOPES: &str = "a 254th custom synchronization scope, past LLVM's limit";
 
 fn has_callers(module: &Module, callee: FuncId) -> bool {
     module.functions.iter().any(|(_, function)| {
@@ -930,7 +932,7 @@ pub(crate) fn upgrade_nvvm_intrinsics(module: &mut Module) -> Result<()> {
             } else {
                 continue;
             };
-            let scope = sync_scope(module, scope_name);
+            let scope = sync_scope(module, scope_name, &item.name)?;
             if is_cas {
                 let pair_ty = module.types.intern(Type::Struct {
                     fields: vec![value_ty, i1_ty],

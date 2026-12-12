@@ -176,6 +176,28 @@ needs no test.
 - **Upstream:** not reported yet. Found by `cargo xtask fuzz disassemble`
   with AddressSanitizer: the printer then recursed through the cycle.
 
+## D-0007: a 254th custom synchronization scope
+
+- **Input:** `llvm-as` on a module that uses 254 distinct custom scopes,
+  such as `fence syncscope("s0") seq_cst` up to `"s253"`; also an NVVM `.cta.`
+  atomic or an AMDGPU atomic whose upgrade adds the 254th scope (`block` or
+  `agent`).
+- **C++** (oracle at upstream 4dd1446f1649, assertions on):
+  `LLVMContextImpl::getOrInsertSyncScopeID` numbers scopes in a `uint8_t`
+  after `singlethread` (0) and the system scope (1), and fails the assertion
+  `Hit the maximum number of synchronization scopes allowed!` once 255 IDs
+  are taken. Without assertions the IDs wrap: of 256 scopes, two fences
+  print without theirs.
+- **Rust:** rejects the module: `too many custom synchronization scopes`, or
+  `call to @llvm.nvvm.atomic.add.gen.f.cta.f32 upgrades to a 254th custom
+  synchronization scope, past LLVM's limit` (`the AMDGPU atomic upgrade
+  needs ...`). The upgrades used to fall back to the system scope. The
+  bitcode reader adds a scope when an instruction uses it, so a name table
+  with more names than the module uses is accepted, where C++ adds every
+  name and fails the assertion.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found in review.
+
 ## Closed
 
 None yet.

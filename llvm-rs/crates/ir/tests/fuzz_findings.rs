@@ -596,3 +596,48 @@ fn an_integer_zeroinitializer_is_the_integer_zero() {
         );
     }
 }
+
+#[test]
+fn an_upgrade_to_a_254th_custom_sync_scope_rejects_the_module() {
+    // divergence D-0007: the NVVM upgrade of a `.cta.` atomic interns the
+    // `block` scope, and the AMDGPU one `agent`. Past LLVM's limit of 253
+    // custom scopes the upgrades fell back to the system scope; C++ fails
+    // an assertion there.
+    let mut fences = String::from("define void @scopes() {\n");
+    for index in 0..253 {
+        fences.push_str(&format!("  fence syncscope(\"s{index}\") seq_cst\n"));
+    }
+    fences.push_str("  ret void\n}\n");
+    let nvvm = format!(
+        "{fences}{}",
+        nvvm_call(
+            "float",
+            "atomic.add.gen.f.cta.f32",
+            "ptr, float",
+            "ptr %p, float 1.0"
+        )
+    );
+    let error = parse_error(&nvvm);
+    assert!(
+        error.contains(
+            "call to @llvm.nvvm.atomic.add.gen.f.cta.f32 upgrades to a 254th custom \
+             synchronization scope, past LLVM's limit"
+        ),
+        "{error}"
+    );
+    let amdgpu = format!(
+        "{fences}declare float @llvm.amdgcn.global.atomic.fadd.f32.p1.f32(ptr addrspace(1), float)\n\
+         define float @f(ptr addrspace(1) %p) {{\n\
+           %r = call float @llvm.amdgcn.global.atomic.fadd.f32.p1.f32(ptr addrspace(1) %p, float 1.0)\n\
+           ret float %r\n\
+         }}\n"
+    );
+    let error = parse_error(&amdgpu);
+    assert!(
+        error.contains(
+            "the AMDGPU atomic upgrade needs a 254th custom synchronization scope, \
+             past LLVM's limit"
+        ),
+        "{error}"
+    );
+}

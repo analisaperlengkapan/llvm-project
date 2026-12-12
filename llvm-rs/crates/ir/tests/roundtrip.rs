@@ -6654,3 +6654,31 @@ declare void @llvm.foo(metadata)
 "#;
     assert_eq!(body_of(&roundtrip(source)), expected);
 }
+
+#[test]
+fn a_254th_custom_sync_scope_is_rejected() {
+    // divergence D-0007: LLVMContextImpl::getOrInsertSyncScopeID keeps scope
+    // IDs below 255 in a `uint8_t`, after `singlethread` and the system
+    // scope, and fails an assertion at a 254th custom scope. Without
+    // assertions the IDs wrap, and two of 256 fences lose their scope.
+    let fences = |count: usize| {
+        let mut source = String::from("define void @f() {\n");
+        for index in 0..count {
+            source.push_str(&format!("  fence syncscope(\"s{index}\") seq_cst\n"));
+        }
+        source.push_str("  ret void\n}\n");
+        source
+    };
+    let printed = roundtrip(&fences(253));
+    assert!(
+        printed.contains("fence syncscope(\"s252\") seq_cst"),
+        "{printed}"
+    );
+    let error = parse_module(&fences(254)).expect_err("a 254th scope");
+    assert!(
+        error
+            .to_string()
+            .contains("too many custom synchronization scopes"),
+        "{error}"
+    );
+}
