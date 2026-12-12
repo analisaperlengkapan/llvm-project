@@ -85,7 +85,11 @@ machine and in the same run, by two metrics:
 
 - **instructions executed**, counted by valgrind's cachegrind (median of 3);
   rustc-perf uses the same metric for its CI;
-- **peak RSS** from `/usr/bin/time` (median of 3).
+- **peak RSS** from `/usr/bin/time` (minimum of 11). Under ASLR the same
+  binary's peak RSS is bimodal, 3-4% apart, so a median of 3 failed the
+  guard at random. RSS noise only adds pages, and the minimum of many cheap
+  runs finds the low mode. Turning ASLR off (`setarch -R`) does not help: it
+  pins each build to one mode by its layout.
 
 Both run under `taskset -c 0`, so the tools use one thread and the result does
 not depend on the core count. More than 3% on either metric fails. The
