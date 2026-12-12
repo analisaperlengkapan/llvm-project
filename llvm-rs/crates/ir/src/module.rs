@@ -3675,6 +3675,13 @@ impl Module {
     }
 
     pub fn drop_invalid_debug_info(&mut self, missing_version_is_invalid: bool) {
+        // Everything this strips (named metadata, attachments, debug records)
+        // needs a metadata node or a named metadata list. A module with
+        // neither, like the bench corpus, would otherwise pay for a rebuild
+        // of every attachment list: 3% of llvm-dis.
+        if self.metadata.is_empty() && self.named_metadata.is_empty() {
+            return;
+        }
         if self.debug_info_version() == Some(3) && !self.debug_info_has_issues() {
             return;
         }
@@ -4652,6 +4659,25 @@ impl Module {
     /// Materializes old constant expressions that modern IR only allows as
     /// instructions (`icmp`, `fcmp`, `select`, `fneg`).
     pub fn expand_removed_const_exprs(&mut self) {
+        // An expansion starts at a removed expression or at a GEP over a
+        // scalable vector (see expand_removed_const_expr), and each, nested
+        // or not, is a constant of its own. Without one there is nothing to
+        // expand, and the walk below would rebuild every block's instruction
+        // list for nothing: 6% of llvm-dis on the bench corpus.
+        let any_root = self
+            .constants
+            .iter()
+            .any(|(_, constant)| match &constant.kind {
+                ConstKind::Expr(expr) => {
+                    is_removed_const_expr(expr)
+                        || matches!(expr, ConstExpr::Gep(gep)
+                        if self.type_has_scalable_vector(gep.source_ty))
+                }
+                _ => false,
+            });
+        if !any_root {
+            return;
+        }
         let function_ids: Vec<FuncId> = self.functions.iter().map(|(id, _)| id).collect();
         for fid in function_ids {
             if self.functions[fid].is_declaration {
@@ -8639,6 +8665,16 @@ pub fn upgrade_debug_intrinsics(module: &mut Module) {
         Some(record)
     }
 
+    // Only calls to a declared debug intrinsic change. Without one, the walk
+    // below would copy every instruction for nothing: 3.6% of llvm-dis on
+    // the bench corpus.
+    if !module
+        .functions
+        .iter()
+        .any(|(_, function)| is_upgradeable_debug_intrinsic(module.name(function.name)))
+    {
+        return;
+    }
     let function_ids: Vec<_> = module.functions.iter().map(|(id, _)| id).collect();
     for function_id in function_ids {
         let block_ids: Vec<_> = module.functions[function_id]
