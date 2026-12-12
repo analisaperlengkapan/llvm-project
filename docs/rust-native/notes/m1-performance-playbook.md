@@ -339,6 +339,14 @@ Lessons from this pass:
     minor faults from 35k to 21k. The reader still pre-scans the module records
     for the target triple and parses the `BLOCKINFO` child once, then skips it
     during replay so abbreviations are not duplicated.
+11. Keep what few instructions have out of `Instruction`. The `!dbg` node,
+    the other attachments and the debug records live in
+    `Function::inst_metadata`, by `InstId`, and a function without metadata
+    allocates none of it, so `Instruction` is its `InstKind` alone. A pass
+    that only reads or strips metadata iterates `InstMetadata::ids`; a hot
+    loop reads an instruction's metadata once, with `InstMetadata::get`,
+    since each lookup costs a bounds check or two. The commit that made the
+    change records the measurements.
 
 Before merging a performance change: capture the component baseline, make the
 change, run `cargo test --workspace` and `tests/differential.sh`, rerun the

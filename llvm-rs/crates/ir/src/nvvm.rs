@@ -829,10 +829,13 @@ pub(crate) fn upgrade_nvvm_intrinsics(module: &mut Module) -> Result<()> {
                 distinct: false,
                 operands: Vec::new(),
             });
-            module.functions[item.function].insts[load].set_metadata(vec![MetadataAttachment {
-                kind: "invariant.load".to_string(),
-                node,
-            }]);
+            module.functions[item.function].inst_metadata.set_metadata(
+                load,
+                vec![MetadataAttachment {
+                    kind: "invariant.load".to_string(),
+                    node,
+                }],
+            );
             module.functions[item.function].set_inst_result(load, Some(old_result));
             module.functions[item.function].define_local(old_result, item.data.ret_ty, load);
             new_insts.push(load);
