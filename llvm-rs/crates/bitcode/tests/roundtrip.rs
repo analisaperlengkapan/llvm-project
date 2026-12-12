@@ -4093,6 +4093,9 @@ fn fuzz_regressions_are_rejected_with_their_diagnostics() {
             "declareblocks-count-near-2-pow-32.bc",
             "Invalid declareblocks record",
         ),
+        // END_BLOCK after the module, with more than eight bytes left: C++
+        // gives the same message.
+        ("end-block-after-the-module.bc", "Malformed block"),
         // divergence D-0006: a type that refers to itself, or two that refer
         // to each other, behind a reference to a node no record defines.
         // Printing them recursed without end.
@@ -4124,12 +4127,14 @@ fn fuzz_regressions_are_rejected_with_their_diagnostics() {
             "size-not-a-multiple-of-four.bc",
             "Invalid bitcode signature",
         ),
+        // getBitcodeFileContents skips the module by its declared length
+        // before it reads an abbreviation.
         (
             "vbr-chunk-width-too-wide.bc",
-            "Fixed or VBR abbrev record with size > MaxChunkData",
+            "can't skip to bit 2464 from 96",
         ),
         ("vbr-chunk-width-zero.bc", "invalid abbreviation encoding"),
-        ("vbr-shift-overflow.bc", "VBR value too large"),
+        ("vbr-shift-overflow.bc", "can't skip to bit 9440 from 96"),
         (
             "wrapper-size-past-the-end.bc",
             "Invalid bitcode wrapper header",
@@ -4379,5 +4384,25 @@ fn metadata_forward_references_are_resolved_where_cpp_checks_them() {
         let bytes = fs::read(fixtures.join(name)).expect("fixture");
         let error = read_error(&bytes);
         assert!(error.contains(message), "{name}: {error}");
+    }
+}
+
+#[test]
+fn garbage_after_the_last_block_is_read_as_getbitcodefilecontents_does() {
+    // C++ stops looking for blocks when eight bytes or fewer are left (some
+    // archivers pad the file) and rejects anything else that is not a
+    // block, such as an END_BLOCK outside any block. The reader accepted
+    // any amount of padding.
+    let mut module = parse_module("define void @f() {\n  ret void\n}\n").expect("parse");
+    let bytes = write_bitcode(&mut module).expect("write");
+    for (padding, error) in [(4, None), (8, None), (12, Some("Malformed block"))] {
+        let mut padded = bytes.clone();
+        padded.resize(bytes.len() + padding, 0);
+        match error {
+            None => {
+                read_bitcode(&padded).expect("padding");
+            }
+            Some(message) => assert!(read_error(&padded).contains(message), "{padding}"),
+        }
     }
 }
