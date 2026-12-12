@@ -4499,3 +4499,105 @@ fn an_indirect_inline_asm_operand_without_elementtype_is_rejected() {
         "bitcode error: Missing element type for inline asm upgrade"
     );
 }
+
+/// Bitcode of `source` whose callbrs share the first one's inline asm, as
+/// C++, which keeps one constant for equal inline asm, writes them.
+fn old_callbr_bitcode(source: &str) -> Vec<u8> {
+    let mut module = parse_module(source).expect("parse");
+    let mut first = None;
+    for inst in module
+        .functions
+        .values_mut()
+        .flat_map(|function| function.insts.values_mut())
+    {
+        if let InstKind::CallBr { data, .. } = &mut inst.kind {
+            data.callee = *first.get_or_insert(data.callee);
+        }
+    }
+    write_bitcode(&mut module).expect("write")
+}
+
+/// The text from `define` on, without the blank lines between blocks.
+fn definitions(module: &llvm_rust_ir::Module) -> String {
+    let printed = print_module(module);
+    let start = printed.find("define ").expect("a definition");
+    printed[start..]
+        .lines()
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn callbr_blockaddress_arguments_become_label_constraints() {
+    // Before label constraints, a callbr passed its indirect destinations
+    // as trailing blockaddress arguments, and parseFunctionBody turns them
+    // into labels: `!` goes on the constraints of those arguments. Rust put
+    // it on the last constraints, often clobbers, and changed the shared
+    // inline asm in place, so the second callbr kept its blockaddress and
+    // neither call got a new function type. The text is the C++ oracle's.
+    let cases = [
+        (
+            "define void @f(i32 %x) {\n  callbr void asm \"\", \"r,X,~{memory}\"(i32 %x, ptr blockaddress(@f, %b))\n          to label %a [label %b]\na:\n  ret void\nb:\n  ret void\n}\n",
+            "define void @f(i32 %x) {\n  callbr void asm \"\", \"r,!X,~{memory}\"(i32 %x)\n          to label %a [label %b]\na:                                                ; preds = %0\n  ret void\nb:                                                ; preds = %0\n  ret void\n}",
+        ),
+        (
+            "define void @f(i32 %x) {\n  callbr void asm \"\", \"r,X\"(i32 %x, ptr blockaddress(@f, %b))\n          to label %a [label %b]\na:\n  callbr void asm \"\", \"r,X\"(i32 %x, ptr blockaddress(@f, %b))\n          to label %c [label %b]\nb:\n  ret void\nc:\n  ret void\n}\n",
+            "define void @f(i32 %x) {\n  callbr void asm \"\", \"r,!X\"(i32 %x)\n          to label %a [label %b]\na:                                                ; preds = %0\n  callbr void asm \"\", \"r,!X\"(i32 %x)\n          to label %c [label %b]\nb:                                                ; preds = %a, %0\n  ret void\nc:                                                ; preds = %a\n  ret void\n}",
+        ),
+        (
+            "define void @f(i32 %x) {\n  callbr void asm \"\", \"r,X,X,~{memory}\"(i32 %x, ptr blockaddress(@f, %b), ptr blockaddress(@f, %c))\n          to label %a [label %b, label %c]\na:\n  ret void\nb:\n  ret void\nc:\n  ret void\n}\n",
+            "define void @f(i32 %x) {\n  callbr void asm \"\", \"r,!X,!X,~{memory}\"(i32 %x)\n          to label %a [label %b, label %c]\na:                                                ; preds = %0\n  ret void\nb:                                                ; preds = %0\n  ret void\nc:                                                ; preds = %0\n  ret void\n}",
+        ),
+    ];
+    for (source, expected) in cases {
+        let read = read_bitcode(&old_callbr_bitcode(source)).expect("read");
+        verify_module(&read).expect("verify");
+        assert_eq!(definitions(&read), expected);
+        // The upgraded calls write and read back unchanged.
+        let mut again = read;
+        let reread = read_bitcode(&write_bitcode(&mut again).expect("write")).expect("reread");
+        assert_eq!(definitions(&reread), expected);
+    }
+}
+
+#[test]
+fn callbr_blockaddress_arguments_that_are_not_the_destinations_are_rejected() {
+    let body = |call: &str| {
+        format!(
+            "define void @f(i32 %x, ptr %p) {{\n  {call}\n          to label %a [label %b]\na:\n  ret void\nb:\n  ret void\n}}\n"
+        )
+    };
+    let cases = [
+        // A blockaddress of another block, and an argument that is none.
+        (
+            "callbr void asm \"\", \"r,X\"(i32 %x, ptr blockaddress(@f, %a))",
+            "callbr argument does not match indirect dest",
+        ),
+        (
+            "callbr void asm \"\", \"r,X\"(i32 %x, ptr %p)",
+            "callbr argument does not match indirect dest",
+        ),
+        // divergence D-0009: with fewer arguments than destinations, C++
+        // erases from before the first argument (an assertion, or a crash
+        // without assertions). When the new labels come before an output,
+        // InlineAsm::verify fails in assertion builds, and the release build
+        // prints `"!=*m,=r"`, which its parser rejects.
+        (
+            "callbr void asm \"\", \"\"()",
+            "callbr argument does not match indirect dest",
+        ),
+        (
+            "%r = callbr i32 asm \"\", \"=*m,=r\"(ptr blockaddress(@f, %b))",
+            "output constraint occurs after input, clobber or label constraint",
+        ),
+    ];
+    for (call, message) in cases {
+        let error = read_bitcode(&old_callbr_bitcode(&body(call))).expect_err(call);
+        assert_eq!(
+            error.to_string(),
+            format!("bitcode error: {message}"),
+            "{call}"
+        );
+    }
+}

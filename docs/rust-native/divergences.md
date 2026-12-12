@@ -236,6 +236,29 @@ needs no test.
 - **Upstream:** not reported yet. Found while porting the constraint
   checks.
 
+## D-0009: old callbr whose blockaddress arguments cannot become labels
+
+- **Input:** `llvm-dis` on a callbr from before label constraints (its
+  inline asm has none) that cannot be upgraded:
+  - It passes fewer arguments than it has indirect destinations, as in
+    `callbr void asm "", ""() to label %a [label %b]`.
+  - Its blockaddress arguments become labels in front of an output, as in
+    `callbr i32 asm "", "=*m,=r"(ptr blockaddress(@f, %b))`.
+- **C++** (oracle at upstream 4dd1446f1649):
+  - `parseFunctionBody` computes the first blockaddress argument as
+    `Args.size() - IndirectDests.size()` in unsigned arithmetic and erases
+    from there: the assertion in `SmallVectorImpl::erase` fails, and the
+    release build crashes (segmentation fault).
+  - The new inline asm fails `InlineAsm::verify` (`output constraint occurs
+    after input, clobber or label constraint`). Builds with assertions stop
+    at `cantFail`; the release build prints `"!=*m,=r"`, which its parser
+    rejects.
+- **Rust:** rejects the module with `callbr argument does not match
+  indirect dest`, C++'s message for blockaddress arguments that are not
+  the destinations, or with `InlineAsm::verify`'s message.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found while porting the upgrade.
+
 ## Closed
 
 None yet.

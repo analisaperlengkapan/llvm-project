@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use llvm_rust_ir::debug::{self, DebugKind, DebugNode, DebugRecord, DebugRecordKind};
-use llvm_rust_ir::inline_asm::parse_constraints;
+use llvm_rust_ir::inline_asm::{ConstraintKind, parse_constraints};
 use llvm_rust_ir::inst::alignment;
 use llvm_rust_ir::summary::{
     AllocInfo, CallsiteInfo, GlobalSummary, ImportType, MibInfo, ModuleSummary, RefKind,
@@ -526,6 +526,8 @@ pub fn read_bitcode_named(
         values: Vec::with_capacity((bytes.len() / 64).clamp(16, 1 << 22)),
         pending_globals: Vec::new(),
         pending_block_addresses: Vec::new(),
+        block_address_targets: FastHashMap::default(),
+        callbr_label_asms: FastHashMap::default(),
         pending_personalities: Vec::new(),
         pending_prefixes: Vec::new(),
         pending_prologues: Vec::new(),
@@ -876,6 +878,12 @@ struct Reader {
     values: Vec<ValueRef>,
     pending_globals: Vec<(GlobalId, u32)>,
     pending_block_addresses: Vec<(ConstId, u32, u32)>,
+    /// The function value and block number of each pending blockaddress,
+    /// which the callbr upgrade compares before they resolve.
+    block_address_targets: FastHashMap<ConstId, (u32, u32)>,
+    /// The inline asm each callbr upgrade made, by original and new type:
+    /// InlineAsm::get gives one constant for each.
+    callbr_label_asms: FastHashMap<(ConstId, TypeId), ConstId>,
     pending_personalities: Vec<(FuncId, u32)>,
     pending_prefixes: Vec<(FuncId, u32)>,
     pending_prologues: Vec<(FuncId, u32)>,
@@ -3395,6 +3403,103 @@ impl Reader {
             if matches!(self.module.constant(id).kind, ConstKind::InlineAsm(_)))
     }
 
+    /// The callbr upgrade of `parseFunctionBody`. Before label constraints a
+    /// callbr passed its indirect destinations as trailing blockaddress
+    /// arguments. If the inline asm has no label constraint, those
+    /// arguments must be blockaddresses of `function`'s indirect
+    /// destinations (block numbers `indirect`), in order. Returns how many
+    /// arguments stay, or `None` when there is nothing to upgrade.
+    fn callbr_blockaddress_args(
+        &self,
+        callee: Operand,
+        function: FuncId,
+        args: &[Operand],
+        indirect: &[u64],
+    ) -> Result<Option<usize>> {
+        let OperandKind::Const(id) = callee.kind() else {
+            return Ok(None);
+        };
+        let ConstKind::InlineAsm(asm) = &self.module.constant(id).kind else {
+            return Ok(None);
+        };
+        if indirect.is_empty()
+            || parse_constraints(&asm.constraints)
+                .iter()
+                .any(|constraint| constraint.kind == ConstraintKind::Label)
+        {
+            return Ok(None);
+        }
+        let mismatch = || Error::bitcode("callbr argument does not match indirect dest");
+        // With fewer arguments than destinations, C++ erases from before the
+        // first argument and fails an assertion (divergence D-0009).
+        let kept = args
+            .len()
+            .checked_sub(indirect.len())
+            .ok_or_else(mismatch)?;
+        for (arg, &block) in args[kept..].iter().zip(indirect) {
+            let target = match arg.kind() {
+                OperandKind::Const(id) => self.block_address_targets.get(&id),
+                _ => None,
+            };
+            let matches = target.is_some_and(|&(function_value, block_number)| {
+                matches!(
+                    self.values.get(function_value as usize),
+                    Some(ValueRef::Function(of)) if *of == function
+                ) && u64::from(block_number) == block
+            });
+            if !matches {
+                return Err(mismatch());
+            }
+        }
+        Ok(Some(kept))
+    }
+
+    /// The inline asm `callee` of type `fn_ty`, whose constraints for
+    /// arguments from `kept` on become labels.
+    fn callbr_label_asm(&mut self, callee: Operand, fn_ty: TypeId, kept: usize) -> Result<Operand> {
+        let OperandKind::Const(id) = callee.kind() else {
+            return Ok(callee);
+        };
+        if let Some(&upgraded) = self.callbr_label_asms.get(&(id, fn_ty)) {
+            return Ok(Operand::constant(callee.ty, upgraded));
+        }
+        let constant = self.module.constant(id);
+        let ConstKind::InlineAsm(asm) = &constant.kind else {
+            return Ok(callee);
+        };
+        let ty = constant.ty;
+        let mut data = asm.as_ref().clone();
+        let parsed = parse_constraints(&data.constraints);
+        let mut constraints = Vec::with_capacity(data.constraints.len() + parsed.len());
+        let mut arg_no = 0;
+        for (index, segment) in data.constraints.split(|byte| *byte == b',').enumerate() {
+            if index > 0 {
+                constraints.push(b',');
+            }
+            if parsed
+                .get(index)
+                .is_some_and(|constraint| constraint.has_arg())
+            {
+                if arg_no >= kept {
+                    constraints.push(b'!');
+                }
+                arg_no += 1;
+            }
+            constraints.extend_from_slice(segment);
+        }
+        // C++ assertion builds check the new inline asm too (divergence
+        // D-0009).
+        llvm_rust_ir::inline_asm::verify(&self.module.types, fn_ty, &constraints)
+            .map_err(Error::bitcode)?;
+        data.constraints = constraints;
+        data.fn_ty = fn_ty;
+        let upgraded = self
+            .module
+            .add_constant(Constant::new(ty, ConstKind::InlineAsm(Box::new(data))));
+        self.callbr_label_asms.insert((id, fn_ty), upgraded);
+        Ok(Operand::constant(callee.ty, upgraded))
+    }
+
     /// `propagateAttributeTypes` for inline asm. Old bitcode gave an indirect
     /// (`*`) operand a typed pointer; its element type becomes the operand's
     /// `elementtype`. `arg_type_ids` holds C++'s `ArgTyIDs`: the call's own
@@ -4277,7 +4382,7 @@ impl Reader {
                 self.read_constant_kind_with_locals(*code, *ty, record, None, 0)?;
             self.module.constants[id] = Constant::new(*ty, kind);
             if let Some((function, block)) = pending {
-                self.pending_block_addresses.push((id, function, block));
+                self.note_block_address(id, function, block);
             }
         }
         Ok(())
@@ -6925,7 +7030,7 @@ impl Reader {
             let id = self.module.add_constant(Constant::new(*ty, kind));
             ids[index] = id;
             if let Some((function, block)) = pending {
-                self.pending_block_addresses.push((id, function, block));
+                self.note_block_address(id, function, block);
             }
         }
         for (index, (_, ty, _, _)) in records.iter().enumerate() {
@@ -6943,7 +7048,7 @@ impl Reader {
                 self.read_constant_kind_with_locals(*code, *ty, record, Some(&ids), local_base)?;
             self.module.constants[id] = Constant::new(*ty, kind);
             if let Some((function, block)) = pending {
-                self.pending_block_addresses.push((id, function, block));
+                self.note_block_address(id, function, block);
             }
         }
         Ok(ids)
@@ -7663,7 +7768,13 @@ impl Reader {
         Ok((kind, pending))
     }
 
+    fn note_block_address(&mut self, id: ConstId, function: u32, block: u32) {
+        self.pending_block_addresses.push((id, function, block));
+        self.block_address_targets.insert(id, (function, block));
+    }
+
     fn resolve_block_addresses(&mut self) -> Result<()> {
+        self.block_address_targets = FastHashMap::default();
         let pending = core::mem::take(&mut self.pending_block_addresses);
         for (constant, function_value, block_index) in pending {
             let function = match self.values.get(function_value as usize).copied() {
@@ -10192,6 +10303,7 @@ impl Reader {
                     return Err(Error::bitcode("truncated callbr destinations"));
                 }
                 let mut indirect_dests = Vec::with_capacity(indirect_count);
+                let mut indirect_numbers = Vec::with_capacity(indirect_count);
                 for _ in 0..indirect_count {
                     let destination = record
                         .operands
@@ -10200,6 +10312,7 @@ impl Reader {
                         .ok_or_else(|| Error::bitcode("truncated callbr destinations"))?;
                     index += 1;
                     indirect_dests.push(self.block_at(state, destination as usize)?);
+                    indirect_numbers.push(destination);
                 }
                 let fn_slot = record
                     .operands
@@ -10263,42 +10376,16 @@ impl Reader {
                         })?;
                     *slot = attrs;
                 }
-                let trailing_blockaddresses = args.len() >= indirect_count
-                    && args[args.len() - indirect_count..].iter().all(|arg| {
-                        matches!(
-                            arg.kind(),
-                            OperandKind::Const(id)
-                                if matches!(
-                                    self.module.constant(id).kind,
-                                    ConstKind::BlockAddress { .. }
-                                )
-                        )
-                    });
-                if indirect_count > 0
-                    && trailing_blockaddresses
-                    && let OperandKind::Const(cid) = callee.kind()
-                    && let ConstKind::InlineAsm(asm) = &mut self.module.constants[cid].kind
+                let (mut fn_ty, mut callee) = (fn_ty, callee);
+                if let Some(kept) =
+                    self.callbr_blockaddress_args(callee, state.id, &args, &indirect_numbers)?
                 {
-                    let mut segments: Vec<Vec<u8>> = asm
-                        .constraints
-                        .split(|byte| *byte == b',')
-                        .map(<[u8]>::to_vec)
-                        .collect();
-                    if segments.len() >= indirect_count {
-                        let start = segments.len() - indirect_count;
-                        if segments[start..]
-                            .iter()
-                            .all(|segment| segment.first() != Some(&b'!'))
-                        {
-                            for segment in &mut segments[start..] {
-                                segment.insert(0, b'!');
-                            }
-                            asm.constraints = segments.join(&b',');
-                            args.truncate(args.len() - indirect_count);
-                            arg_attrs.truncate(arg_attrs.len() - indirect_count);
-                            arg_type_ids.truncate(args.len());
-                        }
-                    }
+                    args.truncate(kept);
+                    arg_attrs.truncate(kept);
+                    arg_type_ids.truncate(kept);
+                    let params = args.iter().map(|arg| arg.ty).collect();
+                    fn_ty = self.module.types.function(ret_ty, params, varargs);
+                    callee = self.callbr_label_asm(callee, fn_ty, kept)?;
                 }
                 self.upgrade_inline_asm_elementtypes(callee, &arg_type_ids, &mut arg_attrs)?;
                 let result = if self.module.types.get(ret_ty).is_void() {
@@ -11666,6 +11753,8 @@ mod tests {
             pending_prefixes: Vec::new(),
             pending_prologues: Vec::new(),
             pending_block_addresses: Vec::new(),
+            block_address_targets: FastHashMap::default(),
+            callbr_label_asms: FastHashMap::default(),
             defined_functions: Vec::new(),
             next_body: 0,
             attr_groups,
