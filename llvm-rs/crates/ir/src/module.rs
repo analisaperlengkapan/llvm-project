@@ -329,6 +329,21 @@ pub enum Metadata {
     },
     /// A specialized debug-info node, spelled `!DIFile(...)` and friends.
     Debug(Box<crate::debug::DebugNode>),
+    /// A `!DILocation(...)`, kept inline: it is the most common debug node.
+    Location {
+        distinct: bool,
+        location: crate::debug::DebugLocation,
+    },
+}
+
+/// Whether two debug entries are equal apart from distinctness: what LLVM
+/// compares when it uniques a specialized `MDNode`.
+fn same_debug_content(a: &Metadata, b: &Metadata) -> bool {
+    match (a, b) {
+        (Metadata::Debug(a), Metadata::Debug(b)) => a.kind == b.kind,
+        (Metadata::Location { location: a, .. }, Metadata::Location { location: b, .. }) => a == b,
+        _ => false,
+    }
 }
 
 /// Key for the scalar constant cache.
@@ -1156,6 +1171,15 @@ impl Module {
                     *self.metadata.get_mut(target) = Metadata::Debug(node);
                     continue;
                 }
+                if let Metadata::Location {
+                    distinct,
+                    mut location,
+                } = *chunk.metadata(id)
+                {
+                    location.remap_metadata_refs(|child| remap(child, &map).unwrap_or(child));
+                    *self.metadata.get_mut(target) = Metadata::Location { distinct, location };
+                    continue;
+                }
                 if matches!(chunk.metadata(id), Metadata::Node { .. }) {
                     let Metadata::Node {
                         distinct,
@@ -1194,7 +1218,7 @@ impl Module {
                             value: dest_value,
                         };
                     }
-                    Metadata::Node { .. } | Metadata::Debug(_) => {
+                    Metadata::Node { .. } | Metadata::Debug(_) | Metadata::Location { .. } => {
                         unreachable!("handled above")
                     }
                 }
@@ -1515,6 +1539,9 @@ impl Module {
                 Metadata::Debug(node) => {
                     node.remap_metadata_refs(|child| resolved_metadata_id(&canonical, child));
                 }
+                Metadata::Location { location, .. } => {
+                    location.remap_metadata_refs(|child| resolved_metadata_id(&canonical, child));
+                }
                 _ => {}
             }
         }
@@ -1689,8 +1716,15 @@ impl Module {
                 if target != id {
                     continue;
                 }
-                if let Metadata::Debug(node) = self.metadata.get_mut(target) {
-                    node.remap_metadata_refs(|child| resolved_metadata_id(canonical, child));
+                match self.metadata.get_mut(target) {
+                    Metadata::Debug(node) => {
+                        node.remap_metadata_refs(|child| resolved_metadata_id(canonical, child));
+                    }
+                    Metadata::Location { location, .. } => {
+                        location
+                            .remap_metadata_refs(|child| resolved_metadata_id(canonical, child));
+                    }
+                    _ => {}
                 }
             }
             let mut seen: FastHashMap<u64, MetadataId> = FastHashMap::default();
@@ -1703,27 +1737,33 @@ impl Module {
                 if resolved_metadata_id(canonical, id) != id {
                     continue;
                 }
-                let Metadata::Debug(node) = self.metadata(id) else {
-                    continue;
-                };
-                if node.distinct {
-                    continue;
-                }
+                let metadata = self.metadata(id);
+                let mut hasher = llvm_rust_support::FastHasher::default();
                 refs.clear();
-                node.push_metadata_refs(&mut refs);
+                let node = match metadata {
+                    Metadata::Debug(node) if !node.distinct => {
+                        node.push_metadata_refs(&mut refs);
+                        node.kind.hash(&mut hasher);
+                        Some(node)
+                    }
+                    Metadata::Location {
+                        distinct: false,
+                        location,
+                    } => {
+                        location.push_metadata_refs(&mut refs);
+                        location.hash(&mut hasher);
+                        None
+                    }
+                    _ => continue,
+                };
                 if refs.contains(&id) {
                     continue;
                 }
-                let mut hasher = llvm_rust_support::FastHasher::default();
-                node.kind.hash(&mut hasher);
                 let hash = hasher.finish();
                 let mut equal = None;
                 let mut cursor = seen.get(&hash).copied();
                 while let Some(existing) = cursor {
-                    let Metadata::Debug(existing_node) = self.metadata(existing) else {
-                        break;
-                    };
-                    if existing_node.kind == node.kind {
+                    if same_debug_content(self.metadata(existing), metadata) {
                         equal = Some(existing);
                         break;
                     }
@@ -1739,7 +1779,7 @@ impl Module {
                 if let Some(existing) = seen.insert(hash, id) {
                     chain.insert(id, existing);
                 }
-                let Some(key) = self.odr_member_key(node, canonical) else {
+                let Some(key) = node.and_then(|node| self.odr_member_key(node, canonical)) else {
                     continue;
                 };
                 if let Some(&existing) = odr_seen.get(&key) {
@@ -1775,11 +1815,12 @@ impl Module {
             if resolved_metadata_id(canonical, id) != id {
                 continue;
             }
-            let Metadata::Debug(node) = self.metadata(id) else {
-                continue;
-            };
             refs.clear();
-            node.push_metadata_refs(refs);
+            match self.metadata(id) {
+                Metadata::Debug(node) => node.push_metadata_refs(refs),
+                Metadata::Location { location, .. } => location.push_metadata_refs(refs),
+                _ => continue,
+            }
             if refs.iter().any(|child| merged.contains(child)) {
                 parents.push(id);
             }
@@ -1950,11 +1991,19 @@ impl Module {
                     refs.iter()
                         .any(|child| resolved_metadata_id(canonical, *child) == id)
                 }
+                Metadata::Location { location, .. } => {
+                    refs.clear();
+                    location.push_metadata_refs(&mut refs);
+                    refs.iter()
+                        .any(|child| resolved_metadata_id(canonical, *child) == id)
+                }
                 _ => false,
             };
             if self_referential {
                 match self.metadata.get_mut(id) {
-                    Metadata::Node { distinct, .. } => *distinct = true,
+                    Metadata::Node { distinct, .. } | Metadata::Location { distinct, .. } => {
+                        *distinct = true;
+                    }
                     Metadata::Debug(node) => node.distinct = true,
                     _ => {}
                 }
@@ -2122,7 +2171,8 @@ impl Module {
                                 Metadata::Placeholder
                                 | Metadata::String(_)
                                 | Metadata::LocalValue { .. }
-                                | Metadata::Debug(_) => {
+                                | Metadata::Debug(_)
+                                | Metadata::Location { .. } => {
                                     canonical.insert(id, id);
                                 }
                                 Metadata::Value { value, .. } => {
@@ -2455,6 +2505,7 @@ impl Module {
                     }
                 }
                 Metadata::Debug(node) => node.push_metadata_refs(&mut stack),
+                Metadata::Location { location, .. } => location.push_metadata_refs(&mut stack),
                 _ => {}
             }
         }
@@ -2483,6 +2534,7 @@ impl Module {
                     }
                 }
                 Metadata::Debug(node) => node.push_metadata_refs(&mut stack),
+                Metadata::Location { location, .. } => location.push_metadata_refs(&mut stack),
                 _ => {}
             }
         }
@@ -2496,7 +2548,7 @@ impl Module {
 
     fn is_printable_metadata(&self, id: MetadataId) -> bool {
         match self.metadata(id) {
-            Metadata::Node { .. } => true,
+            Metadata::Node { .. } | Metadata::Location { .. } => true,
             Metadata::Debug(node) => !node.is_inline(),
             _ => false,
         }
@@ -2515,9 +2567,13 @@ impl Module {
                     }
                 }
             }
-            Metadata::Debug(node) => {
+            Metadata::Debug(_) | Metadata::Location { .. } => {
                 let start = stack.len();
-                node.push_metadata_refs(stack);
+                match self.metadata(id) {
+                    Metadata::Debug(node) => node.push_metadata_refs(stack),
+                    Metadata::Location { location, .. } => location.push_metadata_refs(stack),
+                    _ => unreachable!("matched a debug entry"),
+                }
                 stack[start..].reverse();
                 let mut write = start;
                 for read in start..stack.len() {
@@ -3067,17 +3123,12 @@ impl Module {
                     }
                     seen.push(id);
                     match self.metadata(id) {
-                        Metadata::Debug(node) => match &node.kind {
-                            crate::debug::DebugKind::Location {
-                                scope, inlined_at, ..
-                            } => {
-                                if scope.and_then(scope_subprogram) == Some(function_sp) {
-                                    return true;
-                                }
-                                current = *inlined_at;
+                        Metadata::Location { location, .. } => {
+                            if location.scope.and_then(scope_subprogram) == Some(function_sp) {
+                                return true;
                             }
-                            _ => return false,
-                        },
+                            current = location.inlined_at;
+                        }
                         _ => return false,
                     }
                 }
@@ -3202,9 +3253,8 @@ impl Module {
                             continue;
                         }
                         match self.metadata(id) {
-                            Metadata::Debug(node) => {
-                                if let crate::debug::DebugKind::Location { .. } = &node.kind
-                                    && kind == crate::inst::DEBUG_LOC_KIND
+                            Metadata::Location { .. } => {
+                                if kind == crate::inst::DEBUG_LOC_KIND
                                     && !location_in_function(id, function_sp, &mut location_seen)
                                 {
                                     return true;
@@ -3229,8 +3279,24 @@ impl Module {
             if !live[id.index()] {
                 continue;
             }
-            let Metadata::Debug(node) = metadata else {
-                continue;
+            let node = match metadata {
+                Metadata::Debug(node) => node,
+                Metadata::Location { location, .. } => {
+                    let Some(scope) = location.scope else {
+                        return true;
+                    };
+                    if !local_scope(scope) {
+                        return true;
+                    }
+                    if location
+                        .inlined_at
+                        .is_some_and(|id| !matches!(self.metadata(id), Metadata::Location { .. }))
+                    {
+                        return true;
+                    }
+                    continue;
+                }
+                _ => continue,
             };
             if let Some(file) = file_of(&node.kind)
                 && !matches!(
@@ -3417,25 +3483,6 @@ impl Module {
                         }
                     }
                 }
-                crate::debug::DebugKind::Location {
-                    scope, inlined_at, ..
-                } => {
-                    let Some(scope) = *scope else {
-                        return true;
-                    };
-                    if !local_scope(scope) {
-                        return true;
-                    }
-                    if let Some(inlined_at) = *inlined_at
-                        && !matches!(
-                            self.metadata(inlined_at),
-                            Metadata::Debug(node)
-                                if matches!(node.kind, crate::debug::DebugKind::Location { .. })
-                        )
-                    {
-                        return true;
-                    }
-                }
                 crate::debug::DebugKind::GlobalVariableExpression { variable, .. } => {
                     let Some(variable) = *variable else {
                         return true;
@@ -3586,11 +3633,7 @@ impl Module {
     }
 
     fn is_debug_location(&self, id: MetadataId) -> bool {
-        matches!(
-            self.metadata(id),
-            Metadata::Debug(node)
-                if matches!(node.kind, crate::debug::DebugKind::Location { .. })
-        )
+        matches!(self.metadata(id), Metadata::Location { .. })
     }
 
     /// Removes debug locations from one loop-metadata graph.
@@ -3722,7 +3765,9 @@ impl Module {
         let debug_ids: FastHashSet<MetadataId> = self
             .metadata
             .iter()
-            .filter(|(_, metadata)| matches!(metadata, Metadata::Debug(_)))
+            .filter(|(_, metadata)| {
+                matches!(metadata, Metadata::Debug(_) | Metadata::Location { .. })
+            })
             .map(|(id, _)| id)
             .collect();
         let mut debug_owned = FastHashSet::default();
@@ -3742,6 +3787,7 @@ impl Module {
                     }
                 }
                 Metadata::Debug(node) => node.push_metadata_refs(&mut stack),
+                Metadata::Location { location, .. } => location.push_metadata_refs(&mut stack),
                 _ => {}
             }
         }
@@ -3822,6 +3868,10 @@ impl Module {
                 Metadata::Debug(node) => {
                     protected.insert(id);
                     node.push_metadata_refs(&mut protected_stack);
+                }
+                Metadata::Location { location, .. } => {
+                    protected.insert(id);
+                    location.push_metadata_refs(&mut protected_stack);
                 }
                 Metadata::Node { operands, .. } => {
                     protected.insert(id);
@@ -6833,6 +6883,16 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn metadata_layout_stays_compact() {
+        // A module with debug info stores one entry per metadata node, and
+        // about half of those nodes are locations: `Metadata::Location`
+        // must not grow the 32-byte entry.
+        assert_eq!(core::mem::size_of::<crate::debug::DebugLocation>(), 24);
+        assert_eq!(core::mem::size_of::<Metadata>(), 32);
+    }
+
+    #[test]
     fn named_metadata_keeps_its_index_through_every_change() {
         let mut module = Module::new();
         let [a, b, c, d] = ["a", "b", "c", "d"].map(|name| module.intern(name));
@@ -7448,18 +7508,18 @@ mod tests {
         let first_expression = expression(&mut module);
         let second_expression = expression(&mut module);
         let location = |module: &mut Module, scope| {
-            module.add_metadata(Metadata::Debug(Box::new(DebugNode {
+            module.add_metadata(Metadata::Location {
                 distinct: false,
-                kind: crate::debug::DebugKind::Location {
+                location: crate::debug::DebugLocation {
                     line: 1,
                     column: 1,
+                    atom_rank: 0,
+                    implicit_code: false,
                     scope: Some(scope),
                     inlined_at: None,
-                    implicit_code: false,
                     atom_group: 0,
-                    atom_rank: 0,
                 },
-            })))
+            })
         };
         let first_location = location(&mut module, first_expression);
         let second_location = location(&mut module, second_expression);

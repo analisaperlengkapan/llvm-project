@@ -347,6 +347,15 @@ Lessons from this pass:
     loop reads an instruction's metadata once, with `InstMetadata::get`,
     since each lookup costs a bounds check or two. The commit that made the
     change records the measurements.
+12. Store the most common metadata node inline. `DILocation` is about half
+    of the nodes in a module with debug info, and as a boxed `DebugNode`,
+    which is sized for `DISubprogram`, each one cost a 128-byte allocation.
+    `Metadata::Location` keeps it in the 32-byte entry every metadata node
+    already takes, and `metadata_layout_stays_compact` guards both sizes.
+    Code that walks debug nodes must handle `Metadata::Location` next to
+    `Metadata::Debug`: the compiler flags an exhaustive `match`, but not
+    `matches!` or a `_` arm. The commit that made the change records the
+    measurements.
 
 Before merging a performance change: capture the component baseline, make the
 change, run `cargo test --workspace` and `tests/differential.sh`, rerun the

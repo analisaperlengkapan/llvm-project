@@ -382,10 +382,23 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
                     }
                 }
             }
-            Metadata::Debug(node) => {
-                verify_debug_node(module, node, live.contains(&id), errors);
+            Metadata::Debug(_) | Metadata::Location { .. } => {
                 let mut refs = Vec::new();
-                node.push_metadata_refs(&mut refs);
+                match metadata {
+                    Metadata::Debug(node) => {
+                        verify_debug_node(module, node, live.contains(&id), errors);
+                        node.push_metadata_refs(&mut refs);
+                    }
+                    Metadata::Location { location, .. } => {
+                        if location.scope.is_none() {
+                            errors.push(Error::verify(
+                                "missing required field 'scope' on !DILocation",
+                            ));
+                        }
+                        location.push_metadata_refs(&mut refs);
+                    }
+                    _ => unreachable!("matched a debug entry"),
+                }
                 for referenced in refs {
                     match module.metadata.try_get(referenced) {
                         Some(Metadata::Placeholder) => errors.push(Error::verify(
@@ -404,7 +417,7 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
     for (name, nodes) in &module.named_metadata {
         for id in nodes {
             match module.metadata.try_get(*id) {
-                Some(Metadata::Node { .. } | Metadata::Debug(_)) => {}
+                Some(Metadata::Node { .. } | Metadata::Debug(_) | Metadata::Location { .. }) => {}
                 _ => errors.push(Error::verify(format!(
                     "named metadata `!{}` references a non-node entry",
                     module.name(*name)
@@ -437,10 +450,7 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
                 }
             }
             if let Some(node) = inst_metadata.debug_loc
-                && !matches!(
-                    module.metadata(node),
-                    Metadata::Debug(node) if matches!(node.kind, DebugKind::Location { .. })
-                )
+                && !matches!(module.metadata(node), Metadata::Location { .. })
             {
                 errors.push(Error::verify(
                     "invalid !dbg attachment: expected DILocation",
@@ -462,10 +472,7 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
             }
             for record in inst_metadata.debug_records {
                 if let Some(id) = record.debug_loc
-                    && !matches!(
-                        module.metadata(id),
-                        Metadata::Debug(node) if matches!(node.kind, DebugKind::Location { .. })
-                    )
+                    && !matches!(module.metadata(id), Metadata::Location { .. })
                 {
                     errors.push(Error::verify(
                         "invalid !dbg metadata for debug record: expected DILocation",
@@ -498,7 +505,7 @@ fn metadata_operand_node(module: &Module, operand: &MetadataOperand) -> Option<M
         MetadataOperand::Inline(id)
             if matches!(
                 module.metadata(*id),
-                Metadata::Node { .. } | Metadata::Debug(_)
+                Metadata::Node { .. } | Metadata::Debug(_) | Metadata::Location { .. }
             ) =>
         {
             Some(*id)
@@ -536,7 +543,7 @@ fn metadata_operands(module: &Module, id: MetadataId) -> Option<Vec<MetadataOper
                 view.extend(operands.iter().copied().map(|id| {
                     if matches!(
                         module.metadata(id),
-                        Metadata::Node { .. } | Metadata::Debug(_)
+                        Metadata::Node { .. } | Metadata::Debug(_) | Metadata::Location { .. }
                     ) {
                         MetadataOperand::Node(id)
                     } else {
@@ -765,13 +772,6 @@ fn verify_debug_node(
             }
             if *arg > 0xffff {
                 errors.push(Error::verify("value for 'arg' too large, limit is 65535"));
-            }
-        }
-        DebugKind::Location { scope, .. } => {
-            if scope.is_none() {
-                errors.push(Error::verify(
-                    "missing required field 'scope' on !DILocation",
-                ));
             }
         }
         DebugKind::GlobalVariable { name, .. } => {
@@ -1411,7 +1411,7 @@ fn verify_attachments(
     for node in nodes {
         if !matches!(
             module.metadata(node),
-            Metadata::Node { .. } | Metadata::Debug(_)
+            Metadata::Node { .. } | Metadata::Debug(_) | Metadata::Location { .. }
         ) {
             errors.push(Error::verify(
                 "metadata attachment references a non-node entry",

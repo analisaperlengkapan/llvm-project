@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use llvm_rust_bitcode::{read_bitcode, write_bitcode};
 use llvm_rust_ir::{
-    ConstKind, DebugKind, InstKind, Instruction, Metadata, MetadataAttachment, parse_module,
+    ConstKind, DebugLocation, InstKind, Instruction, Metadata, MetadataAttachment, parse_module,
     print_module, verify_module,
 };
 
@@ -2362,14 +2362,14 @@ fn distinct_instruction_debug_location_uses_shared_record() {
             .debug_loc(inst)
             .expect("dbg attachment");
         assert_ne!(dbg, kept);
-        let Metadata::Debug(node) = module.metadata(dbg) else {
-            panic!("dbg attachment is not a debug node");
+        let Metadata::Location { distinct, .. } = module.metadata(dbg) else {
+            panic!("dbg attachment is not a location");
         };
-        assert!(!node.distinct);
-        let Metadata::Debug(distinct) = module.metadata(kept) else {
-            panic!("kept metadata is not a debug node");
+        assert!(!distinct);
+        let Metadata::Location { distinct, .. } = module.metadata(kept) else {
+            panic!("kept metadata is not a location");
         };
-        assert!(distinct.distinct);
+        assert!(distinct);
     }
 
     let path =
@@ -2390,28 +2390,25 @@ fn distinct_debug_location_keeps_separate_identity() {
             .inst_metadata
             .debug_loc(inst)
             .expect("dbg attachment");
-        let Metadata::Debug(node) = module.metadata(dbg) else {
-            panic!("dbg attachment is not a debug node");
+        let Metadata::Location { distinct, .. } = module.metadata(dbg) else {
+            panic!("dbg attachment is not a location");
         };
         assert!(
-            !node.distinct,
+            !distinct,
             "inline location must not borrow the distinct metadata node"
         );
         let mut distinct = 0;
         let mut shared = 0;
         for (_, metadata) in module.metadata.iter() {
-            let Metadata::Debug(node) = metadata else {
-                continue;
-            };
-            if matches!(
-                node.kind,
-                DebugKind::Location {
-                    line: 1,
-                    column: 1,
-                    ..
-                }
-            ) {
-                if node.distinct {
+            if let Metadata::Location {
+                distinct: is_distinct,
+                location:
+                    DebugLocation {
+                        line: 1, column: 1, ..
+                    },
+            } = metadata
+            {
+                if *is_distinct {
                     distinct += 1;
                 } else {
                     shared += 1;
@@ -4623,17 +4620,13 @@ fn location_atom_groups_past_60_bits_read_as_zero() {
     let locations: Vec<_> = module
         .metadata
         .iter()
-        .filter(|(_, metadata)| {
-            matches!(metadata, Metadata::Debug(node) if matches!(node.kind, DebugKind::Location { .. }))
-        })
+        .filter(|(_, metadata)| matches!(metadata, Metadata::Location { .. }))
         .map(|(id, _)| id)
         .collect();
     assert_eq!(locations.len(), 2);
     for id in locations {
-        if let Metadata::Debug(node) = module.metadata.get_mut(id)
-            && let DebugKind::Location { atom_group, .. } = &mut node.kind
-        {
-            *atom_group = u64::MAX;
+        if let Metadata::Location { location, .. } = module.metadata.get_mut(id) {
+            location.atom_group = u64::MAX;
         }
     }
     let bytes = write_bitcode(&mut module).expect("write");

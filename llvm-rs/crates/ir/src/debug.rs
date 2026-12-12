@@ -15,6 +15,39 @@ pub struct DebugNode {
     pub kind: DebugKind,
 }
 
+/// A `!DILocation`, stored inline in the metadata table.
+///
+/// Locations are about half of the metadata nodes in a module with debug
+/// info. As a boxed [`DebugNode`] each one took a 128-byte allocation; this
+/// struct is 24 bytes, so `Metadata::Location` fits in the 32 bytes every
+/// metadata entry already takes. The column keeps 16 bits, as LLVM's does
+/// (see [`location_column`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DebugLocation {
+    pub line: u32,
+    pub column: u16,
+    pub atom_rank: u8,
+    pub implicit_code: bool,
+    pub scope: Option<MetadataId>,
+    pub inlined_at: Option<MetadataId>,
+    pub atom_group: u64,
+}
+
+impl DebugLocation {
+    /// Rewrites every metadata reference in the location.
+    pub fn remap_metadata_refs(&mut self, f: impl Fn(MetadataId) -> MetadataId) {
+        self.scope = self.scope.map(&f);
+        self.inlined_at = self.inlined_at.map(&f);
+    }
+
+    /// Appends every metadata operand to `out`: the scope, then the
+    /// inlined-at location.
+    pub fn push_metadata_refs(&self, out: &mut Vec<MetadataId>) {
+        out.extend(self.scope);
+        out.extend(self.inlined_at);
+    }
+}
+
 /// The supported specialized debug metadata kinds.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum DebugKind {
@@ -99,15 +132,6 @@ pub enum DebugKind {
         annotations: Option<MetadataId>,
         target_func_name: Option<MetadataId>,
         key_instructions: bool,
-    },
-    Location {
-        line: u32,
-        column: u32,
-        scope: Option<MetadataId>,
-        inlined_at: Option<MetadataId>,
-        implicit_code: bool,
-        atom_group: u64,
-        atom_rank: u8,
     },
     LocalVariable {
         scope: Option<MetadataId>,
@@ -414,8 +438,8 @@ impl DebugRecord {
 ///
 /// `DILocation::getImpl` keeps 16 bits of column and sets a wider one to 0
 /// (unknown) instead of wrapping it.
-pub const fn location_column(column: u32) -> u32 {
-    if column >= 1 << 16 { 0 } else { column }
+pub const fn location_column(column: u32) -> u16 {
+    if column >= 1 << 16 { 0 } else { column as u16 }
 }
 
 /// Returns a `DILocation` atom group as LLVM stores it.
@@ -578,9 +602,6 @@ impl DebugKind {
                 annotations,
                 target_func_name
             ),
-            DebugKind::Location {
-                scope, inlined_at, ..
-            } => remap!(scope, inlined_at),
             DebugKind::LocalVariable {
                 scope,
                 name,
@@ -794,7 +815,6 @@ impl DebugNode {
             DebugKind::SubroutineType { .. } => "DISubroutineType",
             DebugKind::CompileUnit { .. } => "DICompileUnit",
             DebugKind::Subprogram { .. } => "DISubprogram",
-            DebugKind::Location { .. } => "DILocation",
             DebugKind::LocalVariable { .. } => "DILocalVariable",
             DebugKind::LexicalBlock { .. } => "DILexicalBlock",
             DebugKind::LexicalBlockFile { .. } => "DILexicalBlockFile",
@@ -941,12 +961,6 @@ impl DebugNode {
                 push(*thrown_types);
                 push(*annotations);
                 push(*target_func_name);
-            }
-            DebugKind::Location {
-                scope, inlined_at, ..
-            } => {
-                push(*scope);
-                push(*inlined_at);
             }
             DebugKind::LocalVariable {
                 scope,

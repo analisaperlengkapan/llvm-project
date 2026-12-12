@@ -3,7 +3,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use llvm_rust_ir::debug::{self, DebugKind, DebugNode, DebugRecord, DebugRecordKind};
+use llvm_rust_ir::debug::{
+    self, DebugKind, DebugLocation, DebugNode, DebugRecord, DebugRecordKind,
+};
 use llvm_rust_ir::inline_asm::{ConstraintKind, parse_constraints};
 use llvm_rust_ir::inst::alignment;
 use llvm_rust_ir::summary::{
@@ -189,16 +191,6 @@ const METADATA_STRINGS: u64 = 35;
 const METADATA_GLOBAL_DECL_ATTACHMENT: u64 = 36;
 const METADATA_INDEX_OFFSET: u64 = 38;
 const METADATA_INDEX: u64 = 39;
-
-type LocationKey = (
-    u32,
-    u32,
-    Option<MetadataId>,
-    Option<MetadataId>,
-    bool,
-    u64,
-    u8,
-);
 
 const MODULE_VERSION: u64 = 1;
 const MODULE_TRIPLE: u64 = 2;
@@ -907,7 +899,7 @@ struct Reader {
     /// Indices into `metadata_ids` that a reference reached before their
     /// record (BitcodeReaderMetadataList::ForwardReference).
     metadata_forward_refs: Vec<usize>,
-    location_ids: FastHashMap<LocationKey, MetadataId>,
+    location_ids: FastHashMap<DebugLocation, MetadataId>,
     metadata_kinds: FastHashMap<u64, String>,
     next_metadata_id: u64,
     next_unnamed: u32,
@@ -4511,31 +4503,18 @@ impl Reader {
         } else {
             0
         };
-        let id = self.push_debug_id(
-            distinct,
-            DebugKind::Location {
-                line,
-                column,
-                scope,
-                inlined_at,
-                implicit_code,
-                atom_group,
-                atom_rank,
-            },
-        )?;
+        let location = DebugLocation {
+            line,
+            column,
+            atom_rank,
+            implicit_code,
+            scope,
+            inlined_at,
+            atom_group,
+        };
+        let id = self.push_metadata(Metadata::Location { distinct, location })?;
         if !distinct {
-            self.location_ids.insert(
-                (
-                    line,
-                    column,
-                    scope,
-                    inlined_at,
-                    implicit_code,
-                    atom_group,
-                    atom_rank,
-                ),
-                id,
-            );
+            self.location_ids.insert(location, id);
         }
         Ok(())
     }
@@ -6200,7 +6179,10 @@ impl Reader {
             let node = self.metadata_slot(raw)?;
             if !matches!(
                 self.module.metadata(node),
-                Metadata::Node { .. } | Metadata::Debug(_) | Metadata::Placeholder
+                Metadata::Node { .. }
+                    | Metadata::Debug(_)
+                    | Metadata::Location { .. }
+                    | Metadata::Placeholder
             ) {
                 if old_metadata {
                     continue;
@@ -6919,7 +6901,7 @@ impl Reader {
             for id in nodes {
                 if !matches!(
                     self.module.metadata(*id),
-                    Metadata::Node { .. } | Metadata::Debug(_)
+                    Metadata::Node { .. } | Metadata::Debug(_) | Metadata::Location { .. }
                 ) {
                     return Err(Error::bitcode(format!(
                         "named metadata `!{}` references a non-node entry",
@@ -8811,31 +8793,23 @@ impl Reader {
             } else {
                 0
             };
-            let key = (
+            let location = DebugLocation {
                 line,
                 column,
-                Some(scope),
-                inlined_at,
-                implicit_code,
-                atom_group,
                 atom_rank,
-            );
-            let node = match self.location_ids.get(&key) {
+                implicit_code,
+                scope: Some(scope),
+                inlined_at,
+                atom_group,
+            };
+            let node = match self.location_ids.get(&location) {
                 Some(id) => *id,
                 None => {
-                    let id = self.push_metadata(Metadata::Debug(Box::new(DebugNode {
+                    let id = self.push_metadata(Metadata::Location {
                         distinct: false,
-                        kind: DebugKind::Location {
-                            line,
-                            column,
-                            scope: Some(scope),
-                            inlined_at,
-                            implicit_code,
-                            atom_group,
-                            atom_rank,
-                        },
-                    })))?;
-                    self.location_ids.insert(key, id);
+                        location,
+                    })?;
+                    self.location_ids.insert(location, id);
                     id
                 }
             };
