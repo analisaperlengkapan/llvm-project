@@ -259,6 +259,31 @@ needs no test.
 - **Reason:** ADR-0010 exception 1.
 - **Upstream:** not reported yet. Found while porting the upgrade.
 
+## D-0010: call without arguments to an fp16 conversion intrinsic
+
+- **Input:** `llvm-as` on a call without arguments to a declaration of
+  `llvm.convert.to.fp16` or `llvm.convert.from.fp16` that the upgrade
+  accepts (one parameter, valid casts), as in
+  ```llvm
+  define i16 @f() {
+    %r = call i16 @llvm.convert.to.fp16.f32()
+    ret i16 %r
+  }
+  declare i16 @llvm.convert.to.fp16.f32(float)
+  ```
+- **C++** (oracle at upstream ac29bd5be837): `upgradeIntrinsicFunction1`
+  checks only the declaration. `upgradeConvertIntrinsicCall` then calls
+  `getArgOperand(0)` on the call. Builds with assertions stop at
+  `Out of bounds!`; the release build crashes.
+- **Rust:** keeps that call and the declaration, and upgrades the other
+  calls. The verifier then rejects the module (`call to @... has the wrong
+  number of arguments`), as both verifiers reject any intrinsic call whose
+  type differs from its declaration.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found by `cargo xtask fuzz assemble`,
+  seeded with the upstream test
+  `Bitcode/autoupgrade-convert-fp16-intrinsics-malformed.ll`.
+
 ## Closed
 
 None yet.

@@ -641,3 +641,66 @@ fn an_upgrade_to_a_254th_custom_sync_scope_rejects_the_module() {
         "{error}"
     );
 }
+
+#[test]
+fn convert_fp16_upgrades_follow_the_declaration() {
+    // C++ upgradeIntrinsicFunction1 replaces a `llvm.convert.*.fp16`
+    // declaration only with one parameter and two valid casts
+    // (convertIntrinsicValidType); every other one stays, with its calls.
+    // The upstream test Bitcode/autoupgrade-convert-fp16-intrinsics-malformed.ll
+    // starts with the declaration without parameters that used to panic.
+    let source = "define i16 @f(half %h, float %x) {\n\
+                    %a = call i16 @llvm.convert.to.fp16.f32()\n\
+                    %b = call i16 @llvm.convert.to.fp16.f16(half %h)\n\
+                    %c = call i16 @llvm.convert.to.fp16(float %x)\n\
+                    ret i16 %a\n\
+                  }\n\
+                  declare i16 @llvm.convert.to.fp16.f32()\n\
+                  declare i16 @llvm.convert.to.fp16.f16(half)\n\
+                  declare i16 @llvm.convert.to.fp16(float)\n";
+    let module = parse_module(source).expect("parses");
+    verify_module(&module).expect("verifies");
+    let printed = print_module(&module);
+    for kept in [
+        "%a = call i16 @llvm.convert.to.fp16.f32()",
+        "%b = call i16 @llvm.convert.to.fp16.f16(half %h)",
+        "declare i16 @llvm.convert.to.fp16.f32()",
+        "declare i16 @llvm.convert.to.fp16.f16(half)",
+    ] {
+        assert!(printed.contains(kept), "{kept}\n{printed}");
+    }
+    // The name needs no type suffix.
+    assert!(printed.contains("fptrunc float %x to half"), "{printed}");
+    assert!(!printed.contains("@llvm.convert.to.fp16("), "{printed}");
+}
+
+#[test]
+fn a_convert_fp16_call_without_argument_keeps_its_callee() {
+    // C++ reads the missing argument of a call to a valid declaration: an
+    // assertion failure, or a crash without assertions (divergence D-0010).
+    // Rust keeps the call and its declaration; the verifier rejects the
+    // call, as it rejects any intrinsic call whose type differs from its
+    // declaration.
+    let source = "define i16 @f(float %x) {\n\
+                    %a = call i16 @llvm.convert.to.fp16.f32()\n\
+                    %b = call i16 @llvm.convert.to.fp16.f32(float %x)\n\
+                    ret i16 %b\n\
+                  }\n\
+                  declare i16 @llvm.convert.to.fp16.f32(float)\n";
+    let module = parse_module(source).expect("parses");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("%a = call i16 @llvm.convert.to.fp16.f32()"),
+        "{printed}"
+    );
+    assert!(printed.contains("fptrunc float %x to half"), "{printed}");
+    assert!(
+        printed.contains("declare i16 @llvm.convert.to.fp16.f32(float)"),
+        "{printed}"
+    );
+    let errors = verify_module(&module).expect_err("the call has no argument");
+    assert!(
+        format!("{errors:?}").contains("wrong number of arguments"),
+        "{errors:?}"
+    );
+}

@@ -4350,6 +4350,40 @@ fn upgrade_ptest_intrinsics(module: &mut Module) {
     }
 }
 
+/// Which `llvm.convert.{to,from}.fp16` declaration C++
+/// `upgradeIntrinsicFunction1` replaces with casts: `Some(true)` for
+/// `to.fp16`, `Some(false)` for `from.fp16`, `None` to keep it. C++ looks
+/// only at the declaration: one parameter (`arg_size() == 1`) and, through
+/// `convertIntrinsicValidType`, two valid casts. The name needs no type
+/// suffix.
+fn convert_fp16_upgrade(module: &Module, function: &Function, half_ty: TypeId) -> Option<bool> {
+    let name = module.name(function.name);
+    let to_fp16 = if name.starts_with("llvm.convert.to.fp16") {
+        true
+    } else if name.starts_with("llvm.convert.from.fp16") {
+        false
+    } else {
+        return None;
+    };
+    if !module.types.is_valid(function.ty) {
+        return None;
+    }
+    let Type::Function { ret, params, .. } = module.types.get(function.ty) else {
+        return None;
+    };
+    let &[param] = params.as_slice() else {
+        return None;
+    };
+    let valid = if to_fp16 {
+        crate::verify::cast_is_valid(module, CastOp::FPTrunc, param, half_ty)
+            && crate::verify::cast_is_valid(module, CastOp::BitCast, half_ty, *ret)
+    } else {
+        crate::verify::cast_is_valid(module, CastOp::BitCast, param, half_ty)
+            && crate::verify::cast_is_valid(module, CastOp::FPExt, half_ty, *ret)
+    };
+    valid.then_some(to_fp16)
+}
+
 fn upgrade_convert_fp16_intrinsics(module: &mut Module) {
     struct Work {
         function: FuncId,
@@ -4360,6 +4394,21 @@ fn upgrade_convert_fp16_intrinsics(module: &mut Module) {
         to_fp16: bool,
     }
 
+    let half_ty = module.types.float(FloatKind::Half);
+    let i16_ty = module.types.int(16);
+    let mut upgraded: FastHashMap<FuncId, bool> = FastHashMap::default();
+    for (id, function) in module.functions.iter() {
+        if let Some(to_fp16) = convert_fp16_upgrade(module, function, half_ty) {
+            upgraded.insert(id, to_fp16);
+        }
+    }
+    if upgraded.is_empty() {
+        return;
+    }
+    // A call without arguments keeps its callee: C++ reads its missing
+    // argument (an assertion failure, or a crash without assertions), and
+    // the verifier rejects the call as it stands (divergence D-0010).
+    let mut kept: FastHashSet<FuncId> = FastHashSet::default();
     let mut work = Vec::new();
     for (function_id, function) in module.functions.iter() {
         for (block_id, block) in function.blocks.iter() {
@@ -4370,24 +4419,25 @@ fn upgrade_convert_fp16_intrinsics(module: &mut Module) {
                 let OperandKind::Function(callee) = data.callee.kind() else {
                     continue;
                 };
-                let name = module.name(module.functions[callee].name);
-                let to_fp16 = name.starts_with("llvm.convert.to.fp16.");
-                if to_fp16 || name.starts_with("llvm.convert.from.fp16.") {
-                    work.push(Work {
-                        function: function_id,
-                        block: block_id,
-                        inst: inst_id,
-                        data: (**data).clone(),
-                        result: function.inst_result(inst_id),
-                        to_fp16,
-                    });
+                let Some(&to_fp16) = upgraded.get(&callee) else {
+                    continue;
+                };
+                if data.args.is_empty() {
+                    kept.insert(callee);
+                    continue;
                 }
+                work.push(Work {
+                    function: function_id,
+                    block: block_id,
+                    inst: inst_id,
+                    data: (**data).clone(),
+                    result: function.inst_result(inst_id),
+                    to_fp16,
+                });
             }
         }
     }
 
-    let half_ty = module.types.float(FloatKind::Half);
-    let i16_ty = module.types.int(16);
     for item in work {
         let Some(old_result) = item.result else {
             continue;
@@ -4430,13 +4480,13 @@ fn upgrade_convert_fp16_intrinsics(module: &mut Module) {
         function.set_inst_result(item.inst, None);
     }
 
-    let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
-    for id in ids {
-        let name = module.name(module.functions[id].name).to_string();
-        if name.starts_with("llvm.convert.to.fp16.") || name.starts_with("llvm.convert.from.fp16.")
-        {
-            module.retire_function(id);
-        }
+    let mut retired: Vec<FuncId> = upgraded
+        .into_keys()
+        .filter(|id| !kept.contains(id))
+        .collect();
+    retired.sort_unstable();
+    for id in retired {
+        module.retire_function(id);
     }
 }
 

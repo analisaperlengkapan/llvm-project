@@ -1,7 +1,7 @@
 {
  "schema": 1,
  "generated_by": "utils/rust-native/rn_lit.py",
- "upstream_base": "829d15a47fc53e42d9de461459bb807bf05ac6a2",
+ "upstream_base": "ac29bd5be8377a727318bc06d8745c2f5b706af2",
  "substitutions": {
   "llvm-as": "llvm-as-rust",
   "llvm-dis": "llvm-dis-rust"
@@ -14,13 +14,13 @@
  "summary": {
   "all": {
    "FAIL": 529,
-   "PASS": 781,
+   "PASS": 782,
    "UNSUPPORTED": 35,
    "XFAIL": 1
   },
   "exercising_rust_tools": {
    "FAIL": 525,
-   "PASS": 603,
+   "PASS": 604,
    "UNSUPPORTED": 33,
    "XFAIL": 1
   }
@@ -2491,7 +2491,7 @@
    "rust": true
   },
   "Bitcode/autoupgrade-convert-fp16-intrinsics-malformed.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Bitcode/autoupgrade-convert-fp16-intrinsics.ll": {
@@ -2635,6 +2635,10 @@
    "rust": true
   },
   "Bitcode/compatibility.ll": {
+   "code": "FAIL",
+   "rust": true
+  },
+  "Bitcode/constant-data-fp.ll": {
    "code": "FAIL",
    "rust": true
   },
