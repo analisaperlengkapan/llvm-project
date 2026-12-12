@@ -1762,18 +1762,6 @@ impl BigUint {
         }
     }
 
-    fn log2(&self) -> f64 {
-        if self.is_zero() {
-            return f64::NEG_INFINITY;
-        }
-        let bits = self.bit_len();
-        if bits <= 64 {
-            return (self.to_u128() as f64).log2();
-        }
-        let shift = bits - 64;
-        shift as f64 + (self.shr_u128(shift) as f64).log2()
-    }
-
     fn shl(&self, bits: usize) -> Self {
         let mut out = self.clone();
         out.shl_assign(bits);
@@ -1973,12 +1961,17 @@ fn parse_decimal_bits(
         return Some(encode_binary(negative, 0, 0, false, kind));
     }
     let (precision, bias, min_exp) = decimal_layout(kind)?;
-    let approx = significand.log2() + exp10 as f64 * std::f64::consts::LOG2_10;
-    if approx > f64::from(bias) + 4.0 {
+    // Values far out of range round to infinity or zero, which the exact
+    // path below rejects too; these bounds only spare it huge numbers. The
+    // significand's log2 lies in [bits - 1, bits), so each bound errs on the
+    // side of the exact path, and none depends on a libm rounding.
+    let bits = significand.bit_len() as f64;
+    let scale = exp10 as f64 * std::f64::consts::LOG2_10;
+    if bits - 1.0 + scale > f64::from(bias) + 4.0 {
         return None;
     }
     let min_subnormal = i64::from(min_exp) - i64::from(precision) + 1;
-    if approx < min_subnormal as f64 - 4.0 {
+    if bits + scale < min_subnormal as f64 - 4.0 {
         return None;
     }
     let (quotient, mut exponent, residual) = if exp10 >= 0 {
