@@ -68,7 +68,13 @@ fn keeps_align(types: &llvm_rust_ir::ty::TypeTable, ty: TypeId) -> bool {
     }
 }
 
+/// `attrs` without `align`. Shares `attrs` when it has none, which is
+/// almost always: a copy per call and per parameter cost 176 KB on the
+/// bench corpus.
 fn without_align(attrs: &Arc<Vec<Attribute>>) -> Arc<Vec<Attribute>> {
+    if !attrs.iter().any(|attr| attr.0.starts_with("align ")) {
+        return Arc::clone(attrs);
+    }
     Arc::new(
         attrs
             .iter()
