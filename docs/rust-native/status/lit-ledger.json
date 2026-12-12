@@ -13,14 +13,14 @@
  ],
  "summary": {
   "all": {
-   "FAIL": 532,
-   "PASS": 778,
+   "FAIL": 529,
+   "PASS": 781,
    "UNSUPPORTED": 35,
    "XFAIL": 1
   },
   "exercising_rust_tools": {
-   "FAIL": 528,
-   "PASS": 600,
+   "FAIL": 525,
+   "PASS": 603,
    "UNSUPPORTED": 33,
    "XFAIL": 1
   }
@@ -1139,7 +1139,7 @@
    "rust": true
   },
   "Assembler/inline-asm-constraint-error.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/inrange-errors.ll": {
@@ -1503,7 +1503,7 @@
    "rust": true
   },
   "Assembler/invalid-inline-constraint.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-interleave.ll": {
@@ -3007,7 +3007,7 @@
    "rust": true
   },
   "Bitcode/null-type.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Bitcode/objectsize-upgrade-7.0.ll": {

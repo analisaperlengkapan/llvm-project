@@ -972,6 +972,7 @@ pub struct Bitstream {
 }
 
 const MODULE_BLOCK_ID: u32 = 8;
+const IDENTIFICATION_BLOCK_ID: u32 = 13;
 const STRTAB_BLOCK_ID: u32 = 23;
 const STRTAB_BLOB_CODE: u64 = 1;
 const MODULE_TRIPLE_CODE: u64 = 2;
@@ -1001,21 +1002,46 @@ impl<'a> ModuleStream<'a> {
         let mut module_abbrevs = Vec::new();
         let mut strtab_start = None;
         let mut target_triple = None;
-        while !reader.at_end() {
+        // The top level as getBitcodeFileContents reads it.
+        let mut after_identification = false;
+        loop {
+            // A client may leave garbage at the end (Apple's ar tool): eight
+            // bytes or fewer cannot hold another module.
+            if !after_identification && reader.position() / 8 + 8 >= bytes.len() {
+                break;
+            }
             let start = reader.position();
+            if reader.at_end() {
+                return Err(Error::bitcode("Malformed block"));
+            }
             let abbrev = reader.read_bits(2)?;
+            if after_identification && abbrev != 1 && abbrev != 2 {
+                return Err(Error::bitcode("Malformed block"));
+            }
             match abbrev {
                 1 => {
                     let header = read_block_header(&mut reader)?;
+                    if after_identification && header.id != MODULE_BLOCK_ID {
+                        return Err(Error::bitcode("Malformed block"));
+                    }
+                    after_identification = header.id == IDENTIFICATION_BLOCK_ID;
                     match header.id {
                         MODULE_BLOCK_ID if module_start.is_none() => {
                             module_start = Some(start);
+                            // Skip by the declared length first, as C++ does
+                            // before it reads the module; an early END_BLOCK
+                            // would leave the scan short of it.
+                            let body = reader.position();
+                            skip_block(&mut reader, header.size)?;
+                            let end = reader.position();
+                            reader.seek(body)?;
                             module_abbrevs = scan_module_prelude(
                                 &mut reader,
                                 &mut blockinfo,
                                 &header,
                                 &mut target_triple,
                             )?;
+                            reader.seek(end)?;
                         }
                         STRTAB_BLOCK_ID => {
                             if strtab_start.is_none() {
@@ -1026,14 +1052,14 @@ impl<'a> ModuleStream<'a> {
                         _ => skip_block(&mut reader, header.size)?,
                     }
                 }
-                0 => reader.align32(),
-                3 => match read_unabbreviated(&mut reader) {
-                    Ok(_) => {}
-                    Err(_) if module_start.is_some() => break,
-                    Err(error) => return Err(error),
-                },
-                _ if module_start.is_some() => break,
-                _ => return Err(Error::bitcode("unexpected top-level bitstream record")),
+                // END_BLOCK outside any block.
+                0 => return Err(Error::bitcode("Malformed block")),
+                2 => {
+                    read_abbrev(&mut reader)?;
+                }
+                _ => {
+                    read_unabbreviated(&mut reader)?;
+                }
             }
         }
         let mut strtab = Vec::new();
@@ -1237,7 +1263,18 @@ fn read_block_header(reader: &mut BitReader<'_>) -> Result<BlockHeader> {
     Ok(BlockHeader { id, code_len, size })
 }
 
+/// BitstreamCursor::SkipBlock, after the header.
 fn skip_block(reader: &mut BitReader<'_>, size: u32) -> Result<()> {
+    if reader.at_end() {
+        return Err(Error::bitcode("can't skip block: already at end of stream"));
+    }
+    let from = reader.position();
+    if (size as usize).saturating_mul(32) > reader.remaining_bits() {
+        return Err(Error::bitcode(format!(
+            "can't skip to bit {} from {from}",
+            from as u64 + u64::from(size) * 32
+        )));
+    }
     reader.skip_words(size)
 }
 

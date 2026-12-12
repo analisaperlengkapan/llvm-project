@@ -10,6 +10,7 @@ pub mod constant;
 pub mod debug;
 mod float;
 pub mod function;
+pub mod inline_asm;
 pub mod inst;
 mod intrinsic_attrs;
 mod intrinsics;

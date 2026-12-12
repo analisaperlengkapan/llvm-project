@@ -998,13 +998,20 @@ impl Module {
         self.interner.is_unquoted(symbol)
     }
 
-    /// Interns a custom synchronization scope name.
+    /// Interns a custom synchronization scope name, or returns `None` for a
+    /// 254th one. LLVMContextImpl::getOrInsertSyncScopeID numbers scopes in
+    /// a `uint8_t` below 255 after `singlethread` and the system scope, and
+    /// fails an assertion past that (divergence D-0007).
     pub fn intern_sync_scope(&mut self, name: &str) -> Option<u8> {
+        const MAX_CUSTOM: usize = u8::MAX as usize - 2;
         let symbol = self.intern(name);
         if let Some(index) = self.sync_scopes.iter().position(|scope| *scope == symbol) {
             return Some(index as u8);
         }
-        let index = u8::try_from(self.sync_scopes.len()).ok()?;
+        if self.sync_scopes.len() >= MAX_CUSTOM {
+            return None;
+        }
+        let index = self.sync_scopes.len() as u8;
         self.sync_scopes.push(symbol);
         Some(index)
     }
@@ -2629,12 +2636,13 @@ impl Module {
                             if self.name(self.functions[callee].name).starts_with("llvm.")
                     )
                 });
-                // LLVM numbers intrinsic metadata operands before attachments.
+                // LLVM numbers intrinsic metadata operands before attachments,
+                // debug nodes included (MetadataNodeVisitor visits any MDNode).
                 if intrinsic && let Some(data) = call_data {
                     for arg in &data.args {
                         if let OperandKind::Metadata(id) = arg.kind() {
                             live_stack.push(id);
-                            if matches!(self.metadata(id), Metadata::Node { .. }) {
+                            if self.is_printable_metadata(id) {
                                 function_roots.push(id);
                             }
                         }
@@ -2721,6 +2729,17 @@ impl Module {
             seen[id.index()] = true;
             ordered.push(id);
             self.push_printable_metadata_children(id, &mut inline);
+        }
+        // LLVM prints every node it reaches as `!N` (only DIExpression and
+        // DIArgList go inline), giving nodes no walk visited the IDs after
+        // the visited ones in creation order (MetadataIDRenumberer). A debug
+        // node behind an unrooted tuple would otherwise print inline, and
+        // forever if it refers to itself.
+        for (id, _) in self.metadata.iter() {
+            if !seen[id.index()] && live.contains(&id) && self.is_printable_metadata(id) {
+                seen[id.index()] = true;
+                ordered.push(id);
+            }
         }
         (ordered, live)
     }

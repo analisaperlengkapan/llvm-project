@@ -4093,14 +4093,29 @@ fn fuzz_regressions_are_rejected_with_their_diagnostics() {
             "declareblocks-count-near-2-pow-32.bc",
             "Invalid declareblocks record",
         ),
+        // END_BLOCK after the module, with more than eight bytes left: C++
+        // gives the same message.
+        ("end-block-after-the-module.bc", "Malformed block"),
+        // divergence D-0006: a type that refers to itself, or two that refer
+        // to each other, behind a reference to a node no record defines.
+        // Printing them recursed without end.
+        (
+            "metadata-self-referencing-type-behind-a-forward-ref.bc",
+            "Invalid metadata: unresolved forward references at the end of the block",
+        ),
+        (
+            "metadata-type-cycle-behind-a-forward-ref.bc",
+            "Invalid metadata: unresolved forward references at the end of the block",
+        ),
         // An old store of a forward value with no pointee type: C++ gives
         // the same message.
         ("never-resolved-value.bc", "Invalid store record"),
         // A section or GC index past its table, as above.
         ("old-store-forward-value-without-pointee.bc", "Invalid ID"),
+        // divergence D-0006: C++ fails an assertion in lazy loading.
         (
             "phi-relative-id-overflow.bc",
-            "Never resolved value found in function",
+            "Invalid metadata: unresolved forward references at the end of the block",
         ),
         ("short-alloca-record.bc", "Invalid alloca record"),
         ("short-binop-record.bc", "Invalid record"),
@@ -4112,12 +4127,14 @@ fn fuzz_regressions_are_rejected_with_their_diagnostics() {
             "size-not-a-multiple-of-four.bc",
             "Invalid bitcode signature",
         ),
+        // getBitcodeFileContents skips the module by its declared length
+        // before it reads an abbreviation.
         (
             "vbr-chunk-width-too-wide.bc",
-            "Fixed or VBR abbrev record with size > MaxChunkData",
+            "can't skip to bit 2464 from 96",
         ),
         ("vbr-chunk-width-zero.bc", "invalid abbreviation encoding"),
-        ("vbr-shift-overflow.bc", "VBR value too large"),
+        ("vbr-shift-overflow.bc", "can't skip to bit 9440 from 96"),
         (
             "wrapper-size-past-the-end.bc",
             "Invalid bitcode wrapper header",
@@ -4193,9 +4210,13 @@ fn typed_pointer_records_take_the_element_type_of_their_own_pointer() {
     // type table an unrelated `i64*`: taking the element type from the
     // opaque pointer type read `i64`. In the `vector_gep` fixtures the
     // pointer is a lane of a GEP whose struct index is a vector (zero, equal
-    // elements, an integer splat): every lane selects one field. The fixtures
-    // come from `utils/rust-native/rn_typed_bitcode.py`; the `.ll` files are
-    // the C++ oracle's.
+    // elements, an integer splat): every lane selects one field. The
+    // `elementtype` of an indirect inline asm operand comes from the type of
+    // its own call (`void (i32*, i8*)` or `void (i8*, i32*)`), not from the
+    // lowest slot of their shared opaque type, and goes to the argument of
+    // its constraint (in `=r,*m`, the first). The fixtures come from
+    // `utils/rust-native/rn_typed_bitcode.py`; the `.ll` files are the C++
+    // oracle's.
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     let body = |text: &str| {
         text.lines()
@@ -4209,6 +4230,7 @@ fn typed_pointer_records_take_the_element_type_of_their_own_pointer() {
         "typed_pointer_vector_gep_zero",
         "typed_pointer_vector_gep_data",
         "typed_pointer_vector_gep_splat",
+        "typed_pointer_inline_asm_elementtype",
     ] {
         let bytes = fs::read(fixtures.join(format!("{name}.bc"))).expect("fixture");
         let expected = fs::read_to_string(fixtures.join(format!("{name}.ll"))).expect("C++ output");
@@ -4269,4 +4291,313 @@ fn a_later_group_replaces_an_earlier_value_of_the_same_kind() {
     };
     assert_eq!(group_of("f"), "{ denormal_fpenv(preservesign) }");
     assert_eq!(group_of("g"), "{ denormal_fpenv(ieee) }");
+}
+
+/// Parses `source`, writes and reads it as bitcode, and prints the result
+/// from the first function on: the part both printers share.
+fn bitcode_body(source: &str) -> String {
+    let mut module = parse_module(source).expect("parse");
+    let bytes = write_bitcode(&mut module).expect("write");
+    let printed = print_module(&read_bitcode(&bytes).expect("read"));
+    let start = printed.find("define ").expect("a definition");
+    printed[start..].to_owned()
+}
+
+#[test]
+fn a_self_referencing_type_passed_to_an_intrinsic_prints_by_number() {
+    // The reader lists only generic nodes as definitions. A debug node that
+    // only an intrinsic operand used had no number, so it printed inline,
+    // and a type that is its own vtable holder printed inline without end:
+    // a stack overflow. The expected text is the C++ oracle's.
+    let source = r#"
+define void @f() {
+  call void @llvm.foo(metadata !0)
+  ret void
+}
+
+declare void @llvm.foo(metadata)
+
+!0 = distinct !DICompositeType(tag: DW_TAG_structure_type, name: "t", vtableHolder: !0)
+"#;
+    let expected = r#"define void @f() {
+  call void @llvm.foo(metadata !0)
+  ret void
+}
+
+; Unknown intrinsic
+declare void @llvm.foo(metadata)
+
+!0 = distinct !DICompositeType(tag: DW_TAG_structure_type, name: "t", vtableHolder: !0)
+"#;
+    assert_eq!(bitcode_body(source), expected);
+}
+
+#[test]
+fn a_debug_node_that_no_walk_reaches_still_prints_by_number() {
+    // C++ gives a node its visitor never reached an ID after the visited
+    // ones and prints it as `!N` like any other. Bundle operands are not
+    // roots, so this type had no number, printed inline, and recursed
+    // through its own vtable holder. The expected text is the C++ oracle's.
+    let source = r#"
+define void @f() {
+  call void @g() [ "foo"(metadata !0) ]
+  ret void
+}
+
+declare void @g()
+
+!0 = distinct !DICompositeType(tag: DW_TAG_structure_type, name: "t", vtableHolder: !0)
+"#;
+    let expected = r#"define void @f() {
+  call void @g() [ "foo"(metadata !0) ]
+  ret void
+}
+
+declare void @g()
+
+!0 = distinct !DICompositeType(tag: DW_TAG_structure_type, name: "t", vtableHolder: !0)
+"#;
+    assert_eq!(bitcode_body(source), expected);
+}
+
+#[test]
+fn metadata_forward_references_are_resolved_where_cpp_checks_them() {
+    // From `rn_typed_bitcode.py`. C++ checks for unresolved forward
+    // references when a function body starts and ends and when a function's
+    // metadata block starts; the reader dropped a function's metadata IDs
+    // without looking. The messages are C++'s.
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    for (name, message) in [
+        // A call passes metadata !5, which nothing defines.
+        (
+            "typed_pointer_metadata_fwd_ref_call.bc",
+            "Invalid function metadata: outgoing forward refs",
+        ),
+        // The same call, then a metadata block in the function.
+        (
+            "typed_pointer_metadata_fwd_ref_call_then_block.bc",
+            "Invalid metadata: fwd refs into function blocks",
+        ),
+        // divergence D-0006: C++ resolves what a metadata block left by
+        // lazy loading, which fails an assertion (or crashes without
+        // assertions) when the block has no index for it.
+        (
+            "typed_pointer_metadata_fwd_ref_block.bc",
+            "Invalid metadata: unresolved forward references at the end of the block",
+        ),
+    ] {
+        let bytes = fs::read(fixtures.join(name)).expect("fixture");
+        let error = read_error(&bytes);
+        assert!(error.contains(message), "{name}: {error}");
+    }
+}
+
+#[test]
+fn garbage_after_the_last_block_is_read_as_getbitcodefilecontents_does() {
+    // C++ stops looking for blocks when eight bytes or fewer are left (some
+    // archivers pad the file) and rejects anything else that is not a
+    // block, such as an END_BLOCK outside any block. The reader accepted
+    // any amount of padding.
+    let mut module = parse_module("define void @f() {\n  ret void\n}\n").expect("parse");
+    let bytes = write_bitcode(&mut module).expect("write");
+    for (padding, error) in [(4, None), (8, None), (12, Some("Malformed block"))] {
+        let mut padded = bytes.clone();
+        padded.resize(bytes.len() + padding, 0);
+        match error {
+            None => {
+                read_bitcode(&padded).expect("padding");
+            }
+            Some(message) => assert!(read_error(&padded).contains(message), "{padding}"),
+        }
+    }
+}
+
+/// The one inline asm constant of `module`.
+fn only_inline_asm(module: &llvm_rust_ir::Module) -> llvm_rust_ir::ConstId {
+    let asm: Vec<_> = module
+        .constants
+        .iter()
+        .filter(|(_, constant)| matches!(constant.kind, ConstKind::InlineAsm(_)))
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(asm.len(), 1);
+    asm[0]
+}
+
+#[test]
+fn bitcode_inline_asm_whose_constraints_do_not_fit_its_type_is_rejected() {
+    // divergence D-0008: with assertions, C++ checks every inline asm it
+    // creates (InlineAsm::verify) and stops; without them it prints
+    // `call void asm "", "r,r"(i32 0)`, which its parser rejects.
+    let mut module =
+        parse_module("define void @f() {\n  call void asm \"\", \"r\"(i32 0)\n  ret void\n}\n")
+            .expect("parse");
+    let asm = only_inline_asm(&module);
+    if let ConstKind::InlineAsm(data) = &mut module.constants[asm].kind {
+        data.constraints = b"r,r".to_vec();
+    }
+    let bytes = write_bitcode(&mut module).expect("write");
+    let error = read_bitcode(&bytes).expect_err("constraints that do not fit");
+    assert_eq!(
+        error.to_string(),
+        "bitcode error: number of input constraints does not match number of parameters"
+    );
+}
+
+#[test]
+fn a_call_from_bitcode_with_fewer_arguments_than_its_inline_asm_takes_verifies() {
+    // divergence D-0008: bitcode gives the call and its inline asm separate
+    // function types, so `r,r` can get one argument. The C++ verifier then
+    // asks for the attributes of argument 1 and fails the assertion in
+    // paramHasAttr; without assertions it accepts the call. Rust checks the
+    // arguments that exist.
+    let mut module = parse_module(
+        "define void @f() {\n  call void asm \"\", \"r,r\"(i32 0, i32 1)\n  ret void\n}\n",
+    )
+    .expect("parse");
+    let (void, i32) = (module.types.void(), module.types.int(32));
+    let one_param = module.types.function(void, vec![i32], false);
+    for inst in module
+        .functions
+        .values_mut()
+        .flat_map(|function| function.insts.values_mut())
+    {
+        if let InstKind::Call { data, .. } = &mut inst.kind {
+            data.args.truncate(1);
+            data.arg_attrs.truncate(1);
+            data.fn_ty = one_param;
+        }
+    }
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert!(print_module(&read).contains("call void asm \"\", \"r,r\"(i32 0)"));
+    verify_module(&read).expect("verifies");
+}
+
+#[test]
+fn an_indirect_inline_asm_operand_without_elementtype_is_rejected() {
+    // propagateAttributeTypes adds the `elementtype` of an indirect operand
+    // from its typed pointer; bitcode with opaque pointers has none, and
+    // C++ stops with this message. Rust left the operand without one.
+    let mut module = parse_module(
+        "define void @f(ptr %p) {\n  call void asm \"\", \"=*m\"(ptr elementtype(i32) %p)\n  ret void\n}\n",
+    )
+    .expect("parse");
+    for inst in module
+        .functions
+        .values_mut()
+        .flat_map(|function| function.insts.values_mut())
+    {
+        if let InstKind::Call { data, .. } = &mut inst.kind {
+            data.arg_attrs[0] = std::sync::Arc::new(Vec::new());
+        }
+    }
+    let bytes = write_bitcode(&mut module).expect("write");
+    let error = read_bitcode(&bytes).expect_err("no element type");
+    assert_eq!(
+        error.to_string(),
+        "bitcode error: Missing element type for inline asm upgrade"
+    );
+}
+
+/// Bitcode of `source` whose callbrs share the first one's inline asm, as
+/// C++, which keeps one constant for equal inline asm, writes them.
+fn old_callbr_bitcode(source: &str) -> Vec<u8> {
+    let mut module = parse_module(source).expect("parse");
+    let mut first = None;
+    for inst in module
+        .functions
+        .values_mut()
+        .flat_map(|function| function.insts.values_mut())
+    {
+        if let InstKind::CallBr { data, .. } = &mut inst.kind {
+            data.callee = *first.get_or_insert(data.callee);
+        }
+    }
+    write_bitcode(&mut module).expect("write")
+}
+
+/// The text from `define` on, without the blank lines between blocks.
+fn definitions(module: &llvm_rust_ir::Module) -> String {
+    let printed = print_module(module);
+    let start = printed.find("define ").expect("a definition");
+    printed[start..]
+        .lines()
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[test]
+fn callbr_blockaddress_arguments_become_label_constraints() {
+    // Before label constraints, a callbr passed its indirect destinations
+    // as trailing blockaddress arguments, and parseFunctionBody turns them
+    // into labels: `!` goes on the constraints of those arguments. Rust put
+    // it on the last constraints, often clobbers, and changed the shared
+    // inline asm in place, so the second callbr kept its blockaddress and
+    // neither call got a new function type. The text is the C++ oracle's.
+    let cases = [
+        (
+            "define void @f(i32 %x) {\n  callbr void asm \"\", \"r,X,~{memory}\"(i32 %x, ptr blockaddress(@f, %b))\n          to label %a [label %b]\na:\n  ret void\nb:\n  ret void\n}\n",
+            "define void @f(i32 %x) {\n  callbr void asm \"\", \"r,!X,~{memory}\"(i32 %x)\n          to label %a [label %b]\na:                                                ; preds = %0\n  ret void\nb:                                                ; preds = %0\n  ret void\n}",
+        ),
+        (
+            "define void @f(i32 %x) {\n  callbr void asm \"\", \"r,X\"(i32 %x, ptr blockaddress(@f, %b))\n          to label %a [label %b]\na:\n  callbr void asm \"\", \"r,X\"(i32 %x, ptr blockaddress(@f, %b))\n          to label %c [label %b]\nb:\n  ret void\nc:\n  ret void\n}\n",
+            "define void @f(i32 %x) {\n  callbr void asm \"\", \"r,!X\"(i32 %x)\n          to label %a [label %b]\na:                                                ; preds = %0\n  callbr void asm \"\", \"r,!X\"(i32 %x)\n          to label %c [label %b]\nb:                                                ; preds = %a, %0\n  ret void\nc:                                                ; preds = %a\n  ret void\n}",
+        ),
+        (
+            "define void @f(i32 %x) {\n  callbr void asm \"\", \"r,X,X,~{memory}\"(i32 %x, ptr blockaddress(@f, %b), ptr blockaddress(@f, %c))\n          to label %a [label %b, label %c]\na:\n  ret void\nb:\n  ret void\nc:\n  ret void\n}\n",
+            "define void @f(i32 %x) {\n  callbr void asm \"\", \"r,!X,!X,~{memory}\"(i32 %x)\n          to label %a [label %b, label %c]\na:                                                ; preds = %0\n  ret void\nb:                                                ; preds = %0\n  ret void\nc:                                                ; preds = %0\n  ret void\n}",
+        ),
+    ];
+    for (source, expected) in cases {
+        let read = read_bitcode(&old_callbr_bitcode(source)).expect("read");
+        verify_module(&read).expect("verify");
+        assert_eq!(definitions(&read), expected);
+        // The upgraded calls write and read back unchanged.
+        let mut again = read;
+        let reread = read_bitcode(&write_bitcode(&mut again).expect("write")).expect("reread");
+        assert_eq!(definitions(&reread), expected);
+    }
+}
+
+#[test]
+fn callbr_blockaddress_arguments_that_are_not_the_destinations_are_rejected() {
+    let body = |call: &str| {
+        format!(
+            "define void @f(i32 %x, ptr %p) {{\n  {call}\n          to label %a [label %b]\na:\n  ret void\nb:\n  ret void\n}}\n"
+        )
+    };
+    let cases = [
+        // A blockaddress of another block, and an argument that is none.
+        (
+            "callbr void asm \"\", \"r,X\"(i32 %x, ptr blockaddress(@f, %a))",
+            "callbr argument does not match indirect dest",
+        ),
+        (
+            "callbr void asm \"\", \"r,X\"(i32 %x, ptr %p)",
+            "callbr argument does not match indirect dest",
+        ),
+        // divergence D-0009: with fewer arguments than destinations, C++
+        // erases from before the first argument (an assertion, or a crash
+        // without assertions). When the new labels come before an output,
+        // InlineAsm::verify fails in assertion builds, and the release build
+        // prints `"!=*m,=r"`, which its parser rejects.
+        (
+            "callbr void asm \"\", \"\"()",
+            "callbr argument does not match indirect dest",
+        ),
+        (
+            "%r = callbr i32 asm \"\", \"=*m,=r\"(ptr blockaddress(@f, %b))",
+            "output constraint occurs after input, clobber or label constraint",
+        ),
+    ];
+    for (call, message) in cases {
+        let error = read_bitcode(&old_callbr_bitcode(&body(call))).expect_err(call);
+        assert_eq!(
+            error.to_string(),
+            format!("bitcode error: {message}"),
+            "{call}"
+        );
+    }
 }

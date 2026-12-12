@@ -152,6 +152,113 @@ needs no test.
 - **Reason:** ADR-0010 exception 1.
 - **Upstream:** not reported yet. Found by `cargo xtask fuzz assemble`.
 
+## D-0006: metadata block that ends with an unresolved forward reference
+
+- **Input:** `llvm-dis` on a metadata block in which a record refers to a
+  metadata ID that no record of the block defines, as in `!0 = !{!1}` with
+  nothing at `!1` (`rn_typed_bitcode.py metadata_fwd_ref_block`). Fuzz inputs
+  of this kind also hid a type that is its own vtable holder behind the
+  reference.
+- **C++** (oracle at upstream 4dd1446f1649):
+  - At the end of every metadata block, `parseMetadata` resolves the forward
+    references left by lazy loading (`resolveForwardRefsAndPlaceholders`).
+  - Without a lazy-loading index (always, for `llvm-dis`) it fails the
+    assertion `ID < (MDStringRef.size()) + GlobalMetadataBitPosIndex.size()`
+    in `lazyLoadOneMetadata`.
+  - Without assertions, it reads past the index and crashes.
+- **Rust:** rejects the module at the end of the block: `Invalid metadata:
+  unresolved forward references at the end of the block`. References from
+  instructions, which C++ does check, get its messages: `Invalid function
+  metadata: outgoing forward refs` at the end of a function, and `Invalid
+  metadata: fwd refs into function blocks` when a function's metadata block
+  starts.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found by `cargo xtask fuzz disassemble`
+  with AddressSanitizer: the printer then recursed through the cycle.
+
+## D-0007: a 254th custom synchronization scope
+
+- **Input:** `llvm-as` on a module that uses 254 distinct custom scopes,
+  such as `fence syncscope("s0") seq_cst` up to `"s253"`; also an NVVM `.cta.`
+  atomic or an AMDGPU atomic whose upgrade adds the 254th scope (`block` or
+  `agent`).
+- **C++** (oracle at upstream 4dd1446f1649, assertions on):
+  `LLVMContextImpl::getOrInsertSyncScopeID` numbers scopes in a `uint8_t`
+  after `singlethread` (0) and the system scope (1), and fails the assertion
+  `Hit the maximum number of synchronization scopes allowed!` once 255 IDs
+  are taken. Without assertions the IDs wrap: of 256 scopes, two fences
+  print without theirs.
+- **Rust:** rejects the module: `too many custom synchronization scopes`, or
+  `call to @llvm.nvvm.atomic.add.gen.f.cta.f32 upgrades to a 254th custom
+  synchronization scope, past LLVM's limit` (`the AMDGPU atomic upgrade
+  needs ...`). The upgrades used to fall back to the system scope. The
+  bitcode reader adds a scope when an instruction uses it, so a name table
+  with more names than the module uses is accepted, where C++ adds every
+  name and fails the assertion.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found in review.
+
+## D-0008: inline asm constraints that C++ reads out of bounds
+
+- **Input:**
+  - In text IR, a constraint whose `^` or `@N` code asks for more letters
+    than are left, as in `"^R"`, or an `@` that no digit from 1 to 9
+    follows, as in `"@0r"`.
+  - In bitcode, an inline asm whose constraints do not fit its function
+    type, such as `"r,r"` with one parameter.
+  - In bitcode, a call that passes fewer arguments than its inline asm
+    takes: the call and the inline asm each have a function type.
+- **C++** (oracle at upstream 4dd1446f1649):
+  - `InlineAsm::ConstraintInfo::Parse` steps past the end of the constraint
+    for `^` and `@N`. The assertion build happens to report `failed to
+    parse constraints`; the release build reports it and then crashes
+    (`^R`: segmentation fault). For `@` it fails the assertion `Expected a
+    digit!` or `Found a zero letter constraint!`, and without assertions
+    it accepts `@0r`.
+  - The `InlineAsm` constructor checks the constraints with
+    `cantFail(InlineAsm::verify(...))` in assertion builds only, so
+    `llvm-dis` stops at `UNREACHABLE` there. The release build prints
+    `call void asm "", "r,r"(i32 0)`, which its parser rejects.
+  - `Verifier::verifyInlineAsmCall` reads the missing argument: the
+    assertion `Param index out of bounds!` in `paramHasAttr` (or `Out of
+    bounds!` in `getArgOperand`). Without assertions it accepts the call.
+- **Rust:**
+  - The parser reports `failed to parse constraints` for both kinds of
+    constraint.
+  - The bitcode reader rejects the inline asm with `InlineAsm::verify`'s
+    message, such as `number of input constraints does not match number of
+    parameters`.
+  - The verifier, and the reader's `elementtype` upgrade of old inline asm
+    calls (`propagateAttributeTypes`, which reads `ArgTyIDs` past the end),
+    check the arguments that exist, and accept the call as the release
+    build does.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found while porting the constraint
+  checks.
+
+## D-0009: old callbr whose blockaddress arguments cannot become labels
+
+- **Input:** `llvm-dis` on a callbr from before label constraints (its
+  inline asm has none) that cannot be upgraded:
+  - It passes fewer arguments than it has indirect destinations, as in
+    `callbr void asm "", ""() to label %a [label %b]`.
+  - Its blockaddress arguments become labels in front of an output, as in
+    `callbr i32 asm "", "=*m,=r"(ptr blockaddress(@f, %b))`.
+- **C++** (oracle at upstream 4dd1446f1649):
+  - `parseFunctionBody` computes the first blockaddress argument as
+    `Args.size() - IndirectDests.size()` in unsigned arithmetic and erases
+    from there: the assertion in `SmallVectorImpl::erase` fails, and the
+    release build crashes (segmentation fault).
+  - The new inline asm fails `InlineAsm::verify` (`output constraint occurs
+    after input, clobber or label constraint`). Builds with assertions stop
+    at `cantFail`; the release build prints `"!=*m,=r"`, which its parser
+    rejects.
+- **Rust:** rejects the module with `callbr argument does not match
+  indirect dest`, C++'s message for blockaddress arguments that are not
+  the destinations, or with `InlineAsm::verify`'s message.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found while porting the upgrade.
+
 ## Closed
 
 None yet.

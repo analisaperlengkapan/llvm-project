@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use llvm_rust_ir::debug::{self, DebugKind, DebugNode, DebugRecord, DebugRecordKind};
+use llvm_rust_ir::inline_asm::{ConstraintKind, parse_constraints};
 use llvm_rust_ir::inst::alignment;
 use llvm_rust_ir::summary::{
     AllocInfo, CallsiteInfo, GlobalSummary, ImportType, MibInfo, ModuleSummary, RefKind,
@@ -410,6 +411,32 @@ struct FuncState {
     result_type_id: u32,
 }
 
+/// The type ID of each argument of a call to inline asm, which only the
+/// `elementtype` upgrade reads: other calls keep none.
+struct ArgTypeIds {
+    keep: bool,
+    ids: Vec<u32>,
+}
+
+impl ArgTypeIds {
+    fn new(keep: bool) -> Self {
+        Self {
+            keep,
+            ids: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, id: impl FnOnce() -> u32) {
+        if self.keep {
+            self.ids.push(id());
+        }
+    }
+
+    fn truncate(&mut self, len: usize) {
+        self.ids.truncate(len);
+    }
+}
+
 /// Each constant's type ID is the type set before it (`CurTyID` in C++).
 fn note_constant_type_ids(block: &Block, base: u32, type_ids: &mut FastHashMap<u32, u32>) {
     let mut current = NO_TYPE_ID;
@@ -485,10 +512,8 @@ pub fn read_bitcode_named(
         gc_names: Vec::new(),
         module_version: 1,
         old_pointer_elements: HashMap::new(),
-        old_pointee_by_type: FastHashMap::default(),
         old_type_elements: HashMap::new(),
         old_function_param_pointees: HashMap::new(),
-        old_function_slot_by_type: FastHashMap::default(),
         old_function_param_types: HashMap::new(),
         old_function_param_types_by_id: HashMap::new(),
         function_param_pointees: HashMap::new(),
@@ -501,6 +526,8 @@ pub fn read_bitcode_named(
         values: Vec::with_capacity((bytes.len() / 64).clamp(16, 1 << 22)),
         pending_globals: Vec::new(),
         pending_block_addresses: Vec::new(),
+        block_address_targets: FastHashMap::default(),
+        callbr_label_asms: FastHashMap::default(),
         pending_personalities: Vec::new(),
         pending_prefixes: Vec::new(),
         pending_prologues: Vec::new(),
@@ -517,6 +544,7 @@ pub fn read_bitcode_named(
         operand_bundle_tags: Vec::new(),
         sync_scope_names: Vec::new(),
         metadata_ids: Vec::new(),
+        metadata_forward_refs: Vec::new(),
         location_ids: FastHashMap::default(),
         metadata_kinds: FastHashMap::default(),
         next_metadata_id: 0,
@@ -693,7 +721,6 @@ pub fn read_bitcode_named(
         }
     }
     reader.upgrade_v1_comdats();
-    reader.upgrade_inline_asm_elementtypes();
     llvm_rust_ir::upgrade_landingpad_personality(&mut reader.module);
     llvm_rust_ir::upgrade_debug_intrinsics(&mut reader.module);
     reader.upgrade_module_flags();
@@ -835,13 +862,8 @@ struct Reader {
     gc_names: Vec<String>,
     module_version: u64,
     old_pointer_elements: HashMap<usize, TypeId>,
-    /// The lowest typed pointer slot of each opaque pointer type, and its
-    /// element type (see `old_pointee`).
-    old_pointee_by_type: FastHashMap<TypeId, (usize, TypeId)>,
     old_type_elements: HashMap<usize, usize>,
     old_function_param_pointees: HashMap<usize, Vec<Option<TypeId>>>,
-    /// The lowest old function type slot of each opaque function type.
-    old_function_slot_by_type: FastHashMap<TypeId, usize>,
     old_function_param_types: HashMap<usize, Vec<TypeId>>,
     old_function_param_types_by_id: HashMap<TypeId, Vec<TypeId>>,
     function_param_pointees: HashMap<FuncId, Vec<Option<TypeId>>>,
@@ -856,6 +878,12 @@ struct Reader {
     values: Vec<ValueRef>,
     pending_globals: Vec<(GlobalId, u32)>,
     pending_block_addresses: Vec<(ConstId, u32, u32)>,
+    /// The function value and block number of each pending blockaddress,
+    /// which the callbr upgrade compares before they resolve.
+    block_address_targets: FastHashMap<ConstId, (u32, u32)>,
+    /// The inline asm each callbr upgrade made, by original and new type:
+    /// InlineAsm::get gives one constant for each.
+    callbr_label_asms: FastHashMap<(ConstId, TypeId), ConstId>,
     pending_personalities: Vec<(FuncId, u32)>,
     pending_prefixes: Vec<(FuncId, u32)>,
     pending_prologues: Vec<(FuncId, u32)>,
@@ -876,6 +904,9 @@ struct Reader {
     operand_bundle_tags: Vec<String>,
     sync_scope_names: Vec<String>,
     metadata_ids: Vec<Option<MetadataId>>,
+    /// Indices into `metadata_ids` that a reference reached before their
+    /// record (BitcodeReaderMetadataList::ForwardReference).
+    metadata_forward_refs: Vec<usize>,
     location_ids: FastHashMap<LocationKey, MetadataId>,
     metadata_kinds: FastHashMap<u64, String>,
     next_metadata_id: u64,
@@ -2556,24 +2587,10 @@ impl Reader {
     /// Records that type slot `slot`, a typed pointer, points to `elem`.
     fn record_old_pointer(&mut self, slot: usize, elem: TypeId) {
         self.old_pointer_elements.insert(slot, elem);
-        let ty = self.types[slot];
-        self.old_pointee_by_type
-            .entry(ty)
-            .and_modify(|lowest| {
-                if slot < lowest.0 {
-                    *lowest = (slot, elem);
-                }
-            })
-            .or_insert((slot, elem));
     }
 
     /// Records the parameter pointees of the old function type at `slot`.
     fn record_old_function_pointees(&mut self, slot: usize, params: Vec<Option<TypeId>>) {
-        let ty = self.types[slot];
-        self.old_function_slot_by_type
-            .entry(ty)
-            .and_modify(|lowest| *lowest = (*lowest).min(slot))
-            .or_insert(slot);
         self.old_function_param_pointees.insert(slot, params);
     }
 
@@ -2587,17 +2604,6 @@ impl Reader {
                 .and_then(|elem| self.old_pointer_elements.get(elem))
                 .copied()
         })
-    }
-
-    /// The element type of a typed pointer known only by its opaque type.
-    ///
-    /// Typed pointers to different elements share one opaque type. C++ knows
-    /// each value's own type slot; the reader keeps a value's slot where the
-    /// record gives it (`slot_pointee`, `FuncState::pointees`) and otherwise
-    /// takes the lowest slot of the type, so the answer is one lookup and
-    /// does not depend on hash order.
-    fn old_pointee(&self, ptr_ty: TypeId) -> Option<TypeId> {
-        self.old_pointee_by_type.get(&ptr_ty).map(|&(_, elem)| elem)
     }
 
     fn fill_pointer_type_attributes(
@@ -3369,68 +3375,175 @@ impl Reader {
         }
     }
 
-    fn inline_asm_pointee(&self, fn_ty: TypeId, position: usize, arg: Operand) -> Option<TypeId> {
-        self.old_function_slot_by_type
-            .get(&fn_ty)
-            .and_then(|slot| self.old_function_param_pointees.get(slot))
-            .and_then(|pointees| pointees.get(position).copied().flatten())
-            .or_else(|| self.old_pointee(arg.ty))
+    /// The constraint string of an inline asm record, which must fit the
+    /// function type: in builds with assertions, C++ checks every inline asm
+    /// it creates with `InlineAsm::verify` and stops at a failure; without
+    /// them it reads a module that its own parser rejects (divergence
+    /// D-0008).
+    fn inline_asm_constraints(&self, fn_ty: TypeId, operands: &[u64]) -> Result<Vec<u8>> {
+        let constraints: Vec<u8> = operands.iter().map(|byte| *byte as u8).collect();
+        llvm_rust_ir::inline_asm::verify(&self.module.types, fn_ty, &constraints)
+            .map_err(Error::bitcode)?;
+        Ok(constraints)
     }
 
-    /// Old inline asm operands used typed pointers; modern IR records the
-    /// pointee with `elementtype` on indirect (`*`) operands.
-    fn upgrade_inline_asm_elementtypes(&mut self) {
-        let mut updates = Vec::new();
-        for (function_id, function) in self.module.functions.iter() {
-            for (inst_id, inst) in function.insts.iter() {
-                let data = match &inst.kind {
-                    InstKind::Call { data, .. }
-                    | InstKind::CallBr { data, .. }
-                    | InstKind::Invoke { data, .. } => data,
-                    _ => continue,
-                };
-                let constraints = match data.callee.kind() {
-                    OperandKind::Const(id) => match &self.module.constant(id).kind {
-                        ConstKind::InlineAsm(asm) => asm.constraints.clone(),
-                        _ => continue,
-                    },
-                    _ => continue,
-                };
-                let segments: Vec<&[u8]> = constraints.split(|byte| *byte == b',').collect();
-                for (position, arg) in data.args.iter().enumerate() {
-                    let Some(segment) = segments.get(position) else {
-                        continue;
-                    };
-                    if !segment.contains(&b'*') {
-                        continue;
-                    }
-                    if data.arg_attrs[position]
-                        .iter()
-                        .any(|attr| attr.0.starts_with("elementtype"))
-                    {
-                        continue;
-                    }
-                    let Some(pointee) = self.inline_asm_pointee(data.fn_ty, position, *arg) else {
-                        continue;
-                    };
-                    updates.push((function_id, inst_id, position, pointee));
-                }
+    /// `getPtrElementTypeByID`: the element type of the typed pointer type
+    /// `id`. A virtual type ID, such as a GEP result's, has none.
+    fn ptr_element_type_by_id(&self, id: u32) -> Option<TypeId> {
+        let ty = *self.types.get(id as usize)?;
+        if !self.module.types.is_valid(ty) || !matches!(self.module.types.get(ty), Type::Pointer(_))
+        {
+            return None;
+        }
+        self.old_type_id_type(self.contained_type_id(id, 0))
+    }
+
+    fn is_inline_asm(&self, callee: Operand) -> bool {
+        matches!(callee.kind(), OperandKind::Const(id)
+            if matches!(self.module.constant(id).kind, ConstKind::InlineAsm(_)))
+    }
+
+    /// The callbr upgrade of `parseFunctionBody`. Before label constraints a
+    /// callbr passed its indirect destinations as trailing blockaddress
+    /// arguments. If the inline asm has no label constraint, those
+    /// arguments must be blockaddresses of `function`'s indirect
+    /// destinations (block numbers `indirect`), in order. Returns how many
+    /// arguments stay, or `None` when there is nothing to upgrade.
+    fn callbr_blockaddress_args(
+        &self,
+        callee: Operand,
+        function: FuncId,
+        args: &[Operand],
+        indirect: &[u64],
+    ) -> Result<Option<usize>> {
+        let OperandKind::Const(id) = callee.kind() else {
+            return Ok(None);
+        };
+        let ConstKind::InlineAsm(asm) = &self.module.constant(id).kind else {
+            return Ok(None);
+        };
+        if indirect.is_empty()
+            || parse_constraints(&asm.constraints)
+                .iter()
+                .any(|constraint| constraint.kind == ConstraintKind::Label)
+        {
+            return Ok(None);
+        }
+        let mismatch = || Error::bitcode("callbr argument does not match indirect dest");
+        // With fewer arguments than destinations, C++ erases from before the
+        // first argument and fails an assertion (divergence D-0009).
+        let kept = args
+            .len()
+            .checked_sub(indirect.len())
+            .ok_or_else(mismatch)?;
+        for (arg, &block) in args[kept..].iter().zip(indirect) {
+            let target = match arg.kind() {
+                OperandKind::Const(id) => self.block_address_targets.get(&id),
+                _ => None,
+            };
+            let matches = target.is_some_and(|&(function_value, block_number)| {
+                matches!(
+                    self.values.get(function_value as usize),
+                    Some(ValueRef::Function(of)) if *of == function
+                ) && u64::from(block_number) == block
+            });
+            if !matches {
+                return Err(mismatch());
             }
         }
-        for (function_id, inst_id, position, pointee) in updates {
-            let mut text = String::from("elementtype(");
-            llvm_rust_ir::ty::write_type(&mut text, &self.module.types, pointee);
-            text.push(')');
-            if let InstKind::Call { data, .. }
-            | InstKind::CallBr { data, .. }
-            | InstKind::Invoke { data, .. } =
-                &mut self.module.functions[function_id].insts[inst_id].kind
+        Ok(Some(kept))
+    }
+
+    /// The inline asm `callee` of type `fn_ty`, whose constraints for
+    /// arguments from `kept` on become labels.
+    fn callbr_label_asm(&mut self, callee: Operand, fn_ty: TypeId, kept: usize) -> Result<Operand> {
+        let OperandKind::Const(id) = callee.kind() else {
+            return Ok(callee);
+        };
+        if let Some(&upgraded) = self.callbr_label_asms.get(&(id, fn_ty)) {
+            return Ok(Operand::constant(callee.ty, upgraded));
+        }
+        let constant = self.module.constant(id);
+        let ConstKind::InlineAsm(asm) = &constant.kind else {
+            return Ok(callee);
+        };
+        let ty = constant.ty;
+        let mut data = asm.as_ref().clone();
+        let parsed = parse_constraints(&data.constraints);
+        let mut constraints = Vec::with_capacity(data.constraints.len() + parsed.len());
+        let mut arg_no = 0;
+        for (index, segment) in data.constraints.split(|byte| *byte == b',').enumerate() {
+            if index > 0 {
+                constraints.push(b',');
+            }
+            if parsed
+                .get(index)
+                .is_some_and(|constraint| constraint.has_arg())
             {
-                let mut attrs = data.arg_attrs[position].as_ref().clone();
-                attrs.push(Attribute(text));
-                data.arg_attrs[position] = Arc::new(attrs);
+                if arg_no >= kept {
+                    constraints.push(b'!');
+                }
+                arg_no += 1;
             }
+            constraints.extend_from_slice(segment);
         }
+        // C++ assertion builds check the new inline asm too (divergence
+        // D-0009).
+        llvm_rust_ir::inline_asm::verify(&self.module.types, fn_ty, &constraints)
+            .map_err(Error::bitcode)?;
+        data.constraints = constraints;
+        data.fn_ty = fn_ty;
+        let upgraded = self
+            .module
+            .add_constant(Constant::new(ty, ConstKind::InlineAsm(Box::new(data))));
+        self.callbr_label_asms.insert((id, fn_ty), upgraded);
+        Ok(Operand::constant(callee.ty, upgraded))
+    }
+
+    /// `propagateAttributeTypes` for inline asm. Old bitcode gave an indirect
+    /// (`*`) operand a typed pointer; its element type becomes the operand's
+    /// `elementtype`. `arg_type_ids` holds C++'s `ArgTyIDs`: the call's own
+    /// parameter type IDs, then those of the variadic arguments. Bitcode
+    /// with opaque pointers has no element type, so an indirect operand
+    /// without `elementtype` is an error there.
+    fn upgrade_inline_asm_elementtypes(
+        &self,
+        callee: Operand,
+        arg_type_ids: &ArgTypeIds,
+        arg_attrs: &mut [Arc<Vec<Attribute>>],
+    ) -> Result<()> {
+        let OperandKind::Const(id) = callee.kind() else {
+            return Ok(());
+        };
+        let ConstKind::InlineAsm(asm) = &self.module.constant(id).kind else {
+            return Ok(());
+        };
+        let mut arg_no = 0;
+        for constraint in parse_constraints(&asm.constraints) {
+            if !constraint.has_arg() {
+                continue;
+            }
+            // A call can pass fewer arguments than its inline asm takes, and
+            // C++ then reads past them (divergence D-0008).
+            let (Some(attrs), Some(&type_id)) =
+                (arg_attrs.get_mut(arg_no), arg_type_ids.ids.get(arg_no))
+            else {
+                break;
+            };
+            if constraint.is_indirect
+                && !attrs.iter().any(|attr| attr.0.starts_with("elementtype("))
+            {
+                let element = self
+                    .ptr_element_type_by_id(type_id)
+                    .ok_or_else(|| Error::bitcode("Missing element type for inline asm upgrade"))?;
+                let mut text = String::from("elementtype(");
+                llvm_rust_ir::ty::write_type(&mut text, &self.module.types, element);
+                text.push(')');
+                Arc::make_mut(attrs).push(Attribute(text));
+            }
+            arg_no += 1;
+        }
+        Ok(())
     }
 
     fn upgrade_v1_comdats(&mut self) {
@@ -4269,7 +4382,7 @@ impl Reader {
                 self.read_constant_kind_with_locals(*code, *ty, record, None, 0)?;
             self.module.constants[id] = Constant::new(*ty, kind);
             if let Some((function, block)) = pending {
-                self.pending_block_addresses.push((id, function, block));
+                self.note_block_address(id, function, block);
             }
         }
         Ok(())
@@ -5762,6 +5875,27 @@ impl Reader {
     fn read_metadata_block(
         &mut self,
         block: &Block,
+        function: Option<&mut FuncState>,
+    ) -> Result<()> {
+        if function.is_some() && self.has_metadata_forward_refs() {
+            return Err(Error::bitcode(
+                "Invalid metadata: fwd refs into function blocks",
+            ));
+        }
+        self.read_metadata_records(block, function)?;
+        // C++ resolves what is left by lazy loading, which fails an
+        // assertion when the block was not indexed for it (D-0006).
+        if self.has_metadata_forward_refs() {
+            return Err(Error::bitcode(
+                "Invalid metadata: unresolved forward references at the end of the block",
+            ));
+        }
+        Ok(())
+    }
+
+    fn read_metadata_records(
+        &mut self,
+        block: &Block,
         mut function: Option<&mut FuncState>,
     ) -> Result<()> {
         let records: Vec<&Record> = block.records().collect();
@@ -6240,6 +6374,29 @@ impl Reader {
     }
 
     fn metadata_slot(&mut self, bc_id: u64) -> Result<MetadataId> {
+        let (id, index, created) = self.metadata_slot_entry(bc_id)?;
+        if created {
+            self.metadata_forward_refs.push(index);
+        }
+        Ok(id)
+    }
+
+    /// MetadataList::hasFwdRefs. A passing check drops every entry, so each
+    /// forward reference is looked at once more after its definition.
+    fn has_metadata_forward_refs(&mut self) -> bool {
+        let ids = &self.metadata_ids;
+        let metadata = &self.module.metadata;
+        self.metadata_forward_refs.retain(|&index| {
+            ids.get(index)
+                .copied()
+                .flatten()
+                .is_some_and(|id| matches!(metadata.get(id), Metadata::Placeholder))
+        });
+        !self.metadata_forward_refs.is_empty()
+    }
+
+    /// Returns the entry for `bc_id`, its index and whether it is new.
+    fn metadata_slot_entry(&mut self, bc_id: u64) -> Result<(MetadataId, usize, bool)> {
         let index = usize::try_from(bc_id)
             .ok()
             .and_then(|value| value.checked_sub(1))
@@ -6251,11 +6408,11 @@ impl Reader {
             self.metadata_ids.resize(index + 1, None);
         }
         if let Some(id) = self.metadata_ids[index] {
-            return Ok(id);
+            return Ok((id, index, false));
         }
         let id = self.module.add_metadata(Metadata::Placeholder);
         self.metadata_ids[index] = Some(id);
-        Ok(id)
+        Ok((id, index, true))
     }
 
     fn store_old_metadata(
@@ -6282,7 +6439,8 @@ impl Reader {
             .next_metadata_id
             .checked_add(1)
             .ok_or_else(|| Error::bitcode("metadata id overflow"))?;
-        let id = self.metadata_slot(self.next_metadata_id)?;
+        // A definition, not a reference: it resolves its slot at once.
+        let (id, _, _) = self.metadata_slot_entry(self.next_metadata_id)?;
         let is_node = matches!(metadata, Metadata::Node { .. });
         *self.module.metadata.get_mut(id) = metadata;
         if is_node {
@@ -6872,7 +7030,7 @@ impl Reader {
             let id = self.module.add_constant(Constant::new(*ty, kind));
             ids[index] = id;
             if let Some((function, block)) = pending {
-                self.pending_block_addresses.push((id, function, block));
+                self.note_block_address(id, function, block);
             }
         }
         for (index, (_, ty, _, _)) in records.iter().enumerate() {
@@ -6890,7 +7048,7 @@ impl Reader {
                 self.read_constant_kind_with_locals(*code, *ty, record, Some(&ids), local_base)?;
             self.module.constants[id] = Constant::new(*ty, kind);
             if let Some((function, block)) = pending {
-                self.pending_block_addresses.push((id, function, block));
+                self.note_block_address(id, function, block);
             }
         }
         Ok(ids)
@@ -7038,15 +7196,14 @@ impl Reader {
                     .map(|byte| *byte as u8)
                     .collect();
                 upgrade_inline_asm_string(&mut asm);
+                let constraints = self.inline_asm_constraints(
+                    fn_ty,
+                    record.operands.slice(constraints_start..constraints_end)?,
+                )?;
                 ConstKind::InlineAsm(Box::new(InlineAsmData {
                     fn_ty,
                     asm,
-                    constraints: record
-                        .operands
-                        .slice(constraints_start..constraints_end)?
-                        .iter()
-                        .map(|byte| *byte as u8)
-                        .collect(),
+                    constraints,
                     sideeffect: flags & 1 != 0,
                     alignstack: flags & 2 != 0,
                     inteldialect: flags & 4 != 0,
@@ -7093,15 +7250,14 @@ impl Reader {
                     .map(|byte| *byte as u8)
                     .collect();
                 upgrade_inline_asm_string(&mut asm);
+                let constraints = self.inline_asm_constraints(
+                    fn_ty,
+                    record.operands.slice(constraints_start..constraints_end)?,
+                )?;
                 ConstKind::InlineAsm(Box::new(InlineAsmData {
                     fn_ty,
                     asm,
-                    constraints: record
-                        .operands
-                        .slice(constraints_start..constraints_end)?
-                        .iter()
-                        .map(|byte| *byte as u8)
-                        .collect(),
+                    constraints,
                     sideeffect: flags & 1 != 0,
                     alignstack: flags & 2 != 0,
                     inteldialect: flags & 4 != 0,
@@ -7612,7 +7768,13 @@ impl Reader {
         Ok((kind, pending))
     }
 
+    fn note_block_address(&mut self, id: ConstId, function: u32, block: u32) {
+        self.pending_block_addresses.push((id, function, block));
+        self.block_address_targets.insert(id, (function, block));
+    }
+
     fn resolve_block_addresses(&mut self) -> Result<()> {
+        self.block_address_targets = FastHashMap::default();
         let pending = core::mem::take(&mut self.pending_block_addresses);
         for (constant, function_value, block_index) in pending {
             let function = match self.values.get(function_value as usize).copied() {
@@ -7882,6 +8044,13 @@ impl Reader {
             .get(self.body_index())
             .ok_or_else(|| Error::bitcode("function body without a declaration"))?;
         self.next_body += 1;
+        // BitcodeReader::parseFunctionBody checks this before and after the
+        // body; lazy loading crashes on these instead (D-0006).
+        if self.has_metadata_forward_refs() {
+            return Err(Error::bitcode(
+                "Invalid function metadata: incoming forward references",
+            ));
+        }
         let metadata_base = self.next_metadata_id;
         let base = self.values.len() as u32;
         let param_count = self.module.functions[id].param_count() as u32;
@@ -8012,6 +8181,11 @@ impl Reader {
                 if !function.local(*local).is_param() && function.local(*local).def().is_none())
         }) {
             return Err(Error::bitcode("Never resolved value found in function"));
+        }
+        if self.has_metadata_forward_refs() {
+            return Err(Error::bitcode(
+                "Invalid function metadata: outgoing forward refs",
+            ));
         }
         if saw_declare_blocks {
             self.assign_unnamed_slots(state.id)?;
@@ -9858,10 +10032,12 @@ impl Reader {
                 };
                 let calling_conv = ((flags >> 1) & 0x3ff) as u32;
                 let (callee, mut index) = self.decode_typed_value(record, 2, inst_id, state)?;
+                let mut fn_type_id = NO_TYPE_ID;
                 let fn_ty = if self.old_type_ids.enabled {
                     // The callee's own element type, as C++ takes it.
                     let fn_id =
                         self.contained_type_id(self.operand_type_id(record, 2, inst_id, state), 0);
+                    fn_type_id = fn_id;
                     state.result_type_id = self.contained_type_id(fn_id, 0);
                     self.old_type_id_type(fn_id)
                         .ok_or_else(|| Error::bitcode("call without a function type"))?
@@ -9894,12 +10070,14 @@ impl Reader {
                     }
                 };
                 let mut args = Vec::with_capacity(params.len());
+                let mut arg_type_ids = ArgTypeIds::new(self.is_inline_asm(callee));
                 for (position, param_ty) in params.iter().enumerate() {
                     let (mut arg, next) = if self.fixed_param_is_metadata(fn_ty, position) {
                         self.decode_metadata_value(record, index, inst_id)?
                     } else {
                         self.decode_value(record, index, inst_id, state)?
                     };
+                    arg_type_ids.push(|| self.contained_type_id(fn_type_id, position + 1));
                     index = next;
                     if arg.ty == INVALID_TYPE {
                         arg.ty = *param_ty;
@@ -9912,6 +10090,7 @@ impl Reader {
                 if varargs {
                     while index < record.operands.len() {
                         let (arg, next) = self.decode_typed_value(record, index, inst_id, state)?;
+                        arg_type_ids.push(|| self.operand_type_id(record, index, inst_id, state));
                         args.push(arg);
                         index = next;
                     }
@@ -9934,6 +10113,7 @@ impl Reader {
                         arg_attrs[slot] = attrs;
                     }
                 }
+                self.upgrade_inline_asm_elementtypes(callee, &arg_type_ids, &mut arg_attrs)?;
                 let result = if self.module.types.get(ret_ty).is_void() {
                     None
                 } else {
@@ -9990,9 +10170,9 @@ impl Reader {
                     FastMath::default()
                 };
                 let fn_ty = self.type_at(record.operands.at(index)?)?;
+                let fn_type_id = u32::try_from(record.operands.at(index)?).unwrap_or(NO_TYPE_ID);
                 if self.old_type_ids.enabled {
-                    let fn_id = u32::try_from(record.operands.at(index)?).unwrap_or(NO_TYPE_ID);
-                    state.result_type_id = self.contained_type_id(fn_id, 0);
+                    state.result_type_id = self.contained_type_id(fn_type_id, 0);
                 }
                 index += 1;
                 let (callee, next) = self.decode_typed_value(record, index, inst_id, state)?;
@@ -10006,6 +10186,7 @@ impl Reader {
                     _ => return Err(Error::bitcode("call with a non-function type")),
                 };
                 let mut args = Vec::new();
+                let mut arg_type_ids = ArgTypeIds::new(self.is_inline_asm(callee));
                 for position in 0..fixed {
                     let (arg, next) = if self.fixed_param_is_metadata(fn_ty, position) {
                         self.decode_metadata_value(record, index, inst_id)?
@@ -10015,12 +10196,14 @@ impl Reader {
                             .unwrap_or(INVALID_TYPE);
                         self.decode_value_as(record, index, inst_id, state, expected)?
                     };
+                    arg_type_ids.push(|| self.contained_type_id(fn_type_id, position + 1));
                     args.push(arg);
                     index = next;
                 }
                 if varargs {
                     while index < record.operands.len() {
                         let (arg, next) = self.decode_typed_value(record, index, inst_id, state)?;
+                        arg_type_ids.push(|| self.operand_type_id(record, index, inst_id, state));
                         args.push(arg);
                         index = next;
                     }
@@ -10043,6 +10226,7 @@ impl Reader {
                         })?;
                     *slot = attrs;
                 }
+                self.upgrade_inline_asm_elementtypes(callee, &arg_type_ids, &mut arg_attrs)?;
                 let tail = if flags & (1 << 14) != 0 {
                     TailKind::MustTail
                 } else if flags & 1 != 0 {
@@ -10119,6 +10303,7 @@ impl Reader {
                     return Err(Error::bitcode("truncated callbr destinations"));
                 }
                 let mut indirect_dests = Vec::with_capacity(indirect_count);
+                let mut indirect_numbers = Vec::with_capacity(indirect_count);
                 for _ in 0..indirect_count {
                     let destination = record
                         .operands
@@ -10127,6 +10312,7 @@ impl Reader {
                         .ok_or_else(|| Error::bitcode("truncated callbr destinations"))?;
                     index += 1;
                     indirect_dests.push(self.block_at(state, destination as usize)?);
+                    indirect_numbers.push(destination);
                 }
                 let fn_slot = record
                     .operands
@@ -10134,9 +10320,9 @@ impl Reader {
                     .copied()
                     .ok_or_else(|| Error::bitcode("callbr record has no function type"))?;
                 let fn_ty = self.type_at(fn_slot)?;
+                let fn_type_id = u32::try_from(fn_slot).unwrap_or(NO_TYPE_ID);
                 if self.old_type_ids.enabled {
-                    let fn_id = u32::try_from(fn_slot).unwrap_or(NO_TYPE_ID);
-                    state.result_type_id = self.contained_type_id(fn_id, 0);
+                    state.result_type_id = self.contained_type_id(fn_type_id, 0);
                 }
                 index += 1;
                 let (callee, next) = self.decode_typed_value(record, index, inst_id, state)?;
@@ -10150,6 +10336,7 @@ impl Reader {
                     _ => return Err(Error::bitcode("callbr with a non-function type")),
                 };
                 let mut args = Vec::new();
+                let mut arg_type_ids = ArgTypeIds::new(self.is_inline_asm(callee));
                 for position in 0..fixed {
                     let (arg, next) = if self.fixed_param_is_metadata(fn_ty, position) {
                         self.decode_metadata_value(record, index, inst_id)?
@@ -10159,12 +10346,14 @@ impl Reader {
                             .unwrap_or(INVALID_TYPE);
                         self.decode_value_as(record, index, inst_id, state, expected)?
                     };
+                    arg_type_ids.push(|| self.contained_type_id(fn_type_id, position + 1));
                     args.push(arg);
                     index = next;
                 }
                 if varargs {
                     while index < record.operands.len() {
                         let (arg, next) = self.decode_typed_value(record, index, inst_id, state)?;
+                        arg_type_ids.push(|| self.operand_type_id(record, index, inst_id, state));
                         args.push(arg);
                         index = next;
                     }
@@ -10187,42 +10376,18 @@ impl Reader {
                         })?;
                     *slot = attrs;
                 }
-                let trailing_blockaddresses = args.len() >= indirect_count
-                    && args[args.len() - indirect_count..].iter().all(|arg| {
-                        matches!(
-                            arg.kind(),
-                            OperandKind::Const(id)
-                                if matches!(
-                                    self.module.constant(id).kind,
-                                    ConstKind::BlockAddress { .. }
-                                )
-                        )
-                    });
-                if indirect_count > 0
-                    && trailing_blockaddresses
-                    && let OperandKind::Const(cid) = callee.kind()
-                    && let ConstKind::InlineAsm(asm) = &mut self.module.constants[cid].kind
+                let (mut fn_ty, mut callee) = (fn_ty, callee);
+                if let Some(kept) =
+                    self.callbr_blockaddress_args(callee, state.id, &args, &indirect_numbers)?
                 {
-                    let mut segments: Vec<Vec<u8>> = asm
-                        .constraints
-                        .split(|byte| *byte == b',')
-                        .map(<[u8]>::to_vec)
-                        .collect();
-                    if segments.len() >= indirect_count {
-                        let start = segments.len() - indirect_count;
-                        if segments[start..]
-                            .iter()
-                            .all(|segment| segment.first() != Some(&b'!'))
-                        {
-                            for segment in &mut segments[start..] {
-                                segment.insert(0, b'!');
-                            }
-                            asm.constraints = segments.join(&b',');
-                            args.truncate(args.len() - indirect_count);
-                            arg_attrs.truncate(arg_attrs.len() - indirect_count);
-                        }
-                    }
+                    args.truncate(kept);
+                    arg_attrs.truncate(kept);
+                    arg_type_ids.truncate(kept);
+                    let params = args.iter().map(|arg| arg.ty).collect();
+                    fn_ty = self.module.types.function(ret_ty, params, varargs);
+                    callee = self.callbr_label_asm(callee, fn_ty, kept)?;
                 }
+                self.upgrade_inline_asm_elementtypes(callee, &arg_type_ids, &mut arg_attrs)?;
                 let result = if self.module.types.get(ret_ty).is_void() {
                     None
                 } else {
@@ -10301,8 +10466,10 @@ impl Reader {
                 let callee_index = index;
                 let (callee, next) = self.decode_typed_value(record, index, inst_id, state)?;
                 index = next;
+                let mut fn_type_id = NO_TYPE_ID;
                 let fn_ty = match explicit_fn_ty {
                     Some((ty, fn_id)) => {
+                        fn_type_id = fn_id;
                         if self.old_type_ids.enabled {
                             state.result_type_id = self.contained_type_id(fn_id, 0);
                         }
@@ -10314,6 +10481,7 @@ impl Reader {
                             self.operand_type_id(record, callee_index, inst_id, state),
                             0,
                         );
+                        fn_type_id = fn_id;
                         state.result_type_id = self.contained_type_id(fn_id, 0);
                         self.old_type_id_type(fn_id)
                             .ok_or_else(|| Error::bitcode("invoke without a function type"))?
@@ -10332,6 +10500,7 @@ impl Reader {
                     _ => return Err(Error::bitcode("invoke with a non-function type")),
                 };
                 let mut args = Vec::new();
+                let mut arg_type_ids = ArgTypeIds::new(self.is_inline_asm(callee));
                 for position in 0..fixed {
                     let (arg, next) = if self.fixed_param_is_metadata(fn_ty, position) {
                         self.decode_metadata_value(record, index, inst_id)?
@@ -10341,12 +10510,14 @@ impl Reader {
                             .unwrap_or(INVALID_TYPE);
                         self.decode_value_as(record, index, inst_id, state, expected)?
                     };
+                    arg_type_ids.push(|| self.contained_type_id(fn_type_id, position + 1));
                     args.push(arg);
                     index = next;
                 }
                 if varargs {
                     while index < record.operands.len() {
                         let (arg, next) = self.decode_typed_value(record, index, inst_id, state)?;
+                        arg_type_ids.push(|| self.operand_type_id(record, index, inst_id, state));
                         args.push(arg);
                         index = next;
                     }
@@ -10369,6 +10540,7 @@ impl Reader {
                         })?;
                     *slot = attrs;
                 }
+                self.upgrade_inline_asm_elementtypes(callee, &arg_type_ids, &mut arg_attrs)?;
                 let result = if self.module.types.get(ret_ty).is_void() {
                     None
                 } else {
@@ -11566,10 +11738,8 @@ mod tests {
             gc_names: Vec::new(),
             module_version: 1,
             old_pointer_elements: HashMap::new(),
-            old_pointee_by_type: FastHashMap::default(),
             old_type_elements: HashMap::new(),
             old_function_param_pointees: HashMap::new(),
-            old_function_slot_by_type: FastHashMap::default(),
             old_function_param_types: HashMap::new(),
             old_function_param_types_by_id: HashMap::new(),
             function_param_pointees: HashMap::new(),
@@ -11583,6 +11753,8 @@ mod tests {
             pending_prefixes: Vec::new(),
             pending_prologues: Vec::new(),
             pending_block_addresses: Vec::new(),
+            block_address_targets: FastHashMap::default(),
+            callbr_label_asms: FastHashMap::default(),
             defined_functions: Vec::new(),
             next_body: 0,
             attr_groups,
@@ -11598,6 +11770,7 @@ mod tests {
             operand_bundle_tags: Vec::new(),
             sync_scope_names: Vec::new(),
             metadata_ids: Vec::new(),
+            metadata_forward_refs: Vec::new(),
             location_ids: FastHashMap::default(),
             metadata_kinds: FastHashMap::default(),
             next_metadata_id: 0,
@@ -11652,38 +11825,10 @@ mod tests {
             for k in order {
                 reader.record_old_pointer(2 + k, elems[k]);
             }
-            // Each slot keeps its own element type, and the shared opaque
-            // type always answers with the lowest slot's.
+            // Each slot keeps its own element type, though both share one
+            // opaque type.
             assert_eq!(reader.slot_pointee(2), Some(i8_ty));
             assert_eq!(reader.slot_pointee(3), Some(i32_ty));
-            assert_eq!(reader.old_pointee(ptr), Some(i8_ty));
-        }
-    }
-
-    #[test]
-    fn old_function_pointees_come_from_the_lowest_slot_of_the_type() {
-        for order in [[0, 1], [1, 0]] {
-            let mut reader = test_reader(Vec::new());
-            let i8_ty = reader.module.types.int(8);
-            let i32_ty = reader.module.types.int(32);
-            let ptr = reader.module.types.pointer();
-            let void = reader.module.types.void();
-            let fn_ty = reader.module.types.intern(Type::Function {
-                ret: void,
-                params: vec![ptr, ptr],
-                varargs: false,
-            });
-            reader.types = vec![fn_ty, fn_ty];
-            let params = [
-                vec![Some(i8_ty), Some(i32_ty)],
-                vec![Some(i8_ty), Some(i8_ty)],
-            ];
-            for k in order {
-                reader.record_old_function_pointees(k, params[k].clone());
-            }
-            let arg = Operand::local(ptr, 0);
-            assert_eq!(reader.inline_asm_pointee(fn_ty, 0, arg), Some(i8_ty));
-            assert_eq!(reader.inline_asm_pointee(fn_ty, 1, arg), Some(i32_ty));
         }
     }
 

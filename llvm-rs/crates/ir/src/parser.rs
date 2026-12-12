@@ -261,7 +261,7 @@ fn finish_parsed_module(
     upgrade_experimental_names(&mut parser.module);
     upgrade_target_names(&mut parser.module);
     upgrade_amdgpu_wmma(&mut parser.module);
-    upgrade_amdgpu_atomics(&mut parser.module);
+    upgrade_amdgpu_atomics(&mut parser.module)?;
     crate::sve::upgrade_aarch64_intrinsics(&mut parser.module);
     crate::nvvm::upgrade_nvvm_intrinsics(&mut parser.module)?;
     upgrade_ptest_intrinsics(&mut parser.module);
@@ -3953,7 +3953,7 @@ fn upgrade_amdgpu_wmma(module: &mut Module) {
         }
     }
 }
-fn upgrade_amdgpu_atomics(module: &mut Module) {
+fn upgrade_amdgpu_atomics(module: &mut Module) -> Result<()> {
     struct Work {
         function: FuncId,
         block: BlockId,
@@ -4087,7 +4087,7 @@ fn upgrade_amdgpu_atomics(module: &mut Module) {
     }
 
     if work.is_empty() {
-        return;
+        return Ok(());
     }
 
     let i32_ty = module.types.int(32);
@@ -4106,7 +4106,12 @@ fn upgrade_amdgpu_atomics(module: &mut Module) {
     let agent = module
         .intern_sync_scope("agent")
         .map(SyncScope::Custom)
-        .unwrap_or(SyncScope::System);
+        .ok_or_else(|| {
+            Error::parse(format!(
+                "the AMDGPU atomic upgrade needs {}",
+                crate::nvvm::TOO_MANY_SCOPES
+            ))
+        })?;
 
     for item in work {
         let size = module.type_store_size(item.value.ty).max(1);
@@ -4232,6 +4237,7 @@ fn upgrade_amdgpu_atomics(module: &mut Module) {
             module.retire_function(callee);
         }
     }
+    Ok(())
 }
 
 fn upgrade_ptest_intrinsics(module: &mut Module) {
@@ -13622,6 +13628,7 @@ impl<'a> Parser<'a> {
             Type::Function { ret, .. } => *ret,
             _ => ty,
         };
+        let callee_span = self.peek().span;
         let mut callee = self.parse_callee(function, callee_addrspace)?;
         self.queue_callee_addrspace(callee, callee_addrspace, self.peek().span)?;
         self.expect_punct('(')?;
@@ -13748,6 +13755,10 @@ impl<'a> Parser<'a> {
             && let ConstKind::InlineAsm(data) = &mut self.module.constants[id].kind
         {
             data.fn_ty = fn_ty;
+            // LLParser checks the constraints once the call's function type
+            // is known (`InlineAsm::verify`), and reports them at `asm`.
+            crate::inline_asm::verify(&self.module.types, fn_ty, &data.constraints)
+                .map_err(|message| Error::parse_at(message, callee_span))?;
         }
         if let OperandKind::Function(id) = callee.kind() {
             let name = self.module.name(self.module.functions[id].name);
