@@ -8058,7 +8058,13 @@ impl Reader {
             .checked_add(param_count)
             .and_then(|value| value.checked_add(1))
             .ok_or_else(|| Error::bitcode("too many function values"))?;
+        // Records that may hold an instruction, which bound the number of
+        // blocks (D-0003), and the instructions themselves with the size of
+        // each block, which only size the reserves below.
+        let mut record_count = 0usize;
         let mut inst_count = 0usize;
+        let mut block_sizes: Vec<usize> = Vec::new();
+        let mut block_size = 0usize;
         for item in &block.items {
             value_limit = value_limit
                 .checked_add(1)
@@ -8066,7 +8072,41 @@ impl Reader {
             match item {
                 Item::Record(record) => {
                     if record.code != FUNC_DECLAREBLOCKS && record.code != FUNC_BLOCKADDR_USERS {
+                        record_count += 1;
+                    }
+                    if !matches!(
+                        record.code,
+                        FUNC_DECLAREBLOCKS
+                            | FUNC_BLOCKADDR_USERS
+                            | FUNC_DEBUG_LOC
+                            | FUNC_DEBUG_LOC_AGAIN
+                            | FUNC_INST_OPERAND_BUNDLE
+                            | FUNC_DEBUG_RECORD_VALUE
+                            | FUNC_DEBUG_RECORD_DECLARE
+                            | FUNC_DEBUG_RECORD_ASSIGN
+                            | FUNC_DEBUG_RECORD_VALUE_SIMPLE
+                            | FUNC_DEBUG_RECORD_LABEL
+                            | FUNC_DEBUG_RECORD_DECLARE_VALUE
+                    ) {
                         inst_count += 1;
+                        block_size += 1;
+                        if matches!(
+                            record.code,
+                            FUNC_INST_RET
+                                | FUNC_INST_BR
+                                | FUNC_INST_SWITCH
+                                | FUNC_INST_INDIRECTBR
+                                | FUNC_INST_INVOKE
+                                | FUNC_INST_RESUME
+                                | FUNC_INST_UNREACHABLE
+                                | FUNC_INST_CLEANUPRET
+                                | FUNC_INST_CATCHRET
+                                | FUNC_INST_CATCHSWITCH
+                                | FUNC_INST_CALLBR
+                        ) {
+                            block_sizes.push(block_size);
+                            block_size = 0;
+                        }
                     }
                 }
                 Item::Block(child) => {
@@ -8125,15 +8165,18 @@ impl Reader {
                         // leaves a block empty: C++ prints IR that does not parse,
                         // or exhausts memory on a large count. Divergence D-0003.
                         let count = match record.operands.first() {
-                            Some(&count) if count != 0 && count <= inst_count as u64 => {
+                            Some(&count) if count != 0 && count <= record_count as u64 => {
                                 count as usize
                             }
                             _ => return Err(Error::bitcode("Invalid declareblocks record")),
                         };
                         let function = &mut self.module.functions[id];
                         function.is_declaration = false;
-                        for _ in 0..count {
-                            let block = function.add_block(None);
+                        for index in 0..count {
+                            let block = match block_sizes.get(index) {
+                                Some(&size) => function.add_block_with_capacity(None, size),
+                                None => function.add_block(None),
+                            };
                             state.blocks.push(block);
                         }
                         function.set_entry(state.blocks.first().copied());
