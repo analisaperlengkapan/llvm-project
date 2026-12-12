@@ -1,6 +1,8 @@
 // Generated from LLVM 23 Intrinsics.td via llvm-tblgen -gen-intrinsic-impl.
 // Do not edit by hand; regenerate with scripts/gen_intrinsic_attrs.py.
 
+use crate::intrinsics::{NameTable, name_table};
+
 /// Function attribute sets, indexed by the value stored in `INTRINSIC_ATTRS`.
 pub(crate) const FN_ATTRS: &[&str] = &[
     "",
@@ -457,8 +459,17 @@ pub(crate) const ARG_LISTS: &[&[(u8, u16)]] = &[
     &[(1, 1), (2, 1)],
 ];
 
-/// Sorted intrinsic base names with their function and argument attribute set indexes.
-pub(crate) const INTRINSIC_ATTRS: &[(&str, u16, u16)] = &[
+/// Declares the sorted intrinsic base names as a `NameTable` and, at the
+/// same index, their function and argument attribute set indexes.
+macro_rules! intrinsic_attrs {
+    ($(($name:literal, $fn_attrs:literal, $args:literal $(,)?)),* $(,)?) => {
+        pub(crate) static INTRINSIC_NAMES: NameTable = name_table![$($name),*];
+        pub(crate) static INTRINSIC_ATTR_SETS: &[(u16, u16)] = &[$(($fn_attrs, $args)),*];
+    };
+}
+
+// Sorted intrinsic base names with their function and argument attribute set indexes.
+intrinsic_attrs! {
     ("llvm.aarch64.addg", 59, 1),
     ("llvm.aarch64.break", 2, 5),
     ("llvm.aarch64.chkfeat", 59, 1),
@@ -18838,7 +18849,7 @@ pub(crate) const INTRINSIC_ATTRS: &[(&str, u16, u16)] = &[
     ("llvm.xcore.zext", 105, 1),
     ("llvm.xray.customevent", 107, 7),
     ("llvm.xray.typedevent", 107, 8),
-];
+}
 
 /// Canonical attribute order used by LLVM. Enum attributes precede integer attributes.
 pub(crate) const ATTR_ORDER: &[(&str, u16)] = &[
