@@ -410,6 +410,22 @@ impl DebugRecord {
     }
 }
 
+/// Returns a `DILocation` column as LLVM stores it.
+///
+/// `DILocation::getImpl` keeps 16 bits of column and sets a wider one to 0
+/// (unknown) instead of wrapping it.
+pub const fn location_column(column: u32) -> u32 {
+    if column >= 1 << 16 { 0 } else { column }
+}
+
+/// Returns a `DILocation` atom group as LLVM stores it.
+///
+/// `DILocation::getImpl` keeps 60 bits and sets a wider group to 0, because
+/// truncating it would wrap into another valid group.
+pub const fn location_atom_group(atom_group: u64) -> u64 {
+    if atom_group >= 1 << 60 { 0 } else { atom_group }
+}
+
 /// Returns true for a supported specialized debug tag.
 pub fn is_tag(name: &str) -> bool {
     matches!(
@@ -2456,6 +2472,16 @@ mod tests {
             parse_expression_op("DW_OP_LLVM_extract_bits_zext"),
             Some(0x1007)
         );
+    }
+
+    #[test]
+    fn location_fields_are_clamped_like_llvm() {
+        assert_eq!(location_column(0xffff), 0xffff);
+        assert_eq!(location_column(0x1_0000), 0);
+        assert_eq!(location_column(u32::MAX), 0);
+        assert_eq!(location_atom_group((1 << 60) - 1), (1 << 60) - 1);
+        assert_eq!(location_atom_group(1 << 60), 0);
+        assert_eq!(location_atom_group(u64::MAX), 0);
     }
 
     #[test]

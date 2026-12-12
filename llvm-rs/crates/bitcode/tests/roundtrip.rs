@@ -4595,3 +4595,51 @@ fn callbr_blockaddress_arguments_that_are_not_the_destinations_are_rejected() {
         );
     }
 }
+
+#[test]
+fn location_atom_groups_past_60_bits_read_as_zero() {
+    // DILocation::getImpl sets an atom group of 2^60 or more to 0. The text
+    // parser accepts any u64, and another producer can write one to bitcode,
+    // both in METADATA_LOCATION (!1) and in a function's DEBUG_LOC (!dbg).
+    let source = "define void @f() !dbg !4 {\n  ret void, !dbg !7\n}\n\n\
+        !llvm.dbg.cu = !{!0}\n!llvm.module.flags = !{!2}\n!llvm.extra = !{!8}\n\n\
+        !0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !1, emissionKind: FullDebug)\n\
+        !1 = !DIFile(filename: \"a.c\", directory: \"/\")\n\
+        !2 = !{i32 2, !\"Debug Info Version\", i32 3}\n\
+        !4 = distinct !DISubprogram(name: \"f\", scope: !1, file: !1, line: 1, type: !5, unit: !0, keyInstructions: true)\n\
+        !5 = !DISubroutineType(types: !6)\n!6 = !{null}\n\
+        !7 = !DILocation(line: 2, column: 3, scope: !4, atomGroup: 1152921504606846976, atomRank: 1)\n\
+        !8 = !DILocation(line: 3, column: 4, scope: !4, atomGroup: 1152921504606846975, atomRank: 7)\n";
+    let mut module = parse_module(source).expect("parse");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("!DILocation(line: 2, column: 3, scope: !4, atomRank: 1)"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("atomGroup: 1152921504606846975, atomRank: 7)"),
+        "{printed}"
+    );
+    let locations: Vec<_> = module
+        .metadata
+        .iter()
+        .filter(|(_, metadata)| {
+            matches!(metadata, Metadata::Debug(node) if matches!(node.kind, DebugKind::Location { .. }))
+        })
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(locations.len(), 2);
+    for id in locations {
+        if let Metadata::Debug(node) = module.metadata.get_mut(id)
+            && let DebugKind::Location { atom_group, .. } = &mut node.kind
+        {
+            *atom_group = u64::MAX;
+        }
+    }
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert_eq!(
+        print_module(&read),
+        printed.replace("atomGroup: 1152921504606846975, ", "")
+    );
+}

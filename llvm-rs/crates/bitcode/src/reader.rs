@@ -4489,7 +4489,7 @@ impl Reader {
         }
         let distinct = record.operands.at(0)? & 1 != 0;
         let line = Self::debug_u32(record.operands.at(1)?);
-        let column = Self::debug_u32(record.operands.at(2)?);
+        let column = debug::location_column(Self::debug_u32(record.operands.at(2)?));
         let scope = Some(
             self.metadata_slot(
                 record
@@ -4502,7 +4502,7 @@ impl Reader {
         let inlined_at = self.debug_metadata_opt(record.operands.at(4)?)?;
         let implicit_code = record.operands.len() >= 6 && record.operands.at(5)? != 0;
         let atom_group = if record.operands.len() >= 8 {
-            record.operands.at(6)?
+            debug::location_atom_group(record.operands.at(6)?)
         } else {
             0
         };
@@ -8799,10 +8799,10 @@ impl Reader {
             let scope = self.metadata_slot(record.operands.at(2)?)?;
             let inlined_at = self.debug_metadata_opt(record.operands.at(3)?)?;
             let line = Self::debug_u32(record.operands.at(0)?);
-            let column = Self::debug_u32(record.operands.at(1)?);
+            let column = debug::location_column(Self::debug_u32(record.operands.at(1)?));
             let implicit_code = record.operands.len() > 4 && record.operands.at(4)? != 0;
             let atom_group = if record.operands.len() == 7 {
-                record.operands.at(5)?
+                debug::location_atom_group(record.operands.at(5)?)
             } else {
                 0
             };

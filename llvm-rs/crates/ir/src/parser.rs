@@ -7887,7 +7887,7 @@ impl<'a> Parser<'a> {
                 scope: self.debug_meta(fields, "scope"),
                 inlined_at: self.debug_meta(fields, "inlinedAt"),
                 implicit_code: debug_bool(fields, "isImplicitCode").unwrap_or(false),
-                atom_group: debug_int(fields, "atomGroup").unwrap_or(0),
+                atom_group: debug::location_atom_group(debug_int(fields, "atomGroup").unwrap_or(0)),
                 atom_rank: debug_int(fields, "atomRank").unwrap_or(0) as u8,
             },
             "DILocalVariable" => DebugKind::LocalVariable {
