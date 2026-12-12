@@ -6607,3 +6607,50 @@ entry:
     assert!(!printed.contains("DILocation"), "{printed}");
     assert!(!printed.contains("DICompileUnit"), "{printed}");
 }
+
+/// Lines from the first `define` or `declare` on: what both printers share.
+fn body_of(printed: &str) -> String {
+    let start = printed
+        .find("define ")
+        .or_else(|| printed.find("declare "))
+        .expect("a function");
+    printed[start..].to_owned()
+}
+
+#[test]
+fn debug_nodes_passed_to_intrinsics_print_by_number() {
+    // MetadataNodeVisitor numbers every MDNode operand of an intrinsic call,
+    // debug nodes included, before the call's attachments. Only generic
+    // nodes were roots, so the location below printed inline. The expected
+    // text is the C++ oracle's (`llvm-as | llvm-dis`).
+    let source = r#"
+define void @f() {
+  call void @llvm.foo(metadata !0)
+  ret void
+}
+
+declare void @llvm.foo(metadata)
+
+!0 = !DILocation(line: 1, scope: !1)
+!1 = distinct !DISubprogram(name: "f", scope: !2, file: !2, type: !4, spFlags: DISPFlagDefinition, unit: !3)
+!2 = !DIFile(filename: "a.c", directory: "/")
+!3 = distinct !DICompileUnit(language: DW_LANG_C99, file: !2, emissionKind: FullDebug)
+!4 = !DISubroutineType(types: !{})
+"#;
+    let expected = r#"define void @f() {
+  call void @llvm.foo(metadata !0)
+  ret void
+}
+
+; Unknown intrinsic
+declare void @llvm.foo(metadata)
+
+!0 = !DILocation(line: 1, scope: !1)
+!1 = distinct !DISubprogram(name: "f", scope: !2, file: !2, type: !3, spFlags: DISPFlagDefinition, unit: !5)
+!2 = !DIFile(filename: "a.c", directory: "/")
+!3 = !DISubroutineType(types: !4)
+!4 = !{}
+!5 = distinct !DICompileUnit(language: DW_LANG_C99, file: !2, isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)
+"#;
+    assert_eq!(body_of(&roundtrip(source)), expected);
+}

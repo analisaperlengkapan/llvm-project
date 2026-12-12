@@ -4270,3 +4270,42 @@ fn a_later_group_replaces_an_earlier_value_of_the_same_kind() {
     assert_eq!(group_of("f"), "{ denormal_fpenv(preservesign) }");
     assert_eq!(group_of("g"), "{ denormal_fpenv(ieee) }");
 }
+
+/// Parses `source`, writes and reads it as bitcode, and prints the result
+/// from the first function on: the part both printers share.
+fn bitcode_body(source: &str) -> String {
+    let mut module = parse_module(source).expect("parse");
+    let bytes = write_bitcode(&mut module).expect("write");
+    let printed = print_module(&read_bitcode(&bytes).expect("read"));
+    let start = printed.find("define ").expect("a definition");
+    printed[start..].to_owned()
+}
+
+#[test]
+fn a_self_referencing_type_passed_to_an_intrinsic_prints_by_number() {
+    // The reader lists only generic nodes as definitions. A debug node that
+    // only an intrinsic operand used had no number, so it printed inline,
+    // and a type that is its own vtable holder printed inline without end:
+    // a stack overflow. The expected text is the C++ oracle's.
+    let source = r#"
+define void @f() {
+  call void @llvm.foo(metadata !0)
+  ret void
+}
+
+declare void @llvm.foo(metadata)
+
+!0 = distinct !DICompositeType(tag: DW_TAG_structure_type, name: "t", vtableHolder: !0)
+"#;
+    let expected = r#"define void @f() {
+  call void @llvm.foo(metadata !0)
+  ret void
+}
+
+; Unknown intrinsic
+declare void @llvm.foo(metadata)
+
+!0 = distinct !DICompositeType(tag: DW_TAG_structure_type, name: "t", vtableHolder: !0)
+"#;
+    assert_eq!(bitcode_body(source), expected);
+}

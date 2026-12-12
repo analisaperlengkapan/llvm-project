@@ -2629,12 +2629,13 @@ impl Module {
                             if self.name(self.functions[callee].name).starts_with("llvm.")
                     )
                 });
-                // LLVM numbers intrinsic metadata operands before attachments.
+                // LLVM numbers intrinsic metadata operands before attachments,
+                // debug nodes included (MetadataNodeVisitor visits any MDNode).
                 if intrinsic && let Some(data) = call_data {
                     for arg in &data.args {
                         if let OperandKind::Metadata(id) = arg.kind() {
                             live_stack.push(id);
-                            if matches!(self.metadata(id), Metadata::Node { .. }) {
+                            if self.is_printable_metadata(id) {
                                 function_roots.push(id);
                             }
                         }
