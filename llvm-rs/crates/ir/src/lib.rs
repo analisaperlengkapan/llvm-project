@@ -40,9 +40,10 @@ pub use function::{
 };
 pub use inst::{
     AtomicOrdering, AtomicRmwOp, Attribute, BinOp, CallData, CastOp, CatchSwitchData, CmpXchgData,
-    FastMath, FcmpPred, GepIndex, IcmpPred, InsertValueData, InstId, InstKind, Instruction,
-    IntFlags, LandingPadClause, MetadataAttachment, OperandBundle, SyncScope, TailKind, UnOp,
-    append_metadata_attachment, merge_metadata_attachments, set_metadata_attachment,
+    DEBUG_LOC_KIND, FastMath, FcmpPred, GepIndex, IcmpPred, InsertValueData, InstId, InstKind,
+    Instruction, IntFlags, LandingPadClause, MetadataAttachment, OperandBundle, SyncScope,
+    TailKind, UnOp, append_metadata_attachment, merge_metadata_attachments,
+    set_metadata_attachment,
 };
 pub use linkage::{Linkage, Visibility};
 pub use module::{

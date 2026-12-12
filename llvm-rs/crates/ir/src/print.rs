@@ -4579,9 +4579,12 @@ fn write_instruction(
         }
         InstKind::Unreachable => out.push_str("unreachable"),
     }
-    let mut attachments: Vec<_> = inst.metadata().iter().collect();
-    attachments.sort_by_key(|attachment| u8::from(attachment.kind != "dbg"));
-    for attachment in attachments {
+    // `!dbg` first, as C++ `getAllMetadata` orders attachments.
+    if let Some(node) = inst.debug_loc() {
+        out.push_str(", !dbg ");
+        write_metadata_operand(module, node, cache, out);
+    }
+    for attachment in inst.metadata_other_than_dbg() {
         out.push_str(", !");
         write_metadata_identifier(out, &attachment.kind);
         out.push(' ');

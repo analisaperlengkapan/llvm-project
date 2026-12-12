@@ -4764,7 +4764,7 @@ fn upgrade_tbaa_metadata(module: &mut Module) {
     let mut candidates = Vec::new();
     for (function_id, function) in module.functions.iter() {
         for (inst_id, inst) in function.insts.iter() {
-            for attachment in inst.metadata() {
+            for attachment in inst.metadata_other_than_dbg() {
                 if attachment.kind == "tbaa" {
                     candidates.push((function_id, inst_id, attachment.clone()));
                 }
@@ -4817,13 +4817,13 @@ fn upgrade_tbaa_metadata(module: &mut Module) {
     }
     for (function_id, inst_id, attachment, new) in updates {
         let inst = &mut module.functions[function_id].insts[inst_id];
-        let mut metadata = inst.metadata().to_vec();
+        let mut metadata = inst.metadata_other_than_dbg().to_vec();
         for existing in &mut metadata {
             if existing.kind == attachment.kind && existing.node == attachment.node {
                 existing.node = new;
             }
         }
-        inst.set_metadata(metadata);
+        inst.set_metadata_other_than_dbg(metadata);
     }
 }
 
@@ -5076,7 +5076,7 @@ fn strip_invalid_tbaa(module: &mut Module) {
     let mut invalid = false;
     'outer: for (_, function) in module.functions.iter() {
         for (_, inst) in function.insts.iter() {
-            for attachment in inst.metadata() {
+            for attachment in inst.metadata_other_than_dbg() {
                 if attachment.kind == "tbaa" && !tbaa_valid(module, attachment.node) {
                     invalid = true;
                     break 'outer;
@@ -5090,17 +5090,17 @@ fn strip_invalid_tbaa(module: &mut Module) {
     for function in module.functions.values_mut() {
         for inst in function.insts.values_mut() {
             if inst
-                .metadata()
+                .metadata_other_than_dbg()
                 .iter()
                 .any(|attachment| attachment.kind == "tbaa")
             {
                 let metadata: Vec<_> = inst
-                    .metadata()
+                    .metadata_other_than_dbg()
                     .iter()
                     .filter(|attachment| attachment.kind != "tbaa")
                     .cloned()
                     .collect();
-                inst.set_metadata(metadata);
+                inst.set_metadata_other_than_dbg(metadata);
             }
         }
     }
@@ -8649,9 +8649,9 @@ impl<'a> Parser<'a> {
                 }
             }
             for (_, instruction) in function.insts.iter() {
-                for attachment in instruction.metadata() {
+                for node in instruction.metadata_nodes() {
                     if !matches!(
-                        self.module.metadata(attachment.node),
+                        self.module.metadata(node),
                         Metadata::Node { .. } | Metadata::Debug(_)
                     ) {
                         return Err(Error::parse(

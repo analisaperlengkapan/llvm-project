@@ -1841,13 +1841,13 @@ define i32 @f(ptr %p) {
             function
                 .insts
                 .iter()
-                .find(|(_, instruction)| !instruction.metadata().is_empty())
+                .find(|(_, instruction)| instruction.has_metadata())
                 .map(|(instruction_id, _)| (function_id, instruction_id))
         })
         .expect("instruction with metadata");
     let last_node = module.named_metadata[0].1[1];
     let instruction = &mut module.functions[function_id].insts[instruction_id];
-    let mut attachments = instruction.metadata().to_vec();
+    let mut attachments = instruction.all_metadata();
     attachments.push(MetadataAttachment {
         kind: "foo".to_string(),
         node: last_node,
@@ -1858,14 +1858,10 @@ define i32 @f(ptr %p) {
     let read = read_bitcode(&bytes).expect("read duplicate instruction attachments");
     let (_, function) = read.functions.iter().next().expect("function");
     let (_, instruction) = function.insts.iter().next().expect("instruction");
-    assert_eq!(
-        instruction.metadata().len(),
-        1,
-        "{:?}",
-        instruction.metadata()
-    );
-    assert_eq!(instruction.metadata()[0].kind, "foo");
-    assert_eq!(instruction.metadata()[0].node, read.named_metadata[0].1[1]);
+    let attachments = instruction.all_metadata();
+    assert_eq!(attachments.len(), 1, "{attachments:?}");
+    assert_eq!(attachments[0].kind, "foo");
+    assert_eq!(attachments[0].node, read.named_metadata[0].1[1]);
 }
 
 #[test]
@@ -2361,13 +2357,9 @@ fn distinct_instruction_debug_location_uses_shared_record() {
         let kept = keep[0];
         let function = module.functions.iter().next().expect("function").1;
         let inst = function.insts.iter().next().expect("instruction").1;
-        let attachment = inst
-            .metadata()
-            .iter()
-            .find(|attachment| attachment.kind == "dbg")
-            .expect("dbg attachment");
-        assert_ne!(attachment.node, kept);
-        let Metadata::Debug(node) = module.metadata(attachment.node) else {
+        let dbg = inst.debug_loc().expect("dbg attachment");
+        assert_ne!(dbg, kept);
+        let Metadata::Debug(node) = module.metadata(dbg) else {
             panic!("dbg attachment is not a debug node");
         };
         assert!(!node.distinct);
@@ -2391,12 +2383,8 @@ fn distinct_debug_location_keeps_separate_identity() {
     fn check(module: &llvm_rust_ir::Module) {
         let function = module.functions.iter().next().expect("function").1;
         let inst = function.insts.iter().next().expect("instruction").1;
-        let attachment = inst
-            .metadata()
-            .iter()
-            .find(|attachment| attachment.kind == "dbg")
-            .expect("dbg attachment");
-        let Metadata::Debug(node) = module.metadata(attachment.node) else {
+        let dbg = inst.debug_loc().expect("dbg attachment");
+        let Metadata::Debug(node) = module.metadata(dbg) else {
             panic!("dbg attachment is not a debug node");
         };
         assert!(
