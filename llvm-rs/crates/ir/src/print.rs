@@ -69,13 +69,35 @@ pub fn print_module(module: &Module) -> String {
 ///
 /// This keeps the textual output out of a single large allocation, which
 /// matters for large modules where the full string is much larger than one
-/// function body.
+/// function body. Long runs of globals and metadata nodes are flushed every
+/// [`CHUNK_BYTES`] too: the metadata of a module with debug information can
+/// be larger than all of its functions together.
 pub fn print_module_chunks(
     module: &Module,
     emit: &mut dyn FnMut(&str) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     let mut chunk = String::new();
     print_module_into(module, &mut chunk, emit, true)
+}
+
+/// How much text the chunked printer collects in a run of globals or
+/// metadata nodes before it hands the text on.
+const CHUNK_BYTES: usize = 64 * 1024;
+
+/// Hands `out` on once it holds [`CHUNK_BYTES`]. Callers flush only between
+/// two items of one section, never after its last item: the code that joins
+/// sections looks at the trailing newlines of `out`, and so sees the same
+/// text as the unchunked printer.
+fn flush_full(
+    out: &mut String,
+    emit: &mut dyn FnMut(&str) -> std::io::Result<()>,
+    chunked: bool,
+) -> std::io::Result<()> {
+    if chunked && out.len() >= CHUNK_BYTES {
+        emit(out)?;
+        out.clear();
+    }
+    Ok(())
 }
 
 fn print_module_into(
@@ -309,7 +331,10 @@ fn print_module_into(
         constants: ConstantCache::default(),
     };
     let globals = module.ordered_globals();
-    for id in &globals {
+    for (index, id) in globals.iter().enumerate() {
+        if index != 0 {
+            flush_full(out, emit, chunked)?;
+        }
         print_global(
             module,
             *id,
@@ -324,7 +349,10 @@ fn print_module_into(
     if !globals.is_empty() && (!aliases.is_empty() || !ifuncs.is_empty()) {
         out.push('\n');
     }
-    for id in &aliases {
+    for (index, id) in aliases.iter().enumerate() {
+        if index != 0 {
+            flush_full(out, emit, chunked)?;
+        }
         print_global(
             module,
             *id,
@@ -337,7 +365,10 @@ fn print_module_into(
     if !aliases.is_empty() && !ifuncs.is_empty() {
         out.push('\n');
     }
-    for id in &ifuncs {
+    for (index, id) in ifuncs.iter().enumerate() {
+        if index != 0 {
+            flush_full(out, emit, chunked)?;
+        }
         print_global(
             module,
             *id,
@@ -422,7 +453,9 @@ fn print_module_into(
         &cache.metadata_ids,
         !first_function || !group_texts.is_empty(),
         out,
-    );
+        emit,
+        chunked,
+    )?;
     print_summary(module, out, emitted_blank);
     if chunked && !out.is_empty() {
         emit(out)?;
@@ -1035,14 +1068,19 @@ fn print_metadata(
     ids: &FastHashMap<MetadataId, u32>,
     has_previous: bool,
     out: &mut String,
-) {
+    emit: &mut dyn FnMut(&str) -> std::io::Result<()>,
+    chunked: bool,
+) -> std::io::Result<()> {
     if module.named_metadata.is_empty() && ordered.is_empty() {
-        return;
+        return Ok(());
     }
     if (has_previous || !out.is_empty()) && !out.ends_with("\n\n") {
         out.push('\n');
     }
-    for (name, nodes) in &module.named_metadata {
+    for (index, (name, nodes)) in module.named_metadata.iter().enumerate() {
+        if index != 0 {
+            flush_full(out, emit, chunked)?;
+        }
         out.push('!');
         write_metadata_identifier(out, module.name(*name));
         out.push_str(" = !{");
@@ -1063,7 +1101,10 @@ fn print_metadata(
     if !module.named_metadata.is_empty() && !ordered.is_empty() {
         out.push('\n');
     }
-    for id in ordered {
+    for (index, id) in ordered.iter().enumerate() {
+        if index != 0 {
+            flush_full(out, emit, chunked)?;
+        }
         let number = ids.get(id).copied().unwrap_or(0);
         out.push('!');
         write_u64(out, u64::from(number));
@@ -1101,6 +1142,7 @@ fn print_metadata(
         }
         out.push('\n');
     }
+    Ok(())
 }
 
 fn write_metadata_node(
@@ -4537,9 +4579,12 @@ fn write_instruction(
         }
         InstKind::Unreachable => out.push_str("unreachable"),
     }
-    let mut attachments: Vec<_> = inst.metadata().iter().collect();
-    attachments.sort_by_key(|attachment| u8::from(attachment.kind != "dbg"));
-    for attachment in attachments {
+    // `!dbg` first, as C++ `getAllMetadata` orders attachments.
+    if let Some(node) = inst.debug_loc() {
+        out.push_str(", !dbg ");
+        write_metadata_operand(module, node, cache, out);
+    }
+    for attachment in inst.metadata_other_than_dbg() {
         out.push_str(", !");
         write_metadata_identifier(out, &attachment.kind);
         out.push(' ');

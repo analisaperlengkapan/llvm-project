@@ -2821,7 +2821,7 @@ declare void @g()
         .filter(|(_, function)| !function.is_declaration)
         .flat_map(|(_, function)| function.insts.iter())
         .flat_map(|(_, inst)| {
-            inst.metadata()
+            inst.metadata_other_than_dbg()
                 .iter()
                 .map(|attachment| attachment.kind.as_str())
         })
