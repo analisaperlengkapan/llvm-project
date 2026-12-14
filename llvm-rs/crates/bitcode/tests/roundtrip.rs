@@ -4080,6 +4080,26 @@ fn reads_cpp_alias_scope_domains_without_a_disjoint_flag() {
     assert_eq!(print_module(&reread), printed);
 }
 
+/// The upgraded domain `!{!"domain", i1 false}` is the one already in the
+/// named metadata, as `MDNode::get` makes it in C++: the reader's own entry
+/// for `i1 false` compares equal to the one the upgrade adds.
+#[test]
+fn upgraded_domain_reuses_an_equal_current_domain() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/alias_scope_domain_reuse.bc");
+    let bytes = fs::read(path).expect("read LLVM 18 domain reuse fixture");
+    let module = read_bitcode(&bytes).expect("read LLVM 18 domain reuse fixture");
+    verify_module(&module).expect("verify upgraded domain");
+    let printed = print_module(&module);
+    assert_eq!(
+        printed.matches(r#"!{!"domain", i1 false}"#).count(),
+        1,
+        "{printed}"
+    );
+    assert!(printed.contains("!named = !{!0}"), "{printed}");
+    assert!(printed.contains(r#"!3 = !{!"scope", !0}"#), "{printed}");
+}
+
 #[test]
 fn reads_cpp_noipa_call_without_debug_location() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/debug_noipa_call.bc");

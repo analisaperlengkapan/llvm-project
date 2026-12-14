@@ -15,7 +15,7 @@ use llvm_rust_support::FastHashMap;
 use crate::debug::DebugKind;
 use crate::function::FuncId;
 use crate::inst::InstKind;
-use crate::module::{Metadata, MetadataId, MetadataOperand, Module};
+use crate::module::{ConstantKey, Metadata, MetadataId, MetadataOperand, Module};
 use crate::value::OperandKind;
 
 const SCOPE_DECL: &str = "llvm.experimental.noalias.scope.decl";
@@ -101,7 +101,7 @@ fn is_scope_kind(kind: &str) -> bool {
 #[derive(Default)]
 struct ScopeUpgrader {
     upgraded: FastHashMap<MetadataId, MetadataId>,
-    uniqued: Option<FastHashMap<Vec<MetadataOperand>, MetadataId>>,
+    uniqued: Option<FastHashMap<Vec<OperandKey>, MetadataId>>,
 }
 
 impl ScopeUpgrader {
@@ -243,21 +243,48 @@ impl ScopeUpgrader {
                     operands,
                 } = module.metadata(id)
                 {
-                    index.entry(operands.clone()).or_insert(id);
+                    index.entry(operands_key(module, operands)).or_insert(id);
                 }
             }
             index
         });
-        if let Some(&id) = uniqued.get(&operands) {
+        let key = operands_key(module, &operands);
+        if let Some(&id) = uniqued.get(&key) {
             return id;
         }
         let id = module.add_metadata(Metadata::Node {
             distinct: false,
-            operands: operands.clone(),
+            operands,
         });
-        uniqued.insert(operands, id);
+        uniqued.insert(key, id);
         id
     }
+}
+
+/// An operand as `MDNode::get` compares it. C++ has one
+/// `ConstantAsMetadata` per constant, so a constant compares by its value:
+/// the bitcode reader gives each decoded value its own entry, which must
+/// match the `i1 false` an upgrade adds.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum OperandKey {
+    Constant(ConstantKey),
+    Other(MetadataOperand),
+}
+
+fn operands_key(module: &Module, operands: &[MetadataOperand]) -> Vec<OperandKey> {
+    operands
+        .iter()
+        .map(|operand| {
+            if let MetadataOperand::Inline(id) | MetadataOperand::Node(id) = operand
+                && let Metadata::Value { value, .. } = module.metadata(*id)
+                && let Some(key) = ConstantKey::new(module.constant(*value))
+            {
+                OperandKey::Constant(key)
+            } else {
+                OperandKey::Other(operand.clone())
+            }
+        })
+        .collect()
 }
 
 /// The operands of a node that can be a list, scope or domain, as C++

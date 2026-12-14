@@ -353,7 +353,7 @@ fn same_debug_content(a: &Metadata, b: &Metadata) -> bool {
 /// un-uniqued; their payloads are large enough that a second copy in the key
 /// would cost more than the duplicate they replace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum ConstantKey {
+pub(crate) enum ConstantKey {
     Int(TypeId, u128),
     Float(TypeId, u64),
     Null(TypeId),
@@ -536,7 +536,7 @@ impl MetadataNodeKey {
 }
 
 impl ConstantKey {
-    fn new(constant: &Constant) -> Option<Self> {
+    pub(crate) fn new(constant: &Constant) -> Option<Self> {
         let ty = constant.ty;
         Some(match constant.kind {
             ConstKind::Int(value) => Self::Int(ty, value),
