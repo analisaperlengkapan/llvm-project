@@ -414,6 +414,25 @@ impl DebugRecord {
         }
     }
 
+    /// Rewrites every metadata operand in place.
+    pub fn remap_metadata_refs(&mut self, mut f: impl FnMut(MetadataId) -> MetadataId) {
+        for id in [
+            &mut self.variable,
+            &mut self.location,
+            &mut self.expression,
+            &mut self.assign_id,
+            &mut self.address,
+            &mut self.address_expression,
+            &mut self.label,
+            &mut self.debug_loc,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            *id = f(*id);
+        }
+    }
+
     /// Appends every metadata operand to `out`.
     pub fn push_metadata_refs(&self, out: &mut Vec<MetadataId>) {
         for id in [

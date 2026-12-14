@@ -1205,7 +1205,9 @@ impl InstMetadata {
         }
     }
 
-    /// Applies `remap` to the node of every attachment, `!dbg` included.
+    /// Applies `remap` to the node of every attachment, `!dbg` included,
+    /// and to every metadata operand of the debug records before `id`: a
+    /// record may name a node that parsing or uniquing later redirects.
     pub fn remap_metadata(&mut self, id: InstId, mut remap: impl FnMut(MetadataId) -> MetadataId) {
         if id.index() >= self.slot_count() {
             return;
@@ -1220,6 +1222,9 @@ impl InstMetadata {
         {
             for attachment in &mut extras.metadata {
                 attachment.node = remap(attachment.node);
+            }
+            for record in &mut extras.debug_records {
+                record.remap_metadata_refs(&mut remap);
             }
         }
     }

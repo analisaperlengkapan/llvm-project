@@ -4666,6 +4666,47 @@ fn callbr_blockaddress_arguments_that_are_not_the_destinations_are_rejected() {
 }
 
 #[test]
+fn a_debug_record_follows_its_location_when_an_equal_one_is_merged() {
+    // The record names !8 before it is defined. !8 is equal to !7, once its
+    // atom group of 2^60 reads as 0 or because the fields match, so LLVM
+    // gives both IDs one node. The parser redirected !8 to !7 for the
+    // attachments but left the record on !8's slot, an empty tuple, and
+    // llvm-as rejected the module ("expected DILocation").
+    for atom_group in [", atomGroup: 1152921504606846976", ""] {
+        let source = format!(
+            "define void @f(i32 %x) !dbg !4 {{\n\
+             entry:\n    #dbg_value(i32 %x, !6, !DIExpression(), !8)\n  ret void, !dbg !7\n}}\n\n\
+             !llvm.dbg.cu = !{{!0}}\n!llvm.module.flags = !{{!2}}\n\n\
+             !0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !1, emissionKind: FullDebug)\n\
+             !1 = !DIFile(filename: \"a.c\", directory: \"/\")\n\
+             !2 = !{{i32 2, !\"Debug Info Version\", i32 3}}\n\
+             !4 = distinct !DISubprogram(name: \"f\", scope: !1, file: !1, line: 1, type: !5, unit: !0)\n\
+             !5 = !DISubroutineType(types: !{{null}})\n\
+             !6 = !DILocalVariable(name: \"x\", scope: !4, file: !1, line: 1, type: !9)\n\
+             !9 = !DIBasicType(name: \"int\", size: 32, encoding: DW_ATE_signed)\n\
+             !7 = !DILocation(line: 2, column: 3, scope: !4)\n\
+             !8 = !DILocation(line: 2, column: 3, scope: !4{atom_group})\n"
+        );
+        let mut module = parse_module(&source).expect("parse");
+        verify_module(&module).expect("verify the parsed module");
+        let printed = print_module(&module);
+        let location = printed
+            .lines()
+            .find_map(|line| line.strip_prefix("  ret void, !dbg "))
+            .unwrap_or_else(|| panic!("no ret location:\n{printed}"));
+        assert!(
+            printed.contains(&format!("!DIExpression(), {location})")),
+            "{atom_group}: the record and the ret name different locations:\n{printed}"
+        );
+        assert_eq!(printed.matches("!DILocation(").count(), 1, "{printed}");
+        let bytes = write_bitcode(&mut module).expect("write");
+        let read = read_bitcode(&bytes).expect("read");
+        verify_module(&read).expect("verify the module read back");
+        assert_eq!(print_module(&read), printed);
+    }
+}
+
+#[test]
 fn location_atom_groups_past_60_bits_read_as_zero() {
     // DILocation::getImpl sets an atom group of 2^60 or more to 0. The text
     // parser accepts any u64, and another producer can write one to bitcode,
