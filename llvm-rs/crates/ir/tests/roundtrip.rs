@@ -1831,20 +1831,71 @@ entry:
 #[test]
 fn va_arg_roundtrip() {
     let source = r#"
-%struct.S = type { i32, i64 }
-
 define void @f(ptr %ap) {
 entry:
   %a = va_arg ptr %ap, i32
   %b = va_arg ptr %ap, <4 x i32>
-  %c = va_arg ptr %ap, %struct.S
+  %c = va_arg ptr %ap, ptr
   ret void
 }
 "#;
     let printed = roundtrip(source);
     assert!(printed.contains("%a = va_arg ptr %ap, i32"));
     assert!(printed.contains("%b = va_arg ptr %ap, <4 x i32>"));
-    assert!(printed.contains("%c = va_arg ptr %ap, %struct.S"));
+    assert!(printed.contains("%c = va_arg ptr %ap, ptr"));
+}
+
+#[test]
+fn captures_through_the_return_value_need_a_pointer_return() {
+    for source in [
+        "declare void @f(ptr captures(ret: address, provenance))\n",
+        "declare { ptr, i64 } @f(ptr captures(ret: address))\n",
+        "declare <2 x ptr> @f(ptr captures(address_is_null, ret: address, provenance))\n",
+        "declare void @g(ptr)\n\
+define void @f(ptr %p) {\n\
+  call void @g(ptr captures(ret: provenance) %p)\n\
+  ret void\n\
+}\n",
+    ] {
+        let module = parse_module(source).expect("parse captures");
+        let errors = verify_module(&module).expect_err("captures(ret: ...) must fail");
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.to_string().contains("requires a pointer return type")),
+            "{source}: {errors:?}"
+        );
+    }
+    for source in [
+        "declare ptr @f(ptr captures(ret: address, provenance))\n",
+        "declare void @f(ptr captures(address, ret: none))\n",
+        "declare void @f(ptr captures(address, ret: address_is_null))\n",
+        "declare void @f(ptr captures(provenance, ret: read_provenance))\n",
+        "declare void @f(ptr captures(address, provenance))\n",
+    ] {
+        roundtrip(source);
+    }
+}
+
+#[test]
+fn verifier_rejects_aggregate_va_arg() {
+    for ty in ["%struct.S", "{ i32 }", "[2 x i32]"] {
+        let source = format!(
+            "%struct.S = type {{ i32, i64 }}\n\
+define void @f(ptr %ap) {{\n\
+  %v = va_arg ptr %ap, {ty}\n\
+  ret void\n\
+}}\n"
+        );
+        let module = parse_module(&source).expect("parse aggregate va_arg");
+        let errors = verify_module(&module).expect_err("aggregate va_arg must fail");
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.to_string().contains("va_arg with an aggregate type")),
+            "{errors:?}"
+        );
+    }
 }
 
 #[test]

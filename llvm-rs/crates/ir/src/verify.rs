@@ -1469,7 +1469,61 @@ fn verify_function_attributes(
             &context,
             errors,
         );
+        verify_captures_ret(module, function.param_attrs(index), ret, &context, errors);
     }
+}
+
+/// Verifier::verifyFunctionAttrs: a parameter that is captured through the
+/// return value, beyond what it captures otherwise, needs a pointer return.
+fn verify_captures_ret(
+    module: &Module,
+    attrs: &[Attribute],
+    ret: TypeId,
+    context: &str,
+    errors: &mut Vec<VerifyError>,
+) {
+    let Some(captures) = effective_attribute(module, attrs, "captures") else {
+        return;
+    };
+    if captures_ret_only(&captures) && !matches!(module.types.get(ret), Type::Pointer(_)) {
+        errors.push(Error::verify(format!(
+            "Attribute 'captures(ret: ...)' requires a pointer return type in {context}"
+        )));
+    }
+}
+
+/// `capturesAnything(getRetComponents() & ~getOtherComponents())` for a
+/// `captures(...)` attribute as the parser accepted it.
+fn captures_ret_only(text: &str) -> bool {
+    let Some(inner) = text
+        .trim()
+        .strip_prefix("captures(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    else {
+        return false;
+    };
+    // address_is_null, address (with address_is_null), read_provenance,
+    // provenance (with read_provenance).
+    let component = |word: &str| match word {
+        "address_is_null" => 1u8,
+        "address" => 3,
+        "read_provenance" => 4,
+        "provenance" => 12,
+        _ => 0,
+    };
+    let mut other = 0u8;
+    let mut ret = None::<u8>;
+    for part in inner.split(',') {
+        let part = part.trim();
+        if let Some(rest) = part.strip_prefix("ret:") {
+            ret = Some(component(rest.trim()));
+        } else if let Some(bits) = ret.as_mut() {
+            *bits |= component(part);
+        } else {
+            other |= component(part);
+        }
+    }
+    ret.is_some_and(|ret| ret & !other != 0)
 }
 
 fn verify_call_argument_count(module: &Module, data: &CallData, errors: &mut Vec<VerifyError>) {
@@ -1610,6 +1664,7 @@ fn verify_call_attributes(
             context,
             errors,
         );
+        verify_captures_ret(module, attrs, data.ret_ty, context, errors);
     }
     verify_immarg_ranges(module, data, context, errors);
 }
@@ -3139,6 +3194,14 @@ fn verify_instruction(
             }
             if !module.types.is_valid(*ty) {
                 errors.push(Error::verify("va_arg result type is invalid"));
+            } else if matches!(
+                module.types.get(*ty),
+                Type::Array { .. } | Type::Struct { .. }
+            ) {
+                // No target lowers it, so frontends expand it first.
+                errors.push(Error::verify(
+                    "va_arg with an aggregate type is not supported",
+                ));
             } else if let Some(result_ty) = result_ty
                 && result_ty != *ty
             {
