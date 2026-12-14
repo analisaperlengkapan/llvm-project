@@ -751,3 +751,40 @@ fn a_call_to_a_variadic_convert_fp16_without_argument_does_not_verify() {
     let module = parse_module(source).expect("parses");
     verify_module(&module).expect("an extra argument is allowed");
 }
+
+#[test]
+fn convert_fp16_casts_take_the_place_of_each_call() {
+    // The casts replace each call where it stands, in every function.
+    // Instruction ids are per function: @b's `fadd` has the id of @a's
+    // call.
+    let source = "declare i16 @llvm.convert.to.fp16(float)\n\
+                  define i16 @a(float %x) {\n\
+                    %r = call i16 @llvm.convert.to.fp16(float %x)\n\
+                    ret i16 %r\n\
+                  }\n\
+                  define i16 @b(float %x) {\n\
+                    %p = fadd float %x, %x\n\
+                    %r = call i16 @llvm.convert.to.fp16(float %p)\n\
+                    %s = call i16 @llvm.convert.to.fp16(float %x)\n\
+                    %t = add i16 %r, %s\n\
+                    ret i16 %t\n\
+                  }\n";
+    let module = parse_module(source).expect("parses");
+    verify_module(&module).expect("verifies");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains(
+            "define i16 @a(float %x) {\n  %1 = fptrunc float %x to half\n  \
+             %2 = bitcast half %1 to i16\n  ret i16 %2\n}"
+        ),
+        "{printed}"
+    );
+    assert!(
+        printed.contains(
+            "  %p = fadd float %x, %x\n  %1 = fptrunc float %p to half\n  \
+             %2 = bitcast half %1 to i16\n  %3 = fptrunc float %x to half\n  \
+             %4 = bitcast half %3 to i16\n  %t = add i16 %2, %4\n  ret i16 %t\n"
+        ),
+        "{printed}"
+    );
+}

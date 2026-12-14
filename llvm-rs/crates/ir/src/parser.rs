@@ -4437,11 +4437,28 @@ fn upgrade_convert_fp16_intrinsics(module: &mut Module) {
         }
     }
 
+    // Each call becomes two casts in its place. The casts are appended to
+    // the block first; each touched block is then rebuilt in one pass, so
+    // the pass stays linear in the number of calls in a block.
+    // Keyed by function too: instruction ids are per function.
+    let mut expansions: FastHashMap<(FuncId, crate::inst::InstId), [crate::inst::InstId; 2]> =
+        FastHashMap::default();
+    // Each touched block once, in first-touch order, with its length before
+    // the casts were appended.
+    let mut touched: Vec<(FuncId, BlockId, usize)> = Vec::new();
+    let mut seen: FastHashSet<(FuncId, BlockId)> = FastHashSet::default();
     for item in work {
         let Some(old_result) = item.result else {
             continue;
         };
         let function = &mut module.functions[item.function];
+        if seen.insert((item.function, item.block)) {
+            touched.push((
+                item.function,
+                item.block,
+                function.blocks[item.block].insts.len(),
+            ));
+        }
         // upgradeConvertIntrinsicCall casts to the call's own type
         // (`CI->getType()`) in both directions.
         let (first_op, first_to, second_op, second_to) = if item.to_fp16 {
@@ -4472,13 +4489,19 @@ fn upgrade_convert_fp16_intrinsics(module: &mut Module) {
         function.define_local(old_result, second_to, second);
         function.set_inst_result(second, Some(old_result));
         function.set_local_name(old_result, None);
-        let ids = &mut function.blocks[item.block].insts;
-        ids.retain(|id| *id != first && *id != second);
-        if let Some(position) = ids.iter().position(|id| *id == item.inst) {
-            ids[position] = first;
-            ids.insert(position + 1, second);
-        }
         function.set_inst_result(item.inst, None);
+        expansions.insert((item.function, item.inst), [first, second]);
+    }
+    for (function, block, original_len) in touched {
+        let insts = &mut module.functions[function].blocks[block].insts;
+        let mut rebuilt = Vec::with_capacity(insts.len());
+        for &inst in &insts[..original_len] {
+            match expansions.get(&(function, inst)) {
+                Some(casts) => rebuilt.extend_from_slice(casts),
+                None => rebuilt.push(inst),
+            }
+        }
+        *insts = rebuilt;
     }
 
     let mut retired: Vec<FuncId> = upgraded
