@@ -24,6 +24,21 @@ Report median, min and max, and peak RSS for both, and the speedup. A
 difference under 2% is noise unless it repeats in three runs. Discard
 results flagged `NOISY`.
 
+Peak RSS from `/usr/bin/time` moves in coarse steps (384 KiB on the
+development host), so it cannot show a smaller change. For one, compare
+the peak heap from `valgrind --tool=massif` (deterministic), or the `Rss`
+of each mapping in `/proc/<pid>/smaps` at exit.
+
+## Report the margin
+
+ADR-0007's gates are floors (amendment of 2026-12-12). Every report states:
+
+- the ratio against C++ and against the gate, for time and peak RSS;
+- what the corpus does not cover (the bench corpus has no metadata, for
+  example), and a realistic input when the change touches that part;
+- the next lever the profile shows, with its expected gain. A met gate is
+  not a reason to stop.
+
 ## Recording
 
 Only after a deliberate, reviewed improvement:

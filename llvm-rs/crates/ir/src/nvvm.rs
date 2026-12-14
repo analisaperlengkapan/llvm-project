@@ -1342,7 +1342,7 @@ pub(crate) fn upgrade_nvvm_intrinsics(module: &mut Module) -> Result<()> {
 }
 
 #[cold]
-fn missing_argument(name: &str, index: usize) -> Error {
+pub(crate) fn missing_argument(name: &str, index: usize) -> Error {
     upgrade_error(
         name,
         &format!("has no argument {index}, which its upgrade reads"),
@@ -1350,7 +1350,7 @@ fn missing_argument(name: &str, index: usize) -> Error {
 }
 
 #[cold]
-fn upgrade_error(name: &str, what: &str) -> Error {
+pub(crate) fn upgrade_error(name: &str, what: &str) -> Error {
     Error::parse(format!("call to @{name} {what}"))
 }
 
