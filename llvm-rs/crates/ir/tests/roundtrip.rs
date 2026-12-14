@@ -435,6 +435,9 @@ fn floating_point_constants_print_as_cpp_prints_them() {
 @x86_big = global x86_fp80 0xK7D43E25E9972B4C4E81B
 @double_big = global double 0x7E9EE96A84193F48
 @half_big = global half 0xH781D
+@x86_pseudo_denormal = global x86_fp80 0xK00008000111BB71F724F
+@x86_pseudo_denormal_canonical = global x86_fp80 0xK00018000111BB71F724F
+@x86_pseudo_denormal_hex = global x86_fp80 0xK80008000000000000001
 "#;
     let printed = roundtrip(source);
     for line in [
@@ -454,6 +457,15 @@ fn floating_point_constants_print_as_cpp_prints_them() {
         "@x86_big = global x86_fp80 4.000000e+4721",
         "@double_big = global double 8.280560e+301",
         "@half_big = global half 3.369600e+04",
+        // An x87 pseudo-denormal (exponent field zero, integer bit set) is
+        // the value with exponent field one: C++ compares values, so both
+        // print the same decimal, and a pseudo-denormal whose decimal does
+        // not read back prints as the encoding C++ writes back. These three
+        // follow the C++ source (APFloat.cpp initFromAPInt and
+        // convertIEEEFloatToAPInt, AsmWriter.cpp), not an oracle run.
+        "@x86_pseudo_denormal = global x86_fp80 3.362110e-4932",
+        "@x86_pseudo_denormal_canonical = global x86_fp80 3.362110e-4932",
+        "@x86_pseudo_denormal_hex = global x86_fp80 f0x80018000000000000001",
     ] {
         assert!(printed.contains(line), "missing `{line}` in\n{printed}");
     }
