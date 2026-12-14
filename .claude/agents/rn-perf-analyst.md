@@ -32,6 +32,9 @@ produce a ranked list of proposals with evidence. Follow
 4. Propose changes ranked by expected gain per effort. For each, give the
    measurement that would confirm it, and the correctness risk (which lit
    tests or corpus files cover that path).
+5. Report the margin against C++ and against the ADR-0007 gate. The gates
+   are floors (amendment of 2026-12-12): when a gate is met, keep ranking
+   the levers that remain.
 
 Never trade correctness for speed. Never recommend `unsafe` without the
 ADR process. Quote numbers with the command that produced them.
