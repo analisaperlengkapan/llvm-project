@@ -71,6 +71,10 @@ cargo xtask diff                 # tests/differential.sh against build/oracle-as
 Each `llvm-rs/tests/corpus/*.ll` and `*.bc` goes through both tool chains in
 both directions (Rust writer → C++ reader, C++ writer → Rust reader) and the
 outputs are compared after normalising `source_filename` and `ModuleID`.
+Every check must pass: `oracle-gates` fails on any difference. A fixture
+that the oracle crashes on, or rejects only because the C++ tool has a bug,
+is changed to input that both tool chains accept. The Rust behaviour on the
+original input is then recorded in `divergences.md` and kept by a Rust test.
 Later milestones compare objects with `llvm-readobj --all` and
 `llvm-objdump -d`, and assembly with `llvm-mc`.
 
