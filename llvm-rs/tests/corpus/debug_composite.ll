@@ -1,6 +1,9 @@
 !named = !{!0, !6}
-!0 = !DICompositeType(tag: DW_TAG_class_type, name: "C", scope: !1, file: !1, line: 3, size: 64, align: 64, offset: 8, flags: DIFlagTypePassByValue, elements: !2, runtimeLang: DW_LANG_C_plus_plus, identifier: "C", annotations: !2)
+!0 = !DICompositeType(tag: DW_TAG_class_type, name: "C", scope: !1, file: !1, line: 3, size: 64, align: 64, offset: 8, flags: DIFlagTypePassByValue, elements: !2, runtimeLang: DW_LANG_C_plus_plus, identifier: "C", annotations: !4)
 !1 = !DIFile(filename: "a.cpp", directory: "/")
 !2 = !{!3}
-!3 = !{i32 1}
+!3 = !DIDerivedType(tag: DW_TAG_member, name: "m", scope: !0, file: !1, line: 4, baseType: !5, size: 32)
+!4 = !{!7}
+!5 = !DIBasicType(name: "int", size: 32, encoding: DW_ATE_signed)
 !6 = !DICompositeType(tag: DW_TAG_structure_type, name: "C", scope: !1, file: !1, line: 3, flags: DIFlagFwdDecl, identifier: "C")
+!7 = !{!"btf_decl_tag", !"tag"}

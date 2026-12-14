@@ -295,6 +295,23 @@ def metadata_named_many(n):
 
 
 @shape(2000)
+def alias_scope_domains(n):
+    # Domains without the i1 disjoint flag, which the reader upgrades: half
+    # self-named distinct nodes, half uniqued named nodes.
+    s = "declare void @llvm.experimental.noalias.scope.decl(metadata)\n"
+    s += "define void @f(ptr %p) {\n"
+    for k in range(n):
+        s += f"  call void @llvm.experimental.noalias.scope.decl(metadata !{3 * k})\n"
+        s += f"  store i32 {k}, ptr %p, !alias.scope !{3 * k}, !noalias !{3 * k}\n"
+    s += "  ret void\n}\n"
+    for k in range(n):
+        a, b, c = 3 * k, 3 * k + 1, 3 * k + 2
+        s += f"!{a} = !{{!{b}}}\n!{b} = distinct !{{!{b}, !{c}, !\"s{k}\"}}\n"
+        s += f"!{c} = distinct !{{!{c}, !\"d{k}\"}}\n" if k % 2 else f"!{c} = !{{!\"d{k}\"}}\n"
+    return s
+
+
+@shape(2000)
 def instruction_attachments(n):
     s = "define void @f(ptr %p) {\n"
     s += "".join(f"  store i32 {k}, ptr %p, !tag !{k}\n" for k in range(n))

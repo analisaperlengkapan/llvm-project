@@ -7,7 +7,7 @@ use llvm_rust_support::{FastHashMap, FastHashSet, Symbol};
 use std::sync::Arc;
 
 use crate::constant::{ConstExpr, ConstId, ConstKind, Constant, GepExpr, InlineAsmData};
-use crate::debug::{self, DebugKind, DebugNode, DebugRecord, DebugRecordKind};
+use crate::debug::{self, DebugKind, DebugLocation, DebugNode, DebugRecord, DebugRecordKind};
 use crate::function::{BlockId, FuncId, Function, LOCAL_SLOT_PREFIX, LocalId};
 use crate::inst::{
     Attribute, BinOp, CallData, CastOp, CmpXchgData, FastMath, FcmpPred, IcmpPred, InsertValueData,
@@ -1122,6 +1122,12 @@ fn print_metadata(
                 }
                 write_debug_node(module, node, ids, out);
             }
+            Metadata::Location { distinct, location } => {
+                if *distinct {
+                    out.push_str("distinct ");
+                }
+                write_debug_location(module, location, ids, out);
+            }
             Metadata::String(text) => {
                 out.push('!');
                 write_quoted_bytes(out, text);
@@ -1414,6 +1420,38 @@ fn write_debug_record(
             out.push_str(", ");
         }
         write_debug_ref(module, record.debug_loc, ids, out);
+    }
+    out.push(')');
+}
+
+fn write_debug_location(
+    module: &Module,
+    location: &DebugLocation,
+    ids: &FastHashMap<MetadataId, u32>,
+    out: &mut String,
+) {
+    out.push_str("!DILocation(line: ");
+    write_u64(out, u64::from(location.line));
+    if location.column != 0 {
+        out.push_str(", column: ");
+        write_u64(out, u64::from(location.column));
+    }
+    out.push_str(", scope: ");
+    write_debug_ref(module, location.scope, ids, out);
+    if location.inlined_at.is_some() {
+        out.push_str(", inlinedAt: ");
+        write_debug_ref(module, location.inlined_at, ids, out);
+    }
+    if location.implicit_code {
+        out.push_str(", isImplicitCode: true");
+    }
+    if location.atom_group != 0 {
+        out.push_str(", atomGroup: ");
+        write_u64(out, location.atom_group);
+    }
+    if location.atom_rank != 0 {
+        out.push_str(", atomRank: ");
+        write_u64(out, u64::from(location.atom_rank));
     }
     out.push(')');
 }
@@ -2288,40 +2326,6 @@ fn write_debug_node(
                 out.push_str("true");
             }
         }
-        DebugKind::Location {
-            line,
-            column,
-            scope,
-            inlined_at,
-            implicit_code,
-            atom_group,
-            atom_rank,
-        } => {
-            debug_field(out, &mut first, "line");
-            write_u64(out, u64::from(*line));
-            if *column != 0 {
-                debug_field(out, &mut first, "column");
-                write_u64(out, u64::from(*column));
-            }
-            debug_field(out, &mut first, "scope");
-            write_debug_ref(module, *scope, ids, out);
-            if inlined_at.is_some() {
-                debug_field(out, &mut first, "inlinedAt");
-                write_debug_ref(module, *inlined_at, ids, out);
-            }
-            if *implicit_code {
-                debug_field(out, &mut first, "isImplicitCode");
-                out.push_str("true");
-            }
-            if *atom_group != 0 {
-                debug_field(out, &mut first, "atomGroup");
-                write_u64(out, *atom_group);
-            }
-            if *atom_rank != 0 {
-                debug_field(out, &mut first, "atomRank");
-                write_u64(out, u64::from(*atom_rank));
-            }
-        }
         DebugKind::LocalVariable {
             scope,
             name,
@@ -2478,10 +2482,14 @@ fn write_debug_node(
             write_debug_ref(module, *scope, ids, out);
             debug_field(out, &mut first, "declaration");
             write_debug_ref(module, *declaration, ids, out);
-            debug_field(out, &mut first, "name");
-            write_debug_string(module, *name, ids, out);
-            debug_field(out, &mut first, "file");
-            write_debug_ref(module, *file, ids, out);
+            if !name.is_none_or(|name| debug_string_is_empty(module, name)) {
+                debug_field(out, &mut first, "name");
+                write_debug_string(module, *name, ids, out);
+            }
+            if file.is_some() {
+                debug_field(out, &mut first, "file");
+                write_debug_ref(module, *file, ids, out);
+            }
             if *line != 0 {
                 debug_field(out, &mut first, "line");
                 write_u64(out, u64::from(*line));
@@ -2753,6 +2761,12 @@ fn write_metadata_inline(
                 out.push_str("distinct ");
             }
             write_debug_node(module, node, ids, out);
+        }
+        Metadata::Location { distinct, location } => {
+            if *distinct {
+                out.push_str("distinct ");
+            }
+            write_debug_location(module, location, ids, out);
         }
         Metadata::Placeholder => out.push_str("null"),
     }

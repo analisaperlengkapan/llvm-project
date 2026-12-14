@@ -30,5 +30,5 @@ exit:                                             ; preds = %bb_with_a_very_long
 !10 = !DILocation(line: 1, scope: !4)
 !11 = !DILocation(line: 2, scope: !4)
 !12 = distinct !{!12, !14, !"f: %v"}
-!13 = distinct !{!13, !"f"}
-!14 = distinct !{!14, !"f"}
+!13 = distinct !{!13, i1 false, !"f"}
+!14 = distinct !{!14, i1 false, !"f"}

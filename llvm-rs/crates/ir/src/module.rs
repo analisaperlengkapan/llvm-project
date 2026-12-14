@@ -329,6 +329,21 @@ pub enum Metadata {
     },
     /// A specialized debug-info node, spelled `!DIFile(...)` and friends.
     Debug(Box<crate::debug::DebugNode>),
+    /// A `!DILocation(...)`, kept inline: it is the most common debug node.
+    Location {
+        distinct: bool,
+        location: crate::debug::DebugLocation,
+    },
+}
+
+/// Whether two debug entries are equal apart from distinctness: what LLVM
+/// compares when it uniques a specialized `MDNode`.
+fn same_debug_content(a: &Metadata, b: &Metadata) -> bool {
+    match (a, b) {
+        (Metadata::Debug(a), Metadata::Debug(b)) => a.kind == b.kind,
+        (Metadata::Location { location: a, .. }, Metadata::Location { location: b, .. }) => a == b,
+        _ => false,
+    }
 }
 
 /// Key for the scalar constant cache.
@@ -1158,6 +1173,15 @@ impl Module {
                     *self.metadata.get_mut(target) = Metadata::Debug(node);
                     continue;
                 }
+                if let Metadata::Location {
+                    distinct,
+                    mut location,
+                } = *chunk.metadata(id)
+                {
+                    location.remap_metadata_refs(|child| remap(child, &map).unwrap_or(child));
+                    *self.metadata.get_mut(target) = Metadata::Location { distinct, location };
+                    continue;
+                }
                 if matches!(chunk.metadata(id), Metadata::Node { .. }) {
                     let Metadata::Node {
                         distinct,
@@ -1196,7 +1220,7 @@ impl Module {
                             value: dest_value,
                         };
                     }
-                    Metadata::Node { .. } | Metadata::Debug(_) => {
+                    Metadata::Node { .. } | Metadata::Debug(_) | Metadata::Location { .. } => {
                         unreachable!("handled above")
                     }
                 }
@@ -1517,6 +1541,9 @@ impl Module {
                 Metadata::Debug(node) => {
                     node.remap_metadata_refs(|child| resolved_metadata_id(&canonical, child));
                 }
+                Metadata::Location { location, .. } => {
+                    location.remap_metadata_refs(|child| resolved_metadata_id(&canonical, child));
+                }
                 _ => {}
             }
         }
@@ -1691,8 +1718,15 @@ impl Module {
                 if target != id {
                     continue;
                 }
-                if let Metadata::Debug(node) = self.metadata.get_mut(target) {
-                    node.remap_metadata_refs(|child| resolved_metadata_id(canonical, child));
+                match self.metadata.get_mut(target) {
+                    Metadata::Debug(node) => {
+                        node.remap_metadata_refs(|child| resolved_metadata_id(canonical, child));
+                    }
+                    Metadata::Location { location, .. } => {
+                        location
+                            .remap_metadata_refs(|child| resolved_metadata_id(canonical, child));
+                    }
+                    _ => {}
                 }
             }
             let mut seen: FastHashMap<u64, MetadataId> = FastHashMap::default();
@@ -1705,27 +1739,33 @@ impl Module {
                 if resolved_metadata_id(canonical, id) != id {
                     continue;
                 }
-                let Metadata::Debug(node) = self.metadata(id) else {
-                    continue;
-                };
-                if node.distinct {
-                    continue;
-                }
+                let metadata = self.metadata(id);
+                let mut hasher = llvm_rust_support::FastHasher::default();
                 refs.clear();
-                node.push_metadata_refs(&mut refs);
+                let node = match metadata {
+                    Metadata::Debug(node) if !node.distinct => {
+                        node.push_metadata_refs(&mut refs);
+                        node.kind.hash(&mut hasher);
+                        Some(node)
+                    }
+                    Metadata::Location {
+                        distinct: false,
+                        location,
+                    } => {
+                        location.push_metadata_refs(&mut refs);
+                        location.hash(&mut hasher);
+                        None
+                    }
+                    _ => continue,
+                };
                 if refs.contains(&id) {
                     continue;
                 }
-                let mut hasher = llvm_rust_support::FastHasher::default();
-                node.kind.hash(&mut hasher);
                 let hash = hasher.finish();
                 let mut equal = None;
                 let mut cursor = seen.get(&hash).copied();
                 while let Some(existing) = cursor {
-                    let Metadata::Debug(existing_node) = self.metadata(existing) else {
-                        break;
-                    };
-                    if existing_node.kind == node.kind {
+                    if same_debug_content(self.metadata(existing), metadata) {
                         equal = Some(existing);
                         break;
                     }
@@ -1741,7 +1781,7 @@ impl Module {
                 if let Some(existing) = seen.insert(hash, id) {
                     chain.insert(id, existing);
                 }
-                let Some(key) = self.odr_member_key(node, canonical) else {
+                let Some(key) = node.and_then(|node| self.odr_member_key(node, canonical)) else {
                     continue;
                 };
                 if let Some(&existing) = odr_seen.get(&key) {
@@ -1777,11 +1817,12 @@ impl Module {
             if resolved_metadata_id(canonical, id) != id {
                 continue;
             }
-            let Metadata::Debug(node) = self.metadata(id) else {
-                continue;
-            };
             refs.clear();
-            node.push_metadata_refs(refs);
+            match self.metadata(id) {
+                Metadata::Debug(node) => node.push_metadata_refs(refs),
+                Metadata::Location { location, .. } => location.push_metadata_refs(refs),
+                _ => continue,
+            }
             if refs.iter().any(|child| merged.contains(child)) {
                 parents.push(id);
             }
@@ -1952,11 +1993,19 @@ impl Module {
                     refs.iter()
                         .any(|child| resolved_metadata_id(canonical, *child) == id)
                 }
+                Metadata::Location { location, .. } => {
+                    refs.clear();
+                    location.push_metadata_refs(&mut refs);
+                    refs.iter()
+                        .any(|child| resolved_metadata_id(canonical, *child) == id)
+                }
                 _ => false,
             };
             if self_referential {
                 match self.metadata.get_mut(id) {
-                    Metadata::Node { distinct, .. } => *distinct = true,
+                    Metadata::Node { distinct, .. } | Metadata::Location { distinct, .. } => {
+                        *distinct = true;
+                    }
                     Metadata::Debug(node) => node.distinct = true,
                     _ => {}
                 }
@@ -2124,7 +2173,8 @@ impl Module {
                                 Metadata::Placeholder
                                 | Metadata::String(_)
                                 | Metadata::LocalValue { .. }
-                                | Metadata::Debug(_) => {
+                                | Metadata::Debug(_)
+                                | Metadata::Location { .. } => {
                                     canonical.insert(id, id);
                                 }
                                 Metadata::Value { value, .. } => {
@@ -2457,6 +2507,7 @@ impl Module {
                     }
                 }
                 Metadata::Debug(node) => node.push_metadata_refs(&mut stack),
+                Metadata::Location { location, .. } => location.push_metadata_refs(&mut stack),
                 _ => {}
             }
         }
@@ -2485,6 +2536,7 @@ impl Module {
                     }
                 }
                 Metadata::Debug(node) => node.push_metadata_refs(&mut stack),
+                Metadata::Location { location, .. } => location.push_metadata_refs(&mut stack),
                 _ => {}
             }
         }
@@ -2498,7 +2550,7 @@ impl Module {
 
     fn is_printable_metadata(&self, id: MetadataId) -> bool {
         match self.metadata(id) {
-            Metadata::Node { .. } => true,
+            Metadata::Node { .. } | Metadata::Location { .. } => true,
             Metadata::Debug(node) => !node.is_inline(),
             _ => false,
         }
@@ -2517,9 +2569,13 @@ impl Module {
                     }
                 }
             }
-            Metadata::Debug(node) => {
+            Metadata::Debug(_) | Metadata::Location { .. } => {
                 let start = stack.len();
-                node.push_metadata_refs(stack);
+                match self.metadata(id) {
+                    Metadata::Debug(node) => node.push_metadata_refs(stack),
+                    Metadata::Location { location, .. } => location.push_metadata_refs(stack),
+                    _ => unreachable!("matched a debug entry"),
+                }
                 stack[start..].reverse();
                 let mut write = start;
                 for read in start..stack.len() {
@@ -3069,17 +3125,12 @@ impl Module {
                     }
                     seen.push(id);
                     match self.metadata(id) {
-                        Metadata::Debug(node) => match &node.kind {
-                            crate::debug::DebugKind::Location {
-                                scope, inlined_at, ..
-                            } => {
-                                if scope.and_then(scope_subprogram) == Some(function_sp) {
-                                    return true;
-                                }
-                                current = *inlined_at;
+                        Metadata::Location { location, .. } => {
+                            if location.scope.and_then(scope_subprogram) == Some(function_sp) {
+                                return true;
                             }
-                            _ => return false,
-                        },
+                            current = location.inlined_at;
+                        }
                         _ => return false,
                     }
                 }
@@ -3204,9 +3255,8 @@ impl Module {
                             continue;
                         }
                         match self.metadata(id) {
-                            Metadata::Debug(node) => {
-                                if let crate::debug::DebugKind::Location { .. } = &node.kind
-                                    && kind == crate::inst::DEBUG_LOC_KIND
+                            Metadata::Location { .. } => {
+                                if kind == crate::inst::DEBUG_LOC_KIND
                                     && !location_in_function(id, function_sp, &mut location_seen)
                                 {
                                     return true;
@@ -3231,8 +3281,24 @@ impl Module {
             if !live[id.index()] {
                 continue;
             }
-            let Metadata::Debug(node) = metadata else {
-                continue;
+            let node = match metadata {
+                Metadata::Debug(node) => node,
+                Metadata::Location { location, .. } => {
+                    let Some(scope) = location.scope else {
+                        return true;
+                    };
+                    if !local_scope(scope) {
+                        return true;
+                    }
+                    if location
+                        .inlined_at
+                        .is_some_and(|id| !matches!(self.metadata(id), Metadata::Location { .. }))
+                    {
+                        return true;
+                    }
+                    continue;
+                }
+                _ => continue,
             };
             if let Some(file) = file_of(&node.kind)
                 && !matches!(
@@ -3419,25 +3485,6 @@ impl Module {
                         }
                     }
                 }
-                crate::debug::DebugKind::Location {
-                    scope, inlined_at, ..
-                } => {
-                    let Some(scope) = *scope else {
-                        return true;
-                    };
-                    if !local_scope(scope) {
-                        return true;
-                    }
-                    if let Some(inlined_at) = *inlined_at
-                        && !matches!(
-                            self.metadata(inlined_at),
-                            Metadata::Debug(node)
-                                if matches!(node.kind, crate::debug::DebugKind::Location { .. })
-                        )
-                    {
-                        return true;
-                    }
-                }
                 crate::debug::DebugKind::GlobalVariableExpression { variable, .. } => {
                     let Some(variable) = *variable else {
                         return true;
@@ -3588,11 +3635,7 @@ impl Module {
     }
 
     fn is_debug_location(&self, id: MetadataId) -> bool {
-        matches!(
-            self.metadata(id),
-            Metadata::Debug(node)
-                if matches!(node.kind, crate::debug::DebugKind::Location { .. })
-        )
+        matches!(self.metadata(id), Metadata::Location { .. })
     }
 
     /// Removes debug locations from one loop-metadata graph.
@@ -3731,7 +3774,9 @@ impl Module {
         let debug_ids: FastHashSet<MetadataId> = self
             .metadata
             .iter()
-            .filter(|(_, metadata)| matches!(metadata, Metadata::Debug(_)))
+            .filter(|(_, metadata)| {
+                matches!(metadata, Metadata::Debug(_) | Metadata::Location { .. })
+            })
             .map(|(id, _)| id)
             .collect();
         let mut debug_owned = FastHashSet::default();
@@ -3751,6 +3796,7 @@ impl Module {
                     }
                 }
                 Metadata::Debug(node) => node.push_metadata_refs(&mut stack),
+                Metadata::Location { location, .. } => location.push_metadata_refs(&mut stack),
                 _ => {}
             }
         }
@@ -3831,6 +3877,10 @@ impl Module {
                 Metadata::Debug(node) => {
                     protected.insert(id);
                     node.push_metadata_refs(&mut protected_stack);
+                }
+                Metadata::Location { location, .. } => {
+                    protected.insert(id);
+                    location.push_metadata_refs(&mut protected_stack);
                 }
                 Metadata::Node { operands, .. } => {
                     protected.insert(id);
@@ -6857,6 +6907,16 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn metadata_layout_stays_compact() {
+        // A module with debug info stores one entry per metadata node, and
+        // about half of those nodes are locations: `Metadata::Location`
+        // must not grow the 32-byte entry.
+        assert_eq!(core::mem::size_of::<crate::debug::DebugLocation>(), 24);
+        assert_eq!(core::mem::size_of::<Metadata>(), 32);
+    }
+
+    #[test]
     fn scalable_types_are_found_through_shared_fields_and_cycles() {
         let mut types = TypeTable::new();
         let i8_ty = types.int(8);
@@ -7278,9 +7338,10 @@ mod tests {
             types: Vec::new(),
             ints: vec![1],
         });
-        assert_eq!(module.type_store_size(barrier), 16);
-        assert_eq!(module.type_alloc_size(barrier), 16);
-        assert_eq!(module.type_bit_width(barrier), Some(128));
+        assert_eq!(module.type_store_size(barrier), 1);
+        assert_eq!(module.type_alloc_size(barrier), 1);
+        assert_eq!(module.type_bit_width(barrier), Some(8));
+        assert_eq!(module.abi_alignment(barrier), 1);
 
         let svcount = module.types.intern(Type::Target {
             name: "aarch64.svcount".into(),
@@ -7309,25 +7370,26 @@ mod tests {
     fn vector_alignment_respects_element_alignment_flag() {
         let mut module = Module::new();
         module.data_layout = Some("e-i32:64-ve".to_string());
-        let barrier = module.types.intern(Type::Target {
-            name: "amdgcn.named.barrier".into(),
-            types: Vec::new(),
-            ints: vec![1],
+        let i32_ty = module.types.int(32);
+        let vector = module.types.intern(Type::Vector {
+            elem: i32_ty,
+            len: 4,
+            scalable: false,
         });
-        assert_eq!(module.abi_alignment(barrier), 8);
-        assert_eq!(module.preferred_alignment(barrier), 8);
+        assert_eq!(module.abi_alignment(vector), 8);
+        assert_eq!(module.preferred_alignment(vector), 8);
 
         module.data_layout = Some("e-i32:64".to_string());
-        assert_eq!(module.abi_alignment(barrier), 16);
-        assert_eq!(module.preferred_alignment(barrier), 16);
+        assert_eq!(module.abi_alignment(vector), 16);
+        assert_eq!(module.preferred_alignment(vector), 16);
 
         module.data_layout = Some("e-i32:64-v128:32".to_string());
-        assert_eq!(module.abi_alignment(barrier), 4);
-        assert_eq!(module.preferred_alignment(barrier), 4);
+        assert_eq!(module.abi_alignment(vector), 4);
+        assert_eq!(module.preferred_alignment(vector), 4);
 
         module.data_layout = Some("e-i32:64-v128:32-ve".to_string());
-        assert_eq!(module.abi_alignment(barrier), 4);
-        assert_eq!(module.preferred_alignment(barrier), 4);
+        assert_eq!(module.abi_alignment(vector), 4);
+        assert_eq!(module.preferred_alignment(vector), 4);
 
         let i32_ty = module.types.int(32);
         let vector = module.types.intern(Type::Vector {
@@ -7432,13 +7494,14 @@ mod tests {
     fn vector_override_precedes_element_alignment() {
         let mut module = Module::new();
         module.data_layout = Some("e-i32:64-v128:32-ve".to_string());
-        let barrier = module.types.intern(Type::Target {
-            name: "amdgcn.named.barrier".into(),
-            types: Vec::new(),
-            ints: vec![1],
+        let i32_ty = module.types.int(32);
+        let vector = module.types.intern(Type::Vector {
+            elem: i32_ty,
+            len: 4,
+            scalable: false,
         });
-        assert_eq!(module.abi_alignment(barrier), 4);
-        assert_eq!(module.preferred_alignment(barrier), 4);
+        assert_eq!(module.abi_alignment(vector), 4);
+        assert_eq!(module.preferred_alignment(vector), 4);
     }
 
     #[test]
@@ -7532,18 +7595,18 @@ mod tests {
         let first_expression = expression(&mut module);
         let second_expression = expression(&mut module);
         let location = |module: &mut Module, scope| {
-            module.add_metadata(Metadata::Debug(Box::new(DebugNode {
+            module.add_metadata(Metadata::Location {
                 distinct: false,
-                kind: crate::debug::DebugKind::Location {
+                location: crate::debug::DebugLocation {
                     line: 1,
                     column: 1,
+                    atom_rank: 0,
+                    implicit_code: false,
                     scope: Some(scope),
                     inlined_at: None,
-                    implicit_code: false,
                     atom_group: 0,
-                    atom_rank: 0,
                 },
-            })))
+            })
         };
         let first_location = location(&mut module, first_expression);
         let second_location = location(&mut module, second_expression);
@@ -8078,8 +8141,7 @@ impl Module {
                 TargetLayout::Array { elem_bits, len } => {
                     Some(self.target_array_size(elem_bits, len).checked_mul(8)?)
                 }
-                TargetLayout::FixedVector { elem_bits, len }
-                | TargetLayout::ScalableVector { elem_bits, len } => {
+                TargetLayout::ScalableVector { elem_bits, len } => {
                     Some(u64::from(elem_bits).checked_mul(len)?)
                 }
                 TargetLayout::Void => None,
@@ -8166,8 +8228,7 @@ impl Module {
                 TargetLayout::Pointer(addrspace) => self.pointer_size(addrspace),
                 TargetLayout::Int(bits) => u64::from(bits).div_ceil(8),
                 TargetLayout::Array { elem_bits, len } => self.target_array_size(elem_bits, len),
-                TargetLayout::FixedVector { elem_bits, len }
-                | TargetLayout::ScalableVector { elem_bits, len } => {
+                TargetLayout::ScalableVector { elem_bits, len } => {
                     u64::from(elem_bits).saturating_mul(len).div_ceil(8)
                 }
                 TargetLayout::Void => 0,
@@ -8286,8 +8347,7 @@ impl Module {
                 TargetLayout::Array { elem_bits, .. } => {
                     self.integer_alignment(elem_bits, preferred)
                 }
-                TargetLayout::FixedVector { elem_bits, len }
-                | TargetLayout::ScalableVector { elem_bits, len } => {
+                TargetLayout::ScalableVector { elem_bits, len } => {
                     self.vector_alignment(u64::from(elem_bits) * len, preferred, || {
                         self.integer_alignment(elem_bits, preferred)
                     })
@@ -8376,10 +8436,7 @@ impl Module {
                     len: min_len.max(8) * u64::from(ints.first().copied().unwrap_or(1)),
                 }
             }
-            "amdgcn.named.barrier" => TargetLayout::FixedVector {
-                elem_bits: 32,
-                len: 4,
-            },
+            "amdgcn.named.barrier" => TargetLayout::Int(8),
             _ => TargetLayout::Void,
         }
     }
@@ -8486,7 +8543,6 @@ enum TargetLayout {
     Pointer(u32),
     Int(u32),
     Array { elem_bits: u32, len: u64 },
-    FixedVector { elem_bits: u32, len: u64 },
     ScalableVector { elem_bits: u32, len: u64 },
 }
 

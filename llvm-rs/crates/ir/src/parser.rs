@@ -269,6 +269,7 @@ fn finish_parsed_module(
     upgrade_module_flags(&mut parser.module);
     upgrade_tbaa_metadata(&mut parser.module);
     strip_invalid_tbaa(&mut parser.module);
+    parser.module.upgrade_alias_scope_domains();
     upgrade_intrinsic_declarations(&mut parser.module);
     let legacy_targets: Vec<(FuncId, Symbol)> = legacy_declarations
         .iter()
@@ -801,10 +802,19 @@ fn hash_metadata_operands(operands: &[MetadataOperand]) -> u64 {
 }
 
 #[inline]
-fn hash_debug_node(node: &DebugNode) -> u64 {
+/// Hashes a non-distinct debug node or location for the parser's cache, or
+/// returns `None` for any other entry.
+fn hash_debug_entry(metadata: &Metadata) -> Option<u64> {
     let mut hasher = FastHasher::default();
-    node.hash(&mut hasher);
-    hasher.finish()
+    match metadata {
+        Metadata::Debug(node) if !node.distinct => node.kind.hash(&mut hasher),
+        Metadata::Location {
+            distinct: false,
+            location,
+        } => location.hash(&mut hasher),
+        _ => return None,
+    }
+    Some(hasher.finish())
 }
 
 const LOCAL_CACHE_LEN: usize = 256;
@@ -6986,10 +6996,8 @@ impl<'a> Parser<'a> {
             return Ok(());
         } else if self.at_debug_tag() {
             let (metadata, _) = self.parse_metadata_node_with_resolution(false)?;
-            if let Metadata::Debug(node) = &metadata
-                && !node.distinct
-            {
-                if let Some(existing) = self.cached_debug_node(node) {
+            if let Some(hash) = hash_debug_entry(&metadata) {
+                if let Some(existing) = self.cached_debug_node(hash, &metadata) {
                     self.metadata_redirects.insert(id, existing);
                     self.metadata_slots.set(number, existing);
                     *self.module.metadata.get_mut(id) = Metadata::Node {
@@ -6998,7 +7006,7 @@ impl<'a> Parser<'a> {
                     };
                     return Ok(());
                 }
-                self.cache_debug_node(node, id);
+                self.debug_node_cache.entry(hash).or_insert(id);
             }
             metadata
         } else {
@@ -7025,19 +7033,11 @@ impl<'a> Parser<'a> {
         id
     }
 
-    fn cached_debug_node(&self, node: &DebugNode) -> Option<MetadataId> {
-        let existing = *self.debug_node_cache.get(&hash_debug_node(node))?;
-        matches!(
-            self.module.metadata(existing),
-            Metadata::Debug(cached) if cached.as_ref() == node
-        )
-        .then_some(existing)
-    }
-
-    fn cache_debug_node(&mut self, node: &DebugNode, id: MetadataId) {
-        self.debug_node_cache
-            .entry(hash_debug_node(node))
-            .or_insert(id);
+    /// Returns an earlier equal debug entry, given `metadata`'s
+    /// [`hash_debug_entry`].
+    fn cached_debug_node(&self, hash: u64, metadata: &Metadata) -> Option<MetadataId> {
+        let existing = *self.debug_node_cache.get(&hash)?;
+        (self.module.metadata(existing) == metadata).then_some(existing)
     }
 
     fn parse_named_metadata_list(&mut self) -> Result<Vec<MetadataId>> {
@@ -7055,18 +7055,15 @@ impl<'a> Parser<'a> {
                     unreachable!("debug tag token changed");
                 };
                 let (node, _) = self.parse_debug_node(&name, token.span, false)?;
-                if let Metadata::Debug(debug_node) = &node
-                    && !debug_node.distinct
-                    && let Some(existing) = self.cached_debug_node(debug_node)
+                let hash = hash_debug_entry(&node);
+                if let Some(hash) = hash
+                    && let Some(existing) = self.cached_debug_node(hash, &node)
                 {
                     nodes.push(existing);
                     continue;
                 }
                 let id = self.module.add_metadata(node);
-                if let Metadata::Debug(debug_node) = &self.module.metadata(id)
-                    && !debug_node.distinct
-                {
-                    let hash = hash_debug_node(debug_node);
+                if let Some(hash) = hash {
                     self.debug_node_cache.entry(hash).or_insert(id);
                 }
                 self.mark_metadata_resolved(id);
@@ -7179,14 +7176,19 @@ impl<'a> Parser<'a> {
             fields: span_base,
         };
         self.validate_debug_fields(tag, &fields)?;
-        let kind = self.build_debug_kind(tag, &fields)?;
+        let metadata = if tag == "DILocation" {
+            Metadata::Location {
+                distinct,
+                location: self.build_debug_location(&fields),
+            }
+        } else {
+            let kind = self.build_debug_kind(tag, &fields)?;
+            Metadata::Debug(Box::new(DebugNode { distinct, kind }))
+        };
         self.debug_field_spans.truncate(span_base);
         self.debug_name_spans.truncate(name_base);
         self.debug_fields = fields;
-        Ok((
-            Metadata::Debug(Box::new(DebugNode { distinct, kind })),
-            true,
-        ))
+        Ok((metadata, true))
     }
 
     fn parse_debug_field_value(&mut self) -> Result<DebugFieldValue> {
@@ -7647,6 +7649,20 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    /// Builds a `DILocation` from fields that `validate_debug_fields` has
+    /// checked, which limits the column to 16 bits.
+    fn build_debug_location(&self, fields: &[(&str, DebugFieldValue)]) -> debug::DebugLocation {
+        debug::DebugLocation {
+            line: debug_int(fields, "line").unwrap_or(0) as u32,
+            column: debug_int(fields, "column").unwrap_or(0) as u16,
+            scope: self.debug_meta(fields, "scope"),
+            inlined_at: self.debug_meta(fields, "inlinedAt"),
+            implicit_code: debug_bool(fields, "isImplicitCode").unwrap_or(false),
+            atom_group: debug::location_atom_group(debug_int(fields, "atomGroup").unwrap_or(0)),
+            atom_rank: debug_int(fields, "atomRank").unwrap_or(0) as u8,
+        }
+    }
+
     fn build_debug_kind(
         &mut self,
         tag: &str,
@@ -7659,7 +7675,7 @@ impl<'a> Parser<'a> {
                 checksum_kind: debug_enum(fields, "checksumkind", parse_checksum_kind).unwrap_or(0)
                     as u32,
                 checksum: self.debug_string(fields, "checksum"),
-                source: self.debug_string(fields, "source"),
+                source: self.debug_string_or_empty(fields, "source"),
             },
             "DIBasicType" => DebugKind::BasicType {
                 tag: debug_enum(fields, "tag", debug::parse_tag).unwrap_or(0x24) as u32,
@@ -7681,7 +7697,7 @@ impl<'a> Parser<'a> {
             },
             "DIStringType" => DebugKind::StringType {
                 tag: debug_enum(fields, "tag", debug::parse_tag).unwrap_or(0x12) as u32,
-                name: self.debug_nonempty_string(fields, "name"),
+                name: self.debug_string(fields, "name"),
                 string_length: self.debug_meta(fields, "stringLength"),
                 string_length_exp: self.debug_meta(fields, "stringLengthExpression"),
                 string_location_exp: self.debug_meta(fields, "stringLocationExpression"),
@@ -7704,25 +7720,25 @@ impl<'a> Parser<'a> {
                 nodes: self.debug_meta(fields, "nodes"),
             },
             "DITemplateTypeParameter" => DebugKind::TemplateTypeParameter {
-                name: self.debug_nonempty_string(fields, "name"),
+                name: self.debug_string(fields, "name"),
                 ty: self.debug_meta(fields, "type"),
                 defaulted: debug_bool(fields, "defaulted").unwrap_or(false),
             },
             "DITemplateValueParameter" => DebugKind::TemplateValueParameter {
                 tag: debug_enum(fields, "tag", debug::parse_tag).unwrap_or(0x30) as u32,
-                name: self.debug_nonempty_string(fields, "name"),
+                name: self.debug_string(fields, "name"),
                 ty: self.debug_meta(fields, "type"),
                 defaulted: debug_bool(fields, "defaulted").unwrap_or(false),
                 value: self.debug_meta(fields, "value"),
             },
             "DINamespace" => DebugKind::Namespace {
                 scope: self.debug_meta(fields, "scope"),
-                name: self.debug_nonempty_string(fields, "name"),
+                name: self.debug_string(fields, "name"),
                 export_symbols: debug_bool(fields, "exportSymbols").unwrap_or(false),
             },
             "DIImportedEntity" => DebugKind::ImportedEntity {
                 tag: debug_enum(fields, "tag", debug::parse_tag).unwrap_or(0) as u32,
-                name: self.debug_nonempty_string(fields, "name"),
+                name: self.debug_string(fields, "name"),
                 scope: self.debug_meta(fields, "scope"),
                 entity: self.debug_meta(fields, "entity"),
                 file: self.debug_meta(fields, "file"),
@@ -7830,7 +7846,7 @@ impl<'a> Parser<'a> {
             },
             "DIFixedPointType" => DebugKind::FixedPointType {
                 tag: debug_enum(fields, "tag", debug::parse_tag).unwrap_or(0x24) as u32,
-                name: self.debug_nonempty_string(fields, "name"),
+                name: self.debug_string(fields, "name"),
                 scope: self.debug_meta(fields, "scope"),
                 file: self.debug_meta(fields, "file"),
                 line: debug_int(fields, "line").unwrap_or(0) as u32,
@@ -7845,7 +7861,7 @@ impl<'a> Parser<'a> {
                 denominator: debug_wide_value(fields, "denominator"),
             },
             "DISubrangeType" => DebugKind::SubrangeType {
-                name: self.debug_nonempty_string(fields, "name"),
+                name: self.debug_string(fields, "name"),
                 scope: self.debug_meta(fields, "scope"),
                 file: self.debug_meta(fields, "file"),
                 line: debug_int(fields, "line").unwrap_or(0) as u32,
@@ -7860,7 +7876,7 @@ impl<'a> Parser<'a> {
             },
             "DICompositeType" => DebugKind::CompositeType {
                 tag: debug_enum(fields, "tag", debug::parse_tag).unwrap_or(0) as u32,
-                name: self.debug_nonempty_string(fields, "name"),
+                name: self.debug_string(fields, "name"),
                 scope: self.debug_meta(fields, "scope"),
                 file: self.debug_meta(fields, "file"),
                 line: debug_int(fields, "line").unwrap_or(0) as u32,
@@ -8012,15 +8028,6 @@ impl<'a> Parser<'a> {
                     key_instructions: debug_bool(fields, "keyInstructions").unwrap_or(false),
                 }
             }
-            "DILocation" => DebugKind::Location {
-                line: debug_int(fields, "line").unwrap_or(0) as u32,
-                column: debug_int(fields, "column").unwrap_or(0) as u32,
-                scope: self.debug_meta(fields, "scope"),
-                inlined_at: self.debug_meta(fields, "inlinedAt"),
-                implicit_code: debug_bool(fields, "isImplicitCode").unwrap_or(false),
-                atom_group: debug_int(fields, "atomGroup").unwrap_or(0),
-                atom_rank: debug_int(fields, "atomRank").unwrap_or(0) as u8,
-            },
             "DILocalVariable" => DebugKind::LocalVariable {
                 scope: self.debug_meta(fields, "scope"),
                 name: self.debug_string(fields, "name"),
@@ -8077,24 +8084,24 @@ impl<'a> Parser<'a> {
                 file: self.debug_meta(fields, "file"),
                 scope: self.debug_meta(fields, "scope"),
                 name: self.debug_string(fields, "name"),
-                config_macros: self.debug_nonempty_string(fields, "configMacros"),
-                include_path: self.debug_nonempty_string(fields, "includePath"),
-                apinotes: self.debug_nonempty_string(fields, "apinotes"),
+                config_macros: self.debug_string(fields, "configMacros"),
+                include_path: self.debug_string(fields, "includePath"),
+                apinotes: self.debug_string(fields, "apinotes"),
                 line: debug_int(fields, "line").unwrap_or(0) as u32,
                 is_decl: debug_bool(fields, "isDecl").unwrap_or(false),
             },
             "DIObjCProperty" => DebugKind::ObjCProperty {
-                name: self.debug_nonempty_string(fields, "name"),
+                name: self.debug_string(fields, "name"),
                 file: self.debug_meta(fields, "file"),
                 line: debug_int(fields, "line").unwrap_or(0) as u32,
-                setter: self.debug_nonempty_string(fields, "setter"),
-                getter: self.debug_nonempty_string(fields, "getter"),
+                setter: self.debug_string(fields, "setter"),
+                getter: self.debug_string(fields, "getter"),
                 attributes: debug_int(fields, "attributes").unwrap_or(0) as u32,
                 ty: self.debug_meta(fields, "type"),
             },
             "GenericDINode" => DebugKind::Generic {
                 tag: debug_enum(fields, "tag", debug::parse_tag).unwrap_or(0) as u32,
-                header: self.debug_nonempty_string(fields, "header"),
+                header: self.debug_string(fields, "header"),
                 operands: self.debug_meta_list(fields, "operands").unwrap_or_default(),
             },
             "DIAssignID" => DebugKind::AssignId,
@@ -8122,7 +8129,25 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// An `MDStringField`: an empty string is no string (`EmptyIs::Null`),
+    /// as C++ stores it, so the bitcode writer emits a null operand where
+    /// the C++ reader asserts that strings are canonical.
     fn debug_string(
+        &mut self,
+        fields: &[(&str, DebugFieldValue)],
+        name: &str,
+    ) -> Option<MetadataId> {
+        let id = self.debug_string_or_empty(fields, name)?;
+        if let Metadata::String(text) = self.module.metadata(id)
+            && text.is_empty()
+        {
+            return None;
+        }
+        Some(id)
+    }
+
+    /// An `MDStringField` with `EmptyIs::Empty`: `DIFile`'s `source`.
+    fn debug_string_or_empty(
         &mut self,
         fields: &[(&str, DebugFieldValue)],
         name: &str,
@@ -8132,20 +8157,6 @@ impl<'a> Parser<'a> {
             DebugFieldValue::Meta(id) => Some(*id),
             _ => None,
         }
-    }
-
-    fn debug_nonempty_string(
-        &mut self,
-        fields: &[(&str, DebugFieldValue)],
-        name: &str,
-    ) -> Option<MetadataId> {
-        let id = self.debug_string(fields, name)?;
-        if let Metadata::String(text) = self.module.metadata(id)
-            && text.is_empty()
-        {
-            return None;
-        }
-        Some(id)
     }
 
     fn debug_generic_bound(
@@ -8757,7 +8768,7 @@ impl<'a> Parser<'a> {
             for id in nodes {
                 if !matches!(
                     self.module.metadata(*id),
-                    Metadata::Node { .. } | Metadata::Debug(_)
+                    Metadata::Node { .. } | Metadata::Debug(_) | Metadata::Location { .. }
                 ) {
                     return Err(Error::parse(format!(
                         "named metadata `!{}` references a non-node entry",
@@ -8771,7 +8782,7 @@ impl<'a> Parser<'a> {
             for attachment in function.metadata() {
                 if !matches!(
                     self.module.metadata(attachment.node),
-                    Metadata::Node { .. } | Metadata::Debug(_)
+                    Metadata::Node { .. } | Metadata::Debug(_) | Metadata::Location { .. }
                 ) {
                     return Err(Error::parse(
                         "metadata attachment references a non-node entry",
@@ -8782,7 +8793,7 @@ impl<'a> Parser<'a> {
                 for node in function.inst_metadata.metadata_nodes(inst_id) {
                     if !matches!(
                         self.module.metadata(node),
-                        Metadata::Node { .. } | Metadata::Debug(_)
+                        Metadata::Node { .. } | Metadata::Debug(_) | Metadata::Location { .. }
                     ) {
                         return Err(Error::parse(
                             "metadata attachment references a non-node entry",
@@ -8795,7 +8806,7 @@ impl<'a> Parser<'a> {
             for attachment in global.metadata() {
                 if !matches!(
                     self.module.metadata(attachment.node),
-                    Metadata::Node { .. } | Metadata::Debug(_)
+                    Metadata::Node { .. } | Metadata::Debug(_) | Metadata::Location { .. }
                 ) {
                     return Err(Error::parse(
                         "metadata attachment references a non-node entry",
@@ -15610,7 +15621,10 @@ impl<'a> Parser<'a> {
         };
         if !matches!(
             self.module.metadata(node),
-            Metadata::Node { .. } | Metadata::Debug(_) | Metadata::Placeholder
+            Metadata::Node { .. }
+                | Metadata::Debug(_)
+                | Metadata::Location { .. }
+                | Metadata::Placeholder
         ) {
             return Err(Error::parse_at(
                 "metadata attachment must be a metadata node",
