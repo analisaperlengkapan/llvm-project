@@ -1654,6 +1654,41 @@ fn verify_masked_memory_alignment(module: &Module, data: &CallData, errors: &mut
     }
 }
 
+/// Verifier::visitCallBase: the arguments match the call's function type.
+/// Returns false, as C++ stops checking the call, when they do not.
+fn verify_call_signature(module: &Module, data: &CallData, errors: &mut Vec<VerifyError>) -> bool {
+    let Type::Function {
+        params, varargs, ..
+    } = module.types.get(data.fn_ty)
+    else {
+        // check_callee_pointer and the inline asm checks report this.
+        return true;
+    };
+    if *varargs && data.args.len() < params.len() {
+        errors.push(Error::verify(
+            "Called function requires more parameters than were provided!",
+        ));
+        return false;
+    }
+    if !*varargs && data.args.len() != params.len() {
+        errors.push(Error::verify(
+            "Incorrect number of arguments passed to called function!",
+        ));
+        return false;
+    }
+    if params
+        .iter()
+        .zip(&data.args)
+        .any(|(&param, arg)| param != arg.ty)
+    {
+        errors.push(Error::verify(
+            "Call parameter type does not match function signature!",
+        ));
+        return false;
+    }
+    true
+}
+
 fn verify_call_attributes(
     module: &Module,
     data: &CallData,
@@ -1669,10 +1704,15 @@ fn verify_call_attributes(
         context,
         errors,
     );
-    // verifyFunctionAttrs checks the parameters of the call's function
-    // type; the variadic arguments get only their own attribute checks.
+    // verifyFunctionAttrs checks the parameters of a variadic call's
+    // function type; the variadic arguments get only their own attribute
+    // checks.
     let fixed = match module.types.get(data.fn_ty) {
-        Type::Function { params, .. } => params.len(),
+        Type::Function {
+            params,
+            varargs: true,
+            ..
+        } => params.len(),
         _ => data.args.len(),
     };
     for (index, arg) in data.args.iter().enumerate() {
@@ -2688,7 +2728,9 @@ fn verify_instruction(
                 Some("a call"),
                 errors,
             );
-            verify_call_attributes(module, data, "a call", errors);
+            if verify_call_signature(module, data, errors) {
+                verify_call_attributes(module, data, "a call", errors);
+            }
             for bundle in operand_bundles {
                 for input in &bundle.inputs {
                     check_operand(
@@ -2728,7 +2770,9 @@ fn verify_instruction(
                 Some("a callbr"),
                 errors,
             );
-            verify_call_attributes(module, data, "a callbr", errors);
+            if verify_call_signature(module, data, errors) {
+                verify_call_attributes(module, data, "a callbr", errors);
+            }
             for bundle in operand_bundles {
                 for input in &bundle.inputs {
                     check_operand(
@@ -2815,7 +2859,9 @@ fn verify_instruction(
             for arg in args {
                 check_operand(module, function, *arg, errors, "invoke argument");
             }
-            verify_call_attributes(module, data, "an invoke", errors);
+            if verify_call_signature(module, data, errors) {
+                verify_call_attributes(module, data, "an invoke", errors);
+            }
             for bundle in operand_bundles {
                 for input in &bundle.inputs {
                     check_operand(

@@ -13415,7 +13415,7 @@ impl<'a> Parser<'a> {
         function: &mut Function,
         tail: TailKind,
     ) -> Result<(InstKind, Option<TypeId>)> {
-        let call = self.parse_call_common(function, "call")?;
+        let call = self.parse_call_common(function, "call", tail)?;
         if tail == TailKind::MustTail {
             let function_varargs = matches!(
                 self.module.types.get(function.ty),
@@ -13459,7 +13459,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_callbr(&mut self, function: &mut Function) -> Result<(InstKind, Option<TypeId>)> {
-        let call = self.parse_call_common(function, "callbr")?;
+        let call = self.parse_call_common(function, "callbr", TailKind::None)?;
         self.skip_eol();
         self.expect_ident_is("to")?;
         let default_dest = self.parse_block_ref(function)?;
@@ -13502,7 +13502,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_invoke(&mut self, function: &mut Function) -> Result<(InstKind, Option<TypeId>)> {
-        let call = self.parse_call_common(function, "invoke")?;
+        let call = self.parse_call_common(function, "invoke", TailKind::None)?;
         self.skip_eol();
         self.expect_ident_is("to")?;
         let normal_dest = self.parse_block_ref(function)?;
@@ -13702,8 +13702,22 @@ impl<'a> Parser<'a> {
         ))
     }
 
-    fn parse_call_common(&mut self, function: &mut Function, mnemonic: &str) -> Result<ParsedCall> {
+    fn parse_call_common(
+        &mut self,
+        function: &mut Function,
+        mnemonic: &str,
+        tail: TailKind,
+    ) -> Result<ParsedCall> {
+        // LLParser reports a missing argument at the token after the
+        // instruction's first keyword: after `call`, `invoke` or `callbr`,
+        // or at `call` itself after `tail`, `musttail` or `notail`.
+        let mnemonic_span = self.peek().span;
         self.expect_ident_is(mnemonic)?;
+        let call_span = if tail == TailKind::None {
+            self.peek().span
+        } else {
+            mnemonic_span
+        };
         let fastmath = self.parse_fastmath()?;
         let mut attrs = Vec::new();
         let mut calling_conv = 0;
@@ -13770,7 +13784,7 @@ impl<'a> Parser<'a> {
                 _ => break,
             }
         }
-        let ty = self.parse_type()?;
+        let mut ty = self.parse_type()?;
         let ret_ty = match self.module.types.get(ty) {
             Type::Function { ret, .. } => *ret,
             _ => ty,
@@ -13783,12 +13797,17 @@ impl<'a> Parser<'a> {
         let mut args = Vec::new();
         let mut arg_attrs: Vec<Arc<Vec<Attribute>>> = Vec::new();
         let mut varargs = false;
+        // LLParser checks the arguments against an explicit function type
+        // once the whole call is parsed, after the callee (inline asm
+        // constraints included); the first mismatch waits until then.
+        let mut arg_error = None;
         if !self.at_punct(')') {
             loop {
                 if self.eat_ellipsis() {
                     varargs = true;
                     break;
                 }
+                let arg_span = self.peek().span;
                 let arg_ty = self.parse_type()?;
                 if matches!(self.module.types.get(arg_ty), Type::Metadata) {
                     let metadata = self.parse_metadata_operand(Some(function))?;
@@ -13811,11 +13830,23 @@ impl<'a> Parser<'a> {
                     }
                     args.push(self.parse_value_forward(function, arg_ty)?);
                 }
+                if arg_error.is_none() {
+                    arg_error = self.check_call_argument(ty, args.len() - 1, arg_ty, arg_span);
+                }
                 if !self.eat_punct(',') {
                     break;
                 }
                 self.skip_eol();
             }
+        }
+        if arg_error.is_none()
+            && let Type::Function { params, .. } = self.module.types.get(ty)
+            && args.len() < params.len()
+        {
+            arg_error = Some(Error::parse_at(
+                "not enough parameters specified for call",
+                call_span,
+            ));
         }
         while arg_attrs.len() < args.len() {
             arg_attrs.push(empty_attributes());
@@ -13845,6 +13876,17 @@ impl<'a> Parser<'a> {
                     let zero = self.module.const_int(i1, 0);
                     args.push(Operand::constant(i1, zero));
                     arg_attrs.push(empty_attributes());
+                    // An explicit function type gains the flag too.
+                    if let Type::Function {
+                        ret,
+                        params,
+                        varargs,
+                    } = self.module.types.get(ty)
+                        && params.len() == 1
+                    {
+                        let (ret, param, varargs) = (*ret, params[0], *varargs);
+                        ty = self.module.types.function(ret, vec![param, i1], varargs);
+                    }
                 }
                 self.module.move_function_to_end(id);
             }
@@ -13907,6 +13949,9 @@ impl<'a> Parser<'a> {
             crate::inline_asm::verify(&self.module.types, fn_ty, &data.constraints)
                 .map_err(|message| Error::parse_at(message, callee_span))?;
         }
+        if let Some(error) = arg_error {
+            return Err(error);
+        }
         if let OperandKind::Function(id) = callee.kind() {
             let name = self.module.name(self.module.functions[id].name);
             if name.starts_with("llvm.")
@@ -13939,6 +13984,34 @@ impl<'a> Parser<'a> {
             arg_attrs,
             varargs,
         })
+    }
+
+    /// LLParser's check of one call argument against an explicit function
+    /// type; a call without one takes its parameters from the arguments.
+    fn check_call_argument(
+        &self,
+        ty: TypeId,
+        index: usize,
+        arg_ty: TypeId,
+        span: Span,
+    ) -> Option<Error> {
+        let Type::Function {
+            params, varargs, ..
+        } = self.module.types.get(ty)
+        else {
+            return None;
+        };
+        match params.get(index) {
+            Some(&expected) if expected != arg_ty => Some(Error::parse_at(
+                format!(
+                    "argument is not of expected type '{}'",
+                    self.module.types.display_bounded(expected, 512)
+                ),
+                span,
+            )),
+            None if !varargs => Some(Error::parse_at("too many arguments specified", span)),
+            _ => None,
+        }
     }
 
     fn parse_call_attrs(&mut self, attrs: &mut Vec<Attribute>) -> Result<()> {

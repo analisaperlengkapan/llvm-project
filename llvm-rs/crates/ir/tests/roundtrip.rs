@@ -1895,6 +1895,174 @@ define void @f(ptr %p) {\n\
     }
 }
 
+/// LLParser checks the arguments of a call, invoke or callbr against an
+/// explicit function type, with these messages and locations.
+#[test]
+fn explicit_call_types_check_their_arguments() {
+    const PERSONALITY: &str = "declare i32 @personality(...)\n";
+    let invoke = |call: &str| {
+        format!(
+            "{PERSONALITY}define void @f(ptr %fp) personality ptr @personality {{\n\
+  {call} to label %ok unwind label %bad\n\
+ok:\n\
+  ret void\n\
+bad:\n\
+  %lp = landingpad {{ ptr, i32 }} cleanup\n\
+  ret void\n\
+}}\n"
+        )
+    };
+    let call = |call: &str| format!("define void @f(ptr %fp) {{\n  {call}\n  ret void\n}}\n");
+    // (source, message, the last text in the source the error points at)
+    let cases = [
+        // A capture through the return of a non-variadic call's extra
+        // argument is not a variadic argument: the call itself is wrong.
+        (
+            call("call void (i32) %fp(i32 0, ptr captures(ret: address) %fp)"),
+            "too many arguments specified",
+            "ptr captures",
+        ),
+        (
+            call("call void (i32) %fp(i32 0, ptr %fp)"),
+            "too many arguments specified",
+            "ptr %fp)",
+        ),
+        (
+            call("call void (i32) %fp(i64 0)"),
+            "argument is not of expected type 'i32'",
+            "i64 0",
+        ),
+        (
+            call("call void (i32) %fp(metadata !{})"),
+            "argument is not of expected type 'i32'",
+            "metadata",
+        ),
+        (
+            call("call void (i32, i32) %fp(i32 0)"),
+            "not enough parameters specified for call",
+            "void (i32, i32)",
+        ),
+        (
+            call("call void (i32, ...) %fp()"),
+            "not enough parameters specified for call",
+            "void (i32, ...)",
+        ),
+        // After `tail`, the call's location is the `call` keyword.
+        (
+            call("tail call void (i32, i32) %fp(i32 0)"),
+            "not enough parameters specified for call",
+            "call void",
+        ),
+        (
+            invoke("invoke void (i32) %fp(i32 0, i32 1)"),
+            "too many arguments specified",
+            "i32 1",
+        ),
+        (
+            invoke("invoke void (i32) %fp()"),
+            "not enough parameters specified for call",
+            "void (i32) %fp()",
+        ),
+        (
+            "define void @f(ptr %fp) {\n  callbr void (i32) %fp(i32 0, i32 1) to label %a []\n\
+a:\n  ret void\n}\n"
+                .to_string(),
+            "too many arguments specified",
+            "i32 1",
+        ),
+    ];
+    for (source, message, at) in &cases {
+        let error = parse_module(source).expect_err("the call must not parse");
+        assert_eq!(error.message, *message, "{source}");
+        let span = error.span.expect("a located error");
+        assert_eq!(
+            span.start as usize,
+            source.rfind(at).expect("location text"),
+            "{source}"
+        );
+    }
+    for source in [
+        // Without an explicit type, the arguments give the call its type.
+        "declare void @g(i32)\n\
+define void @f(ptr %p) {\n\
+  call void @g(i32 0, ptr %p)\n\
+  ret void\n\
+}\n",
+        "define void @f(ptr %fp) {\n\
+  call void (i32, ...) %fp(i32 1, i64 2, ptr %fp)\n\
+  ret void\n\
+}\n",
+        // The ctlz upgrade adds the flag to an explicit type too.
+        "define i32 @f(i32 %x) {\n\
+  %r = call i32 (i32) @llvm.ctlz.i32(i32 %x)\n\
+  ret i32 %r\n\
+}\n\
+declare i32 @llvm.ctlz.i32(i32)\n",
+    ] {
+        roundtrip(source);
+    }
+}
+
+/// Verifier::visitCallBase checks IR built in memory the same way.
+#[test]
+fn verifier_checks_call_arguments_against_the_function_type() {
+    let source = "define void @f(ptr %fp) {\n\
+  call void (i32, ptr) %fp(i32 0, ptr captures(ret: address) %fp)\n\
+  ret void\n\
+}\n";
+    let cases: [(fn(&mut llvm_rust_ir::Module) -> llvm_rust_ir::TypeId, &str); 3] = [
+        (
+            |module| {
+                let void = module.types.void();
+                let i32_ty = module.types.int(32);
+                module.types.function(void, vec![i32_ty], false)
+            },
+            "Incorrect number of arguments passed to called function!",
+        ),
+        (
+            |module| {
+                let void = module.types.void();
+                let i32_ty = module.types.int(32);
+                module
+                    .types
+                    .function(void, vec![i32_ty, i32_ty, i32_ty], true)
+            },
+            "Called function requires more parameters than were provided!",
+        ),
+        (
+            |module| {
+                let void = module.types.void();
+                let i32_ty = module.types.int(32);
+                module.types.function(void, vec![i32_ty, i32_ty], false)
+            },
+            "Call parameter type does not match function signature!",
+        ),
+    ];
+    for (fn_ty, message) in cases {
+        let mut module = parse_module(source).expect("parse call module");
+        let fn_ty = fn_ty(&mut module);
+        let mut rewrote = false;
+        for function in module.functions.values_mut() {
+            for instruction in function.insts.values_mut() {
+                if let InstKind::Call { data, .. } = &mut instruction.kind {
+                    data.fn_ty = fn_ty;
+                    rewrote = true;
+                }
+            }
+        }
+        assert!(rewrote, "expected a call instruction");
+        let errors = verify_module(&module).expect_err(message);
+        assert_eq!(
+            errors
+                .iter()
+                .map(|error| error.message.as_str())
+                .collect::<Vec<_>>(),
+            [message],
+            "{errors:?}"
+        );
+    }
+}
+
 /// AutoUpgrade.cpp `UpgradeInstructionMetadata` (upstream test
 /// Bitcode/upgrade-alias-scope-domains.ll): a domain without the `i1`
 /// disjoint flag gets `i1 false`, keeping its identity, and only through the
