@@ -214,7 +214,7 @@ fn finish_parsed_module(
     normalize_function_aligns(&mut parser.module);
     resolve_global_attr_groups(&mut parser);
     parser.module.upgrade_clang_arc_use();
-    upgrade_convert_fp16_intrinsics(&mut parser.module);
+    upgrade_convert_fp16_intrinsics(&mut parser.module)?;
     parser.module.drop_invalid_debug_info(false);
     parser.module.drop_invalid_debug_records();
     parser.module.renumber_unnamed_locals();
@@ -1696,7 +1696,7 @@ fn encode_f64_nan(sign: bool, bits: u64, kind: FloatKind) -> u128 {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct BigUint {
+pub(crate) struct BigUint {
     limbs: Vec<u32>,
 }
 
@@ -1705,7 +1705,7 @@ impl BigUint {
         Self { limbs: Vec::new() }
     }
 
-    fn from_u128(mut value: u128) -> Self {
+    pub(crate) fn from_u128(mut value: u128) -> Self {
         let mut limbs = Vec::new();
         while value != 0 {
             limbs.push(value as u32);
@@ -1718,7 +1718,7 @@ impl BigUint {
         self.limbs.is_empty()
     }
 
-    fn bit_len(&self) -> usize {
+    pub(crate) fn bit_len(&self) -> usize {
         match self.limbs.last() {
             Some(&last) => (self.limbs.len() - 1) * 32 + (32 - last.leading_zeros() as usize),
             None => 0,
@@ -1746,8 +1746,24 @@ impl BigUint {
                 .is_some_and(|&limb| limb & ((1u32 << rem) - 1) != 0)
     }
 
-    fn mul_small(&mut self, factor: u32) {
+    pub(crate) fn mul_small(&mut self, factor: u32) {
         self.mul_small_add(factor, 0);
+    }
+
+    /// Divides by `divisor`, rounding down, and returns the remainder.
+    /// `divisor` must not be zero.
+    pub(crate) fn div_small(&mut self, divisor: u32) -> u32 {
+        let divisor = u64::from(divisor);
+        let mut remainder = 0u64;
+        for limb in self.limbs.iter_mut().rev() {
+            let value = (remainder << 32) | u64::from(*limb);
+            *limb = (value / divisor) as u32;
+            remainder = value % divisor;
+        }
+        while self.limbs.last() == Some(&0) {
+            self.limbs.pop();
+        }
+        remainder as u32
     }
 
     fn mul_small_add(&mut self, factor: u32, add: u32) {
@@ -1762,25 +1778,13 @@ impl BigUint {
         }
     }
 
-    fn log2(&self) -> f64 {
-        if self.is_zero() {
-            return f64::NEG_INFINITY;
-        }
-        let bits = self.bit_len();
-        if bits <= 64 {
-            return (self.to_u128() as f64).log2();
-        }
-        let shift = bits - 64;
-        shift as f64 + (self.shr_u128(shift) as f64).log2()
-    }
-
     fn shl(&self, bits: usize) -> Self {
         let mut out = self.clone();
         out.shl_assign(bits);
         out
     }
 
-    fn shl_assign(&mut self, bits: usize) {
+    pub(crate) fn shl_assign(&mut self, bits: usize) {
         if self.is_zero() {
             return;
         }
@@ -1801,6 +1805,28 @@ impl BigUint {
             if carry != 0 {
                 self.limbs.push(carry);
             }
+        }
+    }
+
+    /// Shifts right, dropping the bits shifted out.
+    pub(crate) fn shr_assign(&mut self, bits: usize) {
+        let words = bits / 32;
+        if words >= self.limbs.len() {
+            self.limbs.clear();
+            return;
+        }
+        self.limbs.drain(..words);
+        let rem = (bits % 32) as u32;
+        if rem != 0 {
+            let mut carry = 0u32;
+            for limb in self.limbs.iter_mut().rev() {
+                let value = *limb;
+                *limb = (value >> rem) | (carry << (32 - rem));
+                carry = value & ((1u32 << rem) - 1);
+            }
+        }
+        while self.limbs.last() == Some(&0) {
+            self.limbs.pop();
         }
     }
 
@@ -1829,7 +1855,7 @@ impl BigUint {
         }
     }
 
-    fn to_u128(&self) -> u128 {
+    pub(crate) fn to_u128(&self) -> u128 {
         let mut value = 0u128;
         for (index, limb) in self.limbs.iter().take(4).enumerate() {
             value |= u128::from(*limb) << (index * 32);
@@ -1973,12 +1999,17 @@ fn parse_decimal_bits(
         return Some(encode_binary(negative, 0, 0, false, kind));
     }
     let (precision, bias, min_exp) = decimal_layout(kind)?;
-    let approx = significand.log2() + exp10 as f64 * std::f64::consts::LOG2_10;
-    if approx > f64::from(bias) + 4.0 {
+    // Values far out of range round to infinity or zero, which the exact
+    // path below rejects too; these bounds only spare it huge numbers. The
+    // significand's log2 lies in [bits - 1, bits), so each bound errs on the
+    // side of the exact path, and none depends on a libm rounding.
+    let bits = significand.bit_len() as f64;
+    let scale = exp10 as f64 * std::f64::consts::LOG2_10;
+    if bits - 1.0 + scale > f64::from(bias) + 4.0 {
         return None;
     }
     let min_subnormal = i64::from(min_exp) - i64::from(precision) + 1;
-    if approx < min_subnormal as f64 - 4.0 {
+    if bits + scale < min_subnormal as f64 - 4.0 {
         return None;
     }
     let (quotient, mut exponent, residual) = if exp10 >= 0 {
@@ -3051,6 +3082,12 @@ fn upgrade_masked_intrinsics(module: &mut Module) {
         .filter_map(|(id, function)| {
             let name = module.name(function.name).to_string();
             let (_, ptr_index, _) = base(&name)?;
+            // A malformed declaration may lack the pointer parameter. C++
+            // remangles only a declaration whose signature matches the
+            // intrinsic, so it leaves this one alone too.
+            if ptr_index >= function.param_count() {
+                return None;
+            }
             let addrspace = pointer_addrspace(module, function.local_type(ptr_index as u32))?;
             let last = name.rsplit('.').next().unwrap_or("");
             let encoded = last.ends_with(&format!("p{addrspace}"));
@@ -4349,14 +4386,54 @@ fn upgrade_ptest_intrinsics(module: &mut Module) {
     }
 }
 
-fn upgrade_convert_fp16_intrinsics(module: &mut Module) {
+/// `llvm.convert.to.fp16` becomes `fptrunc` to `half` and a bitcast to the
+/// call's type; `llvm.convert.from.fp16` a bitcast to `half` and `fpext`.
+///
+/// As in C++ `upgradeIntrinsicFunction1`, only a function with one parameter
+/// whose two casts are valid (`convertIntrinsicValidType`) is upgraded; any
+/// other keeps its declaration and its calls. Each call is then cast as
+/// `upgradeConvertIntrinsicCall` does, from its own argument to its own type.
+/// A call without an argument, or whose cast is not valid, rejects the
+/// module (divergence D-0010).
+fn upgrade_convert_fp16_intrinsics(module: &mut Module) -> Result<()> {
     struct Work {
         function: FuncId,
         block: BlockId,
         inst: crate::inst::InstId,
-        data: CallData,
+        value: Operand,
+        casts: Vec<(CastOp, TypeId)>,
         result: Option<LocalId>,
-        to_fp16: bool,
+    }
+
+    let half_ty = module.types.float(FloatKind::Half);
+    // Function id to its two casts through `half`.
+    let mut upgraded: FastHashMap<FuncId, (CastOp, CastOp)> = FastHashMap::default();
+    for (id, function) in module.functions.iter() {
+        let name = module.name(function.name);
+        let ops = if name.starts_with("llvm.convert.to.fp16") {
+            (CastOp::FPTrunc, CastOp::BitCast)
+        } else if name.starts_with("llvm.convert.from.fp16") {
+            (CastOp::BitCast, CastOp::FPExt)
+        } else {
+            continue;
+        };
+        if !module.types.is_valid(function.ty) {
+            continue;
+        }
+        let Type::Function { ret, params, .. } = module.types.get(function.ty) else {
+            continue;
+        };
+        let &[param] = params.as_slice() else {
+            continue;
+        };
+        if crate::verify::cast_is_valid(module, ops.0, param, half_ty)
+            && crate::verify::cast_is_valid(module, ops.1, half_ty, *ret)
+        {
+            upgraded.insert(id, ops);
+        }
+    }
+    if upgraded.is_empty() {
+        return Ok(());
     }
 
     let mut work = Vec::new();
@@ -4369,74 +4446,128 @@ fn upgrade_convert_fp16_intrinsics(module: &mut Module) {
                 let OperandKind::Function(callee) = data.callee.kind() else {
                     continue;
                 };
+                let Some(&(first, second)) = upgraded.get(&callee) else {
+                    continue;
+                };
                 let name = module.name(module.functions[callee].name);
-                let to_fp16 = name.starts_with("llvm.convert.to.fp16.");
-                if to_fp16 || name.starts_with("llvm.convert.from.fp16.") {
-                    work.push(Work {
-                        function: function_id,
-                        block: block_id,
-                        inst: inst_id,
-                        data: (**data).clone(),
-                        result: function.inst_result(inst_id),
-                        to_fp16,
-                    });
+                // C++ reads the argument anyway and fails the assertion
+                // `Out of bounds!` in getArgOperand.
+                let Some(&value) = data.args.first() else {
+                    return Err(crate::nvvm::missing_argument(name, 0));
+                };
+                let mut casts = Vec::with_capacity(2);
+                let mut from = value.ty;
+                for (op, to) in [(first, half_ty), (second, data.ret_ty)] {
+                    // IRBuilder::CreateCast returns its operand when the
+                    // types already match.
+                    if from == to {
+                        continue;
+                    }
+                    // CastInst::Create fails the assertion `Invalid cast!`
+                    // (for a constant, `Invalid constantexpr cast!`), as for
+                    // a void call.
+                    if !crate::verify::cast_is_valid(module, op, from, to) {
+                        return Err(crate::nvvm::upgrade_error(
+                            name,
+                            &format!(
+                                "upgrades to an invalid cast from '{}' to '{}'",
+                                module.types.display_bounded(from, 512),
+                                module.types.display_bounded(to, 512)
+                            ),
+                        ));
+                    }
+                    casts.push((op, to));
+                    from = to;
                 }
+                if casts.is_empty() {
+                    // Both casts fold away, and C++ replaces the call's uses
+                    // with its argument. Not ported: the uses may be in
+                    // metadata. One identity bitcast keeps the module valid.
+                    casts.push((CastOp::BitCast, data.ret_ty));
+                }
+                work.push(Work {
+                    function: function_id,
+                    block: block_id,
+                    inst: inst_id,
+                    value,
+                    casts,
+                    result: function.inst_result(inst_id),
+                });
             }
         }
     }
 
-    let half_ty = module.types.float(FloatKind::Half);
-    let i16_ty = module.types.int(16);
+    // Each call becomes its casts in its place. The casts are appended to
+    // the block first; each touched block is then rebuilt in one pass, so
+    // the pass stays linear in the number of calls in a block. Keyed by
+    // function too: instruction ids are per function.
+    let mut expansions: FastHashMap<(FuncId, crate::inst::InstId), Vec<crate::inst::InstId>> =
+        FastHashMap::default();
+    // Each touched block once, in first-touch order, with its length before
+    // the casts were appended.
+    let mut touched: Vec<(FuncId, BlockId, usize)> = Vec::new();
+    let mut seen: FastHashSet<(FuncId, BlockId)> = FastHashSet::default();
     for item in work {
         let Some(old_result) = item.result else {
             continue;
         };
         let function = &mut module.functions[item.function];
-        let (first_op, first_to, second_op, second_to) = if item.to_fp16 {
-            (CastOp::FPTrunc, half_ty, CastOp::BitCast, i16_ty)
-        } else {
-            (CastOp::BitCast, half_ty, CastOp::FPExt, item.data.ret_ty)
-        };
-        let first = function.add_inst(
-            item.block,
-            Instruction::new(InstKind::Cast {
-                op: first_op,
-                value: item.data.args[0],
-                to: first_to,
-                flags: 0,
-            }),
-        );
-        let first_local = function.add_local(None, first_to, first);
-        function.set_inst_result(first, Some(first_local));
-        let second = function.add_inst(
-            item.block,
-            Instruction::new(InstKind::Cast {
-                op: second_op,
-                value: Operand::local(first_to, first_local),
-                to: second_to,
-                flags: 0,
-            }),
-        );
-        function.define_local(old_result, second_to, second);
-        function.set_inst_result(second, Some(old_result));
-        function.set_local_name(old_result, None);
-        let ids = &mut function.blocks[item.block].insts;
-        ids.retain(|id| *id != first && *id != second);
-        if let Some(position) = ids.iter().position(|id| *id == item.inst) {
-            ids[position] = first;
-            ids.insert(position + 1, second);
+        if seen.insert((item.function, item.block)) {
+            touched.push((
+                item.function,
+                item.block,
+                function.blocks[item.block].insts.len(),
+            ));
         }
+        let mut value = item.value;
+        let mut new_insts = Vec::with_capacity(item.casts.len());
+        for (index, &(op, to)) in item.casts.iter().enumerate() {
+            let cast = function.add_inst(
+                item.block,
+                Instruction::new(InstKind::Cast {
+                    op,
+                    value,
+                    to,
+                    flags: 0,
+                }),
+            );
+            // The last cast takes over the call's result, so its uses stay.
+            let local = if index + 1 == item.casts.len() {
+                function.define_local(old_result, to, cast);
+                old_result
+            } else {
+                function.add_local(None, to, cast)
+            };
+            function.set_inst_result(cast, Some(local));
+            value = Operand::local(to, local);
+            new_insts.push(cast);
+        }
+        function.set_local_name(old_result, None);
         function.set_inst_result(item.inst, None);
+        expansions.insert((item.function, item.inst), new_insts);
+    }
+    for (function, block, original_len) in touched {
+        let insts = &mut module.functions[function].blocks[block].insts;
+        let mut rebuilt = Vec::with_capacity(insts.len());
+        for &inst in &insts[..original_len] {
+            match expansions.get(&(function, inst)) {
+                Some(casts) => rebuilt.extend_from_slice(casts),
+                None => rebuilt.push(inst),
+            }
+        }
+        *insts = rebuilt;
     }
 
-    let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
+    let ids: Vec<FuncId> = module
+        .functions
+        .iter()
+        .map(|(id, _)| id)
+        .filter(|id| upgraded.contains_key(id))
+        .collect();
     for id in ids {
-        let name = module.name(module.functions[id].name).to_string();
-        if name.starts_with("llvm.convert.to.fp16.") || name.starts_with("llvm.convert.from.fp16.")
-        {
-            module.retire_function(id);
-        }
+        module.retire_function(id);
     }
+    Ok(())
 }
 
 fn upgrade_target_names(module: &mut Module) {

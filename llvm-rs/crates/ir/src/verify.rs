@@ -1489,7 +1489,14 @@ fn verify_call_argument_count(module: &Module, data: &CallData, errors: &mut Vec
     let Some((_, params, varargs)) = module.function_type(id) else {
         return;
     };
-    if !varargs && params.len() != data.args.len() {
+    // A variadic intrinsic still needs its fixed parameters; it may take
+    // more arguments.
+    let wrong_count = if varargs {
+        data.args.len() < params.len()
+    } else {
+        data.args.len() != params.len()
+    };
+    if wrong_count {
         let auto_upgrades_missing_flag = ["llvm.ctlz", "llvm.cttz"]
             .iter()
             .any(|base| intrinsic_base_is(name, base))

@@ -10,7 +10,7 @@ depend on the machine's load (docs/rust-native/BENCHMARKING.md):
 
   * instructions executed, counted by valgrind's cachegrind (median of
     --runs), the same metric rustc-perf uses for its CI;
-  * peak RSS from /usr/bin/time (median of --runs).
+  * peak RSS from /usr/bin/time (minimum of --rss-runs).
 
 Both run under `taskset -c 0`, so the tools use one thread (their pools follow
 the CPU affinity mask) and the numbers do not depend on the core count. Base
@@ -66,7 +66,8 @@ def main() -> int:
     parser.add_argument("--llvm-as", type=Path, required=True,
                         help="C++ llvm-as that makes the bitcode input for the disassembler case")
     parser.add_argument("--valgrind", default=os.environ.get("VALGRIND", "valgrind"))
-    parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument("--runs", type=int, default=3, help="cachegrind runs per binary and case")
+    parser.add_argument("--rss-runs", type=int, default=11, help="peak RSS runs per binary and case")
     parser.add_argument("--tolerance", type=float, default=0.03)
     args = parser.parse_args()
 
@@ -85,14 +86,25 @@ def main() -> int:
         regressions = []
         print(f"{'case':<27}{'metric':<14}{'base':>16}{'head':>16}{'change':>9}")
         for name in base_cases:
-            for metric, measure in (
-                ("instructions", lambda command: instructions(args.valgrind, command)),
-                ("peak RSS KiB", peak_rss_kib),
+            # Peak RSS under ASLR is bimodal, with a high mode 3-4% above the
+            # low one: the guard's whole tolerance. On 2026-12-12, 40 runs of
+            # llvm-as-rust on the bench corpus gave about 10,368 KiB in 31 and
+            # 10,720 in 9 for one build, and 38 to 2 for another. A median of
+            # 3 failed the guard at random (+3.05% for unchanged code after
+            # #10 merged). Turning ASLR off does not help: it pins each
+            # binary to one mode by its layout (40 of 40 runs at 10,720 for
+            # the first build, 10,368 for the second). The noise only adds
+            # pages, so the minimum of many cheap runs is the program's own
+            # peak; instruction counts keep the median of a few slow runs.
+            for metric, measure, runs, summarize in (
+                ("instructions", lambda command: instructions(args.valgrind, command), args.runs,
+                 statistics.median),
+                ("peak RSS KiB", peak_rss_kib, args.rss_runs, min),
             ):
                 # Interleave base and head so drift affects both alike.
-                pairs = [(measure(base_cases[name]), measure(head_cases[name])) for _ in range(args.runs)]
-                base = statistics.median(b for b, _ in pairs)
-                head = statistics.median(h for _, h in pairs)
+                pairs = [(measure(base_cases[name]), measure(head_cases[name])) for _ in range(runs)]
+                base = summarize([b for b, _ in pairs])
+                head = summarize([h for _, h in pairs])
                 change = head / base - 1
                 flag = "  REGRESSION" if change > args.tolerance else ""
                 print(f"{name:<27}{metric:<14}{base:>16,.0f}{head:>16,.0f}{100 * change:>+8.2f}%{flag}")

@@ -3294,6 +3294,78 @@ cont:
 }
 
 #[test]
+fn a_repeated_phi_predecessor_takes_its_first_value() {
+    // `llvm-as -disable-verify` writes each incoming pair as it is, so the
+    // two edges from `%entry` can carry different values. As C++, the
+    // reader gives every edge the first value, whether or not the module
+    // holds a constant expression to expand (the expansion used to be the
+    // only place that did it). The second module expands a GEP over a
+    // scalable vector in `@h`, as Bitcode/constexpr-scalable-vector-gep.ll.
+    let scalable_gep =
+        "define ptr @h() {\n  ret ptr getelementptr (<vscale x 1 x i8>, ptr @g, i64 1)\n}\n";
+    for extra in ["", scalable_gep] {
+        let source = format!(
+            r#"
+@g = global i32 0
+
+define i32 @test(i32 %arg) {{
+entry:
+  switch i32 %arg, label %cont [
+    i32 1, label %cont
+    i32 2, label %other
+  ]
+
+other:
+  br label %cont
+
+cont:
+  %p = phi i32 [ 10, %entry ], [ 20, %entry ], [ 30, %other ]
+  %q = phi i32 [ %arg, %other ], [ 1, %entry ], [ %arg, %entry ]
+  %r = add i32 %p, %q
+  ret i32 %r
+}}
+{extra}"#
+        );
+        let mut module = parse_module(&source).expect("parse conflicting phi");
+        assert!(verify_module(&module).is_err(), "the source is invalid");
+        let bytes = write_bitcode(&mut module).expect("write conflicting phi");
+        let read = read_bitcode(&bytes).expect("read conflicting phi");
+        verify_module(&read).expect("verify the phi read back");
+        let text = print_module(&read);
+        assert!(
+            text.contains("%p = phi i32 [ 10, %entry ], [ 10, %entry ], [ 30, %other ]"),
+            "the second edge kept its own value:\n{text}"
+        );
+        assert!(
+            text.contains("%q = phi i32 [ %arg, %other ], [ 1, %entry ], [ 1, %entry ]"),
+            "the second edge kept its own value:\n{text}"
+        );
+        assert_eq!(
+            text.contains("= getelementptr <vscale x 1 x i8>, ptr @g, i64 1"),
+            !extra.is_empty(),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_repeated_phi_predecessor_does_not_resolve_its_own_value() {
+    // From `rn_typed_bitcode.py`: the repeat names value 1003, which no
+    // record defines. C++ reads only the first entry's value, so it reads
+    // this module; the reader rejected the repeat's value as out of range.
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/typed_pointer_phi_repeat_unresolved.bc");
+    let bytes = fs::read(path).expect("fixture");
+    let read = read_bitcode(&bytes).expect("read the repeated phi predecessor");
+    verify_module(&read).expect("verify the phi read back");
+    let text = print_module(&read);
+    assert!(
+        text.contains("%3 = phi i32 [ 10, %1 ], [ 10, %1 ]"),
+        "{text}"
+    );
+}
+
+#[test]
 fn expands_unsupported_phi_const_expr_when_plain_phi_comes_first() {
     let source = r#"
 @foo = global i32 0

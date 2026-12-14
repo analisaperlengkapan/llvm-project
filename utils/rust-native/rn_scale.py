@@ -458,6 +458,25 @@ def upgraded_intrinsics_distinct(n):
     return s
 
 
+@shape(4000)
+def fp16_conversions_one_block(n):
+    # The upgrade replaces every call with two casts in its place; in one
+    # block, placing them must not scan the block once per call.
+    s = "declare i16 @llvm.convert.to.fp16(float)\ndefine void @f(float %x) {\n"
+    s += "".join(f"  %r{k} = call i16 @llvm.convert.to.fp16(float %x)\n" for k in range(n))
+    return s + "  ret void\n}\n"
+
+
+@shape(2000)
+def global_gep_shared_fields(n):
+    # Each struct holds the one before it twice: N types, 2^N paths. The
+    # reader asks whether a global GEP's source type holds a scalable
+    # vector, which must cost once per type, not once per path.
+    s = "%t0 = type { i8 }\n"
+    s += "".join(f"%t{k} = type {{ %t{k - 1}, %t{k - 1} }}\n" for k in range(1, n + 1))
+    return s + f"@g = global ptr getelementptr (%t{n}, ptr null, i64 1)\n"
+
+
 @shape(2000)
 def inline_string_attrs(n):
     return "define void @f() " + " ".join(f'"k{k}"="v"' for k in range(n)) + " {\n  ret void\n}\n"
