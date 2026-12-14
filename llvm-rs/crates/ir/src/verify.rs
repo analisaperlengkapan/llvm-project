@@ -11,7 +11,7 @@ use crate::function::{FuncId, Function, LocalId};
 use crate::inline_asm::{ConstraintKind, parse_constraints};
 use crate::inst::{
     AtomicOrdering, AtomicRmwOp, Attribute, CallData, CastOp, CmpXchgData, GepIndex,
-    InsertValueData, InstKind, Instruction, LandingPadClause, MetadataAttachment,
+    InsertValueData, InstKind, Instruction, LandingPadClause,
 };
 use crate::linkage::{Linkage, Visibility};
 use crate::module::{Global, GlobalKind, Metadata, MetadataId, MetadataOperand, Module};
@@ -413,7 +413,7 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
         }
     }
     for (_, function) in module.functions.iter() {
-        verify_attachments(module, function.metadata(), errors);
+        verify_attachments(module, function.metadata().iter().map(|a| a.node), errors);
         if !function.is_declaration {
             for kind in ["prof", "kcfi_type"] {
                 let count = function
@@ -429,21 +429,21 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
             }
         }
         for (_, instruction) in function.insts.iter() {
-            verify_attachments(module, instruction.metadata(), errors);
-            for attachment in instruction.metadata() {
-                if attachment.kind == "dbg"
-                    && !matches!(
-                        module.metadata(attachment.node),
-                        Metadata::Debug(node) if matches!(node.kind, DebugKind::Location { .. })
-                    )
-                {
-                    errors.push(Error::verify(
-                        "invalid !dbg attachment: expected DILocation",
-                    ));
-                }
+            verify_attachments(module, instruction.metadata_nodes(), errors);
+            for attachment in instruction.metadata_other_than_dbg() {
                 if matches!(attachment.kind.as_str(), "alias.scope" | "noalias") {
                     verify_alias_scope_list(module, attachment.node, false, errors);
                 }
+            }
+            if let Some(node) = instruction.debug_loc()
+                && !matches!(
+                    module.metadata(node),
+                    Metadata::Debug(node) if matches!(node.kind, DebugKind::Location { .. })
+                )
+            {
+                errors.push(Error::verify(
+                    "invalid !dbg attachment: expected DILocation",
+                ));
             }
             if let InstKind::Call { data, .. } = &instruction.kind
                 && let OperandKind::Function(callee) = data.callee.kind()
@@ -487,7 +487,7 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
         }
     }
     for (_, global) in module.globals.iter() {
-        verify_attachments(module, global.metadata(), errors);
+        verify_attachments(module, global.metadata().iter().map(|a| a.node), errors);
     }
 }
 
@@ -1404,12 +1404,12 @@ fn verify_gep(
 
 fn verify_attachments(
     module: &Module,
-    attachments: &[MetadataAttachment],
+    nodes: impl IntoIterator<Item = MetadataId>,
     errors: &mut Vec<VerifyError>,
 ) {
-    for attachment in attachments {
+    for node in nodes {
         if !matches!(
-            module.metadata(attachment.node),
+            module.metadata(node),
             Metadata::Node { .. } | Metadata::Debug(_)
         ) {
             errors.push(Error::verify(
@@ -2354,7 +2354,7 @@ fn verify_inline_asm_call(module: &Module, inst: &Instruction, errors: &mut Vec<
         return fail("Label constraints can only be used with callbr");
     }
     if inst
-        .metadata()
+        .metadata_other_than_dbg()
         .iter()
         .any(|attachment| attachment.kind == "callees")
     {
