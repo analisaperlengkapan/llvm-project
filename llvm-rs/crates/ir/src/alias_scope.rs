@@ -10,7 +10,7 @@
 //! (`UpgradeInstructionMetadata`) and the bitcode reader does for each
 //! attachment and call. Nodes reached some other way keep their old form.
 
-use llvm_rust_support::FastHashMap;
+use llvm_rust_support::{FastHashMap, FastHashSet};
 
 use crate::debug::DebugKind;
 use crate::function::FuncId;
@@ -98,9 +98,20 @@ fn is_scope_kind(kind: &str) -> bool {
 /// scope and domain that was rebuilt to its replacement, and an index of the
 /// uniqued tuples so that a rebuilt tuple equal to an existing one is that
 /// one (`MDNode::get`).
+///
+/// C++ reads a list again for every instruction that has it, so many
+/// instructions that share a wide list cost their product. Here a list that
+/// needed no upgrade is remembered, until one of its scopes gains an entry
+/// in the map, as a node used in two roles can: C++ would then read the
+/// replacement. Each list is read at most twice, and a scope or domain that
+/// needs no upgrade costs the same whatever its width.
 #[derive(Default)]
 struct ScopeUpgrader {
     upgraded: FastHashMap<MetadataId, MetadataId>,
+    unchanged_lists: FastHashSet<MetadataId>,
+    /// For each scope in an unchanged list, the lists to read again once the
+    /// scope gains an entry in `upgraded`.
+    lists_of_scope: FastHashMap<MetadataId, Vec<MetadataId>>,
     uniqued: Option<FastHashMap<Vec<OperandKey>, MetadataId>>,
 }
 
@@ -110,16 +121,21 @@ impl ScopeUpgrader {
         if let Some(&upgrade) = self.upgraded.get(&list) {
             return upgrade;
         }
+        if self.unchanged_lists.contains(&list) {
+            return list;
+        }
         let Some(operands) = tuple_operands(module, list) else {
             return list;
         };
         let mut new_operands = Vec::with_capacity(operands.len());
+        let mut scopes = Vec::new();
         let mut changed = false;
         for operand in operands {
             let new = match node_operand(module, &operand) {
                 Some(scope) => {
                     let upgraded = self.scope(module, scope);
                     if upgraded == scope {
+                        scopes.push(scope);
                         operand
                     } else {
                         changed = true;
@@ -131,10 +147,18 @@ impl ScopeUpgrader {
             new_operands.push(new);
         }
         if !changed {
+            // A scope that gained an entry while this list was read makes
+            // the next read differ, as in C++: do not remember the list.
+            if !scopes.iter().any(|scope| self.upgraded.contains_key(scope)) {
+                for scope in scopes {
+                    self.lists_of_scope.entry(scope).or_default().push(list);
+                }
+                self.unchanged_lists.insert(list);
+            }
             return list;
         }
         let upgrade = self.uniqued_node(module, new_operands);
-        self.upgraded.insert(list, upgrade);
+        self.record(list, upgrade);
         upgrade
     }
 
@@ -143,13 +167,12 @@ impl ScopeUpgrader {
         if let Some(&upgrade) = self.upgraded.get(&scope) {
             return upgrade;
         }
-        let Some(mut operands) = tuple_operands(module, scope) else {
+        // Extract domain, or leave invalid scope to the verifier.
+        if operand_count(module, scope).is_none_or(|count| count < 2) {
             return scope;
-        };
-        // An invalid scope is left to the verifier.
-        let Some(domain) = operands
-            .get(1)
-            .and_then(|operand| node_operand(module, operand))
+        }
+        let Some(domain) =
+            operand_at(module, scope, 1).and_then(|operand| node_operand(module, &operand))
         else {
             return scope;
         };
@@ -157,28 +180,36 @@ impl ScopeUpgrader {
         if upgraded_domain == domain {
             return scope;
         }
+        let Some(mut operands) = tuple_operands(module, scope) else {
+            return scope;
+        };
         operands[1] = MetadataOperand::Node(upgraded_domain);
         let upgrade = self.rebuild(module, scope, operands);
-        self.upgraded.insert(scope, upgrade);
+        self.record(scope, upgrade);
         upgrade
     }
 
     /// `upgradeAliasScopeDomain`.
     fn domain(&mut self, module: &mut Module, domain: MetadataId) -> MetadataId {
-        let Some(operands) = tuple_operands(module, domain) else {
+        let Some(count) = operand_count(module, domain) else {
             return domain;
         };
-        let had_description = operands.len() == 2;
+        let had_description = count == 2;
         // Already upgraded, or invalid and left to the verifier.
-        if operands.is_empty()
-            || operands.len() > 2
-            || (had_description && is_constant_int(module, &operands[1]))
+        if count == 0
+            || count > 2
+            || (had_description
+                && operand_at(module, domain, 1)
+                    .is_some_and(|operand| is_constant_int(module, &operand)))
         {
             return domain;
         }
         if let Some(&upgrade) = self.upgraded.get(&domain) {
             return upgrade;
         }
+        let Some(operands) = tuple_operands(module, domain) else {
+            return domain;
+        };
         let i1 = module.types.int(1);
         let zero = module.const_int(i1, 0);
         let disjoint = module.add_metadata_value(i1, zero);
@@ -189,8 +220,19 @@ impl ScopeUpgrader {
             new_operands.push(operands[1].clone());
         }
         let upgrade = self.rebuild(module, domain, new_operands);
-        self.upgraded.insert(domain, upgrade);
+        self.record(domain, upgrade);
         upgrade
+    }
+
+    /// Enters a replacement in the map, and forgets the unchanged lists that
+    /// would now read it.
+    fn record(&mut self, old: MetadataId, new: MetadataId) {
+        self.upgraded.insert(old, new);
+        if let Some(lists) = self.lists_of_scope.remove(&old) {
+            for list in lists {
+                self.unchanged_lists.remove(&list);
+            }
+        }
     }
 
     /// `rebuildScopeOrDomainNode`: always a tuple. A node named by a
@@ -291,30 +333,54 @@ fn operands_key(module: &Module, operands: &[MetadataOperand]) -> Vec<OperandKey
 /// `MDNode::operands` lists them: a tuple, or a `!GenericDINode` (header
 /// first). Other specialized nodes are left to the verifier.
 fn tuple_operands(module: &Module, id: MetadataId) -> Option<Vec<MetadataOperand>> {
+    let count = operand_count(module, id)?;
+    (0..count)
+        .map(|index| operand_at(module, id, index))
+        .collect()
+}
+
+/// The number of operands `tuple_operands` lists, without copying them.
+fn operand_count(module: &Module, id: MetadataId) -> Option<usize> {
     match module.metadata(id) {
-        Metadata::Node { operands, .. } => Some(operands.clone()),
+        Metadata::Node { operands, .. } => Some(operands.len()),
         Metadata::Debug(node) => match &node.kind {
             DebugKind::Generic {
                 header, operands, ..
             } => {
-                let mut view = Vec::with_capacity(1 + operands.len());
                 // A header that is not a string does not parse in C++; the
                 // verifier reports it, so the node is not rebuilt away.
-                view.push(match *header {
-                    Some(id) if matches!(module.metadata(id), Metadata::String(_)) => {
-                        MetadataOperand::Inline(id)
-                    }
-                    Some(_) => return None,
-                    None => MetadataOperand::Null,
-                });
-                view.extend(operands.iter().map(|&operand| {
+                if header.is_some_and(|id| !matches!(module.metadata(id), Metadata::String(_))) {
+                    return None;
+                }
+                Some(1 + operands.len())
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Operand `index` of what `tuple_operands` lists, without copying the rest.
+fn operand_at(module: &Module, id: MetadataId, index: usize) -> Option<MetadataOperand> {
+    match module.metadata(id) {
+        Metadata::Node { operands, .. } => operands.get(index).cloned(),
+        Metadata::Debug(node) => match &node.kind {
+            DebugKind::Generic {
+                header, operands, ..
+            } => {
+                let Some(index) = index.checked_sub(1) else {
+                    return Some(match *header {
+                        Some(id) => MetadataOperand::Inline(id),
+                        None => MetadataOperand::Null,
+                    });
+                };
+                operands.get(index).map(|&operand| {
                     if is_node(module, operand) {
                         MetadataOperand::Node(operand)
                     } else {
                         MetadataOperand::Inline(operand)
                     }
-                }));
-                Some(view)
+                })
             }
             _ => None,
         },

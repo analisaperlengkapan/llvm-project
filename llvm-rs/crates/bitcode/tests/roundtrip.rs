@@ -4100,6 +4100,29 @@ fn upgraded_domain_reuses_an_equal_current_domain() {
     assert!(printed.contains(r#"!3 = !{!"scope", !0}"#), "{printed}");
 }
 
+/// A node that is both a scope in a list and, elsewhere, an old domain: C++
+/// reads the list again for each instruction, so the list is unchanged until
+/// the domain is upgraded and then names the upgrade. Rust remembers an
+/// unchanged list only until one of its scopes is upgraded.
+#[test]
+fn unchanged_scope_list_sees_a_later_upgrade_of_its_scope() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/alias_scope_two_roles.bc");
+    let bytes = fs::read(path).expect("read LLVM 18 two-role fixture");
+    let module = read_bitcode(&bytes).expect("read LLVM 18 two-role fixture");
+    let printed = print_module(&module);
+    for expected in [
+        "%a = load i8, ptr %p, align 1, !alias.scope !1\n",
+        "%b = load i8, ptr %p, align 1, !alias.scope !4\n",
+        "%c = load i8, ptr %p, align 1, !alias.scope !7\n",
+        "!1 = !{!2}\n",
+        "!6 = distinct !{!6, i1 false, !3}\n",
+        "!7 = !{!6}\n",
+    ] {
+        assert!(printed.contains(expected), "{expected}{printed}");
+    }
+}
+
 #[test]
 fn reads_cpp_noipa_call_without_debug_location() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/debug_noipa_call.bc");

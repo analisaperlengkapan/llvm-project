@@ -5236,6 +5236,33 @@ fn validates_debug_expression_and_subrange_numeric_limits() {
     roundtrip("!0 = !DISubrange(count: 9223372036854775807, lowerBound: -9223372036854775808)\n");
 }
 
+/// The verifier checks a shared scope list once but reports its errors for
+/// every instruction that has it, as C++ does.
+#[test]
+fn shared_invalid_scope_list_is_reported_for_each_user() {
+    let source = r#"declare void @llvm.experimental.noalias.scope.decl(metadata)
+define void @f(ptr %p) {
+entry:
+  call void @llvm.experimental.noalias.scope.decl(metadata !0)
+  %a = load i64, ptr %p, !alias.scope !0
+  %b = load i64, ptr %p, !noalias !0
+  ret void
+}
+!0 = !{!"scope"}
+"#;
+    let module = parse_module(source).expect("parse shared invalid scope list");
+    let errors = verify_module(&module).expect_err("invalid scope list must fail");
+    let count = errors
+        .iter()
+        .filter(|error| {
+            error
+                .to_string()
+                .contains("scope list must consist of MDNodes")
+        })
+        .count();
+    assert_eq!(count, 3, "{errors:?}");
+}
+
 #[test]
 fn rejects_invalid_alias_scope_metadata() {
     let cases = [

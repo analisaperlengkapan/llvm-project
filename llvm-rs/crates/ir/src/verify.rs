@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use llvm_rust_support::{Error, Symbol};
+use llvm_rust_support::{Error, FastHashMap, Symbol};
 
 use crate::attrs::{is_absent_vscale_range, parse_u32_pair};
 use crate::constant::{ConstExpr, ConstKind};
@@ -425,6 +425,10 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
             }
         }
     }
+    // Instructions share scope lists, and C++ verifies a list again for each
+    // of them. Verify each once and repeat its errors for every user, so the
+    // cost does not grow with the product of the two.
+    let mut scope_lists = ScopeListErrors::default();
     for (_, function) in module.functions.iter() {
         verify_attachments(module, function.metadata().iter().map(|a| a.node), errors);
         if !function.is_declaration {
@@ -446,7 +450,7 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
             verify_attachments(module, inst_metadata.nodes(), errors);
             for attachment in inst_metadata.metadata {
                 if matches!(attachment.kind.as_str(), "alias.scope" | "noalias") {
-                    verify_alias_scope_list(module, attachment.node, false, errors);
+                    scope_lists.verify(module, attachment.node, false, errors);
                 }
             }
             if let Some(node) = inst_metadata.debug_loc
@@ -462,9 +466,7 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
                     == "llvm.experimental.noalias.scope.decl"
             {
                 match data.args.first().map(|arg| arg.kind()) {
-                    Some(OperandKind::Metadata(id)) => {
-                        verify_alias_scope_list(module, id, true, errors)
-                    }
+                    Some(OperandKind::Metadata(id)) => scope_lists.verify(module, id, true, errors),
                     _ => errors.push(Error::verify(
                         "llvm.experimental.noalias.scope.decl must have a MetadataAsValue argument",
                     )),
@@ -567,6 +569,28 @@ fn metadata_operands(module: &Module, id: MetadataId) -> Option<Vec<MetadataOper
             _ => None,
         },
         _ => None,
+    }
+}
+
+/// The errors of each scope list verified so far, by list and by whether it
+/// must hold a single scope.
+#[derive(Default)]
+struct ScopeListErrors(FastHashMap<(MetadataId, bool), Vec<VerifyError>>);
+
+impl ScopeListErrors {
+    fn verify(
+        &mut self,
+        module: &Module,
+        id: MetadataId,
+        single_scope: bool,
+        errors: &mut Vec<VerifyError>,
+    ) {
+        let found = self.0.entry((id, single_scope)).or_insert_with(|| {
+            let mut found = Vec::new();
+            verify_alias_scope_list(module, id, single_scope, &mut found);
+            found
+        });
+        errors.extend(found.iter().cloned());
     }
 }
 
