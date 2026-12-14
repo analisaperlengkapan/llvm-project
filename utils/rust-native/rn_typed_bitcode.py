@@ -31,6 +31,10 @@ whose `.ll` files are `llvm-dis` output from the C++ oracle):
                     void (i32*, i8*) with an explicit type, of
                     void (i8*, i32*) with the callee's (one opaque type),
                     and "=r,*m", whose output takes no argument
+  phi_repeat_unresolved
+                    a phi with two entries from one predecessor: the first
+                    takes i32 10, the repeat names value 1003, which no
+                    record defines (C++ reads only the first)
 In every pointer variant the lowest pointer slot of the type table is an
 unrelated i64*, so a reader that takes the element type from the opaque
 pointer type instead of the pointer's own type ID reads i64.
@@ -51,7 +55,7 @@ TYPE_ARRAY, TYPE_VECTOR, TYPE_STRUCT_ANON, TYPE_FUNCTION = 11, 12, 18, 21
 CST_SETTYPE, CST_NULL, CST_INTEGER, CST_AGGREGATE, CST_DATA = 1, 2, 4, 7, 22
 CST_INLINEASM_OLD2, CALL_EXPLICIT_TYPE = 23, 1 << 15
 INST_DECLAREBLOCKS, INST_CAST, INST_EXTRACTELT, INST_RET, INST_BR = 1, 3, 6, 10, 11
-INST_LOAD, INST_STOREATOMIC, INST_GEP = 20, 42, 43
+INST_PHI, INST_LOAD, INST_STOREATOMIC, INST_GEP = 16, 20, 42, 43
 
 
 class Writer:
@@ -346,6 +350,31 @@ def inline_asm_elementtype() -> bytes:
     return module(body)
 
 
+def phi_repeat_unresolved() -> bytes:
+    def body(w):
+        w.types([
+            (TYPE_INTEGER, [32]),  # 0 i32
+            (TYPE_INTEGER, [1]),  # 1 i1
+            (TYPE_FUNCTION, [0, 0, 1]),  # 2 i32 (i1)
+            (TYPE_POINTER, [2, 0]),  # 3 i32 (i1)*
+        ])
+        define(w, 3)  # @0 = @f(i1 %c)
+        w.enter(CONSTANTS_BLOCK, 4)
+        w.record(CST_SETTYPE, [0])
+        w.record(CST_INTEGER, [10 << 1])  # 1: i32 10 (sign-rotated)
+        w.end()
+        w.enter(FUNCTION_BLOCK, 4)  # %c = 2; the first instruction is value 3
+        w.record(INST_DECLAREBLOCKS, [2])
+        w.record(INST_BR, [1, 1, 3 - 2])  # br i1 %c, label %1, label %1
+        # PHI: [ty, val0, bb0, val1, bb1], values relative and sign-rotated:
+        # 3 - 2 is value 1 (i32 10); -1000 is value 1003.
+        w.record(INST_PHI, [0, 2 << 1, 0, (1000 << 1) | 1, 0])
+        w.record(INST_RET, [4 - 3])  # ret i32 the phi
+        w.end()
+
+    return module(body)
+
+
 FIXTURES = {
     "store": lambda: pointer_fixture("store"),
     "load": lambda: pointer_fixture("load"),
@@ -360,6 +389,7 @@ FIXTURES = {
         )
     },
     "inline_asm_elementtype": inline_asm_elementtype,
+    "phi_repeat_unresolved": phi_repeat_unresolved,
 }
 SHAPES = {
     "shared_vector_index": shared_vector_index,

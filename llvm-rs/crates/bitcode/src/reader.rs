@@ -68,7 +68,13 @@ fn keeps_align(types: &llvm_rust_ir::ty::TypeTable, ty: TypeId) -> bool {
     }
 }
 
+/// `attrs` without `align`. Shares `attrs` when it has none, which is
+/// almost always: a copy per call and per parameter cost 176 KB on the
+/// bench corpus.
 fn without_align(attrs: &Arc<Vec<Attribute>>) -> Arc<Vec<Attribute>> {
+    if !attrs.iter().any(|attr| attr.0.starts_with("align ")) {
+        return Arc::clone(attrs);
+    }
     Arc::new(
         attrs
             .iter()
@@ -411,6 +417,46 @@ struct FuncState {
     result_type_id: u32,
 }
 
+/// The predecessors the phi being decoded has named so far, by block index,
+/// so that a repeated one is found in constant time. A stamp per phi tells
+/// its marks from those of earlier phis, so nothing is cleared per phi.
+#[derive(Default)]
+struct PhiPredecessors {
+    /// Per block index: the stamp of the last phi that named the block, and
+    /// the position of the block's first entry in that phi.
+    seen: Vec<(u32, u32)>,
+    stamp: u32,
+}
+
+impl PhiPredecessors {
+    /// Starts a phi in a function of `blocks` blocks.
+    fn start(&mut self, blocks: usize) {
+        if self.seen.len() < blocks {
+            self.seen.resize(blocks, (0, 0));
+        }
+        self.stamp = match self.stamp.checked_add(1) {
+            Some(stamp) => stamp,
+            None => {
+                self.seen.fill((0, 0));
+                1
+            }
+        };
+    }
+
+    /// The position of the first entry for `block` in this phi; else
+    /// records `position` as that entry and returns `None`.
+    fn first(&mut self, block: usize, position: usize) -> Option<usize> {
+        let slot = self.seen.get_mut(block)?;
+        if slot.0 == self.stamp {
+            return Some(slot.1 as usize);
+        }
+        // A record holds fewer than 2^32 operands; past that, nothing is
+        // recorded and a repeat is read as a first entry.
+        *slot = (self.stamp, u32::try_from(position).ok()?);
+        None
+    }
+}
+
 /// The type ID of each argument of a call to inline asm, which only the
 /// `elementtype` upgrade reads: other calls keep none.
 struct ArgTypeIds {
@@ -553,6 +599,7 @@ pub fn read_bitcode_named(
         block_slot_symbols: Vec::new(),
         locals_scratch: Vec::new(),
         blocks_scratch: Vec::new(),
+        phi_predecessors: PhiPredecessors::default(),
         value_name_cache: [None; 256],
         long_value_name_cache: [None; 128],
         guid_list: Vec::new(),
@@ -915,6 +962,7 @@ struct Reader {
     block_slot_symbols: Vec<Option<Symbol>>,
     locals_scratch: Vec<LocalRef>,
     blocks_scratch: Vec<BlockId>,
+    phi_predecessors: PhiPredecessors,
     // Short names are keyed exactly; longer names are hashed and verified.
     value_name_cache: [Option<(u64, Symbol)>; 256],
     long_value_name_cache: [Option<(u64, Symbol)>; 128],
@@ -8059,7 +8107,13 @@ impl Reader {
             .checked_add(param_count)
             .and_then(|value| value.checked_add(1))
             .ok_or_else(|| Error::bitcode("too many function values"))?;
+        // Records that may hold an instruction, which bound the number of
+        // blocks (D-0003), and the instructions themselves with the size of
+        // each block, which only size the reserves below.
+        let mut record_count = 0usize;
         let mut inst_count = 0usize;
+        let mut block_sizes: Vec<usize> = Vec::new();
+        let mut block_size = 0usize;
         for item in &block.items {
             value_limit = value_limit
                 .checked_add(1)
@@ -8067,7 +8121,41 @@ impl Reader {
             match item {
                 Item::Record(record) => {
                     if record.code != FUNC_DECLAREBLOCKS && record.code != FUNC_BLOCKADDR_USERS {
+                        record_count += 1;
+                    }
+                    if !matches!(
+                        record.code,
+                        FUNC_DECLAREBLOCKS
+                            | FUNC_BLOCKADDR_USERS
+                            | FUNC_DEBUG_LOC
+                            | FUNC_DEBUG_LOC_AGAIN
+                            | FUNC_INST_OPERAND_BUNDLE
+                            | FUNC_DEBUG_RECORD_VALUE
+                            | FUNC_DEBUG_RECORD_DECLARE
+                            | FUNC_DEBUG_RECORD_ASSIGN
+                            | FUNC_DEBUG_RECORD_VALUE_SIMPLE
+                            | FUNC_DEBUG_RECORD_LABEL
+                            | FUNC_DEBUG_RECORD_DECLARE_VALUE
+                    ) {
                         inst_count += 1;
+                        block_size += 1;
+                        if matches!(
+                            record.code,
+                            FUNC_INST_RET
+                                | FUNC_INST_BR
+                                | FUNC_INST_SWITCH
+                                | FUNC_INST_INDIRECTBR
+                                | FUNC_INST_INVOKE
+                                | FUNC_INST_RESUME
+                                | FUNC_INST_UNREACHABLE
+                                | FUNC_INST_CLEANUPRET
+                                | FUNC_INST_CATCHRET
+                                | FUNC_INST_CATCHSWITCH
+                                | FUNC_INST_CALLBR
+                        ) {
+                            block_sizes.push(block_size);
+                            block_size = 0;
+                        }
                     }
                 }
                 Item::Block(child) => {
@@ -8126,15 +8214,18 @@ impl Reader {
                         // leaves a block empty: C++ prints IR that does not parse,
                         // or exhausts memory on a large count. Divergence D-0003.
                         let count = match record.operands.first() {
-                            Some(&count) if count != 0 && count <= inst_count as u64 => {
+                            Some(&count) if count != 0 && count <= record_count as u64 => {
                                 count as usize
                             }
                             _ => return Err(Error::bitcode("Invalid declareblocks record")),
                         };
                         let function = &mut self.module.functions[id];
                         function.is_declaration = false;
-                        for _ in 0..count {
-                            let block = function.add_block(None);
+                        for index in 0..count {
+                            let block = match block_sizes.get(index) {
+                                Some(&size) => function.add_block_with_capacity(None, size),
+                                None => function.add_block(None),
+                            };
                             state.blocks.push(block);
                         }
                         function.set_entry(state.blocks.first().copied());
@@ -10732,11 +10823,24 @@ impl Reader {
                 let ty = self.type_at(record.operands.at(0)?)?;
                 let mut incoming = Vec::new();
                 let mut index = 1;
+                // A phi names a predecessor once per edge from it, and all
+                // its edges take one value: as C++, each repeat takes the
+                // value of the first entry, and its own is not resolved. This
+                // holds whether or not a constant expression is expanded
+                // later (expand_phi_const_exprs).
+                self.phi_predecessors.start(state.blocks.len());
                 while index + 1 < record.operands.len() {
                     let diff = decode_signed(record.operands.at(index)?);
                     index += 1;
-                    let block = self.block_at(state, record.operands.at(index)? as usize)?;
+                    let block_index = record.operands.at(index)? as usize;
+                    let block = self.block_at(state, block_index)?;
                     index += 1;
+                    if let Some(first) = self.phi_predecessors.first(block_index, incoming.len())
+                        && let Some(&(value, _)) = incoming.get(first)
+                    {
+                        incoming.push((value, block));
+                        continue;
+                    }
                     // getValueSigned: `InstNum - (unsigned)decodeSignRotatedValue`,
                     // in wrapping 32-bit arithmetic.
                     let value = inst_id.wrapping_sub(diff as u32);
@@ -11771,6 +11875,7 @@ mod tests {
             block_slot_symbols: Vec::new(),
             locals_scratch: Vec::new(),
             blocks_scratch: Vec::new(),
+            phi_predecessors: PhiPredecessors::default(),
             value_name_cache: [None; 256],
             long_value_name_cache: [None; 128],
             guid_list: Vec::new(),

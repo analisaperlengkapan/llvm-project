@@ -876,10 +876,17 @@ impl Function {
     /// Adds a basic block with an optional name.
     #[inline]
     pub fn add_block(&mut self, name: Option<Symbol>) -> BlockId {
+        let capacity = self.block_inst_capacity as usize;
+        self.add_block_with_capacity(name, capacity)
+    }
+
+    /// Like [`Function::add_block`], with room for exactly `capacity`
+    /// instructions, for a reader that knows the block's size.
+    pub fn add_block_with_capacity(&mut self, name: Option<Symbol>, capacity: usize) -> BlockId {
         let mut block = Block {
             name_and_slot: 0,
             order: BLOCK_ORDER_UNDEFINED,
-            insts: self.block_insts(),
+            insts: Vec::with_capacity(capacity),
         };
         block.set_name(name);
         let id = self.blocks.alloc(block);
@@ -1075,10 +1082,15 @@ impl Function {
         self.insts[inst].set_debug_records(Vec::new());
     }
 
-    /// Reserves room for instruction bodies and their result slots.
+    /// Reserves room for exactly `additional` more instructions: their
+    /// bodies, their result slots and the locals they may define. Without
+    /// it the per-function vectors grow by doubling, and a reader that knows
+    /// its instruction count carries up to half of each as slack. `reserve`
+    /// would still round a small count up (to 4 for an empty vector).
     pub fn reserve_insts(&mut self, additional: usize) {
-        self.insts.reserve(additional);
-        self.inst_results.reserve(additional);
+        self.insts.reserve_exact(additional);
+        self.inst_results.reserve_exact(additional);
+        self.locals.reserve_exact(additional);
     }
 
     /// Returns the local slot defined by an instruction.
