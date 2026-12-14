@@ -3051,6 +3051,12 @@ fn upgrade_masked_intrinsics(module: &mut Module) {
         .filter_map(|(id, function)| {
             let name = module.name(function.name).to_string();
             let (_, ptr_index, _) = base(&name)?;
+            // A malformed declaration may lack the pointer parameter. C++
+            // remangles only a declaration whose signature matches the
+            // intrinsic, so it leaves this one alone too.
+            if ptr_index >= function.param_count() {
+                return None;
+            }
             let addrspace = pointer_addrspace(module, function.local_type(ptr_index as u32))?;
             let last = name.rsplit('.').next().unwrap_or("");
             let encoded = last.ends_with(&format!("p{addrspace}"));

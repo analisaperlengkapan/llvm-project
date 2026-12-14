@@ -641,3 +641,17 @@ fn an_upgrade_to_a_254th_custom_sync_scope_rejects_the_module() {
         "{error}"
     );
 }
+
+#[test]
+fn a_masked_intrinsic_declaration_without_its_pointer_parameter_keeps_its_name() {
+    // The remangling read the pointer parameter of every `llvm.masked.*`
+    // declaration. C++ remangles only a declaration whose signature
+    // matches the intrinsic.
+    let module =
+        parse_module("declare void @llvm.masked.scatter.v2f64(<2 x i1>)\n").expect("parses");
+    let text = print_module(&module);
+    assert!(
+        text.contains("declare void @llvm.masked.scatter.v2f64(<2 x i1>)"),
+        "{text}"
+    );
+}
