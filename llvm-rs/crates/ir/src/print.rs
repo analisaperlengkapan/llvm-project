@@ -11,7 +11,7 @@ use crate::debug::{self, DebugKind, DebugNode, DebugRecord, DebugRecordKind};
 use crate::function::{BlockId, FuncId, Function, LOCAL_SLOT_PREFIX, LocalId};
 use crate::inst::{
     Attribute, BinOp, CallData, CastOp, CmpXchgData, FastMath, FcmpPred, IcmpPred, InsertValueData,
-    InstKind, Instruction, IntFlags, LandingPadClause, OperandBundle, SyncScope, TailKind,
+    InstId, InstKind, Instruction, IntFlags, LandingPadClause, OperandBundle, SyncScope, TailKind,
 };
 use crate::linkage::{Linkage, Visibility};
 use crate::module::{
@@ -3718,7 +3718,7 @@ fn print_function(
         }
         for &inst_id in &block.insts {
             let inst = &function.insts[inst_id];
-            for record in inst.debug_records() {
+            for record in function.inst_metadata.debug_records(inst_id) {
                 out.push_str("    ");
                 write_debug_record(module, record, &cache.metadata_ids, out);
                 out.push('\n');
@@ -3732,6 +3732,7 @@ fn print_function(
             write_instruction(
                 module,
                 function,
+                inst_id,
                 inst,
                 function.inst_result(inst_id),
                 &block_positions,
@@ -3940,6 +3941,7 @@ fn block_predecessors(function: &Function) -> Vec<Vec<BlockId>> {
 fn write_instruction(
     module: &Module,
     function: &Function,
+    inst_id: InstId,
     inst: &Instruction,
     result: Option<LocalId>,
     positions: &[Option<usize>],
@@ -4580,11 +4582,12 @@ fn write_instruction(
         InstKind::Unreachable => out.push_str("unreachable"),
     }
     // `!dbg` first, as C++ `getAllMetadata` orders attachments.
-    if let Some(node) = inst.debug_loc() {
+    let inst_metadata = function.inst_metadata.get(inst_id);
+    if let Some(node) = inst_metadata.debug_loc {
         out.push_str(", !dbg ");
         write_metadata_operand(module, node, cache, out);
     }
-    for attachment in inst.metadata_other_than_dbg() {
+    for attachment in inst_metadata.metadata {
         out.push_str(", !");
         write_metadata_identifier(out, &attachment.kind);
         out.push(' ');

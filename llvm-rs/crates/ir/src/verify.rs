@@ -11,7 +11,7 @@ use crate::function::{FuncId, Function, LocalId};
 use crate::inline_asm::{ConstraintKind, parse_constraints};
 use crate::inst::{
     AtomicOrdering, AtomicRmwOp, Attribute, CallData, CastOp, CmpXchgData, GepIndex,
-    InsertValueData, InstKind, Instruction, LandingPadClause,
+    InsertValueData, InstId, InstKind, Instruction, LandingPadClause,
 };
 use crate::linkage::{Linkage, Visibility};
 use crate::module::{Global, GlobalKind, Metadata, MetadataId, MetadataOperand, Module};
@@ -428,14 +428,15 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
                 }
             }
         }
-        for (_, instruction) in function.insts.iter() {
-            verify_attachments(module, instruction.metadata_nodes(), errors);
-            for attachment in instruction.metadata_other_than_dbg() {
+        for (inst_id, instruction) in function.insts.iter() {
+            let inst_metadata = function.inst_metadata.get(inst_id);
+            verify_attachments(module, inst_metadata.nodes(), errors);
+            for attachment in inst_metadata.metadata {
                 if matches!(attachment.kind.as_str(), "alias.scope" | "noalias") {
                     verify_alias_scope_list(module, attachment.node, false, errors);
                 }
             }
-            if let Some(node) = instruction.debug_loc()
+            if let Some(node) = inst_metadata.debug_loc
                 && !matches!(
                     module.metadata(node),
                     Metadata::Debug(node) if matches!(node.kind, DebugKind::Location { .. })
@@ -459,7 +460,7 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
                     )),
                 }
             }
-            for record in instruction.debug_records() {
+            for record in inst_metadata.debug_records {
                 if let Some(id) = record.debug_loc
                     && !matches!(
                         module.metadata(id),
@@ -2106,6 +2107,7 @@ fn verify_function(
             verify_instruction(
                 module,
                 function,
+                inst_id,
                 inst,
                 function.inst_result(inst_id),
                 ret,
@@ -2295,7 +2297,13 @@ fn switch_case_key(module: &Module, case: crate::constant::ConstId) -> Option<u1
 /// `Verifier::verifyInlineAsmCall`, for calls, invokes and callbrs whose
 /// callee is inline asm, with the `unwind` check of `visitCallBrInst`. Like
 /// C++'s `Check`, it reports the first failure of a call and stops.
-fn verify_inline_asm_call(module: &Module, inst: &Instruction, errors: &mut Vec<VerifyError>) {
+fn verify_inline_asm_call(
+    module: &Module,
+    function: &Function,
+    inst_id: InstId,
+    inst: &Instruction,
+    errors: &mut Vec<VerifyError>,
+) {
     let data = match &inst.kind {
         InstKind::Call { data, .. }
         | InstKind::CallBr { data, .. }
@@ -2360,8 +2368,9 @@ fn verify_inline_asm_call(module: &Module, inst: &Instruction, errors: &mut Vec<
     } else if labels != 0 {
         return fail("Label constraints can only be used with callbr");
     }
-    if inst
-        .metadata_other_than_dbg()
+    if function
+        .inst_metadata
+        .metadata_other_than_dbg(inst_id)
         .iter()
         .any(|attachment| attachment.kind == "callees")
     {
@@ -2372,6 +2381,7 @@ fn verify_inline_asm_call(module: &Module, inst: &Instruction, errors: &mut Vec<
 fn verify_instruction(
     module: &Module,
     function: &Function,
+    inst_id: InstId,
     inst: &Instruction,
     result: Option<LocalId>,
     ret: crate::ty::TypeId,
@@ -2383,7 +2393,7 @@ fn verify_instruction(
             .get(local as usize)
             .map(|_| function.local_type(local))
     });
-    verify_inline_asm_call(module, inst, errors);
+    verify_inline_asm_call(module, function, inst_id, inst, errors);
     match &inst.kind {
         InstKind::Binary { lhs, rhs, .. } => {
             check_operand(module, function, *lhs, errors, "operand");

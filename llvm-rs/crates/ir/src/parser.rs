@@ -4177,8 +4177,7 @@ fn upgrade_amdgpu_atomics(module: &mut Module) -> Result<()> {
 
         if !item.bf16 {
             let function = &mut module.functions[item.function];
-            let inst = &mut function.insts[item.inst];
-            inst.kind = InstKind::AtomicRmw {
+            function.insts[item.inst].kind = InstKind::AtomicRmw {
                 op: item.op,
                 elementwise: false,
                 ptr: item.ptr,
@@ -4188,7 +4187,7 @@ fn upgrade_amdgpu_atomics(module: &mut Module) -> Result<()> {
                 ordering: item.ordering,
                 syncscope: agent,
             };
-            inst.set_metadata(attachments);
+            function.inst_metadata.set_metadata(item.inst, attachments);
             if let Some(local) = item.result {
                 function.set_local_name(local, None);
             }
@@ -4230,7 +4229,7 @@ fn upgrade_amdgpu_atomics(module: &mut Module) -> Result<()> {
                 syncscope: agent,
             }),
         );
-        function.insts[rmw].set_metadata(attachments);
+        function.inst_metadata.set_metadata(rmw, attachments);
         let rmw_local = function.add_local(None, bf16_ty, rmw);
         function.set_inst_result(rmw, Some(rmw_local));
         let cast_out = function.add_inst(
@@ -4894,8 +4893,8 @@ fn module_flag_node(
 fn upgrade_tbaa_metadata(module: &mut Module) {
     let mut candidates = Vec::new();
     for (function_id, function) in module.functions.iter() {
-        for (inst_id, inst) in function.insts.iter() {
-            for attachment in inst.metadata_other_than_dbg() {
+        for inst_id in function.inst_metadata.ids() {
+            for attachment in function.inst_metadata.metadata_other_than_dbg(inst_id) {
                 if attachment.kind == "tbaa" {
                     candidates.push((function_id, inst_id, attachment.clone()));
                 }
@@ -4947,14 +4946,14 @@ fn upgrade_tbaa_metadata(module: &mut Module) {
         updates.push((function_id, inst_id, attachment, new));
     }
     for (function_id, inst_id, attachment, new) in updates {
-        let inst = &mut module.functions[function_id].insts[inst_id];
-        let mut metadata = inst.metadata_other_than_dbg().to_vec();
+        let inst_metadata = &mut module.functions[function_id].inst_metadata;
+        let mut metadata = inst_metadata.metadata_other_than_dbg(inst_id).to_vec();
         for existing in &mut metadata {
             if existing.kind == attachment.kind && existing.node == attachment.node {
                 existing.node = new;
             }
         }
-        inst.set_metadata_other_than_dbg(metadata);
+        inst_metadata.set_metadata_other_than_dbg(inst_id, metadata);
     }
 }
 
@@ -5206,8 +5205,8 @@ fn tbaa_valid(module: &Module, id: MetadataId) -> bool {
 fn strip_invalid_tbaa(module: &mut Module) {
     let mut invalid = false;
     'outer: for (_, function) in module.functions.iter() {
-        for (_, inst) in function.insts.iter() {
-            for attachment in inst.metadata_other_than_dbg() {
+        for inst_id in function.inst_metadata.ids() {
+            for attachment in function.inst_metadata.metadata_other_than_dbg(inst_id) {
                 if attachment.kind == "tbaa" && !tbaa_valid(module, attachment.node) {
                     invalid = true;
                     break 'outer;
@@ -5219,19 +5218,19 @@ fn strip_invalid_tbaa(module: &mut Module) {
         return;
     }
     for function in module.functions.values_mut() {
-        for inst in function.insts.values_mut() {
-            if inst
-                .metadata_other_than_dbg()
+        let inst_metadata = &mut function.inst_metadata;
+        for inst_id in inst_metadata.ids() {
+            let attachments = inst_metadata.metadata_other_than_dbg(inst_id);
+            if attachments
                 .iter()
                 .any(|attachment| attachment.kind == "tbaa")
             {
-                let metadata: Vec<_> = inst
-                    .metadata_other_than_dbg()
+                let metadata: Vec<_> = attachments
                     .iter()
                     .filter(|attachment| attachment.kind != "tbaa")
                     .cloned()
                     .collect();
-                inst.set_metadata_other_than_dbg(metadata);
+                inst_metadata.set_metadata_other_than_dbg(inst_id, metadata);
             }
         }
     }
@@ -5304,14 +5303,14 @@ fn upgrade_lifetime_intrinsics(module: &mut Module) {
             .iter()
             .position(|id| *id == inst)
         {
-            let records = function.insts[inst].debug_records().to_vec();
+            let records = function.inst_metadata.debug_records(inst).to_vec();
             function.blocks[block].insts.remove(index);
             if let Some(next) = function.blocks[block].insts.get(index).copied()
                 && !records.is_empty()
             {
                 let mut merged = records;
-                merged.extend_from_slice(function.insts[next].debug_records());
-                function.insts[next].set_debug_records(merged);
+                merged.extend_from_slice(function.inst_metadata.debug_records(next));
+                function.inst_metadata.set_debug_records(next, merged);
             }
         }
     }
@@ -8779,8 +8778,8 @@ impl<'a> Parser<'a> {
                     ));
                 }
             }
-            for (_, instruction) in function.insts.iter() {
-                for node in instruction.metadata_nodes() {
+            for inst_id in function.inst_metadata.ids() {
+                for node in function.inst_metadata.metadata_nodes(inst_id) {
                     if !matches!(
                         self.module.metadata(node),
                         Metadata::Node { .. } | Metadata::Debug(_)
@@ -10564,10 +10563,16 @@ impl<'a> Parser<'a> {
                 continue;
             }
             let terminated = kind.is_terminator();
-            let mut instruction = Instruction::new(kind);
-            instruction.set_metadata(attachments);
-            instruction.set_debug_records(core::mem::take(&mut pending_debug_records));
-            let inst_id = function.add_inst(block, instruction);
+            let inst_id = function.add_inst(block, Instruction::new(kind));
+            // A new instruction has no metadata: most need no store at all.
+            if !attachments.is_empty() {
+                function.inst_metadata.set_metadata(inst_id, attachments);
+            }
+            if !pending_debug_records.is_empty() {
+                function
+                    .inst_metadata
+                    .set_debug_records(inst_id, core::mem::take(&mut pending_debug_records));
+            }
             current_terminated = terminated;
             if result_name.is_some() && result_ty.is_none() {
                 return Err(self.error("instruction does not produce a value"));

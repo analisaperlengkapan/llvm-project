@@ -332,6 +332,15 @@ def debug_records(n):
 
 
 @shape(2000)
+def records_on_one_instruction(n):
+    s = "define void @f(i32 %a) !dbg !4 {\n"
+    s += "".join(f"    #dbg_value(i32 {k}, !{k + 10}, !DIExpression(), !{n + 10})\n" for k in range(n))
+    s += f"  ret void, !dbg !{n + 10}\n}}\n" + DEBUG_HEAD
+    s += "".join(f"!{k + 10} = !DILocalVariable(name: \"v{k}\", scope: !4, file: !1, line: {k + 1}, type: !6)\n" for k in range(n))
+    return s + f"!{n + 10} = !DILocation(line: 1, scope: !4)\n"
+
+
+@shape(2000)
 def module_flags(n):
     s = "!llvm.module.flags = !{" + ", ".join(f"!{k}" for k in range(n)) + "}\n"
     return s + "".join(f"!{k} = !{{i32 1, !\"f{k}\", i32 {k}}}\n" for k in range(n))

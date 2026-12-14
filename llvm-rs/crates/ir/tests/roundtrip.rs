@@ -2878,11 +2878,14 @@ declare void @g()
         .functions
         .iter()
         .filter(|(_, function)| !function.is_declaration)
-        .flat_map(|(_, function)| function.insts.iter())
-        .flat_map(|(_, inst)| {
-            inst.metadata_other_than_dbg()
-                .iter()
-                .map(|attachment| attachment.kind.as_str())
+        .flat_map(|(_, function)| {
+            function.insts.iter().flat_map(|(inst, _)| {
+                function
+                    .inst_metadata
+                    .metadata_other_than_dbg(inst)
+                    .iter()
+                    .map(|attachment| attachment.kind.as_str())
+            })
         })
         .collect();
     assert_eq!(kinds, ["range", "custom", "foo", "bar"]);
@@ -6094,7 +6097,7 @@ entry:
     let function = &module.functions[id];
     let block = function.blocks.iter().next().expect("entry block").0;
     let ret = *function.blocks[block].insts.last().expect("terminator");
-    assert_eq!(function.insts[ret].debug_records().len(), 1);
+    assert_eq!(function.inst_metadata.debug_records(ret).len(), 1);
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! Instructions and their operand shapes.
 
 use core::fmt;
-use core::num::NonZeroU64;
+use core::num::{NonZeroU32, NonZeroU64};
 use std::sync::Arc;
 
 use llvm_rust_support::FastHashMap;
@@ -902,20 +902,20 @@ pub fn merge_metadata_attachments(
     }
 }
 
-/// One instruction.
+/// One instruction. Its attachments and debug records are kept by its
+/// function ([`InstMetadata`]), so an instruction is only its kind.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Instruction {
     pub kind: InstKind,
-    /// The `!dbg` attachment, kept apart as C++ keeps its `DebugLoc`: in a
-    /// module with debug information most instructions have one and no
-    /// other attachment, and here it costs four bytes and no allocation.
-    debug_loc: Option<MetadataId>,
-    /// Attachments other than `!dbg`, and debug records. Both are rare, so
-    /// they share one box and the instruction stays at 48 bytes.
-    extras: Option<Box<InstExtras>>,
 }
 
-/// The rare parts of an [`Instruction`].
+impl Instruction {
+    pub fn new(kind: InstKind) -> Self {
+        Self { kind }
+    }
+}
+
+/// The rare metadata of one instruction.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct InstExtras {
     /// Attachments other than `!dbg`, in the order they were added.
@@ -927,58 +927,60 @@ struct InstExtras {
 /// The attachment kind of an instruction's debug location.
 pub const DEBUG_LOC_KIND: &str = "dbg";
 
-impl Instruction {
-    pub fn new(kind: InstKind) -> Self {
-        Self {
-            kind,
-            debug_loc: None,
-            extras: None,
-        }
-    }
+/// The metadata of a function's instructions, by [`InstId`]: the `!dbg`
+/// location of each (C++ keeps its `DebugLoc` apart too), and the other
+/// attachments and debug records of the few that have them. A function
+/// without any pays nothing per instruction; one with some pays eight
+/// bytes per instruction, and the instructions with other attachments or
+/// debug records hold one [`InstExtras`] each, with no box of their own.
+#[derive(Clone, Debug, Default)]
+pub struct InstMetadata {
+    /// Boxed, so a function whose instructions have no metadata pays one
+    /// pointer, not two vectors.
+    tables: Option<Box<InstTables>>,
+    /// The number of instructions the function expects, which sizes the
+    /// slot table when it is first needed.
+    expected: u32,
+}
 
+#[derive(Clone, Debug, Default)]
+struct InstTables {
+    /// One slot per instruction, up to the last one that got metadata.
+    slots: Vec<InstSlot>,
+    /// The extras of the instructions that have them, in the order they
+    /// first got some. An instruction keeps its entry, emptied when it is
+    /// cleared, so setting and clearing again does not grow the table.
+    extras: Vec<InstExtras>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct InstSlot {
+    debug_loc: Option<MetadataId>,
+    /// The instruction's entry in [`InstTables::extras`], plus one.
+    extras: Option<NonZeroU32>,
+}
+
+/// The metadata of one instruction ([`InstMetadata::get`]), read with one
+/// lookup.
+#[derive(Clone, Copy, Debug)]
+pub struct InstMetadataEntry<'a> {
     /// The `!dbg` attachment.
-    #[inline]
-    pub fn debug_loc(&self) -> Option<MetadataId> {
-        self.debug_loc
-    }
+    pub debug_loc: Option<MetadataId>,
+    /// Attachments other than `!dbg`, in the order they were added.
+    pub metadata: &'a [MetadataAttachment],
+    /// Printed before the instruction and written after it.
+    pub debug_records: &'a [DebugRecord],
+}
 
+impl<'a> InstMetadataEntry<'a> {
+    /// Every attachment as `(kind, node)`, `!dbg` first.
     #[inline]
-    pub fn set_debug_loc(&mut self, node: Option<MetadataId>) {
-        self.debug_loc = node;
-    }
-
-    /// Attachments other than `!dbg` (C++ `getAllMetadataOtherThanDebugLoc`).
-    #[inline]
-    pub fn metadata_other_than_dbg(&self) -> &[MetadataAttachment] {
-        self.extras
-            .as_deref()
-            .map(|extras| extras.metadata.as_slice())
-            .unwrap_or(&[])
-    }
-
-    /// Every attachment as owned values, `!dbg` first, as C++
-    /// `getAllMetadata` orders them.
-    pub fn all_metadata(&self) -> Vec<MetadataAttachment> {
-        let rest = self.metadata_other_than_dbg();
-        let mut all = Vec::with_capacity(rest.len() + 1);
-        if let Some(node) = self.debug_loc {
-            all.push(MetadataAttachment {
-                kind: DEBUG_LOC_KIND.to_string(),
-                node,
-            });
-        }
-        all.extend_from_slice(rest);
-        all
-    }
-
-    /// Every attachment as `(kind, node)`, `!dbg` first, without allocating.
-    #[inline]
-    pub fn attachments(&self) -> impl Iterator<Item = (&str, MetadataId)> + '_ {
+    pub fn attachments(self) -> impl Iterator<Item = (&'a str, MetadataId)> {
         self.debug_loc
             .map(|node| (DEBUG_LOC_KIND, node))
             .into_iter()
             .chain(
-                self.metadata_other_than_dbg()
+                self.metadata
                     .iter()
                     .map(|attachment| (attachment.kind.as_str(), attachment.node)),
             )
@@ -986,68 +988,236 @@ impl Instruction {
 
     /// The node of every attachment, `!dbg` first.
     #[inline]
-    pub fn metadata_nodes(&self) -> impl Iterator<Item = MetadataId> + '_ {
-        self.debug_loc.into_iter().chain(
-            self.metadata_other_than_dbg()
-                .iter()
-                .map(|attachment| attachment.node),
-        )
+    pub fn nodes(self) -> impl Iterator<Item = MetadataId> {
+        self.debug_loc
+            .into_iter()
+            .chain(self.metadata.iter().map(|attachment| attachment.node))
+    }
+}
+
+const NO_EXTRAS: &InstExtras = &InstExtras {
+    metadata: Vec::new(),
+    debug_records: Vec::new(),
+};
+
+/// Tables that differ only in how they store the same metadata, such as a
+/// missing slot against an empty one, are equal.
+impl PartialEq for InstMetadata {
+    fn eq(&self, other: &Self) -> bool {
+        let len = self.slot_count().max(other.slot_count());
+        (0..len).all(|index| self.parts(index) == other.parts(index))
+    }
+}
+
+impl Eq for InstMetadata {}
+
+impl InstMetadata {
+    /// Sizes the slot table for `count` instructions when it is first
+    /// needed.
+    pub(crate) fn expect(&mut self, count: usize) {
+        self.expected = u32::try_from(count).unwrap_or(u32::MAX);
+    }
+
+    /// Drops spare capacity, once a function is complete.
+    pub(crate) fn shrink_to_fit(&mut self) {
+        if let Some(tables) = &mut self.tables {
+            tables.slots.shrink_to_fit();
+            tables.extras.shrink_to_fit();
+        }
+    }
+
+    #[inline]
+    fn slot_count(&self) -> usize {
+        self.tables
+            .as_deref()
+            .map_or(0, |tables| tables.slots.len())
+    }
+
+    /// The instructions that may have metadata, in id order: every later
+    /// one has none. Empty for a function without any, so a pass that only
+    /// reads or edits metadata costs nothing there. The iterator does not
+    /// borrow the table.
+    #[inline]
+    pub fn ids(&self) -> impl Iterator<Item = InstId> + use<> {
+        (0..self.slot_count()).map(|index| InstId::from_raw(index as u32))
+    }
+
+    /// The metadata of the instruction in slot `index`.
+    #[inline]
+    fn parts(&self, index: usize) -> (Option<MetadataId>, &InstExtras) {
+        let Some(tables) = self.tables.as_deref() else {
+            return (None, NO_EXTRAS);
+        };
+        let Some(slot) = tables.slots.get(index) else {
+            return (None, NO_EXTRAS);
+        };
+        let extras = slot
+            .extras
+            .and_then(|entry| tables.extras.get(entry.get() as usize - 1))
+            .unwrap_or(NO_EXTRAS);
+        (slot.debug_loc, extras)
+    }
+
+    #[inline]
+    fn extras(&self, id: InstId) -> &InstExtras {
+        self.parts(id.index()).1
+    }
+
+    /// The slot of `id`, growing the table to reach it.
+    #[inline]
+    fn slot_mut(&mut self, id: InstId) -> (&mut InstSlot, &mut Vec<InstExtras>) {
+        let expected = self.expected as usize;
+        let tables = self.tables.get_or_insert_with(Box::default);
+        let index = id.index();
+        if index >= tables.slots.len() {
+            Self::grow(&mut tables.slots, index, expected);
+        }
+        (&mut tables.slots[index], &mut tables.extras)
+    }
+
+    /// Grows `slots` to reach `index`, sizing a new table for `expected`
+    /// instructions.
+    #[cold]
+    #[inline(never)]
+    fn grow(slots: &mut Vec<InstSlot>, index: usize, expected: usize) {
+        if slots.capacity() == 0 {
+            slots.reserve_exact(expected.max(index + 1));
+        }
+        slots.resize(index + 1, InstSlot::default());
+    }
+
+    /// Every piece of metadata of `id`.
+    #[inline]
+    pub fn get(&self, id: InstId) -> InstMetadataEntry<'_> {
+        let (debug_loc, extras) = self.parts(id.index());
+        InstMetadataEntry {
+            debug_loc,
+            metadata: &extras.metadata,
+            debug_records: &extras.debug_records,
+        }
+    }
+
+    /// The `!dbg` attachment.
+    #[inline]
+    pub fn debug_loc(&self, id: InstId) -> Option<MetadataId> {
+        self.tables
+            .as_deref()
+            .and_then(|tables| tables.slots.get(id.index()))
+            .and_then(|slot| slot.debug_loc)
+    }
+
+    #[inline]
+    pub fn set_debug_loc(&mut self, id: InstId, node: Option<MetadataId>) {
+        if node.is_none() && id.index() >= self.slot_count() {
+            return;
+        }
+        self.slot_mut(id).0.debug_loc = node;
+    }
+
+    /// Attachments other than `!dbg` (C++ `getAllMetadataOtherThanDebugLoc`).
+    #[inline]
+    pub fn metadata_other_than_dbg(&self, id: InstId) -> &[MetadataAttachment] {
+        &self.extras(id).metadata
+    }
+
+    /// Every attachment as owned values, `!dbg` first, as C++
+    /// `getAllMetadata` orders them.
+    pub fn all_metadata(&self, id: InstId) -> Vec<MetadataAttachment> {
+        let (debug_loc, extras) = self.parts(id.index());
+        let mut all = Vec::with_capacity(extras.metadata.len() + 1);
+        if let Some(node) = debug_loc {
+            all.push(MetadataAttachment {
+                kind: DEBUG_LOC_KIND.to_string(),
+                node,
+            });
+        }
+        all.extend_from_slice(&extras.metadata);
+        all
+    }
+
+    /// Every attachment as `(kind, node)`, `!dbg` first, without allocating.
+    #[inline]
+    pub fn attachments(&self, id: InstId) -> impl Iterator<Item = (&str, MetadataId)> + '_ {
+        self.get(id).attachments()
+    }
+
+    /// The node of every attachment, `!dbg` first.
+    #[inline]
+    pub fn metadata_nodes(&self, id: InstId) -> impl Iterator<Item = MetadataId> + '_ {
+        self.get(id).nodes()
     }
 
     /// Whether the instruction has any attachment, `!dbg` included.
     #[inline]
-    pub fn has_metadata(&self) -> bool {
-        self.debug_loc.is_some() || !self.metadata_other_than_dbg().is_empty()
+    pub fn has_metadata(&self, id: InstId) -> bool {
+        let (debug_loc, extras) = self.parts(id.index());
+        debug_loc.is_some() || !extras.metadata.is_empty()
     }
 
     /// Replaces every attachment. A `!dbg` entry becomes the debug location;
     /// with none, the debug location is cleared.
     #[inline]
-    pub fn set_metadata(&mut self, mut attachments: Vec<MetadataAttachment>) {
-        self.debug_loc = attachments
+    pub fn set_metadata(&mut self, id: InstId, mut attachments: Vec<MetadataAttachment>) {
+        let debug_loc = attachments
             .iter()
             .position(|attachment| attachment.kind == DEBUG_LOC_KIND)
             .map(|index| attachments.remove(index).node);
-        self.set_metadata_other_than_dbg(attachments);
+        self.set_debug_loc(id, debug_loc);
+        self.set_metadata_other_than_dbg(id, attachments);
     }
 
     /// Merges attachments in, each replacing an earlier one of its kind
     /// ([`merge_metadata_attachments`]); a `!dbg` entry sets the location.
     /// Merges in place, so many records for one instruction stay linear.
-    pub fn merge_metadata(&mut self, attachments: Vec<MetadataAttachment>) {
+    pub fn merge_metadata(&mut self, id: InstId, attachments: Vec<MetadataAttachment>) {
         let mut rest = Vec::with_capacity(attachments.len());
         for attachment in attachments {
             if attachment.kind == DEBUG_LOC_KIND {
-                self.debug_loc = Some(attachment.node);
+                self.set_debug_loc(id, Some(attachment.node));
             } else {
                 rest.push(attachment);
             }
         }
-        if !rest.is_empty() {
-            self.update_extras(|extras| merge_metadata_attachments(&mut extras.metadata, rest));
+        if !rest.is_empty()
+            && let Some(extras) = self.extras_mut(id)
+        {
+            merge_metadata_attachments(&mut extras.metadata, rest);
         }
     }
 
     /// Replaces the attachments other than `!dbg`, which stays as it is.
     #[inline]
-    pub fn set_metadata_other_than_dbg(&mut self, attachments: Vec<MetadataAttachment>) {
+    pub fn set_metadata_other_than_dbg(
+        &mut self,
+        id: InstId,
+        attachments: Vec<MetadataAttachment>,
+    ) {
         debug_assert!(
             attachments
                 .iter()
                 .all(|attachment| attachment.kind != DEBUG_LOC_KIND)
         );
-        if attachments.is_empty() && self.extras.is_none() {
+        if attachments.is_empty() && self.extras(id).metadata.is_empty() {
             return;
         }
-        self.update_extras(|extras| extras.metadata = attachments);
+        if let Some(extras) = self.extras_mut(id) {
+            extras.metadata = attachments;
+        }
     }
 
     /// Applies `remap` to the node of every attachment, `!dbg` included.
-    pub fn remap_metadata(&mut self, mut remap: impl FnMut(MetadataId) -> MetadataId) {
-        if let Some(node) = self.debug_loc.as_mut() {
+    pub fn remap_metadata(&mut self, id: InstId, mut remap: impl FnMut(MetadataId) -> MetadataId) {
+        if id.index() >= self.slot_count() {
+            return;
+        }
+        let (slot, extras) = self.slot_mut(id);
+        if let Some(node) = slot.debug_loc.as_mut() {
             *node = remap(*node);
         }
-        if let Some(extras) = self.extras.as_mut() {
+        if let Some(extras) = slot
+            .extras
+            .and_then(|entry| extras.get_mut(entry.get() as usize - 1))
+        {
             for attachment in &mut extras.metadata {
                 attachment.node = remap(attachment.node);
             }
@@ -1055,32 +1225,68 @@ impl Instruction {
     }
 
     #[inline]
-    pub fn debug_records(&self) -> &[DebugRecord] {
-        self.extras
-            .as_deref()
-            .map(|extras| extras.debug_records.as_slice())
-            .unwrap_or(&[])
+    pub fn debug_records(&self, id: InstId) -> &[DebugRecord] {
+        &self.extras(id).debug_records
     }
 
     #[inline]
-    pub fn set_debug_records(&mut self, records: Vec<DebugRecord>) {
-        if records.is_empty() && self.extras.is_none() {
+    pub fn set_debug_records(&mut self, id: InstId, records: Vec<DebugRecord>) {
+        if records.is_empty() && self.extras(id).debug_records.is_empty() {
             return;
         }
-        self.update_extras(|extras| extras.debug_records = records);
+        if let Some(extras) = self.extras_mut(id) {
+            extras.debug_records = records;
+        }
     }
 
-    /// Applies `update` to the extras, then drops them once both parts are
-    /// empty, so an instruction without attachments or records has no box.
-    /// The setters return early when they store nothing and there is no
-    /// box: the readers and the parser clear every instruction's
-    /// attachments and records, and that must not allocate.
-    fn update_extras(&mut self, update: impl FnOnce(&mut InstExtras)) {
-        let extras = self.extras.get_or_insert_with(Box::default);
-        update(extras);
-        if extras.metadata.is_empty() && extras.debug_records.is_empty() {
-            self.extras = None;
+    /// Appends one debug record, in place, so attaching records one at a
+    /// time stays linear in their number.
+    pub fn push_debug_record(&mut self, id: InstId, record: DebugRecord) {
+        if let Some(extras) = self.extras_mut(id) {
+            extras.debug_records.push(record);
         }
+    }
+
+    /// Drops every attachment and debug record of `id`.
+    pub fn clear(&mut self, id: InstId) {
+        if id.index() >= self.slot_count() {
+            return;
+        }
+        let (slot, extras) = self.slot_mut(id);
+        slot.debug_loc = None;
+        if let Some(extras) = slot
+            .extras
+            .and_then(|entry| extras.get_mut(entry.get() as usize - 1))
+        {
+            *extras = InstExtras::default();
+        }
+    }
+
+    /// The extras of `id`, giving it an entry if it has none. The setters
+    /// return early when they store nothing and there is no entry: the
+    /// readers and the parser clear every instruction's attachments and
+    /// records, and that must not allocate. `None` only once a function
+    /// has more than `u32::MAX` entries, which no instruction id reaches.
+    fn extras_mut(&mut self, id: InstId) -> Option<&mut InstExtras> {
+        let (slot, extras) = self.slot_mut(id);
+        let entry = match slot.extras {
+            Some(entry) => entry,
+            None => {
+                let entry = u32::try_from(extras.len())
+                    .ok()
+                    .and_then(|len| len.checked_add(1))
+                    .and_then(NonZeroU32::new)?;
+                // Few instructions have extras, and a 48-byte entry would
+                // otherwise start at a capacity of four.
+                if extras.len() == extras.capacity() {
+                    extras.reserve_exact(extras.len().max(1));
+                }
+                extras.push(InstExtras::default());
+                slot.extras = Some(entry);
+                entry
+            }
+        };
+        extras.get_mut(entry.get() as usize - 1)
     }
 }
 
@@ -1353,10 +1559,67 @@ impl InstKind {
 #[cfg(test)]
 mod tests {
     use super::{
-        InstKind, Instruction, MetadataAttachment, merge_metadata_attachments,
-        set_metadata_attachment,
+        DEBUG_LOC_KIND, InstId, InstKind, InstMetadata, Instruction, MetadataAttachment,
+        merge_metadata_attachments, set_metadata_attachment,
     };
+    use crate::debug::{DebugRecord, DebugRecordKind};
     use crate::module::MetadataId;
+
+    #[test]
+    fn inst_metadata_stores_only_what_instructions_have() {
+        let attachment = |kind: &str, node: u32| MetadataAttachment {
+            kind: kind.to_string(),
+            node: MetadataId::from_raw(node),
+        };
+        let id = InstId::from_raw(3);
+        let mut table = InstMetadata::default();
+        // Clearing what is not there allocates nothing.
+        table.set_metadata(id, Vec::new());
+        table.set_debug_records(id, Vec::new());
+        table.set_debug_loc(InstId::from_raw(9), None);
+        table.clear(id);
+        assert!(table.tables.is_none());
+
+        // Setting and clearing one instruction again and again reuses its
+        // entry.
+        for round in 0..3 {
+            table.set_metadata(
+                id,
+                vec![attachment("tbaa", round), attachment(DEBUG_LOC_KIND, 1)],
+            );
+            table.set_debug_records(id, vec![DebugRecord::new(DebugRecordKind::Value)]);
+            assert_eq!(table.debug_loc(id), Some(MetadataId::from_raw(1)));
+            assert_eq!(
+                table.metadata_other_than_dbg(id),
+                [attachment("tbaa", round)]
+            );
+            assert_eq!(table.debug_records(id).len(), 1);
+            assert_eq!(table.all_metadata(id)[0].kind, DEBUG_LOC_KIND);
+            table.clear(id);
+            assert!(!table.has_metadata(id));
+            assert!(table.debug_records(id).is_empty());
+        }
+        let tables = table.tables.as_deref().expect("tables");
+        assert_eq!((tables.slots.len(), tables.extras.len()), (4, 1));
+        // A cleared table equals one that never had metadata.
+        assert_eq!(table, InstMetadata::default());
+
+        let other = InstId::from_raw(1);
+        table.set_debug_loc(other, Some(MetadataId::from_raw(5)));
+        table.merge_metadata(other, vec![attachment("prof", 6)]);
+        table.merge_metadata(other, vec![attachment("prof", 7)]);
+        table.remap_metadata(other, |node| {
+            MetadataId::from_raw(node.index() as u32 + 100)
+        });
+        assert_eq!(
+            table.attachments(other).collect::<Vec<_>>(),
+            [
+                (DEBUG_LOC_KIND, MetadataId::from_raw(105)),
+                ("prof", MetadataId::from_raw(107))
+            ]
+        );
+        assert_ne!(table, InstMetadata::default());
+    }
 
     #[test]
     fn merging_a_long_list_matches_setting_one_at_a_time() {
@@ -1385,11 +1648,11 @@ mod tests {
     #[test]
     #[cfg(target_pointer_width = "64")]
     fn instruction_layout_stays_compact() {
-        assert!(
-            core::mem::size_of::<InstKind>() <= 48,
-            "InstKind is {} bytes",
-            core::mem::size_of::<InstKind>()
-        );
-        assert!(core::mem::size_of::<Instruction>() <= 64);
+        // Every function stores one of these per instruction: a variant
+        // that grows `InstKind` grows every module. Metadata lives in the
+        // function's `InstMetadata`, so an instruction is its kind alone.
+        assert_eq!(core::mem::size_of::<InstKind>(), 32);
+        assert_eq!(core::mem::size_of::<Instruction>(), 32);
+        assert_eq!(core::mem::size_of::<Option<MetadataId>>(), 4);
     }
 }

@@ -1422,11 +1422,13 @@ impl Module {
                 .map(|(id, _)| id)
                 .collect();
             for inst_id in inst_ids {
-                let inst = &mut self.functions[function_id].insts[inst_id];
-                for_each_operand_mut(&mut inst.kind, |operand| {
+                let function = &mut self.functions[function_id];
+                for_each_operand_mut(&mut function.insts[inst_id].kind, |operand| {
                     remap_operand_metadata(operand, redirects);
                 });
-                remap_inst_metadata(inst, |id| redirects.get(&id).copied().unwrap_or(id));
+                function
+                    .inst_metadata
+                    .remap_metadata(inst_id, |id| redirects.get(&id).copied().unwrap_or(id));
             }
             if let Some(operand) = self.functions[function_id].personality_mut() {
                 remap_operand_metadata(operand, redirects);
@@ -1537,11 +1539,13 @@ impl Module {
                 .map(|(id, _)| id)
                 .collect();
             for inst_id in inst_ids {
-                let inst = &mut self.functions[function_id].insts[inst_id];
-                for_each_operand_mut(&mut inst.kind, |operand| {
+                let function = &mut self.functions[function_id];
+                for_each_operand_mut(&mut function.insts[inst_id].kind, |operand| {
                     remap_operand_metadata(operand, &canonical);
                 });
-                remap_inst_metadata(inst, |id| resolved_metadata_id(&canonical, id));
+                function
+                    .inst_metadata
+                    .remap_metadata(inst_id, |id| resolved_metadata_id(&canonical, id));
             }
             if let Some(operand) = self.functions[function_id].personality_mut() {
                 remap_operand_metadata(operand, &canonical);
@@ -2404,9 +2408,10 @@ impl Module {
                     stack.push(id);
                 }
             }
-            for (_, inst) in function.insts.iter() {
-                stack.extend(inst.metadata_nodes());
-                for record in inst.debug_records() {
+            for (inst_id, inst) in function.insts.iter() {
+                let inst_metadata = function.inst_metadata.get(inst_id);
+                stack.extend(inst_metadata.nodes());
+                for record in inst_metadata.debug_records {
                     record.push_metadata_refs(&mut stack);
                 }
                 let data = match &inst.kind {
@@ -2600,9 +2605,10 @@ impl Module {
                     live_stack.push(id);
                 }
             }
-            for (_, inst) in function.insts.iter() {
-                live_stack.extend(inst.metadata_nodes());
-                for record in inst.debug_records() {
+            for (inst_id, inst) in function.insts.iter() {
+                let inst_metadata = function.inst_metadata.get(inst_id);
+                live_stack.extend(inst_metadata.nodes());
+                for record in inst_metadata.debug_records {
                     refs.clear();
                     record.push_metadata_refs(&mut refs);
                     live_stack.extend(refs.iter().copied());
@@ -2638,7 +2644,7 @@ impl Module {
                     }
                 }
                 // `!dbg` first, as the printer orders attachments.
-                for node in inst.metadata_nodes() {
+                for node in inst_metadata.nodes() {
                     live_stack.push(node);
                     if self.is_printable_metadata(node) {
                         function_roots.push(node);
@@ -3106,8 +3112,9 @@ impl Module {
             let Some(function_sp) = function_sp else {
                 continue;
             };
-            for (_, inst) in function.insts.iter() {
-                for record in inst.debug_records() {
+            for (inst_id, inst) in function.insts.iter() {
+                let inst_metadata = function.inst_metadata.get(inst_id);
+                for record in inst_metadata.debug_records {
                     let Some(expression) = record.expression else {
                         continue;
                     };
@@ -3148,7 +3155,7 @@ impl Module {
                     _ => None,
                 };
                 if let Some(data) = call_data
-                    && inst.debug_loc().is_none()
+                    && inst_metadata.debug_loc.is_none()
                     && let OperandKind::Function(callee) = data.callee.kind()
                 {
                     let callee = &self.functions[callee];
@@ -3169,7 +3176,7 @@ impl Module {
                         return true;
                     }
                 }
-                for (kind, node) in inst.attachments() {
+                for (kind, node) in inst_metadata.attachments() {
                     if kind == "DIAssignID"
                         && !matches!(
                             inst.kind,
@@ -3548,15 +3555,15 @@ impl Module {
     pub fn drop_invalid_debug_records(&mut self) {
         let function_ids: Vec<FuncId> = self.functions.iter().map(|(id, _)| id).collect();
         for fid in function_ids {
-            let inst_ids: Vec<InstId> = self.functions[fid]
-                .insts
-                .iter()
-                .filter(|(_, inst)| !inst.debug_records().is_empty())
-                .map(|(id, _)| id)
+            let inst_metadata = &self.functions[fid].inst_metadata;
+            let inst_ids: Vec<InstId> = inst_metadata
+                .ids()
+                .filter(|&id| !inst_metadata.debug_records(id).is_empty())
                 .collect();
             for iid in inst_ids {
-                let keep: Vec<crate::debug::DebugRecord> = self.functions[fid].insts[iid]
-                    .debug_records()
+                let keep: Vec<crate::debug::DebugRecord> = self.functions[fid]
+                    .inst_metadata
+                    .debug_records(iid)
                     .iter()
                     .filter(|record| {
                         record.kind == crate::debug::DebugRecordKind::Label
@@ -3573,7 +3580,9 @@ impl Module {
                     })
                     .cloned()
                     .collect();
-                self.functions[fid].insts[iid].set_debug_records(keep);
+                self.functions[fid]
+                    .inst_metadata
+                    .set_debug_records(iid, keep);
             }
         }
     }
@@ -3643,8 +3652,12 @@ impl Module {
         let roots: Vec<MetadataId> = self
             .functions
             .values()
-            .flat_map(|function| function.insts.values())
-            .flat_map(|inst| inst.metadata_other_than_dbg())
+            .flat_map(|function| {
+                let inst_metadata = &function.inst_metadata;
+                inst_metadata
+                    .ids()
+                    .flat_map(|id| inst_metadata.metadata_other_than_dbg(id))
+            })
             .filter(|attachment| attachment.kind == "llvm.loop")
             .map(|attachment| attachment.node)
             .collect();
@@ -3702,16 +3715,17 @@ impl Module {
         for function in self.functions.values_mut() {
             let attachments = function.metadata().iter().filter(keep).cloned().collect();
             function.set_metadata(attachments);
-            for inst in function.insts.values_mut() {
-                let attachments = inst
-                    .metadata_other_than_dbg()
+            let inst_metadata = &mut function.inst_metadata;
+            for inst_id in inst_metadata.ids() {
+                let attachments = inst_metadata
+                    .metadata_other_than_dbg(inst_id)
                     .iter()
                     .filter(keep)
                     .cloned()
                     .collect();
-                inst.set_debug_loc(None);
-                inst.set_metadata_other_than_dbg(attachments);
-                inst.set_debug_records(Vec::new());
+                inst_metadata.set_debug_loc(inst_id, None);
+                inst_metadata.set_metadata_other_than_dbg(inst_id, attachments);
+                inst_metadata.set_debug_records(inst_id, Vec::new());
             }
         }
         let debug_ids: FastHashSet<MetadataId> = self
@@ -3780,9 +3794,11 @@ impl Module {
                     protected_stack.push(id);
                 }
             }
-            for inst in function.insts.values() {
+            for (inst_id, inst) in function.insts.iter() {
                 protected_stack.extend(
-                    inst.metadata_other_than_dbg()
+                    function
+                        .inst_metadata
+                        .metadata_other_than_dbg(inst_id)
                         .iter()
                         .filter(|attachment| attachment.kind != "DIAssignID")
                         .map(|attachment| attachment.node),
@@ -3890,15 +3906,16 @@ impl Module {
             for function in self.functions.values_mut() {
                 let attachments = function.metadata().iter().filter(keep).cloned().collect();
                 function.set_metadata(attachments);
-                for inst in function.insts.values_mut() {
-                    let attachments = inst
-                        .metadata_other_than_dbg()
+                let inst_metadata = &mut function.inst_metadata;
+                for inst_id in inst_metadata.ids() {
+                    let attachments = inst_metadata
+                        .metadata_other_than_dbg(inst_id)
                         .iter()
                         .filter(keep)
                         .cloned()
                         .collect();
-                    inst.set_debug_loc(None);
-                    inst.set_metadata_other_than_dbg(attachments);
+                    inst_metadata.set_debug_loc(inst_id, None);
+                    inst_metadata.set_metadata_other_than_dbg(inst_id, attachments);
                 }
             }
         }
@@ -4178,8 +4195,8 @@ impl Module {
     pub fn upgrade_legacy_loop_metadata(&mut self) {
         let mut candidates = Vec::new();
         for (function_id, function) in self.functions.iter() {
-            for (inst_id, inst) in function.insts.iter() {
-                for attachment in inst.metadata_other_than_dbg() {
+            for inst_id in function.inst_metadata.ids() {
+                for attachment in function.inst_metadata.metadata_other_than_dbg(inst_id) {
                     if attachment.kind == "llvm.loop" {
                         candidates.push((function_id, inst_id, attachment.clone()));
                     }
@@ -4259,14 +4276,14 @@ impl Module {
             updates.push((function_id, inst_id, attachment, wrapper));
         }
         for (function_id, inst_id, attachment, wrapper) in updates {
-            let inst = &mut self.functions[function_id].insts[inst_id];
-            let mut metadata = inst.metadata_other_than_dbg().to_vec();
+            let inst_metadata = &mut self.functions[function_id].inst_metadata;
+            let mut metadata = inst_metadata.metadata_other_than_dbg(inst_id).to_vec();
             for existing in &mut metadata {
                 if existing.kind == attachment.kind && existing.node == attachment.node {
                     existing.node = wrapper;
                 }
             }
-            inst.set_metadata_other_than_dbg(metadata);
+            inst_metadata.set_metadata_other_than_dbg(inst_id, metadata);
         }
     }
 
@@ -4547,9 +4564,10 @@ impl Module {
                     InstKind::IndirectBr { destinations, .. } => destinations.len(),
                     _ => continue,
                 };
-                let mut kept = Vec::with_capacity(inst.metadata_other_than_dbg().len());
+                let attachments = function.inst_metadata.metadata_other_than_dbg(inst_id);
+                let mut kept = Vec::with_capacity(attachments.len());
                 let mut changed = false;
-                for attachment in inst.metadata_other_than_dbg() {
+                for attachment in attachments {
                     if attachment.kind == "prof" {
                         let Metadata::Node { operands, .. } = self.metadata(attachment.node) else {
                             kept.push(attachment.clone());
@@ -4590,7 +4608,9 @@ impl Module {
             }
         }
         for (fid, inst, metadata) in updates {
-            self.functions[fid].insts[inst].set_metadata_other_than_dbg(metadata);
+            self.functions[fid]
+                .inst_metadata
+                .set_metadata_other_than_dbg(inst, metadata);
         }
     }
 
@@ -7586,10 +7606,6 @@ pub(crate) fn resolve_local_operand_types(function: &mut Function, types: &TypeT
     }
 }
 
-fn remap_inst_metadata(inst: &mut Instruction, remap: impl FnMut(MetadataId) -> MetadataId) {
-    inst.remap_metadata(remap);
-}
-
 fn remap_attachment_list(
     attachments: &mut [MetadataAttachment],
     mut remap: impl FnMut(MetadataId) -> MetadataId,
@@ -8827,8 +8843,11 @@ pub fn upgrade_debug_intrinsics(module: &mut Module) {
             let mut removed = Vec::new();
             for inst_id in inst_ids {
                 let (kind, debug_loc) = {
-                    let inst = &module.functions[function_id].insts[inst_id];
-                    (inst.kind.clone(), inst.debug_loc())
+                    let function = &module.functions[function_id];
+                    (
+                        function.insts[inst_id].kind.clone(),
+                        function.inst_metadata.debug_loc(inst_id),
+                    )
                 };
                 let is_debug = matches!(
                     &kind,
@@ -8862,12 +8881,15 @@ pub fn upgrade_debug_intrinsics(module: &mut Module) {
                 if !carry.is_empty() {
                     let mut records = carry;
                     records.extend(
-                        module.functions[function_id].insts[inst_id]
-                            .debug_records()
+                        module.functions[function_id]
+                            .inst_metadata
+                            .debug_records(inst_id)
                             .iter()
                             .cloned(),
                     );
-                    module.functions[function_id].insts[inst_id].set_debug_records(records);
+                    module.functions[function_id]
+                        .inst_metadata
+                        .set_debug_records(inst_id, records);
                     carry = Vec::new();
                 }
             }

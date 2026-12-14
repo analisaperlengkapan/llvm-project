@@ -3002,6 +3002,12 @@ impl Reader {
         let mut aggregate = Operand::constant(old_ret, poison);
         let function = &mut self.module.functions[caller];
         let new_call = function.add_inst(block, call_inst);
+        // The new call keeps the old one's attachments and debug records, as
+        // a copy: the old call leaves the block but keeps its slot.
+        let attachments = function.inst_metadata.all_metadata(inst);
+        function.inst_metadata.set_metadata(new_call, attachments);
+        let records = function.inst_metadata.debug_records(inst).to_vec();
+        function.inst_metadata.set_debug_records(new_call, records);
         let call_local = function.add_local(Some(symbols[0]), literal, new_call);
         function.set_local_name_is_slot(call_local, true);
         function.set_inst_result(new_call, Some(call_local));
@@ -3306,8 +3312,9 @@ impl Reader {
                 })
                 .collect();
             for inst in insts {
-                let mut attachments = self.module.functions[fid].insts[inst]
-                    .metadata_other_than_dbg()
+                let mut attachments = self.module.functions[fid]
+                    .inst_metadata
+                    .metadata_other_than_dbg(inst)
                     .to_vec();
                 for kind in [
                     "amdgpu.no.fine.grained.host.memory",
@@ -3321,7 +3328,9 @@ impl Reader {
                         });
                     }
                 }
-                self.module.functions[fid].insts[inst].set_metadata_other_than_dbg(attachments);
+                self.module.functions[fid]
+                    .inst_metadata
+                    .set_metadata_other_than_dbg(inst, attachments);
             }
         }
         Ok(())
@@ -6318,7 +6327,9 @@ impl Reader {
             let attachments = self.decode_attachment_pairs(record.operands.slice(1..)?)?;
             // Merged in place: copying the list for each record was
             // quadratic in the records for one instruction.
-            self.module.functions[state.id].insts[inst].merge_metadata(attachments);
+            self.module.functions[state.id]
+                .inst_metadata
+                .merge_metadata(inst, attachments);
         }
         Ok(())
     }
@@ -9211,11 +9222,9 @@ impl Reader {
 
     fn attach_debug_record(&mut self, state: &FuncState, record: DebugRecord) -> Result<()> {
         let inst = self.last_instruction(state)?;
-        let mut records = self.module.functions[state.id].insts[inst]
-            .debug_records()
-            .to_vec();
-        records.push(record);
-        self.module.functions[state.id].insts[inst].set_debug_records(records);
+        self.module.functions[state.id]
+            .inst_metadata
+            .push_debug_record(inst, record);
         Ok(())
     }
 
@@ -9223,7 +9232,9 @@ impl Reader {
         let inst = self.last_instruction(state)?;
         // C++ `setDebugLoc`: a second location for one instruction replaces
         // the first.
-        self.module.functions[state.id].insts[inst].set_debug_loc(Some(node));
+        self.module.functions[state.id]
+            .inst_metadata
+            .set_debug_loc(inst, Some(node));
         Ok(())
     }
 

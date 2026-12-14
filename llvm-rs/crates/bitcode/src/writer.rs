@@ -752,15 +752,16 @@ impl<'a> Writer<'a> {
                     &mut metadata_kind_ids,
                 );
             }
-            for (_, inst) in function.insts.iter() {
-                if inst.debug_loc().is_some() {
+            for inst_id in function.inst_metadata.ids() {
+                let inst_metadata = function.inst_metadata.get(inst_id);
+                if inst_metadata.debug_loc.is_some() {
                     intern_metadata_kind(
                         DEBUG_LOC_KIND,
                         &mut metadata_kinds,
                         &mut metadata_kind_ids,
                     );
                 }
-                for attachment in inst.metadata_other_than_dbg() {
+                for attachment in inst_metadata.metadata {
                     intern_metadata_kind(
                         &attachment.kind,
                         &mut metadata_kinds,
@@ -1827,9 +1828,9 @@ impl<'a> Writer<'a> {
     /// attachment it builds costs nothing in the common case.
     fn debug_loc_attachment_record(
         module: &Module,
-        inst: &Instruction,
+        debug_loc: Option<MetadataId>,
     ) -> Option<MetadataAttachment> {
-        inst.debug_loc()
+        debug_loc
             .filter(|&node| !Self::is_debug_location(module, node))
             .map(|node| MetadataAttachment {
                 kind: DEBUG_LOC_KIND.to_string(),
@@ -1839,10 +1840,11 @@ impl<'a> Writer<'a> {
 
     fn write_function_metadata_attachments(&mut self, function: &Function) -> Result<()> {
         let has_attachments = !function.metadata().is_empty()
-            || function.insts.iter().any(|(_, inst)| {
-                !inst.metadata_other_than_dbg().is_empty()
-                    || inst
-                        .debug_loc()
+            || function.inst_metadata.ids().any(|inst| {
+                let inst_metadata = function.inst_metadata.get(inst);
+                !inst_metadata.metadata.is_empty()
+                    || inst_metadata
+                        .debug_loc
                         .is_some_and(|node| !Self::is_debug_location(self.module, node))
             });
         if !has_attachments {
@@ -1866,18 +1868,20 @@ impl<'a> Writer<'a> {
         let mut ordinal = 0u64;
         for (_, block) in function.blocks_in_order() {
             for inst_id in &block.insts {
-                let inst = function.insts.get(*inst_id);
-                let debug_loc = Self::debug_loc_attachment_record(self.module, inst);
+                let inst_metadata = function.inst_metadata.get(*inst_id);
+                let debug_loc =
+                    Self::debug_loc_attachment_record(self.module, inst_metadata.debug_loc);
+                let others = inst_metadata.metadata;
                 let has_kept_attachment = debug_loc
                     .iter()
-                    .chain(inst.metadata_other_than_dbg())
+                    .chain(others)
                     .any(|attachment| Self::attachment_is_live(self.module, attachment));
                 if !has_kept_attachment {
                     ordinal += 1;
                     continue;
                 }
                 record.push(ordinal);
-                for attachment in debug_loc.iter().chain(inst.metadata_other_than_dbg()) {
+                for attachment in debug_loc.iter().chain(others) {
                     if !Self::attachment_is_live(self.module, attachment) {
                         continue;
                     }
@@ -3378,7 +3382,7 @@ impl<'a> Writer<'a> {
         for (_, block) in function.blocks_in_order() {
             for inst_id in &block.insts {
                 let inst = function.insts.get(*inst_id);
-                for record in inst.debug_records() {
+                for record in function.inst_metadata.debug_records(*inst_id) {
                     refs.clear();
                     record.push_metadata_refs(&mut refs);
                     for &id in &refs {
@@ -3518,8 +3522,9 @@ impl<'a> Writer<'a> {
                 let inst = function.insts.get(*inst_id);
                 let inst_value = self.base_local + next_local;
                 self.write_instruction(function_id, function, inst, *inst_id, inst_value)?;
-                self.write_debug_loc(inst)?;
-                self.write_debug_records(inst)?;
+                let inst_metadata = function.inst_metadata.get(*inst_id);
+                self.write_debug_loc(inst_metadata.debug_loc)?;
+                self.write_debug_records(inst_metadata.debug_records)?;
                 if function.has_inst_result(*inst_id) {
                     next_local += 1;
                 }
@@ -3594,8 +3599,8 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
-    fn write_debug_loc(&mut self, inst: &Instruction) -> Result<()> {
-        let Some(dbg) = inst.debug_loc() else {
+    fn write_debug_loc(&mut self, debug_loc: Option<MetadataId>) -> Result<()> {
+        let Some(dbg) = debug_loc else {
             return Ok(());
         };
         let Metadata::Debug(node) = self.module.metadata(dbg) else {
@@ -3628,8 +3633,8 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
-    fn write_debug_records(&mut self, inst: &Instruction) -> Result<()> {
-        for record in inst.debug_records() {
+    fn write_debug_records(&mut self, records: &[DebugRecord]) -> Result<()> {
+        for record in records {
             self.write_dbg_record(record)?;
         }
         Ok(())
