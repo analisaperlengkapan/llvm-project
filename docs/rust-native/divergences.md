@@ -327,6 +327,64 @@ needs no test.
 - **Upstream:** not reported yet. Found by the differential corpus
   (`real_rust_*.ll`).
 
+## D-0012: ppc_fp128 signaling NaN with a payload
+
+- **Input:** `llvm-as` on `@g = global ppc_fp128 +snan(0x1)`, which is how
+  C++ `llvm-dis` prints `f0x00000000000000007FF0000000000001`.
+- **C++** (oracle at upstream b20d3c89ef9d, assertions on):
+  `writeAPFloatInternal` prints a ppc_fp128 NaN as `+snan(...)` or
+  `+nan(...)` when its second double is zero. Reading `+snan(0x1)` back,
+  `IEEEFloat::convertIEEEFloatToAPInt` fails the assertion `fs == opOK &&
+  !losesInfo`.
+- **Rust:** reads the literal as `+qnan`: PPCDoubleDouble keeps no
+  signaling NaN or payload. It prints a ppc_fp128 NaN with a payload as its
+  bits (`f0x...`), which read back as the same value.
+- **Reason:** ADR-0010 exceptions 1 and 2.
+- **Upstream:** not reported yet. Found by the differential corpus
+  (`f0x_literals.ll`).
+
+## D-0013: composite type whose specification is a forward reference
+
+- **Input:** `llvm-as` on
+  ```llvm
+  @g = global i32 0, !type !0
+  !0 = !DICompositeType(tag: DW_TAG_array_type, specification: !1)
+  !1 = !DICompositeType(tag: DW_TAG_structure_type, name: "S")
+  ```
+  C++ `llvm-dis` numbers a specification after the type that names it, so
+  it prints every such type this way unless something else numbers the
+  specification first.
+- **C++** (oracle at upstream b20d3c89ef9d, assertions on): uniquing `!0`
+  builds `MDNodeKeyImpl<DICompositeType>`, which calls `getSpecification()`,
+  a `cast_or_null<DIType>`, while `!1` is still a temporary node. It fails
+  the assertion `cast_if_present<Ty>() argument of incompatible type!`
+  (`Casting.h:700`).
+- **Rust:** accepts the module and prints it as above.
+- **Reason:** ADR-0010 exceptions 1 and 2.
+- **Upstream:** not reported yet. Found by the differential corpus
+  (`debug_composite_fields.ll`).
+
+## D-0014: composite type elements that are not debug-info nodes
+
+- **Input:** `llvm-as` on
+  ```llvm
+  !named = !{!0}
+  !0 = !DICompositeType(tag: DW_TAG_structure_type, name: "C", elements: !1)
+  !1 = !{!2}
+  !2 = !{i32 1}
+  ```
+- **C++** (oracle at upstream b20d3c89ef9d, assertions on):
+  `Verifier::visitDICompositeType` checks that `elements` is a tuple, then
+  iterates `getElements()`, a `DINodeArray` whose iterator casts each
+  element to `DINode`, to look for null entries. The cast of `!{i32 1}`
+  fails the assertion `cast_if_present<Ty>() argument of incompatible
+  type!` (`Casting.h:686`).
+- **Rust:** accepts the module: the verifier checks that `elements` is a
+  tuple, as C++ does, and nothing about the kind of each element.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. The M0 re-baseline found it in
+  `debug_composite.ll` (`status/m0-rebaseline.md`).
+
 ## Closed
 
 None yet.

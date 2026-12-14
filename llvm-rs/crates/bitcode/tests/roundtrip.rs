@@ -2802,7 +2802,7 @@ fn composite_type_survives_text_and_bitcode_roundtrip() {
             "!DICompositeType(tag: DW_TAG_class_type, name: \"C\", scope: !1, file: !1, \
              line: 3, size: 64, align: 64, offset: 8, flags: DIFlagTypePassByValue, \
              elements: !2, runtimeLang: DW_LANG_C_plus_plus, identifier: \"C\", \
-             annotations: !2)"
+             annotations: !5)"
         ),
         "{printed}"
     );

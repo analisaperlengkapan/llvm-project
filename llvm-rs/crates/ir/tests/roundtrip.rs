@@ -1111,8 +1111,13 @@ fn global_variable_fragments_keep_debug_info() {
     assert!(printed.contains("DW_OP_LLVM_fragment, 8, 8"), "{printed}");
 }
 
+/// Both print as their bits, which read back as the same value. C++
+/// prints the signaling one as `+snan(0x1)` and then fails an assertion
+/// reading it (divergence D-0012). C++ prints the quiet one as `+nan(0x1)`,
+/// which reads back without its payload; lit `Assembler/float-literals.ll`
+/// still fails on that difference.
 #[test]
-fn ppc_fp128_nan_payloads_print_like_llvm() {
+fn ppc_fp128_nan_payloads_print_as_bits() {
     let source = r#"
 @signaling = global ppc_fp128 f0x00000000000000007FF0000000000001
 @quiet = global ppc_fp128 f0x00000000000000007FF8000000000001
@@ -1960,6 +1965,35 @@ define void @f(ptr %p) {
         "{printed}"
     );
     assert_eq!(printed.matches(r#"!"domain""#).count(), 1, "{printed}");
+}
+
+/// C++ fails an assertion when a type's `specification` is a forward
+/// reference, which is how C++ itself numbers it (divergence D-0013). Rust
+/// reads it and prints what C++ prints.
+#[test]
+fn composite_specification_may_be_a_forward_reference() {
+    let source = r#"@g = global i32 0, !type !0
+
+!0 = !DICompositeType(tag: DW_TAG_array_type, specification: !1)
+!1 = !DICompositeType(tag: DW_TAG_structure_type, name: "S")
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.ends_with(source), "{printed}");
+}
+
+/// C++ casts each element of a composite type to a debug-info node while
+/// verifying it, and fails an assertion on any other node (divergence D-0014).
+/// Rust checks only the elements tuple, as the C++ checks do.
+#[test]
+fn composite_elements_that_are_not_debug_nodes_verify() {
+    let source = r#"!named = !{!0}
+
+!0 = !DICompositeType(tag: DW_TAG_structure_type, name: "C", elements: !1)
+!1 = !{!2}
+!2 = !{i32 1}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.ends_with(source), "{printed}");
 }
 
 #[test]
