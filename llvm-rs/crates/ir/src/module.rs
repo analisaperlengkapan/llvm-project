@@ -396,6 +396,40 @@ impl MetadataLookup for FastHashMap<MetadataId, MetadataId> {
     }
 }
 
+/// When each metadata entry was defined, by id: its definition sequence, or
+/// else its first position in `Module::metadata_nodes`.
+///
+/// Metadata ids are arena indices, so a table indexed by id replaces a hash
+/// map at a fraction of its memory, and a lookup needs no hashing.
+struct MetadataOrder {
+    entries: Vec<u32>,
+}
+
+impl MetadataOrder {
+    const NONE: u32 = u32::MAX;
+
+    fn new(len: usize, definitions: &FastHashMap<MetadataId, u32>, nodes: &[MetadataId]) -> Self {
+        let mut entries = vec![Self::NONE; len];
+        for (&id, &sequence) in definitions {
+            entries[id.index()] = sequence;
+        }
+        for (index, id) in nodes.iter().enumerate() {
+            let slot = &mut entries[id.index()];
+            if *slot == Self::NONE {
+                *slot = index as u32;
+            }
+        }
+        Self { entries }
+    }
+
+    fn get(&self, id: MetadataId) -> Option<usize> {
+        match self.entries.get(id.index()) {
+            Some(&order) if order != Self::NONE => Some(order as usize),
+            _ => None,
+        }
+    }
+}
+
 /// Dense metadata redirect table. Metadata ids are arena indices, so a vector
 /// is cheaper than hashing every lookup in the uniquing passes.
 struct CanonicalMap {
@@ -459,11 +493,11 @@ impl MetadataNodeKey {
     fn new(
         operands: &[MetadataOperand],
         canonical: &CanonicalMap,
-        order: &FastHashMap<MetadataId, usize>,
+        order: &MetadataOrder,
         id: MetadataId,
         metadata: &Arena<Metadata>,
     ) -> Self {
-        let current_order = order.get(&id).copied().unwrap_or(id.index());
+        let current_order = order.get(id).unwrap_or(id.index());
         let operand_key = |operand: &MetadataOperand| match operand {
             MetadataOperand::Null => MetadataOperandKey::Null,
             MetadataOperand::Inline(child) | MetadataOperand::Node(child) => {
@@ -472,7 +506,7 @@ impl MetadataNodeKey {
                     metadata.try_get(child),
                     Some(Metadata::String(_) | Metadata::Value { .. })
                 );
-                let child_order = order.get(&child).copied().unwrap_or(child.index());
+                let child_order = order.get(child).unwrap_or(child.index());
                 if !scalar && (child == id || child_order > current_order) {
                     MetadataOperandKey::Forward(child)
                 } else {
@@ -490,11 +524,11 @@ impl MetadataNodeKey {
 
     fn unresolved(
         operands: &[MetadataOperand],
-        order: &FastHashMap<MetadataId, usize>,
+        order: &MetadataOrder,
         id: MetadataId,
         metadata: &Arena<Metadata>,
     ) -> Self {
-        let current_order = order.get(&id).copied().unwrap_or(id.index());
+        let current_order = order.get(id).unwrap_or(id.index());
         let operand_key = |operand: &MetadataOperand| match operand {
             MetadataOperand::Null => MetadataOperandKey::Null,
             MetadataOperand::Inline(child) | MetadataOperand::Node(child) => {
@@ -503,7 +537,7 @@ impl MetadataNodeKey {
                     metadata.try_get(child),
                     Some(Metadata::String(_) | Metadata::Value { .. })
                 );
-                let child_order = order.get(&child).copied().unwrap_or(child.index());
+                let child_order = order.get(child).unwrap_or(child.index());
                 if !scalar && (child == id || child_order > current_order) {
                     MetadataOperandKey::Forward(child)
                 } else {
@@ -1498,14 +1532,11 @@ impl Module {
         );
         let mut nodes: FastHashMap<MetadataNodeKey, MetadataId> = FastHashMap::default();
         let mut values: FastHashMap<MetadataValueKey, MetadataId> = FastHashMap::default();
-        let mut order: FastHashMap<MetadataId, usize> = self
-            .metadata_definition_order
-            .iter()
-            .map(|(&id, &sequence)| (id, sequence as usize))
-            .collect();
-        for (index, id) in self.metadata_nodes.iter().enumerate() {
-            order.entry(*id).or_insert(index);
-        }
+        let order = MetadataOrder::new(
+            self.metadata.len(),
+            &self.metadata_definition_order,
+            &self.metadata_nodes,
+        );
         self.canonicalize_metadata(&ids, &mut canonical, &mut nodes, &mut values, &order);
         self.mark_self_referential_metadata_distinct(&canonical);
         self.uniquify_acyclic_metadata_nodes(&ids, &mut canonical);
@@ -1859,10 +1890,18 @@ impl Module {
         if !has_node_children {
             return;
         }
-        let mut rank = FastHashMap::default();
+        // An id's position in `ids`, or its own index when it is not there.
+        let mut rank = vec![u32::MAX; self.metadata.len()];
         for (index, &id) in ids.iter().enumerate() {
-            rank.entry(id).or_insert(index);
+            let slot = &mut rank[id.index()];
+            if *slot == u32::MAX {
+                *slot = index as u32;
+            }
         }
+        let rank_of = |id: MetadataId| match rank.get(id.index()) {
+            Some(&position) if position != u32::MAX => position as usize,
+            _ => id.index(),
+        };
 
         let mut parents: FastHashMap<MetadataId, FastHashSet<MetadataId>> = FastHashMap::default();
         let mut queue = Vec::new();
@@ -1930,8 +1969,8 @@ impl Module {
                 keys.insert(target, key);
                 continue;
             }
-            let target_rank = rank.get(&target).copied().unwrap_or(target.index());
-            let existing_rank = rank.get(&existing).copied().unwrap_or(existing.index());
+            let target_rank = rank_of(target);
+            let existing_rank = rank_of(existing);
             let (keep, drop) = if target_rank <= existing_rank {
                 (target, existing)
             } else {
@@ -2018,9 +2057,9 @@ impl Module {
         time: usize,
         redirects: &FastHashMap<MetadataId, (MetadataId, usize)>,
         historical_groups: &FastHashMap<MetadataId, Arc<[MetadataId]>>,
-        order: &FastHashMap<MetadataId, usize>,
+        order: &MetadataOrder,
     ) -> MetadataId {
-        let key = |id: MetadataId| (order.get(&id).copied().unwrap_or(id.index()), id.index());
+        let key = |id: MetadataId| (order.get(id).unwrap_or(id.index()), id.index());
         if !redirects.contains_key(&child) && !historical_groups.contains_key(&child) {
             return child;
         }
@@ -2047,15 +2086,15 @@ impl Module {
                 pending.push(next);
             }
             if order
-                .get(&current)
-                .is_some_and(|&current_order| current_order < time)
+                .get(current)
+                .is_some_and(|current_order| current_order < time)
                 && let Some(members) = historical_groups.get(&current)
                 && expanded_groups.insert(members[0])
             {
                 for &member in members.iter() {
                     if order
-                        .get(&member)
-                        .is_some_and(|&member_order| member_order < time)
+                        .get(member)
+                        .is_some_and(|member_order| member_order < time)
                         && visited.insert(member)
                     {
                         pending.push(member);
@@ -2071,7 +2110,7 @@ impl Module {
         time: usize,
         redirects: &FastHashMap<MetadataId, (MetadataId, usize)>,
         historical_groups: &FastHashMap<MetadataId, Arc<[MetadataId]>>,
-        order: &FastHashMap<MetadataId, usize>,
+        order: &MetadataOrder,
     ) -> Vec<MetadataOperand> {
         raw.iter()
             .map(|operand| match operand {
@@ -2104,7 +2143,7 @@ impl Module {
         canonical: &mut CanonicalMap,
         nodes: &mut FastHashMap<MetadataNodeKey, MetadataId>,
         values: &mut FastHashMap<MetadataValueKey, MetadataId>,
-        order: &FastHashMap<MetadataId, usize>,
+        order: &MetadataOrder,
     ) {
         enum Frame {
             Enter(MetadataId),
@@ -2140,7 +2179,7 @@ impl Module {
             if members.len() < 2 {
                 continue;
             }
-            members.sort_unstable_by_key(|id| order.get(id).copied().unwrap_or(id.index()));
+            members.sort_unstable_by_key(|id| order.get(*id).unwrap_or(id.index()));
             let members: Arc<[MetadataId]> = members.clone().into();
             for &id in members.iter() {
                 historical_groups.insert(id, members.clone());
@@ -2152,7 +2191,7 @@ impl Module {
         // at the later tuple's creation order.
         let mut redirect_times: FastHashMap<MetadataId, (MetadataId, usize)> = canonical
             .iter()
-            .map(|(from, to)| (from, (to, order.get(&from).copied().unwrap_or(usize::MAX))))
+            .map(|(from, to)| (from, (to, order.get(from).unwrap_or(usize::MAX))))
             .collect();
         let mut distinct_nodes: FastHashSet<MetadataId> = ids
             .iter()
@@ -2244,7 +2283,7 @@ impl Module {
                         let distinct = distinct || distinct_nodes.contains(&id);
                         let original_key =
                             MetadataNodeKey::unresolved(&operands, order, id, &self.metadata);
-                        let creation_order = order.get(&id).copied().unwrap_or(id.index());
+                        let creation_order = order.get(id).unwrap_or(id.index());
                         let originally_self_referential = operands.iter().any(|operand| {
                             matches!(
                                 operand,
@@ -2277,8 +2316,7 @@ impl Module {
                                 Some(existing) => {
                                     if existing != id {
                                         merge_valid_order = Some(
-                                            creation_order
-                                                .max(order.get(&existing).copied().unwrap_or(0)),
+                                            creation_order.max(order.get(existing).unwrap_or(0)),
                                         );
                                     }
                                     existing
@@ -2325,8 +2363,8 @@ impl Module {
                                                     let other =
                                                         resolved_metadata_id(canonical, other);
                                                     if other == id
-                                                        || order.get(&other).is_none_or(
-                                                            |&candidate_order| {
+                                                        || order.get(other).is_none_or(
+                                                            |candidate_order| {
                                                                 candidate_order >= creation_order
                                                             },
                                                         )
@@ -2354,7 +2392,7 @@ impl Module {
                                                         .then_some(other)
                                                 })
                                                 .min_by_key(|other| {
-                                                    order.get(other).copied().unwrap_or(usize::MAX)
+                                                    order.get(*other).unwrap_or(usize::MAX)
                                                 })
                                         {
                                             target = candidate;
