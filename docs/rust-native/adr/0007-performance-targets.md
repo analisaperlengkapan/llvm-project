@@ -46,6 +46,27 @@ the Rust tools implement fewer features (lit pass rate 33.7%).
 - If O0 cannot reach 1.5x after profiling (M4), the project re-scopes
   (ROADMAP kill criteria).
 
+## Amendment (2026-12-12): gates are floors
+
+The owner asked that llvm-rs lead C++ LLVM by as wide a margin as it can,
+not stop at the gates: at `opt-level=0` on compile time and memory, and at
+the highest levels on the speed of the code it generates.
+
+- The gates above stay as they are, and stay the minimum for a milestone
+  exit. They are not a stopping point: while profiles show headroom, work
+  on the priority of this ADR continues after a gate passes.
+- Each performance report gives the margin against C++ and against the
+  gate, and names the next measured lever (`rn-bench`, `rn-perf-analyst`).
+- Generated code: the Context still holds, so there is no blanket 2x
+  promise. The direction is never slower than LLVM, and faster wherever
+  LLVM leaves performance on the table. Each such gain is an output that
+  differs by design, so it needs the evidence ADR-0010 sets (Alive2,
+  execution, performance), and reports count the benchmarks where llvm-rs
+  is faster.
+- No margin is bought with correctness, with `unsafe` outside the ADR
+  process, or with a measurement that flatters: compare only with the
+  same-revision oracle (ADR-0003), and say what the corpus does not cover.
+
 ## Alternatives considered
 
 - One 2x target for everything: rejected (see Context).

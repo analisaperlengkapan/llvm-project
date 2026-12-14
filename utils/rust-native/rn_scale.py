@@ -449,6 +449,15 @@ def upgraded_intrinsics_distinct(n):
     return s
 
 
+@shape(4000)
+def fp16_conversions_one_block(n):
+    # The upgrade replaces every call with two casts in its place; in one
+    # block, placing them must not scan the block once per call.
+    s = "declare i16 @llvm.convert.to.fp16(float)\ndefine void @f(float %x) {\n"
+    s += "".join(f"  %r{k} = call i16 @llvm.convert.to.fp16(float %x)\n" for k in range(n))
+    return s + "  ret void\n}\n"
+
+
 @shape(2000)
 def inline_string_attrs(n):
     return "define void @f() " + " ".join(f'"k{k}"="v"' for k in range(n)) + " {\n  ret void\n}\n"

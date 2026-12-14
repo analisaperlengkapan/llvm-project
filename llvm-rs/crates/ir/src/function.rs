@@ -1190,14 +1190,7 @@ mod tests {
     fn instruction_results_use_compact_slots() {
         let mut function = Function::new(Symbol::default(), 0);
         let entry = function.add_block(None);
-        let inst = function.add_inst(
-            entry,
-            Instruction {
-                kind: InstKind::Unreachable,
-                metadata: None,
-                debug_records: None,
-            },
-        );
+        let inst = function.add_inst(entry, Instruction::new(InstKind::Unreachable));
         let local = function.add_local(None, 2, inst);
         function.set_inst_result(inst, Some(local));
         assert_eq!(function.inst_result(inst), Some(local));
@@ -1211,14 +1204,7 @@ mod tests {
     fn clearing_a_slot_flag_keeps_overflow_result_mappings() {
         let mut function = Function::new(Symbol::default(), 0);
         let entry = function.add_block(None);
-        let inst = function.add_inst(
-            entry,
-            Instruction {
-                kind: InstKind::Unreachable,
-                metadata: None,
-                debug_records: None,
-            },
-        );
+        let inst = function.add_inst(entry, Instruction::new(InstKind::Unreachable));
         let local = function.add_local(None, 2, inst);
         let overflow = u32::from(u16::MAX);
         function.set_inst_result(inst, Some(overflow));
@@ -1233,14 +1219,7 @@ mod tests {
     fn numeric_forward_slot_survives_definition() {
         let mut function = Function::new(Symbol::default(), 0);
         let entry = function.add_block(None);
-        let inst = function.add_inst(
-            entry,
-            Instruction {
-                kind: InstKind::Unreachable,
-                metadata: None,
-                debug_records: None,
-            },
-        );
+        let inst = function.add_inst(entry, Instruction::new(InstKind::Unreachable));
         let local = function.forward_local(Symbol::from_raw(7), 2);
         function.set_local_name_is_slot(local, true);
         assert!(function.local_name_is_slot(local));
@@ -1255,14 +1234,7 @@ mod tests {
     fn local_slot_flag_shares_the_def_word() {
         let mut function = Function::new(Symbol::default(), 0);
         let entry = function.add_block(None);
-        let inst = function.add_inst(
-            entry,
-            Instruction {
-                kind: InstKind::Unreachable,
-                metadata: None,
-                debug_records: None,
-            },
-        );
+        let inst = function.add_inst(entry, Instruction::new(InstKind::Unreachable));
         let local = function.add_local(None, 2, inst);
         function.set_local_name_is_slot(local, true);
         assert!(function.local_name_is_slot(local));
@@ -1285,14 +1257,7 @@ mod tests {
         let param = function.add_param(None, 1, Vec::new());
         assert_eq!(param, 0);
         let entry = function.add_block(Some(Symbol::default()));
-        let inst = function.add_inst(
-            entry,
-            Instruction {
-                kind: InstKind::Unreachable,
-                metadata: None,
-                debug_records: None,
-            },
-        );
+        let inst = function.add_inst(entry, Instruction::new(InstKind::Unreachable));
         let local = function.add_local(None, 2, inst);
         function.set_inst_result(inst, Some(local));
         assert_eq!(function.inst_result(inst), Some(local));
@@ -1445,14 +1410,7 @@ mod tests {
         assert_eq!(function.local(param).def(), None);
 
         let entry = function.add_block(None);
-        let inst = function.add_inst(
-            entry,
-            Instruction {
-                kind: InstKind::Unreachable,
-                metadata: None,
-                debug_records: None,
-            },
-        );
+        let inst = function.add_inst(entry, Instruction::new(InstKind::Unreachable));
         let local = function.add_local(None, 2, inst);
         assert_eq!(function.inst_result(inst), None);
         assert_eq!(function.local_name(local), None);
