@@ -214,7 +214,7 @@ fn finish_parsed_module(
     normalize_function_aligns(&mut parser.module);
     resolve_global_attr_groups(&mut parser);
     parser.module.upgrade_clang_arc_use();
-    upgrade_convert_fp16_intrinsics(&mut parser.module);
+    upgrade_convert_fp16_intrinsics(&mut parser.module)?;
     parser.module.drop_invalid_debug_info(false);
     parser.module.drop_invalid_debug_records();
     parser.module.renumber_unnamed_locals();
@@ -3082,6 +3082,12 @@ fn upgrade_masked_intrinsics(module: &mut Module) {
         .filter_map(|(id, function)| {
             let name = module.name(function.name).to_string();
             let (_, ptr_index, _) = base(&name)?;
+            // A malformed declaration may lack the pointer parameter. C++
+            // remangles only a declaration whose signature matches the
+            // intrinsic, so it leaves this one alone too.
+            if ptr_index >= function.param_count() {
+                return None;
+            }
             let addrspace = pointer_addrspace(module, function.local_type(ptr_index as u32))?;
             let last = name.rsplit('.').next().unwrap_or("");
             let encoded = last.ends_with(&format!("p{addrspace}"));
@@ -4381,14 +4387,54 @@ fn upgrade_ptest_intrinsics(module: &mut Module) {
     }
 }
 
-fn upgrade_convert_fp16_intrinsics(module: &mut Module) {
+/// `llvm.convert.to.fp16` becomes `fptrunc` to `half` and a bitcast to the
+/// call's type; `llvm.convert.from.fp16` a bitcast to `half` and `fpext`.
+///
+/// As in C++ `upgradeIntrinsicFunction1`, only a function with one parameter
+/// whose two casts are valid (`convertIntrinsicValidType`) is upgraded; any
+/// other keeps its declaration and its calls. Each call is then cast as
+/// `upgradeConvertIntrinsicCall` does, from its own argument to its own type.
+/// A call without an argument, or whose cast is not valid, rejects the
+/// module (divergence D-0010).
+fn upgrade_convert_fp16_intrinsics(module: &mut Module) -> Result<()> {
     struct Work {
         function: FuncId,
         block: BlockId,
         inst: crate::inst::InstId,
-        data: CallData,
+        value: Operand,
+        casts: Vec<(CastOp, TypeId)>,
         result: Option<LocalId>,
-        to_fp16: bool,
+    }
+
+    let half_ty = module.types.float(FloatKind::Half);
+    // Function id to its two casts through `half`.
+    let mut upgraded: FastHashMap<FuncId, (CastOp, CastOp)> = FastHashMap::default();
+    for (id, function) in module.functions.iter() {
+        let name = module.name(function.name);
+        let ops = if name.starts_with("llvm.convert.to.fp16") {
+            (CastOp::FPTrunc, CastOp::BitCast)
+        } else if name.starts_with("llvm.convert.from.fp16") {
+            (CastOp::BitCast, CastOp::FPExt)
+        } else {
+            continue;
+        };
+        if !module.types.is_valid(function.ty) {
+            continue;
+        }
+        let Type::Function { ret, params, .. } = module.types.get(function.ty) else {
+            continue;
+        };
+        let &[param] = params.as_slice() else {
+            continue;
+        };
+        if crate::verify::cast_is_valid(module, ops.0, param, half_ty)
+            && crate::verify::cast_is_valid(module, ops.1, half_ty, *ret)
+        {
+            upgraded.insert(id, ops);
+        }
+    }
+    if upgraded.is_empty() {
+        return Ok(());
     }
 
     let mut work = Vec::new();
@@ -4401,74 +4447,128 @@ fn upgrade_convert_fp16_intrinsics(module: &mut Module) {
                 let OperandKind::Function(callee) = data.callee.kind() else {
                     continue;
                 };
+                let Some(&(first, second)) = upgraded.get(&callee) else {
+                    continue;
+                };
                 let name = module.name(module.functions[callee].name);
-                let to_fp16 = name.starts_with("llvm.convert.to.fp16.");
-                if to_fp16 || name.starts_with("llvm.convert.from.fp16.") {
-                    work.push(Work {
-                        function: function_id,
-                        block: block_id,
-                        inst: inst_id,
-                        data: (**data).clone(),
-                        result: function.inst_result(inst_id),
-                        to_fp16,
-                    });
+                // C++ reads the argument anyway and fails the assertion
+                // `Out of bounds!` in getArgOperand.
+                let Some(&value) = data.args.first() else {
+                    return Err(crate::nvvm::missing_argument(name, 0));
+                };
+                let mut casts = Vec::with_capacity(2);
+                let mut from = value.ty;
+                for (op, to) in [(first, half_ty), (second, data.ret_ty)] {
+                    // IRBuilder::CreateCast returns its operand when the
+                    // types already match.
+                    if from == to {
+                        continue;
+                    }
+                    // CastInst::Create fails the assertion `Invalid cast!`
+                    // (for a constant, `Invalid constantexpr cast!`), as for
+                    // a void call.
+                    if !crate::verify::cast_is_valid(module, op, from, to) {
+                        return Err(crate::nvvm::upgrade_error(
+                            name,
+                            &format!(
+                                "upgrades to an invalid cast from '{}' to '{}'",
+                                module.types.display_bounded(from, 512),
+                                module.types.display_bounded(to, 512)
+                            ),
+                        ));
+                    }
+                    casts.push((op, to));
+                    from = to;
                 }
+                if casts.is_empty() {
+                    // Both casts fold away, and C++ replaces the call's uses
+                    // with its argument. Not ported: the uses may be in
+                    // metadata. One identity bitcast keeps the module valid.
+                    casts.push((CastOp::BitCast, data.ret_ty));
+                }
+                work.push(Work {
+                    function: function_id,
+                    block: block_id,
+                    inst: inst_id,
+                    value,
+                    casts,
+                    result: function.inst_result(inst_id),
+                });
             }
         }
     }
 
-    let half_ty = module.types.float(FloatKind::Half);
-    let i16_ty = module.types.int(16);
+    // Each call becomes its casts in its place. The casts are appended to
+    // the block first; each touched block is then rebuilt in one pass, so
+    // the pass stays linear in the number of calls in a block. Keyed by
+    // function too: instruction ids are per function.
+    let mut expansions: FastHashMap<(FuncId, crate::inst::InstId), Vec<crate::inst::InstId>> =
+        FastHashMap::default();
+    // Each touched block once, in first-touch order, with its length before
+    // the casts were appended.
+    let mut touched: Vec<(FuncId, BlockId, usize)> = Vec::new();
+    let mut seen: FastHashSet<(FuncId, BlockId)> = FastHashSet::default();
     for item in work {
         let Some(old_result) = item.result else {
             continue;
         };
         let function = &mut module.functions[item.function];
-        let (first_op, first_to, second_op, second_to) = if item.to_fp16 {
-            (CastOp::FPTrunc, half_ty, CastOp::BitCast, i16_ty)
-        } else {
-            (CastOp::BitCast, half_ty, CastOp::FPExt, item.data.ret_ty)
-        };
-        let first = function.add_inst(
-            item.block,
-            Instruction::new(InstKind::Cast {
-                op: first_op,
-                value: item.data.args[0],
-                to: first_to,
-                flags: 0,
-            }),
-        );
-        let first_local = function.add_local(None, first_to, first);
-        function.set_inst_result(first, Some(first_local));
-        let second = function.add_inst(
-            item.block,
-            Instruction::new(InstKind::Cast {
-                op: second_op,
-                value: Operand::local(first_to, first_local),
-                to: second_to,
-                flags: 0,
-            }),
-        );
-        function.define_local(old_result, second_to, second);
-        function.set_inst_result(second, Some(old_result));
-        function.set_local_name(old_result, None);
-        let ids = &mut function.blocks[item.block].insts;
-        ids.retain(|id| *id != first && *id != second);
-        if let Some(position) = ids.iter().position(|id| *id == item.inst) {
-            ids[position] = first;
-            ids.insert(position + 1, second);
+        if seen.insert((item.function, item.block)) {
+            touched.push((
+                item.function,
+                item.block,
+                function.blocks[item.block].insts.len(),
+            ));
         }
+        let mut value = item.value;
+        let mut new_insts = Vec::with_capacity(item.casts.len());
+        for (index, &(op, to)) in item.casts.iter().enumerate() {
+            let cast = function.add_inst(
+                item.block,
+                Instruction::new(InstKind::Cast {
+                    op,
+                    value,
+                    to,
+                    flags: 0,
+                }),
+            );
+            // The last cast takes over the call's result, so its uses stay.
+            let local = if index + 1 == item.casts.len() {
+                function.define_local(old_result, to, cast);
+                old_result
+            } else {
+                function.add_local(None, to, cast)
+            };
+            function.set_inst_result(cast, Some(local));
+            value = Operand::local(to, local);
+            new_insts.push(cast);
+        }
+        function.set_local_name(old_result, None);
         function.set_inst_result(item.inst, None);
+        expansions.insert((item.function, item.inst), new_insts);
+    }
+    for (function, block, original_len) in touched {
+        let insts = &mut module.functions[function].blocks[block].insts;
+        let mut rebuilt = Vec::with_capacity(insts.len());
+        for &inst in &insts[..original_len] {
+            match expansions.get(&(function, inst)) {
+                Some(casts) => rebuilt.extend_from_slice(casts),
+                None => rebuilt.push(inst),
+            }
+        }
+        *insts = rebuilt;
     }
 
-    let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
+    let ids: Vec<FuncId> = module
+        .functions
+        .iter()
+        .map(|(id, _)| id)
+        .filter(|id| upgraded.contains_key(id))
+        .collect();
     for id in ids {
-        let name = module.name(module.functions[id].name).to_string();
-        if name.starts_with("llvm.convert.to.fp16.") || name.starts_with("llvm.convert.from.fp16.")
-        {
-            module.retire_function(id);
-        }
+        module.retire_function(id);
     }
+    Ok(())
 }
 
 fn upgrade_target_names(module: &mut Module) {
@@ -4795,7 +4895,7 @@ fn upgrade_tbaa_metadata(module: &mut Module) {
     let mut candidates = Vec::new();
     for (function_id, function) in module.functions.iter() {
         for (inst_id, inst) in function.insts.iter() {
-            for attachment in inst.metadata() {
+            for attachment in inst.metadata_other_than_dbg() {
                 if attachment.kind == "tbaa" {
                     candidates.push((function_id, inst_id, attachment.clone()));
                 }
@@ -4848,13 +4948,13 @@ fn upgrade_tbaa_metadata(module: &mut Module) {
     }
     for (function_id, inst_id, attachment, new) in updates {
         let inst = &mut module.functions[function_id].insts[inst_id];
-        let mut metadata = inst.metadata().to_vec();
+        let mut metadata = inst.metadata_other_than_dbg().to_vec();
         for existing in &mut metadata {
             if existing.kind == attachment.kind && existing.node == attachment.node {
                 existing.node = new;
             }
         }
-        inst.set_metadata(metadata);
+        inst.set_metadata_other_than_dbg(metadata);
     }
 }
 
@@ -5107,7 +5207,7 @@ fn strip_invalid_tbaa(module: &mut Module) {
     let mut invalid = false;
     'outer: for (_, function) in module.functions.iter() {
         for (_, inst) in function.insts.iter() {
-            for attachment in inst.metadata() {
+            for attachment in inst.metadata_other_than_dbg() {
                 if attachment.kind == "tbaa" && !tbaa_valid(module, attachment.node) {
                     invalid = true;
                     break 'outer;
@@ -5121,17 +5221,17 @@ fn strip_invalid_tbaa(module: &mut Module) {
     for function in module.functions.values_mut() {
         for inst in function.insts.values_mut() {
             if inst
-                .metadata()
+                .metadata_other_than_dbg()
                 .iter()
                 .any(|attachment| attachment.kind == "tbaa")
             {
                 let metadata: Vec<_> = inst
-                    .metadata()
+                    .metadata_other_than_dbg()
                     .iter()
                     .filter(|attachment| attachment.kind != "tbaa")
                     .cloned()
                     .collect();
-                inst.set_metadata(metadata);
+                inst.set_metadata_other_than_dbg(metadata);
             }
         }
     }
@@ -8680,9 +8780,9 @@ impl<'a> Parser<'a> {
                 }
             }
             for (_, instruction) in function.insts.iter() {
-                for attachment in instruction.metadata() {
+                for node in instruction.metadata_nodes() {
                     if !matches!(
-                        self.module.metadata(attachment.node),
+                        self.module.metadata(node),
                         Metadata::Node { .. } | Metadata::Debug(_)
                     ) {
                         return Err(Error::parse(

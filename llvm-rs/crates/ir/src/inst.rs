@@ -906,38 +906,181 @@ pub fn merge_metadata_attachments(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Instruction {
     pub kind: InstKind,
-    /// Attachments are rare, so keep the per-instruction payload compact.
-    pub metadata: Option<Box<Vec<MetadataAttachment>>>,
-    /// Debug records are printed before this instruction and written after it.
-    pub debug_records: Option<Box<Vec<DebugRecord>>>,
+    /// The `!dbg` attachment, kept apart as C++ keeps its `DebugLoc`: in a
+    /// module with debug information most instructions have one and no
+    /// other attachment, and here it costs four bytes and no allocation.
+    debug_loc: Option<MetadataId>,
+    /// Attachments other than `!dbg`, and debug records. Both are rare, so
+    /// they share one box and the instruction stays at 48 bytes.
+    extras: Option<Box<InstExtras>>,
 }
+
+/// The rare parts of an [`Instruction`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct InstExtras {
+    /// Attachments other than `!dbg`, in the order they were added.
+    metadata: Vec<MetadataAttachment>,
+    /// Debug records are printed before this instruction and written after it.
+    debug_records: Vec<DebugRecord>,
+}
+
+/// The attachment kind of an instruction's debug location.
+pub const DEBUG_LOC_KIND: &str = "dbg";
 
 impl Instruction {
     pub fn new(kind: InstKind) -> Self {
         Self {
             kind,
-            metadata: None,
-            debug_records: None,
+            debug_loc: None,
+            extras: None,
         }
     }
 
-    pub fn metadata(&self) -> &[MetadataAttachment] {
-        self.metadata.as_deref().map(Vec::as_slice).unwrap_or(&[])
+    /// The `!dbg` attachment.
+    #[inline]
+    pub fn debug_loc(&self) -> Option<MetadataId> {
+        self.debug_loc
     }
 
-    pub fn set_metadata(&mut self, attachments: Vec<MetadataAttachment>) {
-        self.metadata = (!attachments.is_empty()).then(|| Box::new(attachments));
+    #[inline]
+    pub fn set_debug_loc(&mut self, node: Option<MetadataId>) {
+        self.debug_loc = node;
     }
 
-    pub fn debug_records(&self) -> &[DebugRecord] {
-        self.debug_records
+    /// Attachments other than `!dbg` (C++ `getAllMetadataOtherThanDebugLoc`).
+    #[inline]
+    pub fn metadata_other_than_dbg(&self) -> &[MetadataAttachment] {
+        self.extras
             .as_deref()
-            .map(Vec::as_slice)
+            .map(|extras| extras.metadata.as_slice())
             .unwrap_or(&[])
     }
 
+    /// Every attachment as owned values, `!dbg` first, as C++
+    /// `getAllMetadata` orders them.
+    pub fn all_metadata(&self) -> Vec<MetadataAttachment> {
+        let rest = self.metadata_other_than_dbg();
+        let mut all = Vec::with_capacity(rest.len() + 1);
+        if let Some(node) = self.debug_loc {
+            all.push(MetadataAttachment {
+                kind: DEBUG_LOC_KIND.to_string(),
+                node,
+            });
+        }
+        all.extend_from_slice(rest);
+        all
+    }
+
+    /// Every attachment as `(kind, node)`, `!dbg` first, without allocating.
+    #[inline]
+    pub fn attachments(&self) -> impl Iterator<Item = (&str, MetadataId)> + '_ {
+        self.debug_loc
+            .map(|node| (DEBUG_LOC_KIND, node))
+            .into_iter()
+            .chain(
+                self.metadata_other_than_dbg()
+                    .iter()
+                    .map(|attachment| (attachment.kind.as_str(), attachment.node)),
+            )
+    }
+
+    /// The node of every attachment, `!dbg` first.
+    #[inline]
+    pub fn metadata_nodes(&self) -> impl Iterator<Item = MetadataId> + '_ {
+        self.debug_loc.into_iter().chain(
+            self.metadata_other_than_dbg()
+                .iter()
+                .map(|attachment| attachment.node),
+        )
+    }
+
+    /// Whether the instruction has any attachment, `!dbg` included.
+    #[inline]
+    pub fn has_metadata(&self) -> bool {
+        self.debug_loc.is_some() || !self.metadata_other_than_dbg().is_empty()
+    }
+
+    /// Replaces every attachment. A `!dbg` entry becomes the debug location;
+    /// with none, the debug location is cleared.
+    #[inline]
+    pub fn set_metadata(&mut self, mut attachments: Vec<MetadataAttachment>) {
+        self.debug_loc = attachments
+            .iter()
+            .position(|attachment| attachment.kind == DEBUG_LOC_KIND)
+            .map(|index| attachments.remove(index).node);
+        self.set_metadata_other_than_dbg(attachments);
+    }
+
+    /// Merges attachments in, each replacing an earlier one of its kind
+    /// ([`merge_metadata_attachments`]); a `!dbg` entry sets the location.
+    /// Merges in place, so many records for one instruction stay linear.
+    pub fn merge_metadata(&mut self, attachments: Vec<MetadataAttachment>) {
+        let mut rest = Vec::with_capacity(attachments.len());
+        for attachment in attachments {
+            if attachment.kind == DEBUG_LOC_KIND {
+                self.debug_loc = Some(attachment.node);
+            } else {
+                rest.push(attachment);
+            }
+        }
+        if !rest.is_empty() {
+            self.update_extras(|extras| merge_metadata_attachments(&mut extras.metadata, rest));
+        }
+    }
+
+    /// Replaces the attachments other than `!dbg`, which stays as it is.
+    #[inline]
+    pub fn set_metadata_other_than_dbg(&mut self, attachments: Vec<MetadataAttachment>) {
+        debug_assert!(
+            attachments
+                .iter()
+                .all(|attachment| attachment.kind != DEBUG_LOC_KIND)
+        );
+        if attachments.is_empty() && self.extras.is_none() {
+            return;
+        }
+        self.update_extras(|extras| extras.metadata = attachments);
+    }
+
+    /// Applies `remap` to the node of every attachment, `!dbg` included.
+    pub fn remap_metadata(&mut self, mut remap: impl FnMut(MetadataId) -> MetadataId) {
+        if let Some(node) = self.debug_loc.as_mut() {
+            *node = remap(*node);
+        }
+        if let Some(extras) = self.extras.as_mut() {
+            for attachment in &mut extras.metadata {
+                attachment.node = remap(attachment.node);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn debug_records(&self) -> &[DebugRecord] {
+        self.extras
+            .as_deref()
+            .map(|extras| extras.debug_records.as_slice())
+            .unwrap_or(&[])
+    }
+
+    #[inline]
     pub fn set_debug_records(&mut self, records: Vec<DebugRecord>) {
-        self.debug_records = (!records.is_empty()).then(|| Box::new(records));
+        if records.is_empty() && self.extras.is_none() {
+            return;
+        }
+        self.update_extras(|extras| extras.debug_records = records);
+    }
+
+    /// Applies `update` to the extras, then drops them once both parts are
+    /// empty, so an instruction without attachments or records has no box.
+    /// The setters return early when they store nothing and there is no
+    /// box: the readers and the parser clear every instruction's
+    /// attachments and records, and that must not allocate.
+    fn update_extras(&mut self, update: impl FnOnce(&mut InstExtras)) {
+        let extras = self.extras.get_or_insert_with(Box::default);
+        update(extras);
+        if extras.metadata.is_empty() && extras.debug_records.is_empty() {
+            self.extras = None;
+        }
     }
 }
 

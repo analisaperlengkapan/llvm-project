@@ -9,8 +9,8 @@ use llvm_rust_ir::summary::{
 use llvm_rust_ir::ty::write_type;
 use llvm_rust_ir::{
     Attribute, BinOp, BlockId, CallData, CastOp, CmpXchgData, ConstExpr, ConstId, ConstKind,
-    FastMath, FcmpPred, FuncId, Function, GepExpr, GlobalId, GlobalKind, IcmpPred, InlineAsmData,
-    InsertValueData, InstId, InstKind, Instruction, IntFlags, Linkage, Metadata,
+    DEBUG_LOC_KIND, FastMath, FcmpPred, FuncId, Function, GepExpr, GlobalId, GlobalKind, IcmpPred,
+    InlineAsmData, InsertValueData, InstId, InstKind, Instruction, IntFlags, Linkage, Metadata,
     MetadataAttachment, MetadataId, MetadataOperand, Module, Operand, OperandKind, TailKind, Type,
     TypeId, UseListOrder, UseListTarget, Visibility,
 };
@@ -753,7 +753,14 @@ impl<'a> Writer<'a> {
                 );
             }
             for (_, inst) in function.insts.iter() {
-                for attachment in inst.metadata() {
+                if inst.debug_loc().is_some() {
+                    intern_metadata_kind(
+                        DEBUG_LOC_KIND,
+                        &mut metadata_kinds,
+                        &mut metadata_kind_ids,
+                    );
+                }
+                for attachment in inst.metadata_other_than_dbg() {
                     intern_metadata_kind(
                         &attachment.kind,
                         &mut metadata_kinds,
@@ -1806,22 +1813,37 @@ impl<'a> Writer<'a> {
         attachment.kind != "dbg" || module.debug_info_version() == Some(3)
     }
 
-    fn debug_loc_uses_record(module: &Module, attachment: &MetadataAttachment) -> bool {
-        if attachment.kind != "dbg" {
-            return false;
-        }
+    /// Whether a `!dbg` node is a DILocation, which FUNC_CODE_DEBUG_LOC
+    /// carries. Any other `!dbg` node goes in a METADATA_ATTACHMENT record.
+    fn is_debug_location(module: &Module, node: MetadataId) -> bool {
         matches!(
-            module.metadata(attachment.node),
+            module.metadata(node),
             Metadata::Debug(node) if matches!(node.kind, llvm_rust_ir::DebugKind::Location { .. })
         )
+    }
+
+    /// The `!dbg` attachment of `inst` when it needs a METADATA_ATTACHMENT
+    /// record because its node is not a DILocation. Rare, so the owned
+    /// attachment it builds costs nothing in the common case.
+    fn debug_loc_attachment_record(
+        module: &Module,
+        inst: &Instruction,
+    ) -> Option<MetadataAttachment> {
+        inst.debug_loc()
+            .filter(|&node| !Self::is_debug_location(module, node))
+            .map(|node| MetadataAttachment {
+                kind: DEBUG_LOC_KIND.to_string(),
+                node,
+            })
     }
 
     fn write_function_metadata_attachments(&mut self, function: &Function) -> Result<()> {
         let has_attachments = !function.metadata().is_empty()
             || function.insts.iter().any(|(_, inst)| {
-                inst.metadata()
-                    .iter()
-                    .any(|attachment| !Self::debug_loc_uses_record(self.module, attachment))
+                !inst.metadata_other_than_dbg().is_empty()
+                    || inst
+                        .debug_loc()
+                        .is_some_and(|node| !Self::is_debug_location(self.module, node))
             });
         if !has_attachments {
             return Ok(());
@@ -1845,19 +1867,18 @@ impl<'a> Writer<'a> {
         for (_, block) in function.blocks_in_order() {
             for inst_id in &block.insts {
                 let inst = function.insts.get(*inst_id);
-                let has_kept_attachment = inst.metadata().iter().any(|attachment| {
-                    Self::attachment_is_live(self.module, attachment)
-                        && !Self::debug_loc_uses_record(self.module, attachment)
-                });
+                let debug_loc = Self::debug_loc_attachment_record(self.module, inst);
+                let has_kept_attachment = debug_loc
+                    .iter()
+                    .chain(inst.metadata_other_than_dbg())
+                    .any(|attachment| Self::attachment_is_live(self.module, attachment));
                 if !has_kept_attachment {
                     ordinal += 1;
                     continue;
                 }
                 record.push(ordinal);
-                for attachment in inst.metadata() {
-                    if !Self::attachment_is_live(self.module, attachment)
-                        || Self::debug_loc_uses_record(self.module, attachment)
-                    {
+                for attachment in debug_loc.iter().chain(inst.metadata_other_than_dbg()) {
+                    if !Self::attachment_is_live(self.module, attachment) {
                         continue;
                     }
                     self.push_attachment_pair(&mut record, attachment)?;
@@ -3574,14 +3595,10 @@ impl<'a> Writer<'a> {
     }
 
     fn write_debug_loc(&mut self, inst: &Instruction) -> Result<()> {
-        let Some(attachment) = inst
-            .metadata()
-            .iter()
-            .find(|attachment| attachment.kind == "dbg")
-        else {
+        let Some(dbg) = inst.debug_loc() else {
             return Ok(());
         };
-        let Metadata::Debug(node) = self.module.metadata(attachment.node) else {
+        let Metadata::Debug(node) = self.module.metadata(dbg) else {
             return Err(Error::bitcode("dbg attachment is not a debug location"));
         };
         let DebugKind::Location {

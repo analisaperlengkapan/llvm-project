@@ -371,8 +371,6 @@ enum MetadataOperandKey {
     Forward(MetadataId),
 }
 
-const EMPTY_CANONICAL: MetadataId = MetadataId::from_raw(u32::MAX);
-
 trait MetadataLookup {
     fn lookup(&self, id: MetadataId) -> Option<MetadataId>;
 }
@@ -386,30 +384,26 @@ impl MetadataLookup for FastHashMap<MetadataId, MetadataId> {
 /// Dense metadata redirect table. Metadata ids are arena indices, so a vector
 /// is cheaper than hashing every lookup in the uniquing passes.
 struct CanonicalMap {
-    entries: Vec<MetadataId>,
+    entries: Vec<Option<MetadataId>>,
 }
 
 impl CanonicalMap {
     fn new(len: usize, redirects: FastHashMap<MetadataId, MetadataId>) -> Self {
-        let mut entries = vec![EMPTY_CANONICAL; len];
+        let mut entries = vec![None; len];
         for (from, to) in redirects {
-            entries[from.index()] = to;
+            entries[from.index()] = Some(to);
         }
         Self { entries }
     }
 
     #[inline]
     fn get(&self, id: MetadataId) -> Option<MetadataId> {
-        let target = *self.entries.get(id.index())?;
-        (target != EMPTY_CANONICAL).then_some(target)
+        *self.entries.get(id.index())?
     }
 
     #[inline]
     fn insert(&mut self, id: MetadataId, target: MetadataId) -> Option<MetadataId> {
-        let slot = &mut self.entries[id.index()];
-        let previous = *slot;
-        *slot = target;
-        (previous != EMPTY_CANONICAL).then_some(previous)
+        self.entries[id.index()].replace(target)
     }
 
     #[inline]
@@ -421,16 +415,14 @@ impl CanonicalMap {
         self.entries
             .iter()
             .enumerate()
-            .all(|(index, &target)| target == EMPTY_CANONICAL || target.index() == index)
+            .all(|(index, target)| target.is_none_or(|target| target.index() == index))
     }
 
     fn iter(&self) -> impl Iterator<Item = (MetadataId, MetadataId)> + '_ {
         self.entries
             .iter()
             .enumerate()
-            .filter_map(|(index, &target)| {
-                (target != EMPTY_CANONICAL).then_some((MetadataId::from_raw(index as u32), target))
-            })
+            .filter_map(|(index, &target)| Some((MetadataId::from_raw(index as u32), target?)))
     }
 }
 
@@ -833,6 +825,8 @@ pub struct Module {
     pub named_metadata: NamedMetadataList,
     /// Set while `expand_removed_const_exprs` works on a function.
     expansion_names: Option<ExpansionNames>,
+    /// Filled while `expand_removed_const_exprs` runs.
+    scalable_types: ScalableTypes,
     metadata_liveness_cache: OnceLock<(Vec<MetadataId>, FastHashSet<MetadataId>)>,
     metadata_strings: FastHashMap<Arc<[u8]>, MetadataId>,
     metadata_values: FastHashMap<(TypeId, ConstId), MetadataId>,
@@ -2411,9 +2405,7 @@ impl Module {
                 }
             }
             for (_, inst) in function.insts.iter() {
-                for attachment in inst.metadata() {
-                    stack.push(attachment.node);
-                }
+                stack.extend(inst.metadata_nodes());
                 for record in inst.debug_records() {
                     record.push_metadata_refs(&mut stack);
                 }
@@ -2588,7 +2580,6 @@ impl Module {
         }
         let mut function_roots = Vec::new();
         let mut refs = Vec::new();
-        let mut attachments = Vec::new();
         for id in self.ordered_functions() {
             let function = &self.functions[id];
             for attachment in function.metadata() {
@@ -2610,9 +2601,7 @@ impl Module {
                 }
             }
             for (_, inst) in function.insts.iter() {
-                for attachment in inst.metadata() {
-                    live_stack.push(attachment.node);
-                }
+                live_stack.extend(inst.metadata_nodes());
                 for record in inst.debug_records() {
                     refs.clear();
                     record.push_metadata_refs(&mut refs);
@@ -2648,13 +2637,11 @@ impl Module {
                         }
                     }
                 }
-                attachments.clear();
-                attachments.extend(inst.metadata().iter());
-                attachments.sort_by_key(|attachment| u8::from(attachment.kind != "dbg"));
-                for attachment in &attachments {
-                    live_stack.push(attachment.node);
-                    if self.is_printable_metadata(attachment.node) {
-                        function_roots.push(attachment.node);
+                // `!dbg` first, as the printer orders attachments.
+                for node in inst.metadata_nodes() {
+                    live_stack.push(node);
+                    if self.is_printable_metadata(node) {
+                        function_roots.push(node);
                     }
                 }
                 let Some(data) = call_data else {
@@ -3161,10 +3148,7 @@ impl Module {
                     _ => None,
                 };
                 if let Some(data) = call_data
-                    && !inst
-                        .metadata()
-                        .iter()
-                        .any(|attachment| attachment.kind == "dbg")
+                    && inst.debug_loc().is_none()
                     && let OperandKind::Function(callee) = data.callee.kind()
                 {
                     let callee = &self.functions[callee];
@@ -3185,8 +3169,8 @@ impl Module {
                         return true;
                     }
                 }
-                for attachment in inst.metadata() {
-                    if attachment.kind == "DIAssignID"
+                for (kind, node) in inst.attachments() {
+                    if kind == "DIAssignID"
                         && !matches!(
                             inst.kind,
                             crate::inst::InstKind::Store { .. }
@@ -3206,7 +3190,7 @@ impl Module {
                         return true;
                     }
                     attach_stack.clear();
-                    attach_stack.push(attachment.node);
+                    attach_stack.push(node);
                     attach_visited.clear_for_reuse();
                     while let Some(id) = attach_stack.pop() {
                         if !attach_visited.insert(id) {
@@ -3215,7 +3199,7 @@ impl Module {
                         match self.metadata(id) {
                             Metadata::Debug(node) => {
                                 if let crate::debug::DebugKind::Location { .. } = &node.kind
-                                    && attachment.kind == "dbg"
+                                    && kind == crate::inst::DEBUG_LOC_KIND
                                     && !location_in_function(id, function_sp, &mut location_seen)
                                 {
                                     return true;
@@ -3660,7 +3644,7 @@ impl Module {
             .functions
             .values()
             .flat_map(|function| function.insts.values())
-            .flat_map(|inst| inst.metadata())
+            .flat_map(|inst| inst.metadata_other_than_dbg())
             .filter(|attachment| attachment.kind == "llvm.loop")
             .map(|attachment| attachment.node)
             .collect();
@@ -3675,6 +3659,13 @@ impl Module {
     }
 
     pub fn drop_invalid_debug_info(&mut self, missing_version_is_invalid: bool) {
+        // Everything this strips (named metadata, attachments, debug records)
+        // needs a metadata node or a named metadata list. A module with
+        // neither, like the bench corpus, would otherwise pay for a rebuild
+        // of every attachment list: 3% of llvm-dis.
+        if self.metadata.is_empty() && self.named_metadata.is_empty() {
+            return;
+        }
         if self.debug_info_version() == Some(3) && !self.debug_info_has_issues() {
             return;
         }
@@ -3712,8 +3703,14 @@ impl Module {
             let attachments = function.metadata().iter().filter(keep).cloned().collect();
             function.set_metadata(attachments);
             for inst in function.insts.values_mut() {
-                let attachments = inst.metadata().iter().filter(keep).cloned().collect();
-                inst.set_metadata(attachments);
+                let attachments = inst
+                    .metadata_other_than_dbg()
+                    .iter()
+                    .filter(keep)
+                    .cloned()
+                    .collect();
+                inst.set_debug_loc(None);
+                inst.set_metadata_other_than_dbg(attachments);
                 inst.set_debug_records(Vec::new());
             }
         }
@@ -3785,11 +3782,9 @@ impl Module {
             }
             for inst in function.insts.values() {
                 protected_stack.extend(
-                    inst.metadata()
+                    inst.metadata_other_than_dbg()
                         .iter()
-                        .filter(|attachment| {
-                            attachment.kind != "dbg" && attachment.kind != "DIAssignID"
-                        })
+                        .filter(|attachment| attachment.kind != "DIAssignID")
                         .map(|attachment| attachment.node),
                 );
                 let data = match &inst.kind {
@@ -3896,8 +3891,14 @@ impl Module {
                 let attachments = function.metadata().iter().filter(keep).cloned().collect();
                 function.set_metadata(attachments);
                 for inst in function.insts.values_mut() {
-                    let attachments = inst.metadata().iter().filter(keep).cloned().collect();
-                    inst.set_metadata(attachments);
+                    let attachments = inst
+                        .metadata_other_than_dbg()
+                        .iter()
+                        .filter(keep)
+                        .cloned()
+                        .collect();
+                    inst.set_debug_loc(None);
+                    inst.set_metadata_other_than_dbg(attachments);
                 }
             }
         }
@@ -4178,7 +4179,7 @@ impl Module {
         let mut candidates = Vec::new();
         for (function_id, function) in self.functions.iter() {
             for (inst_id, inst) in function.insts.iter() {
-                for attachment in inst.metadata() {
+                for attachment in inst.metadata_other_than_dbg() {
                     if attachment.kind == "llvm.loop" {
                         candidates.push((function_id, inst_id, attachment.clone()));
                     }
@@ -4259,13 +4260,13 @@ impl Module {
         }
         for (function_id, inst_id, attachment, wrapper) in updates {
             let inst = &mut self.functions[function_id].insts[inst_id];
-            let mut metadata = inst.metadata().to_vec();
+            let mut metadata = inst.metadata_other_than_dbg().to_vec();
             for existing in &mut metadata {
                 if existing.kind == attachment.kind && existing.node == attachment.node {
                     existing.node = wrapper;
                 }
             }
-            inst.set_metadata(metadata);
+            inst.set_metadata_other_than_dbg(metadata);
         }
     }
 
@@ -4546,9 +4547,9 @@ impl Module {
                     InstKind::IndirectBr { destinations, .. } => destinations.len(),
                     _ => continue,
                 };
-                let mut kept = Vec::with_capacity(inst.metadata().len());
+                let mut kept = Vec::with_capacity(inst.metadata_other_than_dbg().len());
                 let mut changed = false;
-                for attachment in inst.metadata() {
+                for attachment in inst.metadata_other_than_dbg() {
                     if attachment.kind == "prof" {
                         let Metadata::Node { operands, .. } = self.metadata(attachment.node) else {
                             kept.push(attachment.clone());
@@ -4589,7 +4590,7 @@ impl Module {
             }
         }
         for (fid, inst, metadata) in updates {
-            self.functions[fid].insts[inst].set_metadata(metadata);
+            self.functions[fid].insts[inst].set_metadata_other_than_dbg(metadata);
         }
     }
 
@@ -4652,6 +4653,27 @@ impl Module {
     /// Materializes old constant expressions that modern IR only allows as
     /// instructions (`icmp`, `fcmp`, `select`, `fneg`).
     pub fn expand_removed_const_exprs(&mut self) {
+        // An expansion starts at a removed expression or at a GEP over a
+        // scalable vector (see expand_removed_const_expr), and each, nested
+        // or not, is a constant of its own. Without one there is nothing to
+        // expand, and the walk below would rebuild every block's instruction
+        // list for nothing: 6% of llvm-dis on the bench corpus.
+        let mut scalable = ScalableTypes::default();
+        let any_root = self
+            .constants
+            .iter()
+            .any(|(_, constant)| match &constant.kind {
+                ConstKind::Expr(expr) => {
+                    is_removed_const_expr(expr)
+                        || matches!(expr, ConstExpr::Gep(gep)
+                        if scalable.contains(&self.types, gep.source_ty))
+                }
+                _ => false,
+            });
+        if !any_root {
+            return;
+        }
+        self.scalable_types = scalable;
         let function_ids: Vec<FuncId> = self.functions.iter().map(|(id, _)| id).collect();
         for fid in function_ids {
             if self.functions[fid].is_declaration {
@@ -4695,6 +4717,7 @@ impl Module {
             self.expand_phi_const_exprs(fid);
         }
         self.expansion_names = None;
+        self.scalable_types = ScalableTypes::default();
     }
 
     fn expand_phi_const_exprs(&mut self, fid: FuncId) {
@@ -4985,15 +5008,8 @@ impl Module {
         self.expand_removed_const_expr(fid, block, operand.ty, expr, pending)
     }
 
-    fn type_has_scalable_vector(&self, ty: TypeId) -> bool {
-        match self.types.get(ty) {
-            Type::Vector { scalable, .. } => *scalable,
-            Type::Array { elem, .. } => self.type_has_scalable_vector(*elem),
-            Type::Struct { fields, .. } => fields
-                .iter()
-                .any(|field| self.type_has_scalable_vector(*field)),
-            _ => false,
-        }
+    fn type_has_scalable_vector(&mut self, ty: TypeId) -> bool {
+        self.scalable_types.contains(&self.types, ty)
     }
 
     fn expand_removed_const_expr(
@@ -6821,6 +6837,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scalable_types_are_found_through_shared_fields_and_cycles() {
+        let mut types = TypeTable::new();
+        let i8_ty = types.int(8);
+        let scalable = types.vector(i8_ty, 4, true);
+        let fixed = types.vector(i8_ty, 4, false);
+        // Each struct holds the one before it twice: 2^60 paths, 61 types.
+        let mut shared = types.intern(Type::Struct {
+            fields: vec![fixed],
+            packed: false,
+            name: None,
+        });
+        for _ in 0..60 {
+            shared = types.intern(Type::Struct {
+                fields: vec![shared, shared],
+                packed: false,
+                name: None,
+            });
+        }
+        let array = types.array(shared, 2);
+        let with_scalable = types.intern(Type::Struct {
+            fields: vec![array, scalable],
+            packed: false,
+            name: None,
+        });
+        let scalable_array = types.array(scalable, 2);
+        let through_array = types.intern(Type::Struct {
+            fields: vec![fixed, scalable_array],
+            packed: false,
+            name: None,
+        });
+        // %a = { %b, <vscale x 4 x i8> }, %b = { %a }: whichever is asked
+        // first, both reach the scalable vector. %c = { %d }, %d = { %c }
+        // reaches none.
+        let [a, b, c, d] = ["a", "b", "c", "d"].map(|name| types.named(name));
+        types.define_named("a", vec![b, scalable], false).unwrap();
+        types.define_named("b", vec![a], false).unwrap();
+        types.define_named("c", vec![d], false).unwrap();
+        types.define_named("d", vec![c, i8_ty], false).unwrap();
+
+        let mut found = ScalableTypes::default();
+        assert!(!found.contains(&types, shared));
+        assert!(!found.contains(&types, array));
+        assert!(found.contains(&types, with_scalable));
+        assert!(found.contains(&types, scalable));
+        assert!(!found.contains(&types, fixed));
+        assert!(found.contains(&types, through_array));
+        assert!(found.contains(&types, scalable_array));
+        assert!(found.contains(&types, b));
+        assert!(found.contains(&types, a));
+        assert!(!found.contains(&types, c));
+        assert!(!found.contains(&types, d));
+        assert!(!found.contains(&types, INVALID_TYPE));
+        let mut found = ScalableTypes::default();
+        assert!(found.contains(&types, a));
+        assert!(found.contains(&types, b));
+        assert!(!found.contains(&types, d));
+        assert!(found.open.is_empty());
+    }
+
+    #[test]
     fn named_metadata_keeps_its_index_through_every_change() {
         let mut module = Module::new();
         let [a, b, c, d] = ["a", "b", "c", "d"].map(|name| module.intern(name));
@@ -7510,12 +7586,8 @@ pub(crate) fn resolve_local_operand_types(function: &mut Function, types: &TypeT
     }
 }
 
-fn remap_inst_metadata(inst: &mut Instruction, mut remap: impl FnMut(MetadataId) -> MetadataId) {
-    if let Some(attachments) = inst.metadata.as_mut() {
-        for attachment in attachments.iter_mut() {
-            attachment.node = remap(attachment.node);
-        }
-    }
+fn remap_inst_metadata(inst: &mut Instruction, remap: impl FnMut(MetadataId) -> MetadataId) {
+    inst.remap_metadata(remap);
 }
 
 fn remap_attachment_list(
@@ -7545,6 +7617,99 @@ fn int_flags_from_const(op: BinOp, flags: u32) -> IntFlags {
         int_flags.disjoint = flags & 1 != 0;
     }
     int_flags
+}
+
+/// Which types hold a scalable vector, themselves or through array elements
+/// and struct fields, worked out once per type. C++ `Type::isScalableTy`
+/// also counts scalable target extension types (`aarch64.svcount`,
+/// `riscv.vector.tuple`); this does not, as the recursion it replaces.
+///
+/// Asking each field again along every path is exponential when fields
+/// share a type: 30 structs, each holding the one before it twice, are 30
+/// types but 2^30 paths. Input that is not yet verified can also hold a
+/// named struct that reaches itself (the verifier reports it recursive):
+/// the types of such a cycle reach the same types, so they get one answer,
+/// from Tarjan's strongly connected components. The walk keeps its own
+/// stack, as types nest without limit.
+#[derive(Debug, Default)]
+struct ScalableTypes {
+    /// Per type: `UNSEEN`, `NO`, `YES`, or while the walk has it open, its
+    /// preorder number.
+    state: Vec<u32>,
+    /// The open types in preorder. A component is the top of this stack,
+    /// down to its first type.
+    open: Vec<TypeId>,
+    numbered: u32,
+}
+
+impl ScalableTypes {
+    const UNSEEN: u32 = 0;
+    const NO: u32 = u32::MAX;
+    const YES: u32 = u32::MAX - 1;
+
+    fn contains(&mut self, types: &TypeTable, root: TypeId) -> bool {
+        if self.state.len() < types.len() {
+            self.state.resize(types.len(), Self::UNSEEN);
+        }
+        match self.state.get(root as usize) {
+            Some(&Self::UNSEEN) => {}
+            Some(&state) => return state == Self::YES,
+            None => return false,
+        }
+        let field_of = |ty: TypeId, index: usize| match types.get(ty) {
+            Type::Array { elem, .. } => (index == 0).then_some(*elem),
+            Type::Struct { fields, .. } => fields.get(index).copied(),
+            _ => None,
+        };
+        // (type, next field, lowest preorder number it reaches, whether it
+        // reaches a scalable vector)
+        let mut frames: Vec<(TypeId, usize, u32, bool)> = Vec::new();
+        self.open_type(types, root, &mut frames);
+        while let Some(frame) = frames.last_mut() {
+            if let Some(field) = field_of(frame.0, frame.1) {
+                frame.1 += 1;
+                match self.state.get(field as usize).copied() {
+                    Some(Self::UNSEEN) => self.open_type(types, field, &mut frames),
+                    Some(Self::YES) => frame.3 = true,
+                    Some(Self::NO) | None => {}
+                    Some(number) => frame.2 = frame.2.min(number),
+                }
+                continue;
+            }
+            let Some((ty, _, low, found)) = frames.pop() else {
+                break;
+            };
+            if low == self.state[ty as usize] {
+                // `ty` is the first type of its component, so the component
+                // reaches nothing more: close it.
+                let answer = if found { Self::YES } else { Self::NO };
+                while let Some(member) = self.open.pop() {
+                    self.state[member as usize] = answer;
+                    if member == ty {
+                        break;
+                    }
+                }
+            }
+            if let Some(parent) = frames.last_mut() {
+                parent.2 = parent.2.min(low);
+                parent.3 |= found;
+            }
+        }
+        self.state[root as usize] == Self::YES
+    }
+
+    fn open_type(
+        &mut self,
+        types: &TypeTable,
+        ty: TypeId,
+        frames: &mut Vec<(TypeId, usize, u32, bool)>,
+    ) {
+        self.numbered += 1;
+        self.state[ty as usize] = self.numbered;
+        self.open.push(ty);
+        let scalable = matches!(types.get(ty), Type::Vector { scalable: true, .. });
+        frames.push((ty, 0, self.numbered, scalable));
+    }
 }
 
 fn is_removed_const_expr(expr: &ConstExpr) -> bool {
@@ -8639,6 +8804,16 @@ pub fn upgrade_debug_intrinsics(module: &mut Module) {
         Some(record)
     }
 
+    // Only calls to a declared debug intrinsic change. Without one, the walk
+    // below would copy every instruction for nothing: 3.6% of llvm-dis on
+    // the bench corpus.
+    if !module
+        .functions
+        .iter()
+        .any(|(_, function)| is_upgradeable_debug_intrinsic(module.name(function.name)))
+    {
+        return;
+    }
     let function_ids: Vec<_> = module.functions.iter().map(|(id, _)| id).collect();
     for function_id in function_ids {
         let block_ids: Vec<_> = module.functions[function_id]
@@ -8651,14 +8826,10 @@ pub fn upgrade_debug_intrinsics(module: &mut Module) {
             let mut carry = Vec::new();
             let mut removed = Vec::new();
             for inst_id in inst_ids {
-                let (kind, attachments) = {
+                let (kind, debug_loc) = {
                     let inst = &module.functions[function_id].insts[inst_id];
-                    (inst.kind.clone(), inst.metadata().to_vec())
+                    (inst.kind.clone(), inst.debug_loc())
                 };
-                let debug_loc = attachments
-                    .iter()
-                    .find(|attachment| attachment.kind == "dbg")
-                    .map(|attachment| attachment.node);
                 let is_debug = matches!(
                     &kind,
                     InstKind::Call { data, .. }
