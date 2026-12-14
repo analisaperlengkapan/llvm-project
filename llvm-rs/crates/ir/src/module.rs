@@ -371,8 +371,6 @@ enum MetadataOperandKey {
     Forward(MetadataId),
 }
 
-const EMPTY_CANONICAL: MetadataId = MetadataId::from_raw(u32::MAX);
-
 trait MetadataLookup {
     fn lookup(&self, id: MetadataId) -> Option<MetadataId>;
 }
@@ -386,30 +384,26 @@ impl MetadataLookup for FastHashMap<MetadataId, MetadataId> {
 /// Dense metadata redirect table. Metadata ids are arena indices, so a vector
 /// is cheaper than hashing every lookup in the uniquing passes.
 struct CanonicalMap {
-    entries: Vec<MetadataId>,
+    entries: Vec<Option<MetadataId>>,
 }
 
 impl CanonicalMap {
     fn new(len: usize, redirects: FastHashMap<MetadataId, MetadataId>) -> Self {
-        let mut entries = vec![EMPTY_CANONICAL; len];
+        let mut entries = vec![None; len];
         for (from, to) in redirects {
-            entries[from.index()] = to;
+            entries[from.index()] = Some(to);
         }
         Self { entries }
     }
 
     #[inline]
     fn get(&self, id: MetadataId) -> Option<MetadataId> {
-        let target = *self.entries.get(id.index())?;
-        (target != EMPTY_CANONICAL).then_some(target)
+        *self.entries.get(id.index())?
     }
 
     #[inline]
     fn insert(&mut self, id: MetadataId, target: MetadataId) -> Option<MetadataId> {
-        let slot = &mut self.entries[id.index()];
-        let previous = *slot;
-        *slot = target;
-        (previous != EMPTY_CANONICAL).then_some(previous)
+        self.entries[id.index()].replace(target)
     }
 
     #[inline]
@@ -421,16 +415,14 @@ impl CanonicalMap {
         self.entries
             .iter()
             .enumerate()
-            .all(|(index, &target)| target == EMPTY_CANONICAL || target.index() == index)
+            .all(|(index, target)| target.is_none_or(|target| target.index() == index))
     }
 
     fn iter(&self) -> impl Iterator<Item = (MetadataId, MetadataId)> + '_ {
         self.entries
             .iter()
             .enumerate()
-            .filter_map(|(index, &target)| {
-                (target != EMPTY_CANONICAL).then_some((MetadataId::from_raw(index as u32), target))
-            })
+            .filter_map(|(index, &target)| Some((MetadataId::from_raw(index as u32), target?)))
     }
 }
 
