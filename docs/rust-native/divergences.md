@@ -385,6 +385,22 @@ needs no test.
 - **Upstream:** not reported yet. The M0 re-baseline found it in
   `debug_composite.ll` (`status/m0-rebaseline.md`).
 
+## D-0015: label with an empty name
+
+- **Input:** `llvm-dis` of a module with `!DILabel(scope: !1, name: "",
+  file: !2, line: 1)`, from text or from bitcode.
+- **C++** (oracle at upstream b20d3c89ef9d, assertions on):
+  - `LLParser::parseDILabel` requires `name` and reads an empty string as
+    no string (`MDStringField`, `EmptyIs::Null`).
+  - `writeDILabel` skips an empty name, so `llvm-dis` prints
+    `!DILabel(scope: !1, file: !2, line: 1)`.
+  - `llvm-as` rejects that output: `missing required field 'name'`.
+- **Rust:** stores the empty name as no string, as C++ does. It prints
+  `name: ""`, which both tool chains read back.
+- **Reason:** ADR-0010 exception 2.
+- **Upstream:** not reported yet. Found in review of the empty-string
+  canonicalization (PR 20).
+
 ## Closed
 
 None yet.

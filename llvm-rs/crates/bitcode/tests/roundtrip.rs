@@ -633,6 +633,29 @@ entry:
     assert!(text.contains("%c = va_arg ptr %ap, %struct.S"), "{text}");
 }
 
+/// A label's name is required: an empty one is stored as no string, as in
+/// C++, and printed as `name: ""` so that the text reads back. C++ prints no
+/// name and then rejects its own output (divergence D-0015).
+#[test]
+fn empty_label_name_reads_back_through_bitcode() {
+    let source = r#"!named = !{!0}
+
+!0 = !DILabel(scope: !1, name: "", file: !2, line: 1)
+!1 = distinct !DISubprogram(name: "f", scope: !2, file: !2, type: !3, spFlags: 0)
+!2 = !DIFile(filename: "a.c", directory: "d")
+!3 = !DISubroutineType(types: !4)
+!4 = !{}
+"#;
+    let mut module = parse_module(source).expect("parse empty label name");
+    verify_module(&module).expect("verify empty label name");
+    assert!(print_module(&module).ends_with(source));
+    let bytes = write_bitcode(&mut module).expect("write empty label name");
+    let read = read_bitcode(&bytes).expect("read empty label name");
+    let text = print_module(&read);
+    assert!(text.ends_with(source), "{text}");
+    parse_module(&text).expect("reparse empty label name");
+}
+
 #[test]
 fn round_trips_forward_element_operands() {
     let source = r#"

@@ -2448,9 +2448,13 @@ fn write_debug_node(
         } => {
             debug_field(out, &mut first, "scope");
             write_debug_ref(module, *scope, ids, out);
+            // The parser requires the name. C++ skips an empty one and then
+            // cannot read its own output (divergence D-0015).
+            debug_field(out, &mut first, "name");
             if name.is_some() {
-                debug_field(out, &mut first, "name");
                 write_debug_string(module, *name, ids, out);
+            } else {
+                out.push_str("\"\"");
             }
             if file.is_some() {
                 debug_field(out, &mut first, "file");
