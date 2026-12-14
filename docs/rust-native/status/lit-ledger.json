@@ -1,7 +1,7 @@
 {
  "schema": 1,
  "generated_by": "utils/rust-native/rn_lit.py",
- "upstream_base": "829d15a47fc53e42d9de461459bb807bf05ac6a2",
+ "upstream_base": "ed9b50ec6f9fc47661c2b5b689af04f275c37993",
  "substitutions": {
   "llvm-as": "llvm-as-rust",
   "llvm-dis": "llvm-dis-rust"
@@ -13,13 +13,13 @@
  ],
  "summary": {
   "all": {
-   "FAIL": 529,
+   "FAIL": 530,
    "PASS": 781,
    "UNSUPPORTED": 35,
    "XFAIL": 1
   },
   "exercising_rust_tools": {
-   "FAIL": 525,
+   "FAIL": 526,
    "PASS": 603,
    "UNSUPPORTED": 33,
    "XFAIL": 1
@@ -2635,6 +2635,10 @@
    "rust": true
   },
   "Bitcode/compatibility.ll": {
+   "code": "FAIL",
+   "rust": true
+  },
+  "Bitcode/constant-data-fp.ll": {
    "code": "FAIL",
    "rust": true
   },
