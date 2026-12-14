@@ -1877,6 +1877,91 @@ define void @f(ptr %p) {\n\
     }
 }
 
+/// AutoUpgrade.cpp `UpgradeInstructionMetadata` (upstream test
+/// Bitcode/upgrade-alias-scope-domains.ll): a domain without the `i1`
+/// disjoint flag gets `i1 false`, keeping its identity, and only through the
+/// scope lists that instructions use.
+#[test]
+fn alias_scope_domains_gain_a_disjoint_flag() {
+    let source = r#"
+define void @f(ptr %p, ptr %q) {
+  call void @llvm.experimental.noalias.scope.decl(metadata !0)
+  %v = load i8, ptr %p, !alias.scope !0, !noalias !3
+  store i8 %v, ptr %q, !alias.scope !6, !noalias !9
+  ret void
+}
+
+declare void @llvm.experimental.noalias.scope.decl(metadata)
+
+!named = !{!5}
+!0 = !{!1}
+!1 = distinct !{!1, !2, !"self-referential scope"}
+!2 = distinct !{!2, !"self-referential domain"}
+!3 = !{!4}
+!4 = !{!"named scope", !5}
+!5 = !{!"named domain"}
+!6 = !{!7}
+!7 = distinct !{!"same name", !8}
+!8 = distinct !{!"same domain name"}
+!9 = !{!10}
+!10 = distinct !{!"same name", !11}
+!11 = distinct !{!"same domain name", i1 true}
+"#;
+    let printed = roundtrip(source);
+    let lines: Vec<&str> = printed.lines().collect();
+    for expected in [
+        r#"!{!"named domain"}"#,
+        r#"!{!"named domain", i1 false}"#,
+        r#", i1 false, !"self-referential domain"}"#,
+        r#"distinct !{!"same domain name", i1 false}"#,
+        r#"distinct !{!"same domain name", i1 true}"#,
+    ] {
+        assert_eq!(
+            lines.iter().filter(|line| line.ends_with(expected)).count(),
+            1,
+            "{expected}\n{printed}"
+        );
+    }
+    // The upgraded self-referential domain still names itself.
+    let domain = lines
+        .iter()
+        .find(|line| line.ends_with(r#", i1 false, !"self-referential domain"}"#))
+        .expect("upgraded domain");
+    let (slot, body) = domain.split_once(" = ").expect("numbered node");
+    assert_eq!(
+        body,
+        format!("distinct !{{{slot}, i1 false, !\"self-referential domain\"}}")
+    );
+    assert!(printed.contains("!named = !{"), "{printed}");
+}
+
+/// C++ verifies a module with debug info before it upgrades the domains,
+/// and aborts (divergence D-0011). Rust upgrades them as it does without
+/// debug info.
+#[test]
+fn alias_scope_domains_upgrade_in_a_module_with_debug_info() {
+    let source = r#"
+define void @f(ptr %p) {
+  %v = load i8, ptr %p, !alias.scope !0
+  ret void
+}
+
+!llvm.module.flags = !{!3}
+!0 = !{!1}
+!1 = distinct !{!1, !2, !"scope"}
+!2 = distinct !{!2, !"domain"}
+!3 = !{i32 2, !"Debug Info Version", i32 3}
+"#;
+    let printed = roundtrip(source);
+    assert!(
+        printed
+            .lines()
+            .any(|line| line.ends_with(r#", i1 false, !"domain"}"#)),
+        "{printed}"
+    );
+    assert_eq!(printed.matches(r#"!"domain""#).count(), 1, "{printed}");
+}
+
 #[test]
 fn verifier_rejects_aggregate_va_arg() {
     for ty in ["%struct.S", "{ i32 }", "[2 x i32]"] {

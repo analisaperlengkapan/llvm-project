@@ -295,6 +295,38 @@ needs no test.
 - **Reason:** ADR-0010 exception 1.
 - **Upstream:** not reported yet. Found by `cargo xtask fuzz assemble`.
 
+## D-0011: old alias-scope domains in a module with debug info
+
+- **Input:** `llvm-as` on a module with the module flag `"Debug Info
+  Version", i32 3` whose `!alias.scope`, `!noalias` or
+  `llvm.experimental.noalias.scope.decl` reaches a domain without the `i1`
+  disjoint flag, as rustc wrote them before LLVM 24:
+  ```llvm
+  define void @f(ptr %p) {
+    %v = load i8, ptr %p, !alias.scope !0
+    ret void
+  }
+  !llvm.module.flags = !{!3}
+  !0 = !{!1}
+  !1 = distinct !{!1, !2, !"scope"}
+  !2 = distinct !{!2, !"domain"}
+  !3 = !{i32 2, !"Debug Info Version", i32 3}
+  ```
+- **C++** (oracle at upstream b20d3c89ef9d, assertions on):
+  - `LLParser::validateEndOfModule` calls `UpgradeDebugInfo` before
+    `UpgradeInstructionMetadata`, which adds the flag.
+  - `UpgradeDebugInfo` runs the verifier, which reports `second domain
+    operand must be an i1 constant`, and calls `report_fatal_error("Broken
+    module found, compilation aborted!")`, which aborts.
+  - Without the module flag, the same module is upgraded and accepted. The
+    bitcode reader upgrades while it reads each function, before
+    `UpgradeDebugInfo`, and accepts the module too.
+- **Rust:** upgrades the domains (`!{!2, i1 false, !"domain"}`) as for a
+  module without debug info, and accepts the module.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found by the differential corpus
+  (`real_rust_*.ll`).
+
 ## Closed
 
 None yet.

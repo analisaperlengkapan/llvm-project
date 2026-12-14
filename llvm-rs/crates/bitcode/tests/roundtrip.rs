@@ -4009,9 +4009,11 @@ fn debug_cleanup_keeps_interposable_calls_line_only_globals_and_alias_scopes() {
         ),
         (
             "alias_scope_call.ll",
+            // The generic nodes become tuples when the domain is upgraded.
             vec![
                 "metadata !0",
-                "!GenericDINode(tag: DW_TAG_namespace, header: \"scope\"",
+                "!{!\"scope\", !2}",
+                "!{!\"domain\", i1 false}",
             ],
         ),
     ] {
@@ -4027,6 +4029,32 @@ fn debug_cleanup_keeps_interposable_calls_line_only_globals_and_alias_scopes() {
             );
         }
     }
+}
+
+/// The bitcode reader upgrades alias-scope domains as C++ does for every
+/// `!alias.scope` and `!noalias` attachment and scope declaration
+/// (`MetadataLoader::upgradeAliasScopeList`).
+#[test]
+fn reads_cpp_alias_scope_domains_without_a_disjoint_flag() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/alias_scope_domains.bc");
+    let bytes = fs::read(path).expect("read LLVM 18 alias scope fixture");
+    let mut module = read_bitcode(&bytes).expect("read LLVM 18 alias scope fixture");
+    verify_module(&module).expect("verify upgraded alias scopes");
+    let printed = print_module(&module);
+    for expected in [
+        r#", i1 false, !"self-referential domain"}"#,
+        r#" = !{!"named domain", i1 false}"#,
+    ] {
+        assert!(
+            printed.lines().any(|line| line.ends_with(expected)),
+            "{expected}\n{printed}"
+        );
+    }
+    assert!(!printed.contains(r#"!{!"named domain"}"#), "{printed}");
+    let written = write_bitcode(&mut module).expect("write upgraded alias scopes");
+    let reread = read_bitcode(&written).expect("read upgraded alias scopes");
+    assert_eq!(print_module(&reread), printed);
 }
 
 #[test]

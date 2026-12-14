@@ -514,6 +514,18 @@ fn metadata_operand_node(module: &Module, operand: &MetadataOperand) -> Option<M
     }
 }
 
+/// `mdconst::dyn_extract_or_null<ConstantInt>` with a bit width of 1.
+fn metadata_operand_is_bool(module: &Module, operand: &MetadataOperand) -> bool {
+    let (MetadataOperand::Inline(id) | MetadataOperand::Node(id)) = operand else {
+        return false;
+    };
+    let Metadata::Value { ty, value } = module.metadata(*id) else {
+        return false;
+    };
+    matches!(module.types.get(*ty), Type::Int(1))
+        && matches!(module.constant(*value).kind, ConstKind::Int(_))
+}
+
 fn metadata_operand_string(module: &Module, operand: &MetadataOperand) -> bool {
     match operand {
         MetadataOperand::Inline(id) | MetadataOperand::Node(id) => {
@@ -610,11 +622,11 @@ fn verify_alias_scope(module: &Module, id: MetadataId, errors: &mut Vec<VerifyEr
         return;
     };
     let Some(domain_operands) = metadata_operands(module, domain) else {
-        errors.push(Error::verify("domain must have one or two operands"));
+        errors.push(Error::verify("domain must have two or three operands"));
         return;
     };
-    if !(1..=2).contains(&domain_operands.len()) {
-        errors.push(Error::verify("domain must have one or two operands"));
+    if !(2..=3).contains(&domain_operands.len()) {
+        errors.push(Error::verify("domain must have two or three operands"));
         return;
     }
     let first_ok = matches!(
@@ -626,9 +638,14 @@ fn verify_alias_scope(module: &Module, id: MetadataId, errors: &mut Vec<VerifyEr
             "first domain operand must be self-referential or string",
         ));
     }
-    if domain_operands.len() == 2 && !metadata_operand_string(module, &domain_operands[1]) {
+    if !metadata_operand_is_bool(module, &domain_operands[1]) {
         errors.push(Error::verify(
-            "second domain operand must be string (if used)",
+            "second domain operand must be an i1 constant",
+        ));
+    }
+    if domain_operands.len() == 3 && !metadata_operand_string(module, &domain_operands[2]) {
+        errors.push(Error::verify(
+            "third domain operand must be string (if used)",
         ));
     }
 }

@@ -269,6 +269,7 @@ fn finish_parsed_module(
     upgrade_module_flags(&mut parser.module);
     upgrade_tbaa_metadata(&mut parser.module);
     strip_invalid_tbaa(&mut parser.module);
+    parser.module.upgrade_alias_scope_domains();
     upgrade_intrinsic_declarations(&mut parser.module);
     let legacy_targets: Vec<(FuncId, Symbol)> = legacy_declarations
         .iter()

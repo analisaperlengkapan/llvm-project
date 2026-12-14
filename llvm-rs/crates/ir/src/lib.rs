@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+mod alias_scope;
 pub mod attrs;
 pub mod constant;
 pub mod debug;

@@ -75,7 +75,7 @@ milestone = "M1"
 status = "partial"
 cpp = ["llvm/lib/IR/AutoUpgrade.cpp"]
 tests = ["llvm/test/Bitcode", "llvm/test/Assembler"]
-rust = ["llvm-rs/crates/ir/src/sve.rs", "llvm-rs/crates/ir/src/nvvm.rs", "llvm-rs/crates/ir/src/intrinsics.rs"]
+rust = ["llvm-rs/crates/ir/src/sve.rs", "llvm-rs/crates/ir/src/nvvm.rs", "llvm-rs/crates/ir/src/intrinsics.rs", "llvm-rs/crates/ir/src/alias_scope.rs"]
 synced_upstream = "ef06fe5930a5a61971b02cef591ac1532fdea02d"
 notes = "upgrade code is spread over parser.rs too; consolidate in the M1 split"
 

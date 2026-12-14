@@ -768,6 +768,7 @@ pub fn read_bitcode_named(
     reader.upgrade_cu_variables();
     reader.resolve_legacy_type_refs();
     reader.upgrade_cu_locals();
+    reader.module.upgrade_alias_scope_domains();
     reader.module.drop_invalid_debug_info(true);
     reader.module.drop_invalid_debug_records();
     reader.module.assign_numeric_type_names();
