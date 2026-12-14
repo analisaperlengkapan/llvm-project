@@ -20,7 +20,7 @@ use llvm_rust_ir::{
     LandingPadClause, Linkage, LocalId, Metadata, MetadataAttachment, MetadataId, MetadataOperand,
     Module, Operand, OperandBundle, OperandKind, SyncScope, TailKind, ThreadLocal, Type, TypeId,
     UseListOrder, UseListTarget, Visibility, append_metadata_attachment, canonicalize_section_name,
-    decode_name_bytes, merge_metadata_attachments,
+    decode_name_bytes,
 };
 use llvm_rust_support::{Error, FastHashMap, FastHashSet, Result, Symbol};
 
@@ -3258,7 +3258,9 @@ impl Reader {
                 })
                 .collect();
             for inst in insts {
-                let mut attachments = self.module.functions[fid].insts[inst].metadata().to_vec();
+                let mut attachments = self.module.functions[fid].insts[inst]
+                    .metadata_other_than_dbg()
+                    .to_vec();
                 for kind in [
                     "amdgpu.no.fine.grained.host.memory",
                     "amdgpu.no.remote.memory.access",
@@ -3271,7 +3273,7 @@ impl Reader {
                         });
                     }
                 }
-                self.module.functions[fid].insts[inst].set_metadata(attachments);
+                self.module.functions[fid].insts[inst].set_metadata_other_than_dbg(attachments);
             }
         }
         Ok(())
@@ -6259,7 +6261,8 @@ impl Reader {
                 .map_err(|_| Error::bitcode("metadata attachment instruction overflow"))?;
             let ordinal = u32::try_from(ordinal)
                 .map_err(|_| Error::bitcode("metadata attachment instruction overflow"))?;
-            let inst = llvm_rust_ir::InstId::from_raw(ordinal);
+            let inst = llvm_rust_ir::InstId::try_from_raw(ordinal)
+                .ok_or_else(|| Error::bitcode("metadata attachment instruction overflow"))?;
             self.module.functions[state.id]
                 .insts
                 .try_get(inst)
@@ -6267,10 +6270,7 @@ impl Reader {
             let attachments = self.decode_attachment_pairs(record.operands.slice(1..)?)?;
             // Merged in place: copying the list for each record was
             // quadratic in the records for one instruction.
-            let inst = &mut self.module.functions[state.id].insts[inst];
-            let mut all = inst.metadata.take().map(|all| *all).unwrap_or_default();
-            merge_metadata_attachments(&mut all, attachments);
-            inst.set_metadata(all);
+            self.module.functions[state.id].insts[inst].merge_metadata(attachments);
         }
         Ok(())
     }
@@ -7016,7 +7016,8 @@ impl Reader {
             .iter()
             .map(|(code, _, _, _)| Self::constant_has_local_refs(*code))
             .collect();
-        let mut ids = vec![ConstId::from_raw(u32::MAX); records.len()];
+        // A placeholder: one of the two loops below sets every slot.
+        let mut ids = vec![ConstId::from_raw(0); records.len()];
         // Scalar records cannot refer to another local constant. Decode them
         // through the module cache so repeated integers do not each reserve a
         // permanent arena slot.
@@ -8935,14 +8936,8 @@ impl Reader {
                 .next_value
                 .checked_add(1)
                 .ok_or_else(|| Error::bitcode("too many function values"))?;
-            let inst = function.add_inst(
-                block,
-                llvm_rust_ir::Instruction {
-                    kind: InstKind::Unreachable,
-                    metadata: None,
-                    debug_records: None,
-                },
-            );
+            let inst =
+                function.add_inst(block, llvm_rust_ir::Instruction::new(InstKind::Unreachable));
             function.set_inst_result(inst, Some(local));
             function.define_local(local, ty, inst);
             state
@@ -9135,12 +9130,9 @@ impl Reader {
 
     fn attach_debug_loc(&mut self, state: &FuncState, node: MetadataId) -> Result<()> {
         let inst = self.last_instruction(state)?;
-        let kind = "dbg".to_string();
-        let mut all = self.module.functions[state.id].insts[inst]
-            .metadata()
-            .to_vec();
-        append_metadata_attachment(&mut all, MetadataAttachment { kind, node });
-        self.module.functions[state.id].insts[inst].set_metadata(all);
+        // C++ `setDebugLoc`: a second location for one instruction replaces
+        // the first.
+        self.module.functions[state.id].insts[inst].set_debug_loc(Some(node));
         Ok(())
     }
 

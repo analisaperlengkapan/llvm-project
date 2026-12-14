@@ -259,34 +259,41 @@ needs no test.
 - **Reason:** ADR-0010 exception 1.
 - **Upstream:** not reported yet. Found while porting the upgrade.
 
-## D-0010: call without arguments to an fp16 conversion intrinsic
+## D-0010: fp16 conversion upgrade of a call without an argument or a valid cast
 
-- **Input:** `llvm-as` on a call without arguments to a declaration of
-  `llvm.convert.to.fp16` or `llvm.convert.from.fp16` that the upgrade
-  accepts (one parameter, valid casts), as in
+- **Input:** `llvm-as` on a call to a well-formed
+  `llvm.convert.to.fp16` or `llvm.convert.from.fp16` declaration that
+  passes no argument, or whose own argument and result types make one of
+  the upgrade's casts invalid:
   ```llvm
+  declare i16 @llvm.convert.to.fp16.f32(float)
   define i16 @f() {
     %r = call i16 @llvm.convert.to.fp16.f32()
     ret i16 %r
   }
-  declare i16 @llvm.convert.to.fp16.f32(float)
   ```
-  Also with a variadic declaration, `declare i16
-  @llvm.convert.to.fp16.f32(float, ...)`: `arg_size()` counts only the
-  fixed parameter.
-- **C++** (oracle at upstream ac29bd5be837): `upgradeIntrinsicFunction1`
-  checks only the declaration. `upgradeConvertIntrinsicCall` then calls
-  `getArgOperand(0)` on the call. Builds with assertions stop at
-  `Out of bounds!`; the release build crashes.
-- **Rust:** keeps that call and the declaration, and upgrades the other
-  calls. The verifier then rejects the module (`call to @... has the wrong
-  number of arguments`), as both verifiers reject any intrinsic call whose
-  type differs from its declaration. For a variadic intrinsic, the Rust
-  verifier requires the fixed parameters and allows more arguments.
+  Also `call void @llvm.convert.to.fp16.f32(float %x)` (`half` to `void`)
+  and `call i32 @llvm.convert.to.fp16.f32(float %x)` (`half` to `i32`).
+  A variadic declaration such as `declare i16
+  @llvm.convert.to.fp16.f32(float, ...)` counts too: `arg_size()` counts only
+  the fixed parameter.
+- **C++** (source read at upstream b20d3c89ef9d; the reproduction was not
+  run against an oracle build):
+  - `upgradeIntrinsicFunction1` checks the declaration only: one parameter,
+    and valid casts in `convertIntrinsicValidType`.
+  - `upgradeConvertIntrinsicCall` then reads `CI->getArgOperand(0)`, which
+    fails the assertion `Out of bounds!` when the call has no argument.
+  - It casts the call's argument to `half` and `half` to the call's type.
+    IRBuilder skips a cast between equal types; any other invalid cast fails
+    the assertion `Invalid cast!` in `CastInst::Create`, or
+    `Invalid constantexpr cast!` when the argument is a constant.
+- **Rust:** rejects the module with `call to @llvm.convert.to.fp16.f32 has
+  no argument 0, which its upgrade reads` or `call to
+  @llvm.convert.to.fp16.f32 upgrades to an invalid cast from 'half' to
+  'void'`. Declarations that C++ does not upgrade keep their calls, and
+  casts between equal types are skipped, as in C++.
 - **Reason:** ADR-0010 exception 1.
-- **Upstream:** not reported yet. Found by `cargo xtask fuzz assemble`,
-  seeded with the upstream test
-  `Bitcode/autoupgrade-convert-fp16-intrinsics-malformed.ll`.
+- **Upstream:** not reported yet. Found by `cargo xtask fuzz assemble`.
 
 ## Closed
 

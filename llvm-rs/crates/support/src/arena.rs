@@ -1,12 +1,13 @@
 //! Typed arena with stable index handles.
 //!
-//! Indices are plain `u32` slots. Values are never removed, so a handle stays
+//! Indices are `u32` slots. Values are never removed, so a handle stays
 //! valid for the lifetime of the arena. This is the Track B replacement for
 //! intrusive lists: the arena owns the storage and the IR stores indices.
 
 use core::fmt;
 use core::hash::{Hash, Hasher};
 use core::marker::PhantomData;
+use core::num::NonZeroU32;
 use core::ops::{Index, IndexMut};
 
 /// A typed handle into an [`Arena`].
@@ -14,7 +15,10 @@ use core::ops::{Index, IndexMut};
 /// The type parameter prevents mixing handles from different arenas. It uses
 /// `fn() -> T` so `Idx<T>` stays `Send`/`Sync` regardless of `T`.
 pub struct Idx<T> {
-    raw: u32,
+    /// The slot number plus one. The zero niche makes `Option<Idx<T>>` as
+    /// small as `Idx<T>`, four bytes, and the IR holds many optional
+    /// references (most fields of a debug-info node are one).
+    biased: NonZeroU32,
     _marker: PhantomData<fn() -> T>,
 }
 
@@ -22,21 +26,36 @@ impl<T> Idx<T> {
     /// Creates a handle from a raw slot number.
     ///
     /// The caller is responsible for the handle coming from the same arena.
+    /// No arena reaches slot `u32::MAX`: this maps it to slot `u32::MAX - 1`,
+    /// which does not exist either, so lookups still fail. The addition
+    /// saturates instead of checking, so making a handle has no branch. Use
+    /// [`Idx::try_from_raw`] to reject `u32::MAX` read from input.
     pub const fn from_raw(raw: u32) -> Self {
         Self {
-            raw,
+            biased: NonZeroU32::MIN.saturating_add(raw),
             _marker: PhantomData,
+        }
+    }
+
+    /// Creates a handle from a raw slot number, or `None` for `u32::MAX`.
+    pub const fn try_from_raw(raw: u32) -> Option<Self> {
+        match NonZeroU32::new(raw.wrapping_add(1)) {
+            Some(biased) => Some(Self {
+                biased,
+                _marker: PhantomData,
+            }),
+            None => None,
         }
     }
 
     /// Returns the slot number.
     pub const fn raw(self) -> u32 {
-        self.raw
+        self.biased.get() - 1
     }
 
     /// Returns the slot number as a `usize`.
     pub const fn index(self) -> usize {
-        self.raw as usize
+        self.raw() as usize
     }
 }
 
@@ -50,13 +69,13 @@ impl<T> Copy for Idx<T> {}
 
 impl<T> fmt::Debug for Idx<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Idx({})", self.raw)
+        write!(f, "Idx({})", self.raw())
     }
 }
 
 impl<T> PartialEq for Idx<T> {
     fn eq(&self, other: &Self) -> bool {
-        self.raw == other.raw
+        self.biased == other.biased
     }
 }
 
@@ -70,13 +89,15 @@ impl<T> PartialOrd for Idx<T> {
 
 impl<T> Ord for Idx<T> {
     fn cmp(&self, other: &Self) -> core::cmp::Ordering {
-        self.raw.cmp(&other.raw)
+        self.biased.cmp(&other.biased)
     }
 }
 
 impl<T> Hash for Idx<T> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.raw.hash(state);
+        // The slot number, not the biased value: hash maps keyed by handles
+        // keep the iteration order they had before the bias.
+        self.raw().hash(state);
     }
 }
 
@@ -242,5 +263,14 @@ mod tests {
         assert_eq!(c.raw(), 0);
         assert_eq!(ints.try_get(a).copied(), Some(1));
         assert_eq!(ints.try_get(Idx::from_raw(9)), None);
+    }
+
+    #[test]
+    fn an_optional_handle_is_as_small_as_a_handle() {
+        assert_eq!(core::mem::size_of::<Option<Idx<u8>>>(), 4);
+        assert_eq!(Idx::<u8>::from_raw(0).raw(), 0);
+        assert_eq!(Idx::<u8>::from_raw(u32::MAX - 1).raw(), u32::MAX - 1);
+        assert!(Idx::<u8>::try_from_raw(u32::MAX).is_none());
+        assert_eq!(Idx::<u8>::from_raw(u32::MAX).raw(), u32::MAX - 1);
     }
 }
