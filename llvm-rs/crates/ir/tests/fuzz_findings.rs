@@ -724,3 +724,30 @@ fn a_convert_fp16_upgrade_casts_to_the_type_of_the_call() {
         "{printed}"
     );
 }
+
+#[test]
+fn a_call_to_a_variadic_convert_fp16_without_argument_does_not_verify() {
+    // divergence D-0010 for a declaration with `...`: arg_size() counts the
+    // fixed parameter, so C++ upgrades it and reads the missing argument.
+    // The verifier needs the fixed parameters of a variadic intrinsic too;
+    // more arguments are allowed.
+    let source = "define i16 @f() {\n\
+                    %r = call i16 @llvm.convert.to.fp16.f32()\n\
+                    ret i16 %r\n\
+                  }\n\
+                  declare i16 @llvm.convert.to.fp16.f32(float, ...)\n";
+    let module = parse_module(source).expect("parses");
+    let errors = verify_module(&module).expect_err("the call has no argument");
+    assert!(
+        format!("{errors:?}")
+            .contains("call to @llvm.convert.to.fp16.f32 has the wrong number of arguments"),
+        "{errors:?}"
+    );
+    let source = "define i16 @f(float %x) {\n\
+                    %r = call i16 (float, ...) @llvm.convert.to.fp16.f32(float %x, i32 7)\n\
+                    ret i16 %r\n\
+                  }\n\
+                  declare i16 @llvm.convert.to.fp16.f32(float, ...)\n";
+    let module = parse_module(source).expect("parses");
+    verify_module(&module).expect("an extra argument is allowed");
+}

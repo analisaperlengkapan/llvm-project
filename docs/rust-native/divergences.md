@@ -271,6 +271,9 @@ needs no test.
   }
   declare i16 @llvm.convert.to.fp16.f32(float)
   ```
+  Also with a variadic declaration, `declare i16
+  @llvm.convert.to.fp16.f32(float, ...)`: `arg_size()` counts only the
+  fixed parameter.
 - **C++** (oracle at upstream ac29bd5be837): `upgradeIntrinsicFunction1`
   checks only the declaration. `upgradeConvertIntrinsicCall` then calls
   `getArgOperand(0)` on the call. Builds with assertions stop at
@@ -278,7 +281,8 @@ needs no test.
 - **Rust:** keeps that call and the declaration, and upgrades the other
   calls. The verifier then rejects the module (`call to @... has the wrong
   number of arguments`), as both verifiers reject any intrinsic call whose
-  type differs from its declaration.
+  type differs from its declaration. For a variadic intrinsic, the Rust
+  verifier requires the fixed parameters and allows more arguments.
 - **Reason:** ADR-0010 exception 1.
 - **Upstream:** not reported yet. Found by `cargo xtask fuzz assemble`,
   seeded with the upstream test
