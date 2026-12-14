@@ -1645,6 +1645,12 @@ fn verify_call_attributes(
         context,
         errors,
     );
+    // verifyFunctionAttrs checks the parameters of the call's function
+    // type; the variadic arguments get only their own attribute checks.
+    let fixed = match module.types.get(data.fn_ty) {
+        Type::Function { params, .. } => params.len(),
+        _ => data.args.len(),
+    };
     for (index, arg) in data.args.iter().enumerate() {
         let Some(attrs) = data.arg_attrs.get(index) else {
             continue;
@@ -1657,7 +1663,9 @@ fn verify_call_attributes(
             context,
             errors,
         );
-        verify_captures_ret(module, attrs, data.ret_ty, context, errors);
+        if index < fixed {
+            verify_captures_ret(module, attrs, data.ret_ty, context, errors);
+        }
     }
     verify_immarg_ranges(module, data, context, errors);
 }

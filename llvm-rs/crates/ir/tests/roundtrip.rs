@@ -1861,6 +1861,12 @@ define void @f(ptr %p) {\n\
   call void @g(ptr captures(ret: provenance) %p)\n\
   ret void\n\
 }\n",
+        // A fixed parameter of a variadic callee.
+        "declare void @g(ptr, ...)\n\
+define void @f(ptr %p) {\n\
+  call void (ptr, ...) @g(ptr captures(ret: address) %p, i32 0)\n\
+  ret void\n\
+}\n",
     ] {
         let module = parse_module(source).expect("parse captures");
         let errors = verify_module(&module).expect_err("captures(ret: ...) must fail");
@@ -1877,6 +1883,13 @@ define void @f(ptr %p) {\n\
         "declare void @f(ptr captures(address, ret: address_is_null))\n",
         "declare void @f(ptr captures(provenance, ret: read_provenance))\n",
         "declare void @f(ptr captures(address, provenance))\n",
+        // C++ checks only the parameters of the call's function type, so a
+        // variadic argument may be captured through any return.
+        "declare void @g(i32, ...)\n\
+define void @f(ptr %p) {\n\
+  call void (i32, ...) @g(i32 0, ptr captures(ret: address) %p)\n\
+  ret void\n\
+}\n",
     ] {
         roundtrip(source);
     }
