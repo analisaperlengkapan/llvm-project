@@ -413,6 +413,65 @@ entry:
 }
 
 #[test]
+fn floating_point_constants_print_as_cpp_prints_them() {
+    // Each line is what C++ llvm-as and llvm-dis print (oracle at
+    // ac29bd5be837). C++ truncates to an estimated number of digits before
+    // it rounds, so some values read back only in hex (9.6 as a double), and
+    // some get digits that correct rounding would not give.
+    let source = r#"
+@double = global double 9.6
+@float = global float 9.6
+@x86 = global x86_fp80 0xK4002999999999999999A
+@half = global half 0xH0072
+@bfloat = global bfloat 0xR6720
+@float_hex = global float 0x44E890EA20000000
+@double_hex = global double 0x76524ACE82F69EB1
+@x86_tiny = global x86_fp80 0xK856DA913E10D6D7468BE
+@fp128_hex = global fp128 f0xAE169A3E3DCF6A7058FF8983E5E3B43A
+@fp128_min = global fp128 f0x00000000000000000000000000000001
+@fp128_max = global fp128 f0x7FFEFFFFFFFFFFFFFFFFFFFFFFFFFFFF
+@fp128_tenth = global fp128 f0x3FFB999999999999999999999999999A
+@fp128_big = global fp128 f0x7DAB1705A0EC20A546210F4B8156E772
+@x86_big = global x86_fp80 0xK7D43E25E9972B4C4E81B
+@double_big = global double 0x7E9EE96A84193F48
+@half_big = global half 0xH781D
+@x86_pseudo_denormal = global x86_fp80 0xK00008000111BB71F724F
+@x86_pseudo_denormal_canonical = global x86_fp80 0xK00018000111BB71F724F
+@x86_pseudo_denormal_hex = global x86_fp80 0xK80008000000000000001
+"#;
+    let printed = roundtrip(source);
+    for line in [
+        "@double = global double f0x4023333333333333",
+        "@float = global float 9.600000e+00",
+        "@x86 = global x86_fp80 9.600000e+00",
+        "@half = global half 6.794920e-06",
+        "@bfloat = global bfloat 7.555780e+23",
+        "@float_hex = global float f0x67448751",
+        "@double_hex = global double f0x76524ACE82F69EB1",
+        "@x86_tiny = global x86_fp80 -3.000000e-4514",
+        "@fp128_hex = global fp128 f0xAE169A3E3DCF6A7058FF8983E5E3B43A",
+        "@fp128_min = global fp128 6.475180e-4966",
+        "@fp128_max = global fp128 f0x7FFEFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+        "@fp128_tenth = global fp128 1.000000e-01",
+        "@fp128_big = global fp128 5.000000e+4752",
+        "@x86_big = global x86_fp80 4.000000e+4721",
+        "@double_big = global double 8.280560e+301",
+        "@half_big = global half 3.369600e+04",
+        // An x87 pseudo-denormal (exponent field zero, integer bit set) is
+        // the value with exponent field one: C++ compares values, so both
+        // print the same decimal, and a pseudo-denormal whose decimal does
+        // not read back prints as the encoding C++ writes back. These three
+        // follow the C++ source (APFloat.cpp initFromAPInt and
+        // convertIEEEFloatToAPInt, AsmWriter.cpp), not an oracle run.
+        "@x86_pseudo_denormal = global x86_fp80 3.362110e-4932",
+        "@x86_pseudo_denormal_canonical = global x86_fp80 3.362110e-4932",
+        "@x86_pseudo_denormal_hex = global x86_fp80 f0x80018000000000000001",
+    ] {
+        assert!(printed.contains(line), "missing `{line}` in\n{printed}");
+    }
+}
+
+#[test]
 fn advanced_ir_features() {
     let source = r#"
 %opaque = type opaque

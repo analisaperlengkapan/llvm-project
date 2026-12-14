@@ -1696,7 +1696,7 @@ fn encode_f64_nan(sign: bool, bits: u64, kind: FloatKind) -> u128 {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct BigUint {
+pub(crate) struct BigUint {
     limbs: Vec<u32>,
 }
 
@@ -1705,7 +1705,7 @@ impl BigUint {
         Self { limbs: Vec::new() }
     }
 
-    fn from_u128(mut value: u128) -> Self {
+    pub(crate) fn from_u128(mut value: u128) -> Self {
         let mut limbs = Vec::new();
         while value != 0 {
             limbs.push(value as u32);
@@ -1718,7 +1718,7 @@ impl BigUint {
         self.limbs.is_empty()
     }
 
-    fn bit_len(&self) -> usize {
+    pub(crate) fn bit_len(&self) -> usize {
         match self.limbs.last() {
             Some(&last) => (self.limbs.len() - 1) * 32 + (32 - last.leading_zeros() as usize),
             None => 0,
@@ -1746,8 +1746,24 @@ impl BigUint {
                 .is_some_and(|&limb| limb & ((1u32 << rem) - 1) != 0)
     }
 
-    fn mul_small(&mut self, factor: u32) {
+    pub(crate) fn mul_small(&mut self, factor: u32) {
         self.mul_small_add(factor, 0);
+    }
+
+    /// Divides by `divisor`, rounding down, and returns the remainder.
+    /// `divisor` must not be zero.
+    pub(crate) fn div_small(&mut self, divisor: u32) -> u32 {
+        let divisor = u64::from(divisor);
+        let mut remainder = 0u64;
+        for limb in self.limbs.iter_mut().rev() {
+            let value = (remainder << 32) | u64::from(*limb);
+            *limb = (value / divisor) as u32;
+            remainder = value % divisor;
+        }
+        while self.limbs.last() == Some(&0) {
+            self.limbs.pop();
+        }
+        remainder as u32
     }
 
     fn mul_small_add(&mut self, factor: u32, add: u32) {
@@ -1762,25 +1778,13 @@ impl BigUint {
         }
     }
 
-    fn log2(&self) -> f64 {
-        if self.is_zero() {
-            return f64::NEG_INFINITY;
-        }
-        let bits = self.bit_len();
-        if bits <= 64 {
-            return (self.to_u128() as f64).log2();
-        }
-        let shift = bits - 64;
-        shift as f64 + (self.shr_u128(shift) as f64).log2()
-    }
-
     fn shl(&self, bits: usize) -> Self {
         let mut out = self.clone();
         out.shl_assign(bits);
         out
     }
 
-    fn shl_assign(&mut self, bits: usize) {
+    pub(crate) fn shl_assign(&mut self, bits: usize) {
         if self.is_zero() {
             return;
         }
@@ -1801,6 +1805,28 @@ impl BigUint {
             if carry != 0 {
                 self.limbs.push(carry);
             }
+        }
+    }
+
+    /// Shifts right, dropping the bits shifted out.
+    pub(crate) fn shr_assign(&mut self, bits: usize) {
+        let words = bits / 32;
+        if words >= self.limbs.len() {
+            self.limbs.clear();
+            return;
+        }
+        self.limbs.drain(..words);
+        let rem = (bits % 32) as u32;
+        if rem != 0 {
+            let mut carry = 0u32;
+            for limb in self.limbs.iter_mut().rev() {
+                let value = *limb;
+                *limb = (value >> rem) | (carry << (32 - rem));
+                carry = value & ((1u32 << rem) - 1);
+            }
+        }
+        while self.limbs.last() == Some(&0) {
+            self.limbs.pop();
         }
     }
 
@@ -1829,7 +1855,7 @@ impl BigUint {
         }
     }
 
-    fn to_u128(&self) -> u128 {
+    pub(crate) fn to_u128(&self) -> u128 {
         let mut value = 0u128;
         for (index, limb) in self.limbs.iter().take(4).enumerate() {
             value |= u128::from(*limb) << (index * 32);
@@ -1973,12 +1999,17 @@ fn parse_decimal_bits(
         return Some(encode_binary(negative, 0, 0, false, kind));
     }
     let (precision, bias, min_exp) = decimal_layout(kind)?;
-    let approx = significand.log2() + exp10 as f64 * std::f64::consts::LOG2_10;
-    if approx > f64::from(bias) + 4.0 {
+    // Values far out of range round to infinity or zero, which the exact
+    // path below rejects too; these bounds only spare it huge numbers. The
+    // significand's log2 lies in [bits - 1, bits), so each bound errs on the
+    // side of the exact path, and none depends on a libm rounding.
+    let bits = significand.bit_len() as f64;
+    let scale = exp10 as f64 * std::f64::consts::LOG2_10;
+    if bits - 1.0 + scale > f64::from(bias) + 4.0 {
         return None;
     }
     let min_subnormal = i64::from(min_exp) - i64::from(precision) + 1;
-    if approx < min_subnormal as f64 - 4.0 {
+    if bits + scale < min_subnormal as f64 - 4.0 {
         return None;
     }
     let (quotient, mut exponent, residual) = if exp10 >= 0 {
