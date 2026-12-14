@@ -4395,7 +4395,6 @@ fn upgrade_convert_fp16_intrinsics(module: &mut Module) {
     }
 
     let half_ty = module.types.float(FloatKind::Half);
-    let i16_ty = module.types.int(16);
     let mut upgraded: FastHashMap<FuncId, bool> = FastHashMap::default();
     for (id, function) in module.functions.iter() {
         if let Some(to_fp16) = convert_fp16_upgrade(module, function, half_ty) {
@@ -4443,8 +4442,10 @@ fn upgrade_convert_fp16_intrinsics(module: &mut Module) {
             continue;
         };
         let function = &mut module.functions[item.function];
+        // upgradeConvertIntrinsicCall casts to the call's own type
+        // (`CI->getType()`) in both directions.
         let (first_op, first_to, second_op, second_to) = if item.to_fp16 {
-            (CastOp::FPTrunc, half_ty, CastOp::BitCast, i16_ty)
+            (CastOp::FPTrunc, half_ty, CastOp::BitCast, item.data.ret_ty)
         } else {
             (CastOp::BitCast, half_ty, CastOp::FPExt, item.data.ret_ty)
         };

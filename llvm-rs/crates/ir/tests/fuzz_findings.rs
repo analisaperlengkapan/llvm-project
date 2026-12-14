@@ -704,3 +704,23 @@ fn a_convert_fp16_call_without_argument_keeps_its_callee() {
         "{errors:?}"
     );
 }
+
+#[test]
+fn a_convert_fp16_upgrade_casts_to_the_type_of_the_call() {
+    // upgradeConvertIntrinsicCall bitcasts the `half` to `CI->getType()`:
+    // any 16-bit type that a bitcast from `half` reaches, not only i16.
+    let source = "define <2 x i8> @f(float %x) {\n\
+                    %r = call <2 x i8> @llvm.convert.to.fp16(float %x)\n\
+                    ret <2 x i8> %r\n\
+                  }\n\
+                  declare <2 x i8> @llvm.convert.to.fp16(float)\n";
+    let module = parse_module(source).expect("parses");
+    verify_module(&module).expect("verifies");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains(
+            "%1 = fptrunc float %x to half\n  %2 = bitcast half %1 to <2 x i8>\n  ret <2 x i8> %2"
+        ),
+        "{printed}"
+    );
+}
