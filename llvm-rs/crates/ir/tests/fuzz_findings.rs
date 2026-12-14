@@ -789,3 +789,137 @@ fn an_fp16_conversion_call_without_an_argument_or_a_valid_cast_rejects_the_modul
         assert!(error.contains(message), "{source}: {error}");
     }
 }
+
+#[test]
+fn convert_fp16_upgrades_follow_the_declaration() {
+    // C++ upgradeIntrinsicFunction1 replaces a `llvm.convert.*.fp16`
+    // declaration only with one parameter and two valid casts
+    // (convertIntrinsicValidType); every other one stays, with its calls.
+    // The upstream test Bitcode/autoupgrade-convert-fp16-intrinsics-malformed.ll
+    // starts with the declaration without parameters that used to panic.
+    let source = "define i16 @f(half %h, float %x) {\n\
+                    %a = call i16 @llvm.convert.to.fp16.f32()\n\
+                    %b = call i16 @llvm.convert.to.fp16.f16(half %h)\n\
+                    %c = call i16 @llvm.convert.to.fp16(float %x)\n\
+                    ret i16 %a\n\
+                  }\n\
+                  declare i16 @llvm.convert.to.fp16.f32()\n\
+                  declare i16 @llvm.convert.to.fp16.f16(half)\n\
+                  declare i16 @llvm.convert.to.fp16(float)\n";
+    let module = parse_module(source).expect("parses");
+    verify_module(&module).expect("verifies");
+    let printed = print_module(&module);
+    for kept in [
+        "%a = call i16 @llvm.convert.to.fp16.f32()",
+        "%b = call i16 @llvm.convert.to.fp16.f16(half %h)",
+        "declare i16 @llvm.convert.to.fp16.f32()",
+        "declare i16 @llvm.convert.to.fp16.f16(half)",
+    ] {
+        assert!(printed.contains(kept), "{kept}\n{printed}");
+    }
+    // The name needs no type suffix.
+    assert!(printed.contains("fptrunc float %x to half"), "{printed}");
+    assert!(!printed.contains("@llvm.convert.to.fp16("), "{printed}");
+}
+
+#[test]
+fn a_convert_fp16_upgrade_casts_to_the_type_of_the_call() {
+    // upgradeConvertIntrinsicCall bitcasts the `half` to `CI->getType()`:
+    // any 16-bit type that a bitcast from `half` reaches, not only i16.
+    let source = "define <2 x i8> @f(float %x) {\n\
+                    %r = call <2 x i8> @llvm.convert.to.fp16(float %x)\n\
+                    ret <2 x i8> %r\n\
+                  }\n\
+                  declare <2 x i8> @llvm.convert.to.fp16(float)\n";
+    let module = parse_module(source).expect("parses");
+    verify_module(&module).expect("verifies");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains(
+            "%1 = fptrunc float %x to half\n  %2 = bitcast half %1 to <2 x i8>\n  ret <2 x i8> %2"
+        ),
+        "{printed}"
+    );
+}
+
+#[test]
+fn convert_fp16_casts_take_the_place_of_each_call() {
+    // The casts replace each call where it stands, in every function.
+    // Instruction ids are per function: @b's `fadd` has the id of @a's
+    // call.
+    let source = "declare i16 @llvm.convert.to.fp16(float)\n\
+                  define i16 @a(float %x) {\n\
+                    %r = call i16 @llvm.convert.to.fp16(float %x)\n\
+                    ret i16 %r\n\
+                  }\n\
+                  define i16 @b(float %x) {\n\
+                    %p = fadd float %x, %x\n\
+                    %r = call i16 @llvm.convert.to.fp16(float %p)\n\
+                    %s = call i16 @llvm.convert.to.fp16(float %x)\n\
+                    %t = add i16 %r, %s\n\
+                    ret i16 %t\n\
+                  }\n";
+    let module = parse_module(source).expect("parses");
+    verify_module(&module).expect("verifies");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains(
+            "define i16 @a(float %x) {\n  %1 = fptrunc float %x to half\n  \
+             %2 = bitcast half %1 to i16\n  ret i16 %2\n}"
+        ),
+        "{printed}"
+    );
+    assert!(
+        printed.contains(
+            "  %p = fadd float %x, %x\n  %1 = fptrunc float %p to half\n  \
+             %2 = bitcast half %1 to i16\n  %3 = fptrunc float %x to half\n  \
+             %4 = bitcast half %3 to i16\n  %t = add i16 %2, %4\n  ret i16 %t\n"
+        ),
+        "{printed}"
+    );
+}
+
+#[test]
+fn a_call_to_a_variadic_convert_fp16_without_argument_rejects_the_module() {
+    // divergence D-0010 for a declaration with `...`: arg_size() counts the
+    // fixed parameter, so C++ upgrades it and reads the missing argument.
+    let error = parse_error(
+        "define i16 @f() {\n\
+           %r = call i16 @llvm.convert.to.fp16.f32()\n\
+           ret i16 %r\n\
+         }\n\
+         declare i16 @llvm.convert.to.fp16.f32(float, ...)\n",
+    );
+    assert!(
+        error.contains(
+            "call to @llvm.convert.to.fp16.f32 has no argument 0, which its upgrade reads"
+        ),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_variadic_intrinsic_call_needs_its_fixed_parameters() {
+    // C++ rejects any call to an `llvm.*` function whose type differs from
+    // the declaration ("Intrinsic called with incompatible signature").
+    // The Rust verifier counts arguments: a variadic intrinsic needs its
+    // fixed parameters and may take more.
+    let declaration = "declare void @llvm.experimental.stackmap(i64, i32, ...)\n";
+    let module = parse_module(&format!(
+        "{declaration}define void @f() {{\n  call void @llvm.experimental.stackmap(i64 0)\n  ret void\n}}\n"
+    ))
+    .expect("parses");
+    let errors = verify_module(&module).expect_err("a fixed parameter is missing");
+    assert!(
+        format!("{errors:?}")
+            .contains("call to @llvm.experimental.stackmap has the wrong number of arguments"),
+        "{errors:?}"
+    );
+    let module = parse_module(&format!(
+        "{declaration}define void @f() {{\n  \
+         call void (i64, i32, ...) @llvm.experimental.stackmap(i64 0, i32 0, i32 7)\n  \
+         ret void\n}}\n"
+    ))
+    .expect("parses");
+    verify_module(&module).expect("an extra argument is allowed");
+}

@@ -13,14 +13,14 @@
  ],
  "summary": {
   "all": {
-   "FAIL": 530,
-   "PASS": 781,
+   "FAIL": 529,
+   "PASS": 782,
    "UNSUPPORTED": 35,
    "XFAIL": 1
   },
   "exercising_rust_tools": {
-   "FAIL": 526,
-   "PASS": 603,
+   "FAIL": 525,
+   "PASS": 604,
    "UNSUPPORTED": 33,
    "XFAIL": 1
   }
@@ -2491,7 +2491,7 @@
    "rust": true
   },
   "Bitcode/autoupgrade-convert-fp16-intrinsics-malformed.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Bitcode/autoupgrade-convert-fp16-intrinsics.ll": {

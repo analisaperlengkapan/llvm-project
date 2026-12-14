@@ -274,6 +274,9 @@ needs no test.
   ```
   Also `call void @llvm.convert.to.fp16.f32(float %x)` (`half` to `void`)
   and `call i32 @llvm.convert.to.fp16.f32(float %x)` (`half` to `i32`).
+  A variadic declaration such as `declare i16
+  @llvm.convert.to.fp16.f32(float, ...)` counts too: `arg_size()` counts only
+  the fixed parameter.
 - **C++** (source read at upstream b20d3c89ef9d; the reproduction was not
   run against an oracle build):
   - `upgradeIntrinsicFunction1` checks the declaration only: one parameter,
