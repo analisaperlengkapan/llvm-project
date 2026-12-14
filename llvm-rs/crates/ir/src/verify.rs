@@ -656,24 +656,7 @@ fn verify_debug_node(
     reachable: bool,
     errors: &mut Vec<VerifyError>,
 ) {
-    let what = node.tag();
     match &node.kind {
-        DebugKind::File {
-            filename,
-            directory,
-            ..
-        } => {
-            if filename.is_none() {
-                errors.push(Error::verify(format!(
-                    "{what} is missing required field 'filename'"
-                )));
-            }
-            if directory.is_none() {
-                errors.push(Error::verify(format!(
-                    "{what} is missing required field 'directory'"
-                )));
-            }
-        }
         DebugKind::CompileUnit {
             language,
             file,
@@ -728,13 +711,6 @@ fn verify_debug_node(
             if *tag == 0 || *tag > 0xffff {
                 errors.push(Error::verify(
                     "invalid or missing 'tag' on !DICompositeType",
-                ));
-            }
-        }
-        DebugKind::Enumerator { name, .. } => {
-            if name.is_none() {
-                errors.push(Error::verify(
-                    "missing required field 'name' on !DIEnumerator",
                 ));
             }
         }

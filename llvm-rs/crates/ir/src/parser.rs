@@ -7674,7 +7674,7 @@ impl<'a> Parser<'a> {
                 checksum_kind: debug_enum(fields, "checksumkind", parse_checksum_kind).unwrap_or(0)
                     as u32,
                 checksum: self.debug_string(fields, "checksum"),
-                source: self.debug_string(fields, "source"),
+                source: self.debug_string_or_empty(fields, "source"),
             },
             "DIBasicType" => DebugKind::BasicType {
                 tag: debug_enum(fields, "tag", debug::parse_tag).unwrap_or(0x24) as u32,
@@ -7696,7 +7696,7 @@ impl<'a> Parser<'a> {
             },
             "DIStringType" => DebugKind::StringType {
                 tag: debug_enum(fields, "tag", debug::parse_tag).unwrap_or(0x12) as u32,
-                name: self.debug_nonempty_string(fields, "name"),
+                name: self.debug_string(fields, "name"),
                 string_length: self.debug_meta(fields, "stringLength"),
                 string_length_exp: self.debug_meta(fields, "stringLengthExpression"),
                 string_location_exp: self.debug_meta(fields, "stringLocationExpression"),
@@ -7719,25 +7719,25 @@ impl<'a> Parser<'a> {
                 nodes: self.debug_meta(fields, "nodes"),
             },
             "DITemplateTypeParameter" => DebugKind::TemplateTypeParameter {
-                name: self.debug_nonempty_string(fields, "name"),
+                name: self.debug_string(fields, "name"),
                 ty: self.debug_meta(fields, "type"),
                 defaulted: debug_bool(fields, "defaulted").unwrap_or(false),
             },
             "DITemplateValueParameter" => DebugKind::TemplateValueParameter {
                 tag: debug_enum(fields, "tag", debug::parse_tag).unwrap_or(0x30) as u32,
-                name: self.debug_nonempty_string(fields, "name"),
+                name: self.debug_string(fields, "name"),
                 ty: self.debug_meta(fields, "type"),
                 defaulted: debug_bool(fields, "defaulted").unwrap_or(false),
                 value: self.debug_meta(fields, "value"),
             },
             "DINamespace" => DebugKind::Namespace {
                 scope: self.debug_meta(fields, "scope"),
-                name: self.debug_nonempty_string(fields, "name"),
+                name: self.debug_string(fields, "name"),
                 export_symbols: debug_bool(fields, "exportSymbols").unwrap_or(false),
             },
             "DIImportedEntity" => DebugKind::ImportedEntity {
                 tag: debug_enum(fields, "tag", debug::parse_tag).unwrap_or(0) as u32,
-                name: self.debug_nonempty_string(fields, "name"),
+                name: self.debug_string(fields, "name"),
                 scope: self.debug_meta(fields, "scope"),
                 entity: self.debug_meta(fields, "entity"),
                 file: self.debug_meta(fields, "file"),
@@ -7845,7 +7845,7 @@ impl<'a> Parser<'a> {
             },
             "DIFixedPointType" => DebugKind::FixedPointType {
                 tag: debug_enum(fields, "tag", debug::parse_tag).unwrap_or(0x24) as u32,
-                name: self.debug_nonempty_string(fields, "name"),
+                name: self.debug_string(fields, "name"),
                 scope: self.debug_meta(fields, "scope"),
                 file: self.debug_meta(fields, "file"),
                 line: debug_int(fields, "line").unwrap_or(0) as u32,
@@ -7860,7 +7860,7 @@ impl<'a> Parser<'a> {
                 denominator: debug_wide_value(fields, "denominator"),
             },
             "DISubrangeType" => DebugKind::SubrangeType {
-                name: self.debug_nonempty_string(fields, "name"),
+                name: self.debug_string(fields, "name"),
                 scope: self.debug_meta(fields, "scope"),
                 file: self.debug_meta(fields, "file"),
                 line: debug_int(fields, "line").unwrap_or(0) as u32,
@@ -7875,7 +7875,7 @@ impl<'a> Parser<'a> {
             },
             "DICompositeType" => DebugKind::CompositeType {
                 tag: debug_enum(fields, "tag", debug::parse_tag).unwrap_or(0) as u32,
-                name: self.debug_nonempty_string(fields, "name"),
+                name: self.debug_string(fields, "name"),
                 scope: self.debug_meta(fields, "scope"),
                 file: self.debug_meta(fields, "file"),
                 line: debug_int(fields, "line").unwrap_or(0) as u32,
@@ -8083,24 +8083,24 @@ impl<'a> Parser<'a> {
                 file: self.debug_meta(fields, "file"),
                 scope: self.debug_meta(fields, "scope"),
                 name: self.debug_string(fields, "name"),
-                config_macros: self.debug_nonempty_string(fields, "configMacros"),
-                include_path: self.debug_nonempty_string(fields, "includePath"),
-                apinotes: self.debug_nonempty_string(fields, "apinotes"),
+                config_macros: self.debug_string(fields, "configMacros"),
+                include_path: self.debug_string(fields, "includePath"),
+                apinotes: self.debug_string(fields, "apinotes"),
                 line: debug_int(fields, "line").unwrap_or(0) as u32,
                 is_decl: debug_bool(fields, "isDecl").unwrap_or(false),
             },
             "DIObjCProperty" => DebugKind::ObjCProperty {
-                name: self.debug_nonempty_string(fields, "name"),
+                name: self.debug_string(fields, "name"),
                 file: self.debug_meta(fields, "file"),
                 line: debug_int(fields, "line").unwrap_or(0) as u32,
-                setter: self.debug_nonempty_string(fields, "setter"),
-                getter: self.debug_nonempty_string(fields, "getter"),
+                setter: self.debug_string(fields, "setter"),
+                getter: self.debug_string(fields, "getter"),
                 attributes: debug_int(fields, "attributes").unwrap_or(0) as u32,
                 ty: self.debug_meta(fields, "type"),
             },
             "GenericDINode" => DebugKind::Generic {
                 tag: debug_enum(fields, "tag", debug::parse_tag).unwrap_or(0) as u32,
-                header: self.debug_nonempty_string(fields, "header"),
+                header: self.debug_string(fields, "header"),
                 operands: self.debug_meta_list(fields, "operands").unwrap_or_default(),
             },
             "DIAssignID" => DebugKind::AssignId,
@@ -8128,7 +8128,25 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// An `MDStringField`: an empty string is no string (`EmptyIs::Null`),
+    /// as C++ stores it, so the bitcode writer emits a null operand where
+    /// the C++ reader asserts that strings are canonical.
     fn debug_string(
+        &mut self,
+        fields: &[(&str, DebugFieldValue)],
+        name: &str,
+    ) -> Option<MetadataId> {
+        let id = self.debug_string_or_empty(fields, name)?;
+        if let Metadata::String(text) = self.module.metadata(id)
+            && text.is_empty()
+        {
+            return None;
+        }
+        Some(id)
+    }
+
+    /// An `MDStringField` with `EmptyIs::Empty`: `DIFile`'s `source`.
+    fn debug_string_or_empty(
         &mut self,
         fields: &[(&str, DebugFieldValue)],
         name: &str,
@@ -8138,20 +8156,6 @@ impl<'a> Parser<'a> {
             DebugFieldValue::Meta(id) => Some(*id),
             _ => None,
         }
-    }
-
-    fn debug_nonempty_string(
-        &mut self,
-        fields: &[(&str, DebugFieldValue)],
-        name: &str,
-    ) -> Option<MetadataId> {
-        let id = self.debug_string(fields, name)?;
-        if let Metadata::String(text) = self.module.metadata(id)
-            && text.is_empty()
-        {
-            return None;
-        }
-        Some(id)
     }
 
     fn debug_generic_bound(

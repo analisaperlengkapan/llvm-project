@@ -2482,10 +2482,14 @@ fn write_debug_node(
             write_debug_ref(module, *scope, ids, out);
             debug_field(out, &mut first, "declaration");
             write_debug_ref(module, *declaration, ids, out);
-            debug_field(out, &mut first, "name");
-            write_debug_string(module, *name, ids, out);
-            debug_field(out, &mut first, "file");
-            write_debug_ref(module, *file, ids, out);
+            if !name.is_none_or(|name| debug_string_is_empty(module, name)) {
+                debug_field(out, &mut first, "name");
+                write_debug_string(module, *name, ids, out);
+            }
+            if file.is_some() {
+                debug_field(out, &mut first, "file");
+                write_debug_ref(module, *file, ids, out);
+            }
             if *line != 0 {
                 debug_field(out, &mut first, "line");
                 write_u64(out, u64::from(*line));

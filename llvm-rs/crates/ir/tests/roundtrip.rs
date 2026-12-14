@@ -5799,8 +5799,10 @@ fn prints_generic_subrange_constant_bounds() {
     );
 }
 
+/// LLParser's `MDStringField` reads an empty string as no string, so the two
+/// types are one node, as in C++.
 #[test]
-fn empty_debug_name_is_distinct_from_missing_name() {
+fn empty_debug_name_is_the_missing_name() {
     let printed = roundtrip(
         r#"
 !named = !{!0, !1}
@@ -5808,9 +5810,9 @@ fn empty_debug_name_is_distinct_from_missing_name() {
 !1 = !DIBasicType(name: "")
 "#,
     );
-    assert!(printed.contains("!named = !{!0, !1}"), "{printed}");
-    assert_eq!(printed.matches("!DIBasicType(").count(), 2, "{printed}");
-    assert!(printed.contains("!DIBasicType(name: \"\")"), "{printed}");
+    assert!(printed.contains("!named = !{!0, !0}"), "{printed}");
+    assert_eq!(printed.matches("!DIBasicType(").count(), 1, "{printed}");
+    assert!(printed.contains("!0 = !DIBasicType()"), "{printed}");
 }
 
 #[test]
