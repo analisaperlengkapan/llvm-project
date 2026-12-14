@@ -7338,9 +7338,10 @@ mod tests {
             types: Vec::new(),
             ints: vec![1],
         });
-        assert_eq!(module.type_store_size(barrier), 16);
-        assert_eq!(module.type_alloc_size(barrier), 16);
-        assert_eq!(module.type_bit_width(barrier), Some(128));
+        assert_eq!(module.type_store_size(barrier), 1);
+        assert_eq!(module.type_alloc_size(barrier), 1);
+        assert_eq!(module.type_bit_width(barrier), Some(8));
+        assert_eq!(module.abi_alignment(barrier), 1);
 
         let svcount = module.types.intern(Type::Target {
             name: "aarch64.svcount".into(),
@@ -7369,25 +7370,26 @@ mod tests {
     fn vector_alignment_respects_element_alignment_flag() {
         let mut module = Module::new();
         module.data_layout = Some("e-i32:64-ve".to_string());
-        let barrier = module.types.intern(Type::Target {
-            name: "amdgcn.named.barrier".into(),
-            types: Vec::new(),
-            ints: vec![1],
+        let i32_ty = module.types.int(32);
+        let vector = module.types.intern(Type::Vector {
+            elem: i32_ty,
+            len: 4,
+            scalable: false,
         });
-        assert_eq!(module.abi_alignment(barrier), 8);
-        assert_eq!(module.preferred_alignment(barrier), 8);
+        assert_eq!(module.abi_alignment(vector), 8);
+        assert_eq!(module.preferred_alignment(vector), 8);
 
         module.data_layout = Some("e-i32:64".to_string());
-        assert_eq!(module.abi_alignment(barrier), 16);
-        assert_eq!(module.preferred_alignment(barrier), 16);
+        assert_eq!(module.abi_alignment(vector), 16);
+        assert_eq!(module.preferred_alignment(vector), 16);
 
         module.data_layout = Some("e-i32:64-v128:32".to_string());
-        assert_eq!(module.abi_alignment(barrier), 4);
-        assert_eq!(module.preferred_alignment(barrier), 4);
+        assert_eq!(module.abi_alignment(vector), 4);
+        assert_eq!(module.preferred_alignment(vector), 4);
 
         module.data_layout = Some("e-i32:64-v128:32-ve".to_string());
-        assert_eq!(module.abi_alignment(barrier), 4);
-        assert_eq!(module.preferred_alignment(barrier), 4);
+        assert_eq!(module.abi_alignment(vector), 4);
+        assert_eq!(module.preferred_alignment(vector), 4);
 
         let i32_ty = module.types.int(32);
         let vector = module.types.intern(Type::Vector {
@@ -7492,13 +7494,14 @@ mod tests {
     fn vector_override_precedes_element_alignment() {
         let mut module = Module::new();
         module.data_layout = Some("e-i32:64-v128:32-ve".to_string());
-        let barrier = module.types.intern(Type::Target {
-            name: "amdgcn.named.barrier".into(),
-            types: Vec::new(),
-            ints: vec![1],
+        let i32_ty = module.types.int(32);
+        let vector = module.types.intern(Type::Vector {
+            elem: i32_ty,
+            len: 4,
+            scalable: false,
         });
-        assert_eq!(module.abi_alignment(barrier), 4);
-        assert_eq!(module.preferred_alignment(barrier), 4);
+        assert_eq!(module.abi_alignment(vector), 4);
+        assert_eq!(module.preferred_alignment(vector), 4);
     }
 
     #[test]
@@ -8138,8 +8141,7 @@ impl Module {
                 TargetLayout::Array { elem_bits, len } => {
                     Some(self.target_array_size(elem_bits, len).checked_mul(8)?)
                 }
-                TargetLayout::FixedVector { elem_bits, len }
-                | TargetLayout::ScalableVector { elem_bits, len } => {
+                TargetLayout::ScalableVector { elem_bits, len } => {
                     Some(u64::from(elem_bits).checked_mul(len)?)
                 }
                 TargetLayout::Void => None,
@@ -8226,8 +8228,7 @@ impl Module {
                 TargetLayout::Pointer(addrspace) => self.pointer_size(addrspace),
                 TargetLayout::Int(bits) => u64::from(bits).div_ceil(8),
                 TargetLayout::Array { elem_bits, len } => self.target_array_size(elem_bits, len),
-                TargetLayout::FixedVector { elem_bits, len }
-                | TargetLayout::ScalableVector { elem_bits, len } => {
+                TargetLayout::ScalableVector { elem_bits, len } => {
                     u64::from(elem_bits).saturating_mul(len).div_ceil(8)
                 }
                 TargetLayout::Void => 0,
@@ -8346,8 +8347,7 @@ impl Module {
                 TargetLayout::Array { elem_bits, .. } => {
                     self.integer_alignment(elem_bits, preferred)
                 }
-                TargetLayout::FixedVector { elem_bits, len }
-                | TargetLayout::ScalableVector { elem_bits, len } => {
+                TargetLayout::ScalableVector { elem_bits, len } => {
                     self.vector_alignment(u64::from(elem_bits) * len, preferred, || {
                         self.integer_alignment(elem_bits, preferred)
                     })
@@ -8436,10 +8436,7 @@ impl Module {
                     len: min_len.max(8) * u64::from(ints.first().copied().unwrap_or(1)),
                 }
             }
-            "amdgcn.named.barrier" => TargetLayout::FixedVector {
-                elem_bits: 32,
-                len: 4,
-            },
+            "amdgcn.named.barrier" => TargetLayout::Int(8),
             _ => TargetLayout::Void,
         }
     }
@@ -8546,7 +8543,6 @@ enum TargetLayout {
     Pointer(u32),
     Int(u32),
     Array { elem_bits: u32, len: u64 },
-    FixedVector { elem_bits: u32, len: u64 },
     ScalableVector { elem_bits: u32, len: u64 },
 }
 

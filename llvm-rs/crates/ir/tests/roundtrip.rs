@@ -2672,8 +2672,10 @@ entry:
     assert_eq!(errors.len(), 4, "{errors:?}");
 }
 
+/// C++ lays `amdgcn.named.barrier` out as an `i8`, so a load of it is
+/// byte-aligned even where vectors take their element's alignment.
 #[test]
-fn ve_target_vector_load_uses_element_alignment() {
+fn named_barrier_load_uses_its_byte_layout() {
     let source = "target datalayout = \"e-i32:64-ve\"\n\
 define void @f(ptr %p) {\n\
 entry:\n\
@@ -2683,7 +2685,7 @@ entry:\n\
     let module = parse_module(source).expect("parse target barrier load");
     let text = print_module(&module);
     assert!(text.contains("named.barrier"), "{text}");
-    assert!(text.contains("align 8"), "{text}");
+    assert!(text.contains("align 1\n"), "{text}");
 }
 
 #[test]
