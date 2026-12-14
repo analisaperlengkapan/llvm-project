@@ -829,10 +829,13 @@ pub(crate) fn upgrade_nvvm_intrinsics(module: &mut Module) -> Result<()> {
                 distinct: false,
                 operands: Vec::new(),
             });
-            module.functions[item.function].insts[load].set_metadata(vec![MetadataAttachment {
-                kind: "invariant.load".to_string(),
-                node,
-            }]);
+            module.functions[item.function].inst_metadata.set_metadata(
+                load,
+                vec![MetadataAttachment {
+                    kind: "invariant.load".to_string(),
+                    node,
+                }],
+            );
             module.functions[item.function].set_inst_result(load, Some(old_result));
             module.functions[item.function].define_local(old_result, item.data.ret_ty, load);
             new_insts.push(load);
@@ -1339,7 +1342,7 @@ pub(crate) fn upgrade_nvvm_intrinsics(module: &mut Module) -> Result<()> {
 }
 
 #[cold]
-fn missing_argument(name: &str, index: usize) -> Error {
+pub(crate) fn missing_argument(name: &str, index: usize) -> Error {
     upgrade_error(
         name,
         &format!("has no argument {index}, which its upgrade reads"),
@@ -1347,7 +1350,7 @@ fn missing_argument(name: &str, index: usize) -> Error {
 }
 
 #[cold]
-fn upgrade_error(name: &str, what: &str) -> Error {
+pub(crate) fn upgrade_error(name: &str, what: &str) -> Error {
     Error::parse(format!("call to @{name} {what}"))
 }
 

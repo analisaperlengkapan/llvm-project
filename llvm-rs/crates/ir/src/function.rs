@@ -4,7 +4,7 @@ use std::sync::{Arc, OnceLock};
 
 use llvm_rust_support::{Arena, FastHashMap, FastHashSet, Idx, Symbol};
 
-use crate::inst::{Attribute, InstId, Instruction, MetadataAttachment};
+use crate::inst::{Attribute, InstId, InstMetadata, Instruction, MetadataAttachment};
 use crate::linkage::{Linkage, Visibility};
 use crate::module::DllStorageClass;
 use crate::ty::{INVALID_TYPE, TypeId};
@@ -275,6 +275,8 @@ pub struct Function {
     param_count: u32,
     pub blocks: Arena<Block>,
     pub insts: Arena<Instruction>,
+    /// The attachments and debug records of the instructions.
+    pub inst_metadata: InstMetadata,
     inst_results: Vec<u16>,
     entry: u32,
     defined_blocks: u32,
@@ -548,6 +550,7 @@ impl Function {
         function.locals = Vec::with_capacity(locals.max(params));
         function.blocks = Arena::with_capacity(blocks);
         function.insts = Arena::with_capacity(insts);
+        function.inst_metadata.expect(insts);
         function.inst_results = Vec::with_capacity(insts);
         // A dense function must not reserve its per-block average for every
         // short block in the next function.
@@ -560,6 +563,7 @@ impl Function {
         self.locals.shrink_to_fit();
         self.blocks.shrink_to_fit();
         self.insts.shrink_to_fit();
+        self.inst_metadata.shrink_to_fit();
         self.inst_results.shrink_to_fit();
         for block in self.blocks.values_mut() {
             block.insts.shrink_to_fit();
@@ -593,6 +597,7 @@ impl Function {
             param_count: 0,
             blocks: Arena::new(),
             insts: Arena::new(),
+            inst_metadata: InstMetadata::default(),
             inst_results: Vec::new(),
             entry: NO_ENTRY,
             defined_blocks: 0,
@@ -876,10 +881,17 @@ impl Function {
     /// Adds a basic block with an optional name.
     #[inline]
     pub fn add_block(&mut self, name: Option<Symbol>) -> BlockId {
+        let capacity = self.block_inst_capacity as usize;
+        self.add_block_with_capacity(name, capacity)
+    }
+
+    /// Like [`Function::add_block`], with room for exactly `capacity`
+    /// instructions, for a reader that knows the block's size.
+    pub fn add_block_with_capacity(&mut self, name: Option<Symbol>, capacity: usize) -> BlockId {
         let mut block = Block {
             name_and_slot: 0,
             order: BLOCK_ORDER_UNDEFINED,
-            insts: self.block_insts(),
+            insts: Vec::with_capacity(capacity),
         };
         block.set_name(name);
         let id = self.blocks.alloc(block);
@@ -1071,14 +1083,20 @@ impl Function {
     pub fn remove_inst(&mut self, block: BlockId, inst: InstId) {
         self.blocks[block].insts.retain(|&id| id != inst);
         self.set_inst_result(inst, None);
-        self.insts[inst].set_metadata(Vec::new());
-        self.insts[inst].set_debug_records(Vec::new());
+        self.inst_metadata.clear(inst);
     }
 
-    /// Reserves room for instruction bodies and their result slots.
+    /// Reserves room for exactly `additional` more instructions: their
+    /// bodies, their result slots and the locals they may define. Without
+    /// it the per-function vectors grow by doubling, and a reader that knows
+    /// its instruction count carries up to half of each as slack. `reserve`
+    /// would still round a small count up (to 4 for an empty vector). The
+    /// metadata side table is sized for the same count when first needed.
     pub fn reserve_insts(&mut self, additional: usize) {
-        self.insts.reserve(additional);
-        self.inst_results.reserve(additional);
+        self.insts.reserve_exact(additional);
+        self.inst_metadata.expect(self.insts.capacity());
+        self.inst_results.reserve_exact(additional);
+        self.locals.reserve_exact(additional);
     }
 
     /// Returns the local slot defined by an instruction.
@@ -1178,14 +1196,7 @@ mod tests {
     fn instruction_results_use_compact_slots() {
         let mut function = Function::new(Symbol::default(), 0);
         let entry = function.add_block(None);
-        let inst = function.add_inst(
-            entry,
-            Instruction {
-                kind: InstKind::Unreachable,
-                metadata: None,
-                debug_records: None,
-            },
-        );
+        let inst = function.add_inst(entry, Instruction::new(InstKind::Unreachable));
         let local = function.add_local(None, 2, inst);
         function.set_inst_result(inst, Some(local));
         assert_eq!(function.inst_result(inst), Some(local));
@@ -1199,14 +1210,7 @@ mod tests {
     fn clearing_a_slot_flag_keeps_overflow_result_mappings() {
         let mut function = Function::new(Symbol::default(), 0);
         let entry = function.add_block(None);
-        let inst = function.add_inst(
-            entry,
-            Instruction {
-                kind: InstKind::Unreachable,
-                metadata: None,
-                debug_records: None,
-            },
-        );
+        let inst = function.add_inst(entry, Instruction::new(InstKind::Unreachable));
         let local = function.add_local(None, 2, inst);
         let overflow = u32::from(u16::MAX);
         function.set_inst_result(inst, Some(overflow));
@@ -1221,14 +1225,7 @@ mod tests {
     fn numeric_forward_slot_survives_definition() {
         let mut function = Function::new(Symbol::default(), 0);
         let entry = function.add_block(None);
-        let inst = function.add_inst(
-            entry,
-            Instruction {
-                kind: InstKind::Unreachable,
-                metadata: None,
-                debug_records: None,
-            },
-        );
+        let inst = function.add_inst(entry, Instruction::new(InstKind::Unreachable));
         let local = function.forward_local(Symbol::from_raw(7), 2);
         function.set_local_name_is_slot(local, true);
         assert!(function.local_name_is_slot(local));
@@ -1243,14 +1240,7 @@ mod tests {
     fn local_slot_flag_shares_the_def_word() {
         let mut function = Function::new(Symbol::default(), 0);
         let entry = function.add_block(None);
-        let inst = function.add_inst(
-            entry,
-            Instruction {
-                kind: InstKind::Unreachable,
-                metadata: None,
-                debug_records: None,
-            },
-        );
+        let inst = function.add_inst(entry, Instruction::new(InstKind::Unreachable));
         let local = function.add_local(None, 2, inst);
         function.set_local_name_is_slot(local, true);
         assert!(function.local_name_is_slot(local));
@@ -1273,14 +1263,7 @@ mod tests {
         let param = function.add_param(None, 1, Vec::new());
         assert_eq!(param, 0);
         let entry = function.add_block(Some(Symbol::default()));
-        let inst = function.add_inst(
-            entry,
-            Instruction {
-                kind: InstKind::Unreachable,
-                metadata: None,
-                debug_records: None,
-            },
-        );
+        let inst = function.add_inst(entry, Instruction::new(InstKind::Unreachable));
         let local = function.add_local(None, 2, inst);
         function.set_inst_result(inst, Some(local));
         assert_eq!(function.inst_result(inst), Some(local));
@@ -1288,7 +1271,8 @@ mod tests {
         assert_eq!(function.block_count(), 1);
         assert_eq!(core::mem::size_of::<Local>(), 8);
         assert_eq!(core::mem::size_of::<Block>(), 32);
-        assert_eq!(core::mem::size_of::<Function>(), 160);
+        // 16 bytes of it are the instruction metadata tables' handle.
+        assert_eq!(core::mem::size_of::<Function>(), 176);
     }
 
     #[test]
@@ -1433,14 +1417,7 @@ mod tests {
         assert_eq!(function.local(param).def(), None);
 
         let entry = function.add_block(None);
-        let inst = function.add_inst(
-            entry,
-            Instruction {
-                kind: InstKind::Unreachable,
-                metadata: None,
-                debug_records: None,
-            },
-        );
+        let inst = function.add_inst(entry, Instruction::new(InstKind::Unreachable));
         let local = function.add_local(None, 2, inst);
         assert_eq!(function.inst_result(inst), None);
         assert_eq!(function.local_name(local), None);

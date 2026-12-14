@@ -119,7 +119,10 @@ fn disassemble(argv0: &str, input: &str, output: &str, dont_print: bool) -> Resu
     } else {
         Box::new(fs::File::create(&path).map_err(|error| format!("{}\n", io_message(&error)))?)
     };
-    let mut writer = BufWriter::with_capacity(1 << 20, sink);
+    // The printer hands over text in chunks of about 64 KiB (a function, or
+    // a run of globals or metadata nodes), so a buffer of the same size keeps
+    // writes few without holding a large block of output in memory.
+    let mut writer = BufWriter::with_capacity(64 * 1024, sink);
     let written = (|| -> io::Result<()> {
         writeln!(writer, "; ModuleID = '{module_id}'")?;
         print_module_chunks(&module, &mut |chunk| writer.write_all(chunk.as_bytes()))?;

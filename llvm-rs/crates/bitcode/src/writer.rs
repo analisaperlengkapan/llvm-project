@@ -1,6 +1,6 @@
 //! LLVM bitcode writer for the Track B IR subset.
 
-use llvm_rust_ir::debug::{DebugKind, DebugNode, DebugRecord, DebugRecordKind};
+use llvm_rust_ir::debug::{DebugKind, DebugLocation, DebugNode, DebugRecord, DebugRecordKind};
 use llvm_rust_ir::inst::alignment_value;
 use llvm_rust_ir::summary::{
     GlobalSummary, ImportType, ModuleSummary, RefKind, SummaryFlags, SummaryKind, TypeIdSummary,
@@ -9,8 +9,8 @@ use llvm_rust_ir::summary::{
 use llvm_rust_ir::ty::write_type;
 use llvm_rust_ir::{
     Attribute, BinOp, BlockId, CallData, CastOp, CmpXchgData, ConstExpr, ConstId, ConstKind,
-    FastMath, FcmpPred, FuncId, Function, GepExpr, GlobalId, GlobalKind, IcmpPred, InlineAsmData,
-    InsertValueData, InstId, InstKind, Instruction, IntFlags, Linkage, Metadata,
+    DEBUG_LOC_KIND, FastMath, FcmpPred, FuncId, Function, GepExpr, GlobalId, GlobalKind, IcmpPred,
+    InlineAsmData, InsertValueData, InstId, InstKind, Instruction, IntFlags, Linkage, Metadata,
     MetadataAttachment, MetadataId, MetadataOperand, Module, Operand, OperandKind, TailKind, Type,
     TypeId, UseListOrder, UseListTarget, Visibility,
 };
@@ -431,6 +431,10 @@ fn enumerate_metadata_ids(module: &Module) -> (Vec<u64>, Vec<MetadataId>) {
             Metadata::Debug(node) if node.is_arg_list() => {}
             Metadata::Debug(node) if node.distinct => distinct.push(*id),
             Metadata::Debug(_) => nodes.push(*id),
+            Metadata::Location { distinct: true, .. } => distinct.push(*id),
+            Metadata::Location {
+                distinct: false, ..
+            } => nodes.push(*id),
             Metadata::Placeholder => nodes.push(*id),
             Metadata::LocalValue { .. } => {}
         }
@@ -752,8 +756,16 @@ impl<'a> Writer<'a> {
                     &mut metadata_kind_ids,
                 );
             }
-            for (_, inst) in function.insts.iter() {
-                for attachment in inst.metadata() {
+            for inst_id in function.inst_metadata.ids() {
+                let inst_metadata = function.inst_metadata.get(inst_id);
+                if inst_metadata.debug_loc.is_some() {
+                    intern_metadata_kind(
+                        DEBUG_LOC_KIND,
+                        &mut metadata_kinds,
+                        &mut metadata_kind_ids,
+                    );
+                }
+                for attachment in inst_metadata.metadata {
                     intern_metadata_kind(
                         &attachment.kind,
                         &mut metadata_kinds,
@@ -1806,22 +1818,35 @@ impl<'a> Writer<'a> {
         attachment.kind != "dbg" || module.debug_info_version() == Some(3)
     }
 
-    fn debug_loc_uses_record(module: &Module, attachment: &MetadataAttachment) -> bool {
-        if attachment.kind != "dbg" {
-            return false;
-        }
-        matches!(
-            module.metadata(attachment.node),
-            Metadata::Debug(node) if matches!(node.kind, llvm_rust_ir::DebugKind::Location { .. })
-        )
+    /// Whether a `!dbg` node is a DILocation, which FUNC_CODE_DEBUG_LOC
+    /// carries. Any other `!dbg` node goes in a METADATA_ATTACHMENT record.
+    fn is_debug_location(module: &Module, node: MetadataId) -> bool {
+        matches!(module.metadata(node), Metadata::Location { .. })
+    }
+
+    /// The `!dbg` attachment of `inst` when it needs a METADATA_ATTACHMENT
+    /// record because its node is not a DILocation. Rare, so the owned
+    /// attachment it builds costs nothing in the common case.
+    fn debug_loc_attachment_record(
+        module: &Module,
+        debug_loc: Option<MetadataId>,
+    ) -> Option<MetadataAttachment> {
+        debug_loc
+            .filter(|&node| !Self::is_debug_location(module, node))
+            .map(|node| MetadataAttachment {
+                kind: DEBUG_LOC_KIND.to_string(),
+                node,
+            })
     }
 
     fn write_function_metadata_attachments(&mut self, function: &Function) -> Result<()> {
         let has_attachments = !function.metadata().is_empty()
-            || function.insts.iter().any(|(_, inst)| {
-                inst.metadata()
-                    .iter()
-                    .any(|attachment| !Self::debug_loc_uses_record(self.module, attachment))
+            || function.inst_metadata.ids().any(|inst| {
+                let inst_metadata = function.inst_metadata.get(inst);
+                !inst_metadata.metadata.is_empty()
+                    || inst_metadata
+                        .debug_loc
+                        .is_some_and(|node| !Self::is_debug_location(self.module, node))
             });
         if !has_attachments {
             return Ok(());
@@ -1844,20 +1869,21 @@ impl<'a> Writer<'a> {
         let mut ordinal = 0u64;
         for (_, block) in function.blocks_in_order() {
             for inst_id in &block.insts {
-                let inst = function.insts.get(*inst_id);
-                let has_kept_attachment = inst.metadata().iter().any(|attachment| {
-                    Self::attachment_is_live(self.module, attachment)
-                        && !Self::debug_loc_uses_record(self.module, attachment)
-                });
+                let inst_metadata = function.inst_metadata.get(*inst_id);
+                let debug_loc =
+                    Self::debug_loc_attachment_record(self.module, inst_metadata.debug_loc);
+                let others = inst_metadata.metadata;
+                let has_kept_attachment = debug_loc
+                    .iter()
+                    .chain(others)
+                    .any(|attachment| Self::attachment_is_live(self.module, attachment));
                 if !has_kept_attachment {
                     ordinal += 1;
                     continue;
                 }
                 record.push(ordinal);
-                for attachment in inst.metadata() {
-                    if !Self::attachment_is_live(self.module, attachment)
-                        || Self::debug_loc_uses_record(self.module, attachment)
-                    {
+                for attachment in debug_loc.iter().chain(others) {
+                    if !Self::attachment_is_live(self.module, attachment) {
                         continue;
                     }
                     self.push_attachment_pair(&mut record, attachment)?;
@@ -1981,6 +2007,27 @@ impl<'a> Writer<'a> {
             ConstKind::Int(value) if *value <= u128::from(u64::MAX) => Some(*value as u64),
             _ => None,
         }
+    }
+
+    fn write_location_record(&mut self, distinct: bool, location: &DebugLocation) -> Result<()> {
+        let mut record = std::mem::take(&mut self.record_scratch);
+        record.clear();
+        record.push(u64::from(distinct));
+        record.push(u64::from(location.line));
+        record.push(u64::from(location.column));
+        let scope = location
+            .scope
+            .ok_or_else(|| Error::bitcode("DILocation has no scope"))?;
+        record.push(self.debug_metadata_id(scope)? - 1);
+        record.push(self.debug_opt_id(location.inlined_at)?);
+        record.push(u64::from(location.implicit_code));
+        if location.atom_group != 0 || location.atom_rank != 0 {
+            record.push(location.atom_group);
+            record.push(u64::from(location.atom_rank));
+        }
+        self.stream.emit_record(METADATA_LOCATION, &record);
+        self.record_scratch = record;
+        Ok(())
     }
 
     fn write_debug_record(&mut self, node: &DebugNode) -> Result<()> {
@@ -2556,28 +2603,6 @@ impl<'a> Writer<'a> {
                 record.push(u64::from(*key_instructions));
                 self.stream.emit_record(METADATA_SUBPROGRAM, &record);
             }
-            DebugKind::Location {
-                line,
-                column,
-                scope,
-                inlined_at,
-                implicit_code,
-                atom_group,
-                atom_rank,
-            } => {
-                record.push(u64::from(node.distinct));
-                record.push(u64::from(*line));
-                record.push(u64::from(*column));
-                let scope = scope.ok_or_else(|| Error::bitcode("DILocation has no scope"))?;
-                record.push(self.debug_metadata_id(scope)? - 1);
-                record.push(self.debug_opt_id(*inlined_at)?);
-                record.push(u64::from(*implicit_code));
-                if *atom_group != 0 || *atom_rank != 0 {
-                    record.push(*atom_group);
-                    record.push(u64::from(*atom_rank));
-                }
-                self.stream.emit_record(METADATA_LOCATION, &record);
-            }
             DebugKind::LocalVariable {
                 scope,
                 name,
@@ -2816,6 +2841,9 @@ impl<'a> Writer<'a> {
                     "function-local metadata cannot be emitted in the module block",
                 )),
                 Metadata::Debug(node) => self.write_debug_record(node),
+                Metadata::Location { distinct, location } => {
+                    self.write_location_record(*distinct, location)
+                }
                 Metadata::Node { distinct, operands } => {
                     let mut record = std::mem::take(&mut self.record_scratch);
                     record.clear();
@@ -3357,7 +3385,7 @@ impl<'a> Writer<'a> {
         for (_, block) in function.blocks_in_order() {
             for inst_id in &block.insts {
                 let inst = function.insts.get(*inst_id);
-                for record in inst.debug_records() {
+                for record in function.inst_metadata.debug_records(*inst_id) {
                     refs.clear();
                     record.push_metadata_refs(&mut refs);
                     for &id in &refs {
@@ -3497,8 +3525,9 @@ impl<'a> Writer<'a> {
                 let inst = function.insts.get(*inst_id);
                 let inst_value = self.base_local + next_local;
                 self.write_instruction(function_id, function, inst, *inst_id, inst_value)?;
-                self.write_debug_loc(inst)?;
-                self.write_debug_records(inst)?;
+                let inst_metadata = function.inst_metadata.get(*inst_id);
+                self.write_debug_loc(inst_metadata.debug_loc)?;
+                self.write_debug_records(inst_metadata.debug_records)?;
                 if function.has_inst_result(*inst_id) {
                     next_local += 1;
                 }
@@ -3573,46 +3602,32 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
-    fn write_debug_loc(&mut self, inst: &Instruction) -> Result<()> {
-        let Some(attachment) = inst
-            .metadata()
-            .iter()
-            .find(|attachment| attachment.kind == "dbg")
-        else {
+    fn write_debug_loc(&mut self, debug_loc: Option<MetadataId>) -> Result<()> {
+        let Some(dbg) = debug_loc else {
             return Ok(());
         };
-        let Metadata::Debug(node) = self.module.metadata(attachment.node) else {
+        let Metadata::Location { location, .. } = *self.module.metadata(dbg) else {
             return Err(Error::bitcode("dbg attachment is not a debug location"));
         };
-        let DebugKind::Location {
-            line,
-            column,
-            scope,
-            inlined_at,
-            implicit_code,
-            atom_group,
-            atom_rank,
-        } = &node.kind
-        else {
-            return Err(Error::bitcode("dbg attachment is not a debug location"));
-        };
-        let scope = scope.ok_or_else(|| Error::bitcode("DILocation has no scope"))?;
+        let scope = location
+            .scope
+            .ok_or_else(|| Error::bitcode("DILocation has no scope"))?;
         let mut record = Vec::with_capacity(7);
-        record.push(u64::from(*line));
-        record.push(u64::from(*column));
+        record.push(u64::from(location.line));
+        record.push(u64::from(location.column));
         record.push(self.debug_metadata_id(scope)?);
-        record.push(self.debug_opt_id(*inlined_at)?);
-        record.push(u64::from(*implicit_code));
-        if *atom_group != 0 || *atom_rank != 0 {
-            record.push(*atom_group);
-            record.push(u64::from(*atom_rank));
+        record.push(self.debug_opt_id(location.inlined_at)?);
+        record.push(u64::from(location.implicit_code));
+        if location.atom_group != 0 || location.atom_rank != 0 {
+            record.push(location.atom_group);
+            record.push(u64::from(location.atom_rank));
         }
         self.stream.emit_record(FUNC_DEBUG_LOC, &record);
         Ok(())
     }
 
-    fn write_debug_records(&mut self, inst: &Instruction) -> Result<()> {
-        for record in inst.debug_records() {
+    fn write_debug_records(&mut self, records: &[DebugRecord]) -> Result<()> {
+        for record in records {
             self.write_dbg_record(record)?;
         }
         Ok(())

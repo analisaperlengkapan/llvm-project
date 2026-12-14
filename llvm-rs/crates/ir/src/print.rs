@@ -7,11 +7,11 @@ use llvm_rust_support::{FastHashMap, FastHashSet, Symbol};
 use std::sync::Arc;
 
 use crate::constant::{ConstExpr, ConstId, ConstKind, Constant, GepExpr, InlineAsmData};
-use crate::debug::{self, DebugKind, DebugNode, DebugRecord, DebugRecordKind};
+use crate::debug::{self, DebugKind, DebugLocation, DebugNode, DebugRecord, DebugRecordKind};
 use crate::function::{BlockId, FuncId, Function, LOCAL_SLOT_PREFIX, LocalId};
 use crate::inst::{
     Attribute, BinOp, CallData, CastOp, CmpXchgData, FastMath, FcmpPred, IcmpPred, InsertValueData,
-    InstKind, Instruction, IntFlags, LandingPadClause, OperandBundle, SyncScope, TailKind,
+    InstId, InstKind, Instruction, IntFlags, LandingPadClause, OperandBundle, SyncScope, TailKind,
 };
 use crate::linkage::{Linkage, Visibility};
 use crate::module::{
@@ -69,13 +69,35 @@ pub fn print_module(module: &Module) -> String {
 ///
 /// This keeps the textual output out of a single large allocation, which
 /// matters for large modules where the full string is much larger than one
-/// function body.
+/// function body. Long runs of globals and metadata nodes are flushed every
+/// [`CHUNK_BYTES`] too: the metadata of a module with debug information can
+/// be larger than all of its functions together.
 pub fn print_module_chunks(
     module: &Module,
     emit: &mut dyn FnMut(&str) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     let mut chunk = String::new();
     print_module_into(module, &mut chunk, emit, true)
+}
+
+/// How much text the chunked printer collects in a run of globals or
+/// metadata nodes before it hands the text on.
+const CHUNK_BYTES: usize = 64 * 1024;
+
+/// Hands `out` on once it holds [`CHUNK_BYTES`]. Callers flush only between
+/// two items of one section, never after its last item: the code that joins
+/// sections looks at the trailing newlines of `out`, and so sees the same
+/// text as the unchunked printer.
+fn flush_full(
+    out: &mut String,
+    emit: &mut dyn FnMut(&str) -> std::io::Result<()>,
+    chunked: bool,
+) -> std::io::Result<()> {
+    if chunked && out.len() >= CHUNK_BYTES {
+        emit(out)?;
+        out.clear();
+    }
+    Ok(())
 }
 
 fn print_module_into(
@@ -309,7 +331,10 @@ fn print_module_into(
         constants: ConstantCache::default(),
     };
     let globals = module.ordered_globals();
-    for id in &globals {
+    for (index, id) in globals.iter().enumerate() {
+        if index != 0 {
+            flush_full(out, emit, chunked)?;
+        }
         print_global(
             module,
             *id,
@@ -324,7 +349,10 @@ fn print_module_into(
     if !globals.is_empty() && (!aliases.is_empty() || !ifuncs.is_empty()) {
         out.push('\n');
     }
-    for id in &aliases {
+    for (index, id) in aliases.iter().enumerate() {
+        if index != 0 {
+            flush_full(out, emit, chunked)?;
+        }
         print_global(
             module,
             *id,
@@ -337,7 +365,10 @@ fn print_module_into(
     if !aliases.is_empty() && !ifuncs.is_empty() {
         out.push('\n');
     }
-    for id in &ifuncs {
+    for (index, id) in ifuncs.iter().enumerate() {
+        if index != 0 {
+            flush_full(out, emit, chunked)?;
+        }
         print_global(
             module,
             *id,
@@ -422,7 +453,9 @@ fn print_module_into(
         &cache.metadata_ids,
         !first_function || !group_texts.is_empty(),
         out,
-    );
+        emit,
+        chunked,
+    )?;
     print_summary(module, out, emitted_blank);
     if chunked && !out.is_empty() {
         emit(out)?;
@@ -1035,14 +1068,19 @@ fn print_metadata(
     ids: &FastHashMap<MetadataId, u32>,
     has_previous: bool,
     out: &mut String,
-) {
+    emit: &mut dyn FnMut(&str) -> std::io::Result<()>,
+    chunked: bool,
+) -> std::io::Result<()> {
     if module.named_metadata.is_empty() && ordered.is_empty() {
-        return;
+        return Ok(());
     }
     if (has_previous || !out.is_empty()) && !out.ends_with("\n\n") {
         out.push('\n');
     }
-    for (name, nodes) in &module.named_metadata {
+    for (index, (name, nodes)) in module.named_metadata.iter().enumerate() {
+        if index != 0 {
+            flush_full(out, emit, chunked)?;
+        }
         out.push('!');
         write_metadata_identifier(out, module.name(*name));
         out.push_str(" = !{");
@@ -1063,7 +1101,10 @@ fn print_metadata(
     if !module.named_metadata.is_empty() && !ordered.is_empty() {
         out.push('\n');
     }
-    for id in ordered {
+    for (index, id) in ordered.iter().enumerate() {
+        if index != 0 {
+            flush_full(out, emit, chunked)?;
+        }
         let number = ids.get(id).copied().unwrap_or(0);
         out.push('!');
         write_u64(out, u64::from(number));
@@ -1080,6 +1121,12 @@ fn print_metadata(
                     out.push_str("distinct ");
                 }
                 write_debug_node(module, node, ids, out);
+            }
+            Metadata::Location { distinct, location } => {
+                if *distinct {
+                    out.push_str("distinct ");
+                }
+                write_debug_location(module, location, ids, out);
             }
             Metadata::String(text) => {
                 out.push('!');
@@ -1101,6 +1148,7 @@ fn print_metadata(
         }
         out.push('\n');
     }
+    Ok(())
 }
 
 fn write_metadata_node(
@@ -1372,6 +1420,38 @@ fn write_debug_record(
             out.push_str(", ");
         }
         write_debug_ref(module, record.debug_loc, ids, out);
+    }
+    out.push(')');
+}
+
+fn write_debug_location(
+    module: &Module,
+    location: &DebugLocation,
+    ids: &FastHashMap<MetadataId, u32>,
+    out: &mut String,
+) {
+    out.push_str("!DILocation(line: ");
+    write_u64(out, u64::from(location.line));
+    if location.column != 0 {
+        out.push_str(", column: ");
+        write_u64(out, u64::from(location.column));
+    }
+    out.push_str(", scope: ");
+    write_debug_ref(module, location.scope, ids, out);
+    if location.inlined_at.is_some() {
+        out.push_str(", inlinedAt: ");
+        write_debug_ref(module, location.inlined_at, ids, out);
+    }
+    if location.implicit_code {
+        out.push_str(", isImplicitCode: true");
+    }
+    if location.atom_group != 0 {
+        out.push_str(", atomGroup: ");
+        write_u64(out, location.atom_group);
+    }
+    if location.atom_rank != 0 {
+        out.push_str(", atomRank: ");
+        write_u64(out, u64::from(location.atom_rank));
     }
     out.push(')');
 }
@@ -2246,40 +2326,6 @@ fn write_debug_node(
                 out.push_str("true");
             }
         }
-        DebugKind::Location {
-            line,
-            column,
-            scope,
-            inlined_at,
-            implicit_code,
-            atom_group,
-            atom_rank,
-        } => {
-            debug_field(out, &mut first, "line");
-            write_u64(out, u64::from(*line));
-            if *column != 0 {
-                debug_field(out, &mut first, "column");
-                write_u64(out, u64::from(*column));
-            }
-            debug_field(out, &mut first, "scope");
-            write_debug_ref(module, *scope, ids, out);
-            if inlined_at.is_some() {
-                debug_field(out, &mut first, "inlinedAt");
-                write_debug_ref(module, *inlined_at, ids, out);
-            }
-            if *implicit_code {
-                debug_field(out, &mut first, "isImplicitCode");
-                out.push_str("true");
-            }
-            if *atom_group != 0 {
-                debug_field(out, &mut first, "atomGroup");
-                write_u64(out, *atom_group);
-            }
-            if *atom_rank != 0 {
-                debug_field(out, &mut first, "atomRank");
-                write_u64(out, u64::from(*atom_rank));
-            }
-        }
         DebugKind::LocalVariable {
             scope,
             name,
@@ -2436,10 +2482,14 @@ fn write_debug_node(
             write_debug_ref(module, *scope, ids, out);
             debug_field(out, &mut first, "declaration");
             write_debug_ref(module, *declaration, ids, out);
-            debug_field(out, &mut first, "name");
-            write_debug_string(module, *name, ids, out);
-            debug_field(out, &mut first, "file");
-            write_debug_ref(module, *file, ids, out);
+            if !name.is_none_or(|name| debug_string_is_empty(module, name)) {
+                debug_field(out, &mut first, "name");
+                write_debug_string(module, *name, ids, out);
+            }
+            if file.is_some() {
+                debug_field(out, &mut first, "file");
+                write_debug_ref(module, *file, ids, out);
+            }
             if *line != 0 {
                 debug_field(out, &mut first, "line");
                 write_u64(out, u64::from(*line));
@@ -2711,6 +2761,12 @@ fn write_metadata_inline(
                 out.push_str("distinct ");
             }
             write_debug_node(module, node, ids, out);
+        }
+        Metadata::Location { distinct, location } => {
+            if *distinct {
+                out.push_str("distinct ");
+            }
+            write_debug_location(module, location, ids, out);
         }
         Metadata::Placeholder => out.push_str("null"),
     }
@@ -3676,7 +3732,7 @@ fn print_function(
         }
         for &inst_id in &block.insts {
             let inst = &function.insts[inst_id];
-            for record in inst.debug_records() {
+            for record in function.inst_metadata.debug_records(inst_id) {
                 out.push_str("    ");
                 write_debug_record(module, record, &cache.metadata_ids, out);
                 out.push('\n');
@@ -3690,6 +3746,7 @@ fn print_function(
             write_instruction(
                 module,
                 function,
+                inst_id,
                 inst,
                 function.inst_result(inst_id),
                 &block_positions,
@@ -3898,6 +3955,7 @@ fn block_predecessors(function: &Function) -> Vec<Vec<BlockId>> {
 fn write_instruction(
     module: &Module,
     function: &Function,
+    inst_id: InstId,
     inst: &Instruction,
     result: Option<LocalId>,
     positions: &[Option<usize>],
@@ -4537,9 +4595,13 @@ fn write_instruction(
         }
         InstKind::Unreachable => out.push_str("unreachable"),
     }
-    let mut attachments: Vec<_> = inst.metadata().iter().collect();
-    attachments.sort_by_key(|attachment| u8::from(attachment.kind != "dbg"));
-    for attachment in attachments {
+    // `!dbg` first, as C++ `getAllMetadata` orders attachments.
+    let inst_metadata = function.inst_metadata.get(inst_id);
+    if let Some(node) = inst_metadata.debug_loc {
+        out.push_str(", !dbg ");
+        write_metadata_operand(module, node, cache, out);
+    }
+    for attachment in inst_metadata.metadata {
         out.push_str(", !");
         write_metadata_identifier(out, &attachment.kind);
         out.push(' ');
@@ -5691,18 +5753,13 @@ fn write_float(module: &Module, ty: TypeId, bits: u64, out: &mut String) {
         out.push_str(&text);
         return;
     }
+    // Decimal when the text reads back as the same value, as in C++. Six
+    // digits always read back as the same half or bfloat.
+    let decimal = |bits: u64| crate::float::decimal_text(u128::from(bits), kind);
     match kind {
-        FloatKind::Half => {
-            let bits = (bits & 0xffff) as u16;
-            if let Some(text) = decimal_float_text(crate::float::half_to_f64(bits), |_| true) {
-                out.push_str(&text);
-            } else {
-                let _ = write!(out, "f0x{:04X}", bits);
-            }
-        }
-        FloatKind::BFloat => {
-            let bits = (bits & 0xffff) as u16;
-            if let Some(text) = decimal_float_text(crate::float::bfloat_to_f64(bits), |_| true) {
+        FloatKind::Half | FloatKind::BFloat => {
+            let bits = bits & 0xffff;
+            if let Some(text) = decimal(bits) {
                 out.push_str(&text);
             } else {
                 let _ = write!(out, "f0x{:04X}", bits);
@@ -5710,17 +5767,21 @@ fn write_float(module: &Module, ty: TypeId, bits: u64, out: &mut String) {
         }
         FloatKind::Float => {
             let bits = bits as u32;
-            if let Some(text) = decimal_float_text(f64::from(f32::from_bits(bits)), |value| {
-                (value as f32).to_bits() == bits
-            }) {
+            if let Some(text) = decimal(u64::from(bits))
+                && text
+                    .parse::<f32>()
+                    .is_ok_and(|value| value.to_bits() == bits)
+            {
                 out.push_str(&text);
             } else {
                 let _ = write!(out, "f0x{bits:08X}");
             }
         }
         FloatKind::Double => {
-            if let Some(text) =
-                decimal_float_text(f64::from_bits(bits), |value| value.to_bits() == bits)
+            if let Some(text) = decimal(bits)
+                && text
+                    .parse::<f64>()
+                    .is_ok_and(|value| value.to_bits() == bits)
             {
                 out.push_str(&text);
             } else {
@@ -5748,14 +5809,22 @@ fn write_float128(module: &Module, ty: TypeId, bits: u128, out: &mut String) {
         out.push_str(&text);
         return;
     }
-    let exact = match kind {
-        FloatKind::Fp128 => crate::float::fp128_to_f64_exact(bits),
-        FloatKind::X86Fp80 => crate::float::x86_to_f64_exact(bits),
-        FloatKind::PpcFp128 => crate::float::ppc_to_f64_exact(bits),
-        _ => None,
+    // C++ reads an x87 pseudo-denormal (exponent field zero, integer bit
+    // set) as the value with exponent field one, and writes that encoding
+    // back (`initFromAPInt`, `convertIEEEFloatToAPInt`). Its decimal check
+    // compares values, so both encodings must read back from the decimal as
+    // the one with exponent field one, which is also the hex fallback.
+    let bits = match kind {
+        FloatKind::X86Fp80 => {
+            let mut bits = bits & ((1u128 << 80) - 1);
+            if (bits >> 64) & 0x7fff == 0 && bits & (1u128 << 63) != 0 {
+                bits |= 1u128 << 64;
+            }
+            bits
+        }
+        _ => bits,
     };
-    if let Some(value) = exact
-        && let Some(text) = decimal_float_text(value, |parsed| parsed.to_bits() == value.to_bits())
+    if let Some(text) = crate::float::decimal_text(bits, kind)
         && crate::parser::parse_float_bits(&text, kind) == Some(bits)
     {
         out.push_str(&text);
@@ -5763,10 +5832,6 @@ fn write_float128(module: &Module, ty: TypeId, bits: u128, out: &mut String) {
     }
     match kind {
         FloatKind::X86Fp80 => {
-            let mut bits = bits & ((1u128 << 80) - 1);
-            if (bits >> 64) & 0x7fff == 0 && bits & (1u128 << 63) != 0 {
-                bits |= 1u128 << 64;
-            }
             let _ = write!(out, "f0x{bits:020X}");
         }
         FloatKind::PpcFp128 => {
@@ -5774,53 +5839,10 @@ fn write_float128(module: &Module, ty: TypeId, bits: u128, out: &mut String) {
             let high = (bits >> 64) as u64;
             let _ = write!(out, "f0x{low:016X}{high:016X}");
         }
-        FloatKind::Fp128 => {
-            if let Some(text) = crate::float::fp128_decimal_text(bits)
-                && crate::parser::parse_float_bits(&text, kind) == Some(bits)
-            {
-                out.push_str(&text);
-            } else {
-                let _ = write!(out, "f0x{bits:032X}");
-            }
-        }
         _ => {
             let _ = write!(out, "f0x{bits:032X}");
         }
     }
-}
-
-fn decimal_float_text(value: f64, round_trips: impl Fn(f64) -> bool) -> Option<String> {
-    if !value.is_finite() {
-        return None;
-    }
-    let text = format!("{value:.5e}");
-    let parsed: f64 = text.parse().ok()?;
-    if !round_trips(parsed) {
-        return None;
-    }
-    let (mantissa, exponent) = text.split_once('e')?;
-    let mut mantissa = mantissa.to_string();
-    while mantissa
-        .split_once('.')
-        .is_some_and(|(_, fraction)| fraction.len() < 6)
-    {
-        mantissa.push('0');
-    }
-    let (sign, digits) = match exponent.strip_prefix('-') {
-        Some(digits) => ('-', digits),
-        None => ('+', exponent.strip_prefix('+').unwrap_or(exponent)),
-    };
-    let digits = digits.trim_start_matches('0');
-    let digits = if digits.is_empty() { "0" } else { digits };
-    let mut out = String::with_capacity(text.len() + 1);
-    out.push_str(&mantissa);
-    out.push('e');
-    out.push(sign);
-    if digits.len() < 2 {
-        out.push('0');
-    }
-    out.push_str(digits);
-    Some(out)
 }
 
 fn write_int_flags(flags: IntFlags, out: &mut String) {

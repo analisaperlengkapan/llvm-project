@@ -15,6 +15,39 @@ pub struct DebugNode {
     pub kind: DebugKind,
 }
 
+/// A `!DILocation`, stored inline in the metadata table.
+///
+/// Locations are about half of the metadata nodes in a module with debug
+/// info. As a boxed [`DebugNode`] each one took a 128-byte allocation; this
+/// struct is 24 bytes, so `Metadata::Location` fits in the 32 bytes every
+/// metadata entry already takes. The column keeps 16 bits, as LLVM's does
+/// (see [`location_column`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct DebugLocation {
+    pub line: u32,
+    pub column: u16,
+    pub atom_rank: u8,
+    pub implicit_code: bool,
+    pub scope: Option<MetadataId>,
+    pub inlined_at: Option<MetadataId>,
+    pub atom_group: u64,
+}
+
+impl DebugLocation {
+    /// Rewrites every metadata reference in the location.
+    pub fn remap_metadata_refs(&mut self, f: impl Fn(MetadataId) -> MetadataId) {
+        self.scope = self.scope.map(&f);
+        self.inlined_at = self.inlined_at.map(&f);
+    }
+
+    /// Appends every metadata operand to `out`: the scope, then the
+    /// inlined-at location.
+    pub fn push_metadata_refs(&self, out: &mut Vec<MetadataId>) {
+        out.extend(self.scope);
+        out.extend(self.inlined_at);
+    }
+}
+
 /// The supported specialized debug metadata kinds.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum DebugKind {
@@ -99,15 +132,6 @@ pub enum DebugKind {
         annotations: Option<MetadataId>,
         target_func_name: Option<MetadataId>,
         key_instructions: bool,
-    },
-    Location {
-        line: u32,
-        column: u32,
-        scope: Option<MetadataId>,
-        inlined_at: Option<MetadataId>,
-        implicit_code: bool,
-        atom_group: u64,
-        atom_rank: u8,
     },
     LocalVariable {
         scope: Option<MetadataId>,
@@ -390,6 +414,25 @@ impl DebugRecord {
         }
     }
 
+    /// Rewrites every metadata operand in place.
+    pub fn remap_metadata_refs(&mut self, mut f: impl FnMut(MetadataId) -> MetadataId) {
+        for id in [
+            &mut self.variable,
+            &mut self.location,
+            &mut self.expression,
+            &mut self.assign_id,
+            &mut self.address,
+            &mut self.address_expression,
+            &mut self.label,
+            &mut self.debug_loc,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            *id = f(*id);
+        }
+    }
+
     /// Appends every metadata operand to `out`.
     pub fn push_metadata_refs(&self, out: &mut Vec<MetadataId>) {
         for id in [
@@ -408,6 +451,22 @@ impl DebugRecord {
             out.push(id);
         }
     }
+}
+
+/// Returns a `DILocation` column as LLVM stores it.
+///
+/// `DILocation::getImpl` keeps 16 bits of column and sets a wider one to 0
+/// (unknown) instead of wrapping it.
+pub const fn location_column(column: u32) -> u16 {
+    if column >= 1 << 16 { 0 } else { column as u16 }
+}
+
+/// Returns a `DILocation` atom group as LLVM stores it.
+///
+/// `DILocation::getImpl` keeps 60 bits and sets a wider group to 0, because
+/// truncating it would wrap into another valid group.
+pub const fn location_atom_group(atom_group: u64) -> u64 {
+    if atom_group >= 1 << 60 { 0 } else { atom_group }
 }
 
 /// Returns true for a supported specialized debug tag.
@@ -562,9 +621,6 @@ impl DebugKind {
                 annotations,
                 target_func_name
             ),
-            DebugKind::Location {
-                scope, inlined_at, ..
-            } => remap!(scope, inlined_at),
             DebugKind::LocalVariable {
                 scope,
                 name,
@@ -778,7 +834,6 @@ impl DebugNode {
             DebugKind::SubroutineType { .. } => "DISubroutineType",
             DebugKind::CompileUnit { .. } => "DICompileUnit",
             DebugKind::Subprogram { .. } => "DISubprogram",
-            DebugKind::Location { .. } => "DILocation",
             DebugKind::LocalVariable { .. } => "DILocalVariable",
             DebugKind::LexicalBlock { .. } => "DILexicalBlock",
             DebugKind::LexicalBlockFile { .. } => "DILexicalBlockFile",
@@ -925,12 +980,6 @@ impl DebugNode {
                 push(*thrown_types);
                 push(*annotations);
                 push(*target_func_name);
-            }
-            DebugKind::Location {
-                scope, inlined_at, ..
-            } => {
-                push(*scope);
-                push(*inlined_at);
             }
             DebugKind::LocalVariable {
                 scope,
@@ -2456,6 +2505,16 @@ mod tests {
             parse_expression_op("DW_OP_LLVM_extract_bits_zext"),
             Some(0x1007)
         );
+    }
+
+    #[test]
+    fn location_fields_are_clamped_like_llvm() {
+        assert_eq!(location_column(0xffff), 0xffff);
+        assert_eq!(location_column(0x1_0000), 0);
+        assert_eq!(location_column(u32::MAX), 0);
+        assert_eq!(location_atom_group((1 << 60) - 1), (1 << 60) - 1);
+        assert_eq!(location_atom_group(1 << 60), 0);
+        assert_eq!(location_atom_group(u64::MAX), 0);
     }
 
     #[test]

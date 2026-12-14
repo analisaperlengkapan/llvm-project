@@ -295,6 +295,23 @@ def metadata_named_many(n):
 
 
 @shape(2000)
+def alias_scope_domains(n):
+    # Domains without the i1 disjoint flag, which the reader upgrades: half
+    # self-named distinct nodes, half uniqued named nodes.
+    s = "declare void @llvm.experimental.noalias.scope.decl(metadata)\n"
+    s += "define void @f(ptr %p) {\n"
+    for k in range(n):
+        s += f"  call void @llvm.experimental.noalias.scope.decl(metadata !{3 * k})\n"
+        s += f"  store i32 {k}, ptr %p, !alias.scope !{3 * k}, !noalias !{3 * k}\n"
+    s += "  ret void\n}\n"
+    for k in range(n):
+        a, b, c = 3 * k, 3 * k + 1, 3 * k + 2
+        s += f"!{a} = !{{!{b}}}\n!{b} = distinct !{{!{b}, !{c}, !\"s{k}\"}}\n"
+        s += f"!{c} = distinct !{{!{c}, !\"d{k}\"}}\n" if k % 2 else f"!{c} = !{{!\"d{k}\"}}\n"
+    return s
+
+
+@shape(2000)
 def instruction_attachments(n):
     s = "define void @f(ptr %p) {\n"
     s += "".join(f"  store i32 {k}, ptr %p, !tag !{k}\n" for k in range(n))
@@ -329,6 +346,15 @@ def debug_records(n):
     s += "  ret void\n}\n" + DEBUG_HEAD
     s += "".join(f"!{k + 10} = !DILocalVariable(name: \"v{k}\", scope: !4, file: !1, line: {k + 1}, type: !6)\n" for k in range(n))
     return s + "".join(f"!{n + k + 10} = !DILocation(line: {k + 1}, scope: !4)\n" for k in range(n))
+
+
+@shape(2000)
+def records_on_one_instruction(n):
+    s = "define void @f(i32 %a) !dbg !4 {\n"
+    s += "".join(f"    #dbg_value(i32 {k}, !{k + 10}, !DIExpression(), !{n + 10})\n" for k in range(n))
+    s += f"  ret void, !dbg !{n + 10}\n}}\n" + DEBUG_HEAD
+    s += "".join(f"!{k + 10} = !DILocalVariable(name: \"v{k}\", scope: !4, file: !1, line: {k + 1}, type: !6)\n" for k in range(n))
+    return s + f"!{n + 10} = !DILocation(line: 1, scope: !4)\n"
 
 
 @shape(2000)
@@ -447,6 +473,25 @@ def upgraded_intrinsics_distinct(n):
         s += f"declare i{w} @llvm.ctlz.i{w}(i{w}, i1)\n"
         s += f"define i{w} @f{k}(i{w} %x) {{\n  %r = call i{w} @llvm.ctlz.i{w}(i{w} %x, i1 false)\n  ret i{w} %r\n}}\n"
     return s
+
+
+@shape(4000)
+def fp16_conversions_one_block(n):
+    # The upgrade replaces every call with two casts in its place; in one
+    # block, placing them must not scan the block once per call.
+    s = "declare i16 @llvm.convert.to.fp16(float)\ndefine void @f(float %x) {\n"
+    s += "".join(f"  %r{k} = call i16 @llvm.convert.to.fp16(float %x)\n" for k in range(n))
+    return s + "  ret void\n}\n"
+
+
+@shape(2000)
+def global_gep_shared_fields(n):
+    # Each struct holds the one before it twice: N types, 2^N paths. The
+    # reader asks whether a global GEP's source type holds a scalable
+    # vector, which must cost once per type, not once per path.
+    s = "%t0 = type { i8 }\n"
+    s += "".join(f"%t{k} = type {{ %t{k - 1}, %t{k - 1} }}\n" for k in range(1, n + 1))
+    return s + f"@g = global ptr getelementptr (%t{n}, ptr null, i64 1)\n"
 
 
 @shape(2000)

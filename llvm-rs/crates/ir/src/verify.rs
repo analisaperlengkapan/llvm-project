@@ -11,7 +11,7 @@ use crate::function::{FuncId, Function, LocalId};
 use crate::inline_asm::{ConstraintKind, parse_constraints};
 use crate::inst::{
     AtomicOrdering, AtomicRmwOp, Attribute, CallData, CastOp, CmpXchgData, GepIndex,
-    InsertValueData, InstKind, Instruction, LandingPadClause, MetadataAttachment,
+    InsertValueData, InstId, InstKind, Instruction, LandingPadClause,
 };
 use crate::linkage::{Linkage, Visibility};
 use crate::module::{Global, GlobalKind, Metadata, MetadataId, MetadataOperand, Module};
@@ -382,10 +382,23 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
                     }
                 }
             }
-            Metadata::Debug(node) => {
-                verify_debug_node(module, node, live.contains(&id), errors);
+            Metadata::Debug(_) | Metadata::Location { .. } => {
                 let mut refs = Vec::new();
-                node.push_metadata_refs(&mut refs);
+                match metadata {
+                    Metadata::Debug(node) => {
+                        verify_debug_node(module, node, live.contains(&id), errors);
+                        node.push_metadata_refs(&mut refs);
+                    }
+                    Metadata::Location { location, .. } => {
+                        if location.scope.is_none() {
+                            errors.push(Error::verify(
+                                "missing required field 'scope' on !DILocation",
+                            ));
+                        }
+                        location.push_metadata_refs(&mut refs);
+                    }
+                    _ => unreachable!("matched a debug entry"),
+                }
                 for referenced in refs {
                     match module.metadata.try_get(referenced) {
                         Some(Metadata::Placeholder) => errors.push(Error::verify(
@@ -404,7 +417,7 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
     for (name, nodes) in &module.named_metadata {
         for id in nodes {
             match module.metadata.try_get(*id) {
-                Some(Metadata::Node { .. } | Metadata::Debug(_)) => {}
+                Some(Metadata::Node { .. } | Metadata::Debug(_) | Metadata::Location { .. }) => {}
                 _ => errors.push(Error::verify(format!(
                     "named metadata `!{}` references a non-node entry",
                     module.name(*name)
@@ -413,7 +426,7 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
         }
     }
     for (_, function) in module.functions.iter() {
-        verify_attachments(module, function.metadata(), errors);
+        verify_attachments(module, function.metadata().iter().map(|a| a.node), errors);
         if !function.is_declaration {
             for kind in ["prof", "kcfi_type"] {
                 let count = function
@@ -428,22 +441,20 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
                 }
             }
         }
-        for (_, instruction) in function.insts.iter() {
-            verify_attachments(module, instruction.metadata(), errors);
-            for attachment in instruction.metadata() {
-                if attachment.kind == "dbg"
-                    && !matches!(
-                        module.metadata(attachment.node),
-                        Metadata::Debug(node) if matches!(node.kind, DebugKind::Location { .. })
-                    )
-                {
-                    errors.push(Error::verify(
-                        "invalid !dbg attachment: expected DILocation",
-                    ));
-                }
+        for (inst_id, instruction) in function.insts.iter() {
+            let inst_metadata = function.inst_metadata.get(inst_id);
+            verify_attachments(module, inst_metadata.nodes(), errors);
+            for attachment in inst_metadata.metadata {
                 if matches!(attachment.kind.as_str(), "alias.scope" | "noalias") {
                     verify_alias_scope_list(module, attachment.node, false, errors);
                 }
+            }
+            if let Some(node) = inst_metadata.debug_loc
+                && !matches!(module.metadata(node), Metadata::Location { .. })
+            {
+                errors.push(Error::verify(
+                    "invalid !dbg attachment: expected DILocation",
+                ));
             }
             if let InstKind::Call { data, .. } = &instruction.kind
                 && let OperandKind::Function(callee) = data.callee.kind()
@@ -459,12 +470,9 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
                     )),
                 }
             }
-            for record in instruction.debug_records() {
+            for record in inst_metadata.debug_records {
                 if let Some(id) = record.debug_loc
-                    && !matches!(
-                        module.metadata(id),
-                        Metadata::Debug(node) if matches!(node.kind, DebugKind::Location { .. })
-                    )
+                    && !matches!(module.metadata(id), Metadata::Location { .. })
                 {
                     errors.push(Error::verify(
                         "invalid !dbg metadata for debug record: expected DILocation",
@@ -487,7 +495,7 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
         }
     }
     for (_, global) in module.globals.iter() {
-        verify_attachments(module, global.metadata(), errors);
+        verify_attachments(module, global.metadata().iter().map(|a| a.node), errors);
     }
 }
 
@@ -497,13 +505,25 @@ fn metadata_operand_node(module: &Module, operand: &MetadataOperand) -> Option<M
         MetadataOperand::Inline(id)
             if matches!(
                 module.metadata(*id),
-                Metadata::Node { .. } | Metadata::Debug(_)
+                Metadata::Node { .. } | Metadata::Debug(_) | Metadata::Location { .. }
             ) =>
         {
             Some(*id)
         }
         _ => None,
     }
+}
+
+/// `mdconst::dyn_extract_or_null<ConstantInt>` with a bit width of 1.
+fn metadata_operand_is_bool(module: &Module, operand: &MetadataOperand) -> bool {
+    let (MetadataOperand::Inline(id) | MetadataOperand::Node(id)) = operand else {
+        return false;
+    };
+    let Metadata::Value { ty, value } = module.metadata(*id) else {
+        return false;
+    };
+    matches!(module.types.get(*ty), Type::Int(1))
+        && matches!(module.constant(*value).kind, ConstKind::Int(_))
 }
 
 fn metadata_operand_string(module: &Module, operand: &MetadataOperand) -> bool {
@@ -535,7 +555,7 @@ fn metadata_operands(module: &Module, id: MetadataId) -> Option<Vec<MetadataOper
                 view.extend(operands.iter().copied().map(|id| {
                     if matches!(
                         module.metadata(id),
-                        Metadata::Node { .. } | Metadata::Debug(_)
+                        Metadata::Node { .. } | Metadata::Debug(_) | Metadata::Location { .. }
                     ) {
                         MetadataOperand::Node(id)
                     } else {
@@ -602,11 +622,11 @@ fn verify_alias_scope(module: &Module, id: MetadataId, errors: &mut Vec<VerifyEr
         return;
     };
     let Some(domain_operands) = metadata_operands(module, domain) else {
-        errors.push(Error::verify("domain must have one or two operands"));
+        errors.push(Error::verify("domain must have two or three operands"));
         return;
     };
-    if !(1..=2).contains(&domain_operands.len()) {
-        errors.push(Error::verify("domain must have one or two operands"));
+    if !(2..=3).contains(&domain_operands.len()) {
+        errors.push(Error::verify("domain must have two or three operands"));
         return;
     }
     let first_ok = matches!(
@@ -618,9 +638,14 @@ fn verify_alias_scope(module: &Module, id: MetadataId, errors: &mut Vec<VerifyEr
             "first domain operand must be self-referential or string",
         ));
     }
-    if domain_operands.len() == 2 && !metadata_operand_string(module, &domain_operands[1]) {
+    if !metadata_operand_is_bool(module, &domain_operands[1]) {
         errors.push(Error::verify(
-            "second domain operand must be string (if used)",
+            "second domain operand must be an i1 constant",
+        ));
+    }
+    if domain_operands.len() == 3 && !metadata_operand_string(module, &domain_operands[2]) {
+        errors.push(Error::verify(
+            "third domain operand must be string (if used)",
         ));
     }
 }
@@ -648,24 +673,7 @@ fn verify_debug_node(
     reachable: bool,
     errors: &mut Vec<VerifyError>,
 ) {
-    let what = node.tag();
     match &node.kind {
-        DebugKind::File {
-            filename,
-            directory,
-            ..
-        } => {
-            if filename.is_none() {
-                errors.push(Error::verify(format!(
-                    "{what} is missing required field 'filename'"
-                )));
-            }
-            if directory.is_none() {
-                errors.push(Error::verify(format!(
-                    "{what} is missing required field 'directory'"
-                )));
-            }
-        }
         DebugKind::CompileUnit {
             language,
             file,
@@ -723,13 +731,6 @@ fn verify_debug_node(
                 ));
             }
         }
-        DebugKind::Enumerator { name, .. } => {
-            if name.is_none() {
-                errors.push(Error::verify(
-                    "missing required field 'name' on !DIEnumerator",
-                ));
-            }
-        }
         DebugKind::ImportedEntity { tag, scope, .. } => {
             if *tag == 0 || *tag > 0xffff {
                 errors.push(Error::verify(
@@ -764,13 +765,6 @@ fn verify_debug_node(
             }
             if *arg > 0xffff {
                 errors.push(Error::verify("value for 'arg' too large, limit is 65535"));
-            }
-        }
-        DebugKind::Location { scope, .. } => {
-            if scope.is_none() {
-                errors.push(Error::verify(
-                    "missing required field 'scope' on !DILocation",
-                ));
             }
         }
         DebugKind::GlobalVariable { name, .. } => {
@@ -1404,13 +1398,13 @@ fn verify_gep(
 
 fn verify_attachments(
     module: &Module,
-    attachments: &[MetadataAttachment],
+    nodes: impl IntoIterator<Item = MetadataId>,
     errors: &mut Vec<VerifyError>,
 ) {
-    for attachment in attachments {
+    for node in nodes {
         if !matches!(
-            module.metadata(attachment.node),
-            Metadata::Node { .. } | Metadata::Debug(_)
+            module.metadata(node),
+            Metadata::Node { .. } | Metadata::Debug(_) | Metadata::Location { .. }
         ) {
             errors.push(Error::verify(
                 "metadata attachment references a non-node entry",
@@ -1468,7 +1462,61 @@ fn verify_function_attributes(
             &context,
             errors,
         );
+        verify_captures_ret(module, function.param_attrs(index), ret, &context, errors);
     }
+}
+
+/// Verifier::verifyFunctionAttrs: a parameter that is captured through the
+/// return value, beyond what it captures otherwise, needs a pointer return.
+fn verify_captures_ret(
+    module: &Module,
+    attrs: &[Attribute],
+    ret: TypeId,
+    context: &str,
+    errors: &mut Vec<VerifyError>,
+) {
+    let Some(captures) = effective_attribute(module, attrs, "captures") else {
+        return;
+    };
+    if captures_ret_only(&captures) && !matches!(module.types.get(ret), Type::Pointer(_)) {
+        errors.push(Error::verify(format!(
+            "Attribute 'captures(ret: ...)' requires a pointer return type in {context}"
+        )));
+    }
+}
+
+/// `capturesAnything(getRetComponents() & ~getOtherComponents())` for a
+/// `captures(...)` attribute as the parser accepted it.
+fn captures_ret_only(text: &str) -> bool {
+    let Some(inner) = text
+        .trim()
+        .strip_prefix("captures(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    else {
+        return false;
+    };
+    // address_is_null, address (with address_is_null), read_provenance,
+    // provenance (with read_provenance).
+    let component = |word: &str| match word {
+        "address_is_null" => 1u8,
+        "address" => 3,
+        "read_provenance" => 4,
+        "provenance" => 12,
+        _ => 0,
+    };
+    let mut other = 0u8;
+    let mut ret = None::<u8>;
+    for part in inner.split(',') {
+        let part = part.trim();
+        if let Some(rest) = part.strip_prefix("ret:") {
+            ret = Some(component(rest.trim()));
+        } else if let Some(bits) = ret.as_mut() {
+            *bits |= component(part);
+        } else {
+            other |= component(part);
+        }
+    }
+    ret.is_some_and(|ret| ret & !other != 0)
 }
 
 fn verify_call_argument_count(module: &Module, data: &CallData, errors: &mut Vec<VerifyError>) {
@@ -1488,7 +1536,14 @@ fn verify_call_argument_count(module: &Module, data: &CallData, errors: &mut Vec
     let Some((_, params, varargs)) = module.function_type(id) else {
         return;
     };
-    if !varargs && params.len() != data.args.len() {
+    // A variadic intrinsic still needs its fixed parameters; it may take
+    // more arguments.
+    let wrong_count = if varargs {
+        data.args.len() < params.len()
+    } else {
+        data.args.len() != params.len()
+    };
+    if wrong_count {
         let auto_upgrades_missing_flag = ["llvm.ctlz", "llvm.cttz"]
             .iter()
             .any(|base| intrinsic_base_is(name, base))
@@ -1602,6 +1657,7 @@ fn verify_call_attributes(
             context,
             errors,
         );
+        verify_captures_ret(module, attrs, data.ret_ty, context, errors);
     }
     verify_immarg_ranges(module, data, context, errors);
 }
@@ -2099,6 +2155,7 @@ fn verify_function(
             verify_instruction(
                 module,
                 function,
+                inst_id,
                 inst,
                 function.inst_result(inst_id),
                 ret,
@@ -2288,7 +2345,13 @@ fn switch_case_key(module: &Module, case: crate::constant::ConstId) -> Option<u1
 /// `Verifier::verifyInlineAsmCall`, for calls, invokes and callbrs whose
 /// callee is inline asm, with the `unwind` check of `visitCallBrInst`. Like
 /// C++'s `Check`, it reports the first failure of a call and stops.
-fn verify_inline_asm_call(module: &Module, inst: &Instruction, errors: &mut Vec<VerifyError>) {
+fn verify_inline_asm_call(
+    module: &Module,
+    function: &Function,
+    inst_id: InstId,
+    inst: &Instruction,
+    errors: &mut Vec<VerifyError>,
+) {
     let data = match &inst.kind {
         InstKind::Call { data, .. }
         | InstKind::CallBr { data, .. }
@@ -2353,8 +2416,9 @@ fn verify_inline_asm_call(module: &Module, inst: &Instruction, errors: &mut Vec<
     } else if labels != 0 {
         return fail("Label constraints can only be used with callbr");
     }
-    if inst
-        .metadata()
+    if function
+        .inst_metadata
+        .metadata_other_than_dbg(inst_id)
         .iter()
         .any(|attachment| attachment.kind == "callees")
     {
@@ -2365,6 +2429,7 @@ fn verify_inline_asm_call(module: &Module, inst: &Instruction, errors: &mut Vec<
 fn verify_instruction(
     module: &Module,
     function: &Function,
+    inst_id: InstId,
     inst: &Instruction,
     result: Option<LocalId>,
     ret: crate::ty::TypeId,
@@ -2376,7 +2441,7 @@ fn verify_instruction(
             .get(local as usize)
             .map(|_| function.local_type(local))
     });
-    verify_inline_asm_call(module, inst, errors);
+    verify_inline_asm_call(module, function, inst_id, inst, errors);
     match &inst.kind {
         InstKind::Binary { lhs, rhs, .. } => {
             check_operand(module, function, *lhs, errors, "operand");
@@ -3122,6 +3187,14 @@ fn verify_instruction(
             }
             if !module.types.is_valid(*ty) {
                 errors.push(Error::verify("va_arg result type is invalid"));
+            } else if matches!(
+                module.types.get(*ty),
+                Type::Array { .. } | Type::Struct { .. }
+            ) {
+                // No target lowers it, so frontends expand it first.
+                errors.push(Error::verify(
+                    "va_arg with an aggregate type is not supported",
+                ));
             } else if let Some(result_ty) = result_ty
                 && result_ty != *ty
             {

@@ -413,6 +413,65 @@ entry:
 }
 
 #[test]
+fn floating_point_constants_print_as_cpp_prints_them() {
+    // Each line is what C++ llvm-as and llvm-dis print (oracle at
+    // ac29bd5be837). C++ truncates to an estimated number of digits before
+    // it rounds, so some values read back only in hex (9.6 as a double), and
+    // some get digits that correct rounding would not give.
+    let source = r#"
+@double = global double 9.6
+@float = global float 9.6
+@x86 = global x86_fp80 0xK4002999999999999999A
+@half = global half 0xH0072
+@bfloat = global bfloat 0xR6720
+@float_hex = global float 0x44E890EA20000000
+@double_hex = global double 0x76524ACE82F69EB1
+@x86_tiny = global x86_fp80 0xK856DA913E10D6D7468BE
+@fp128_hex = global fp128 f0xAE169A3E3DCF6A7058FF8983E5E3B43A
+@fp128_min = global fp128 f0x00000000000000000000000000000001
+@fp128_max = global fp128 f0x7FFEFFFFFFFFFFFFFFFFFFFFFFFFFFFF
+@fp128_tenth = global fp128 f0x3FFB999999999999999999999999999A
+@fp128_big = global fp128 f0x7DAB1705A0EC20A546210F4B8156E772
+@x86_big = global x86_fp80 0xK7D43E25E9972B4C4E81B
+@double_big = global double 0x7E9EE96A84193F48
+@half_big = global half 0xH781D
+@x86_pseudo_denormal = global x86_fp80 0xK00008000111BB71F724F
+@x86_pseudo_denormal_canonical = global x86_fp80 0xK00018000111BB71F724F
+@x86_pseudo_denormal_hex = global x86_fp80 0xK80008000000000000001
+"#;
+    let printed = roundtrip(source);
+    for line in [
+        "@double = global double f0x4023333333333333",
+        "@float = global float 9.600000e+00",
+        "@x86 = global x86_fp80 9.600000e+00",
+        "@half = global half 6.794920e-06",
+        "@bfloat = global bfloat 7.555780e+23",
+        "@float_hex = global float f0x67448751",
+        "@double_hex = global double f0x76524ACE82F69EB1",
+        "@x86_tiny = global x86_fp80 -3.000000e-4514",
+        "@fp128_hex = global fp128 f0xAE169A3E3DCF6A7058FF8983E5E3B43A",
+        "@fp128_min = global fp128 6.475180e-4966",
+        "@fp128_max = global fp128 f0x7FFEFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+        "@fp128_tenth = global fp128 1.000000e-01",
+        "@fp128_big = global fp128 5.000000e+4752",
+        "@x86_big = global x86_fp80 4.000000e+4721",
+        "@double_big = global double 8.280560e+301",
+        "@half_big = global half 3.369600e+04",
+        // An x87 pseudo-denormal (exponent field zero, integer bit set) is
+        // the value with exponent field one: C++ compares values, so both
+        // print the same decimal, and a pseudo-denormal whose decimal does
+        // not read back prints as the encoding C++ writes back. These three
+        // follow the C++ source (APFloat.cpp initFromAPInt and
+        // convertIEEEFloatToAPInt, AsmWriter.cpp), not an oracle run.
+        "@x86_pseudo_denormal = global x86_fp80 3.362110e-4932",
+        "@x86_pseudo_denormal_canonical = global x86_fp80 3.362110e-4932",
+        "@x86_pseudo_denormal_hex = global x86_fp80 f0x80018000000000000001",
+    ] {
+        assert!(printed.contains(line), "missing `{line}` in\n{printed}");
+    }
+}
+
+#[test]
 fn advanced_ir_features() {
     let source = r#"
 %opaque = type opaque
@@ -1052,8 +1111,13 @@ fn global_variable_fragments_keep_debug_info() {
     assert!(printed.contains("DW_OP_LLVM_fragment, 8, 8"), "{printed}");
 }
 
+/// Both print as their bits, which read back as the same value. C++
+/// prints the signaling one as `+snan(0x1)` and then fails an assertion
+/// reading it (divergence D-0012). C++ prints the quiet one as `+nan(0x1)`,
+/// which reads back without its payload; lit `Assembler/float-literals.ll`
+/// still fails on that difference.
 #[test]
-fn ppc_fp128_nan_payloads_print_like_llvm() {
+fn ppc_fp128_nan_payloads_print_as_bits() {
     let source = r#"
 @signaling = global ppc_fp128 f0x00000000000000007FF0000000000001
 @quiet = global ppc_fp128 f0x00000000000000007FF8000000000001
@@ -1772,20 +1836,185 @@ entry:
 #[test]
 fn va_arg_roundtrip() {
     let source = r#"
-%struct.S = type { i32, i64 }
-
 define void @f(ptr %ap) {
 entry:
   %a = va_arg ptr %ap, i32
   %b = va_arg ptr %ap, <4 x i32>
-  %c = va_arg ptr %ap, %struct.S
+  %c = va_arg ptr %ap, ptr
   ret void
 }
 "#;
     let printed = roundtrip(source);
     assert!(printed.contains("%a = va_arg ptr %ap, i32"));
     assert!(printed.contains("%b = va_arg ptr %ap, <4 x i32>"));
-    assert!(printed.contains("%c = va_arg ptr %ap, %struct.S"));
+    assert!(printed.contains("%c = va_arg ptr %ap, ptr"));
+}
+
+#[test]
+fn captures_through_the_return_value_need_a_pointer_return() {
+    for source in [
+        "declare void @f(ptr captures(ret: address, provenance))\n",
+        "declare { ptr, i64 } @f(ptr captures(ret: address))\n",
+        "declare <2 x ptr> @f(ptr captures(address_is_null, ret: address, provenance))\n",
+        "declare void @g(ptr)\n\
+define void @f(ptr %p) {\n\
+  call void @g(ptr captures(ret: provenance) %p)\n\
+  ret void\n\
+}\n",
+    ] {
+        let module = parse_module(source).expect("parse captures");
+        let errors = verify_module(&module).expect_err("captures(ret: ...) must fail");
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.to_string().contains("requires a pointer return type")),
+            "{source}: {errors:?}"
+        );
+    }
+    for source in [
+        "declare ptr @f(ptr captures(ret: address, provenance))\n",
+        "declare void @f(ptr captures(address, ret: none))\n",
+        "declare void @f(ptr captures(address, ret: address_is_null))\n",
+        "declare void @f(ptr captures(provenance, ret: read_provenance))\n",
+        "declare void @f(ptr captures(address, provenance))\n",
+    ] {
+        roundtrip(source);
+    }
+}
+
+/// AutoUpgrade.cpp `UpgradeInstructionMetadata` (upstream test
+/// Bitcode/upgrade-alias-scope-domains.ll): a domain without the `i1`
+/// disjoint flag gets `i1 false`, keeping its identity, and only through the
+/// scope lists that instructions use.
+#[test]
+fn alias_scope_domains_gain_a_disjoint_flag() {
+    let source = r#"
+define void @f(ptr %p, ptr %q) {
+  call void @llvm.experimental.noalias.scope.decl(metadata !0)
+  %v = load i8, ptr %p, !alias.scope !0, !noalias !3
+  store i8 %v, ptr %q, !alias.scope !6, !noalias !9
+  ret void
+}
+
+declare void @llvm.experimental.noalias.scope.decl(metadata)
+
+!named = !{!5}
+!0 = !{!1}
+!1 = distinct !{!1, !2, !"self-referential scope"}
+!2 = distinct !{!2, !"self-referential domain"}
+!3 = !{!4}
+!4 = !{!"named scope", !5}
+!5 = !{!"named domain"}
+!6 = !{!7}
+!7 = distinct !{!"same name", !8}
+!8 = distinct !{!"same domain name"}
+!9 = !{!10}
+!10 = distinct !{!"same name", !11}
+!11 = distinct !{!"same domain name", i1 true}
+"#;
+    let printed = roundtrip(source);
+    let lines: Vec<&str> = printed.lines().collect();
+    for expected in [
+        r#"!{!"named domain"}"#,
+        r#"!{!"named domain", i1 false}"#,
+        r#", i1 false, !"self-referential domain"}"#,
+        r#"distinct !{!"same domain name", i1 false}"#,
+        r#"distinct !{!"same domain name", i1 true}"#,
+    ] {
+        assert_eq!(
+            lines.iter().filter(|line| line.ends_with(expected)).count(),
+            1,
+            "{expected}\n{printed}"
+        );
+    }
+    // The upgraded self-referential domain still names itself.
+    let domain = lines
+        .iter()
+        .find(|line| line.ends_with(r#", i1 false, !"self-referential domain"}"#))
+        .expect("upgraded domain");
+    let (slot, body) = domain.split_once(" = ").expect("numbered node");
+    assert_eq!(
+        body,
+        format!("distinct !{{{slot}, i1 false, !\"self-referential domain\"}}")
+    );
+    assert!(printed.contains("!named = !{"), "{printed}");
+}
+
+/// C++ verifies a module with debug info before it upgrades the domains,
+/// and aborts (divergence D-0011). Rust upgrades them as it does without
+/// debug info.
+#[test]
+fn alias_scope_domains_upgrade_in_a_module_with_debug_info() {
+    let source = r#"
+define void @f(ptr %p) {
+  %v = load i8, ptr %p, !alias.scope !0
+  ret void
+}
+
+!llvm.module.flags = !{!3}
+!0 = !{!1}
+!1 = distinct !{!1, !2, !"scope"}
+!2 = distinct !{!2, !"domain"}
+!3 = !{i32 2, !"Debug Info Version", i32 3}
+"#;
+    let printed = roundtrip(source);
+    assert!(
+        printed
+            .lines()
+            .any(|line| line.ends_with(r#", i1 false, !"domain"}"#)),
+        "{printed}"
+    );
+    assert_eq!(printed.matches(r#"!"domain""#).count(), 1, "{printed}");
+}
+
+/// C++ fails an assertion when a type's `specification` is a forward
+/// reference, which is how C++ itself numbers it (divergence D-0013). Rust
+/// reads it and prints what C++ prints.
+#[test]
+fn composite_specification_may_be_a_forward_reference() {
+    let source = r#"@g = global i32 0, !type !0
+
+!0 = !DICompositeType(tag: DW_TAG_array_type, specification: !1)
+!1 = !DICompositeType(tag: DW_TAG_structure_type, name: "S")
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.ends_with(source), "{printed}");
+}
+
+/// C++ casts each element of a composite type to a debug-info node while
+/// verifying it, and fails an assertion on any other node (divergence D-0014).
+/// Rust checks only the elements tuple, as the C++ checks do.
+#[test]
+fn composite_elements_that_are_not_debug_nodes_verify() {
+    let source = r#"!named = !{!0}
+
+!0 = !DICompositeType(tag: DW_TAG_structure_type, name: "C", elements: !1)
+!1 = !{!2}
+!2 = !{i32 1}
+"#;
+    let printed = roundtrip(source);
+    assert!(printed.ends_with(source), "{printed}");
+}
+
+#[test]
+fn verifier_rejects_aggregate_va_arg() {
+    for ty in ["%struct.S", "{ i32 }", "[2 x i32]"] {
+        let source = format!(
+            "%struct.S = type {{ i32, i64 }}\n\
+define void @f(ptr %ap) {{\n\
+  %v = va_arg ptr %ap, {ty}\n\
+  ret void\n\
+}}\n"
+        );
+        let module = parse_module(&source).expect("parse aggregate va_arg");
+        let errors = verify_module(&module).expect_err("aggregate va_arg must fail");
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.to_string().contains("va_arg with an aggregate type")),
+            "{errors:?}"
+        );
+    }
 }
 
 #[test]
@@ -2613,8 +2842,10 @@ entry:
     assert_eq!(errors.len(), 4, "{errors:?}");
 }
 
+/// C++ lays `amdgcn.named.barrier` out as an `i8`, so a load of it is
+/// byte-aligned even where vectors take their element's alignment.
 #[test]
-fn ve_target_vector_load_uses_element_alignment() {
+fn named_barrier_load_uses_its_byte_layout() {
     let source = "target datalayout = \"e-i32:64-ve\"\n\
 define void @f(ptr %p) {\n\
 entry:\n\
@@ -2624,7 +2855,7 @@ entry:\n\
     let module = parse_module(source).expect("parse target barrier load");
     let text = print_module(&module);
     assert!(text.contains("named.barrier"), "{text}");
-    assert!(text.contains("align 8"), "{text}");
+    assert!(text.contains("align 1\n"), "{text}");
 }
 
 #[test]
@@ -2819,11 +3050,14 @@ declare void @g()
         .functions
         .iter()
         .filter(|(_, function)| !function.is_declaration)
-        .flat_map(|(_, function)| function.insts.iter())
-        .flat_map(|(_, inst)| {
-            inst.metadata()
-                .iter()
-                .map(|attachment| attachment.kind.as_str())
+        .flat_map(|(_, function)| {
+            function.insts.iter().flat_map(|(inst, _)| {
+                function
+                    .inst_metadata
+                    .metadata_other_than_dbg(inst)
+                    .iter()
+                    .map(|attachment| attachment.kind.as_str())
+            })
         })
         .collect();
     assert_eq!(kinds, ["range", "custom", "foo", "bar"]);
@@ -5684,8 +5918,10 @@ fn prints_generic_subrange_constant_bounds() {
     );
 }
 
+/// LLParser's `MDStringField` reads an empty string as no string, so the two
+/// types are one node, as in C++.
 #[test]
-fn empty_debug_name_is_distinct_from_missing_name() {
+fn empty_debug_name_is_the_missing_name() {
     let printed = roundtrip(
         r#"
 !named = !{!0, !1}
@@ -5693,9 +5929,9 @@ fn empty_debug_name_is_distinct_from_missing_name() {
 !1 = !DIBasicType(name: "")
 "#,
     );
-    assert!(printed.contains("!named = !{!0, !1}"), "{printed}");
-    assert_eq!(printed.matches("!DIBasicType(").count(), 2, "{printed}");
-    assert!(printed.contains("!DIBasicType(name: \"\")"), "{printed}");
+    assert!(printed.contains("!named = !{!0, !0}"), "{printed}");
+    assert_eq!(printed.matches("!DIBasicType(").count(), 1, "{printed}");
+    assert!(printed.contains("!0 = !DIBasicType()"), "{printed}");
 }
 
 #[test]
@@ -6035,7 +6271,7 @@ entry:
     let function = &module.functions[id];
     let block = function.blocks.iter().next().expect("entry block").0;
     let ret = *function.blocks[block].insts.last().expect("terminator");
-    assert_eq!(function.insts[ret].debug_records().len(), 1);
+    assert_eq!(function.inst_metadata.debug_records(ret).len(), 1);
 }
 
 #[test]

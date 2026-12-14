@@ -329,6 +329,21 @@ pub enum Metadata {
     },
     /// A specialized debug-info node, spelled `!DIFile(...)` and friends.
     Debug(Box<crate::debug::DebugNode>),
+    /// A `!DILocation(...)`, kept inline: it is the most common debug node.
+    Location {
+        distinct: bool,
+        location: crate::debug::DebugLocation,
+    },
+}
+
+/// Whether two debug entries are equal apart from distinctness: what LLVM
+/// compares when it uniques a specialized `MDNode`.
+fn same_debug_content(a: &Metadata, b: &Metadata) -> bool {
+    match (a, b) {
+        (Metadata::Debug(a), Metadata::Debug(b)) => a.kind == b.kind,
+        (Metadata::Location { location: a, .. }, Metadata::Location { location: b, .. }) => a == b,
+        _ => false,
+    }
 }
 
 /// Key for the scalar constant cache.
@@ -370,8 +385,6 @@ enum MetadataOperandKey {
     Node(MetadataId),
     Forward(MetadataId),
 }
-
-const EMPTY_CANONICAL: MetadataId = MetadataId::from_raw(u32::MAX);
 
 trait MetadataLookup {
     fn lookup(&self, id: MetadataId) -> Option<MetadataId>;
@@ -420,30 +433,26 @@ impl MetadataOrder {
 /// Dense metadata redirect table. Metadata ids are arena indices, so a vector
 /// is cheaper than hashing every lookup in the uniquing passes.
 struct CanonicalMap {
-    entries: Vec<MetadataId>,
+    entries: Vec<Option<MetadataId>>,
 }
 
 impl CanonicalMap {
     fn new(len: usize, redirects: FastHashMap<MetadataId, MetadataId>) -> Self {
-        let mut entries = vec![EMPTY_CANONICAL; len];
+        let mut entries = vec![None; len];
         for (from, to) in redirects {
-            entries[from.index()] = to;
+            entries[from.index()] = Some(to);
         }
         Self { entries }
     }
 
     #[inline]
     fn get(&self, id: MetadataId) -> Option<MetadataId> {
-        let target = *self.entries.get(id.index())?;
-        (target != EMPTY_CANONICAL).then_some(target)
+        *self.entries.get(id.index())?
     }
 
     #[inline]
     fn insert(&mut self, id: MetadataId, target: MetadataId) -> Option<MetadataId> {
-        let slot = &mut self.entries[id.index()];
-        let previous = *slot;
-        *slot = target;
-        (previous != EMPTY_CANONICAL).then_some(previous)
+        self.entries[id.index()].replace(target)
     }
 
     #[inline]
@@ -455,16 +464,14 @@ impl CanonicalMap {
         self.entries
             .iter()
             .enumerate()
-            .all(|(index, &target)| target == EMPTY_CANONICAL || target.index() == index)
+            .all(|(index, target)| target.is_none_or(|target| target.index() == index))
     }
 
     fn iter(&self) -> impl Iterator<Item = (MetadataId, MetadataId)> + '_ {
         self.entries
             .iter()
             .enumerate()
-            .filter_map(|(index, &target)| {
-                (target != EMPTY_CANONICAL).then_some((MetadataId::from_raw(index as u32), target))
-            })
+            .filter_map(|(index, &target)| Some((MetadataId::from_raw(index as u32), target?)))
     }
 }
 
@@ -867,6 +874,8 @@ pub struct Module {
     pub named_metadata: NamedMetadataList,
     /// Set while `expand_removed_const_exprs` works on a function.
     expansion_names: Option<ExpansionNames>,
+    /// Filled while `expand_removed_const_exprs` runs.
+    scalable_types: ScalableTypes,
     metadata_liveness_cache: OnceLock<(Vec<MetadataId>, FastHashSet<MetadataId>)>,
     metadata_strings: FastHashMap<Arc<[u8]>, MetadataId>,
     metadata_values: FastHashMap<(TypeId, ConstId), MetadataId>,
@@ -1198,6 +1207,15 @@ impl Module {
                     *self.metadata.get_mut(target) = Metadata::Debug(node);
                     continue;
                 }
+                if let Metadata::Location {
+                    distinct,
+                    mut location,
+                } = *chunk.metadata(id)
+                {
+                    location.remap_metadata_refs(|child| remap(child, &map).unwrap_or(child));
+                    *self.metadata.get_mut(target) = Metadata::Location { distinct, location };
+                    continue;
+                }
                 if matches!(chunk.metadata(id), Metadata::Node { .. }) {
                     let Metadata::Node {
                         distinct,
@@ -1236,7 +1254,7 @@ impl Module {
                             value: dest_value,
                         };
                     }
-                    Metadata::Node { .. } | Metadata::Debug(_) => {
+                    Metadata::Node { .. } | Metadata::Debug(_) | Metadata::Location { .. } => {
                         unreachable!("handled above")
                     }
                 }
@@ -1462,11 +1480,13 @@ impl Module {
                 .map(|(id, _)| id)
                 .collect();
             for inst_id in inst_ids {
-                let inst = &mut self.functions[function_id].insts[inst_id];
-                for_each_operand_mut(&mut inst.kind, |operand| {
+                let function = &mut self.functions[function_id];
+                for_each_operand_mut(&mut function.insts[inst_id].kind, |operand| {
                     remap_operand_metadata(operand, redirects);
                 });
-                remap_inst_metadata(inst, |id| redirects.get(&id).copied().unwrap_or(id));
+                function
+                    .inst_metadata
+                    .remap_metadata(inst_id, |id| redirects.get(&id).copied().unwrap_or(id));
             }
             if let Some(operand) = self.functions[function_id].personality_mut() {
                 remap_operand_metadata(operand, redirects);
@@ -1552,6 +1572,9 @@ impl Module {
                 Metadata::Debug(node) => {
                     node.remap_metadata_refs(|child| resolved_metadata_id(&canonical, child));
                 }
+                Metadata::Location { location, .. } => {
+                    location.remap_metadata_refs(|child| resolved_metadata_id(&canonical, child));
+                }
                 _ => {}
             }
         }
@@ -1574,11 +1597,13 @@ impl Module {
                 .map(|(id, _)| id)
                 .collect();
             for inst_id in inst_ids {
-                let inst = &mut self.functions[function_id].insts[inst_id];
-                for_each_operand_mut(&mut inst.kind, |operand| {
+                let function = &mut self.functions[function_id];
+                for_each_operand_mut(&mut function.insts[inst_id].kind, |operand| {
                     remap_operand_metadata(operand, &canonical);
                 });
-                remap_inst_metadata(inst, |id| resolved_metadata_id(&canonical, id));
+                function
+                    .inst_metadata
+                    .remap_metadata(inst_id, |id| resolved_metadata_id(&canonical, id));
             }
             if let Some(operand) = self.functions[function_id].personality_mut() {
                 remap_operand_metadata(operand, &canonical);
@@ -1724,8 +1749,15 @@ impl Module {
                 if target != id {
                     continue;
                 }
-                if let Metadata::Debug(node) = self.metadata.get_mut(target) {
-                    node.remap_metadata_refs(|child| resolved_metadata_id(canonical, child));
+                match self.metadata.get_mut(target) {
+                    Metadata::Debug(node) => {
+                        node.remap_metadata_refs(|child| resolved_metadata_id(canonical, child));
+                    }
+                    Metadata::Location { location, .. } => {
+                        location
+                            .remap_metadata_refs(|child| resolved_metadata_id(canonical, child));
+                    }
+                    _ => {}
                 }
             }
             let mut seen: FastHashMap<u64, MetadataId> = FastHashMap::default();
@@ -1738,27 +1770,33 @@ impl Module {
                 if resolved_metadata_id(canonical, id) != id {
                     continue;
                 }
-                let Metadata::Debug(node) = self.metadata(id) else {
-                    continue;
-                };
-                if node.distinct {
-                    continue;
-                }
+                let metadata = self.metadata(id);
+                let mut hasher = llvm_rust_support::FastHasher::default();
                 refs.clear();
-                node.push_metadata_refs(&mut refs);
+                let node = match metadata {
+                    Metadata::Debug(node) if !node.distinct => {
+                        node.push_metadata_refs(&mut refs);
+                        node.kind.hash(&mut hasher);
+                        Some(node)
+                    }
+                    Metadata::Location {
+                        distinct: false,
+                        location,
+                    } => {
+                        location.push_metadata_refs(&mut refs);
+                        location.hash(&mut hasher);
+                        None
+                    }
+                    _ => continue,
+                };
                 if refs.contains(&id) {
                     continue;
                 }
-                let mut hasher = llvm_rust_support::FastHasher::default();
-                node.kind.hash(&mut hasher);
                 let hash = hasher.finish();
                 let mut equal = None;
                 let mut cursor = seen.get(&hash).copied();
                 while let Some(existing) = cursor {
-                    let Metadata::Debug(existing_node) = self.metadata(existing) else {
-                        break;
-                    };
-                    if existing_node.kind == node.kind {
+                    if same_debug_content(self.metadata(existing), metadata) {
                         equal = Some(existing);
                         break;
                     }
@@ -1774,7 +1812,7 @@ impl Module {
                 if let Some(existing) = seen.insert(hash, id) {
                     chain.insert(id, existing);
                 }
-                let Some(key) = self.odr_member_key(node, canonical) else {
+                let Some(key) = node.and_then(|node| self.odr_member_key(node, canonical)) else {
                     continue;
                 };
                 if let Some(&existing) = odr_seen.get(&key) {
@@ -1810,11 +1848,12 @@ impl Module {
             if resolved_metadata_id(canonical, id) != id {
                 continue;
             }
-            let Metadata::Debug(node) = self.metadata(id) else {
-                continue;
-            };
             refs.clear();
-            node.push_metadata_refs(refs);
+            match self.metadata(id) {
+                Metadata::Debug(node) => node.push_metadata_refs(refs),
+                Metadata::Location { location, .. } => location.push_metadata_refs(refs),
+                _ => continue,
+            }
             if refs.iter().any(|child| merged.contains(child)) {
                 parents.push(id);
             }
@@ -1993,11 +2032,19 @@ impl Module {
                     refs.iter()
                         .any(|child| resolved_metadata_id(canonical, *child) == id)
                 }
+                Metadata::Location { location, .. } => {
+                    refs.clear();
+                    location.push_metadata_refs(&mut refs);
+                    refs.iter()
+                        .any(|child| resolved_metadata_id(canonical, *child) == id)
+                }
                 _ => false,
             };
             if self_referential {
                 match self.metadata.get_mut(id) {
-                    Metadata::Node { distinct, .. } => *distinct = true,
+                    Metadata::Node { distinct, .. } | Metadata::Location { distinct, .. } => {
+                        *distinct = true;
+                    }
                     Metadata::Debug(node) => node.distinct = true,
                     _ => {}
                 }
@@ -2165,7 +2212,8 @@ impl Module {
                                 Metadata::Placeholder
                                 | Metadata::String(_)
                                 | Metadata::LocalValue { .. }
-                                | Metadata::Debug(_) => {
+                                | Metadata::Debug(_)
+                                | Metadata::Location { .. } => {
                                     canonical.insert(id, id);
                                 }
                                 Metadata::Value { value, .. } => {
@@ -2448,11 +2496,10 @@ impl Module {
                     stack.push(id);
                 }
             }
-            for (_, inst) in function.insts.iter() {
-                for attachment in inst.metadata() {
-                    stack.push(attachment.node);
-                }
-                for record in inst.debug_records() {
+            for (inst_id, inst) in function.insts.iter() {
+                let inst_metadata = function.inst_metadata.get(inst_id);
+                stack.extend(inst_metadata.nodes());
+                for record in inst_metadata.debug_records {
                     record.push_metadata_refs(&mut stack);
                 }
                 let data = match &inst.kind {
@@ -2498,6 +2545,7 @@ impl Module {
                     }
                 }
                 Metadata::Debug(node) => node.push_metadata_refs(&mut stack),
+                Metadata::Location { location, .. } => location.push_metadata_refs(&mut stack),
                 _ => {}
             }
         }
@@ -2526,6 +2574,7 @@ impl Module {
                     }
                 }
                 Metadata::Debug(node) => node.push_metadata_refs(&mut stack),
+                Metadata::Location { location, .. } => location.push_metadata_refs(&mut stack),
                 _ => {}
             }
         }
@@ -2539,7 +2588,7 @@ impl Module {
 
     fn is_printable_metadata(&self, id: MetadataId) -> bool {
         match self.metadata(id) {
-            Metadata::Node { .. } => true,
+            Metadata::Node { .. } | Metadata::Location { .. } => true,
             Metadata::Debug(node) => !node.is_inline(),
             _ => false,
         }
@@ -2558,9 +2607,13 @@ impl Module {
                     }
                 }
             }
-            Metadata::Debug(node) => {
+            Metadata::Debug(_) | Metadata::Location { .. } => {
                 let start = stack.len();
-                node.push_metadata_refs(stack);
+                match self.metadata(id) {
+                    Metadata::Debug(node) => node.push_metadata_refs(stack),
+                    Metadata::Location { location, .. } => location.push_metadata_refs(stack),
+                    _ => unreachable!("matched a debug entry"),
+                }
                 stack[start..].reverse();
                 let mut write = start;
                 for read in start..stack.len() {
@@ -2626,7 +2679,6 @@ impl Module {
         }
         let mut function_roots = Vec::new();
         let mut refs = Vec::new();
-        let mut attachments = Vec::new();
         for id in self.ordered_functions() {
             let function = &self.functions[id];
             for attachment in function.metadata() {
@@ -2647,11 +2699,10 @@ impl Module {
                     live_stack.push(id);
                 }
             }
-            for (_, inst) in function.insts.iter() {
-                for attachment in inst.metadata() {
-                    live_stack.push(attachment.node);
-                }
-                for record in inst.debug_records() {
+            for (inst_id, inst) in function.insts.iter() {
+                let inst_metadata = function.inst_metadata.get(inst_id);
+                live_stack.extend(inst_metadata.nodes());
+                for record in inst_metadata.debug_records {
                     refs.clear();
                     record.push_metadata_refs(&mut refs);
                     live_stack.extend(refs.iter().copied());
@@ -2686,13 +2737,11 @@ impl Module {
                         }
                     }
                 }
-                attachments.clear();
-                attachments.extend(inst.metadata().iter());
-                attachments.sort_by_key(|attachment| u8::from(attachment.kind != "dbg"));
-                for attachment in &attachments {
-                    live_stack.push(attachment.node);
-                    if self.is_printable_metadata(attachment.node) {
-                        function_roots.push(attachment.node);
+                // `!dbg` first, as the printer orders attachments.
+                for node in inst_metadata.nodes() {
+                    live_stack.push(node);
+                    if self.is_printable_metadata(node) {
+                        function_roots.push(node);
                     }
                 }
                 let Some(data) = call_data else {
@@ -3114,17 +3163,12 @@ impl Module {
                     }
                     seen.push(id);
                     match self.metadata(id) {
-                        Metadata::Debug(node) => match &node.kind {
-                            crate::debug::DebugKind::Location {
-                                scope, inlined_at, ..
-                            } => {
-                                if scope.and_then(scope_subprogram) == Some(function_sp) {
-                                    return true;
-                                }
-                                current = *inlined_at;
+                        Metadata::Location { location, .. } => {
+                            if location.scope.and_then(scope_subprogram) == Some(function_sp) {
+                                return true;
                             }
-                            _ => return false,
-                        },
+                            current = location.inlined_at;
+                        }
                         _ => return false,
                     }
                 }
@@ -3157,8 +3201,9 @@ impl Module {
             let Some(function_sp) = function_sp else {
                 continue;
             };
-            for (_, inst) in function.insts.iter() {
-                for record in inst.debug_records() {
+            for (inst_id, inst) in function.insts.iter() {
+                let inst_metadata = function.inst_metadata.get(inst_id);
+                for record in inst_metadata.debug_records {
                     let Some(expression) = record.expression else {
                         continue;
                     };
@@ -3199,10 +3244,7 @@ impl Module {
                     _ => None,
                 };
                 if let Some(data) = call_data
-                    && !inst
-                        .metadata()
-                        .iter()
-                        .any(|attachment| attachment.kind == "dbg")
+                    && inst_metadata.debug_loc.is_none()
                     && let OperandKind::Function(callee) = data.callee.kind()
                 {
                     let callee = &self.functions[callee];
@@ -3223,8 +3265,8 @@ impl Module {
                         return true;
                     }
                 }
-                for attachment in inst.metadata() {
-                    if attachment.kind == "DIAssignID"
+                for (kind, node) in inst_metadata.attachments() {
+                    if kind == "DIAssignID"
                         && !matches!(
                             inst.kind,
                             crate::inst::InstKind::Store { .. }
@@ -3244,16 +3286,15 @@ impl Module {
                         return true;
                     }
                     attach_stack.clear();
-                    attach_stack.push(attachment.node);
+                    attach_stack.push(node);
                     attach_visited.clear_for_reuse();
                     while let Some(id) = attach_stack.pop() {
                         if !attach_visited.insert(id) {
                             continue;
                         }
                         match self.metadata(id) {
-                            Metadata::Debug(node) => {
-                                if let crate::debug::DebugKind::Location { .. } = &node.kind
-                                    && attachment.kind == "dbg"
+                            Metadata::Location { .. } => {
+                                if kind == crate::inst::DEBUG_LOC_KIND
                                     && !location_in_function(id, function_sp, &mut location_seen)
                                 {
                                     return true;
@@ -3278,8 +3319,24 @@ impl Module {
             if !live[id.index()] {
                 continue;
             }
-            let Metadata::Debug(node) = metadata else {
-                continue;
+            let node = match metadata {
+                Metadata::Debug(node) => node,
+                Metadata::Location { location, .. } => {
+                    let Some(scope) = location.scope else {
+                        return true;
+                    };
+                    if !local_scope(scope) {
+                        return true;
+                    }
+                    if location
+                        .inlined_at
+                        .is_some_and(|id| !matches!(self.metadata(id), Metadata::Location { .. }))
+                    {
+                        return true;
+                    }
+                    continue;
+                }
+                _ => continue,
             };
             if let Some(file) = file_of(&node.kind)
                 && !matches!(
@@ -3466,25 +3523,6 @@ impl Module {
                         }
                     }
                 }
-                crate::debug::DebugKind::Location {
-                    scope, inlined_at, ..
-                } => {
-                    let Some(scope) = *scope else {
-                        return true;
-                    };
-                    if !local_scope(scope) {
-                        return true;
-                    }
-                    if let Some(inlined_at) = *inlined_at
-                        && !matches!(
-                            self.metadata(inlined_at),
-                            Metadata::Debug(node)
-                                if matches!(node.kind, crate::debug::DebugKind::Location { .. })
-                        )
-                    {
-                        return true;
-                    }
-                }
                 crate::debug::DebugKind::GlobalVariableExpression { variable, .. } => {
                     let Some(variable) = *variable else {
                         return true;
@@ -3602,15 +3640,15 @@ impl Module {
     pub fn drop_invalid_debug_records(&mut self) {
         let function_ids: Vec<FuncId> = self.functions.iter().map(|(id, _)| id).collect();
         for fid in function_ids {
-            let inst_ids: Vec<InstId> = self.functions[fid]
-                .insts
-                .iter()
-                .filter(|(_, inst)| !inst.debug_records().is_empty())
-                .map(|(id, _)| id)
+            let inst_metadata = &self.functions[fid].inst_metadata;
+            let inst_ids: Vec<InstId> = inst_metadata
+                .ids()
+                .filter(|&id| !inst_metadata.debug_records(id).is_empty())
                 .collect();
             for iid in inst_ids {
-                let keep: Vec<crate::debug::DebugRecord> = self.functions[fid].insts[iid]
-                    .debug_records()
+                let keep: Vec<crate::debug::DebugRecord> = self.functions[fid]
+                    .inst_metadata
+                    .debug_records(iid)
                     .iter()
                     .filter(|record| {
                         record.kind == crate::debug::DebugRecordKind::Label
@@ -3627,17 +3665,15 @@ impl Module {
                     })
                     .cloned()
                     .collect();
-                self.functions[fid].insts[iid].set_debug_records(keep);
+                self.functions[fid]
+                    .inst_metadata
+                    .set_debug_records(iid, keep);
             }
         }
     }
 
     fn is_debug_location(&self, id: MetadataId) -> bool {
-        matches!(
-            self.metadata(id),
-            Metadata::Debug(node)
-                if matches!(node.kind, crate::debug::DebugKind::Location { .. })
-        )
+        matches!(self.metadata(id), Metadata::Location { .. })
     }
 
     /// Removes debug locations from one loop-metadata graph.
@@ -3697,8 +3733,12 @@ impl Module {
         let roots: Vec<MetadataId> = self
             .functions
             .values()
-            .flat_map(|function| function.insts.values())
-            .flat_map(|inst| inst.metadata())
+            .flat_map(|function| {
+                let inst_metadata = &function.inst_metadata;
+                inst_metadata
+                    .ids()
+                    .flat_map(|id| inst_metadata.metadata_other_than_dbg(id))
+            })
             .filter(|attachment| attachment.kind == "llvm.loop")
             .map(|attachment| attachment.node)
             .collect();
@@ -3713,6 +3753,13 @@ impl Module {
     }
 
     pub fn drop_invalid_debug_info(&mut self, missing_version_is_invalid: bool) {
+        // Everything this strips (named metadata, attachments, debug records)
+        // needs a metadata node or a named metadata list. A module with
+        // neither, like the bench corpus, would otherwise pay for a rebuild
+        // of every attachment list: 3% of llvm-dis.
+        if self.metadata.is_empty() && self.named_metadata.is_empty() {
+            return;
+        }
         if self.debug_info_version() == Some(3) && !self.debug_info_has_issues() {
             return;
         }
@@ -3749,16 +3796,25 @@ impl Module {
         for function in self.functions.values_mut() {
             let attachments = function.metadata().iter().filter(keep).cloned().collect();
             function.set_metadata(attachments);
-            for inst in function.insts.values_mut() {
-                let attachments = inst.metadata().iter().filter(keep).cloned().collect();
-                inst.set_metadata(attachments);
-                inst.set_debug_records(Vec::new());
+            let inst_metadata = &mut function.inst_metadata;
+            for inst_id in inst_metadata.ids() {
+                let attachments = inst_metadata
+                    .metadata_other_than_dbg(inst_id)
+                    .iter()
+                    .filter(keep)
+                    .cloned()
+                    .collect();
+                inst_metadata.set_debug_loc(inst_id, None);
+                inst_metadata.set_metadata_other_than_dbg(inst_id, attachments);
+                inst_metadata.set_debug_records(inst_id, Vec::new());
             }
         }
         let debug_ids: FastHashSet<MetadataId> = self
             .metadata
             .iter()
-            .filter(|(_, metadata)| matches!(metadata, Metadata::Debug(_)))
+            .filter(|(_, metadata)| {
+                matches!(metadata, Metadata::Debug(_) | Metadata::Location { .. })
+            })
             .map(|(id, _)| id)
             .collect();
         let mut debug_owned = FastHashSet::default();
@@ -3778,6 +3834,7 @@ impl Module {
                     }
                 }
                 Metadata::Debug(node) => node.push_metadata_refs(&mut stack),
+                Metadata::Location { location, .. } => location.push_metadata_refs(&mut stack),
                 _ => {}
             }
         }
@@ -3821,13 +3878,13 @@ impl Module {
                     protected_stack.push(id);
                 }
             }
-            for inst in function.insts.values() {
+            for (inst_id, inst) in function.insts.iter() {
                 protected_stack.extend(
-                    inst.metadata()
+                    function
+                        .inst_metadata
+                        .metadata_other_than_dbg(inst_id)
                         .iter()
-                        .filter(|attachment| {
-                            attachment.kind != "dbg" && attachment.kind != "DIAssignID"
-                        })
+                        .filter(|attachment| attachment.kind != "DIAssignID")
                         .map(|attachment| attachment.node),
                 );
                 let data = match &inst.kind {
@@ -3858,6 +3915,10 @@ impl Module {
                 Metadata::Debug(node) => {
                     protected.insert(id);
                     node.push_metadata_refs(&mut protected_stack);
+                }
+                Metadata::Location { location, .. } => {
+                    protected.insert(id);
+                    location.push_metadata_refs(&mut protected_stack);
                 }
                 Metadata::Node { operands, .. } => {
                     protected.insert(id);
@@ -3933,9 +3994,16 @@ impl Module {
             for function in self.functions.values_mut() {
                 let attachments = function.metadata().iter().filter(keep).cloned().collect();
                 function.set_metadata(attachments);
-                for inst in function.insts.values_mut() {
-                    let attachments = inst.metadata().iter().filter(keep).cloned().collect();
-                    inst.set_metadata(attachments);
+                let inst_metadata = &mut function.inst_metadata;
+                for inst_id in inst_metadata.ids() {
+                    let attachments = inst_metadata
+                        .metadata_other_than_dbg(inst_id)
+                        .iter()
+                        .filter(keep)
+                        .cloned()
+                        .collect();
+                    inst_metadata.set_debug_loc(inst_id, None);
+                    inst_metadata.set_metadata_other_than_dbg(inst_id, attachments);
                 }
             }
         }
@@ -4215,8 +4283,8 @@ impl Module {
     pub fn upgrade_legacy_loop_metadata(&mut self) {
         let mut candidates = Vec::new();
         for (function_id, function) in self.functions.iter() {
-            for (inst_id, inst) in function.insts.iter() {
-                for attachment in inst.metadata() {
+            for inst_id in function.inst_metadata.ids() {
+                for attachment in function.inst_metadata.metadata_other_than_dbg(inst_id) {
                     if attachment.kind == "llvm.loop" {
                         candidates.push((function_id, inst_id, attachment.clone()));
                     }
@@ -4296,14 +4364,14 @@ impl Module {
             updates.push((function_id, inst_id, attachment, wrapper));
         }
         for (function_id, inst_id, attachment, wrapper) in updates {
-            let inst = &mut self.functions[function_id].insts[inst_id];
-            let mut metadata = inst.metadata().to_vec();
+            let inst_metadata = &mut self.functions[function_id].inst_metadata;
+            let mut metadata = inst_metadata.metadata_other_than_dbg(inst_id).to_vec();
             for existing in &mut metadata {
                 if existing.kind == attachment.kind && existing.node == attachment.node {
                     existing.node = wrapper;
                 }
             }
-            inst.set_metadata(metadata);
+            inst_metadata.set_metadata_other_than_dbg(inst_id, metadata);
         }
     }
 
@@ -4584,9 +4652,10 @@ impl Module {
                     InstKind::IndirectBr { destinations, .. } => destinations.len(),
                     _ => continue,
                 };
-                let mut kept = Vec::with_capacity(inst.metadata().len());
+                let attachments = function.inst_metadata.metadata_other_than_dbg(inst_id);
+                let mut kept = Vec::with_capacity(attachments.len());
                 let mut changed = false;
-                for attachment in inst.metadata() {
+                for attachment in attachments {
                     if attachment.kind == "prof" {
                         let Metadata::Node { operands, .. } = self.metadata(attachment.node) else {
                             kept.push(attachment.clone());
@@ -4627,7 +4696,9 @@ impl Module {
             }
         }
         for (fid, inst, metadata) in updates {
-            self.functions[fid].insts[inst].set_metadata(metadata);
+            self.functions[fid]
+                .inst_metadata
+                .set_metadata_other_than_dbg(inst, metadata);
         }
     }
 
@@ -4690,6 +4761,27 @@ impl Module {
     /// Materializes old constant expressions that modern IR only allows as
     /// instructions (`icmp`, `fcmp`, `select`, `fneg`).
     pub fn expand_removed_const_exprs(&mut self) {
+        // An expansion starts at a removed expression or at a GEP over a
+        // scalable vector (see expand_removed_const_expr), and each, nested
+        // or not, is a constant of its own. Without one there is nothing to
+        // expand, and the walk below would rebuild every block's instruction
+        // list for nothing: 6% of llvm-dis on the bench corpus.
+        let mut scalable = ScalableTypes::default();
+        let any_root = self
+            .constants
+            .iter()
+            .any(|(_, constant)| match &constant.kind {
+                ConstKind::Expr(expr) => {
+                    is_removed_const_expr(expr)
+                        || matches!(expr, ConstExpr::Gep(gep)
+                        if scalable.contains(&self.types, gep.source_ty))
+                }
+                _ => false,
+            });
+        if !any_root {
+            return;
+        }
+        self.scalable_types = scalable;
         let function_ids: Vec<FuncId> = self.functions.iter().map(|(id, _)| id).collect();
         for fid in function_ids {
             if self.functions[fid].is_declaration {
@@ -4733,6 +4825,7 @@ impl Module {
             self.expand_phi_const_exprs(fid);
         }
         self.expansion_names = None;
+        self.scalable_types = ScalableTypes::default();
     }
 
     fn expand_phi_const_exprs(&mut self, fid: FuncId) {
@@ -5023,15 +5116,8 @@ impl Module {
         self.expand_removed_const_expr(fid, block, operand.ty, expr, pending)
     }
 
-    fn type_has_scalable_vector(&self, ty: TypeId) -> bool {
-        match self.types.get(ty) {
-            Type::Vector { scalable, .. } => *scalable,
-            Type::Array { elem, .. } => self.type_has_scalable_vector(*elem),
-            Type::Struct { fields, .. } => fields
-                .iter()
-                .any(|field| self.type_has_scalable_vector(*field)),
-            _ => false,
-        }
+    fn type_has_scalable_vector(&mut self, ty: TypeId) -> bool {
+        self.scalable_types.contains(&self.types, ty)
     }
 
     fn expand_removed_const_expr(
@@ -6859,6 +6945,76 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn metadata_layout_stays_compact() {
+        // A module with debug info stores one entry per metadata node, and
+        // about half of those nodes are locations: `Metadata::Location`
+        // must not grow the 32-byte entry.
+        assert_eq!(core::mem::size_of::<crate::debug::DebugLocation>(), 24);
+        assert_eq!(core::mem::size_of::<Metadata>(), 32);
+    }
+
+    #[test]
+    fn scalable_types_are_found_through_shared_fields_and_cycles() {
+        let mut types = TypeTable::new();
+        let i8_ty = types.int(8);
+        let scalable = types.vector(i8_ty, 4, true);
+        let fixed = types.vector(i8_ty, 4, false);
+        // Each struct holds the one before it twice: 2^60 paths, 61 types.
+        let mut shared = types.intern(Type::Struct {
+            fields: vec![fixed],
+            packed: false,
+            name: None,
+        });
+        for _ in 0..60 {
+            shared = types.intern(Type::Struct {
+                fields: vec![shared, shared],
+                packed: false,
+                name: None,
+            });
+        }
+        let array = types.array(shared, 2);
+        let with_scalable = types.intern(Type::Struct {
+            fields: vec![array, scalable],
+            packed: false,
+            name: None,
+        });
+        let scalable_array = types.array(scalable, 2);
+        let through_array = types.intern(Type::Struct {
+            fields: vec![fixed, scalable_array],
+            packed: false,
+            name: None,
+        });
+        // %a = { %b, <vscale x 4 x i8> }, %b = { %a }: whichever is asked
+        // first, both reach the scalable vector. %c = { %d }, %d = { %c }
+        // reaches none.
+        let [a, b, c, d] = ["a", "b", "c", "d"].map(|name| types.named(name));
+        types.define_named("a", vec![b, scalable], false).unwrap();
+        types.define_named("b", vec![a], false).unwrap();
+        types.define_named("c", vec![d], false).unwrap();
+        types.define_named("d", vec![c, i8_ty], false).unwrap();
+
+        let mut found = ScalableTypes::default();
+        assert!(!found.contains(&types, shared));
+        assert!(!found.contains(&types, array));
+        assert!(found.contains(&types, with_scalable));
+        assert!(found.contains(&types, scalable));
+        assert!(!found.contains(&types, fixed));
+        assert!(found.contains(&types, through_array));
+        assert!(found.contains(&types, scalable_array));
+        assert!(found.contains(&types, b));
+        assert!(found.contains(&types, a));
+        assert!(!found.contains(&types, c));
+        assert!(!found.contains(&types, d));
+        assert!(!found.contains(&types, INVALID_TYPE));
+        let mut found = ScalableTypes::default();
+        assert!(found.contains(&types, a));
+        assert!(found.contains(&types, b));
+        assert!(!found.contains(&types, d));
+        assert!(found.open.is_empty());
+    }
+
+    #[test]
     fn named_metadata_keeps_its_index_through_every_change() {
         let mut module = Module::new();
         let [a, b, c, d] = ["a", "b", "c", "d"].map(|name| module.intern(name));
@@ -7220,9 +7376,10 @@ mod tests {
             types: Vec::new(),
             ints: vec![1],
         });
-        assert_eq!(module.type_store_size(barrier), 16);
-        assert_eq!(module.type_alloc_size(barrier), 16);
-        assert_eq!(module.type_bit_width(barrier), Some(128));
+        assert_eq!(module.type_store_size(barrier), 1);
+        assert_eq!(module.type_alloc_size(barrier), 1);
+        assert_eq!(module.type_bit_width(barrier), Some(8));
+        assert_eq!(module.abi_alignment(barrier), 1);
 
         let svcount = module.types.intern(Type::Target {
             name: "aarch64.svcount".into(),
@@ -7251,25 +7408,26 @@ mod tests {
     fn vector_alignment_respects_element_alignment_flag() {
         let mut module = Module::new();
         module.data_layout = Some("e-i32:64-ve".to_string());
-        let barrier = module.types.intern(Type::Target {
-            name: "amdgcn.named.barrier".into(),
-            types: Vec::new(),
-            ints: vec![1],
+        let i32_ty = module.types.int(32);
+        let vector = module.types.intern(Type::Vector {
+            elem: i32_ty,
+            len: 4,
+            scalable: false,
         });
-        assert_eq!(module.abi_alignment(barrier), 8);
-        assert_eq!(module.preferred_alignment(barrier), 8);
+        assert_eq!(module.abi_alignment(vector), 8);
+        assert_eq!(module.preferred_alignment(vector), 8);
 
         module.data_layout = Some("e-i32:64".to_string());
-        assert_eq!(module.abi_alignment(barrier), 16);
-        assert_eq!(module.preferred_alignment(barrier), 16);
+        assert_eq!(module.abi_alignment(vector), 16);
+        assert_eq!(module.preferred_alignment(vector), 16);
 
         module.data_layout = Some("e-i32:64-v128:32".to_string());
-        assert_eq!(module.abi_alignment(barrier), 4);
-        assert_eq!(module.preferred_alignment(barrier), 4);
+        assert_eq!(module.abi_alignment(vector), 4);
+        assert_eq!(module.preferred_alignment(vector), 4);
 
         module.data_layout = Some("e-i32:64-v128:32-ve".to_string());
-        assert_eq!(module.abi_alignment(barrier), 4);
-        assert_eq!(module.preferred_alignment(barrier), 4);
+        assert_eq!(module.abi_alignment(vector), 4);
+        assert_eq!(module.preferred_alignment(vector), 4);
 
         let i32_ty = module.types.int(32);
         let vector = module.types.intern(Type::Vector {
@@ -7374,13 +7532,14 @@ mod tests {
     fn vector_override_precedes_element_alignment() {
         let mut module = Module::new();
         module.data_layout = Some("e-i32:64-v128:32-ve".to_string());
-        let barrier = module.types.intern(Type::Target {
-            name: "amdgcn.named.barrier".into(),
-            types: Vec::new(),
-            ints: vec![1],
+        let i32_ty = module.types.int(32);
+        let vector = module.types.intern(Type::Vector {
+            elem: i32_ty,
+            len: 4,
+            scalable: false,
         });
-        assert_eq!(module.abi_alignment(barrier), 4);
-        assert_eq!(module.preferred_alignment(barrier), 4);
+        assert_eq!(module.abi_alignment(vector), 4);
+        assert_eq!(module.preferred_alignment(vector), 4);
     }
 
     #[test]
@@ -7474,18 +7633,18 @@ mod tests {
         let first_expression = expression(&mut module);
         let second_expression = expression(&mut module);
         let location = |module: &mut Module, scope| {
-            module.add_metadata(Metadata::Debug(Box::new(DebugNode {
+            module.add_metadata(Metadata::Location {
                 distinct: false,
-                kind: crate::debug::DebugKind::Location {
+                location: crate::debug::DebugLocation {
                     line: 1,
                     column: 1,
+                    atom_rank: 0,
+                    implicit_code: false,
                     scope: Some(scope),
                     inlined_at: None,
-                    implicit_code: false,
                     atom_group: 0,
-                    atom_rank: 0,
                 },
-            })))
+            })
         };
         let first_location = location(&mut module, first_expression);
         let second_location = location(&mut module, second_expression);
@@ -7548,14 +7707,6 @@ pub(crate) fn resolve_local_operand_types(function: &mut Function, types: &TypeT
     }
 }
 
-fn remap_inst_metadata(inst: &mut Instruction, mut remap: impl FnMut(MetadataId) -> MetadataId) {
-    if let Some(attachments) = inst.metadata.as_mut() {
-        for attachment in attachments.iter_mut() {
-            attachment.node = remap(attachment.node);
-        }
-    }
-}
-
 fn remap_attachment_list(
     attachments: &mut [MetadataAttachment],
     mut remap: impl FnMut(MetadataId) -> MetadataId,
@@ -7583,6 +7734,99 @@ fn int_flags_from_const(op: BinOp, flags: u32) -> IntFlags {
         int_flags.disjoint = flags & 1 != 0;
     }
     int_flags
+}
+
+/// Which types hold a scalable vector, themselves or through array elements
+/// and struct fields, worked out once per type. C++ `Type::isScalableTy`
+/// also counts scalable target extension types (`aarch64.svcount`,
+/// `riscv.vector.tuple`); this does not, as the recursion it replaces.
+///
+/// Asking each field again along every path is exponential when fields
+/// share a type: 30 structs, each holding the one before it twice, are 30
+/// types but 2^30 paths. Input that is not yet verified can also hold a
+/// named struct that reaches itself (the verifier reports it recursive):
+/// the types of such a cycle reach the same types, so they get one answer,
+/// from Tarjan's strongly connected components. The walk keeps its own
+/// stack, as types nest without limit.
+#[derive(Debug, Default)]
+struct ScalableTypes {
+    /// Per type: `UNSEEN`, `NO`, `YES`, or while the walk has it open, its
+    /// preorder number.
+    state: Vec<u32>,
+    /// The open types in preorder. A component is the top of this stack,
+    /// down to its first type.
+    open: Vec<TypeId>,
+    numbered: u32,
+}
+
+impl ScalableTypes {
+    const UNSEEN: u32 = 0;
+    const NO: u32 = u32::MAX;
+    const YES: u32 = u32::MAX - 1;
+
+    fn contains(&mut self, types: &TypeTable, root: TypeId) -> bool {
+        if self.state.len() < types.len() {
+            self.state.resize(types.len(), Self::UNSEEN);
+        }
+        match self.state.get(root as usize) {
+            Some(&Self::UNSEEN) => {}
+            Some(&state) => return state == Self::YES,
+            None => return false,
+        }
+        let field_of = |ty: TypeId, index: usize| match types.get(ty) {
+            Type::Array { elem, .. } => (index == 0).then_some(*elem),
+            Type::Struct { fields, .. } => fields.get(index).copied(),
+            _ => None,
+        };
+        // (type, next field, lowest preorder number it reaches, whether it
+        // reaches a scalable vector)
+        let mut frames: Vec<(TypeId, usize, u32, bool)> = Vec::new();
+        self.open_type(types, root, &mut frames);
+        while let Some(frame) = frames.last_mut() {
+            if let Some(field) = field_of(frame.0, frame.1) {
+                frame.1 += 1;
+                match self.state.get(field as usize).copied() {
+                    Some(Self::UNSEEN) => self.open_type(types, field, &mut frames),
+                    Some(Self::YES) => frame.3 = true,
+                    Some(Self::NO) | None => {}
+                    Some(number) => frame.2 = frame.2.min(number),
+                }
+                continue;
+            }
+            let Some((ty, _, low, found)) = frames.pop() else {
+                break;
+            };
+            if low == self.state[ty as usize] {
+                // `ty` is the first type of its component, so the component
+                // reaches nothing more: close it.
+                let answer = if found { Self::YES } else { Self::NO };
+                while let Some(member) = self.open.pop() {
+                    self.state[member as usize] = answer;
+                    if member == ty {
+                        break;
+                    }
+                }
+            }
+            if let Some(parent) = frames.last_mut() {
+                parent.2 = parent.2.min(low);
+                parent.3 |= found;
+            }
+        }
+        self.state[root as usize] == Self::YES
+    }
+
+    fn open_type(
+        &mut self,
+        types: &TypeTable,
+        ty: TypeId,
+        frames: &mut Vec<(TypeId, usize, u32, bool)>,
+    ) {
+        self.numbered += 1;
+        self.state[ty as usize] = self.numbered;
+        self.open.push(ty);
+        let scalable = matches!(types.get(ty), Type::Vector { scalable: true, .. });
+        frames.push((ty, 0, self.numbered, scalable));
+    }
 }
 
 fn is_removed_const_expr(expr: &ConstExpr) -> bool {
@@ -7935,8 +8179,7 @@ impl Module {
                 TargetLayout::Array { elem_bits, len } => {
                     Some(self.target_array_size(elem_bits, len).checked_mul(8)?)
                 }
-                TargetLayout::FixedVector { elem_bits, len }
-                | TargetLayout::ScalableVector { elem_bits, len } => {
+                TargetLayout::ScalableVector { elem_bits, len } => {
                     Some(u64::from(elem_bits).checked_mul(len)?)
                 }
                 TargetLayout::Void => None,
@@ -8023,8 +8266,7 @@ impl Module {
                 TargetLayout::Pointer(addrspace) => self.pointer_size(addrspace),
                 TargetLayout::Int(bits) => u64::from(bits).div_ceil(8),
                 TargetLayout::Array { elem_bits, len } => self.target_array_size(elem_bits, len),
-                TargetLayout::FixedVector { elem_bits, len }
-                | TargetLayout::ScalableVector { elem_bits, len } => {
+                TargetLayout::ScalableVector { elem_bits, len } => {
                     u64::from(elem_bits).saturating_mul(len).div_ceil(8)
                 }
                 TargetLayout::Void => 0,
@@ -8143,8 +8385,7 @@ impl Module {
                 TargetLayout::Array { elem_bits, .. } => {
                     self.integer_alignment(elem_bits, preferred)
                 }
-                TargetLayout::FixedVector { elem_bits, len }
-                | TargetLayout::ScalableVector { elem_bits, len } => {
+                TargetLayout::ScalableVector { elem_bits, len } => {
                     self.vector_alignment(u64::from(elem_bits) * len, preferred, || {
                         self.integer_alignment(elem_bits, preferred)
                     })
@@ -8233,10 +8474,7 @@ impl Module {
                     len: min_len.max(8) * u64::from(ints.first().copied().unwrap_or(1)),
                 }
             }
-            "amdgcn.named.barrier" => TargetLayout::FixedVector {
-                elem_bits: 32,
-                len: 4,
-            },
+            "amdgcn.named.barrier" => TargetLayout::Int(8),
             _ => TargetLayout::Void,
         }
     }
@@ -8343,7 +8581,6 @@ enum TargetLayout {
     Pointer(u32),
     Int(u32),
     Array { elem_bits: u32, len: u64 },
-    FixedVector { elem_bits: u32, len: u64 },
     ScalableVector { elem_bits: u32, len: u64 },
 }
 
@@ -8677,6 +8914,16 @@ pub fn upgrade_debug_intrinsics(module: &mut Module) {
         Some(record)
     }
 
+    // Only calls to a declared debug intrinsic change. Without one, the walk
+    // below would copy every instruction for nothing: 3.6% of llvm-dis on
+    // the bench corpus.
+    if !module
+        .functions
+        .iter()
+        .any(|(_, function)| is_upgradeable_debug_intrinsic(module.name(function.name)))
+    {
+        return;
+    }
     let function_ids: Vec<_> = module.functions.iter().map(|(id, _)| id).collect();
     for function_id in function_ids {
         let block_ids: Vec<_> = module.functions[function_id]
@@ -8689,14 +8936,13 @@ pub fn upgrade_debug_intrinsics(module: &mut Module) {
             let mut carry = Vec::new();
             let mut removed = Vec::new();
             for inst_id in inst_ids {
-                let (kind, attachments) = {
-                    let inst = &module.functions[function_id].insts[inst_id];
-                    (inst.kind.clone(), inst.metadata().to_vec())
+                let (kind, debug_loc) = {
+                    let function = &module.functions[function_id];
+                    (
+                        function.insts[inst_id].kind.clone(),
+                        function.inst_metadata.debug_loc(inst_id),
+                    )
                 };
-                let debug_loc = attachments
-                    .iter()
-                    .find(|attachment| attachment.kind == "dbg")
-                    .map(|attachment| attachment.node);
                 let is_debug = matches!(
                     &kind,
                     InstKind::Call { data, .. }
@@ -8729,12 +8975,15 @@ pub fn upgrade_debug_intrinsics(module: &mut Module) {
                 if !carry.is_empty() {
                     let mut records = carry;
                     records.extend(
-                        module.functions[function_id].insts[inst_id]
-                            .debug_records()
+                        module.functions[function_id]
+                            .inst_metadata
+                            .debug_records(inst_id)
                             .iter()
                             .cloned(),
                     );
-                    module.functions[function_id].insts[inst_id].set_debug_records(records);
+                    module.functions[function_id]
+                        .inst_metadata
+                        .set_debug_records(inst_id, records);
                     carry = Vec::new();
                 }
             }

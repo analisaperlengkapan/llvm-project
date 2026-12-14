@@ -3,7 +3,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use llvm_rust_ir::debug::{self, DebugKind, DebugNode, DebugRecord, DebugRecordKind};
+use llvm_rust_ir::debug::{
+    self, DebugKind, DebugLocation, DebugNode, DebugRecord, DebugRecordKind,
+};
 use llvm_rust_ir::inline_asm::{ConstraintKind, parse_constraints};
 use llvm_rust_ir::inst::alignment;
 use llvm_rust_ir::summary::{
@@ -20,7 +22,7 @@ use llvm_rust_ir::{
     LandingPadClause, Linkage, LocalId, Metadata, MetadataAttachment, MetadataId, MetadataOperand,
     Module, Operand, OperandBundle, OperandKind, SyncScope, TailKind, ThreadLocal, Type, TypeId,
     UseListOrder, UseListTarget, Visibility, append_metadata_attachment, canonicalize_section_name,
-    decode_name_bytes, merge_metadata_attachments,
+    decode_name_bytes,
 };
 use llvm_rust_support::{Error, FastHashMap, FastHashSet, Result, Symbol};
 
@@ -68,7 +70,13 @@ fn keeps_align(types: &llvm_rust_ir::ty::TypeTable, ty: TypeId) -> bool {
     }
 }
 
+/// `attrs` without `align`. Shares `attrs` when it has none, which is
+/// almost always: a copy per call and per parameter cost 176 KB on the
+/// bench corpus.
 fn without_align(attrs: &Arc<Vec<Attribute>>) -> Arc<Vec<Attribute>> {
+    if !attrs.iter().any(|attr| attr.0.starts_with("align ")) {
+        return Arc::clone(attrs);
+    }
     Arc::new(
         attrs
             .iter()
@@ -189,16 +197,6 @@ const METADATA_STRINGS: u64 = 35;
 const METADATA_GLOBAL_DECL_ATTACHMENT: u64 = 36;
 const METADATA_INDEX_OFFSET: u64 = 38;
 const METADATA_INDEX: u64 = 39;
-
-type LocationKey = (
-    u32,
-    u32,
-    Option<MetadataId>,
-    Option<MetadataId>,
-    bool,
-    u64,
-    u8,
-);
 
 const MODULE_VERSION: u64 = 1;
 const MODULE_TRIPLE: u64 = 2;
@@ -411,6 +409,46 @@ struct FuncState {
     result_type_id: u32,
 }
 
+/// The predecessors the phi being decoded has named so far, by block index,
+/// so that a repeated one is found in constant time. A stamp per phi tells
+/// its marks from those of earlier phis, so nothing is cleared per phi.
+#[derive(Default)]
+struct PhiPredecessors {
+    /// Per block index: the stamp of the last phi that named the block, and
+    /// the position of the block's first entry in that phi.
+    seen: Vec<(u32, u32)>,
+    stamp: u32,
+}
+
+impl PhiPredecessors {
+    /// Starts a phi in a function of `blocks` blocks.
+    fn start(&mut self, blocks: usize) {
+        if self.seen.len() < blocks {
+            self.seen.resize(blocks, (0, 0));
+        }
+        self.stamp = match self.stamp.checked_add(1) {
+            Some(stamp) => stamp,
+            None => {
+                self.seen.fill((0, 0));
+                1
+            }
+        };
+    }
+
+    /// The position of the first entry for `block` in this phi; else
+    /// records `position` as that entry and returns `None`.
+    fn first(&mut self, block: usize, position: usize) -> Option<usize> {
+        let slot = self.seen.get_mut(block)?;
+        if slot.0 == self.stamp {
+            return Some(slot.1 as usize);
+        }
+        // A record holds fewer than 2^32 operands; past that, nothing is
+        // recorded and a repeat is read as a first entry.
+        *slot = (self.stamp, u32::try_from(position).ok()?);
+        None
+    }
+}
+
 /// The type ID of each argument of a call to inline asm, which only the
 /// `elementtype` upgrade reads: other calls keep none.
 struct ArgTypeIds {
@@ -553,6 +591,7 @@ pub fn read_bitcode_named(
         block_slot_symbols: Vec::new(),
         locals_scratch: Vec::new(),
         blocks_scratch: Vec::new(),
+        phi_predecessors: PhiPredecessors::default(),
         value_name_cache: [None; 256],
         long_value_name_cache: [None; 128],
         guid_list: Vec::new(),
@@ -729,6 +768,7 @@ pub fn read_bitcode_named(
     reader.upgrade_cu_variables();
     reader.resolve_legacy_type_refs();
     reader.upgrade_cu_locals();
+    reader.module.upgrade_alias_scope_domains();
     reader.module.drop_invalid_debug_info(true);
     reader.module.drop_invalid_debug_records();
     reader.module.assign_numeric_type_names();
@@ -907,7 +947,7 @@ struct Reader {
     /// Indices into `metadata_ids` that a reference reached before their
     /// record (BitcodeReaderMetadataList::ForwardReference).
     metadata_forward_refs: Vec<usize>,
-    location_ids: FastHashMap<LocationKey, MetadataId>,
+    location_ids: FastHashMap<DebugLocation, MetadataId>,
     metadata_kinds: FastHashMap<u64, String>,
     next_metadata_id: u64,
     next_unnamed: u32,
@@ -915,6 +955,7 @@ struct Reader {
     block_slot_symbols: Vec<Option<Symbol>>,
     locals_scratch: Vec<LocalRef>,
     blocks_scratch: Vec<BlockId>,
+    phi_predecessors: PhiPredecessors,
     // Short names are keyed exactly; longer names are hashed and verified.
     value_name_cache: [Option<(u64, Symbol)>; 256],
     long_value_name_cache: [Option<(u64, Symbol)>; 128],
@@ -2954,6 +2995,12 @@ impl Reader {
         let mut aggregate = Operand::constant(old_ret, poison);
         let function = &mut self.module.functions[caller];
         let new_call = function.add_inst(block, call_inst);
+        // The new call keeps the old one's attachments and debug records, as
+        // a copy: the old call leaves the block but keeps its slot.
+        let attachments = function.inst_metadata.all_metadata(inst);
+        function.inst_metadata.set_metadata(new_call, attachments);
+        let records = function.inst_metadata.debug_records(inst).to_vec();
+        function.inst_metadata.set_debug_records(new_call, records);
         let call_local = function.add_local(Some(symbols[0]), literal, new_call);
         function.set_local_name_is_slot(call_local, true);
         function.set_inst_result(new_call, Some(call_local));
@@ -3258,7 +3305,10 @@ impl Reader {
                 })
                 .collect();
             for inst in insts {
-                let mut attachments = self.module.functions[fid].insts[inst].metadata().to_vec();
+                let mut attachments = self.module.functions[fid]
+                    .inst_metadata
+                    .metadata_other_than_dbg(inst)
+                    .to_vec();
                 for kind in [
                     "amdgpu.no.fine.grained.host.memory",
                     "amdgpu.no.remote.memory.access",
@@ -3271,7 +3321,9 @@ impl Reader {
                         });
                     }
                 }
-                self.module.functions[fid].insts[inst].set_metadata(attachments);
+                self.module.functions[fid]
+                    .inst_metadata
+                    .set_metadata_other_than_dbg(inst, attachments);
             }
         }
         Ok(())
@@ -4478,7 +4530,7 @@ impl Reader {
         }
         let distinct = record.operands.at(0)? & 1 != 0;
         let line = Self::debug_u32(record.operands.at(1)?);
-        let column = Self::debug_u32(record.operands.at(2)?);
+        let column = debug::location_column(Self::debug_u32(record.operands.at(2)?));
         let scope = Some(
             self.metadata_slot(
                 record
@@ -4491,7 +4543,7 @@ impl Reader {
         let inlined_at = self.debug_metadata_opt(record.operands.at(4)?)?;
         let implicit_code = record.operands.len() >= 6 && record.operands.at(5)? != 0;
         let atom_group = if record.operands.len() >= 8 {
-            record.operands.at(6)?
+            debug::location_atom_group(record.operands.at(6)?)
         } else {
             0
         };
@@ -4500,31 +4552,18 @@ impl Reader {
         } else {
             0
         };
-        let id = self.push_debug_id(
-            distinct,
-            DebugKind::Location {
-                line,
-                column,
-                scope,
-                inlined_at,
-                implicit_code,
-                atom_group,
-                atom_rank,
-            },
-        )?;
+        let location = DebugLocation {
+            line,
+            column,
+            atom_rank,
+            implicit_code,
+            scope,
+            inlined_at,
+            atom_group,
+        };
+        let id = self.push_metadata(Metadata::Location { distinct, location })?;
         if !distinct {
-            self.location_ids.insert(
-                (
-                    line,
-                    column,
-                    scope,
-                    inlined_at,
-                    implicit_code,
-                    atom_group,
-                    atom_rank,
-                ),
-                id,
-            );
+            self.location_ids.insert(location, id);
         }
         Ok(())
     }
@@ -6189,7 +6228,10 @@ impl Reader {
             let node = self.metadata_slot(raw)?;
             if !matches!(
                 self.module.metadata(node),
-                Metadata::Node { .. } | Metadata::Debug(_) | Metadata::Placeholder
+                Metadata::Node { .. }
+                    | Metadata::Debug(_)
+                    | Metadata::Location { .. }
+                    | Metadata::Placeholder
             ) {
                 if old_metadata {
                     continue;
@@ -6259,7 +6301,8 @@ impl Reader {
                 .map_err(|_| Error::bitcode("metadata attachment instruction overflow"))?;
             let ordinal = u32::try_from(ordinal)
                 .map_err(|_| Error::bitcode("metadata attachment instruction overflow"))?;
-            let inst = llvm_rust_ir::InstId::from_raw(ordinal);
+            let inst = llvm_rust_ir::InstId::try_from_raw(ordinal)
+                .ok_or_else(|| Error::bitcode("metadata attachment instruction overflow"))?;
             self.module.functions[state.id]
                 .insts
                 .try_get(inst)
@@ -6267,10 +6310,9 @@ impl Reader {
             let attachments = self.decode_attachment_pairs(record.operands.slice(1..)?)?;
             // Merged in place: copying the list for each record was
             // quadratic in the records for one instruction.
-            let inst = &mut self.module.functions[state.id].insts[inst];
-            let mut all = inst.metadata.take().map(|all| *all).unwrap_or_default();
-            merge_metadata_attachments(&mut all, attachments);
-            inst.set_metadata(all);
+            self.module.functions[state.id]
+                .inst_metadata
+                .merge_metadata(inst, attachments);
         }
         Ok(())
     }
@@ -6908,7 +6950,7 @@ impl Reader {
             for id in nodes {
                 if !matches!(
                     self.module.metadata(*id),
-                    Metadata::Node { .. } | Metadata::Debug(_)
+                    Metadata::Node { .. } | Metadata::Debug(_) | Metadata::Location { .. }
                 ) {
                     return Err(Error::bitcode(format!(
                         "named metadata `!{}` references a non-node entry",
@@ -7016,7 +7058,8 @@ impl Reader {
             .iter()
             .map(|(code, _, _, _)| Self::constant_has_local_refs(*code))
             .collect();
-        let mut ids = vec![ConstId::from_raw(u32::MAX); records.len()];
+        // A placeholder: one of the two loops below sets every slot.
+        let mut ids = vec![ConstId::from_raw(0); records.len()];
         // Scalar records cannot refer to another local constant. Decode them
         // through the module cache so repeated integers do not each reserve a
         // permanent arena slot.
@@ -8058,7 +8101,13 @@ impl Reader {
             .checked_add(param_count)
             .and_then(|value| value.checked_add(1))
             .ok_or_else(|| Error::bitcode("too many function values"))?;
+        // Records that may hold an instruction, which bound the number of
+        // blocks (D-0003), and the instructions themselves with the size of
+        // each block, which only size the reserves below.
+        let mut record_count = 0usize;
         let mut inst_count = 0usize;
+        let mut block_sizes: Vec<usize> = Vec::new();
+        let mut block_size = 0usize;
         for item in &block.items {
             value_limit = value_limit
                 .checked_add(1)
@@ -8066,7 +8115,41 @@ impl Reader {
             match item {
                 Item::Record(record) => {
                     if record.code != FUNC_DECLAREBLOCKS && record.code != FUNC_BLOCKADDR_USERS {
+                        record_count += 1;
+                    }
+                    if !matches!(
+                        record.code,
+                        FUNC_DECLAREBLOCKS
+                            | FUNC_BLOCKADDR_USERS
+                            | FUNC_DEBUG_LOC
+                            | FUNC_DEBUG_LOC_AGAIN
+                            | FUNC_INST_OPERAND_BUNDLE
+                            | FUNC_DEBUG_RECORD_VALUE
+                            | FUNC_DEBUG_RECORD_DECLARE
+                            | FUNC_DEBUG_RECORD_ASSIGN
+                            | FUNC_DEBUG_RECORD_VALUE_SIMPLE
+                            | FUNC_DEBUG_RECORD_LABEL
+                            | FUNC_DEBUG_RECORD_DECLARE_VALUE
+                    ) {
                         inst_count += 1;
+                        block_size += 1;
+                        if matches!(
+                            record.code,
+                            FUNC_INST_RET
+                                | FUNC_INST_BR
+                                | FUNC_INST_SWITCH
+                                | FUNC_INST_INDIRECTBR
+                                | FUNC_INST_INVOKE
+                                | FUNC_INST_RESUME
+                                | FUNC_INST_UNREACHABLE
+                                | FUNC_INST_CLEANUPRET
+                                | FUNC_INST_CATCHRET
+                                | FUNC_INST_CATCHSWITCH
+                                | FUNC_INST_CALLBR
+                        ) {
+                            block_sizes.push(block_size);
+                            block_size = 0;
+                        }
                     }
                 }
                 Item::Block(child) => {
@@ -8125,15 +8208,18 @@ impl Reader {
                         // leaves a block empty: C++ prints IR that does not parse,
                         // or exhausts memory on a large count. Divergence D-0003.
                         let count = match record.operands.first() {
-                            Some(&count) if count != 0 && count <= inst_count as u64 => {
+                            Some(&count) if count != 0 && count <= record_count as u64 => {
                                 count as usize
                             }
                             _ => return Err(Error::bitcode("Invalid declareblocks record")),
                         };
                         let function = &mut self.module.functions[id];
                         function.is_declaration = false;
-                        for _ in 0..count {
-                            let block = function.add_block(None);
+                        for index in 0..count {
+                            let block = match block_sizes.get(index) {
+                                Some(&size) => function.add_block_with_capacity(None, size),
+                                None => function.add_block(None),
+                            };
                             state.blocks.push(block);
                         }
                         function.set_entry(state.blocks.first().copied());
@@ -8787,10 +8873,10 @@ impl Reader {
             let scope = self.metadata_slot(record.operands.at(2)?)?;
             let inlined_at = self.debug_metadata_opt(record.operands.at(3)?)?;
             let line = Self::debug_u32(record.operands.at(0)?);
-            let column = Self::debug_u32(record.operands.at(1)?);
+            let column = debug::location_column(Self::debug_u32(record.operands.at(1)?));
             let implicit_code = record.operands.len() > 4 && record.operands.at(4)? != 0;
             let atom_group = if record.operands.len() == 7 {
-                record.operands.at(5)?
+                debug::location_atom_group(record.operands.at(5)?)
             } else {
                 0
             };
@@ -8799,31 +8885,23 @@ impl Reader {
             } else {
                 0
             };
-            let key = (
+            let location = DebugLocation {
                 line,
                 column,
-                Some(scope),
-                inlined_at,
-                implicit_code,
-                atom_group,
                 atom_rank,
-            );
-            let node = match self.location_ids.get(&key) {
+                implicit_code,
+                scope: Some(scope),
+                inlined_at,
+                atom_group,
+            };
+            let node = match self.location_ids.get(&location) {
                 Some(id) => *id,
                 None => {
-                    let id = self.push_metadata(Metadata::Debug(Box::new(DebugNode {
+                    let id = self.push_metadata(Metadata::Location {
                         distinct: false,
-                        kind: DebugKind::Location {
-                            line,
-                            column,
-                            scope: Some(scope),
-                            inlined_at,
-                            implicit_code,
-                            atom_group,
-                            atom_rank,
-                        },
-                    })))?;
-                    self.location_ids.insert(key, id);
+                        location,
+                    })?;
+                    self.location_ids.insert(location, id);
                     id
                 }
             };
@@ -8935,14 +9013,8 @@ impl Reader {
                 .next_value
                 .checked_add(1)
                 .ok_or_else(|| Error::bitcode("too many function values"))?;
-            let inst = function.add_inst(
-                block,
-                llvm_rust_ir::Instruction {
-                    kind: InstKind::Unreachable,
-                    metadata: None,
-                    debug_records: None,
-                },
-            );
+            let inst =
+                function.add_inst(block, llvm_rust_ir::Instruction::new(InstKind::Unreachable));
             function.set_inst_result(inst, Some(local));
             function.define_local(local, ty, inst);
             state
@@ -9125,22 +9197,19 @@ impl Reader {
 
     fn attach_debug_record(&mut self, state: &FuncState, record: DebugRecord) -> Result<()> {
         let inst = self.last_instruction(state)?;
-        let mut records = self.module.functions[state.id].insts[inst]
-            .debug_records()
-            .to_vec();
-        records.push(record);
-        self.module.functions[state.id].insts[inst].set_debug_records(records);
+        self.module.functions[state.id]
+            .inst_metadata
+            .push_debug_record(inst, record);
         Ok(())
     }
 
     fn attach_debug_loc(&mut self, state: &FuncState, node: MetadataId) -> Result<()> {
         let inst = self.last_instruction(state)?;
-        let kind = "dbg".to_string();
-        let mut all = self.module.functions[state.id].insts[inst]
-            .metadata()
-            .to_vec();
-        append_metadata_attachment(&mut all, MetadataAttachment { kind, node });
-        self.module.functions[state.id].insts[inst].set_metadata(all);
+        // C++ `setDebugLoc`: a second location for one instruction replaces
+        // the first.
+        self.module.functions[state.id]
+            .inst_metadata
+            .set_debug_loc(inst, Some(node));
         Ok(())
     }
 
@@ -10740,11 +10809,24 @@ impl Reader {
                 let ty = self.type_at(record.operands.at(0)?)?;
                 let mut incoming = Vec::new();
                 let mut index = 1;
+                // A phi names a predecessor once per edge from it, and all
+                // its edges take one value: as C++, each repeat takes the
+                // value of the first entry, and its own is not resolved. This
+                // holds whether or not a constant expression is expanded
+                // later (expand_phi_const_exprs).
+                self.phi_predecessors.start(state.blocks.len());
                 while index + 1 < record.operands.len() {
                     let diff = decode_signed(record.operands.at(index)?);
                     index += 1;
-                    let block = self.block_at(state, record.operands.at(index)? as usize)?;
+                    let block_index = record.operands.at(index)? as usize;
+                    let block = self.block_at(state, block_index)?;
                     index += 1;
+                    if let Some(first) = self.phi_predecessors.first(block_index, incoming.len())
+                        && let Some(&(value, _)) = incoming.get(first)
+                    {
+                        incoming.push((value, block));
+                        continue;
+                    }
                     // getValueSigned: `InstNum - (unsigned)decodeSignRotatedValue`,
                     // in wrapping 32-bit arithmetic.
                     let value = inst_id.wrapping_sub(diff as u32);
@@ -11779,6 +11861,7 @@ mod tests {
             block_slot_symbols: Vec::new(),
             locals_scratch: Vec::new(),
             blocks_scratch: Vec::new(),
+            phi_predecessors: PhiPredecessors::default(),
             value_name_cache: [None; 256],
             long_value_name_cache: [None; 128],
             guid_list: Vec::new(),

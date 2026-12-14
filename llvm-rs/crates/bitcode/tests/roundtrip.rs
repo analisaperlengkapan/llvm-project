@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use llvm_rust_bitcode::{read_bitcode, write_bitcode};
 use llvm_rust_ir::{
-    ConstKind, DebugKind, InstKind, Instruction, Metadata, MetadataAttachment, parse_module,
+    ConstKind, DebugLocation, InstKind, Instruction, Metadata, MetadataAttachment, parse_module,
     print_module, verify_module,
 };
 
@@ -1841,31 +1841,27 @@ define i32 @f(ptr %p) {
             function
                 .insts
                 .iter()
-                .find(|(_, instruction)| !instruction.metadata().is_empty())
+                .find(|&(id, _)| function.inst_metadata.has_metadata(id))
                 .map(|(instruction_id, _)| (function_id, instruction_id))
         })
         .expect("instruction with metadata");
     let last_node = module.named_metadata[0].1[1];
-    let instruction = &mut module.functions[function_id].insts[instruction_id];
-    let mut attachments = instruction.metadata().to_vec();
+    let inst_metadata = &mut module.functions[function_id].inst_metadata;
+    let mut attachments = inst_metadata.all_metadata(instruction_id);
     attachments.push(MetadataAttachment {
         kind: "foo".to_string(),
         node: last_node,
     });
-    instruction.set_metadata(attachments);
+    inst_metadata.set_metadata(instruction_id, attachments);
 
     let bytes = write_bitcode(&mut module).expect("write duplicate instruction attachments");
     let read = read_bitcode(&bytes).expect("read duplicate instruction attachments");
     let (_, function) = read.functions.iter().next().expect("function");
-    let (_, instruction) = function.insts.iter().next().expect("instruction");
-    assert_eq!(
-        instruction.metadata().len(),
-        1,
-        "{:?}",
-        instruction.metadata()
-    );
-    assert_eq!(instruction.metadata()[0].kind, "foo");
-    assert_eq!(instruction.metadata()[0].node, read.named_metadata[0].1[1]);
+    let (instruction, _) = function.insts.iter().next().expect("instruction");
+    let attachments = function.inst_metadata.all_metadata(instruction);
+    assert_eq!(attachments.len(), 1, "{attachments:?}");
+    assert_eq!(attachments[0].kind, "foo");
+    assert_eq!(attachments[0].node, read.named_metadata[0].1[1]);
 }
 
 #[test]
@@ -2360,21 +2356,20 @@ fn distinct_instruction_debug_location_uses_shared_record() {
             .expect("keep named metadata");
         let kept = keep[0];
         let function = module.functions.iter().next().expect("function").1;
-        let inst = function.insts.iter().next().expect("instruction").1;
-        let attachment = inst
-            .metadata()
-            .iter()
-            .find(|attachment| attachment.kind == "dbg")
+        let inst = function.insts.iter().next().expect("instruction").0;
+        let dbg = function
+            .inst_metadata
+            .debug_loc(inst)
             .expect("dbg attachment");
-        assert_ne!(attachment.node, kept);
-        let Metadata::Debug(node) = module.metadata(attachment.node) else {
-            panic!("dbg attachment is not a debug node");
+        assert_ne!(dbg, kept);
+        let Metadata::Location { distinct, .. } = module.metadata(dbg) else {
+            panic!("dbg attachment is not a location");
         };
-        assert!(!node.distinct);
-        let Metadata::Debug(distinct) = module.metadata(kept) else {
-            panic!("kept metadata is not a debug node");
+        assert!(!distinct);
+        let Metadata::Location { distinct, .. } = module.metadata(kept) else {
+            panic!("kept metadata is not a location");
         };
-        assert!(distinct.distinct);
+        assert!(distinct);
     }
 
     let path =
@@ -2390,34 +2385,30 @@ fn distinct_instruction_debug_location_uses_shared_record() {
 fn distinct_debug_location_keeps_separate_identity() {
     fn check(module: &llvm_rust_ir::Module) {
         let function = module.functions.iter().next().expect("function").1;
-        let inst = function.insts.iter().next().expect("instruction").1;
-        let attachment = inst
-            .metadata()
-            .iter()
-            .find(|attachment| attachment.kind == "dbg")
+        let inst = function.insts.iter().next().expect("instruction").0;
+        let dbg = function
+            .inst_metadata
+            .debug_loc(inst)
             .expect("dbg attachment");
-        let Metadata::Debug(node) = module.metadata(attachment.node) else {
-            panic!("dbg attachment is not a debug node");
+        let Metadata::Location { distinct, .. } = module.metadata(dbg) else {
+            panic!("dbg attachment is not a location");
         };
         assert!(
-            !node.distinct,
+            !distinct,
             "inline location must not borrow the distinct metadata node"
         );
         let mut distinct = 0;
         let mut shared = 0;
         for (_, metadata) in module.metadata.iter() {
-            let Metadata::Debug(node) = metadata else {
-                continue;
-            };
-            if matches!(
-                node.kind,
-                DebugKind::Location {
-                    line: 1,
-                    column: 1,
-                    ..
-                }
-            ) {
-                if node.distinct {
+            if let Metadata::Location {
+                distinct: is_distinct,
+                location:
+                    DebugLocation {
+                        line: 1, column: 1, ..
+                    },
+            } = metadata
+            {
+                if *is_distinct {
                     distinct += 1;
                 } else {
                     shared += 1;
@@ -2811,7 +2802,7 @@ fn composite_type_survives_text_and_bitcode_roundtrip() {
             "!DICompositeType(tag: DW_TAG_class_type, name: \"C\", scope: !1, file: !1, \
              line: 3, size: 64, align: 64, offset: 8, flags: DIFlagTypePassByValue, \
              elements: !2, runtimeLang: DW_LANG_C_plus_plus, identifier: \"C\", \
-             annotations: !2)"
+             annotations: !5)"
         ),
         "{printed}"
     );
@@ -3296,6 +3287,78 @@ cont:
     assert!(
         text.contains("%other = phi i32 [ 7, %phi.constexpr ], [ 8, %nonconst ], [ 8, %nonconst ]"),
         "untouched phi still names the old predecessor:\n{text}"
+    );
+}
+
+#[test]
+fn a_repeated_phi_predecessor_takes_its_first_value() {
+    // `llvm-as -disable-verify` writes each incoming pair as it is, so the
+    // two edges from `%entry` can carry different values. As C++, the
+    // reader gives every edge the first value, whether or not the module
+    // holds a constant expression to expand (the expansion used to be the
+    // only place that did it). The second module expands a GEP over a
+    // scalable vector in `@h`, as Bitcode/constexpr-scalable-vector-gep.ll.
+    let scalable_gep =
+        "define ptr @h() {\n  ret ptr getelementptr (<vscale x 1 x i8>, ptr @g, i64 1)\n}\n";
+    for extra in ["", scalable_gep] {
+        let source = format!(
+            r#"
+@g = global i32 0
+
+define i32 @test(i32 %arg) {{
+entry:
+  switch i32 %arg, label %cont [
+    i32 1, label %cont
+    i32 2, label %other
+  ]
+
+other:
+  br label %cont
+
+cont:
+  %p = phi i32 [ 10, %entry ], [ 20, %entry ], [ 30, %other ]
+  %q = phi i32 [ %arg, %other ], [ 1, %entry ], [ %arg, %entry ]
+  %r = add i32 %p, %q
+  ret i32 %r
+}}
+{extra}"#
+        );
+        let mut module = parse_module(&source).expect("parse conflicting phi");
+        assert!(verify_module(&module).is_err(), "the source is invalid");
+        let bytes = write_bitcode(&mut module).expect("write conflicting phi");
+        let read = read_bitcode(&bytes).expect("read conflicting phi");
+        verify_module(&read).expect("verify the phi read back");
+        let text = print_module(&read);
+        assert!(
+            text.contains("%p = phi i32 [ 10, %entry ], [ 10, %entry ], [ 30, %other ]"),
+            "the second edge kept its own value:\n{text}"
+        );
+        assert!(
+            text.contains("%q = phi i32 [ %arg, %other ], [ 1, %entry ], [ 1, %entry ]"),
+            "the second edge kept its own value:\n{text}"
+        );
+        assert_eq!(
+            text.contains("= getelementptr <vscale x 1 x i8>, ptr @g, i64 1"),
+            !extra.is_empty(),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_repeated_phi_predecessor_does_not_resolve_its_own_value() {
+    // From `rn_typed_bitcode.py`: the repeat names value 1003, which no
+    // record defines. C++ reads only the first entry's value, so it reads
+    // this module; the reader rejected the repeat's value as out of range.
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/typed_pointer_phi_repeat_unresolved.bc");
+    let bytes = fs::read(path).expect("fixture");
+    let read = read_bitcode(&bytes).expect("read the repeated phi predecessor");
+    verify_module(&read).expect("verify the phi read back");
+    let text = print_module(&read);
+    assert!(
+        text.contains("%3 = phi i32 [ 10, %1 ], [ 10, %1 ]"),
+        "{text}"
     );
 }
 
@@ -3946,9 +4009,11 @@ fn debug_cleanup_keeps_interposable_calls_line_only_globals_and_alias_scopes() {
         ),
         (
             "alias_scope_call.ll",
+            // The generic nodes become tuples when the domain is upgraded.
             vec![
                 "metadata !0",
-                "!GenericDINode(tag: DW_TAG_namespace, header: \"scope\"",
+                "!{!\"scope\", !2}",
+                "!{!\"domain\", i1 false}",
             ],
         ),
     ] {
@@ -3964,6 +4029,32 @@ fn debug_cleanup_keeps_interposable_calls_line_only_globals_and_alias_scopes() {
             );
         }
     }
+}
+
+/// The bitcode reader upgrades alias-scope domains as C++ does for every
+/// `!alias.scope` and `!noalias` attachment and scope declaration
+/// (`MetadataLoader::upgradeAliasScopeList`).
+#[test]
+fn reads_cpp_alias_scope_domains_without_a_disjoint_flag() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/alias_scope_domains.bc");
+    let bytes = fs::read(path).expect("read LLVM 18 alias scope fixture");
+    let mut module = read_bitcode(&bytes).expect("read LLVM 18 alias scope fixture");
+    verify_module(&module).expect("verify upgraded alias scopes");
+    let printed = print_module(&module);
+    for expected in [
+        r#", i1 false, !"self-referential domain"}"#,
+        r#" = !{!"named domain", i1 false}"#,
+    ] {
+        assert!(
+            printed.lines().any(|line| line.ends_with(expected)),
+            "{expected}\n{printed}"
+        );
+    }
+    assert!(!printed.contains(r#"!{!"named domain"}"#), "{printed}");
+    let written = write_bitcode(&mut module).expect("write upgraded alias scopes");
+    let reread = read_bitcode(&written).expect("read upgraded alias scopes");
+    assert_eq!(print_module(&reread), printed);
 }
 
 #[test]
@@ -4600,4 +4691,89 @@ fn callbr_blockaddress_arguments_that_are_not_the_destinations_are_rejected() {
             "{call}"
         );
     }
+}
+
+#[test]
+fn a_debug_record_follows_its_location_when_an_equal_one_is_merged() {
+    // The record names !8 before it is defined. !8 is equal to !7, once its
+    // atom group of 2^60 reads as 0 or because the fields match, so LLVM
+    // gives both IDs one node. The parser redirected !8 to !7 for the
+    // attachments but left the record on !8's slot, an empty tuple, and
+    // llvm-as rejected the module ("expected DILocation").
+    for atom_group in [", atomGroup: 1152921504606846976", ""] {
+        let source = format!(
+            "define void @f(i32 %x) !dbg !4 {{\n\
+             entry:\n    #dbg_value(i32 %x, !6, !DIExpression(), !8)\n  ret void, !dbg !7\n}}\n\n\
+             !llvm.dbg.cu = !{{!0}}\n!llvm.module.flags = !{{!2}}\n\n\
+             !0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !1, emissionKind: FullDebug)\n\
+             !1 = !DIFile(filename: \"a.c\", directory: \"/\")\n\
+             !2 = !{{i32 2, !\"Debug Info Version\", i32 3}}\n\
+             !4 = distinct !DISubprogram(name: \"f\", scope: !1, file: !1, line: 1, type: !5, unit: !0)\n\
+             !5 = !DISubroutineType(types: !{{null}})\n\
+             !6 = !DILocalVariable(name: \"x\", scope: !4, file: !1, line: 1, type: !9)\n\
+             !9 = !DIBasicType(name: \"int\", size: 32, encoding: DW_ATE_signed)\n\
+             !7 = !DILocation(line: 2, column: 3, scope: !4)\n\
+             !8 = !DILocation(line: 2, column: 3, scope: !4{atom_group})\n"
+        );
+        let mut module = parse_module(&source).expect("parse");
+        verify_module(&module).expect("verify the parsed module");
+        let printed = print_module(&module);
+        let location = printed
+            .lines()
+            .find_map(|line| line.strip_prefix("  ret void, !dbg "))
+            .unwrap_or_else(|| panic!("no ret location:\n{printed}"));
+        assert!(
+            printed.contains(&format!("!DIExpression(), {location})")),
+            "{atom_group}: the record and the ret name different locations:\n{printed}"
+        );
+        assert_eq!(printed.matches("!DILocation(").count(), 1, "{printed}");
+        let bytes = write_bitcode(&mut module).expect("write");
+        let read = read_bitcode(&bytes).expect("read");
+        verify_module(&read).expect("verify the module read back");
+        assert_eq!(print_module(&read), printed);
+    }
+}
+
+#[test]
+fn location_atom_groups_past_60_bits_read_as_zero() {
+    // DILocation::getImpl sets an atom group of 2^60 or more to 0. The text
+    // parser accepts any u64, and another producer can write one to bitcode,
+    // both in METADATA_LOCATION (!1) and in a function's DEBUG_LOC (!dbg).
+    let source = "define void @f() !dbg !4 {\n  ret void, !dbg !7\n}\n\n\
+        !llvm.dbg.cu = !{!0}\n!llvm.module.flags = !{!2}\n!llvm.extra = !{!8}\n\n\
+        !0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !1, emissionKind: FullDebug)\n\
+        !1 = !DIFile(filename: \"a.c\", directory: \"/\")\n\
+        !2 = !{i32 2, !\"Debug Info Version\", i32 3}\n\
+        !4 = distinct !DISubprogram(name: \"f\", scope: !1, file: !1, line: 1, type: !5, unit: !0, keyInstructions: true)\n\
+        !5 = !DISubroutineType(types: !6)\n!6 = !{null}\n\
+        !7 = !DILocation(line: 2, column: 3, scope: !4, atomGroup: 1152921504606846976, atomRank: 1)\n\
+        !8 = !DILocation(line: 3, column: 4, scope: !4, atomGroup: 1152921504606846975, atomRank: 7)\n";
+    let mut module = parse_module(source).expect("parse");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("!DILocation(line: 2, column: 3, scope: !4, atomRank: 1)"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("atomGroup: 1152921504606846975, atomRank: 7)"),
+        "{printed}"
+    );
+    let locations: Vec<_> = module
+        .metadata
+        .iter()
+        .filter(|(_, metadata)| matches!(metadata, Metadata::Location { .. }))
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(locations.len(), 2);
+    for id in locations {
+        if let Metadata::Location { location, .. } = module.metadata.get_mut(id) {
+            location.atom_group = u64::MAX;
+        }
+    }
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert_eq!(
+        print_module(&read),
+        printed.replace("atomGroup: 1152921504606846975, ", "")
+    );
 }

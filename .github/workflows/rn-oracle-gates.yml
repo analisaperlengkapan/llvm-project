@@ -73,9 +73,6 @@ jobs:
           key: rn-gates-${{ hashFiles('llvm-rs/Cargo.lock', 'llvm-rs/rust-toolchain.toml') }}
       - name: Differential corpus
         working-directory: llvm-rs
-        # Not yet blocking: M1 starts with known failures
-        # (status/m0-rebaseline.md). Becomes blocking at the M1 exit gate.
-        continue-on-error: true
         run: cargo xtask diff
       - name: lit ledger ratchet
         working-directory: llvm-rs

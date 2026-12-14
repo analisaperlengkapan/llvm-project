@@ -339,6 +339,23 @@ Lessons from this pass:
     minor faults from 35k to 21k. The reader still pre-scans the module records
     for the target triple and parses the `BLOCKINFO` child once, then skips it
     during replay so abbreviations are not duplicated.
+11. Keep what few instructions have out of `Instruction`. The `!dbg` node,
+    the other attachments and the debug records live in
+    `Function::inst_metadata`, by `InstId`, and a function without metadata
+    allocates none of it, so `Instruction` is its `InstKind` alone. A pass
+    that only reads or strips metadata iterates `InstMetadata::ids`; a hot
+    loop reads an instruction's metadata once, with `InstMetadata::get`,
+    since each lookup costs a bounds check or two. The commit that made the
+    change records the measurements.
+12. Store the most common metadata node inline. `DILocation` is about half
+    of the nodes in a module with debug info, and as a boxed `DebugNode`,
+    which is sized for `DISubprogram`, each one cost a 128-byte allocation.
+    `Metadata::Location` keeps it in the 32-byte entry every metadata node
+    already takes, and `metadata_layout_stays_compact` guards both sizes.
+    Code that walks debug nodes must handle `Metadata::Location` next to
+    `Metadata::Debug`: the compiler flags an exhaustive `match`, but not
+    `matches!` or a `_` arm. The commit that made the change records the
+    measurements.
 
 Before merging a performance change: capture the component baseline, make the
 change, run `cargo test --workspace` and `tests/differential.sh`, rerun the
