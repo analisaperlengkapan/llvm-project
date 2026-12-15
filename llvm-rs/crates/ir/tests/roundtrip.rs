@@ -5431,6 +5431,66 @@ entry:
     assert_eq!(count, 3, "{errors:?}");
 }
 
+/// C++ stops a scope's checks at its first failure, a list's at its first
+/// operand that is not a node, and a declaration's list at a wrong scope
+/// count. It checks the declarations after the function's instructions.
+#[test]
+fn alias_scope_checks_stop_where_cpp_stops() {
+    let messages = |source: &str| -> Vec<String> {
+        let module = parse_module(source).expect("parses");
+        verify_module(&module)
+            .expect_err("invalid scopes fail")
+            .iter()
+            .map(|error| error.to_string())
+            .collect()
+    };
+    // Each scope is wrong in its first and third operand and in its
+    // domain's third operand: one error per scope, for every user.
+    let errors = messages(
+        r#"define void @f(ptr %p) {
+  store i8 0, ptr %p, !alias.scope !0
+  store i8 1, ptr %p, !noalias !0
+  ret void
+}
+!0 = !{!1, !2}
+!1 = !{i32 5, !3, i32 6}
+!2 = !{i32 7, !3, i32 8}
+!3 = !{!3, i1 false, i32 9}
+"#,
+    );
+    assert_eq!(errors.len(), 4, "{errors:?}");
+    assert!(
+        errors
+            .iter()
+            .all(|error| error.contains("first scope operand must be self-referential or string")),
+        "{errors:?}"
+    );
+    let errors = messages(
+        r#"declare void @llvm.experimental.noalias.scope.decl(metadata)
+define void @f(ptr %p) {
+  call void @llvm.experimental.noalias.scope.decl(metadata !0)
+  store i8 0, ptr %p, !alias.scope !4
+  ret void
+}
+!0 = !{!1, !2}
+!1 = !{i32 5, !3}
+!2 = !{!2, !3}
+!3 = !{!3}
+!4 = !{!"x", !5, !1}
+!5 = !{!5}
+"#,
+    );
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(
+        errors[0].contains("scope list must consist of MDNodes"),
+        "{errors:?}"
+    );
+    assert!(
+        errors[1].contains("!id.scope.list must point to a list with a single scope"),
+        "{errors:?}"
+    );
+}
+
 #[test]
 fn rejects_invalid_alias_scope_metadata() {
     let cases = [

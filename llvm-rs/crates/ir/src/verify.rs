@@ -445,6 +445,9 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
                 }
             }
         }
+        // Verifier::verifyNoAliasScopeDecl checks the declarations' lists
+        // after the function's instructions.
+        let mut scope_declarations = Vec::new();
         for (inst_id, instruction) in function.insts.iter() {
             let inst_metadata = function.inst_metadata.get(inst_id);
             verify_attachments(module, inst_metadata.nodes(), errors);
@@ -465,12 +468,7 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
                 && module.name(module.functions[callee].name)
                     == "llvm.experimental.noalias.scope.decl"
             {
-                match data.args.first().map(|arg| arg.kind()) {
-                    Some(OperandKind::Metadata(id)) => scope_lists.verify(module, id, true, errors),
-                    _ => errors.push(Error::verify(
-                        "llvm.experimental.noalias.scope.decl must have a MetadataAsValue argument",
-                    )),
-                }
+                scope_declarations.push(data.args.first().map(|arg| arg.kind()));
             }
             for record in inst_metadata.debug_records {
                 if let Some(id) = record.debug_loc
@@ -493,6 +491,14 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
                         )),
                     }
                 }
+            }
+        }
+        for argument in scope_declarations {
+            match argument {
+                Some(OperandKind::Metadata(id)) => scope_lists.verify(module, id, true, errors),
+                _ => errors.push(Error::verify(
+                    "llvm.experimental.noalias.scope.decl must have a MetadataAsValue argument",
+                )),
             }
         }
     }
@@ -608,70 +614,61 @@ fn verify_alias_scope_list(
         errors.push(Error::verify(
             "!id.scope.list must point to a list with a single scope",
         ));
+        return;
     }
     for operand in &operands {
         let Some(scope) = metadata_operand_node(module, operand) else {
             errors.push(Error::verify("scope list must consist of MDNodes"));
-            continue;
+            return;
         };
-        verify_alias_scope(module, scope, errors);
+        if let Some(message) = alias_scope_error(module, scope) {
+            errors.push(Error::verify(message));
+        }
     }
 }
 
-fn verify_alias_scope(module: &Module, id: MetadataId, errors: &mut Vec<VerifyError>) {
+/// Verifier::visitAliasScopeMetadata: each check ends the scope's
+/// verification, so a scope reports at most its first error.
+fn alias_scope_error(module: &Module, id: MetadataId) -> Option<&'static str> {
     let Some(operands) = metadata_operands(module, id) else {
-        errors.push(Error::verify("scope must have two or three operands"));
-        return;
+        return Some("scope must have two or three operands");
     };
     if !(2..=3).contains(&operands.len()) {
-        errors.push(Error::verify("scope must have two or three operands"));
-        return;
+        return Some("scope must have two or three operands");
     }
     let first_ok = matches!(
         &operands[0],
         MetadataOperand::Node(operand) | MetadataOperand::Inline(operand) if *operand == id
     ) || metadata_operand_string(module, &operands[0]);
     if !first_ok {
-        errors.push(Error::verify(
-            "first scope operand must be self-referential or string",
-        ));
+        return Some("first scope operand must be self-referential or string");
     }
     if operands.len() == 3 && !metadata_operand_string(module, &operands[2]) {
-        errors.push(Error::verify(
-            "third scope operand must be string (if used)",
-        ));
+        return Some("third scope operand must be string (if used)");
     }
     let Some(domain) = metadata_operand_node(module, &operands[1]) else {
-        errors.push(Error::verify("second scope operand must be MDNode"));
-        return;
+        return Some("second scope operand must be MDNode");
     };
     let Some(domain_operands) = metadata_operands(module, domain) else {
-        errors.push(Error::verify("domain must have two or three operands"));
-        return;
+        return Some("domain must have two or three operands");
     };
     if !(2..=3).contains(&domain_operands.len()) {
-        errors.push(Error::verify("domain must have two or three operands"));
-        return;
+        return Some("domain must have two or three operands");
     }
     let first_ok = matches!(
         &domain_operands[0],
         MetadataOperand::Node(operand) | MetadataOperand::Inline(operand) if *operand == domain
     ) || metadata_operand_string(module, &domain_operands[0]);
     if !first_ok {
-        errors.push(Error::verify(
-            "first domain operand must be self-referential or string",
-        ));
+        return Some("first domain operand must be self-referential or string");
     }
     if !metadata_operand_is_bool(module, &domain_operands[1]) {
-        errors.push(Error::verify(
-            "second domain operand must be an i1 constant",
-        ));
+        return Some("second domain operand must be an i1 constant");
     }
     if domain_operands.len() == 3 && !metadata_operand_string(module, &domain_operands[2]) {
-        errors.push(Error::verify(
-            "third domain operand must be string (if used)",
-        ));
+        return Some("third domain operand must be string (if used)");
     }
+    None
 }
 
 fn verify_symbol_visibility(
