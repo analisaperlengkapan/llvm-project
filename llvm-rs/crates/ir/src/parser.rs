@@ -247,7 +247,7 @@ fn finish_parsed_module(
         .iter()
         .map(|(id, _)| (id, parser.module.function_order_of(id)))
         .collect();
-    upgrade_ctlz_signatures(&mut parser.module);
+    upgrade_ctlz_signatures(&mut parser.module)?;
     upgrade_legacy_intrinsic_names(&mut parser.module);
     upgrade_bf16_intrinsics(&mut parser.module);
     upgrade_masked_intrinsics(&mut parser.module);
@@ -2610,12 +2610,13 @@ fn merge_intrinsic_attrs(existing: Vec<Attribute>, add: &str, is_function: bool)
 /// `llvm-as` upgrades legacy intrinsic declarations while parsing. The
 /// canonical attribute sets live in `Intrinsics.td`, so the Rust reader applies
 /// the same table after the module has been parsed.
-fn upgrade_ctlz_signatures(module: &mut Module) {
+fn upgrade_ctlz_signatures(module: &mut Module) -> Result<()> {
     // UpgradeIntrinsicFunction upgrades a declaration that takes one
-    // argument, or whose name it remangles (`.p0`); UpgradeIntrinsicCall
-    // then gives that declaration's one-argument calls `i1 false`. A call
-    // without the flag to a declaration that needs no upgrade is left as
-    // written, and the verifier rejects it as C++ does.
+    // argument, or whose name it remangles (`.p0`, when the declaration
+    // already has the intrinsic's `T (T, i1)` signature);
+    // UpgradeIntrinsicCall then gives that declaration's one-argument calls
+    // `i1 false`. A call without the flag to a declaration that needs no
+    // upgrade is left as written, and the verifier rejects it as C++ does.
     let mut upgraded: FastHashMap<FuncId, TypeId> = FastHashMap::default();
     let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
     for id in ids {
@@ -2628,7 +2629,16 @@ fn upgrade_ctlz_signatures(module: &mut Module) {
             continue;
         }
         if function.param_count() != 1 {
-            if name.ends_with(".p0") && module.types.is_valid(function.ty) {
+            if name.ends_with(".p0")
+                && let Type::Function {
+                    ret,
+                    params,
+                    varargs: false,
+                } = module.types.get(function.ty)
+                && let [value, flag] = params.as_slice()
+                && value == ret
+                && matches!(module.types.get(*flag), Type::Int(1))
+            {
                 upgraded.insert(id, function.ty);
             }
             continue;
@@ -2650,7 +2660,55 @@ fn upgrade_ctlz_signatures(module: &mut Module) {
         upgraded.insert(id, ty);
     }
     if upgraded.is_empty() {
-        return;
+        return Ok(());
+    }
+    // UpgradeIntrinsicCall builds the new call from the old call's argument,
+    // then replaces the old call's uses with it. C++ fails the assertions
+    // `Calling a function with a bad signature!` and `replaceAllUses of
+    // value with new value of different type!` when the written types
+    // differ from the upgraded declaration's; a call kept with its own
+    // return type would also lose or gain a result (divergence D-0016).
+    for function in module.functions.values() {
+        for inst in function.insts.values() {
+            let data = match &inst.kind {
+                InstKind::Call { data, .. }
+                | InstKind::Invoke { data, .. }
+                | InstKind::CallBr { data, .. } => data,
+                _ => continue,
+            };
+            let OperandKind::Function(callee) = data.callee.kind() else {
+                continue;
+            };
+            let Some(&ty) = upgraded.get(&callee) else {
+                continue;
+            };
+            let ([arg], Type::Function { ret, params, .. }) =
+                (data.args.as_slice(), module.types.get(ty))
+            else {
+                continue;
+            };
+            let name = module.name(module.functions[callee].name);
+            if params.first() != Some(&arg.ty) {
+                return Err(crate::nvvm::upgrade_error(
+                    name,
+                    &format!(
+                        "passes '{}' where its upgrade takes '{}'",
+                        module.types.display_bounded(arg.ty, 512),
+                        module.types.display_bounded(params[0], 512)
+                    ),
+                ));
+            }
+            if data.ret_ty != *ret {
+                return Err(crate::nvvm::upgrade_error(
+                    name,
+                    &format!(
+                        "returns '{}' where its upgrade returns '{}'",
+                        module.types.display_bounded(data.ret_ty, 512),
+                        module.types.display_bounded(*ret, 512)
+                    ),
+                ));
+            }
+        }
     }
     let i1 = module.types.int(1);
     let flag = Operand::constant(i1, module.const_int(i1, 0));
@@ -2678,6 +2736,7 @@ fn upgrade_ctlz_signatures(module: &mut Module) {
             data.fn_ty = ty;
         }
     }
+    Ok(())
 }
 
 /// Renames legacy intrinsic spellings that only differ by name, keeping each

@@ -1,6 +1,6 @@
 use llvm_rust_ir::{
-    InstKind, Metadata, Operand, Type, canonicalize_data_layout, parse_module, print_module,
-    upgrade_bf16_intrinsics, verify_module,
+    InstKind, Metadata, Module, Operand, Type, TypeId, canonicalize_data_layout, parse_module,
+    print_module, upgrade_bf16_intrinsics, verify_module,
 };
 
 fn roundtrip(source: &str) -> String {
@@ -5820,6 +5820,84 @@ fn one_argument_ctlz_calls_upgrade_only_with_a_legacy_declaration() {
             );
         }
     }
+}
+
+#[test]
+fn legacy_ctlz_calls_the_upgrade_cannot_keep_are_rejected() {
+    // divergence D-0016: C++ fails an assertion when the upgraded call's
+    // argument or return type differs from the written one. Keeping the
+    // written return type would give the call a function type that its
+    // result slot does not match, and the bitcode reader would number every
+    // later operand differently.
+    let legacy = "declare i32 @llvm.ctlz.i32(i32)\n";
+    let cases = [
+        (
+            format!("{legacy}define i32 @f(i32 %x) {{\n  call void @llvm.ctlz.i32(i32 %x)\n  ret i32 %x\n}}\n"),
+            "call to @llvm.ctlz.i32 returns 'void' where its upgrade returns 'i32'",
+        ),
+        (
+            format!("define i32 @f(i32 %x) {{\n  call void @llvm.ctlz.i32(i32 %x)\n  ret i32 %x\n}}\n{legacy}"),
+            "call to @llvm.ctlz.i32 returns 'void' where its upgrade returns 'i32'",
+        ),
+        (
+            format!("{legacy}define i64 @f(i32 %x) {{\n  %r = call i64 @llvm.ctlz.i32(i32 %x)\n  ret i64 %r\n}}\n"),
+            "call to @llvm.ctlz.i32 returns 'i64' where its upgrade returns 'i32'",
+        ),
+        (
+            format!("{legacy}define i32 @f(i64 %x) {{\n  %r = call i32 @llvm.ctlz.i32(i64 %x)\n  ret i32 %r\n}}\n"),
+            "call to @llvm.ctlz.i32 passes 'i64' where its upgrade takes 'i32'",
+        ),
+        (
+            "declare i32 @llvm.cttz.i32.p0(i32, i1)\ndefine i32 @f(i32 %x) {\n  call void @llvm.cttz.i32.p0(i32 %x)\n  ret i32 %x\n}\n".to_string(),
+            "call to @llvm.cttz.i32.p0 returns 'void' where its upgrade returns 'i32'",
+        ),
+    ];
+    for (source, expected) in cases {
+        let error = parse_module(&source).expect_err("the upgrade cannot keep the call");
+        assert!(error.to_string().contains(expected), "{source}: {error}");
+    }
+}
+
+/// The call's function type, its return type and its result slot agree in
+/// IR built in memory, or the bitcode writer would encode one and number
+/// values by the other.
+#[test]
+fn verifier_checks_a_call_result_against_its_function_type() {
+    let source = "declare i32 @g(i32)\ndefine i32 @f(i32 %x) {\n  %r = call i32 @g(i32 %x)\n  ret i32 %x\n}\n";
+    let rewrite = |change: &dyn Fn(&mut Module, TypeId, TypeId) -> (TypeId, TypeId)| {
+        let mut module = parse_module(source).expect("parses");
+        verify_module(&module).expect("verifies as written");
+        let i32_ty = module.types.intern(Type::Int(32));
+        let void_ty = module.types.intern(Type::Void);
+        let (fn_ty, ret_ty) = change(&mut module, i32_ty, void_ty);
+        for function in module.functions.values_mut() {
+            for instruction in function.insts.values_mut() {
+                if let InstKind::Call { data, .. } = &mut instruction.kind {
+                    data.fn_ty = fn_ty;
+                    data.ret_ty = ret_ty;
+                }
+            }
+        }
+        verify_module(&module).expect_err("the call disagrees with itself")
+    };
+    let errors = rewrite(&|module, i32_ty, void_ty| {
+        (module.types.function(void_ty, vec![i32_ty], false), i32_ty)
+    });
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.message == "call return type does not match its function type"),
+        "{errors:?}"
+    );
+    let errors = rewrite(&|module, i32_ty, void_ty| {
+        (module.types.function(void_ty, vec![i32_ty], false), void_ty)
+    });
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.message == "call result does not match its return type"),
+        "{errors:?}"
+    );
 }
 
 #[test]

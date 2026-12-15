@@ -401,6 +401,37 @@ needs no test.
 - **Upstream:** not reported yet. Found in review of the empty-string
   canonicalization (PR 20).
 
+## D-0016: legacy ctlz/cttz call whose types the upgrade cannot keep
+
+- **Input:** `llvm-as` on a one-argument call to a `llvm.ctlz` or
+  `llvm.cttz` declaration that `UpgradeIntrinsicFunction` upgrades (one
+  parameter, or a remangled `.p0` name), when the call's own return or
+  argument type differs from the upgraded declaration's:
+  ```llvm
+  declare i32 @llvm.ctlz.i32(i32)
+  define i32 @f(i32 %x) {
+    call void @llvm.ctlz.i32(i32 %x)
+    ret i32 %x
+  }
+  ```
+  Also a call returning `i64`, or passing `i64`, to that declaration.
+- **C++** (oracle at upstream b20d3c89ef9d, assertions on):
+  - `UpgradeIntrinsicCall` creates the new call from the old call's
+    argument and the new declaration. A different argument type fails the
+    assertion `Calling a function with a bad signature!` in
+    `CallInst::init`.
+  - It then replaces the old call's uses with the new call. A different
+    return type, `void` included, fails the assertion `replaceAllUses of
+    value with new value of different type!` in `Value::doRAUW`.
+- **Rust:** rejects the module with `call to @llvm.ctlz.i32 returns 'void'
+  where its upgrade returns 'i32'` or `call to @llvm.ctlz.i32 passes 'i64'
+  where its upgrade takes 'i32'`. Before this, the upgrade gave the call the
+  new function type but kept its result slot, and the bitcode writer and
+  reader then numbered later operands differently.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found in review of the ctlz call upgrade
+  (PR 23).
+
 ## Closed
 
 None yet.

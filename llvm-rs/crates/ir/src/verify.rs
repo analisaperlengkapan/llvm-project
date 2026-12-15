@@ -1571,14 +1571,39 @@ fn verify_masked_memory_alignment(module: &Module, data: &CallData, errors: &mut
 
 /// Verifier::visitCallBase: the arguments match the call's function type.
 /// Returns false, as C++ stops checking the call, when they do not.
-fn verify_call_signature(module: &Module, data: &CallData, errors: &mut Vec<VerifyError>) -> bool {
+fn verify_call_signature(
+    module: &Module,
+    data: &CallData,
+    result_ty: Option<TypeId>,
+    errors: &mut Vec<VerifyError>,
+) -> bool {
     let Type::Function {
-        params, varargs, ..
+        ret,
+        params,
+        varargs,
     } = module.types.get(data.fn_ty)
     else {
         // check_callee_pointer and the inline asm checks report this.
         return true;
     };
+    // A C++ call's type is its function type's return type by
+    // construction. Here the call keeps both and its result slot apart: the
+    // bitcode writer encodes the function type but numbers values by the
+    // slots, so a mismatch would shift every later operand.
+    if *ret != data.ret_ty {
+        errors.push(Error::verify(
+            "call return type does not match its function type",
+        ));
+        return false;
+    }
+    let result_ok = match module.types.get(data.ret_ty) {
+        Type::Void => result_ty.is_none(),
+        _ => result_ty == Some(data.ret_ty),
+    };
+    if !result_ok {
+        errors.push(Error::verify("call result does not match its return type"));
+        return false;
+    }
     if *varargs && data.args.len() < params.len() {
         errors.push(Error::verify(
             "Called function requires more parameters than were provided!",
@@ -2656,7 +2681,7 @@ fn verify_instruction(
                 Some("a call"),
                 errors,
             );
-            if verify_call_signature(module, data, errors) {
+            if verify_call_signature(module, data, result_ty, errors) {
                 verify_call_attributes(module, data, "a call", errors);
             }
             for bundle in operand_bundles {
@@ -2696,7 +2721,7 @@ fn verify_instruction(
                 Some("a callbr"),
                 errors,
             );
-            if verify_call_signature(module, data, errors) {
+            if verify_call_signature(module, data, result_ty, errors) {
                 verify_call_attributes(module, data, "a callbr", errors);
             }
             for bundle in operand_bundles {
@@ -2785,7 +2810,7 @@ fn verify_instruction(
             for arg in args {
                 check_operand(module, function, *arg, errors, "invoke argument");
             }
-            if verify_call_signature(module, data, errors) {
+            if verify_call_signature(module, data, result_ty, errors) {
                 verify_call_attributes(module, data, "an invoke", errors);
             }
             for bundle in operand_bundles {
