@@ -1,6 +1,6 @@
 use llvm_rust_ir::{
-    InstKind, Metadata, Operand, Type, canonicalize_data_layout, parse_module, print_module,
-    upgrade_bf16_intrinsics, verify_module,
+    InstKind, Metadata, Module, Operand, Type, TypeId, canonicalize_data_layout, parse_module,
+    print_module, upgrade_bf16_intrinsics, verify_module,
 };
 
 fn roundtrip(source: &str) -> String {
@@ -1861,6 +1861,12 @@ define void @f(ptr %p) {\n\
   call void @g(ptr captures(ret: provenance) %p)\n\
   ret void\n\
 }\n",
+        // A fixed parameter of a variadic callee.
+        "declare void @g(ptr, ...)\n\
+define void @f(ptr %p) {\n\
+  call void (ptr, ...) @g(ptr captures(ret: address) %p, i32 0)\n\
+  ret void\n\
+}\n",
     ] {
         let module = parse_module(source).expect("parse captures");
         let errors = verify_module(&module).expect_err("captures(ret: ...) must fail");
@@ -1877,8 +1883,183 @@ define void @f(ptr %p) {\n\
         "declare void @f(ptr captures(address, ret: address_is_null))\n",
         "declare void @f(ptr captures(provenance, ret: read_provenance))\n",
         "declare void @f(ptr captures(address, provenance))\n",
+        // C++ checks only the parameters of the call's function type, so a
+        // variadic argument may be captured through any return.
+        "declare void @g(i32, ...)\n\
+define void @f(ptr %p) {\n\
+  call void (i32, ...) @g(i32 0, ptr captures(ret: address) %p)\n\
+  ret void\n\
+}\n",
     ] {
         roundtrip(source);
+    }
+}
+
+/// LLParser checks the arguments of a call, invoke or callbr against an
+/// explicit function type, with these messages and locations.
+#[test]
+fn explicit_call_types_check_their_arguments() {
+    const PERSONALITY: &str = "declare i32 @personality(...)\n";
+    let invoke = |call: &str| {
+        format!(
+            "{PERSONALITY}define void @f(ptr %fp) personality ptr @personality {{\n\
+  {call} to label %ok unwind label %bad\n\
+ok:\n\
+  ret void\n\
+bad:\n\
+  %lp = landingpad {{ ptr, i32 }} cleanup\n\
+  ret void\n\
+}}\n"
+        )
+    };
+    let call = |call: &str| format!("define void @f(ptr %fp) {{\n  {call}\n  ret void\n}}\n");
+    // (source, message, the last text in the source the error points at)
+    let cases = [
+        // A capture through the return of a non-variadic call's extra
+        // argument is not a variadic argument: the call itself is wrong.
+        (
+            call("call void (i32) %fp(i32 0, ptr captures(ret: address) %fp)"),
+            "too many arguments specified",
+            "ptr captures",
+        ),
+        (
+            call("call void (i32) %fp(i32 0, ptr %fp)"),
+            "too many arguments specified",
+            "ptr %fp)",
+        ),
+        (
+            call("call void (i32) %fp(i64 0)"),
+            "argument is not of expected type 'i32'",
+            "i64 0",
+        ),
+        (
+            call("call void (i32) %fp(metadata !{})"),
+            "argument is not of expected type 'i32'",
+            "metadata",
+        ),
+        (
+            call("call void (i32, i32) %fp(i32 0)"),
+            "not enough parameters specified for call",
+            "void (i32, i32)",
+        ),
+        (
+            call("call void (i32, ...) %fp()"),
+            "not enough parameters specified for call",
+            "void (i32, ...)",
+        ),
+        // After `tail`, the call's location is the `call` keyword.
+        (
+            call("tail call void (i32, i32) %fp(i32 0)"),
+            "not enough parameters specified for call",
+            "call void",
+        ),
+        (
+            invoke("invoke void (i32) %fp(i32 0, i32 1)"),
+            "too many arguments specified",
+            "i32 1",
+        ),
+        (
+            invoke("invoke void (i32) %fp()"),
+            "not enough parameters specified for call",
+            "void (i32) %fp()",
+        ),
+        (
+            "define void @f(ptr %fp) {\n  callbr void (i32) %fp(i32 0, i32 1) to label %a []\n\
+a:\n  ret void\n}\n"
+                .to_string(),
+            "too many arguments specified",
+            "i32 1",
+        ),
+    ];
+    for (source, message, at) in &cases {
+        let error = parse_module(source).expect_err("the call must not parse");
+        assert_eq!(error.message, *message, "{source}");
+        let span = error.span.expect("a located error");
+        assert_eq!(
+            span.start as usize,
+            source.rfind(at).expect("location text"),
+            "{source}"
+        );
+    }
+    for source in [
+        // Without an explicit type, the arguments give the call its type.
+        "declare void @g(i32)\n\
+define void @f(ptr %p) {\n\
+  call void @g(i32 0, ptr %p)\n\
+  ret void\n\
+}\n",
+        "define void @f(ptr %fp) {\n\
+  call void (i32, ...) %fp(i32 1, i64 2, ptr %fp)\n\
+  ret void\n\
+}\n",
+        // The ctlz upgrade adds the flag to an explicit type too.
+        "define i32 @f(i32 %x) {\n\
+  %r = call i32 (i32) @llvm.ctlz.i32(i32 %x)\n\
+  ret i32 %r\n\
+}\n\
+declare i32 @llvm.ctlz.i32(i32)\n",
+    ] {
+        roundtrip(source);
+    }
+}
+
+/// Verifier::visitCallBase checks IR built in memory the same way.
+#[test]
+fn verifier_checks_call_arguments_against_the_function_type() {
+    let source = "define void @f(ptr %fp) {\n\
+  call void (i32, ptr) %fp(i32 0, ptr captures(ret: address) %fp)\n\
+  ret void\n\
+}\n";
+    let cases: [(fn(&mut llvm_rust_ir::Module) -> llvm_rust_ir::TypeId, &str); 3] = [
+        (
+            |module| {
+                let void = module.types.void();
+                let i32_ty = module.types.int(32);
+                module.types.function(void, vec![i32_ty], false)
+            },
+            "Incorrect number of arguments passed to called function!",
+        ),
+        (
+            |module| {
+                let void = module.types.void();
+                let i32_ty = module.types.int(32);
+                module
+                    .types
+                    .function(void, vec![i32_ty, i32_ty, i32_ty], true)
+            },
+            "Called function requires more parameters than were provided!",
+        ),
+        (
+            |module| {
+                let void = module.types.void();
+                let i32_ty = module.types.int(32);
+                module.types.function(void, vec![i32_ty, i32_ty], false)
+            },
+            "Call parameter type does not match function signature!",
+        ),
+    ];
+    for (fn_ty, message) in cases {
+        let mut module = parse_module(source).expect("parse call module");
+        let fn_ty = fn_ty(&mut module);
+        let mut rewrote = false;
+        for function in module.functions.values_mut() {
+            for instruction in function.insts.values_mut() {
+                if let InstKind::Call { data, .. } = &mut instruction.kind {
+                    data.fn_ty = fn_ty;
+                    rewrote = true;
+                }
+            }
+        }
+        assert!(rewrote, "expected a call instruction");
+        let errors = verify_module(&module).expect_err(message);
+        assert_eq!(
+            errors
+                .iter()
+                .map(|error| error.message.as_str())
+                .collect::<Vec<_>>(),
+            [message],
+            "{errors:?}"
+        );
     }
 }
 
@@ -3466,9 +3647,9 @@ entry:
     let module = parse_module(source).expect("parse missing metadata argument");
     let errors = verify_module(&module).expect_err("missing metadata argument must fail");
     assert!(
-        errors
-            .iter()
-            .any(|error| error.to_string().contains("wrong number of arguments")),
+        errors.iter().any(|error| error
+            .to_string()
+            .contains("Intrinsic called with incompatible signature")),
         "{errors:?}"
     );
 }
@@ -5223,6 +5404,93 @@ fn validates_debug_expression_and_subrange_numeric_limits() {
     roundtrip("!0 = !DISubrange(count: 9223372036854775807, lowerBound: -9223372036854775808)\n");
 }
 
+/// The verifier checks a shared scope list once but reports its errors for
+/// every instruction that has it, as C++ does.
+#[test]
+fn shared_invalid_scope_list_is_reported_for_each_user() {
+    let source = r#"declare void @llvm.experimental.noalias.scope.decl(metadata)
+define void @f(ptr %p) {
+entry:
+  call void @llvm.experimental.noalias.scope.decl(metadata !0)
+  %a = load i64, ptr %p, !alias.scope !0
+  %b = load i64, ptr %p, !noalias !0
+  ret void
+}
+!0 = !{!"scope"}
+"#;
+    let module = parse_module(source).expect("parse shared invalid scope list");
+    let errors = verify_module(&module).expect_err("invalid scope list must fail");
+    let count = errors
+        .iter()
+        .filter(|error| {
+            error
+                .to_string()
+                .contains("scope list must consist of MDNodes")
+        })
+        .count();
+    assert_eq!(count, 3, "{errors:?}");
+}
+
+/// C++ stops a scope's checks at its first failure, a list's at its first
+/// operand that is not a node, and a declaration's list at a wrong scope
+/// count. It checks the declarations after the function's instructions.
+#[test]
+fn alias_scope_checks_stop_where_cpp_stops() {
+    let messages = |source: &str| -> Vec<String> {
+        let module = parse_module(source).expect("parses");
+        verify_module(&module)
+            .expect_err("invalid scopes fail")
+            .iter()
+            .map(|error| error.to_string())
+            .collect()
+    };
+    // Each scope is wrong in its first and third operand and in its
+    // domain's third operand: one error per scope, for every user.
+    let errors = messages(
+        r#"define void @f(ptr %p) {
+  store i8 0, ptr %p, !alias.scope !0
+  store i8 1, ptr %p, !noalias !0
+  ret void
+}
+!0 = !{!1, !2}
+!1 = !{i32 5, !3, i32 6}
+!2 = !{i32 7, !3, i32 8}
+!3 = !{!3, i1 false, i32 9}
+"#,
+    );
+    assert_eq!(errors.len(), 4, "{errors:?}");
+    assert!(
+        errors
+            .iter()
+            .all(|error| error.contains("first scope operand must be self-referential or string")),
+        "{errors:?}"
+    );
+    let errors = messages(
+        r#"declare void @llvm.experimental.noalias.scope.decl(metadata)
+define void @f(ptr %p) {
+  call void @llvm.experimental.noalias.scope.decl(metadata !0)
+  store i8 0, ptr %p, !alias.scope !4
+  ret void
+}
+!0 = !{!1, !2}
+!1 = !{i32 5, !3}
+!2 = !{!2, !3}
+!3 = !{!3}
+!4 = !{!"x", !5, !1}
+!5 = !{!5}
+"#,
+    );
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(
+        errors[0].contains("scope list must consist of MDNodes"),
+        "{errors:?}"
+    );
+    assert!(
+        errors[1].contains("!id.scope.list must point to a list with a single scope"),
+        "{errors:?}"
+    );
+}
+
 #[test]
 fn rejects_invalid_alias_scope_metadata() {
     let cases = [
@@ -5493,6 +5761,143 @@ define i32 @f(i32 %a) {
 "#;
     let module = parse_module(source).expect("legacy ctlz call");
     verify_module(&module).expect("legacy ctlz verifies");
+}
+
+#[test]
+fn short_form_call_type_comes_from_its_arguments() {
+    // LLParser::resolveFunctionType builds a short-form call's type from the
+    // written arguments, never from the callee's declaration: with opaque
+    // pointers a call may pass other types than the callee declares.
+    let call = "define void @f(i64 %x) {\n  call void @g(i64 %x)\n  ret void\n}\n";
+    let declaration = "declare void @g(ptr)\n";
+    for source in [
+        format!("{declaration}{call}"),
+        format!("{call}{declaration}"),
+    ] {
+        let module = parse_module(&source).expect("parses");
+        verify_module(&module).expect("the call's own type is consistent");
+        let printed = print_module(&module);
+        assert!(printed.contains("  call void @g(i64 %x)\n"), "{printed}");
+        let reparsed = parse_module(&printed).expect("reparses");
+        assert_eq!(print_module(&reparsed), printed);
+    }
+    // Nor is a short-form call variadic because its callee is.
+    let module = parse_module(
+        "declare void @g(i32, ...)\ndefine void @f() {\n  call void @g(i32 0)\n  ret void\n}\n",
+    )
+    .expect("parses");
+    verify_module(&module).expect("verifies");
+    assert!(print_module(&module).contains("  call void @g(i32 0)\n"));
+}
+
+#[test]
+fn one_argument_ctlz_calls_upgrade_only_with_a_legacy_declaration() {
+    // UpgradeIntrinsicFunction recognises the legacy form by the declaration;
+    // a call that omits the flag of a current declaration stays as written
+    // and fails verification, as in C++.
+    let legacy = "declare i32 @llvm.ctlz.i32(i32)\n";
+    let modern = "declare i32 @llvm.ctlz.i32(i32, i1)\n";
+    for call in ["call i32 (i32) @llvm.ctlz.i32", "call i32 @llvm.ctlz.i32"] {
+        let body = format!("define i32 @f(i32 %x) {{\n  %r = {call}(i32 %x)\n  ret i32 %r\n}}\n");
+        for source in [format!("{legacy}{body}"), format!("{body}{legacy}")] {
+            let module = parse_module(&source).expect("parses");
+            verify_module(&module).expect("the legacy call is upgraded");
+            let printed = print_module(&module);
+            assert!(
+                printed.contains("%r = call i32 @llvm.ctlz.i32(i32 %x, i1 false)"),
+                "{printed}"
+            );
+            assert!(printed.contains("declare i32 @llvm.ctlz.i32(i32, i1 immarg)"));
+        }
+        for source in [format!("{modern}{body}"), format!("{body}{modern}")] {
+            let module = parse_module(&source).expect("parses");
+            let errors = verify_module(&module).expect_err("the flag is missing");
+            assert!(
+                errors.iter().any(|error| error
+                    .to_string()
+                    .contains("Intrinsic called with incompatible signature")),
+                "{source}: {errors:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn legacy_ctlz_calls_the_upgrade_cannot_keep_are_rejected() {
+    // divergence D-0016: C++ fails an assertion when the upgraded call's
+    // argument or return type differs from the written one. Keeping the
+    // written return type would give the call a function type that its
+    // result slot does not match, and the bitcode reader would number every
+    // later operand differently.
+    let legacy = "declare i32 @llvm.ctlz.i32(i32)\n";
+    let cases = [
+        (
+            format!("{legacy}define i32 @f(i32 %x) {{\n  call void @llvm.ctlz.i32(i32 %x)\n  ret i32 %x\n}}\n"),
+            "call to @llvm.ctlz.i32 returns 'void' where its upgrade returns 'i32'",
+        ),
+        (
+            format!("define i32 @f(i32 %x) {{\n  call void @llvm.ctlz.i32(i32 %x)\n  ret i32 %x\n}}\n{legacy}"),
+            "call to @llvm.ctlz.i32 returns 'void' where its upgrade returns 'i32'",
+        ),
+        (
+            format!("{legacy}define i64 @f(i32 %x) {{\n  %r = call i64 @llvm.ctlz.i32(i32 %x)\n  ret i64 %r\n}}\n"),
+            "call to @llvm.ctlz.i32 returns 'i64' where its upgrade returns 'i32'",
+        ),
+        (
+            format!("{legacy}define i32 @f(i64 %x) {{\n  %r = call i32 @llvm.ctlz.i32(i64 %x)\n  ret i32 %r\n}}\n"),
+            "call to @llvm.ctlz.i32 passes 'i64' where its upgrade takes 'i32'",
+        ),
+        (
+            "declare i32 @llvm.cttz.i32.p0(i32, i1)\ndefine i32 @f(i32 %x) {\n  call void @llvm.cttz.i32.p0(i32 %x)\n  ret i32 %x\n}\n".to_string(),
+            "call to @llvm.cttz.i32.p0 returns 'void' where its upgrade returns 'i32'",
+        ),
+    ];
+    for (source, expected) in cases {
+        let error = parse_module(&source).expect_err("the upgrade cannot keep the call");
+        assert!(error.to_string().contains(expected), "{source}: {error}");
+    }
+}
+
+/// The call's function type, its return type and its result slot agree in
+/// IR built in memory, or the bitcode writer would encode one and number
+/// values by the other.
+#[test]
+fn verifier_checks_a_call_result_against_its_function_type() {
+    let source = "declare i32 @g(i32)\ndefine i32 @f(i32 %x) {\n  %r = call i32 @g(i32 %x)\n  ret i32 %x\n}\n";
+    let rewrite = |change: &dyn Fn(&mut Module, TypeId, TypeId) -> (TypeId, TypeId)| {
+        let mut module = parse_module(source).expect("parses");
+        verify_module(&module).expect("verifies as written");
+        let i32_ty = module.types.intern(Type::Int(32));
+        let void_ty = module.types.intern(Type::Void);
+        let (fn_ty, ret_ty) = change(&mut module, i32_ty, void_ty);
+        for function in module.functions.values_mut() {
+            for instruction in function.insts.values_mut() {
+                if let InstKind::Call { data, .. } = &mut instruction.kind {
+                    data.fn_ty = fn_ty;
+                    data.ret_ty = ret_ty;
+                }
+            }
+        }
+        verify_module(&module).expect_err("the call disagrees with itself")
+    };
+    let errors = rewrite(&|module, i32_ty, void_ty| {
+        (module.types.function(void_ty, vec![i32_ty], false), i32_ty)
+    });
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.message == "call return type does not match its function type"),
+        "{errors:?}"
+    );
+    let errors = rewrite(&|module, i32_ty, void_ty| {
+        (module.types.function(void_ty, vec![i32_ty], false), void_ty)
+    });
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.message == "call result does not match its return type"),
+        "{errors:?}"
+    );
 }
 
 #[test]

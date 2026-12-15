@@ -17,6 +17,7 @@ the machine matters little:
   rust as          llvm-as-rust, with the verifier
   rust as -nv      llvm-as-rust -disable-verify (parser and writer only)
   rust dis         llvm-dis-rust on the bitcode llvm-as-rust wrote
+  rust dis -d      the same, -disable-output (reader only)
   rust dis (C++)   llvm-dis-rust on the bitcode C++ llvm-as wrote  (--cxx-bin)
   C++ as, C++ dis  the oracle, for comparison                      (--cxx-bin)
 
@@ -309,6 +310,18 @@ def alias_scope_domains(n):
         s += f"!{a} = !{{!{b}}}\n!{b} = distinct !{{!{b}, !{c}, !\"s{k}\"}}\n"
         s += f"!{c} = distinct !{{!{c}, !\"d{k}\"}}\n" if k % 2 else f"!{c} = !{{!\"d{k}\"}}\n"
     return s
+
+
+@shape(2000)
+def alias_scope_list_shared(n):
+    # One list of n scopes whose domain needs no upgrade, on n loads: the
+    # reader's upgrade reads the list once, not once per load.
+    s = "define void @f(ptr %p) {\n"
+    s += "".join(f"  %v{k} = load i8, ptr %p, !alias.scope !0\n" for k in range(n))
+    s += "  ret void\n}\n"
+    s += "!0 = !{" + ", ".join(f"!{k + 2}" for k in range(n)) + "}\n"
+    s += "!1 = distinct !{!1, i1 false, !\"domain\"}\n"
+    return s + "".join(f"!{k + 2} = distinct !{{!{k + 2}, !1}}\n" for k in range(n))
 
 
 @shape(2000)
@@ -674,6 +687,7 @@ def measure(args, name: str, size: int, generate, rust_only: bool, runs: int) ->
     record("rust as -nv", [str(rust / "llvm-as-rust"), "-disable-verify", "-o", os.devnull, str(source)])
     if "rust as" not in errors:
         record("rust dis", [str(rust / "llvm-dis-rust"), "-o", os.devnull, str(rust_bc)])
+        record("rust dis -d", [str(rust / "llvm-dis-rust"), "-disable-output", str(rust_bc)])
     if args.cxx_bin and not rust_only:
         record("C++ as", [str(args.cxx_bin / "llvm-as"), "-o", str(cxx_bc), str(source)])
         if "C++ as" not in errors:

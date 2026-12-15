@@ -247,7 +247,7 @@ fn finish_parsed_module(
         .iter()
         .map(|(id, _)| (id, parser.module.function_order_of(id)))
         .collect();
-    upgrade_ctlz_signatures(&mut parser.module);
+    upgrade_ctlz_signatures(&mut parser.module)?;
     upgrade_legacy_intrinsic_names(&mut parser.module);
     upgrade_bf16_intrinsics(&mut parser.module);
     upgrade_masked_intrinsics(&mut parser.module);
@@ -2610,15 +2610,37 @@ fn merge_intrinsic_attrs(existing: Vec<Attribute>, add: &str, is_function: bool)
 /// `llvm-as` upgrades legacy intrinsic declarations while parsing. The
 /// canonical attribute sets live in `Intrinsics.td`, so the Rust reader applies
 /// the same table after the module has been parsed.
-fn upgrade_ctlz_signatures(module: &mut Module) {
+fn upgrade_ctlz_signatures(module: &mut Module) -> Result<()> {
+    // UpgradeIntrinsicFunction upgrades a declaration that takes one
+    // argument, or whose name it remangles (`.p0`, when the declaration
+    // already has the intrinsic's `T (T, i1)` signature);
+    // UpgradeIntrinsicCall then gives that declaration's one-argument calls
+    // `i1 false`. A call without the flag to a declaration that needs no
+    // upgrade is left as written, and the verifier rejects it as C++ does.
+    let mut upgraded: FastHashMap<FuncId, TypeId> = FastHashMap::default();
     let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
     for id in ids {
         let function = &module.functions[id];
-        if !function.is_declaration || function.param_count() != 1 {
+        if !function.is_declaration {
             continue;
         }
         let name = module.name(function.name);
         if !name.starts_with("llvm.ctlz.") && !name.starts_with("llvm.cttz.") {
+            continue;
+        }
+        if function.param_count() != 1 {
+            if name.ends_with(".p0")
+                && let Type::Function {
+                    ret,
+                    params,
+                    varargs: false,
+                } = module.types.get(function.ty)
+                && let [value, flag] = params.as_slice()
+                && value == ret
+                && matches!(module.types.get(*flag), Type::Int(1))
+            {
+                upgraded.insert(id, function.ty);
+            }
             continue;
         }
         let Type::Function { ret, params, .. } = module.types.get(function.ty) else {
@@ -2635,7 +2657,86 @@ fn upgrade_ctlz_signatures(module: &mut Module) {
         let function = &mut module.functions[id];
         function.add_param(None, i1, empty_attributes());
         function.ty = ty;
+        upgraded.insert(id, ty);
     }
+    if upgraded.is_empty() {
+        return Ok(());
+    }
+    // UpgradeIntrinsicCall builds the new call from the old call's argument,
+    // then replaces the old call's uses with it. C++ fails the assertions
+    // `Calling a function with a bad signature!` and `replaceAllUses of
+    // value with new value of different type!` when the written types
+    // differ from the upgraded declaration's; a call kept with its own
+    // return type would also lose or gain a result (divergence D-0016).
+    for function in module.functions.values() {
+        for inst in function.insts.values() {
+            let data = match &inst.kind {
+                InstKind::Call { data, .. }
+                | InstKind::Invoke { data, .. }
+                | InstKind::CallBr { data, .. } => data,
+                _ => continue,
+            };
+            let OperandKind::Function(callee) = data.callee.kind() else {
+                continue;
+            };
+            let Some(&ty) = upgraded.get(&callee) else {
+                continue;
+            };
+            let ([arg], Type::Function { ret, params, .. }) =
+                (data.args.as_slice(), module.types.get(ty))
+            else {
+                continue;
+            };
+            let name = module.name(module.functions[callee].name);
+            if params.first() != Some(&arg.ty) {
+                return Err(crate::nvvm::upgrade_error(
+                    name,
+                    &format!(
+                        "passes '{}' where its upgrade takes '{}'",
+                        module.types.display_bounded(arg.ty, 512),
+                        module.types.display_bounded(params[0], 512)
+                    ),
+                ));
+            }
+            if data.ret_ty != *ret {
+                return Err(crate::nvvm::upgrade_error(
+                    name,
+                    &format!(
+                        "returns '{}' where its upgrade returns '{}'",
+                        module.types.display_bounded(data.ret_ty, 512),
+                        module.types.display_bounded(*ret, 512)
+                    ),
+                ));
+            }
+        }
+    }
+    let i1 = module.types.int(1);
+    let flag = Operand::constant(i1, module.const_int(i1, 0));
+    for function in module.functions.values_mut() {
+        for inst in function.insts.values_mut() {
+            let data = match &mut inst.kind {
+                InstKind::Call { data, .. }
+                | InstKind::Invoke { data, .. }
+                | InstKind::CallBr { data, .. } => data,
+                _ => continue,
+            };
+            let OperandKind::Function(callee) = data.callee.kind() else {
+                continue;
+            };
+            let Some(&ty) = upgraded.get(&callee) else {
+                continue;
+            };
+            if data.args.len() != 1 {
+                continue;
+            }
+            data.args.push(flag);
+            if !data.arg_attrs.is_empty() {
+                data.arg_attrs.push(empty_attributes());
+            }
+            data.fn_ty = ty;
+        }
+    }
+    Ok(())
 }
 
 /// Renames legacy intrinsic spellings that only differ by name, keeping each
@@ -13415,7 +13516,7 @@ impl<'a> Parser<'a> {
         function: &mut Function,
         tail: TailKind,
     ) -> Result<(InstKind, Option<TypeId>)> {
-        let call = self.parse_call_common(function, "call")?;
+        let call = self.parse_call_common(function, "call", tail)?;
         if tail == TailKind::MustTail {
             let function_varargs = matches!(
                 self.module.types.get(function.ty),
@@ -13459,7 +13560,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_callbr(&mut self, function: &mut Function) -> Result<(InstKind, Option<TypeId>)> {
-        let call = self.parse_call_common(function, "callbr")?;
+        let call = self.parse_call_common(function, "callbr", TailKind::None)?;
         self.skip_eol();
         self.expect_ident_is("to")?;
         let default_dest = self.parse_block_ref(function)?;
@@ -13502,7 +13603,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_invoke(&mut self, function: &mut Function) -> Result<(InstKind, Option<TypeId>)> {
-        let call = self.parse_call_common(function, "invoke")?;
+        let call = self.parse_call_common(function, "invoke", TailKind::None)?;
         self.skip_eol();
         self.expect_ident_is("to")?;
         let normal_dest = self.parse_block_ref(function)?;
@@ -13702,8 +13803,22 @@ impl<'a> Parser<'a> {
         ))
     }
 
-    fn parse_call_common(&mut self, function: &mut Function, mnemonic: &str) -> Result<ParsedCall> {
+    fn parse_call_common(
+        &mut self,
+        function: &mut Function,
+        mnemonic: &str,
+        tail: TailKind,
+    ) -> Result<ParsedCall> {
+        // LLParser reports a missing argument at the token after the
+        // instruction's first keyword: after `call`, `invoke` or `callbr`,
+        // or at `call` itself after `tail`, `musttail` or `notail`.
+        let mnemonic_span = self.peek().span;
         self.expect_ident_is(mnemonic)?;
+        let call_span = if tail == TailKind::None {
+            self.peek().span
+        } else {
+            mnemonic_span
+        };
         let fastmath = self.parse_fastmath()?;
         let mut attrs = Vec::new();
         let mut calling_conv = 0;
@@ -13783,12 +13898,17 @@ impl<'a> Parser<'a> {
         let mut args = Vec::new();
         let mut arg_attrs: Vec<Arc<Vec<Attribute>>> = Vec::new();
         let mut varargs = false;
+        // LLParser checks the arguments against an explicit function type
+        // once the whole call is parsed, after the callee (inline asm
+        // constraints included); the first mismatch waits until then.
+        let mut arg_error = None;
         if !self.at_punct(')') {
             loop {
                 if self.eat_ellipsis() {
                     varargs = true;
                     break;
                 }
+                let arg_span = self.peek().span;
                 let arg_ty = self.parse_type()?;
                 if matches!(self.module.types.get(arg_ty), Type::Metadata) {
                     let metadata = self.parse_metadata_operand(Some(function))?;
@@ -13811,11 +13931,23 @@ impl<'a> Parser<'a> {
                     }
                     args.push(self.parse_value_forward(function, arg_ty)?);
                 }
+                if arg_error.is_none() {
+                    arg_error = self.check_call_argument(ty, args.len() - 1, arg_ty, arg_span);
+                }
                 if !self.eat_punct(',') {
                     break;
                 }
                 self.skip_eol();
             }
+        }
+        if arg_error.is_none()
+            && let Type::Function { params, .. } = self.module.types.get(ty)
+            && args.len() < params.len()
+        {
+            arg_error = Some(Error::parse_at(
+                "not enough parameters specified for call",
+                call_span,
+            ));
         }
         while arg_attrs.len() < args.len() {
             arg_attrs.push(empty_attributes());
@@ -13840,12 +13972,6 @@ impl<'a> Parser<'a> {
                 }
             }
             if name.starts_with("llvm.ctlz.") || name.starts_with("llvm.cttz.") {
-                if args.len() == 1 {
-                    let i1 = self.module.types.int(1);
-                    let zero = self.module.const_int(i1, 0);
-                    args.push(Operand::constant(i1, zero));
-                    arg_attrs.push(empty_attributes());
-                }
                 self.module.move_function_to_end(id);
             }
         }
@@ -13878,22 +14004,12 @@ impl<'a> Parser<'a> {
                     varargs,
                 });
             }
-            match self.module.types.get(declared) {
-                Type::Function {
-                    ret,
-                    params,
-                    varargs,
-                } if *ret == ret_ty && params.len() == args.len() => declared,
-                Type::Function { varargs, .. } => {
-                    let varargs = *varargs;
-                    let params: Vec<TypeId> = args.iter().map(|arg| arg.ty).collect();
-                    self.module.types.function(ret_ty, params, varargs)
-                }
-                _ => {
-                    let params: Vec<TypeId> = args.iter().map(|arg| arg.ty).collect();
-                    self.module.types.function(ret_ty, params, false)
-                }
-            }
+            // LLParser::resolveFunctionType: the short form's type comes
+            // from the written arguments and is never variadic, whatever
+            // the callee's declaration says. Opaque pointers let a call's
+            // type differ from its callee's.
+            let params: Vec<TypeId> = args.iter().map(|arg| arg.ty).collect();
+            self.module.types.function(ret_ty, params, false)
         } else {
             let params: Vec<TypeId> = args.iter().map(|arg| arg.ty).collect();
             self.module.types.function(ret_ty, params, false)
@@ -13906,6 +14022,9 @@ impl<'a> Parser<'a> {
             // is known (`InlineAsm::verify`), and reports them at `asm`.
             crate::inline_asm::verify(&self.module.types, fn_ty, &data.constraints)
                 .map_err(|message| Error::parse_at(message, callee_span))?;
+        }
+        if let Some(error) = arg_error {
+            return Err(error);
         }
         if let OperandKind::Function(id) = callee.kind() {
             let name = self.module.name(self.module.functions[id].name);
@@ -13939,6 +14058,34 @@ impl<'a> Parser<'a> {
             arg_attrs,
             varargs,
         })
+    }
+
+    /// LLParser's check of one call argument against an explicit function
+    /// type; a call without one takes its parameters from the arguments.
+    fn check_call_argument(
+        &self,
+        ty: TypeId,
+        index: usize,
+        arg_ty: TypeId,
+        span: Span,
+    ) -> Option<Error> {
+        let Type::Function {
+            params, varargs, ..
+        } = self.module.types.get(ty)
+        else {
+            return None;
+        };
+        match params.get(index) {
+            Some(&expected) if expected != arg_ty => Some(Error::parse_at(
+                format!(
+                    "argument is not of expected type '{}'",
+                    self.module.types.display_bounded(expected, 512)
+                ),
+                span,
+            )),
+            None if !varargs => Some(Error::parse_at("too many arguments specified", span)),
+            _ => None,
+        }
     }
 
     fn parse_call_attrs(&mut self, attrs: &mut Vec<Attribute>) -> Result<()> {

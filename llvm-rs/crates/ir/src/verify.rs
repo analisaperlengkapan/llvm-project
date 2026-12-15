@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use llvm_rust_support::{Error, Symbol};
+use llvm_rust_support::{Error, FastHashMap, Symbol};
 
 use crate::attrs::{is_absent_vscale_range, parse_u32_pair};
 use crate::constant::{ConstExpr, ConstKind};
@@ -425,6 +425,10 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
             }
         }
     }
+    // Instructions share scope lists, and C++ verifies a list again for each
+    // of them. Verify each once and repeat its errors for every user, so the
+    // cost does not grow with the product of the two.
+    let mut scope_lists = ScopeListErrors::default();
     for (_, function) in module.functions.iter() {
         verify_attachments(module, function.metadata().iter().map(|a| a.node), errors);
         if !function.is_declaration {
@@ -441,12 +445,15 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
                 }
             }
         }
+        // Verifier::verifyNoAliasScopeDecl checks the declarations' lists
+        // after the function's instructions.
+        let mut scope_declarations = Vec::new();
         for (inst_id, instruction) in function.insts.iter() {
             let inst_metadata = function.inst_metadata.get(inst_id);
             verify_attachments(module, inst_metadata.nodes(), errors);
             for attachment in inst_metadata.metadata {
                 if matches!(attachment.kind.as_str(), "alias.scope" | "noalias") {
-                    verify_alias_scope_list(module, attachment.node, false, errors);
+                    scope_lists.verify(module, attachment.node, false, errors);
                 }
             }
             if let Some(node) = inst_metadata.debug_loc
@@ -461,14 +468,7 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
                 && module.name(module.functions[callee].name)
                     == "llvm.experimental.noalias.scope.decl"
             {
-                match data.args.first().map(|arg| arg.kind()) {
-                    Some(OperandKind::Metadata(id)) => {
-                        verify_alias_scope_list(module, id, true, errors)
-                    }
-                    _ => errors.push(Error::verify(
-                        "llvm.experimental.noalias.scope.decl must have a MetadataAsValue argument",
-                    )),
-                }
+                scope_declarations.push(data.args.first().map(|arg| arg.kind()));
             }
             for record in inst_metadata.debug_records {
                 if let Some(id) = record.debug_loc
@@ -491,6 +491,14 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
                         )),
                     }
                 }
+            }
+        }
+        for argument in scope_declarations {
+            match argument {
+                Some(OperandKind::Metadata(id)) => scope_lists.verify(module, id, true, errors),
+                _ => errors.push(Error::verify(
+                    "llvm.experimental.noalias.scope.decl must have a MetadataAsValue argument",
+                )),
             }
         }
     }
@@ -570,6 +578,28 @@ fn metadata_operands(module: &Module, id: MetadataId) -> Option<Vec<MetadataOper
     }
 }
 
+/// The errors of each scope list verified so far, by list and by whether it
+/// must hold a single scope.
+#[derive(Default)]
+struct ScopeListErrors(FastHashMap<(MetadataId, bool), Vec<VerifyError>>);
+
+impl ScopeListErrors {
+    fn verify(
+        &mut self,
+        module: &Module,
+        id: MetadataId,
+        single_scope: bool,
+        errors: &mut Vec<VerifyError>,
+    ) {
+        let found = self.0.entry((id, single_scope)).or_insert_with(|| {
+            let mut found = Vec::new();
+            verify_alias_scope_list(module, id, single_scope, &mut found);
+            found
+        });
+        errors.extend(found.iter().cloned());
+    }
+}
+
 fn verify_alias_scope_list(
     module: &Module,
     id: MetadataId,
@@ -584,70 +614,61 @@ fn verify_alias_scope_list(
         errors.push(Error::verify(
             "!id.scope.list must point to a list with a single scope",
         ));
+        return;
     }
     for operand in &operands {
         let Some(scope) = metadata_operand_node(module, operand) else {
             errors.push(Error::verify("scope list must consist of MDNodes"));
-            continue;
+            return;
         };
-        verify_alias_scope(module, scope, errors);
+        if let Some(message) = alias_scope_error(module, scope) {
+            errors.push(Error::verify(message));
+        }
     }
 }
 
-fn verify_alias_scope(module: &Module, id: MetadataId, errors: &mut Vec<VerifyError>) {
+/// Verifier::visitAliasScopeMetadata: each check ends the scope's
+/// verification, so a scope reports at most its first error.
+fn alias_scope_error(module: &Module, id: MetadataId) -> Option<&'static str> {
     let Some(operands) = metadata_operands(module, id) else {
-        errors.push(Error::verify("scope must have two or three operands"));
-        return;
+        return Some("scope must have two or three operands");
     };
     if !(2..=3).contains(&operands.len()) {
-        errors.push(Error::verify("scope must have two or three operands"));
-        return;
+        return Some("scope must have two or three operands");
     }
     let first_ok = matches!(
         &operands[0],
         MetadataOperand::Node(operand) | MetadataOperand::Inline(operand) if *operand == id
     ) || metadata_operand_string(module, &operands[0]);
     if !first_ok {
-        errors.push(Error::verify(
-            "first scope operand must be self-referential or string",
-        ));
+        return Some("first scope operand must be self-referential or string");
     }
     if operands.len() == 3 && !metadata_operand_string(module, &operands[2]) {
-        errors.push(Error::verify(
-            "third scope operand must be string (if used)",
-        ));
+        return Some("third scope operand must be string (if used)");
     }
     let Some(domain) = metadata_operand_node(module, &operands[1]) else {
-        errors.push(Error::verify("second scope operand must be MDNode"));
-        return;
+        return Some("second scope operand must be MDNode");
     };
     let Some(domain_operands) = metadata_operands(module, domain) else {
-        errors.push(Error::verify("domain must have two or three operands"));
-        return;
+        return Some("domain must have two or three operands");
     };
     if !(2..=3).contains(&domain_operands.len()) {
-        errors.push(Error::verify("domain must have two or three operands"));
-        return;
+        return Some("domain must have two or three operands");
     }
     let first_ok = matches!(
         &domain_operands[0],
         MetadataOperand::Node(operand) | MetadataOperand::Inline(operand) if *operand == domain
     ) || metadata_operand_string(module, &domain_operands[0]);
     if !first_ok {
-        errors.push(Error::verify(
-            "first domain operand must be self-referential or string",
-        ));
+        return Some("first domain operand must be self-referential or string");
     }
     if !metadata_operand_is_bool(module, &domain_operands[1]) {
-        errors.push(Error::verify(
-            "second domain operand must be an i1 constant",
-        ));
+        return Some("second domain operand must be an i1 constant");
     }
     if domain_operands.len() == 3 && !metadata_operand_string(module, &domain_operands[2]) {
-        errors.push(Error::verify(
-            "third domain operand must be string (if used)",
-        ));
+        return Some("third domain operand must be string (if used)");
     }
+    None
 }
 
 fn verify_symbol_visibility(
@@ -1519,88 +1540,6 @@ fn captures_ret_only(text: &str) -> bool {
     ret.is_some_and(|ret| ret & !other != 0)
 }
 
-fn verify_call_argument_count(module: &Module, data: &CallData, errors: &mut Vec<VerifyError>) {
-    let OperandKind::Function(id) = data.callee.kind() else {
-        return;
-    };
-    let Some(function) = module.functions.try_get(id) else {
-        return;
-    };
-    if !module.types.is_valid(function.ty) {
-        return;
-    }
-    let name = module.name(function.name);
-    if !name.starts_with("llvm.") {
-        return;
-    }
-    let Some((_, params, varargs)) = module.function_type(id) else {
-        return;
-    };
-    // A variadic intrinsic still needs its fixed parameters; it may take
-    // more arguments.
-    let wrong_count = if varargs {
-        data.args.len() < params.len()
-    } else {
-        data.args.len() != params.len()
-    };
-    if wrong_count {
-        let auto_upgrades_missing_flag = ["llvm.ctlz", "llvm.cttz"]
-            .iter()
-            .any(|base| intrinsic_base_is(name, base))
-            && params.len() == data.args.len() + 1;
-        if !auto_upgrades_missing_flag {
-            errors.push(Error::verify(format!(
-                "call to @{} has the wrong number of arguments",
-                name
-            )));
-        }
-    }
-}
-
-fn verify_register_intrinsic_signature(
-    module: &Module,
-    data: &CallData,
-    errors: &mut Vec<VerifyError>,
-) {
-    let OperandKind::Function(id) = data.callee.kind() else {
-        return;
-    };
-    let Some(function) = module.functions.try_get(id) else {
-        return;
-    };
-    let name = module.name(function.name);
-    if ![
-        "llvm.read_register",
-        "llvm.write_register",
-        "llvm.read_volatile_register",
-        "llvm.write_volatile_register",
-    ]
-    .iter()
-    .any(|base| intrinsic_base_is(name, base))
-    {
-        return;
-    }
-    let Some((ret, params, _)) = module.function_type(id) else {
-        return;
-    };
-    if data.ret_ty != ret || data.args.len() != params.len() {
-        errors.push(Error::verify(
-            "Intrinsic called with incompatible signature",
-        ));
-        return;
-    }
-    if data
-        .args
-        .iter()
-        .zip(params)
-        .any(|(arg, param)| arg.ty != param)
-    {
-        errors.push(Error::verify(
-            "Intrinsic called with incompatible signature",
-        ));
-    }
-}
-
 fn verify_masked_memory_alignment(module: &Module, data: &CallData, errors: &mut Vec<VerifyError>) {
     let OperandKind::Function(id) = data.callee.kind() else {
         return;
@@ -1630,6 +1569,79 @@ fn verify_masked_memory_alignment(module: &Module, data: &CallData, errors: &mut
     }
 }
 
+/// Verifier::visitCallBase: the arguments match the call's function type.
+/// Returns false, as C++ stops checking the call, when they do not.
+fn verify_call_signature(
+    module: &Module,
+    data: &CallData,
+    result_ty: Option<TypeId>,
+    errors: &mut Vec<VerifyError>,
+) -> bool {
+    let Type::Function {
+        ret,
+        params,
+        varargs,
+    } = module.types.get(data.fn_ty)
+    else {
+        // check_callee_pointer and the inline asm checks report this.
+        return true;
+    };
+    // A C++ call's type is its function type's return type by
+    // construction. Here the call keeps both and its result slot apart: the
+    // bitcode writer encodes the function type but numbers values by the
+    // slots, so a mismatch would shift every later operand.
+    if *ret != data.ret_ty {
+        errors.push(Error::verify(
+            "call return type does not match its function type",
+        ));
+        return false;
+    }
+    let result_ok = match module.types.get(data.ret_ty) {
+        Type::Void => result_ty.is_none(),
+        _ => result_ty == Some(data.ret_ty),
+    };
+    if !result_ok {
+        errors.push(Error::verify("call result does not match its return type"));
+        return false;
+    }
+    if *varargs && data.args.len() < params.len() {
+        errors.push(Error::verify(
+            "Called function requires more parameters than were provided!",
+        ));
+        return false;
+    }
+    if !*varargs && data.args.len() != params.len() {
+        errors.push(Error::verify(
+            "Incorrect number of arguments passed to called function!",
+        ));
+        return false;
+    }
+    if params
+        .iter()
+        .zip(&data.args)
+        .any(|(&param, arg)| param != arg.ty)
+    {
+        errors.push(Error::verify(
+            "Call parameter type does not match function signature!",
+        ));
+        return false;
+    }
+    // A call to an intrinsic must use the declaration's exact type: the
+    // parser upgrades legacy declarations' calls, never a call alone.
+    if let OperandKind::Function(id) = data.callee.kind()
+        && let Some(function) = module.functions.try_get(id)
+        && module.types.is_valid(function.ty)
+        && function.ty != data.fn_ty
+        && module.name(function.name).starts_with("llvm.")
+    {
+        errors.push(Error::verify(
+            "Intrinsic called with incompatible signature",
+        ));
+        return false;
+    }
+    true
+}
+
 fn verify_call_attributes(
     module: &Module,
     data: &CallData,
@@ -1645,6 +1657,17 @@ fn verify_call_attributes(
         context,
         errors,
     );
+    // verifyFunctionAttrs checks the parameters of a variadic call's
+    // function type; the variadic arguments get only their own attribute
+    // checks.
+    let fixed = match module.types.get(data.fn_ty) {
+        Type::Function {
+            params,
+            varargs: true,
+            ..
+        } => params.len(),
+        _ => data.args.len(),
+    };
     for (index, arg) in data.args.iter().enumerate() {
         let Some(attrs) = data.arg_attrs.get(index) else {
             continue;
@@ -1657,7 +1680,9 @@ fn verify_call_attributes(
             context,
             errors,
         );
-        verify_captures_ret(module, attrs, data.ret_ty, context, errors);
+        if index < fixed {
+            verify_captures_ret(module, attrs, data.ret_ty, context, errors);
+        }
     }
     verify_immarg_ranges(module, data, context, errors);
 }
@@ -2656,7 +2681,9 @@ fn verify_instruction(
                 Some("a call"),
                 errors,
             );
-            verify_call_attributes(module, data, "a call", errors);
+            if verify_call_signature(module, data, result_ty, errors) {
+                verify_call_attributes(module, data, "a call", errors);
+            }
             for bundle in operand_bundles {
                 for input in &bundle.inputs {
                     check_operand(
@@ -2668,8 +2695,6 @@ fn verify_instruction(
                     );
                 }
             }
-            verify_call_argument_count(module, data, errors);
-            verify_register_intrinsic_signature(module, data, errors);
             verify_masked_memory_alignment(module, data, errors);
         }
         InstKind::CallBr {
@@ -2696,7 +2721,9 @@ fn verify_instruction(
                 Some("a callbr"),
                 errors,
             );
-            verify_call_attributes(module, data, "a callbr", errors);
+            if verify_call_signature(module, data, result_ty, errors) {
+                verify_call_attributes(module, data, "a callbr", errors);
+            }
             for bundle in operand_bundles {
                 for input in &bundle.inputs {
                     check_operand(
@@ -2783,7 +2810,9 @@ fn verify_instruction(
             for arg in args {
                 check_operand(module, function, *arg, errors, "invoke argument");
             }
-            verify_call_attributes(module, data, "an invoke", errors);
+            if verify_call_signature(module, data, result_ty, errors) {
+                verify_call_attributes(module, data, "an invoke", errors);
+            }
             for bundle in operand_bundles {
                 for input in &bundle.inputs {
                     check_operand(

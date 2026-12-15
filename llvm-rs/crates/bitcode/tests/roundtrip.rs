@@ -633,6 +633,29 @@ entry:
     assert!(text.contains("%c = va_arg ptr %ap, %struct.S"), "{text}");
 }
 
+/// A label's name is required: an empty one is stored as no string, as in
+/// C++, and printed as `name: ""` so that the text reads back. C++ prints no
+/// name and then rejects its own output (divergence D-0015).
+#[test]
+fn empty_label_name_reads_back_through_bitcode() {
+    let source = r#"!named = !{!0}
+
+!0 = !DILabel(scope: !1, name: "", file: !2, line: 1)
+!1 = distinct !DISubprogram(name: "f", scope: !2, file: !2, type: !3, spFlags: 0)
+!2 = !DIFile(filename: "a.c", directory: "d")
+!3 = !DISubroutineType(types: !4)
+!4 = !{}
+"#;
+    let mut module = parse_module(source).expect("parse empty label name");
+    verify_module(&module).expect("verify empty label name");
+    assert!(print_module(&module).ends_with(source));
+    let bytes = write_bitcode(&mut module).expect("write empty label name");
+    let read = read_bitcode(&bytes).expect("read empty label name");
+    let text = print_module(&read);
+    assert!(text.ends_with(source), "{text}");
+    parse_module(&text).expect("reparse empty label name");
+}
+
 #[test]
 fn round_trips_forward_element_operands() {
     let source = r#"
@@ -4055,6 +4078,49 @@ fn reads_cpp_alias_scope_domains_without_a_disjoint_flag() {
     let written = write_bitcode(&mut module).expect("write upgraded alias scopes");
     let reread = read_bitcode(&written).expect("read upgraded alias scopes");
     assert_eq!(print_module(&reread), printed);
+}
+
+/// The upgraded domain `!{!"domain", i1 false}` is the one already in the
+/// named metadata, as `MDNode::get` makes it in C++: the reader's own entry
+/// for `i1 false` compares equal to the one the upgrade adds.
+#[test]
+fn upgraded_domain_reuses_an_equal_current_domain() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/alias_scope_domain_reuse.bc");
+    let bytes = fs::read(path).expect("read LLVM 18 domain reuse fixture");
+    let module = read_bitcode(&bytes).expect("read LLVM 18 domain reuse fixture");
+    verify_module(&module).expect("verify upgraded domain");
+    let printed = print_module(&module);
+    assert_eq!(
+        printed.matches(r#"!{!"domain", i1 false}"#).count(),
+        1,
+        "{printed}"
+    );
+    assert!(printed.contains("!named = !{!0}"), "{printed}");
+    assert!(printed.contains(r#"!3 = !{!"scope", !0}"#), "{printed}");
+}
+
+/// A node that is both a scope in a list and, elsewhere, an old domain: C++
+/// reads the list again for each instruction, so the list is unchanged until
+/// the domain is upgraded and then names the upgrade. Rust remembers an
+/// unchanged list only until one of its scopes is upgraded.
+#[test]
+fn unchanged_scope_list_sees_a_later_upgrade_of_its_scope() {
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/alias_scope_two_roles.bc");
+    let bytes = fs::read(path).expect("read LLVM 18 two-role fixture");
+    let module = read_bitcode(&bytes).expect("read LLVM 18 two-role fixture");
+    let printed = print_module(&module);
+    for expected in [
+        "%a = load i8, ptr %p, align 1, !alias.scope !1\n",
+        "%b = load i8, ptr %p, align 1, !alias.scope !4\n",
+        "%c = load i8, ptr %p, align 1, !alias.scope !7\n",
+        "!1 = !{!2}\n",
+        "!6 = distinct !{!6, i1 false, !3}\n",
+        "!7 = !{!6}\n",
+    ] {
+        assert!(printed.contains(expected), "{expected}{printed}");
+    }
 }
 
 #[test]
