@@ -3647,9 +3647,9 @@ entry:
     let module = parse_module(source).expect("parse missing metadata argument");
     let errors = verify_module(&module).expect_err("missing metadata argument must fail");
     assert!(
-        errors
-            .iter()
-            .any(|error| error.to_string().contains("wrong number of arguments")),
+        errors.iter().any(|error| error
+            .to_string()
+            .contains("Intrinsic called with incompatible signature")),
         "{errors:?}"
     );
 }
@@ -5701,6 +5701,65 @@ define i32 @f(i32 %a) {
 "#;
     let module = parse_module(source).expect("legacy ctlz call");
     verify_module(&module).expect("legacy ctlz verifies");
+}
+
+#[test]
+fn short_form_call_type_comes_from_its_arguments() {
+    // LLParser::resolveFunctionType builds a short-form call's type from the
+    // written arguments, never from the callee's declaration: with opaque
+    // pointers a call may pass other types than the callee declares.
+    let call = "define void @f(i64 %x) {\n  call void @g(i64 %x)\n  ret void\n}\n";
+    let declaration = "declare void @g(ptr)\n";
+    for source in [
+        format!("{declaration}{call}"),
+        format!("{call}{declaration}"),
+    ] {
+        let module = parse_module(&source).expect("parses");
+        verify_module(&module).expect("the call's own type is consistent");
+        let printed = print_module(&module);
+        assert!(printed.contains("  call void @g(i64 %x)\n"), "{printed}");
+        let reparsed = parse_module(&printed).expect("reparses");
+        assert_eq!(print_module(&reparsed), printed);
+    }
+    // Nor is a short-form call variadic because its callee is.
+    let module = parse_module(
+        "declare void @g(i32, ...)\ndefine void @f() {\n  call void @g(i32 0)\n  ret void\n}\n",
+    )
+    .expect("parses");
+    verify_module(&module).expect("verifies");
+    assert!(print_module(&module).contains("  call void @g(i32 0)\n"));
+}
+
+#[test]
+fn one_argument_ctlz_calls_upgrade_only_with_a_legacy_declaration() {
+    // UpgradeIntrinsicFunction recognises the legacy form by the declaration;
+    // a call that omits the flag of a current declaration stays as written
+    // and fails verification, as in C++.
+    let legacy = "declare i32 @llvm.ctlz.i32(i32)\n";
+    let modern = "declare i32 @llvm.ctlz.i32(i32, i1)\n";
+    for call in ["call i32 (i32) @llvm.ctlz.i32", "call i32 @llvm.ctlz.i32"] {
+        let body = format!("define i32 @f(i32 %x) {{\n  %r = {call}(i32 %x)\n  ret i32 %r\n}}\n");
+        for source in [format!("{legacy}{body}"), format!("{body}{legacy}")] {
+            let module = parse_module(&source).expect("parses");
+            verify_module(&module).expect("the legacy call is upgraded");
+            let printed = print_module(&module);
+            assert!(
+                printed.contains("%r = call i32 @llvm.ctlz.i32(i32 %x, i1 false)"),
+                "{printed}"
+            );
+            assert!(printed.contains("declare i32 @llvm.ctlz.i32(i32, i1 immarg)"));
+        }
+        for source in [format!("{modern}{body}"), format!("{body}{modern}")] {
+            let module = parse_module(&source).expect("parses");
+            let errors = verify_module(&module).expect_err("the flag is missing");
+            assert!(
+                errors.iter().any(|error| error
+                    .to_string()
+                    .contains("Intrinsic called with incompatible signature")),
+                "{source}: {errors:?}"
+            );
+        }
+    }
 }
 
 #[test]

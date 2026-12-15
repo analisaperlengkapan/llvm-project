@@ -901,9 +901,9 @@ fn a_call_to_a_variadic_convert_fp16_without_argument_rejects_the_module() {
 #[test]
 fn a_variadic_intrinsic_call_needs_its_fixed_parameters() {
     // C++ rejects any call to an `llvm.*` function whose type differs from
-    // the declaration ("Intrinsic called with incompatible signature").
-    // The Rust verifier counts arguments: a variadic intrinsic needs its
-    // fixed parameters and may take more.
+    // the declaration. A short-form call's type comes from its arguments,
+    // so it misses the fixed parameter and the `...`; a call written with
+    // the variadic type may pass more arguments.
     let declaration = "declare void @llvm.experimental.stackmap(i64, i32, ...)\n";
     let module = parse_module(&format!(
         "{declaration}define void @f() {{\n  call void @llvm.experimental.stackmap(i64 0)\n  ret void\n}}\n"
@@ -911,8 +911,7 @@ fn a_variadic_intrinsic_call_needs_its_fixed_parameters() {
     .expect("parses");
     let errors = verify_module(&module).expect_err("a fixed parameter is missing");
     assert!(
-        format!("{errors:?}")
-            .contains("call to @llvm.experimental.stackmap has the wrong number of arguments"),
+        format!("{errors:?}").contains("Intrinsic called with incompatible signature"),
         "{errors:?}"
     );
     let module = parse_module(&format!(

@@ -2611,14 +2611,26 @@ fn merge_intrinsic_attrs(existing: Vec<Attribute>, add: &str, is_function: bool)
 /// canonical attribute sets live in `Intrinsics.td`, so the Rust reader applies
 /// the same table after the module has been parsed.
 fn upgrade_ctlz_signatures(module: &mut Module) {
+    // UpgradeIntrinsicFunction upgrades a declaration that takes one
+    // argument, or whose name it remangles (`.p0`); UpgradeIntrinsicCall
+    // then gives that declaration's one-argument calls `i1 false`. A call
+    // without the flag to a declaration that needs no upgrade is left as
+    // written, and the verifier rejects it as C++ does.
+    let mut upgraded: FastHashMap<FuncId, TypeId> = FastHashMap::default();
     let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
     for id in ids {
         let function = &module.functions[id];
-        if !function.is_declaration || function.param_count() != 1 {
+        if !function.is_declaration {
             continue;
         }
         let name = module.name(function.name);
         if !name.starts_with("llvm.ctlz.") && !name.starts_with("llvm.cttz.") {
+            continue;
+        }
+        if function.param_count() != 1 {
+            if name.ends_with(".p0") && module.types.is_valid(function.ty) {
+                upgraded.insert(id, function.ty);
+            }
             continue;
         }
         let Type::Function { ret, params, .. } = module.types.get(function.ty) else {
@@ -2635,6 +2647,36 @@ fn upgrade_ctlz_signatures(module: &mut Module) {
         let function = &mut module.functions[id];
         function.add_param(None, i1, empty_attributes());
         function.ty = ty;
+        upgraded.insert(id, ty);
+    }
+    if upgraded.is_empty() {
+        return;
+    }
+    let i1 = module.types.int(1);
+    let flag = Operand::constant(i1, module.const_int(i1, 0));
+    for function in module.functions.values_mut() {
+        for inst in function.insts.values_mut() {
+            let data = match &mut inst.kind {
+                InstKind::Call { data, .. }
+                | InstKind::Invoke { data, .. }
+                | InstKind::CallBr { data, .. } => data,
+                _ => continue,
+            };
+            let OperandKind::Function(callee) = data.callee.kind() else {
+                continue;
+            };
+            let Some(&ty) = upgraded.get(&callee) else {
+                continue;
+            };
+            if data.args.len() != 1 {
+                continue;
+            }
+            data.args.push(flag);
+            if !data.arg_attrs.is_empty() {
+                data.arg_attrs.push(empty_attributes());
+            }
+            data.fn_ty = ty;
+        }
     }
 }
 
@@ -13784,7 +13826,7 @@ impl<'a> Parser<'a> {
                 _ => break,
             }
         }
-        let mut ty = self.parse_type()?;
+        let ty = self.parse_type()?;
         let ret_ty = match self.module.types.get(ty) {
             Type::Function { ret, .. } => *ret,
             _ => ty,
@@ -13871,23 +13913,6 @@ impl<'a> Parser<'a> {
                 }
             }
             if name.starts_with("llvm.ctlz.") || name.starts_with("llvm.cttz.") {
-                if args.len() == 1 {
-                    let i1 = self.module.types.int(1);
-                    let zero = self.module.const_int(i1, 0);
-                    args.push(Operand::constant(i1, zero));
-                    arg_attrs.push(empty_attributes());
-                    // An explicit function type gains the flag too.
-                    if let Type::Function {
-                        ret,
-                        params,
-                        varargs,
-                    } = self.module.types.get(ty)
-                        && params.len() == 1
-                    {
-                        let (ret, param, varargs) = (*ret, params[0], *varargs);
-                        ty = self.module.types.function(ret, vec![param, i1], varargs);
-                    }
-                }
                 self.module.move_function_to_end(id);
             }
         }
@@ -13920,22 +13945,12 @@ impl<'a> Parser<'a> {
                     varargs,
                 });
             }
-            match self.module.types.get(declared) {
-                Type::Function {
-                    ret,
-                    params,
-                    varargs,
-                } if *ret == ret_ty && params.len() == args.len() => declared,
-                Type::Function { varargs, .. } => {
-                    let varargs = *varargs;
-                    let params: Vec<TypeId> = args.iter().map(|arg| arg.ty).collect();
-                    self.module.types.function(ret_ty, params, varargs)
-                }
-                _ => {
-                    let params: Vec<TypeId> = args.iter().map(|arg| arg.ty).collect();
-                    self.module.types.function(ret_ty, params, false)
-                }
-            }
+            // LLParser::resolveFunctionType: the short form's type comes
+            // from the written arguments and is never variadic, whatever
+            // the callee's declaration says. Opaque pointers let a call's
+            // type differ from its callee's.
+            let params: Vec<TypeId> = args.iter().map(|arg| arg.ty).collect();
+            self.module.types.function(ret_ty, params, false)
         } else {
             let params: Vec<TypeId> = args.iter().map(|arg| arg.ty).collect();
             self.module.types.function(ret_ty, params, false)

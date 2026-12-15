@@ -1543,88 +1543,6 @@ fn captures_ret_only(text: &str) -> bool {
     ret.is_some_and(|ret| ret & !other != 0)
 }
 
-fn verify_call_argument_count(module: &Module, data: &CallData, errors: &mut Vec<VerifyError>) {
-    let OperandKind::Function(id) = data.callee.kind() else {
-        return;
-    };
-    let Some(function) = module.functions.try_get(id) else {
-        return;
-    };
-    if !module.types.is_valid(function.ty) {
-        return;
-    }
-    let name = module.name(function.name);
-    if !name.starts_with("llvm.") {
-        return;
-    }
-    let Some((_, params, varargs)) = module.function_type(id) else {
-        return;
-    };
-    // A variadic intrinsic still needs its fixed parameters; it may take
-    // more arguments.
-    let wrong_count = if varargs {
-        data.args.len() < params.len()
-    } else {
-        data.args.len() != params.len()
-    };
-    if wrong_count {
-        let auto_upgrades_missing_flag = ["llvm.ctlz", "llvm.cttz"]
-            .iter()
-            .any(|base| intrinsic_base_is(name, base))
-            && params.len() == data.args.len() + 1;
-        if !auto_upgrades_missing_flag {
-            errors.push(Error::verify(format!(
-                "call to @{} has the wrong number of arguments",
-                name
-            )));
-        }
-    }
-}
-
-fn verify_register_intrinsic_signature(
-    module: &Module,
-    data: &CallData,
-    errors: &mut Vec<VerifyError>,
-) {
-    let OperandKind::Function(id) = data.callee.kind() else {
-        return;
-    };
-    let Some(function) = module.functions.try_get(id) else {
-        return;
-    };
-    let name = module.name(function.name);
-    if ![
-        "llvm.read_register",
-        "llvm.write_register",
-        "llvm.read_volatile_register",
-        "llvm.write_volatile_register",
-    ]
-    .iter()
-    .any(|base| intrinsic_base_is(name, base))
-    {
-        return;
-    }
-    let Some((ret, params, _)) = module.function_type(id) else {
-        return;
-    };
-    if data.ret_ty != ret || data.args.len() != params.len() {
-        errors.push(Error::verify(
-            "Intrinsic called with incompatible signature",
-        ));
-        return;
-    }
-    if data
-        .args
-        .iter()
-        .zip(params)
-        .any(|(arg, param)| arg.ty != param)
-    {
-        errors.push(Error::verify(
-            "Intrinsic called with incompatible signature",
-        ));
-    }
-}
-
 fn verify_masked_memory_alignment(module: &Module, data: &CallData, errors: &mut Vec<VerifyError>) {
     let OperandKind::Function(id) = data.callee.kind() else {
         return;
@@ -1683,6 +1601,19 @@ fn verify_call_signature(module: &Module, data: &CallData, errors: &mut Vec<Veri
     {
         errors.push(Error::verify(
             "Call parameter type does not match function signature!",
+        ));
+        return false;
+    }
+    // A call to an intrinsic must use the declaration's exact type: the
+    // parser upgrades legacy declarations' calls, never a call alone.
+    if let OperandKind::Function(id) = data.callee.kind()
+        && let Some(function) = module.functions.try_get(id)
+        && module.types.is_valid(function.ty)
+        && function.ty != data.fn_ty
+        && module.name(function.name).starts_with("llvm.")
+    {
+        errors.push(Error::verify(
+            "Intrinsic called with incompatible signature",
         ));
         return false;
     }
@@ -2742,8 +2673,6 @@ fn verify_instruction(
                     );
                 }
             }
-            verify_call_argument_count(module, data, errors);
-            verify_register_intrinsic_signature(module, data, errors);
             verify_masked_memory_alignment(module, data, errors);
         }
         InstKind::CallBr {
