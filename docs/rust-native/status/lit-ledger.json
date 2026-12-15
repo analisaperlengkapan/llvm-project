@@ -1,7 +1,7 @@
 {
  "schema": 1,
  "generated_by": "utils/rust-native/rn_lit.py",
- "upstream_base": "b20d3c89ef9d2f664d6c4c7e6317e2f4b589a2af",
+ "upstream_base": "0170ef86aae874d167b6b2f7e1fb23cdf6102c63",
  "substitutions": {
   "llvm-as": "llvm-as-rust",
   "llvm-dis": "llvm-dis-rust"
@@ -13,13 +13,13 @@
  ],
  "summary": {
   "all": {
-   "FAIL": 526,
+   "FAIL": 527,
    "PASS": 785,
    "UNSUPPORTED": 35,
    "XFAIL": 1
   },
   "exercising_rust_tools": {
-   "FAIL": 522,
+   "FAIL": 523,
    "PASS": 607,
    "UNSUPPORTED": 33,
    "XFAIL": 1
@@ -3243,6 +3243,10 @@
    "rust": true
   },
   "Bitcode/upgrade-amdgcn-asyncmark.ll": {
+   "code": "FAIL",
+   "rust": true
+  },
+  "Bitcode/upgrade-amdgcn-fdot2c.ll": {
    "code": "FAIL",
    "rust": true
   },
