@@ -1536,13 +1536,12 @@ fn build_record_plan(records: &DeferredRecords, code_len: u32, capacity: usize) 
     }
 
     let mut groups: Vec<Group> = Vec::new();
+    let mut group_index: FastHashMap<(u32, usize), usize> = FastHashMap::default();
     for (code, operands) in records.iter() {
-        let index = match groups
-            .iter()
-            .position(|group| group.code == code && group.arity == operands.len())
-        {
+        let index = match group_index.get(&(code, operands.len())).copied() {
             Some(index) => index,
             None => {
+                let index = groups.len();
                 groups.push(Group {
                     code,
                     arity: operands.len(),
@@ -1550,7 +1549,8 @@ fn build_record_plan(records: &DeferredRecords, code_len: u32, capacity: usize) 
                     raw_bits: 0,
                     widths: vec![1; operands.len()],
                 });
-                groups.len() - 1
+                group_index.insert((code, operands.len()), index);
+                index
             }
         };
         let group = &mut groups[index];

@@ -477,6 +477,12 @@ struct Writer<'a> {
     strtab: Vec<u8>,
     str_offsets: FastHashMap<Arc<str>, u32>,
     partition_offsets: FastHashMap<Arc<str>, u32>,
+    i32_ty: Option<TypeId>,
+    /// Named-metadata queries every attachment used to repeat. With one
+    /// `llvm.module.flags` per flag and one attachment per value, rescanning
+    /// named metadata per attachment made writing quadratic.
+    has_debug_cu: bool,
+    debug_info_version: Option<u128>,
     i32_one: Option<ConstId>,
     token_none: Option<ConstId>,
     sections: Vec<Arc<str>>,
@@ -497,6 +503,18 @@ struct Writer<'a> {
     /// expansion. Expanding them for each function and call made writing
     /// quadratic in the size of the module when they name a large group.
     function_attr_expansions: FastHashMap<Box<[Attribute]>, Arc<Vec<Attribute>>>,
+    function_attr_expansions_arc: FastHashMap<usize, Arc<Vec<Attribute>>>,
+    expanded_attributes_arc: FastHashMap<usize, Arc<Vec<Attribute>>>,
+    /// Expanded call and parameter attributes after the type filter, by
+    /// group number (or list pointer) and type. A call-site `#0` is a fresh
+    /// one-element list per call, so the pointer cache alone expanded,
+    /// filtered and copied a wide group for every call.
+    filtered_attributes: FastHashMap<(Option<u32>, usize, TypeId), Arc<Vec<Attribute>>>,
+    attr_group_expansions: FastHashMap<u32, Arc<Vec<Attribute>>>,
+    /// Expanded function attribute sets with their `align` removed, by
+    /// expansion pointer: functions that share a group must not each scan
+    /// and copy it.
+    function_attr_aligns: FastHashMap<usize, (Option<u64>, Arc<Vec<Attribute>>)>,
     /// The distinct expanded function attribute sets, by a hash that does
     /// not depend on their order: lists that differ only in order (`#0 #1`
     /// and `#1 #0`) share the first one's storage and attribute group.
@@ -504,14 +522,19 @@ struct Writer<'a> {
     global_attr_lists: FastHashMap<GlobalId, u32>,
     call_attr_lists: FastHashMap<(FuncId, InstId), u32>,
     type_text_cache: std::cell::RefCell<FastHashMap<String, u32>>,
+    type_text_named: FastHashMap<Arc<str>, TypeId>,
+    type_text_exact: std::cell::RefCell<Option<FastHashMap<String, TypeId>>>,
+    type_text_compact: std::cell::RefCell<Option<FastHashMap<String, TypeId>>>,
     encoded_attr_cache: std::cell::RefCell<FastHashMap<String, Vec<u64>>>,
     attr_entries: Vec<(u32, Arc<Vec<Attribute>>)>,
     attr_groups: Vec<u64>,
     paramattr_groups: Vec<(u32, Arc<Vec<Attribute>>)>,
     paramattr_group_ids: FastHashMap<(u32, Arc<Vec<Attribute>>), u64>,
+    paramattr_group_ptr_ids: FastHashMap<(u32, usize), (Arc<Vec<Attribute>>, u64)>,
     paramattr_lists: Vec<Arc<[u64]>>,
     paramattr_list_ids: FastHashMap<Arc<[u64]>, u32>,
     local_values: Vec<u32>,
+    use_list_orders_by_function: FastHashMap<Option<FuncId>, Vec<usize>>,
     function_blockinfo_count: Option<usize>,
     #[cfg(test)]
     split_attr_slots: bool,
@@ -574,6 +597,11 @@ impl<'a> Writer<'a> {
             Type::Int(32) => Some(id),
             _ => None,
         });
+        let has_debug_cu = module
+            .named_metadata
+            .iter()
+            .any(|(name, _)| module.name(*name) == "llvm.dbg.cu");
+        let debug_info_version = module.debug_info_version();
         let i32_one = i32_ty.and_then(|ty| {
             module
                 .constants
@@ -592,6 +620,14 @@ impl<'a> Writer<'a> {
                 .find(|(_, constant)| constant.ty == ty && constant.kind == ConstKind::Null)
                 .map(|(id, _)| id)
         });
+        let mut use_list_orders_by_function: FastHashMap<Option<FuncId>, Vec<usize>> =
+            FastHashMap::default();
+        for (index, order) in module.use_list_orders.iter().enumerate() {
+            use_list_orders_by_function
+                .entry(order.function)
+                .or_default()
+                .push(index);
+        }
         let mut strtab = Vec::new();
         let mut str_offsets = FastHashMap::default();
         let mut partition_offsets = FastHashMap::default();
@@ -774,6 +810,15 @@ impl<'a> Writer<'a> {
                 }
             }
         }
+        let mut type_text_named = FastHashMap::default();
+        for (id, ty) in module.types.iter() {
+            if let Type::Struct {
+                name: Some(name), ..
+            } = ty
+            {
+                type_text_named.entry(name.clone()).or_insert(id);
+            }
+        }
         Self {
             module,
             stream,
@@ -797,6 +842,9 @@ impl<'a> Writer<'a> {
             strtab,
             str_offsets,
             partition_offsets,
+            i32_ty,
+            has_debug_cu,
+            debug_info_version,
             i32_one,
             token_none,
             sections,
@@ -812,18 +860,28 @@ impl<'a> Writer<'a> {
             function_aligns: FastHashMap::default(),
             group_attr_lists: FastHashMap::default(),
             function_attr_expansions: FastHashMap::default(),
+            function_attr_expansions_arc: FastHashMap::default(),
+            expanded_attributes_arc: FastHashMap::default(),
+            filtered_attributes: FastHashMap::default(),
+            attr_group_expansions: FastHashMap::default(),
+            function_attr_aligns: FastHashMap::default(),
             function_attr_sets: FastHashMap::default(),
             global_attr_lists: FastHashMap::default(),
             call_attr_lists: FastHashMap::default(),
             type_text_cache: std::cell::RefCell::new(FastHashMap::default()),
+            type_text_named,
+            type_text_exact: std::cell::RefCell::new(None),
+            type_text_compact: std::cell::RefCell::new(None),
             encoded_attr_cache: std::cell::RefCell::new(FastHashMap::default()),
             attr_entries: Vec::new(),
             attr_groups: Vec::new(),
             paramattr_groups: Vec::new(),
             paramattr_group_ids: FastHashMap::default(),
+            paramattr_group_ptr_ids: FastHashMap::default(),
             paramattr_lists: Vec::new(),
             paramattr_list_ids: FastHashMap::default(),
             local_values: Vec::new(),
+            use_list_orders_by_function,
             function_blockinfo_count: None,
             #[cfg(test)]
             split_attr_slots: false,
@@ -1208,52 +1266,64 @@ impl<'a> Writer<'a> {
         encode_attribute_into(attr, operands)
     }
 
+    /// Indexes every type's printed and canonical text once, for the first
+    /// structural type attribute. Looking each one up by scanning the type
+    /// table made a module with many such attributes quadratic.
+    fn build_type_text_maps(&self) {
+        if self.type_text_exact.borrow().is_some() {
+            return;
+        }
+        let mut exact: FastHashMap<String, TypeId> = FastHashMap::default();
+        let mut compact: FastHashMap<String, TypeId> = FastHashMap::default();
+        for (id, _) in self.module.types.iter() {
+            let display = self.module.types.display(id).to_string();
+            exact.entry(display.clone()).or_insert(id);
+            let mut canonical = String::new();
+            write_type(&mut canonical, &self.module.types, id);
+            exact.entry(canonical).or_insert(id);
+            if !display.contains('"') {
+                let text: String = display.chars().filter(|ch| !ch.is_whitespace()).collect();
+                compact.entry(text).or_insert(id);
+            }
+        }
+        *self.type_text_exact.borrow_mut() = Some(exact);
+        *self.type_text_compact.borrow_mut() = Some(compact);
+    }
+
     fn resolve_type_text(&self, text: &str) -> Result<u32> {
         let needle = text.trim();
         if let Some(id) = self.type_text_cache.borrow().get(needle) {
             return Ok(*id);
         }
-        for (id, _) in self.module.types.iter() {
-            if self.module.types.display(id).to_string() == needle {
-                let index = self.type_index(id)?;
-                self.type_text_cache
-                    .borrow_mut()
-                    .insert(needle.to_string(), index);
-                return Ok(index);
-            }
-            let mut canonical = String::new();
-            write_type(&mut canonical, &self.module.types, id);
-            if canonical == needle {
-                let index = self.type_index(id)?;
-                self.type_text_cache
-                    .borrow_mut()
-                    .insert(needle.to_string(), index);
-                return Ok(index);
-            }
-        }
-        if !needle.contains('"') {
-            let compact: String = needle.chars().filter(|ch| !ch.is_whitespace()).collect();
-            for (id, _) in self.module.types.iter() {
-                let candidate: String = self
-                    .module
-                    .types
-                    .display(id)
-                    .to_string()
-                    .chars()
-                    .filter(|ch| !ch.is_whitespace())
-                    .collect();
-                if candidate == compact {
-                    let index = self.type_index(id)?;
-                    self.type_text_cache
-                        .borrow_mut()
-                        .insert(needle.to_string(), index);
-                    return Ok(index);
-                }
-            }
-        }
-        Err(Error::bitcode(format!(
-            "type attribute references unknown type `{text}`"
-        )))
+        let found = if let Some(name) = needle.strip_prefix('%') {
+            self.type_text_named.get(name.trim_matches('"')).copied()
+        } else {
+            self.build_type_text_maps();
+            self.type_text_exact
+                .borrow()
+                .as_ref()
+                .and_then(|exact| exact.get(needle).copied())
+                .or_else(|| {
+                    if needle.contains('"') {
+                        return None;
+                    }
+                    let text: String = needle.chars().filter(|ch| !ch.is_whitespace()).collect();
+                    self.type_text_compact
+                        .borrow()
+                        .as_ref()
+                        .and_then(|compact| compact.get(&text).copied())
+                })
+        };
+        let Some(id) = found else {
+            return Err(Error::bitcode(format!(
+                "type attribute references unknown type `{text}`"
+            )));
+        };
+        let index = self.type_index(id)?;
+        self.type_text_cache
+            .borrow_mut()
+            .insert(needle.to_string(), index);
+        Ok(index)
     }
 
     fn add_attr_list(&mut self, entries: &mut Vec<(u32, Arc<Vec<Attribute>>)>) -> u32 {
@@ -1280,13 +1350,21 @@ impl<'a> Writer<'a> {
             if attrs.is_empty() {
                 continue;
             }
-            let key = (index, attrs);
-            let group = if let Some(id) = self.paramattr_group_ids.get(&key) {
+            let ptr_key = (index, Arc::as_ptr(&attrs) as usize);
+            let group = if let Some((_, id)) = self.paramattr_group_ptr_ids.get(&ptr_key) {
                 *id
             } else {
-                let id = self.paramattr_groups.len() as u64 + 1;
-                self.paramattr_group_ids.insert(key.clone(), id);
-                self.paramattr_groups.push(key);
+                let key = (index, Arc::clone(&attrs));
+                let id = if let Some(id) = self.paramattr_group_ids.get(&key) {
+                    *id
+                } else {
+                    let id = self.paramattr_groups.len() as u64 + 1;
+                    self.paramattr_group_ids.insert(key.clone(), id);
+                    self.paramattr_groups.push(key);
+                    id
+                };
+                self.paramattr_group_ptr_ids
+                    .insert(ptr_key, (Arc::clone(&attrs), id));
                 id
             };
             #[cfg(test)]
@@ -1327,6 +1405,12 @@ impl<'a> Writer<'a> {
         if let Some(expanded) = self.function_attr_expansions.get(attrs) {
             return Ok(Arc::clone(expanded));
         }
+        let group = (attrs.len() == 1)
+            .then(|| attrs[0].0.trim().strip_prefix('#')?.parse().ok())
+            .flatten();
+        if let Some(expanded) = group.and_then(|group| self.attr_group_expansions.get(&group)) {
+            return Ok(Arc::clone(expanded));
+        }
         let expanded = expand_function_attributes(self.module, attrs)?;
         let hash = expanded.iter().fold(0u64, |sum, attr| {
             let mut hasher = FastHasher::default();
@@ -1348,20 +1432,102 @@ impl<'a> Writer<'a> {
                 shared
             }
         };
+        if let Some(group) = group {
+            self.attr_group_expansions
+                .insert(group, Arc::clone(&expanded));
+        }
         self.function_attr_expansions
             .insert(attrs.into(), Arc::clone(&expanded));
         Ok(expanded)
+    }
+
+    /// `expand_function_attributes_cached` for an `Arc` the module keeps
+    /// alive: the pointer identifies the list, so a wide list shared by many
+    /// functions is not re-hashed for each of them.
+    fn expand_function_attributes_arc(
+        &mut self,
+        attrs: &Arc<Vec<Attribute>>,
+    ) -> Result<Arc<Vec<Attribute>>> {
+        if attrs.is_empty() {
+            return Ok(Arc::default());
+        }
+        let key = Arc::as_ptr(attrs) as usize;
+        if let Some(expanded) = self.function_attr_expansions_arc.get(&key) {
+            return Ok(Arc::clone(expanded));
+        }
+        let expanded = self.expand_function_attributes_cached(attrs)?;
+        self.function_attr_expansions_arc
+            .insert(key, Arc::clone(&expanded));
+        Ok(expanded)
+    }
+
+    /// `expand_attributes` with the same pointer cache for shared call and
+    /// parameter attribute lists.
+    fn expand_attributes_arc(
+        &mut self,
+        attrs: &Arc<Vec<Attribute>>,
+    ) -> Result<Arc<Vec<Attribute>>> {
+        if attrs.is_empty() {
+            return Ok(Arc::default());
+        }
+        let key = Arc::as_ptr(attrs) as usize;
+        if let Some(expanded) = self.expanded_attributes_arc.get(&key) {
+            return Ok(Arc::clone(expanded));
+        }
+        let expanded = expand_attributes(self.module, attrs)?;
+        self.expanded_attributes_arc
+            .insert(key, Arc::clone(&expanded));
+        Ok(expanded)
+    }
+
+    /// Expands a call or parameter attribute list and keeps only the
+    /// attributes valid for `ty`, caching the result by group number or list
+    /// pointer.
+    fn filtered_attributes_for_type(
+        &mut self,
+        attrs: &Arc<Vec<Attribute>>,
+        ty: TypeId,
+    ) -> Result<Arc<Vec<Attribute>>> {
+        if attrs.is_empty() {
+            return Ok(Arc::default());
+        }
+        let group = (attrs.len() == 1)
+            .then(|| attrs[0].0.trim().strip_prefix('#')?.parse().ok())
+            .flatten();
+        let key = (
+            group,
+            if group.is_some() {
+                0
+            } else {
+                Arc::as_ptr(attrs) as usize
+            },
+            ty,
+        );
+        if let Some(filtered) = self.filtered_attributes.get(&key) {
+            return Ok(Arc::clone(filtered));
+        }
+        let ty = self.module.types.get(ty).clone();
+        let expanded = self.expand_attributes_arc(attrs)?;
+        let filtered: Arc<Vec<Attribute>> = Arc::new(
+            expanded
+                .iter()
+                .filter(|attr| attribute_valid_for_type(self.module, attr, &ty))
+                .cloned()
+                .collect(),
+        );
+        self.filtered_attributes.insert(key, Arc::clone(&filtered));
+        Ok(filtered)
     }
 
     fn write_attributes_for_global(&mut self, global_id: GlobalId) -> Result<()> {
         let Some(group) = self.module.globals[global_id].attr_group else {
             return Ok(());
         };
-        let attrs = expand_function_attributes(self.module, &[Attribute(format!("#{group}"))])?;
+        let attrs = self.expand_function_attributes_cached(&[Attribute(format!("#{group}"))])?;
         if attrs.is_empty() {
             return Ok(());
         }
-        let mut entries = vec![(function_attr_index(), Arc::new(attrs))];
+        let mut entries = vec![(function_attr_index(), attrs)];
         let list = self.add_attr_list(&mut entries);
         if list != 0 {
             self.global_attr_lists.insert(global_id, list);
@@ -1401,47 +1567,53 @@ impl<'a> Writer<'a> {
             }
         } else {
             entries.reserve(6);
-            let mut ret_attrs = (*expand_attributes(self.module, &function.ret_attrs)?).clone();
-            let param_tys: Vec<Type> = match self.module.types.get(function.ty) {
-                Type::Function { ret, params, .. } => {
-                    let ret_ty = self.module.types.get(*ret).clone();
-                    ret_attrs.retain(|attr| attribute_valid_for_type(self.module, attr, &ret_ty));
-                    params
-                        .iter()
-                        .map(|ty| self.module.types.get(*ty).clone())
-                        .collect()
-                }
-                _ => Vec::new(),
+            let (ret_ty, param_tys) = match self.module.types.get(function.ty) {
+                Type::Function { ret, params, .. } => (Some(*ret), params.clone()),
+                _ => (None, Vec::new()),
             };
-            if !ret_attrs.is_empty() {
-                entries.push((0, ret_attrs.into()));
+            if let Some(ret_ty) = ret_ty {
+                let ret_attrs = self.filtered_attributes_for_type(&function.ret_attrs, ret_ty)?;
+                if !ret_attrs.is_empty() {
+                    entries.push((0, ret_attrs));
+                }
             }
             for index in 0..function.param_count() {
-                if let Some(attrs) = function.param_attrs_arc(index) {
-                    let mut attrs = (*expand_attributes(self.module, attrs)?).clone();
-                    if let Some(ty) = param_tys.get(index) {
-                        attrs.retain(|attr| attribute_valid_for_type(self.module, attr, ty));
-                    }
+                if let (Some(attrs), Some(ty)) = (
+                    function.param_attrs_arc(index),
+                    param_tys.get(index).copied(),
+                ) {
+                    let attrs = self.filtered_attributes_for_type(attrs, ty)?;
                     if !attrs.is_empty() {
-                        entries.push((index as u32 + 1, attrs.into()));
+                        entries.push((index as u32 + 1, attrs));
                     }
                 }
             }
-            let mut function_attrs = self.expand_function_attributes_cached(&function.attrs)?;
-            let mut function_align = None;
-            if function_attrs
-                .iter()
-                .any(|attr| parse_align_attribute(&attr.0).is_some())
-            {
-                Arc::make_mut(&mut function_attrs).retain(|attr| {
-                    if let Some(value) = parse_align_attribute(&attr.0) {
-                        function_align = Some(value);
-                        false
-                    } else {
-                        true
+            let expanded = self.expand_function_attributes_arc(&function.attrs)?;
+            let key = Arc::as_ptr(&expanded) as usize;
+            let (function_align, function_attrs) =
+                match self.function_attr_aligns.get(&key).cloned() {
+                    Some(cached) => cached,
+                    None => {
+                        let mut function_align = None;
+                        let mut function_attrs = expanded;
+                        if function_attrs
+                            .iter()
+                            .any(|attr| parse_align_attribute(&attr.0).is_some())
+                        {
+                            Arc::make_mut(&mut function_attrs).retain(|attr| {
+                                if let Some(value) = parse_align_attribute(&attr.0) {
+                                    function_align = Some(value);
+                                    false
+                                } else {
+                                    true
+                                }
+                            });
+                        }
+                        self.function_attr_aligns
+                            .insert(key, (function_align, Arc::clone(&function_attrs)));
+                        (function_align, function_attrs)
                     }
-                });
-            }
+                };
             if let Some(value) = function_align {
                 self.function_aligns.insert(function_id, value);
             }
@@ -1465,35 +1637,35 @@ impl<'a> Writer<'a> {
                 _ => continue,
             };
             entries.clear();
-            let mut ret_attrs = (*expand_attributes(self.module, ret_attrs)?).clone();
             if let Some(ret_ty) = match &inst.kind {
                 InstKind::Call { data, .. }
                 | InstKind::CallBr { data, .. }
                 | InstKind::Invoke { data, .. } => Some(data.ret_ty),
                 _ => None,
             } {
-                let ret_ty = self.module.types.get(ret_ty).clone();
-                ret_attrs.retain(|attr| attribute_valid_for_type(self.module, attr, &ret_ty));
-            }
-            if !ret_attrs.is_empty() {
-                entries.push((0, ret_attrs.into()));
+                let ret_attrs = self.filtered_attributes_for_type(ret_attrs, ret_ty)?;
+                if !ret_attrs.is_empty() {
+                    entries.push((0, ret_attrs));
+                }
+            } else if !ret_attrs.is_empty() {
+                entries.push((0, Arc::clone(ret_attrs)));
             }
             for (index, attrs) in arg_attrs.iter().enumerate() {
-                let mut attrs = (*expand_attributes(self.module, attrs)?).clone();
-                if let Some(arg) = match &inst.kind {
+                let ty = match &inst.kind {
                     InstKind::Call { data, .. }
                     | InstKind::CallBr { data, .. }
-                    | InstKind::Invoke { data, .. } => data.args.get(index),
+                    | InstKind::Invoke { data, .. } => data.args.get(index).map(|arg| arg.ty),
                     _ => None,
-                } {
-                    let ty = self.module.types.get(arg.ty).clone();
-                    attrs.retain(|attr| attribute_valid_for_type(self.module, attr, &ty));
-                }
+                };
+                let attrs = match ty {
+                    Some(ty) => self.filtered_attributes_for_type(attrs, ty)?,
+                    None => self.expand_attributes_arc(attrs)?,
+                };
                 if !attrs.is_empty() {
-                    entries.push((index as u32 + 1, attrs.into()));
+                    entries.push((index as u32 + 1, attrs));
                 }
             }
-            let attrs = self.expand_function_attributes_cached(attrs)?;
+            let attrs = self.expand_function_attributes_arc(attrs)?;
             if !attrs.is_empty() {
                 entries.push((function_attr_index(), attrs));
             }
@@ -1804,18 +1976,14 @@ impl<'a> Writer<'a> {
 
     /// Returns true when an instruction `dbg` attachment is represented by a
     /// `DEBUG_LOC` record instead of a metadata attachment.
-    fn attachment_is_live(module: &Module, attachment: &MetadataAttachment) -> bool {
-        attachment.kind != "dbg"
-            || module
-                .named_metadata
-                .iter()
-                .any(|(name, _)| module.name(*name) == "llvm.dbg.cu")
+    fn attachment_is_live(&self, attachment: &MetadataAttachment) -> bool {
+        attachment.kind != "dbg" || self.has_debug_cu
     }
 
     /// Global `dbg` attachments do not need a compile unit; LLVM keeps them
     /// whenever the module carries a valid debug-info version.
-    fn global_attachment_is_live(module: &Module, attachment: &MetadataAttachment) -> bool {
-        attachment.kind != "dbg" || module.debug_info_version() == Some(3)
+    fn global_attachment_is_live(&self, attachment: &MetadataAttachment) -> bool {
+        attachment.kind != "dbg" || self.debug_info_version == Some(3)
     }
 
     /// Whether a `!dbg` node is a DILocation, which FUNC_CODE_DEBUG_LOC
@@ -1855,7 +2023,7 @@ impl<'a> Writer<'a> {
         let function_attachments: Vec<_> = function
             .metadata()
             .iter()
-            .filter(|attachment| Self::attachment_is_live(self.module, attachment))
+            .filter(|attachment| self.attachment_is_live(attachment))
             .cloned()
             .collect();
         if !function_attachments.is_empty() {
@@ -1876,14 +2044,14 @@ impl<'a> Writer<'a> {
                 let has_kept_attachment = debug_loc
                     .iter()
                     .chain(others)
-                    .any(|attachment| Self::attachment_is_live(self.module, attachment));
+                    .any(|attachment| self.attachment_is_live(attachment));
                 if !has_kept_attachment {
                     ordinal += 1;
                     continue;
                 }
                 record.push(ordinal);
                 for attachment in debug_loc.iter().chain(others) {
-                    if !Self::attachment_is_live(self.module, attachment) {
+                    if !self.attachment_is_live(attachment) {
                         continue;
                     }
                     self.push_attachment_pair(&mut record, attachment)?;
@@ -1946,7 +2114,7 @@ impl<'a> Writer<'a> {
             let attachments: Vec<_> = self.module.functions[id]
                 .metadata()
                 .iter()
-                .filter(|attachment| Self::attachment_is_live(self.module, attachment))
+                .filter(|attachment| self.attachment_is_live(attachment))
                 .cloned()
                 .collect();
             if !attachments.is_empty() {
@@ -1972,7 +2140,7 @@ impl<'a> Writer<'a> {
             let attachments: Vec<_> = self.module.globals[id]
                 .metadata()
                 .iter()
-                .filter(|attachment| Self::global_attachment_is_live(self.module, attachment))
+                .filter(|attachment| self.global_attachment_is_live(attachment))
                 .cloned()
                 .collect();
             if !attachments.is_empty() {
@@ -2901,12 +3069,28 @@ impl<'a> Writer<'a> {
         function: Option<FuncId>,
         body: Option<&Function>,
     ) -> Result<()> {
+        let block_positions: FastHashMap<BlockId, u32> = body
+            .map(|body| {
+                body.blocks_in_order()
+                    .enumerate()
+                    .filter_map(|(index, (id, _))| {
+                        u32::try_from(index).ok().map(|index| (id, index))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut records = Vec::new();
-        for order in &self.module.use_list_orders {
-            if order.function != function {
-                continue;
+        let orders = self
+            .use_list_orders_by_function
+            .get(&function)
+            .cloned()
+            .unwrap_or_default();
+        for order_index in orders {
+            let order = &self.module.use_list_orders[order_index];
+            if matches!(order.target, UseListTarget::Block(_)) && body.is_none() {
+                return Err(Error::bitcode("use-list block has no function"));
             }
-            let value = self.use_list_value_id(order, body)?;
+            let value = self.use_list_value_id(order, &block_positions)?;
             let mut record: Vec<u64> = order
                 .indices
                 .iter()
@@ -2931,7 +3115,11 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
-    fn use_list_value_id(&self, order: &UseListOrder, body: Option<&Function>) -> Result<u32> {
+    fn use_list_value_id(
+        &self,
+        order: &UseListOrder,
+        block_positions: &FastHashMap<BlockId, u32>,
+    ) -> Result<u32> {
         match order.target {
             UseListTarget::Local(id) => self
                 .local_values
@@ -2952,11 +3140,9 @@ impl<'a> Writer<'a> {
                 .copied()
                 .filter(|value| *value != u32::MAX)
                 .ok_or_else(|| Error::bitcode("use-list function is not emitted")),
-            UseListTarget::Block(block) => body
-                .ok_or_else(|| Error::bitcode("use-list block has no function"))?
-                .blocks_in_order()
-                .position(|(id, _)| id == block)
-                .and_then(|index| u32::try_from(index).ok())
+            UseListTarget::Block(block) => block_positions
+                .get(&block)
+                .copied()
                 .ok_or_else(|| Error::bitcode("use-list block is not emitted")),
         }
     }
@@ -3764,13 +3950,7 @@ impl<'a> Writer<'a> {
                     Some(value) => (value.ty, self.operand_value_id(value)?),
                     None => {
                         let i32_ty = self
-                            .module
-                            .types
-                            .iter()
-                            .find_map(|(id, ty)| match ty {
-                                Type::Int(32) => Some(id),
-                                _ => None,
-                            })
+                            .i32_ty
                             .ok_or_else(|| Error::bitcode("alloca requires an i32 type"))?;
                         let one = self
                             .i32_one
@@ -5024,6 +5204,7 @@ fn enumerate_type_order(module: &Module) -> Vec<TypeId> {
         order.push(id);
     }
 
+    let mut lookup = TypeTextLookup::new(module);
     let mut roots = Vec::new();
     for global in module.globals.values() {
         roots.push(global.ty);
@@ -5033,17 +5214,22 @@ fn enumerate_type_order(module: &Module) -> Vec<TypeId> {
         for index in 0..function.locals.len() {
             roots.push(function.local_type(index as u32));
         }
-        collect_attribute_type_roots(module, &function.ret_attrs, &mut roots);
-        collect_attribute_type_roots(module, &function.attrs, &mut roots);
+        collect_attribute_type_roots(module, &function.ret_attrs, &mut roots, &mut lookup);
+        collect_attribute_type_roots(module, &function.attrs, &mut roots, &mut lookup);
         for index in 0..function.param_count() {
-            collect_attribute_type_roots(module, function.param_attrs(index), &mut roots);
+            collect_attribute_type_roots(
+                module,
+                function.param_attrs(index),
+                &mut roots,
+                &mut lookup,
+            );
         }
         for (_, inst) in function.insts.iter() {
-            collect_inst_type_roots(module, inst, &mut roots);
+            collect_inst_type_roots(module, inst, &mut roots, &mut lookup);
         }
     }
     for (_, text) in module.attr_groups() {
-        collect_attribute_text_roots(module, text, &mut roots);
+        collect_attribute_text_roots(module, text, &mut roots, &mut lookup);
     }
     for (id, constant) in module.constants.iter() {
         match &constant.kind {
@@ -5070,10 +5256,7 @@ fn enumerate_type_order(module: &Module) -> Vec<TypeId> {
 
     let mut state = vec![0u8; module.types.len()];
     let mut order = Vec::with_capacity(module.types.len());
-    for (id, ty) in module.types.iter() {
-        if unused_opaque_type(module, id, ty) {
-            continue;
-        }
+    for (id, _) in module.types.iter() {
         if !reachable.contains(&id) {
             continue;
         }
@@ -5150,57 +5333,124 @@ fn push_operand_type(_module: &Module, roots: &mut Vec<TypeId>, operand: &Operan
     roots.push(operand.ty);
 }
 
-fn type_named(module: &Module, name: &str) -> Option<TypeId> {
-    module.types.iter().find_map(|(id, ty)| match ty {
-        Type::Struct {
-            name: Some(existing),
-            ..
-        } if existing.as_ref() == name => Some(id),
-        _ => None,
-    })
+/// Resolves the type names and type texts written in attributes. Named types
+/// are indexed once; the structural fallback builds exact and compact maps
+/// once, so many attributes that mention distinct types do not rescan the
+/// type table for each one.
+struct TypeTextLookup<'a> {
+    named: FastHashMap<&'a str, TypeId>,
+    exact: Option<FastHashMap<String, TypeId>>,
+    compact: Option<FastHashMap<String, TypeId>>,
+    cache: FastHashMap<String, Option<TypeId>>,
 }
 
-fn type_from_text(module: &Module, text: &str) -> Option<TypeId> {
-    let text = text.trim();
-    if let Some(name) = text.strip_prefix('%') {
-        return type_named(module, name.trim_matches('"'));
-    }
-    let compact: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
-    module.types.iter().find_map(|(id, _)| {
-        let display = module.types.display(id).to_string();
-        if display == text {
-            return Some(id);
+impl<'a> TypeTextLookup<'a> {
+    fn new(module: &'a Module) -> Self {
+        let mut named = FastHashMap::default();
+        for (id, ty) in module.types.iter() {
+            if let Type::Struct {
+                name: Some(name), ..
+            } = ty
+            {
+                named.entry(name.as_ref()).or_insert(id);
+            }
         }
-        let candidate: String = display.chars().filter(|ch| !ch.is_whitespace()).collect();
-        (candidate == compact).then_some(id)
-    })
+        Self {
+            named,
+            exact: None,
+            compact: None,
+            cache: FastHashMap::default(),
+        }
+    }
+
+    fn build(&mut self, module: &Module) {
+        if self.exact.is_some() {
+            return;
+        }
+        let mut exact = FastHashMap::default();
+        let mut compact = FastHashMap::default();
+        for (id, _) in module.types.iter() {
+            let display = module.types.display(id).to_string();
+            exact.entry(display.clone()).or_insert(id);
+            let mut canonical = String::new();
+            write_type(&mut canonical, &module.types, id);
+            exact.entry(canonical).or_insert(id);
+            if !display.contains('"') {
+                let text: String = display.chars().filter(|ch| !ch.is_whitespace()).collect();
+                compact.entry(text).or_insert(id);
+            }
+        }
+        self.exact = Some(exact);
+        self.compact = Some(compact);
+    }
+
+    fn get(&mut self, module: &Module, text: &str) -> Option<TypeId> {
+        let text = text.trim();
+        if let Some(name) = text.strip_prefix('%') {
+            return self.named.get(name.trim_matches('"')).copied();
+        }
+        if let Some(cached) = self.cache.get(text) {
+            return *cached;
+        }
+        self.build(module);
+        let found = self
+            .exact
+            .as_ref()
+            .and_then(|exact| exact.get(text).copied())
+            .or_else(|| {
+                if text.contains('"') {
+                    return None;
+                }
+                let needle: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+                self.compact
+                    .as_ref()
+                    .and_then(|compact| compact.get(&needle).copied())
+            });
+        self.cache.insert(text.to_string(), found);
+        found
+    }
 }
 
-fn collect_attribute_text_roots(module: &Module, text: &str, roots: &mut Vec<TypeId>) {
+fn collect_attribute_text_roots(
+    module: &Module,
+    text: &str,
+    roots: &mut Vec<TypeId>,
+    lookup: &mut TypeTextLookup<'_>,
+) {
     let mut rest = text;
     while let Some(open) = rest.find('(') {
         let tail = &rest[open + 1..];
         let Some(close) = tail.find(')') else {
             break;
         };
-        if let Some(id) = type_from_text(module, &tail[..close]) {
+        if let Some(id) = lookup.get(module, &tail[..close]) {
             roots.push(id);
         }
         rest = &tail[close + 1..];
     }
 }
 
-fn collect_attribute_type_roots(module: &Module, attrs: &[Attribute], roots: &mut Vec<TypeId>) {
+fn collect_attribute_type_roots(
+    module: &Module,
+    attrs: &[Attribute],
+    roots: &mut Vec<TypeId>,
+    lookup: &mut TypeTextLookup<'_>,
+) {
     for attr in attrs {
         if let Some((_, Some(text))) = parse_type_attribute(&attr.0)
-            && let Some(id) = type_from_text(module, text)
+            && let Some(id) = lookup.get(module, text)
         {
             roots.push(id);
         }
     }
 }
 
-fn collect_inst_type_roots(module: &Module, inst: &Instruction, roots: &mut Vec<TypeId>) {
+fn collect_inst_type_roots(
+    module: &Module,
+    inst: &Instruction,
+    roots: &mut Vec<TypeId>,
+    lookup: &mut TypeTextLookup<'_>,
+) {
     use InstKind::*;
     match &inst.kind {
         Binary { lhs, rhs, .. } | ICmp { lhs, rhs, .. } | FCmp { lhs, rhs, .. } => {
@@ -5261,10 +5511,10 @@ fn collect_inst_type_roots(module: &Module, inst: &Instruction, roots: &mut Vec<
                     push_operand_type(module, roots, input);
                 }
             }
-            collect_attribute_type_roots(module, &data.ret_attrs, roots);
-            collect_attribute_type_roots(module, &data.attrs, roots);
+            collect_attribute_type_roots(module, &data.ret_attrs, roots, lookup);
+            collect_attribute_type_roots(module, &data.attrs, roots, lookup);
             for attrs in &data.arg_attrs {
-                collect_attribute_type_roots(module, attrs, roots);
+                collect_attribute_type_roots(module, attrs, roots, lookup);
             }
         }
         LandingPad { ty, clauses, .. } => {
@@ -5346,187 +5596,6 @@ fn collect_inst_type_roots(module: &Module, inst: &Instruction, roots: &mut Vec<
         }
         IndirectBr { address, .. } => push_operand_type(module, roots, address),
         Br { .. } | Fence { .. } | Unreachable => {}
-    }
-}
-
-fn unused_opaque_type(module: &Module, id: TypeId, ty: &Type) -> bool {
-    match ty {
-        Type::Opaque => !type_id_used(module, id),
-        Type::Struct { name, fields, .. } => {
-            name.is_some() && fields.is_empty() && !type_id_used(module, id)
-        }
-        _ => false,
-    }
-}
-
-fn type_id_used(module: &Module, target: TypeId) -> bool {
-    for (id, ty) in module.types.iter() {
-        if id == target || matches!(ty, Type::Opaque) {
-            continue;
-        }
-        if matches!(ty, Type::Struct { name: Some(_), fields, .. } if fields.is_empty()) {
-            continue;
-        }
-        if type_contains(module, id, target) {
-            return true;
-        }
-    }
-    for function in module.functions.values() {
-        for inst in function.insts.values() {
-            if instruction_uses_type(module, &inst.kind, target) {
-                return true;
-            }
-        }
-    }
-    for global in module.globals.values() {
-        if global.ty == target {
-            return true;
-        }
-        if let Some(init) = global.init
-            && module.constant(init).ty == target
-        {
-            return true;
-        }
-    }
-    for (_, function) in module.functions.iter() {
-        if function.ty == target {
-            return true;
-        }
-    }
-    for (_, constant) in module.constants.iter() {
-        if constant.ty == target {
-            return true;
-        }
-    }
-    let Type::Struct {
-        name: Some(name), ..
-    } = module.types.get(target)
-    else {
-        return false;
-    };
-    let needle = format!("%{name}");
-    if module
-        .attr_groups()
-        .iter()
-        .any(|(_, text)| text.contains(&needle))
-    {
-        return true;
-    }
-    if let Some(summary) = &module.summary
-        && (summary
-            .type_ids
-            .iter()
-            .any(|id| id.name == needle || id.name.as_str() == &**name)
-            || summary
-                .type_id_vtables
-                .iter()
-                .any(|table| table.name == needle || table.name.as_str() == &**name))
-    {
-        return true;
-    }
-    let references = |attrs: &[Attribute]| attrs.iter().any(|attr| attr.0.contains(&needle));
-    for function in module.functions.values() {
-        if references(&function.ret_attrs) || references(&function.attrs) {
-            return true;
-        }
-        for index in 0..function.param_count() {
-            if references(function.param_attrs(index)) {
-                return true;
-            }
-        }
-        for inst in function.insts.values() {
-            let data = match &inst.kind {
-                InstKind::Call { data, .. }
-                | InstKind::Invoke { data, .. }
-                | InstKind::CallBr { data, .. } => data,
-                _ => continue,
-            };
-            if references(&data.ret_attrs) || references(&data.attrs) {
-                return true;
-            }
-            if data.arg_attrs.iter().any(|attrs| references(attrs)) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-fn type_matches(module: &Module, ty: TypeId, target: TypeId) -> bool {
-    ty == target || (module.types.is_valid(ty) && type_contains(module, ty, target))
-}
-
-fn instruction_uses_type(module: &Module, kind: &InstKind, target: TypeId) -> bool {
-    let operand = |operand: &Operand| type_matches(module, operand.ty, target);
-    match kind {
-        InstKind::Alloca { elem_ty, .. }
-        | InstKind::Load { ty: elem_ty, .. }
-        | InstKind::VaArg { ty: elem_ty, .. }
-        | InstKind::LandingPad { ty: elem_ty, .. } => type_matches(module, *elem_ty, target),
-        InstKind::Gep {
-            source_ty,
-            ptr,
-            indices,
-            ..
-        } => {
-            type_matches(module, *source_ty, target)
-                || operand(ptr)
-                || indices
-                    .iter()
-                    .any(|index| type_matches(module, index.ty, target) || operand(&index.value))
-        }
-        InstKind::Cast { value, to, .. } => operand(value) || type_matches(module, *to, target),
-        InstKind::Store { value, ptr, .. } | InstKind::AtomicRmw { value, ptr, .. } => {
-            operand(value) || operand(ptr)
-        }
-        InstKind::CmpXchg { data } => operand(&data.ptr) || operand(&data.cmp),
-        InstKind::Call { data, .. }
-        | InstKind::CallBr { data, .. }
-        | InstKind::Invoke { data, .. } => {
-            type_matches(module, data.fn_ty, target)
-                || type_matches(module, data.ret_ty, target)
-                || operand(&data.callee)
-                || data.args.iter().any(operand)
-        }
-        InstKind::Phi { incoming, .. } => incoming.iter().any(|(value, _)| operand(value)),
-        InstKind::Select {
-            cond,
-            on_true,
-            on_false,
-            ..
-        } => operand(cond) || operand(on_true) || operand(on_false),
-        InstKind::ExtractValue { aggregate, .. } => operand(aggregate),
-        InstKind::InsertValue { data } => operand(&data.aggregate),
-        InstKind::Resume { value } | InstKind::IndirectBr { address: value, .. } => operand(value),
-        InstKind::Ret { value } => value.is_some_and(|value| operand(&value)),
-        InstKind::CondBr { cond, .. } => operand(cond),
-        InstKind::Switch { value, .. } => operand(value),
-        _ => false,
-    }
-}
-
-fn type_contains(module: &Module, id: TypeId, target: TypeId) -> bool {
-    if id == target {
-        return true;
-    }
-    if !module.types.is_valid(id) {
-        return false;
-    }
-    match module.types.get(id) {
-        Type::Array { elem, .. } | Type::Vector { elem, .. } => {
-            type_contains(module, *elem, target)
-        }
-        Type::Struct { fields, .. } => fields
-            .iter()
-            .any(|field| type_contains(module, *field, target)),
-        Type::Target { types, .. } => types.iter().any(|ty| type_contains(module, *ty, target)),
-        Type::Function { ret, params, .. } => {
-            type_contains(module, *ret, target)
-                || params
-                    .iter()
-                    .any(|param| type_contains(module, *param, target))
-        }
-        _ => false,
     }
 }
 
@@ -5926,6 +5995,21 @@ mod tests {
             read.functions[decl].attrs.as_ref(),
             &[Attribute("nounwind".to_string())]
         );
+    }
+
+    #[test]
+    fn roundtrips_global_groups_with_distinct_inline_attributes() {
+        let mut module = llvm_rust_ir::parse_module(
+            "attributes #0 = { \"base0\" \"base1\" \"base2\" }\n\
+             @g0 = global i32 0 #0, \"i0\"\n\
+             @g1 = global i32 0 #0, \"i1\"\n\
+             @g2 = global i32 0 #0, \"i2\"\n",
+        )
+        .expect("parse");
+        let expected = llvm_rust_ir::print_module(&module);
+        let bytes = write_bitcode(&mut module).expect("write");
+        let read = read_bitcode(&bytes).expect("read");
+        assert_eq!(expected, llvm_rust_ir::print_module(&read));
     }
 
     #[test]

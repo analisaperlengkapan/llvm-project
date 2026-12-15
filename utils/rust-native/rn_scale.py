@@ -289,6 +289,50 @@ def metadata_nodes(n):
     return s + "".join(f"!{k} = !{{i32 {k}}}\n" for k in range(n))
 
 
+@shape(2000)
+def self_referential_metadata(n):
+    # Every node points at itself. The canonicalizer must not look for an
+    # earlier twin of each node: no earlier node can project to a later one.
+    s = "".join(f"!{k} = !{{!{k}}}\n" for k in range(n))
+    return s + "!n = !{" + ", ".join(f"!{k}" for k in range(n)) + "}\n"
+
+
+@shape(2000)
+def self_referential_with_candidates(n):
+    # n plain nodes defined before n self-referential nodes. Projecting every
+    # earlier candidate for every self node is quadratic; candidates are
+    # indexed by the child they name.
+    s = "".join(f'!{k} = !{{!"s{k}"}}\n' for k in range(n))
+    s += "".join(f"!{n + k} = !{{!{n + k}}}\n" for k in range(n))
+    s += "!z = !{" + ", ".join(f"!{n + k}" for k in range(n)) + "}\n"
+    return s
+
+
+@shape(2000)
+def self_referential_merge_pairs(n):
+    # A candidate and a self-referential node with the same creation key in
+    # each pair. Rescanning candidates, or rewriting every node representative,
+    # once per merge is quadratic; both are indexed or deferred to `canonical`.
+    s = ""
+    for k in range(n):
+        s += f"!{2 * k} = !{{!{2 * k + 1}}}\n!{2 * k + 1} = !{{!{2 * k + 1}}}\n"
+    s += "!z = !{" + ", ".join(f"!{2 * k + 1}" for k in range(n)) + "}\n"
+    return s
+
+
+@shape(2000)
+def forward_group_projection(n):
+    # Many nodes share one creation key (a forward reference), then one
+    # self-referential node projects each of them. Expanding the whole
+    # historical group per projection is quadratic; a group projects to its
+    # earliest member plus any member that redirects outside the group.
+    s = "".join(f"!{k} = !{{!{n}}}\n" for k in range(n))
+    s += f"!{n} = !{{i32 0}}\n"
+    s += "".join(f"!{n + 1 + k} = !{{!{n + 1 + k}, !{k}}}\n" for k in range(n))
+    s += "!z = !{" + ", ".join(f"!{n + 1 + k}" for k in range(n)) + "}\n"
+    return s
+
+
 @shape(4000)
 def metadata_named_many(n):
     s = "".join(f"!n{k} = !{{!{k}}}\n" for k in range(n))
@@ -353,6 +397,76 @@ def debug_locations(n):
 
 
 @shape(2000)
+def debug_inlined_chain(n):
+    # One deep inlinedAt chain, shared by n instructions. Walking the chain
+    # once per instruction is quadratic; caching per function is linear.
+    base = 10
+    s = "define void @f(ptr %p) !dbg !4 {\n"
+    s += "".join(f"  store i32 {k}, ptr %p, !dbg !{base + n - 1}\n" for k in range(n))
+    s += "  ret void\n}\n" + DEBUG_HEAD
+    s += f"!{base} = !DILocation(line: 1, scope: !4)\n"
+    s += f"!7 = distinct !DISubprogram(name: \"g\", scope: !1, file: !1, line: 1, type: !5, unit: !0, spFlags: DISPFlagDefinition)\n"
+    for k in range(1, n):
+        s += f"!{base + k} = !DILocation(line: {k + 1}, scope: !7, inlinedAt: !{base + k - 1})\n"
+    return s
+
+
+@shape(2000)
+def debug_merge_chain(n):
+    # Two identical inlinedAt chains: the shared tail merges first, then one
+    # parent per pass becomes equal. Re-scanning every node per pass is
+    # quadratic; following only the merged node's parents is linear.
+    a = 10
+    b = 100_000
+    s = f"define void @f() !dbg !4 {{\n  ret void, !dbg !{a}\n}}\n" + DEBUG_HEAD
+    for base in (a, b):
+        for k in range(n):
+            tail = f", inlinedAt: !{base + k + 1}" if k + 1 < n else ""
+            s += f"!{base + k} = !DILocation(line: 1, scope: !4{tail})\n"
+    return s
+
+
+@shape(2000)
+def generic_debug_merge_chain(n):
+    # Two identical GenericDINode operand chains merge one level per pass.
+    # Re-scanning every node per pass is quadratic; only the merged node's
+    # parents can become equal, so the work is linear.
+    a = 10
+    b = 100_000
+    s = ""
+    for base in (a, b):
+        for k in range(n):
+            tail = f", operands: {{!{base + k + 1}}}" if k + 1 < n else ""
+            s += f"!{base + k} = !GenericDINode(tag: DW_TAG_entry_point{tail})\n"
+    return s
+
+
+@shape(2000)
+def byval_distinct_types(n):
+    # Every function has a distinct structural type in a byval attribute.
+    # Resolving each text by scanning the type table is quadratic; indexing
+    # the table once keeps the writer linear.
+    return "".join(
+        f"define void @f{k}(ptr byval([{k + 1} x i8]) %p) {{\n  ret void\n}}\n"
+        for k in range(n)
+    )
+
+
+@shape(10000)
+def loop_metadata_chain(n):
+    # A deep llvm.loop metadata chain, stripped after invalid debug info.
+    # Recursing once per link overflows the stack; an explicit stack is linear.
+    s = '!llvm.module.flags = !{!0}\n!0 = !{i32 2, !"Debug Info Version", i32 3}\n'
+    s += '!llvm.dbg.foo = !{!1}\n!1 = !{!"x"}\n!10 = !{!11}\n'
+    for k in range(11, 10 + n):
+        s += f"!{k} = !{{!{k + 1}}}\n"
+    s += f'!{10 + n} = !{{!"llvm.loop.unroll.disable"}}\n'
+    s += "define void @f(i1 %c) {\nentry:\n"
+    s += "  br i1 %c, label %a, label %b, !llvm.loop !10\na:\n  ret void\nb:\n  ret void\n}\n"
+    return s
+
+
+@shape(2000)
 def debug_records(n):
     s = "define void @f(i32 %a) !dbg !4 {\n"
     s += "".join(f"    #dbg_value(i32 {k}, !{k + 10}, !DIExpression(), !{n + k + 10})\n  store volatile i32 %a, ptr null\n" for k in range(n))
@@ -374,6 +488,18 @@ def records_on_one_instruction(n):
 def module_flags(n):
     s = "!llvm.module.flags = !{" + ", ".join(f"!{k}" for k in range(n)) + "}\n"
     return s + "".join(f"!{k} = !{{i32 1, !\"f{k}\", i32 {k}}}\n" for k in range(n))
+
+
+@shape(2000)
+def global_attachments_with_module_flags(n):
+    # One global attachment per flag: each attachment asks whether the module
+    # has a debug compile unit or a debug-info version. Rescanning named
+    # metadata per attachment made writing quadratic.
+    s = "".join(f"@g{k} = global i32 0, !dbg !0\n" for k in range(n))
+    s += "!0 = !{}\n"
+    s += "".join(f"!{k + 1} = !{{i32 2, !\"flag{k}\", i32 0}}\n" for k in range(n))
+    s += "!llvm.module.flags = !{" + ", ".join(f"!{k + 1}" for k in range(n)) + "}\n"
+    return s
 
 
 @shape(2000)
@@ -468,6 +594,20 @@ def uselistorder_wide(n):
 
 
 @shape(2000)
+def uselistorder_per_function(n):
+    # Each function has its own order. Printing must group orders by function;
+    # scanning the module's orders for every function costs n^2.
+    s = ""
+    for k in range(n):
+        s += f"define i32 @f{k}(i32 %a) {{\nentry:\n"
+        s += f"  %x{k} = add i32 %a, 0\n"
+        s += f"  %y{k} = add i32 %a, 1\n"
+        s += f"  ret i32 %x{k}\n"
+        s += "  uselistorder i32 %a, { 1, 0 }\n}\n"
+    return s
+
+
+@shape(2000)
 def upgraded_intrinsic_calls(n):
     # The old name is remangled for opaque pointers on every module load.
     s = "declare void @llvm.memcpy.p0i8.p0i8.i64(ptr, ptr, i64, i1)\n"
@@ -550,6 +690,54 @@ def shared_long_attribute(n):
     # per function on the group's text is quadratic.
     s = f'attributes #0 = {{ "long"="{"x" * (64 * n)}" }}\n'
     return s + "".join(f"define void @f{k}() #0 {{\n  ret void\n}}\n" for k in range(n))
+
+
+@shape(1000)
+def shared_wide_attribute_group(n):
+    # n functions sharing one group with n attributes: expanding, joining or
+    # copying the group per function is quadratic.
+    attrs = " ".join(f'"a{k}"' for k in range(n))
+    return f"attributes #0 = {{ {attrs} }}\n" + "".join(
+        f"define void @f{k}() #0 {{\n  ret void\n}}\n" for k in range(n)
+    )
+
+
+@shape(1000)
+def shared_wide_parameter_group_calls(n):
+    # n calls to one declaration whose parameter group has n attributes: the
+    # verifier expanded that group again for every call.
+    attrs = " ".join(f'"a{k}"' for k in range(n))
+    s = f"attributes #0 = {{ {attrs} }}\ndeclare void @g(i32 #0)\n"
+    s += "define void @f() {\n"
+    s += "".join("  call void @g(i32 0)\n" for _ in range(n))
+    return s + "  ret void\n}\n"
+
+
+@shape(1000)
+def shared_wide_call_group(n):
+    # n calls sharing one group with n attributes.
+    attrs = " ".join(f'"a{k}"' for k in range(n))
+    s = f"attributes #0 = {{ {attrs} }}\ndeclare void @g()\ndefine void @f() {{\n"
+    s += "".join("  call void @g() #0\n" for _ in range(n))
+    return s + "  ret void\n}\n"
+
+
+@shape(1000)
+def shared_wide_global_group(n):
+    # n globals sharing one group with n attributes.
+    attrs = " ".join(f'"a{k}"' for k in range(n))
+    s = f"attributes #0 = {{ {attrs} }}\n"
+    return s + "".join(f"@g{k} = global i32 0, #0\n" for k in range(n))
+
+
+@shape(1000)
+def shared_wide_call_group_with_arg_attrs(n):
+    # n call attribute lists that share a wide group and add one distinct
+    # argument attribute each: seeding the group per list is quadratic.
+    attrs = " ".join(f'"a{k}"' for k in range(n))
+    s = f"attributes #0 = {{ {attrs} }}\ndeclare void @g(i32)\ndefine void @f() {{\n"
+    s += "".join(f'  call void @g(i32 "b{k}" 0) #0\n' for k in range(n))
+    return s + "  ret void\n}\n"
 
 
 @shape(2000)

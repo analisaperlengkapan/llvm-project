@@ -3,7 +3,7 @@
 use llvm_rust_support::{ClearForReuse, FastHashSet};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use llvm_rust_support::{Arena, Error, FastHashMap, Idx, Interner, Result, Symbol};
 
@@ -876,6 +876,8 @@ pub struct Module {
     expansion_names: Option<ExpansionNames>,
     /// Filled while `expand_removed_const_exprs` runs.
     scalable_types: ScalableTypes,
+    /// Sizedness by type, with the `TypeTable` generation it was built for.
+    sized_types: RwLock<(u64, FastHashMap<TypeId, bool>)>,
     metadata_liveness_cache: OnceLock<(Vec<MetadataId>, FastHashSet<MetadataId>)>,
     metadata_strings: FastHashMap<Arc<[u8]>, MetadataId>,
     metadata_values: FastHashMap<(TypeId, ConstId), MetadataId>,
@@ -1288,14 +1290,10 @@ impl Module {
                     let canonical = *resolve.get(root.index())?;
                     mapped_roots.push(*map.get(canonical.index())?.as_ref()?);
                 }
-                if let Some(index) = self
-                    .named_metadata
-                    .iter()
-                    .position(|(existing, _)| self.name(*existing) == name_text)
-                {
+                let symbol = self.intern(&name_text);
+                if let Some(index) = self.named_metadata.position_of(symbol) {
                     self.named_metadata.roots_mut(index).extend(mapped_roots);
                 } else {
-                    let symbol = self.intern(&name_text);
                     self.named_metadata.insert(symbol, mapped_roots);
                 }
             }
@@ -1392,10 +1390,18 @@ impl Module {
         id
     }
 
-    fn metadata_value_key(&self, id: ConstId, visiting: &mut Vec<bool>) -> MetadataValueKey {
+    fn metadata_value_key(
+        &self,
+        id: ConstId,
+        visiting: &mut Vec<bool>,
+        cache: &mut FastHashMap<ConstId, MetadataValueKey>,
+    ) -> MetadataValueKey {
+        if let Some(key) = cache.get(&id) {
+            return key.clone();
+        }
         let constant = self.constants.get(id);
         let ty = constant.ty;
-        match &constant.kind {
+        let key = match &constant.kind {
             ConstKind::Aggregate(elements) => {
                 let index = id.index();
                 if visiting.get(index).copied().unwrap_or(false) {
@@ -1409,7 +1415,7 @@ impl Module {
                     ty,
                     elements
                         .iter()
-                        .map(|element| self.metadata_value_key(*element, visiting))
+                        .map(|element| self.metadata_value_key(*element, visiting, cache))
                         .collect(),
                 );
                 visiting[index] = false;
@@ -1420,7 +1426,9 @@ impl Module {
             _ => ConstantKey::new(constant)
                 .map(MetadataValueKey::Scalar)
                 .unwrap_or(MetadataValueKey::Unsupported(ty, id)),
-        }
+        };
+        cache.insert(id, key.clone());
+        key
     }
 
     fn add_metadata_string_rc(&mut self, text: Arc<[u8]>) -> MetadataId {
@@ -1645,11 +1653,51 @@ impl Module {
                 } if operands.is_empty()
             )
         });
+        let normalize_child = |module: &Self,
+                               child: MetadataId,
+                               canonical: &CanonicalMap,
+                               empty: Option<MetadataId>| {
+            let child = resolved_metadata_id(canonical, child);
+            match module.metadata(child) {
+                Metadata::Node {
+                    distinct: false,
+                    operands,
+                } if operands.is_empty() => empty.unwrap_or(child),
+                _ => child,
+            }
+        };
+        let mut parents: FastHashMap<MetadataId, Vec<MetadataId>> = FastHashMap::default();
+        for &id in ids {
+            if resolved_metadata_id(canonical, id) != id {
+                continue;
+            }
+            let Metadata::Debug(node) = self.metadata(id) else {
+                continue;
+            };
+            if node.distinct {
+                continue;
+            }
+            let DebugKind::Generic {
+                header, operands, ..
+            } = &node.kind
+            else {
+                continue;
+            };
+            for child in header.iter().chain(operands.iter()) {
+                let child = normalize_child(self, *child, canonical, empty);
+                parents.entry(child).or_default().push(id);
+            }
+        }
+        let mut candidates: Vec<MetadataId> = ids.to_vec();
+        let mut next_candidates = Vec::new();
+        let mut keys: FastHashMap<MetadataId, (u32, Option<MetadataId>, Vec<MetadataId>)> =
+            FastHashMap::default();
+        let mut seen: FastHashMap<(u32, Option<MetadataId>, Vec<MetadataId>), MetadataId> =
+            FastHashMap::default();
         loop {
-            let mut seen: FastHashMap<(u32, Option<MetadataId>, Vec<MetadataId>), MetadataId> =
-                FastHashMap::default();
             let mut changed = false;
-            for &id in ids {
+            let mut merged_now: Vec<MetadataId> = Vec::new();
+            for &id in &candidates {
                 if resolved_metadata_id(canonical, id) != id {
                     continue;
                 }
@@ -1667,32 +1715,60 @@ impl Module {
                 else {
                     continue;
                 };
-                let normalize = |child: MetadataId| {
-                    let child = resolved_metadata_id(canonical, child);
-                    match self.metadata(child) {
-                        Metadata::Node {
-                            distinct: false,
-                            operands,
-                        } if operands.is_empty() => empty.unwrap_or(child),
-                        _ => child,
-                    }
-                };
-                let header = header.map(normalize);
-                let operands: Vec<MetadataId> = operands.iter().copied().map(normalize).collect();
+                let header = header.map(|child| normalize_child(self, child, canonical, empty));
+                let operands: Vec<MetadataId> = operands
+                    .iter()
+                    .map(|child| normalize_child(self, *child, canonical, empty))
+                    .collect();
                 if header == Some(id) || operands.contains(&id) {
                     continue;
                 }
                 let key = (*tag, header, operands);
-                if let Some(&existing) = seen.get(&key) {
-                    canonical.insert(id, existing);
-                    changed = true;
-                } else {
-                    seen.insert(key, id);
+                if let Some(old_key) = keys.get(&id)
+                    && old_key != &key
+                    && seen.get(old_key) == Some(&id)
+                {
+                    seen.remove(old_key);
                 }
+                if let Some(&existing) = seen.get(&key) {
+                    let existing = resolved_metadata_id(canonical, existing);
+                    if existing != id {
+                        canonical.insert(id, existing);
+                        if let Some(old_key) = keys.remove(&id)
+                            && seen.get(&old_key) == Some(&id)
+                        {
+                            seen.remove(&old_key);
+                        }
+                        merged_now.push(id);
+                        changed = true;
+                        continue;
+                    }
+                }
+                if seen.get(&key).copied() != Some(id) {
+                    seen.insert(key.clone(), id);
+                }
+                keys.insert(id, key);
             }
             if !changed {
                 break;
             }
+            next_candidates.clear();
+            let mut queued = FastHashSet::default();
+            for &id in &merged_now {
+                let Some(parents) = parents.get(&id) else {
+                    continue;
+                };
+                for &parent in parents {
+                    if resolved_metadata_id(canonical, parent) == parent && queued.insert(parent) {
+                        next_candidates.push(parent);
+                    }
+                }
+            }
+            next_candidates.sort_unstable();
+            if next_candidates.is_empty() {
+                break;
+            }
+            std::mem::swap(&mut candidates, &mut next_candidates);
         }
     }
 
@@ -1740,9 +1816,29 @@ impl Module {
     /// a fixed point so a merge can expose two newly equal parents.
     fn uniquify_debug_metadata(&mut self, ids: &[MetadataId], canonical: &mut CanonicalMap) {
         let mut refs = Vec::new();
-        let mut merged: FastHashSet<MetadataId> = FastHashSet::default();
+        let mut parents: FastHashMap<MetadataId, Vec<MetadataId>> = FastHashMap::default();
+        for &id in ids {
+            if resolved_metadata_id(canonical, id) != id {
+                continue;
+            }
+            refs.clear();
+            match self.metadata(id) {
+                Metadata::Debug(node) => node.push_metadata_refs(&mut refs),
+                Metadata::Location { location, .. } => location.push_metadata_refs(&mut refs),
+                _ => continue,
+            }
+            for &child in &refs {
+                let child = resolved_metadata_id(canonical, child);
+                parents.entry(child).or_default().push(id);
+            }
+        }
         let mut candidates: Vec<MetadataId> = ids.to_vec();
         let mut next_candidates = Vec::new();
+        let mut seen: FastHashMap<u64, Vec<MetadataId>> = FastHashMap::default();
+        let mut hash_of: FastHashMap<MetadataId, u64> = FastHashMap::default();
+        let mut odr_seen: FastHashMap<crate::debug::DebugKind, MetadataId> = FastHashMap::default();
+        let mut odr_key_of: FastHashMap<MetadataId, crate::debug::DebugKind> =
+            FastHashMap::default();
         loop {
             for &id in &candidates {
                 let target = resolved_metadata_id(canonical, id);
@@ -1760,12 +1856,8 @@ impl Module {
                     _ => {}
                 }
             }
-            let mut seen: FastHashMap<u64, MetadataId> = FastHashMap::default();
-            let mut chain: FastHashMap<MetadataId, MetadataId> = FastHashMap::default();
-            let mut odr_seen: FastHashMap<crate::debug::DebugKind, MetadataId> =
-                FastHashMap::default();
             let mut changed = false;
-            merged.clear_for_reuse();
+            let mut merged_now: Vec<MetadataId> = Vec::new();
             for &id in &candidates {
                 if resolved_metadata_id(canonical, id) != id {
                     continue;
@@ -1794,72 +1886,84 @@ impl Module {
                 }
                 let hash = hasher.finish();
                 let mut equal = None;
-                let mut cursor = seen.get(&hash).copied();
-                while let Some(existing) = cursor {
-                    if same_debug_content(self.metadata(existing), metadata) {
-                        equal = Some(existing);
-                        break;
+                if let Some(existing) = seen.get(&hash) {
+                    for &candidate in existing {
+                        let candidate = resolved_metadata_id(canonical, candidate);
+                        if candidate != id && same_debug_content(self.metadata(candidate), metadata)
+                        {
+                            equal = Some(candidate);
+                            break;
+                        }
                     }
-                    cursor = chain.get(&existing).copied();
                 }
                 if let Some(existing) = equal {
                     canonical.insert(id, existing);
-                    merged.insert(id);
-                    merged.insert(existing);
+                    remove_hashed_metadata(&mut seen, &mut hash_of, id);
+                    if let Some(key) = odr_key_of.remove(&id)
+                        && odr_seen.get(&key) == Some(&id)
+                    {
+                        odr_seen.remove(&key);
+                    }
+                    merged_now.push(id);
                     changed = true;
                     continue;
                 }
-                if let Some(existing) = seen.insert(hash, id) {
-                    chain.insert(id, existing);
+                if hash_of.get(&id).copied() != Some(hash) {
+                    remove_hashed_metadata(&mut seen, &mut hash_of, id);
+                    hash_of.insert(id, hash);
+                    seen.entry(hash).or_default().push(id);
                 }
                 let Some(key) = node.and_then(|node| self.odr_member_key(node, canonical)) else {
+                    if let Some(old_key) = odr_key_of.remove(&id)
+                        && odr_seen.get(&old_key) == Some(&id)
+                    {
+                        odr_seen.remove(&old_key);
+                    }
                     continue;
                 };
+                if let Some(old_key) = odr_key_of.get(&id)
+                    && old_key != &key
+                    && odr_seen.get(old_key) == Some(&id)
+                {
+                    odr_seen.remove(old_key);
+                }
+                odr_key_of.insert(id, key.clone());
                 if let Some(&existing) = odr_seen.get(&key) {
-                    canonical.insert(id, existing);
-                    merged.insert(id);
-                    merged.insert(existing);
-                    changed = true;
-                } else {
+                    let existing = resolved_metadata_id(canonical, existing);
+                    if existing != id {
+                        canonical.insert(id, existing);
+                        remove_hashed_metadata(&mut seen, &mut hash_of, id);
+                        odr_key_of.remove(&id);
+                        merged_now.push(id);
+                        changed = true;
+                        continue;
+                    }
+                }
+                if odr_seen.get(&key).copied() != Some(id) {
                     odr_seen.insert(key, id);
                 }
             }
             if !changed {
                 break;
             }
-            self.debug_merge_parents(ids, canonical, &merged, &mut refs, &mut next_candidates);
+            next_candidates.clear();
+            let mut queued = FastHashSet::default();
+            for &id in &merged_now {
+                let Some(parents) = parents.get(&id) else {
+                    continue;
+                };
+                for &parent in parents {
+                    if resolved_metadata_id(canonical, parent) == parent && queued.insert(parent) {
+                        next_candidates.push(parent);
+                    }
+                }
+            }
+            next_candidates.sort_unstable();
             if next_candidates.is_empty() {
                 break;
             }
             std::mem::swap(&mut candidates, &mut next_candidates);
         }
-    }
-
-    fn debug_merge_parents(
-        &self,
-        ids: &[MetadataId],
-        canonical: &CanonicalMap,
-        merged: &FastHashSet<MetadataId>,
-        refs: &mut Vec<MetadataId>,
-        parents: &mut Vec<MetadataId>,
-    ) {
-        parents.clear();
-        for &id in ids {
-            if resolved_metadata_id(canonical, id) != id {
-                continue;
-            }
-            refs.clear();
-            match self.metadata(id) {
-                Metadata::Debug(node) => node.push_metadata_refs(refs),
-                Metadata::Location { location, .. } => location.push_metadata_refs(refs),
-                _ => continue,
-            }
-            if refs.iter().any(|child| merged.contains(child)) {
-                parents.push(id);
-            }
-        }
-        parents.sort_unstable();
-        parents.dedup();
     }
 
     /// Merges non-distinct acyclic nodes by their resolved operands.
@@ -2057,6 +2161,7 @@ impl Module {
         time: usize,
         redirects: &FastHashMap<MetadataId, (MetadataId, usize)>,
         historical_groups: &FastHashMap<MetadataId, Arc<[MetadataId]>>,
+        external_redirects: &FastHashMap<MetadataId, Vec<MetadataId>>,
         order: &MetadataOrder,
     ) -> MetadataId {
         let key = |id: MetadataId| (order.get(id).unwrap_or(id.index()), id.index());
@@ -2091,13 +2196,19 @@ impl Module {
                 && let Some(members) = historical_groups.get(&current)
                 && expanded_groups.insert(members[0])
             {
-                for &member in members.iter() {
-                    if order
-                        .get(member)
-                        .is_some_and(|member_order| member_order < time)
-                        && visited.insert(member)
-                    {
-                        pending.push(member);
+                let first = members[0];
+                if visited.insert(first) {
+                    pending.push(first);
+                }
+                if let Some(sources) = external_redirects.get(&first) {
+                    for &source in sources {
+                        if order
+                            .get(source)
+                            .is_some_and(|source_order| source_order < time)
+                            && visited.insert(source)
+                        {
+                            pending.push(source);
+                        }
                     }
                 }
             }
@@ -2110,6 +2221,7 @@ impl Module {
         time: usize,
         redirects: &FastHashMap<MetadataId, (MetadataId, usize)>,
         historical_groups: &FastHashMap<MetadataId, Arc<[MetadataId]>>,
+        external_redirects: &FastHashMap<MetadataId, Vec<MetadataId>>,
         order: &MetadataOrder,
     ) -> Vec<MetadataOperand> {
         raw.iter()
@@ -2121,6 +2233,7 @@ impl Module {
                         time,
                         redirects,
                         historical_groups,
+                        external_redirects,
                         order,
                     ))
                 }
@@ -2130,6 +2243,7 @@ impl Module {
                         time,
                         redirects,
                         historical_groups,
+                        external_redirects,
                         order,
                     ))
                 }
@@ -2151,6 +2265,7 @@ impl Module {
         }
         let mut visiting = vec![false; self.metadata.len()];
         let mut constant_visiting = vec![false; self.constants.len()];
+        let mut constant_keys: FastHashMap<ConstId, MetadataValueKey> = FastHashMap::default();
         let mut self_ref_nodes: FastHashMap<MetadataNodeKey, MetadataId> = FastHashMap::default();
         let raw_operands: FastHashMap<MetadataId, Vec<MetadataOperand>> = ids
             .iter()
@@ -2162,6 +2277,39 @@ impl Module {
                 _ => None,
             })
             .collect();
+        // A candidate for the cyclic-tuple fallback below is a raw node that
+        // is not self-referential. Keeping this list separate avoids scanning
+        // every self-referential node in the module for each of them.
+        let candidate_raw: Vec<(MetadataId, &[MetadataOperand])> = raw_operands
+            .iter()
+            .filter(|(id, raw)| {
+                !raw.iter().any(|operand| {
+                    matches!(
+                        operand,
+                        MetadataOperand::Inline(child) | MetadataOperand::Node(child)
+                            if child == *id
+                    )
+                })
+            })
+            .map(|(&id, raw)| (id, raw.as_slice()))
+            .collect();
+        // Without redirects or historical groups a candidate can only project
+        // onto a self-referential node if it names the same raw child, so index
+        // candidates by their children instead of scanning all of them.
+        let mut candidates_by_child: FastHashMap<
+            MetadataId,
+            Vec<(MetadataId, &[MetadataOperand])>,
+        > = FastHashMap::default();
+        for &(other, raw) in &candidate_raw {
+            for operand in raw {
+                if let MetadataOperand::Inline(child) | MetadataOperand::Node(child) = operand {
+                    candidates_by_child
+                        .entry(*child)
+                        .or_default()
+                        .push((other, raw));
+                }
+            }
+        }
         // Final canonicalization may pick a later twin as the arena
         // representative. Historical projection instead uses the earliest
         // defined member of each creation-key group, so an unvisited or
@@ -2185,6 +2333,11 @@ impl Module {
                 historical_groups.insert(id, members.clone());
             }
         }
+        // A group projects to its earliest member unless some member redirects
+        // outside it. Redirects inside a group cannot beat that earliest
+        // member, so only outside redirects need to be revisited per lookup.
+        let mut external_redirects: FastHashMap<MetadataId, Vec<MetadataId>> =
+            FastHashMap::default();
         // Projecting an operand to an earlier definition order must not see a
         // merge that only became valid later. Parser redirects become valid at
         // the definition that caused them; interned tuple merges become valid
@@ -2193,6 +2346,15 @@ impl Module {
             .iter()
             .map(|(from, to)| (from, (to, order.get(from).unwrap_or(usize::MAX))))
             .collect();
+        for (&from, &(to, _)) in &redirect_times {
+            note_external_redirect(
+                &historical_groups,
+                &mut external_redirects,
+                canonical,
+                from,
+                to,
+            );
+        }
         let mut distinct_nodes: FastHashSet<MetadataId> = ids
             .iter()
             .filter(|&&id| matches!(self.metadata(id), Metadata::Node { distinct: true, .. }))
@@ -2217,8 +2379,11 @@ impl Module {
                                     canonical.insert(id, id);
                                 }
                                 Metadata::Value { value, .. } => {
-                                    let key =
-                                        self.metadata_value_key(*value, &mut constant_visiting);
+                                    let key = self.metadata_value_key(
+                                        *value,
+                                        &mut constant_visiting,
+                                        &mut constant_keys,
+                                    );
                                     let target = *values.entry(key).or_insert(id);
                                     canonical.insert(id, target);
                                 }
@@ -2314,6 +2479,7 @@ impl Module {
                         } else {
                             let mut target = match nodes.get(&original_key).copied() {
                                 Some(existing) => {
+                                    let existing = resolved_metadata_id(canonical, existing);
                                     if existing != id {
                                         merge_valid_order = Some(
                                             creation_order.max(order.get(existing).unwrap_or(0)),
@@ -2336,6 +2502,7 @@ impl Module {
                                 );
                                 match self_ref_nodes.get(&key).copied() {
                                     Some(existing) => {
+                                        let existing = resolved_metadata_id(canonical, existing);
                                         target = existing;
                                         if let Some(entry) = nodes.get_mut(&original_key) {
                                             *entry = existing;
@@ -2354,12 +2521,51 @@ impl Module {
                                                     creation_order,
                                                     &redirect_times,
                                                     &historical_groups,
+                                                    &external_redirects,
                                                     order,
                                                 )
                                             })
-                                            && let Some(candidate) = raw_operands
+                                        {
+                                            let self_contained =
+                                                creation_operands.iter().any(|operand| {
+                                                    matches!(
+                                                        operand,
+                                                        MetadataOperand::Inline(child)
+                                                            | MetadataOperand::Node(child)
+                                                            if *child == id
+                                                    )
+                                                });
+                                            let anchor = raw_operands.get(&id).and_then(|raw| {
+                                                raw.iter().find_map(|operand| match operand {
+                                                    MetadataOperand::Inline(child)
+                                                    | MetadataOperand::Node(child)
+                                                        if resolved_metadata_id(
+                                                            canonical, *child,
+                                                        ) == id =>
+                                                    {
+                                                        Some(*child)
+                                                    }
+                                                    _ => None,
+                                                })
+                                            });
+                                            let indexed = anchor.filter(|anchor| {
+                                                !redirect_times.contains_key(anchor)
+                                                    && order.get(*anchor).is_none_or(
+                                                        |anchor_order| {
+                                                            anchor_order >= creation_order
+                                                        },
+                                                    )
+                                            });
+                                            let candidates = match indexed {
+                                                Some(anchor) => candidates_by_child
+                                                    .get(&anchor)
+                                                    .map(Vec::as_slice),
+                                                None => Some(candidate_raw.as_slice()),
+                                            };
+                                            let candidate = candidates
+                                                .unwrap_or(&[])
                                                 .iter()
-                                                .filter_map(|(&other, raw)| {
+                                                .filter_map(|&(other, raw)| {
                                                     let other =
                                                         resolved_metadata_id(canonical, other);
                                                     if other == id
@@ -2380,12 +2586,37 @@ impl Module {
                                                     {
                                                         return None;
                                                     }
+                                                    // Projection only picks nodes defined
+                                                    // before `creation_order`; a candidate
+                                                    // with no such operand cannot produce a
+                                                    // self-reference to the later node.
+                                                    if self_contained
+                                                        && !raw.iter().any(|operand| {
+                                                            let child = match operand {
+                                                                MetadataOperand::Inline(child)
+                                                                | MetadataOperand::Node(child) => {
+                                                                    *child
+                                                                }
+                                                                MetadataOperand::Null => {
+                                                                    return false;
+                                                                }
+                                                            };
+                                                            order.get(child).is_none_or(
+                                                                |child_order| {
+                                                                    child_order >= creation_order
+                                                                },
+                                                            )
+                                                        })
+                                                    {
+                                                        return None;
+                                                    }
                                                     let projected =
                                                         Self::metadata_operands_at_order(
                                                             raw,
                                                             creation_order,
                                                             &redirect_times,
                                                             &historical_groups,
+                                                            &external_redirects,
                                                             order,
                                                         );
                                                     (projected == creation_operands)
@@ -2393,16 +2624,15 @@ impl Module {
                                                 })
                                                 .min_by_key(|other| {
                                                     order.get(*other).unwrap_or(usize::MAX)
-                                                })
-                                        {
-                                            target = candidate;
-                                            merge_valid_order = Some(creation_order);
-                                            for value in nodes.values_mut() {
-                                                if *value == id {
-                                                    *value = candidate;
-                                                }
+                                                });
+                                            if let Some(candidate) = candidate {
+                                                target = candidate;
+                                                merge_valid_order = Some(creation_order);
+                                                // Stale representatives in `nodes`
+                                                // resolve through `canonical` on
+                                                // their next lookup.
+                                                nodes.insert(original_key.clone(), candidate);
                                             }
-                                            nodes.insert(original_key.clone(), candidate);
                                         }
                                         self_ref_nodes.insert(key, target);
                                     }
@@ -2421,7 +2651,17 @@ impl Module {
                         if target != id
                             && let Some(valid_order) = merge_valid_order
                         {
+                            let first_redirect = !redirect_times.contains_key(&id);
                             redirect_times.entry(id).or_insert((target, valid_order));
+                            if first_redirect {
+                                note_external_redirect(
+                                    &historical_groups,
+                                    &mut external_redirects,
+                                    canonical,
+                                    id,
+                                    target,
+                                );
+                            }
                         }
                         let node_distinct =
                             distinct || originally_self_referential || self_referential;
@@ -2895,23 +3135,26 @@ impl Module {
     }
 
     fn function_has_attribute(&self, function: &Function, name: &str) -> bool {
-        if function.attrs.iter().any(|attr| attr.0.trim() == name) {
-            return true;
-        }
         let group_has = |group: u32| {
             self.attr_group_text(group).is_some_and(|text| {
                 text.split_whitespace()
                     .any(|token| token.trim_matches(|ch| matches!(ch, '{' | '}' | ',')) == name)
             })
         };
-        function.attr_group().is_some_and(group_has)
-            || function.attrs.iter().any(|attr| {
-                attr.0
-                    .trim()
-                    .strip_prefix('#')
-                    .and_then(|id| id.parse().ok())
-                    .is_some_and(group_has)
-            })
+        // A resolved group already contains every attribute in `attrs`.
+        if let Some(group) = function.attr_group() {
+            return group_has(group);
+        }
+        if function.attrs.iter().any(|attr| attr.0.trim() == name) {
+            return true;
+        }
+        function.attrs.iter().any(|attr| {
+            attr.0
+                .trim()
+                .strip_prefix('#')
+                .and_then(|id| id.parse().ok())
+                .is_some_and(group_has)
+        })
     }
 
     fn function_is_dso_local(&self, function: &Function) -> bool {
@@ -3132,48 +3375,9 @@ impl Module {
             | crate::debug::DebugKind::ObjCProperty { line, .. } => *line,
             _ => 0,
         };
-        let scope_subprogram = |mut id: MetadataId| -> Option<MetadataId> {
-            let mut seen = Vec::new();
-            loop {
-                if seen.contains(&id) {
-                    return None;
-                }
-                seen.push(id);
-                match self.metadata(id) {
-                    Metadata::Debug(node) => match &node.kind {
-                        crate::debug::DebugKind::Subprogram { .. } => return Some(id),
-                        crate::debug::DebugKind::LexicalBlock { scope, .. }
-                        | crate::debug::DebugKind::LexicalBlockFile { scope, .. } => {
-                            id = (*scope)?;
-                        }
-                        _ => return None,
-                    },
-                    _ => return None,
-                }
-            }
-        };
-        let mut location_seen: Vec<MetadataId> = Vec::new();
-        let location_in_function =
-            |id: MetadataId, function_sp: MetadataId, seen: &mut Vec<MetadataId>| -> bool {
-                let mut current = Some(id);
-                seen.clear();
-                while let Some(id) = current {
-                    if seen.contains(&id) {
-                        return false;
-                    }
-                    seen.push(id);
-                    match self.metadata(id) {
-                        Metadata::Location { location, .. } => {
-                            if location.scope.and_then(scope_subprogram) == Some(function_sp) {
-                                return true;
-                            }
-                            current = location.inlined_at;
-                        }
-                        _ => return false,
-                    }
-                }
-                false
-            };
+        let mut scope_cache: FastHashMap<MetadataId, Option<MetadataId>> = FastHashMap::default();
+        let mut location_cache: FastHashMap<(MetadataId, MetadataId), bool> =
+            FastHashMap::default();
         for root in &debug_cu_roots {
             if !matches!(
                 self.metadata(*root),
@@ -3185,6 +3389,7 @@ impl Module {
         }
         let mut attach_stack: Vec<MetadataId> = Vec::new();
         let mut attach_visited: FastHashSet<MetadataId> = FastHashSet::default();
+        let mut interposable: FastHashMap<FuncId, bool> = FastHashMap::default();
         for (_, function) in self.functions.iter() {
             let function_sp = function
                 .metadata()
@@ -3245,11 +3450,14 @@ impl Module {
                 };
                 if let Some(data) = call_data
                     && inst_metadata.debug_loc.is_none()
-                    && let OperandKind::Function(callee) = data.callee.kind()
+                    && let OperandKind::Function(callee_id) = data.callee.kind()
                 {
-                    let callee = &self.functions[callee];
+                    let callee = &self.functions[callee_id];
+                    let is_interposable = *interposable.entry(callee_id).or_insert_with(|| {
+                        self.function_is_interposable(callee, semantic_interposition)
+                    });
                     if !callee.is_declaration
-                        && !self.function_is_interposable(callee, semantic_interposition)
+                        && !is_interposable
                         && callee.metadata().iter().any(|attachment| {
                             attachment.kind == "dbg"
                                 && matches!(
@@ -3295,7 +3503,12 @@ impl Module {
                         match self.metadata(id) {
                             Metadata::Location { .. } => {
                                 if kind == crate::inst::DEBUG_LOC_KIND
-                                    && !location_in_function(id, function_sp, &mut location_seen)
+                                    && !self.location_in_function(
+                                        id,
+                                        function_sp,
+                                        &mut location_cache,
+                                        &mut scope_cache,
+                                    )
                                 {
                                     return true;
                                 }
@@ -3634,6 +3847,87 @@ impl Module {
         false
     }
 
+    /// The subprogram a scope belongs to, with every scope on the path
+    /// cached, so checking many locations on one inline chain stays linear.
+    fn scope_subprogram(
+        &self,
+        mut id: MetadataId,
+        cache: &mut FastHashMap<MetadataId, Option<MetadataId>>,
+    ) -> Option<MetadataId> {
+        let mut path = Vec::new();
+        let mut visiting = FastHashSet::default();
+        let result = loop {
+            if let Some(&cached) = cache.get(&id) {
+                break cached;
+            }
+            if !visiting.insert(id) {
+                break None;
+            }
+            path.push(id);
+            match self.metadata(id) {
+                Metadata::Debug(node) => match &node.kind {
+                    crate::debug::DebugKind::Subprogram { .. } => break Some(id),
+                    crate::debug::DebugKind::LexicalBlock { scope, .. }
+                    | crate::debug::DebugKind::LexicalBlockFile { scope, .. } => {
+                        let Some(scope) = *scope else {
+                            break None;
+                        };
+                        id = scope;
+                    }
+                    _ => break None,
+                },
+                _ => break None,
+            }
+        };
+        for id in path {
+            cache.insert(id, result);
+        }
+        result
+    }
+
+    /// Whether a debug location, following `inlinedAt`, names `function_sp`.
+    /// The answer for every location on the chain is cached per function, so
+    /// many instructions sharing one deep chain cost O(chain + instructions).
+    fn location_in_function(
+        &self,
+        id: MetadataId,
+        function_sp: MetadataId,
+        cache: &mut FastHashMap<(MetadataId, MetadataId), bool>,
+        scope_cache: &mut FastHashMap<MetadataId, Option<MetadataId>>,
+    ) -> bool {
+        let mut current = Some(id);
+        let mut path = Vec::new();
+        let mut visiting = FastHashSet::default();
+        let result = loop {
+            let Some(id) = current else {
+                break false;
+            };
+            if let Some(&cached) = cache.get(&(id, function_sp)) {
+                break cached;
+            }
+            if !visiting.insert(id) {
+                break false;
+            }
+            path.push(id);
+            match self.metadata(id) {
+                Metadata::Location { location, .. } => {
+                    let scope = location
+                        .scope
+                        .and_then(|scope| self.scope_subprogram(scope, scope_cache));
+                    if scope == Some(function_sp) {
+                        break true;
+                    }
+                    current = location.inlined_at;
+                }
+                _ => break false,
+            }
+        };
+        for id in path {
+            cache.insert((id, function_sp), result);
+        }
+        result
+    }
+
     /// Drops `#dbg_*` variable records whose variable is not a
     /// `DILocalVariable`. LLVM's parser discards these instead of keeping a
     /// record with a null or unrelated metadata operand.
@@ -3683,50 +3977,111 @@ impl Module {
     fn strip_loop_debug_locations(
         &mut self,
         id: MetadataId,
-        visited: &mut FastHashSet<MetadataId>,
+        processed: &mut FastHashMap<MetadataId, bool>,
+        visiting: &mut FastHashSet<MetadataId>,
     ) -> bool {
-        if !visited.insert(id) {
-            return true;
+        if let Some(&has_hint) = processed.get(&id) {
+            return has_hint;
+        }
+        struct Frame {
+            id: MetadataId,
+            distinct: bool,
+            operands: Vec<MetadataOperand>,
+            index: usize,
+            kept: Vec<MetadataOperand>,
+            has_hint: bool,
+            parent_operand: Option<MetadataOperand>,
         }
         let (distinct, operands) = match self.metadata(id) {
             Metadata::Node { distinct, operands } => (*distinct, operands.clone()),
-            _ => return false,
+            _ => {
+                processed.insert(id, false);
+                return false;
+            }
         };
-        let mut kept = Vec::with_capacity(operands.len());
-        let mut has_hint = false;
-        for (index, operand) in operands.iter().enumerate() {
-            let child = match operand {
+        visiting.insert(id);
+        let mut stack = vec![Frame {
+            id,
+            distinct,
+            index: 0,
+            kept: Vec::with_capacity(operands.len()),
+            operands,
+            has_hint: false,
+            parent_operand: None,
+        }];
+        let mut returned: Option<(bool, MetadataOperand)> = None;
+        loop {
+            let top = stack.len() - 1;
+            if let Some((keep, operand)) = returned.take() {
+                if keep {
+                    stack[top].kept.push(operand);
+                    stack[top].has_hint = true;
+                }
+                continue;
+            }
+            if stack[top].index == stack[top].operands.len() {
+                let frame = stack.pop().expect("frame");
+                visiting.remove(&frame.id);
+                processed.insert(frame.id, frame.has_hint);
+                if frame.has_hint {
+                    *self.metadata.get_mut(frame.id) = Metadata::Node {
+                        distinct: frame.distinct,
+                        operands: frame.kept,
+                    };
+                }
+                let Some(operand) = frame.parent_operand else {
+                    return frame.has_hint;
+                };
+                returned = Some((frame.has_hint, operand));
+                continue;
+            }
+            let operand = stack[top].operands[stack[top].index].clone();
+            stack[top].index += 1;
+            let child = match &operand {
                 MetadataOperand::Null => {
-                    kept.push(MetadataOperand::Null);
+                    stack[top].kept.push(operand);
                     continue;
                 }
                 MetadataOperand::Inline(child) | MetadataOperand::Node(child) => *child,
             };
-            if index == 0 && child == id {
-                kept.push(operand.clone());
+            if stack[top].index == 1 && child == stack[top].id {
+                stack[top].kept.push(operand);
                 continue;
             }
             if self.is_debug_location(child) {
                 continue;
             }
             if matches!(self.metadata(child), Metadata::Node { .. }) {
-                if self.strip_loop_debug_locations(child, visited) {
-                    kept.push(operand.clone());
-                    has_hint = true;
+                if let Some(&has_hint) = processed.get(&child) {
+                    if has_hint {
+                        stack[top].kept.push(operand);
+                        stack[top].has_hint = true;
+                    }
+                    continue;
+                }
+                if visiting.insert(child) {
+                    let (distinct, operands) = match self.metadata(child) {
+                        Metadata::Node { distinct, operands } => (*distinct, operands.clone()),
+                        _ => unreachable!("matched a metadata node"),
+                    };
+                    stack.push(Frame {
+                        id: child,
+                        distinct,
+                        index: 0,
+                        kept: Vec::with_capacity(operands.len()),
+                        operands,
+                        has_hint: false,
+                        parent_operand: Some(operand),
+                    });
+                } else {
+                    stack[top].kept.push(operand);
+                    stack[top].has_hint = true;
                 }
             } else {
-                kept.push(operand.clone());
-                has_hint = true;
+                stack[top].kept.push(operand);
+                stack[top].has_hint = true;
             }
         }
-        if !has_hint {
-            return false;
-        }
-        *self.metadata.get_mut(id) = Metadata::Node {
-            distinct,
-            operands: kept,
-        };
-        true
     }
 
     fn strip_all_loop_debug_locations(&mut self) -> FastHashSet<MetadataId> {
@@ -3743,9 +4098,11 @@ impl Module {
             .map(|attachment| attachment.node)
             .collect();
         let mut removed = FastHashSet::default();
+        // Loop attachments share graphs: each node is stripped once.
+        let mut processed = FastHashMap::default();
         for root in roots {
-            let mut visited = FastHashSet::default();
-            if !self.strip_loop_debug_locations(root, &mut visited) {
+            let mut visiting = FastHashSet::default();
+            if !self.strip_loop_debug_locations(root, &mut processed, &mut visiting) {
                 removed.insert(root);
             }
         }
@@ -3775,7 +4132,7 @@ impl Module {
         if let Some(debug_cu) = debug_cu {
             self.named_metadata.retain(|(name, _)| *name != debug_cu);
         }
-        let dbg_names: Vec<Symbol> = self
+        let dbg_names: FastHashSet<Symbol> = self
             .named_metadata
             .iter()
             .filter(|(name, _)| self.name(*name).starts_with("llvm.dbg."))
@@ -4451,31 +4808,36 @@ impl Module {
         if targets.is_empty() {
             return;
         }
+        let target_ids: FastHashSet<FuncId> = targets.iter().map(|(id, _)| *id).collect();
         let mut calls = Vec::new();
         let mut call_order = Vec::new();
+        let mut seen_calls: FastHashSet<FuncId> = FastHashSet::default();
         for (function_id, function) in self.functions.iter() {
             for (inst_id, inst) in function.insts.iter() {
                 if let InstKind::Call { data, .. } = &inst.kind
                     && let OperandKind::Function(callee) = data.callee.kind()
-                    && targets.iter().any(|(id, _)| *id == callee)
+                    && target_ids.contains(&callee)
                 {
                     calls.push((function_id, inst_id, callee));
-                    if !call_order.contains(&callee) {
+                    if seen_calls.insert(callee) {
                         call_order.push(callee);
                     }
                 }
             }
         }
-        let mut remapped = Vec::new();
+        let mut other_uses: FastHashSet<FuncId> = FastHashSet::default();
+        for (_, function) in self.functions.iter() {
+            for (_, inst) in function.insts.iter() {
+                if let InstKind::Invoke { data, .. } | InstKind::CallBr { data, .. } = &inst.kind
+                    && let OperandKind::Function(callee) = data.callee.kind()
+                {
+                    other_uses.insert(callee);
+                }
+            }
+        }
+        let mut remapped = FastHashMap::default();
         for (id, canonical) in targets {
-            let has_other_uses = self.functions.iter().any(|(_, function)| {
-                function.insts.iter().any(|(_, inst)| match &inst.kind {
-                    InstKind::Invoke { data, .. } | InstKind::CallBr { data, .. } => {
-                        matches!(data.callee.kind(), OperandKind::Function(callee) if callee == id)
-                    }
-                    _ => false,
-                })
-            });
+            let has_other_uses = other_uses.contains(&id);
             let symbol = self.intern(canonical);
             let replacement = if has_other_uses {
                 match self.function_named(symbol) {
@@ -4494,13 +4856,10 @@ impl Module {
                 self.rename_function(id, symbol);
                 id
             };
-            remapped.push((id, replacement));
+            remapped.insert(id, replacement);
         }
         for (function_id, inst_id, old) in calls {
-            let new = remapped
-                .iter()
-                .find_map(|(from, to)| (*from == old).then_some(*to))
-                .unwrap_or(old);
+            let new = remapped.get(&old).copied().unwrap_or(old);
             let ty = self.functions[new].ty;
             if let InstKind::Call { data, .. } =
                 &mut self.functions[function_id].insts[inst_id].kind
@@ -4512,15 +4871,17 @@ impl Module {
             }
         }
         let mut order = Vec::new();
+        let mut in_order: FastHashSet<FuncId> = FastHashSet::default();
         let clang_arc_use = self.intern("llvm.objc.clang.arc.use");
         if let Some(id) = self.function_named(clang_arc_use) {
             order.push(id);
+            in_order.insert(id);
         }
         for old in call_order {
-            if let Some((_, new)) = remapped.iter().find(|(from, _)| *from == old)
-                && !order.contains(new)
+            if let Some(&new) = remapped.get(&old)
+                && in_order.insert(new)
             {
-                order.push(*new);
+                order.push(new);
             }
         }
         for id in order {
@@ -4707,11 +5068,27 @@ impl Module {
     /// Rewrites every operand in `fid` that refers to local `old` so it refers
     /// to `new` instead.
     pub fn replace_local_uses(&mut self, fid: FuncId, old: LocalId, new: LocalId) {
+        let mut replacements = FastHashMap::default();
+        replacements.insert(old, new);
+        self.replace_local_uses_many(fid, &replacements);
+    }
+
+    /// Rewrites every use of the mapped locals in one pass over the function.
+    pub fn replace_local_uses_many(
+        &mut self,
+        fid: FuncId,
+        replacements: &FastHashMap<LocalId, LocalId>,
+    ) {
+        if replacements.is_empty() {
+            return;
+        }
         let function = &mut self.functions[fid];
         let insts: Vec<InstId> = function.insts.iter().map(|(id, _)| id).collect();
         for inst in insts {
             for_each_operand_mut(&mut function.insts[inst].kind, |operand| {
-                if matches!(operand.kind(), OperandKind::Local(local) if local == old) {
+                if let OperandKind::Local(local) = operand.kind()
+                    && let Some(&new) = replacements.get(&local)
+                {
                     *operand = Operand::local(operand.ty, new);
                 }
             });
@@ -5474,6 +5851,7 @@ impl Module {
                 continue;
             };
             let function = &mut self.functions[item.function];
+            let original_len = function.blocks[item.block].insts.len();
             let ptrtoint = function.add_inst(
                 item.block,
                 crate::inst::Instruction::new(crate::inst::InstKind::Cast {
@@ -5496,13 +5874,16 @@ impl Module {
             );
             function.set_local_type(old_result, item.to);
             function.set_inst_result(inttoptr, Some(old_result));
-            let ids = &mut function.blocks[item.block].insts;
-            ids.retain(|id| *id != ptrtoint && *id != inttoptr);
-            if let Some(position) = ids.iter().position(|id| *id == item.inst) {
-                ids[position] = ptrtoint;
-                ids.insert(position + 1, inttoptr);
-            }
+            function.defer_inst_replacement(
+                item.block,
+                original_len,
+                item.inst,
+                &[ptrtoint, inttoptr],
+            );
             function.set_inst_result(item.inst, None);
+        }
+        for function in self.functions.values_mut() {
+            function.flush_inst_replacements();
         }
     }
 
@@ -5517,6 +5898,22 @@ impl Module {
         if function.attrs.iter().all(|attr| attr.0 != "nounwind") {
             std::sync::Arc::make_mut(&mut function.attrs)
                 .push(crate::inst::Attribute("nounwind".into()));
+        }
+        if self.functions[id].attr_group().is_some() {
+            let text = self.functions[id]
+                .attrs
+                .iter()
+                .map(|attr| attr.0.trim())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let group = self
+                .attr_groups()
+                .iter()
+                .map(|(group, _)| *group)
+                .max()
+                .map_or(0, |group| group + 1);
+            self.push_attr_group(group, text);
+            self.functions[id].set_attr_group(Some(group));
         }
         let mut calls = Vec::new();
         for (function_id, function) in self.functions.iter() {
@@ -7666,6 +8063,77 @@ mod tests {
             "parents must share after child merge"
         );
     }
+
+    #[test]
+    fn generic_debug_uniquify_reprocesses_parents_after_child_merge() {
+        let mut module = Module::new();
+        let generic = |module: &mut Module, operands: Vec<MetadataId>| {
+            module.add_metadata(Metadata::Debug(Box::new(DebugNode {
+                distinct: false,
+                kind: crate::debug::DebugKind::Generic {
+                    tag: 1,
+                    header: None,
+                    operands,
+                },
+            })))
+        };
+        let first_child = generic(&mut module, Vec::new());
+        let second_child = generic(&mut module, Vec::new());
+        let first_parent = generic(&mut module, vec![first_child]);
+        let second_parent = generic(&mut module, vec![second_child]);
+        let root = module.add_metadata(Metadata::Node {
+            distinct: false,
+            operands: vec![
+                MetadataOperand::Node(first_parent),
+                MetadataOperand::Node(second_parent),
+            ],
+        });
+        let name = module.intern("n");
+        module.named_metadata.insert(name, vec![root]);
+        module.uniquify_metadata();
+        let Metadata::Node { operands, .. } = module.metadata(root) else {
+            panic!("root metadata changed kind");
+        };
+        assert_eq!(
+            operands[0], operands[1],
+            "parents must share after child merge"
+        );
+    }
+}
+
+fn note_external_redirect(
+    historical_groups: &FastHashMap<MetadataId, Arc<[MetadataId]>>,
+    external: &mut FastHashMap<MetadataId, Vec<MetadataId>>,
+    canonical: &CanonicalMap,
+    source: MetadataId,
+    target: MetadataId,
+) {
+    let Some(members) = historical_groups.get(&source) else {
+        return;
+    };
+    let group = members[0];
+    let target = resolved_metadata_id(canonical, target);
+    if historical_groups.get(&target).map(|members| members[0]) != Some(group) {
+        external.entry(group).or_default().push(source);
+    }
+}
+
+fn remove_hashed_metadata(
+    seen: &mut FastHashMap<u64, Vec<MetadataId>>,
+    hash_of: &mut FastHashMap<MetadataId, u64>,
+    id: MetadataId,
+) {
+    let Some(hash) = hash_of.remove(&id) else {
+        return;
+    };
+    if let Some(entries) = seen.get_mut(&hash) {
+        if let Some(index) = entries.iter().position(|&entry| entry == id) {
+            entries.swap_remove(index);
+        }
+        if entries.is_empty() {
+            seen.remove(&hash);
+        }
+    }
 }
 
 fn resolved_metadata_id<M: MetadataLookup + ?Sized>(
@@ -8190,46 +8658,74 @@ impl Module {
 
     /// Returns true when a type has a complete by-value layout.
     pub fn is_sized_type(&self, ty: TypeId) -> bool {
-        if matches!(
-            self.types.get(ty),
-            Type::Int(_) | Type::Byte(_) | Type::Float(_) | Type::Pointer(_) | Type::X86Mmx
-        ) {
-            return true;
-        }
-        self.is_sized_type_inner(ty, &mut FastHashSet::default(), &mut FastHashMap::default())
-    }
-
-    fn is_sized_type_inner(
-        &self,
-        ty: TypeId,
-        active: &mut FastHashSet<TypeId>,
-        completed: &mut FastHashMap<TypeId, bool>,
-    ) -> bool {
-        if let Some(sized) = completed.get(&ty) {
-            return *sized;
-        }
-        if !active.insert(ty) {
-            return false;
-        }
-        let sized = match self.types.get(ty) {
-            Type::Int(_) | Type::Byte(_) | Type::Float(_) | Type::Pointer(_) | Type::X86Mmx => true,
-            Type::Array { elem, .. } | Type::Vector { elem, .. } => {
-                self.is_sized_type_inner(*elem, active, completed)
+        let generation = self.types.generation();
+        {
+            let cache = self.sized_types.read().expect("sizedness cache poisoned");
+            if cache.0 == generation
+                && let Some(&sized) = cache.1.get(&ty)
+            {
+                return sized;
             }
-            Type::Struct { fields, .. } => {
-                !self.types.is_opaque(ty)
-                    && fields
-                        .iter()
-                        .all(|field| self.is_sized_type_inner(*field, active, completed))
+        }
+        let mut cache = self.sized_types.write().expect("sizedness cache poisoned");
+        if cache.0 != generation {
+            cache.0 = generation;
+            cache.1.clear_for_reuse();
+        }
+        if let Some(&sized) = cache.1.get(&ty) {
+            return sized;
+        }
+        // Post-order walk with an explicit stack: input depth must not grow
+        // the Rust stack, and shared or recursive types must be visited once.
+        let mut stack = vec![(ty, false)];
+        let mut active = FastHashSet::default();
+        while let Some((id, exit)) = stack.pop() {
+            if cache.1.contains_key(&id) {
+                continue;
             }
-            Type::Target { name, types, ints } => {
-                !matches!(self.target_layout(name, types, ints), TargetLayout::Void)
+            if !exit {
+                if !active.insert(id) {
+                    cache.1.insert(id, false);
+                    continue;
+                }
+                stack.push((id, true));
+                match self.types.get(id) {
+                    Type::Array { elem, .. } | Type::Vector { elem, .. } => {
+                        stack.push((*elem, false));
+                    }
+                    Type::Struct { fields, .. } if !self.types.is_opaque(id) => {
+                        for field in fields.iter().rev() {
+                            stack.push((*field, false));
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                active.remove(&id);
+                let sized = match self.types.get(id) {
+                    Type::Int(_)
+                    | Type::Byte(_)
+                    | Type::Float(_)
+                    | Type::Pointer(_)
+                    | Type::X86Mmx => true,
+                    Type::Array { elem, .. } | Type::Vector { elem, .. } => {
+                        cache.1.get(elem).copied().unwrap_or(false)
+                    }
+                    Type::Struct { fields, .. } => {
+                        !self.types.is_opaque(id)
+                            && fields
+                                .iter()
+                                .all(|field| cache.1.get(field).copied().unwrap_or(false))
+                    }
+                    Type::Target { name, types, ints } => {
+                        !matches!(self.target_layout(name, types, ints), TargetLayout::Void)
+                    }
+                    _ => false,
+                };
+                cache.1.insert(id, sized);
             }
-            _ => false,
-        };
-        active.remove(&ty);
-        completed.insert(ty, sized);
-        sized
+        }
+        cache.1.get(&ty).copied().unwrap_or(false)
     }
 
     /// Returns the allocation size of a type in bytes.
@@ -8987,8 +9483,16 @@ pub fn upgrade_debug_intrinsics(module: &mut Module) {
                     carry = Vec::new();
                 }
             }
-            for inst_id in removed {
-                module.functions[function_id].remove_inst(block_id, inst_id);
+            if !removed.is_empty() {
+                let removed_set: FastHashSet<_> = removed.iter().copied().collect();
+                let function = &mut module.functions[function_id];
+                function.blocks[block_id]
+                    .insts
+                    .retain(|id| !removed_set.contains(id));
+                for inst_id in removed {
+                    function.set_inst_result(inst_id, None);
+                    function.inst_metadata.clear(inst_id);
+                }
             }
         }
     }

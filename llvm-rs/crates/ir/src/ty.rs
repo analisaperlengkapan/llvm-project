@@ -189,6 +189,7 @@ pub struct TypeTable {
     last_function: Option<(TypeId, Vec<TypeId>, bool, TypeId)>,
     last_array: Option<(TypeId, u64, TypeId)>,
     last_vector: Option<(TypeId, u32, bool, TypeId)>,
+    generation: u64,
 }
 
 impl Default for TypeTable {
@@ -206,6 +207,7 @@ impl Default for TypeTable {
             last_function: None,
             last_array: None,
             last_vector: None,
+            generation: 0,
         }
     }
 }
@@ -327,6 +329,7 @@ impl TypeTable {
         let id = self.named(name);
         self.defined[id as usize] = true;
         self.opaque[id as usize] = true;
+        self.generation = self.generation.wrapping_add(1);
         id
     }
 
@@ -348,6 +351,7 @@ impl TypeTable {
         };
         self.defined[id as usize] = true;
         self.opaque[id as usize] = false;
+        self.generation = self.generation.wrapping_add(1);
         Ok(id)
     }
 
@@ -370,6 +374,11 @@ impl TypeTable {
     /// Returns true when a named type was defined as opaque.
     pub fn is_opaque(&self, id: TypeId) -> bool {
         self.opaque[id as usize]
+    }
+
+    /// A counter that changes when a named type gains a body.
+    pub const fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Returns true when the type is a named struct.

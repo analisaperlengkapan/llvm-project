@@ -561,6 +561,7 @@ pub fn read_bitcode_named(
         asm_cpu: None,
         types: Vec::new(),
         named_type_slots: FastHashSet::default(),
+        all_ones_constants: FastHashMap::default(),
         values: Vec::with_capacity((bytes.len() / 64).clamp(16, 1 << 22)),
         pending_globals: Vec::new(),
         pending_block_addresses: Vec::new(),
@@ -574,6 +575,9 @@ pub fn read_bitcode_named(
         attr_groups: FastHashMap::default(),
         attr_group_texts: HashMap::default(),
         list_attr_groups: FastHashMap::default(),
+        attr_has_implicit_section: FastHashMap::default(),
+        filled_pointer_attrs: FastHashMap::default(),
+        without_align_cache: std::cell::RefCell::new(FastHashMap::default()),
         attr_lists: Vec::new(),
         need_upgrade_to_dgve: false,
         cu_subprograms: Vec::new(),
@@ -713,8 +717,31 @@ pub fn read_bitcode_named(
         }
     }
     for (function_id, inst_id) in calls {
-        let kind = &mut reader.module.functions[function_id].insts[inst_id].kind;
-        let data = match kind {
+        let (returns_void, ret_update, arg_updates) = {
+            let data = match &reader.module.functions[function_id].insts[inst_id].kind {
+                InstKind::Call { data, .. }
+                | InstKind::Invoke { data, .. }
+                | InstKind::CallBr { data, .. } => data,
+                _ => continue,
+            };
+            let returns_void = matches!(
+                reader.module.types.get(data.ret_ty),
+                llvm_rust_ir::Type::Void
+            );
+            let ret_update = (!returns_void && !keeps_align(&reader.module.types, data.ret_ty))
+                .then(|| reader.without_align_cached(&data.ret_attrs));
+            let mut arg_updates = Vec::new();
+            for (index, arg) in data.args.iter().enumerate() {
+                if index >= data.arg_attrs.len() {
+                    break;
+                }
+                if !keeps_align(&reader.module.types, arg.ty) {
+                    arg_updates.push((index, reader.without_align_cached(&data.arg_attrs[index])));
+                }
+            }
+            (returns_void, ret_update, arg_updates)
+        };
+        let data = match &mut reader.module.functions[function_id].insts[inst_id].kind {
             InstKind::Call { data, .. }
             | InstKind::Invoke { data, .. }
             | InstKind::CallBr { data, .. } => data,
@@ -722,21 +749,13 @@ pub fn read_bitcode_named(
         };
         data.operand_bundles
             .retain(|bundle| bundle.tag != "clang.arc.attachedcall" || !bundle.inputs.is_empty());
-        if matches!(
-            reader.module.types.get(data.ret_ty),
-            llvm_rust_ir::Type::Void
-        ) {
+        if returns_void {
             data.ret_attrs = Arc::new(Vec::new());
-        } else if !keeps_align(&reader.module.types, data.ret_ty) {
-            data.ret_attrs = without_align(&data.ret_attrs);
+        } else if let Some(attrs) = ret_update {
+            data.ret_attrs = attrs;
         }
-        for (index, arg) in data.args.iter().enumerate() {
-            if index >= data.arg_attrs.len() {
-                break;
-            }
-            if !keeps_align(&reader.module.types, arg.ty) {
-                data.arg_attrs[index] = without_align(&data.arg_attrs[index]);
-            }
+        for (index, attrs) in arg_updates {
+            data.arg_attrs[index] = attrs;
         }
     }
     for &id in &function_ids {
@@ -750,12 +769,14 @@ pub fn read_bitcode_named(
         };
         if !keeps_align(&reader.module.types, ret) {
             let attrs = reader.module.functions[id].ret_attrs.clone();
-            reader.module.functions[id].ret_attrs = without_align(&attrs);
+            let attrs = reader.without_align_cached(&attrs);
+            reader.module.functions[id].ret_attrs = attrs;
         }
         for (index, param) in params.iter().enumerate() {
             if !keeps_align(&reader.module.types, *param) {
                 let attrs = Arc::new(reader.module.functions[id].param_attrs(index).to_vec());
-                reader.module.functions[id].set_param_attrs(index, without_align(&attrs));
+                let attrs = reader.without_align_cached(&attrs);
+                reader.module.functions[id].set_param_attrs(index, attrs);
             }
         }
     }
@@ -915,6 +936,9 @@ struct Reader {
     /// The named structs in `types`. Searching `types` for each named struct
     /// was quadratic in the size of the type table.
     named_type_slots: FastHashSet<TypeId>,
+    /// Whether a constant is all ones, cached per `ConstId` so a shared
+    /// nested aggregate is not rescanned for each use.
+    all_ones_constants: FastHashMap<ConstId, bool>,
     values: Vec<ValueRef>,
     pending_globals: Vec<(GlobalId, u32)>,
     pending_block_addresses: Vec<(ConstId, u32, u32)>,
@@ -936,6 +960,19 @@ struct Reader {
     /// The group of each shared function attribute list, kept with the list
     /// so that its address stays its own (see `list_attribute_group`).
     list_attr_groups: FastHashMap<usize, (Arc<Vec<Attribute>>, u32)>,
+    attr_has_implicit_section: FastHashMap<usize, bool>,
+    /// `fill_pointer_type_attributes` results by attribute list, pointee and
+    /// `sret` type. A wide group shared by many calls must be scanned once,
+    /// not once per call.
+    filled_pointer_attrs: FastHashMap<
+        (usize, TypeId, Option<TypeId>),
+        (Arc<Vec<Attribute>>, Option<Arc<Vec<Attribute>>>),
+    >,
+    /// `without_align` by attribute list, so a wide group shared by many
+    /// calls is scanned once. The key's list is retained so its address
+    /// cannot be reused while the entry lives.
+    without_align_cache:
+        std::cell::RefCell<FastHashMap<usize, (Arc<Vec<Attribute>>, Arc<Vec<Attribute>>)>>,
     attr_lists: Vec<AttributeList>,
     need_upgrade_to_dgve: bool,
     cu_subprograms: Vec<(MetadataId, MetadataId)>,
@@ -2008,7 +2045,7 @@ impl Reader {
     fn seed_attr_groups(&mut self, list: &[(u32, Arc<Vec<Attribute>>)]) -> Result<()> {
         for (index, attrs) in list {
             if *index == u32::MAX && !attrs.is_empty() {
-                self.attribute_group(attrs)?;
+                self.list_attribute_group(attrs)?;
             }
         }
         Ok(())
@@ -2647,15 +2684,30 @@ impl Reader {
         })
     }
 
+    fn without_align_cached(&self, attrs: &Arc<Vec<Attribute>>) -> Arc<Vec<Attribute>> {
+        let key = Arc::as_ptr(attrs) as usize;
+        if let Some((_, cached)) = self.without_align_cache.borrow().get(&key) {
+            return Arc::clone(cached);
+        }
+        let result = without_align(attrs);
+        self.without_align_cache
+            .borrow_mut()
+            .insert(key, (Arc::clone(attrs), Arc::clone(&result)));
+        result
+    }
+
     fn fill_pointer_type_attributes(
-        &self,
+        &mut self,
         attrs: &Arc<Vec<Attribute>>,
         pointee: TypeId,
         sret_ty: Option<TypeId>,
     ) -> Option<Arc<Vec<Attribute>>> {
-        let mut changed = false;
-        let mut filled = Vec::with_capacity(attrs.len());
-        for attr in attrs.iter() {
+        let key = (Arc::as_ptr(attrs) as usize, pointee, sret_ty);
+        if let Some((_, cached)) = self.filled_pointer_attrs.get(&key) {
+            return cached.clone();
+        }
+        let mut filled: Option<Vec<Attribute>> = None;
+        for (index, attr) in attrs.iter().enumerate() {
             if matches!(
                 attr.0.as_str(),
                 "byval" | "sret" | "inalloca" | "preallocated" | "byref"
@@ -2665,18 +2717,21 @@ impl Reader {
                 } else {
                     pointee
                 };
+                let filled = filled.get_or_insert_with(|| attrs[..index].to_vec());
                 let mut text = String::with_capacity(attr.0.len() + 16);
                 text.push_str(&attr.0);
                 text.push('(');
                 llvm_rust_ir::ty::write_type(&mut text, &self.module.types, ty);
                 text.push(')');
                 filled.push(Attribute(text));
-                changed = true;
-            } else {
+            } else if let Some(filled) = filled.as_mut() {
                 filled.push(attr.clone());
             }
         }
-        changed.then(|| Arc::new(filled))
+        let filled = filled.map(Arc::new);
+        self.filled_pointer_attrs
+            .insert(key, (Arc::clone(attrs), filled.clone()));
+        filled
     }
 
     fn upgrade_legacy_mem_intrinsics(&mut self) {
@@ -2717,6 +2772,7 @@ impl Reader {
             })
             .collect();
 
+        let call_sites = self.call_sites_by_callee();
         for (fid, old_ty, new_ty) in targets {
             let old_attrs: Vec<_> = (0..5)
                 .map(|index| self.module.functions[fid].param_attrs_arc(index).cloned())
@@ -2741,55 +2797,53 @@ impl Reader {
             }
 
             let mut updates = Vec::new();
-            for (caller, function) in self.module.functions.iter() {
-                for (inst_id, inst) in function.insts.iter() {
-                    let data = match &inst.kind {
-                        InstKind::Call { data, .. }
-                        | InstKind::CallBr { data, .. }
-                        | InstKind::Invoke { data, .. } => data,
-                        _ => continue,
-                    };
-                    let is_callee = match data.callee.kind() {
-                        OperandKind::Function(callee) => callee == fid,
-                        OperandKind::Const(constant) => {
-                            matches!(
-                                self.module.constant(constant).kind,
-                                ConstKind::Function(callee) if callee == fid
-                            )
-                        }
-                        _ => false,
-                    };
-                    if !is_callee || data.fn_ty != old_ty || data.args.len() != 5 {
-                        continue;
+            for &(caller, _, inst_id) in call_sites.get(&fid).map(Vec::as_slice).unwrap_or(&[]) {
+                let data = match &self.module.functions[caller].insts[inst_id].kind {
+                    InstKind::Call { data, .. }
+                    | InstKind::CallBr { data, .. }
+                    | InstKind::Invoke { data, .. } => data,
+                    _ => continue,
+                };
+                let is_callee = match data.callee.kind() {
+                    OperandKind::Function(callee) => callee == fid,
+                    OperandKind::Const(constant) => {
+                        matches!(
+                            self.module.constant(constant).kind,
+                            ConstKind::Function(callee) if callee == fid
+                        )
                     }
-                    let align = match data.args[3].kind() {
-                        OperandKind::Const(constant) => match self.module.constant(constant).kind {
-                            ConstKind::Int(value) => Some(value),
-                            _ => None,
-                        },
-                        _ => None,
-                    };
-                    let mut args = data.args.clone();
-                    args.remove(3);
-                    let mut arg_attrs = data.arg_attrs.clone();
-                    if arg_attrs.len() > 3 {
-                        arg_attrs.remove(3);
-                    }
-                    for attrs in arg_attrs.iter_mut().take(2) {
-                        let mut fixed: Vec<Attribute> = attrs
-                            .iter()
-                            .filter(|attr| !attr.0.starts_with("elementtype"))
-                            .cloned()
-                            .collect();
-                        if let Some(align) = align
-                            && !fixed.iter().any(|attr| attr.0.starts_with("align "))
-                        {
-                            fixed.push(Attribute(format!("align {align}")));
-                        }
-                        *attrs = Arc::new(fixed);
-                    }
-                    updates.push((caller, inst_id, args, arg_attrs, new_ty));
+                    _ => false,
+                };
+                if !is_callee || data.fn_ty != old_ty || data.args.len() != 5 {
+                    continue;
                 }
+                let align = match data.args[3].kind() {
+                    OperandKind::Const(constant) => match self.module.constant(constant).kind {
+                        ConstKind::Int(value) => Some(value),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let mut args = data.args.clone();
+                args.remove(3);
+                let mut arg_attrs = data.arg_attrs.clone();
+                if arg_attrs.len() > 3 {
+                    arg_attrs.remove(3);
+                }
+                for attrs in arg_attrs.iter_mut().take(2) {
+                    let mut fixed: Vec<Attribute> = attrs
+                        .iter()
+                        .filter(|attr| !attr.0.starts_with("elementtype"))
+                        .cloned()
+                        .collect();
+                    if let Some(align) = align
+                        && !fixed.iter().any(|attr| attr.0.starts_with("align "))
+                    {
+                        fixed.push(Attribute(format!("align {align}")));
+                    }
+                    *attrs = Arc::new(fixed);
+                }
+                updates.push((caller, inst_id, args, arg_attrs, new_ty));
             }
             for (caller, inst_id, args, arg_attrs, fn_ty) in updates {
                 match &mut self.module.functions[caller].insts[inst_id].kind {
@@ -2808,8 +2862,14 @@ impl Reader {
 
     fn upgrade_strictfp_calls(&mut self) -> Result<()> {
         let mut updates = Vec::new();
+        let mut has_strictfp: FastHashMap<usize, bool> = FastHashMap::default();
+        let mut call_has_strictfp: FastHashMap<usize, bool> = FastHashMap::default();
         for (fid, function) in self.module.functions.iter() {
-            if function.is_declaration || function.attrs.iter().any(|attr| attr.0 == "strictfp") {
+            let attrs = &function.attrs;
+            let strictfp = *has_strictfp
+                .entry(Arc::as_ptr(attrs) as usize)
+                .or_insert_with(|| attrs.iter().any(|attr| attr.0 == "strictfp"));
+            if function.is_declaration || strictfp {
                 continue;
             }
             for (inst_id, inst) in function.insts.iter() {
@@ -2819,7 +2879,10 @@ impl Reader {
                     | InstKind::Invoke { data, .. } => data,
                     _ => continue,
                 };
-                if !data.attrs.iter().any(|attr| attr.0 == "strictfp") {
+                let strictfp = *call_has_strictfp
+                    .entry(Arc::as_ptr(&data.attrs) as usize)
+                    .or_insert_with(|| data.attrs.iter().any(|attr| attr.0 == "strictfp"));
+                if !strictfp {
                     continue;
                 }
                 let mut attrs: Vec<Attribute> = data
@@ -2892,6 +2955,8 @@ impl Reader {
             }
             targets.push((fid, ret, params, varargs, fields));
         }
+        let call_sites = self.call_sites_by_callee();
+        let mut next_slots: FastHashMap<FuncId, u32> = FastHashMap::default();
         for (fid, old_ret, params, varargs, fields) in targets {
             let literal = self.module.types.intern(Type::Struct {
                 fields: fields.clone(),
@@ -2901,49 +2966,69 @@ impl Reader {
             let new_fn_ty = self.module.types.function(literal, params, varargs);
             self.module.functions[fid].ty = new_fn_ty;
 
-            let callers: Vec<FuncId> = self.module.functions.iter().map(|(id, _)| id).collect();
-            let mut grouped = Vec::new();
-            for caller in callers {
-                let function = &self.module.functions[caller];
-                for (block, data) in function.blocks.iter() {
-                    let sites: Vec<InstId> = data
-                        .insts
-                        .iter()
-                        .copied()
-                        .filter(|inst| {
-                            matches!(
-                                &function.insts[*inst].kind,
-                                InstKind::Call { data, .. }
-                                    if matches!(
-                                        data.callee.kind(),
-                                        OperandKind::Function(callee) if callee == fid
-                                    )
-                            )
-                        })
-                        .collect();
-                    if !sites.is_empty() {
-                        grouped.push((caller, block, sites));
-                    }
+            let mut grouped: Vec<(FuncId, BlockId, Vec<InstId>)> = Vec::new();
+            let mut block_index: FastHashMap<(FuncId, BlockId), usize> = FastHashMap::default();
+            for &(caller, block, inst) in call_sites.get(&fid).map(Vec::as_slice).unwrap_or(&[]) {
+                if !matches!(
+                    &self.module.functions[caller].insts[inst].kind,
+                    InstKind::Call { data, .. }
+                        if matches!(
+                            data.callee.kind(),
+                            OperandKind::Function(callee) if callee == fid
+                        )
+                ) {
+                    continue;
                 }
+                let index = match block_index.entry((caller, block)) {
+                    std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let index = grouped.len();
+                        grouped.push((caller, block, Vec::new()));
+                        entry.insert(index);
+                        index
+                    }
+                };
+                grouped[index].2.push(inst);
             }
+            let mut replacements: FastHashMap<LocalId, LocalId> = FastHashMap::default();
+            let mut replaced_caller = None;
             for (caller, block, sites) in grouped {
+                if replaced_caller != Some(caller) {
+                    if let Some(previous) = replaced_caller {
+                        self.module.replace_local_uses_many(previous, &replacements);
+                        replacements = FastHashMap::default();
+                    }
+                    replaced_caller = Some(caller);
+                }
                 let base = self.module.functions[caller].blocks[block].insts.clone();
                 let mut expansions = Vec::with_capacity(sites.len());
                 for inst in sites {
-                    let added = self.expand_struct_return_call(
-                        caller, block, inst, old_ret, literal, &fields, new_fn_ty,
+                    let first_slot = *next_slots
+                        .entry(caller)
+                        .or_insert_with(|| next_unnamed_local_slot(&self.module.functions[caller]));
+                    let (added, old_local, result, next_slot) = self.expand_struct_return_call(
+                        caller, block, inst, old_ret, literal, &fields, new_fn_ty, first_slot,
                     )?;
+                    next_slots.insert(caller, next_slot);
+                    replacements.insert(old_local, result);
                     expansions.push((inst, added));
                 }
+                let expansion_at: FastHashMap<InstId, &[InstId]> = expansions
+                    .iter()
+                    .map(|(inst, added)| (*inst, added.as_slice()))
+                    .collect();
                 let mut order = Vec::with_capacity(base.len());
                 for inst in base {
-                    if let Some((_, added)) = expansions.iter().find(|(old, _)| *old == inst) {
+                    if let Some(added) = expansion_at.get(&inst) {
                         order.extend(added.iter().copied());
                     } else {
                         order.push(inst);
                     }
                 }
                 self.module.functions[caller].blocks[block].insts = order;
+            }
+            if let Some(caller) = replaced_caller {
+                self.module.replace_local_uses_many(caller, &replacements);
             }
         }
         Ok(())
@@ -2958,19 +3043,20 @@ impl Reader {
         literal: TypeId,
         fields: &[TypeId],
         new_fn_ty: TypeId,
-    ) -> Result<Vec<InstId>> {
-        let (old_local, mut call_inst, first_slot) = {
+        mut first_slot: u32,
+    ) -> Result<(Vec<InstId>, LocalId, LocalId, u32)> {
+        let (old_local, mut call_inst) = {
             let function = &self.module.functions[caller];
             let old_local = function
                 .inst_result(inst)
                 .ok_or_else(|| Error::bitcode("struct-return call has no result"))?;
             let call_inst = function.insts[inst].clone();
-            let mut first_slot = next_unnamed_local_slot(function);
             if function.local_name(old_local).is_none() || function.local_name_is_slot(old_local) {
                 first_slot -= 1;
             }
-            (old_local, call_inst, first_slot)
+            (old_local, call_inst)
         };
+        let next_slot = first_slot + 1 + 2 * fields.len() as u32;
         let (tail, mut data) = match &call_inst.kind {
             InstKind::Call { tail, data } => (*tail, (**data).clone()),
             _ => return Err(Error::bitcode("struct-return site is not a call")),
@@ -3037,13 +3123,70 @@ impl Reader {
             OperandKind::Local(local) => local,
             _ => return Err(Error::bitcode("struct-return expansion produced no value")),
         };
-        self.module.replace_local_uses(caller, old_local, result);
         self.module.functions[caller].set_inst_result(inst, None);
-        Ok(added)
+        Ok((added, old_local, result, next_slot))
+    }
+
+    /// Collects every call, invoke and callbr by the function it calls, so a
+    /// pass that rewrites the calls of many declarations does not scan the
+    /// module once per declaration.
+    fn call_sites_by_callee(&self) -> FastHashMap<FuncId, Vec<(FuncId, BlockId, InstId)>> {
+        let mut call_sites: FastHashMap<FuncId, Vec<(FuncId, BlockId, InstId)>> =
+            FastHashMap::default();
+        for (function_id, function) in self.module.functions.iter() {
+            for (block_id, block) in function.blocks.iter() {
+                for &inst_id in &block.insts {
+                    let inst = &function.insts[inst_id];
+                    let data = match &inst.kind {
+                        InstKind::Call { data, .. }
+                        | InstKind::CallBr { data, .. }
+                        | InstKind::Invoke { data, .. } => data,
+                        _ => continue,
+                    };
+                    let callee = match data.callee.kind() {
+                        OperandKind::Function(callee) => Some(callee),
+                        OperandKind::Const(constant) => match self.module.constant(constant).kind {
+                            ConstKind::Function(callee) => Some(callee),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(callee) = callee {
+                        call_sites.entry(callee).or_default().push((
+                            function_id,
+                            block_id,
+                            inst_id,
+                        ));
+                    }
+                }
+            }
+        }
+        call_sites
     }
 
     fn remangle_legacy_pointer_intrinsics(&mut self) {
         let functions: Vec<FuncId> = self.module.functions.iter().map(|(id, _)| id).collect();
+        let call_sites = self.call_sites_by_callee();
+        let old_pointer_suffixes: Vec<(String, String)> = self
+            .old_pointer_elements
+            .iter()
+            .filter_map(|(index, pointee)| {
+                let ty = self.type_at(*index as u64).ok()?;
+                match self.module.types.get(ty) {
+                    Type::Pointer(addrspace) => Some((*addrspace, *pointee)),
+                    _ => None,
+                }
+            })
+            .map(|(addrspace, pointee)| {
+                (
+                    format!(
+                        "p{addrspace}{}",
+                        llvm_rust_ir::mangle_type(&self.module.types, pointee)
+                    ),
+                    format!("p{addrspace}"),
+                )
+            })
+            .collect();
         for fid in functions {
             if !self.module.functions[fid].is_declaration {
                 continue;
@@ -3104,24 +3247,9 @@ impl Reader {
                 }
                 element_types.push((index, pointee));
             }
-            let old_pointers: Vec<(u32, TypeId)> = self
-                .old_pointer_elements
-                .iter()
-                .filter_map(|(index, pointee)| {
-                    let ty = self.type_at(*index as u64).ok()?;
-                    match self.module.types.get(ty) {
-                        Type::Pointer(addrspace) => Some((*addrspace, *pointee)),
-                        _ => None,
-                    }
-                })
-                .collect();
-            for (addrspace, pointee) in old_pointers {
-                let suffix = format!(
-                    "p{addrspace}{}",
-                    llvm_rust_ir::mangle_type(&self.module.types, pointee)
-                );
-                if canonical.contains(&suffix) {
-                    canonical = canonical.replace(&suffix, &format!("p{addrspace}"));
+            for (suffix, replacement) in &old_pointer_suffixes {
+                if canonical.contains(suffix) {
+                    canonical = canonical.replace(suffix, replacement);
                 }
             }
             if canonical == name {
@@ -3150,36 +3278,34 @@ impl Reader {
                 || name.starts_with("llvm.ptr.annotation.")
                 || name.starts_with("llvm.var.annotation")
                 || name.starts_with("llvm.annotation.");
-            for (function_id, function) in self.module.functions.iter() {
-                for (inst_id, inst) in function.insts.iter() {
-                    let data = match &inst.kind {
-                        InstKind::Call { data, .. }
-                        | InstKind::CallBr { data, .. }
-                        | InstKind::Invoke { data, .. } => data,
-                        _ => continue,
-                    };
-                    if !matches!(data.callee.kind(), OperandKind::Function(callee) if callee == fid)
-                    {
+            for &(function_id, _, inst_id) in call_sites.get(&fid).map(Vec::as_slice).unwrap_or(&[])
+            {
+                let data = match &self.module.functions[function_id].insts[inst_id].kind {
+                    InstKind::Call { data, .. }
+                    | InstKind::CallBr { data, .. }
+                    | InstKind::Invoke { data, .. } => data,
+                    _ => continue,
+                };
+                if !matches!(data.callee.kind(), OperandKind::Function(callee) if callee == fid) {
+                    continue;
+                }
+                if skip_elementtype {
+                    continue;
+                }
+                for (index, pointee) in &element_types {
+                    if *index >= data.arg_attrs.len() {
                         continue;
                     }
-                    if skip_elementtype {
+                    let attrs = data.arg_attrs[*index].as_ref();
+                    if attrs.iter().any(|attr| attr.0.starts_with("elementtype")) {
                         continue;
                     }
-                    for (index, pointee) in &element_types {
-                        if *index >= data.arg_attrs.len() {
-                            continue;
-                        }
-                        let attrs = data.arg_attrs[*index].as_ref();
-                        if attrs.iter().any(|attr| attr.0.starts_with("elementtype")) {
-                            continue;
-                        }
-                        let mut text = String::from("elementtype(");
-                        llvm_rust_ir::ty::write_type(&mut text, &self.module.types, *pointee);
-                        text.push(')');
-                        let mut attrs = attrs.clone();
-                        attrs.push(Attribute(text));
-                        updates.push((function_id, inst_id, *index, Arc::new(attrs)));
-                    }
+                    let mut text = String::from("elementtype(");
+                    llvm_rust_ir::ty::write_type(&mut text, &self.module.types, *pointee);
+                    text.push(')');
+                    let mut attrs = attrs.clone();
+                    attrs.push(Attribute(text));
+                    updates.push((function_id, inst_id, *index, Arc::new(attrs)));
                 }
             }
             for (function_id, inst_id, index, attrs) in updates {
@@ -3203,13 +3329,25 @@ impl Reader {
     fn upgrade_denormal_fp_math(&mut self) -> Result<()> {
         const IEEE: (u8, u8) = (1, 1);
         let functions: Vec<FuncId> = self.module.functions.iter().map(|(id, _)| id).collect();
+        // Functions share attribute lists: scan and rewrite each list once.
+        let mut rewritten: FastHashMap<usize, Option<Arc<Vec<Attribute>>>> = FastHashMap::default();
         for fid in functions {
             let attrs = Arc::clone(&self.module.functions[fid].attrs);
+            let key = Arc::as_ptr(&attrs) as usize;
+            if let Some(rewritten) = rewritten.get(&key) {
+                if let Some(rewritten) = rewritten {
+                    let group = self.list_attribute_group(rewritten)?;
+                    self.module.functions[fid].attrs = Arc::clone(rewritten);
+                    self.module.functions[fid].set_attr_group(Some(group));
+                }
+                continue;
+            }
             // Copy the list only for a function that has the attributes.
             if !attrs.iter().any(|attr| {
                 string_attribute_value(&attr.0, "denormal-fp-math").is_some()
                     || string_attribute_value(&attr.0, "denormal-fp-math-f32").is_some()
             }) {
+                rewritten.insert(key, None);
                 continue;
             }
             let mut base = None;
@@ -3245,23 +3383,35 @@ impl Reader {
             retained.insert(position, Attribute(text));
             let retained = Arc::new(retained);
             self.module.functions[fid].attrs = Arc::clone(&retained);
-            let group = self.attribute_group(&retained)?;
+            let group = self.list_attribute_group(&retained)?;
             self.module.functions[fid].set_attr_group(Some(group));
+            rewritten.insert(key, Some(retained));
         }
         Ok(())
     }
 
     fn upgrade_amdgpu_unsafe_fp_atomics(&mut self) -> Result<()> {
         let functions: Vec<FuncId> = self.module.functions.iter().map(|(id, _)| id).collect();
+        let mut rewritten: FastHashMap<usize, Option<Arc<Vec<Attribute>>>> = FastHashMap::default();
         for fid in functions {
             if self.module.functions[fid].is_declaration {
                 continue;
             }
             let attrs = Arc::clone(&self.module.functions[fid].attrs);
+            let key = Arc::as_ptr(&attrs) as usize;
+            if let Some(rewritten) = rewritten.get(&key) {
+                if let Some(rewritten) = rewritten {
+                    let group = self.list_attribute_group(rewritten)?;
+                    self.module.functions[fid].attrs = Arc::clone(rewritten);
+                    self.module.functions[fid].set_attr_group(Some(group));
+                }
+                continue;
+            }
             if !attrs
                 .iter()
                 .any(|attr| string_attribute_value(&attr.0, "amdgpu-unsafe-fp-atomics").is_some())
             {
+                rewritten.insert(key, None);
                 continue;
             }
             let mut enabled = false;
@@ -3283,9 +3433,10 @@ impl Reader {
             let group = if retained.is_empty() {
                 None
             } else {
-                Some(self.attribute_group(&retained)?)
+                Some(self.list_attribute_group(&retained)?)
             };
             self.module.functions[fid].set_attr_group(group);
+            rewritten.insert(key, Some(retained));
             if !enabled {
                 continue;
             }
@@ -3363,6 +3514,7 @@ impl Reader {
 
     fn fill_legacy_type_attributes(&mut self) {
         let functions: Vec<FuncId> = self.module.functions.iter().map(|(id, _)| id).collect();
+        let mut param_fills = Vec::new();
         for fid in functions {
             let Some(pointees) = self.function_param_pointees.get(&fid).cloned() else {
                 continue;
@@ -3379,13 +3531,16 @@ impl Reader {
                     .old_function_param_types_by_id
                     .get(&self.module.functions[fid].ty)
                     .and_then(|types| types.get(index).copied());
-                if let Some(filled) = self.fill_pointer_type_attributes(&attrs, pointee, sret_ty) {
-                    self.module.functions[fid].set_param_attrs(index, filled);
-                }
+                param_fills.push((fid, index, attrs, pointee, sret_ty));
+            }
+        }
+        for (fid, index, attrs, pointee, sret_ty) in param_fills {
+            if let Some(filled) = self.fill_pointer_type_attributes(&attrs, pointee, sret_ty) {
+                self.module.functions[fid].set_param_attrs(index, filled);
             }
         }
 
-        let mut updates = Vec::new();
+        let mut pending = Vec::new();
         for fid in self.module.functions.iter().map(|(id, _)| id) {
             if self.module.functions[fid].is_declaration {
                 continue;
@@ -3408,13 +3563,15 @@ impl Reader {
                         let Some(Some(pointee)) = pointees.get(index).copied() else {
                             continue;
                         };
-                        if let Some(filled) =
-                            self.fill_pointer_type_attributes(attrs, pointee, None)
-                        {
-                            updates.push((fid, inst, index, filled));
-                        }
+                        pending.push((fid, inst, index, Arc::clone(attrs), pointee));
                     }
                 }
+            }
+        }
+        let mut updates = Vec::new();
+        for (fid, inst, index, attrs, pointee) in pending {
+            if let Some(filled) = self.fill_pointer_type_attributes(&attrs, pointee, None) {
+                updates.push((fid, inst, index, filled));
             }
         }
         for (fid, inst, index, filled) in updates {
@@ -3775,7 +3932,7 @@ impl Reader {
             if attrs.is_empty() {
                 None
             } else {
-                Some(self.attribute_group(&attrs)?)
+                Some(self.list_attribute_group(&attrs)?)
             }
         };
         let sanitizer = record.operands.get(18).copied().unwrap_or(0);
@@ -4169,7 +4326,7 @@ impl Reader {
                 u32::MAX => {
                     function.attrs = attrs.clone();
                     if !attrs.is_empty() {
-                        function.set_attr_group(Some(self.attribute_group(attrs)?));
+                        function.set_attr_group(Some(self.list_attribute_group(attrs)?));
                     }
                 }
                 _ => {
@@ -4305,13 +4462,17 @@ impl Reader {
         let old_param_types = self.old_function_param_types_by_id.get(&ty).cloned();
         let attr_list = self.attribute_list(record.operands.get(6).copied().unwrap_or(0))?;
         for (index, attrs) in attr_list.iter() {
+            let implicit_section = *self
+                .attr_has_implicit_section
+                .entry(Arc::as_ptr(attrs) as usize)
+                .or_insert_with(|| {
+                    attrs
+                        .iter()
+                        .any(|attr| attr.0.starts_with("\"implicit-section-name\"=\""))
+                });
             match *index {
                 0 => function.ret_attrs = attrs.clone(),
-                u32::MAX
-                    if !attrs
-                        .iter()
-                        .any(|attr| attr.0.starts_with("\"implicit-section-name\"=\"")) =>
-                {
+                u32::MAX if !implicit_section => {
                     // Functions share the list: neither copy it nor join its
                     // text per function.
                     function.attrs = Arc::clone(attrs);
@@ -7104,32 +7265,63 @@ impl Reader {
         }
     }
 
-    fn constant_is_all_ones(&self, id: ConstId) -> bool {
-        let constant = self.module.constant(id);
-        match &constant.kind {
-            ConstKind::Int(value) => match self.module.types.get(constant.ty) {
-                Type::Int(width) => *value & int_mask(*width) == int_mask(*width),
-                Type::Vector { elem, .. } => match self.module.types.get(*elem) {
-                    Type::Int(width) => *value & int_mask(*width) == int_mask(*width),
-                    _ => false,
-                },
-                _ => false,
-            },
-            ConstKind::Float(bits) => match self.module.types.get(constant.ty) {
-                Type::Float(llvm_rust_ir::FloatKind::Float) => {
-                    *bits & u64::from(u32::MAX) == u64::from(u32::MAX)
-                }
-                Type::Float(llvm_rust_ir::FloatKind::Double) => *bits == u64::MAX,
-                _ => false,
-            },
-            ConstKind::Aggregate(values) => {
-                !values.is_empty() && values.iter().all(|value| self.constant_is_all_ones(*value))
-            }
-            _ => false,
+    fn constant_is_all_ones(&mut self, id: ConstId) -> bool {
+        if let Some(&ones) = self.all_ones_constants.get(&id) {
+            return ones;
         }
+        let mut stack = vec![(id, false)];
+        while let Some((current, expanded)) = stack.pop() {
+            if self.all_ones_constants.contains_key(&current) {
+                continue;
+            }
+            let constant = self.module.constant(current);
+            let ones = match &constant.kind {
+                ConstKind::Int(value) => Some(match self.module.types.get(constant.ty) {
+                    Type::Int(width) => *value & int_mask(*width) == int_mask(*width),
+                    Type::Vector { elem, .. } => match self.module.types.get(*elem) {
+                        Type::Int(width) => *value & int_mask(*width) == int_mask(*width),
+                        _ => false,
+                    },
+                    _ => false,
+                }),
+                ConstKind::Float(bits) => Some(match self.module.types.get(constant.ty) {
+                    Type::Float(llvm_rust_ir::FloatKind::Float) => {
+                        *bits & u64::from(u32::MAX) == u64::from(u32::MAX)
+                    }
+                    Type::Float(llvm_rust_ir::FloatKind::Double) => *bits == u64::MAX,
+                    _ => false,
+                }),
+                ConstKind::Aggregate(values) => {
+                    if expanded {
+                        Some(
+                            !values.is_empty()
+                                && values.iter().all(|value| {
+                                    self.all_ones_constants.get(value).copied().unwrap_or(false)
+                                }),
+                        )
+                    } else {
+                        stack.push((current, true));
+                        for value in values.iter().rev() {
+                            stack.push((*value, false));
+                        }
+                        None
+                    }
+                }
+                _ => Some(false),
+            };
+            if let Some(ones) = ones {
+                self.all_ones_constants.insert(current, ones);
+            }
+        }
+        self.all_ones_constants.get(&id).copied().unwrap_or(false)
     }
 
-    fn fold_bitcast(&self, target: TypeId, source_ty: TypeId, value: ConstId) -> Option<ConstKind> {
+    fn fold_bitcast(
+        &mut self,
+        target: TypeId,
+        source_ty: TypeId,
+        value: ConstId,
+    ) -> Option<ConstKind> {
         if self.constant_is_all_ones(value) {
             return match self.module.types.get(target) {
                 Type::Int(width) => Some(ConstKind::Int(int_mask(*width))),
@@ -10191,7 +10383,7 @@ impl Reader {
                 let call_attr_group = if call_attrs.is_empty() {
                     None
                 } else {
-                    Some(self.attribute_group(&call_attrs)?)
+                    Some(self.list_attribute_group(&call_attrs)?)
                 };
                 Ok((
                     InstKind::Call {
@@ -10280,7 +10472,7 @@ impl Reader {
                 let call_attr_group = if call_attrs.is_empty() {
                     None
                 } else {
-                    Some(self.attribute_group(&call_attrs)?)
+                    Some(self.list_attribute_group(&call_attrs)?)
                 };
                 let empty_attrs = Arc::new(Vec::new());
                 let mut arg_attrs = vec![empty_attrs; args.len()];
@@ -10430,7 +10622,7 @@ impl Reader {
                 let call_attr_group = if call_attrs.is_empty() {
                     None
                 } else {
-                    Some(self.attribute_group(&call_attrs)?)
+                    Some(self.list_attribute_group(&call_attrs)?)
                 };
                 let empty_attrs = Arc::new(Vec::new());
                 let mut arg_attrs = vec![empty_attrs; args.len()];
@@ -10594,7 +10786,7 @@ impl Reader {
                 let call_attr_group = if call_attrs.is_empty() {
                     None
                 } else {
-                    Some(self.attribute_group(&call_attrs)?)
+                    Some(self.list_attribute_group(&call_attrs)?)
                 };
                 let empty_attrs = Arc::new(Vec::new());
                 let mut arg_attrs = vec![empty_attrs; args.len()];
@@ -11829,6 +12021,7 @@ mod tests {
             constant_type_index: None,
             types: Vec::new(),
             named_type_slots: FastHashSet::default(),
+            all_ones_constants: FastHashMap::default(),
             values: Vec::new(),
             pending_globals: Vec::new(),
             pending_personalities: Vec::new(),
@@ -11842,6 +12035,9 @@ mod tests {
             attr_groups,
             attr_group_texts: HashMap::default(),
             list_attr_groups: FastHashMap::default(),
+            attr_has_implicit_section: FastHashMap::default(),
+            filled_pointer_attrs: FastHashMap::default(),
+            without_align_cache: std::cell::RefCell::new(FastHashMap::default()),
             asm_cpu: None,
             asm_features: None,
             attr_lists: Vec::new(),

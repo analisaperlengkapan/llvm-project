@@ -229,6 +229,10 @@ struct FunctionExtras {
     prefix: Option<Operand>,
     prologue: Option<Operand>,
     metadata: Option<Vec<MetadataAttachment>>,
+    /// Instructions an upgrade pass replaces with several others. Rebuilt
+    /// once per block, so replacing n calls in one block stays linear.
+    pending_inst_replacements:
+        Option<FastHashMap<BlockId, (usize, FastHashMap<InstId, Vec<InstId>>)>>,
 }
 
 impl FunctionExtras {
@@ -250,6 +254,7 @@ impl FunctionExtras {
             && self.prefix.is_none()
             && self.prologue.is_none()
             && self.metadata.is_none()
+            && self.pending_inst_replacements.is_none()
     }
 }
 
@@ -1084,6 +1089,55 @@ impl Function {
         self.blocks[block].insts.retain(|&id| id != inst);
         self.set_inst_result(inst, None);
         self.inst_metadata.clear(inst);
+    }
+
+    /// Replaces `old` with `new` when the block is next rebuilt.
+    ///
+    /// `original_len` is the block's length before the `new` instructions
+    /// were appended. Deferring lets an upgrade pass replace many calls in
+    /// one block without scanning the block once per call; call
+    /// [`Function::flush_inst_replacements`] before anyone reads the block.
+    pub(crate) fn defer_inst_replacement(
+        &mut self,
+        block: BlockId,
+        original_len: usize,
+        old: InstId,
+        new: &[InstId],
+    ) {
+        let extras = self
+            .extras
+            .get_or_insert_with(|| Box::new(FunctionExtras::default()));
+        let pending = extras
+            .pending_inst_replacements
+            .get_or_insert_with(FastHashMap::default);
+        pending
+            .entry(block)
+            .or_insert_with(|| (original_len, FastHashMap::default()))
+            .1
+            .insert(old, new.to_vec());
+    }
+
+    /// Rebuilds every block with deferred replacements, once per block.
+    pub(crate) fn flush_inst_replacements(&mut self) {
+        let Some(extras) = self.extras.as_mut() else {
+            return;
+        };
+        let Some(pending) = extras.pending_inst_replacements.take() else {
+            return;
+        };
+        for (block, (original_len, replacements)) in pending {
+            let insts = &mut self.blocks[block].insts;
+            let end = original_len.min(insts.len());
+            let mut rebuilt = Vec::with_capacity(insts.len());
+            for &inst in &insts[..end] {
+                match replacements.get(&inst) {
+                    Some(new) => rebuilt.extend_from_slice(new),
+                    None => rebuilt.push(inst),
+                }
+            }
+            *insts = rebuilt;
+        }
+        self.drop_empty_extras();
     }
 
     /// Reserves room for exactly `additional` more instructions: their

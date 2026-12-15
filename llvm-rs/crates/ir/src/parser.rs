@@ -506,21 +506,40 @@ fn is_legacy_nvvm_intrinsic(name: &str, params: usize) -> bool {
 
 fn resolve_global_attr_groups(parser: &mut Parser<'_>) {
     let pending = std::mem::take(&mut parser.pending_global_attr_groups);
+    let mut next_group = parser
+        .module
+        .attr_groups()
+        .iter()
+        .map(|(id, _)| *id)
+        .max()
+        .map_or(0, |id| id + 1);
+    let mut combined: FastHashMap<(Option<u32>, String), u32> = FastHashMap::default();
     for (global, base, inline) in pending {
+        // A group reference alone keeps the group: it is already canonical,
+        // and copying it per global would cost globals x group size.
+        if inline.is_empty() {
+            if let Some(base) = base {
+                parser.module.globals[global].attr_group = Some(base);
+            }
+            continue;
+        }
+        let inline_text = inline
+            .iter()
+            .map(|attr| attr.0.trim())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if let Some(&id) = combined.get(&(base, inline_text.clone())) {
+            parser.module.globals[global].attr_group = Some(id);
+            continue;
+        }
         let mut text = base
             .and_then(|id| parser.module.attr_group_text(id))
             .unwrap_or_default()
             .to_string();
-        if !text.trim().is_empty() && !inline.is_empty() {
+        if !text.trim().is_empty() {
             text.push(' ');
         }
-        text.push_str(
-            &inline
-                .iter()
-                .map(|attr| attr.0.trim())
-                .collect::<Vec<_>>()
-                .join(" "),
-        );
+        text.push_str(&inline_text);
         let mut keywords = Vec::new();
         let mut strings = Vec::new();
         for attr in split_attribute_body(&text)
@@ -536,15 +555,11 @@ fn resolve_global_attr_groups(parser: &mut Parser<'_>) {
         strings.sort_by(|left, right| attribute_key(&left.0).cmp(attribute_key(&right.0)));
         keywords.extend(strings);
         let body = canonicalize_attribute_group(&keywords);
-        let id = parser
-            .module
-            .attr_groups()
-            .iter()
-            .map(|(id, _)| *id)
-            .max()
-            .map_or(0, |id| id + 1);
+        let id = next_group;
+        next_group += 1;
         parser.module.push_attr_group(id, body);
         parser.module.globals[global].attr_group = Some(id);
+        combined.insert((base, inline_text), id);
     }
 }
 
@@ -722,16 +737,16 @@ fn take_align(text: &mut String) -> Option<u64> {
 }
 
 fn normalize_function_aligns(module: &mut crate::module::Module) {
-    let mut group_aligns = Vec::new();
-    let mut empty_groups = Vec::new();
+    let mut group_aligns: FastHashMap<u32, u64> = FastHashMap::default();
+    let mut empty_groups: FastHashSet<u32> = FastHashSet::default();
     module.update_attr_groups(|groups| {
         for (id, text) in groups.iter_mut() {
             if let Some(align) = take_align(text) {
-                group_aligns.push((*id, align));
+                group_aligns.insert(*id, align);
             }
             *text = text.trim().to_string();
             if text.is_empty() {
-                empty_groups.push(*id);
+                empty_groups.insert(*id);
             }
         }
         if !empty_groups.is_empty() {
@@ -748,8 +763,8 @@ fn normalize_function_aligns(module: &mut crate::module::Module) {
                 if let Some(group) = text.strip_prefix('#').and_then(|id| id.parse().ok())
                     && empty_groups.contains(&group)
                 {
-                    if let Some((_, value)) = group_aligns.iter().find(|(id, _)| *id == group) {
-                        align = Some(*value);
+                    if let Some(&value) = group_aligns.get(&group) {
+                        align = Some(value);
                     }
                     return false;
                 }
@@ -765,8 +780,8 @@ fn normalize_function_aligns(module: &mut crate::module::Module) {
         if let Some(group) = attr_group
             && empty_groups.contains(&group)
         {
-            if let Some((_, value)) = group_aligns.iter().find(|(id, _)| *id == group) {
-                align = Some(*value);
+            if let Some(&value) = group_aligns.get(&group) {
+                align = Some(value);
             }
             function.set_attr_group(None);
         }
@@ -779,14 +794,14 @@ fn normalize_function_aligns(module: &mut crate::module::Module) {
             else {
                 continue;
             };
-            if let Some((_, value)) = group_aligns.iter().find(|(id, _)| *id == group) {
-                align = Some(*value);
+            if let Some(&value) = group_aligns.get(&group) {
+                align = Some(value);
             }
         }
         if let Some(group) = function.attr_group()
-            && let Some((_, value)) = group_aligns.iter().find(|(id, _)| *id == group)
+            && let Some(&value) = group_aligns.get(&group)
         {
-            align = Some(*value);
+            align = Some(value);
         }
         if align.is_some() {
             function.set_align(align);
@@ -2915,6 +2930,10 @@ pub fn upgrade_mem_intrinsics(module: &mut Module) {
     if upgraded.is_empty() {
         return;
     }
+    let upgraded: FastHashMap<FuncId, (TypeId, bool)> = upgraded
+        .into_iter()
+        .map(|(id, ty, is_memset)| (id, (ty, is_memset)))
+        .collect();
     let function_ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
     for fid in function_ids {
         if module.functions[fid].is_declaration {
@@ -2931,12 +2950,11 @@ pub fn upgrade_mem_intrinsics(module: &mut Module) {
                     InstKind::Call { data, .. }
                     | InstKind::CallBr { data, .. }
                     | InstKind::Invoke { data, .. } => match data.callee.kind() {
-                        OperandKind::Function(callee) => upgraded
-                            .iter()
-                            .find(|(id, _, _)| *id == callee)
-                            .map(|(_, ty, memset)| {
-                                (*ty, *memset, data.args.clone(), data.arg_attrs.clone())
-                            }),
+                        OperandKind::Function(callee) => {
+                            upgraded.get(&callee).map(|&(ty, is_memset)| {
+                                (ty, is_memset, data.args.clone(), data.arg_attrs.clone())
+                            })
+                        }
                         _ => None,
                     },
                     _ => None,
@@ -3070,6 +3088,10 @@ pub fn upgrade_bf16_intrinsics(module: &mut Module) {
     if upgraded.is_empty() {
         return;
     }
+    let upgraded: FastHashMap<FuncId, (TypeId, Vec<TypeId>)> = upgraded
+        .into_iter()
+        .map(|(id, ty, params)| (id, (ty, params)))
+        .collect();
     let function_ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
     for fid in function_ids {
         if module.functions[fid].is_declaration {
@@ -3101,9 +3123,8 @@ pub fn upgrade_bf16_intrinsics(module: &mut Module) {
                     | InstKind::CallBr { data, .. }
                     | InstKind::Invoke { data, .. } => match data.callee.kind() {
                         OperandKind::Function(callee) => upgraded
-                            .iter()
-                            .find(|(id, _, _)| *id == callee)
-                            .map(|(_, ty, params)| (*ty, params.clone(), data.args.clone())),
+                            .get(&callee)
+                            .map(|(ty, params)| (*ty, params.clone(), data.args.clone())),
                         _ => None,
                     },
                     _ => None,
@@ -3554,8 +3575,32 @@ pub fn upgrade_annotation_intrinsics(module: &mut Module) -> bool {
     true
 }
 
+/// The calls in the module, grouped by callee. Upgrades that rewrite every
+/// call to one declaration build this once instead of rescanning every
+/// function for each declaration.
+fn call_sites_by_callee(
+    module: &Module,
+) -> FastHashMap<FuncId, Vec<(FuncId, crate::inst::InstId)>> {
+    let mut sites: FastHashMap<FuncId, Vec<(FuncId, crate::inst::InstId)>> = FastHashMap::default();
+    for (fid, function) in module.functions.iter() {
+        for (inst, instruction) in function.insts.iter() {
+            let data = match &instruction.kind {
+                InstKind::Call { data, .. }
+                | InstKind::Invoke { data, .. }
+                | InstKind::CallBr { data, .. } => data,
+                _ => continue,
+            };
+            if let OperandKind::Function(callee) = data.callee.kind() {
+                sites.entry(callee).or_default().push((fid, inst));
+            }
+        }
+    }
+    sites
+}
+
 fn upgrade_coro_end_intrinsic(module: &mut Module) {
     let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
+    let call_sites = call_sites_by_callee(module);
     let token_ty = module.types.token();
     let none = module.const_null(token_ty);
     for id in ids {
@@ -3575,13 +3620,14 @@ fn upgrade_coro_end_intrinsic(module: &mut Module) {
         let signature: Vec<(Option<Symbol>, TypeId)> =
             vec![(None, params[0]), (None, params[1]), (None, token_ty)];
         module.functions[id].replace_signature(new_ty, &signature);
-        for function in module.functions.values_mut() {
-            for inst in function.insts.values_mut() {
-                let (InstKind::Call { data, .. } | InstKind::Invoke { data, .. }) = &mut inst.kind
+        if let Some(sites) = call_sites.get(&id) {
+            for &(fid, inst) in sites {
+                let (InstKind::Call { data, .. } | InstKind::Invoke { data, .. }) =
+                    &mut module.functions[fid].insts[inst].kind
                 else {
                     continue;
                 };
-                if data.callee.kind() != OperandKind::Function(id) || data.args.len() != 2 {
+                if data.args.len() != 2 {
                     continue;
                 }
                 data.args.push(Operand::constant(token_ty, none));
@@ -3593,6 +3639,7 @@ fn upgrade_coro_end_intrinsic(module: &mut Module) {
 
 fn upgrade_objectsize_intrinsics(module: &mut Module) {
     let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
+    let call_sites = call_sites_by_callee(module);
     let i1_ty = module.types.int(1);
     let false_value = module.const_int(i1_ty, 0);
     let overload = |module: &Module, id: FuncId| -> Option<(u32, u32)> {
@@ -3657,20 +3704,18 @@ fn upgrade_objectsize_intrinsics(module: &mut Module) {
         let key = (*width, *addrspace);
         if let Some(&existing) = canonical.get(&key) {
             let existing_ty = module.functions[existing].ty;
-            for function in module.functions.values_mut() {
-                for inst in function.insts.values_mut() {
+            if let Some(sites) = call_sites.get(&id) {
+                for &(fid, inst) in sites {
                     let (InstKind::Call { data, .. } | InstKind::Invoke { data, .. }) =
-                        &mut inst.kind
+                        &mut module.functions[fid].insts[inst].kind
                     else {
                         continue;
                     };
-                    if data.callee.kind() == OperandKind::Function(id) {
-                        data.callee = Operand::function(existing_ty, existing);
-                        while data.args.len() < 4 {
-                            data.args.push(Operand::constant(i1_ty, false_value));
-                        }
-                        data.fn_ty = existing_ty;
+                    data.callee = Operand::function(existing_ty, existing);
+                    while data.args.len() < 4 {
+                        data.args.push(Operand::constant(i1_ty, false_value));
                     }
+                    data.fn_ty = existing_ty;
                 }
             }
             module.retire_function(id);
@@ -3686,15 +3731,13 @@ fn upgrade_objectsize_intrinsics(module: &mut Module) {
         let signature: Vec<(Option<Symbol>, TypeId)> =
             new_params.iter().map(|ty| (None, *ty)).collect();
         module.functions[id].replace_signature(new_ty, &signature);
-        for function in module.functions.values_mut() {
-            for inst in function.insts.values_mut() {
-                let (InstKind::Call { data, .. } | InstKind::Invoke { data, .. }) = &mut inst.kind
+        if let Some(sites) = call_sites.get(&id) {
+            for &(fid, inst) in sites {
+                let (InstKind::Call { data, .. } | InstKind::Invoke { data, .. }) =
+                    &mut module.functions[fid].insts[inst].kind
                 else {
                     continue;
                 };
-                if data.callee.kind() != OperandKind::Function(id) {
-                    continue;
-                }
                 while data.args.len() < 4 {
                     data.args.push(Operand::constant(i1_ty, false_value));
                 }
@@ -3773,6 +3816,11 @@ fn upgrade_vector_splice(module: &mut Module) {
     if olds.is_empty() {
         return;
     }
+    let old_index: FastHashMap<FuncId, usize> = olds
+        .iter()
+        .enumerate()
+        .map(|(index, old)| (old.id, index))
+        .collect();
 
     let mut handled = FastHashSet::default();
     let function_ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
@@ -3797,9 +3845,10 @@ fn upgrade_vector_splice(module: &mut Module) {
                     };
                     callee
                 };
-                let Some(old) = olds.iter().find(|old| old.id == callee) else {
+                let Some(&old_index) = old_index.get(&callee) else {
                     continue;
                 };
+                let old = &olds[old_index];
                 let (negative, offset) = {
                     let function = &module.functions[fid];
                     let InstKind::Call { data, .. } = &function.insts[inst].kind else {
@@ -3941,6 +3990,7 @@ fn upgrade_x86_mask3_intrinsics(module: &mut Module) {
             declaration.replace_signature(target_ty, &signature);
         }
         let function = &mut module.functions[item.function];
+        let original_len = function.blocks[item.block].insts.len();
         let fneg = function.add_inst(
             item.block,
             Instruction::new(InstKind::FNeg {
@@ -3994,13 +4044,17 @@ fn upgrade_x86_mask3_intrinsics(module: &mut Module) {
         function.set_inst_result(select, Some(old_result));
         function.define_local(old_result, item.ret_ty, select);
         function.set_local_name(old_result, None);
-        let ids = &mut function.blocks[item.block].insts;
-        ids.retain(|id| *id != fneg && *id != call_inst && *id != mask && *id != select);
-        if let Some(position) = ids.iter().position(|id| *id == item.inst) {
-            ids.splice(position..=position, [fneg, call_inst, mask, select]);
-        }
+        function.defer_inst_replacement(
+            item.block,
+            original_len,
+            item.inst,
+            &[fneg, call_inst, mask, select],
+        );
         function.set_inst_result(item.inst, None);
         module.retire_function(item.callee);
+    }
+    for function in module.functions.values_mut() {
+        function.flush_inst_replacements();
     }
 }
 fn rename_function(module: &mut Module, id: FuncId, name: &str) {
@@ -4042,6 +4096,7 @@ fn upgrade_amdgpu_wmma(module: &mut Module) {
     let i1_ty = module.types.int(1);
     let false_value = module.const_int(i1_ty, 0);
     let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
+    let call_sites = call_sites_by_callee(module);
     for id in ids {
         let name = module.name(module.functions[id].name).to_string();
         if !name.starts_with("llvm.amdgcn.wmma.") && !name.starts_with("llvm.amdgcn.swmmac.") {
@@ -4078,15 +4133,12 @@ fn upgrade_amdgpu_wmma(module: &mut Module) {
         let signature: Vec<(Option<Symbol>, TypeId)> =
             new_params.iter().map(|ty| (None, *ty)).collect();
         module.functions[id].replace_signature(new_ty, &signature);
-        for function in module.functions.values_mut() {
-            let inst_ids: Vec<_> = function.insts.iter().map(|(inst, _)| inst).collect();
-            for inst_id in inst_ids {
-                let InstKind::Call { data, .. } = &mut function.insts[inst_id].kind else {
+        if let Some(sites) = call_sites.get(&id) {
+            for &(fid, inst) in sites {
+                let InstKind::Call { data, .. } = &mut module.functions[fid].insts[inst].kind
+                else {
                     continue;
                 };
-                if data.callee.kind() != OperandKind::Function(id) {
-                    continue;
-                }
                 if is_iu {
                     data.args.push(Operand::constant(i1_ty, false_value));
                 } else if data.args.len() == 6 {
@@ -4227,11 +4279,25 @@ fn upgrade_amdgpu_atomics(module: &mut Module) -> Result<()> {
         }
     }
 
+    let mut dropped_by_block: FastHashMap<(FuncId, BlockId), FastHashSet<crate::inst::InstId>> =
+        FastHashMap::default();
     for (function, block, inst) in dropped {
         if let Some(local) = module.functions[function].inst_result(inst) {
             module.functions[function].set_local_name(local, None);
         }
-        module.functions[function].remove_inst(block, inst);
+        dropped_by_block
+            .entry((function, block))
+            .or_default()
+            .insert(inst);
+    }
+    for ((function, block), insts) in dropped_by_block {
+        module.functions[function].blocks[block]
+            .insts
+            .retain(|inst| !insts.contains(inst));
+        for inst in insts {
+            module.functions[function].set_inst_result(inst, None);
+            module.functions[function].inst_metadata.clear(inst);
+        }
     }
 
     if work.is_empty() {
@@ -4310,12 +4376,7 @@ fn upgrade_amdgpu_atomics(module: &mut Module) -> Result<()> {
         let bf16_elem = module.types.float(FloatKind::BFloat);
         let bf16_ty = module.types.vector(bf16_elem, len, scalable);
         let function = &mut module.functions[item.function];
-        let position = function.blocks[item.block]
-            .insts
-            .iter()
-            .position(|id| *id == item.inst)
-            .unwrap();
-        function.remove_inst(item.block, item.inst);
+        let original_len = function.blocks[item.block].insts.len();
         let cast_in = function.add_inst(
             item.block,
             Instruction::new(InstKind::Cast {
@@ -4361,26 +4422,36 @@ fn upgrade_amdgpu_atomics(module: &mut Module) -> Result<()> {
             None => function.add_local(None, item.ret_ty, cast_out),
         };
         function.set_inst_result(cast_out, Some(out_local));
-        let ids = &mut function.blocks[item.block].insts;
-        ids.retain(|id| *id != cast_in && *id != rmw && *id != cast_out);
-        ids.splice(position..position, [cast_in, rmw, cast_out]);
+        function.defer_inst_replacement(
+            item.block,
+            original_len,
+            item.inst,
+            &[cast_in, rmw, cast_out],
+        );
+        function.set_inst_result(item.inst, None);
+        function.inst_metadata.clear(item.inst);
     }
 
-    for callee in callees {
-        let mut used = false;
-        'outer: for function in module.functions.values() {
-            for block in function.blocks.values() {
-                for &inst in &block.insts {
-                    if let InstKind::Call { data, .. } = &function.insts[inst].kind
-                        && data.callee.kind() == OperandKind::Function(callee)
-                    {
-                        used = true;
-                        break 'outer;
-                    }
+    for function in module.functions.values_mut() {
+        function.flush_inst_replacements();
+    }
+    let mut still_used: FastHashSet<FuncId> = FastHashSet::default();
+    for function in module.functions.values() {
+        for block in function.blocks.values() {
+            for &inst in &block.insts {
+                if let InstKind::Call { data, .. } = &function.insts[inst].kind
+                    && let OperandKind::Function(callee) = data.callee.kind()
+                    && callees.contains(&callee)
+                {
+                    still_used.insert(callee);
                 }
             }
         }
-        if !used {
+    }
+    let mut callees: Vec<FuncId> = callees.into_iter().collect();
+    callees.sort_unstable();
+    for callee in callees {
+        if !still_used.contains(&callee) {
             module.retire_function(callee);
         }
     }
@@ -4459,6 +4530,7 @@ fn upgrade_ptest_intrinsics(module: &mut Module) {
         }
         let new_fn_ty = module.functions[item.callee].ty;
         let function = &mut module.functions[item.function];
+        let original_len = function.blocks[item.block].insts.len();
         let mut casts = Vec::new();
         let mut args = Vec::with_capacity(2);
         for (arg, symbol) in item.args.into_iter().zip(symbols) {
@@ -4485,15 +4557,13 @@ fn upgrade_ptest_intrinsics(module: &mut Module) {
             data.args = args;
             data.fn_ty = new_fn_ty;
         }
-        let ids = &mut function.blocks[item.block].insts;
-        ids.retain(|id| !casts.contains(id));
-        let position = ids
-            .iter()
-            .position(|id| *id == item.inst)
-            .unwrap_or(ids.len());
-        for (offset, cast) in casts.into_iter().enumerate() {
-            ids.insert(position + offset, cast);
-        }
+        let mut replacement = Vec::with_capacity(casts.len() + 1);
+        replacement.extend_from_slice(&casts);
+        replacement.push(item.inst);
+        function.defer_inst_replacement(item.block, original_len, item.inst, &replacement);
+    }
+    for function in module.functions.values_mut() {
+        function.flush_inst_replacements();
     }
 }
 
@@ -4775,6 +4845,11 @@ fn upgrade_target_names(module: &mut Module) {
     if renames.is_empty() {
         return;
     }
+    let rename_index: FastHashMap<FuncId, usize> = renames
+        .iter()
+        .enumerate()
+        .map(|(index, rename)| (rename.old, index))
+        .collect();
 
     let false_value = Operand::constant(i1_ty, module.const_int(i1_ty, 0));
     let function_ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
@@ -4796,9 +4871,10 @@ fn upgrade_target_names(module: &mut Module) {
                 let OperandKind::Function(callee) = data.callee.kind() else {
                     continue;
                 };
-                let Some(rename) = renames.iter().find(|rename| rename.old == callee) else {
+                let Some(&rename_index) = rename_index.get(&callee) else {
                     continue;
                 };
+                let rename = &renames[rename_index];
                 if rename.add_false && data.args.len() + 1 == rename.param_count as usize {
                     data.args.push(false_value);
                     data.arg_attrs.push(empty_attributes());
@@ -5017,6 +5093,7 @@ fn upgrade_tbaa_metadata(module: &mut Module) {
     }
     let i64_ty = module.types.int(64);
     let mut updates = Vec::new();
+    let mut upgraded: FastHashMap<MetadataId, MetadataId> = FastHashMap::default();
     for (function_id, inst_id, attachment) in candidates {
         let old = attachment.node;
         let Metadata::Node { operands, .. } = module.metadata(old).clone() else {
@@ -5026,6 +5103,10 @@ fn upgrade_tbaa_metadata(module: &mut Module) {
             continue;
         }
         if matches!(operands[0], MetadataOperand::Node(_)) && operands.len() >= 3 {
+            continue;
+        }
+        if let Some(&new) = upgraded.get(&old) {
+            updates.push((function_id, inst_id, attachment, new));
             continue;
         }
         let new = if operands.len() == 3 {
@@ -5054,6 +5135,7 @@ fn upgrade_tbaa_metadata(module: &mut Module) {
                 ],
             })
         };
+        upgraded.insert(old, new);
         updates.push((function_id, inst_id, attachment, new));
     }
     for (function_id, inst_id, attachment, new) in updates {
@@ -5100,29 +5182,59 @@ fn tbaa_root(module: &Module, id: MetadataId) -> bool {
     tbaa_node(module, id).is_some_and(|operands| operands.len() < 2)
 }
 
-fn tbaa_scalar(module: &Module, id: MetadataId, visited: &mut FastHashSet<MetadataId>) -> bool {
-    if !visited.insert(id) {
-        return false;
+#[derive(Default)]
+struct TbaaCache {
+    scalar: FastHashMap<MetadataId, bool>,
+    acyclic: FastHashMap<MetadataId, bool>,
+    base_width: FastHashMap<(MetadataId, bool), Option<u32>>,
+    valid: FastHashMap<MetadataId, bool>,
+}
+
+fn tbaa_scalar(module: &Module, id: MetadataId, cache: &mut FastHashMap<MetadataId, bool>) -> bool {
+    if let Some(&scalar) = cache.get(&id) {
+        return scalar;
     }
-    let Some(operands) = tbaa_node(module, id) else {
-        return false;
+    let mut path = Vec::new();
+    let mut seen = FastHashSet::default();
+    let mut current = Some(id);
+    let scalar = loop {
+        let Some(id) = current else {
+            break false;
+        };
+        if let Some(&scalar) = cache.get(&id) {
+            break scalar;
+        }
+        if !seen.insert(id) {
+            break false;
+        }
+        path.push(id);
+        let Some(operands) = tbaa_node(module, id) else {
+            break false;
+        };
+        if operands.len() != 2 && operands.len() != 3 {
+            break false;
+        }
+        if !matches!(
+            tbaa_operand_node(&operands[0]).map(|id| module.metadata(id)),
+            Some(Metadata::String(_))
+        ) {
+            break false;
+        }
+        if operands.len() == 3 && !matches!(tbaa_int(module, &operands[2]), Some((0, _))) {
+            break false;
+        }
+        let Some(parent) = tbaa_operand_node(&operands[1]) else {
+            break false;
+        };
+        if tbaa_root(module, parent) {
+            break true;
+        }
+        current = Some(parent);
     };
-    if operands.len() != 2 && operands.len() != 3 {
-        return false;
+    for id in path {
+        cache.insert(id, scalar);
     }
-    if !matches!(
-        tbaa_operand_node(&operands[0]).map(|id| module.metadata(id)),
-        Some(Metadata::String(_))
-    ) {
-        return false;
-    }
-    if operands.len() == 3 && !matches!(tbaa_int(module, &operands[2]), Some((0, _))) {
-        return false;
-    }
-    let Some(parent) = tbaa_operand_node(&operands[1]) else {
-        return false;
-    };
-    tbaa_root(module, parent) || tbaa_scalar(module, parent, visited)
+    scalar
 }
 
 fn tbaa_new_format(module: &Module, id: MetadataId) -> bool {
@@ -5130,15 +5242,30 @@ fn tbaa_new_format(module: &Module, id: MetadataId) -> bool {
         .is_some_and(|operands| operands.len() >= 4 && tbaa_operand_node(&operands[0]).is_some())
 }
 
-fn tbaa_acyclic(module: &Module, id: MetadataId) -> bool {
-    let mut visited = FastHashSet::default();
+fn tbaa_acyclic(
+    module: &Module,
+    id: MetadataId,
+    cache: &mut FastHashMap<MetadataId, bool>,
+) -> bool {
+    if let Some(&acyclic) = cache.get(&id) {
+        return acyclic;
+    }
+    let mut path = Vec::new();
+    let mut seen = FastHashSet::default();
     let mut current = Some(id);
-    while let Some(id) = current {
-        if !visited.insert(id) {
-            return false;
+    let acyclic = loop {
+        let Some(id) = current else {
+            break true;
+        };
+        if let Some(&acyclic) = cache.get(&id) {
+            break acyclic;
         }
+        if !seen.insert(id) {
+            break false;
+        }
+        path.push(id);
         let Some(operands) = tbaa_node(module, id) else {
-            return false;
+            break false;
         };
         current = if tbaa_new_format(module, id) {
             tbaa_operand_node(&operands[0])
@@ -5147,55 +5274,70 @@ fn tbaa_acyclic(module: &Module, id: MetadataId) -> bool {
         } else {
             tbaa_operand_node(&operands[1])
         };
+    };
+    for id in path {
+        cache.insert(id, acyclic);
     }
-    true
+    acyclic
 }
 
-fn tbaa_base_width(module: &Module, id: MetadataId, new_format: bool) -> Option<u32> {
-    let operands = tbaa_node(module, id)?;
-    if operands.len() < 2 {
-        return None;
+fn tbaa_base_width(
+    module: &Module,
+    id: MetadataId,
+    new_format: bool,
+    cache: &mut TbaaCache,
+) -> Option<u32> {
+    if let Some(&width) = cache.base_width.get(&(id, new_format)) {
+        return width;
     }
-    if operands.len() == 2 {
-        return tbaa_scalar(module, id, &mut FastHashSet::default()).then_some(0);
-    }
-    if new_format {
-        if operands.len() % 3 != 0 || tbaa_int(module, &operands[1]).is_none() {
+    let width = (|| {
+        let operands = tbaa_node(module, id)?;
+        if operands.len() < 2 {
             return None;
         }
-    } else if operands.len() % 2 != 1 {
-        return None;
-    }
-    if !new_format
-        && !matches!(
-            tbaa_operand_node(&operands[0]).map(|id| module.metadata(id)),
-            Some(Metadata::String(_))
-        )
-    {
-        return None;
-    }
-    let start = if new_format { 3 } else { 1 };
-    let step = if new_format { 3 } else { 2 };
-    let mut width = None;
-    let mut previous = None;
-    let mut index = start;
-    while index < operands.len() {
-        let field = tbaa_operand_node(&operands[index])?;
-        tbaa_node(module, field)?;
-        let (offset, offset_width) = tbaa_int(module, &operands[index + 1])?;
-        let entry_width = *width.get_or_insert(offset_width);
-        if entry_width != offset_width {
+        if operands.len() == 2 {
+            return tbaa_scalar(module, id, &mut cache.scalar).then_some(0);
+        }
+        if new_format {
+            if operands.len() % 3 != 0 || tbaa_int(module, &operands[1]).is_none() {
+                return None;
+            }
+        } else if operands.len() % 2 != 1 {
             return None;
         }
-        if previous.is_some_and(|previous| previous > offset) {
+        if !new_format
+            && !matches!(
+                tbaa_operand_node(&operands[0]).map(|id| module.metadata(id)),
+                Some(Metadata::String(_))
+            )
+        {
             return None;
         }
-        previous = Some(offset);
-        if new_format && tbaa_int(module, &operands[index + 2]).is_none() {
-            return None;
+        let start = if new_format { 3 } else { 1 };
+        let step = if new_format { 3 } else { 2 };
+        let mut width = None;
+        let mut previous = None;
+        let mut index = start;
+        while index < operands.len() {
+            let field = tbaa_operand_node(&operands[index])?;
+            tbaa_node(module, field)?;
+            let (offset, offset_width) = tbaa_int(module, &operands[index + 1])?;
+            let entry_width = *width.get_or_insert(offset_width);
+            if entry_width != offset_width {
+                return None;
+            }
+            if previous.is_some_and(|previous| previous > offset) {
+                return None;
+            }
+            previous = Some(offset);
+            if new_format && tbaa_int(module, &operands[index + 2]).is_none() {
+                return None;
+            }
+            index += step;
         }
-        index += step;
-    }
+        width
+    })();
+    cache.base_width.insert((id, new_format), width);
     width
 }
 
@@ -5232,93 +5374,100 @@ fn tbaa_field(
     Some((tbaa_operand_node(&operands[last])?, offset - last_offset))
 }
 
-fn tbaa_valid(module: &Module, id: MetadataId) -> bool {
-    let Some(operands) = tbaa_node(module, id) else {
-        return false;
-    };
-    if operands.is_empty() {
-        return false;
+fn tbaa_valid(module: &Module, id: MetadataId, cache: &mut TbaaCache) -> bool {
+    if let Some(&valid) = cache.valid.get(&id) {
+        return valid;
     }
-    let struct_path = tbaa_operand_node(&operands[0])
-        .is_some_and(|id| tbaa_node(module, id).is_some())
-        && operands.len() >= 3;
-    if !struct_path {
-        return false;
-    }
-    let Some(base) = tbaa_operand_node(&operands[0]) else {
-        return false;
-    };
-    let Some(access) = tbaa_operand_node(&operands[1]) else {
-        return false;
-    };
-    let new_format = tbaa_new_format(module, access);
-    if new_format {
-        if operands.len() != 4 && operands.len() != 5 {
-            return false;
-        }
-        if tbaa_int(module, &operands[3]).is_none() {
-            return false;
-        }
-    } else if operands.len() >= 5 {
-        return false;
-    }
-    let immutability = if new_format { 4 } else { 3 };
-    if operands.len() == immutability + 1
-        && !matches!(tbaa_int(module, &operands[immutability]), Some((0 | 1, _)))
-    {
-        return false;
-    }
-    if !new_format && !tbaa_scalar(module, access, &mut FastHashSet::default()) {
-        return false;
-    }
-    if new_format && !tbaa_acyclic(module, access) {
-        return false;
-    }
-    let Some((mut offset, offset_width)) = tbaa_int(module, &operands[2]) else {
-        return false;
-    };
-    let mut current = base;
-    let mut seen = false;
-    let mut path = FastHashSet::default();
-    while !tbaa_root(module, current) {
-        if !path.insert(current) {
-            return false;
-        }
-        let Some(width) = tbaa_base_width(module, current, new_format) else {
+    let valid = (|| {
+        let Some(operands) = tbaa_node(module, id) else {
             return false;
         };
-        if current == access {
-            seen = true;
+        if operands.is_empty() {
+            return false;
         }
-        if (tbaa_scalar(module, current, &mut FastHashSet::default()) || current == access)
-            && offset != 0
+        let struct_path = tbaa_operand_node(&operands[0])
+            .is_some_and(|id| tbaa_node(module, id).is_some())
+            && operands.len() >= 3;
+        if !struct_path {
+            return false;
+        }
+        let Some(base) = tbaa_operand_node(&operands[0]) else {
+            return false;
+        };
+        let Some(access) = tbaa_operand_node(&operands[1]) else {
+            return false;
+        };
+        let new_format = tbaa_new_format(module, access);
+        if new_format {
+            if operands.len() != 4 && operands.len() != 5 {
+                return false;
+            }
+            if tbaa_int(module, &operands[3]).is_none() {
+                return false;
+            }
+        } else if operands.len() >= 5 {
+            return false;
+        }
+        let immutability = if new_format { 4 } else { 3 };
+        if operands.len() == immutability + 1
+            && !matches!(tbaa_int(module, &operands[immutability]), Some((0 | 1, _)))
         {
             return false;
         }
-        if width != offset_width
-            && !(width == 0 && offset == 0)
-            && !(new_format && width == u32::MAX)
-        {
+        if !new_format && !tbaa_scalar(module, access, &mut cache.scalar) {
             return false;
         }
-        if new_format && seen {
-            break;
+        if new_format && !tbaa_acyclic(module, access, &mut cache.acyclic) {
+            return false;
         }
-        let Some((next, next_offset)) = tbaa_field(module, current, offset, new_format) else {
+        let Some((mut offset, offset_width)) = tbaa_int(module, &operands[2]) else {
             return false;
         };
-        current = next;
-        offset = next_offset;
-    }
-    seen
+        let mut current = base;
+        let mut seen = false;
+        let mut path = FastHashSet::default();
+        while !tbaa_root(module, current) {
+            if !path.insert(current) {
+                return false;
+            }
+            let Some(width) = tbaa_base_width(module, current, new_format, cache) else {
+                return false;
+            };
+            if current == access {
+                seen = true;
+            }
+            if (tbaa_scalar(module, current, &mut cache.scalar) || current == access) && offset != 0
+            {
+                return false;
+            }
+            if width != offset_width
+                && !(width == 0 && offset == 0)
+                && !(new_format && width == u32::MAX)
+            {
+                return false;
+            }
+            if new_format && seen {
+                break;
+            }
+            let Some((next, next_offset)) = tbaa_field(module, current, offset, new_format) else {
+                return false;
+            };
+            current = next;
+            offset = next_offset;
+        }
+        seen
+    })();
+    cache.valid.insert(id, valid);
+    valid
 }
 
 fn strip_invalid_tbaa(module: &mut Module) {
     let mut invalid = false;
+    let mut cache = TbaaCache::default();
     'outer: for (_, function) in module.functions.iter() {
         for inst_id in function.inst_metadata.ids() {
             for attachment in function.inst_metadata.metadata_other_than_dbg(inst_id) {
-                if attachment.kind == "tbaa" && !tbaa_valid(module, attachment.node) {
+                if attachment.kind == "tbaa" && !tbaa_valid(module, attachment.node, &mut cache) {
                     invalid = true;
                     break 'outer;
                 }
@@ -5407,23 +5556,32 @@ fn upgrade_lifetime_intrinsics(module: &mut Module) {
         }
     }
 
+    let mut removed_by_block: FastHashMap<(FuncId, BlockId), FastHashSet<crate::inst::InstId>> =
+        FastHashMap::default();
     for (function_id, block, inst) in removed {
+        removed_by_block
+            .entry((function_id, block))
+            .or_default()
+            .insert(inst);
+    }
+    for ((function_id, block), removed) in removed_by_block {
         let function = &mut module.functions[function_id];
-        if let Some(index) = function.blocks[block]
-            .insts
-            .iter()
-            .position(|id| *id == inst)
-        {
-            let records = function.inst_metadata.debug_records(inst).to_vec();
-            function.blocks[block].insts.remove(index);
-            if let Some(next) = function.blocks[block].insts.get(index).copied()
-                && !records.is_empty()
-            {
-                let mut merged = records;
-                merged.extend_from_slice(function.inst_metadata.debug_records(next));
-                function.inst_metadata.set_debug_records(next, merged);
+        let insts = std::mem::take(&mut function.blocks[block].insts);
+        let mut kept = Vec::with_capacity(insts.len() - removed.len());
+        let mut pending = Vec::new();
+        for inst in insts {
+            if removed.contains(&inst) {
+                pending.extend_from_slice(function.inst_metadata.debug_records(inst));
+            } else {
+                if !pending.is_empty() {
+                    let mut merged = std::mem::take(&mut pending);
+                    merged.extend_from_slice(function.inst_metadata.debug_records(inst));
+                    function.inst_metadata.set_debug_records(inst, merged);
+                }
+                kept.push(inst);
             }
         }
+        function.blocks[block].insts = kept;
     }
 
     for call in calls {
@@ -6436,6 +6594,9 @@ struct Parser<'a> {
     saw_nonzero_addrspace: bool,
     program_addrspace: Cell<Option<u32>>,
     align_cache: Vec<Option<(u64, u64)>>,
+    /// Whether a constant is all zeros, cached per `ConstId`. Nested
+    /// aggregates otherwise made each enclosing aggregate rescan its subtree.
+    zero_constants: FastHashMap<ConstId, bool>,
     value_uses: FastHashMap<UseKey, u32>,
     uselistorder: Vec<UseListOrder>,
     record_uses: bool,
@@ -6496,6 +6657,7 @@ impl<'a> Parser<'a> {
             saw_nonzero_addrspace: false,
             program_addrspace: Cell::new(None),
             align_cache: Vec::new(),
+            zero_constants: FastHashMap::default(),
             value_uses: FastHashMap::default(),
             uselistorder: Vec::new(),
             record_uses: true,
@@ -12124,15 +12286,41 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn is_zero_constant(&self, id: ConstId) -> bool {
-        match &self.module.constant(id).kind {
-            ConstKind::Int(0)
-            | ConstKind::Float(0)
-            | ConstKind::Null
-            | ConstKind::ZeroInitializer => true,
-            ConstKind::Aggregate(elems) => elems.iter().all(|elem| self.is_zero_constant(*elem)),
-            _ => false,
+    fn is_zero_constant(&mut self, id: ConstId) -> bool {
+        if let Some(&zero) = self.zero_constants.get(&id) {
+            return zero;
         }
+        let mut stack = vec![(id, false)];
+        while let Some((current, expanded)) = stack.pop() {
+            if self.zero_constants.contains_key(&current) {
+                continue;
+            }
+            let zero =
+                match &self.module.constant(current).kind {
+                    ConstKind::Int(0)
+                    | ConstKind::Float(0)
+                    | ConstKind::Null
+                    | ConstKind::ZeroInitializer => Some(true),
+                    ConstKind::Aggregate(elems) => {
+                        if expanded {
+                            Some(elems.iter().all(|elem| {
+                                self.zero_constants.get(elem).copied().unwrap_or(false)
+                            }))
+                        } else {
+                            stack.push((current, true));
+                            for elem in elems.iter().rev() {
+                                stack.push((*elem, false));
+                            }
+                            None
+                        }
+                    }
+                    _ => Some(false),
+                };
+            if let Some(zero) = zero {
+                self.zero_constants.insert(current, zero);
+            }
+        }
+        self.zero_constants.get(&id).copied().unwrap_or(false)
     }
 
     fn parse_struct_constant(&mut self, ty: TypeId) -> Result<ConstId> {

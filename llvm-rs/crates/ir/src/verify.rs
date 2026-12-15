@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use llvm_rust_support::{Error, FastHashMap, Symbol};
+use llvm_rust_support::{Error, FastHashMap, FastHashSet, Symbol};
 
 use crate::attrs::{is_absent_vscale_range, parse_u32_pair};
 use crate::constant::{ConstExpr, ConstKind};
@@ -28,8 +28,9 @@ fn is_debug_type(module: &Module, id: MetadataId) -> bool {
 /// Verifies module structure. Returns every error found.
 pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
     let mut errors = verify_module_globals(module);
+    let mut checked = AttrCheckCache::default();
     for (id, function) in module.functions.iter() {
-        verify_function_entry(module, id, function, &mut errors);
+        verify_function_entry(module, id, function, &mut checked, &mut errors);
     }
     verify_module_tail(module, errors)
 }
@@ -218,17 +219,30 @@ pub fn verify_module_globals(module: &Module) -> Vec<VerifyError> {
 
 /// Verifies one function and its body. Errors stay in the function's source order.
 pub fn verify_function_errors(module: &Module, id: FuncId) -> Vec<VerifyError> {
-    let mut errors = Vec::new();
-    if let Some(function) = module.functions.try_get(id) {
-        verify_function_entry(module, id, function, &mut errors);
-    }
-    errors
+    verify_functions_errors(module, &[id])
+        .pop()
+        .expect("one function")
+}
+
+/// Verifies a group of functions, sharing attribute-group checks across them.
+pub fn verify_functions_errors(module: &Module, ids: &[FuncId]) -> Vec<Vec<VerifyError>> {
+    let mut checked = AttrCheckCache::default();
+    ids.iter()
+        .map(|&id| {
+            let mut errors = Vec::new();
+            if let Some(function) = module.functions.try_get(id) {
+                verify_function_entry(module, id, function, &mut checked, &mut errors);
+            }
+            errors
+        })
+        .collect()
 }
 
 fn verify_function_entry(
     module: &Module,
     id: FuncId,
     function: &Function,
+    checked: &mut AttrCheckCache,
     errors: &mut Vec<VerifyError>,
 ) {
     if function.is_placeholder && module.name(function.name).starts_with(".remangle.") {
@@ -291,7 +305,7 @@ fn verify_function_entry(
             module.name(comdat)
         )));
     }
-    verify_function_attributes(module, function, ret, &params, errors);
+    verify_function_attributes(module, function, ret, &params, checked, errors);
     verify_intrinsic_signature(module, function, ret, &params, errors);
     if function.is_declaration {
         if function.comdat().is_some() {
@@ -308,7 +322,7 @@ fn verify_function_entry(
             module.name(function.name)
         )));
     }
-    verify_function(module, function, ret, errors);
+    verify_function(module, function, ret, checked, errors);
 }
 
 pub fn verify_module_tail(
@@ -1434,7 +1448,7 @@ fn verify_attachments(
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum AttrSlot {
     Function,
     Call,
@@ -1442,11 +1456,45 @@ enum AttrSlot {
     Param,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct AttrIdentity {
+    group: Option<u32>,
+    ptr: usize,
+    len: usize,
+}
+
+fn attr_identity(attrs: &[Attribute]) -> AttrIdentity {
+    let group = (attrs.len() == 1)
+        .then(|| group_ref_number(&attrs[0].0))
+        .flatten();
+    AttrIdentity {
+        group,
+        ptr: if group.is_some() || attrs.is_empty() {
+            0
+        } else {
+            attrs.as_ptr() as usize
+        },
+        len: attrs.len(),
+    }
+}
+
+#[derive(Default)]
+struct AttrCheckCache {
+    groups: FastHashSet<(AttrSlot, Option<u32>, u32)>,
+    sets: FastHashSet<u32>,
+    expanded: FastHashSet<(AttrSlot, Option<TypeId>, usize, usize)>,
+    expanded_sets: FastHashSet<(usize, usize, usize)>,
+    immarg_ranges: FastHashMap<AttrIdentity, Option<(i128, i128)>>,
+    captures_ret_only: FastHashMap<AttrIdentity, bool>,
+    element_type: FastHashMap<AttrIdentity, bool>,
+}
+
 fn verify_function_attributes(
     module: &Module,
     function: &Function,
     ret: TypeId,
     params: &[TypeId],
+    checked: &mut AttrCheckCache,
     errors: &mut Vec<VerifyError>,
 ) {
     verify_attribute_set(
@@ -1455,6 +1503,7 @@ fn verify_function_attributes(
         function.param_count(),
         function,
         None,
+        checked,
         errors,
     );
     let context = format!("@{}", module.name(function.name));
@@ -1464,6 +1513,7 @@ fn verify_function_attributes(
         AttrSlot::Function,
         None,
         &context,
+        checked,
         errors,
     );
     verify_attribute_slot(
@@ -1472,6 +1522,7 @@ fn verify_function_attributes(
         AttrSlot::Return,
         Some(ret),
         &context,
+        checked,
         errors,
     );
     for (index, ty) in params.iter().enumerate() {
@@ -1481,9 +1532,17 @@ fn verify_function_attributes(
             AttrSlot::Param,
             Some(*ty),
             &context,
+            checked,
             errors,
         );
-        verify_captures_ret(module, function.param_attrs(index), ret, &context, errors);
+        verify_captures_ret(
+            module,
+            function.param_attrs(index),
+            ret,
+            &context,
+            checked,
+            errors,
+        );
     }
 }
 
@@ -1494,12 +1553,18 @@ fn verify_captures_ret(
     attrs: &[Attribute],
     ret: TypeId,
     context: &str,
+    checked: &mut AttrCheckCache,
     errors: &mut Vec<VerifyError>,
 ) {
-    let Some(captures) = effective_attribute(module, attrs, "captures") else {
-        return;
-    };
-    if captures_ret_only(&captures) && !matches!(module.types.get(ret), Type::Pointer(_)) {
+    let ret_only = *checked
+        .captures_ret_only
+        .entry(attr_identity(attrs))
+        .or_insert_with(|| {
+            effective_attribute(module, attrs, "captures")
+                .as_deref()
+                .is_some_and(captures_ret_only)
+        });
+    if ret_only && !matches!(module.types.get(ret), Type::Pointer(_)) {
         errors.push(Error::verify(format!(
             "Attribute 'captures(ret: ...)' requires a pointer return type in {context}"
         )));
@@ -1646,15 +1711,25 @@ fn verify_call_attributes(
     module: &Module,
     data: &CallData,
     context: &str,
+    checked: &mut AttrCheckCache,
     errors: &mut Vec<VerifyError>,
 ) {
-    verify_attribute_slot(module, &data.attrs, AttrSlot::Call, None, context, errors);
+    verify_attribute_slot(
+        module,
+        &data.attrs,
+        AttrSlot::Call,
+        None,
+        context,
+        checked,
+        errors,
+    );
     verify_attribute_slot(
         module,
         &data.ret_attrs,
         AttrSlot::Return,
         Some(data.ret_ty),
         context,
+        checked,
         errors,
     );
     // verifyFunctionAttrs checks the parameters of a variadic call's
@@ -1678,19 +1753,21 @@ fn verify_call_attributes(
             AttrSlot::Param,
             Some(arg.ty),
             context,
+            checked,
             errors,
         );
         if index < fixed {
-            verify_captures_ret(module, attrs, data.ret_ty, context, errors);
+            verify_captures_ret(module, attrs, data.ret_ty, context, checked, errors);
         }
     }
-    verify_immarg_ranges(module, data, context, errors);
+    verify_immarg_ranges(module, data, context, checked, errors);
 }
 
 fn verify_immarg_ranges(
     module: &Module,
     data: &CallData,
     context: &str,
+    checked: &mut AttrCheckCache,
     errors: &mut Vec<VerifyError>,
 ) {
     let OperandKind::Function(callee) = data.callee.kind() else {
@@ -1698,13 +1775,22 @@ fn verify_immarg_ranges(
     };
     let function = &module.functions[callee];
     for (index, arg) in data.args.iter().enumerate() {
-        let mut texts = Vec::new();
-        collect_effective_attribute_texts(module, function.param_attrs(index), 0, &mut texts);
-        if !texts.contains(&"immarg") {
-            continue;
-        }
-        let Some((_, lower, upper)) = texts.iter().find_map(|text| range_attribute_bounds(text))
-        else {
+        let attrs = function.param_attrs(index);
+        let range = *checked
+            .immarg_ranges
+            .entry(attr_identity(attrs))
+            .or_insert_with(|| {
+                let mut texts = Vec::new();
+                collect_effective_attribute_texts(module, attrs, 0, &mut texts);
+                if !texts.contains(&"immarg") {
+                    return None;
+                }
+                texts
+                    .iter()
+                    .find_map(|text| range_attribute_bounds(text))
+                    .map(|(_, lower, upper)| (lower, upper))
+            });
+        let Some((lower, upper)) = range else {
             continue;
         };
         let Some(value) = signed_constant_value(module, *arg) else {
@@ -1757,8 +1843,22 @@ fn verify_attribute_slot(
     slot: AttrSlot,
     ty: Option<TypeId>,
     context: &str,
+    checked: &mut AttrCheckCache,
     errors: &mut Vec<VerifyError>,
 ) {
+    let group = (attrs.len() == 1)
+        .then(|| attrs[0].0.trim().strip_prefix('#')?.parse::<u32>().ok())
+        .flatten();
+    let key = group.map(|group| (slot, ty, group));
+    let expanded_key = group
+        .is_none()
+        .then_some((slot, ty, attrs.as_ptr() as usize, attrs.len()));
+    if key.is_some_and(|key| checked.groups.contains(&key))
+        || expanded_key.is_some_and(|key| checked.expanded.contains(&key))
+    {
+        return;
+    }
+    let before = errors.len();
     let mut texts = Vec::new();
     collect_effective_attribute_texts(module, attrs, 0, &mut texts);
     let immarg_incompatible = texts.contains(&"immarg")
@@ -1867,6 +1967,14 @@ fn verify_attribute_slot(
             _ => {}
         }
     }
+    if errors.len() == before {
+        if let Some(key) = key {
+            checked.groups.insert(key);
+        }
+        if let Some(key) = expanded_key {
+            checked.expanded.insert(key);
+        }
+    }
 }
 
 fn collect_effective_attribute_texts<'a>(
@@ -1933,11 +2041,31 @@ fn verify_attribute_set(
     param_count: usize,
     function: &Function,
     kind: Option<&str>,
+    checked: &mut AttrCheckCache,
     errors: &mut Vec<VerifyError>,
 ) {
+    let group = (attrs.len() == 1)
+        .then(|| attrs[0].0.trim().strip_prefix('#')?.parse::<u32>().ok())
+        .flatten();
+    let expanded_key =
+        group
+            .is_none()
+            .then_some((attrs.as_ptr() as usize, attrs.len(), param_count));
+    if group.is_some_and(|group| checked.sets.contains(&group))
+        || expanded_key.is_some_and(|key| checked.expanded_sets.contains(&key))
+    {
+        return;
+    }
+    let before = errors.len();
     let allocsize = effective_attribute(module, attrs, "allocsize");
     let vscale = effective_attribute(module, attrs, "vscale_range");
     if allocsize.is_none() && vscale.is_none() {
+        if let Some(group) = group {
+            checked.sets.insert(group);
+        }
+        if let Some(key) = expanded_key {
+            checked.expanded_sets.insert(key);
+        }
         return;
     }
     let context = match kind {
@@ -1989,6 +2117,14 @@ fn verify_attribute_set(
                     "'vscale_range' minimum cannot be greater than maximum in {context}"
                 )));
             }
+        }
+    }
+    if errors.len() == before {
+        if let Some(group) = group {
+            checked.sets.insert(group);
+        }
+        if let Some(key) = expanded_key {
+            checked.expanded_sets.insert(key);
         }
     }
 }
@@ -2073,6 +2209,7 @@ fn verify_function(
     module: &Module,
     function: &Function,
     ret: crate::ty::TypeId,
+    checked: &mut AttrCheckCache,
     errors: &mut Vec<VerifyError>,
 ) {
     for (index, local) in function.locals.iter().enumerate() {
@@ -2109,6 +2246,8 @@ fn verify_function(
     for list in &mut predecessors {
         list.sort_unstable();
     }
+    let mut equivalent_constants = FastHashMap::default();
+    let mut zero_constants = FastHashMap::default();
     for (block_id, block) in function.blocks.iter() {
         if block.insts.is_empty() {
             let label = block.name().map(|name| module.name(name)).unwrap_or("0");
@@ -2184,10 +2323,19 @@ fn verify_function(
                 inst,
                 function.inst_result(inst_id),
                 ret,
+                checked,
                 errors,
             );
             if let InstKind::Phi { incoming, .. } = &inst.kind {
-                verify_phi_predecessors(module, block_id, incoming, &predecessors, errors);
+                verify_phi_predecessors(
+                    module,
+                    block_id,
+                    incoming,
+                    &predecessors,
+                    &mut equivalent_constants,
+                    &mut zero_constants,
+                    errors,
+                );
             }
         }
     }
@@ -2267,6 +2415,11 @@ fn verify_phi_predecessors(
     block: crate::function::BlockId,
     incoming: &[(Operand, crate::function::BlockId)],
     predecessors: &[Vec<crate::function::BlockId>],
+    equivalent_constants: &mut FastHashMap<
+        (crate::constant::ConstId, crate::constant::ConstId),
+        bool,
+    >,
+    zero_constants: &mut FastHashMap<crate::constant::ConstId, bool>,
     errors: &mut Vec<VerifyError>,
 ) {
     let Some(expected) = predecessors.get(block.index()) else {
@@ -2286,7 +2439,15 @@ fn verify_phi_predecessors(
         }
         if index > 0 {
             let (previous_block, previous_value) = values[index - 1];
-            if previous_block == *block && !operands_equivalent(module, previous_value, *value) {
+            if previous_block == *block
+                && !operands_equivalent(
+                    module,
+                    previous_value,
+                    *value,
+                    equivalent_constants,
+                    zero_constants,
+                )
+            {
                 conflicting = true;
             }
         }
@@ -2301,52 +2462,92 @@ fn verify_phi_predecessors(
     }
 }
 
-fn operands_equivalent(module: &Module, lhs: Operand, rhs: Operand) -> bool {
+fn operands_equivalent(
+    module: &Module,
+    lhs: Operand,
+    rhs: Operand,
+    equivalent_constants: &mut FastHashMap<
+        (crate::constant::ConstId, crate::constant::ConstId),
+        bool,
+    >,
+    zero_constants: &mut FastHashMap<crate::constant::ConstId, bool>,
+) -> bool {
     if lhs == rhs {
         return true;
     }
     let (OperandKind::Const(lhs), OperandKind::Const(rhs)) = (lhs.kind(), rhs.kind()) else {
         return false;
     };
-    constants_equivalent(module, module.constant(lhs), module.constant(rhs))
+    constants_equivalent(module, lhs, rhs, equivalent_constants, zero_constants)
 }
 
 fn constants_equivalent(
     module: &Module,
-    lhs: &crate::constant::Constant,
-    rhs: &crate::constant::Constant,
+    lhs: crate::constant::ConstId,
+    rhs: crate::constant::ConstId,
+    equivalent_constants: &mut FastHashMap<
+        (crate::constant::ConstId, crate::constant::ConstId),
+        bool,
+    >,
+    zero_constants: &mut FastHashMap<crate::constant::ConstId, bool>,
 ) -> bool {
-    if lhs.ty != rhs.ty {
-        return false;
-    }
-    if lhs == rhs || (constant_is_zero(module, lhs) && constant_is_zero(module, rhs)) {
+    if lhs == rhs {
         return true;
     }
-    match (&lhs.kind, &rhs.kind) {
-        (ConstKind::String(lhs), ConstKind::String(rhs)) => lhs == rhs,
-        (ConstKind::String(bytes), ConstKind::Aggregate(elements))
-        | (ConstKind::Aggregate(elements), ConstKind::String(bytes)) => {
-            elements.len() == bytes.len()
-                && elements.iter().zip(bytes).all(|(element, byte)| {
-                    match module.constant(*element).kind {
-                        ConstKind::Int(value) => value == u128::from(*byte),
-                        ConstKind::ZeroInitializer => *byte == 0,
-                        _ => false,
-                    }
-                })
-        }
-        (ConstKind::Aggregate(lhs), ConstKind::Aggregate(rhs)) => {
-            lhs.len() == rhs.len()
-                && lhs.iter().zip(rhs).all(|(lhs, rhs)| {
-                    constants_equivalent(module, module.constant(*lhs), module.constant(*rhs))
-                })
-        }
-        _ => false,
+    let key = (lhs, rhs);
+    if let Some(&result) = equivalent_constants.get(&key) {
+        return result;
     }
+    // A cyclic aggregate would otherwise recurse forever; it is not equal to
+    // anything it contains, so a false placeholder is the safe answer.
+    equivalent_constants.insert(key, false);
+    let lhs_constant = module.constant(lhs);
+    let rhs_constant = module.constant(rhs);
+    let result = lhs_constant.ty == rhs_constant.ty
+        && (lhs_constant == rhs_constant
+            || (constant_is_zero(module, lhs, zero_constants)
+                && constant_is_zero(module, rhs, zero_constants))
+            || match (&lhs_constant.kind, &rhs_constant.kind) {
+                (ConstKind::String(lhs), ConstKind::String(rhs)) => lhs == rhs,
+                (ConstKind::String(bytes), ConstKind::Aggregate(elements))
+                | (ConstKind::Aggregate(elements), ConstKind::String(bytes)) => {
+                    elements.len() == bytes.len()
+                        && elements.iter().zip(bytes).all(|(element, byte)| {
+                            match module.constant(*element).kind {
+                                ConstKind::Int(value) => value == u128::from(*byte),
+                                ConstKind::ZeroInitializer => *byte == 0,
+                                _ => false,
+                            }
+                        })
+                }
+                (ConstKind::Aggregate(lhs), ConstKind::Aggregate(rhs)) => {
+                    lhs.len() == rhs.len()
+                        && lhs.iter().zip(rhs).all(|(lhs, rhs)| {
+                            constants_equivalent(
+                                module,
+                                *lhs,
+                                *rhs,
+                                equivalent_constants,
+                                zero_constants,
+                            )
+                        })
+                }
+                _ => false,
+            });
+    equivalent_constants.insert(key, result);
+    result
 }
 
-fn constant_is_zero(module: &Module, constant: &crate::constant::Constant) -> bool {
-    match &constant.kind {
+fn constant_is_zero(
+    module: &Module,
+    id: crate::constant::ConstId,
+    zero_constants: &mut FastHashMap<crate::constant::ConstId, bool>,
+) -> bool {
+    if let Some(&result) = zero_constants.get(&id) {
+        return result;
+    }
+    zero_constants.insert(id, false);
+    let result = match &module.constant(id).kind {
         ConstKind::Int(value) => *value == 0,
         ConstKind::Float(bits) => *bits == 0,
         ConstKind::Float128(bits) => *bits == 0,
@@ -2354,9 +2555,11 @@ fn constant_is_zero(module: &Module, constant: &crate::constant::Constant) -> bo
         ConstKind::String(bytes) => bytes.iter().all(|byte| *byte == 0),
         ConstKind::Aggregate(elements) => elements
             .iter()
-            .all(|element| constant_is_zero(module, module.constant(*element))),
+            .all(|element| constant_is_zero(module, *element, zero_constants)),
         _ => false,
-    }
+    };
+    zero_constants.insert(id, result);
+    result
 }
 
 fn switch_case_key(module: &Module, case: crate::constant::ConstId) -> Option<u128> {
@@ -2375,6 +2578,7 @@ fn verify_inline_asm_call(
     function: &Function,
     inst_id: InstId,
     inst: &Instruction,
+    checked: &mut AttrCheckCache,
     errors: &mut Vec<VerifyError>,
 ) {
     let data = match &inst.kind {
@@ -2413,13 +2617,18 @@ fn verify_inline_asm_call(
         let Some(arg) = data.args.get(arg_no) else {
             break;
         };
-        let mut texts = Vec::new();
-        if let Some(attrs) = data.arg_attrs.get(arg_no) {
-            collect_effective_attribute_texts(module, attrs, 0, &mut texts);
-        }
-        let element_type = texts
-            .iter()
-            .any(|text| text.split(['(', ' ', '=']).next() == Some("elementtype"));
+        let element_type = data.arg_attrs.get(arg_no).is_some_and(|attrs| {
+            *checked
+                .element_type
+                .entry(attr_identity(attrs))
+                .or_insert_with(|| {
+                    let mut texts = Vec::new();
+                    collect_effective_attribute_texts(module, attrs, 0, &mut texts);
+                    texts
+                        .iter()
+                        .any(|text| text.split(['(', ' ', '=']).next() == Some("elementtype"))
+                })
+        });
         if constraint.is_indirect {
             if !module.types.is_valid(arg.ty)
                 || !matches!(module.types.get(arg.ty), Type::Pointer(_))
@@ -2458,6 +2667,7 @@ fn verify_instruction(
     inst: &Instruction,
     result: Option<LocalId>,
     ret: crate::ty::TypeId,
+    checked: &mut AttrCheckCache,
     errors: &mut Vec<VerifyError>,
 ) {
     let result_ty = result.and_then(|local| {
@@ -2466,7 +2676,7 @@ fn verify_instruction(
             .get(local as usize)
             .map(|_| function.local_type(local))
     });
-    verify_inline_asm_call(module, function, inst_id, inst, errors);
+    verify_inline_asm_call(module, function, inst_id, inst, checked, errors);
     match &inst.kind {
         InstKind::Binary { lhs, rhs, .. } => {
             check_operand(module, function, *lhs, errors, "operand");
@@ -2679,10 +2889,11 @@ fn verify_instruction(
                 args.len(),
                 function,
                 Some("a call"),
+                checked,
                 errors,
             );
             if verify_call_signature(module, data, result_ty, errors) {
-                verify_call_attributes(module, data, "a call", errors);
+                verify_call_attributes(module, data, "a call", checked, errors);
             }
             for bundle in operand_bundles {
                 for input in &bundle.inputs {
@@ -2719,10 +2930,11 @@ fn verify_instruction(
                 args.len(),
                 function,
                 Some("a callbr"),
+                checked,
                 errors,
             );
             if verify_call_signature(module, data, result_ty, errors) {
-                verify_call_attributes(module, data, "a callbr", errors);
+                verify_call_attributes(module, data, "a callbr", checked, errors);
             }
             for bundle in operand_bundles {
                 for input in &bundle.inputs {
@@ -2811,7 +3023,7 @@ fn verify_instruction(
                 check_operand(module, function, *arg, errors, "invoke argument");
             }
             if verify_call_signature(module, data, result_ty, errors) {
-                verify_call_attributes(module, data, "an invoke", errors);
+                verify_call_attributes(module, data, "an invoke", checked, errors);
             }
             for bundle in operand_bundles {
                 for input in &bundle.inputs {

@@ -95,13 +95,8 @@ fn replace(
     old: crate::inst::InstId,
     new: &[crate::inst::InstId],
 ) {
-    let ids = &mut function.blocks[block].insts;
-    ids.retain(|id| !new.contains(id));
-    if let Some(position) = ids.iter().position(|id| *id == old) {
-        ids.splice(position..=position, new.iter().copied());
-    } else {
-        ids.extend(new.iter().copied());
-    }
+    let original_len = function.blocks[block].insts.len().saturating_sub(new.len());
+    function.defer_inst_replacement(block, original_len, old, new);
     function.set_inst_result(old, None);
 }
 
@@ -115,20 +110,24 @@ fn int_value(module: &Module, operand: Operand) -> Option<u128> {
     }
 }
 
-fn has_callers(module: &Module, callee: FuncId) -> bool {
-    module.functions.iter().any(|(_, function)| {
-        function.blocks.iter().any(|(_, block)| {
-            block.insts.iter().any(|&inst| {
+fn called_functions(module: &Module) -> FastHashSet<FuncId> {
+    let mut called = FastHashSet::default();
+    for (_, function) in module.functions.iter() {
+        for (_, block) in function.blocks.iter() {
+            for &inst in &block.insts {
                 let data = match &function.insts[inst].kind {
                     InstKind::Call { data, .. }
                     | InstKind::CallBr { data, .. }
                     | InstKind::Invoke { data, .. } => data,
-                    _ => return false,
+                    _ => continue,
                 };
-                matches!(data.callee.kind(), OperandKind::Function(id) if id == callee)
-            })
-        })
-    })
+                if let OperandKind::Function(id) = data.callee.kind() {
+                    called.insert(id);
+                }
+            }
+        }
+    }
+    called
 }
 
 fn old_name(name: &str) -> bool {
@@ -600,8 +599,12 @@ pub(crate) fn upgrade_aarch64_intrinsics(module: &mut Module) {
         }
     }
 
+    for function in module.functions.values_mut() {
+        function.flush_inst_replacements();
+    }
+    let called = called_functions(module);
     for id in old_ids {
-        if !has_callers(module, id) {
+        if !called.contains(&id) {
             module.retire_function(id);
         }
     }
