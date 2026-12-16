@@ -418,6 +418,19 @@ def debug_locations(n):
     return s + "".join(f"!{k + 10} = !DILocation(line: {k + 1}, column: 1, scope: !4)\n" for k in range(n))
 
 
+@shape(2000, rust_only=True)
+def callee_many_attachments_many_calls(n):
+    # A defined callee with n non-debug attachments, called n times. Looking
+    # for its debug subprogram on every call is n * n; cache it per callee.
+    s = "define void @callee() "
+    s += " ".join(f"!k{k} !7" for k in range(n))
+    s += " {\n  ret void\n}\n"
+    s += "define void @f() !dbg !4 {\n"
+    s += "".join("  call void @callee()\n" for _ in range(n))
+    s += "  ret void\n}\n" + DEBUG_HEAD + "!7 = !{}\n"
+    return s
+
+
 @shape(2000)
 def debug_inlined_chain(n):
     # One deep inlinedAt chain, shared by n instructions. Walking the chain

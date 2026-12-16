@@ -1269,18 +1269,26 @@ impl Module {
             let mut const_map: Vec<Option<ConstId>> = vec![None; chunk.constants.len()];
             let mut map: Vec<Option<MetadataId>> = vec![None; chunk.metadata.len()];
             let mut resolve: Vec<MetadataId> = chunk.metadata.iter().map(|(id, _)| id).collect();
+            let mut path = Vec::new();
             for (&from, &to) in &chunk_redirects {
                 if from.index() >= resolve.len() || to.index() >= resolve.len() {
                     return None;
                 }
                 let mut target = to;
                 let mut steps = 0;
+                path.clear();
                 while let Some(&next) = chunk_redirects.get(&target) {
+                    path.push(target);
                     target = next;
                     steps += 1;
                     if steps > chunk_redirects.len() {
                         return None;
                     }
+                }
+                // Compress the chain so a long one costs O(n) overall, not
+                // once per redirect that starts below it.
+                for entry in path.drain(..) {
+                    resolve[entry.index()] = target;
                 }
                 resolve[from.index()] = target;
             }
@@ -3628,6 +3636,8 @@ impl Module {
         let mut attach_stack: Vec<MetadataId> = Vec::new();
         let mut attach_visited: FastHashSet<MetadataId> = FastHashSet::default();
         let mut interposable: FastHashMap<FuncId, bool> = FastHashMap::default();
+        // A callee may be called many times; find its debug subprogram once.
+        let mut dbg_subprograms: FastHashMap<FuncId, bool> = FastHashMap::default();
         for (_, function) in self.functions.iter() {
             let function_sp = function
                 .metadata()
@@ -3694,20 +3704,21 @@ impl Module {
                     let is_interposable = *interposable.entry(callee_id).or_insert_with(|| {
                         self.function_is_interposable(callee, semantic_interposition)
                     });
-                    if !callee.is_declaration
-                        && !is_interposable
-                        && callee.metadata().iter().any(|attachment| {
-                            attachment.kind == "dbg"
-                                && matches!(
-                                    self.metadata(attachment.node),
-                                    Metadata::Debug(node)
-                                        if matches!(
-                                            node.kind,
-                                            crate::debug::DebugKind::Subprogram { .. }
-                                        )
-                                )
-                        })
-                    {
+                    let has_dbg_subprogram =
+                        *dbg_subprograms.entry(callee_id).or_insert_with(|| {
+                            callee.metadata().iter().any(|attachment| {
+                                attachment.kind == "dbg"
+                                    && matches!(
+                                        self.metadata(attachment.node),
+                                        Metadata::Debug(node)
+                                            if matches!(
+                                                node.kind,
+                                                crate::debug::DebugKind::Subprogram { .. }
+                                            )
+                                    )
+                            })
+                        });
+                    if !callee.is_declaration && !is_interposable && has_dbg_subprogram {
                         return true;
                     }
                 }
