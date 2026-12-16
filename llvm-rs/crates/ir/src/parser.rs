@@ -6014,6 +6014,10 @@ fn is_attr_keyword(text: &str) -> bool {
 }
 
 struct ParsedCall {
+    /// An argument that does not fit the explicit function type. LLParser
+    /// reports it once a call is parsed, but for an invoke or a callbr only
+    /// after the labels, so a malformed label is reported first.
+    arg_error: Option<Error>,
     fastmath: FastMath,
     calling_conv: u32,
     attrs: Vec<Attribute>,
@@ -13598,6 +13602,9 @@ impl<'a> Parser<'a> {
             }
             self.expect_punct(']')?;
         }
+        if let Some(error) = call.arg_error {
+            return Err(error);
+        }
         let result_ty = if self.module.types.get(call.ret_ty).is_void() {
             None
         } else {
@@ -13633,6 +13640,9 @@ impl<'a> Parser<'a> {
         self.skip_eol();
         self.expect_ident_is("unwind")?;
         let unwind_dest = self.parse_block_ref(function)?;
+        if let Some(error) = call.arg_error {
+            return Err(error);
+        }
         let result_ty = if self.module.types.get(call.ret_ty).is_void() {
             None
         } else {
@@ -13977,6 +13987,9 @@ impl<'a> Parser<'a> {
         }
         self.skip_eol();
         self.expect_punct(')')?;
+        // A call reports a bad argument once it is parsed; an invoke or a
+        // callbr hands it on, to report after its labels.
+        let report_arg_error_now = mnemonic == "call";
         if let OperandKind::Function(id) = callee.kind() {
             let name = self.module.name(self.module.functions[id].name).to_string();
             if matches!(
@@ -14010,7 +14023,11 @@ impl<'a> Parser<'a> {
                 for ty in params {
                     self.module.functions[id].add_param(None, ty, empty_attributes());
                 }
+                if report_arg_error_now && let Some(error) = arg_error {
+                    return Err(error);
+                }
                 return Ok(ParsedCall {
+                    arg_error,
                     fastmath,
                     calling_conv,
                     attrs,
@@ -14043,9 +14060,10 @@ impl<'a> Parser<'a> {
             crate::inline_asm::verify(&self.module.types, fn_ty, &data.constraints)
                 .map_err(|message| Error::parse_at(message, callee_span))?;
         }
-        if let Some(error) = arg_error {
-            return Err(error);
-        }
+        let arg_error = match arg_error {
+            Some(error) if report_arg_error_now => return Err(error),
+            other => other,
+        };
         if let OperandKind::Function(id) = callee.kind() {
             let name = self.module.name(self.module.functions[id].name);
             if name.starts_with("llvm.")
@@ -14066,6 +14084,7 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(ParsedCall {
+            arg_error,
             fastmath,
             calling_conv,
             attrs,
