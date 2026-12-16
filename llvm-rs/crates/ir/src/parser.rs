@@ -16349,6 +16349,24 @@ mod tests {
     }
 
     #[test]
+    fn failed_pointer_candidates_do_not_queue_a_wide_struct() {
+        let mut types = crate::ty::TypeTable::new();
+        let i8_ty = types.int(8);
+        let wide = types.intern(Type::Struct {
+            fields: vec![i8_ty; 20_000],
+            packed: false,
+            name: None,
+        });
+        let text = "p0sl_x".repeat(20_000);
+        let mut search = 0;
+        while let Some(offset) = text[search..].find("p0") {
+            let after = search + offset + "p0".len();
+            assert_eq!(mangle_type_matches(&types, wide, &text[after..]), None);
+            search = after;
+        }
+    }
+
+    #[test]
     fn deeply_nested_types_mangle_without_recursion() {
         let mut types = crate::ty::TypeTable::new();
         let mut id = types.int(8);
