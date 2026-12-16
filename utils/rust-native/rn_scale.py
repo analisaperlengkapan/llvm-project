@@ -43,12 +43,21 @@ import argparse
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 import rn_typed_bitcode
 
 SHAPES = {}
+# Shapes whose input every tool must reject: only llvm-as runs, and exit
+# status 1 is the expected outcome. Error paths must stay linear too.
+REJECTED = set()
+
+
+def rejected(fn):
+    REJECTED.add(fn.__name__.rstrip("_"))
+    return fn
 
 
 def shape(base, rust_only=False):
@@ -624,35 +633,44 @@ def pin_to_one_cpu() -> None:
     os.sched_setaffinity(0, {CPU})
 
 
-def cpu_seconds(command: list[str], timeout: float) -> tuple[float | None, str]:
-    """CPU time of one run, or None and the reason it failed."""
-    process = subprocess.Popen(
-        command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, preexec_fn=pin_to_one_cpu
-    )
-    deadline = time.monotonic() + timeout
-    while True:
-        pid, status, usage = os.wait4(process.pid, os.WNOHANG)
-        if pid:
-            break
-        if time.monotonic() > deadline:
-            process.kill()
-            os.wait4(process.pid, 0)
-            return None, f"timed out after {timeout:.0f} s"
-        time.sleep(0.002)
-    error = process.stderr.read().decode(errors="replace").strip() if process.stderr else ""
-    if process.stderr:
-        process.stderr.close()
+def cpu_seconds(
+    command: list[str], timeout: float, reject: bool = False
+) -> tuple[float | None, str]:
+    """CPU time of one run, or None and the reason it failed. With `reject`,
+    the run must fail with exit status 1, as a tool does on invalid input."""
+    # stderr goes to a file, not a pipe: a tool that reports one error per
+    # construct would fill a pipe nobody reads until it exits, and block.
+    with tempfile.TemporaryFile() as stderr:
+        process = subprocess.Popen(
+            command, stdout=subprocess.DEVNULL, stderr=stderr, preexec_fn=pin_to_one_cpu
+        )
+        deadline = time.monotonic() + timeout
+        while True:
+            pid, status, usage = os.wait4(process.pid, os.WNOHANG)
+            if pid:
+                break
+            if time.monotonic() > deadline:
+                process.kill()
+                os.wait4(process.pid, 0)
+                return None, f"timed out after {timeout:.0f} s"
+            time.sleep(0.002)
+        stderr.seek(0)
+        error = stderr.read().decode(errors="replace").strip()
     code = os.waitstatus_to_exitcode(status)
-    if code != 0:
+    if reject and code == 0:
+        return None, "accepted an input it must reject"
+    if code != (1 if reject else 0):
         last = error.splitlines()[-1] if error else ""
         return None, f"exit {code}: {last[:160]}"
     return usage.ru_utime + usage.ru_stime, ""
 
 
-def best_of(command: list[str], runs: int, timeout: float) -> tuple[float | None, str]:
+def best_of(
+    command: list[str], runs: int, timeout: float, reject: bool = False
+) -> tuple[float | None, str]:
     best = None
     for _ in range(runs):
-        seconds, error = cpu_seconds(command, timeout)
+        seconds, error = cpu_seconds(command, timeout, reject)
         if seconds is None:
             return None, error
         best = seconds if best is None else min(best, seconds)
@@ -664,8 +682,8 @@ def measure(args, name: str, size: int, generate, rust_only: bool, runs: int) ->
     times: dict[str, float | None] = {}
     errors: dict[str, str] = {}
 
-    def record(key, command):
-        times[key], error = best_of(command, runs, args.timeout)
+    def record(key, command, reject=False):
+        times[key], error = best_of(command, runs, args.timeout, reject)
         if error:
             errors[key] = error
 
@@ -680,6 +698,11 @@ def measure(args, name: str, size: int, generate, rust_only: bool, runs: int) ->
         return times, errors
     source = args.out / f"{name}-{size}.ll"
     source.write_text(generated)
+    if name in REJECTED:
+        record("rust as", [str(rust / "llvm-as-rust"), "-o", os.devnull, str(source)], True)
+        if args.cxx_bin and not rust_only:
+            record("C++ as", [str(args.cxx_bin / "llvm-as"), "-o", os.devnull, str(source)], True)
+        return times, errors
     rust_bc = source.with_suffix(".r.bc")
     cxx_bc = source.with_suffix(".c.bc")
 
