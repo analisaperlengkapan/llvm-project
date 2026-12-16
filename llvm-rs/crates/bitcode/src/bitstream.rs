@@ -1324,7 +1324,7 @@ fn parse_block_body_with_items(
         blockinfo.get(&id).cloned().unwrap_or_default()
     };
     items.clear();
-    items.reserve((size as usize / 2).clamp(4, 4096));
+    items.reserve((size as usize / 2).clamp(4, 65_536));
     let mut current_blockinfo_id = None;
     loop {
         let abbrev = reader.read_bits(code_len)?;

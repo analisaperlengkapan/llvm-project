@@ -310,7 +310,7 @@ pub(crate) fn upgrade_aarch64_intrinsics(module: &mut Module) {
                     item.block,
                     Instruction::new(InstKind::ExtractValue {
                         aggregate: Operand::local(struct_ty, struct_local),
-                        indices: Box::new([index as u32]),
+                        indices: Arc::from([index as u32]),
                     }),
                 );
                 let field_local = fresh_local(module, item.function, field_ty, extract);

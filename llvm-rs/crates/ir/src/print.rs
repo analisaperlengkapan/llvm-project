@@ -26,7 +26,7 @@ use crate::summary::{
     GlobalSummary, RefKind, SummaryCall, SummaryFlags, SummaryKind, SummaryRef, TypeIdSummary,
     WpdByArg, WpdResolution,
 };
-use crate::ty::{FloatKind, Type, TypeId, write_i128, write_type, write_u64};
+use crate::ty::{FloatKind, Type, TypeId, TypeTable, write_i128, write_type, write_u64};
 
 fn write_optional_calling_conv(out: &mut String, calling_conv: u32) {
     if let Some(vlen) = crate::riscv_vls_cc_vlen(calling_conv) {
@@ -83,7 +83,7 @@ pub fn print_module_chunks(
 
 /// How much text the chunked printer collects in a run of globals or
 /// metadata nodes before it hands the text on.
-const CHUNK_BYTES: usize = 64 * 1024;
+const CHUNK_BYTES: usize = 512 * 1024;
 
 /// Hands `out` on once it holds [`CHUNK_BYTES`]. Callers flush only between
 /// two items of one section, never after its last item: the code that joins
@@ -340,6 +340,7 @@ fn print_module_into(
     }
     let mut cache = PrintCache {
         metadata_ids,
+        types: FastHashMap::default(),
         constants: ConstantCache::default(),
         statepoints: FastHashMap::default(),
         use_list_orders,
@@ -419,11 +420,16 @@ fn print_module_into(
             .and_then(|raw| group_map.get(&raw).copied())
             .or_else(|| inline_groups.get(&id).copied())
             .or_else(|| single_group_ref(function, &group_map));
+        let inline_comment = if printed.is_none() {
+            function_attr_text(function, &group_map, &group_texts)
+        } else {
+            None
+        };
         let comment = match printed {
             Some(printed) => group_comments[printed as usize]
                 .get_or_insert_with(|| function_attr_text(function, &group_map, &group_texts))
-                .clone(),
-            None => function_attr_text(function, &group_map, &group_texts),
+                .as_deref(),
+            None => inline_comment.as_deref(),
         };
         if let Some(text) = comment {
             let _ = writeln!(out, "; Function Attrs: {text}");
@@ -442,8 +448,10 @@ fn print_module_into(
             inline_groups.get(&id).copied(),
             &mut cache,
             program_addrspace,
+            emit,
+            chunked,
             out,
-        );
+        )?;
         if chunked && !out.is_empty() {
             emitted_blank = out.ends_with("\n\n");
             emit(out)?;
@@ -2809,6 +2817,34 @@ fn write_metadata_local_value(
 }
 
 fn group_body_text(text: &str) -> String {
+    if !text.contains("align(") && !text.contains("alignstack(") && !text.contains("=\"\"") {
+        let attrs = crate::parser::split_attribute_body(text);
+        let mut previous_rank = None;
+        let mut previous_string = None;
+        let mut seen_string = false;
+        let canonical = attrs.iter().all(|attr| {
+            if attr.starts_with('"') {
+                if previous_string.is_some_and(|previous| previous > *attr) {
+                    return false;
+                }
+                previous_string = Some(*attr);
+                seen_string = true;
+                return true;
+            }
+            if seen_string {
+                return false;
+            }
+            let rank = attribute_rank(attr);
+            if previous_rank.is_some_and(|previous| previous > rank) {
+                return false;
+            }
+            previous_rank = Some(rank);
+            true
+        });
+        if canonical {
+            return attrs.join(" ");
+        }
+    }
     let mut out = String::with_capacity(text.len());
     let mut index = 0;
     let mut quoted = false;
@@ -3049,7 +3085,7 @@ fn function_attr_text(
 ) -> Option<String> {
     if let Some(group) = function.attr_group() {
         let index = *group_map.get(&group)? as usize;
-        let text = comment_attribute_text(group_texts.get(index)?);
+        let text = comment_from_normalized(group_texts.get(index)?);
         return (!text.is_empty()).then_some(text);
     }
     let text = inline_group_text(function);
@@ -3074,7 +3110,11 @@ fn function_attr_text(
 }
 
 fn comment_attribute_text(text: &str) -> String {
-    crate::parser::split_attribute_body(&group_body_text(text))
+    comment_from_normalized(&group_body_text(text))
+}
+
+fn comment_from_normalized(text: &str) -> String {
+    crate::parser::split_attribute_body(text)
         .into_iter()
         .filter(|attr| !attr.starts_with('"'))
         .map(|attr| match attr.strip_prefix("alignstack=") {
@@ -3109,15 +3149,18 @@ fn inline_group_text(function: &Function) -> String {
 }
 
 pub(crate) fn ordered_named_types(module: &Module) -> Vec<TypeId> {
+    if module.named_types.is_empty() {
+        return Vec::new();
+    }
+    if let [id] = module.named_types.as_slice()
+        && !module.types.is_opaque(*id)
+    {
+        return vec![*id];
+    }
     let mut seen = FastHashSet::default();
     let mut seen_constants: FastHashSet<ConstId> = FastHashSet::default();
     let mut seen_attrs: FastHashSet<(usize, usize)> = FastHashSet::default();
-    let mut named_by_name: FastHashMap<&str, TypeId> = FastHashMap::default();
-    for &id in &module.named_types {
-        if let Some(name) = module.types.name(id) {
-            named_by_name.entry(name).or_insert(id);
-        }
-    }
+    let mut named_by_name: Option<FastHashMap<&str, TypeId>> = None;
     let mut ordered = Vec::with_capacity(module.named_types.len());
     for id in module
         .ordered_globals()
@@ -3140,7 +3183,7 @@ pub(crate) fn ordered_named_types(module: &Module) -> Vec<TypeId> {
                 function.param_attrs(index),
                 &mut seen,
                 &mut ordered,
-                &named_by_name,
+                &mut named_by_name,
                 &mut seen_attrs,
             );
         }
@@ -3152,7 +3195,7 @@ pub(crate) fn ordered_named_types(module: &Module) -> Vec<TypeId> {
                     &mut seen,
                     &mut seen_constants,
                     &mut ordered,
-                    &named_by_name,
+                    &mut named_by_name,
                     &mut seen_attrs,
                 );
             }
@@ -3298,17 +3341,29 @@ fn collect_constant_types(
     }
 }
 
-fn collect_attribute_types(
-    module: &Module,
+fn collect_attribute_types<'a>(
+    module: &'a Module,
     attrs: &[Attribute],
     seen: &mut FastHashSet<TypeId>,
     ordered: &mut Vec<TypeId>,
-    named_by_name: &FastHashMap<&str, TypeId>,
+    named_by_name: &mut Option<FastHashMap<&'a str, TypeId>>,
     seen_attrs: &mut FastHashSet<(usize, usize)>,
 ) {
     if attrs.is_empty() || !seen_attrs.insert((attrs.as_ptr() as usize, attrs.len())) {
         return;
     }
+    if !attrs.iter().any(|attr| attr.0.contains('(')) {
+        return;
+    }
+    let named_by_name = named_by_name.get_or_insert_with(|| {
+        let mut by_name = FastHashMap::default();
+        for &id in &module.named_types {
+            if let Some(name) = module.types.name(id) {
+                by_name.entry(name).or_insert(id);
+            }
+        }
+        by_name
+    });
     for attr in attrs {
         let text = attr.0.trim();
         let Some((_, rest)) = text.split_once('(') else {
@@ -3329,13 +3384,13 @@ fn collect_attribute_types(
     }
 }
 
-fn collect_instruction_types(
-    module: &Module,
+fn collect_instruction_types<'a>(
+    module: &'a Module,
     inst: &Instruction,
     seen: &mut FastHashSet<TypeId>,
     seen_constants: &mut FastHashSet<ConstId>,
     ordered: &mut Vec<TypeId>,
-    named_by_name: &FastHashMap<&str, TypeId>,
+    named_by_name: &mut Option<FastHashMap<&'a str, TypeId>>,
     seen_attrs: &mut FastHashSet<(usize, usize)>,
 ) {
     match &inst.kind {
@@ -3637,10 +3692,12 @@ fn print_function(
     inline_group: Option<u32>,
     cache: &mut PrintCache,
     program_addrspace: u32,
+    emit: &mut dyn FnMut(&str) -> std::io::Result<()>,
+    chunked: bool,
     out: &mut String,
-) {
-    let Some((ret, params, varargs)) = module.function_type(id) else {
-        return;
+) -> std::io::Result<()> {
+    let Some((ret, params, varargs)) = module.function_signature(id) else {
+        return Ok(());
     };
     out.push_str(if function.is_declaration {
         "declare "
@@ -3679,7 +3736,7 @@ fn print_function(
         out.push_str(&attr.0);
         out.push(' ');
     }
-    write_type(out, &module.types, ret);
+    write_type_cached(out, &module.types, ret, cache);
     out.push_str(" @");
     write_function_name(out, module, id);
     out.push('(');
@@ -3687,7 +3744,7 @@ fn print_function(
         if index > 0 {
             out.push_str(", ");
         }
-        write_type(out, &module.types, function.local_type(index as u32));
+        write_type_cached(out, &module.types, function.local_type(index as u32), cache);
         let attrs = sorted_attribute_text(function.param_attrs(index));
         if !attrs.is_empty() {
             out.push(' ');
@@ -3780,7 +3837,7 @@ fn print_function(
     }
     if function.is_declaration {
         out.push('\n');
-        return;
+        return Ok(());
     }
     for attachment in function.metadata() {
         out.push_str(" !");
@@ -3864,12 +3921,24 @@ fn print_function(
                 out,
             );
             out.push('\n');
+            if chunked && out.len() >= CHUNK_BYTES {
+                emit(out)?;
+                out.clear();
+            }
         }
     }
     out.push_str("}\n");
+    Ok(())
 }
 
 fn write_local_name(out: &mut String, module: &Module, function: &Function, id: LocalId) {
+    if let Some(slot) = function.local_slot(id) {
+        match module.slot_text(slot) {
+            Some(text) => out.push_str(text),
+            None => write_u64(out, u64::from(slot)),
+        }
+        return;
+    }
     let Some(name) = function.local_name(id) else {
         out.push('0');
         return;
@@ -3900,16 +3969,21 @@ fn block_slot_numbers(function: &Function) -> Vec<Option<usize>> {
             next += 1;
         }
     }
-    for (block_id, block) in function.blocks_in_order() {
+    let mut blocks = function.blocks_in_order().peekable();
+    while let Some((block_id, block)) = blocks.next() {
         if block.name().is_none() || block.name_is_slot() {
             slots[block_id.index()] = Some(next);
             next += 1;
         }
-        for inst_id in &block.insts {
-            if let Some(result) = function.inst_result(*inst_id)
-                && unnamed(result)
-            {
-                next += 1;
+        // A later block's label only needs the locals before it, so the last
+        // block's instructions cannot affect any slot number.
+        if blocks.peek().is_some() {
+            for inst_id in &block.insts {
+                if let Some(result) = function.inst_result(*inst_id)
+                    && unnamed(result)
+                {
+                    next += 1;
+                }
             }
         }
     }
@@ -4642,7 +4716,7 @@ fn write_instruction(
         InstKind::ExtractValue { aggregate, indices } => {
             out.push_str("extractvalue ");
             write_operand(module, function, *aggregate, cache, out);
-            for index in indices {
+            for index in indices.iter() {
                 out.push_str(", ");
                 write_i128(out, i128::from(*index));
             }
@@ -4657,7 +4731,7 @@ fn write_instruction(
             write_operand(module, function, *aggregate, cache, out);
             out.push_str(", ");
             write_operand(module, function, *value, cache, out);
-            for index in indices {
+            for index in indices.iter() {
                 out.push_str(", ");
                 write_i128(out, i128::from(*index));
             }
@@ -4851,7 +4925,7 @@ fn write_call(
         Type::Function { varargs: true, .. } => fn_ty,
         _ => ret_ty,
     };
-    write_type(out, &module.types, ty);
+    write_type_cached(out, &module.types, ty, cache);
     out.push(' ');
     write_callee(module, function, callee, cache, out);
     out.push('(');
@@ -4864,7 +4938,7 @@ fn write_call(
             out.push_str(&comment);
             out.push_str(" */ ");
         }
-        write_type(out, &module.types, arg.ty);
+        write_type_cached(out, &module.types, arg.ty, cache);
         out.push(' ');
         if let Some(attrs) = arg_attrs.get(index) {
             for attr in attrs.iter() {
@@ -4914,7 +4988,7 @@ fn write_call(
                 if position > 0 {
                     out.push_str(", ");
                 }
-                write_type(out, &module.types, input.ty);
+                write_type_cached(out, &module.types, input.ty, cache);
                 out.push(' ');
                 write_value(module, function, *input, cache, out);
             }
@@ -5036,6 +5110,17 @@ fn write_pad_args(
     out.push(']');
 }
 
+fn write_type_cached(out: &mut String, table: &TypeTable, id: TypeId, cache: &mut PrintCache) {
+    if let Some(text) = cache.types.get(&id) {
+        out.push_str(text);
+        return;
+    }
+    let start = out.len();
+    write_type(out, table, id);
+    let text = out[start..].to_string();
+    cache.types.insert(id, text);
+}
+
 fn write_operand(
     module: &Module,
     function: &Function,
@@ -5043,7 +5128,7 @@ fn write_operand(
     cache: &mut PrintCache,
     out: &mut String,
 ) {
-    write_type(out, &module.types, operand.ty);
+    write_type_cached(out, &module.types, operand.ty, cache);
     out.push(' ');
     write_value(module, function, operand, cache, out);
 }
@@ -5243,6 +5328,9 @@ fn write_shuffle_mask(
 /// metadata numbering, and what printing constants caches.
 struct PrintCache {
     metadata_ids: FastHashMap<MetadataId, u32>,
+    /// Type text by id: one function signature or struct literal is printed
+    /// once per operand otherwise.
+    types: FastHashMap<TypeId, String>,
     constants: ConstantCache,
     /// The statepoint that defines each gc token and landingpad result of
     /// the function being printed, so a gc.relocate comment costs O(1).
@@ -6005,7 +6093,7 @@ fn write_fastmath(flags: FastMath, out: &mut String) {
 
 #[cfg(test)]
 mod tests {
-    use super::{print_module, print_module_chunks};
+    use super::{group_body_text, print_module, print_module_chunks};
     use crate::module::Module;
     use crate::parse_module;
     use crate::summary::{
@@ -6167,6 +6255,18 @@ mod tests {
         assert!(text.contains(
             "^2 = typeid: (name: \"_ZTS1A\", summary: (typeTestRes: (kind: single, sizeM1BitWidth: 64), wpdResolutions: ((offset: 16, wpdRes: (kind: singleImpl, singleImplName: \"A\", resByArg: (args: (1, 2), byArg: (kind: indir, byte: 2, bit: 3))))))) ; guid = 123"
         ));
+    }
+
+    #[test]
+    fn group_body_sorts_string_attributes() {
+        assert_eq!(
+            group_body_text("\"b\"=\"2\" \"a\"=\"1\""),
+            "\"a\"=\"1\" \"b\"=\"2\""
+        );
+        assert_eq!(
+            group_body_text("nounwind \"a\"=\"1\""),
+            "nounwind \"a\"=\"1\""
+        );
     }
 
     #[test]

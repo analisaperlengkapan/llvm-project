@@ -30,7 +30,7 @@ use crate::module::{
     MetadataId, MetadataOperand, Module, ThreadLocal, UseListOrder as ModuleUseListOrder,
     UseListTarget, canonicalize_section_name,
 };
-use crate::names::{decode_name_bytes, quote_bytes, unescape_lexed_name};
+use crate::names::{decode_name_bytes, quote_bytes, unescape_lexed_name, write_quoted_bytes};
 use crate::summary::{
     AllocInfo, CallsiteInfo, GlobalSummary, ImportType, MibInfo, ModuleSummary, RefKind,
     SummaryCall, SummaryFlags, SummaryKind, SummaryModule, SummaryRef, TypeIdCompatibleVtable,
@@ -213,8 +213,15 @@ fn finish_parsed_module(
     parser.check_pending_callee_addrspaces()?;
     normalize_function_aligns(&mut parser.module);
     resolve_global_attr_groups(&mut parser)?;
-    parser.module.upgrade_clang_arc_use();
-    upgrade_convert_fp16_intrinsics(&mut parser.module)?;
+    let has_intrinsics = parser
+        .module
+        .functions
+        .iter()
+        .any(|(_, function)| parser.module.name(function.name).starts_with("llvm."));
+    if has_intrinsics {
+        parser.module.upgrade_clang_arc_use();
+        upgrade_convert_fp16_intrinsics(&mut parser.module)?;
+    }
     parser.module.drop_invalid_debug_info(false);
     parser.module.drop_invalid_debug_records();
     parser.module.renumber_unnamed_locals();
@@ -240,43 +247,57 @@ fn finish_parsed_module(
             })
         })
         .collect();
-    let legacy_declarations = collect_legacy_intrinsic_declarations(&parser.module);
-    let original_order: FastHashMap<FuncId, u32> = parser
-        .module
-        .functions
-        .iter()
-        .map(|(id, _)| (id, parser.module.function_order_of(id)))
-        .collect();
-    upgrade_ctlz_signatures(&mut parser.module)?;
-    upgrade_legacy_intrinsic_names(&mut parser.module);
-    upgrade_bf16_intrinsics(&mut parser.module);
-    upgrade_masked_intrinsics(&mut parser.module);
-    upgrade_annotation_intrinsics(&mut parser.module);
-    upgrade_lifetime_intrinsics(&mut parser.module);
-    upgrade_coro_end_intrinsic(&mut parser.module);
-    upgrade_objectsize_intrinsics(&mut parser.module);
-    remove_stackprotectorcheck(&mut parser.module);
-    upgrade_vector_splice(&mut parser.module);
-    upgrade_x86_mask3_intrinsics(&mut parser.module);
-    upgrade_experimental_names(&mut parser.module);
-    upgrade_target_names(&mut parser.module);
-    upgrade_amdgpu_wmma(&mut parser.module);
-    upgrade_amdgpu_atomics(&mut parser.module)?;
-    crate::sve::upgrade_aarch64_intrinsics(&mut parser.module);
-    crate::nvvm::upgrade_nvvm_intrinsics(&mut parser.module)?;
-    upgrade_ptest_intrinsics(&mut parser.module);
-    upgrade_mem_intrinsics(&mut parser.module);
+    let legacy_declarations = if has_intrinsics {
+        collect_legacy_intrinsic_declarations(&parser.module)
+    } else {
+        Vec::new()
+    };
+    let original_order: FastHashMap<FuncId, u32> = if has_intrinsics {
+        parser
+            .module
+            .functions
+            .iter()
+            .map(|(id, _)| (id, parser.module.function_order_of(id)))
+            .collect()
+    } else {
+        FastHashMap::default()
+    };
+    if has_intrinsics {
+        upgrade_ctlz_signatures(&mut parser.module)?;
+        upgrade_legacy_intrinsic_names(&mut parser.module);
+        upgrade_bf16_intrinsics(&mut parser.module);
+        upgrade_masked_intrinsics(&mut parser.module);
+        upgrade_annotation_intrinsics(&mut parser.module);
+        upgrade_lifetime_intrinsics(&mut parser.module);
+        upgrade_coro_end_intrinsic(&mut parser.module);
+        upgrade_objectsize_intrinsics(&mut parser.module);
+        remove_stackprotectorcheck(&mut parser.module);
+        upgrade_vector_splice(&mut parser.module);
+        upgrade_x86_mask3_intrinsics(&mut parser.module);
+        upgrade_experimental_names(&mut parser.module);
+        upgrade_target_names(&mut parser.module);
+        upgrade_amdgpu_wmma(&mut parser.module);
+        upgrade_amdgpu_atomics(&mut parser.module)?;
+        crate::sve::upgrade_aarch64_intrinsics(&mut parser.module);
+        crate::nvvm::upgrade_nvvm_intrinsics(&mut parser.module)?;
+        upgrade_ptest_intrinsics(&mut parser.module);
+        upgrade_mem_intrinsics(&mut parser.module);
+    }
     upgrade_module_flags(&mut parser.module);
     upgrade_tbaa_metadata(&mut parser.module);
     strip_invalid_tbaa(&mut parser.module);
     parser.module.upgrade_alias_scope_domains();
-    upgrade_intrinsic_declarations(&mut parser.module);
+    if has_intrinsics {
+        upgrade_intrinsic_declarations(&mut parser.module);
+    }
     let legacy_targets: Vec<(FuncId, Symbol)> = legacy_declarations
         .iter()
         .map(|id| (*id, parser.module.functions[*id].name))
         .collect();
-    remangle_intrinsic_declarations(&mut parser.module);
-    upgrade_intrinsic_declarations(&mut parser.module);
+    if has_intrinsics {
+        remangle_intrinsic_declarations(&mut parser.module);
+        upgrade_intrinsic_declarations(&mut parser.module);
+    }
     let implicit_functions = std::mem::take(&mut parser.implicit_functions);
     if !implicit_functions.is_empty() {
         parser.module.assign_missing_function_order();
@@ -554,7 +575,7 @@ fn resolve_global_attr_groups(parser: &mut Parser<'_>) -> core::result::Result<(
         }
         strings.sort_by(|left, right| attribute_key(&left.0).cmp(attribute_key(&right.0)));
         keywords.extend(strings);
-        let body = canonicalize_attribute_group(&keywords);
+        let body = canonicalize_attribute_group(&keywords).text;
         let Some(id) = next_group else {
             return Err(parser.error("too many attribute groups".to_string()));
         };
@@ -916,6 +937,13 @@ fn take_align(text: &mut String) -> Option<u64> {
 }
 
 fn normalize_function_aligns(module: &mut crate::module::Module) {
+    if !module
+        .attr_groups()
+        .iter()
+        .any(|(_, text)| text.contains("align"))
+    {
+        return;
+    }
     let mut group_aligns: FastHashMap<u32, u64> = FastHashMap::default();
     let mut empty_groups: FastHashSet<u32> = FastHashSet::default();
     module.update_attr_groups(|groups| {
@@ -2666,7 +2694,49 @@ fn canonical_memory_attribute(attrs: &[Attribute]) -> Option<String> {
     }
 }
 
-fn canonicalize_attribute_group(attrs: &[Attribute]) -> String {
+fn group_reference_attribute(value: u32) -> Attribute {
+    let mut text = String::with_capacity(12);
+    text.push('#');
+    write_u64(&mut text, u64::from(value));
+    Attribute(text)
+}
+
+struct CanonicalAttributeGroup {
+    text: String,
+    spans: Option<Vec<(u32, u32)>>,
+}
+
+fn canonicalize_attribute_group(attrs: &[Attribute]) -> CanonicalAttributeGroup {
+    // A small group with distinct keys is already canonical: skip the map and
+    // the per-attribute clones that the general path needs.
+    if attrs.len() <= 4
+        && !attrs.iter().any(|attr| {
+            let text = attr.0.trim();
+            is_memory_attribute(text) || crate::attrs::is_absent_vscale_range(text)
+        })
+        && attrs.iter().enumerate().all(|(index, attr)| {
+            let key = attribute_key(&attr.0);
+            attrs[..index]
+                .iter()
+                .all(|previous| attribute_key(&previous.0) != key)
+        })
+    {
+        let capacity = attrs.iter().map(|attr| attr.0.len() + 1).sum::<usize>();
+        let mut text = String::with_capacity(capacity);
+        let mut spans = Vec::with_capacity(attrs.len());
+        for (index, attr) in attrs.iter().enumerate() {
+            if index > 0 {
+                text.push(' ');
+            }
+            let start = text.len() as u32;
+            text.push_str(&attr.0);
+            spans.push((start, text.len() as u32));
+        }
+        return CanonicalAttributeGroup {
+            text,
+            spans: Some(spans),
+        };
+    }
     let memory = canonical_memory_attribute(attrs);
     let mut entries: Vec<String> = Vec::new();
     // Where each key's entry is: a later attribute with the same key
@@ -2697,7 +2767,10 @@ fn canonicalize_attribute_group(attrs: &[Attribute]) -> String {
             None => entries.push(memory),
         }
     }
-    entries.join(" ")
+    CanonicalAttributeGroup {
+        text: entries.join(" "),
+        spans: None,
+    }
 }
 
 fn split_attr_tokens(text: &str) -> Vec<String> {
@@ -5938,7 +6011,11 @@ fn zero_gep_index(module: &Module, index: &GepIndex) -> bool {
 pub fn upgrade_intrinsic_declarations(module: &mut Module) {
     let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
     for id in ids {
-        let name = module.name(module.functions[id].name).to_string();
+        let name = module.name(module.functions[id].name);
+        if !name.starts_with("llvm.") {
+            continue;
+        }
+        let name = name.to_string();
         let Some(info) = crate::intrinsics::attributes_for(&name) else {
             continue;
         };
@@ -6137,7 +6214,11 @@ fn remangle_intrinsic_declarations(module: &mut Module) {
     let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
     let mut renames = Vec::new();
     for id in ids {
-        let name = module.name(module.functions[id].name).to_string();
+        let name = module.name(module.functions[id].name);
+        if !name.starts_with("llvm.") {
+            continue;
+        }
+        let name = name.to_string();
         let ty = module.functions[id].ty;
         if module.types.is_valid(ty)
             && let Some(canonical) = canonical(module, &name, ty)
@@ -9436,11 +9517,13 @@ impl<'a> Parser<'a> {
             };
             attrs.push(normalize_group_attribute(attr));
         }
-        let text = canonicalize_attribute_group(&attrs);
-        if text.is_empty() {
+        let canonical = canonicalize_attribute_group(&attrs);
+        if canonical.text.is_empty() {
             return Err(self.error("attribute group has no attributes"));
         }
-        self.module.push_attr_group(group, text);
+        let attributes = canonical.spans.as_ref().map(|_| std::sync::Arc::new(attrs));
+        self.module
+            .push_attr_group_with_parts(group, canonical.text, canonical.spans, attributes);
         self.expect_eol()
     }
 
@@ -10130,7 +10213,7 @@ impl<'a> Parser<'a> {
             match self.peek_kind().clone() {
                 TokenKind::AttrGroup(value) => {
                     self.advance();
-                    attrs.push(Attribute(format!("#{value}")));
+                    attrs.push(group_reference_attribute(value));
                 }
                 TokenKind::Str(_) => attrs.push(self.parse_attribute_token()?),
                 TokenKind::Ident(text) => {
@@ -10253,30 +10336,32 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_attribute_token(&mut self) -> Result<Attribute> {
-        match self.peek_kind().clone() {
-            TokenKind::AttrGroup(value) => {
-                self.advance();
-                Ok(Attribute(format!("#{value}")))
-            }
+        let token = self.take();
+        match token.kind {
+            TokenKind::AttrGroup(value) => Ok(group_reference_attribute(value)),
             TokenKind::Str(key) => {
-                self.advance();
-                let key = quote_bytes(&key);
                 if self.eat_punct('=') {
-                    let value = match self.peek_kind().clone() {
-                        TokenKind::Str(bytes) => {
-                            self.advance();
-                            bytes
-                        }
+                    let value = match self.take().kind {
+                        TokenKind::Str(bytes) => bytes,
                         other => {
-                            return Err(self.error(format!("expected a string, found {other:?}")));
+                            return Err(Error::parse_at(
+                                format!("expected a string, found {other:?}"),
+                                token.span,
+                            ));
                         }
                     };
-                    Ok(Attribute(format!("{key}={}", quote_bytes(&value))))
+                    let mut text = String::with_capacity(key.len() + value.len() + 8);
+                    write_quoted_bytes(&mut text, &key);
+                    text.push('=');
+                    write_quoted_bytes(&mut text, &value);
+                    Ok(Attribute(text))
                 } else {
-                    Ok(Attribute(key))
+                    let mut text = String::with_capacity(key.len() + 2);
+                    write_quoted_bytes(&mut text, &key);
+                    Ok(Attribute(text))
                 }
             }
-            _ => Err(self.error("expected an attribute")),
+            _ => Err(Error::parse_at("expected an attribute", token.span)),
         }
     }
 
@@ -13514,7 +13599,7 @@ impl<'a> Parser<'a> {
                         flags: flags as u8,
                         source_ty,
                         ptr,
-                        indices: indices.into_boxed_slice(),
+                        indices: indices.into(),
                     },
                     Some(result_ty),
                 ))
@@ -13669,7 +13754,7 @@ impl<'a> Parser<'a> {
                 Ok((
                     InstKind::ExtractValue {
                         aggregate,
-                        indices: indices.into_boxed_slice(),
+                        indices: indices.into(),
                     },
                     Some(result_ty),
                 ))
@@ -13698,7 +13783,7 @@ impl<'a> Parser<'a> {
                         data: Box::new(InsertValueData {
                             aggregate,
                             value,
-                            indices,
+                            indices: indices.into(),
                         }),
                     },
                     Some(aggregate_ty),
@@ -14612,7 +14697,7 @@ impl<'a> Parser<'a> {
                 TokenKind::Punct('}') => return Ok(()),
                 TokenKind::AttrGroup(value) => {
                     self.advance();
-                    attrs.push(Attribute(format!("#{value}")));
+                    attrs.push(group_reference_attribute(value));
                 }
                 TokenKind::Str(_) => attrs.push(self.parse_attribute_token()?),
                 TokenKind::Ident(text) if is_attr_keyword(&text) => {

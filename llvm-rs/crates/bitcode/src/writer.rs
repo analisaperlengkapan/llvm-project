@@ -1378,13 +1378,22 @@ impl<'a> Writer<'a> {
         if attrs.is_empty() {
             return Ok(Arc::default());
         }
-        if let Some(expanded) = self.function_attr_expansions.get(attrs) {
-            return Ok(Arc::clone(expanded));
-        }
         let group = (attrs.len() == 1)
             .then(|| attrs[0].0.trim().strip_prefix('#')?.parse::<u32>().ok())
             .flatten();
-        if let Some(expanded) = group.and_then(|group| self.attr_group_expansions.get(&group)) {
+        if let Some(group) = group {
+            if let Some(expanded) = self.attr_group_expansions.get(&group) {
+                return Ok(Arc::clone(expanded));
+            }
+            let expanded = match self.module.attr_group_attributes(group) {
+                Some(expanded) => Arc::clone(expanded),
+                None => Arc::new(expand_function_attributes(self.module, attrs)?),
+            };
+            self.attr_group_expansions
+                .insert(group, Arc::clone(&expanded));
+            return Ok(expanded);
+        }
+        if let Some(expanded) = self.function_attr_expansions.get(attrs) {
             return Ok(Arc::clone(expanded));
         }
         let expanded = expand_function_attributes(self.module, attrs)?;
@@ -1430,18 +1439,19 @@ impl<'a> Writer<'a> {
         let group = (attrs.len() == 1)
             .then(|| attrs[0].0.trim().strip_prefix('#')?.parse::<u32>().ok())
             .flatten();
-        let key = Arc::as_ptr(attrs) as usize;
-        if group.is_some()
-            && let Some(expanded) = self.function_attr_expansions_arc.get(&key)
-        {
-            return Ok(Arc::clone(expanded));
-        }
-        let expanded = self.expand_function_attributes_cached(attrs)?;
-        if group.is_some() {
+        // A single group reference is already cached by group id; the pointer
+        // cache only pays for inline or multi-group lists.
+        if group.is_none() {
+            let key = Arc::as_ptr(attrs) as usize;
+            if let Some(expanded) = self.function_attr_expansions_arc.get(&key) {
+                return Ok(Arc::clone(expanded));
+            }
+            let expanded = self.expand_function_attributes_cached(attrs)?;
             self.function_attr_expansions_arc
                 .insert(key, Arc::clone(&expanded));
+            return Ok(expanded);
         }
-        Ok(expanded)
+        self.expand_function_attributes_cached(attrs)
     }
 
     /// Separates a function's `align` attribute from the rest, which the

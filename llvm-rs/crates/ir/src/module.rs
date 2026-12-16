@@ -16,7 +16,7 @@ use crate::inst::{
 };
 use crate::linkage::{Linkage, Visibility};
 use crate::summary::ModuleSummary;
-use crate::ty::{FloatKind, INVALID_TYPE, Type, TypeId, TypeTable};
+use crate::ty::{FloatKind, INVALID_TYPE, Type, TypeId, TypeTable, write_u64};
 use crate::value::{Operand, OperandKind};
 
 /// Handle to a global variable.
@@ -703,27 +703,27 @@ impl SplitAttrGroup {
                 spans.push((begin as u32, end as u32));
             }
         };
-        for (offset, ch) in text.char_indices() {
+        for (offset, byte) in text.bytes().enumerate() {
             if in_string {
                 if escaped {
                     escaped = false;
-                } else if ch == '\\' {
+                } else if byte == b'\\' {
                     escaped = true;
-                } else if ch == '"' {
+                } else if byte == b'"' {
                     in_string = false;
                 }
                 continue;
             }
-            match ch {
-                '"' => in_string = true,
-                '(' | '[' | '{' => depth += 1,
-                ')' | ']' | '}' => match depth.checked_sub(1) {
+            match byte {
+                b'"' => in_string = true,
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => match depth.checked_sub(1) {
                     Some(value) => depth = value,
                     None => error = error.or(Some("unbalanced attribute parentheses")),
                 },
-                _ if ch.is_whitespace() && depth == 0 => {
+                _ if byte.is_ascii_whitespace() && depth == 0 => {
                     push(&mut spans, start, offset);
-                    start = offset + ch.len_utf8();
+                    start = offset + 1;
                 }
                 _ => {}
             }
@@ -851,6 +851,7 @@ struct ExpansionNames {
 struct UniqueNames {
     used: FastHashSet<Symbol>,
     next: FastHashMap<&'static str, u32>,
+    scratch: String,
 }
 
 impl UniqueNames {
@@ -858,6 +859,7 @@ impl UniqueNames {
         Self {
             used: used.collect(),
             next: FastHashMap::default(),
+            scratch: String::new(),
         }
     }
 
@@ -869,7 +871,11 @@ impl UniqueNames {
             let symbol = if index == 0 {
                 interner.intern(base)
             } else {
-                interner.intern(&format!("{base}{index}"))
+                let text = &mut self.scratch;
+                text.clear();
+                text.push_str(base);
+                write_u64(text, u64::from(index));
+                interner.intern(text)
             };
             index += 1;
             if self.used.insert(symbol) {
@@ -926,7 +932,8 @@ pub struct Module {
     /// dropped when a group changes. C++ keeps a group as one uniqued
     /// AttributeSet; without this, every reference to a group would split
     /// its text again, which is quadratic in the size of the module.
-    attr_group_parts: OnceLock<Vec<SplitAttrGroup>>,
+    attr_group_parts: Vec<OnceLock<SplitAttrGroup>>,
+    attr_group_attributes: Vec<Option<Arc<Vec<crate::inst::Attribute>>>>,
     global_names: FastHashMap<Symbol, GlobalId>,
     function_names: FastHashMap<Symbol, FuncId>,
     comdat_names: FastHashMap<Symbol, u32>,
@@ -941,6 +948,9 @@ pub struct Module {
     /// derived from. One upgrade pass can add many locals to one function;
     /// scanning every local for each would be quadratic.
     fresh_local_slots: FastHashMap<FuncId, (usize, u32)>,
+    /// Decimal text for printer-only local slots, indexed by slot.
+    slot_text: String,
+    slot_text_starts: Vec<u32>,
     sync_scopes: Vec<Symbol>,
     pub use_list_orders: Vec<UseListOrder>,
 }
@@ -1015,13 +1025,54 @@ impl Module {
     /// LLVM accepts duplicate `attributes #N` definitions; the last one wins
     /// but the group keeps its original position.
     pub fn push_attr_group(&mut self, id: u32, text: String) {
-        self.attr_group_parts = OnceLock::new();
+        self.push_attr_group_with_spans(id, text, None);
+    }
+
+    /// Adds a group whose attribute spans are already known, avoiding a
+    /// second scan of its text.
+    pub fn push_attr_group_with_spans(
+        &mut self,
+        id: u32,
+        text: String,
+        spans: Option<Vec<(u32, u32)>>,
+    ) {
+        self.push_attr_group_with_parts(id, text, spans, None);
+    }
+
+    pub fn push_attr_group_with_parts(
+        &mut self,
+        id: u32,
+        text: String,
+        spans: Option<Vec<(u32, u32)>>,
+        attributes: Option<Arc<Vec<crate::inst::Attribute>>>,
+    ) {
+        let parts = spans.map(|spans| SplitAttrGroup {
+            spans: spans.into_boxed_slice(),
+            error: None,
+        });
         if let Some(index) = self.attr_group_index.get(&id).copied() {
             self.attr_groups[index].1 = text;
+            let slot = &mut self.attr_group_parts[index];
+            *slot = OnceLock::new();
+            if let Some(parts) = parts {
+                let _ = slot.set(parts);
+            }
+            self.attr_group_attributes[index] = attributes;
             return;
+        }
+        let slot = OnceLock::new();
+        if let Some(parts) = parts {
+            let _ = slot.set(parts);
         }
         self.attr_group_index.insert(id, self.attr_groups.len());
         self.attr_groups.push((id, text));
+        self.attr_group_parts.push(slot);
+        self.attr_group_attributes.push(attributes);
+    }
+
+    pub fn attr_group_attributes(&self, id: u32) -> Option<&Arc<Vec<crate::inst::Attribute>>> {
+        let index = *self.attr_group_index.get(&id)?;
+        self.attr_group_attributes.get(index)?.as_ref()
     }
 
     /// Edits the attribute groups and refreshes their id index.
@@ -1030,7 +1081,8 @@ impl Module {
         update: impl FnOnce(&mut Vec<(u32, String)>) -> R,
     ) -> R {
         let result = update(&mut self.attr_groups);
-        self.attr_group_parts = OnceLock::new();
+        self.attr_group_parts = self.attr_groups.iter().map(|_| OnceLock::new()).collect();
+        self.attr_group_attributes = vec![None; self.attr_groups.len()];
         self.rebuild_attr_group_index();
         result
     }
@@ -1056,15 +1108,10 @@ impl Module {
     ) -> Option<std::result::Result<AttrGroupParts<'_>, &'static str>> {
         let index = *self.attr_group_index.get(&id)?;
         let text = self.attr_groups.get(index)?.1.as_str();
-        let split = &self
+        let split = self
             .attr_group_parts
-            .get_or_init(|| {
-                self.attr_groups
-                    .iter()
-                    .map(|(_, text)| SplitAttrGroup::new(text))
-                    .collect()
-            })
-            .get(index)?;
+            .get(index)?
+            .get_or_init(|| SplitAttrGroup::new(text));
         Some(match split.error {
             Some(error) => Err(error),
             None => Ok(AttrGroupParts {
@@ -2158,9 +2205,10 @@ impl Module {
             _ => id.index(),
         };
 
-        let mut parents: FastHashMap<MetadataId, FastHashSet<MetadataId>> = FastHashMap::default();
+        let metadata_len = self.metadata.len();
+        let mut parents: Vec<Vec<MetadataId>> = vec![Vec::new(); metadata_len];
         let mut queue = Vec::new();
-        let mut queued = FastHashSet::default();
+        let mut queued = vec![false; metadata_len];
         for &id in ids {
             let target = resolved_metadata_id(canonical, id);
             if target != id {
@@ -2173,7 +2221,8 @@ impl Module {
             else {
                 continue;
             };
-            if queued.insert(target) {
+            if !queued[target.index()] {
+                queued[target.index()] = true;
                 queue.push(target);
             }
             for operand in operands {
@@ -2182,17 +2231,17 @@ impl Module {
                     continue;
                 };
                 let child = resolved_metadata_id(canonical, *child);
-                parents.entry(child).or_default().insert(target);
+                parents[child.index()].push(target);
             }
         }
 
-        let mut keys: FastHashMap<MetadataId, MetadataNodeKey> = FastHashMap::default();
+        let mut keys: Vec<Option<MetadataNodeKey>> = vec![None; metadata_len];
         let mut nodes: FastHashMap<MetadataNodeKey, MetadataId> = FastHashMap::default();
         let mut cursor = 0;
         while cursor < queue.len() {
             let id = queue[cursor];
             cursor += 1;
-            queued.remove(&id);
+            queued[id.index()] = false;
             let target = resolved_metadata_id(canonical, id);
             if target != id {
                 continue;
@@ -2205,23 +2254,23 @@ impl Module {
                 continue;
             };
             let key = MetadataNodeKey::resolved(operands, canonical);
-            if keys.get(&target) == Some(&key) && nodes.get(&key) == Some(&target) {
+            if keys[target.index()].as_ref() == Some(&key) && nodes.get(&key) == Some(&target) {
                 continue;
             }
-            if let Some(old_key) = keys.remove(&target)
+            if let Some(old_key) = keys[target.index()].take()
                 && nodes.get(&old_key) == Some(&target)
             {
                 nodes.remove(&old_key);
             }
             let Some(existing) = nodes.get(&key).copied() else {
                 nodes.insert(key.clone(), target);
-                keys.insert(target, key);
+                keys[target.index()] = Some(key);
                 continue;
             };
             let existing = resolved_metadata_id(canonical, existing);
             if existing == target {
                 nodes.insert(key.clone(), target);
-                keys.insert(target, key);
+                keys[target.index()] = Some(key);
                 continue;
             }
             let target_rank = rank_of(target);
@@ -2233,20 +2282,21 @@ impl Module {
             };
             canonical.insert(drop, keep);
             for id in [drop, keep] {
-                if let Some(old_key) = keys.remove(&id)
+                if let Some(old_key) = keys[id.index()].take()
                     && nodes.get(&old_key) == Some(&id)
                 {
                     nodes.remove(&old_key);
                 }
             }
             nodes.insert(key.clone(), keep);
-            keys.insert(keep, key);
-            if let Some(moving) = parents.remove(&drop) {
-                let keep_parents = parents.entry(keep).or_default();
-                for &parent in &moving {
+            keys[keep.index()] = Some(key);
+            let moving = std::mem::take(&mut parents[drop.index()]);
+            if !moving.is_empty() {
+                parents[keep.index()].extend(moving);
+                for &parent in &parents[keep.index()] {
                     let parent = resolved_metadata_id(canonical, parent);
-                    keep_parents.insert(parent);
-                    if queued.insert(parent) {
+                    if !queued[parent.index()] {
+                        queued[parent.index()] = true;
                         queue.push(parent);
                     }
                 }
@@ -2255,12 +2305,12 @@ impl Module {
         debug_assert!(
             nodes
                 .iter()
-                .all(|(key, target)| keys.get(target) == Some(key))
+                .all(|(key, target)| { keys[target.index()].as_ref() == Some(key) })
         );
-        debug_assert!(
-            keys.iter()
-                .all(|(target, key)| nodes.get(key) == Some(target))
-        );
+        debug_assert!(keys.iter().enumerate().all(|(index, key)| {
+            key.as_ref()
+                .is_none_or(|key| nodes.get(key).is_some_and(|target| target.index() == index))
+        }));
     }
 
     /// LLVM makes a tuple distinct as soon as substitution creates a self
@@ -2437,12 +2487,24 @@ impl Module {
         // representative. Historical projection instead uses the earliest
         // defined member of each creation-key group, so an unvisited or
         // later-defined twin cannot delay sharing between earlier twins.
-        let mut groups: FastHashMap<MetadataNodeKey, Vec<MetadataId>> = FastHashMap::default();
+        let mut unique_keys: FastHashSet<MetadataNodeKey> = FastHashSet::default();
+        let mut has_duplicates = false;
         for (&id, raw) in &raw_operands {
-            groups
-                .entry(MetadataNodeKey::unresolved(raw, order, id, &self.metadata))
-                .or_default()
-                .push(id);
+            let key = MetadataNodeKey::unresolved(raw, order, id, &self.metadata);
+            if !unique_keys.insert(key) {
+                has_duplicates = true;
+                break;
+            }
+        }
+        drop(unique_keys);
+        let mut groups: FastHashMap<MetadataNodeKey, Vec<MetadataId>> = FastHashMap::default();
+        if has_duplicates {
+            for (&id, raw) in &raw_operands {
+                groups
+                    .entry(MetadataNodeKey::unresolved(raw, order, id, &self.metadata))
+                    .or_default()
+                    .push(id);
+            }
         }
         let mut historical_groups: FastHashMap<MetadataId, Arc<[MetadataId]>> =
             FastHashMap::default();
@@ -6976,19 +7038,42 @@ impl Module {
                 next
             }
         };
-        let symbol = self.intern(&format!("{LOCAL_SLOT_PREFIX}{next}"));
+        let symbol = self.interner.intern_slot(next);
         let local = self.functions[function].add_local(Some(symbol), ty, inst);
         self.functions[function].set_local_name_is_slot(local, true);
         self.fresh_local_slots.insert(function, (len + 1, next + 1));
         local
     }
 
+    /// Returns the precomputed decimal text for printer-only `slot`.
+    #[inline]
+    pub fn slot_text(&self, slot: u32) -> Option<&str> {
+        let start = *self.slot_text_starts.get(slot as usize)? as usize;
+        let end = *self.slot_text_starts.get(slot as usize + 1)? as usize;
+        self.slot_text.get(start..end)
+    }
+
+    fn slot_name_matches(name: &str, slot: u32) -> bool {
+        name.strip_prefix(LOCAL_SLOT_PREFIX)
+            .is_some_and(|digits| digits.parse::<u32>() == Ok(slot))
+    }
+
     /// Renumbers unnamed local value slots in textual order. Upgrades that
     /// insert instructions can otherwise leave a higher-numbered cast before
     /// the original call result.
     pub fn renumber_unnamed_locals(&mut self) {
+        self.renumber_unnamed_locals_impl(true);
+    }
+
+    /// Assigns slot numbers for printing without interning their names.
+    pub fn renumber_unnamed_local_slots(&mut self) {
+        self.renumber_unnamed_locals_impl(false);
+    }
+
+    fn renumber_unnamed_locals_impl(&mut self, names: bool) {
         self.fresh_local_slots.clear_for_reuse();
         let function_ids: Vec<FuncId> = self.functions.iter().map(|(id, _)| id).collect();
+        let mut assignments: Vec<(FuncId, LocalId, u32)> = Vec::new();
         for fid in function_ids {
             let mut next = 0u32;
             let mut slots: Vec<(LocalId, u32)> = Vec::new();
@@ -7025,12 +7110,52 @@ impl Module {
                     }
                 }
             }
-            for (local, slot) in slots {
-                let symbol = self.intern(&format!("{LOCAL_SLOT_PREFIX}{slot}"));
+            if names {
+                assignments.extend(slots.into_iter().map(|(local, slot)| (fid, local, slot)));
+            } else {
                 let function = &mut self.functions[fid];
-                function.set_local_name(local, Some(symbol));
-                function.set_local_name_is_slot(local, true);
+                for (local, slot) in slots {
+                    function.set_local_slot(local, slot);
+                    function.set_local_name_is_slot(local, true);
+                }
             }
+        }
+        if !names {
+            let max_slot = self
+                .functions
+                .iter()
+                .filter_map(|(_, function)| function.local_slots_max())
+                .max()
+                .unwrap_or(0);
+            self.slot_text.clear();
+            self.slot_text_starts.clear();
+            self.slot_text.reserve(max_slot as usize * 6 + 16);
+            self.slot_text_starts.reserve(max_slot as usize + 2);
+            for slot in 0..=max_slot {
+                self.slot_text_starts.push(self.slot_text.len() as u32);
+                write_u64(&mut self.slot_text, u64::from(slot));
+            }
+            self.slot_text_starts.push(self.slot_text.len() as u32);
+            return;
+        }
+        self.interner.reserve(assignments.len());
+        if let Some(max_slot) = assignments.iter().map(|&(_, _, slot)| slot).max() {
+            self.interner.ensure_slots(max_slot as usize + 1);
+        }
+        for (fid, local, slot) in assignments {
+            let existing = self.functions[fid]
+                .local_name_is_slot(local)
+                .then(|| self.functions[fid].local_name(local))
+                .flatten();
+            if let Some(symbol) = existing
+                && Self::slot_name_matches(self.name(symbol), slot)
+            {
+                continue;
+            }
+            let symbol = self.interner.intern_slot(slot);
+            let function = &mut self.functions[fid];
+            function.set_local_name(local, Some(symbol));
+            function.set_local_name_is_slot(local, true);
         }
     }
 
@@ -7715,6 +7840,21 @@ impl Module {
     }
 
     /// Returns the function type of `id` when it has one.
+    /// The signature without copying its parameter list.
+    pub fn function_signature(&self, id: FuncId) -> Option<(TypeId, &[TypeId], bool)> {
+        if !self.types.is_valid(self.functions[id].ty) {
+            return None;
+        }
+        match self.types.get(self.functions[id].ty) {
+            Type::Function {
+                ret,
+                params,
+                varargs,
+            } => Some((*ret, params.as_slice(), *varargs)),
+            _ => None,
+        }
+    }
+
     pub fn function_type(&self, id: FuncId) -> Option<(TypeId, Vec<TypeId>, bool)> {
         if !self.types.is_valid(self.functions[id].ty) {
             return None;

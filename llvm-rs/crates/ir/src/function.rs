@@ -213,9 +213,9 @@ impl Block {
 /// Rare function fields kept out of the hot `Function` layout.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct FunctionExtras {
-    local_overflow: FastHashMap<LocalId, (Option<Symbol>, TypeId)>,
+    local_overflow: Vec<Option<(Option<Symbol>, TypeId)>>,
     param_attrs: Vec<Option<Arc<Vec<Attribute>>>>,
-    inst_result_overflow: FastHashMap<InstId, LocalId>,
+    inst_result_overflow: Vec<u32>,
     block_order: Vec<BlockId>,
     align: Option<u64>,
     comdat: Option<Symbol>,
@@ -232,6 +232,8 @@ struct FunctionExtras {
     /// once per block, so replacing n calls in one block stays linear.
     pending_inst_replacements:
         Option<Box<FastHashMap<BlockId, (usize, FastHashMap<InstId, Vec<InstId>>)>>>,
+    /// Printer-only slot numbers, present only in the printer read mode.
+    local_slots: Option<Vec<u32>>,
 }
 
 impl FunctionExtras {
@@ -253,6 +255,7 @@ impl FunctionExtras {
             && self.prefix.is_none()
             && self.prologue.is_none()
             && self.pending_inst_replacements.is_none()
+            && self.local_slots.is_none()
     }
 }
 
@@ -743,10 +746,15 @@ impl Function {
         match Local::pack_common(name, ty) {
             Some(packed) => Local::from_packed(packed),
             None => {
-                self.extras
+                let overflow = &mut self
+                    .extras
                     .get_or_insert_with(Default::default)
-                    .local_overflow
-                    .insert(id, (name, ty));
+                    .local_overflow;
+                let index = id as usize;
+                if overflow.len() <= index {
+                    overflow.resize(index + 1, None);
+                }
+                overflow[index] = Some((name, ty));
                 Local::from_packed(LOCAL_OVERFLOW)
             }
         }
@@ -771,17 +779,22 @@ impl Function {
             self.extras
                 .as_mut()
                 .expect("overflow local without extras")
-                .local_overflow
-                .get_mut(&id)
+                .local_overflow[id as usize]
+                .as_mut()
                 .expect("missing overflow local")
                 .1 = ty;
             return;
         }
         let name = self.locals[id as usize].common_name();
-        self.extras
+        let overflow = &mut self
+            .extras
             .get_or_insert_with(Default::default)
-            .local_overflow
-            .insert(id, (name, ty));
+            .local_overflow;
+        let index = id as usize;
+        if overflow.len() <= index {
+            overflow.resize(index + 1, None);
+        }
+        overflow[index] = Some((name, ty));
         self.locals[id as usize].name_and_ty = LOCAL_OVERFLOW;
     }
 
@@ -804,17 +817,22 @@ impl Function {
             self.extras
                 .as_mut()
                 .expect("overflow local without extras")
-                .local_overflow
-                .get_mut(&id)
+                .local_overflow[id as usize]
+                .as_mut()
                 .expect("missing overflow local")
                 .0 = name;
             return;
         }
         let ty = self.locals[id as usize].common_type();
-        self.extras
+        let overflow = &mut self
+            .extras
             .get_or_insert_with(Default::default)
-            .local_overflow
-            .insert(id, (name, ty));
+            .local_overflow;
+        let index = id as usize;
+        if overflow.len() <= index {
+            overflow.resize(index + 1, None);
+        }
+        overflow[index] = Some((name, ty));
         self.locals[id as usize].name_and_ty = LOCAL_OVERFLOW;
     }
 
@@ -838,8 +856,8 @@ impl Function {
         self.extras
             .as_ref()
             .expect("overflow local without extras")
-            .local_overflow
-            .get(&id)
+            .local_overflow[id as usize]
+            .as_ref()
             .expect("missing overflow local")
             .1
     }
@@ -848,6 +866,36 @@ impl Function {
     #[inline]
     pub fn local_name_is_slot(&self, id: LocalId) -> bool {
         self.locals[id as usize].name_is_slot()
+    }
+
+    /// Returns a printer-only slot number for `id`, if one was assigned.
+    #[inline]
+    pub fn local_slot(&self, id: LocalId) -> Option<u32> {
+        match self.extras.as_ref()?.local_slots.as_ref()?.get(id as usize) {
+            Some(&slot) if slot != u32::MAX => Some(slot),
+            _ => None,
+        }
+    }
+
+    /// Largest printer-only slot assigned, if any.
+    pub fn local_slots_max(&self) -> Option<u32> {
+        self.extras
+            .as_ref()?
+            .local_slots
+            .as_ref()?
+            .iter()
+            .copied()
+            .filter(|slot| *slot != u32::MAX)
+            .max()
+    }
+    /// Records a printer-only slot number for `id`.
+    pub fn set_local_slot(&mut self, id: LocalId, slot: u32) {
+        let id = id as usize;
+        let slots = self.extras_mut().local_slots.get_or_insert_with(Vec::new);
+        if slots.len() <= id {
+            slots.resize(id + 1, u32::MAX);
+        }
+        slots[id] = slot;
     }
 
     /// Marks a local as an unnamed numbered slot, independently of its text.
@@ -871,8 +919,8 @@ impl Function {
         self.extras
             .as_ref()
             .expect("overflow local without extras")
-            .local_overflow
-            .get(&id)
+            .local_overflow[id as usize]
+            .as_ref()
             .expect("missing overflow local")
             .0
     }
@@ -1166,22 +1214,18 @@ impl Function {
         if raw != NO_RESULT {
             return Some(u32::from(raw));
         }
-        self.inst_result_overflow(id)
+        self.extras
+            .as_ref()?
+            .inst_result_overflow
+            .get(id.index())
+            .copied()
+            .filter(|&result| result != u32::MAX)
     }
 
     /// Returns true when an instruction defines a local slot.
     #[inline]
     pub fn has_inst_result(&self, id: InstId) -> bool {
-        self.inst_results[id.index()] != NO_RESULT || self.inst_result_overflow(id).is_some()
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn inst_result_overflow(&self, id: InstId) -> Option<LocalId> {
-        self.extras
-            .as_ref()
-            .and_then(|extras| extras.inst_result_overflow.get(&id))
-            .copied()
+        self.inst_result(id).is_some()
     }
 
     /// Sets the local slot defined by an instruction.
@@ -1190,32 +1234,26 @@ impl Function {
         let index = id.index();
         let Some(result) = result else {
             self.inst_results[index] = NO_RESULT;
-            self.clear_inst_result_overflow(id);
+            if let Some(extras) = &mut self.extras
+                && let Some(slot) = extras.inst_result_overflow.get_mut(index)
+            {
+                *slot = u32::MAX;
+            }
             return;
         };
         if result < u32::from(NO_RESULT) {
             self.inst_results[index] = result as u16;
-        } else {
-            self.inst_results[index] = NO_RESULT;
-            self.set_inst_result_overflow(id, result);
+            return;
         }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn clear_inst_result_overflow(&mut self, id: InstId) {
-        if let Some(extras) = &mut self.extras {
-            extras.inst_result_overflow.remove(&id);
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn set_inst_result_overflow(&mut self, id: InstId, result: LocalId) {
-        self.extras
+        self.inst_results[index] = NO_RESULT;
+        let overflow = &mut self
+            .extras
             .get_or_insert_with(Default::default)
-            .inst_result_overflow
-            .insert(id, result);
+            .inst_result_overflow;
+        if overflow.len() <= index {
+            overflow.resize(index + 1, u32::MAX);
+        }
+        overflow[index] = result;
     }
 
     /// Returns the number of basic blocks.
@@ -1267,17 +1305,17 @@ mod tests {
         assert_eq!(function.inst_result(inst), None);
     }
     #[test]
-    fn clearing_a_slot_flag_keeps_overflow_result_mappings() {
+    fn large_result_slots_use_compact_overflow() {
         let mut function = Function::new(Symbol::default(), 0);
         let entry = function.add_block(None);
         let inst = function.add_inst(entry, Instruction::new(InstKind::Unreachable));
         let local = function.add_local(None, 2, inst);
-        let overflow = u32::from(u16::MAX);
-        function.set_inst_result(inst, Some(overflow));
-        assert_eq!(function.inst_result(inst), Some(overflow));
+        let large = u32::from(u16::MAX) + 1;
+        function.set_inst_result(inst, Some(large));
+        assert_eq!(function.inst_result(inst), Some(large));
 
         function.set_local_name_is_slot(local, false);
-        assert_eq!(function.inst_result(inst), Some(overflow));
+        assert_eq!(function.inst_result(inst), Some(large));
         assert!(function.extras.is_some());
     }
 

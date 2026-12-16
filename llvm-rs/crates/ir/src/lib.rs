@@ -40,11 +40,11 @@ pub use function::{
     calling_conv_name, parse_calling_conv, riscv_vls_cc_from_vlen, riscv_vls_cc_vlen,
 };
 pub use inst::{
-    AtomicOrdering, AtomicRmwOp, Attribute, BinOp, CallData, CastOp, CatchSwitchData, CmpXchgData,
-    DEBUG_LOC_KIND, FastMath, FcmpPred, GepIndex, IcmpPred, InsertValueData, InstId, InstKind,
-    InstMetadata, InstMetadataEntry, Instruction, IntFlags, LandingPadClause, MetadataAttachment,
-    OperandBundle, SyncScope, TailKind, UnOp, append_metadata_attachment,
-    merge_metadata_attachments, set_metadata_attachment,
+    AggregateIndices, AtomicOrdering, AtomicRmwOp, Attribute, BinOp, CallData, CastOp,
+    CatchSwitchData, CmpXchgData, DEBUG_LOC_KIND, FastMath, FcmpPred, GepIndex, IcmpPred,
+    InsertValueData, InstId, InstKind, InstMetadata, InstMetadataEntry, Instruction, IntFlags,
+    LandingPadClause, MetadataAttachment, OperandBundle, SyncScope, TailKind, UnOp,
+    append_metadata_attachment, merge_metadata_attachments, set_metadata_attachment,
 };
 pub use linkage::{Linkage, Visibility};
 pub use module::{

@@ -58,9 +58,12 @@ pub struct Interner {
     buckets: Vec<u32>,
     shared: Mutex<FastHashMap<Symbol, Arc<str>>>,
     short_cache: [Option<(u64, Symbol)>; SHORT_CACHE_LEN],
+    /// Symbols for the synthetic local slot names, indexed by slot.
+    slot_symbols: Vec<Option<Symbol>>,
     unquoted: Vec<AtomicU8>,
 }
 
+const LOCAL_SLOT_PREFIX: char = '\u{1}';
 const SHORT_CACHE_LEN: usize = 256;
 const UNCLASSIFIED: u8 = 0;
 const QUOTED: u8 = 1;
@@ -74,6 +77,7 @@ impl Default for Interner {
             buckets: Vec::new(),
             shared: Mutex::new(FastHashMap::default()),
             short_cache: [None; SHORT_CACHE_LEN],
+            slot_symbols: Vec::new(),
             unquoted: Vec::new(),
         }
     }
@@ -96,6 +100,10 @@ fn short_name_key(name: &str) -> Option<u64> {
 fn short_cache_index(key: u64) -> usize {
     let mixed = key.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(23);
     (mixed as usize) & (SHORT_CACHE_LEN - 1)
+}
+
+fn slot_from_name(name: &str) -> Option<u32> {
+    name.strip_prefix('\u{1}')?.parse().ok()
 }
 
 const HASH_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -128,10 +136,14 @@ impl Interner {
             return symbol;
         }
         self.ensure_capacity();
+        let slot = slot_from_name(name);
         let hash = hash_name(name);
         if let Some(symbol) = self.find(name, hash) {
             if let Some(key) = short {
                 self.short_cache[short_cache_index(key)] = Some((key, symbol));
+            }
+            if let Some(slot) = slot {
+                self.set_slot_symbol(slot, symbol);
             }
             return symbol;
         }
@@ -145,7 +157,83 @@ impl Interner {
         if let Some(key) = short {
             self.short_cache[short_cache_index(key)] = Some((key, symbol));
         }
+        if let Some(slot) = slot {
+            self.set_slot_symbol(slot, symbol);
+        }
         symbol
+    }
+
+    /// Ensures every slot below `count` has a symbol, in one batch.
+    pub fn ensure_slots(&mut self, count: usize) {
+        if count <= self.slot_symbols.len()
+            && self.slot_symbols[..count].iter().all(Option::is_some)
+        {
+            return;
+        }
+        let missing = self.slot_symbols[..count.min(self.slot_symbols.len())]
+            .iter()
+            .filter(|slot| slot.is_none())
+            .count()
+            + count.saturating_sub(self.slot_symbols.len());
+        self.reserve(missing);
+        self.storage.reserve(missing.saturating_mul(8));
+        self.slot_symbols.resize(count, None);
+        for slot in 0..count {
+            if self.slot_symbols[slot].is_none() {
+                let symbol = self.push_slot(slot as u32);
+                self.slot_symbols[slot] = Some(symbol);
+            }
+        }
+    }
+
+    fn push_slot(&mut self, slot: u32) -> Symbol {
+        let mut buf = [0u8; 16];
+        let mut pos = LOCAL_SLOT_PREFIX.encode_utf8(&mut buf).len();
+        let mut digits = [0u8; 10];
+        let mut count = 0;
+        let mut value = slot;
+        loop {
+            digits[count] = b'0' + (value % 10) as u8;
+            count += 1;
+            value /= 10;
+            if value == 0 {
+                break;
+            }
+        }
+        for index in (0..count).rev() {
+            buf[pos] = digits[index];
+            pos += 1;
+        }
+        let name = std::str::from_utf8(&buf[..pos]).expect("slot name is ASCII");
+        self.ensure_capacity();
+        let hash = hash_name(name);
+        let offset = u32::try_from(self.storage.len()).expect("symbol storage exceeds 4 GiB");
+        let len = u32::try_from(name.len()).expect("symbol exceeds 4 GiB");
+        self.storage.push_str(name);
+        let symbol = Symbol(u32::try_from(self.names.len()).expect("too many interned symbols"));
+        self.names.push((offset, len));
+        self.unquoted.push(AtomicU8::new(UNCLASSIFIED));
+        self.insert(symbol, hash);
+        symbol
+    }
+
+    /// Interns the synthetic name for local `slot`, which renumbering assigns
+    /// in increasing order and never needs to look up by text.
+    pub fn intern_slot(&mut self, slot: u32) -> Symbol {
+        if let Some(Some(symbol)) = self.slot_symbols.get(slot as usize) {
+            return *symbol;
+        }
+        let symbol = self.push_slot(slot);
+        self.set_slot_symbol(slot, symbol);
+        symbol
+    }
+
+    fn set_slot_symbol(&mut self, slot: u32, symbol: Symbol) {
+        let slot = slot as usize;
+        if self.slot_symbols.len() <= slot {
+            self.slot_symbols.resize(slot + 1, None);
+        }
+        self.slot_symbols[slot] = Some(symbol);
     }
 
     /// Returns whether the symbol prints without quotes, classifying lazily.
@@ -204,7 +292,21 @@ impl Interner {
             .expect("interner shared lock")
             .clear_for_reuse();
         self.short_cache = [None; SHORT_CACHE_LEN];
+        self.slot_symbols.clear();
         self.unquoted.clear();
+    }
+
+    /// Grows the bucket array once for `additional` names, instead of
+    /// rehashing at every doubling while they are interned one by one.
+    pub fn reserve(&mut self, additional: usize) {
+        let needed = self.names.len().saturating_add(additional);
+        let mut capacity = self.buckets.len().max(64);
+        while (capacity * 3) / 4 < needed {
+            capacity *= 2;
+        }
+        if capacity > self.buckets.len() {
+            self.rehash(capacity);
+        }
     }
 
     fn ensure_capacity(&mut self) {

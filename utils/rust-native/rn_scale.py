@@ -35,13 +35,13 @@ It is measured with llvm-dis only:
   C++ dis          the oracle, for comparison                      (--cxx-bin)
 
 --check fails when a Rust tool fails on a shape, or grows more than
---max-growth times from N to 8N (12 by default) while taking at least --min-ms at 8N (below
+--max-growth times from N to 8N (10 by default) while taking at least --min-ms at 8N (below
 that, process start-up dominates). A shape over the limit is measured again
 with three times the runs before it counts: a linear tool grows 5 to 10
 times, a quadratic one about 64, and the second measurement keeps a noisy
-machine from failing the first kind. The limit of 12 is 1.5 times the 8x
+machine from failing the first kind. The limit of 10 is 1.25 times the 8x
 of a perfectly linear tool: it leaves room above n log n growth (10.4x at
-N=1,000) and the worst measured shape (about 10x), and catches n^1.5
+N=1,000) and the worst measured shape (about 9x), and catches n^1.5
 (22.6x) and quadratic (64x).
 """
 
@@ -1047,7 +1047,7 @@ def main() -> int:
     parser.add_argument("--shape", action="append", default=[], help="only this shape (repeatable)")
     parser.add_argument("--runs", type=positive_int, default=3, help="runs per tool and size, best taken")
     parser.add_argument("--timeout", type=float, default=120.0, help="seconds per run")
-    parser.add_argument("--max-growth", type=float, default=12.0)
+    parser.add_argument("--max-growth", type=float, default=10.0)
     parser.add_argument("--min-ms", type=float, default=25.0)
     parser.add_argument("--check", action="store_true", help="exit 1 on a failure or super-linear growth")
     parser.add_argument("--list", action="store_true", help="list the shapes and exit")
