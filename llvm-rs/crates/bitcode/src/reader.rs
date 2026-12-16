@@ -610,6 +610,7 @@ fn read_bitcode_named_impl(
         old_function_param_types: HashMap::new(),
         old_function_param_types_by_id: HashMap::new(),
         function_param_pointees: HashMap::new(),
+        function_param_pointee_presence: Vec::new(),
         old_type_ids: OldTypeIds::default(),
         constant_type_index: None,
         asm_features: None,
@@ -1021,6 +1022,9 @@ struct Reader {
     old_function_param_types: HashMap<usize, Vec<TypeId>>,
     old_function_param_types_by_id: HashMap<TypeId, Vec<TypeId>>,
     function_param_pointees: HashMap<FuncId, Vec<Option<TypeId>>>,
+    /// Whether a function has an old typed-pointer parameter list, including
+    /// the empty list of a zero-parameter function.
+    function_param_pointee_presence: Vec<bool>,
     old_type_ids: OldTypeIds,
     constant_type_index: Option<u64>,
     asm_features: Option<String>,
@@ -2173,6 +2177,25 @@ impl Reader {
         Ok(())
     }
 
+    fn set_function_param_pointees(&mut self, id: FuncId, pointees: Vec<Option<TypeId>>) {
+        let index = id.index();
+        if self.function_param_pointee_presence.len() <= index {
+            self.function_param_pointee_presence
+                .resize(index + 1, false);
+        }
+        self.function_param_pointee_presence[index] = true;
+        if !pointees.is_empty() {
+            self.function_param_pointees.insert(id, pointees);
+        }
+    }
+
+    fn has_function_param_pointees(&self, id: FuncId) -> bool {
+        self.function_param_pointee_presence
+            .get(id.index())
+            .copied()
+            .unwrap_or(false)
+    }
+
     fn attribute_group(&mut self, attrs: &[Attribute]) -> Result<u32> {
         self.attribute_group_with_arc(attrs, Some(Arc::new(attrs.to_vec())))
     }
@@ -2182,7 +2205,7 @@ impl Reader {
         attrs: &[Attribute],
         attributes: Option<Arc<Vec<Attribute>>>,
     ) -> Result<u32> {
-        let capacity = attrs.iter().map(|attr| attr.0.trim().len() + 1).sum();
+        let capacity = attrs.iter().map(|attr| attr.0.len() + 1).sum();
         let mut text = String::with_capacity(capacity);
         for attr in attrs.iter() {
             if !text.is_empty() {
@@ -2229,9 +2252,8 @@ impl Reader {
     /// `attribute_group` for a list that many functions share: the text is
     /// joined once per list, not once per function.
     fn list_attribute_group(&mut self, attrs: &Arc<Vec<Attribute>>) -> Result<u32> {
-        if Arc::strong_count(attrs) <= 2 {
-            return self.attribute_group_with_arc(attrs, Some(Arc::clone(attrs)));
-        }
+        // A list reaches this function once from its function and once while
+        // seeding the group table; cache by address so its text is joined once.
         let key = Arc::as_ptr(attrs) as usize;
         if let Some((_, group)) = self.list_attr_groups.get(&key) {
             return Ok(*group);
@@ -3415,7 +3437,7 @@ impl Reader {
     fn remangle_legacy_pointer_intrinsics(&mut self) {
         let has_candidate = self.module.functions.iter().any(|(id, function)| {
             function.is_declaration
-                && self.function_param_pointees.contains_key(&id)
+                && self.has_function_param_pointees(id)
                 && self.module.name(function.name).starts_with("llvm.")
         });
         if !has_candidate {
@@ -3455,9 +3477,14 @@ impl Reader {
             if !name.starts_with("llvm.") {
                 continue;
             }
-            let Some(pointees) = self.function_param_pointees.get(&fid).cloned() else {
+            if !self.has_function_param_pointees(fid) {
                 continue;
-            };
+            }
+            let pointees = self
+                .function_param_pointees
+                .get(&fid)
+                .cloned()
+                .unwrap_or_default();
             let params = self.module.functions[fid].param_count();
             let mut canonical = name.clone();
             let mut element_types = Vec::new();
@@ -4660,7 +4687,7 @@ impl Reader {
                     .and_then(|fn_index| self.old_function_param_pointees.get(fn_index).cloned())
             });
         if let Some(pointees) = pointees {
-            self.function_param_pointees.insert(id, pointees);
+            self.set_function_param_pointees(id, pointees);
         }
         let ret_pointee = self
             .old_function_ret_pointees
@@ -4829,7 +4856,7 @@ impl Reader {
         }
         let id = self.module.define_function_or_insert(function);
         if let Some(pointees) = param_pointees {
-            self.function_param_pointees.insert(id, pointees);
+            self.set_function_param_pointees(id, pointees);
         }
         if let Some(pointee) = ret_pointee {
             self.function_ret_pointees.insert(id, pointee);
@@ -12550,6 +12577,7 @@ mod tests {
             old_function_param_types: HashMap::new(),
             old_function_param_types_by_id: HashMap::new(),
             function_param_pointees: HashMap::new(),
+            function_param_pointee_presence: Vec::new(),
             old_type_ids: OldTypeIds::default(),
             constant_type_index: None,
             types: Vec::new(),
