@@ -1,8 +1,8 @@
 //! LLVM bitcode reader for the Track B IR subset.
 
-use std::collections::hash_map::Entry;
+use std::collections::hash_map::{Entry, RandomState};
 use std::collections::{HashMap, HashSet};
-use std::hash::{Hash, Hasher};
+use std::hash::BuildHasher;
 use std::sync::Arc;
 
 use llvm_rust_ir::debug::{
@@ -26,9 +26,7 @@ use llvm_rust_ir::{
     Type, TypeId, UseListOrder, UseListTarget, Visibility, append_metadata_attachment,
     canonicalize_section_name, decode_name_bytes,
 };
-use llvm_rust_support::{
-    ClearForReuse, Error, FastHashMap, FastHashSet, FastHasher, Result, Symbol,
-};
+use llvm_rust_support::{ClearForReuse, Error, FastHashMap, FastHashSet, Result, Symbol};
 
 use crate::attrs::{
     PARAMATTR_CODE_ENTRY, PARAMATTR_GRP_CODE_ENTRY, decode_attribute_group, deduplicate_attributes,
@@ -485,10 +483,8 @@ enum AttrGroupBucket {
     Many(Vec<u32>),
 }
 
-fn attribute_text_hash(text: &str) -> u64 {
-    let mut hasher = FastHasher::default();
-    text.hash(&mut hasher);
-    hasher.finish()
+fn attribute_text_hash(state: &RandomState, text: &str) -> u64 {
+    state.hash_one(text)
 }
 
 fn note_constant_type_ids(block: &Block, base: u32, type_ids: &mut FastHashMap<u32, u32>) {
@@ -633,6 +629,7 @@ fn read_bitcode_named_impl(
         next_body: 0,
         attr_groups: FastHashMap::default(),
         attr_group_texts: FastHashMap::default(),
+        attr_text_hash_state: RandomState::new(),
         list_attr_groups: FastHashMap::default(),
         attr_has_implicit_section: FastHashMap::default(),
         filled_pointer_attrs: FastHashMap::default(),
@@ -1061,9 +1058,10 @@ struct Reader {
     defined_functions: Vec<FuncId>,
     next_body: usize,
     attr_groups: FastHashMap<u64, (u32, Arc<Vec<Attribute>>)>,
-    /// Attribute text comes from untrusted bitcode. RandomState prevents an
-    /// input from choosing colliding bodies for every group.
+    /// Attribute text comes from untrusted bitcode. `attr_text_hash_state`
+    /// keys the text hash so an input cannot choose colliding bodies.
     attr_group_texts: FastHashMap<u64, AttrGroupBucket>,
+    attr_text_hash_state: RandomState,
     /// The group of each shared function attribute list, kept with the list
     /// so that its address stays its own (see `list_attribute_group`).
     list_attr_groups: FastHashMap<usize, (Arc<Vec<Attribute>>, u32)>,
@@ -2213,7 +2211,7 @@ impl Reader {
             }
             text.push_str(attr.0.trim());
         }
-        let hash = attribute_text_hash(&text);
+        let hash = attribute_text_hash(&self.attr_text_hash_state, &text);
         if let Some(bucket) = self.attr_group_texts.get(&hash) {
             match bucket {
                 AttrGroupBucket::One(group) => {
@@ -12598,6 +12596,7 @@ mod tests {
             next_body: 0,
             attr_groups,
             attr_group_texts: FastHashMap::default(),
+            attr_text_hash_state: RandomState::new(),
             list_attr_groups: FastHashMap::default(),
             attr_has_implicit_section: FastHashMap::default(),
             filled_pointer_attrs: FastHashMap::default(),
