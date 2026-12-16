@@ -1489,6 +1489,20 @@ impl Module {
             Eval(ConstId),
             Finish(ConstId, usize),
         }
+        // Most values are scalars, whose key is the constant itself: intern
+        // it directly. Only aggregates and strings, which can be large or
+        // shared, are worth the cache and the walk.
+        let constant = self.constants.get(root);
+        if !matches!(
+            constant.kind,
+            ConstKind::Aggregate(_) | ConstKind::String(_) | ConstKind::MetadataString(_)
+        ) {
+            return keys.intern(
+                ConstantKey::new(constant)
+                    .map(MetadataValueKey::Scalar)
+                    .unwrap_or(MetadataValueKey::Unsupported(constant.ty, root)),
+            );
+        }
         let mut stack = vec![Frame::Eval(root)];
         let mut values: Vec<u32> = Vec::new();
         while let Some(frame) = stack.pop() {
@@ -1940,26 +1954,16 @@ impl Module {
     /// a fixed point so a merge can expose two newly equal parents.
     fn uniquify_debug_metadata(&mut self, ids: &[MetadataId], canonical: &mut CanonicalMap) {
         let mut refs = Vec::new();
-        let mut parents: FastHashMap<MetadataId, Vec<MetadataId>> = FastHashMap::default();
-        for &id in ids {
-            if resolved_metadata_id(canonical, id) != id {
-                continue;
-            }
-            refs.clear();
-            match self.metadata(id) {
-                Metadata::Debug(node) => node.push_metadata_refs(&mut refs),
-                Metadata::Location { location, .. } => location.push_metadata_refs(&mut refs),
-                _ => continue,
-            }
-            for &child in &refs {
-                let child = resolved_metadata_id(canonical, child);
-                parents.entry(child).or_default().push(id);
-            }
-        }
+        // Built when a round first merges something: most modules have no
+        // duplicate debug node, and never need it. By then the first round
+        // has remapped every node's operands, so the operands as written
+        // are the resolved children this map is keyed by.
+        let mut parents: Option<DebugParents> = None;
         let mut candidates: Vec<MetadataId> = ids.to_vec();
         let mut next_candidates = Vec::new();
-        let mut seen: FastHashMap<u64, Vec<MetadataId>> = FastHashMap::default();
-        let mut hash_of: FastHashMap<MetadataId, u64> = FastHashMap::default();
+        let mut seen: FastHashMap<u64, HashBucket> = FastHashMap::default();
+        // Each node's hash in `seen`, by id; 0 for none (hashes are odd).
+        let mut hash_of = vec![0u64; self.metadata.len()];
         let mut odr_seen: FastHashMap<crate::debug::DebugKind, MetadataId> = FastHashMap::default();
         let mut odr_key_of: FastHashMap<MetadataId, crate::debug::DebugKind> =
             FastHashMap::default();
@@ -2008,10 +2012,10 @@ impl Module {
                 if refs.contains(&id) {
                     continue;
                 }
-                let hash = hasher.finish();
+                let hash = hasher.finish() | 1;
                 let mut equal = None;
                 if let Some(existing) = seen.get(&hash) {
-                    for &candidate in existing {
+                    for &candidate in existing.as_slice() {
                         let candidate = resolved_metadata_id(canonical, candidate);
                         if candidate != id && same_debug_content(self.metadata(candidate), metadata)
                         {
@@ -2032,10 +2036,17 @@ impl Module {
                     changed = true;
                     continue;
                 }
-                if hash_of.get(&id).copied() != Some(hash) {
+                if hash_of[id.index()] != hash {
                     remove_hashed_metadata(&mut seen, &mut hash_of, id);
-                    hash_of.insert(id, hash);
-                    seen.entry(hash).or_default().push(id);
+                    hash_of[id.index()] = hash;
+                    match seen.entry(hash) {
+                        std::collections::hash_map::Entry::Occupied(mut bucket) => {
+                            bucket.get_mut().push(id);
+                        }
+                        std::collections::hash_map::Entry::Vacant(bucket) => {
+                            bucket.insert(HashBucket::One(id));
+                        }
+                    }
                 }
                 let Some(key) = node.and_then(|node| self.odr_member_key(node, canonical)) else {
                     if let Some(old_key) = odr_key_of.remove(&id)
@@ -2071,12 +2082,10 @@ impl Module {
                 break;
             }
             next_candidates.clear();
+            let parents = parents.get_or_insert_with(|| DebugParents::new(self, ids, &mut refs));
             let mut queued = FastHashSet::default();
             for &id in &merged_now {
-                let Some(parents) = parents.get(&id) else {
-                    continue;
-                };
-                for &parent in parents {
+                for &parent in parents.of(id) {
                     if resolved_metadata_id(canonical, parent) == parent && queued.insert(parent) {
                         next_candidates.push(parent);
                     }
@@ -2402,39 +2411,10 @@ impl Module {
                 _ => None,
             })
             .collect();
-        // A candidate for the cyclic-tuple fallback below is a raw node that
-        // is not self-referential. Keeping this list separate avoids scanning
-        // every self-referential node in the module for each of them.
-        let candidate_raw: Vec<(MetadataId, &[MetadataOperand])> = raw_operands
-            .iter()
-            .filter(|(id, raw)| {
-                !raw.iter().any(|operand| {
-                    matches!(
-                        operand,
-                        MetadataOperand::Inline(child) | MetadataOperand::Node(child)
-                            if child == *id
-                    )
-                })
-            })
-            .map(|(&id, raw)| (id, raw.as_slice()))
-            .collect();
-        // Without redirects or historical groups a candidate can only project
-        // onto a self-referential node if it names the same raw child, so index
-        // candidates by their children instead of scanning all of them.
-        let mut candidates_by_child: FastHashMap<
-            MetadataId,
-            Vec<(MetadataId, &[MetadataOperand])>,
-        > = FastHashMap::default();
-        for &(other, raw) in &candidate_raw {
-            for operand in raw {
-                if let MetadataOperand::Inline(child) | MetadataOperand::Node(child) = operand {
-                    candidates_by_child
-                        .entry(*child)
-                        .or_default()
-                        .push((other, raw));
-                }
-            }
-        }
+        // Indexes for the cyclic-tuple fallback below, built the first time
+        // it runs: most modules never reach it, and the index by child costs
+        // an entry per operand of every tuple.
+        let mut fallback: Option<FallbackCandidates<'_>> = None;
         // Final canonicalization may pick a later twin as the arena
         // representative. Historical projection instead uses the earliest
         // defined member of each creation-key group, so an unvisited or
@@ -2682,6 +2662,10 @@ impl Module {
                                                         },
                                                     )
                                             });
+                                            let (candidate_raw, candidates_by_child) = fallback
+                                                .get_or_insert_with(|| {
+                                                    fallback_candidates(&raw_operands)
+                                                });
                                             let candidates = match indexed {
                                                 Some(anchor) => candidates_by_child
                                                     .get(&anchor)
@@ -5455,10 +5439,16 @@ impl Module {
             if resolved.contains_key(&id) {
                 continue;
             }
-            let mut path = Vec::new();
+            // Nearly every constant folds to nothing: settle those without a
+            // chain walk, which costs a set and a path apiece. A chain that
+            // reaches one later finds it the same way.
+            let Some(first) = trivial_source(&self.constants, id, &mut zero_results) else {
+                continue;
+            };
+            let mut path = vec![id];
             let mut seen: FastHashSet<ConstId> = FastHashSet::default();
-            let mut current = id;
-            let mut folded = false;
+            seen.insert(id);
+            let mut current = first;
             let mut cycle = false;
             loop {
                 if let Some(&target) = resolved.get(&current) {
@@ -5469,16 +5459,15 @@ impl Module {
                     cycle = true;
                     break;
                 }
-                path.push(current);
                 match trivial_source(&self.constants, current, &mut zero_results) {
                     Some(source) => {
-                        folded = true;
+                        path.push(current);
                         current = source;
                     }
                     None => break,
                 }
             }
-            if cycle || !folded {
+            if cycle {
                 resolved.insert(id, current);
                 continue;
             }
@@ -8742,21 +8731,152 @@ fn note_external_redirect(
     }
 }
 
+/// The raw tuples `canonicalize_metadata`'s cyclic-tuple fallback may
+/// project onto a self-referential node, and the same indexed by child.
+type FallbackCandidates<'a> = (
+    Vec<(MetadataId, &'a [MetadataOperand])>,
+    FastHashMap<MetadataId, Vec<(MetadataId, &'a [MetadataOperand])>>,
+);
+
+fn fallback_candidates(
+    raw_operands: &FastHashMap<MetadataId, Vec<MetadataOperand>>,
+) -> FallbackCandidates<'_> {
+    // A candidate is a raw node that is not self-referential. Keeping this
+    // list separate avoids scanning every self-referential node in the
+    // module for each of them.
+    let candidate_raw: Vec<(MetadataId, &[MetadataOperand])> = raw_operands
+        .iter()
+        .filter(|(id, raw)| {
+            !raw.iter().any(|operand| {
+                matches!(
+                    operand,
+                    MetadataOperand::Inline(child) | MetadataOperand::Node(child)
+                        if child == *id
+                )
+            })
+        })
+        .map(|(&id, raw)| (id, raw.as_slice()))
+        .collect();
+    // Without redirects or historical groups a candidate can only project
+    // onto a self-referential node if it names the same raw child, so index
+    // candidates by their children instead of scanning all of them.
+    let mut candidates_by_child: FastHashMap<MetadataId, Vec<(MetadataId, &[MetadataOperand])>> =
+        FastHashMap::default();
+    for &(other, raw) in &candidate_raw {
+        for operand in raw {
+            if let MetadataOperand::Inline(child) | MetadataOperand::Node(child) = operand {
+                candidates_by_child
+                    .entry(*child)
+                    .or_default()
+                    .push((other, raw));
+            }
+        }
+    }
+    (candidate_raw, candidates_by_child)
+}
+
+/// The debug nodes and locations that refer to each metadata entry, in
+/// `ids` order, as one flat list with an offset per entry: two passes and
+/// no allocation per child.
+struct DebugParents {
+    offsets: Vec<u32>,
+    parents: Vec<MetadataId>,
+}
+
+impl DebugParents {
+    fn new(module: &Module, ids: &[MetadataId], refs: &mut Vec<MetadataId>) -> Self {
+        let mut for_each_ref = |each: &mut dyn FnMut(MetadataId, MetadataId)| {
+            for &id in ids {
+                refs.clear();
+                match module.metadata(id) {
+                    Metadata::Debug(node) => node.push_metadata_refs(refs),
+                    Metadata::Location { location, .. } => location.push_metadata_refs(refs),
+                    _ => continue,
+                }
+                for &child in refs.iter() {
+                    each(id, child);
+                }
+            }
+        };
+        let mut offsets = vec![0u32; module.metadata.len() + 1];
+        for_each_ref(&mut |_, child| {
+            if let Some(count) = offsets.get_mut(child.index() + 1) {
+                *count += 1;
+            }
+        });
+        for index in 1..offsets.len() {
+            offsets[index] += offsets[index - 1];
+        }
+        let total = offsets.last().copied().unwrap_or(0) as usize;
+        let mut next = offsets.clone();
+        let mut parents = vec![MetadataId::from_raw(0); total];
+        for_each_ref(&mut |id, child| {
+            if let Some(slot) = next.get_mut(child.index()) {
+                parents[*slot as usize] = id;
+                *slot += 1;
+            }
+        });
+        Self { offsets, parents }
+    }
+
+    fn of(&self, child: MetadataId) -> &[MetadataId] {
+        let index = child.index();
+        match (self.offsets.get(index), self.offsets.get(index + 1)) {
+            (Some(&start), Some(&end)) => &self.parents[start as usize..end as usize],
+            _ => &[],
+        }
+    }
+}
+
+/// The debug nodes that share one hash in `uniquify_debug_metadata`:
+/// nearly always one, which needs no allocation.
+enum HashBucket {
+    One(MetadataId),
+    Many(Vec<MetadataId>),
+}
+
+impl HashBucket {
+    fn as_slice(&self) -> &[MetadataId] {
+        match self {
+            Self::One(id) => core::slice::from_ref(id),
+            Self::Many(ids) => ids,
+        }
+    }
+
+    fn push(&mut self, id: MetadataId) {
+        match self {
+            Self::One(first) => *self = Self::Many(vec![*first, id]),
+            Self::Many(ids) => ids.push(id),
+        }
+    }
+
+    /// Removes `id`, and returns whether the bucket is now empty.
+    fn remove(&mut self, id: MetadataId) -> bool {
+        match self {
+            Self::One(first) => *first == id,
+            Self::Many(ids) => {
+                if let Some(index) = ids.iter().position(|&entry| entry == id) {
+                    ids.swap_remove(index);
+                }
+                ids.is_empty()
+            }
+        }
+    }
+}
+
 fn remove_hashed_metadata(
-    seen: &mut FastHashMap<u64, Vec<MetadataId>>,
-    hash_of: &mut FastHashMap<MetadataId, u64>,
+    seen: &mut FastHashMap<u64, HashBucket>,
+    hash_of: &mut [u64],
     id: MetadataId,
 ) {
-    let Some(hash) = hash_of.remove(&id) else {
+    let hash = core::mem::take(&mut hash_of[id.index()]);
+    if hash == 0 {
         return;
-    };
-    if let Some(entries) = seen.get_mut(&hash) {
-        if let Some(index) = entries.iter().position(|&entry| entry == id) {
-            entries.swap_remove(index);
-        }
-        if entries.is_empty() {
-            seen.remove(&hash);
-        }
+    }
+    if let Some(bucket) = seen.get_mut(&hash)
+        && bucket.remove(id)
+    {
+        seen.remove(&hash);
     }
 }
 
