@@ -12325,6 +12325,8 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_block_ref(&mut self, function: &mut Function) -> Result<BlockId> {
+        // LLParser's lexer reads a line break as space, here as anywhere.
+        self.skip_eol();
         self.expect_ident_is("label")?;
         // LLParser::parseTypeAndValue: the lexer reads a line break as
         // space, so a missing label is reported at the next token.
@@ -12335,7 +12337,13 @@ impl<'a> Parser<'a> {
                 let slot = !token.quoted && name.bytes().all(|byte| byte.is_ascii_digit());
                 (name, slot)
             }
-            TokenKind::Int(value) => (Cow::Owned(value.to_string()), true),
+            // `label 0` is an integer constant, not `%0`.
+            TokenKind::Int(_) => {
+                return Err(Error::parse_at(
+                    "integer/byte constant must have integer/byte type",
+                    token.span,
+                ));
+            }
             _ => return Err(Error::parse_at("expected value token", token.span)),
         };
         let symbol = self.block_symbol(&name, slot);
@@ -13589,11 +13597,14 @@ impl<'a> Parser<'a> {
         self.skip_eol();
         self.expect_ident_is("to")?;
         let default_dest = self.parse_block_ref(function)?;
+        self.skip_eol();
         self.expect_punct('[')?;
+        self.skip_eol();
         let mut indirect_dests = Vec::new();
         if !self.eat_punct(']') {
             loop {
                 indirect_dests.push(self.parse_block_ref(function)?);
+                self.skip_eol();
                 if !self.eat_punct(',') {
                     break;
                 }

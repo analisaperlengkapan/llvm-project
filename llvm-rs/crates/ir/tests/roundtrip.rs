@@ -7450,3 +7450,55 @@ fn inline_asm_calls_are_verified_as_verifyinlineasmcall_does() {
         "define void @f(ptr %p, i32 %x) {\n  callbr void asm \"\", \"=*rm,r,!i,!i\"(ptr elementtype(i32) %p, i32 %x)\n  to label %a [label %a, label %a]\na:\n  ret void\n}\n",
     );
 }
+
+#[test]
+fn a_bare_integer_is_not_a_block_label() {
+    // LLParser reads `label 0` as an integer constant of label type, on the
+    // same line or the next; `%0` is the numbered block.
+    for (source, at) in [
+        (
+            "define void @f() {\nentry:\n  br label 0\n0:\n  ret void\n}\n",
+            "test.ll:3:12",
+        ),
+        (
+            "define void @f() {\nentry:\n  br label\n0\n0:\n  ret void\n}\n",
+            "test.ll:4:1",
+        ),
+    ] {
+        let error = parse_module(source).expect_err("bare integer label");
+        let rendered = error.render("test.ll", source);
+        assert!(rendered.starts_with(at), "{rendered}");
+        assert!(
+            rendered.contains("integer/byte constant must have integer/byte type"),
+            "{rendered}"
+        );
+    }
+    roundtrip("define void @f() {\nentry:\n  br label\n  %0\n0:\n  ret void\n}\n");
+}
+
+#[test]
+fn invoke_and_callbr_destinations_may_wrap() {
+    // A line break is space to LLParser: destinations may start a line,
+    // and a bad argument is still reported once they are read.
+    let invoke = |arg: &str| {
+        format!(
+            "declare void @g(i32)\ndeclare i32 @p(...)\n\
+             define void @f() personality ptr @p {{\n  invoke void (i32) @g({arg}) to\n  \
+             label %n unwind\n  label %e\nn:\n  ret void\ne:\n  \
+             %l = landingpad {{ ptr, i32 }} cleanup\n  ret void\n}}\n"
+        )
+    };
+    roundtrip(&invoke("i32 0"));
+    let source = invoke("i64 0");
+    let error = parse_module(&source).expect_err("mismatched argument");
+    let rendered = error.render("test.ll", &source);
+    assert!(
+        rendered.starts_with("test.ll:4:24")
+            && rendered.contains("argument is not of expected type 'i32'"),
+        "{rendered}"
+    );
+    roundtrip(
+        "define void @f(i32 %x) {\nentry:\n  callbr void asm \"\", \"r,!i\"(i32 %x)\n  \
+         to label %a [\n  label %b\n  ]\na:\n  ret void\nb:\n  ret void\n}\n",
+    );
+}
