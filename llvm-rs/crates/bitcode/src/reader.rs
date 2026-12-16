@@ -12448,6 +12448,41 @@ mod tests {
     }
 
     #[test]
+    fn a_repeated_group_after_a_merge_restores_its_value() {
+        let mut reader = test_reader(vec![
+            (1, 1, vec![attr("align 8")]),
+            (2, 1, vec![attr("align 32")]),
+        ]);
+        let block = Block {
+            id: PARAMATTR_BLOCK,
+            code_len: 0,
+            items: vec![Item::Record(attr_list_record(&[1, 2, 1]))],
+        };
+        reader.read_attr_lists(&block).expect("read attr lists");
+        let list = reader.attribute_list(1).expect("attribute list");
+        let arg = list
+            .iter()
+            .find(|(index, _)| *index == 1)
+            .expect("argument attributes");
+        assert_eq!(arg.1.as_ref(), &[attr("align 8")]);
+    }
+
+    #[test]
+    fn a_cyclic_aggregate_is_not_all_ones() {
+        let mut reader = test_reader(Vec::new());
+        let i32_ty = reader.module.types.int(32);
+        let aggregate_ty = reader.module.types.array(i32_ty, 1);
+        let first = reader.module.add_constant_slot(aggregate_ty);
+        let second = reader.module.add_constant_slot(aggregate_ty);
+        reader.module.constants[first] =
+            Constant::new(aggregate_ty, ConstKind::Aggregate(vec![second]));
+        reader.module.constants[second] =
+            Constant::new(aggregate_ty, ConstKind::Aggregate(vec![first]));
+        assert!(!reader.constant_is_all_ones(first));
+        assert!(!reader.constant_is_all_ones(second));
+    }
+
+    #[test]
     fn merges_repeated_slots_and_shares_repeated_groups() {
         let mut reader = test_reader(vec![
             (1, 1, vec![attr("align 8"), attr("noundef")]),

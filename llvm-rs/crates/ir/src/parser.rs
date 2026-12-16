@@ -695,6 +695,10 @@ pub fn mangle_type_matches(types: &crate::ty::TypeTable, ty: TypeId, text: &str)
         Type(TypeId),
         Text(&'static str),
         U64(u64),
+        StructFields(TypeId, usize),
+        FunctionParams(TypeId, usize),
+        TargetTypes(TypeId, usize),
+        TargetInts(TypeId, usize),
     }
     fn consume(text: &str, pos: &mut usize, part: &str) -> Option<()> {
         if text[*pos..].starts_with(part) {
@@ -762,45 +766,69 @@ pub fn mangle_type_matches(types: &crate::ty::TypeTable, ty: TypeId, text: &str)
                     consume(text, &mut pos, name)?;
                     consume(text, &mut pos, "s")?;
                 }
-                Type::Struct { fields, .. } => {
+                Type::Struct { .. } => {
                     consume(text, &mut pos, "sl_")?;
                     stack.push(Item::Text("s"));
-                    for field in fields.iter().rev() {
-                        stack.push(Item::Type(*field));
-                    }
+                    stack.push(Item::StructFields(ty, 0));
                 }
-                Type::Target { name, types, ints } => {
+                Type::Target { name, .. } => {
                     consume(text, &mut pos, "t")?;
                     consume(text, &mut pos, name)?;
                     stack.push(Item::Text("t"));
-                    for int in ints.iter().rev() {
-                        stack.push(Item::U64(u64::from(*int)));
-                        stack.push(Item::Text("_"));
-                    }
-                    for param in types.iter().rev() {
-                        stack.push(Item::Type(*param));
-                        stack.push(Item::Text("_"));
-                    }
+                    stack.push(Item::TargetInts(ty, 0));
+                    stack.push(Item::TargetTypes(ty, 0));
                 }
-                Type::Function {
-                    ret,
-                    params,
-                    varargs,
-                } => {
+                Type::Function { ret, varargs, .. } => {
                     consume(text, &mut pos, "f_")?;
                     stack.push(Item::Text("f"));
                     if *varargs {
                         stack.push(Item::Text("vararg"));
                     }
-                    for param in params.iter().rev() {
-                        stack.push(Item::Type(*param));
-                    }
+                    stack.push(Item::FunctionParams(ty, 0));
                     stack.push(Item::Type(*ret));
                 }
                 Type::Label | Type::Token | Type::X86Mmx | Type::Opaque => {}
             },
             Item::Text(part) => consume(text, &mut pos, part)?,
             Item::U64(value) => consume_u64(text, &mut pos, value)?,
+            Item::StructFields(ty, index) => {
+                let Type::Struct { fields, .. } = types.get(ty) else {
+                    return None;
+                };
+                if let Some(&field) = fields.get(index) {
+                    stack.push(Item::StructFields(ty, index + 1));
+                    stack.push(Item::Type(field));
+                }
+            }
+            Item::FunctionParams(ty, index) => {
+                let Type::Function { params, .. } = types.get(ty) else {
+                    return None;
+                };
+                if let Some(&param) = params.get(index) {
+                    stack.push(Item::FunctionParams(ty, index + 1));
+                    stack.push(Item::Type(param));
+                }
+            }
+            Item::TargetTypes(ty, index) => {
+                let Type::Target { types: params, .. } = types.get(ty) else {
+                    return None;
+                };
+                if let Some(&param) = params.get(index) {
+                    stack.push(Item::TargetTypes(ty, index + 1));
+                    stack.push(Item::Type(param));
+                    stack.push(Item::Text("_"));
+                }
+            }
+            Item::TargetInts(ty, index) => {
+                let Type::Target { ints, .. } = types.get(ty) else {
+                    return None;
+                };
+                if let Some(&value) = ints.get(index) {
+                    stack.push(Item::TargetInts(ty, index + 1));
+                    stack.push(Item::U64(u64::from(value)));
+                    stack.push(Item::Text("_"));
+                }
+            }
         }
     }
     Some(pos)
