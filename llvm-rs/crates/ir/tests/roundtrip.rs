@@ -1425,6 +1425,23 @@ fn allocsize_and_vscale_are_verified() {
 }
 
 #[test]
+fn numbered_allocsize_group_is_checked_for_each_signature() {
+    let source = r#"
+declare ptr @wide(i64, i64) #0
+declare ptr @narrow(i64) #0
+attributes #0 = { allocsize(1) }
+"#;
+    let module = parse_module(source).expect("parse shared allocsize group");
+    let errors = verify_module(&module).expect_err("narrow signature must be checked");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.to_string().contains("out of bounds")),
+        "{errors:?}"
+    );
+}
+
+#[test]
 fn call_site_allocsize_is_verified() {
     let source = r#"
 declare ptr @alloc(i64, i64)
@@ -6490,6 +6507,17 @@ define void @f(ptr %p, ptr addrspace(1) %q) {
         ),
         "{printed}"
     );
+}
+
+#[test]
+fn zero_gep_index_through_bitcast_folds() {
+    let source = r#"
+@x = global i8 0
+@y = global ptr getelementptr (i8, ptr @x, i64 bitcast (i64 0 to i64))
+"#;
+    let module = parse_module(source).expect("parse zero gep through bitcast");
+    let printed = print_module(&module);
+    assert!(printed.contains("@y = global ptr @x"), "{printed}");
 }
 
 #[test]
