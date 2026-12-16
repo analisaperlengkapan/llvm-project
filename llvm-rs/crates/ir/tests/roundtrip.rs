@@ -7478,3 +7478,19 @@ fn inline_asm_calls_are_verified_as_verifyinlineasmcall_does() {
         "define void @f(ptr %p, i32 %x) {\n  callbr void asm \"\", \"=*rm,r,!i,!i\"(ptr elementtype(i32) %p, i32 %x)\n  to label %a [label %a, label %a]\na:\n  ret void\n}\n",
     );
 }
+
+#[test]
+fn unknown_intrinsics_are_reported_by_smallest_name() {
+    // LLParser walks ForwardRefVals, a std::map by name: of several
+    // undeclared unknown intrinsics it reports the smallest name, wherever
+    // the calls are and whatever order a hash map holds them in.
+    let source = "define void @f() {\n  call void @llvm.zzz.unknown()\n  \
+                  call void @llvm.aaa.unknown()\n  call void @llvm.mmm.unknown()\n  ret void\n}\n";
+    let error = parse_module(source).expect_err("unknown intrinsics");
+    let rendered = error.render("test.ll", source);
+    assert!(
+        rendered.contains("unknown intrinsic 'llvm.aaa.unknown'"),
+        "{rendered}"
+    );
+    assert!(rendered.starts_with("test.ll:3:13"), "{rendered}");
+}

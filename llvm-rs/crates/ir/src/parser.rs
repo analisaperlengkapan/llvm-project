@@ -6997,10 +6997,14 @@ impl<'a> Parser<'a> {
         loop {
             self.skip_eol();
             if self.at_eof() {
-                if let Some((symbol, span)) = self.implicit_intrinsics.iter().next() {
-                    let symbol = *symbol;
-                    let span = *span;
-                    let name = self.module.name(symbol).to_string();
+                // C++ walks ForwardRefVals, a std::map by name, and reports
+                // the first: the smallest name, whatever the hash order.
+                if let Some((name, span)) = self
+                    .implicit_intrinsics
+                    .iter()
+                    .map(|(symbol, span)| (self.module.name(*symbol), *span))
+                    .min_by(|a, b| a.0.cmp(b.0))
+                {
                     return Err(Error::parse_at(format!("unknown intrinsic '{name}'"), span));
                 }
                 return Ok(());
