@@ -85,16 +85,21 @@ machine and in the same run, by two metrics:
 
 - **instructions executed**, counted by valgrind's cachegrind (median of 3);
   rustc-perf uses the same metric for its CI;
-- **peak RSS** from `/usr/bin/time` (minimum of 11). Under ASLR the same
-  binary's peak RSS is bimodal, 3-4% apart, so a median of 3 failed the
-  guard at random. RSS noise only adds pages, and the minimum of many cheap
-  runs finds the low mode. Turning ASLR off (`setarch -R`) does not help: it
-  pins each build to one mode by its layout.
+- **peak RSS** from `/usr/bin/time` (minimum of 11), with ASLR off
+  (`setarch -R`). Under ASLR the same binary's peak RSS is bimodal, 3-4%
+  apart, so a median of 3 failed the guard at random.
 
-Both run under `taskset -c 0`, so the tools use one thread and the result does
-not depend on the core count. More than 3% on either metric fails. The
-`rn-oracle-gates` workflow runs it on every push and PR against the base
-revision, on a free hosted runner. A manual or scripted dispatch takes the
+Peak RSS also counts the tool's own file pages, and how many of them a page
+fault maps depends on how the page cache holds the file, which follows how
+the file was written. Two builds of `llvm-dis-rust` whose code differed by
+720 bytes measured 7,992 and 7,704 KiB as the linker wrote them, and 7,808
+each once copied. So the guard measures copies of both sides' tools, written the
+same way; with ASLR off each copy then gives the same peak RSS on every run.
+
+Both metrics run under `taskset -c 0`, so the tools use one thread and the
+result does not depend on the core count. More than 3% on either metric
+fails. The `rn-oracle-gates` workflow runs it on every push and PR against the
+base revision, on a free hosted runner. A manual or scripted dispatch takes the
 base from its `base` input. Without it, the base is the first parent on
 `rust-native` and the merge base with `rust-native` elsewhere. The guard
 never skips, because `oracle-gates` is a required check for merges into

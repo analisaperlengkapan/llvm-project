@@ -10,26 +10,28 @@ depend on the machine's load (docs/rust-native/BENCHMARKING.md):
 
   * instructions executed, counted by valgrind's cachegrind (median of
     --runs), the same metric rustc-perf uses for its CI;
-  * peak RSS from /usr/bin/time (minimum of --rss-runs).
+  * peak RSS from /usr/bin/time (minimum of --rss-runs), with ASLR off.
 
 It also prints each tool's `.text` size, which is exact and does not vary
 between runs. That line is reported, not gated: it shows when a peak RSS change
 comes from mapped code rather than from the heap.
 
-Both run under `taskset -c 0`, so the tools use one thread (their pools follow
-the CPU affinity mask) and the numbers do not depend on the core count. Base
-and head run on the same machine in the same job, so no stored baseline is
-involved. Wall time against the C++ oracle is measured separately with
-rn_bench.py on a quiet machine.
+Both measure copies of the tools that the guard writes the same way, so the
+page cache holds both binaries alike. Both run under `taskset -c 0`, so the
+tools use one thread (their pools follow the CPU affinity mask) and the
+numbers do not depend on the core count. Base and head run on the same machine
+in the same job, so no stored baseline is involved. Wall time against the C++
+oracle is measured separately with rn_bench.py on a quiet machine.
 """
 
 from __future__ import annotations
 
 import argparse
-import struct
 import os
+import platform
 import re
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
@@ -75,9 +77,27 @@ def text_bytes(binary: Path) -> int:
     sys.exit(f"rn_perf_guard: no .text section in {binary}")
 
 
+def fresh_copy(binary: Path, directory: Path) -> Path:
+    """Write `binary` into `directory` in one write, the same way for both sides.
+
+    Peak RSS counts the tool's own file pages, and how many of them a page fault
+    maps depends on how the page cache holds the file, which follows how the
+    file was written. The linker writes base and head differently, so on
+    2026-12-16 two builds of llvm-dis-rust whose code differed by 720 bytes of
+    `.text` measured 7,992 and 7,704 KiB (ASLR off, the same each run), and
+    7,808 and 7,808 once both were copied by this function.
+    """
+    directory.mkdir(parents=True, exist_ok=True)
+    copy = directory / binary.name
+    copy.write_bytes(binary.read_bytes())
+    copy.chmod(0o755)
+    return copy
+
+
 def peak_rss_kib(command: list[str]) -> int:
     with tempfile.NamedTemporaryFile("r", suffix=".time") as report:
-        result = subprocess.run([TIME, "-f", "%M", "-o", report.name, "taskset", "-c", "0", *command],
+        result = subprocess.run([TIME, "-f", "%M", "-o", report.name, "taskset", "-c", "0",
+                                 "setarch", platform.machine(), "-R", *command],
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if result.returncode != 0:
             sys.exit(f"rn_perf_guard: command failed: {' '.join(command)}")
@@ -102,13 +122,15 @@ def main() -> int:
         bitcode = work / "input.bc"
         subprocess.run([args.llvm_as, args.corpus, "-o", bitcode], check=True)
 
-        def cases(bin_dir: Path) -> dict[str, list[str]]:
+        def cases(bin_dir: Path, side: str) -> dict[str, list[str]]:
+            assembler = fresh_copy(bin_dir / "llvm-as-rust", work / side)
+            disassembler = fresh_copy(bin_dir / "llvm-dis-rust", work / side)
             return {
-                "assemble": [str(bin_dir / "llvm-as-rust"), str(args.corpus), "-o", str(work / "out.bc")],
-                "disassemble (C++ bitcode)": [str(bin_dir / "llvm-dis-rust"), str(bitcode), "-o", os.devnull],
+                "assemble": [str(assembler), str(args.corpus), "-o", str(work / "out.bc")],
+                "disassemble (C++ bitcode)": [str(disassembler), str(bitcode), "-o", os.devnull],
             }
 
-        base_cases, head_cases = cases(args.base_bin), cases(args.head_bin)
+        base_cases, head_cases = cases(args.base_bin, "base"), cases(args.head_bin, "head")
         regressions = []
         print(f"{'case':<27}{'metric':<14}{'base':>16}{'head':>16}{'change':>9}")
         for tool in ("llvm-as-rust", "llvm-dis-rust"):
@@ -120,13 +142,15 @@ def main() -> int:
             # Peak RSS under ASLR is bimodal, with a high mode 3-4% above the
             # low one: the guard's whole tolerance. On 2026-12-12, 40 runs of
             # llvm-as-rust on the bench corpus gave about 10,368 KiB in 31 and
-            # 10,720 in 9 for one build, and 38 to 2 for another. A median of
-            # 3 failed the guard at random (+3.05% for unchanged code after
-            # #10 merged). Turning ASLR off does not help: it pins each
-            # binary to one mode by its layout (40 of 40 runs at 10,720 for
-            # the first build, 10,368 for the second). The noise only adds
-            # pages, so the minimum of many cheap runs is the program's own
-            # peak; instruction counts keep the median of a few slow runs.
+            # 10,720 in 9 for one build, and 38 to 2 for another, and a median
+            # of 3 failed the guard at random. With ASLR off each binary as
+            # the linker wrote it stayed in one mode, but which mode followed
+            # the file's page-cache state, not its code (see fresh_copy). With
+            # both copied the same way and ASLR off, a binary gives the same
+            # peak RSS on every run: on 2026-12-16 two separate copies of each
+            # of nine builds repeated to the KiB. The minimum of a few runs
+            # still guards against a stray high one; instruction counts keep
+            # the median of a few slow runs.
             for metric, measure, runs, summarize in (
                 ("instructions", lambda command: instructions(args.valgrind, command), args.runs,
                  statistics.median),
