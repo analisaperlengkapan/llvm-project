@@ -1028,6 +1028,28 @@ struct Reader {
     function_attr_list_cache: FastHashMap<u64, Option<Arc<Vec<Attribute>>>>,
 }
 
+/// Interns the numbered slot name for a local without allocating a `String`.
+fn intern_slot_name(module: &mut Module, slot: u32) -> Symbol {
+    let mut buf = [0u8; 16];
+    let mut pos = llvm_rust_ir::LOCAL_SLOT_PREFIX.encode_utf8(&mut buf).len();
+    let mut digits = [0u8; 10];
+    let mut count = 0;
+    let mut value = slot;
+    loop {
+        digits[count] = b'0' + (value % 10) as u8;
+        count += 1;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    for index in (0..count).rev() {
+        buf[pos] = digits[index];
+        pos += 1;
+    }
+    module.intern(std::str::from_utf8(&buf[..pos]).expect("slot name is ASCII"))
+}
+
 impl Reader {
     #[cfg(test)]
     fn read_module(&mut self, block: Block) -> Result<()> {
@@ -3103,13 +3125,7 @@ impl Reader {
             data: Box::new(data),
         };
         let symbols: Vec<_> = (0..1 + 2 * fields.len())
-            .map(|offset| {
-                self.module.intern(&format!(
-                    "{}{}",
-                    llvm_rust_ir::LOCAL_SLOT_PREFIX,
-                    first_slot + offset as u32
-                ))
-            })
+            .map(|offset| intern_slot_name(&mut self.module, first_slot + offset as u32))
             .collect();
 
         let poison = self.module.const_poison(old_ret);
