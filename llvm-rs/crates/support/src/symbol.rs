@@ -225,11 +225,10 @@ impl Interner {
     /// Interns the synthetic name for local `slot`, which renumbering assigns
     /// in increasing order and never needs to look up by text.
     pub fn intern_slot(&mut self, slot: u32) -> Symbol {
-        if slot < SLOT_SYMBOL_DENSE_LIMIT {
-            if let Some(Some(symbol)) = self.slot_symbols.get(slot as usize) {
-                return *symbol;
-            }
-        } else if let Some(&symbol) = self.large_slot_symbols.get(&slot) {
+        if let Some(Some(symbol)) = self.slot_symbols.get(slot as usize) {
+            return *symbol;
+        }
+        if let Some(&symbol) = self.large_slot_symbols.get(&slot) {
             return symbol;
         }
         let symbol = self.push_slot(slot);
