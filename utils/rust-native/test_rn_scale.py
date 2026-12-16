@@ -53,16 +53,17 @@ class ScalingProbe(unittest.TestCase):
 
         def best_of(command, count, timeout):
             runs.append(count)
-            return source_size(command) * 1e-7, ""
+            size = source_size(command)
+            return size * 1e-7 * (0.9 if size > 500_000 else 1.0), ""
 
         code, output = self.probe(best_of)
         self.assertEqual(code, 0, output)
         self.assertEqual(set(runs), {3})
 
-    def test_the_default_limit_accepts_nine_times_growth(self):
+    def test_the_default_limit_accepts_growth_under_eight_times(self):
         def best_of(command, count, timeout):
             seconds = source_size(command) * 1e-6
-            return (seconds * 1.125 if source_size(command) > 500_000 else seconds), ""
+            return (seconds * 0.9 if source_size(command) > 500_000 else seconds), ""
 
         code, output = self.probe(best_of)
         self.assertEqual(code, 0, output)
@@ -90,9 +91,10 @@ class ScalingProbe(unittest.TestCase):
 
     def test_one_noisy_measurement_does_not_fail(self):
         def best_of(command, count, timeout):
-            seconds = source_size(command) * 1e-7
+            size = source_size(command)
+            seconds = size * 1e-7 * (0.9 if size > 500_000 else 1.0)
             # The first measurement of the larger module is four times slow.
-            if count == 3 and source_size(command) > 500_000:
+            if count == 3 and size > 500_000:
                 seconds *= 4
             return seconds, ""
 
@@ -100,17 +102,17 @@ class ScalingProbe(unittest.TestCase):
         self.assertEqual(code, 0, output)
 
     def test_a_linear_tool_does_not_fail_on_rounds_mixed_together(self):
-        # Round one: 1 ms and 50 ms (50x); round two: 2 ms and 18 ms (9x).
-        # The best of each size across rounds, 1 ms and 18 ms, is 18x.
+        # Round one: 1 ms and 50 ms (50x); round two: 2 ms and 15 ms (7.5x).
+        # The best of each size across rounds, 1 ms and 15 ms, is 15x.
         def best_of(command, count, timeout):
             large = source_size(command) > 500_000
             if count == 3:
                 return (0.050 if large else 0.001), ""
-            return (0.018 if large else 0.002), ""
+            return (0.015 if large else 0.002), ""
 
         code, output = self.probe(best_of)
         self.assertEqual(code, 0, output)
-        self.assertIn("2.0->18.0 ms", output)
+        self.assertIn("2.0->15.0 ms", output)
 
     def test_runs_must_be_at_least_one(self):
         for runs in ["0", "-1"]:
