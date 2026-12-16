@@ -6747,6 +6747,42 @@ struct SummaryVtableText {
     entries: Vec<(u64, u32)>,
 }
 
+#[derive(Clone, Copy)]
+enum AggregateOpener {
+    Array,
+    Vector,
+    Struct,
+    PackedStruct,
+}
+
+struct AggregateFrame {
+    ty: TypeId,
+    opener: AggregateOpener,
+    elem_ty: Option<TypeId>,
+    index: usize,
+    values: Vec<ConstId>,
+}
+
+impl AggregateFrame {
+    fn close(&self) -> char {
+        match self.opener {
+            AggregateOpener::Array => ']',
+            AggregateOpener::Vector => '>',
+            AggregateOpener::Struct | AggregateOpener::PackedStruct => '}',
+        }
+    }
+}
+
+fn aggregate_child_ty(frame: &AggregateFrame, types: &crate::ty::TypeTable) -> TypeId {
+    match frame.opener {
+        AggregateOpener::Array | AggregateOpener::Vector => frame.elem_ty.unwrap_or(frame.ty),
+        AggregateOpener::Struct | AggregateOpener::PackedStruct => types
+            .struct_body(frame.ty)
+            .and_then(|(fields, _)| fields.get(frame.index).copied())
+            .unwrap_or(frame.ty),
+    }
+}
+
 struct Parser<'a> {
     lexer: Lexer<'a>,
     tokens: TokenWindow<'a>,
@@ -11781,57 +11817,15 @@ impl<'a> Parser<'a> {
                 }
                 Ok(self.module.add_constant(Constant::new(ty, kind)))
             }
-            TokenKind::Punct('[') => {
-                let elem_ty = match self.module.types.get(ty) {
-                    Type::Array { elem, .. } | Type::Vector { elem, .. } => *elem,
-                    _ => return Err(self.error("array constant used with a non-array type")),
-                };
-                let mut elems = Vec::new();
-                if !self.eat_punct(']') {
-                    loop {
-                        let _ = self.parse_type()?;
-                        elems.push(self.parse_constant(elem_ty)?);
-                        if !self.eat_punct(',') {
-                            break;
-                        }
-                    }
-                    self.expect_punct(']')?;
-                }
-                Ok(if elems.is_empty() {
-                    self.module.const_poison(ty)
-                } else {
-                    self.const_aggregate(ty, elems)
-                })
-            }
+            TokenKind::Punct('[') => self.parse_aggregate_constant(ty, AggregateOpener::Array),
             TokenKind::Punct('<') => {
                 if self.eat_punct('{') {
-                    let id = self.parse_struct_constant(ty)?;
-                    self.expect_punct('>')?;
-                    Ok(id)
+                    self.parse_aggregate_constant(ty, AggregateOpener::PackedStruct)
                 } else {
-                    let elem_ty = match self.module.types.get(ty) {
-                        Type::Vector { elem, .. } => *elem,
-                        _ => return Err(self.error("vector constant used with a non-vector type")),
-                    };
-                    let mut elems = Vec::new();
-                    if !self.eat_punct('>') {
-                        loop {
-                            let _ = self.parse_type()?;
-                            elems.push(self.parse_constant(elem_ty)?);
-                            if !self.eat_punct(',') {
-                                break;
-                            }
-                        }
-                        self.expect_punct('>')?;
-                    }
-                    Ok(if elems.is_empty() {
-                        self.module.const_undef(ty)
-                    } else {
-                        self.const_aggregate(ty, elems)
-                    })
+                    self.parse_aggregate_constant(ty, AggregateOpener::Vector)
                 }
             }
-            TokenKind::Punct('{') => self.parse_struct_constant(ty),
+            TokenKind::Punct('{') => self.parse_aggregate_constant(ty, AggregateOpener::Struct),
             TokenKind::Local(name) => Err(Error::parse_at(
                 format!("local value %{name} is not a constant"),
                 span,
@@ -12535,34 +12529,153 @@ impl<'a> Parser<'a> {
         self.zero_constants.get(&id).copied().unwrap_or(false)
     }
 
-    fn parse_struct_constant(&mut self, ty: TypeId) -> Result<ConstId> {
-        if self.module.types.struct_body(ty).is_none() {
-            return Err(self.error("struct constant used with a non-struct type"));
-        }
-        let mut elems = Vec::new();
-        if !self.eat_punct('}') {
-            let mut index = 0;
-            loop {
-                let _ = self.parse_type()?;
-                let field_ty = self
-                    .module
-                    .types
-                    .struct_body(ty)
-                    .and_then(|(fields, _)| fields.get(index).copied())
-                    .unwrap_or(ty);
-                elems.push(self.parse_constant(field_ty)?);
-                index += 1;
-                if !self.eat_punct(',') {
-                    break;
+    fn parse_aggregate_constant(&mut self, ty: TypeId, opener: AggregateOpener) -> Result<ConstId> {
+        let elem_ty = match opener {
+            AggregateOpener::Array => match self.module.types.get(ty) {
+                Type::Array { elem, .. } | Type::Vector { elem, .. } => Some(*elem),
+                _ => return Err(self.error("array constant used with a non-array type")),
+            },
+            AggregateOpener::Vector => match self.module.types.get(ty) {
+                Type::Vector { elem, .. } => Some(*elem),
+                _ => return Err(self.error("vector constant used with a non-vector type")),
+            },
+            AggregateOpener::Struct | AggregateOpener::PackedStruct => {
+                if self.module.types.struct_body(ty).is_none() {
+                    return Err(self.error("struct constant used with a non-struct type"));
+                }
+                None
+            }
+        };
+        let mut stack = vec![AggregateFrame {
+            ty,
+            opener,
+            elem_ty,
+            index: 0,
+            values: Vec::new(),
+        }];
+        loop {
+            let frame = stack.last().expect("aggregate frame");
+            if frame.index == 0 && self.eat_punct(frame.close()) {
+                if matches!(frame.opener, AggregateOpener::PackedStruct) {
+                    self.expect_punct('>')?;
+                }
+                if let Some(root) = self.pop_aggregate_frame(&mut stack, true)? {
+                    return Ok(root);
+                }
+                continue;
+            }
+            let expected = aggregate_child_ty(frame, &self.module.types);
+            let _ = self.parse_type()?;
+            match self.peek_kind() {
+                TokenKind::Punct('[') => {
+                    self.take();
+                    let elem_ty = match self.module.types.get(expected) {
+                        Type::Array { elem, .. } | Type::Vector { elem, .. } => Some(*elem),
+                        _ => return Err(self.error("array constant used with a non-array type")),
+                    };
+                    stack.push(AggregateFrame {
+                        ty: expected,
+                        opener: AggregateOpener::Array,
+                        elem_ty,
+                        index: 0,
+                        values: Vec::new(),
+                    });
+                }
+                TokenKind::Punct('{') => {
+                    self.take();
+                    if self.module.types.struct_body(expected).is_none() {
+                        return Err(self.error("struct constant used with a non-struct type"));
+                    }
+                    stack.push(AggregateFrame {
+                        ty: expected,
+                        opener: AggregateOpener::Struct,
+                        elem_ty: None,
+                        index: 0,
+                        values: Vec::new(),
+                    });
+                }
+                TokenKind::Punct('<') => {
+                    self.take();
+                    let opener = if self.eat_punct('{') {
+                        AggregateOpener::PackedStruct
+                    } else {
+                        AggregateOpener::Vector
+                    };
+                    let elem_ty = match opener {
+                        AggregateOpener::Vector => match self.module.types.get(expected) {
+                            Type::Vector { elem, .. } => Some(*elem),
+                            _ => {
+                                return Err(
+                                    self.error("vector constant used with a non-vector type")
+                                );
+                            }
+                        },
+                        _ => {
+                            if self.module.types.struct_body(expected).is_none() {
+                                return Err(
+                                    self.error("struct constant used with a non-struct type")
+                                );
+                            }
+                            None
+                        }
+                    };
+                    stack.push(AggregateFrame {
+                        ty: expected,
+                        opener,
+                        elem_ty,
+                        index: 0,
+                        values: Vec::new(),
+                    });
+                }
+                _ => {
+                    let value = self.parse_constant_inner(expected)?;
+                    self.record_constant_use(value);
+                    let frame = stack.last_mut().expect("aggregate frame");
+                    frame.values.push(value);
+                    frame.index += 1;
+                    if !self.eat_punct(',')
+                        && let Some(root) = self.pop_aggregate_frame(&mut stack, false)?
+                    {
+                        return Ok(root);
+                    }
                 }
             }
-            self.expect_punct('}')?;
         }
-        Ok(if elems.is_empty() {
-            self.module.const_zero(ty)
-        } else {
-            self.const_aggregate(ty, elems)
-        })
+    }
+
+    /// Closes the top frame unless `closed` is already true, attaches it to
+    /// its parent, and repeats while the parent has no following comma.
+    fn pop_aggregate_frame(
+        &mut self,
+        stack: &mut Vec<AggregateFrame>,
+        mut closed: bool,
+    ) -> Result<Option<ConstId>> {
+        loop {
+            let frame = stack.pop().expect("aggregate frame");
+            if !closed {
+                self.expect_punct(frame.close())?;
+                if matches!(frame.opener, AggregateOpener::PackedStruct) {
+                    self.expect_punct('>')?;
+                }
+            }
+            let id = match (frame.opener, frame.values.is_empty()) {
+                (AggregateOpener::Array, true) => self.module.const_poison(frame.ty),
+                (AggregateOpener::Vector, true) => self.module.const_undef(frame.ty),
+                (AggregateOpener::Struct | AggregateOpener::PackedStruct, true) => {
+                    self.module.const_zero(frame.ty)
+                }
+                (_, false) => self.const_aggregate(frame.ty, frame.values),
+            };
+            let Some(parent) = stack.last_mut() else {
+                return Ok(Some(id));
+            };
+            parent.values.push(id);
+            parent.index += 1;
+            if self.eat_punct(',') {
+                return Ok(None);
+            }
+            closed = false;
+        }
     }
 
     fn parse_value(&mut self, function: &mut Function, ty: TypeId) -> Result<Operand> {
@@ -16364,6 +16477,32 @@ mod tests {
             assert_eq!(mangle_type_matches(&types, wide, &text[after..]), None);
             search = after;
         }
+    }
+
+    #[test]
+    fn implicit_atomic_alignment_tracks_layout_directives() {
+        let source = r#"
+target datalayout = "e-p:64:64"
+define void @f(ptr %p) {
+  %a = cmpxchg ptr %p, ptr null, ptr null seq_cst seq_cst
+  ret void
+}
+target datalayout = "e-p:32:32"
+define void @g(ptr %p) {
+  %b = cmpxchg ptr %p, ptr null, ptr null seq_cst seq_cst
+  ret void
+}
+"#;
+        let module = parse_module(source).expect("parse layout directives");
+        let mut aligns = Vec::new();
+        for (_, function) in module.functions.iter() {
+            for (_, inst) in function.insts.iter() {
+                if let InstKind::CmpXchg { data } = &inst.kind {
+                    aligns.push(crate::inst::alignment_value(data.align));
+                }
+            }
+        }
+        assert_eq!(aligns, vec![Some(8), Some(4)]);
     }
 
     #[test]

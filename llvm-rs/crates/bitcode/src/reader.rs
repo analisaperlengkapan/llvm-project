@@ -12354,6 +12354,70 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_forward_zero_index_folds_a_bitcode_gep() {
+        let mut reader = test_reader(Vec::new());
+        let ptr_ty = reader.module.types.pointer();
+        let i8_ty = reader.module.types.int(8);
+        let i32_ty = reader.module.types.int(32);
+        reader.types = vec![ptr_ty, i8_ty, i32_ty];
+        let block = Block {
+            id: CONSTANTS_BLOCK,
+            code_len: 4,
+            items: vec![
+                Item::Record(Record {
+                    code: CST_SETTYPE,
+                    operands: vec![0].into(),
+                    blob: None,
+                }),
+                Item::Record(Record {
+                    code: CST_CE_GEP,
+                    operands: vec![1, 0, 0, 3, 2, 1].into(),
+                    blob: None,
+                }),
+                Item::Record(Record {
+                    code: CST_SETTYPE,
+                    operands: vec![2].into(),
+                    blob: None,
+                }),
+                Item::Record(Record {
+                    code: CST_CE_CAST,
+                    operands: vec![11, 2, 2].into(),
+                    blob: None,
+                }),
+                Item::Record(Record {
+                    code: CST_SETTYPE,
+                    operands: vec![2].into(),
+                    blob: None,
+                }),
+                Item::Record(Record {
+                    code: CST_NULL,
+                    operands: Vec::new().into(),
+                    blob: None,
+                }),
+                Item::Record(Record {
+                    code: CST_SETTYPE,
+                    operands: vec![0].into(),
+                    blob: None,
+                }),
+                Item::Record(Record {
+                    code: CST_NULL,
+                    operands: Vec::new().into(),
+                    blob: None,
+                }),
+            ],
+        };
+        reader
+            .read_constants(&block, true)
+            .expect("forward zero GEP index");
+        reader.module.fold_trivial_constants();
+        assert_eq!(
+            reader.module.constant(ConstId::from_raw(0)).kind,
+            ConstKind::Null,
+            "GEP was not folded through its later zero index"
+        );
+    }
+
     fn attr(value: &str) -> Attribute {
         Attribute(value.to_string())
     }

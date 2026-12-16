@@ -288,6 +288,20 @@ def metadata_tuple_wide(n):
     return "!n = !{!0}\n!0 = !{" + ", ".join(f"i32 {k}" for k in range(n)) + "}\n"
 
 
+@shape(1000)
+def metadata_nested_constant(n):
+    # One metadata operand wraps a chain of single-field named structs. Keying
+    # each aggregate by a deep copy of its children makes the cache quadratic
+    # in the nesting depth.
+    s = "%s0 = type { i32 }\n"
+    for k in range(1, n + 1):
+        s += f"%s{k} = type {{ %s{k - 1} }}\n"
+    value = "%s0 { i32 1 }"
+    for k in range(1, n + 1):
+        value = f"%s{k} {{ {value} }}"
+    return s + f"!root = !{{!0}}\n!0 = !{{{value}}}\n"
+
+
 @shape(4000)
 def metadata_nodes(n):
     s = "!n = !{" + ", ".join(f"!{k}" for k in range(n)) + "}\n"
