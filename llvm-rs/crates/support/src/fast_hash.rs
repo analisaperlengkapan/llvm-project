@@ -27,15 +27,12 @@ impl Hasher for FastHasher {
     fn finish(&self) -> u64 {
         // The byte mixer leaves short ASCII keys clustered in a few low
         // buckets (`"flag0"`, `"flag1"`, ... collided thousands deep), which
-        // made metadata-string interning quadratic. Avalanche the final value
-        // so every key reaches a distinct bucket.
-        let mut value = self.0;
-        value ^= value >> 33;
-        value = value.wrapping_mul(0xff51_afd7_ed55_8ccd);
-        value ^= value >> 33;
-        value = value.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
-        value ^= value >> 33;
-        value
+        // made metadata-string interning quadratic. One xor-shift, multiply
+        // and xor-shift spread every key; further rounds cost more than they
+        // buy.
+        let mut value = self.0 ^ (self.0 >> 32);
+        value = value.wrapping_mul(0xd6e8_feb8_6659_fd93);
+        value ^ (value >> 32)
     }
 
     fn write(&mut self, bytes: &[u8]) {
