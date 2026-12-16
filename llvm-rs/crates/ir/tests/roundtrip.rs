@@ -7502,3 +7502,31 @@ fn invoke_and_callbr_destinations_may_wrap() {
          to label %a [\n  label %b\n  ]\na:\n  ret void\nb:\n  ret void\n}\n",
     );
 }
+
+#[test]
+fn bit_count_upgrades_follow_the_fixed_parameters_and_integer_types() {
+    // UpgradeIntrinsicFunction counts fixed parameters: a variadic
+    // one-parameter declaration is upgraded, and its call gains `i1 false`.
+    let printed = roundtrip(
+        "declare i32 @llvm.cttz.i32(i32, ...)\n\
+         define i32 @f(i32 %x) {\n  %r = call i32 @llvm.cttz.i32(i32 %x)\n  ret i32 %r\n}\n",
+    );
+    assert!(
+        printed.contains("call i32 @llvm.cttz.i32(i32 %x, i1 false)")
+            && printed.contains("declare i32 @llvm.cttz.i32(i32, i1 immarg)"),
+        "{printed}"
+    );
+    // remangleIntrinsicFunction needs an integer overload: a misnamed float
+    // declaration is not remangled, so its one-argument call stays wrong.
+    let source = "declare float @llvm.cttz.f32.old(float, i1)\n\
+                  define float @f(float %x) {\n  %r = call float @llvm.cttz.f32.old(float %x)\n  \
+                  ret float %r\n}\n";
+    let module = parse_module(source).expect("parse");
+    let errors = verify_module(&module).expect_err("float bit count");
+    assert!(
+        errors.iter().any(|error| error
+            .to_string()
+            .contains("Intrinsic called with incompatible signature")),
+        "{errors:?}"
+    );
+}

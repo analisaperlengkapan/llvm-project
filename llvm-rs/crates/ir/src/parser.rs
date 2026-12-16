@@ -2622,15 +2622,27 @@ fn bit_count_needs_upgrade(module: &Module, function: &Function, implicit: bool)
     let Type::Function {
         ret,
         params,
-        varargs: false,
+        varargs,
     } = module.types.get(function.ty)
     else {
         return false;
     };
+    let integer = |ty: TypeId| match module.types.get(ty) {
+        Type::Int(_) => true,
+        Type::Vector { elem, .. } => matches!(module.types.get(*elem), Type::Int(_)),
+        _ => false,
+    };
     match params.as_slice() {
+        // UpgradeIntrinsicFunction counts the fixed parameters only, and
+        // declares `T (T, i1)` whatever T is: the verifier then rejects a
+        // T that is not an integer.
         [_] => name != base,
+        // remangleIntrinsicFunction needs a valid signature: an integer or
+        // integer vector, and no varargs.
         [value, flag] => {
-            value == ret
+            !varargs
+                && value == ret
+                && integer(*value)
                 && matches!(module.types.get(*flag), Type::Int(1))
                 && (implicit || name != format!("{base}.{}", mangle_type(&module.types, *value)))
         }
