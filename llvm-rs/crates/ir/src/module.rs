@@ -959,6 +959,15 @@ fn ids_in_order<K: Copy>(ids: &[K], order: &[u32], index: impl Fn(K) -> usize) -
     true
 }
 
+/// Per-root marks for `Module::reaches_debug_location`: a generation avoids
+/// clearing two arrays for every loop ID.
+#[derive(Default)]
+struct Reachability {
+    visited: Vec<u32>,
+    reachable: Vec<u32>,
+    generation: u32,
+}
+
 impl Module {
     /// Returns true when the module has anything to print after its header.
     pub fn has_body(&self) -> bool {
@@ -3995,51 +4004,43 @@ impl Module {
     }
 
     /// Whether a `DILocation` is reachable from `root` through metadata
-    /// tuples, as `isDILocationReachable` finds: a node met again while it
-    /// is being walked counts as not reaching one.
-    ///
-    /// `memo` keeps answers that hold for every root. A false answer found
-    /// while an ancestor was still walking is context-dependent: `second` in
-    /// `first -> second -> first -> location` is false from `first`, but true
-    /// from `second`. Such an answer stays unknown, so a later root walks it
-    /// again instead of inheriting the wrong result.
-    fn reaches_debug_location(&self, root: MetadataId, memo: &mut Vec<u8>) -> bool {
-        const UNKNOWN: u8 = 0;
-        const WALKING: u8 = 1;
-        const NO: u8 = 2;
-        const YES: u8 = 3;
-        if memo.len() < self.metadata.len() {
-            memo.resize(self.metadata.len(), UNKNOWN);
+    /// tuples, as `isDILocationReachable` finds. One `Visited` set per root
+    /// visits each node once; a node met again while it is being walked
+    /// counts as not reaching one. Reusing a false answer across roots was
+    /// wrong: `second` in `first -> second -> first -> location` is false
+    /// from `first` but true from `second`.
+    fn reaches_debug_location(&self, root: MetadataId, reach: &mut Reachability) -> bool {
+        let len = self.metadata.len();
+        if reach.visited.len() < len {
+            reach.visited.resize(len, 0);
+            reach.reachable.resize(len, 0);
         }
+        reach.generation = reach.generation.wrapping_add(1);
+        if reach.generation == 0 {
+            reach.visited.fill(0);
+            reach.reachable.fill(0);
+            reach.generation = 1;
+        }
+        let generation = reach.generation;
         match self.metadata(root) {
             Metadata::Location { .. } => return true,
             Metadata::Node { .. } => {}
             _ => return false,
         }
-        match memo[root.index()] {
-            YES => return true,
-            NO | WALKING => return false,
-            _ => {}
-        }
-        // (node, next operand, reaches one so far, false is context-dependent)
-        let mut stack = vec![(root, 0usize, false, false)];
-        memo[root.index()] = WALKING;
-        while let Some(&(id, next, reaches, blocked)) = stack.last() {
+        // (node, next operand); a child marks its parent when it reaches one.
+        let mut stack = vec![(root, 0usize)];
+        reach.visited[root.index()] = generation;
+        while let Some(&(id, next)) = stack.last() {
             let Metadata::Node { operands, .. } = self.metadata(id) else {
-                unreachable!("only tuples are walked");
+                stack.pop();
+                continue;
             };
             let Some(operand) = operands.get(next) else {
                 stack.pop();
-                memo[id.index()] = if reaches {
-                    YES
-                } else if blocked {
-                    UNKNOWN
-                } else {
-                    NO
-                };
-                if let Some(parent) = stack.last_mut() {
-                    parent.2 |= reaches;
-                    parent.3 |= !reaches && blocked;
+                if reach.reachable[id.index()] == generation
+                    && let Some(parent) = stack.last()
+                {
+                    reach.reachable[parent.0.index()] = generation;
                 }
                 continue;
             };
@@ -4049,30 +4050,22 @@ impl Module {
             let (MetadataOperand::Inline(child) | MetadataOperand::Node(child)) = *operand else {
                 continue;
             };
-            let child_reaches = match self.metadata(child) {
-                Metadata::Location { .. } => true,
-                Metadata::Node { .. } => match memo[child.index()] {
-                    YES => true,
-                    NO => false,
-                    WALKING => {
-                        if let Some(top) = stack.last_mut() {
-                            top.3 = true;
-                        }
-                        false
+            match self.metadata(child) {
+                Metadata::Location { .. } => {
+                    reach.reachable[id.index()] = generation;
+                }
+                Metadata::Node { .. } => {
+                    if reach.reachable[child.index()] == generation {
+                        reach.reachable[id.index()] = generation;
+                    } else if reach.visited[child.index()] != generation {
+                        reach.visited[child.index()] = generation;
+                        stack.push((child, 0));
                     }
-                    _ => {
-                        memo[child.index()] = WALKING;
-                        stack.push((child, 0, false, false));
-                        continue;
-                    }
-                },
-                _ => false,
-            };
-            if let Some(top) = stack.last_mut() {
-                top.2 |= child_reaches;
+                }
+                _ => {}
             }
         }
-        memo[root.index()] == YES
+        reach.reachable[root.index()] == generation
     }
 
     /// Removes debug locations from one loop-metadata graph.
@@ -4084,14 +4077,14 @@ impl Module {
         id: MetadataId,
         processed: &mut FastHashMap<MetadataId, bool>,
         visiting: &mut FastHashSet<MetadataId>,
-        reaches: &mut Vec<u8>,
+        reach: &mut Reachability,
     ) -> bool {
         if let Some(&has_hint) = processed.get(&id) {
             return has_hint;
         }
         // stripDebugLocFromLoopID returns a loop ID that reaches no debug
         // location unchanged, and stripLoopMDLoc keeps such an operand.
-        if !self.reaches_debug_location(id, reaches) {
+        if !self.reaches_debug_location(id, reach) {
             processed.insert(id, true);
             return true;
         }
@@ -4164,7 +4157,7 @@ impl Module {
                 continue;
             }
             if matches!(self.metadata(child), Metadata::Node { .. })
-                && !self.reaches_debug_location(child, reaches)
+                && reach.reachable[child.index()] != reach.generation
             {
                 stack[top].kept.push(operand);
                 stack[top].has_hint = true;
@@ -4219,10 +4212,10 @@ impl Module {
         let mut removed = FastHashSet::default();
         // Loop attachments share graphs: each node is stripped once.
         let mut processed = FastHashMap::default();
-        let mut reaches = Vec::new();
+        let mut reach = Reachability::default();
         for root in roots {
             let mut visiting = FastHashSet::default();
-            if !self.strip_loop_debug_locations(root, &mut processed, &mut visiting, &mut reaches) {
+            if !self.strip_loop_debug_locations(root, &mut processed, &mut visiting, &mut reach) {
                 removed.insert(root);
             }
         }
@@ -8293,9 +8286,75 @@ mod tests {
             distinct: true,
             operands: vec![MetadataOperand::Node(first)],
         };
-        let mut memo = Vec::new();
-        assert!(module.reaches_debug_location(first, &mut memo));
-        assert!(module.reaches_debug_location(second, &mut memo));
+        let mut reach = Reachability::default();
+        assert!(module.reaches_debug_location(first, &mut reach));
+        assert!(module.reaches_debug_location(second, &mut reach));
+    }
+
+    #[test]
+    fn cyclic_diamond_loop_metadata_strips_without_rewalking() {
+        const LEVELS: usize = 20;
+        let mut module = Module::new();
+        let node = |module: &mut Module| {
+            module.add_metadata(Metadata::Node {
+                distinct: true,
+                operands: Vec::new(),
+            })
+        };
+        let root = node(&mut module);
+        let mut levels = Vec::with_capacity(LEVELS);
+        for _ in 0..LEVELS {
+            levels.push((node(&mut module), node(&mut module), node(&mut module)));
+        }
+        let last = node(&mut module);
+        let hint = module.add_metadata(Metadata::String(
+            b"llvm.loop.mustprogress".as_slice().into(),
+        ));
+        *module.metadata.get_mut(root) = Metadata::Node {
+            distinct: true,
+            operands: vec![
+                MetadataOperand::Node(root),
+                MetadataOperand::Node(levels[0].0),
+            ],
+        };
+        for (index, &(a, b, c)) in levels.iter().enumerate() {
+            let next = levels.get(index + 1).map_or(last, |level| level.0);
+            *module.metadata.get_mut(a) = Metadata::Node {
+                distinct: true,
+                operands: vec![MetadataOperand::Node(b), MetadataOperand::Node(c)],
+            };
+            for id in [b, c] {
+                *module.metadata.get_mut(id) = Metadata::Node {
+                    distinct: true,
+                    operands: vec![MetadataOperand::Node(next), MetadataOperand::Node(root)],
+                };
+            }
+        }
+        *module.metadata.get_mut(last) = Metadata::Node {
+            distinct: true,
+            operands: vec![MetadataOperand::Node(root), MetadataOperand::Inline(hint)],
+        };
+
+        let void = module.types.void();
+        let fnty = module.types.function(void, Vec::new(), false);
+        let mut function = Function::new(module.intern("f"), fnty);
+        function.is_declaration = false;
+        let entry = function.add_block(None);
+        let inst = function.add_inst(entry, Instruction::new(InstKind::Ret { value: None }));
+        let fid = module.add_function(function);
+        module.functions[fid]
+            .inst_metadata
+            .set_metadata_other_than_dbg(
+                inst,
+                vec![MetadataAttachment {
+                    kind: "llvm.loop".to_string(),
+                    node: root,
+                }],
+            );
+
+        // No DILocation is reachable, so the loop ID stays unchanged. The
+        // point is that the diamond does not double the work per level.
+        assert!(module.strip_all_loop_debug_locations().is_empty());
     }
 
     #[test]

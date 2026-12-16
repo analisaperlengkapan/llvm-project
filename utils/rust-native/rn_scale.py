@@ -488,6 +488,25 @@ def loop_metadata_chain(n):
     return s
 
 
+@shape(1000)
+def loop_metadata_cyclic_diamond(n):
+    # Cyclic loop metadata with a diamond at every level. Re-walking a
+    # context-dependent false answer doubles the work per level; one visited
+    # set per loop ID keeps it linear.
+    s = '!llvm.dbg.cu = !{}\n!0 = distinct !{!0, !1}\n'
+    next_id = 1
+    for _ in range(n):
+        a, b, c, nxt = next_id, next_id + 1, next_id + 2, next_id + 3
+        s += f"!{a} = distinct !{{!{b}, !{c}}}\n"
+        s += f"!{b} = distinct !{{!{nxt}, !0}}\n"
+        s += f"!{c} = distinct !{{!{nxt}, !0}}\n"
+        next_id = nxt
+    s += f'!{next_id} = distinct !{{!0, !"llvm.loop.mustprogress"}}\n'
+    s += "define void @f() {\nentry:\n  br label %loop\nloop:\n"
+    s += "  br label %loop, !llvm.loop !0\n}\n"
+    return s
+
+
 @shape(2000)
 def debug_records(n):
     s = "define void @f(i32 %a) !dbg !4 {\n"

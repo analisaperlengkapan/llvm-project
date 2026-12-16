@@ -69,7 +69,9 @@ repeated construct.
    stack and a state per node (`types_reaching_a_cycle`,
    `first_recursive_definition`); make queries that run before the
    verifier safe on invalid input (`reject recursive structs where C++
-   does, and size them safely`).
+   does, and size them safely`). Reusing a per-root answer as context
+   makes a diamond double the work at every level; mark each node visited
+   once per root (`loop_metadata_cyclic_diamond`).
 9. **Checking each definition against everything before it.** C++ walks
    each new struct body's whole subtree (`StructType::checkBody`), which
    is quadratic for a chain. Find the same answer in one linear pass, and
