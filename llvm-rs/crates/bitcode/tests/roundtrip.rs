@@ -1758,6 +1758,54 @@ fn missing_debug_version_drops_attachments_on_bitcode_read() {
 }
 
 #[test]
+fn distinct_wide_parameter_lists_survive_content_deduplication() {
+    let source = r#"
+attributes #0 = { nounwind "a" "b" "c" "d" "e" "f" "g" "h" "i" }
+declare void @f(ptr noundef #0, ptr noundef #0, ptr nonnull #0)
+"#;
+    let mut module = parse_module(source).expect("parse wide parameter lists");
+    verify_module(&module).expect("verify wide parameter lists");
+    let bytes = write_bitcode(&mut module).expect("write wide parameter lists");
+    let read = read_bitcode(&bytes).expect("read wide parameter lists");
+    verify_module(&read).expect("verify read wide parameter lists");
+    let printed = print_module(&read);
+    let declaration = printed
+        .lines()
+        .find(|line| line.starts_with("declare void @f("))
+        .unwrap_or_else(|| panic!("missing declaration: {printed}"));
+    assert_eq!(declaration.matches("noundef").count(), 2, "{printed}");
+    assert_eq!(declaration.matches("nonnull").count(), 1, "{printed}");
+}
+
+#[test]
+fn target_type_attribute_name_keeps_literal_escapes() {
+    // The target name contains a literal backslash followed by `54`. Printing
+    // the decoded name unescaped would make the type-text parser read `\54`
+    // as the escape for `T` and select the other, pointer-sized target type.
+    let source = r#"
+@g = external global target("spirv.Type", 0, 16, 8)
+declare void @f(ptr byval(target("spirv.\5C54ype", 0, 16, 8)))
+"#;
+    let mut module = parse_module(source).expect("parse target type attribute");
+    verify_module(&module).expect("verify target type attribute");
+    let bytes = write_bitcode(&mut module).expect("write target type attribute");
+    let mut read = read_bitcode(&bytes).expect("read target type attribute");
+    verify_module(&read).expect("verify read target type attribute");
+    let printed = print_module(&read);
+    assert!(
+        printed.contains(r#"byval(target("spirv.\\54ype", 0, 16, 8))"#),
+        "{printed}"
+    );
+    assert!(
+        printed.contains(r#"target("spirv.Type", 0, 16, 8)"#),
+        "{printed}"
+    );
+    let bytes = write_bitcode(&mut read).expect("rewrite target type attribute");
+    let reread = read_bitcode(&bytes).expect("reread target type attribute");
+    assert_eq!(printed, print_module(&reread));
+}
+
+#[test]
 fn aggregate_type_attribute_with_quoted_name_roundtrips() {
     let source = r#"
 %"with space" = type { i8 }

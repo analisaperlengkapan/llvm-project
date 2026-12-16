@@ -1414,45 +1414,79 @@ impl Module {
 
     fn metadata_value_key(
         &self,
-        id: ConstId,
+        root: ConstId,
         visiting: &mut Vec<bool>,
         cache: &mut FastHashMap<ConstId, u32>,
         keys: &mut MetadataValueKeyInterner,
     ) -> u32 {
-        if let Some(&key) = cache.get(&id) {
-            return key;
+        enum Frame {
+            Eval(ConstId),
+            Finish(ConstId, usize),
         }
-        let constant = self.constants.get(id);
-        let ty = constant.ty;
-        let key = match &constant.kind {
-            ConstKind::Aggregate(elements) => {
-                let index = id.index();
-                if visiting.get(index).copied().unwrap_or(false) {
-                    return keys.intern(MetadataValueKey::Unsupported(ty, id));
+        let mut stack = vec![Frame::Eval(root)];
+        let mut values: Vec<u32> = Vec::new();
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Eval(id) => {
+                    if let Some(&key) = cache.get(&id) {
+                        values.push(key);
+                        continue;
+                    }
+                    let constant = self.constants.get(id);
+                    let ty = constant.ty;
+                    match &constant.kind {
+                        ConstKind::Aggregate(elements) => {
+                            let index = id.index();
+                            if visiting.get(index).copied().unwrap_or(false) {
+                                values.push(keys.intern(MetadataValueKey::Unsupported(ty, id)));
+                                continue;
+                            }
+                            if visiting.len() <= index {
+                                visiting.resize(index + 1, false);
+                            }
+                            visiting[index] = true;
+                            stack.push(Frame::Finish(id, elements.len()));
+                            for element in elements.iter().rev() {
+                                stack.push(Frame::Eval(*element));
+                            }
+                        }
+                        ConstKind::String(bytes) => {
+                            let key = keys.intern(MetadataValueKey::String(ty, bytes.clone()));
+                            cache.insert(id, key);
+                            values.push(key);
+                        }
+                        ConstKind::MetadataString(bytes) => {
+                            let key =
+                                keys.intern(MetadataValueKey::MetadataString(ty, bytes.clone()));
+                            cache.insert(id, key);
+                            values.push(key);
+                        }
+                        _ => {
+                            let key = keys.intern(
+                                ConstantKey::new(constant)
+                                    .map(MetadataValueKey::Scalar)
+                                    .unwrap_or(MetadataValueKey::Unsupported(ty, id)),
+                            );
+                            cache.insert(id, key);
+                            values.push(key);
+                        }
+                    }
                 }
-                if visiting.len() <= index {
-                    visiting.resize(index + 1, false);
+                Frame::Finish(id, count) => {
+                    let start = values.len().saturating_sub(count);
+                    let mut children = values.split_off(start);
+                    children.reverse();
+                    let ty = self.constants.get(id).ty;
+                    visiting[id.index()] = false;
+                    let key = keys.intern(MetadataValueKey::Aggregate(ty, children));
+                    cache.insert(id, key);
+                    values.push(key);
                 }
-                visiting[index] = true;
-                let children = elements
-                    .iter()
-                    .map(|element| self.metadata_value_key(*element, visiting, cache, keys))
-                    .collect();
-                visiting[index] = false;
-                keys.intern(MetadataValueKey::Aggregate(ty, children))
             }
-            ConstKind::String(bytes) => keys.intern(MetadataValueKey::String(ty, bytes.clone())),
-            ConstKind::MetadataString(bytes) => {
-                keys.intern(MetadataValueKey::MetadataString(ty, bytes.clone()))
-            }
-            _ => keys.intern(
-                ConstantKey::new(constant)
-                    .map(MetadataValueKey::Scalar)
-                    .unwrap_or(MetadataValueKey::Unsupported(ty, id)),
-            ),
-        };
-        cache.insert(id, key);
-        key
+        }
+        values
+            .pop()
+            .unwrap_or_else(|| keys.intern(MetadataValueKey::Unsupported(0, root)))
     }
 
     fn add_metadata_string_rc(&mut self, text: Arc<[u8]>) -> MetadataId {
@@ -5124,36 +5158,98 @@ impl Module {
     pub fn fold_trivial_constants(&mut self) {
         fn folds_to_zero(
             constants: &ConstantPool,
-            id: ConstId,
+            root: ConstId,
             visiting: &mut FastHashSet<ConstId>,
         ) -> bool {
-            if !visiting.insert(id) {
-                return false;
+            enum Frame {
+                Eval(ConstId),
+                Finish(ConstId),
+                GepSource(ConstId),
+                GepIndex(ConstId, usize),
             }
-            let result = match &constants[id].kind {
-                ConstKind::Int(0) => true,
-                ConstKind::Expr(ConstExpr::Cast {
-                    op: CastOp::BitCast,
-                    value,
-                }) => match value.kind() {
-                    OperandKind::Const(source) => folds_to_zero(constants, source, visiting),
-                    _ => false,
-                },
-                ConstKind::Expr(ConstExpr::Gep(gep)) if gep.inrange.is_none() => {
-                    let Some(source) = operand_const_id(gep.ptr) else {
+            let mut stack = vec![Frame::Eval(root)];
+            let mut values: Vec<bool> = Vec::new();
+            while let Some(frame) = stack.pop() {
+                match frame {
+                    Frame::Eval(id) => {
+                        if !visiting.insert(id) {
+                            values.push(false);
+                            continue;
+                        }
+                        match &constants[id].kind {
+                            ConstKind::Int(0) => {
+                                visiting.remove(&id);
+                                values.push(true);
+                            }
+                            ConstKind::Expr(ConstExpr::Cast {
+                                op: CastOp::BitCast,
+                                value,
+                            }) => match value.kind() {
+                                OperandKind::Const(source) => {
+                                    stack.push(Frame::Finish(id));
+                                    stack.push(Frame::Eval(source));
+                                }
+                                _ => {
+                                    visiting.remove(&id);
+                                    values.push(false);
+                                }
+                            },
+                            ConstKind::Expr(ConstExpr::Gep(gep)) if gep.inrange.is_none() => {
+                                match operand_const_id(gep.ptr) {
+                                    Some(source) => {
+                                        stack.push(Frame::GepSource(id));
+                                        stack.push(Frame::Eval(source));
+                                    }
+                                    None => {
+                                        visiting.remove(&id);
+                                        values.push(false);
+                                    }
+                                }
+                            }
+                            _ => {
+                                visiting.remove(&id);
+                                values.push(false);
+                            }
+                        }
+                    }
+                    Frame::Finish(id) => {
+                        let value = values.pop().unwrap_or(false);
                         visiting.remove(&id);
-                        return false;
-                    };
-                    folds_to_zero(constants, source, visiting)
-                        && gep.indices.iter().all(|index| {
-                            operand_const_id(index.value)
-                                .is_some_and(|index| folds_to_zero(constants, index, visiting))
-                        })
+                        values.push(value);
+                    }
+                    Frame::GepSource(id) => {
+                        if !values.pop().unwrap_or(false) {
+                            visiting.remove(&id);
+                            values.push(false);
+                        } else {
+                            stack.push(Frame::GepIndex(id, 0));
+                        }
+                    }
+                    Frame::GepIndex(id, next) => {
+                        if !values.pop().unwrap_or(false) {
+                            visiting.remove(&id);
+                            values.push(false);
+                            continue;
+                        }
+                        let ConstKind::Expr(ConstExpr::Gep(gep)) = &constants[id].kind else {
+                            visiting.remove(&id);
+                            values.push(false);
+                            continue;
+                        };
+                        if next == gep.indices.len() {
+                            visiting.remove(&id);
+                            values.push(true);
+                        } else if let Some(index) = operand_const_id(gep.indices[next].value) {
+                            stack.push(Frame::GepIndex(id, next + 1));
+                            stack.push(Frame::Eval(index));
+                        } else {
+                            visiting.remove(&id);
+                            values.push(false);
+                        }
+                    }
                 }
-                _ => false,
-            };
-            visiting.remove(&id);
-            result
+            }
+            values.pop().unwrap_or(false)
         }
 
         fn trivial_source(constants: &ConstantPool, id: ConstId) -> Option<ConstId> {
@@ -7547,6 +7643,55 @@ mod tests {
         // must not grow the 32-byte entry.
         assert_eq!(core::mem::size_of::<crate::debug::DebugLocation>(), 24);
         assert_eq!(core::mem::size_of::<Metadata>(), 32);
+    }
+
+    #[test]
+    fn a_deep_bitcast_chain_folds_without_recursion() {
+        let mut module = Module::new();
+        let ty = module.types.int(32);
+        let mut id = module.const_int(ty, 0);
+        for _ in 0..100_000 {
+            let value = Operand::constant(ty, id);
+            let kind = ConstKind::Expr(ConstExpr::Cast {
+                op: CastOp::BitCast,
+                value,
+            });
+            id = module.add_constant(Constant::new(ty, kind));
+        }
+        module.fold_trivial_constants();
+        assert_eq!(module.constant(id).kind, ConstKind::Int(0));
+    }
+
+    #[test]
+    fn a_gep_with_a_bitcast_zero_index_folds_to_its_source() {
+        let mut module = Module::new();
+        let i8_ty = module.types.int(8);
+        let i64_ty = module.types.int(64);
+        let ptr_ty = module.types.pointer();
+        let zero = module.const_int(i64_ty, 0);
+        let bitcast_zero = module.add_constant(Constant::new(
+            i64_ty,
+            ConstKind::Expr(ConstExpr::Cast {
+                op: CastOp::BitCast,
+                value: Operand::constant(i64_ty, zero),
+            }),
+        ));
+        let null = module.const_null(ptr_ty);
+        let gep = module.add_constant(Constant::new(
+            ptr_ty,
+            ConstKind::Expr(ConstExpr::Gep(Box::new(crate::constant::GepExpr {
+                flags: 0,
+                inrange: None,
+                source_ty: i8_ty,
+                ptr: Operand::constant(ptr_ty, null),
+                indices: vec![GepIndex {
+                    ty: i64_ty,
+                    value: Operand::constant(i64_ty, bitcast_zero),
+                }],
+            }))),
+        ));
+        module.fold_trivial_constants();
+        assert_eq!(module.constant(gep).kind, ConstKind::Null);
     }
 
     #[test]

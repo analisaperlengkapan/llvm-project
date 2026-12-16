@@ -887,110 +887,125 @@ pub fn write_type(out: &mut String, table: &TypeTable, id: TypeId) {
         "i115", "i116", "i117", "i118", "i119", "i120", "i121", "i122", "i123", "i124", "i125",
         "i126", "i127", "i128",
     ];
-    match table.get(id) {
-        Type::Void => out.push_str("void"),
-        Type::Label => out.push_str("label"),
-        Type::Token => out.push_str("token"),
-        Type::X86Mmx => out.push_str("x86_mmx"),
-        Type::Metadata => out.push_str("metadata"),
-        Type::Opaque => out.push_str("opaque"),
-        Type::Int(bits) if (*bits as usize) < INT_NAMES.len() => {
-            out.push_str(INT_NAMES[*bits as usize]);
-        }
-        Type::Int(bits) => {
-            out.push('i');
-            write_u64(out, u64::from(*bits));
-        }
-        Type::Byte(bits) => {
-            out.push('b');
-            write_u64(out, u64::from(*bits));
-        }
-        Type::Float(kind) => out.push_str(kind.as_str()),
-        Type::Pointer(0) => out.push_str("ptr"),
-        Type::Pointer(addrspace) => {
-            out.push_str("ptr addrspace(");
-            write_u64(out, u64::from(*addrspace));
-            out.push(')');
-        }
-        Type::Array { elem, len } => {
-            out.push('[');
-            write_u64(out, *len);
-            out.push_str(" x ");
-            write_type(out, table, *elem);
-            out.push(']');
-        }
-        Type::Vector {
-            elem,
-            len,
-            scalable,
-        } => {
-            out.push('<');
-            if *scalable {
-                out.push_str("vscale x ");
+    enum Item {
+        Type(TypeId),
+        Text(&'static str),
+        U64(u64),
+    }
+    let mut stack = vec![Item::Type(id)];
+    while let Some(item) = stack.pop() {
+        let Item::Type(id) = item else {
+            match item {
+                Item::Text(text) => out.push_str(text),
+                Item::U64(value) => write_u64(out, value),
+                Item::Type(_) => unreachable!(),
             }
-            write_u64(out, u64::from(*len));
-            out.push_str(" x ");
-            write_type(out, table, *elem);
-            out.push('>');
-        }
-        Type::Target { name, types, ints } => {
-            out.push_str("target(\"");
-            out.push_str(name);
-            out.push('"');
-            for ty in types {
-                out.push_str(", ");
-                write_type(out, table, *ty);
+            continue;
+        };
+        match table.get(id) {
+            Type::Void => out.push_str("void"),
+            Type::Label => out.push_str("label"),
+            Type::Token => out.push_str("token"),
+            Type::X86Mmx => out.push_str("x86_mmx"),
+            Type::Metadata => out.push_str("metadata"),
+            Type::Opaque => out.push_str("opaque"),
+            Type::Int(bits) if (*bits as usize) < INT_NAMES.len() => {
+                out.push_str(INT_NAMES[*bits as usize]);
             }
-            for value in ints {
-                out.push_str(", ");
-                write_u64(out, u64::from(*value));
+            Type::Int(bits) => {
+                out.push('i');
+                write_u64(out, u64::from(*bits));
             }
-            out.push(')');
-        }
-        Type::Struct {
-            name: Some(name), ..
-        } => {
-            out.push('%');
-            let _ = write_name(out, name);
-        }
-        Type::Struct {
-            fields,
-            packed,
-            name: None,
-        } => {
-            if fields.is_empty() {
-                out.push_str(if *packed { "<{}>" } else { "{}" });
-                return;
+            Type::Byte(bits) => {
+                out.push('b');
+                write_u64(out, u64::from(*bits));
             }
-            out.push_str(if *packed { "<{ " } else { "{ " });
-            for (index, field) in fields.iter().enumerate() {
-                if index > 0 {
-                    out.push_str(", ");
+            Type::Float(kind) => out.push_str(kind.as_str()),
+            Type::Pointer(0) => out.push_str("ptr"),
+            Type::Pointer(addrspace) => {
+                out.push_str("ptr addrspace(");
+                write_u64(out, u64::from(*addrspace));
+                out.push(')');
+            }
+            Type::Array { elem, len } => {
+                out.push('[');
+                write_u64(out, *len);
+                out.push_str(" x ");
+                stack.push(Item::Text("]"));
+                stack.push(Item::Type(*elem));
+            }
+            Type::Vector {
+                elem,
+                len,
+                scalable,
+            } => {
+                out.push('<');
+                if *scalable {
+                    out.push_str("vscale x ");
                 }
-                write_type(out, table, *field);
+                write_u64(out, u64::from(*len));
+                out.push_str(" x ");
+                stack.push(Item::Text(">"));
+                stack.push(Item::Type(*elem));
             }
-            out.push_str(if *packed { " }>" } else { " }" });
-        }
-        Type::Function {
-            ret,
-            params,
-            varargs,
-        } => {
-            write_type(out, table, *ret);
-            out.push_str(" (");
-            for (index, param) in params.iter().enumerate() {
-                if index > 0 {
-                    out.push_str(", ");
+            Type::Target { name, types, ints } => {
+                out.push_str("target(");
+                crate::names::write_quoted_bytes(out, name.as_bytes());
+                stack.push(Item::Text(")"));
+                for value in ints.iter().rev() {
+                    stack.push(Item::U64(u64::from(*value)));
+                    stack.push(Item::Text(", "));
                 }
-                write_type(out, table, *param);
-            }
-            if *varargs {
-                if !params.is_empty() {
-                    out.push_str(", ");
+                for ty in types.iter().rev() {
+                    stack.push(Item::Type(*ty));
+                    stack.push(Item::Text(", "));
                 }
-                out.push_str("...");
             }
-            out.push(')');
+            Type::Struct {
+                name: Some(name), ..
+            } => {
+                out.push('%');
+                let _ = write_name(out, name);
+            }
+            Type::Struct {
+                fields,
+                packed,
+                name: None,
+            } => {
+                if fields.is_empty() {
+                    out.push_str(if *packed { "<{}>" } else { "{}" });
+                    continue;
+                }
+                out.push_str(if *packed { "<{ " } else { "{ " });
+                stack.push(Item::Text(if *packed { " }>" } else { " }" }));
+                for (index, field) in fields.iter().enumerate().rev() {
+                    stack.push(Item::Type(*field));
+                    if index > 0 {
+                        stack.push(Item::Text(", "));
+                    }
+                }
+            }
+            Type::Function {
+                ret,
+                params,
+                varargs,
+            } => {
+                stack.push(Item::Text(")"));
+                if *varargs {
+                    stack.push(Item::Text("..."));
+                    if !params.is_empty() {
+                        stack.push(Item::Text(", "));
+                    }
+                }
+                for (index, param) in params.iter().enumerate().rev() {
+                    stack.push(Item::Type(*param));
+                    if index > 0 {
+                        stack.push(Item::Text(", "));
+                    }
+                }
+                stack.push(Item::Text(" ("));
+                stack.push(Item::Type(*ret));
+            }
         }
     }
 }
@@ -1200,6 +1215,19 @@ impl fmt::Display for TypeDisplay<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deeply_nested_types_print_without_recursion() {
+        let mut types = TypeTable::new();
+        let mut id = types.int(8);
+        for _ in 0..100_000 {
+            id = types.array(id, 1);
+        }
+        let mut out = String::new();
+        write_type(&mut out, &types, id);
+        assert!(out.starts_with("[1 x [1 x "));
+        assert!(out.ends_with("]]]"));
+    }
 
     #[test]
     fn first_recursive_definition_is_the_one_that_closed_the_cycle() {

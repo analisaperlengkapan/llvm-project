@@ -1482,6 +1482,7 @@ fn attr_identity(attrs: &[Attribute]) -> AttrIdentity {
 struct AttrCheckCache {
     groups: FastHashSet<(AttrSlot, Option<u32>, u32)>,
     sets: FastHashSet<(u32, usize)>,
+    group_effective: FastHashMap<u32, (Option<String>, Option<String>)>,
     expanded: FastHashSet<(AttrSlot, Option<TypeId>, usize, usize)>,
     expanded_sets: FastHashSet<(usize, usize, usize)>,
     immarg_ranges: FastHashMap<AttrIdentity, Option<(i128, i128)>>,
@@ -2069,8 +2070,23 @@ fn verify_attribute_set(
         return;
     }
     let before = errors.len();
-    let allocsize = effective_attribute(module, attrs, "allocsize");
-    let vscale = effective_attribute(module, attrs, "vscale_range");
+    let (allocsize, vscale) = if let Some(group) = group {
+        if let Some(cached) = checked.group_effective.get(&group) {
+            cached.clone()
+        } else {
+            let pair = (
+                effective_attribute(module, attrs, "allocsize"),
+                effective_attribute(module, attrs, "vscale_range"),
+            );
+            checked.group_effective.insert(group, pair.clone());
+            pair
+        }
+    } else {
+        (
+            effective_attribute(module, attrs, "allocsize"),
+            effective_attribute(module, attrs, "vscale_range"),
+        )
+    };
     if allocsize.is_none() && vscale.is_none() {
         if let Some(group) = group {
             checked.sets.insert((group, param_count));

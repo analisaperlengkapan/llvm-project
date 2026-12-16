@@ -3233,29 +3233,6 @@ impl Reader {
             return;
         }
         let functions: Vec<FuncId> = self.module.functions.iter().map(|(id, _)| id).collect();
-        let old_pointer_suffixes: Vec<(String, String)> = self
-            .old_pointer_elements
-            .iter()
-            .filter_map(|(index, pointee)| {
-                let ty = self.type_at(*index as u64).ok()?;
-                match self.module.types.get(ty) {
-                    Type::Pointer(addrspace) => Some((*addrspace, *pointee)),
-                    _ => None,
-                }
-            })
-            .map(|(addrspace, pointee)| {
-                (
-                    format!(
-                        "p{addrspace}{}",
-                        llvm_rust_ir::mangle_type(&self.module.types, pointee)
-                    ),
-                    format!("p{addrspace}"),
-                )
-            })
-            .collect();
-        if old_pointer_suffixes.is_empty() {
-            return;
-        }
         let call_sites = self.call_sites_by_callee();
         let mut merges = Vec::new();
         for fid in functions {
@@ -3317,11 +3294,6 @@ impl Reader {
                     canonical = canonical.replace(&suffix, &format!("p{addrspace}"));
                 }
                 element_types.push((index, pointee));
-            }
-            for (suffix, replacement) in &old_pointer_suffixes {
-                if canonical.contains(suffix) {
-                    canonical = canonical.replace(suffix, replacement);
-                }
             }
             if canonical == name {
                 continue;

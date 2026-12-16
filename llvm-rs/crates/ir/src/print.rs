@@ -3394,34 +3394,29 @@ fn collect_type_order(
     seen: &mut FastHashSet<TypeId>,
     ordered: &mut Vec<TypeId>,
 ) {
-    match module.types.get(id) {
-        Type::Struct { fields, name, .. } => {
-            if !seen.insert(id) {
-                return;
-            }
-            if name.is_some() {
-                ordered.push(id);
-            }
-            for field in fields {
-                collect_type_order(module, *field, seen, ordered);
-            }
+    let mut stack = vec![id];
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
         }
-        Type::Array { elem, .. } | Type::Vector { elem, .. } => {
-            if !seen.insert(id) {
-                return;
+        match module.types.get(id) {
+            Type::Struct { fields, name, .. } => {
+                if name.is_some() {
+                    ordered.push(id);
+                }
+                for field in fields.iter().rev() {
+                    stack.push(*field);
+                }
             }
-            collect_type_order(module, *elem, seen, ordered);
+            Type::Array { elem, .. } | Type::Vector { elem, .. } => stack.push(*elem),
+            Type::Function { ret, params, .. } => {
+                for param in params.iter().rev() {
+                    stack.push(*param);
+                }
+                stack.push(*ret);
+            }
+            _ => {}
         }
-        Type::Function { ret, params, .. } => {
-            if !seen.insert(id) {
-                return;
-            }
-            collect_type_order(module, *ret, seen, ordered);
-            for param in params {
-                collect_type_order(module, *param, seen, ordered);
-            }
-        }
-        _ => {}
     }
 }
 
