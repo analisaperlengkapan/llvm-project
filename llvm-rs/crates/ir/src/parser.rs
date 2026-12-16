@@ -12326,6 +12326,9 @@ impl<'a> Parser<'a> {
 
     fn parse_block_ref(&mut self, function: &mut Function) -> Result<BlockId> {
         self.expect_ident_is("label")?;
+        // LLParser::parseTypeAndValue: the lexer reads a line break as
+        // space, so a missing label is reported at the next token.
+        self.skip_eol();
         let token = self.take();
         let (name, slot) = match token.kind {
             TokenKind::Local(name) => {
@@ -12333,12 +12336,7 @@ impl<'a> Parser<'a> {
                 (name, slot)
             }
             TokenKind::Int(value) => (Cow::Owned(value.to_string()), true),
-            _ => {
-                return Err(Error::parse_at(
-                    "expected a basic block reference",
-                    token.span,
-                ));
-            }
+            _ => return Err(Error::parse_at("expected value token", token.span)),
         };
         let symbol = self.block_symbol(&name, slot);
         Ok(self.block_or_insert(function, symbol))
