@@ -8777,7 +8777,9 @@ impl Reader {
             };
             let guid = global_guid(name, global.linkage, source.as_deref());
             let node = guid_node(&mut self.module, guid);
-            let mut attachments = self.module.globals[id].metadata().to_vec();
+            let existing = self.module.globals[id].metadata();
+            let mut attachments = Vec::with_capacity(existing.len() + 1);
+            attachments.extend_from_slice(existing);
             attachments.push(MetadataAttachment {
                 kind: "guid".to_string(),
                 node,
@@ -8798,7 +8800,9 @@ impl Reader {
             };
             let guid = global_guid(name, function.linkage, source.as_deref());
             let node = guid_node(&mut self.module, guid);
-            let mut attachments = self.module.functions[id].metadata().to_vec();
+            let existing = self.module.functions[id].metadata();
+            let mut attachments = Vec::with_capacity(existing.len() + 1);
+            attachments.extend_from_slice(existing);
             attachments.push(MetadataAttachment {
                 kind: "guid".to_string(),
                 node,

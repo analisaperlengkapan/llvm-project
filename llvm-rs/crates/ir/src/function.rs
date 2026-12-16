@@ -228,11 +228,10 @@ struct FunctionExtras {
     personality: Option<Operand>,
     prefix: Option<Operand>,
     prologue: Option<Operand>,
-    metadata: Option<Vec<MetadataAttachment>>,
     /// Instructions an upgrade pass replaces with several others. Rebuilt
     /// once per block, so replacing n calls in one block stays linear.
     pending_inst_replacements:
-        Option<FastHashMap<BlockId, (usize, FastHashMap<InstId, Vec<InstId>>)>>,
+        Option<Box<FastHashMap<BlockId, (usize, FastHashMap<InstId, Vec<InstId>>)>>>,
 }
 
 impl FunctionExtras {
@@ -253,7 +252,6 @@ impl FunctionExtras {
             && self.personality.is_none()
             && self.prefix.is_none()
             && self.prologue.is_none()
-            && self.metadata.is_none()
             && self.pending_inst_replacements.is_none()
     }
 }
@@ -275,6 +273,9 @@ pub struct Function {
     pub is_placeholder: bool,
     pub ret_attrs: Arc<Vec<Attribute>>,
     pub attrs: Arc<Vec<Attribute>>,
+    /// Attachments kept out of the extras box: most functions with metadata
+    /// have nothing else, so allocating the full box per function is waste.
+    metadata: Option<Vec<MetadataAttachment>>,
     extras: Option<Box<FunctionExtras>>,
     pub locals: Vec<Local>,
     param_count: u32,
@@ -520,26 +521,24 @@ impl Function {
     /// Returns metadata attachments on this function.
     #[inline]
     pub fn metadata(&self) -> &[MetadataAttachment] {
-        self.extras
-            .as_deref()
-            .and_then(|extras| extras.metadata.as_deref())
-            .unwrap_or(&[])
+        self.metadata.as_deref().unwrap_or(&[])
     }
 
     /// Replaces metadata attachments on this function.
     #[inline]
-    pub fn set_metadata(&mut self, attachments: Vec<MetadataAttachment>) {
-        let attachments = (!attachments.is_empty()).then_some(attachments);
-        self.set_extra(attachments, |extras| &mut extras.metadata);
+    pub fn set_metadata(&mut self, mut attachments: Vec<MetadataAttachment>) {
+        if attachments.is_empty() {
+            self.metadata = None;
+        } else {
+            attachments.shrink_to_fit();
+            self.metadata = Some(attachments);
+        }
     }
 
     /// Appends a metadata attachment, keeping any earlier one of the same
     /// kind, as `GlobalObject::addMetadata` does.
     pub fn push_metadata(&mut self, attachment: MetadataAttachment) {
-        self.extras_mut()
-            .metadata
-            .get_or_insert_with(Vec::new)
-            .push(attachment);
+        self.metadata.get_or_insert_with(Vec::new).push(attachment);
     }
 
     /// Creates an empty function with room for a typical body.
@@ -597,6 +596,7 @@ impl Function {
             is_placeholder: false,
             ret_attrs: empty_attributes(),
             attrs: empty_attributes(),
+            metadata: None,
             extras: None,
             locals: Vec::new(),
             param_count: 0,
@@ -1109,7 +1109,7 @@ impl Function {
             .get_or_insert_with(|| Box::new(FunctionExtras::default()));
         let pending = extras
             .pending_inst_replacements
-            .get_or_insert_with(FastHashMap::default);
+            .get_or_insert_with(|| Box::new(FastHashMap::default()));
         pending
             .entry(block)
             .or_insert_with(|| (original_len, FastHashMap::default()))
@@ -1125,7 +1125,7 @@ impl Function {
         let Some(pending) = extras.pending_inst_replacements.take() else {
             return;
         };
-        for (block, (original_len, replacements)) in pending {
+        for (block, (original_len, replacements)) in *pending {
             let insts = &mut self.blocks[block].insts;
             let end = original_len.min(insts.len());
             let mut rebuilt = Vec::with_capacity(insts.len());
@@ -1326,7 +1326,7 @@ mod tests {
         assert_eq!(core::mem::size_of::<Local>(), 8);
         assert_eq!(core::mem::size_of::<Block>(), 32);
         // 16 bytes of it are the instruction metadata tables' handle.
-        assert_eq!(core::mem::size_of::<Function>(), 176);
+        assert_eq!(core::mem::size_of::<Function>(), 200);
     }
 
     #[test]
