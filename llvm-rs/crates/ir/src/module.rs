@@ -4100,14 +4100,84 @@ impl Module {
     ///
     /// Returns false when no optimization hint remains and the attachment
     /// should be dropped, matching `stripDebugLocFromLoopID`.
+    /// Whether a `DILocation` is reachable from `root` through metadata
+    /// tuples, as `isDILocationReachable` finds: a node met again while it
+    /// is being walked counts as not reaching one. `memo` keeps the answer
+    /// for every node walked, so shared loop metadata is walked once.
+    fn reaches_debug_location(&self, root: MetadataId, memo: &mut Vec<u8>) -> bool {
+        const UNKNOWN: u8 = 0;
+        const WALKING: u8 = 1;
+        const NO: u8 = 2;
+        const YES: u8 = 3;
+        if memo.len() < self.metadata.len() {
+            memo.resize(self.metadata.len(), UNKNOWN);
+        }
+        match self.metadata(root) {
+            Metadata::Location { .. } => return true,
+            Metadata::Node { .. } => {}
+            _ => return false,
+        }
+        match memo[root.index()] {
+            YES => return true,
+            NO | WALKING => return false,
+            _ => {}
+        }
+        // (node, next operand, whether an operand so far reaches one)
+        let mut stack = vec![(root, 0usize, false)];
+        memo[root.index()] = WALKING;
+        while let Some(&(id, next, reaches)) = stack.last() {
+            let Metadata::Node { operands, .. } = self.metadata(id) else {
+                unreachable!("only tuples are walked");
+            };
+            let Some(operand) = operands.get(next) else {
+                stack.pop();
+                memo[id.index()] = if reaches { YES } else { NO };
+                if let Some(parent) = stack.last_mut() {
+                    parent.2 |= reaches;
+                }
+                continue;
+            };
+            if let Some(top) = stack.last_mut() {
+                top.1 += 1;
+            }
+            let (MetadataOperand::Inline(child) | MetadataOperand::Node(child)) = *operand else {
+                continue;
+            };
+            let child_reaches = match self.metadata(child) {
+                Metadata::Location { .. } => true,
+                Metadata::Node { .. } => match memo[child.index()] {
+                    YES => true,
+                    NO | WALKING => false,
+                    _ => {
+                        memo[child.index()] = WALKING;
+                        stack.push((child, 0, false));
+                        continue;
+                    }
+                },
+                _ => false,
+            };
+            if let Some(top) = stack.last_mut() {
+                top.2 |= child_reaches;
+            }
+        }
+        memo[root.index()] == YES
+    }
+
     fn strip_loop_debug_locations(
         &mut self,
         id: MetadataId,
         processed: &mut FastHashMap<MetadataId, bool>,
         visiting: &mut FastHashSet<MetadataId>,
+        reaches: &mut Vec<u8>,
     ) -> bool {
         if let Some(&has_hint) = processed.get(&id) {
             return has_hint;
+        }
+        // stripDebugLocFromLoopID returns a loop ID that reaches no debug
+        // location unchanged, and stripLoopMDLoc keeps such an operand.
+        if !self.reaches_debug_location(id, reaches) {
+            processed.insert(id, true);
+            return true;
         }
         struct Frame {
             id: MetadataId,
@@ -4177,6 +4247,13 @@ impl Module {
             if self.is_debug_location(child) {
                 continue;
             }
+            if matches!(self.metadata(child), Metadata::Node { .. })
+                && !self.reaches_debug_location(child, reaches)
+            {
+                stack[top].kept.push(operand);
+                stack[top].has_hint = true;
+                continue;
+            }
             if matches!(self.metadata(child), Metadata::Node { .. }) {
                 if let Some(&has_hint) = processed.get(&child) {
                     if has_hint {
@@ -4226,9 +4303,10 @@ impl Module {
         let mut removed = FastHashSet::default();
         // Loop attachments share graphs: each node is stripped once.
         let mut processed = FastHashMap::default();
+        let mut reaches = Vec::new();
         for root in roots {
             let mut visiting = FastHashSet::default();
-            if !self.strip_loop_debug_locations(root, &mut processed, &mut visiting) {
+            if !self.strip_loop_debug_locations(root, &mut processed, &mut visiting, &mut reaches) {
                 removed.insert(root);
             }
         }

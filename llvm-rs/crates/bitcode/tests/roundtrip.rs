@@ -4959,3 +4959,27 @@ fn typed_pointer_intrinsics_remangle_return_pointees() {
     };
     assert_eq!(body(&printed), body(&expected));
 }
+
+#[test]
+fn loop_metadata_without_debug_locations_is_kept_whole() {
+    // A module without "Debug Info Version" has its loop metadata stripped
+    // of debug locations on read. stripDebugLocFromLoopID returns a loop ID
+    // that reaches no DILocation unchanged, so the access group `!0` (an
+    // empty node, with no hint of its own) stays in both lists
+    // (Transforms/Inline/parallel-loop-md.ll).
+    for loop_id in ["!1 = distinct !{!1, !2}", "!1 = distinct !{!0, !2}"] {
+        let source = format!(
+            "define void @f(ptr %p) {{\nentry:\n  br label %l\nl:\n  \
+             %v = load i32, ptr %p, !llvm.access.group !0\n  br label %l, !llvm.loop !1\n}}\n\
+             !0 = distinct !{{}}\n{loop_id}\n!2 = !{{!\"llvm.loop.parallel_accesses\", !0}}\n"
+        );
+        let mut module = parse_module(&source).expect("parse");
+        let bytes = write_bitcode(&mut module).expect("write");
+        let printed = print_module(&read_bitcode(&bytes).expect("read"));
+        assert!(printed.contains(loop_id), "{printed}");
+        assert!(
+            printed.contains("!2 = !{!\"llvm.loop.parallel_accesses\", !0}"),
+            "{printed}"
+        );
+    }
+}
