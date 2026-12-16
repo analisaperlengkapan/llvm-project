@@ -10,10 +10,10 @@ use llvm_rust_ir::summary::{
 use llvm_rust_ir::ty::write_type;
 use llvm_rust_ir::{
     Attribute, BinOp, BlockId, CallData, CastOp, CmpXchgData, ConstExpr, ConstId, ConstKind,
-    DEBUG_LOC_KIND, FastMath, FcmpPred, FuncId, Function, GepExpr, GlobalId, GlobalKind, IcmpPred,
-    InlineAsmData, InsertValueData, InstId, InstKind, Instruction, IntFlags, Linkage, Metadata,
-    MetadataAttachment, MetadataId, MetadataOperand, Module, Operand, OperandKind, TailKind, Type,
-    TypeId, UseListOrder, UseListTarget, Visibility,
+    DEBUG_LOC_KIND, FastMath, FcmpPred, FloatKind, FuncId, Function, GepExpr, GlobalId, GlobalKind,
+    IcmpPred, InlineAsmData, InsertValueData, InstId, InstKind, Instruction, IntFlags, Linkage,
+    Metadata, MetadataAttachment, MetadataId, MetadataOperand, Module, Operand, OperandKind,
+    TailKind, Type, TypeId, UseListOrder, UseListTarget, Visibility,
 };
 use llvm_rust_support::{
     ClearForReuse, Error, FastHashMap, FastHashSet, FastHasher, Result, Symbol,
@@ -1322,6 +1322,8 @@ impl<'a> Writer<'a> {
         let found = if let Some(name) = needle.strip_prefix('%') {
             unescape_bytes(name.trim_matches('"'))
                 .and_then(|name| self.type_text_named.get(&name).copied())
+        } else if let Some(id) = parse_type_text(self.module, needle) {
+            Some(id)
         } else {
             let depth = type_text_depth(needle);
             self.build_type_text_maps(needle.len(), depth);
@@ -5412,6 +5414,326 @@ fn push_operand_type(_module: &Module, roots: &mut Vec<TypeId>, operand: &Operan
     roots.push(operand.ty);
 }
 
+struct TypeTextParser<'a> {
+    text: &'a str,
+    pos: usize,
+}
+
+impl<'a> TypeTextParser<'a> {
+    fn new(text: &'a str) -> Self {
+        Self { text, pos: 0 }
+    }
+
+    fn skip_ws(&mut self) {
+        while self
+            .text
+            .as_bytes()
+            .get(self.pos)
+            .is_some_and(u8::is_ascii_whitespace)
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.text.as_bytes().get(self.pos).copied()
+    }
+
+    fn eat(&mut self, byte: u8) -> bool {
+        if self.peek() == Some(byte) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn starts(&self, text: &str) -> bool {
+        self.text[self.pos..].starts_with(text)
+    }
+
+    fn ident(&mut self) -> &'a str {
+        let start = self.pos;
+        while let Some(byte) = self.peek() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'$' | b'-') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        &self.text[start..self.pos]
+    }
+
+    fn number(&mut self) -> Option<u64> {
+        self.skip_ws();
+        let start = self.pos;
+        while self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
+            self.pos += 1;
+        }
+        (self.pos > start).then(|| self.text[start..self.pos].parse().ok())?
+    }
+
+    fn quoted(&mut self) -> Option<String> {
+        self.skip_ws();
+        if !self.eat(b'"') {
+            return None;
+        }
+        let start = self.pos;
+        while let Some(byte) = self.peek() {
+            match byte {
+                b'\\' => self.pos += 2,
+                b'"' => break,
+                _ => self.pos += 1,
+            }
+        }
+        if self.peek() != Some(b'"') {
+            return None;
+        }
+        let raw = &self.text[start..self.pos];
+        self.pos += 1;
+        String::from_utf8(unescape_bytes(raw)?).ok()
+    }
+
+    fn name(&mut self) -> Option<String> {
+        self.skip_ws();
+        if self.peek() == Some(b'"') {
+            return self.quoted();
+        }
+        let start = self.pos;
+        while self.peek().is_some_and(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'$' | b'-')
+        }) {
+            self.pos += 1;
+        }
+        (self.pos > start).then(|| self.text[start..self.pos].to_string())
+    }
+
+    fn parse_type(&mut self, module: &Module, depth: usize) -> Option<TypeId> {
+        if depth > 128 {
+            return None;
+        }
+        let ty = self.parse_primary(module, depth)?;
+        self.skip_ws();
+        if self.peek() != Some(b'(') {
+            return Some(ty);
+        }
+        self.pos += 1;
+        let mut params = Vec::new();
+        let mut varargs = false;
+        self.skip_ws();
+        if self.eat(b')') {
+            return module.types.find(&Type::Function {
+                ret: ty,
+                params,
+                varargs,
+            });
+        }
+        loop {
+            self.skip_ws();
+            if self.starts("...") {
+                self.pos += 3;
+                varargs = true;
+                self.skip_ws();
+                self.eat(b')');
+                break;
+            }
+            params.push(self.parse_type(module, depth + 1)?);
+            self.skip_ws();
+            if self.eat(b',') {
+                continue;
+            }
+            if self.eat(b')') {
+                break;
+            }
+            return None;
+        }
+        module.types.find(&Type::Function {
+            ret: ty,
+            params,
+            varargs,
+        })
+    }
+
+    fn parse_primary(&mut self, module: &Module, depth: usize) -> Option<TypeId> {
+        self.skip_ws();
+        if self.eat(b'[') {
+            let len = self.number()?;
+            self.skip_ws();
+            if self.ident() != "x" {
+                return None;
+            }
+            let elem = self.parse_type(module, depth + 1)?;
+            self.skip_ws();
+            if !self.eat(b']') {
+                return None;
+            }
+            return module.types.find(&Type::Array { elem, len });
+        }
+        if self.eat(b'<') {
+            self.skip_ws();
+            if self.eat(b'{') {
+                let fields = self.struct_fields(module, depth)?;
+                self.skip_ws();
+                if !self.eat(b'}') || !self.eat(b'>') {
+                    return None;
+                }
+                return module.types.find(&Type::Struct {
+                    fields,
+                    packed: true,
+                    name: None,
+                });
+            }
+            let scalable = if self.starts("vscale") {
+                self.pos += "vscale".len();
+                self.skip_ws();
+                if self.ident() != "x" {
+                    return None;
+                }
+                true
+            } else {
+                false
+            };
+            let len = u32::try_from(self.number()?).ok()?;
+            self.skip_ws();
+            if self.ident() != "x" {
+                return None;
+            }
+            let elem = self.parse_type(module, depth + 1)?;
+            self.skip_ws();
+            if !self.eat(b'>') {
+                return None;
+            }
+            return module.types.find(&Type::Vector {
+                elem,
+                len,
+                scalable,
+            });
+        }
+        if self.eat(b'{') {
+            let fields = self.struct_fields(module, depth)?;
+            self.skip_ws();
+            if !self.eat(b'}') {
+                return None;
+            }
+            return module.types.find(&Type::Struct {
+                fields,
+                packed: false,
+                name: None,
+            });
+        }
+        if self.eat(b'%') {
+            let name = self.name()?;
+            return module.types.find(&Type::Struct {
+                fields: Vec::new(),
+                packed: false,
+                name: Some(Arc::from(name)),
+            });
+        }
+        if self.starts("target(") {
+            self.pos += "target(".len();
+            let name = self.quoted()?;
+            let mut types = Vec::new();
+            let mut ints = Vec::new();
+            loop {
+                self.skip_ws();
+                if self.eat(b')') {
+                    break;
+                }
+                if !self.eat(b',') {
+                    return None;
+                }
+                self.skip_ws();
+                if self.eat(b')') {
+                    break;
+                }
+                if let Some(ty) = self.parse_type(module, depth + 1) {
+                    types.push(ty);
+                } else {
+                    ints.push(u32::try_from(self.number()?).ok()?);
+                }
+            }
+            return module.types.find(&Type::Target {
+                name: Arc::from(name),
+                types,
+                ints,
+            });
+        }
+        let start = self.pos;
+        let ident = self.ident();
+        let ty = match ident {
+            "void" => Type::Void,
+            "label" => Type::Label,
+            "token" => Type::Token,
+            "metadata" => Type::Metadata,
+            "x86_mmx" => Type::X86Mmx,
+            "opaque" => Type::Opaque,
+            "half" => Type::Float(FloatKind::Half),
+            "bfloat" => Type::Float(FloatKind::BFloat),
+            "float" => Type::Float(FloatKind::Float),
+            "double" => Type::Float(FloatKind::Double),
+            "fp128" => Type::Float(FloatKind::Fp128),
+            "x86_fp80" => Type::Float(FloatKind::X86Fp80),
+            "ppc_fp128" => Type::Float(FloatKind::PpcFp128),
+            "ptr" => {
+                self.skip_ws();
+                let addrspace = if self.starts("addrspace") {
+                    self.pos += "addrspace".len();
+                    self.skip_ws();
+                    if !self.eat(b'(') {
+                        return None;
+                    }
+                    let addrspace = u32::try_from(self.number()?).ok()?;
+                    self.skip_ws();
+                    if !self.eat(b')') {
+                        return None;
+                    }
+                    addrspace
+                } else {
+                    0
+                };
+                Type::Pointer(addrspace)
+            }
+            _ => {
+                if let Some(bits) = ident.strip_prefix('i') {
+                    Type::Int(bits.parse().ok()?)
+                } else if let Some(bits) = ident.strip_prefix('b') {
+                    Type::Byte(bits.parse().ok()?)
+                } else {
+                    self.pos = start;
+                    return None;
+                }
+            }
+        };
+        module.types.find(&ty)
+    }
+
+    fn struct_fields(&mut self, module: &Module, depth: usize) -> Option<Vec<TypeId>> {
+        let mut fields = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            return Some(fields);
+        }
+        loop {
+            fields.push(self.parse_type(module, depth + 1)?);
+            self.skip_ws();
+            if self.eat(b',') {
+                continue;
+            }
+            if self.peek() == Some(b'}') {
+                return Some(fields);
+            }
+            return None;
+        }
+    }
+}
+
+fn parse_type_text(module: &Module, text: &str) -> Option<TypeId> {
+    let mut parser = TypeTextParser::new(text);
+    let id = parser.parse_type(module, 0)?;
+    parser.skip_ws();
+    (parser.pos == parser.text.len()).then_some(id)
+}
+
 fn type_text_depth(text: &str) -> usize {
     let mut depth: usize = 0;
     let mut max: usize = 0;
@@ -5544,6 +5866,10 @@ impl TypeTextLookup {
         }
         if let Some(cached) = self.cache.get(text) {
             return *cached;
+        }
+        if let Some(id) = parse_type_text(module, text) {
+            self.cache.insert(text.to_string(), Some(id));
+            return Some(id);
         }
         let depth = type_text_depth(text);
         self.build(module, text.len(), depth);
