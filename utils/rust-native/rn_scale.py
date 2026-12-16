@@ -507,6 +507,19 @@ def loop_metadata_cyclic_diamond(n):
     return s
 
 
+@shape(1000)
+def loop_metadata_shared_chain(n):
+    # n distinct loop IDs share one location-free chain of n tuples. A walk
+    # per loop ID that keeps no answer across loop IDs costs n * n.
+    s = "!llvm.dbg.cu = !{}\n"
+    for k in range(n):
+        s += f"define void @f{k}() {{\nentry:\n  br label %loop\nloop:\n"
+        s += f"  br label %loop, !llvm.loop !{k}\n}}\n"
+    s += "".join(f"!{k} = distinct !{{!{k}, !{n}}}\n" for k in range(n))
+    s += "".join(f'!{n + i} = !{{!"llvm.loop.x{i}", !{n + i + 1}}}\n' for i in range(n - 1))
+    return s + f'!{2 * n - 1} = !{{!"llvm.loop.mustprogress"}}\n'
+
+
 @shape(2000)
 def debug_records(n):
     s = "define void @f(i32 %a) !dbg !4 {\n"

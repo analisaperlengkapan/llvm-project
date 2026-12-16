@@ -960,11 +960,20 @@ fn ids_in_order<K: Copy>(ids: &[K], order: &[u32], index: impl Fn(K) -> usize) -
 }
 
 /// Per-root marks for `Module::reaches_debug_location`: a generation avoids
-/// clearing two arrays for every loop ID.
+/// clearing the arrays for every loop ID. `location_free` outlives the
+/// roots: it records nodes from which no location is reachable at all, so
+/// loop IDs that share a location-free graph walk it once.
 #[derive(Default)]
 struct Reachability {
     visited: Vec<u32>,
     reachable: Vec<u32>,
+    /// The generation of the walk whose stack holds the node.
+    on_stack: Vec<u32>,
+    /// DFS order and low link (lowest order a back edge below reaches),
+    /// valid for nodes visited in the current generation.
+    order: Vec<u32>,
+    low: Vec<u32>,
+    location_free: Vec<bool>,
     generation: u32,
 }
 
@@ -4006,19 +4015,36 @@ impl Module {
     /// Whether a `DILocation` is reachable from `root` through metadata
     /// tuples, as `isDILocationReachable` finds. One `Visited` set per root
     /// visits each node once; a node met again while it is being walked
-    /// counts as not reaching one. Reusing a false answer across roots was
-    /// wrong: `second` in `first -> second -> first -> location` is false
-    /// from `first` but true from `second`.
-    fn reaches_debug_location(&self, root: MetadataId, reach: &mut Reachability) -> bool {
+    /// counts as not reaching one, so an answer can depend on the root:
+    /// `second` in `first -> second -> first -> location` is false from
+    /// `first` but true from `second`.
+    ///
+    /// A node is kept as location-free across roots only when its walk met
+    /// no node above it still being walked (its low link is its own
+    /// order): then nothing reachable from it reaches a location, from any
+    /// root. Nodes `processed` by an earlier strip are not walked again: a
+    /// dropped one (false) held only locations, and a kept one (true) has
+    /// none left.
+    fn reaches_debug_location(
+        &self,
+        root: MetadataId,
+        reach: &mut Reachability,
+        processed: &FastHashMap<MetadataId, bool>,
+    ) -> bool {
         let len = self.metadata.len();
         if reach.visited.len() < len {
             reach.visited.resize(len, 0);
             reach.reachable.resize(len, 0);
+            reach.on_stack.resize(len, 0);
+            reach.order.resize(len, 0);
+            reach.low.resize(len, 0);
+            reach.location_free.resize(len, false);
         }
         reach.generation = reach.generation.wrapping_add(1);
         if reach.generation == 0 {
             reach.visited.fill(0);
             reach.reachable.fill(0);
+            reach.on_stack.fill(0);
             reach.generation = 1;
         }
         let generation = reach.generation;
@@ -4027,20 +4053,38 @@ impl Module {
             Metadata::Node { .. } => {}
             _ => return false,
         }
+        if reach.location_free[root.index()] {
+            return false;
+        }
+        let mut next_order = 0u32;
+        let mut enter = |reach: &mut Reachability, id: MetadataId| {
+            let index = id.index();
+            reach.visited[index] = generation;
+            reach.on_stack[index] = generation;
+            reach.order[index] = next_order;
+            reach.low[index] = next_order;
+            next_order += 1;
+        };
         // (node, next operand); a child marks its parent when it reaches one.
         let mut stack = vec![(root, 0usize)];
-        reach.visited[root.index()] = generation;
+        enter(reach, root);
         while let Some(&(id, next)) = stack.last() {
+            let index = id.index();
             let Metadata::Node { operands, .. } = self.metadata(id) else {
-                stack.pop();
-                continue;
+                unreachable!("only tuples are walked");
             };
             let Some(operand) = operands.get(next) else {
                 stack.pop();
-                if reach.reachable[id.index()] == generation
-                    && let Some(parent) = stack.last()
-                {
-                    reach.reachable[parent.0.index()] = generation;
+                reach.on_stack[index] = 0;
+                let reaches = reach.reachable[index] == generation;
+                if !reaches && reach.low[index] == reach.order[index] {
+                    reach.location_free[index] = true;
+                }
+                if let Some(&(parent, _)) = stack.last() {
+                    if reaches {
+                        reach.reachable[parent.index()] = generation;
+                    }
+                    reach.low[parent.index()] = reach.low[parent.index()].min(reach.low[index]);
                 }
                 continue;
             };
@@ -4050,15 +4094,32 @@ impl Module {
             let (MetadataOperand::Inline(child) | MetadataOperand::Node(child)) = *operand else {
                 continue;
             };
+            let child_index = child.index();
             match self.metadata(child) {
                 Metadata::Location { .. } => {
-                    reach.reachable[id.index()] = generation;
+                    reach.reachable[index] = generation;
                 }
                 Metadata::Node { .. } => {
-                    if reach.reachable[child.index()] == generation {
-                        reach.reachable[id.index()] = generation;
-                    } else if reach.visited[child.index()] != generation {
-                        reach.visited[child.index()] = generation;
+                    if reach.location_free[child_index] {
+                        continue;
+                    }
+                    match processed.get(&child) {
+                        Some(false) => {
+                            reach.reachable[child_index] = generation;
+                            reach.reachable[index] = generation;
+                            continue;
+                        }
+                        Some(true) => continue,
+                        None => {}
+                    }
+                    if reach.reachable[child_index] == generation {
+                        reach.reachable[index] = generation;
+                    } else if reach.on_stack[child_index] == generation {
+                        reach.low[index] = reach.low[index].min(reach.order[child_index]);
+                    } else if reach.visited[child_index] == generation {
+                        reach.low[index] = reach.low[index].min(reach.low[child_index]);
+                    } else {
+                        enter(reach, child);
                         stack.push((child, 0));
                     }
                 }
@@ -4084,7 +4145,7 @@ impl Module {
         }
         // stripDebugLocFromLoopID returns a loop ID that reaches no debug
         // location unchanged, and stripLoopMDLoc keeps such an operand.
-        if !self.reaches_debug_location(id, reach) {
+        if !self.reaches_debug_location(id, reach, processed) {
             processed.insert(id, true);
             return true;
         }
@@ -8287,8 +8348,9 @@ mod tests {
             operands: vec![MetadataOperand::Node(first)],
         };
         let mut reach = Reachability::default();
-        assert!(module.reaches_debug_location(first, &mut reach));
-        assert!(module.reaches_debug_location(second, &mut reach));
+        let processed = FastHashMap::default();
+        assert!(module.reaches_debug_location(first, &mut reach, &processed));
+        assert!(module.reaches_debug_location(second, &mut reach, &processed));
     }
 
     #[test]
