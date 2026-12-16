@@ -684,6 +684,128 @@ pub fn mangle_type(types: &crate::ty::TypeTable, ty: TypeId) -> String {
     out
 }
 
+/// Returns the number of bytes at the start of `text` that spell the mangled
+/// form of `ty`, or `None` if `text` does not start with it.
+///
+/// This is `mangle_type` without the allocation: legacy intrinsic names are
+/// matched against the name they already contain, so a pointee type that the
+/// name never mentions is never expanded.
+pub fn mangle_type_matches(types: &crate::ty::TypeTable, ty: TypeId, text: &str) -> Option<usize> {
+    enum Item {
+        Type(TypeId),
+        Text(&'static str),
+        U64(u64),
+    }
+    fn consume(text: &str, pos: &mut usize, part: &str) -> Option<()> {
+        if text[*pos..].starts_with(part) {
+            *pos += part.len();
+            Some(())
+        } else {
+            None
+        }
+    }
+    fn consume_u64(text: &str, pos: &mut usize, value: u64) -> Option<()> {
+        let mut digits = String::new();
+        write_u64(&mut digits, value);
+        consume(text, pos, &digits)
+    }
+    let mut pos = 0;
+    let mut stack = Vec::with_capacity(8);
+    stack.push(Item::Type(ty));
+    while let Some(item) = stack.pop() {
+        match item {
+            Item::Type(ty) => match types.get(ty) {
+                Type::Void => consume(text, &mut pos, "isVoid")?,
+                Type::Metadata => consume(text, &mut pos, "Metadata")?,
+                Type::Int(bits) | Type::Byte(bits) => {
+                    consume(text, &mut pos, "i")?;
+                    consume_u64(text, &mut pos, u64::from(*bits))?;
+                }
+                Type::Float(kind) => consume(
+                    text,
+                    &mut pos,
+                    match kind {
+                        FloatKind::Half => "f16",
+                        FloatKind::BFloat => "bf16",
+                        FloatKind::Float => "f32",
+                        FloatKind::Double => "f64",
+                        FloatKind::X86Fp80 => "f80",
+                        FloatKind::Fp128 => "f128",
+                        FloatKind::PpcFp128 => "ppcf128",
+                    },
+                )?,
+                Type::Pointer(addrspace) => {
+                    consume(text, &mut pos, "p")?;
+                    consume_u64(text, &mut pos, u64::from(*addrspace))?;
+                }
+                Type::Array { elem, len } => {
+                    consume(text, &mut pos, "a")?;
+                    consume_u64(text, &mut pos, *len)?;
+                    stack.push(Item::Type(*elem));
+                }
+                Type::Vector {
+                    elem,
+                    len,
+                    scalable,
+                } => {
+                    if *scalable {
+                        consume(text, &mut pos, "nx")?;
+                    }
+                    consume(text, &mut pos, "v")?;
+                    consume_u64(text, &mut pos, u64::from(*len))?;
+                    stack.push(Item::Type(*elem));
+                }
+                Type::Struct {
+                    name: Some(name), ..
+                } => {
+                    consume(text, &mut pos, "s_")?;
+                    consume(text, &mut pos, name)?;
+                    consume(text, &mut pos, "s")?;
+                }
+                Type::Struct { fields, .. } => {
+                    consume(text, &mut pos, "sl_")?;
+                    stack.push(Item::Text("s"));
+                    for field in fields.iter().rev() {
+                        stack.push(Item::Type(*field));
+                    }
+                }
+                Type::Target { name, types, ints } => {
+                    consume(text, &mut pos, "t")?;
+                    consume(text, &mut pos, name)?;
+                    stack.push(Item::Text("t"));
+                    for int in ints.iter().rev() {
+                        stack.push(Item::U64(u64::from(*int)));
+                        stack.push(Item::Text("_"));
+                    }
+                    for param in types.iter().rev() {
+                        stack.push(Item::Type(*param));
+                        stack.push(Item::Text("_"));
+                    }
+                }
+                Type::Function {
+                    ret,
+                    params,
+                    varargs,
+                } => {
+                    consume(text, &mut pos, "f_")?;
+                    stack.push(Item::Text("f"));
+                    if *varargs {
+                        stack.push(Item::Text("vararg"));
+                    }
+                    for param in params.iter().rev() {
+                        stack.push(Item::Type(*param));
+                    }
+                    stack.push(Item::Type(*ret));
+                }
+                Type::Label | Type::Token | Type::X86Mmx | Type::Opaque => {}
+            },
+            Item::Text(part) => consume(text, &mut pos, part)?,
+            Item::U64(value) => consume_u64(text, &mut pos, value)?,
+        }
+    }
+    Some(pos)
+}
+
 fn take_align(text: &mut String) -> Option<u64> {
     let mut offset = 0;
     let mut in_string = false;
@@ -16162,6 +16284,41 @@ fn mask_int(value: u128, bits: u32) -> u128 {
 mod tests {
     use super::*;
     use crate::{print_module, verify_module};
+
+    #[test]
+    fn mangle_matches_agrees_with_mangle_type() {
+        let mut types = crate::ty::TypeTable::new();
+        let i8_ty = types.int(8);
+        let i32_ty = types.int(32);
+        let ptr = types.pointer();
+        let array = types.array(i8_ty, 3);
+        let vector = types.vector(i32_ty, 4, false);
+        let structure = types.intern(Type::Struct {
+            fields: vec![i8_ty, array],
+            packed: false,
+            name: None,
+        });
+        let target = types.intern(Type::Target {
+            name: "spirv.Type".into(),
+            types: vec![i8_ty],
+            ints: vec![1, 2],
+        });
+        let function = types.function(ptr, vec![i8_ty, vector, structure], true);
+        for ty in [i8_ty, ptr, array, vector, structure, target, function] {
+            let text = mangle_type(&types, ty);
+            assert_eq!(
+                mangle_type_matches(&types, ty, &text),
+                Some(text.len()),
+                "{text}"
+            );
+            assert_eq!(
+                mangle_type_matches(&types, ty, &format!("{text}tail")),
+                Some(text.len()),
+                "{text}"
+            );
+            assert_eq!(mangle_type_matches(&types, ty, "!"), None, "{text}");
+        }
+    }
 
     #[test]
     fn deeply_nested_types_mangle_without_recursion() {

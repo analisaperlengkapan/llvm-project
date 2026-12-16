@@ -896,8 +896,9 @@ pub struct Module {
     scalable_types: ScalableTypes,
     /// Sizedness by type, with the `TypeTable` generation it was built for.
     sized_types: RwLock<(u64, FastHashMap<TypeId, bool>)>,
-    /// Bit widths by type, with the `TypeTable` generation they were built for.
-    bit_widths: RwLock<(u64, FastHashMap<TypeId, Option<u64>>)>,
+    /// Bit widths by type, with the `TypeTable` generation and data layout
+    /// they were built for.
+    bit_widths: RwLock<(u64, u64, FastHashMap<TypeId, Option<u64>>)>,
     metadata_liveness_cache: OnceLock<(Vec<MetadataId>, FastHashSet<MetadataId>)>,
     metadata_strings: FastHashMap<Arc<[u8]>, MetadataId>,
     metadata_values: FastHashMap<(TypeId, ConstId), MetadataId>,
@@ -5225,6 +5226,7 @@ impl Module {
             constants: &ConstantPool,
             root: ConstId,
             visiting: &mut FastHashSet<ConstId>,
+            results: &mut FastHashMap<ConstId, bool>,
         ) -> bool {
             enum Frame {
                 Eval(ConstId),
@@ -5237,13 +5239,19 @@ impl Module {
             while let Some(frame) = stack.pop() {
                 match frame {
                     Frame::Eval(id) => {
+                        if let Some(&value) = results.get(&id) {
+                            values.push(value);
+                            continue;
+                        }
                         if !visiting.insert(id) {
+                            results.insert(id, false);
                             values.push(false);
                             continue;
                         }
                         match &constants[id].kind {
                             ConstKind::Int(0) => {
                                 visiting.remove(&id);
+                                results.insert(id, true);
                                 values.push(true);
                             }
                             ConstKind::Expr(ConstExpr::Cast {
@@ -5256,6 +5264,7 @@ impl Module {
                                 }
                                 _ => {
                                     visiting.remove(&id);
+                                    results.insert(id, false);
                                     values.push(false);
                                 }
                             },
@@ -5267,12 +5276,14 @@ impl Module {
                                     }
                                     None => {
                                         visiting.remove(&id);
+                                        results.insert(id, false);
                                         values.push(false);
                                     }
                                 }
                             }
                             _ => {
                                 visiting.remove(&id);
+                                results.insert(id, false);
                                 values.push(false);
                             }
                         }
@@ -5280,11 +5291,13 @@ impl Module {
                     Frame::Finish(id) => {
                         let value = values.pop().unwrap_or(false);
                         visiting.remove(&id);
+                        results.insert(id, value);
                         values.push(value);
                     }
                     Frame::GepSource(id) => {
                         if !values.pop().unwrap_or(false) {
                             visiting.remove(&id);
+                            results.insert(id, false);
                             values.push(false);
                         } else {
                             stack.push(Frame::GepIndex(id, 0));
@@ -5293,22 +5306,26 @@ impl Module {
                     Frame::GepIndex(id, next) => {
                         if !values.pop().unwrap_or(false) {
                             visiting.remove(&id);
+                            results.insert(id, false);
                             values.push(false);
                             continue;
                         }
                         let ConstKind::Expr(ConstExpr::Gep(gep)) = &constants[id].kind else {
                             visiting.remove(&id);
+                            results.insert(id, false);
                             values.push(false);
                             continue;
                         };
                         if next == gep.indices.len() {
                             visiting.remove(&id);
+                            results.insert(id, true);
                             values.push(true);
                         } else if let Some(index) = operand_const_id(gep.indices[next].value) {
                             stack.push(Frame::GepIndex(id, next + 1));
                             stack.push(Frame::Eval(index));
                         } else {
                             visiting.remove(&id);
+                            results.insert(id, false);
                             values.push(false);
                         }
                     }
@@ -5317,7 +5334,11 @@ impl Module {
             values.pop().unwrap_or(false)
         }
 
-        fn trivial_source(constants: &ConstantPool, id: ConstId) -> Option<ConstId> {
+        fn trivial_source(
+            constants: &ConstantPool,
+            id: ConstId,
+            zero_results: &mut FastHashMap<ConstId, bool>,
+        ) -> Option<ConstId> {
             let source = match &constants[id].kind {
                 ConstKind::Expr(ConstExpr::Cast {
                     op: CastOp::BitCast,
@@ -5330,7 +5351,12 @@ impl Module {
                     if gep.inrange.is_none()
                         && gep.indices.iter().all(|index| {
                             operand_const_id(index.value).is_some_and(|index| {
-                                folds_to_zero(constants, index, &mut FastHashSet::default())
+                                folds_to_zero(
+                                    constants,
+                                    index,
+                                    &mut FastHashSet::default(),
+                                    zero_results,
+                                )
                             })
                         }) =>
                 {
@@ -5346,6 +5372,7 @@ impl Module {
 
         let ids: Vec<ConstId> = self.constants.iter().map(|(id, _)| id).collect();
         let mut resolved: FastHashMap<ConstId, ConstId> = FastHashMap::default();
+        let mut zero_results: FastHashMap<ConstId, bool> = FastHashMap::default();
         for id in ids {
             if resolved.contains_key(&id) {
                 continue;
@@ -5365,7 +5392,7 @@ impl Module {
                     break;
                 }
                 path.push(current);
-                match trivial_source(&self.constants, current) {
+                match trivial_source(&self.constants, current, &mut zero_results) {
                     Some(source) => {
                         folded = true;
                         current = source;
@@ -8145,6 +8172,106 @@ mod tests {
     }
 
     #[test]
+    fn a_gep_with_a_later_zero_bitcast_index_folds() {
+        let mut module = Module::new();
+        let i8_ty = module.types.int(8);
+        let i32_ty = module.types.int(32);
+        let ptr_ty = module.types.pointer();
+        let name = module.intern("base");
+        let global = module.global_or_insert(name);
+        module.globals[global].ty = i8_ty;
+        let global_value = module.add_constant(Constant::new(ptr_ty, ConstKind::Global(global)));
+        // The GEP is recorded before the index it refers to, as the bitcode
+        // reader does when it allocates constant slots first.
+        let bitcast = module.add_constant_slot(i32_ty);
+        let gep = module.add_constant(Constant::new(
+            ptr_ty,
+            ConstKind::Expr(ConstExpr::Gep(Box::new(crate::constant::GepExpr {
+                flags: 0,
+                inrange: None,
+                source_ty: i8_ty,
+                ptr: Operand::constant(ptr_ty, global_value),
+                indices: vec![GepIndex {
+                    ty: i32_ty,
+                    value: Operand::constant(i32_ty, bitcast),
+                }],
+            }))),
+        ));
+        let zero = module.const_int(i32_ty, 0);
+        module.constants[bitcast] = Constant::new(
+            i32_ty,
+            ConstKind::Expr(ConstExpr::Cast {
+                op: CastOp::BitCast,
+                value: Operand::constant(i32_ty, zero),
+            }),
+        );
+        module.fold_trivial_constants();
+        assert!(
+            matches!(module.constants[gep].kind, ConstKind::Global(id) if id == global),
+            "{:?}",
+            module.constants[gep].kind
+        );
+    }
+
+    #[test]
+    fn deep_zero_bitcast_chain_folds_without_recursion() {
+        let mut module = Module::new();
+        let i8_ty = module.types.int(8);
+        let i32_ty = module.types.int(32);
+        let ptr_ty = module.types.pointer();
+        let name = module.intern("base");
+        let global = module.global_or_insert(name);
+        module.globals[global].ty = i8_ty;
+        let global_value = module.add_constant(Constant::new(ptr_ty, ConstKind::Global(global)));
+        let index = module.add_constant_slot(i32_ty);
+        let gep = module.add_constant(Constant::new(
+            ptr_ty,
+            ConstKind::Expr(ConstExpr::Gep(Box::new(crate::constant::GepExpr {
+                flags: 0,
+                inrange: None,
+                source_ty: i8_ty,
+                ptr: Operand::constant(ptr_ty, global_value),
+                indices: vec![GepIndex {
+                    ty: i32_ty,
+                    value: Operand::constant(i32_ty, index),
+                }],
+            }))),
+        ));
+        let zero = module.const_int(i32_ty, 0);
+        let mut current = zero;
+        for _ in 0..100_000 {
+            current = module.add_constant(Constant::new(
+                i32_ty,
+                ConstKind::Expr(ConstExpr::Cast {
+                    op: CastOp::BitCast,
+                    value: Operand::constant(i32_ty, current),
+                }),
+            ));
+        }
+        module.constants[index] = module.constants[current].clone();
+        module.fold_trivial_constants();
+        assert!(
+            matches!(module.constants[gep].kind, ConstKind::Global(id) if id == global),
+            "{:?}",
+            module.constants[gep].kind
+        );
+    }
+
+    #[test]
+    fn bit_width_tracks_data_layout_changes() {
+        let mut module = Module::new();
+        let ptr = module.types.pointer();
+        assert_eq!(module.type_bit_width(ptr), Some(64));
+        module.data_layout = Some("e-p:32:32".to_string());
+        assert_eq!(module.type_bit_width(ptr), Some(32));
+        let vector = module.types.vector(ptr, 2, false);
+        assert_eq!(module.type_store_size(vector), 8);
+        module.data_layout = Some("e-p:64:64".to_string());
+        assert_eq!(module.type_bit_width(ptr), Some(64));
+        assert_eq!(module.type_store_size(vector), 16);
+    }
+
+    #[test]
     fn deeply_nested_arrays_have_a_bit_width() {
         let mut module = Module::new();
         let mut ty = module.types.int(8);
@@ -9049,11 +9176,21 @@ impl Module {
             .unwrap_or((1, 8))
     }
 
+    /// A cheap fingerprint of the public `data_layout` field. The cache cannot
+    /// observe direct writes to it, so every lookup checks this.
+    fn layout_fingerprint(&self) -> u64 {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.data_layout.hash(&mut hasher);
+        hasher.finish()
+    }
+
     pub(crate) fn type_bit_width(&self, ty: TypeId) -> Option<u64> {
         let generation = self.types.generation();
+        let layout = self.layout_fingerprint();
         if let Ok(cache) = self.bit_widths.read()
             && cache.0 == generation
-            && let Some(&width) = cache.1.get(&ty)
+            && cache.1 == layout
+            && let Some(&width) = cache.2.get(&ty)
         {
             return width;
         }
@@ -9073,7 +9210,8 @@ impl Module {
                     }
                     if let Ok(cache) = self.bit_widths.read()
                         && cache.0 == generation
-                        && let Some(&width) = cache.1.get(&id)
+                        && cache.1 == layout
+                        && let Some(&width) = cache.2.get(&id)
                     {
                         computed.insert(id, width);
                         values.push(width);
@@ -9125,11 +9263,12 @@ impl Module {
         }
         let result = values.pop().unwrap_or(None);
         if let Ok(mut cache) = self.bit_widths.write() {
-            if cache.0 != generation {
+            if cache.0 != generation || cache.1 != layout {
                 cache.0 = generation;
-                cache.1.clear_for_reuse();
+                cache.1 = layout;
+                cache.2.clear_for_reuse();
             }
-            cache.1.extend(computed);
+            cache.2.extend(computed);
         }
         result
     }

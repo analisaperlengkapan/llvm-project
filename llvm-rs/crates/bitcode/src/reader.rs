@@ -3286,12 +3286,46 @@ impl Reader {
                 let Type::Pointer(addrspace) = self.module.types.get(param_ty) else {
                     continue;
                 };
-                let suffix = format!(
-                    "p{addrspace}{}",
-                    llvm_rust_ir::mangle_type(&self.module.types, pointee)
-                );
-                if canonical.contains(&suffix) {
-                    canonical = canonical.replace(&suffix, &format!("p{addrspace}"));
+                // Match the pointee against the name instead of materializing
+                // its mangled text: a compact type table can expand to far more
+                // text than the intrinsic name contains, or than is ever used.
+                let prefix = format!("p{addrspace}");
+                let mut search = 0;
+                let mut has_match = false;
+                while let Some(offset) = canonical[search..].find(&prefix) {
+                    let after = search + offset + prefix.len();
+                    if llvm_rust_ir::mangle_type_matches(
+                        &self.module.types,
+                        pointee,
+                        &canonical[after..],
+                    )
+                    .is_some()
+                    {
+                        has_match = true;
+                        break;
+                    }
+                    search = after;
+                }
+                if has_match {
+                    let mut rewritten = String::with_capacity(canonical.len());
+                    let mut rest = canonical.as_str();
+                    while let Some(offset) = rest.find(&prefix) {
+                        rewritten.push_str(&rest[..offset]);
+                        let after = offset + prefix.len();
+                        if let Some(len) = llvm_rust_ir::mangle_type_matches(
+                            &self.module.types,
+                            pointee,
+                            &rest[after..],
+                        ) {
+                            rewritten.push_str(&prefix);
+                            rest = &rest[after + len..];
+                        } else {
+                            rewritten.push_str(&prefix);
+                            rest = &rest[after..];
+                        }
+                    }
+                    rewritten.push_str(rest);
+                    canonical = rewritten;
                 }
                 element_types.push((index, pointee));
             }
@@ -7365,54 +7399,100 @@ impl Reader {
         if let Some(&ones) = self.all_ones_constants.get(&id) {
             return ones;
         }
+        enum Frame {
+            Eval(ConstId),
+            Aggregate(ConstId, usize),
+        }
         let mut visiting: FastHashSet<ConstId> = FastHashSet::default();
-        let mut stack = vec![(id, false)];
-        while let Some((current, expanded)) = stack.pop() {
-            if self.all_ones_constants.contains_key(&current) {
-                continue;
-            }
-            if !expanded && !visiting.insert(current) {
-                self.all_ones_constants.insert(current, false);
-                continue;
-            }
-            let constant = self.module.constant(current);
-            let ones = match &constant.kind {
-                ConstKind::Int(value) => Some(match self.module.types.get(constant.ty) {
-                    Type::Int(width) => *value & int_mask(*width) == int_mask(*width),
-                    Type::Vector { elem, .. } => match self.module.types.get(*elem) {
-                        Type::Int(width) => *value & int_mask(*width) == int_mask(*width),
-                        _ => false,
-                    },
-                    _ => false,
-                }),
-                ConstKind::Float(bits) => Some(match self.module.types.get(constant.ty) {
-                    Type::Float(llvm_rust_ir::FloatKind::Float) => {
-                        *bits & u64::from(u32::MAX) == u64::from(u32::MAX)
+        let mut stack = vec![Frame::Eval(id)];
+        let mut values: Vec<bool> = Vec::new();
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Eval(current) => {
+                    if let Some(&ones) = self.all_ones_constants.get(&current) {
+                        values.push(ones);
+                        continue;
                     }
-                    Type::Float(llvm_rust_ir::FloatKind::Double) => *bits == u64::MAX,
-                    _ => false,
-                }),
-                ConstKind::Aggregate(values) => {
-                    if expanded {
-                        visiting.remove(&current);
-                        Some(
-                            !values.is_empty()
-                                && values.iter().all(|value| {
-                                    self.all_ones_constants.get(value).copied().unwrap_or(false)
-                                }),
-                        )
-                    } else {
-                        stack.push((current, true));
-                        for value in values.iter().rev() {
-                            stack.push((*value, false));
+                    if !visiting.insert(current) {
+                        self.all_ones_constants.insert(current, false);
+                        values.push(false);
+                        continue;
+                    }
+                    let constant = self.module.constant(current);
+                    match &constant.kind {
+                        ConstKind::Int(value) => {
+                            let ones = match self.module.types.get(constant.ty) {
+                                Type::Int(width) => *value & int_mask(*width) == int_mask(*width),
+                                Type::Vector { elem, .. } => match self.module.types.get(*elem) {
+                                    Type::Int(width) => {
+                                        *value & int_mask(*width) == int_mask(*width)
+                                    }
+                                    _ => false,
+                                },
+                                _ => false,
+                            };
+                            visiting.remove(&current);
+                            self.all_ones_constants.insert(current, ones);
+                            values.push(ones);
                         }
-                        None
+                        ConstKind::Float(bits) => {
+                            let ones = match self.module.types.get(constant.ty) {
+                                Type::Float(llvm_rust_ir::FloatKind::Float) => {
+                                    *bits & u64::from(u32::MAX) == u64::from(u32::MAX)
+                                }
+                                Type::Float(llvm_rust_ir::FloatKind::Double) => *bits == u64::MAX,
+                                _ => false,
+                            };
+                            visiting.remove(&current);
+                            self.all_ones_constants.insert(current, ones);
+                            values.push(ones);
+                        }
+                        ConstKind::Aggregate(elements) => match elements.first().copied() {
+                            // Check children in order and stop at the first
+                            // non-all-ones element, as LLVM does. Pushing every
+                            // child first made a cyclic aggregate expensive
+                            // before the cycle check could reject it.
+                            Some(first) => {
+                                stack.push(Frame::Aggregate(current, 0));
+                                stack.push(Frame::Eval(first));
+                            }
+                            None => {
+                                visiting.remove(&current);
+                                self.all_ones_constants.insert(current, false);
+                                values.push(false);
+                            }
+                        },
+                        _ => {
+                            visiting.remove(&current);
+                            self.all_ones_constants.insert(current, false);
+                            values.push(false);
+                        }
                     }
                 }
-                _ => Some(false),
-            };
-            if let Some(ones) = ones {
-                self.all_ones_constants.insert(current, ones);
+                Frame::Aggregate(current, next) => {
+                    let ones = values.pop().unwrap_or(false);
+                    if !ones {
+                        visiting.remove(&current);
+                        self.all_ones_constants.insert(current, false);
+                        values.push(false);
+                        continue;
+                    }
+                    let next_id = match &self.module.constant(current).kind {
+                        ConstKind::Aggregate(elements) => elements.get(next + 1).copied(),
+                        _ => None,
+                    };
+                    match next_id {
+                        Some(child) => {
+                            stack.push(Frame::Aggregate(current, next + 1));
+                            stack.push(Frame::Eval(child));
+                        }
+                        None => {
+                            visiting.remove(&current);
+                            self.all_ones_constants.insert(current, true);
+                            values.push(true);
+                        }
+                    }
+                }
             }
         }
         self.all_ones_constants.get(&id).copied().unwrap_or(false)

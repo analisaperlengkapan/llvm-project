@@ -57,10 +57,10 @@ pub use module::{
 };
 pub use names::{decode_name_bytes, encode_name_bytes};
 pub use parser::{
-    ParseError, PrefixParse, lex_count, mangle_type, metadata_suffix_start, parse_metadata_chunk,
-    parse_module, parse_module_with_release, parse_prefix, upgrade_annotation_intrinsics,
-    upgrade_bf16_intrinsics, upgrade_intrinsic_declarations, upgrade_legacy_intrinsic_names,
-    upgrade_mem_intrinsics,
+    ParseError, PrefixParse, lex_count, mangle_type, mangle_type_matches, metadata_suffix_start,
+    parse_metadata_chunk, parse_module, parse_module_with_release, parse_prefix,
+    upgrade_annotation_intrinsics, upgrade_bf16_intrinsics, upgrade_intrinsic_declarations,
+    upgrade_legacy_intrinsic_names, upgrade_mem_intrinsics,
 };
 pub use print::{print_module, print_module_chunks};
 pub use ty::{FloatKind, Type, TypeId, TypeTable, UNNAMED_TYPE_PREFIX};

@@ -3507,6 +3507,36 @@ define void @f(ptr %p, float %v) "amdgpu-unsafe-fp-atomics"="true" {
 }
 
 #[test]
+fn shared_amdgpu_attribute_rewrites_every_function() {
+    let source = r#"
+define void @f(ptr %p, float %v) "amdgpu-unsafe-fp-atomics"="true" {
+  %x = atomicrmw fadd ptr %p, float %v seq_cst, align 4
+  ret void
+}
+define void @g(ptr %p, float %v) "amdgpu-unsafe-fp-atomics"="true" {
+  %x = atomicrmw fadd ptr %p, float %v seq_cst, align 4
+  ret void
+}
+"#;
+    let mut module = parse_module(source).expect("parse shared amdgpu attr");
+    let bytes = write_bitcode(&mut module).expect("write shared amdgpu attr");
+    let read = read_bitcode(&bytes).expect("read shared amdgpu attr");
+    verify_module(&read).expect("verify shared amdgpu upgrade");
+    let text = print_module(&read);
+    assert_eq!(
+        text.matches("!amdgpu.no.fine.grained.host.memory").count(),
+        2,
+        "both functions need the metadata:\n{text}"
+    );
+    assert_eq!(
+        text.matches("!amdgpu.ignore.denormal.mode").count(),
+        2,
+        "both functions need the metadata:\n{text}"
+    );
+    assert!(!text.contains("amdgpu-unsafe-fp-atomics"), "{text}");
+}
+
+#[test]
 fn upgrades_denormal_fp_math_attributes() {
     let source = r#"
 define void @f() "denormal-fp-math"="preserve-sign" {
