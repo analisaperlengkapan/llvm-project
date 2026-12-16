@@ -381,8 +381,8 @@ enum MetadataValueKey {
 
 #[derive(Default)]
 struct MetadataValueKeyInterner {
-    entries: Vec<MetadataValueKey>,
     ids: FastHashMap<MetadataValueKey, u32>,
+    next: u32,
 }
 
 impl MetadataValueKeyInterner {
@@ -390,8 +390,8 @@ impl MetadataValueKeyInterner {
         if let Some(&id) = self.ids.get(&key) {
             return id;
         }
-        let id = self.entries.len() as u32;
-        self.entries.push(key.clone());
+        let id = self.next;
+        self.next += 1;
         self.ids.insert(key, id);
         id
     }
