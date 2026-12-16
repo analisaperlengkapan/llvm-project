@@ -59,11 +59,15 @@ pub struct Interner {
     shared: Mutex<FastHashMap<Symbol, Arc<str>>>,
     short_cache: [Option<(u64, Symbol)>; SHORT_CACHE_LEN],
     /// Symbols for the synthetic local slot names, indexed by slot.
+    /// Slots above `SLOT_SYMBOL_DENSE_LIMIT` live in `large_slot_symbols`,
+    /// so an input-chosen `%4294967295` cannot force a huge vector.
     slot_symbols: Vec<Option<Symbol>>,
+    large_slot_symbols: FastHashMap<u32, Symbol>,
     unquoted: Vec<AtomicU8>,
 }
 
 const LOCAL_SLOT_PREFIX: char = '\u{1}';
+const SLOT_SYMBOL_DENSE_LIMIT: u32 = 1 << 16;
 const SHORT_CACHE_LEN: usize = 256;
 const UNCLASSIFIED: u8 = 0;
 const QUOTED: u8 = 1;
@@ -78,6 +82,7 @@ impl Default for Interner {
             shared: Mutex::new(FastHashMap::default()),
             short_cache: [None; SHORT_CACHE_LEN],
             slot_symbols: Vec::new(),
+            large_slot_symbols: FastHashMap::default(),
             unquoted: Vec::new(),
         }
     }
@@ -220,8 +225,12 @@ impl Interner {
     /// Interns the synthetic name for local `slot`, which renumbering assigns
     /// in increasing order and never needs to look up by text.
     pub fn intern_slot(&mut self, slot: u32) -> Symbol {
-        if let Some(Some(symbol)) = self.slot_symbols.get(slot as usize) {
-            return *symbol;
+        if slot < SLOT_SYMBOL_DENSE_LIMIT {
+            if let Some(Some(symbol)) = self.slot_symbols.get(slot as usize) {
+                return *symbol;
+            }
+        } else if let Some(&symbol) = self.large_slot_symbols.get(&slot) {
+            return symbol;
         }
         let symbol = self.push_slot(slot);
         self.set_slot_symbol(slot, symbol);
@@ -229,6 +238,10 @@ impl Interner {
     }
 
     fn set_slot_symbol(&mut self, slot: u32, symbol: Symbol) {
+        if slot >= SLOT_SYMBOL_DENSE_LIMIT {
+            self.large_slot_symbols.insert(slot, symbol);
+            return;
+        }
         let slot = slot as usize;
         if self.slot_symbols.len() <= slot {
             self.slot_symbols.resize(slot + 1, None);
@@ -293,6 +306,7 @@ impl Interner {
             .clear_for_reuse();
         self.short_cache = [None; SHORT_CACHE_LEN];
         self.slot_symbols.clear();
+        self.large_slot_symbols.clear_for_reuse();
         self.unquoted.clear();
     }
 
@@ -408,6 +422,24 @@ mod tests {
         let _ = interner.resolve_shared(symbol);
         assert_eq!(interner.shared.lock().expect("lock").len(), 1);
     }
+    #[test]
+    fn high_slots_do_not_grow_the_dense_table() {
+        let mut interner = Interner::new();
+        let slot = u32::MAX;
+        let symbol = interner.intern_slot(slot);
+        assert_eq!(
+            interner.resolve(symbol),
+            format!("{}{slot}", LOCAL_SLOT_PREFIX)
+        );
+        assert!(interner.slot_symbols.is_empty());
+        assert_eq!(interner.large_slot_symbols.len(), 1);
+
+        let text = format!("{}{}", LOCAL_SLOT_PREFIX, u32::MAX - 1);
+        let interned = interner.intern(&text);
+        assert_eq!(interner.resolve(interned), text);
+        assert!(interner.slot_symbols.is_empty());
+    }
+
     #[test]
     fn grows_across_rehashes() {
         let mut interner = Interner::new();
