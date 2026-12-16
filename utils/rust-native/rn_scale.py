@@ -813,6 +813,16 @@ def shared_wide_call_group(n):
 
 
 @shape(1000)
+def shared_wide_function_group_align(n):
+    # n functions sharing one group of n attributes and `align=16`, which
+    # becomes each function's alignment: splitting the alignment out of the
+    # shared list again for every function copies the whole list.
+    attrs = " ".join(f'"a{k}"' for k in range(n))
+    s = f"attributes #0 = {{ {attrs} align=16 }}\n"
+    return s + "".join(f"define void @f{k}() #0 {{\n  ret void\n}}\n" for k in range(n))
+
+
+@shape(1000)
 def shared_wide_global_group(n):
     # n globals sharing one group with n attributes.
     attrs = " ".join(f'"a{k}"' for k in range(n))
