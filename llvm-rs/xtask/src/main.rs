@@ -23,7 +23,8 @@ usage: cargo xtask <command> [args]
   diff            differential corpus against build/oracle-assert
   lit [args]      unmodified llvm/test with Rust tools swapped in (rn_lit.py; --check/--update)
   bench [args]    tool performance against build/oracle-perf (rn_bench.py; --update/--check)
-  perf-guard <rev>  instructions and peak RSS, tools at <rev> vs the working tree
+  perf-guard <rev>  instructions and peak RSS, tools at <rev> vs the working tree,
+                  both built with the working tree's `dist` profile
                   (rn_perf_guard.py; needs valgrind and build/oracle-assert)
   scale [--cxx] [args]  every tool linear in its input: each of ~60 shapes at N and
                   8N (rn_scale.py; --check fails on more than 8x growth;
@@ -359,12 +360,50 @@ fn scale(args: &[OsString]) -> Result {
 
 /// Rule R2 perf guard: build the tools at `<rev>` in a scratch worktree and
 /// compare instructions and peak RSS with the working tree's tools.
+/// The cargo profile the perf guard builds both revisions with: the
+/// release-candidate profile (fat LTO, one codegen unit), so the guard
+/// measures the binary that would ship, not the daily thin-LTO build.
+const PERF_GUARD_PROFILE: &str = "dist";
+
+/// `base` with every `[profile.*]` table replaced by those of `head`, so a
+/// revision builds with another revision's profiles.
+fn with_profiles_of(base: &str, head: &str) -> String {
+    fn split(manifest: &str) -> (String, String) {
+        let (mut rest, mut profiles) = (String::new(), String::new());
+        let mut in_profile = false;
+        for line in manifest.lines() {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with('[') {
+                in_profile = trimmed.starts_with("[profile.") || trimmed.starts_with("[profile]");
+            }
+            let out = if in_profile { &mut profiles } else { &mut rest };
+            out.push_str(line);
+            out.push('\n');
+        }
+        (rest, profiles)
+    }
+    let (mut rest, _) = split(base);
+    let (_, profiles) = split(head);
+    while rest.ends_with("\n\n") {
+        rest.pop();
+    }
+    rest.push('\n');
+    rest.push_str(&profiles);
+    rest
+}
+
 fn perf_guard(args: &[OsString]) -> Result {
     let [rev] = args else {
         return Err(format!("usage: cargo xtask perf-guard <base-rev>\n{USAGE}"));
     };
     let llvm_as = oracle_bin("assert")?.join("llvm-as");
-    build_release_tools()?;
+    run(cargo().args([
+        "build",
+        "--profile",
+        PERF_GUARD_PROFILE,
+        "-p",
+        "llvm-rust-tools",
+    ]))?;
     let corpus = bench_corpus()?;
 
     let root = repo_root();
@@ -380,20 +419,37 @@ fn perf_guard(args: &[OsString]) -> Result {
         .args(["worktree", "add", "--detach", "--quiet"])
         .arg(&worktree)
         .arg(rev))?;
+    // Base and head must be built the same way, or the guard measures a
+    // change of build profile instead of a change of code: a head that
+    // switches to fat LTO would hide its own growth against a thin-LTO base.
+    // The base worktree therefore builds with the working tree's profiles.
+    let base_manifest = worktree.join("llvm-rs/Cargo.toml");
+    let head_manifest = fs::read_to_string(workspace_root().join("Cargo.toml"))
+        .map_err(|error| format!("Cargo.toml: {error}"))?;
+    let base_text = fs::read_to_string(&base_manifest)
+        .map_err(|error| format!("{}: {error}", base_manifest.display()))?;
+    fs::write(&base_manifest, with_profiles_of(&base_text, &head_manifest))
+        .map_err(|error| format!("{}: {error}", base_manifest.display()))?;
     // A separate target directory, kept between runs, so repeated local
     // comparisons against the same base rebuild little.
     let base_target = root.join("build/llvm-rs-target-perf-base");
     run(cargo()
         .current_dir(worktree.join("llvm-rs"))
         .env("CARGO_TARGET_DIR", &base_target)
-        .args(["build", "--release", "-p", "llvm-rust-tools"]))?;
+        .args([
+            "build",
+            "--profile",
+            PERF_GUARD_PROFILE,
+            "-p",
+            "llvm-rust-tools",
+        ]))?;
     let guard = python(
         "rn_perf_guard.py",
         &[
             "--base-bin".into(),
-            base_target.join("release").into_os_string(),
+            base_target.join(PERF_GUARD_PROFILE).into_os_string(),
             "--head-bin".into(),
-            target_dir().join("release").into_os_string(),
+            target_dir().join(PERF_GUARD_PROFILE).into_os_string(),
             "--corpus".into(),
             corpus.into_os_string(),
             "--llvm-as".into(),
@@ -821,6 +877,19 @@ fn new_campaign_dir(artifacts: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_base_builds_with_the_heads_profiles() {
+        let base = "[workspace]\nmembers = [\"a\"]\n\n[profile.release]\nlto = \"thin\"\ncodegen-units = 16\n\n[profile.dev]\nopt-level = 0\n";
+        let head = "[workspace]\nmembers = [\"a\", \"b\"]\n\n[profile.release]\nlto = \"fat\"\n\n[profile.dist]\ninherits = \"release\"\ncodegen-units = 1\n";
+        let merged = with_profiles_of(base, head);
+        assert_eq!(
+            merged,
+            "[workspace]\nmembers = [\"a\"]\n\n[profile.release]\nlto = \"fat\"\n\n[profile.dist]\ninherits = \"release\"\ncodegen-units = 1\n"
+        );
+        // The working tree's own manifest keeps its non-profile tables.
+        assert_eq!(with_profiles_of(head, head), head);
+    }
 
     #[test]
     fn a_relative_target_dir_is_read_against_where_xtask_ran() {

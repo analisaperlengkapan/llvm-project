@@ -100,6 +100,19 @@ base from its `base` input. Without it, the base is the first parent on
 never skips, because `oracle-gates` is a required check for merges into
 `rust-native`.
 
+Both revisions are built with the working tree's `dist` profile (fat LTO, one
+codegen unit): the guard copies the working tree's `[profile.*]` tables into
+the base worktree before building it. Otherwise a change of build profile
+would be measured as a change of code. Switching the head from thin to fat
+LTO, for example, shrinks `.text` by about 7%, enough to hide a 10% growth
+of the code itself against a thin-LTO base. A change to a profile is
+therefore measured on both sides; its own effect is the difference between
+`cargo xtask bench` runs, not a perf-guard result.
+
+The guard also prints each tool's `.text` size. It is exact, so it explains
+a peak RSS change (mapped code or heap) without the noise of RSS. It is
+reported, not gated.
+
 Why not wall time: shared CI machines vary by more than 3% from run to run,
 so a wall-time gate would fail at random. Instruction counts of identical
 binaries repeat to a small fraction of a percent. They are a proxy, though:
