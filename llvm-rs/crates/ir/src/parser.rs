@@ -2708,13 +2708,16 @@ fn upgrade_ctlz_signatures(
                 continue;
             };
             let name = module.name(module.functions[callee].name);
-            if params.first() != Some(&arg.ty) {
+            let Some(&expected) = params.first() else {
+                continue;
+            };
+            if expected != arg.ty {
                 return Err(crate::nvvm::upgrade_error(
                     name,
                     &format!(
                         "passes '{}' where its upgrade takes '{}'",
                         module.types.display_bounded(arg.ty, 512),
-                        module.types.display_bounded(params[0], 512)
+                        module.types.display_bounded(expected, 512)
                     ),
                 ));
             }
