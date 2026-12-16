@@ -247,7 +247,7 @@ fn finish_parsed_module(
         .iter()
         .map(|(id, _)| (id, parser.module.function_order_of(id)))
         .collect();
-    upgrade_ctlz_signatures(&mut parser.module)?;
+    upgrade_ctlz_signatures(&mut parser.module, &parser.implicit_functions)?;
     upgrade_legacy_intrinsic_names(&mut parser.module);
     upgrade_bf16_intrinsics(&mut parser.module);
     upgrade_masked_intrinsics(&mut parser.module);
@@ -283,11 +283,8 @@ fn finish_parsed_module(
         let mut groups: FastHashMap<Symbol, Vec<FuncId>> = FastHashMap::default();
         for (id, requested) in implicit_functions {
             let function = &parser.module.functions[id];
-            let name = parser.module.name(function.name);
             if !parser.module.types.is_valid(function.ty)
                 || !(function.is_placeholder || function.is_declaration)
-                || name.starts_with("llvm.ctlz.")
-                || name.starts_with("llvm.cttz.")
             {
                 continue;
             }
@@ -355,9 +352,7 @@ fn collect_legacy_intrinsic_declarations(module: &Module) -> Vec<FuncId> {
         .filter(|(_, function)| {
             let name = module.name(function.name);
             let params = function.param_count();
-            if (name.starts_with("llvm.ctlz.") || name.starts_with("llvm.cttz."))
-                && (params == 1 || name.ends_with(".p0"))
-            {
+            if bit_count_needs_upgrade(module, function, false) {
                 return true;
             }
             if name == "llvm.coro.end" && params == 2 {
@@ -2605,12 +2600,53 @@ fn merge_intrinsic_attrs(existing: Vec<Attribute>, add: &str, is_function: bool)
     attrs
 }
 
+/// `llvm.ctlz` or `llvm.cttz` when `name` is that intrinsic, with or
+/// without a type suffix.
+fn bit_count_base(name: &str) -> Option<&'static str> {
+    ["llvm.ctlz", "llvm.cttz"].into_iter().find(|base| {
+        name.strip_prefix(base)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+    })
+}
+
+/// Whether a declaration of llvm.ctlz or llvm.cttz with `function`'s
+/// type is one C++ upgrades: `UpgradeIntrinsicFunction` replaces a
+/// one-argument declaration, and `remangleIntrinsicFunction` a `T (T, i1)`
+/// one whose name is not `<base>.<T>`. LLParser declares an undeclared one
+/// for each call, so its one-argument calls are upgraded too.
+fn bit_count_needs_upgrade(module: &Module, function: &Function, implicit: bool) -> bool {
+    let name = module.name(function.name);
+    let Some(base) = bit_count_base(name) else {
+        return false;
+    };
+    let Type::Function {
+        ret,
+        params,
+        varargs: false,
+    } = module.types.get(function.ty)
+    else {
+        return false;
+    };
+    match params.as_slice() {
+        [_] => name != base,
+        [value, flag] => {
+            value == ret
+                && matches!(module.types.get(*flag), Type::Int(1))
+                && (implicit || name != format!("{base}.{}", mangle_type(&module.types, *value)))
+        }
+        _ => false,
+    }
+}
+
 /// Adds the attributes LLVM assigns to intrinsic declarations.
 ///
 /// `llvm-as` upgrades legacy intrinsic declarations while parsing. The
 /// canonical attribute sets live in `Intrinsics.td`, so the Rust reader applies
 /// the same table after the module has been parsed.
-fn upgrade_ctlz_signatures(module: &mut Module) -> Result<()> {
+fn upgrade_ctlz_signatures(
+    module: &mut Module,
+    implicit: &FastHashMap<FuncId, Symbol>,
+) -> Result<()> {
     // UpgradeIntrinsicFunction upgrades a declaration that takes one
     // argument, or whose name it remangles (`.p0`, when the declaration
     // already has the intrinsic's `T (T, i1)` signature);
@@ -2621,43 +2657,27 @@ fn upgrade_ctlz_signatures(module: &mut Module) -> Result<()> {
     let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
     for id in ids {
         let function = &module.functions[id];
-        if !function.is_declaration {
+        if !function.is_declaration
+            || !bit_count_needs_upgrade(module, function, implicit.contains_key(&id))
+        {
             continue;
         }
-        let name = module.name(function.name);
-        if !name.starts_with("llvm.ctlz.") && !name.starts_with("llvm.cttz.") {
-            continue;
-        }
-        if function.param_count() != 1 {
-            if name.ends_with(".p0")
-                && let Type::Function {
-                    ret,
-                    params,
-                    varargs: false,
-                } = module.types.get(function.ty)
-                && let [value, flag] = params.as_slice()
-                && value == ret
-                && matches!(module.types.get(*flag), Type::Int(1))
-            {
-                upgraded.insert(id, function.ty);
-            }
-            continue;
-        }
-        let Type::Function { ret, params, .. } = module.types.get(function.ty) else {
+        let Type::Function { params, .. } = module.types.get(function.ty) else {
             continue;
         };
-        if params.len() != 1 {
-            continue;
+        if let [value] = params.as_slice() {
+            // getOrInsertDeclaration(ctlz, T) declares `T (T, i1)`, whatever
+            // the old declaration returned.
+            let value = *value;
+            let i1 = module.types.int(1);
+            let ty = module.types.function(value, vec![value, i1], false);
+            let function = &mut module.functions[id];
+            function.add_param(None, i1, empty_attributes());
+            function.ty = ty;
+            upgraded.insert(id, ty);
+        } else {
+            upgraded.insert(id, function.ty);
         }
-        let ret = *ret;
-        let mut params = params.clone();
-        let i1 = module.types.int(1);
-        params.push(i1);
-        let ty = module.types.function(ret, params, false);
-        let function = &mut module.functions[id];
-        function.add_param(None, i1, empty_attributes());
-        function.ty = ty;
-        upgraded.insert(id, ty);
     }
     if upgraded.is_empty() {
         return Ok(());
@@ -13970,9 +13990,6 @@ impl<'a> Parser<'a> {
                     let existing = self.module.function_named(mangled).unwrap();
                     callee = Operand::function(self.module.functions[existing].ty, existing);
                 }
-            }
-            if name.starts_with("llvm.ctlz.") || name.starts_with("llvm.cttz.") {
-                self.module.move_function_to_end(id);
             }
         }
         self.parse_call_attrs(&mut attrs)?;
