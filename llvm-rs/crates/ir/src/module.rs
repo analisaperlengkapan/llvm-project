@@ -5723,13 +5723,15 @@ impl Module {
                 })
                 .collect();
             for phi in phis {
-                let (incoming, fastmath) = match &self.functions[fid].insts[phi].kind {
+                let (mut incoming, fastmath) = match &mut self.functions[fid].insts[phi].kind {
                     InstKind::Phi {
                         incoming, fastmath, ..
-                    } => (incoming.clone(), *fastmath),
+                    } => (std::mem::take(incoming), *fastmath),
                     _ => continue,
                 };
-                let mut updated = Vec::with_capacity(incoming.len());
+                // Rewrite in place: every incoming value yields at most one
+                // output, so the old buffer is also the new one.
+                let mut write = 0;
                 // The first value from each predecessor. Most phis have one or
                 // two incoming values, where a linear scan beats a hash map;
                 // switch to the map after eight to stay linear for wide phis.
@@ -5737,7 +5739,8 @@ impl Module {
                 let mut seen_len = 0;
                 let mut seen_map: FastHashMap<BlockId, Operand> = FastHashMap::default();
                 let mut large = false;
-                for (operand, pred) in incoming {
+                for read in 0..incoming.len() {
+                    let (operand, pred) = incoming[read];
                     let edge = if edge_large {
                         edge_map.get(&pred).copied()
                     } else {
@@ -5758,7 +5761,8 @@ impl Module {
                         // LLVM keeps a duplicate incoming only while the edge
                         // has not been split off into a constexpr block.
                         if edge.is_none() {
-                            updated.push((previous, pred));
+                            incoming[write] = (previous, pred);
+                            write += 1;
                         }
                         continue;
                     }
@@ -5812,12 +5816,11 @@ impl Module {
                             large = true;
                         }
                     }
-                    updated.push((value, pred));
+                    incoming[write] = (value, pred);
+                    write += 1;
                 }
-                self.functions[fid].insts[phi].kind = InstKind::Phi {
-                    incoming: updated,
-                    fastmath,
-                };
+                incoming.truncate(write);
+                self.functions[fid].insts[phi].kind = InstKind::Phi { incoming, fastmath };
             }
         }
         if edges.is_empty() {
@@ -5825,8 +5828,6 @@ impl Module {
         }
         // Each target's phis are rewritten once for all of its edge blocks,
         // and the blocks are reordered once: per edge, both were linear.
-        let mut redirects: FastHashMap<BlockId, FastHashMap<BlockId, BlockId>> =
-            FastHashMap::default();
         let mut successor_redirects: FastHashMap<BlockId, FastHashMap<BlockId, BlockId>> =
             FastHashMap::default();
         let mut moves = Vec::with_capacity(edges.len());
@@ -5836,7 +5837,6 @@ impl Module {
                 .entry(from)
                 .or_default()
                 .insert(to, edge);
-            redirects.entry(to).or_default().insert(from, edge);
             moves.push((edge, to));
         }
         // One scan of each predecessor's terminator: a switch with many
@@ -5844,8 +5844,18 @@ impl Module {
         for (from, redirect) in successor_redirects {
             self.replace_successors(fid, from, &redirect);
         }
-        for (target, redirect) in &redirects {
-            self.redirect_phi_predecessors(fid, *target, redirect);
+        // Edges are made target by target, so a target's redirects are one
+        // contiguous slice; no per-target map is needed.
+        let mut start = 0;
+        while start < edges.len() {
+            let target = edges[start].0.1;
+            let mut redirect = Vec::new();
+            while start < edges.len() && edges[start].0.1 == target {
+                let ((from, _), edge) = edges[start];
+                redirect.push((from, edge));
+                start += 1;
+            }
+            self.redirect_phi_predecessors(fid, target, &redirect);
         }
         self.functions[fid].move_blocks_before(&moves);
     }
@@ -5856,8 +5866,15 @@ impl Module {
         &mut self,
         fid: FuncId,
         target: BlockId,
-        redirect: &FastHashMap<BlockId, BlockId>,
+        redirect: &[(BlockId, BlockId)],
     ) {
+        // Most targets have one redirect; a map only pays for wide ones.
+        let redirect_map = (redirect.len() > 8).then(|| {
+            redirect
+                .iter()
+                .copied()
+                .collect::<FastHashMap<BlockId, BlockId>>()
+        });
         let phis: Vec<InstId> = self.functions[fid].blocks[target]
             .insts
             .iter()
@@ -5874,9 +5891,16 @@ impl Module {
                     // to `target`, so its entries collapse to one. Unsplit
                     // predecessors keep one entry per edge, matching LLVM's
                     // BitcodeReader.
-                    let pred = match redirect.get(&pred) {
-                        Some(&edge) if !kept.insert(edge) => continue,
-                        Some(&edge) => edge,
+                    let edge = match &redirect_map {
+                        Some(map) => map.get(&pred).copied(),
+                        None => redirect
+                            .iter()
+                            .find(|(from, _)| *from == pred)
+                            .map(|(_, edge)| *edge),
+                    };
+                    let pred = match edge {
+                        Some(edge) if !kept.insert(edge) => continue,
+                        Some(edge) => edge,
                         None => pred,
                     };
                     rewritten.push((value, pred));

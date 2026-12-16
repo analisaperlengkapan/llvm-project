@@ -2883,11 +2883,15 @@ fn merge_intrinsic_attrs(existing: Vec<Attribute>, add: &str, is_function: bool)
         let key = attribute_key(&token);
         if key == "captures" {
             attrs.retain(|attr| attribute_key(&attr.0) != "nocapture");
+            seen.clear_for_reuse();
+            seen.extend(attrs.iter().map(|attr| attribute_key(&attr.0).to_string()));
         }
         if is_function && key == "memory" {
             attrs.retain(|attr| !is_memory_attribute(&attr.0));
+            seen.clear_for_reuse();
+            seen.extend(attrs.iter().map(|attr| attribute_key(&attr.0).to_string()));
         }
-        if attrs.iter().any(|attr| attribute_key(&attr.0) == key) {
+        if !seen.insert(key.to_string()) {
             continue;
         }
         attrs.push(Attribute(token));
