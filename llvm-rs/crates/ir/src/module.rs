@@ -3994,14 +3994,15 @@ impl Module {
         matches!(self.metadata(id), Metadata::Location { .. })
     }
 
-    /// Removes debug locations from one loop-metadata graph.
-    ///
-    /// Returns false when no optimization hint remains and the attachment
-    /// should be dropped, matching `stripDebugLocFromLoopID`.
     /// Whether a `DILocation` is reachable from `root` through metadata
     /// tuples, as `isDILocationReachable` finds: a node met again while it
-    /// is being walked counts as not reaching one. `memo` keeps the answer
-    /// for every node walked, so shared loop metadata is walked once.
+    /// is being walked counts as not reaching one.
+    ///
+    /// `memo` keeps answers that hold for every root. A false answer found
+    /// while an ancestor was still walking is context-dependent: `second` in
+    /// `first -> second -> first -> location` is false from `first`, but true
+    /// from `second`. Such an answer stays unknown, so a later root walks it
+    /// again instead of inheriting the wrong result.
     fn reaches_debug_location(&self, root: MetadataId, memo: &mut Vec<u8>) -> bool {
         const UNKNOWN: u8 = 0;
         const WALKING: u8 = 1;
@@ -4020,18 +4021,25 @@ impl Module {
             NO | WALKING => return false,
             _ => {}
         }
-        // (node, next operand, whether an operand so far reaches one)
-        let mut stack = vec![(root, 0usize, false)];
+        // (node, next operand, reaches one so far, false is context-dependent)
+        let mut stack = vec![(root, 0usize, false, false)];
         memo[root.index()] = WALKING;
-        while let Some(&(id, next, reaches)) = stack.last() {
+        while let Some(&(id, next, reaches, blocked)) = stack.last() {
             let Metadata::Node { operands, .. } = self.metadata(id) else {
                 unreachable!("only tuples are walked");
             };
             let Some(operand) = operands.get(next) else {
                 stack.pop();
-                memo[id.index()] = if reaches { YES } else { NO };
+                memo[id.index()] = if reaches {
+                    YES
+                } else if blocked {
+                    UNKNOWN
+                } else {
+                    NO
+                };
                 if let Some(parent) = stack.last_mut() {
                     parent.2 |= reaches;
+                    parent.3 |= !reaches && blocked;
                 }
                 continue;
             };
@@ -4045,10 +4053,16 @@ impl Module {
                 Metadata::Location { .. } => true,
                 Metadata::Node { .. } => match memo[child.index()] {
                     YES => true,
-                    NO | WALKING => false,
+                    NO => false,
+                    WALKING => {
+                        if let Some(top) = stack.last_mut() {
+                            top.3 = true;
+                        }
+                        false
+                    }
                     _ => {
                         memo[child.index()] = WALKING;
-                        stack.push((child, 0, false));
+                        stack.push((child, 0, false, false));
                         continue;
                     }
                 },
@@ -4061,6 +4075,10 @@ impl Module {
         memo[root.index()] == YES
     }
 
+    /// Removes debug locations from one loop-metadata graph.
+    ///
+    /// Returns false when no optimization hint remains and the attachment
+    /// should be dropped, matching `stripDebugLocFromLoopID`.
     fn strip_loop_debug_locations(
         &mut self,
         id: MetadataId,
@@ -8236,6 +8254,48 @@ mod tests {
             "{:?}",
             module.constants[gep].kind
         );
+    }
+
+    #[test]
+    fn debug_location_reachability_does_not_depend_on_the_root_order() {
+        let mut module = Module::new();
+        let location = module.add_metadata(Metadata::Location {
+            distinct: false,
+            location: crate::debug::DebugLocation {
+                line: 1,
+                column: 0,
+                atom_rank: 0,
+                implicit_code: false,
+                scope: None,
+                inlined_at: None,
+                atom_group: 0,
+            },
+        });
+        let first = module.add_metadata(Metadata::Node {
+            distinct: true,
+            operands: Vec::new(),
+        });
+        let second = module.add_metadata(Metadata::Node {
+            distinct: true,
+            operands: Vec::new(),
+        });
+        // first -> second, first -> location; second -> first. `second`
+        // reaches the location through `first`, but a walk that starts at
+        // `first` meets `second` while `first` is still being walked.
+        *module.metadata.get_mut(first) = Metadata::Node {
+            distinct: true,
+            operands: vec![
+                MetadataOperand::Node(second),
+                MetadataOperand::Inline(location),
+            ],
+        };
+        *module.metadata.get_mut(second) = Metadata::Node {
+            distinct: true,
+            operands: vec![MetadataOperand::Node(first)],
+        };
+        let mut memo = Vec::new();
+        assert!(module.reaches_debug_location(first, &mut memo));
+        assert!(module.reaches_debug_location(second, &mut memo));
     }
 
     #[test]
