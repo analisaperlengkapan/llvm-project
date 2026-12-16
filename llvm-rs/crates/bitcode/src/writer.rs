@@ -2,6 +2,7 @@
 
 use llvm_rust_ir::debug::{DebugKind, DebugLocation, DebugNode, DebugRecord, DebugRecordKind};
 use llvm_rust_ir::inst::alignment_value;
+use llvm_rust_ir::names::unescape_bytes;
 use llvm_rust_ir::summary::{
     GlobalSummary, ImportType, ModuleSummary, RefKind, SummaryFlags, SummaryKind, TypeIdSummary,
     ValueSummary,
@@ -511,10 +512,10 @@ struct Writer<'a> {
     /// filtered and copied a wide group for every call.
     filtered_attributes: FastHashMap<(Option<u32>, usize, TypeId), Arc<Vec<Attribute>>>,
     attr_group_expansions: FastHashMap<u32, Arc<Vec<Attribute>>>,
-    /// Expanded function attribute sets with their `align` removed, by
-    /// expansion pointer: functions that share a group must not each scan
-    /// and copy it.
-    function_attr_aligns: FastHashMap<usize, (Option<u64>, Arc<Vec<Attribute>>)>,
+    /// The `align` value of an expanded function attribute set, by expansion
+    /// pointer: functions that share a group must not each scan it, and a
+    /// negative result is worth caching too.
+    function_attr_aligns: FastHashMap<usize, Option<u64>>,
     /// The distinct expanded function attribute sets, by a hash that does
     /// not depend on their order: lists that differ only in order (`#0 #1`
     /// and `#1 #0`) share the first one's storage and attribute group.
@@ -522,9 +523,10 @@ struct Writer<'a> {
     global_attr_lists: FastHashMap<GlobalId, u32>,
     call_attr_lists: FastHashMap<(FuncId, InstId), u32>,
     type_text_cache: std::cell::RefCell<FastHashMap<String, u32>>,
-    type_text_named: FastHashMap<Arc<str>, TypeId>,
+    type_text_named: FastHashMap<Vec<u8>, TypeId>,
     type_text_exact: std::cell::RefCell<Option<FastHashMap<String, TypeId>>>,
     type_text_compact: std::cell::RefCell<Option<FastHashMap<String, TypeId>>>,
+    type_text_max: std::cell::Cell<usize>,
     encoded_attr_cache: std::cell::RefCell<FastHashMap<String, Vec<u64>>>,
     attr_entries: Vec<(u32, Arc<Vec<Attribute>>)>,
     attr_groups: Vec<u64>,
@@ -816,7 +818,9 @@ impl<'a> Writer<'a> {
                 name: Some(name), ..
             } = ty
             {
-                type_text_named.entry(name.clone()).or_insert(id);
+                type_text_named
+                    .entry(name.as_bytes().to_vec())
+                    .or_insert(id);
             }
         }
         Self {
@@ -872,6 +876,7 @@ impl<'a> Writer<'a> {
             type_text_named,
             type_text_exact: std::cell::RefCell::new(None),
             type_text_compact: std::cell::RefCell::new(None),
+            type_text_max: std::cell::Cell::new(0),
             encoded_attr_cache: std::cell::RefCell::new(FastHashMap::default()),
             attr_entries: Vec::new(),
             attr_groups: Vec::new(),
@@ -1269,7 +1274,7 @@ impl<'a> Writer<'a> {
     /// Indexes every type's printed and canonical text once, for the first
     /// structural type attribute. Looking each one up by scanning the type
     /// table made a module with many such attributes quadratic.
-    fn build_type_text_maps(&self) {
+    fn build_type_text_maps(&self, max_len: usize) {
         if self.type_text_exact.borrow().is_some() {
             return;
         }
@@ -1277,15 +1282,26 @@ impl<'a> Writer<'a> {
         let mut compact: FastHashMap<String, TypeId> = FastHashMap::default();
         for (id, _) in self.module.types.iter() {
             let display = self.module.types.display(id).to_string();
-            exact.entry(display.clone()).or_insert(id);
-            let mut canonical = String::new();
-            write_type(&mut canonical, &self.module.types, id);
-            exact.entry(canonical).or_insert(id);
-            if !display.contains('"') {
-                let text: String = display.chars().filter(|ch| !ch.is_whitespace()).collect();
-                compact.entry(text).or_insert(id);
+            // A spelling longer than every query cannot match exactly. Its
+            // compact form can still be short, so only skip the exact entry.
+            if display.len() <= max_len {
+                exact.entry(display.clone()).or_insert(id);
+            }
+            if display.len() <= max_len.saturating_mul(2).saturating_add(32) {
+                let mut canonical = String::new();
+                write_type(&mut canonical, &self.module.types, id);
+                if canonical.len() <= max_len {
+                    exact.entry(canonical).or_insert(id);
+                }
+                if !display.contains('"') {
+                    let text = compact_type_text(&display);
+                    if text.len() <= max_len {
+                        compact.entry(text).or_insert(id);
+                    }
+                }
             }
         }
+        self.type_text_max.set(max_len);
         *self.type_text_exact.borrow_mut() = Some(exact);
         *self.type_text_compact.borrow_mut() = Some(compact);
     }
@@ -1296,23 +1312,28 @@ impl<'a> Writer<'a> {
             return Ok(*id);
         }
         let found = if let Some(name) = needle.strip_prefix('%') {
-            self.type_text_named.get(name.trim_matches('"')).copied()
+            unescape_bytes(name.trim_matches('"'))
+                .and_then(|name| self.type_text_named.get(&name).copied())
         } else {
-            self.build_type_text_maps();
-            self.type_text_exact
-                .borrow()
-                .as_ref()
-                .and_then(|exact| exact.get(needle).copied())
-                .or_else(|| {
-                    if needle.contains('"') {
-                        return None;
-                    }
-                    let text: String = needle.chars().filter(|ch| !ch.is_whitespace()).collect();
-                    self.type_text_compact
-                        .borrow()
-                        .as_ref()
-                        .and_then(|compact| compact.get(&text).copied())
-                })
+            self.build_type_text_maps(needle.len());
+            if needle.len() > self.type_text_max.get() {
+                find_type_text(self.module, needle)
+            } else {
+                self.type_text_exact
+                    .borrow()
+                    .as_ref()
+                    .and_then(|exact| exact.get(needle).copied())
+                    .or_else(|| {
+                        if needle.contains('"') {
+                            return None;
+                        }
+                        let text = compact_type_text(needle);
+                        self.type_text_compact
+                            .borrow()
+                            .as_ref()
+                            .and_then(|compact| compact.get(&text).copied())
+                    })
+            }
         };
         let Some(id) = found else {
             return Err(Error::bitcode(format!(
@@ -1636,33 +1657,22 @@ impl<'a> Writer<'a> {
                 }
             }
             let expanded = self.expand_function_attributes_arc(&function.attrs)?;
-            let key = Arc::as_ptr(&expanded) as usize;
-            let group = (function.attrs.len() == 1)
-                .then(|| {
-                    function.attrs[0]
-                        .0
-                        .trim()
-                        .strip_prefix('#')?
-                        .parse::<u32>()
-                        .ok()
-                })
-                .flatten();
-            let cacheable = group.is_some()
-                || expanded
-                    .iter()
-                    .any(|attr| parse_align_attribute(&attr.0).is_some());
-            let (function_align, function_attrs) = if cacheable {
-                match self.function_attr_aligns.get(&key).cloned() {
-                    Some(cached) => cached,
+            let (function_align, function_attrs) = if expanded.is_empty() {
+                (None, expanded)
+            } else {
+                let key = Arc::as_ptr(&expanded) as usize;
+                match self.function_attr_aligns.get(&key).copied() {
+                    Some(None) => (None, expanded),
+                    Some(Some(align)) => {
+                        let (_, attrs) = Self::split_function_align(expanded);
+                        (Some(align), attrs)
+                    }
                     None => {
                         let (align, attrs) = Self::split_function_align(expanded);
-                        self.function_attr_aligns
-                            .insert(key, (align, Arc::clone(&attrs)));
+                        self.function_attr_aligns.insert(key, align);
                         (align, attrs)
                     }
                 }
-            } else {
-                Self::split_function_align(expanded)
             };
             if let Some(value) = function_align {
                 self.function_aligns.insert(function_id, value);
@@ -5383,37 +5393,65 @@ fn push_operand_type(_module: &Module, roots: &mut Vec<TypeId>, operand: &Operan
     roots.push(operand.ty);
 }
 
+fn compact_type_text(text: &str) -> String {
+    text.chars().filter(|ch| !ch.is_whitespace()).collect()
+}
+
+fn find_type_text(module: &Module, text: &str) -> Option<TypeId> {
+    let compact = (!text.contains('"')).then(|| compact_type_text(text));
+    for (id, _) in module.types.iter() {
+        let display = module.types.display(id).to_string();
+        if display == text {
+            return Some(id);
+        }
+        let mut canonical = String::new();
+        write_type(&mut canonical, &module.types, id);
+        if canonical == text {
+            return Some(id);
+        }
+        if let Some(compact) = &compact
+            && !display.contains('"')
+            && compact_type_text(&display) == *compact
+        {
+            return Some(id);
+        }
+    }
+    None
+}
+
 /// Resolves the type names and type texts written in attributes. Named types
 /// are indexed once; the structural fallback builds exact and compact maps
 /// once, so many attributes that mention distinct types do not rescan the
 /// type table for each one.
-struct TypeTextLookup<'a> {
-    named: FastHashMap<&'a str, TypeId>,
+struct TypeTextLookup {
+    named: FastHashMap<Vec<u8>, TypeId>,
     exact: Option<FastHashMap<String, TypeId>>,
     compact: Option<FastHashMap<String, TypeId>>,
+    max_len: usize,
     cache: FastHashMap<String, Option<TypeId>>,
 }
 
-impl<'a> TypeTextLookup<'a> {
-    fn new(module: &'a Module) -> Self {
+impl TypeTextLookup {
+    fn new(module: &Module) -> Self {
         let mut named = FastHashMap::default();
         for (id, ty) in module.types.iter() {
             if let Type::Struct {
                 name: Some(name), ..
             } = ty
             {
-                named.entry(name.as_ref()).or_insert(id);
+                named.entry(name.as_bytes().to_vec()).or_insert(id);
             }
         }
         Self {
             named,
             exact: None,
             compact: None,
+            max_len: 0,
             cache: FastHashMap::default(),
         }
     }
 
-    fn build(&mut self, module: &Module) {
+    fn build(&mut self, module: &Module, max_len: usize) {
         if self.exact.is_some() {
             return;
         }
@@ -5421,15 +5459,24 @@ impl<'a> TypeTextLookup<'a> {
         let mut compact = FastHashMap::default();
         for (id, _) in module.types.iter() {
             let display = module.types.display(id).to_string();
-            exact.entry(display.clone()).or_insert(id);
-            let mut canonical = String::new();
-            write_type(&mut canonical, &module.types, id);
-            exact.entry(canonical).or_insert(id);
-            if !display.contains('"') {
-                let text: String = display.chars().filter(|ch| !ch.is_whitespace()).collect();
-                compact.entry(text).or_insert(id);
+            if display.len() <= max_len {
+                exact.entry(display.clone()).or_insert(id);
+            }
+            if display.len() <= max_len.saturating_mul(2).saturating_add(32) {
+                let mut canonical = String::new();
+                write_type(&mut canonical, &module.types, id);
+                if canonical.len() <= max_len {
+                    exact.entry(canonical).or_insert(id);
+                }
+                if !display.contains('"') {
+                    let text = compact_type_text(&display);
+                    if text.len() <= max_len {
+                        compact.entry(text).or_insert(id);
+                    }
+                }
             }
         }
+        self.max_len = max_len;
         self.exact = Some(exact);
         self.compact = Some(compact);
     }
@@ -5437,25 +5484,29 @@ impl<'a> TypeTextLookup<'a> {
     fn get(&mut self, module: &Module, text: &str) -> Option<TypeId> {
         let text = text.trim();
         if let Some(name) = text.strip_prefix('%') {
-            return self.named.get(name.trim_matches('"')).copied();
+            return unescape_bytes(name.trim_matches('"'))
+                .and_then(|name| self.named.get(&name).copied());
         }
         if let Some(cached) = self.cache.get(text) {
             return *cached;
         }
-        self.build(module);
-        let found = self
-            .exact
-            .as_ref()
-            .and_then(|exact| exact.get(text).copied())
-            .or_else(|| {
-                if text.contains('"') {
-                    return None;
-                }
-                let needle: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
-                self.compact
-                    .as_ref()
-                    .and_then(|compact| compact.get(&needle).copied())
-            });
+        self.build(module, text.len());
+        let found = if text.len() > self.max_len {
+            find_type_text(module, text)
+        } else {
+            self.exact
+                .as_ref()
+                .and_then(|exact| exact.get(text).copied())
+                .or_else(|| {
+                    if text.contains('"') {
+                        return None;
+                    }
+                    let needle = compact_type_text(text);
+                    self.compact
+                        .as_ref()
+                        .and_then(|compact| compact.get(&needle).copied())
+                })
+        };
         self.cache.insert(text.to_string(), found);
         found
     }
@@ -5465,7 +5516,7 @@ fn collect_attribute_text_roots(
     module: &Module,
     text: &str,
     roots: &mut Vec<TypeId>,
-    lookup: &mut TypeTextLookup<'_>,
+    lookup: &mut TypeTextLookup,
 ) {
     let mut rest = text;
     while let Some(open) = rest.find('(') {
@@ -5484,7 +5535,7 @@ fn collect_attribute_type_roots(
     module: &Module,
     attrs: &[Attribute],
     roots: &mut Vec<TypeId>,
-    lookup: &mut TypeTextLookup<'_>,
+    lookup: &mut TypeTextLookup,
 ) {
     for attr in attrs {
         if let Some((_, Some(text))) = parse_type_attribute(&attr.0)
@@ -5499,7 +5550,7 @@ fn collect_inst_type_roots(
     module: &Module,
     inst: &Instruction,
     roots: &mut Vec<TypeId>,
-    lookup: &mut TypeTextLookup<'_>,
+    lookup: &mut TypeTextLookup,
 ) {
     use InstKind::*;
     match &inst.kind {

@@ -2059,7 +2059,9 @@ impl Reader {
                     list.push((index, attrs));
                     continue;
                 };
-                if attrs.is_empty() || Arc::ptr_eq(&list[position].1, &attrs) {
+                if attrs.is_empty()
+                    || (Arc::ptr_eq(&list[position].1, &attrs) && !pending.contains_key(&position))
+                {
                     continue;
                 }
                 pending.entry(position).or_default().push(attrs);
@@ -3222,8 +3224,15 @@ impl Reader {
     }
 
     fn remangle_legacy_pointer_intrinsics(&mut self) {
+        let has_candidate = self.module.functions.iter().any(|(id, function)| {
+            function.is_declaration
+                && self.function_param_pointees.contains_key(&id)
+                && self.module.name(function.name).starts_with("llvm.")
+        });
+        if !has_candidate {
+            return;
+        }
         let functions: Vec<FuncId> = self.module.functions.iter().map(|(id, _)| id).collect();
-        let call_sites = self.call_sites_by_callee();
         let old_pointer_suffixes: Vec<(String, String)> = self
             .old_pointer_elements
             .iter()
@@ -3247,6 +3256,7 @@ impl Reader {
         if old_pointer_suffixes.is_empty() {
             return;
         }
+        let call_sites = self.call_sites_by_callee();
         let mut merges = Vec::new();
         for fid in functions {
             if !self.module.functions[fid].is_declaration {
@@ -3454,18 +3464,21 @@ impl Reader {
 
     fn upgrade_amdgpu_unsafe_fp_atomics(&mut self) -> Result<()> {
         let functions: Vec<FuncId> = self.module.functions.iter().map(|(id, _)| id).collect();
-        let mut rewritten: FastHashMap<usize, Option<Arc<Vec<Attribute>>>> = FastHashMap::default();
+        let mut rewritten: FastHashMap<usize, Option<(Arc<Vec<Attribute>>, Option<u32>, bool)>> =
+            FastHashMap::default();
         for fid in functions {
             if self.module.functions[fid].is_declaration {
                 continue;
             }
             let attrs = Arc::clone(&self.module.functions[fid].attrs);
             let key = Arc::as_ptr(&attrs) as usize;
-            if let Some(rewritten) = rewritten.get(&key) {
-                if let Some(rewritten) = rewritten {
-                    let group = self.list_attribute_group(rewritten)?;
-                    self.module.functions[fid].attrs = Arc::clone(rewritten);
-                    self.module.functions[fid].set_attr_group(Some(group));
+            if let Some(rewritten) = rewritten.get(&key).cloned() {
+                if let Some((attrs, group, enabled)) = rewritten {
+                    self.module.functions[fid].attrs = attrs;
+                    self.module.functions[fid].set_attr_group(group);
+                    if enabled {
+                        self.attach_amdgpu_atomic_metadata(fid);
+                    }
                 }
                 continue;
             }
@@ -3498,48 +3511,51 @@ impl Reader {
                 Some(self.list_attribute_group(&retained)?)
             };
             self.module.functions[fid].set_attr_group(group);
-            rewritten.insert(key, Some(retained));
-            if !enabled {
-                continue;
-            }
-            let empty = self.module.add_metadata(Metadata::Node {
-                distinct: false,
-                operands: Vec::new(),
-            });
-            let insts: Vec<InstId> = self.module.functions[fid]
-                .insts
-                .iter()
-                .filter_map(|(inst, data)| {
-                    matches!(
-                        data.kind,
-                        InstKind::AtomicRmw { op, .. } if op.is_float()
-                    )
-                    .then_some(inst)
-                })
-                .collect();
-            for inst in insts {
-                let mut attachments = self.module.functions[fid]
-                    .inst_metadata
-                    .metadata_other_than_dbg(inst)
-                    .to_vec();
-                for kind in [
-                    "amdgpu.no.fine.grained.host.memory",
-                    "amdgpu.no.remote.memory.access",
-                    "amdgpu.ignore.denormal.mode",
-                ] {
-                    if !attachments.iter().any(|attachment| attachment.kind == kind) {
-                        attachments.push(MetadataAttachment {
-                            kind: kind.to_string(),
-                            node: empty,
-                        });
-                    }
-                }
-                self.module.functions[fid]
-                    .inst_metadata
-                    .set_metadata_other_than_dbg(inst, attachments);
+            rewritten.insert(key, Some((retained, group, enabled)));
+            if enabled {
+                self.attach_amdgpu_atomic_metadata(fid);
             }
         }
         Ok(())
+    }
+
+    fn attach_amdgpu_atomic_metadata(&mut self, fid: FuncId) {
+        let empty = self.module.add_metadata(Metadata::Node {
+            distinct: false,
+            operands: Vec::new(),
+        });
+        let insts: Vec<InstId> = self.module.functions[fid]
+            .insts
+            .iter()
+            .filter_map(|(inst, data)| {
+                matches!(
+                    data.kind,
+                    InstKind::AtomicRmw { op, .. } if op.is_float()
+                )
+                .then_some(inst)
+            })
+            .collect();
+        for inst in insts {
+            let mut attachments = self.module.functions[fid]
+                .inst_metadata
+                .metadata_other_than_dbg(inst)
+                .to_vec();
+            for kind in [
+                "amdgpu.no.fine.grained.host.memory",
+                "amdgpu.no.remote.memory.access",
+                "amdgpu.ignore.denormal.mode",
+            ] {
+                if !attachments.iter().any(|attachment| attachment.kind == kind) {
+                    attachments.push(MetadataAttachment {
+                        kind: kind.to_string(),
+                        node: empty,
+                    });
+                }
+            }
+            self.module.functions[fid]
+                .inst_metadata
+                .set_metadata_other_than_dbg(inst, attachments);
+        }
     }
 
     fn upgrade_x86_intrcc_byval(&mut self) {
@@ -7368,9 +7384,14 @@ impl Reader {
         if let Some(&ones) = self.all_ones_constants.get(&id) {
             return ones;
         }
+        let mut visiting: FastHashSet<ConstId> = FastHashSet::default();
         let mut stack = vec![(id, false)];
         while let Some((current, expanded)) = stack.pop() {
             if self.all_ones_constants.contains_key(&current) {
+                continue;
+            }
+            if !expanded && !visiting.insert(current) {
+                self.all_ones_constants.insert(current, false);
                 continue;
             }
             let constant = self.module.constant(current);
@@ -7392,6 +7413,7 @@ impl Reader {
                 }),
                 ConstKind::Aggregate(values) => {
                     if expanded {
+                        visiting.remove(&current);
                         Some(
                             !values.is_empty()
                                 && values.iter().all(|value| {
