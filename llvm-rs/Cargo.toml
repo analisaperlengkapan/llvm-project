@@ -37,16 +37,13 @@ llvm-rust-support = { path = "crates/support" }
 llvm-rust-ir = { path = "crates/ir" }
 llvm-rust-bitcode = { path = "crates/bitcode" }
 
-# Release tools: fat LTO in one codegen unit keeps the shipped binary small
-# enough for the RSS gate. The release-candidate profile in
-# RUST_LLVM_TRACK_B.md remains separate for final measurements.
+# Track B daily profile: thin LTO with 16 codegen units keeps the edit/build
+# loop short. Shipped and gated binaries use `dist` below: the perf guard
+# builds base and head with it (BENCHMARKING.md, "Perf guard").
 [profile.release]
 opt-level = 3
-lto = "fat"
-# One unit lets LTO merge monomorphized generic code (hash tables, sort
-# networks) instead of keeping a copy per unit; llvm-dis RSS is dominated by
-# mapped .text pages.
-codegen-units = 1
+lto = "thin"
+codegen-units = 16
 debug = 1
 panic = "abort"
 
