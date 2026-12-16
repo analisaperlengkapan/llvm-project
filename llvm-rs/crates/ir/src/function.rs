@@ -275,7 +275,11 @@ pub struct Function {
     pub attrs: Arc<Vec<Attribute>>,
     /// Attachments kept out of the extras box: most functions with metadata
     /// have nothing else, so allocating the full box per function is waste.
-    metadata: Option<Vec<MetadataAttachment>>,
+    /// Boxed so a function without attachments pays 8 bytes, not 24: every
+    /// reserved arena slot carries this field. A `Box<[_]>` would be 16
+    /// bytes, and pushing one attachment at a time would copy it each time.
+    #[allow(clippy::box_collection)]
+    metadata: Option<Box<Vec<MetadataAttachment>>>,
     extras: Option<Box<FunctionExtras>>,
     pub locals: Vec<Local>,
     param_count: u32,
@@ -521,7 +525,7 @@ impl Function {
     /// Returns metadata attachments on this function.
     #[inline]
     pub fn metadata(&self) -> &[MetadataAttachment] {
-        self.metadata.as_deref().unwrap_or(&[])
+        self.metadata.as_deref().map_or(&[], Vec::as_slice)
     }
 
     /// Replaces metadata attachments on this function.
@@ -531,14 +535,16 @@ impl Function {
             self.metadata = None;
         } else {
             attachments.shrink_to_fit();
-            self.metadata = Some(attachments);
+            self.metadata = Some(Box::new(attachments));
         }
     }
 
     /// Appends a metadata attachment, keeping any earlier one of the same
     /// kind, as `GlobalObject::addMetadata` does.
     pub fn push_metadata(&mut self, attachment: MetadataAttachment) {
-        self.metadata.get_or_insert_with(Vec::new).push(attachment);
+        self.metadata
+            .get_or_insert_with(Box::default)
+            .push(attachment);
     }
 
     /// Creates an empty function with room for a typical body.
@@ -1326,7 +1332,7 @@ mod tests {
         assert_eq!(core::mem::size_of::<Local>(), 8);
         assert_eq!(core::mem::size_of::<Block>(), 32);
         // 16 bytes of it are the instruction metadata tables' handle.
-        assert_eq!(core::mem::size_of::<Function>(), 200);
+        assert_eq!(core::mem::size_of::<Function>(), 184);
     }
 
     #[test]
