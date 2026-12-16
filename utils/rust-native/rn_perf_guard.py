@@ -27,6 +27,7 @@ oracle is measured separately with rn_bench.py on a quiet machine.
 from __future__ import annotations
 
 import argparse
+import functools
 import os
 import platform
 import re
@@ -94,13 +95,34 @@ def fresh_copy(binary: Path, directory: Path) -> Path:
     return copy
 
 
+@functools.cache
+def aslr_off_prefix() -> tuple[str, ...]:
+    """`setarch <arch> -R`, or nothing where the sandbox forbids it.
+
+    Turning ASLR off needs the personality syscall, which some container
+    seccomp profiles deny. There the guard warns and measures both sides
+    with ASLR on, the minimum of --rss-runs, which holds the noise to the
+    low mode in most runs.
+    """
+    prefix = ("setarch", platform.machine(), "-R")
+    probe = subprocess.run([*prefix, "true"], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.PIPE, text=True)
+    if probe.returncode == 0:
+        return prefix
+    reason = probe.stderr.strip().splitlines()[-1] if probe.stderr.strip() else f"exit {probe.returncode}"
+    print(f"rn_perf_guard: warning: cannot turn ASLR off ({reason}); "
+          "measuring peak RSS with ASLR on for both revisions", file=sys.stderr)
+    return ()
+
+
 def peak_rss_kib(command: list[str]) -> int:
     with tempfile.NamedTemporaryFile("r", suffix=".time") as report:
         result = subprocess.run([TIME, "-f", "%M", "-o", report.name, "taskset", "-c", "0",
-                                 "setarch", platform.machine(), "-R", *command],
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                 *aslr_off_prefix(), *command],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         if result.returncode != 0:
-            sys.exit(f"rn_perf_guard: command failed: {' '.join(command)}")
+            detail = result.stderr.strip()[-2000:]
+            sys.exit(f"rn_perf_guard: command failed: {' '.join(command)}\n{detail}")
         return int(report.read().strip().splitlines()[-1])
 
 
