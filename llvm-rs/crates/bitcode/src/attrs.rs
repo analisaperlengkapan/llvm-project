@@ -257,11 +257,19 @@ fn string_kind_without_escape(text: &str) -> Option<&str> {
     (!kind.contains('\\')).then_some(kind)
 }
 
+fn attribute_kind_name(text: &str) -> &str {
+    string_kind_without_escape(text)
+        .unwrap_or_else(|| text.split([' ', '(', '=']).next().unwrap_or(text))
+}
+
 fn same_attribute_kind(left: &Attribute, right: &Attribute) -> bool {
     let left_text = left.0.trim();
     let right_text = right.0.trim();
     if left_text == right_text {
         return true;
+    }
+    if attribute_kind_name(left_text) != attribute_kind_name(right_text) {
+        return false;
     }
     if let (Some(left_kind), Some(right_kind)) = (
         string_kind_without_escape(left_text),
@@ -2493,6 +2501,13 @@ mod tests {
                 Attribute(canonical.to_string())
             );
         }
+    }
+
+    #[test]
+    fn deduplicate_treats_equals_and_parenthesized_forms_as_the_same_kind() {
+        let mut values = attrs(&["align=8", "noundef", "align(16)"]);
+        deduplicate_attributes(&mut values);
+        assert_eq!(values, attrs(&["align(16)", "noundef"]));
     }
 
     #[test]

@@ -2709,6 +2709,34 @@ struct CanonicalAttributeGroup {
 fn canonicalize_attribute_group(attrs: &[Attribute]) -> CanonicalAttributeGroup {
     // A small group with distinct keys is already canonical: skip the map and
     // the per-attribute clones that the general path needs.
+    if attrs.len() <= 2
+        && attrs.iter().all(|attr| {
+            !is_memory_attribute(attr.0.trim())
+                && !crate::attrs::is_absent_vscale_range(attr.0.trim())
+        })
+        && match attrs {
+            [] => true,
+            [_] => true,
+            [first, second] => attribute_key(&first.0) != attribute_key(&second.0),
+            _ => false,
+        }
+    {
+        let capacity = attrs.iter().map(|attr| attr.0.len() + 1).sum();
+        let mut text = String::with_capacity(capacity);
+        let mut spans = Vec::with_capacity(attrs.len());
+        for (index, attr) in attrs.iter().enumerate() {
+            if index > 0 {
+                text.push(' ');
+            }
+            let start = text.len() as u32;
+            text.push_str(&attr.0);
+            spans.push((start, text.len() as u32));
+        }
+        return CanonicalAttributeGroup {
+            text,
+            spans: Some(spans),
+        };
+    }
     if attrs.len() <= 4
         && !attrs.iter().any(|attr| {
             let text = attr.0.trim();

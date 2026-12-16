@@ -221,6 +221,7 @@ fn print_module_into(
     let mut inline_groups: FastHashMap<FuncId, u32> = FastHashMap::default();
     let groups = module.attr_groups();
     let mut group_texts: Vec<String> = Vec::with_capacity(groups.len());
+    let mut group_comments_text: Vec<Option<String>> = Vec::with_capacity(groups.len());
     // Attribute text comes from untrusted IR. RandomState prevents an input
     // from choosing colliding bodies for every group.
     let mut group_positions: HashMap<String, u32> = HashMap::with_capacity(groups.len());
@@ -277,10 +278,16 @@ fn print_module_into(
                 continue;
             }
             if let Some(text) = module.attr_group_text(raw) {
-                let text = group_body_text(text);
+                let (text, comment) = group_body_and_comment_cached(
+                    text,
+                    module
+                        .attr_group_attributes(raw)
+                        .map(|attrs| attrs.as_slice()),
+                );
                 let printed = *group_positions.entry(text.clone()).or_insert_with(|| {
                     let index = group_texts.len() as u32;
                     group_texts.push(text);
+                    group_comments_text.push(comment);
                     index
                 });
                 group_map.insert(raw, printed);
@@ -291,10 +298,16 @@ fn print_module_into(
                     && !group_map.contains_key(&raw)
                     && let Some(text) = module.attr_group_text(raw)
                 {
-                    let text = group_body_text(text);
+                    let (text, comment) = group_body_and_comment_cached(
+                        text,
+                        module
+                            .attr_group_attributes(raw)
+                            .map(|attrs| attrs.as_slice()),
+                    );
                     let printed = *group_positions.entry(text.clone()).or_insert_with(|| {
                         let index = group_texts.len() as u32;
                         group_texts.push(text);
+                        group_comments_text.push(comment);
                         index
                     });
                     group_map.insert(raw, printed);
@@ -306,8 +319,10 @@ fn print_module_into(
                     Some(group) => *group,
                     None => {
                         let group = group_texts.len() as u32;
+                        let comment = comment_from_normalized(&text);
                         group_positions.insert(text.clone(), group);
                         group_texts.push(text);
+                        group_comments_text.push((!comment.is_empty()).then_some(comment));
                         group
                     }
                 };
@@ -319,10 +334,16 @@ fn print_module_into(
         if !referenced.contains(raw) || group_map.contains_key(raw) {
             continue;
         }
-        let text = group_body_text(text);
+        let (text, comment) = group_body_and_comment_cached(
+            text,
+            module
+                .attr_group_attributes(*raw)
+                .map(|attrs| attrs.as_slice()),
+        );
         let printed = *group_positions.entry(text.clone()).or_insert_with(|| {
             let index = group_texts.len() as u32;
             group_texts.push(text);
+            group_comments_text.push(comment);
             index
         });
         group_map.insert(*raw, printed);
@@ -408,7 +429,8 @@ fn print_module_into(
 
     let mut first_function = true;
     // The "Function Attrs" comment of each printed group, made once.
-    let mut group_comments: Vec<Option<Option<String>>> = vec![None; group_texts.len()];
+    let mut group_comments: Vec<Option<Option<String>>> =
+        group_comments_text.into_iter().map(Some).collect();
     for id in ordered_functions {
         let function = &module.functions[id];
         if !first_function {
@@ -2817,6 +2839,10 @@ fn write_metadata_local_value(
 }
 
 fn group_body_text(text: &str) -> String {
+    group_body_and_comment(text).0
+}
+
+fn group_body_and_comment(text: &str) -> (String, Option<String>) {
     if !text.contains("align(") && !text.contains("alignstack(") && !text.contains("=\"\"") {
         let attrs = crate::parser::split_attribute_body(text);
         let mut previous_rank = None;
@@ -2842,7 +2868,7 @@ fn group_body_text(text: &str) -> String {
             true
         });
         if canonical {
-            return attrs.join(" ");
+            return body_and_comment_from_attrs(&attrs);
         }
     }
     let mut out = String::with_capacity(text.len());
@@ -2920,7 +2946,110 @@ fn group_body_text(text: &str) -> String {
     enums.sort_by_key(|attr| attribute_rank(attr));
     strings.sort();
     enums.extend(strings);
-    enums.join(" ")
+    body_and_comment_from_attrs(&enums)
+}
+
+fn body_and_comment_from_attrs(attrs: &[&str]) -> (String, Option<String>) {
+    let capacity = attrs.iter().map(|attr| attr.len() + 1).sum();
+    let mut body = String::with_capacity(capacity);
+    let mut comment = String::new();
+    for attr in attrs {
+        if !body.is_empty() {
+            body.push(' ');
+        }
+        body.push_str(attr);
+        if attr.starts_with('"') {
+            continue;
+        }
+        if !comment.is_empty() {
+            comment.push(' ');
+        }
+        match attr.strip_prefix("alignstack=") {
+            Some(value) => {
+                comment.push_str("alignstack(");
+                comment.push_str(value);
+                comment.push(')');
+            }
+            None => comment.push_str(attr),
+        }
+    }
+    (body, (!comment.is_empty()).then_some(comment))
+}
+
+fn group_body_and_comment_cached(
+    text: &str,
+    attrs: Option<&[crate::Attribute]>,
+) -> (String, Option<String>) {
+    let Some(attrs) = attrs else {
+        return group_body_and_comment(text);
+    };
+    if text.contains("align(") || text.contains("alignstack(") || text.contains("=\"\"") {
+        return group_body_and_comment(text);
+    }
+    if attributes_are_canonical(attrs) {
+        return body_and_comment_from_attribute_slice(attrs);
+    }
+    sorted_attribute_text_and_comment(attrs)
+}
+
+fn attributes_are_canonical(attrs: &[crate::Attribute]) -> bool {
+    match attrs {
+        [] | [_] => return true,
+        [first, second] if !first.0.starts_with('"') && second.0.starts_with('"') => {
+            return true;
+        }
+        _ => {}
+    }
+    let mut previous_rank = None;
+    let mut previous_string = None;
+    let mut seen_string = false;
+    for attr in attrs {
+        let text = attr.0.as_str();
+        if text.starts_with('"') {
+            if previous_string.is_some_and(|previous| previous > text) {
+                return false;
+            }
+            previous_string = Some(text);
+            seen_string = true;
+            continue;
+        }
+        if seen_string {
+            return false;
+        }
+        let rank = attribute_rank(text);
+        if previous_rank.is_some_and(|previous| previous > rank) {
+            return false;
+        }
+        previous_rank = Some(rank);
+    }
+    true
+}
+
+fn body_and_comment_from_attribute_slice(attrs: &[crate::Attribute]) -> (String, Option<String>) {
+    let capacity = attrs.iter().map(|attr| attr.0.len() + 1).sum();
+    let mut body = String::with_capacity(capacity);
+    let mut comment = String::new();
+    for attr in attrs {
+        if !body.is_empty() {
+            body.push(' ');
+        }
+        body.push_str(&attr.0);
+        if attr.0.starts_with('"') {
+            continue;
+        }
+        if !comment.is_empty() {
+            comment.push(' ');
+        }
+        match attr.0.strip_prefix("alignstack=") {
+            Some(value) => {
+                comment.push_str("alignstack(");
+                comment.push_str(value);
+                comment.push(')');
+            }
+            None => comment.push_str(&attr.0),
+        }
+    }
+    (body, (!comment.is_empty()).then_some(comment))
 }
 
 /// Canonical non-string attribute order, from generated `Attributes.inc`.
@@ -3033,6 +3162,10 @@ const ATTRIBUTE_ORDER: &[&str] = &[
     "initializes",
 ];
 fn sorted_attribute_text(attrs: &[crate::Attribute]) -> String {
+    sorted_attribute_text_and_comment(attrs).0
+}
+
+fn sorted_attribute_text_and_comment(attrs: &[crate::Attribute]) -> (String, Option<String>) {
     let mut enums: Vec<&str> = Vec::with_capacity(attrs.len());
     let mut strings: Vec<&str> = Vec::new();
     for attr in attrs {
@@ -3045,7 +3178,7 @@ fn sorted_attribute_text(attrs: &[crate::Attribute]) -> String {
     enums.sort_by_key(|attr| attribute_rank(attr));
     strings.sort();
     enums.extend(strings);
-    enums.join(" ")
+    body_and_comment_from_attrs(&enums)
 }
 
 fn attribute_rank(attr: &str) -> usize {

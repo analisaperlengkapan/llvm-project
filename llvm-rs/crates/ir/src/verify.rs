@@ -1871,6 +1871,39 @@ fn verify_attribute_slot(
     {
         return;
     }
+    if let Some(key) = key
+        && let Some(Ok(parts)) = module.attr_group_parts(key.2)
+    {
+        let mut safe = true;
+        for part in parts {
+            if part.starts_with('#') {
+                safe = false;
+                break;
+            }
+            let name = part.split(['(', ' ', '=']).next().unwrap_or("");
+            if matches!(
+                name,
+                "builtin"
+                    | "safestack"
+                    | "mustprogress"
+                    | "align"
+                    | "immarg"
+                    | "memory"
+                    | "writable"
+                    | "initializes"
+                    | "allocalign"
+                    | "allocptr"
+                    | "range"
+            ) {
+                safe = false;
+                break;
+            }
+        }
+        if safe {
+            checked.groups.insert(key);
+            return;
+        }
+    }
     let before = errors.len();
     let mut texts = Vec::new();
     collect_effective_attribute_texts(module, attrs, 0, &mut texts);

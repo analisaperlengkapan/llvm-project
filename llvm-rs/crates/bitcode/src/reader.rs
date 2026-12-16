@@ -2174,6 +2174,14 @@ impl Reader {
     }
 
     fn attribute_group(&mut self, attrs: &[Attribute]) -> Result<u32> {
+        self.attribute_group_with_arc(attrs, Some(Arc::new(attrs.to_vec())))
+    }
+
+    fn attribute_group_with_arc(
+        &mut self,
+        attrs: &[Attribute],
+        attributes: Option<Arc<Vec<Attribute>>>,
+    ) -> Result<u32> {
         let capacity = attrs.iter().map(|attr| attr.0.trim().len() + 1).sum();
         let mut text = String::with_capacity(capacity);
         for attr in attrs.iter() {
@@ -2201,7 +2209,8 @@ impl Reader {
         }
         let group = u32::try_from(self.module.attr_groups().len())
             .map_err(|_| Error::bitcode("too many attribute groups"))?;
-        self.module.push_attr_group(group, text);
+        self.module
+            .push_attr_group_with_parts(group, text, None, attributes);
         match self.attr_group_texts.entry(hash) {
             Entry::Vacant(entry) => {
                 entry.insert(AttrGroupBucket::One(group));
@@ -2220,11 +2229,14 @@ impl Reader {
     /// `attribute_group` for a list that many functions share: the text is
     /// joined once per list, not once per function.
     fn list_attribute_group(&mut self, attrs: &Arc<Vec<Attribute>>) -> Result<u32> {
+        if Arc::strong_count(attrs) <= 2 {
+            return self.attribute_group_with_arc(attrs, Some(Arc::clone(attrs)));
+        }
         let key = Arc::as_ptr(attrs) as usize;
         if let Some((_, group)) = self.list_attr_groups.get(&key) {
             return Ok(*group);
         }
-        let group = self.attribute_group(attrs)?;
+        let group = self.attribute_group_with_arc(attrs, Some(Arc::clone(attrs)))?;
         self.list_attr_groups
             .insert(key, (Arc::clone(attrs), group));
         Ok(group)
@@ -4735,14 +4747,20 @@ impl Reader {
         let old_param_types = self.old_function_param_types_by_id.get(&ty).cloned();
         let attr_list = self.attribute_list(record.operands.get(6).copied().unwrap_or(0))?;
         for (index, attrs) in attr_list.iter() {
-            let implicit_section = *self
-                .attr_has_implicit_section
-                .entry(Arc::as_ptr(attrs) as usize)
-                .or_insert_with(|| {
-                    attrs
-                        .iter()
-                        .any(|attr| attr.0.starts_with("\"implicit-section-name\"=\""))
-                });
+            let implicit_section = if Arc::strong_count(attrs) <= 2 {
+                attrs
+                    .iter()
+                    .any(|attr| attr.0.starts_with("\"implicit-section-name\"=\""))
+            } else {
+                *self
+                    .attr_has_implicit_section
+                    .entry(Arc::as_ptr(attrs) as usize)
+                    .or_insert_with(|| {
+                        attrs
+                            .iter()
+                            .any(|attr| attr.0.starts_with("\"implicit-section-name\"=\""))
+                    })
+            };
             match *index {
                 0 => function.ret_attrs = attrs.clone(),
                 u32::MAX if !implicit_section => {

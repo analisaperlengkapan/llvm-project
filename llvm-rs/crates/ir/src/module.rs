@@ -899,6 +899,9 @@ impl UniqueNames {
     }
 }
 
+const ATTR_GROUP_DENSE_LIMIT: u32 = 1 << 20;
+const FUNCTION_NAME_DENSE_LIMIT: usize = 1 << 20;
+
 #[derive(Debug, Default)]
 pub struct Module {
     pub source_filename: Option<String>,
@@ -941,6 +944,8 @@ pub struct Module {
     /// Group ids come from untrusted textual IR. RandomState prevents an input
     /// from choosing colliding ids for every group.
     attr_group_index: HashMap<u32, usize>,
+    /// Group indices for the dense id range, as `index + 1` (0 is absent).
+    attr_group_dense: Vec<u32>,
     /// Each group's text split into attributes, built on first use and
     /// dropped when a group changes. C++ keeps a group as one uniqued
     /// AttributeSet; without this, every reference to a group would split
@@ -949,6 +954,9 @@ pub struct Module {
     attr_group_attributes: Vec<Option<Arc<Vec<crate::inst::Attribute>>>>,
     global_names: FastHashMap<Symbol, GlobalId>,
     function_names: FastHashMap<Symbol, FuncId>,
+    /// Function ids by symbol for the dense symbol range, so the reader's
+    /// per-function name lookup does not hash.
+    function_name_dense: Vec<Option<FuncId>>,
     comdat_names: FastHashMap<Symbol, u32>,
     global_order: Vec<u32>,
     function_order: Vec<u32>,
@@ -1063,7 +1071,7 @@ impl Module {
             spans: spans.into_boxed_slice(),
             error: None,
         });
-        if let Some(index) = self.attr_group_index.get(&id).copied() {
+        if let Some(index) = self.attr_group_slot(id) {
             self.attr_groups[index].1 = text;
             let slot = &mut self.attr_group_parts[index];
             *slot = OnceLock::new();
@@ -1077,14 +1085,23 @@ impl Module {
         if let Some(parts) = parts {
             let _ = slot.set(parts);
         }
-        self.attr_group_index.insert(id, self.attr_groups.len());
+        let index = self.attr_groups.len();
+        if id < ATTR_GROUP_DENSE_LIMIT {
+            let slot = id as usize;
+            if self.attr_group_dense.len() <= slot {
+                self.attr_group_dense.resize(slot + 1, 0);
+            }
+            self.attr_group_dense[slot] = index as u32 + 1;
+        } else {
+            self.attr_group_index.insert(id, index);
+        }
         self.attr_groups.push((id, text));
         self.attr_group_parts.push(slot);
         self.attr_group_attributes.push(attributes);
     }
 
     pub fn attr_group_attributes(&self, id: u32) -> Option<&Arc<Vec<crate::inst::Attribute>>> {
-        let index = *self.attr_group_index.get(&id)?;
+        let index = self.attr_group_slot(id)?;
         self.attr_group_attributes.get(index)?.as_ref()
     }
 
@@ -1102,14 +1119,34 @@ impl Module {
 
     fn rebuild_attr_group_index(&mut self) {
         self.attr_group_index.clear_for_reuse();
+        self.attr_group_dense.clear();
         for (index, (id, _)) in self.attr_groups.iter().enumerate() {
-            self.attr_group_index.entry(*id).or_insert(index);
+            if *id < ATTR_GROUP_DENSE_LIMIT {
+                let slot = *id as usize;
+                if self.attr_group_dense.len() <= slot {
+                    self.attr_group_dense.resize(slot + 1, 0);
+                }
+                if self.attr_group_dense[slot] == 0 {
+                    self.attr_group_dense[slot] = index as u32 + 1;
+                }
+            } else {
+                self.attr_group_index.entry(*id).or_insert(index);
+            }
         }
+    }
+
+    fn attr_group_slot(&self, id: u32) -> Option<usize> {
+        if let Some(&slot) = self.attr_group_dense.get(id as usize)
+            && slot != 0
+        {
+            return Some(slot as usize - 1);
+        }
+        self.attr_group_index.get(&id).copied()
     }
 
     /// Returns the text of the first attribute group with `id`.
     pub fn attr_group_text(&self, id: u32) -> Option<&str> {
-        let index = *self.attr_group_index.get(&id)?;
+        let index = self.attr_group_slot(id)?;
         self.attr_groups.get(index).map(|(_, text)| text.as_str())
     }
 
@@ -1119,7 +1156,7 @@ impl Module {
         &self,
         id: u32,
     ) -> Option<std::result::Result<AttrGroupParts<'_>, &'static str>> {
-        let index = *self.attr_group_index.get(&id)?;
+        let index = self.attr_group_slot(id)?;
         let text = self.attr_groups.get(index)?.1.as_str();
         let split = self
             .attr_group_parts
@@ -4792,7 +4829,7 @@ impl Module {
     pub fn add_function(&mut self, function: Function) -> FuncId {
         let name = function.name;
         let id = self.functions.alloc(function);
-        self.function_names.insert(name, id);
+        self.insert_function_name(name, id);
         self.record_function_order(id);
         id
     }
@@ -4819,7 +4856,52 @@ impl Module {
 
     /// Looks up a function by name.
     pub fn function_named(&self, name: Symbol) -> Option<FuncId> {
+        if let Some(id) = self
+            .function_name_dense
+            .get(name.raw() as usize)
+            .copied()
+            .flatten()
+        {
+            return Some(id);
+        }
         self.function_names.get(&name).copied()
+    }
+
+    fn insert_function_name(&mut self, name: Symbol, id: FuncId) {
+        if (name.raw() as usize) < FUNCTION_NAME_DENSE_LIMIT {
+            self.set_function_name_dense(name, id);
+        } else {
+            self.function_names.insert(name, id);
+        }
+    }
+
+    fn insert_function_name_if_absent(&mut self, name: Symbol, id: FuncId) {
+        if self.function_named(name).is_none() {
+            self.insert_function_name(name, id);
+        }
+    }
+
+    fn remove_function_name_if_matches(&mut self, name: Symbol, id: FuncId) {
+        if let Some(slot) = self.function_name_dense.get_mut(name.raw() as usize)
+            && *slot == Some(id)
+        {
+            *slot = None;
+            return;
+        }
+        if self.function_names.get(&name).copied() == Some(id) {
+            self.function_names.remove(&name);
+        }
+    }
+
+    fn set_function_name_dense(&mut self, name: Symbol, id: FuncId) {
+        let raw = name.raw() as usize;
+        if raw >= FUNCTION_NAME_DENSE_LIMIT {
+            return;
+        }
+        if self.function_name_dense.len() <= raw {
+            self.function_name_dense.resize(raw + 1, None);
+        }
+        self.function_name_dense[raw] = Some(id);
     }
 
     /// Renames a function, keeping its identity and operand references.
@@ -4842,12 +4924,10 @@ impl Module {
         if old == name {
             return;
         }
-        if self.function_names.get(&old).copied() == Some(id) {
-            self.function_names.remove(&old);
-        }
+        self.remove_function_name_if_matches(old, id);
         self.functions[id].name = name;
         self.unnamed_functions.remove(&id);
-        self.function_names.entry(name).or_insert(id);
+        self.insert_function_name_if_absent(name, id);
     }
 
     /// Mach-O has no COMDAT sections; LLVM drops them while reading old bitcode.
@@ -5581,10 +5661,15 @@ impl Module {
                 .map(|(block, _)| block)
                 .collect();
             let mut pending = Vec::new();
+            // Reuse each block's old instruction buffer as the next block's
+            // output buffer, so a module of many small blocks does not
+            // allocate one vector per block.
+            let mut reordered = Vec::new();
             for block in blocks {
                 let original = std::mem::take(&mut self.functions[fid].blocks[block].insts);
-                let mut reordered = Vec::with_capacity(original.len());
-                for inst in original {
+                reordered.clear();
+                reordered.reserve(original.len());
+                for &inst in &original {
                     if matches!(self.functions[fid].insts[inst].kind, InstKind::Phi { .. }) {
                         reordered.push(inst);
                         continue;
@@ -5605,7 +5690,8 @@ impl Module {
                     reordered.append(&mut pending);
                     reordered.push(inst);
                 }
-                self.functions[fid].blocks[block].insts = reordered;
+                self.functions[fid].blocks[block].insts = std::mem::take(&mut reordered);
+                reordered = original;
             }
             self.expand_phi_const_exprs(fid);
         }
@@ -6509,9 +6595,7 @@ impl Module {
                 continue;
             }
             let old_name = self.functions[from].name;
-            if self.function_names.get(&old_name).copied() == Some(from) {
-                self.function_names.remove(&old_name);
-            }
+            self.remove_function_name_if_matches(old_name, from);
             self.functions[from].ty = INVALID_TYPE;
             self.functions[from].is_placeholder = true;
         }
@@ -6521,9 +6605,7 @@ impl Module {
     /// declarations, without retargeting remaining uses.
     pub fn retire_function(&mut self, id: FuncId) {
         let name = self.functions[id].name;
-        if self.function_names.get(&name).copied() == Some(id) {
-            self.function_names.remove(&name);
-        }
+        self.remove_function_name_if_matches(name, id);
         self.functions[id].ty = INVALID_TYPE;
         self.functions[id].is_placeholder = true;
     }
@@ -6537,7 +6619,7 @@ impl Module {
         function.is_placeholder = true;
         function.addrspace = self.program_address_space();
         let id = self.functions.alloc(function);
-        self.function_names.insert(name, id);
+        self.insert_function_name(name, id);
         id
     }
 
