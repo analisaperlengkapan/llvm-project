@@ -560,17 +560,66 @@ fn metadata_operands(module: &Module, id: MetadataId) -> Option<Vec<MetadataOper
                     Some(_) => return None,
                     None => MetadataOperand::Null,
                 });
-                view.extend(operands.iter().copied().map(|id| {
-                    if matches!(
-                        module.metadata(id),
-                        Metadata::Node { .. } | Metadata::Debug(_) | Metadata::Location { .. }
-                    ) {
-                        MetadataOperand::Node(id)
-                    } else {
+                view.extend(
+                    operands
+                        .iter()
+                        .map(|&operand| generic_node_operand(module, operand)),
+                );
+                Some(view)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A `GenericDINode` operand as `metadata_operands` lists it.
+fn generic_node_operand(module: &Module, id: MetadataId) -> MetadataOperand {
+    if matches!(
+        module.metadata(id),
+        Metadata::Node { .. } | Metadata::Debug(_) | Metadata::Location { .. }
+    ) {
+        MetadataOperand::Node(id)
+    } else {
+        MetadataOperand::Inline(id)
+    }
+}
+
+/// How many operands `metadata_operands` would list for `id`, and the first
+/// three of them (`Null` past the end). A scope or domain check reads no
+/// more, so a wide node costs it nothing.
+fn metadata_operand_prefix(
+    module: &Module,
+    id: MetadataId,
+) -> Option<(usize, [MetadataOperand; 3])> {
+    let mut prefix = [
+        MetadataOperand::Null,
+        MetadataOperand::Null,
+        MetadataOperand::Null,
+    ];
+    match module.metadata(id) {
+        Metadata::Node { operands, .. } => {
+            for (slot, operand) in prefix.iter_mut().zip(operands) {
+                *slot = operand.clone();
+            }
+            Some((operands.len(), prefix))
+        }
+        Metadata::Debug(node) => match &node.kind {
+            crate::debug::DebugKind::Expression { .. } => Some((0, prefix)),
+            crate::debug::DebugKind::Generic {
+                header, operands, ..
+            } => {
+                prefix[0] = match *header {
+                    Some(id) if matches!(module.metadata(id), Metadata::String(_)) => {
                         MetadataOperand::Inline(id)
                     }
-                }));
-                Some(view)
+                    Some(_) => return None,
+                    None => MetadataOperand::Null,
+                };
+                for (slot, &operand) in prefix[1..].iter_mut().zip(operands) {
+                    *slot = generic_node_operand(module, operand);
+                }
+                Some((1 + operands.len(), prefix))
             }
             _ => None,
         },
@@ -630,10 +679,10 @@ fn verify_alias_scope_list(
 /// Verifier::visitAliasScopeMetadata: each check ends the scope's
 /// verification, so a scope reports at most its first error.
 fn alias_scope_error(module: &Module, id: MetadataId) -> Option<&'static str> {
-    let Some(operands) = metadata_operands(module, id) else {
+    let Some((count, operands)) = metadata_operand_prefix(module, id) else {
         return Some("scope must have two or three operands");
     };
-    if !(2..=3).contains(&operands.len()) {
+    if !(2..=3).contains(&count) {
         return Some("scope must have two or three operands");
     }
     let first_ok = matches!(
@@ -643,16 +692,16 @@ fn alias_scope_error(module: &Module, id: MetadataId) -> Option<&'static str> {
     if !first_ok {
         return Some("first scope operand must be self-referential or string");
     }
-    if operands.len() == 3 && !metadata_operand_string(module, &operands[2]) {
+    if count == 3 && !metadata_operand_string(module, &operands[2]) {
         return Some("third scope operand must be string (if used)");
     }
     let Some(domain) = metadata_operand_node(module, &operands[1]) else {
         return Some("second scope operand must be MDNode");
     };
-    let Some(domain_operands) = metadata_operands(module, domain) else {
+    let Some((domain_count, domain_operands)) = metadata_operand_prefix(module, domain) else {
         return Some("domain must have two or three operands");
     };
-    if !(2..=3).contains(&domain_operands.len()) {
+    if !(2..=3).contains(&domain_count) {
         return Some("domain must have two or three operands");
     }
     let first_ok = matches!(
@@ -665,7 +714,7 @@ fn alias_scope_error(module: &Module, id: MetadataId) -> Option<&'static str> {
     if !metadata_operand_is_bool(module, &domain_operands[1]) {
         return Some("second domain operand must be an i1 constant");
     }
-    if domain_operands.len() == 3 && !metadata_operand_string(module, &domain_operands[2]) {
+    if domain_count == 3 && !metadata_operand_string(module, &domain_operands[2]) {
         return Some("third domain operand must be string (if used)");
     }
     None

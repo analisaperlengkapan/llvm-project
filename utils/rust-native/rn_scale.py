@@ -333,6 +333,21 @@ def alias_scope_list_shared(n):
     return s + "".join(f"!{k + 2} = distinct !{{!{k + 2}, !1}}\n" for k in range(n))
 
 
+@shape(8000, rust_only=True)
+@rejected
+def alias_scope_wide_shared(n):
+    # One invalid scope of n operands in n different noalias lists. The
+    # verifier reports it for every list; reading the whole scope each time
+    # made that n * n. C++ is quadratic here too: it prints the scope with
+    # every error.
+    s = "define void @f(ptr %p) {\n"
+    s += "".join(f"  %v{k} = load i8, ptr %p, !noalias !{k + 2}\n" for k in range(n))
+    s += "  ret void\n}\n"
+    s += "!0 = !{!0, !1" + "".join(', !"x"' for _ in range(n)) + "}\n"
+    s += "!1 = distinct !{!1, i1 false}\n"
+    return s + "".join(f'!{k + 2} = !{{!0, !"l{k}"}}\n' for k in range(n))
+
+
 @shape(2000)
 def instruction_attachments(n):
     s = "define void @f(ptr %p) {\n"
