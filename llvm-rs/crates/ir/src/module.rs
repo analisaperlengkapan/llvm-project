@@ -5704,10 +5704,15 @@ impl Module {
             .blocks_in_order()
             .map(|(block, _)| block)
             .collect();
-        // Edge blocks in the order they are made, and by (predecessor, target).
-        let mut edges: Vec<((BlockId, BlockId), BlockId)> = Vec::new();
-        let mut edge_of: FastHashMap<(BlockId, BlockId), BlockId> = FastHashMap::default();
+        // Edge blocks in the order they are made.
+        let mut edges: Vec<((BlockId, BlockId), BlockId)> = Vec::with_capacity(blocks.len());
         for target in blocks {
+            // A target's phis share one edge per predecessor. Most targets have
+            // one or two, where a linear scan beats a map; use the map after
+            // eight so a target with many predecessors stays linear.
+            let mut edge_of: Vec<(BlockId, BlockId)> = Vec::new();
+            let mut edge_map: FastHashMap<BlockId, BlockId> = FastHashMap::default();
+            let mut edge_large = false;
             let phis: Vec<InstId> = self.functions[fid].blocks[target]
                 .insts
                 .iter()
@@ -5724,16 +5729,33 @@ impl Module {
                     _ => continue,
                 };
                 let mut updated = Vec::with_capacity(incoming.len());
-                // The first value from each predecessor. Searching a list of
-                // them was quadratic in the number of incoming values.
-                let mut seen: FastHashMap<BlockId, Operand> = FastHashMap::default();
+                // The first value from each predecessor. Most phis have one or
+                // two incoming values, where a linear scan beats a hash map;
+                // switch to the map after eight to stay linear for wide phis.
+                let mut seen: Vec<(BlockId, Operand)> = Vec::with_capacity(incoming.len().min(8));
+                let mut seen_map: FastHashMap<BlockId, Operand> = FastHashMap::default();
+                let mut large = false;
                 for (operand, pred) in incoming {
-                    let edge = edge_of.get(&(pred, target)).copied();
-                    if let Some(previous) = seen.get(&pred) {
+                    let edge = if edge_large {
+                        edge_map.get(&pred).copied()
+                    } else {
+                        edge_of
+                            .iter()
+                            .find(|(seen, _)| *seen == pred)
+                            .map(|(_, edge)| *edge)
+                    };
+                    let previous = if large {
+                        seen_map.get(&pred).copied()
+                    } else {
+                        seen.iter()
+                            .find(|(seen, _)| *seen == pred)
+                            .map(|(_, value)| *value)
+                    };
+                    if let Some(previous) = previous {
                         // LLVM keeps a duplicate incoming only while the edge
                         // has not been split off into a constexpr block.
                         if edge.is_none() {
-                            updated.push((*previous, pred));
+                            updated.push((previous, pred));
                         }
                         continue;
                     }
@@ -5744,7 +5766,15 @@ impl Module {
                                 let name = self.unique_block_symbol(fid, "phi.constexpr");
                                 let edge = self.functions[fid].add_block(Some(name));
                                 edges.push(((pred, target), edge));
-                                edge_of.insert((pred, target), edge);
+                                if edge_large {
+                                    edge_map.insert(pred, edge);
+                                } else {
+                                    edge_of.push((pred, edge));
+                                    if edge_of.len() == 8 {
+                                        edge_map.extend(edge_of.drain(..));
+                                        edge_large = true;
+                                    }
+                                }
                                 edge
                             }
                         };
@@ -5768,7 +5798,15 @@ impl Module {
                     } else {
                         operand
                     };
-                    seen.insert(pred, value);
+                    if large {
+                        seen_map.insert(pred, value);
+                    } else {
+                        seen.push((pred, value));
+                        if seen.len() == 8 {
+                            seen_map.extend(seen.drain(..));
+                            large = true;
+                        }
+                    }
                     updated.push((value, pred));
                 }
                 self.functions[fid].insts[phi].kind = InstKind::Phi {

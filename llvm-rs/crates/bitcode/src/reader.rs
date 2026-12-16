@@ -4742,12 +4742,26 @@ impl Reader {
             }
         }
         let type_index = record.operands.get(2).copied().unwrap_or(0) as usize;
-        let param_pointees = self.old_function_param_pointees.get(&type_index).cloned();
-        let ret_pointee = self.old_function_ret_pointees.get(&type_index).copied();
-        let old_param_types = self.old_function_param_types_by_id.get(&ty).cloned();
+        let param_pointees = if self.old_function_param_pointees.is_empty() {
+            None
+        } else {
+            self.old_function_param_pointees.get(&type_index).cloned()
+        };
+        let ret_pointee = if self.old_function_ret_pointees.is_empty() {
+            None
+        } else {
+            self.old_function_ret_pointees.get(&type_index).copied()
+        };
+        let old_param_types = if self.old_function_param_types_by_id.is_empty() {
+            None
+        } else {
+            self.old_function_param_types_by_id.get(&ty).cloned()
+        };
         let attr_list = self.attribute_list(record.operands.get(6).copied().unwrap_or(0))?;
         for (index, attrs) in attr_list.iter() {
-            let implicit_section = if Arc::strong_count(attrs) <= 2 {
+            // The module and reader caches each hold one reference. More
+            // means a function already shares this list, where the map pays.
+            let implicit_section = if Arc::strong_count(attrs) <= 3 {
                 attrs
                     .iter()
                     .any(|attr| attr.0.starts_with("\"implicit-section-name\"=\""))
@@ -4814,7 +4828,10 @@ impl Reader {
             }
         }
         let id = self.module.define_function_or_insert(function);
-        if let Some(pointees) = param_pointees {
+        // An empty vector carries no pointee information; do not grow the map.
+        if let Some(pointees) = param_pointees
+            && !pointees.is_empty()
+        {
             self.function_param_pointees.insert(id, pointees);
         }
         if let Some(pointee) = ret_pointee {
