@@ -916,6 +916,10 @@ pub struct Module {
     unnamed_functions: FastHashSet<FuncId>,
     unnamed_global_slots: FastHashMap<GlobalId, u32>,
     unnamed_function_slots: FastHashMap<FuncId, u32>,
+    /// Next fresh local slot for upgrades, with the local count it was
+    /// derived from. One upgrade pass can add many locals to one function;
+    /// scanning every local for each would be quadratic.
+    fresh_local_slots: FastHashMap<FuncId, (usize, u32)>,
     sync_scopes: Vec<Symbol>,
     pub use_list_orders: Vec<UseListOrder>,
 }
@@ -5096,41 +5100,72 @@ impl Module {
     }
 
     pub fn fold_trivial_constants(&mut self) {
-        loop {
-            let ids: Vec<ConstId> = self.constants.iter().map(|(id, _)| id).collect();
-            let mut changed = false;
-            for id in ids {
-                let source = match &self.constants[id].kind {
-                    ConstKind::Expr(ConstExpr::Cast {
-                        op: CastOp::BitCast,
-                        value,
-                    }) => match value.kind() {
+        fn trivial_source(constants: &ConstantPool, id: ConstId) -> Option<ConstId> {
+            let source = match &constants[id].kind {
+                ConstKind::Expr(ConstExpr::Cast {
+                    op: CastOp::BitCast,
+                    value,
+                }) => match value.kind() {
+                    OperandKind::Const(source) => source,
+                    _ => return None,
+                },
+                ConstKind::Expr(ConstExpr::Gep(gep))
+                    if gep.inrange.is_none()
+                        && gep.indices.iter().all(|index| {
+                            operand_const_id(index.value).is_some_and(|index| {
+                                matches!(constants[index].kind, ConstKind::Int(0))
+                            })
+                        }) =>
+                {
+                    match gep.ptr.kind() {
                         OperandKind::Const(source) => source,
-                        _ => continue,
-                    },
-                    ConstKind::Expr(ConstExpr::Gep(gep))
-                        if gep.inrange.is_none()
-                            && gep.indices.iter().all(|index| {
-                                operand_const_id(index.value).is_some_and(|index| {
-                                    matches!(self.constant(index).kind, ConstKind::Int(0))
-                                })
-                            }) =>
-                    {
-                        match gep.ptr.kind() {
-                            OperandKind::Const(source) => source,
-                            _ => continue,
-                        }
+                        _ => return None,
                     }
-                    _ => continue,
-                };
-                if source == id || self.constants[source].ty != self.constants[id].ty {
-                    continue;
                 }
-                self.constants[id].kind = self.constants[source].kind.clone();
-                changed = true;
+                _ => return None,
+            };
+            (source != id && constants[source].ty == constants[id].ty).then_some(source)
+        }
+
+        let ids: Vec<ConstId> = self.constants.iter().map(|(id, _)| id).collect();
+        let mut resolved: FastHashMap<ConstId, ConstId> = FastHashMap::default();
+        for id in ids {
+            if resolved.contains_key(&id) {
+                continue;
             }
-            if !changed {
-                break;
+            let mut path = Vec::new();
+            let mut seen: FastHashSet<ConstId> = FastHashSet::default();
+            let mut current = id;
+            let mut folded = false;
+            let mut cycle = false;
+            loop {
+                if let Some(&target) = resolved.get(&current) {
+                    current = target;
+                    break;
+                }
+                if !seen.insert(current) {
+                    cycle = true;
+                    break;
+                }
+                path.push(current);
+                match trivial_source(&self.constants, current) {
+                    Some(source) => {
+                        folded = true;
+                        current = source;
+                    }
+                    None => break,
+                }
+            }
+            if cycle || !folded {
+                resolved.insert(id, current);
+                continue;
+            }
+            let kind = self.constants[current].kind.clone();
+            for entry in path {
+                if entry != current {
+                    self.constants[entry].kind = kind.clone();
+                }
+                resolved.insert(entry, current);
             }
         }
     }
@@ -5290,12 +5325,22 @@ impl Module {
         // and the blocks are reordered once: per edge, both were linear.
         let mut redirects: FastHashMap<BlockId, FastHashMap<BlockId, BlockId>> =
             FastHashMap::default();
+        let mut successor_redirects: FastHashMap<BlockId, FastHashMap<BlockId, BlockId>> =
+            FastHashMap::default();
         let mut moves = Vec::with_capacity(edges.len());
         for &((from, to), edge) in &edges {
             self.functions[fid].add_inst(edge, Instruction::new(InstKind::Br { dest: to }));
-            self.replace_successor(fid, from, to, edge);
+            successor_redirects
+                .entry(from)
+                .or_default()
+                .insert(to, edge);
             redirects.entry(to).or_default().insert(from, edge);
             moves.push((edge, to));
+        }
+        // One scan of each predecessor's terminator: a switch with many
+        // rewritten targets was scanned once per target.
+        for (from, redirect) in successor_redirects {
+            self.replace_successors(fid, from, &redirect);
         }
         for (target, redirect) in &redirects {
             self.redirect_phi_predecessors(fid, *target, redirect);
@@ -5429,12 +5474,17 @@ impl Module {
             })
     }
 
-    fn replace_successor(&mut self, fid: FuncId, block: BlockId, old: BlockId, new: BlockId) {
+    fn replace_successors(
+        &mut self,
+        fid: FuncId,
+        block: BlockId,
+        redirect: &FastHashMap<BlockId, BlockId>,
+    ) {
         let Some(inst) = self.functions[fid].blocks[block].insts.last().copied() else {
             return;
         };
         let replace = |dest: &mut BlockId| {
-            if *dest == old {
+            if let Some(&new) = redirect.get(dest) {
                 *dest = new;
             }
         };
@@ -5990,18 +6040,72 @@ impl Module {
     /// Used when an auto-upgraded intrinsic declaration collapses onto an
     /// existing canonical declaration.
     pub fn merge_function(&mut self, from: FuncId, to: FuncId) {
-        if from == to {
+        self.merge_functions(&[(from, to)]);
+    }
+
+    /// `merge_function` for many pairs in one module walk.
+    ///
+    /// A pass that collapses many declarations otherwise scans every
+    /// instruction and constant once per pair.
+    pub fn merge_functions(&mut self, merges: &[(FuncId, FuncId)]) {
+        let mut redirect: FastHashMap<FuncId, FuncId> = FastHashMap::default();
+        for &(from, to) in merges {
+            if from != to {
+                redirect.insert(from, to);
+            }
+        }
+        if redirect.is_empty() {
             return;
         }
-        if self.functions[from].param_count() > self.functions[to].param_count() {
-            let source = self.functions[from].clone();
-            self.functions[to].copy_signature_from(&source);
+        let mut resolved: FastHashMap<FuncId, FuncId> = FastHashMap::default();
+        for &id in redirect.keys() {
+            let mut current = id;
+            let mut path = Vec::new();
+            let mut seen: FastHashSet<FuncId> = FastHashSet::default();
+            loop {
+                if let Some(&target) = resolved.get(&current) {
+                    current = target;
+                    break;
+                }
+                if !seen.insert(current) {
+                    break;
+                }
+                path.push(current);
+                let Some(&next) = redirect.get(&current) else {
+                    break;
+                };
+                current = next;
+            }
+            for entry in path {
+                resolved.insert(entry, current);
+            }
         }
-        let target_ty = self.functions[to].ty;
+        resolved.retain(|id, target| id != target);
+        if resolved.is_empty() {
+            return;
+        }
+        for &(from, to) in merges {
+            if from == to {
+                continue;
+            }
+            let target = resolved.get(&to).copied().unwrap_or(to);
+            if target != from
+                && self.functions[from].param_count() > self.functions[target].param_count()
+            {
+                let source = self.functions[from].clone();
+                self.functions[target].copy_signature_from(&source);
+            }
+        }
+        let target_types: FastHashMap<FuncId, TypeId> = resolved
+            .values()
+            .map(|&id| (id, self.functions[id].ty))
+            .collect();
         let rewrite = |operand: &mut Operand| {
-            if matches!(operand.kind(), OperandKind::Function(id) if id == from) {
-                operand.ty = target_ty;
-                operand.set_kind(OperandKind::Function(to));
+            if let OperandKind::Function(id) = operand.kind()
+                && let Some(&target) = resolved.get(&id)
+            {
+                operand.ty = target_types[&target];
+                operand.set_kind(OperandKind::Function(target));
             }
         };
         for function in self.functions.values_mut() {
@@ -6012,13 +6116,13 @@ impl Module {
         for constant in self.constants.values_mut() {
             match &mut constant.kind {
                 ConstKind::Function(id) => {
-                    if *id == from {
-                        *id = to;
+                    if let Some(&target) = resolved.get(id) {
+                        *id = target;
                     }
                 }
                 ConstKind::BlockAddress { function, .. } => {
-                    if *function == from {
-                        *function = to;
+                    if let Some(&target) = resolved.get(function) {
+                        *function = target;
                     }
                 }
                 ConstKind::Expr(expr) => {
@@ -6027,12 +6131,17 @@ impl Module {
                 _ => {}
             }
         }
-        let old_name = self.functions[from].name;
-        if self.function_names.get(&old_name).copied() == Some(from) {
-            self.function_names.remove(&old_name);
+        for &(from, to) in merges {
+            if from == to {
+                continue;
+            }
+            let old_name = self.functions[from].name;
+            if self.function_names.get(&old_name).copied() == Some(from) {
+                self.function_names.remove(&old_name);
+            }
+            self.functions[from].ty = INVALID_TYPE;
+            self.functions[from].is_placeholder = true;
         }
-        self.functions[from].ty = INVALID_TYPE;
-        self.functions[from].is_placeholder = true;
     }
 
     /// Hides a function that an intrinsic upgrade replaced with other
@@ -6545,10 +6654,43 @@ impl Module {
         }
     }
 
+    /// Adds a local whose slot name is not used by the function yet.
+    ///
+    /// The next slot is cached by function and local count, so a pass that
+    /// inserts many locals does not rescan every local each time.
+    pub fn fresh_local(&mut self, function: FuncId, ty: TypeId, inst: InstId) -> LocalId {
+        let len = self.functions[function].locals.len();
+        let next = match self.fresh_local_slots.get(&function) {
+            Some(&(cached_len, next)) if cached_len == len => next,
+            _ => {
+                let mut next = 0u32;
+                for index in 0..len as u32 {
+                    let Some(name) = self.functions[function].local_name(index) else {
+                        continue;
+                    };
+                    if let Some(slot) = self
+                        .name(name)
+                        .strip_prefix(LOCAL_SLOT_PREFIX)
+                        .and_then(|text| text.parse::<u32>().ok())
+                    {
+                        next = next.max(slot + 1);
+                    }
+                }
+                next
+            }
+        };
+        let symbol = self.intern(&format!("{LOCAL_SLOT_PREFIX}{next}"));
+        let local = self.functions[function].add_local(Some(symbol), ty, inst);
+        self.functions[function].set_local_name_is_slot(local, true);
+        self.fresh_local_slots.insert(function, (len + 1, next + 1));
+        local
+    }
+
     /// Renumbers unnamed local value slots in textual order. Upgrades that
     /// insert instructions can otherwise leave a higher-numbered cast before
     /// the original call result.
     pub fn renumber_unnamed_locals(&mut self) {
+        self.fresh_local_slots.clear_for_reuse();
         let function_ids: Vec<FuncId> = self.functions.iter().map(|(id, _)| id).collect();
         for fid in function_ids {
             let mut next = 0u32;

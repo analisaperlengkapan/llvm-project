@@ -198,6 +198,7 @@ fn type_attribute_code(text: &str) -> Option<u64> {
 
 /// Merges `incoming` into `existing` with LLVM's last-writer-wins rule for
 /// attributes of the same kind or string key.
+#[cfg(test)]
 pub(crate) fn merge_attributes(existing: &mut Vec<Attribute>, incoming: &[Attribute]) {
     deduplicate_attributes(existing);
     let mut positions: FastHashMap<AttributeKey, usize> = existing
@@ -206,6 +207,21 @@ pub(crate) fn merge_attributes(existing: &mut Vec<Attribute>, incoming: &[Attrib
         .map(|(index, attr)| (attribute_key(attr), index))
         .collect();
     merge_attributes_at(existing, &mut positions, incoming);
+}
+
+/// Merges many attribute lists in turn with one positions map, so repeated
+/// groups in one bitcode list cost their total length, not the growing
+/// length of `existing` once per group.
+pub(crate) fn merge_attribute_slices(existing: &mut Vec<Attribute>, incoming: &[&[Attribute]]) {
+    deduplicate_attributes(existing);
+    let mut positions: FastHashMap<AttributeKey, usize> = existing
+        .iter()
+        .enumerate()
+        .map(|(index, attr)| (attribute_key(attr), index))
+        .collect();
+    for attrs in incoming {
+        merge_attributes_at(existing, &mut positions, attrs);
+    }
 }
 
 /// `merge_attributes` with the caller keeping the positions of the keys

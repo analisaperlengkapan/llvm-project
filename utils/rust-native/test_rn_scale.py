@@ -40,7 +40,7 @@ class ScalingProbe(unittest.TestCase):
         return code, stdout.getvalue()
 
     def test_every_shape_writes_more_for_a_larger_size(self):
-        for name, (_, generate, _) in rn_scale.SHAPES.items():
+        for name, (_, generate, _, _) in rn_scale.SHAPES.items():
             small, large = generate(2), generate(16)
             if isinstance(small, bytes):
                 self.assertTrue(small.startswith(b"BC\xc0\xde"), name)
@@ -58,6 +58,15 @@ class ScalingProbe(unittest.TestCase):
         code, output = self.probe(best_of)
         self.assertEqual(code, 0, output)
         self.assertEqual(set(runs), {3})
+
+    def test_the_default_limit_rejects_twenty_times_growth(self):
+        def best_of(command, count, timeout):
+            seconds = source_size(command) * 1e-6
+            return (seconds * 2.5 if source_size(command) > 500_000 else seconds), ""
+
+        code, output = self.probe(best_of)
+        self.assertEqual(code, 1, output)
+        self.assertIn("functions: rust as grows", output)
 
     def test_a_quadratic_tool_fails_after_a_second_measurement(self):
         runs = []

@@ -24,11 +24,11 @@ use llvm_rust_ir::{
     UseListOrder, UseListTarget, Visibility, append_metadata_attachment, canonicalize_section_name,
     decode_name_bytes,
 };
-use llvm_rust_support::{Error, FastHashMap, FastHashSet, Result, Symbol};
+use llvm_rust_support::{ClearForReuse, Error, FastHashMap, FastHashSet, Result, Symbol};
 
 use crate::attrs::{
     PARAMATTR_CODE_ENTRY, PARAMATTR_GRP_CODE_ENTRY, decode_attribute_group, deduplicate_attributes,
-    merge_attributes,
+    merge_attribute_slices,
 };
 use crate::bitstream::{Block, Item, ModuleStream, Record};
 
@@ -577,6 +577,8 @@ pub fn read_bitcode_named(
         list_attr_groups: FastHashMap::default(),
         attr_has_implicit_section: FastHashMap::default(),
         filled_pointer_attrs: FastHashMap::default(),
+        param_needs_fill: FastHashMap::default(),
+        x86_byval_cache: FastHashMap::default(),
         without_align_cache: std::cell::RefCell::new(FastHashMap::default()),
         attr_lists: Vec::new(),
         need_upgrade_to_dgve: false,
@@ -608,6 +610,8 @@ pub fn read_bitcode_named(
         saw_module_strtab: false,
         summary_type_ids: Vec::new(),
         summary_type_id_vtables: Vec::new(),
+        summary_type_id_vtable_index: FastHashMap::default(),
+        function_attr_list_cache: FastHashMap::default(),
     };
     if let Some(triple) = target_triple {
         reader.module.target_triple = Some(
@@ -773,8 +777,9 @@ pub fn read_bitcode_named(
             reader.module.functions[id].ret_attrs = attrs;
         }
         for (index, param) in params.iter().enumerate() {
-            if !keeps_align(&reader.module.types, *param) {
-                let attrs = Arc::new(reader.module.functions[id].param_attrs(index).to_vec());
+            if !keeps_align(&reader.module.types, *param)
+                && let Some(attrs) = reader.module.functions[id].param_attrs_arc(index).cloned()
+            {
                 let attrs = reader.without_align_cached(&attrs);
                 reader.module.functions[id].set_param_attrs(index, attrs);
             }
@@ -968,6 +973,13 @@ struct Reader {
         (usize, TypeId, Option<TypeId>),
         (Arc<Vec<Attribute>>, Option<Arc<Vec<Attribute>>>),
     >,
+    /// Whether each shared parameter attribute list names a type attribute,
+    /// so a wide group shared by many functions is scanned once.
+    param_needs_fill: FastHashMap<usize, (Arc<Vec<Attribute>>, bool)>,
+    /// The result of adding `byval(pointee)` to a shared parameter attribute
+    /// list, so many x86_intrcc functions sharing a wide list are not copied
+    /// once per function.
+    x86_byval_cache: FastHashMap<(usize, TypeId), (Arc<Vec<Attribute>>, Arc<Vec<Attribute>>)>,
     /// `without_align` by attribute list, so a wide group shared by many
     /// calls is scanned once. The key's list is retained so its address
     /// cannot be reused while the entry lives.
@@ -1008,6 +1020,12 @@ struct Reader {
     saw_module_strtab: bool,
     summary_type_ids: Vec<TypeIdSummary>,
     summary_type_id_vtables: Vec<TypeIdCompatibleVtable>,
+    /// The position of each vtable name, so many vtable records do not each
+    /// scan every earlier table.
+    summary_type_id_vtable_index: FastHashMap<String, usize>,
+    /// The function-slot attributes of each attribute list, so globals that
+    /// share a wide list do not each scan it.
+    function_attr_list_cache: FastHashMap<u64, Option<Arc<Vec<Attribute>>>>,
 }
 
 impl Reader {
@@ -1715,6 +1733,7 @@ impl Reader {
                 _ => {}
             }
         }
+        self.summary_type_id_vtable_index.clear_for_reuse();
         self.module.summary = Some(ModuleSummary {
             modules,
             flags: self.summary_flags,
@@ -1881,21 +1900,19 @@ impl Reader {
         while slot + 1 < operands.len() {
             let offset = operands.at(slot)?;
             let value_guid = self.summary_guid(operands.at(slot + 1)?)?;
-            let table = if let Some(table) = self
-                .summary_type_id_vtables
-                .iter_mut()
-                .find(|table| table.name == name)
-            {
-                table
-            } else {
-                self.summary_type_id_vtables.push(TypeIdCompatibleVtable {
-                    guid: guid(&name),
-                    name: name.clone(),
-                    entries: Vec::new(),
-                });
-                self.summary_type_id_vtables
-                    .last_mut()
-                    .expect("just pushed")
+            let table = match self.summary_type_id_vtable_index.get(&name).copied() {
+                Some(index) => &mut self.summary_type_id_vtables[index],
+                None => {
+                    let index = self.summary_type_id_vtables.len();
+                    self.summary_type_id_vtables.push(TypeIdCompatibleVtable {
+                        guid: guid(&name),
+                        name: name.clone(),
+                        entries: Vec::new(),
+                    });
+                    self.summary_type_id_vtable_index
+                        .insert(name.clone(), index);
+                    &mut self.summary_type_id_vtables[index]
+                }
             };
             table.entries.push((offset, value_guid));
             slot += 2;
@@ -2009,6 +2026,7 @@ impl Reader {
             let mut list: Vec<(u32, Arc<Vec<Attribute>>)> = Vec::new();
             let mut positions: FastHashMap<u32, usize> = FastHashMap::default();
             let mut merged_slots: HashSet<u32> = HashSet::new();
+            let mut pending: FastHashMap<usize, Vec<Arc<Vec<Attribute>>>> = FastHashMap::default();
             for group in &record.operands {
                 let (index, attrs) =
                     self.attr_groups.get(group).cloned().ok_or_else(|| {
@@ -2022,19 +2040,23 @@ impl Reader {
                 if attrs.is_empty() || Arc::ptr_eq(&list[position].1, &attrs) {
                     continue;
                 }
-                let target_len = list[position].1.len();
-                let mut merged = Vec::with_capacity(target_len + attrs.len());
-                merged.extend(list[position].1.iter().cloned());
-                merge_attributes(&mut merged, &attrs);
+                pending.entry(position).or_default().push(attrs);
+            }
+            for (position, incoming) in pending {
+                let incoming: Vec<&[Attribute]> =
+                    incoming.iter().map(|attrs| attrs.as_slice()).collect();
+                let index = list[position].0;
+                let target = Arc::make_mut(&mut list[position].1);
+                let target_len = target.len();
+                merge_attribute_slices(target, &incoming);
                 let charge = if merged_slots.insert(index) {
-                    merged.len()
+                    target.len()
                 } else {
-                    merged.len().saturating_sub(target_len)
+                    target.len().saturating_sub(target_len)
                 };
                 self.attr_budget = self.attr_budget.checked_sub(charge).ok_or_else(|| {
                     Error::bitcode("merged attribute lists exceed the input size budget")
                 })?;
-                list[position].1 = Arc::new(merged);
             }
             self.seed_attr_groups(&list)?;
             self.attr_lists.push(Arc::new(list));
@@ -2090,6 +2112,23 @@ impl Reader {
             .get(index)
             .cloned()
             .ok_or_else(|| Error::bitcode(format!("unknown attribute list {id}")))
+    }
+
+    fn function_attributes_in_list(&mut self, id: u64) -> Result<Option<Arc<Vec<Attribute>>>> {
+        if id == 0 {
+            return Ok(None);
+        }
+        if let Some(cached) = self.function_attr_list_cache.get(&id) {
+            return Ok(cached.clone());
+        }
+        let attrs = self
+            .attribute_list(id)?
+            .iter()
+            .find(|(index, _)| *index == u32::MAX)
+            .map(|(_, attrs)| Arc::clone(attrs))
+            .filter(|attrs| !attrs.is_empty());
+        self.function_attr_list_cache.insert(id, attrs.clone());
+        Ok(attrs)
     }
 
     fn reserve_forward_named(
@@ -2957,6 +2996,15 @@ impl Reader {
         }
         let call_sites = self.call_sites_by_callee();
         let mut next_slots: FastHashMap<FuncId, u32> = FastHashMap::default();
+        // One block rewrite and one caller rewrite after every target: doing
+        // either per target made a caller with many struct-return calls
+        // quadratic.
+        let mut pending_replacements: FastHashMap<FuncId, FastHashMap<LocalId, LocalId>> =
+            FastHashMap::default();
+        let mut expansions_by_block: FastHashMap<(FuncId, BlockId), Vec<(InstId, Vec<InstId>)>> =
+            FastHashMap::default();
+        let mut original_blocks: FastHashMap<(FuncId, BlockId), Vec<InstId>> =
+            FastHashMap::default();
         for (fid, old_ret, params, varargs, fields) in targets {
             let literal = self.module.types.intern(Type::Struct {
                 fields: fields.clone(),
@@ -2966,8 +3014,6 @@ impl Reader {
             let new_fn_ty = self.module.types.function(literal, params, varargs);
             self.module.functions[fid].ty = new_fn_ty;
 
-            let mut grouped: Vec<(FuncId, BlockId, Vec<InstId>)> = Vec::new();
-            let mut block_index: FastHashMap<(FuncId, BlockId), usize> = FastHashMap::default();
             for &(caller, block, inst) in call_sites.get(&fid).map(Vec::as_slice).unwrap_or(&[]) {
                 if !matches!(
                     &self.module.functions[caller].insts[inst].kind,
@@ -2979,57 +3025,46 @@ impl Reader {
                 ) {
                     continue;
                 }
-                let index = match block_index.entry((caller, block)) {
-                    std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        let index = grouped.len();
-                        grouped.push((caller, block, Vec::new()));
-                        entry.insert(index);
-                        index
-                    }
-                };
-                grouped[index].2.push(inst);
+                original_blocks
+                    .entry((caller, block))
+                    .or_insert_with(|| self.module.functions[caller].blocks[block].insts.clone());
+                let first_slot = *next_slots
+                    .entry(caller)
+                    .or_insert_with(|| next_unnamed_local_slot(&self.module.functions[caller]));
+                let (added, old_local, result, next_slot) = self.expand_struct_return_call(
+                    caller, block, inst, old_ret, literal, &fields, new_fn_ty, first_slot,
+                )?;
+                next_slots.insert(caller, next_slot);
+                pending_replacements
+                    .entry(caller)
+                    .or_default()
+                    .insert(old_local, result);
+                expansions_by_block
+                    .entry((caller, block))
+                    .or_default()
+                    .push((inst, added));
             }
-            let mut replacements: FastHashMap<LocalId, LocalId> = FastHashMap::default();
-            let mut replaced_caller = None;
-            for (caller, block, sites) in grouped {
-                if replaced_caller != Some(caller) {
-                    if let Some(previous) = replaced_caller {
-                        self.module.replace_local_uses_many(previous, &replacements);
-                        replacements = FastHashMap::default();
-                    }
-                    replaced_caller = Some(caller);
+        }
+        for ((caller, block), expansions) in expansions_by_block {
+            let base = original_blocks
+                .remove(&(caller, block))
+                .expect("every expanded block was captured");
+            let expansion_at: FastHashMap<InstId, &[InstId]> = expansions
+                .iter()
+                .map(|(inst, added)| (*inst, added.as_slice()))
+                .collect();
+            let mut order = Vec::with_capacity(base.len());
+            for inst in base {
+                if let Some(added) = expansion_at.get(&inst) {
+                    order.extend(added.iter().copied());
+                } else {
+                    order.push(inst);
                 }
-                let base = self.module.functions[caller].blocks[block].insts.clone();
-                let mut expansions = Vec::with_capacity(sites.len());
-                for inst in sites {
-                    let first_slot = *next_slots
-                        .entry(caller)
-                        .or_insert_with(|| next_unnamed_local_slot(&self.module.functions[caller]));
-                    let (added, old_local, result, next_slot) = self.expand_struct_return_call(
-                        caller, block, inst, old_ret, literal, &fields, new_fn_ty, first_slot,
-                    )?;
-                    next_slots.insert(caller, next_slot);
-                    replacements.insert(old_local, result);
-                    expansions.push((inst, added));
-                }
-                let expansion_at: FastHashMap<InstId, &[InstId]> = expansions
-                    .iter()
-                    .map(|(inst, added)| (*inst, added.as_slice()))
-                    .collect();
-                let mut order = Vec::with_capacity(base.len());
-                for inst in base {
-                    if let Some(added) = expansion_at.get(&inst) {
-                        order.extend(added.iter().copied());
-                    } else {
-                        order.push(inst);
-                    }
-                }
-                self.module.functions[caller].blocks[block].insts = order;
             }
-            if let Some(caller) = replaced_caller {
-                self.module.replace_local_uses_many(caller, &replacements);
-            }
+            self.module.functions[caller].blocks[block].insts = order;
+        }
+        for (caller, replacements) in pending_replacements {
+            self.module.replace_local_uses_many(caller, &replacements);
         }
         Ok(())
     }
@@ -3187,6 +3222,7 @@ impl Reader {
                 )
             })
             .collect();
+        let mut merges = Vec::new();
         for fid in functions {
             if !self.module.functions[fid].is_declaration {
                 continue;
@@ -3318,12 +3354,13 @@ impl Reader {
             }
             let symbol = self.module.intern(&canonical);
             if let Some(existing) = self.module.function_named(symbol) {
-                self.module.merge_function(fid, existing);
+                merges.push((fid, existing));
             } else {
                 self.module.rename_function(fid, symbol);
                 self.module.move_function_to_end(fid);
             }
         }
+        self.module.merge_functions(&merges);
     }
 
     fn upgrade_denormal_fp_math(&mut self) -> Result<()> {
@@ -3498,16 +3535,27 @@ impl Reader {
                 if !matches!(self.module.types.get(param_ty), Type::Pointer(_)) {
                     continue;
                 }
-                let attrs = self.module.functions[fid].param_attrs(index).to_vec();
+                let attrs = self.module.functions[fid]
+                    .param_attrs_arc(index)
+                    .cloned()
+                    .unwrap_or_default();
                 if attrs.iter().any(|attr| attr.0.starts_with("byval")) {
+                    continue;
+                }
+                let key = (Arc::as_ptr(&attrs) as usize, pointee);
+                if let Some((_, cached)) = self.x86_byval_cache.get(&key) {
+                    self.module.functions[fid].set_param_attrs(index, Arc::clone(cached));
                     continue;
                 }
                 let mut text = String::from("byval(");
                 llvm_rust_ir::ty::write_type(&mut text, &self.module.types, pointee);
                 text.push(')');
-                let mut attrs = attrs;
-                attrs.push(Attribute(text));
-                self.module.functions[fid].set_param_attrs(index, Arc::new(attrs));
+                let mut filled = attrs.as_ref().clone();
+                filled.push(Attribute(text));
+                let filled = Arc::new(filled);
+                self.x86_byval_cache
+                    .insert(key, (Arc::clone(&attrs), Arc::clone(&filled)));
+                self.module.functions[fid].set_param_attrs(index, filled);
             }
         }
     }
@@ -3923,16 +3971,9 @@ impl Reader {
         let attr_group = if attr_id == 0 {
             None
         } else {
-            let attrs = self
-                .attribute_list(attr_id)?
-                .iter()
-                .find(|(index, _)| *index == u32::MAX)
-                .map(|(_, attrs)| Arc::clone(attrs))
-                .unwrap_or_default();
-            if attrs.is_empty() {
-                None
-            } else {
-                Some(self.list_attribute_group(&attrs)?)
+            match self.function_attributes_in_list(attr_id)? {
+                Some(attrs) => Some(self.list_attribute_group(&attrs)?),
+                None => None,
             }
         };
         let sanitizer = record.operands.get(18).copied().unwrap_or(0);
@@ -4212,7 +4253,7 @@ impl Reader {
     }
 
     fn fix_legacy_param_attrs(
-        &self,
+        &mut self,
         function: &Function,
         index: usize,
         attrs: &Arc<Vec<Attribute>>,
@@ -4227,11 +4268,20 @@ impl Reader {
             "byref",
             "elementtype",
         ];
-        let needs_fill = attrs.iter().any(|attr| {
-            TYPE_ATTRS
-                .iter()
-                .any(|name| attr.0 == *name || attr.0 == format!("{name}(ptr)"))
-        });
+        let key = Arc::as_ptr(attrs) as usize;
+        let needs_fill = match self.param_needs_fill.get(&key) {
+            Some((_, needs_fill)) => *needs_fill,
+            None => {
+                let needs_fill = attrs.iter().any(|attr| {
+                    TYPE_ATTRS
+                        .iter()
+                        .any(|name| attr.0 == *name || attr.0 == format!("{name}(ptr)"))
+                });
+                self.param_needs_fill
+                    .insert(key, (Arc::clone(attrs), needs_fill));
+                needs_fill
+            }
+        };
         if !needs_fill {
             return attrs.clone();
         }
@@ -6814,22 +6864,42 @@ impl Reader {
         }
     }
 
-    fn enclosing_subprogram(&self, scope: MetadataId) -> Option<MetadataId> {
+    fn enclosing_subprogram(
+        &self,
+        scope: MetadataId,
+        cache: &mut FastHashMap<MetadataId, Option<MetadataId>>,
+    ) -> Option<MetadataId> {
         let mut current = Some(scope);
         let mut seen = HashSet::new();
+        let mut path = Vec::new();
         while let Some(id) = current {
-            if !seen.insert(id) {
-                return None;
+            if let Some(&cached) = cache.get(&id) {
+                for member in path {
+                    cache.insert(member, cached);
+                }
+                return cached;
             }
+            if !seen.insert(id) {
+                break;
+            }
+            path.push(id);
             match self.module.metadata(id) {
                 Metadata::Debug(debug) => match &debug.kind {
-                    DebugKind::Subprogram { .. } => return Some(id),
+                    DebugKind::Subprogram { .. } => {
+                        for member in path {
+                            cache.insert(member, Some(id));
+                        }
+                        return Some(id);
+                    }
                     DebugKind::LexicalBlock { scope, .. }
                     | DebugKind::LexicalBlockFile { scope, .. } => current = *scope,
-                    _ => return None,
+                    _ => break,
                 },
-                _ => return None,
+                _ => break,
             }
+        }
+        for member in path {
+            cache.insert(member, None);
         }
         None
     }
@@ -6843,6 +6913,8 @@ impl Reader {
             .flat_map(|(_, nodes)| nodes.iter().copied())
             .collect();
         let mut moved_by_sp: HashMap<MetadataId, Vec<MetadataId>> = HashMap::new();
+        let mut enclosing_cache: FastHashMap<MetadataId, Option<MetadataId>> =
+            FastHashMap::default();
         for cu in cus {
             let lists = match self.module.metadata(cu) {
                 Metadata::Debug(debug) => match &debug.kind {
@@ -6880,7 +6952,9 @@ impl Reader {
                                 )
                         )
                     });
-                    match scope.and_then(|scope| self.enclosing_subprogram(scope)) {
+                    match scope
+                        .and_then(|scope| self.enclosing_subprogram(scope, &mut enclosing_cache))
+                    {
                         Some(sp) => moved.push((sp, id)),
                         None => kept.push(MetadataOperand::Node(id)),
                     }
@@ -12037,6 +12111,8 @@ mod tests {
             list_attr_groups: FastHashMap::default(),
             attr_has_implicit_section: FastHashMap::default(),
             filled_pointer_attrs: FastHashMap::default(),
+            param_needs_fill: FastHashMap::default(),
+            x86_byval_cache: FastHashMap::default(),
             without_align_cache: std::cell::RefCell::new(FastHashMap::default()),
             asm_cpu: None,
             asm_features: None,
@@ -12070,6 +12146,8 @@ mod tests {
             saw_module_strtab: false,
             summary_type_ids: Vec::new(),
             summary_type_id_vtables: Vec::new(),
+            summary_type_id_vtable_index: FastHashMap::default(),
+            function_attr_list_cache: FastHashMap::default(),
         }
     }
 

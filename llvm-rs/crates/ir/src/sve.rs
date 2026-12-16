@@ -5,7 +5,7 @@ use std::sync::Arc;
 use llvm_rust_support::{FastHashSet, Symbol};
 
 use crate::constant::ConstKind;
-use crate::function::{BlockId, FuncId, Function, LOCAL_SLOT_PREFIX, LocalId, empty_attributes};
+use crate::function::{BlockId, FuncId, Function, LocalId, empty_attributes};
 use crate::inst::{CallData, FastMath, InstKind, Instruction, TailKind};
 use crate::module::Module;
 use crate::parser::mangle_type;
@@ -18,23 +18,7 @@ fn fresh_local(
     ty: TypeId,
     inst: crate::inst::InstId,
 ) -> LocalId {
-    let mut next = 0u32;
-    for index in 0..module.functions[function].locals.len() as u32 {
-        let Some(name) = module.functions[function].local_name(index) else {
-            continue;
-        };
-        if let Some(slot) = module
-            .name(name)
-            .strip_prefix(LOCAL_SLOT_PREFIX)
-            .and_then(|text| text.parse::<u32>().ok())
-        {
-            next = next.max(slot + 1);
-        }
-    }
-    let symbol = module.intern(&format!("{LOCAL_SLOT_PREFIX}{next}"));
-    let local = module.functions[function].add_local(Some(symbol), ty, inst);
-    module.functions[function].set_local_name_is_slot(local, true);
-    local
+    module.fresh_local(function, ty, inst)
 }
 
 fn ensure_decl(

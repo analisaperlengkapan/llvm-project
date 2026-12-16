@@ -43,6 +43,8 @@ Scaling shapes (rn_scale.py), N given:
   shared_vector_index   N GEPs share one N-lane struct index vector
   shared_splat_elements a global [N x <N x i32>] of one shared splat vector
   shared_zero_elements  a global [N x [N x i32]] of one shared zero array
+  shared_zero_dag       a global of N nested [2 x ...] arrays of zero, each
+                        level one constant used twice by the next
 """
 import sys
 
@@ -276,6 +278,10 @@ def zero_dag(depth=64) -> bytes:
     return module(lambda w: global_of(w, types, constants))
 
 
+def shared_zero_dag(n) -> bytes:
+    return zero_dag(n)
+
+
 def metadata_fixture(variant) -> bytes:
     def body(w):
         if variant == "metadata_fwd_ref_block":
@@ -395,6 +401,7 @@ SHAPES = {
     "shared_vector_index": shared_vector_index,
     "shared_splat_elements": shared_splat_elements,
     "shared_zero_elements": shared_zero_elements,
+    "shared_zero_dag": zero_dag,
 }
 
 

@@ -3226,16 +3226,18 @@ fn upgrade_masked_intrinsics(module: &mut Module) {
             (!encoded).then(|| (id, format!("{name}.p{addrspace}")))
         })
         .collect();
+    let mut merges = Vec::new();
     for (id, canonical) in declarations {
         let canonical = module.intern(&canonical);
         if let Some(existing) = module.function_named(canonical) {
             if existing != id {
-                module.merge_function(id, existing);
+                merges.push((id, existing));
             }
         } else {
             module.rename_function(id, canonical);
         }
     }
+    module.merge_functions(&merges);
 
     struct AlignUpgrade {
         function: FuncId,
@@ -3469,6 +3471,8 @@ pub fn upgrade_annotation_intrinsics(module: &mut Module) -> bool {
         return false;
     }
 
+    let mut merges = Vec::new();
+    let mut retired = Vec::new();
     for (id, upgrade) in upgrades {
         let Type::Function { ret, varargs, .. } = module.types.get(module.functions[id].ty) else {
             continue;
@@ -3487,7 +3491,7 @@ pub fn upgrade_annotation_intrinsics(module: &mut Module) -> bool {
                     .collect::<Vec<_>>(),
             );
             if existing != id {
-                module.merge_function(id, existing);
+                merges.push((id, existing));
             }
         } else {
             let mut function = module.functions[id].clone();
@@ -3504,9 +3508,13 @@ pub fn upgrade_annotation_intrinsics(module: &mut Module) -> bool {
             );
             let new_id = module.function_or_insert(symbol);
             module.functions[new_id] = function;
-            module.merge_function(id, new_id);
-            module.retire_function(id);
+            merges.push((id, new_id));
+            retired.push(id);
         }
+    }
+    module.merge_functions(&merges);
+    for id in retired {
+        module.retire_function(id);
     }
 
     let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
@@ -5620,6 +5628,7 @@ fn reconcile_lifetime_declarations(module: &mut Module) {
                 .then(|| (id, name.to_string()))
         })
         .collect();
+    let mut merges = Vec::new();
     for (id, name) in declarations {
         let (base, suffix) = if let Some(suffix) = name.strip_prefix("llvm.lifetime.start") {
             ("llvm.lifetime.start", suffix)
@@ -5664,7 +5673,7 @@ fn reconcile_lifetime_declarations(module: &mut Module) {
                     source.replace_signature(fn_ty, &[(None, ptr_ty)]);
                 }
             }
-            module.merge_function(id, existing);
+            merges.push((id, existing));
             continue;
         }
         let function = &mut module.functions[id];
@@ -5677,6 +5686,7 @@ fn reconcile_lifetime_declarations(module: &mut Module) {
             module.rename_function(id, symbol);
         }
     }
+    module.merge_functions(&merges);
 }
 
 fn lifetime_base_pointer(
@@ -5959,6 +5969,7 @@ fn remangle_intrinsic_declarations(module: &mut Module) {
         let temporary = module.intern(&format!(".remangle.{}", id.index()));
         module.rename_function(*id, temporary);
     }
+    let mut merges = Vec::new();
     for ((id, canonical), move_to_end) in renames.into_iter().zip(moves_to_end) {
         let canonical = module.intern(&canonical);
         if let Some(existing) = module.function_named(canonical) {
@@ -5970,7 +5981,7 @@ fn remangle_intrinsic_declarations(module: &mut Module) {
             if module.functions[survivor].calling_conv == 0 {
                 module.functions[survivor].calling_conv = module.functions[victim].calling_conv;
             }
-            module.merge_function(victim, survivor);
+            merges.push((victim, survivor));
             module.rename_function(survivor, canonical);
         } else {
             module.rename_function(id, canonical);
@@ -5979,6 +5990,7 @@ fn remangle_intrinsic_declarations(module: &mut Module) {
             }
         }
     }
+    module.merge_functions(&merges);
 }
 
 fn token_text(kind: &TokenKind<'_>) -> String {

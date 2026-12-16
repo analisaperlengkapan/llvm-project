@@ -21,6 +21,11 @@ the machine matters little:
   rust dis (C++)   llvm-dis-rust on the bitcode C++ llvm-as wrote  (--cxx-bin)
   C++ as, C++ dis  the oracle, for comparison                      (--cxx-bin)
 
+A shape marked reader-only measures the parser, writer and reader but not
+printing: some inputs, like many functions sharing one wide parameter group,
+must expand that group into every function when printed, so only the tools
+whose output is linear in the input are measured.
+
 A bitcode shape writes the bitcode itself (rn_typed_bitcode.py), for what
 no llvm-as writes: typed pointers, or one constant shared by many users.
 It is measured with llvm-dis only:
@@ -30,7 +35,7 @@ It is measured with llvm-dis only:
   C++ dis          the oracle, for comparison                      (--cxx-bin)
 
 --check fails when a Rust tool fails on a shape, or grows more than
---max-growth times from N to 8N while taking at least --min-ms at 8N (below
+--max-growth times from N to 8N (16 by default) while taking at least --min-ms at 8N (below
 that, process start-up dominates). A shape over the limit is measured again
 with three times the runs before it counts: a linear tool grows 5 to 10
 times, a quadratic one about 64, and the second measurement keeps a noisy
@@ -51,9 +56,9 @@ import rn_typed_bitcode
 SHAPES = {}
 
 
-def shape(base, rust_only=False):
+def shape(base, rust_only=False, reader_only=False):
     def wrap(fn):
-        SHAPES[fn.__name__.rstrip("_")] = (base, fn, rust_only)
+        SHAPES[fn.__name__.rstrip("_")] = (base, fn, rust_only, reader_only)
         return fn
 
     return wrap
@@ -637,6 +642,28 @@ def fp16_conversions_one_block(n):
     return s + "  ret void\n}\n"
 
 
+@shape(4000)
+def struct_return_calls(n):
+    # One caller calls n old struct-return intrinsics: rewriting its block
+    # once per declaration made the pass quadratic.
+    s = "%struct.S = type { i32, i32 }\n"
+    for k in range(n):
+        s += f"declare %struct.S @llvm.aarch64.neon.ld{k}.v8i8.p0(ptr)\n"
+    s += "define void @f(ptr %p) {\n"
+    for k in range(n):
+        s += f"  %r{k} = call %struct.S @llvm.aarch64.neon.ld{k}.v8i8.p0(ptr %p)\n"
+    return s + "  ret void\n}\n"
+
+
+@shape(4000)
+def nvvm_fresh_locals(n):
+    # Each upgrade inserts casts with new slot locals; finding the next slot
+    # must not scan every local already added.
+    s = "declare float @llvm.nvvm.h2f(i16)\ndefine void @f(i16 %x) {\n"
+    s += "".join(f"  %r{k} = call float @llvm.nvvm.h2f(i16 %x)\n" for k in range(n))
+    return s + "  ret void\n}\n"
+
+
 @shape(2000)
 def global_gep_shared_fields(n):
     # Each struct holds the one before it twice: N types, 2^N paths. The
@@ -713,6 +740,17 @@ def shared_wide_parameter_group_calls(n):
     return s + "  ret void\n}\n"
 
 
+@shape(4000, reader_only=True)
+def shared_wide_param_group_functions(n):
+    # n functions sharing one wide parameter group. Printing expands the group
+    # into every declaration, so only the parser, writer and reader are
+    # measured: each of them must scan the group once, not once per function.
+    attrs = " ".join(f'"a{k}"' for k in range(n))
+    return f"attributes #0 = {{ {attrs} }}\n" + "".join(
+        f"declare void @g{k}(i32 #0)\n" for k in range(n)
+    )
+
+
 @shape(1000)
 def shared_wide_call_group(n):
     # n calls sharing one group with n attributes.
@@ -770,6 +808,21 @@ def callbr_dests(n):
     return s + "}\n"
 
 
+@shape(4000, rust_only=True)
+def switch_phi_constexprs(n):
+    # One switch edge per target, each phi taking a removed constexpr: the
+    # switch must be rewritten once, not once per edge.
+    s = "@foo = global i32 0\ndefine i32 @f(i32 %x) {\nentry:\n  switch i32 %x, label %c0 ["
+    s += "".join(f" i32 {k}, label %c{k}" for k in range(1, n))
+    s += " ]\n"
+    for k in range(n):
+        s += (
+            f"c{k}:\n  %r{k} = phi i32 [ or (i32 ptrtoint (ptr @foo to i32), i32 {k + 1}), %entry ]\n"
+            f"  ret i32 %r{k}\n"
+        )
+    return s + "}\n"
+
+
 @shape(1000, rust_only=True)
 def phi_removed_constexprs(n):
     # `or` is no longer a constant expression: C++ rejects the text, while
@@ -806,6 +859,12 @@ def shared_splat_elements(n):
 def shared_zero_elements(n):
     """A global [N x [N x i32]] of one shared zero array."""
     return rn_typed_bitcode.shared_zero_elements(n)
+
+
+@shape(2000)
+def shared_zero_dag(n):
+    """N nested [2 x ...] zero arrays, each constant used twice by the next."""
+    return rn_typed_bitcode.shared_zero_dag(n)
 
 
 def pin_to_one_cpu() -> None:
@@ -847,7 +906,9 @@ def best_of(command: list[str], runs: int, timeout: float) -> tuple[float | None
     return best, ""
 
 
-def measure(args, name: str, size: int, generate, rust_only: bool, runs: int) -> tuple[dict, dict]:
+def measure(
+    args, name: str, size: int, generate, rust_only: bool, reader_only: bool, runs: int
+) -> tuple[dict, dict]:
     rust = args.rust_bin
     times: dict[str, float | None] = {}
     errors: dict[str, str] = {}
@@ -870,6 +931,16 @@ def measure(args, name: str, size: int, generate, rust_only: bool, runs: int) ->
     source.write_text(generated)
     rust_bc = source.with_suffix(".r.bc")
     cxx_bc = source.with_suffix(".c.bc")
+
+    if reader_only:
+        record("rust as", [str(rust / "llvm-as-rust"), "-o", str(rust_bc), str(source)])
+        record(
+            "rust as -nv",
+            [str(rust / "llvm-as-rust"), "-disable-verify", "-o", os.devnull, str(source)],
+        )
+        if "rust as" not in errors:
+            record("rust dis -d", [str(rust / "llvm-dis-rust"), "-disable-output", str(rust_bc)])
+        return times, errors
 
     record("rust as", [str(rust / "llvm-as-rust"), "-o", str(rust_bc), str(source)])
     record("rust as -nv", [str(rust / "llvm-as-rust"), "-disable-verify", "-o", os.devnull, str(source)])
@@ -900,14 +971,15 @@ def main() -> int:
     parser.add_argument("--shape", action="append", default=[], help="only this shape (repeatable)")
     parser.add_argument("--runs", type=positive_int, default=3, help="runs per tool and size, best taken")
     parser.add_argument("--timeout", type=float, default=120.0, help="seconds per run")
-    parser.add_argument("--max-growth", type=float, default=24.0)
+    parser.add_argument("--max-growth", type=float, default=16.0)
     parser.add_argument("--min-ms", type=float, default=25.0)
     parser.add_argument("--check", action="store_true", help="exit 1 on a failure or super-linear growth")
     parser.add_argument("--list", action="store_true", help="list the shapes and exit")
     args = parser.parse_args()
     if args.list:
-        for name, (base, _, rust_only) in SHAPES.items():
-            print(f"{name:28s} N={base}{'  (Rust only)' if rust_only else ''}")
+        for name, (base, _, rust_only, reader_only) in SHAPES.items():
+            note = "  (reader only)" if reader_only else "  (Rust only)" if rust_only else ""
+            print(f"{name:28s} N={base}{note}")
         return 0
     unknown = [name for name in args.shape if name not in SHAPES]
     if unknown:
@@ -915,11 +987,15 @@ def main() -> int:
     args.out.mkdir(parents=True, exist_ok=True)
 
     problems = []
-    for name, (base, generate, rust_only) in SHAPES.items():
+    for name, (base, generate, rust_only, reader_only) in SHAPES.items():
         if args.shape and name not in args.shape:
             continue
-        small, small_errors = measure(args, name, base, generate, rust_only, args.runs)
-        large, large_errors = measure(args, name, base * 8, generate, rust_only, args.runs)
+        small, small_errors = measure(
+            args, name, base, generate, rust_only, reader_only, args.runs
+        )
+        large, large_errors = measure(
+            args, name, base * 8, generate, rust_only, reader_only, args.runs
+        )
 
         def too_fast_growing() -> list[str]:
             return [
@@ -937,8 +1013,12 @@ def main() -> int:
             # first pair by pair: mixing the rounds (the best small time of
             # one, the best large time of the other) can make a linear tool
             # look super-linear.
-            again_small, _ = measure(args, name, base, generate, rust_only, args.runs * 3)
-            again_large, _ = measure(args, name, base * 8, generate, rust_only, args.runs * 3)
+            again_small, _ = measure(
+                args, name, base, generate, rust_only, reader_only, args.runs * 3
+            )
+            again_large, _ = measure(
+                args, name, base * 8, generate, rust_only, reader_only, args.runs * 3
+            )
             for key in small:
                 if again_small.get(key) is not None and again_large.get(key) is not None:
                     small[key], large[key] = again_small[key], again_large[key]

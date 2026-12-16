@@ -3110,6 +3110,7 @@ fn inline_group_text(function: &Function) -> String {
 
 pub(crate) fn ordered_named_types(module: &Module) -> Vec<TypeId> {
     let mut seen = FastHashSet::default();
+    let mut seen_constants: FastHashSet<ConstId> = FastHashSet::default();
     let mut seen_attrs: FastHashSet<(usize, usize)> = FastHashSet::default();
     let mut named_by_name: FastHashMap<&str, TypeId> = FastHashMap::default();
     for &id in &module.named_types {
@@ -3127,7 +3128,7 @@ pub(crate) fn ordered_named_types(module: &Module) -> Vec<TypeId> {
         let global = &module.globals[id];
         collect_type_order(module, global.ty, &mut seen, &mut ordered);
         if let Some(init) = global.init {
-            collect_constant_types(module, init, &mut seen, &mut ordered);
+            collect_constant_types(module, init, &mut seen, &mut seen_constants, &mut ordered);
         }
     }
     for id in module.ordered_functions() {
@@ -3149,6 +3150,7 @@ pub(crate) fn ordered_named_types(module: &Module) -> Vec<TypeId> {
                     module,
                     &function.insts[inst_id],
                     &mut seen,
+                    &mut seen_constants,
                     &mut ordered,
                     &named_by_name,
                     &mut seen_attrs,
@@ -3160,7 +3162,13 @@ pub(crate) fn ordered_named_types(module: &Module) -> Vec<TypeId> {
         match metadata {
             Metadata::Value { ty, value } => {
                 collect_type_order(module, *ty, &mut seen, &mut ordered);
-                collect_constant_types(module, *value, &mut seen, &mut ordered);
+                collect_constant_types(
+                    module,
+                    *value,
+                    &mut seen,
+                    &mut seen_constants,
+                    &mut ordered,
+                );
             }
             Metadata::LocalValue { ty, .. } => {
                 collect_type_order(module, *ty, &mut seen, &mut ordered);
@@ -3208,11 +3216,12 @@ fn collect_operand_types(
     module: &Module,
     operand: Operand,
     seen: &mut FastHashSet<TypeId>,
+    seen_constants: &mut FastHashSet<ConstId>,
     ordered: &mut Vec<TypeId>,
 ) {
     collect_type_order(module, operand.ty, seen, ordered);
     if let OperandKind::Const(id) = operand.kind() {
-        collect_constant_types(module, id, seen, ordered);
+        collect_constant_types(module, id, seen, seen_constants, ordered);
     }
 }
 
@@ -3220,62 +3229,66 @@ fn collect_constant_types(
     module: &Module,
     id: ConstId,
     seen: &mut FastHashSet<TypeId>,
+    seen_constants: &mut FastHashSet<ConstId>,
     ordered: &mut Vec<TypeId>,
 ) {
+    if !seen_constants.insert(id) {
+        return;
+    }
     collect_type_order(module, module.constant(id).ty, seen, ordered);
     match &module.constant(id).kind {
         ConstKind::Expr(ConstExpr::Gep(gep)) => {
             collect_type_order(module, gep.source_ty, seen, ordered);
-            collect_operand_types(module, gep.ptr, seen, ordered);
+            collect_operand_types(module, gep.ptr, seen, seen_constants, ordered);
             for index in &gep.indices {
-                collect_operand_types(module, index.value, seen, ordered);
+                collect_operand_types(module, index.value, seen, seen_constants, ordered);
             }
         }
         ConstKind::Expr(ConstExpr::Cast { value, .. }) => {
-            collect_operand_types(module, *value, seen, ordered);
+            collect_operand_types(module, *value, seen, seen_constants, ordered);
         }
         ConstKind::Expr(ConstExpr::Unary { value, .. }) => {
-            collect_operand_types(module, *value, seen, ordered);
+            collect_operand_types(module, *value, seen, seen_constants, ordered);
         }
         ConstKind::Expr(ConstExpr::Select {
             cond,
             true_value,
             false_value,
         }) => {
-            collect_operand_types(module, *cond, seen, ordered);
-            collect_operand_types(module, *true_value, seen, ordered);
-            collect_operand_types(module, *false_value, seen, ordered);
+            collect_operand_types(module, *cond, seen, seen_constants, ordered);
+            collect_operand_types(module, *true_value, seen, seen_constants, ordered);
+            collect_operand_types(module, *false_value, seen, seen_constants, ordered);
         }
         ConstKind::Expr(ConstExpr::Cmp { lhs, rhs, .. })
         | ConstKind::Expr(ConstExpr::Binary { lhs, rhs, .. }) => {
-            collect_operand_types(module, *lhs, seen, ordered);
-            collect_operand_types(module, *rhs, seen, ordered);
+            collect_operand_types(module, *lhs, seen, seen_constants, ordered);
+            collect_operand_types(module, *rhs, seen, seen_constants, ordered);
         }
         ConstKind::Expr(ConstExpr::DsoLocalEquivalent { value })
         | ConstKind::Expr(ConstExpr::NoCfi { value }) => {
-            collect_operand_types(module, *value, seen, ordered);
+            collect_operand_types(module, *value, seen, seen_constants, ordered);
         }
         ConstKind::Expr(ConstExpr::InsertElement {
             vector,
             value,
             index,
         }) => {
-            collect_operand_types(module, *vector, seen, ordered);
-            collect_operand_types(module, *value, seen, ordered);
-            collect_operand_types(module, *index, seen, ordered);
+            collect_operand_types(module, *vector, seen, seen_constants, ordered);
+            collect_operand_types(module, *value, seen, seen_constants, ordered);
+            collect_operand_types(module, *index, seen, seen_constants, ordered);
         }
         ConstKind::Expr(ConstExpr::ExtractElement { vector, index }) => {
-            collect_operand_types(module, *vector, seen, ordered);
-            collect_operand_types(module, *index, seen, ordered);
+            collect_operand_types(module, *vector, seen, seen_constants, ordered);
+            collect_operand_types(module, *index, seen, seen_constants, ordered);
         }
         ConstKind::Expr(ConstExpr::ShuffleVector { lhs, rhs, mask }) => {
-            collect_operand_types(module, *lhs, seen, ordered);
-            collect_operand_types(module, *rhs, seen, ordered);
-            collect_operand_types(module, *mask, seen, ordered);
+            collect_operand_types(module, *lhs, seen, seen_constants, ordered);
+            collect_operand_types(module, *rhs, seen, seen_constants, ordered);
+            collect_operand_types(module, *mask, seen, seen_constants, ordered);
         }
         ConstKind::Expr(ConstExpr::Ptrauth { operands }) => {
             for operand in operands {
-                collect_operand_types(module, *operand, seen, ordered);
+                collect_operand_types(module, *operand, seen, seen_constants, ordered);
             }
         }
         _ => {}
@@ -3317,6 +3330,7 @@ fn collect_instruction_types(
     module: &Module,
     inst: &Instruction,
     seen: &mut FastHashSet<TypeId>,
+    seen_constants: &mut FastHashSet<ConstId>,
     ordered: &mut Vec<TypeId>,
     named_by_name: &FastHashMap<&str, TypeId>,
     seen_attrs: &mut FastHashSet<(usize, usize)>,
@@ -3328,15 +3342,15 @@ fn collect_instruction_types(
         InstKind::VaArg { ty, .. } => collect_type_order(module, *ty, seen, ordered),
         InstKind::LandingPad { ty, .. } => collect_type_order(module, *ty, seen, ordered),
         InstKind::Store { value, ptr, .. } => {
-            collect_operand_types(module, *value, seen, ordered);
-            collect_operand_types(module, *ptr, seen, ordered);
+            collect_operand_types(module, *value, seen, seen_constants, ordered);
+            collect_operand_types(module, *ptr, seen, seen_constants, ordered);
         }
         InstKind::ExtractValue { aggregate, .. } => {
-            collect_operand_types(module, *aggregate, seen, ordered);
+            collect_operand_types(module, *aggregate, seen, seen_constants, ordered);
         }
         InstKind::InsertValue { data, .. } => {
-            collect_operand_types(module, data.aggregate, seen, ordered);
-            collect_operand_types(module, data.value, seen, ordered);
+            collect_operand_types(module, data.aggregate, seen, seen_constants, ordered);
+            collect_operand_types(module, data.value, seen, seen_constants, ordered);
         }
         InstKind::Call { data, .. }
         | InstKind::CallBr { data, .. }
@@ -3366,7 +3380,7 @@ fn collect_instruction_types(
             }
             for bundle in &data.operand_bundles {
                 for input in &bundle.inputs {
-                    collect_operand_types(module, *input, seen, ordered);
+                    collect_operand_types(module, *input, seen, seen_constants, ordered);
                 }
             }
         }
