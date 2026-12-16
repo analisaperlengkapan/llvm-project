@@ -1316,8 +1316,8 @@ impl<'a> Writer<'a> {
                 .and_then(|name| self.type_text_named.get(&name).copied())
         } else {
             self.build_type_text_maps(needle.len());
-            if needle.len() > self.type_text_max.get() {
-                find_type_text(self.module, needle)
+            let mapped = if needle.len() > self.type_text_max.get() {
+                None
             } else {
                 self.type_text_exact
                     .borrow()
@@ -1333,7 +1333,8 @@ impl<'a> Writer<'a> {
                             .as_ref()
                             .and_then(|compact| compact.get(&text).copied())
                     })
-            }
+            };
+            mapped.or_else(|| find_type_text(self.module, needle))
         };
         let Some(id) = found else {
             return Err(Error::bitcode(format!(
@@ -5491,8 +5492,8 @@ impl TypeTextLookup {
             return *cached;
         }
         self.build(module, text.len());
-        let found = if text.len() > self.max_len {
-            find_type_text(module, text)
+        let mapped = if text.len() > self.max_len {
+            None
         } else {
             self.exact
                 .as_ref()
@@ -5507,6 +5508,7 @@ impl TypeTextLookup {
                         .and_then(|compact| compact.get(&needle).copied())
                 })
         };
+        let found = mapped.or_else(|| find_type_text(module, text));
         self.cache.insert(text.to_string(), found);
         found
     }
