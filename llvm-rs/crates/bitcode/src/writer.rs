@@ -1406,7 +1406,7 @@ impl<'a> Writer<'a> {
             return Ok(Arc::clone(expanded));
         }
         let group = (attrs.len() == 1)
-            .then(|| attrs[0].0.trim().strip_prefix('#')?.parse().ok())
+            .then(|| attrs[0].0.trim().strip_prefix('#')?.parse::<u32>().ok())
             .flatten();
         if let Some(expanded) = group.and_then(|group| self.attr_group_expansions.get(&group)) {
             return Ok(Arc::clone(expanded));
@@ -1451,14 +1451,41 @@ impl<'a> Writer<'a> {
         if attrs.is_empty() {
             return Ok(Arc::default());
         }
+        let group = (attrs.len() == 1)
+            .then(|| attrs[0].0.trim().strip_prefix('#')?.parse::<u32>().ok())
+            .flatten();
         let key = Arc::as_ptr(attrs) as usize;
-        if let Some(expanded) = self.function_attr_expansions_arc.get(&key) {
+        if group.is_some()
+            && let Some(expanded) = self.function_attr_expansions_arc.get(&key)
+        {
             return Ok(Arc::clone(expanded));
         }
         let expanded = self.expand_function_attributes_cached(attrs)?;
-        self.function_attr_expansions_arc
-            .insert(key, Arc::clone(&expanded));
+        if group.is_some() {
+            self.function_attr_expansions_arc
+                .insert(key, Arc::clone(&expanded));
+        }
         Ok(expanded)
+    }
+
+    /// Separates a function's `align` attribute from the rest, which the
+    /// bitcode keeps in a dedicated record.
+    fn split_function_align(mut attrs: Arc<Vec<Attribute>>) -> (Option<u64>, Arc<Vec<Attribute>>) {
+        let mut align = None;
+        if attrs
+            .iter()
+            .any(|attr| parse_align_attribute(&attr.0).is_some())
+        {
+            Arc::make_mut(&mut attrs).retain(|attr| {
+                if let Some(value) = parse_align_attribute(&attr.0) {
+                    align = Some(value);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        (align, attrs)
     }
 
     /// `expand_attributes` with the same pointer cache for shared call and
@@ -1470,13 +1497,20 @@ impl<'a> Writer<'a> {
         if attrs.is_empty() {
             return Ok(Arc::default());
         }
+        let group = (attrs.len() == 1)
+            .then(|| attrs[0].0.trim().strip_prefix('#')?.parse::<u32>().ok())
+            .flatten();
         let key = Arc::as_ptr(attrs) as usize;
-        if let Some(expanded) = self.expanded_attributes_arc.get(&key) {
+        if group.is_some()
+            && let Some(expanded) = self.expanded_attributes_arc.get(&key)
+        {
             return Ok(Arc::clone(expanded));
         }
         let expanded = expand_attributes(self.module, attrs)?;
-        self.expanded_attributes_arc
-            .insert(key, Arc::clone(&expanded));
+        if group.is_some() {
+            self.expanded_attributes_arc
+                .insert(key, Arc::clone(&expanded));
+        }
         Ok(expanded)
     }
 
@@ -1492,7 +1526,7 @@ impl<'a> Writer<'a> {
             return Ok(Arc::default());
         }
         let group = (attrs.len() == 1)
-            .then(|| attrs[0].0.trim().strip_prefix('#')?.parse().ok())
+            .then(|| attrs[0].0.trim().strip_prefix('#')?.parse::<u32>().ok())
             .flatten();
         let key = (
             group,
@@ -1503,19 +1537,32 @@ impl<'a> Writer<'a> {
             },
             ty,
         );
-        if let Some(filtered) = self.filtered_attributes.get(&key) {
+        // Only group references repeat; an inline list has its own `Arc`
+        // each time, so caching it would retain one entry per call site.
+        if group.is_some()
+            && let Some(filtered) = self.filtered_attributes.get(&key)
+        {
             return Ok(Arc::clone(filtered));
         }
         let ty = self.module.types.get(ty).clone();
         let expanded = self.expand_attributes_arc(attrs)?;
-        let filtered: Arc<Vec<Attribute>> = Arc::new(
-            expanded
-                .iter()
-                .filter(|attr| attribute_valid_for_type(self.module, attr, &ty))
-                .cloned()
-                .collect(),
-        );
-        self.filtered_attributes.insert(key, Arc::clone(&filtered));
+        let mut kept = Vec::with_capacity(expanded.len());
+        let mut dropped = false;
+        for attr in expanded.iter() {
+            if attribute_valid_for_type(self.module, attr, &ty) {
+                kept.push(attr.clone());
+            } else {
+                dropped = true;
+            }
+        }
+        let filtered = if dropped {
+            Arc::new(kept)
+        } else {
+            Arc::clone(&expanded)
+        };
+        if group.is_some() {
+            self.filtered_attributes.insert(key, Arc::clone(&filtered));
+        }
         Ok(filtered)
     }
 
@@ -1590,30 +1637,33 @@ impl<'a> Writer<'a> {
             }
             let expanded = self.expand_function_attributes_arc(&function.attrs)?;
             let key = Arc::as_ptr(&expanded) as usize;
-            let (function_align, function_attrs) =
+            let group = (function.attrs.len() == 1)
+                .then(|| {
+                    function.attrs[0]
+                        .0
+                        .trim()
+                        .strip_prefix('#')?
+                        .parse::<u32>()
+                        .ok()
+                })
+                .flatten();
+            let cacheable = group.is_some()
+                || expanded
+                    .iter()
+                    .any(|attr| parse_align_attribute(&attr.0).is_some());
+            let (function_align, function_attrs) = if cacheable {
                 match self.function_attr_aligns.get(&key).cloned() {
                     Some(cached) => cached,
                     None => {
-                        let mut function_align = None;
-                        let mut function_attrs = expanded;
-                        if function_attrs
-                            .iter()
-                            .any(|attr| parse_align_attribute(&attr.0).is_some())
-                        {
-                            Arc::make_mut(&mut function_attrs).retain(|attr| {
-                                if let Some(value) = parse_align_attribute(&attr.0) {
-                                    function_align = Some(value);
-                                    false
-                                } else {
-                                    true
-                                }
-                            });
-                        }
+                        let (align, attrs) = Self::split_function_align(expanded);
                         self.function_attr_aligns
-                            .insert(key, (function_align, Arc::clone(&function_attrs)));
-                        (function_align, function_attrs)
+                            .insert(key, (align, Arc::clone(&attrs)));
+                        (align, attrs)
                     }
-                };
+                }
+            } else {
+                Self::split_function_align(expanded)
+            };
             if let Some(value) = function_align {
                 self.function_aligns.insert(function_id, value);
             }

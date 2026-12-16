@@ -2832,6 +2832,9 @@ impl Reader {
                 Some((id, ty, new_ty))
             })
             .collect();
+        if targets.is_empty() {
+            return;
+        }
 
         let call_sites = self.call_sites_by_callee();
         for (fid, old_ty, new_ty) in targets {
@@ -3015,6 +3018,9 @@ impl Reader {
                 continue;
             }
             targets.push((fid, ret, params, varargs, fields));
+        }
+        if targets.is_empty() {
+            return Ok(());
         }
         let call_sites = self.call_sites_by_callee();
         let mut next_slots: FastHashMap<FuncId, u32> = FastHashMap::default();
@@ -3238,6 +3244,9 @@ impl Reader {
                 )
             })
             .collect();
+        if old_pointer_suffixes.is_empty() {
+            return;
+        }
         let mut merges = Vec::new();
         for fid in functions {
             if !self.module.functions[fid].is_declaration {
