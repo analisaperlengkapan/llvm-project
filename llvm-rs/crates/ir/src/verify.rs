@@ -1671,6 +1671,36 @@ fn verify_call_signature(
     }
 }
 
+/// Verifier::visitInstruction: whether an invoke may call `name`. Anything
+/// that is not an intrinsic may be invoked; of the intrinsics, only these.
+fn invokable_intrinsic(name: &str) -> bool {
+    // Overloaded ones carry a type suffix after a dot.
+    const INVOKABLE: [&str; 17] = [
+        "llvm.donothing",
+        "llvm.seh.try.begin",
+        "llvm.seh.try.end",
+        "llvm.seh.scope.begin",
+        "llvm.seh.scope.end",
+        "llvm.coro.resume",
+        "llvm.coro.destroy",
+        "llvm.coro.await.suspend.void",
+        "llvm.coro.await.suspend.bool",
+        "llvm.coro.await.suspend.handle",
+        "llvm.experimental.patchpoint.void",
+        "llvm.experimental.patchpoint",
+        "llvm.fake.use",
+        "llvm.experimental.gc.statepoint",
+        "llvm.wasm.throw",
+        "llvm.wasm.rethrow",
+        "llvm.bpf.unwind.exit",
+    ];
+    !name.starts_with("llvm.")
+        || INVOKABLE.iter().any(|base| {
+            name.strip_prefix(base)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+        })
+}
+
 /// The first signature error visitCallBase reports for a call, if any.
 fn call_signature_error(
     module: &Module,
@@ -2896,6 +2926,16 @@ fn verify_instruction(
             }
             if verify_call_signature(module, data, result_ty, errors) {
                 verify_call_attributes(module, data, "an invoke", errors);
+                if let OperandKind::Function(id) = callee.kind()
+                    && let Some(target) = module.functions.try_get(id)
+                    && !invokable_intrinsic(module.name(target.name))
+                {
+                    errors.push(Error::verify(
+                        "Cannot invoke an intrinsic other than donothing, patchpoint, \
+                         statepoint, coro_resume, coro_destroy, clang.arc.attachedcall, \
+                         wasm.(re)throw or bpf.unwind.exit",
+                    ));
+                }
             }
             for bundle in operand_bundles {
                 for input in &bundle.inputs {
