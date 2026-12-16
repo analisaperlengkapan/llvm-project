@@ -212,7 +212,7 @@ fn finish_parsed_module(
     }
     parser.check_pending_callee_addrspaces()?;
     normalize_function_aligns(&mut parser.module);
-    resolve_global_attr_groups(&mut parser);
+    resolve_global_attr_groups(&mut parser)?;
     parser.module.upgrade_clang_arc_use();
     upgrade_convert_fp16_intrinsics(&mut parser.module)?;
     parser.module.drop_invalid_debug_info(false);
@@ -504,7 +504,7 @@ fn is_legacy_nvvm_intrinsic(name: &str, params: usize) -> bool {
     )
 }
 
-fn resolve_global_attr_groups(parser: &mut Parser<'_>) {
+fn resolve_global_attr_groups(parser: &mut Parser<'_>) -> core::result::Result<(), ParseError> {
     let pending = std::mem::take(&mut parser.pending_global_attr_groups);
     let mut next_group = parser
         .module
@@ -512,7 +512,7 @@ fn resolve_global_attr_groups(parser: &mut Parser<'_>) {
         .iter()
         .map(|(id, _)| *id)
         .max()
-        .map_or(0, |id| id + 1);
+        .map_or(Some(0), |id| id.checked_add(1));
     let mut combined: FastHashMap<(Option<u32>, String), u32> = FastHashMap::default();
     for (global, base, inline) in pending {
         // A group reference alone keeps the group: it is already canonical,
@@ -555,12 +555,15 @@ fn resolve_global_attr_groups(parser: &mut Parser<'_>) {
         strings.sort_by(|left, right| attribute_key(&left.0).cmp(attribute_key(&right.0)));
         keywords.extend(strings);
         let body = canonicalize_attribute_group(&keywords);
-        let id = next_group;
-        next_group += 1;
+        let Some(id) = next_group else {
+            return Err(parser.error("too many attribute groups".to_string()));
+        };
+        next_group = id.checked_add(1);
         parser.module.push_attr_group(id, body);
         parser.module.globals[global].attr_group = Some(id);
         combined.insert((base, inline_text), id);
     }
+    Ok(())
 }
 
 fn minmax_type_suffix(types: &crate::ty::TypeTable, ty: &Type) -> Option<String> {

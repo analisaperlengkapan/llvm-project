@@ -1481,7 +1481,7 @@ fn attr_identity(attrs: &[Attribute]) -> AttrIdentity {
 #[derive(Default)]
 struct AttrCheckCache {
     groups: FastHashSet<(AttrSlot, Option<u32>, u32)>,
-    sets: FastHashSet<u32>,
+    sets: FastHashSet<(u32, usize)>,
     expanded: FastHashSet<(AttrSlot, Option<TypeId>, usize, usize)>,
     expanded_sets: FastHashSet<(usize, usize, usize)>,
     immarg_ranges: FastHashMap<AttrIdentity, Option<(i128, i128)>>,
@@ -2063,7 +2063,7 @@ fn verify_attribute_set(
         group
             .is_none()
             .then_some((attrs.as_ptr() as usize, attrs.len(), param_count));
-    if group.is_some_and(|group| checked.sets.contains(&group))
+    if group.is_some_and(|group| checked.sets.contains(&(group, param_count)))
         || expanded_key.is_some_and(|key| checked.expanded_sets.contains(&key))
     {
         return;
@@ -2073,7 +2073,7 @@ fn verify_attribute_set(
     let vscale = effective_attribute(module, attrs, "vscale_range");
     if allocsize.is_none() && vscale.is_none() {
         if let Some(group) = group {
-            checked.sets.insert(group);
+            checked.sets.insert((group, param_count));
         }
         if let Some(key) = expanded_key {
             checked.expanded_sets.insert(key);
@@ -2133,7 +2133,7 @@ fn verify_attribute_set(
     }
     if errors.len() == before {
         if let Some(group) = group {
-            checked.sets.insert(group);
+            checked.sets.insert((group, param_count));
         }
         if let Some(key) = expanded_key {
             checked.expanded_sets.insert(key);

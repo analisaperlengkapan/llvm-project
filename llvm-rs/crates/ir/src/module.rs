@@ -373,10 +373,28 @@ struct AggregateKey {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum MetadataValueKey {
     Scalar(ConstantKey),
-    Aggregate(TypeId, Vec<MetadataValueKey>),
+    Aggregate(TypeId, Vec<u32>),
     String(TypeId, Vec<u8>),
     MetadataString(TypeId, Vec<u8>),
     Unsupported(TypeId, ConstId),
+}
+
+#[derive(Default)]
+struct MetadataValueKeyInterner {
+    entries: Vec<MetadataValueKey>,
+    ids: FastHashMap<MetadataValueKey, u32>,
+}
+
+impl MetadataValueKeyInterner {
+    fn intern(&mut self, key: MetadataValueKey) -> u32 {
+        if let Some(&id) = self.ids.get(&key) {
+            return id;
+        }
+        let id = self.entries.len() as u32;
+        self.entries.push(key.clone());
+        self.ids.insert(key, id);
+        id
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1398,10 +1416,11 @@ impl Module {
         &self,
         id: ConstId,
         visiting: &mut Vec<bool>,
-        cache: &mut FastHashMap<ConstId, MetadataValueKey>,
-    ) -> MetadataValueKey {
-        if let Some(key) = cache.get(&id) {
-            return key.clone();
+        cache: &mut FastHashMap<ConstId, u32>,
+        keys: &mut MetadataValueKeyInterner,
+    ) -> u32 {
+        if let Some(&key) = cache.get(&id) {
+            return key;
         }
         let constant = self.constants.get(id);
         let ty = constant.ty;
@@ -1409,29 +1428,30 @@ impl Module {
             ConstKind::Aggregate(elements) => {
                 let index = id.index();
                 if visiting.get(index).copied().unwrap_or(false) {
-                    return MetadataValueKey::Unsupported(ty, id);
+                    return keys.intern(MetadataValueKey::Unsupported(ty, id));
                 }
                 if visiting.len() <= index {
                     visiting.resize(index + 1, false);
                 }
                 visiting[index] = true;
-                let key = MetadataValueKey::Aggregate(
-                    ty,
-                    elements
-                        .iter()
-                        .map(|element| self.metadata_value_key(*element, visiting, cache))
-                        .collect(),
-                );
+                let children = elements
+                    .iter()
+                    .map(|element| self.metadata_value_key(*element, visiting, cache, keys))
+                    .collect();
                 visiting[index] = false;
-                key
+                keys.intern(MetadataValueKey::Aggregate(ty, children))
             }
-            ConstKind::String(bytes) => MetadataValueKey::String(ty, bytes.clone()),
-            ConstKind::MetadataString(bytes) => MetadataValueKey::MetadataString(ty, bytes.clone()),
-            _ => ConstantKey::new(constant)
-                .map(MetadataValueKey::Scalar)
-                .unwrap_or(MetadataValueKey::Unsupported(ty, id)),
+            ConstKind::String(bytes) => keys.intern(MetadataValueKey::String(ty, bytes.clone())),
+            ConstKind::MetadataString(bytes) => {
+                keys.intern(MetadataValueKey::MetadataString(ty, bytes.clone()))
+            }
+            _ => keys.intern(
+                ConstantKey::new(constant)
+                    .map(MetadataValueKey::Scalar)
+                    .unwrap_or(MetadataValueKey::Unsupported(ty, id)),
+            ),
         };
-        cache.insert(id, key.clone());
+        cache.insert(id, key);
         key
     }
 
@@ -1543,7 +1563,7 @@ impl Module {
             std::mem::take(&mut self.metadata_redirects),
         );
         let mut nodes: FastHashMap<MetadataNodeKey, MetadataId> = FastHashMap::default();
-        let mut values: FastHashMap<MetadataValueKey, MetadataId> = FastHashMap::default();
+        let mut values: FastHashMap<u32, MetadataId> = FastHashMap::default();
         let order = MetadataOrder::new(
             self.metadata.len(),
             &self.metadata_definition_order,
@@ -2260,7 +2280,7 @@ impl Module {
         ids: &[MetadataId],
         canonical: &mut CanonicalMap,
         nodes: &mut FastHashMap<MetadataNodeKey, MetadataId>,
-        values: &mut FastHashMap<MetadataValueKey, MetadataId>,
+        values: &mut FastHashMap<u32, MetadataId>,
         order: &MetadataOrder,
     ) {
         enum Frame {
@@ -2269,7 +2289,8 @@ impl Module {
         }
         let mut visiting = vec![false; self.metadata.len()];
         let mut constant_visiting = vec![false; self.constants.len()];
-        let mut constant_keys: FastHashMap<ConstId, MetadataValueKey> = FastHashMap::default();
+        let mut constant_keys: FastHashMap<ConstId, u32> = FastHashMap::default();
+        let mut value_keys = MetadataValueKeyInterner::default();
         let mut self_ref_nodes: FastHashMap<MetadataNodeKey, MetadataId> = FastHashMap::default();
         let raw_operands: FastHashMap<MetadataId, Vec<MetadataOperand>> = ids
             .iter()
@@ -2387,6 +2408,7 @@ impl Module {
                                         *value,
                                         &mut constant_visiting,
                                         &mut constant_keys,
+                                        &mut value_keys,
                                     );
                                     let target = *values.entry(key).or_insert(id);
                                     canonical.insert(id, target);
@@ -5100,6 +5122,40 @@ impl Module {
     }
 
     pub fn fold_trivial_constants(&mut self) {
+        fn folds_to_zero(
+            constants: &ConstantPool,
+            id: ConstId,
+            visiting: &mut FastHashSet<ConstId>,
+        ) -> bool {
+            if !visiting.insert(id) {
+                return false;
+            }
+            let result = match &constants[id].kind {
+                ConstKind::Int(0) => true,
+                ConstKind::Expr(ConstExpr::Cast {
+                    op: CastOp::BitCast,
+                    value,
+                }) => match value.kind() {
+                    OperandKind::Const(source) => folds_to_zero(constants, source, visiting),
+                    _ => false,
+                },
+                ConstKind::Expr(ConstExpr::Gep(gep)) if gep.inrange.is_none() => {
+                    let Some(source) = operand_const_id(gep.ptr) else {
+                        visiting.remove(&id);
+                        return false;
+                    };
+                    folds_to_zero(constants, source, visiting)
+                        && gep.indices.iter().all(|index| {
+                            operand_const_id(index.value)
+                                .is_some_and(|index| folds_to_zero(constants, index, visiting))
+                        })
+                }
+                _ => false,
+            };
+            visiting.remove(&id);
+            result
+        }
+
         fn trivial_source(constants: &ConstantPool, id: ConstId) -> Option<ConstId> {
             let source = match &constants[id].kind {
                 ConstKind::Expr(ConstExpr::Cast {
@@ -5113,7 +5169,7 @@ impl Module {
                     if gep.inrange.is_none()
                         && gep.indices.iter().all(|index| {
                             operand_const_id(index.value).is_some_and(|index| {
-                                matches!(constants[index].kind, ConstKind::Int(0))
+                                folds_to_zero(constants, index, &mut FastHashSet::default())
                             })
                         }) =>
                 {
