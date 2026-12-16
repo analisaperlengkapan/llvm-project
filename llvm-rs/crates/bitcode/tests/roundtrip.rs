@@ -4921,3 +4921,20 @@ fn location_atom_groups_past_60_bits_read_as_zero() {
         printed.replace("atomGroup: 1152921504606846975, ", "")
     );
 }
+
+#[test]
+fn type_attribute_naming_a_function_type_with_a_struct_result() {
+    // `%S ()` starts like the struct name `%S`; the writer must resolve the
+    // whole function type (CodeGen/*/statepoint-call-lowering.ll).
+    let source = "%S = type { i64 }\n\
+        declare %S @f()\n\
+        declare void @g(ptr)\n\
+        define void @h() {\n  call void @g(ptr elementtype(%S ()) @f)\n  ret void\n}\n";
+    let mut module = parse_module(source).expect("parse");
+    let bytes = write_bitcode(&mut module).expect("write");
+    let printed = print_module(&read_bitcode(&bytes).expect("read"));
+    assert!(
+        printed.contains("call void @g(ptr elementtype(%S ()) @f)"),
+        "{printed}"
+    );
+}

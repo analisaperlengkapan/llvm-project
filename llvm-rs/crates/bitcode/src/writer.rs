@@ -1273,9 +1273,8 @@ impl<'a> Writer<'a> {
         if let Some(id) = self.type_text_cache.borrow().get(needle) {
             return Ok(*id);
         }
-        let found = if let Some(name) = needle.strip_prefix('%') {
-            unescape_bytes(name.trim_matches('"'))
-                .and_then(|name| self.type_text_named.get(&name).copied())
+        let found = if let Some(name) = whole_type_name(needle) {
+            unescape_bytes(name).and_then(|name| self.type_text_named.get(&name).copied())
         } else if let Some(id) = parse_type_text(self.module, needle) {
             Some(id)
         } else {
@@ -5310,6 +5309,21 @@ fn enumerate_type_order(module: &Module) -> Vec<TypeId> {
         visit(module, id, &mut state, &mut order, &mut stack);
     }
     order
+}
+
+/// The struct name when `text` is exactly `%name` or `%"name"`, and not a
+/// longer type that starts with one, such as the function type `%S ()`.
+fn whole_type_name(text: &str) -> Option<&str> {
+    let name = text.strip_prefix('%')?;
+    if let Some(quoted) = name.strip_prefix('"') {
+        let inner = quoted.strip_suffix('"')?;
+        return (!inner.contains('"')).then_some(inner);
+    }
+    (!name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-$._".contains(&byte)))
+    .then_some(name)
 }
 
 fn collect_constant_type_roots(module: &Module, id: ConstId, roots: &mut Vec<TypeId>) {
