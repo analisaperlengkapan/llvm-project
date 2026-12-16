@@ -35,11 +35,12 @@ It is measured with llvm-dis only:
   C++ dis          the oracle, for comparison                      (--cxx-bin)
 
 --check fails when a Rust tool fails on a shape, or grows more than
---max-growth times from N to 8N (10 by default) while taking at least --min-ms at 8N (below
+--max-growth times from N to 8N (16 by default) while taking at least --min-ms at 8N (below
 that, process start-up dominates). A shape over the limit is measured again
 with three times the runs before it counts: a linear tool grows 5 to 10
 times, a quadratic one about 64, and the second measurement keeps a noisy
-machine from failing the first kind.
+machine from failing the first kind. The limit of 16 leaves room above
+n log n growth (10.4x at N=1,000) and catches n^1.5 (22.6x).
 """
 
 from __future__ import annotations
@@ -743,10 +744,12 @@ def shared_wide_attribute_group(n):
     )
 
 
-@shape(1000)
+@shape(1000, rust_only=True)
 def shared_wide_parameter_group_calls(n):
     # n calls to one declaration whose parameter group has n attributes: the
-    # verifier expanded that group again for every call.
+    # verifier expanded that group again for every call. Rust only: C++ text
+    # has no `#N` on a parameter ("expected ')' at end of argument list"),
+    # which only llvm-rs's parser accepts.
     attrs = " ".join(f'"a{k}"' for k in range(n))
     s = f"attributes #0 = {{ {attrs} }}\ndeclare void @g(i32 #0)\n"
     s += "define void @f() {\n"
@@ -754,11 +757,12 @@ def shared_wide_parameter_group_calls(n):
     return s + "  ret void\n}\n"
 
 
-@shape(4000, reader_only=True)
+@shape(4000, rust_only=True, reader_only=True)
 def shared_wide_param_group_functions(n):
     # n functions sharing one wide parameter group. Printing expands the group
     # into every declaration, so only the parser, writer and reader are
     # measured: each of them must scan the group once, not once per function.
+    # Rust only, for the `#N` on a parameter that C++ text has no syntax for.
     attrs = " ".join(f'"a{k}"' for k in range(n))
     return f"attributes #0 = {{ {attrs} }}\n" + "".join(
         f"declare void @g{k}(i32 #0)\n" for k in range(n)
@@ -779,7 +783,7 @@ def shared_wide_global_group(n):
     # n globals sharing one group with n attributes.
     attrs = " ".join(f'"a{k}"' for k in range(n))
     s = f"attributes #0 = {{ {attrs} }}\n"
-    return s + "".join(f"@g{k} = global i32 0, #0\n" for k in range(n))
+    return s + "".join(f"@g{k} = global i32 0 #0\n" for k in range(n))
 
 
 @shape(1000)
@@ -985,7 +989,7 @@ def main() -> int:
     parser.add_argument("--shape", action="append", default=[], help="only this shape (repeatable)")
     parser.add_argument("--runs", type=positive_int, default=3, help="runs per tool and size, best taken")
     parser.add_argument("--timeout", type=float, default=120.0, help="seconds per run")
-    parser.add_argument("--max-growth", type=float, default=10.0)
+    parser.add_argument("--max-growth", type=float, default=16.0)
     parser.add_argument("--min-ms", type=float, default=25.0)
     parser.add_argument("--check", action="store_true", help="exit 1 on a failure or super-linear growth")
     parser.add_argument("--list", action="store_true", help="list the shapes and exit")

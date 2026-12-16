@@ -28,7 +28,7 @@ Interpretation:
 - A `perf-guard` REGRESSION in instructions on a change meant to be faster
   can be a proxy artefact (cache or branch effects): confirm with
   `cargo xtask bench` wall-time numbers before arguing it in the PR.
-- A `scale` failure names the shape and tool that grew more than 24x from N
+- A `scale` failure names the shape and tool that grew more than 16x from N
   to 8N: profile that shape (`--shape NAME`, inputs in build/scale) and
   replace the scan, do not raise the threshold.
 - `diff` failures in M1 are expected until the backlog is done; compare the
