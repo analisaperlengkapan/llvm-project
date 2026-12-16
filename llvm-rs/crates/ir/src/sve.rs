@@ -586,10 +586,14 @@ pub(crate) fn upgrade_aarch64_intrinsics(module: &mut Module) {
     for function in module.functions.values_mut() {
         function.flush_inst_replacements();
     }
-    let called = called_functions(module);
-    for id in old_ids {
-        if !called.contains(&id) {
-            module.retire_function(id);
+    // Most modules have no old intrinsic to retire: scan for callers only
+    // when one does.
+    if !old_ids.is_empty() {
+        let called = called_functions(module);
+        for id in old_ids {
+            if !called.contains(&id) {
+                module.retire_function(id);
+            }
         }
     }
 }

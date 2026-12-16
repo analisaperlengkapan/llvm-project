@@ -1319,10 +1319,14 @@ pub(crate) fn upgrade_nvvm_intrinsics(module: &mut Module) -> Result<()> {
             retire.insert(id);
         }
     }
-    let called = called_functions(module);
-    for id in retire {
-        if !called.contains(&id) {
-            module.retire_function(id);
+    // Most modules have no old intrinsic to retire: scan for callers only
+    // when one does.
+    if !retire.is_empty() {
+        let called = called_functions(module);
+        for id in retire {
+            if !called.contains(&id) {
+                module.retire_function(id);
+            }
         }
     }
     Ok(())

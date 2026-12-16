@@ -5189,8 +5189,21 @@ fn encode_summary_flags(flags: SummaryFlags) -> u64 {
 }
 
 fn enumerate_type_order(module: &Module) -> Vec<TypeId> {
-    fn visit(module: &Module, root: TypeId, state: &mut [u8], order: &mut Vec<TypeId>) {
-        let mut stack = vec![(root, false)];
+    /// Appends `root` and the types it reaches, children first. `stack` is
+    /// scratch space shared by every call: most roots are already visited,
+    /// and an allocation per root would cost more than the walk.
+    fn visit(
+        module: &Module,
+        root: TypeId,
+        state: &mut [u8],
+        order: &mut Vec<TypeId>,
+        stack: &mut Vec<(TypeId, bool)>,
+    ) {
+        if state.get(root as usize).copied().unwrap_or(2) != 0 {
+            return;
+        }
+        stack.clear();
+        stack.push((root, false));
         while let Some((id, expanded)) = stack.pop() {
             let index = id as usize;
             match state.get(index).copied().unwrap_or(2) {
@@ -5273,20 +5286,28 @@ fn enumerate_type_order(module: &Module) -> Vec<TypeId> {
     }
     let mut reachable_state = vec![0u8; module.types.len()];
     let mut reachable_order = Vec::with_capacity(module.types.len());
+    let mut stack = Vec::new();
     for root in roots {
         if (root as usize) < module.types.len() {
-            visit(module, root, &mut reachable_state, &mut reachable_order);
+            visit(
+                module,
+                root,
+                &mut reachable_state,
+                &mut reachable_order,
+                &mut stack,
+            );
         }
     }
-    let reachable: FastHashSet<TypeId> = reachable_order.into_iter().collect();
+    drop(reachable_order);
 
     let mut state = vec![0u8; module.types.len()];
     let mut order = Vec::with_capacity(module.types.len());
     for (id, _) in module.types.iter() {
-        if !reachable.contains(&id) {
+        // Visited from a root above, so the module refers to it.
+        if reachable_state[id as usize] != 2 {
             continue;
         }
-        visit(module, id, &mut state, &mut order);
+        visit(module, id, &mut state, &mut order, &mut stack);
     }
     order
 }

@@ -3232,11 +3232,14 @@ fn collect_constant_types(
     seen_constants: &mut FastHashSet<ConstId>,
     ordered: &mut Vec<TypeId>,
 ) {
-    if !seen_constants.insert(id) {
+    let constant = module.constant(id);
+    collect_type_order(module, constant.ty, seen, ordered);
+    // Only constant expressions have operands to walk; remember those, so a
+    // shared expression is walked once.
+    if !matches!(constant.kind, ConstKind::Expr(_)) || !seen_constants.insert(id) {
         return;
     }
-    collect_type_order(module, module.constant(id).ty, seen, ordered);
-    match &module.constant(id).kind {
+    match &constant.kind {
         ConstKind::Expr(ConstExpr::Gep(gep)) => {
             collect_type_order(module, gep.source_ty, seen, ordered);
             collect_operand_types(module, gep.ptr, seen, seen_constants, ordered);
@@ -3303,7 +3306,7 @@ fn collect_attribute_types(
     named_by_name: &FastHashMap<&str, TypeId>,
     seen_attrs: &mut FastHashSet<(usize, usize)>,
 ) {
-    if !seen_attrs.insert((attrs.as_ptr() as usize, attrs.len())) {
+    if attrs.is_empty() || !seen_attrs.insert((attrs.as_ptr() as usize, attrs.len())) {
         return;
     }
     for attr in attrs {
@@ -3394,28 +3397,35 @@ fn collect_type_order(
     seen: &mut FastHashSet<TypeId>,
     ordered: &mut Vec<TypeId>,
 ) {
-    let mut stack = vec![id];
-    while let Some(id) = stack.pop() {
-        if !seen.insert(id) {
-            continue;
-        }
+    /// Records a named struct and pushes the element types of `id`, the
+    /// first one last so it is walked first.
+    fn expand(module: &Module, id: TypeId, ordered: &mut Vec<TypeId>, stack: &mut Vec<TypeId>) {
         match module.types.get(id) {
             Type::Struct { fields, name, .. } => {
                 if name.is_some() {
                     ordered.push(id);
                 }
-                for field in fields.iter().rev() {
-                    stack.push(*field);
-                }
+                stack.extend(fields.iter().rev());
             }
             Type::Array { elem, .. } | Type::Vector { elem, .. } => stack.push(*elem),
             Type::Function { ret, params, .. } => {
-                for param in params.iter().rev() {
-                    stack.push(*param);
-                }
+                stack.extend(params.iter().rev());
                 stack.push(*ret);
             }
             _ => {}
+        }
+    }
+
+    if !seen.insert(id) {
+        return;
+    }
+    // Nearly every call names a type seen before or one with no element
+    // types; the stack allocates only when there are elements to walk.
+    let mut stack = Vec::new();
+    expand(module, id, ordered, &mut stack);
+    while let Some(id) = stack.pop() {
+        if seen.insert(id) {
+            expand(module, id, ordered, &mut stack);
         }
     }
 }
