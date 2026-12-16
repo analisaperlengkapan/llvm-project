@@ -389,7 +389,8 @@ needs no test.
 
 - **Input:** `llvm-dis` of a module with `!DILabel(scope: !1, name: "",
   file: !2, line: 1)`, from text or from bitcode.
-- **C++** (oracle at upstream b20d3c89ef9d, assertions on):
+- **C++** (oracle at upstream b20d3c89ef9d, assertions on; reproduced again at
+  0170ef86aae8):
   - `LLParser::parseDILabel` requires `name` and reads an empty string as
     no string (`MDStringField`, `EmptyIs::Null`).
   - `writeDILabel` skips an empty name, so `llvm-dis` prints
@@ -415,7 +416,8 @@ needs no test.
   }
   ```
   Also a call returning `i64`, or passing `i64`, to that declaration.
-- **C++** (oracle at upstream b20d3c89ef9d, assertions on):
+- **C++** (oracle at upstream b20d3c89ef9d, assertions on; reproduced again at
+  0170ef86aae8):
   - `UpgradeIntrinsicCall` creates the new call from the old call's
     argument and the new declaration. A different argument type fails the
     assertion `Calling a function with a bad signature!` in
