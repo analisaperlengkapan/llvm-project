@@ -3235,6 +3235,20 @@ impl Reader {
         let functions: Vec<FuncId> = self.module.functions.iter().map(|(id, _)| id).collect();
         let call_sites = self.call_sites_by_callee();
         let mut merges = Vec::new();
+        // Each distinct old pointer type once, in a fixed order.
+        let mut old_pointers: Vec<(u32, TypeId)> = self
+            .old_pointer_elements
+            .iter()
+            .filter_map(|(index, pointee)| {
+                let ty = self.type_at(*index as u64).ok()?;
+                match self.module.types.get(ty) {
+                    Type::Pointer(addrspace) => Some((*addrspace, *pointee)),
+                    _ => None,
+                }
+            })
+            .collect();
+        old_pointers.sort_unstable();
+        old_pointers.dedup();
         for fid in functions {
             if !self.module.functions[fid].is_declaration {
                 continue;
@@ -3286,48 +3300,15 @@ impl Reader {
                 let Type::Pointer(addrspace) = self.module.types.get(param_ty) else {
                     continue;
                 };
-                // Match the pointee against the name instead of materializing
-                // its mangled text: a compact type table can expand to far more
-                // text than the intrinsic name contains, or than is ever used.
-                let prefix = format!("p{addrspace}");
-                let mut search = 0;
-                let mut has_match = false;
-                while let Some(offset) = canonical[search..].find(&prefix) {
-                    let after = search + offset + prefix.len();
-                    if llvm_rust_ir::mangle_type_matches(
-                        &self.module.types,
-                        pointee,
-                        &canonical[after..],
-                    )
-                    .is_some()
-                    {
-                        has_match = true;
-                        break;
-                    }
-                    search = after;
-                }
-                if has_match {
-                    let mut rewritten = String::with_capacity(canonical.len());
-                    let mut rest = canonical.as_str();
-                    while let Some(offset) = rest.find(&prefix) {
-                        rewritten.push_str(&rest[..offset]);
-                        let after = offset + prefix.len();
-                        if let Some(len) = llvm_rust_ir::mangle_type_matches(
-                            &self.module.types,
-                            pointee,
-                            &rest[after..],
-                        ) {
-                            rewritten.push_str(&prefix);
-                            rest = &rest[after + len..];
-                        } else {
-                            rewritten.push_str(&prefix);
-                            rest = &rest[after..];
-                        }
-                    }
-                    rewritten.push_str(rest);
-                    canonical = rewritten;
-                }
+                strip_pointee_suffix(&self.module.types, &mut canonical, *addrspace, pointee);
                 element_types.push((index, pointee));
+            }
+            // A typed-pointer suffix that no parameter explains, such as a
+            // return type's, is one of the module's old pointer types.
+            if has_typed_pointer_suffix(&canonical) {
+                for &(addrspace, pointee) in &old_pointers {
+                    strip_pointee_suffix(&self.module.types, &mut canonical, addrspace, pointee);
+                }
             }
             if canonical == name {
                 continue;
@@ -12180,6 +12161,65 @@ fn read_vbr6(bytes: &[u8], bit: &mut usize) -> Result<u64> {
         }
         shift += 5;
     }
+}
+
+/// Replaces each `p<addrspace>` followed by `pointee`'s mangled text in
+/// `name` with `p<addrspace>`, as remangling a typed-pointer intrinsic for
+/// opaque pointers does. The pointee is matched against the name instead of
+/// printing its mangled text: a compact type table can expand to far more
+/// text than the name holds.
+fn strip_pointee_suffix(
+    types: &llvm_rust_ir::TypeTable,
+    name: &mut String,
+    addrspace: u32,
+    pointee: TypeId,
+) {
+    let prefix = format!("p{addrspace}");
+    let mut search = 0;
+    let mut has_match = false;
+    while let Some(offset) = name[search..].find(&prefix) {
+        let after = search + offset + prefix.len();
+        if llvm_rust_ir::mangle_type_matches(types, pointee, &name[after..]).is_some() {
+            has_match = true;
+            break;
+        }
+        search = after;
+    }
+    if !has_match {
+        return;
+    }
+    let mut rewritten = String::with_capacity(name.len());
+    let mut rest = name.as_str();
+    while let Some(offset) = rest.find(&prefix) {
+        rewritten.push_str(&rest[..offset]);
+        let after = offset + prefix.len();
+        rewritten.push_str(&prefix);
+        rest = match llvm_rust_ir::mangle_type_matches(types, pointee, &rest[after..]) {
+            Some(len) => &rest[after + len..],
+            None => &rest[after..],
+        };
+    }
+    rewritten.push_str(rest);
+    *name = rewritten;
+}
+
+/// Whether `name` has a `p<digits>` followed by more than a `.`: a pointer
+/// suffix that still names its pointee.
+fn has_typed_pointer_suffix(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.iter().enumerate().any(|(index, &byte)| {
+        if byte != b'p' {
+            return false;
+        }
+        let digits = bytes[index + 1..]
+            .iter()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        digits > 0
+            && bytes
+                .get(index + 1 + digits)
+                .is_some_and(|&next| next != b'.')
+    })
 }
 
 #[cfg(test)]

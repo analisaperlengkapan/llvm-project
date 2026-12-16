@@ -4938,3 +4938,24 @@ fn type_attribute_naming_a_function_type_with_a_struct_result() {
         "{printed}"
     );
 }
+
+#[test]
+fn typed_pointer_intrinsics_remangle_return_pointees() {
+    // llvm/test/Bitcode/upgrade-elementtype.ll.bc: the `.p0i32` in
+    // `llvm.preserve.struct.access.index.p0i32.p0s_struct.s` is the return
+    // type's pointee, which no parameter explains; C++ remangles it from the
+    // module's old pointer types to `.p0.p0`. The `.ll` is the C++ oracle's.
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let bytes = fs::read(fixtures.join("typed_pointer_return_remangle.bc")).expect("fixture");
+    let expected =
+        fs::read_to_string(fixtures.join("typed_pointer_return_remangle.ll")).expect("C++ output");
+    let read = read_bitcode(&bytes).expect("read");
+    let printed = print_module(&read);
+    let body = |text: &str| {
+        text.lines()
+            .skip_while(|line| !line.starts_with("define"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(body(&printed), body(&expected));
+}
