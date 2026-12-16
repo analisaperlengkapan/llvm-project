@@ -908,11 +908,14 @@ pub(crate) fn valid_di_expression(elements: &[u64]) -> bool {
 }
 
 fn is_fp_select_type(module: &Module, ty: TypeId) -> bool {
-    match module.types.get(ty) {
-        Type::Float(_) => true,
-        Type::Vector { elem, .. } => matches!(module.types.get(*elem), Type::Float(_)),
-        Type::Array { elem, .. } => is_fp_select_type(module, *elem),
-        _ => false,
+    let mut ty = ty;
+    loop {
+        match module.types.get(ty) {
+            Type::Float(_) => return true,
+            Type::Vector { elem, .. } => return matches!(module.types.get(*elem), Type::Float(_)),
+            Type::Array { elem, .. } => ty = *elem,
+            _ => return false,
+        }
     }
 }
 

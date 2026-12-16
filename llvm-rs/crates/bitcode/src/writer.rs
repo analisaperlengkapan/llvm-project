@@ -6117,10 +6117,13 @@ fn fcmp_code(pred: FcmpPred) -> u32 {
 
 fn attribute_valid_for_type(module: &Module, attr: &Attribute, ty: &Type) -> bool {
     fn int_like(module: &Module, ty: &Type) -> bool {
-        match ty {
-            Type::Int(_) | Type::Byte(_) => true,
-            Type::Vector { elem, .. } => int_like(module, module.types.get(*elem)),
-            _ => false,
+        let mut ty = ty;
+        loop {
+            match ty {
+                Type::Int(_) | Type::Byte(_) => return true,
+                Type::Vector { elem, .. } => ty = module.types.get(*elem),
+                _ => return false,
+            }
         }
     }
     let text = attr.0.trim();

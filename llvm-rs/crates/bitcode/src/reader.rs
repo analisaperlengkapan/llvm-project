@@ -6863,17 +6863,26 @@ impl Reader {
         }
     }
     fn debug_scope(&self, id: MetadataId) -> Option<MetadataId> {
-        match self.module.metadata(id) {
-            Metadata::Debug(debug) => match &debug.kind {
-                DebugKind::GlobalVariableExpression { variable, .. } => {
-                    variable.and_then(|variable| self.debug_scope(variable))
-                }
-                DebugKind::ImportedEntity { scope, .. }
-                | DebugKind::CompositeType { scope, .. }
-                | DebugKind::GlobalVariable { scope, .. } => *scope,
-                _ => None,
-            },
-            _ => None,
+        let mut id = id;
+        let mut seen = HashSet::new();
+        loop {
+            if !seen.insert(id) {
+                return None;
+            }
+            match self.module.metadata(id) {
+                Metadata::Debug(debug) => match &debug.kind {
+                    DebugKind::GlobalVariableExpression {
+                        variable: Some(variable),
+                        ..
+                    } => id = *variable,
+                    DebugKind::GlobalVariableExpression { variable: None, .. } => return None,
+                    DebugKind::ImportedEntity { scope, .. }
+                    | DebugKind::CompositeType { scope, .. }
+                    | DebugKind::GlobalVariable { scope, .. } => return *scope,
+                    _ => return None,
+                },
+                _ => return None,
+            }
         }
     }
 

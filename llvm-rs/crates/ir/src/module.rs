@@ -896,6 +896,8 @@ pub struct Module {
     scalable_types: ScalableTypes,
     /// Sizedness by type, with the `TypeTable` generation it was built for.
     sized_types: RwLock<(u64, FastHashMap<TypeId, bool>)>,
+    /// Bit widths by type, with the `TypeTable` generation they were built for.
+    bit_widths: RwLock<(u64, FastHashMap<TypeId, Option<u64>>)>,
     metadata_liveness_cache: OnceLock<(Vec<MetadataId>, FastHashSet<MetadataId>)>,
     metadata_strings: FastHashMap<Arc<[u8]>, MetadataId>,
     metadata_values: FastHashMap<(TypeId, ConstId), MetadataId>,
@@ -1356,43 +1358,106 @@ impl Module {
     fn merge_metadata_constant(
         &mut self,
         src: &Module,
-        value: ConstId,
+        root: ConstId,
         type_map: &mut [Option<TypeId>],
         const_map: &mut [Option<ConstId>],
     ) -> Option<ConstId> {
-        if let Some(id) = const_map.get(value.index()).copied().flatten() {
-            return Some(id);
+        enum Frame {
+            Eval(ConstId),
+            Finish(ConstId, TypeId, usize),
         }
-        let ty = self.merge_metadata_type(src, src.constants[value].ty, type_map)?;
-        let dest = match &src.constants[value].kind {
-            ConstKind::Int(bits) => self.const_int(ty, *bits),
-            ConstKind::Float(bits) => self.const_float_bits(ty, *bits),
-            ConstKind::Float128(bits) => self.const_float128(ty, *bits),
-            ConstKind::Null => self.const_null(ty),
-            ConstKind::Undef => self.const_undef(ty),
-            ConstKind::Poison => self.const_poison(ty),
-            ConstKind::ZeroInitializer => self.const_zero(ty),
-            ConstKind::String(bytes) => {
-                self.add_constant(Constant::new(ty, ConstKind::String(bytes.clone())))
-            }
-            ConstKind::MetadataString(bytes) => {
-                self.add_constant(Constant::new(ty, ConstKind::MetadataString(bytes.clone())))
-            }
-            ConstKind::Aggregate(elements) => {
-                let mut mapped = Vec::with_capacity(elements.len());
-                for element in elements {
-                    mapped.push(self.merge_metadata_constant(src, *element, type_map, const_map)?);
+        let mut stack = vec![Frame::Eval(root)];
+        let mut values: Vec<Option<ConstId>> = Vec::new();
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Eval(value) => {
+                    if let Some(id) = const_map.get(value.index()).copied().flatten() {
+                        values.push(Some(id));
+                        continue;
+                    }
+                    let Some(ty) = self.merge_metadata_type(src, src.constants[value].ty, type_map)
+                    else {
+                        values.push(None);
+                        continue;
+                    };
+                    match &src.constants[value].kind {
+                        ConstKind::Aggregate(elements) => {
+                            stack.push(Frame::Finish(value, ty, elements.len()));
+                            for element in elements.iter().rev() {
+                                stack.push(Frame::Eval(*element));
+                            }
+                        }
+                        ConstKind::Int(bits) => {
+                            let id = self.const_int(ty, *bits);
+                            const_map[value.index()] = Some(id);
+                            values.push(Some(id));
+                        }
+                        ConstKind::Float(bits) => {
+                            let id = self.const_float_bits(ty, *bits);
+                            const_map[value.index()] = Some(id);
+                            values.push(Some(id));
+                        }
+                        ConstKind::Float128(bits) => {
+                            let id = self.const_float128(ty, *bits);
+                            const_map[value.index()] = Some(id);
+                            values.push(Some(id));
+                        }
+                        ConstKind::Null => {
+                            let id = self.const_null(ty);
+                            const_map[value.index()] = Some(id);
+                            values.push(Some(id));
+                        }
+                        ConstKind::Undef => {
+                            let id = self.const_undef(ty);
+                            const_map[value.index()] = Some(id);
+                            values.push(Some(id));
+                        }
+                        ConstKind::Poison => {
+                            let id = self.const_poison(ty);
+                            const_map[value.index()] = Some(id);
+                            values.push(Some(id));
+                        }
+                        ConstKind::ZeroInitializer => {
+                            let id = self.const_zero(ty);
+                            const_map[value.index()] = Some(id);
+                            values.push(Some(id));
+                        }
+                        ConstKind::String(bytes) => {
+                            let id = self
+                                .add_constant(Constant::new(ty, ConstKind::String(bytes.clone())));
+                            const_map[value.index()] = Some(id);
+                            values.push(Some(id));
+                        }
+                        ConstKind::MetadataString(bytes) => {
+                            let id = self.add_constant(Constant::new(
+                                ty,
+                                ConstKind::MetadataString(bytes.clone()),
+                            ));
+                            const_map[value.index()] = Some(id);
+                            values.push(Some(id));
+                        }
+                        ConstKind::Expr(_)
+                        | ConstKind::Global(_)
+                        | ConstKind::Function(_)
+                        | ConstKind::BlockAddress { .. }
+                        | ConstKind::InlineAsm(_) => values.push(None),
+                    }
                 }
-                self.const_aggregate(ty, mapped)
+                Frame::Finish(value, ty, count) => {
+                    let start = values.len().saturating_sub(count);
+                    let children = values.split_off(start);
+                    if children.iter().any(Option::is_none) {
+                        values.push(None);
+                        continue;
+                    }
+                    let mapped = children.into_iter().flatten().collect();
+                    let id = self.const_aggregate(ty, mapped);
+                    const_map[value.index()] = Some(id);
+                    values.push(Some(id));
+                }
             }
-            ConstKind::Expr(_)
-            | ConstKind::Global(_)
-            | ConstKind::Function(_)
-            | ConstKind::BlockAddress { .. }
-            | ConstKind::InlineAsm(_) => return None,
-        };
-        const_map[value.index()] = Some(dest);
-        Some(dest)
+        }
+        values.pop().flatten()
     }
 
     pub fn intern_metadata_string(&mut self, bytes: &[u8]) -> MetadataId {
@@ -8080,6 +8145,17 @@ mod tests {
     }
 
     #[test]
+    fn deeply_nested_arrays_have_a_bit_width() {
+        let mut module = Module::new();
+        let mut ty = module.types.int(8);
+        for _ in 0..100_000 {
+            ty = module.types.array(ty, 1);
+        }
+        assert_eq!(module.type_bit_width(ty), Some(8));
+        assert_eq!(module.type_bit_width(ty), Some(8));
+    }
+
+    #[test]
     fn target_extensions_follow_llvm_layout_rules() {
         let mut module = Module::new();
         let void = module.types.void();
@@ -8974,29 +9050,88 @@ impl Module {
     }
 
     pub(crate) fn type_bit_width(&self, ty: TypeId) -> Option<u64> {
-        match self.types.get(ty) {
-            Type::Int(bits) | Type::Byte(bits) => Some(u64::from(*bits)),
-            Type::Float(kind) => Some(u64::from(kind.bits())),
-            Type::Pointer(addrspace) => Some(self.pointer_bits(*addrspace)),
-            Type::Array { elem, len } => self.type_bit_width(*elem)?.checked_mul(*len),
-            Type::Vector { elem, len, .. } => {
-                self.type_bit_width(*elem)?.checked_mul(u64::from(*len))
-            }
-            Type::Struct { .. } => self.type_store_size(ty).checked_mul(8),
-            Type::X86Mmx => Some(64),
-            Type::Target { name, types, ints } => match self.target_layout(name, types, ints) {
-                TargetLayout::Pointer(addrspace) => Some(self.pointer_bits(addrspace)),
-                TargetLayout::Int(bits) => Some(u64::from(bits)),
-                TargetLayout::Array { elem_bits, len } => {
-                    Some(self.target_array_size(elem_bits, len).checked_mul(8)?)
-                }
-                TargetLayout::ScalableVector { elem_bits, len } => {
-                    Some(u64::from(elem_bits).checked_mul(len)?)
-                }
-                TargetLayout::Void => None,
-            },
-            _ => None,
+        let generation = self.types.generation();
+        if let Ok(cache) = self.bit_widths.read()
+            && cache.0 == generation
+            && let Some(&width) = cache.1.get(&ty)
+        {
+            return width;
         }
+        enum Frame {
+            Eval(TypeId),
+            Finish(TypeId),
+        }
+        let mut computed: FastHashMap<TypeId, Option<u64>> = FastHashMap::default();
+        let mut values: Vec<Option<u64>> = Vec::new();
+        let mut stack = vec![Frame::Eval(ty)];
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Eval(id) => {
+                    if let Some(&width) = computed.get(&id) {
+                        values.push(width);
+                        continue;
+                    }
+                    if let Ok(cache) = self.bit_widths.read()
+                        && cache.0 == generation
+                        && let Some(&width) = cache.1.get(&id)
+                    {
+                        computed.insert(id, width);
+                        values.push(width);
+                        continue;
+                    }
+                    let width = match self.types.get(id) {
+                        Type::Int(bits) | Type::Byte(bits) => Some(u64::from(*bits)),
+                        Type::Float(kind) => Some(u64::from(kind.bits())),
+                        Type::Pointer(addrspace) => Some(self.pointer_bits(*addrspace)),
+                        Type::Array { elem, .. } | Type::Vector { elem, .. } => {
+                            stack.push(Frame::Finish(id));
+                            stack.push(Frame::Eval(*elem));
+                            continue;
+                        }
+                        Type::Struct { .. } => self.type_store_size(id).checked_mul(8),
+                        Type::X86Mmx => Some(64),
+                        Type::Target { name, types, ints } => {
+                            match self.target_layout(name, types, ints) {
+                                TargetLayout::Pointer(addrspace) => {
+                                    Some(self.pointer_bits(addrspace))
+                                }
+                                TargetLayout::Int(bits) => Some(u64::from(bits)),
+                                TargetLayout::Array { elem_bits, len } => {
+                                    Some(self.target_array_size(elem_bits, len).checked_mul(8)?)
+                                }
+                                TargetLayout::ScalableVector { elem_bits, len } => {
+                                    Some(u64::from(elem_bits).checked_mul(len)?)
+                                }
+                                TargetLayout::Void => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    computed.insert(id, width);
+                    values.push(width);
+                }
+                Frame::Finish(id) => {
+                    let elem_width = values.pop().unwrap_or(None);
+                    let len = match self.types.get(id) {
+                        Type::Array { len, .. } => *len,
+                        Type::Vector { len, .. } => u64::from(*len),
+                        _ => unreachable!("only arrays and vectors push a finish frame"),
+                    };
+                    let width = elem_width.and_then(|bits| bits.checked_mul(len));
+                    computed.insert(id, width);
+                    values.push(width);
+                }
+            }
+        }
+        let result = values.pop().unwrap_or(None);
+        if let Ok(mut cache) = self.bit_widths.write() {
+            if cache.0 != generation {
+                cache.0 = generation;
+                cache.1.clear_for_reuse();
+            }
+            cache.1.extend(computed);
+        }
+        result
     }
 
     /// Returns true when a type has a complete by-value layout.

@@ -586,76 +586,102 @@ fn minmax_type_suffix(types: &crate::ty::TypeTable, ty: &Type) -> Option<String>
 }
 
 pub fn mangle_type(types: &crate::ty::TypeTable, ty: TypeId) -> String {
-    match types.get(ty) {
-        Type::Void => "isVoid".to_string(),
-        Type::Metadata => "Metadata".to_string(),
-        Type::Int(bits) | Type::Byte(bits) => format!("i{bits}"),
-        Type::Float(kind) => match kind {
-            FloatKind::Half => "f16",
-            FloatKind::BFloat => "bf16",
-            FloatKind::Float => "f32",
-            FloatKind::Double => "f64",
-            FloatKind::X86Fp80 => "f80",
-            FloatKind::Fp128 => "f128",
-            FloatKind::PpcFp128 => "ppcf128",
-        }
-        .to_string(),
-        Type::Pointer(addrspace) => format!("p{addrspace}"),
-        Type::Array { elem, len } => format!("a{len}{}", mangle_type(types, *elem)),
-        Type::Vector {
-            elem,
-            len,
-            scalable,
-        } => format!(
-            "{}v{len}{}",
-            if *scalable { "nx" } else { "" },
-            mangle_type(types, *elem)
-        ),
-        Type::Struct {
-            name: Some(name), ..
-        } => format!("s_{name}s"),
-        Type::Struct { fields, .. } => {
-            let mut text = String::from("sl_");
-            for field in fields {
-                text.push_str(&mangle_type(types, *field));
-            }
-            text.push('s');
-            text
-        }
-        Type::Target {
-            name,
-            types: params,
-            ints,
-        } => {
-            let mut text = format!("t{name}");
-            for param in params {
-                text.push('_');
-                text.push_str(&mangle_type(types, *param));
-            }
-            for int in ints {
-                text.push('_');
-                text.push_str(&int.to_string());
-            }
-            text.push('t');
-            text
-        }
-        Type::Function {
-            ret,
-            params,
-            varargs,
-        } => {
-            let mut text = format!("f_{}", mangle_type(types, *ret));
-            for param in params {
-                text.push_str(&mangle_type(types, *param));
-            }
-            if *varargs {
-                text.push_str("vararg");
-            }
-            text.push('f');
-            text
-        }
-        Type::Label | Type::Token | Type::X86Mmx | Type::Opaque => String::new(),
+    enum Item {
+        Type(TypeId),
+        Text(&'static str),
+        U64(u64),
     }
+    let mut out = String::new();
+    let mut stack = Vec::with_capacity(8);
+    stack.push(Item::Type(ty));
+    while let Some(item) = stack.pop() {
+        match item {
+            Item::Type(ty) => match types.get(ty) {
+                Type::Void => out.push_str("isVoid"),
+                Type::Metadata => out.push_str("Metadata"),
+                Type::Int(bits) | Type::Byte(bits) => {
+                    out.push('i');
+                    write_u64(&mut out, u64::from(*bits));
+                }
+                Type::Float(kind) => out.push_str(match kind {
+                    FloatKind::Half => "f16",
+                    FloatKind::BFloat => "bf16",
+                    FloatKind::Float => "f32",
+                    FloatKind::Double => "f64",
+                    FloatKind::X86Fp80 => "f80",
+                    FloatKind::Fp128 => "f128",
+                    FloatKind::PpcFp128 => "ppcf128",
+                }),
+                Type::Pointer(addrspace) => {
+                    out.push('p');
+                    write_u64(&mut out, u64::from(*addrspace));
+                }
+                Type::Array { elem, len } => {
+                    out.push('a');
+                    write_u64(&mut out, *len);
+                    stack.push(Item::Type(*elem));
+                }
+                Type::Vector {
+                    elem,
+                    len,
+                    scalable,
+                } => {
+                    if *scalable {
+                        out.push_str("nx");
+                    }
+                    out.push('v');
+                    write_u64(&mut out, u64::from(*len));
+                    stack.push(Item::Type(*elem));
+                }
+                Type::Struct {
+                    name: Some(name), ..
+                } => {
+                    out.push_str("s_");
+                    out.push_str(name);
+                    out.push('s');
+                }
+                Type::Struct { fields, .. } => {
+                    out.push_str("sl_");
+                    stack.push(Item::Text("s"));
+                    for field in fields.iter().rev() {
+                        stack.push(Item::Type(*field));
+                    }
+                }
+                Type::Target { name, types, ints } => {
+                    out.push('t');
+                    out.push_str(name);
+                    stack.push(Item::Text("t"));
+                    for int in ints.iter().rev() {
+                        stack.push(Item::U64(u64::from(*int)));
+                        stack.push(Item::Text("_"));
+                    }
+                    for param in types.iter().rev() {
+                        stack.push(Item::Type(*param));
+                        stack.push(Item::Text("_"));
+                    }
+                }
+                Type::Function {
+                    ret,
+                    params,
+                    varargs,
+                } => {
+                    out.push_str("f_");
+                    stack.push(Item::Text("f"));
+                    if *varargs {
+                        stack.push(Item::Text("vararg"));
+                    }
+                    for param in params.iter().rev() {
+                        stack.push(Item::Type(*param));
+                    }
+                    stack.push(Item::Type(*ret));
+                }
+                Type::Label | Type::Token | Type::X86Mmx | Type::Opaque => {}
+            },
+            Item::Text(text) => out.push_str(text),
+            Item::U64(value) => write_u64(&mut out, value),
+        }
+    }
+    out
 }
 
 fn take_align(text: &mut String) -> Option<u64> {
@@ -12013,32 +12039,35 @@ impl<'a> Parser<'a> {
     }
 
     fn scalable_lane_zero(&self, id: ConstId) -> Option<ConstKind> {
-        match &self.module.constant(id).kind {
-            ConstKind::Expr(ConstExpr::InsertElement {
-                vector,
-                value,
-                index,
-            }) => {
-                let OperandKind::Const(index) = index.kind() else {
-                    return None;
-                };
-                match self.module.constant(index).kind {
-                    ConstKind::Int(0) => {
-                        let OperandKind::Const(value) = value.kind() else {
-                            return None;
-                        };
-                        Some(self.module.constant(value).kind.clone())
+        let mut id = id;
+        loop {
+            match &self.module.constant(id).kind {
+                ConstKind::Expr(ConstExpr::InsertElement {
+                    vector,
+                    value,
+                    index,
+                }) => {
+                    let OperandKind::Const(index) = index.kind() else {
+                        return None;
+                    };
+                    match self.module.constant(index).kind {
+                        ConstKind::Int(0) => {
+                            let OperandKind::Const(value) = value.kind() else {
+                                return None;
+                            };
+                            return Some(self.module.constant(value).kind.clone());
+                        }
+                        ConstKind::Int(_) => {
+                            let OperandKind::Const(vector) = vector.kind() else {
+                                return None;
+                            };
+                            id = vector;
+                        }
+                        _ => return None,
                     }
-                    ConstKind::Int(_) => {
-                        let OperandKind::Const(vector) = vector.kind() else {
-                            return None;
-                        };
-                        self.scalable_lane_zero(vector)
-                    }
-                    _ => None,
                 }
+                kind => return Some(kind.clone()),
             }
-            kind => Some(kind.clone()),
         }
     }
 
@@ -16133,6 +16162,19 @@ fn mask_int(value: u128, bits: u32) -> u128 {
 mod tests {
     use super::*;
     use crate::{print_module, verify_module};
+
+    #[test]
+    fn deeply_nested_types_mangle_without_recursion() {
+        let mut types = crate::ty::TypeTable::new();
+        let mut id = types.int(8);
+        for _ in 0..100_000 {
+            id = types.array(id, 1);
+        }
+        let text = mangle_type(&types, id);
+        assert!(text.starts_with("a1a1"));
+        assert!(text.ends_with("i8"));
+        assert_eq!(text.len(), 200_002);
+    }
 
     #[test]
     fn atomic_explicit_alignment_skips_struct_layout() {
