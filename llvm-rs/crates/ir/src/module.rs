@@ -5710,7 +5710,8 @@ impl Module {
             // A target's phis share one edge per predecessor. Most targets have
             // one or two, where a linear scan beats a map; use the map after
             // eight so a target with many predecessors stays linear.
-            let mut edge_of: Vec<(BlockId, BlockId)> = Vec::new();
+            let mut edge_of = [(BlockId::from_raw(0), BlockId::from_raw(0)); 8];
+            let mut edge_len = 0;
             let mut edge_map: FastHashMap<BlockId, BlockId> = FastHashMap::default();
             let mut edge_large = false;
             let phis: Vec<InstId> = self.functions[fid].blocks[target]
@@ -5732,14 +5733,15 @@ impl Module {
                 // The first value from each predecessor. Most phis have one or
                 // two incoming values, where a linear scan beats a hash map;
                 // switch to the map after eight to stay linear for wide phis.
-                let mut seen: Vec<(BlockId, Operand)> = Vec::with_capacity(incoming.len().min(8));
+                let mut seen = [(BlockId::from_raw(0), Operand::local(0, 0)); 8];
+                let mut seen_len = 0;
                 let mut seen_map: FastHashMap<BlockId, Operand> = FastHashMap::default();
                 let mut large = false;
                 for (operand, pred) in incoming {
                     let edge = if edge_large {
                         edge_map.get(&pred).copied()
                     } else {
-                        edge_of
+                        edge_of[..edge_len]
                             .iter()
                             .find(|(seen, _)| *seen == pred)
                             .map(|(_, edge)| *edge)
@@ -5747,7 +5749,8 @@ impl Module {
                     let previous = if large {
                         seen_map.get(&pred).copied()
                     } else {
-                        seen.iter()
+                        seen[..seen_len]
+                            .iter()
                             .find(|(seen, _)| *seen == pred)
                             .map(|(_, value)| *value)
                     };
@@ -5769,9 +5772,10 @@ impl Module {
                                 if edge_large {
                                     edge_map.insert(pred, edge);
                                 } else {
-                                    edge_of.push((pred, edge));
-                                    if edge_of.len() == 8 {
-                                        edge_map.extend(edge_of.drain(..));
+                                    edge_of[edge_len] = (pred, edge);
+                                    edge_len += 1;
+                                    if edge_len == 8 {
+                                        edge_map.extend(edge_of);
                                         edge_large = true;
                                     }
                                 }
@@ -5801,9 +5805,10 @@ impl Module {
                     if large {
                         seen_map.insert(pred, value);
                     } else {
-                        seen.push((pred, value));
-                        if seen.len() == 8 {
-                            seen_map.extend(seen.drain(..));
+                        seen[seen_len] = (pred, value);
+                        seen_len += 1;
+                        if seen_len == 8 {
+                            seen_map.extend(seen);
                             large = true;
                         }
                     }

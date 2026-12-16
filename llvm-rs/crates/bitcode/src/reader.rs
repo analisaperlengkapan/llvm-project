@@ -4828,10 +4828,7 @@ impl Reader {
             }
         }
         let id = self.module.define_function_or_insert(function);
-        // An empty vector carries no pointee information; do not grow the map.
-        if let Some(pointees) = param_pointees
-            && !pointees.is_empty()
-        {
+        if let Some(pointees) = param_pointees {
             self.function_param_pointees.insert(id, pointees);
         }
         if let Some(pointee) = ret_pointee {
