@@ -45,6 +45,9 @@ Scaling shapes (rn_scale.py), N given:
   shared_zero_elements  a global [N x [N x i32]] of one shared zero array
   shared_zero_dag       a global of N nested [2 x ...] arrays of zero, each
                         level one constant used twice by the next
+  legacy_struct_access  N named structs, each with one typed-pointer
+                        declaration of llvm.preserve.struct.access.index
+                        that returns i32*
 """
 import sys
 
@@ -54,6 +57,8 @@ METADATA_BLOCK, METADATA_NODE, TYPE_METADATA, INST_CALL = 15, 3, 16, 34
 MODULE_VERSION, MODULE_GLOBALVAR, MODULE_FUNCTION = 1, 7, 8
 TYPE_NUMENTRY, TYPE_VOID, TYPE_INTEGER, TYPE_POINTER = 1, 2, 7, 8
 TYPE_ARRAY, TYPE_VECTOR, TYPE_STRUCT_ANON, TYPE_FUNCTION = 11, 12, 18, 21
+TYPE_STRUCT_NAME, TYPE_STRUCT_NAMED = 19, 20
+VALUE_SYMTAB_BLOCK, VST_ENTRY = 14, 1
 CST_SETTYPE, CST_NULL, CST_INTEGER, CST_AGGREGATE, CST_DATA = 1, 2, 4, 7, 22
 CST_INLINEASM_OLD2, CALL_EXPLICIT_TYPE = 23, 1 << 15
 INST_DECLAREBLOCKS, INST_CAST, INST_EXTRACTELT, INST_RET, INST_BR = 1, 3, 6, 10, 11
@@ -381,6 +386,40 @@ def phi_repeat_unresolved() -> bytes:
     return module(body)
 
 
+def legacy_struct_access(n) -> bytes:
+    """N named structs %struct.sK = { i32 }, each with a declaration
+    i32* @llvm.preserve.struct.access.index.p0i32.p0s_struct.sKs(
+    %struct.sK*, i32, i32). Both pointer suffixes must be remangled away:
+    the parameter's from the parameter's pointee, the result's from the
+    result's."""
+    def body(w):
+        # Slots: 0 i32, 1 i32*, then per struct K at 2 + 4K: the struct,
+        # its pointer, the function type and its pointer. A STRUCT_NAME
+        # record names the next named struct and takes no slot.
+        w.enter(TYPE_BLOCK_NEW, 4)
+        w.record(TYPE_NUMENTRY, [2 + 4 * n])
+        w.record(TYPE_INTEGER, [32])
+        w.record(TYPE_POINTER, [0, 0])
+        for k in range(n):
+            struct = 2 + 4 * k
+            w.record(TYPE_STRUCT_NAME, list(f"struct.s{k}".encode()))
+            w.record(TYPE_STRUCT_NAMED, [0, 0])  # { i32 }
+            w.record(TYPE_POINTER, [struct, 0])
+            w.record(TYPE_FUNCTION, [0, 1, struct + 1, 0, 0])  # i32* (%struct.sK*, i32, i32)
+            w.record(TYPE_POINTER, [struct + 2, 0])
+        w.end()
+        for k in range(n):
+            # FUNCTION: [type, cc, isproto, linkage, paramattr, ...]
+            w.record(MODULE_FUNCTION, [2 + 4 * k + 3, 0, 1, 0, 0, 0, 0, 0])
+        w.enter(VALUE_SYMTAB_BLOCK, 4)
+        for k in range(n):
+            name = f"llvm.preserve.struct.access.index.p0i32.p0s_struct.s{k}s"
+            w.record(VST_ENTRY, [k, *name.encode()])
+        w.end()
+
+    return module(body)
+
+
 FIXTURES = {
     "store": lambda: pointer_fixture("store"),
     "load": lambda: pointer_fixture("load"),
@@ -402,6 +441,7 @@ SHAPES = {
     "shared_splat_elements": shared_splat_elements,
     "shared_zero_elements": shared_zero_elements,
     "shared_zero_dag": zero_dag,
+    "legacy_struct_access": legacy_struct_access,
 }
 
 

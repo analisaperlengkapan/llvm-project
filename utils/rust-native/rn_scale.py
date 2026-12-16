@@ -919,6 +919,13 @@ def shared_zero_dag(n):
     return rn_typed_bitcode.shared_zero_dag(n)
 
 
+@shape(1000)
+def legacy_struct_access(n):
+    """N typed-pointer struct-access declarations, one per struct: remangling
+    each must not scan every pointer type of the module."""
+    return rn_typed_bitcode.legacy_struct_access(n)
+
+
 def pin_to_one_cpu() -> None:
     os.sched_setaffinity(0, {CPU})
 

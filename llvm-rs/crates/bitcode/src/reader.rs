@@ -552,6 +552,8 @@ pub fn read_bitcode_named(
         old_pointer_elements: HashMap::new(),
         old_type_elements: HashMap::new(),
         old_function_param_pointees: HashMap::new(),
+        old_function_ret_pointees: HashMap::new(),
+        function_ret_pointees: HashMap::new(),
         old_function_param_types: HashMap::new(),
         old_function_param_types_by_id: HashMap::new(),
         function_param_pointees: HashMap::new(),
@@ -930,6 +932,10 @@ struct Reader {
     old_pointer_elements: HashMap<usize, TypeId>,
     old_type_elements: HashMap<usize, usize>,
     old_function_param_pointees: HashMap<usize, Vec<Option<TypeId>>>,
+    /// The pointee of each old function type's typed-pointer result, by
+    /// type slot, and of each function declared with one.
+    old_function_ret_pointees: HashMap<usize, TypeId>,
+    function_ret_pointees: HashMap<FuncId, TypeId>,
     old_function_param_types: HashMap<usize, Vec<TypeId>>,
     old_function_param_types_by_id: HashMap<TypeId, Vec<TypeId>>,
     function_param_pointees: HashMap<FuncId, Vec<Option<TypeId>>>,
@@ -2540,6 +2546,20 @@ impl Reader {
                                 })
                                 .collect();
                             self.record_old_function_pointees(self.types.len() - 1, params);
+                            // [vararg, retty, paramty...]
+                            let ret_pointee = record.operands.get(1).and_then(|&index| {
+                                let index = index as usize;
+                                self.old_pointer_elements.get(&index).copied().or_else(|| {
+                                    self.old_type_elements
+                                        .get(&index)
+                                        .and_then(|elem| self.old_pointer_elements.get(elem))
+                                        .copied()
+                                })
+                            });
+                            if let Some(pointee) = ret_pointee {
+                                self.old_function_ret_pointees
+                                    .insert(self.types.len() - 1, pointee);
+                            }
                             let param_types = record
                                 .operands
                                 .iter()
@@ -3235,20 +3255,6 @@ impl Reader {
         let functions: Vec<FuncId> = self.module.functions.iter().map(|(id, _)| id).collect();
         let call_sites = self.call_sites_by_callee();
         let mut merges = Vec::new();
-        // Each distinct old pointer type once, in a fixed order.
-        let mut old_pointers: Vec<(u32, TypeId)> = self
-            .old_pointer_elements
-            .iter()
-            .filter_map(|(index, pointee)| {
-                let ty = self.type_at(*index as u64).ok()?;
-                match self.module.types.get(ty) {
-                    Type::Pointer(addrspace) => Some((*addrspace, *pointee)),
-                    _ => None,
-                }
-            })
-            .collect();
-        old_pointers.sort_unstable();
-        old_pointers.dedup();
         for fid in functions {
             if !self.module.functions[fid].is_declaration {
                 continue;
@@ -3303,12 +3309,23 @@ impl Reader {
                 strip_pointee_suffix(&self.module.types, &mut canonical, *addrspace, pointee);
                 element_types.push((index, pointee));
             }
-            // A typed-pointer suffix that no parameter explains, such as a
-            // return type's, is one of the module's old pointer types.
-            if has_typed_pointer_suffix(&canonical) {
-                for &(addrspace, pointee) in &old_pointers {
-                    strip_pointee_suffix(&self.module.types, &mut canonical, addrspace, pointee);
+            // A typed-pointer suffix that no parameter explains is the
+            // result's: its pointee comes from the old function type, so each
+            // declaration checks one type, not every pointer in the module.
+            if has_typed_pointer_suffix(&canonical)
+                && let Some(&pointee) = self.function_ret_pointees.get(&fid)
+                && let Type::Function { ret, .. } =
+                    self.module.types.get(self.module.functions[fid].ty)
+                && let Some(addrspace) = match self.module.types.get(*ret) {
+                    Type::Pointer(addrspace) => Some(*addrspace),
+                    Type::Vector { elem, .. } => match self.module.types.get(*elem) {
+                        Type::Pointer(addrspace) => Some(*addrspace),
+                        _ => None,
+                    },
+                    _ => None,
                 }
+            {
+                strip_pointee_suffix(&self.module.types, &mut canonical, addrspace, pointee);
             }
             if canonical == name {
                 continue;
@@ -4468,6 +4485,18 @@ impl Reader {
         if let Some(pointees) = pointees {
             self.function_param_pointees.insert(id, pointees);
         }
+        let ret_pointee = self
+            .old_function_ret_pointees
+            .get(&ptr_index)
+            .or_else(|| {
+                self.old_type_elements
+                    .get(&ptr_index)
+                    .and_then(|fn_index| self.old_function_ret_pointees.get(fn_index))
+            })
+            .copied();
+        if let Some(pointee) = ret_pointee {
+            self.function_ret_pointees.insert(id, pointee);
+        }
         if !self.module.functions[id].is_declaration {
             self.defined_functions.push(id);
         }
@@ -4537,6 +4566,7 @@ impl Reader {
         }
         let type_index = record.operands.get(2).copied().unwrap_or(0) as usize;
         let param_pointees = self.old_function_param_pointees.get(&type_index).cloned();
+        let ret_pointee = self.old_function_ret_pointees.get(&type_index).copied();
         let old_param_types = self.old_function_param_types_by_id.get(&ty).cloned();
         let attr_list = self.attribute_list(record.operands.get(6).copied().unwrap_or(0))?;
         for (index, attrs) in attr_list.iter() {
@@ -4603,6 +4633,9 @@ impl Reader {
         let id = self.module.define_function_or_insert(function);
         if let Some(pointees) = param_pointees {
             self.function_param_pointees.insert(id, pointees);
+        }
+        if let Some(pointee) = ret_pointee {
+            self.function_ret_pointees.insert(id, pointee);
         }
         let personality = record.operands.get(16).copied().unwrap_or(0);
         if personality != 0 {
@@ -12240,6 +12273,8 @@ mod tests {
             old_pointer_elements: HashMap::new(),
             old_type_elements: HashMap::new(),
             old_function_param_pointees: HashMap::new(),
+            old_function_ret_pointees: HashMap::new(),
+            function_ret_pointees: HashMap::new(),
             old_function_param_types: HashMap::new(),
             old_function_param_types_by_id: HashMap::new(),
             function_param_pointees: HashMap::new(),
