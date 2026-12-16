@@ -45,6 +45,8 @@ Scaling shapes (rn_scale.py), N given:
   shared_zero_elements  a global [N x [N x i32]] of one shared zero array
   shared_zero_dag       a global of N nested [2 x ...] arrays of zero, each
                         level one constant used twice by the next
+  forward_vector_bitcasts N bitcasts of one <N x i32> of all-ones whose last
+                        element is a constant defined after the bitcasts
   legacy_struct_access  N named structs, each with one typed-pointer
                         declaration of llvm.preserve.struct.access.index
                         that returns i32*
@@ -61,6 +63,7 @@ TYPE_STRUCT_NAME, TYPE_STRUCT_NAMED = 19, 20
 VALUE_SYMTAB_BLOCK, VST_ENTRY = 14, 1
 CST_SETTYPE, CST_NULL, CST_INTEGER, CST_AGGREGATE, CST_DATA = 1, 2, 4, 7, 22
 CST_INLINEASM_OLD2, CALL_EXPLICIT_TYPE = 23, 1 << 15
+CST_CE_CAST, CAST_BITCAST, TYPE_FLOAT = 11, 11, 3
 INST_DECLAREBLOCKS, INST_CAST, INST_EXTRACTELT, INST_RET, INST_BR = 1, 3, 6, 10, 11
 INST_PHI, INST_LOAD, INST_STOREATOMIC, INST_GEP = 16, 20, 42, 43
 
@@ -386,6 +389,39 @@ def phi_repeat_unresolved() -> bytes:
     return module(body)
 
 
+def forward_vector_bitcasts(n) -> bytes:
+    """@0 = global i32 -1, and in the module constants block: c0 = i32 -1,
+    c1 = <n x i32> <c0, ..., c0, late>, n bitcasts of c1 to <n x float>, and
+    late = i32 -1 after them. Each bitcast asks whether c1 is all ones while
+    `late` is not filled yet: the answer is provisional, and must not cost a
+    walk of c1 per bitcast."""
+    def body(w):
+        # 0 i32, 1 <n x i32>, 2 float, 3 <n x float>, 4 i32*
+        w.types([
+            (TYPE_INTEGER, [32]),
+            (TYPE_VECTOR, [n, 0]),
+            (TYPE_FLOAT, []),
+            (TYPE_VECTOR, [n, 2]),
+            (TYPE_POINTER, [0, 0]),
+        ])
+        late = n + 3  # value IDs: @0 = 0, then constant k is k + 1
+        # GLOBALVAR: [pointer type, isconst, initid + 1, linkage, align, section]
+        w.record(MODULE_GLOBALVAR, [4, 0, late + 1, 0, 0, 0])
+        w.enter(CONSTANTS_BLOCK, 4)
+        w.record(CST_SETTYPE, [0])
+        w.record(CST_INTEGER, [3])  # -1, as a signed VBR
+        w.record(CST_SETTYPE, [1])
+        w.record(CST_AGGREGATE, [1] * (n - 1) + [late])
+        w.record(CST_SETTYPE, [3])
+        for _ in range(n):
+            w.record(CST_CE_CAST, [CAST_BITCAST, 1, 2])
+        w.record(CST_SETTYPE, [0])
+        w.record(CST_INTEGER, [3])
+        w.end()
+
+    return module(body)
+
+
 def legacy_struct_access(n) -> bytes:
     """N named structs %struct.sK = { i32 }, each with a declaration
     i32* @llvm.preserve.struct.access.index.p0i32.p0s_struct.sKs(
@@ -442,6 +478,7 @@ SHAPES = {
     "shared_zero_elements": shared_zero_elements,
     "shared_zero_dag": zero_dag,
     "legacy_struct_access": legacy_struct_access,
+    "forward_vector_bitcasts": forward_vector_bitcasts,
 }
 
 

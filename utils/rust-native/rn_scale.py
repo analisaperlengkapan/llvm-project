@@ -929,6 +929,13 @@ def shared_zero_dag(n):
     return rn_typed_bitcode.shared_zero_dag(n)
 
 
+@shape(2000)
+def forward_vector_bitcasts(n):
+    """N bitcasts of one N-lane all-ones vector whose last lane is defined
+    after them: a provisional answer must not be recomputed per bitcast."""
+    return rn_typed_bitcode.forward_vector_bitcasts(n)
+
+
 @shape(1000)
 def legacy_struct_access(n):
     """N typed-pointer struct-access declarations, one per struct: remangling

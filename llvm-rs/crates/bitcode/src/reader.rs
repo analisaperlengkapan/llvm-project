@@ -565,6 +565,8 @@ pub fn read_bitcode_named(
         named_type_slots: FastHashSet::default(),
         all_ones_constants: FastHashMap::default(),
         unfilled_constants: 0..0,
+        all_ones_blocked: FastHashMap::default(),
+        pending_bitcast: None,
         values: Vec::with_capacity((bytes.len() / 64).clamp(16, 1 << 22)),
         pending_globals: Vec::new(),
         pending_block_addresses: Vec::new(),
@@ -954,6 +956,13 @@ struct Reader {
     /// Raw ids of the constant slots of the block being read that are not
     /// filled yet: a forward reference still holds the slot's placeholder.
     unfilled_constants: core::ops::Range<u32>,
+    /// Aggregates whose all-ones answer waits on an unfilled slot: the
+    /// element to resume at (all before it are all ones) and the slot.
+    all_ones_blocked: FastHashMap<ConstId, (usize, u32)>,
+    /// Set by a bitcast whose fold waits on an unfilled slot: its target
+    /// type, source type and source. The block's reader folds it once
+    /// every slot is filled, as C++ folds when it materializes the value.
+    pending_bitcast: Option<(TypeId, TypeId, ConstId)>,
     values: Vec<ValueRef>,
     pending_globals: Vec<(GlobalId, u32)>,
     pending_block_addresses: Vec<(ConstId, u32, u32)>,
@@ -4704,6 +4713,7 @@ impl Reader {
         self.values
             .extend(ids.iter().copied().map(ValueRef::Constant));
         let slots_end = ids.last().map_or(0, |id| id.raw() + 1);
+        let mut pending_bitcasts = Vec::new();
         for (index, (code, ty, record, type_index)) in records.iter().enumerate() {
             let id = ids[index];
             self.constant_type_index = Some(*type_index);
@@ -4715,8 +4725,23 @@ impl Reader {
             if let Some((function, block)) = pending {
                 self.note_block_address(id, function, block);
             }
+            if let Some(cast) = self.pending_bitcast.take() {
+                pending_bitcasts.push((id, cast));
+            }
         }
+        self.fold_pending_bitcasts(pending_bitcasts);
         Ok(())
+    }
+
+    /// Folds the bitcasts whose source was not known when they were read,
+    /// now that every slot of their block is filled.
+    fn fold_pending_bitcasts(&mut self, casts: Vec<(ConstId, (TypeId, TypeId, ConstId))>) {
+        for (id, (target, source_ty, value)) in casts {
+            if let Some(kind) = self.fold_bitcast(target, source_ty, value) {
+                self.module.constants[id] = Constant::new(target, kind);
+            }
+            self.pending_bitcast = None;
+        }
     }
 
     fn validate_constant_cycles(&self) -> Result<()> {
@@ -7393,6 +7418,7 @@ impl Reader {
                 ids[index] = self.module.add_constant_slot(*ty);
             }
         }
+        let mut pending_bitcasts = Vec::new();
         // The reserved slots are consecutive; the last one ends the range.
         let slots_end = records
             .iter()
@@ -7415,7 +7441,11 @@ impl Reader {
             if let Some((function, block)) = pending {
                 self.note_block_address(id, function, block);
             }
+            if let Some(cast) = self.pending_bitcast.take() {
+                pending_bitcasts.push((id, cast));
+            }
         }
+        self.fold_pending_bitcasts(pending_bitcasts);
         Ok(ids)
     }
 
@@ -7426,128 +7456,118 @@ impl Reader {
         }
     }
 
+    #[cfg(test)]
     fn constant_is_all_ones(&mut self, id: ConstId) -> bool {
-        if let Some(&ones) = self.all_ones_constants.get(&id) {
-            return ones;
-        }
-        // A slot not filled yet reads as not all-ones, but only for now: a
-        // false that depends on one is not cached, or a later bitcast of
-        // the filled slot would not fold.
-        let mut depends_on_unfilled = false;
+        matches!(self.all_ones_answer(id), AllOnes::Yes)
+    }
+
+    /// Whether every bit of a constant is one, as LLVM's
+    /// `Constant::isAllOnesValue` sees it once forward references resolve.
+    ///
+    /// Answers are cached for the whole read. One that depends on a slot
+    /// not filled yet is `Pending`: it is not cached, but each aggregate on
+    /// the way remembers the element to resume at and the slot, so asking
+    /// again while the slot is empty costs one lookup, and asking after it
+    /// is filled resumes there. Many bitcasts of one wide vector with a
+    /// late element therefore walk it once.
+    fn all_ones_answer(&mut self, id: ConstId) -> AllOnes {
         enum Frame {
             Eval(ConstId),
             Aggregate(ConstId, usize),
         }
         let mut visiting: FastHashSet<ConstId> = FastHashSet::default();
         let mut stack = vec![Frame::Eval(id)];
-        let mut values: Vec<bool> = Vec::new();
+        let mut values: Vec<AllOnes> = Vec::new();
         while let Some(frame) = stack.pop() {
             match frame {
                 Frame::Eval(current) => {
                     if self.unfilled_constants.contains(&current.raw()) {
-                        depends_on_unfilled = true;
-                        values.push(false);
+                        values.push(AllOnes::Pending(current.raw()));
                         continue;
                     }
                     if let Some(&ones) = self.all_ones_constants.get(&current) {
-                        values.push(ones);
+                        values.push(if ones { AllOnes::Yes } else { AllOnes::No });
                         continue;
                     }
-                    if !visiting.insert(current) {
-                        if !depends_on_unfilled {
-                            self.all_ones_constants.insert(current, false);
+                    let mut start = 0;
+                    if let Some(&(resume, slot)) = self.all_ones_blocked.get(&current) {
+                        if self.unfilled_constants.contains(&slot) {
+                            values.push(AllOnes::Pending(slot));
+                            continue;
                         }
-                        values.push(false);
+                        start = resume;
+                    }
+                    if !visiting.insert(current) {
+                        self.all_ones_constants.insert(current, false);
+                        values.push(AllOnes::No);
                         continue;
                     }
                     let constant = self.module.constant(current);
-                    match &constant.kind {
-                        ConstKind::Int(value) => {
-                            let ones = match self.module.types.get(constant.ty) {
+                    let leaf = match &constant.kind {
+                        ConstKind::Int(value) => Some(match self.module.types.get(constant.ty) {
+                            Type::Int(width) => *value & int_mask(*width) == int_mask(*width),
+                            Type::Vector { elem, .. } => match self.module.types.get(*elem) {
                                 Type::Int(width) => *value & int_mask(*width) == int_mask(*width),
-                                Type::Vector { elem, .. } => match self.module.types.get(*elem) {
-                                    Type::Int(width) => {
-                                        *value & int_mask(*width) == int_mask(*width)
-                                    }
-                                    _ => false,
-                                },
                                 _ => false,
-                            };
-                            visiting.remove(&current);
-                            if ones || !depends_on_unfilled {
-                                self.all_ones_constants.insert(current, ones);
+                            },
+                            _ => false,
+                        }),
+                        ConstKind::Float(bits) => Some(match self.module.types.get(constant.ty) {
+                            Type::Float(llvm_rust_ir::FloatKind::Float) => {
+                                *bits & u64::from(u32::MAX) == u64::from(u32::MAX)
                             }
-                            values.push(ones);
-                        }
-                        ConstKind::Float(bits) => {
-                            let ones = match self.module.types.get(constant.ty) {
-                                Type::Float(llvm_rust_ir::FloatKind::Float) => {
-                                    *bits & u64::from(u32::MAX) == u64::from(u32::MAX)
-                                }
-                                Type::Float(llvm_rust_ir::FloatKind::Double) => *bits == u64::MAX,
-                                _ => false,
-                            };
-                            visiting.remove(&current);
-                            if ones || !depends_on_unfilled {
-                                self.all_ones_constants.insert(current, ones);
+                            Type::Float(llvm_rust_ir::FloatKind::Double) => *bits == u64::MAX,
+                            _ => false,
+                        }),
+                        // Check elements in order and stop at the first that
+                        // is not all ones, as LLVM does: a cyclic aggregate
+                        // costs no more than its elements before the cycle
+                        // check rejects it.
+                        ConstKind::Aggregate(elements) => match elements.get(start).copied() {
+                            Some(element) => {
+                                stack.push(Frame::Aggregate(current, start));
+                                stack.push(Frame::Eval(element));
+                                None
                             }
-                            values.push(ones);
-                        }
-                        ConstKind::Aggregate(elements) => match elements.first().copied() {
-                            // Check children in order and stop at the first
-                            // non-all-ones element, as LLVM does. Pushing every
-                            // child first made a cyclic aggregate expensive
-                            // before the cycle check could reject it.
-                            Some(first) => {
-                                stack.push(Frame::Aggregate(current, 0));
-                                stack.push(Frame::Eval(first));
-                            }
-                            None => {
-                                visiting.remove(&current);
-                                if !depends_on_unfilled {
-                                    self.all_ones_constants.insert(current, false);
-                                }
-                                values.push(false);
-                            }
+                            None => Some(false),
                         },
-                        _ => {
-                            visiting.remove(&current);
-                            if !depends_on_unfilled {
-                                self.all_ones_constants.insert(current, false);
-                            }
-                            values.push(false);
-                        }
+                        _ => Some(false),
+                    };
+                    if let Some(ones) = leaf {
+                        visiting.remove(&current);
+                        self.all_ones_constants.insert(current, ones);
+                        values.push(if ones { AllOnes::Yes } else { AllOnes::No });
                     }
                 }
-                Frame::Aggregate(current, next) => {
-                    let ones = values.pop().unwrap_or(false);
-                    if !ones {
-                        visiting.remove(&current);
-                        if !depends_on_unfilled {
-                            self.all_ones_constants.insert(current, false);
-                        }
-                        values.push(false);
-                        continue;
-                    }
-                    let next_id = match &self.module.constant(current).kind {
-                        ConstKind::Aggregate(elements) => elements.get(next + 1).copied(),
-                        _ => None,
-                    };
-                    match next_id {
-                        Some(child) => {
-                            stack.push(Frame::Aggregate(current, next + 1));
-                            stack.push(Frame::Eval(child));
-                        }
-                        None => {
-                            visiting.remove(&current);
-                            self.all_ones_constants.insert(current, true);
-                            values.push(true);
+                Frame::Aggregate(current, index) => {
+                    let answer = values.pop().unwrap_or(AllOnes::No);
+                    if let AllOnes::Yes = answer {
+                        let next = match &self.module.constant(current).kind {
+                            ConstKind::Aggregate(elements) => elements.get(index + 1).copied(),
+                            _ => None,
+                        };
+                        if let Some(element) = next {
+                            stack.push(Frame::Aggregate(current, index + 1));
+                            stack.push(Frame::Eval(element));
+                            continue;
                         }
                     }
+                    visiting.remove(&current);
+                    match answer {
+                        AllOnes::Pending(slot) => {
+                            self.all_ones_blocked.insert(current, (index, slot));
+                        }
+                        AllOnes::Yes | AllOnes::No => {
+                            self.all_ones_blocked.remove(&current);
+                            self.all_ones_constants
+                                .insert(current, matches!(answer, AllOnes::Yes));
+                        }
+                    }
+                    values.push(answer);
                 }
             }
         }
-        values.pop().unwrap_or(false)
+        values.pop().unwrap_or(AllOnes::No)
     }
 
     fn fold_bitcast(
@@ -7556,8 +7576,19 @@ impl Reader {
         source_ty: TypeId,
         value: ConstId,
     ) -> Option<ConstKind> {
-        if self.constant_is_all_ones(value) {
-            return match self.module.types.get(target) {
+        let answer = self.all_ones_answer(value);
+        if let AllOnes::Pending(_) = answer {
+            self.pending_bitcast = Some((target, source_ty, value));
+            return None;
+        }
+        if let AllOnes::Yes = answer {
+            // FoldBitCast: an all-ones value casts to the all-ones value of
+            // the target type, a vector's as a splat of its element's.
+            let element = match self.module.types.get(target) {
+                Type::Vector { elem, .. } => *elem,
+                _ => target,
+            };
+            return match self.module.types.get(element) {
                 Type::Int(width) => Some(ConstKind::Int(int_mask(*width))),
                 Type::Float(llvm_rust_ir::FloatKind::Float) => {
                     Some(ConstKind::Float(u64::from(u32::MAX)))
@@ -12293,6 +12324,15 @@ fn has_typed_pointer_suffix(name: &str) -> bool {
     })
 }
 
+/// `Reader::all_ones_answer`: all ones, not all ones, or not known until
+/// the constant slot it names is filled.
+#[derive(Clone, Copy)]
+enum AllOnes {
+    Yes,
+    No,
+    Pending(u32),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -12322,6 +12362,8 @@ mod tests {
             named_type_slots: FastHashSet::default(),
             all_ones_constants: FastHashMap::default(),
             unfilled_constants: 0..0,
+            all_ones_blocked: FastHashMap::default(),
+            pending_bitcast: None,
             values: Vec::new(),
             pending_globals: Vec::new(),
             pending_personalities: Vec::new(),
@@ -12416,10 +12458,55 @@ mod tests {
     }
 
     #[test]
+    fn a_vector_with_a_late_all_ones_element_bitcasts_to_a_splat() {
+        // c0 = i32 -1; c1 = <4 x i32> <c0, c0, c0, c4>; c2, c3 = bitcast c1
+        // to <4 x float>; c4 = i32 -1. C++ folds both bitcasts to
+        // `splat (float -nan(0x3FFFFF))` once c4 is read.
+        let mut reader = test_reader(Vec::new());
+        let i32_ty = reader.module.types.int(32);
+        let v4 = reader.module.types.vector(i32_ty, 4, false);
+        let f32_ty = reader.module.types.float(llvm_rust_ir::FloatKind::Float);
+        let vf = reader.module.types.vector(f32_ty, 4, false);
+        reader.types = vec![i32_ty, v4, f32_ty, vf];
+        let record = |code, operands: Vec<u64>| {
+            Item::Record(Record {
+                code,
+                operands: operands.into(),
+                blob: None,
+            })
+        };
+        let block = Block {
+            id: CONSTANTS_BLOCK,
+            code_len: 4,
+            items: vec![
+                record(CST_SETTYPE, vec![0]),
+                record(CST_INTEGER, vec![3]),
+                record(CST_SETTYPE, vec![1]),
+                record(CST_AGGREGATE, vec![0, 0, 0, 4]),
+                record(CST_SETTYPE, vec![3]),
+                record(CST_CE_CAST, vec![11, 1, 1]),
+                record(CST_CE_CAST, vec![11, 1, 1]),
+                record(CST_SETTYPE, vec![0]),
+                record(CST_INTEGER, vec![3]),
+            ],
+        };
+        reader
+            .read_constants(&block, true)
+            .expect("forward constant reference");
+        for raw in [2, 3] {
+            let constant = reader.module.constant(ConstId::from_raw(raw));
+            assert_eq!(constant.ty, vf);
+            assert_eq!(constant.kind, ConstKind::Float(u64::from(u32::MAX)));
+        }
+    }
+
+    #[test]
     fn a_filled_all_ones_slot_folds_after_a_forward_reference() {
         // v0 = bitcast (v1), read before v1 is; v1 = i32 -1; v2 = bitcast
         // (v1). v0 met v1 as an unfilled slot: that must not be remembered
-        // as "not all ones", or v2 would not fold.
+        // as "not all ones", or v2 would not fold. v0 itself folds once the
+        // block is read, as C++ folds a forward reference when it
+        // materializes it.
         let mut reader = test_reader(Vec::new());
         let i32_ty = reader.module.types.int(32);
         reader.types = vec![i32_ty];
@@ -12443,10 +12530,12 @@ mod tests {
         reader
             .read_constants(&block, true)
             .expect("forward constant reference");
-        assert_eq!(
-            reader.module.constant(ConstId::from_raw(2)).kind,
-            ConstKind::Int(u128::from(u32::MAX))
-        );
+        for raw in [0, 2] {
+            assert_eq!(
+                reader.module.constant(ConstId::from_raw(raw)).kind,
+                ConstKind::Int(u128::from(u32::MAX))
+            );
+        }
     }
 
     #[test]
