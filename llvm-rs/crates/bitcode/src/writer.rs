@@ -527,12 +527,13 @@ struct Writer<'a> {
     type_text_exact: std::cell::RefCell<Option<FastHashMap<String, TypeId>>>,
     type_text_compact: std::cell::RefCell<Option<FastHashMap<String, TypeId>>>,
     type_text_max: std::cell::Cell<usize>,
+    type_text_depth: std::cell::Cell<usize>,
     encoded_attr_cache: std::cell::RefCell<FastHashMap<String, Vec<u64>>>,
     attr_entries: Vec<(u32, Arc<Vec<Attribute>>)>,
     attr_groups: Vec<u64>,
     paramattr_groups: Vec<(u32, Arc<Vec<Attribute>>)>,
     paramattr_group_ids: FastHashMap<(u32, Arc<Vec<Attribute>>), u64>,
-    paramattr_group_ptr_ids: FastHashMap<(u32, usize), (Arc<Vec<Attribute>>, u64)>,
+    paramattr_group_ptr_ids: FastHashMap<(u32, usize), u64>,
     paramattr_lists: Vec<Arc<[u64]>>,
     paramattr_list_ids: FastHashMap<Arc<[u64]>, u32>,
     local_values: Vec<u32>,
@@ -877,6 +878,7 @@ impl<'a> Writer<'a> {
             type_text_exact: std::cell::RefCell::new(None),
             type_text_compact: std::cell::RefCell::new(None),
             type_text_max: std::cell::Cell::new(0),
+            type_text_depth: std::cell::Cell::new(0),
             encoded_attr_cache: std::cell::RefCell::new(FastHashMap::default()),
             attr_entries: Vec::new(),
             attr_groups: Vec::new(),
@@ -1274,13 +1276,18 @@ impl<'a> Writer<'a> {
     /// Indexes every type's printed and canonical text once, for the first
     /// structural type attribute. Looking each one up by scanning the type
     /// table made a module with many such attributes quadratic.
-    fn build_type_text_maps(&self, max_len: usize) {
+    fn build_type_text_maps(&self, max_len: usize, depth: usize) {
         if self.type_text_exact.borrow().is_some() {
             return;
         }
         let mut exact: FastHashMap<String, TypeId> = FastHashMap::default();
         let mut compact: FastHashMap<String, TypeId> = FastHashMap::default();
+        let (min_lengths, depths) = self.module.types.text_metrics();
+        let limit = max_len.saturating_mul(2).saturating_add(32);
         for (id, _) in self.module.types.iter() {
+            if depths[id as usize] != depth || min_lengths[id as usize] > limit {
+                continue;
+            }
             let display = self.module.types.display(id).to_string();
             // A spelling longer than every query cannot match exactly. Its
             // compact form can still be short, so only skip the exact entry.
@@ -1302,6 +1309,7 @@ impl<'a> Writer<'a> {
             }
         }
         self.type_text_max.set(max_len);
+        self.type_text_depth.set(depth);
         *self.type_text_exact.borrow_mut() = Some(exact);
         *self.type_text_compact.borrow_mut() = Some(compact);
     }
@@ -1315,25 +1323,27 @@ impl<'a> Writer<'a> {
             unescape_bytes(name.trim_matches('"'))
                 .and_then(|name| self.type_text_named.get(&name).copied())
         } else {
-            self.build_type_text_maps(needle.len());
-            let mapped = if needle.len() > self.type_text_max.get() {
-                None
-            } else {
-                self.type_text_exact
-                    .borrow()
-                    .as_ref()
-                    .and_then(|exact| exact.get(needle).copied())
-                    .or_else(|| {
-                        if needle.contains('"') {
-                            return None;
-                        }
-                        let text = compact_type_text(needle);
-                        self.type_text_compact
-                            .borrow()
-                            .as_ref()
-                            .and_then(|compact| compact.get(&text).copied())
-                    })
-            };
+            let depth = type_text_depth(needle);
+            self.build_type_text_maps(needle.len(), depth);
+            let mapped =
+                if needle.len() > self.type_text_max.get() || depth != self.type_text_depth.get() {
+                    None
+                } else {
+                    self.type_text_exact
+                        .borrow()
+                        .as_ref()
+                        .and_then(|exact| exact.get(needle).copied())
+                        .or_else(|| {
+                            if needle.contains('"') {
+                                return None;
+                            }
+                            let text = compact_type_text(needle);
+                            self.type_text_compact
+                                .borrow()
+                                .as_ref()
+                                .and_then(|compact| compact.get(&text).copied())
+                        })
+                };
             mapped.or_else(|| find_type_text(self.module, needle))
         };
         let Some(id) = found else {
@@ -1372,9 +1382,16 @@ impl<'a> Writer<'a> {
             if attrs.is_empty() {
                 continue;
             }
+            // Only wide lists are expensive to hash again. Keeping the
+            // pointer index to them avoids a table entry for every narrow
+            // list, which dominated peak memory on large modules.
+            let cache_pointer = attrs.len() > 8;
             let ptr_key = (index, Arc::as_ptr(&attrs) as usize);
-            let group = if let Some((_, id)) = self.paramattr_group_ptr_ids.get(&ptr_key) {
-                *id
+            let cached = cache_pointer
+                .then(|| self.paramattr_group_ptr_ids.get(&ptr_key).copied())
+                .flatten();
+            let group = if let Some(id) = cached {
+                id
             } else {
                 let key = (index, Arc::clone(&attrs));
                 let id = if let Some(id) = self.paramattr_group_ids.get(&key) {
@@ -1385,8 +1402,9 @@ impl<'a> Writer<'a> {
                     self.paramattr_groups.push(key);
                     id
                 };
-                self.paramattr_group_ptr_ids
-                    .insert(ptr_key, (Arc::clone(&attrs), id));
+                if cache_pointer {
+                    self.paramattr_group_ptr_ids.insert(ptr_key, id);
+                }
                 id
             };
             #[cfg(test)]
@@ -5394,6 +5412,34 @@ fn push_operand_type(_module: &Module, roots: &mut Vec<TypeId>, operand: &Operan
     roots.push(operand.ty);
 }
 
+fn type_text_depth(text: &str) -> usize {
+    let mut depth: usize = 0;
+    let mut max: usize = 0;
+    let mut quoted = false;
+    let mut escaped = false;
+    for ch in text.chars() {
+        if quoted {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                quoted = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => quoted = true,
+            '(' | '[' | '{' | '<' => {
+                depth += 1;
+                max = max.max(depth);
+            }
+            ')' | ']' | '}' | '>' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    max
+}
 fn compact_type_text(text: &str) -> String {
     text.chars().filter(|ch| !ch.is_whitespace()).collect()
 }
@@ -5429,6 +5475,7 @@ struct TypeTextLookup {
     exact: Option<FastHashMap<String, TypeId>>,
     compact: Option<FastHashMap<String, TypeId>>,
     max_len: usize,
+    depth: usize,
     cache: FastHashMap<String, Option<TypeId>>,
 }
 
@@ -5448,17 +5495,23 @@ impl TypeTextLookup {
             exact: None,
             compact: None,
             max_len: 0,
+            depth: 0,
             cache: FastHashMap::default(),
         }
     }
 
-    fn build(&mut self, module: &Module, max_len: usize) {
+    fn build(&mut self, module: &Module, max_len: usize, depth: usize) {
         if self.exact.is_some() {
             return;
         }
         let mut exact = FastHashMap::default();
         let mut compact = FastHashMap::default();
+        let (min_lengths, depths) = module.types.text_metrics();
+        let limit = max_len.saturating_mul(2).saturating_add(32);
         for (id, _) in module.types.iter() {
+            if depths[id as usize] != depth || min_lengths[id as usize] > limit {
+                continue;
+            }
             let display = module.types.display(id).to_string();
             if display.len() <= max_len {
                 exact.entry(display.clone()).or_insert(id);
@@ -5478,6 +5531,7 @@ impl TypeTextLookup {
             }
         }
         self.max_len = max_len;
+        self.depth = depth;
         self.exact = Some(exact);
         self.compact = Some(compact);
     }
@@ -5491,8 +5545,9 @@ impl TypeTextLookup {
         if let Some(cached) = self.cache.get(text) {
             return *cached;
         }
-        self.build(module, text.len());
-        let mapped = if text.len() > self.max_len {
+        let depth = type_text_depth(text);
+        self.build(module, text.len(), depth);
+        let mapped = if text.len() > self.max_len || depth != self.depth {
             None
         } else {
             self.exact
