@@ -1556,6 +1556,9 @@ fn verify_captures_ret(
     checked: &mut AttrCheckCache,
     errors: &mut Vec<VerifyError>,
 ) {
+    if attrs.is_empty() {
+        return;
+    }
     let ret_only = *checked
         .captures_ret_only
         .entry(attr_identity(attrs))
@@ -1776,6 +1779,9 @@ fn verify_immarg_ranges(
     let function = &module.functions[callee];
     for (index, arg) in data.args.iter().enumerate() {
         let attrs = function.param_attrs(index);
+        if attrs.is_empty() {
+            continue;
+        }
         let range = *checked
             .immarg_ranges
             .entry(attr_identity(attrs))
@@ -1846,6 +1852,9 @@ fn verify_attribute_slot(
     checked: &mut AttrCheckCache,
     errors: &mut Vec<VerifyError>,
 ) {
+    if attrs.is_empty() {
+        return;
+    }
     let group = (attrs.len() == 1)
         .then(|| attrs[0].0.trim().strip_prefix('#')?.parse::<u32>().ok())
         .flatten();
@@ -2044,6 +2053,9 @@ fn verify_attribute_set(
     checked: &mut AttrCheckCache,
     errors: &mut Vec<VerifyError>,
 ) {
+    if attrs.is_empty() {
+        return;
+    }
     let group = (attrs.len() == 1)
         .then(|| attrs[0].0.trim().strip_prefix('#')?.parse::<u32>().ok())
         .flatten();

@@ -3607,6 +3607,11 @@ fn call_sites_by_callee(
 }
 
 fn upgrade_coro_end_intrinsic(module: &mut Module) {
+    if !module.functions.iter().any(|(_, function)| {
+        module.name(function.name) == "llvm.coro.end" && function.param_count() == 2
+    }) {
+        return;
+    }
     let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
     let call_sites = call_sites_by_callee(module);
     let token_ty = module.types.token();
@@ -3646,6 +3651,13 @@ fn upgrade_coro_end_intrinsic(module: &mut Module) {
 }
 
 fn upgrade_objectsize_intrinsics(module: &mut Module) {
+    if !module
+        .functions
+        .iter()
+        .any(|(_, function)| module.name(function.name).starts_with("llvm.objectsize."))
+    {
+        return;
+    }
     let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
     let call_sites = call_sites_by_callee(module);
     let i1_ty = module.types.int(1);
@@ -4101,6 +4113,12 @@ fn upgrade_experimental_names(module: &mut Module) {
 }
 
 fn upgrade_amdgpu_wmma(module: &mut Module) {
+    if !module.functions.iter().any(|(_, function)| {
+        let name = module.name(function.name);
+        name.starts_with("llvm.amdgcn.wmma.") || name.starts_with("llvm.amdgcn.swmmac.")
+    }) {
+        return;
+    }
     let i1_ty = module.types.int(1);
     let false_value = module.const_int(i1_ty, 0);
     let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
