@@ -12,6 +12,10 @@ depend on the machine's load (docs/rust-native/BENCHMARKING.md):
     --runs), the same metric rustc-perf uses for its CI;
   * peak RSS from /usr/bin/time (minimum of --rss-runs).
 
+It also prints each tool's `.text` size, which is exact and does not vary
+between runs. That line is reported, not gated: it shows when a peak RSS change
+comes from mapped code rather than from the heap.
+
 Both run under `taskset -c 0`, so the tools use one thread (their pools follow
 the CPU affinity mask) and the numbers do not depend on the core count. Base
 and head run on the same machine in the same job, so no stored baseline is
@@ -22,6 +26,7 @@ rn_bench.py on a quiet machine.
 from __future__ import annotations
 
 import argparse
+import struct
 import os
 import re
 import statistics
@@ -47,6 +52,27 @@ def instructions(valgrind: str, command: list[str]) -> int:
     if not counts:
         sys.exit(f"rn_perf_guard: no instruction count in valgrind output:\n{result.stderr[-2000:]}")
     return int(counts[-1].replace(",", ""))
+
+
+def text_bytes(binary: Path) -> int:
+    """Size of the `.text` section of a 64-bit little-endian ELF file."""
+    data = binary.read_bytes()
+    if data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+        sys.exit(f"rn_perf_guard: not a 64-bit little-endian ELF file: {binary}")
+    shoff, = struct.unpack_from("<Q", data, 0x28)
+    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", data, 0x3A)
+
+    def section(index: int) -> tuple[int, int, int]:
+        name, = struct.unpack_from("<I", data, shoff + index * shentsize)
+        offset, size = struct.unpack_from("<QQ", data, shoff + index * shentsize + 0x18)
+        return name, offset, size
+
+    _, names, _ = section(shstrndx)
+    for index in range(shnum):
+        name, _, size = section(index)
+        if data[names + name:data.index(b"\0", names + name)] == b".text":
+            return size
+    sys.exit(f"rn_perf_guard: no .text section in {binary}")
 
 
 def peak_rss_kib(command: list[str]) -> int:
@@ -85,6 +111,11 @@ def main() -> int:
         base_cases, head_cases = cases(args.base_bin), cases(args.head_bin)
         regressions = []
         print(f"{'case':<27}{'metric':<14}{'base':>16}{'head':>16}{'change':>9}")
+        for tool in ("llvm-as-rust", "llvm-dis-rust"):
+            base = text_bytes(args.base_bin / tool)
+            head = text_bytes(args.head_bin / tool)
+            print(f"{tool:<27}{'.text bytes':<14}{base:>16,}{head:>16,}"
+                  f"{100 * (head / base - 1):>+8.2f}%  (reported, not gated)")
         for name in base_cases:
             # Peak RSS under ASLR is bimodal, with a high mode 3-4% above the
             # low one: the guard's whole tolerance. On 2026-12-12, 40 runs of
