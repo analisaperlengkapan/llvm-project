@@ -9254,6 +9254,13 @@ fn for_each_const_expr_operand_mut(expr: &mut ConstExpr, mut visit: impl FnMut(&
 }
 
 pub(crate) fn for_each_operand_mut(kind: &mut InstKind, mut visit: impl FnMut(&mut Operand)) {
+    for_each_operand_mut_dyn(kind, &mut visit);
+}
+
+// One copy of the walk for every caller: inlined per closure, the match over
+// every instruction kind was about 13 KiB of code at each call site.
+#[inline(never)]
+fn for_each_operand_mut_dyn(kind: &mut InstKind, visit: &mut dyn FnMut(&mut Operand)) {
     match kind {
         InstKind::Binary { lhs, rhs, .. } | InstKind::ICmp { lhs, rhs, .. } => {
             visit(lhs);
