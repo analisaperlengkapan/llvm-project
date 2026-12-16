@@ -849,15 +849,23 @@ struct ExpansionNames {
 
 #[derive(Debug)]
 struct UniqueNames {
-    used: FastHashSet<Symbol>,
+    used: Vec<bool>,
     next: FastHashMap<&'static str, u32>,
     scratch: String,
 }
 
 impl UniqueNames {
     fn new(used: impl Iterator<Item = Symbol>) -> Self {
+        let mut symbols = Vec::new();
+        for symbol in used {
+            let index = symbol.raw() as usize;
+            if symbols.len() <= index {
+                symbols.resize(index + 1, false);
+            }
+            symbols[index] = true;
+        }
         Self {
-            used: used.collect(),
+            used: symbols,
             next: FastHashMap::default(),
             scratch: String::new(),
         }
@@ -878,7 +886,12 @@ impl UniqueNames {
                 interner.intern(text)
             };
             index += 1;
-            if self.used.insert(symbol) {
+            let slot = symbol.raw() as usize;
+            if self.used.len() <= slot {
+                self.used.resize(slot + 1, false);
+            }
+            if !self.used[slot] {
+                self.used[slot] = true;
                 self.next.insert(base, index);
                 return symbol;
             }
@@ -5567,15 +5580,16 @@ impl Module {
                 .blocks_in_order()
                 .map(|(block, _)| block)
                 .collect();
+            let mut pending = Vec::new();
             for block in blocks {
-                let original = self.functions[fid].blocks[block].insts.clone();
+                let original = std::mem::take(&mut self.functions[fid].blocks[block].insts);
                 let mut reordered = Vec::with_capacity(original.len());
                 for inst in original {
                     if matches!(self.functions[fid].insts[inst].kind, InstKind::Phi { .. }) {
                         reordered.push(inst);
                         continue;
                     }
-                    let mut pending = Vec::new();
+                    pending.clear();
                     let mut kind = std::mem::replace(
                         &mut self.functions[fid].insts[inst].kind,
                         InstKind::Ret { value: None },
@@ -5588,7 +5602,7 @@ impl Module {
                         }
                     });
                     self.functions[fid].insts[inst].kind = kind;
-                    reordered.extend(pending);
+                    reordered.append(&mut pending);
                     reordered.push(inst);
                 }
                 self.functions[fid].blocks[block].insts = reordered;

@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use llvm_rust_support::{Arena, FastHashMap, FastHashSet, Idx, Symbol};
+use llvm_rust_support::{Arena, FastHashMap, Idx, Symbol};
 
 use crate::inst::{Attribute, InstId, InstMetadata, Instruction, MetadataAttachment};
 use crate::linkage::{Linkage, Visibility};
@@ -1081,10 +1081,17 @@ impl Function {
     /// The order is rebuilt once. Moving each block on its own rebuilt it
     /// per block, which was quadratic.
     pub fn move_blocks_before(&mut self, moves: &[(BlockId, BlockId)]) {
-        let moved: FastHashSet<BlockId> = moves.iter().map(|(block, _)| *block).collect();
+        let mut moved = vec![false; self.blocks.len()];
+        let mut unique = 0;
+        for &(block, _) in moves {
+            if !moved[block.index()] {
+                moved[block.index()] = true;
+                unique += 1;
+            }
+        }
         // A block moved twice, or moved before a block that moves too,
         // depends on the order of the moves: apply them one at a time.
-        if moved.len() != moves.len() || moves.iter().any(|(_, before)| moved.contains(before)) {
+        if unique != moves.len() || moves.iter().any(|(_, before)| moved[before.index()]) {
             for &(block, before) in moves {
                 let mut order: Vec<BlockId> = self.blocks_in_order().map(|(id, _)| id).collect();
                 order.retain(|id| *id != block);
@@ -1097,24 +1104,60 @@ impl Function {
             }
             return;
         }
-        let mut ahead: FastHashMap<BlockId, Vec<BlockId>> = FastHashMap::default();
-        for &(block, before) in moves {
-            ahead.entry(before).or_default().push(block);
+        if let Some(&(_, before)) = moves.first()
+            && moves.iter().all(|(_, target)| *target == before)
+        {
+            let mut order = Vec::with_capacity(self.defined_blocks as usize + moves.len());
+            let mut placed = false;
+            for (id, _) in self.blocks_in_order() {
+                if id == before {
+                    order.extend(moves.iter().map(|(block, _)| *block));
+                    placed = true;
+                }
+                if !moved[id.index()] {
+                    order.push(id);
+                }
+            }
+            if !placed {
+                order.extend(moves.iter().map(|(block, _)| *block));
+            }
+            self.set_block_order(order);
+            return;
+        }
+        const NONE: u32 = u32::MAX;
+        let mut head = vec![NONE; self.blocks.len()];
+        let mut next = vec![NONE; moves.len()];
+        for index in (0..moves.len()).rev() {
+            let before = moves[index].1.index();
+            next[index] = head[before];
+            head[before] = index as u32;
         }
         let mut order = Vec::with_capacity(self.defined_blocks as usize + moves.len());
         for (id, _) in self.blocks_in_order() {
-            if moved.contains(&id) {
-                continue;
+            let slot = id.index();
+            let mut edge = head[slot];
+            if edge != NONE {
+                head[slot] = NONE;
+                while edge != NONE {
+                    order.push(moves[edge as usize].0);
+                    edge = next[edge as usize];
+                }
             }
-            if let Some(blocks) = ahead.remove(&id) {
-                order.extend(blocks);
+            if !moved[slot] {
+                order.push(id);
             }
-            order.push(id);
         }
         // Moved before a block that is not in the order: to the end.
-        for &(block, before) in moves {
-            if ahead.contains_key(&before) {
-                order.push(block);
+        for index in 0..moves.len() {
+            let before = moves[index].1.index();
+            let mut edge = head[before];
+            if edge == NONE {
+                continue;
+            }
+            head[before] = NONE;
+            while edge != NONE {
+                order.push(moves[edge as usize].0);
+                edge = next[edge as usize];
             }
         }
         self.set_block_order(order);
