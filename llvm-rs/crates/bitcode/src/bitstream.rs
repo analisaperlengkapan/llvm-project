@@ -1536,9 +1536,23 @@ fn build_record_plan(records: &DeferredRecords, code_len: u32, capacity: usize) 
     }
 
     let mut groups: Vec<Group> = Vec::new();
+    // Consecutive records nearly always share a group, and a block has a
+    // few: check the last group, then scan, and hash only once there are
+    // many (a scan per record over many groups would be quadratic).
+    const SCAN_LIMIT: usize = 16;
     let mut group_index: FastHashMap<(u32, usize), usize> = FastHashMap::default();
+    let mut last = usize::MAX;
     for (code, operands) in records.iter() {
-        let index = match group_index.get(&(code, operands.len())).copied() {
+        let arity = operands.len();
+        let is = |group: &Group| group.code == code && group.arity == arity;
+        let found = if groups.get(last).is_some_and(is) {
+            Some(last)
+        } else if groups.len() <= SCAN_LIMIT {
+            groups.iter().position(is)
+        } else {
+            group_index.get(&(code, arity)).copied()
+        };
+        let index = match found {
             Some(index) => index,
             None => {
                 let index = groups.len();
@@ -1553,6 +1567,7 @@ fn build_record_plan(records: &DeferredRecords, code_len: u32, capacity: usize) 
                 index
             }
         };
+        last = index;
         let group = &mut groups[index];
         group.count += 1;
         group.raw_bits += u64::from(code_len)

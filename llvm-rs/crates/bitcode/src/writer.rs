@@ -3084,6 +3084,14 @@ impl<'a> Writer<'a> {
         function: Option<FuncId>,
         body: Option<&Function>,
     ) -> Result<()> {
+        // Most functions, and most modules, have no use-list order.
+        if self
+            .use_list_orders_by_function
+            .get(&function)
+            .is_none_or(|orders| orders.is_empty())
+        {
+            return Ok(());
+        }
         let block_positions: FastHashMap<BlockId, u32> = body
             .map(|body| {
                 body.blocks_in_order()

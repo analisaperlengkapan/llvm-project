@@ -3485,9 +3485,7 @@ impl Module {
             | crate::debug::DebugKind::ObjCProperty { line, .. } => *line,
             _ => 0,
         };
-        let mut scope_cache: FastHashMap<MetadataId, Option<MetadataId>> = FastHashMap::default();
-        let mut location_cache: FastHashMap<(MetadataId, MetadataId), bool> =
-            FastHashMap::default();
+        let mut location_scopes: Option<LocationScopes> = None;
         for root in &debug_cu_roots {
             if !matches!(
                 self.metadata(*root),
@@ -3613,12 +3611,9 @@ impl Module {
                         match self.metadata(id) {
                             Metadata::Location { .. } => {
                                 if kind == crate::inst::DEBUG_LOC_KIND
-                                    && !self.location_in_function(
-                                        id,
-                                        function_sp,
-                                        &mut location_cache,
-                                        &mut scope_cache,
-                                    )
+                                    && !location_scopes
+                                        .get_or_insert_with(|| LocationScopes::new(self))
+                                        .location_in_function(self, id, function_sp)
                                 {
                                     return true;
                                 }
@@ -3955,87 +3950,6 @@ impl Module {
             }
         }
         false
-    }
-
-    /// The subprogram a scope belongs to, with every scope on the path
-    /// cached, so checking many locations on one inline chain stays linear.
-    fn scope_subprogram(
-        &self,
-        mut id: MetadataId,
-        cache: &mut FastHashMap<MetadataId, Option<MetadataId>>,
-    ) -> Option<MetadataId> {
-        let mut path = Vec::new();
-        let mut visiting = FastHashSet::default();
-        let result = loop {
-            if let Some(&cached) = cache.get(&id) {
-                break cached;
-            }
-            if !visiting.insert(id) {
-                break None;
-            }
-            path.push(id);
-            match self.metadata(id) {
-                Metadata::Debug(node) => match &node.kind {
-                    crate::debug::DebugKind::Subprogram { .. } => break Some(id),
-                    crate::debug::DebugKind::LexicalBlock { scope, .. }
-                    | crate::debug::DebugKind::LexicalBlockFile { scope, .. } => {
-                        let Some(scope) = *scope else {
-                            break None;
-                        };
-                        id = scope;
-                    }
-                    _ => break None,
-                },
-                _ => break None,
-            }
-        };
-        for id in path {
-            cache.insert(id, result);
-        }
-        result
-    }
-
-    /// Whether a debug location, following `inlinedAt`, names `function_sp`.
-    /// The answer for every location on the chain is cached per function, so
-    /// many instructions sharing one deep chain cost O(chain + instructions).
-    fn location_in_function(
-        &self,
-        id: MetadataId,
-        function_sp: MetadataId,
-        cache: &mut FastHashMap<(MetadataId, MetadataId), bool>,
-        scope_cache: &mut FastHashMap<MetadataId, Option<MetadataId>>,
-    ) -> bool {
-        let mut current = Some(id);
-        let mut path = Vec::new();
-        let mut visiting = FastHashSet::default();
-        let result = loop {
-            let Some(id) = current else {
-                break false;
-            };
-            if let Some(&cached) = cache.get(&(id, function_sp)) {
-                break cached;
-            }
-            if !visiting.insert(id) {
-                break false;
-            }
-            path.push(id);
-            match self.metadata(id) {
-                Metadata::Location { location, .. } => {
-                    let scope = location
-                        .scope
-                        .and_then(|scope| self.scope_subprogram(scope, scope_cache));
-                    if scope == Some(function_sp) {
-                        break true;
-                    }
-                    current = location.inlined_at;
-                }
-                _ => break false,
-            }
-        };
-        for id in path {
-            cache.insert((id, function_sp), result);
-        }
-        result
     }
 
     /// Drops `#dbg_*` variable records whose variable is not a
@@ -8731,6 +8645,109 @@ fn note_external_redirect(
     }
 }
 
+/// What `debug_info_has_issues` learns about scopes and locations, by
+/// metadata id. Dense tables keep each check free of hashing and
+/// allocation, and remembering every entry on a walked path keeps many
+/// locations on one deep inline chain linear.
+struct LocationScopes {
+    /// The subprogram each scope belongs to: 0 unknown, 1 being walked,
+    /// 2 none, otherwise the subprogram's raw id plus 3.
+    scope: Vec<u32>,
+    /// The function each location was last checked against (raw id plus 1,
+    /// 0 for none), and the answer: 0 being walked, 1 no, 2 yes.
+    location: Vec<(u32, u8)>,
+    scope_path: Vec<MetadataId>,
+    location_path: Vec<MetadataId>,
+}
+
+impl LocationScopes {
+    fn new(module: &Module) -> Self {
+        Self {
+            scope: vec![0; module.metadata.len()],
+            location: vec![(0, 0); module.metadata.len()],
+            scope_path: Vec::new(),
+            location_path: Vec::new(),
+        }
+    }
+
+    /// The subprogram a scope belongs to, through lexical blocks.
+    fn scope_subprogram(&mut self, module: &Module, mut id: MetadataId) -> Option<MetadataId> {
+        self.scope_path.clear();
+        let result = loop {
+            match self.scope.get(id.index()).copied() {
+                Some(0) => {}
+                Some(value @ 3..) => break Some(MetadataId::from_raw(value - 3)),
+                _ => break None,
+            }
+            self.scope[id.index()] = 1;
+            self.scope_path.push(id);
+            match module.metadata(id) {
+                Metadata::Debug(node) => match &node.kind {
+                    crate::debug::DebugKind::Subprogram { .. } => break Some(id),
+                    crate::debug::DebugKind::LexicalBlock { scope, .. }
+                    | crate::debug::DebugKind::LexicalBlockFile { scope, .. } => {
+                        let Some(scope) = *scope else {
+                            break None;
+                        };
+                        id = scope;
+                    }
+                    _ => break None,
+                },
+                _ => break None,
+            }
+        };
+        let answer = result.map_or(2, |subprogram| subprogram.raw() + 3);
+        for id in self.scope_path.drain(..) {
+            self.scope[id.index()] = answer;
+        }
+        result
+    }
+
+    /// Whether a debug location, following `inlinedAt`, names `function_sp`.
+    fn location_in_function(
+        &mut self,
+        module: &Module,
+        id: MetadataId,
+        function_sp: MetadataId,
+    ) -> bool {
+        let key = function_sp.raw() + 1;
+        let mut current = Some(id);
+        let mut path = core::mem::take(&mut self.location_path);
+        path.clear();
+        let result = loop {
+            let Some(id) = current else {
+                break false;
+            };
+            let Some(&(checked, answer)) = self.location.get(id.index()) else {
+                break false;
+            };
+            if checked == key {
+                break answer == 2;
+            }
+            self.location[id.index()] = (key, 0);
+            path.push(id);
+            match module.metadata(id) {
+                Metadata::Location { location, .. } => {
+                    let scope = location
+                        .scope
+                        .and_then(|scope| self.scope_subprogram(module, scope));
+                    if scope == Some(function_sp) {
+                        break true;
+                    }
+                    current = location.inlined_at;
+                }
+                _ => break false,
+            }
+        };
+        let answer = if result { 2 } else { 1 };
+        for id in path.drain(..) {
+            self.location[id.index()] = (key, answer);
+        }
+        self.location_path = path;
+        result
+    }
+}
+
 /// The raw tuples `canonicalize_metadata`'s cyclic-tuple fallback may
 /// project onto a self-referential node, and the same indexed by child.
 type FallbackCandidates<'a> = (
@@ -9383,6 +9400,15 @@ impl Module {
     }
 
     pub(crate) fn type_bit_width(&self, ty: TypeId) -> Option<u64> {
+        // Scalars, nearly every query, need neither the cache nor the layout
+        // fingerprint (a hash of the whole data layout string).
+        match self.types.get(ty) {
+            Type::Int(bits) | Type::Byte(bits) => return Some(u64::from(*bits)),
+            Type::Float(kind) => return Some(u64::from(kind.bits())),
+            Type::Pointer(addrspace) => return Some(self.pointer_bits(*addrspace)),
+            Type::X86Mmx => return Some(64),
+            _ => {}
+        }
         let generation = self.types.generation();
         let layout = self.layout_fingerprint();
         if let Ok(cache) = self.bit_widths.read()
@@ -9473,16 +9499,29 @@ impl Module {
 
     /// Returns true when a type has a complete by-value layout.
     pub fn is_sized_type(&self, ty: TypeId) -> bool {
+        // Scalars, nearly every query, are sized without the cache's lock.
+        if matches!(
+            self.types.get(ty),
+            Type::Int(_) | Type::Byte(_) | Type::Float(_) | Type::Pointer(_) | Type::X86Mmx
+        ) {
+            return true;
+        }
         let generation = self.types.generation();
         {
-            let cache = self.sized_types.read().expect("sizedness cache poisoned");
+            let cache = self
+                .sized_types
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if cache.0 == generation
                 && let Some(&sized) = cache.1.get(&ty)
             {
                 return sized;
             }
         }
-        let mut cache = self.sized_types.write().expect("sizedness cache poisoned");
+        let mut cache = self
+            .sized_types
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if cache.0 != generation {
             cache.0 = generation;
             cache.1.clear_for_reuse();
