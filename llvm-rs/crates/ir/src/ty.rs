@@ -463,6 +463,155 @@ impl TypeTable {
         self.types.is_empty()
     }
 
+    /// Returns a lower bound on the length and the nesting depth of each
+    /// type's printed spelling. Callers use them to skip printing types that
+    /// cannot match a query. Both are computed from children once, so nested
+    /// aliases cost linear work instead of reprinting every prefix.
+    pub fn text_metrics(&self) -> (Vec<usize>, Vec<usize>) {
+        fn digits(mut value: u64) -> usize {
+            let mut count = 1;
+            while value >= 10 {
+                value /= 10;
+                count += 1;
+            }
+            count
+        }
+        fn depth(table: &TypeTable, id: TypeId, depths: &[usize]) -> usize {
+            let child = |id: TypeId| depths[id as usize];
+            match table.get(id) {
+                Type::Pointer(0) => 0,
+                Type::Pointer(_) => 1,
+                Type::Array { elem, .. } | Type::Vector { elem, .. } => 1 + child(*elem),
+                Type::Struct { name: Some(_), .. } => 0,
+                Type::Struct {
+                    fields, name: None, ..
+                } => 1 + fields.iter().map(|field| child(*field)).max().unwrap_or(0),
+                Type::Target { types, .. } => {
+                    1 + types.iter().map(|ty| child(*ty)).max().unwrap_or(0)
+                }
+                Type::Function { ret, params, .. } => {
+                    1 + core::iter::once(ret)
+                        .chain(params)
+                        .map(|ty| child(*ty))
+                        .max()
+                        .unwrap_or(0)
+                }
+                _ => 0,
+            }
+        }
+
+        fn lower(table: &TypeTable, id: TypeId, lengths: &[usize]) -> usize {
+            let child = |id: TypeId| lengths[id as usize].max(1);
+            match table.get(id) {
+                Type::Void => 4,
+                Type::Label | Type::Token => 5,
+                Type::Metadata => 8,
+                Type::X86Mmx => 7,
+                Type::Opaque => 6,
+                Type::Int(bits) => 1 + digits(u64::from(*bits)),
+                Type::Byte(bits) => 1 + digits(u64::from(*bits)),
+                Type::Float(kind) => kind.as_str().len(),
+                Type::Pointer(0) => 3,
+                Type::Pointer(addrspace) => 14 + digits(u64::from(*addrspace)),
+                Type::Array { elem, len } => 5 + digits(*len) + child(*elem),
+                Type::Vector {
+                    elem,
+                    len,
+                    scalable,
+                } => 5 + digits(u64::from(*len)) + child(*elem) + if *scalable { 9 } else { 0 },
+                Type::Struct {
+                    name: Some(name), ..
+                } => 1 + name.len(),
+                Type::Struct {
+                    fields,
+                    packed,
+                    name: None,
+                } => {
+                    if fields.is_empty() {
+                        if *packed { 4 } else { 2 }
+                    } else {
+                        fields.iter().map(|field| child(*field)).sum::<usize>() + 2
+                    }
+                }
+                Type::Target { name, types, ints } => {
+                    8 + name.len()
+                        + types.iter().map(|ty| child(*ty)).sum::<usize>()
+                        + ints
+                            .iter()
+                            .map(|value| digits(u64::from(*value)))
+                            .sum::<usize>()
+                }
+                Type::Function {
+                    ret,
+                    params,
+                    varargs,
+                } => {
+                    child(*ret)
+                        + 2
+                        + params.iter().map(|param| child(*param)).sum::<usize>()
+                        + if *varargs { 3 } else { 0 }
+                }
+            }
+        }
+
+        let mut lengths = vec![0; self.types.len()];
+        let mut depths = vec![0; self.types.len()];
+        let mut state = vec![0u8; self.types.len()];
+        for root in 0..self.types.len() {
+            if state[root] != 0 {
+                continue;
+            }
+            let mut stack = vec![(root as TypeId, false)];
+            while let Some((id, expanded)) = stack.pop() {
+                if expanded {
+                    if state[id as usize] != 2 {
+                        lengths[id as usize] = lower(self, id, &lengths);
+                        depths[id as usize] = depth(self, id, &depths);
+                        state[id as usize] = 2;
+                    }
+                    continue;
+                }
+                if state[id as usize] != 0 {
+                    continue;
+                }
+                state[id as usize] = 1;
+                stack.push((id, true));
+                match self.get(id) {
+                    Type::Array { elem, .. } | Type::Vector { elem, .. } => {
+                        if state[*elem as usize] == 0 {
+                            stack.push((*elem, false));
+                        }
+                    }
+                    Type::Struct {
+                        fields, name: None, ..
+                    } => {
+                        for field in fields {
+                            if state[*field as usize] == 0 {
+                                stack.push((*field, false));
+                            }
+                        }
+                    }
+                    Type::Target { types, .. } => {
+                        for ty in types {
+                            if state[*ty as usize] == 0 {
+                                stack.push((*ty, false));
+                            }
+                        }
+                    }
+                    Type::Function { ret, params, .. } => {
+                        for ty in core::iter::once(ret).chain(params) {
+                            if state[*ty as usize] == 0 {
+                                stack.push((*ty, false));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (lengths, depths)
+    }
+
     /// Iterates over all types and their handles.
     /// C++ `StructType::checkBody` rejects a named struct whose body
     /// reaches the struct itself, as the body is set. Given the named
