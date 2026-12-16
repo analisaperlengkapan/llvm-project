@@ -7781,6 +7781,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pointer_widths_follow_data_layout_changes() {
+        // The width cache must not outlive a write to the public layout:
+        // pointer sizes, and so a vector of pointers, depend on it.
+        let mut module = Module::new();
+        let ptr = module.types.pointer();
+        let pair = module.types.vector(ptr, 2, false);
+        assert_eq!(module.type_bit_width(ptr), Some(64));
+        assert_eq!(module.type_store_size(pair), 16);
+        module.data_layout = Some("e-p:32:32".into());
+        assert_eq!(module.type_bit_width(ptr), Some(32));
+        assert_eq!(module.type_bit_width(pair), Some(64));
+        assert_eq!(module.type_store_size(pair), 8);
+    }
+
+    #[test]
     #[cfg(target_pointer_width = "64")]
     fn metadata_layout_stays_compact() {
         // A module with debug info stores one entry per metadata node, and
