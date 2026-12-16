@@ -463,6 +463,11 @@ impl TypeTable {
         self.types.is_empty()
     }
 
+    /// Returns the interned handle for a structurally equal type.
+    pub fn find(&self, ty: &Type) -> Option<TypeId> {
+        self.map.get(&TypeKey::from_type(ty)).copied()
+    }
+
     /// Returns a lower bound on the length and the nesting depth of each
     /// type's printed spelling. Callers use them to skip printing types that
     /// cannot match a query. Both are computed from children once, so nested
