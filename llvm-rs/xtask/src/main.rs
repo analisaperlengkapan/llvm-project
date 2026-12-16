@@ -26,7 +26,7 @@ usage: cargo xtask <command> [args]
   perf-guard <rev>  instructions and peak RSS, tools at <rev> vs the working tree
                   (rn_perf_guard.py; needs valgrind and build/oracle-assert)
   scale [--cxx] [args]  every tool linear in its input: each of ~60 shapes at N and
-                  8N (rn_scale.py; --check fails on more than 16x growth;
+                  8N (rn_scale.py; --check fails on more than 10x growth;
                   --cxx adds C++ columns from build/oracle-perf)
   determinism     same output twice and with 1 vs N threads
   fuzz [target|all] [--seconds N] [--jobs N] [--keep-going] [--minimize FILE]
