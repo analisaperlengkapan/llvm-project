@@ -727,7 +727,8 @@ impl<'a> Writer<'a> {
                 gc_names.push(gc.clone());
             }
         }
-        let mut sync_scope_names = vec!["singlethread".to_string(), String::new()];
+        let mut sync_scope_names: Vec<&str> = vec!["singlethread", ""];
+        let mut sync_scope_seen: FastHashSet<&str> = sync_scope_names.iter().copied().collect();
         let mut operand_bundle_tags = Vec::new();
         let mut operand_bundle_ids = FastHashMap::default();
         for function_id in &function_ids {
@@ -753,9 +754,9 @@ impl<'a> Writer<'a> {
                 for_each_sync_scope(&inst.kind, &mut |syncscope| {
                     if let llvm_rust_ir::SyncScope::Custom(index) = syncscope
                         && let Some(name) = module.sync_scope_name(*index)
-                        && !sync_scope_names.iter().any(|existing| existing == name)
+                        && sync_scope_seen.insert(name)
                     {
-                        sync_scope_names.push(name.to_string());
+                        sync_scope_names.push(name);
                     }
                 });
             }
@@ -763,8 +764,10 @@ impl<'a> Writer<'a> {
         let sync_scope_ids: FastHashMap<String, u64> = sync_scope_names
             .iter()
             .enumerate()
-            .map(|(index, name)| (name.clone(), index as u64))
+            .map(|(index, name)| ((*name).to_string(), index as u64))
             .collect();
+        let sync_scope_names: Vec<String> =
+            sync_scope_names.into_iter().map(str::to_string).collect();
         let (metadata_ids, metadata_order) = enumerate_metadata_ids(module);
         let mut metadata_kinds = Vec::new();
         let mut metadata_kind_ids = FastHashMap::default();
