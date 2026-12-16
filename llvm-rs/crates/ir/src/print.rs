@@ -3285,8 +3285,15 @@ pub(crate) fn ordered_named_types(module: &Module) -> Vec<TypeId> {
     if module.named_types.is_empty() {
         return Vec::new();
     }
+    let is_numeric = |id: TypeId| {
+        module
+            .types
+            .name(id)
+            .is_some_and(|name| !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit()))
+    };
     if let [id] = module.named_types.as_slice()
         && !module.types.is_opaque(*id)
+        && !is_numeric(*id)
     {
         return vec![*id];
     }
@@ -3352,12 +3359,6 @@ pub(crate) fn ordered_named_types(module: &Module) -> Vec<TypeId> {
             _ => {}
         }
     }
-    let is_numeric = |id: TypeId| {
-        module
-            .types
-            .name(id)
-            .is_some_and(|name| !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit()))
-    };
     let mut result: Vec<TypeId> = ordered
         .iter()
         .copied()

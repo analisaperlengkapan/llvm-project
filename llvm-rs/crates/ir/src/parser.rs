@@ -213,13 +213,13 @@ fn finish_parsed_module(
     parser.check_pending_callee_addrspaces()?;
     normalize_function_aligns(&mut parser.module);
     resolve_global_attr_groups(&mut parser)?;
+    parser.module.upgrade_clang_arc_use();
     let has_intrinsics = parser
         .module
         .functions
         .iter()
         .any(|(_, function)| parser.module.name(function.name).starts_with("llvm."));
     if has_intrinsics {
-        parser.module.upgrade_clang_arc_use();
         upgrade_convert_fp16_intrinsics(&mut parser.module)?;
     }
     parser.module.drop_invalid_debug_info(false);
@@ -18169,6 +18169,45 @@ entry:
                 .any(|error| error.message == "Invalid bitcast"),
             "{errors:?}"
         );
+    }
+
+    #[test]
+    fn huge_numbered_local_does_not_allocate_a_dense_slot_table() {
+        let source = "define i32 @f() {\n  %4294967295 = add i32 0, 0\n  ret i32 %4294967295\n}\n";
+        let module = parse_module(source).expect("the huge slot parses");
+        let printed = print_module(&module);
+        assert!(printed.contains("add i32 0, 0"), "{printed}");
+    }
+
+    #[test]
+    fn unused_numbered_type_is_not_printed() {
+        let source = "%0 = type { i32 }\ndefine void @f() {\n  ret void\n}\n";
+        let module = parse_module(source).expect("the numbered type parses");
+        let printed = print_module(&module);
+        assert!(!printed.contains("%0 = type"), "{printed}");
+    }
+
+    #[test]
+    fn referenced_numbered_type_is_printed() {
+        let source = "%0 = type { i32 }\ndefine void @f(%0 %x) {\n  ret void\n}\n";
+        let module = parse_module(source).expect("the numbered type parses");
+        let printed = print_module(&module);
+        assert!(printed.contains("%0 = type { i32 }"), "{printed}");
+    }
+
+    #[test]
+    fn legacy_arc_use_upgrades_without_other_intrinsics() {
+        let source = r#"
+declare void @clang.arc.use(ptr)
+define void @f(ptr %p) {
+  call void @clang.arc.use(ptr %p)
+  ret void
+}
+"#;
+        let module = parse_module(source).expect("the ARC call parses");
+        let printed = print_module(&module);
+        assert!(printed.contains("@llvm.objc.clang.arc.use"), "{printed}");
+        assert!(!printed.contains("@clang.arc.use"), "{printed}");
     }
 
     #[test]

@@ -849,23 +849,15 @@ struct ExpansionNames {
 
 #[derive(Debug)]
 struct UniqueNames {
-    used: Vec<bool>,
+    used: FastHashSet<Symbol>,
     next: FastHashMap<&'static str, u32>,
     scratch: String,
 }
 
 impl UniqueNames {
     fn new(used: impl Iterator<Item = Symbol>) -> Self {
-        let mut symbols = Vec::new();
-        for symbol in used {
-            let index = symbol.raw() as usize;
-            if symbols.len() <= index {
-                symbols.resize(index + 1, false);
-            }
-            symbols[index] = true;
-        }
         Self {
-            used: symbols,
+            used: used.collect(),
             next: FastHashMap::default(),
             scratch: String::new(),
         }
@@ -886,12 +878,7 @@ impl UniqueNames {
                 interner.intern(text)
             };
             index += 1;
-            let slot = symbol.raw() as usize;
-            if self.used.len() <= slot {
-                self.used.resize(slot + 1, false);
-            }
-            if !self.used[slot] {
-                self.used[slot] = true;
+            if self.used.insert(symbol) {
                 self.next.insert(base, index);
                 return symbol;
             }

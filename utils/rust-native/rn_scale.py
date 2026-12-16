@@ -222,6 +222,18 @@ def constexpr_operands(n):
     return s + "@a = global [%d x ptr] [" % n + ", ".join(f"ptr getelementptr (i8, ptr @base, i64 {k})" for k in range(n)) + "]\n"
 
 
+@shape(4000, rust_only=True)
+def removed_constexpr_per_function(n):
+    # One removed constant expression per small function. Expansion picks a
+    # fresh `constexpr` local in each function; a module-wide dense bitmap
+    # per function makes that n * n.
+    s = "@foo = global i32 0\n"
+    for k in range(n):
+        s += f"define i32 @f{k}() {{\nentry:\n"
+        s += f"  ret i32 or (i32 ptrtoint (ptr @foo to i32), i32 {k + 1})\n}}\n"
+    return s
+
+
 @shape(4000)
 def aliases(n):
     return "@g = global i32 0\n" + "".join(f"@a{k} = alias i32, ptr @g\n" for k in range(n))
