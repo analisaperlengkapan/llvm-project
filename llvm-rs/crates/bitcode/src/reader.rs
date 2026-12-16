@@ -564,6 +564,7 @@ pub fn read_bitcode_named(
         types: Vec::new(),
         named_type_slots: FastHashSet::default(),
         all_ones_constants: FastHashMap::default(),
+        unfilled_constants: 0..0,
         values: Vec::with_capacity((bytes.len() / 64).clamp(16, 1 << 22)),
         pending_globals: Vec::new(),
         pending_block_addresses: Vec::new(),
@@ -950,6 +951,9 @@ struct Reader {
     /// Whether a constant is all ones, cached per `ConstId` so a shared
     /// nested aggregate is not rescanned for each use.
     all_ones_constants: FastHashMap<ConstId, bool>,
+    /// Raw ids of the constant slots of the block being read that are not
+    /// filled yet: a forward reference still holds the slot's placeholder.
+    unfilled_constants: core::ops::Range<u32>,
     values: Vec<ValueRef>,
     pending_globals: Vec<(GlobalId, u32)>,
     pending_block_addresses: Vec<(ConstId, u32, u32)>,
@@ -4699,11 +4703,14 @@ impl Reader {
         }
         self.values
             .extend(ids.iter().copied().map(ValueRef::Constant));
+        let slots_end = ids.last().map_or(0, |id| id.raw() + 1);
         for (index, (code, ty, record, type_index)) in records.iter().enumerate() {
             let id = ids[index];
             self.constant_type_index = Some(*type_index);
-            let (kind, pending) =
-                self.read_constant_kind_with_locals(*code, *ty, record, None, 0)?;
+            self.unfilled_constants = id.raw()..slots_end;
+            let decoded = self.read_constant_kind_with_locals(*code, *ty, record, None, 0);
+            self.unfilled_constants = 0..0;
+            let (kind, pending) = decoded?;
             self.module.constants[id] = Constant::new(*ty, kind);
             if let Some((function, block)) = pending {
                 self.note_block_address(id, function, block);
@@ -7386,14 +7393,24 @@ impl Reader {
                 ids[index] = self.module.add_constant_slot(*ty);
             }
         }
+        // The reserved slots are consecutive; the last one ends the range.
+        let slots_end = records
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(index, _)| has_refs[*index])
+            .map_or(0, |(index, _)| ids[index].raw() + 1);
         for (index, (code, ty, record, type_index)) in records.iter().enumerate() {
             if !has_refs[index] {
                 continue;
             }
             let id = ids[index];
             self.constant_type_index = Some(*type_index);
-            let (kind, pending) =
-                self.read_constant_kind_with_locals(*code, *ty, record, Some(&ids), local_base)?;
+            self.unfilled_constants = id.raw()..slots_end;
+            let decoded =
+                self.read_constant_kind_with_locals(*code, *ty, record, Some(&ids), local_base);
+            self.unfilled_constants = 0..0;
+            let (kind, pending) = decoded?;
             self.module.constants[id] = Constant::new(*ty, kind);
             if let Some((function, block)) = pending {
                 self.note_block_address(id, function, block);
@@ -7413,6 +7430,10 @@ impl Reader {
         if let Some(&ones) = self.all_ones_constants.get(&id) {
             return ones;
         }
+        // A slot not filled yet reads as not all-ones, but only for now: a
+        // false that depends on one is not cached, or a later bitcast of
+        // the filled slot would not fold.
+        let mut depends_on_unfilled = false;
         enum Frame {
             Eval(ConstId),
             Aggregate(ConstId, usize),
@@ -7423,12 +7444,19 @@ impl Reader {
         while let Some(frame) = stack.pop() {
             match frame {
                 Frame::Eval(current) => {
+                    if self.unfilled_constants.contains(&current.raw()) {
+                        depends_on_unfilled = true;
+                        values.push(false);
+                        continue;
+                    }
                     if let Some(&ones) = self.all_ones_constants.get(&current) {
                         values.push(ones);
                         continue;
                     }
                     if !visiting.insert(current) {
-                        self.all_ones_constants.insert(current, false);
+                        if !depends_on_unfilled {
+                            self.all_ones_constants.insert(current, false);
+                        }
                         values.push(false);
                         continue;
                     }
@@ -7446,7 +7474,9 @@ impl Reader {
                                 _ => false,
                             };
                             visiting.remove(&current);
-                            self.all_ones_constants.insert(current, ones);
+                            if ones || !depends_on_unfilled {
+                                self.all_ones_constants.insert(current, ones);
+                            }
                             values.push(ones);
                         }
                         ConstKind::Float(bits) => {
@@ -7458,7 +7488,9 @@ impl Reader {
                                 _ => false,
                             };
                             visiting.remove(&current);
-                            self.all_ones_constants.insert(current, ones);
+                            if ones || !depends_on_unfilled {
+                                self.all_ones_constants.insert(current, ones);
+                            }
                             values.push(ones);
                         }
                         ConstKind::Aggregate(elements) => match elements.first().copied() {
@@ -7472,13 +7504,17 @@ impl Reader {
                             }
                             None => {
                                 visiting.remove(&current);
-                                self.all_ones_constants.insert(current, false);
+                                if !depends_on_unfilled {
+                                    self.all_ones_constants.insert(current, false);
+                                }
                                 values.push(false);
                             }
                         },
                         _ => {
                             visiting.remove(&current);
-                            self.all_ones_constants.insert(current, false);
+                            if !depends_on_unfilled {
+                                self.all_ones_constants.insert(current, false);
+                            }
                             values.push(false);
                         }
                     }
@@ -7487,7 +7523,9 @@ impl Reader {
                     let ones = values.pop().unwrap_or(false);
                     if !ones {
                         visiting.remove(&current);
-                        self.all_ones_constants.insert(current, false);
+                        if !depends_on_unfilled {
+                            self.all_ones_constants.insert(current, false);
+                        }
                         values.push(false);
                         continue;
                     }
@@ -7509,7 +7547,7 @@ impl Reader {
                 }
             }
         }
-        self.all_ones_constants.get(&id).copied().unwrap_or(false)
+        values.pop().unwrap_or(false)
     }
 
     fn fold_bitcast(
@@ -12283,6 +12321,7 @@ mod tests {
             types: Vec::new(),
             named_type_slots: FastHashSet::default(),
             all_ones_constants: FastHashMap::default(),
+            unfilled_constants: 0..0,
             values: Vec::new(),
             pending_globals: Vec::new(),
             pending_personalities: Vec::new(),
@@ -12374,6 +12413,40 @@ mod tests {
             assert_eq!(reader.slot_pointee(2), Some(i8_ty));
             assert_eq!(reader.slot_pointee(3), Some(i32_ty));
         }
+    }
+
+    #[test]
+    fn a_filled_all_ones_slot_folds_after_a_forward_reference() {
+        // v0 = bitcast (v1), read before v1 is; v1 = i32 -1; v2 = bitcast
+        // (v1). v0 met v1 as an unfilled slot: that must not be remembered
+        // as "not all ones", or v2 would not fold.
+        let mut reader = test_reader(Vec::new());
+        let i32_ty = reader.module.types.int(32);
+        reader.types = vec![i32_ty];
+        let record = |code, operands: Vec<u64>| {
+            Item::Record(Record {
+                code,
+                operands: operands.into(),
+                blob: None,
+            })
+        };
+        let block = Block {
+            id: CONSTANTS_BLOCK,
+            code_len: 4,
+            items: vec![
+                record(CST_SETTYPE, vec![0]),
+                record(CST_CE_CAST, vec![11, 0, 1]),
+                record(CST_INTEGER, vec![3]), // -1, as a signed VBR
+                record(CST_CE_CAST, vec![11, 0, 1]),
+            ],
+        };
+        reader
+            .read_constants(&block, true)
+            .expect("forward constant reference");
+        assert_eq!(
+            reader.module.constant(ConstId::from_raw(2)).kind,
+            ConstKind::Int(u128::from(u32::MAX))
+        );
     }
 
     #[test]
