@@ -1,6 +1,6 @@
 use llvm_rust_ir::{
-    InstKind, Metadata, Module, Operand, Type, TypeId, canonicalize_data_layout, parse_module,
-    print_module, upgrade_bf16_intrinsics, verify_module,
+    InstKind, Metadata, Module, Operand, Type, TypeId, UseListTarget, canonicalize_data_layout,
+    parse_module, print_module, upgrade_bf16_intrinsics, verify_module,
 };
 
 fn roundtrip(source: &str) -> String {
@@ -7816,4 +7816,19 @@ fn uselistorder_counts_a_call_as_a_use_of_its_callee() {
             .unwrap_or_else(|error| panic!("parse failed: {}", error.render("test.ll", source)));
         assert_eq!(module.use_list_orders.len(), 1, "{source}");
     }
+}
+
+#[test]
+fn a_later_call_does_not_invalidate_an_earlier_uselistorder() {
+    // LLParser applies the directive to the two initializers it sees; the
+    // call below the directive is appended afterwards and must not make the
+    // two-index permutation look too short.
+    let source = "declare void @g()\n@a = global ptr @g\n@b = global ptr @g\n\
+                  uselistorder ptr @g, { 1, 0 }\n\
+                  define void @f() {\n  call void @g()\n  ret void\n}\n";
+    let module = parse_module(source).expect("parse later call");
+    assert_eq!(module.use_list_orders.len(), 1);
+    let order = &module.use_list_orders[0];
+    assert!(matches!(order.target, UseListTarget::Function(_)));
+    assert_eq!(order.indices, vec![1, 0, 2]);
 }

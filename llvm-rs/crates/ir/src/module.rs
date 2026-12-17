@@ -5654,16 +5654,19 @@ impl Module {
             .map(|to| to.map(|to| (to, self.functions[to].ty)))
             .collect();
         let lookup = |id: FuncId| target_types.get(id.index()).copied().flatten();
-        // Functions that gained a reference: their recorded use-list orders
-        // no longer cover all of their uses.
-        let gained = vec![core::cell::Cell::new(false); len];
+        // Count the uses each function has before the rewrite. A use-list
+        // order describes that list, and merging a victim into a survivor
+        // appends the victim's uses to the survivor's existing order.
+        let use_counts = vec![core::cell::Cell::new(0u32); self.functions.len()];
         let rewrite = |operand: &mut Operand| {
-            if let OperandKind::Function(id) = operand.kind()
-                && let Some((to, ty)) = lookup(id)
-            {
-                operand.ty = ty;
-                operand.set_kind(OperandKind::Function(to));
-                gained[to.index()].set(true);
+            if let OperandKind::Function(id) = operand.kind() {
+                if let Some(slot) = use_counts.get(id.index()) {
+                    slot.set(slot.get() + 1);
+                }
+                if let Some((to, ty)) = lookup(id) {
+                    operand.ty = ty;
+                    operand.set_kind(OperandKind::Function(to));
+                }
             }
         };
         for function in self.functions.values_mut() {
@@ -5674,9 +5677,11 @@ impl Module {
         for constant in self.constants.values_mut() {
             match &mut constant.kind {
                 ConstKind::Function(id) => {
+                    if let Some(slot) = use_counts.get(id.index()) {
+                        slot.set(slot.get() + 1);
+                    }
                     if let Some((to, _)) = lookup(*id) {
                         *id = to;
-                        gained[to.index()].set(true);
                     }
                 }
                 ConstKind::BlockAddress { function, .. } => {
@@ -5690,21 +5695,94 @@ impl Module {
                 _ => {}
             }
         }
-        // A use-list order of a retargeted function names a function the
-        // writer no longer emits, and one of a function that gained uses
-        // permutes too few of them. The upgrade recreates those uses in C++,
-        // so neither order carries over; drop both rather than write an
-        // invalid use-list block.
-        let stale = |id: FuncId| {
-            next.get(id.index()).copied().flatten().is_some()
-                || gained.get(id.index()).is_some_and(core::cell::Cell::get)
-        };
-        self.use_list_orders.retain(|order| {
-            !matches!(order.target, UseListTarget::Function(id) if stale(id))
-                && !order
-                    .function
-                    .is_some_and(|function| next.get(function.index()).copied().flatten().is_some())
-        });
+        // Keep the orders that still describe their function's use list.
+        let mut function_orders: FastHashMap<FuncId, Vec<u32>> = FastHashMap::default();
+        for order in &self.use_list_orders {
+            let UseListTarget::Function(id) = order.target else {
+                continue;
+            };
+            let count = use_counts.get(id.index()).map_or(0, core::cell::Cell::get);
+            if order.indices.len() as u32 == count {
+                function_orders
+                    .entry(id)
+                    .or_insert_with(|| order.indices.clone());
+            }
+        }
+        let mut merged = vec![false; len];
+        for (from, _) in pairs {
+            let from = *from;
+            if merged.get(from.index()).copied().unwrap_or(false) {
+                continue;
+            }
+            let Some(to) = target.get(from.index()).copied().flatten() else {
+                continue;
+            };
+            merged[from.index()] = true;
+            if from == to {
+                continue;
+            }
+            let victim_count = use_counts
+                .get(from.index())
+                .map_or(0, core::cell::Cell::get);
+            let survivor_count = use_counts.get(to.index()).map_or(0, core::cell::Cell::get);
+            let survivor_order = function_orders
+                .remove(&to)
+                .filter(|order| order.len() as u32 == survivor_count)
+                .unwrap_or_else(|| (0..survivor_count).collect());
+            let victim_order = function_orders
+                .remove(&from)
+                .filter(|order| order.len() as u32 == victim_count)
+                .unwrap_or_else(|| (0..victim_count).collect());
+            let mut combined = survivor_order;
+            combined.extend(victim_order.into_iter().map(|index| index + survivor_count));
+            use_counts[to.index()].set(survivor_count + victim_count);
+            use_counts[from.index()].set(0);
+            let identity: Vec<u32> = (0..combined.len() as u32).collect();
+            if combined.len() >= 2 && combined != identity {
+                function_orders.insert(to, combined);
+            }
+        }
+        // Rebuild the module orders: a retired target becomes its survivor,
+        // and a survivor that gained uses gets the combined permutation.
+        let old_orders = std::mem::take(&mut self.use_list_orders);
+        let mut rebuilt = Vec::with_capacity(old_orders.len() + function_orders.len());
+        let mut emitted: FastHashSet<FuncId> = FastHashSet::default();
+        for order in old_orders {
+            if order
+                .function
+                .is_some_and(|function| target.get(function.index()).copied().flatten().is_some())
+            {
+                if let UseListTarget::Function(id) = order.target {
+                    let final_id = target.get(id.index()).copied().flatten().unwrap_or(id);
+                    function_orders.remove(&final_id);
+                }
+                continue;
+            }
+            match order.target {
+                UseListTarget::Function(id) => {
+                    let final_id = target.get(id.index()).copied().flatten().unwrap_or(id);
+                    if !emitted.insert(final_id) {
+                        continue;
+                    }
+                    if let Some(indices) = function_orders.remove(&final_id) {
+                        rebuilt.push(UseListOrder {
+                            function: order.function,
+                            target: UseListTarget::Function(final_id),
+                            indices,
+                        });
+                    }
+                }
+                _ => rebuilt.push(order),
+            }
+        }
+        for (id, indices) in function_orders {
+            rebuilt.push(UseListOrder {
+                function: None,
+                target: UseListTarget::Function(id),
+                indices,
+            });
+        }
+        self.use_list_orders = rebuilt;
     }
 
     /// Hides a function that an intrinsic upgrade replaced with other

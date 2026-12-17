@@ -3089,6 +3089,20 @@ first:
 }
 
 #[test]
+fn a_later_call_keeps_the_final_uselistorder_in_bitcode() {
+    // The directive covers the two initializers, then the call below it adds
+    // a third use. The bitcode carries the permutation of all three.
+    let source = "declare void @g()\n@a = global ptr @g\n@b = global ptr @g\n\
+                  uselistorder ptr @g, { 1, 0 }\n\
+                  define void @f() {\n  call void @g()\n  ret void\n}\n";
+    let mut module = parse_module(source).expect("parse");
+    assert_eq!(module.use_list_orders[0].indices, vec![1, 0, 2]);
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert_eq!(read.use_list_orders[0].indices, vec![1, 0, 2]);
+}
+
+#[test]
 fn basic_type_null_and_zero_size_stay_distinct() {
     let mut module = parse_module(
         r#"
@@ -4845,22 +4859,20 @@ fn location_atom_groups_past_60_bits_read_as_zero() {
 }
 
 #[test]
-fn merged_bit_count_declarations_drop_their_stale_use_list_orders() {
+fn merged_bit_count_declarations_retarget_their_use_list_orders() {
     // `.p0` is remangled onto the existing llvm.ctlz.i32 and merged into it.
-    // Its directive names a declaration that is no longer written, and the
-    // survivor gains the calls, so neither order holds: the writer must not
-    // fail with "use-list function is not emitted". C++ recreates the calls
-    // during the upgrade, and the oracle at upstream 0170ef86aae8 leaves no
-    // directive in its output for this module.
+    // Its directive must move to the surviving function; the two calls keep
+    // the order the directive gave them.
     let source = "declare i32 @llvm.ctlz.i32.p0(i32, i1)\ndeclare i32 @llvm.ctlz.i32(i32, i1)\n\
                   define i32 @f(i32 %x) {\n  %r = call i32 @llvm.ctlz.i32.p0(i32 %x, i1 true)\n  \
                   %s = call i32 @llvm.ctlz.i32.p0(i32 %r, i1 false)\n  ret i32 %s\n}\n\
                   uselistorder ptr @llvm.ctlz.i32.p0, { 1, 0 }\n";
     let mut module = parse_module(source).expect("parse");
-    assert!(module.use_list_orders.is_empty());
+    assert_eq!(module.use_list_orders.len(), 1);
+    assert_eq!(module.use_list_orders[0].indices, vec![1, 0]);
     let bytes = write_bitcode(&mut module).expect("write");
     let read = read_bitcode(&bytes).expect("read");
-    assert!(!print_module(&read).contains("uselistorder"));
+    assert_eq!(read.use_list_orders[0].indices, vec![1, 0]);
 
     // A survivor that gains no use keeps its own order.
     let source = "declare i32 @llvm.ctlz.i32.p0(i32, i1)\ndeclare i32 @llvm.ctlz.i32(i32, i1)\n\
@@ -4869,5 +4881,24 @@ fn merged_bit_count_declarations_drop_their_stale_use_list_orders() {
                   uselistorder ptr @llvm.ctlz.i32, { 1, 0 }\n";
     let mut module = parse_module(source).expect("parse");
     assert_eq!(module.use_list_orders.len(), 1);
+    assert_eq!(module.use_list_orders[0].indices, vec![1, 0]);
     write_bitcode(&mut module).expect("write");
+}
+
+#[test]
+fn a_merged_declaration_appends_its_calls_to_the_survivors_order() {
+    // The canonical function already has two calls in reverse order. The
+    // `.p0` call migrates after them, so the survivor's final permutation is
+    // the old order followed by the migrated use.
+    let source = "declare i32 @llvm.ctlz.i32.p0(i32, i1)\ndeclare i32 @llvm.ctlz.i32(i32, i1)\n\
+                  define i32 @f(i32 %x) {\n  %r = call i32 @llvm.ctlz.i32(i32 %x, i1 true)\n  \
+                  %s = call i32 @llvm.ctlz.i32(i32 %r, i1 false)\n  \
+                  %t = call i32 @llvm.ctlz.i32.p0(i32 %s, i1 false)\n  ret i32 %t\n}\n\
+                  uselistorder ptr @llvm.ctlz.i32, { 1, 0 }\n";
+    let mut module = parse_module(source).expect("parse");
+    assert_eq!(module.use_list_orders.len(), 1);
+    assert_eq!(module.use_list_orders[0].indices, vec![1, 0, 2]);
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert_eq!(read.use_list_orders[0].indices, vec![1, 0, 2]);
 }

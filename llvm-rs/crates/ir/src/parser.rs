@@ -219,27 +219,7 @@ fn finish_parsed_module(
     parser.module.drop_invalid_debug_records();
     parser.module.renumber_unnamed_locals();
     parser.module.assign_unnamed_slots();
-    parser.validate_uselistorder()?;
-    parser.module.use_list_orders = std::mem::take(&mut parser.uselistorder)
-        .into_iter()
-        .filter_map(|order| {
-            let target = if order.label {
-                UseListTarget::Block(order.block?)
-            } else {
-                match order.key? {
-                    UseKey::Local { local, .. } => UseListTarget::Local(local),
-                    UseKey::Const(id) => UseListTarget::Const(id),
-                    UseKey::Global(id) => UseListTarget::Global(id),
-                    UseKey::Function(id) => UseListTarget::Function(id),
-                }
-            };
-            Some(ModuleUseListOrder {
-                function: order.function,
-                target,
-                indices: order.indices,
-            })
-        })
-        .collect();
+    parser.module.use_list_orders = parser.finalize_uselistorder();
     let legacy_declarations = collect_legacy_intrinsic_declarations(&parser.module);
     let original_order: FastHashMap<FuncId, u32> = parser
         .module
@@ -6555,7 +6535,7 @@ struct Parser<'a> {
     saw_nonzero_addrspace: bool,
     program_addrspace: Cell<Option<u32>>,
     align_cache: Vec<Option<(u64, u64)>>,
-    value_uses: FastHashMap<UseKey, u32>,
+    use_orders: FastHashMap<UseKey, Vec<u32>>,
     uselistorder: Vec<UseListOrder>,
     record_uses: bool,
     saw_debug_record: bool,
@@ -6615,7 +6595,7 @@ impl<'a> Parser<'a> {
             saw_nonzero_addrspace: false,
             program_addrspace: Cell::new(None),
             align_cache: Vec::new(),
-            value_uses: FastHashMap::default(),
+            use_orders: FastHashMap::default(),
             uselistorder: Vec::new(),
             record_uses: true,
             saw_debug_record: false,
@@ -6831,6 +6811,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_uselistorder(&mut self, function: Option<&mut Function>) -> Result<()> {
+        let span = self.peek().span;
         self.advance();
         let mut label = false;
         let mut block = None;
@@ -6849,8 +6830,7 @@ impl<'a> Parser<'a> {
                 self.parse_value(function, ty)
                     .map(|operand| (self.operand_use_key(operand), operand.ty))
             } else {
-                self.parse_constant(ty)
-                    .map(|id| (self.constant_use_key(id), self.module.constant(id).ty))
+                self.parse_uselistorder_value(ty)
             };
             self.record_uses = previous;
             let (key, actual_ty) = result?;
@@ -6882,6 +6862,9 @@ impl<'a> Parser<'a> {
             break;
         }
         self.expect_eol()?;
+        if !label && let Some(key) = key {
+            self.apply_uselistorder(key, &indices, span)?;
+        }
         self.uselistorder.push(UseListOrder {
             key,
             indices,
@@ -6892,48 +6875,132 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn validate_uselistorder(&mut self) -> Result<()> {
-        for order in &self.uselistorder {
+    /// Resolves a module-level directive target without adding a constant.
+    ///
+    /// `parse_constant` would create a `ConstKind::Function` or
+    /// `ConstKind::Global` for `ptr @g`. That constant is not a use of `@g`;
+    /// leaving it in the pool made the merge pass count an extra use.
+    fn parse_uselistorder_value(&mut self, ty: TypeId) -> Result<(Option<UseKey>, TypeId)> {
+        if let TokenKind::Global(name) = &self.peek().kind {
+            let name = name.clone();
+            let quoted = self.peek().quoted;
+            if !is_unnamed_symbol(&name, quoted) {
+                let symbol = self.module.intern(&name);
+                if let Some(id) = self.module.function_named(symbol) {
+                    self.advance();
+                    return Ok((Some(UseKey::Function(id)), ty));
+                }
+                if let Some(id) = self.module.global_named(symbol) {
+                    self.advance();
+                    return Ok((Some(UseKey::Global(id)), ty));
+                }
+            }
+        }
+        let id = self.parse_constant(ty)?;
+        Ok((self.constant_use_key(id), self.module.constant(id).ty))
+    }
+
+    /// Applies one directive to the use list as it exists at this point.
+    ///
+    /// LLParser sorts the uses already present when it reads the directive;
+    /// a use added below the directive must not make an earlier permutation
+    /// look too short.
+    fn apply_uselistorder(&mut self, key: UseKey, indices: &[u32], span: Span) -> Result<()> {
+        let count = self.use_orders.get(&key).map_or(0, Vec::len);
+        if count == 0 {
+            return Err(Error::parse_at("value has no uses", span));
+        }
+        if count == 1 {
+            return Err(Error::parse_at("value only has one use", span));
+        }
+        if indices.len() != count {
+            return Err(Error::parse_at(
+                format!("wrong number of indexes, expected {count}"),
+                span,
+            ));
+        }
+        let mut seen = vec![false; count];
+        for &index in indices {
+            let Some(slot) = seen.get_mut(index as usize) else {
+                return Err(Error::parse_at(
+                    "expected distinct uselistorder indexes in range [0, size)",
+                    span,
+                ));
+            };
+            if *slot {
+                return Err(Error::parse_at(
+                    "expected distinct uselistorder indexes in range [0, size)",
+                    span,
+                ));
+            }
+            *slot = true;
+        }
+        if indices
+            .iter()
+            .enumerate()
+            .all(|(index, value)| *value as usize == index)
+        {
+            return Err(Error::parse_at(
+                "expected uselistorder indexes to change the order",
+                span,
+            ));
+        }
+        let order = self.use_orders.get(&key).cloned().unwrap_or_default();
+        let reordered: Vec<u32> = indices.iter().map(|&index| order[index as usize]).collect();
+        self.use_orders.insert(key, reordered);
+        Ok(())
+    }
+
+    /// The final permutation of each value whose order a directive changed.
+    ///
+    /// A value may have several directives; only the order after the last
+    /// one is observable. Label orders are kept verbatim because their
+    /// predecessor lists are not tracked here.
+    fn finalize_uselistorder(&mut self) -> Vec<ModuleUseListOrder> {
+        let directives = std::mem::take(&mut self.uselistorder);
+        let mut emitted = FastHashSet::default();
+        let mut result = Vec::with_capacity(directives.len());
+        for order in directives {
             if order.label {
+                if let Some(block) = order.block {
+                    result.push(ModuleUseListOrder {
+                        function: order.function,
+                        target: UseListTarget::Block(block),
+                        indices: order.indices,
+                    });
+                }
                 continue;
             }
             let Some(key) = order.key else {
                 continue;
             };
-            let count = self.value_uses.get(&key).copied().unwrap_or(0);
-            if count == 0 {
-                return Err(self.error("value has no uses"));
+            if !emitted.insert(key) {
+                continue;
             }
-            if count == 1 {
-                return Err(self.error("value only has one use"));
-            }
-            if order.indices.len() != count as usize {
-                return Err(self.error(format!("wrong number of indexes, expected {count}")));
-            }
-            let mut seen = vec![false; count as usize];
-            for &index in &order.indices {
-                let Some(slot) = seen.get_mut(index as usize) else {
-                    return Err(
-                        self.error("expected distinct uselistorder indexes in range [0, size)")
-                    );
-                };
-                if *slot {
-                    return Err(
-                        self.error("expected distinct uselistorder indexes in range [0, size)")
-                    );
-                }
-                *slot = true;
-            }
-            if order
-                .indices
-                .iter()
-                .enumerate()
-                .all(|(index, value)| *value as usize == index)
+            let Some(indices) = self.use_orders.get(&key).cloned() else {
+                continue;
+            };
+            if indices.len() < 2
+                || indices
+                    .iter()
+                    .enumerate()
+                    .all(|(index, value)| *value as usize == index)
             {
-                return Err(self.error("expected uselistorder indexes to change the order"));
+                continue;
             }
+            let target = match key {
+                UseKey::Local { local, .. } => UseListTarget::Local(local),
+                UseKey::Const(id) => UseListTarget::Const(id),
+                UseKey::Global(id) => UseListTarget::Global(id),
+                UseKey::Function(id) => UseListTarget::Function(id),
+            };
+            result.push(ModuleUseListOrder {
+                function: order.function,
+                target,
+                indices,
+            });
         }
-        Ok(())
+        result
     }
 
     fn parse_metadata_line(&mut self) -> Result<()> {
@@ -11166,7 +11233,13 @@ impl<'a> Parser<'a> {
         if !self.record_uses {
             return;
         }
-        *self.value_uses.entry(key).or_default() += 1;
+        // The number is the use's position in creation order. A directive
+        // permutes the vector in place, and later uses append their new
+        // position, so the final vector is the permutation of the final
+        // use list.
+        let order = self.use_orders.entry(key).or_default();
+        let position = order.len() as u32;
+        order.push(position);
     }
 
     fn constant_use_key(&self, id: ConstId) -> Option<UseKey> {
