@@ -707,17 +707,8 @@ fn read_bitcode_named_impl(
     reader.upgrade_denormal_fp_math()?;
     reader.upgrade_legacy_mem_intrinsics();
     reader.upgrade_strictfp_calls()?;
-    let profile = std::env::var_os("RN_PROFILE").is_some();
-    let t = std::time::Instant::now();
     reader.remangle_legacy_pointer_intrinsics();
-    if profile {
-        eprintln!("remangle {:.2} ms", t.elapsed().as_secs_f64() * 1000.0);
-    }
-    let t = std::time::Instant::now();
     reader.upgrade_struct_return_intrinsics()?;
-    if profile {
-        eprintln!("struct-return {:.2} ms", t.elapsed().as_secs_f64() * 1000.0);
-    }
     reader.module.fold_trivial_constants();
     reader.module.expand_removed_const_exprs();
     reader.upgrade_global_ctors_dtors();
@@ -746,14 +737,7 @@ fn read_bitcode_named_impl(
     llvm_rust_ir::upgrade_legacy_intrinsic_names(&mut reader.module);
     llvm_rust_ir::upgrade_mem_intrinsics(&mut reader.module);
     llvm_rust_ir::upgrade_bf16_intrinsics(&mut reader.module);
-    let t = std::time::Instant::now();
     llvm_rust_ir::upgrade_intrinsic_declarations(&mut reader.module);
-    if profile {
-        eprintln!(
-            "intrinsic-attrs {:.2} ms",
-            t.elapsed().as_secs_f64() * 1000.0
-        );
-    }
     let function_ids: Vec<_> = reader.module.functions.iter().map(|(id, _)| id).collect();
     for &id in &function_ids {
         let ty = reader.module.functions[id].ty;
@@ -874,14 +858,10 @@ fn read_bitcode_named_impl(
     reader.module.retire_unused_clang_arc_use();
     if !matches!(finalize_names, FinalizeNames::None) {
         reader.module.assign_numeric_type_names();
-        let t = std::time::Instant::now();
         match finalize_names {
             FinalizeNames::Slots => reader.module.renumber_unnamed_local_slots(),
             FinalizeNames::All => reader.module.renumber_unnamed_locals(),
             FinalizeNames::None => {}
-        }
-        if profile {
-            eprintln!("renumber {:.2} ms", t.elapsed().as_secs_f64() * 1000.0);
         }
         reader.module.assign_unnamed_slots();
     }
@@ -3173,11 +3153,7 @@ impl Reader {
         if targets.is_empty() {
             return Ok(());
         }
-        let t_sites = std::time::Instant::now();
         let call_sites = self.call_sites_by_callee();
-        if std::env::var_os("RN_PROFILE").is_some() {
-            eprintln!("  sites {:.2} ms", t_sites.elapsed().as_secs_f64() * 1000.0);
-        }
         type Expansion = (TypeId, TypeId, ConstId, Vec<TypeId>, Vec<AggregateIndices>);
         let mut expansions: FastHashMap<(TypeId, TypeId), Expansion> = FastHashMap::default();
         // One block rewrite and one caller rewrite after every target: doing
@@ -3195,7 +3171,6 @@ impl Reader {
         > = FastHashMap::default();
         let mut original_blocks: FastHashMap<(FuncId, BlockId), Vec<InstId>> =
             FastHashMap::default();
-        let t_loop = std::time::Instant::now();
         for (fid, old_ret, old_fn_ty, varargs) in targets {
             let (literal, new_fn_ty, poison, fields, field_indices) =
                 expansions.entry((old_ret, old_fn_ty)).or_insert_with(|| {
@@ -3258,10 +3233,6 @@ impl Reader {
                     .insert(old_local, result);
             }
         }
-        if std::env::var_os("RN_PROFILE").is_some() {
-            eprintln!("  loop {:.2} ms", t_loop.elapsed().as_secs_f64() * 1000.0);
-        }
-        let t_rebuild = std::time::Instant::now();
         for ((caller, block), (added, ranges)) in expansions_by_block {
             let base = original_blocks
                 .remove(&(caller, block))
@@ -3280,21 +3251,8 @@ impl Reader {
             }
             self.module.functions[caller].blocks[block].insts = order;
         }
-        if std::env::var_os("RN_PROFILE").is_some() {
-            eprintln!(
-                "  rebuild {:.2} ms",
-                t_rebuild.elapsed().as_secs_f64() * 1000.0
-            );
-        }
-        let t_replace = std::time::Instant::now();
         for (caller, replacements) in pending_replacements {
             self.module.replace_local_uses_many(caller, &replacements);
-        }
-        if std::env::var_os("RN_PROFILE").is_some() {
-            eprintln!(
-                "  replace {:.2} ms",
-                t_replace.elapsed().as_secs_f64() * 1000.0
-            );
         }
         Ok(())
     }
