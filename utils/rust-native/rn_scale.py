@@ -1091,8 +1091,15 @@ def main() -> int:
     parser.add_argument("--shape", action="append", default=[], help="only this shape (repeatable)")
     parser.add_argument("--runs", type=positive_int, default=3, help="runs per tool and size, best taken")
     parser.add_argument("--timeout", type=float, default=120.0, help="seconds per run")
-    parser.add_argument("--max-growth", type=float, default=8.0)
-    parser.add_argument("--min-ms", type=float, default=25.0)
+    parser.add_argument(
+        "--max-growth",
+        type=float,
+        default=8.0,
+        help="time per input byte: 8 allows none (default), 10 allows 25%%",
+    )
+    parser.add_argument(
+        "--min-ms", type=float, default=25.0, help="skip shapes faster than this at 8N"
+    )
     parser.add_argument("--check", action="store_true", help="exit 1 on a failure or super-linear growth")
     parser.add_argument("--list", action="store_true", help="list the shapes and exit")
     args = parser.parse_args()

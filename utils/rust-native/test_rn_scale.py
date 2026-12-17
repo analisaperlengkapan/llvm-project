@@ -79,6 +79,16 @@ class ScalingProbe(unittest.TestCase):
         self.assertEqual(code, 1, output)
         self.assertIn("functions: rust as grows", output)
 
+    def test_a_tenth_of_a_percent_per_byte_growth_fails(self):
+        # `functions` input grows 8.208x; 1.001x per byte is still over.
+        def best_of(command, count, timeout):
+            size = source_size(command)
+            return size * 1e-7 * (1.001 if size > 500_000 else 1.0), ""
+
+        code, output = self.probe(best_of)
+        self.assertEqual(code, 1, output)
+        self.assertIn("functions: rust as grows", output)
+
     def test_the_default_limit_accepts_growth_under_eight_times(self):
         def best_of(command, count, timeout):
             seconds = source_size(command) * 1e-6
