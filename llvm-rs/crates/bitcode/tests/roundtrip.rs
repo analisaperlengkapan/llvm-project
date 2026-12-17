@@ -3091,15 +3091,19 @@ first:
 #[test]
 fn a_later_call_keeps_the_final_uselistorder_in_bitcode() {
     // The directive covers the two initializers, then the call below it adds
-    // a third use. The bitcode carries the permutation of all three.
+    // a third use at the front of the list. The bitcode carries the final
+    // permutation, including that later use.
     let source = "declare void @g()\n@a = global ptr @g\n@b = global ptr @g\n\
                   uselistorder ptr @g, { 1, 0 }\n\
                   define void @f() {\n  call void @g()\n  ret void\n}\n";
     let mut module = parse_module(source).expect("parse");
-    assert_eq!(module.use_list_orders[0].indices, vec![1, 0, 2]);
+    assert_eq!(module.use_list_orders[0].indices, vec![1, 2, 0]);
+    let f_name = module.intern("f");
+    let f = module.function_named(f_name).expect("f");
     let bytes = write_bitcode(&mut module).expect("write");
     let read = read_bitcode(&bytes).expect("read");
-    assert_eq!(read.use_list_orders[0].indices, vec![1, 0, 2]);
+    assert_eq!(read.use_list_orders[0].function, Some(f));
+    assert_eq!(read.use_list_orders[0].indices, vec![1, 2, 0]);
 }
 
 #[test]
@@ -4861,8 +4865,8 @@ fn location_atom_groups_past_60_bits_read_as_zero() {
 #[test]
 fn merged_bit_count_declarations_retarget_their_use_list_orders() {
     // `.p0` is remangled onto the existing llvm.ctlz.i32 and merged into it.
-    // Its directive must move to the surviving function; the two calls keep
-    // the order the directive gave them.
+    // The directive moves to the surviving function, but moving the uses
+    // walks the victim's list in reverse, so the two calls swap.
     let source = "declare i32 @llvm.ctlz.i32.p0(i32, i1)\ndeclare i32 @llvm.ctlz.i32(i32, i1)\n\
                   define i32 @f(i32 %x) {\n  %r = call i32 @llvm.ctlz.i32.p0(i32 %x, i1 true)\n  \
                   %s = call i32 @llvm.ctlz.i32.p0(i32 %r, i1 false)\n  ret i32 %s\n}\n\
@@ -4881,15 +4885,80 @@ fn merged_bit_count_declarations_retarget_their_use_list_orders() {
                   uselistorder ptr @llvm.ctlz.i32, { 1, 0 }\n";
     let mut module = parse_module(source).expect("parse");
     assert_eq!(module.use_list_orders.len(), 1);
-    assert_eq!(module.use_list_orders[0].indices, vec![1, 0]);
+    assert_eq!(module.use_list_orders[0].indices, vec![0, 1]);
     write_bitcode(&mut module).expect("write");
 }
 
 #[test]
+fn interleaved_calls_keep_the_victims_relative_order() {
+    // The canonical calls are `b` and `d`; the `.p0` calls are `a` and `c`.
+    // The victim's two calls move to the front of the survivor's list without
+    // disturbing their relative order, so the result is `a c b d`.
+    let source = "declare i32 @llvm.ctlz.i32.p0(i32, i1)\ndeclare i32 @llvm.ctlz.i32(i32, i1)\n\
+                  define i32 @f(i32 %x) {\n  %a = call i32 @llvm.ctlz.i32.p0(i32 %x, i1 true)\n  \
+                  %b = call i32 @llvm.ctlz.i32(i32 %a, i1 false)\n  \
+                  %c = call i32 @llvm.ctlz.i32.p0(i32 %b, i1 false)\n  \
+                  %d = call i32 @llvm.ctlz.i32(i32 %c, i1 false)\n  ret i32 %d\n  \
+                  uselistorder ptr @llvm.ctlz.i32, { 1, 0 }\n}\n";
+    let mut module = parse_module(source).expect("parse");
+    assert_eq!(module.use_list_orders.len(), 1);
+    assert_eq!(module.use_list_orders[0].indices, vec![0, 2, 1, 3]);
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert_eq!(read.use_list_orders[0].indices, vec![0, 2, 1, 3]);
+}
+
+#[test]
+fn noncommuting_directives_compose_in_order() {
+    // Two directives on the same global: the second applies to the order the
+    // first produced. Reversing the sequence would give a different result.
+    let source = "@g = external global i32\n@a = global ptr @g\n@b = global ptr @g\n\
+                  @c = global ptr @g\nuselistorder ptr @g, { 1, 0, 2 }\n\
+                  uselistorder ptr @g, { 0, 2, 1 }\n";
+    let mut module = parse_module(source).expect("parse");
+    assert_eq!(module.use_list_orders.len(), 1);
+    assert_eq!(module.use_list_orders[0].indices, vec![1, 0, 2]);
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert_eq!(read.use_list_orders[0].indices, vec![1, 0, 2]);
+}
+
+#[test]
+fn a_victim_directive_does_not_survive_the_merge() {
+    // Both declarations have a directive. LLVM applies only the survivor's
+    // order after replaceAllUsesWith moves the victim's uses in reverse.
+    let source = "declare i32 @llvm.ctlz.i32.p0(i32, i1)\ndeclare i32 @llvm.ctlz.i32(i32, i1)\n\
+                  define i32 @f(i32 %x) {\n  %a = call i32 @llvm.ctlz.i32(i32 %x, i1 true)\n  \
+                  %b = call i32 @llvm.ctlz.i32(i32 %a, i1 false)\n  \
+                  %c = call i32 @llvm.ctlz.i32.p0(i32 %b, i1 false)\n  \
+                  %d = call i32 @llvm.ctlz.i32.p0(i32 %c, i1 false)\n  ret i32 %d\n}\n\
+                  uselistorder ptr @llvm.ctlz.i32, { 1, 0 }\n\
+                  uselistorder ptr @llvm.ctlz.i32.p0, { 1, 0 }\n";
+    let mut module = parse_module(source).expect("parse");
+    assert_eq!(module.use_list_orders.len(), 1);
+    assert_eq!(module.use_list_orders[0].indices, vec![2, 3, 1, 0]);
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert_eq!(read.use_list_orders[0].indices, vec![2, 3, 1, 0]);
+}
+
+#[test]
+fn a_merge_without_a_directive_records_no_use_order() {
+    let source = "declare i32 @llvm.ctlz.i32.p0(i32, i1)\ndeclare i32 @llvm.ctlz.i32(i32, i1)\n\
+                  define i32 @f(i32 %x) {\n  %r = call i32 @llvm.ctlz.i32(i32 %x, i1 true)\n  \
+                  %s = call i32 @llvm.ctlz.i32.p0(i32 %r, i1 false)\n  ret i32 %s\n}\n";
+    let mut module = parse_module(source).expect("parse");
+    assert!(module.use_list_orders.is_empty());
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert!(read.use_list_orders.is_empty());
+}
+
+#[test]
 fn a_merged_declaration_appends_its_calls_to_the_survivors_order() {
-    // The canonical function already has two calls in reverse order. The
-    // `.p0` call migrates after them, so the survivor's final permutation is
-    // the old order followed by the migrated use.
+    // The canonical function already has two calls. The `.p0` call migrates
+    // to the front of the survivor's use list, so the final permutation moves
+    // it before the two canonical calls.
     let source = "declare i32 @llvm.ctlz.i32.p0(i32, i1)\ndeclare i32 @llvm.ctlz.i32(i32, i1)\n\
                   define i32 @f(i32 %x) {\n  %r = call i32 @llvm.ctlz.i32(i32 %x, i1 true)\n  \
                   %s = call i32 @llvm.ctlz.i32(i32 %r, i1 false)\n  \
@@ -4897,8 +4966,8 @@ fn a_merged_declaration_appends_its_calls_to_the_survivors_order() {
                   uselistorder ptr @llvm.ctlz.i32, { 1, 0 }\n";
     let mut module = parse_module(source).expect("parse");
     assert_eq!(module.use_list_orders.len(), 1);
-    assert_eq!(module.use_list_orders[0].indices, vec![1, 0, 2]);
+    assert_eq!(module.use_list_orders[0].indices, vec![1, 2, 0]);
     let bytes = write_bitcode(&mut module).expect("write");
     let read = read_bitcode(&bytes).expect("read");
-    assert_eq!(read.use_list_orders[0].indices, vec![1, 0, 2]);
+    assert_eq!(read.use_list_orders[0].indices, vec![1, 2, 0]);
 }

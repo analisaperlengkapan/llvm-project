@@ -469,6 +469,11 @@ struct Writer<'a> {
     const_ids: Vec<u32>,
     global_ids: Vec<GlobalId>,
     function_ids: Vec<FuncId>,
+    function_positions: FastHashMap<FuncId, u32>,
+    /// The last function that uses each module-level value. Use-list records
+    /// for those values are written after this function's body so the reader
+    /// has materialized every use before applying the permutation.
+    use_list_scopes: FastHashMap<UseListTarget, FuncId>,
     alias_ids: Vec<GlobalId>,
     ifunc_ids: Vec<GlobalId>,
     globals: Vec<u32>,
@@ -534,6 +539,12 @@ impl<'a> Writer<'a> {
         }
         let global_ids: Vec<GlobalId> = module.ordered_globals().into_iter().collect();
         let function_ids: Vec<FuncId> = module.ordered_functions().into_iter().collect();
+        let function_positions: FastHashMap<FuncId, u32> = function_ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| (*id, index as u32))
+            .collect();
+        let use_list_scopes = module.use_list_scopes();
         let alias_ids: Vec<GlobalId> = module.ordered_aliases().into_iter().collect();
         let ifunc_ids: Vec<GlobalId> = module.ordered_ifuncs().into_iter().collect();
         let used_comdats = module.used_comdats();
@@ -789,6 +800,8 @@ impl<'a> Writer<'a> {
             const_ids,
             global_ids,
             function_ids,
+            function_positions,
+            use_list_scopes,
             alias_ids,
             ifunc_ids,
             globals,
@@ -2896,6 +2909,31 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
+    fn use_list_scope(&self, order: &UseListOrder) -> Option<FuncId> {
+        let last = self.use_list_scopes.get(&order.target).copied();
+        match (order.function, last) {
+            (Some(original), Some(last)) => Some(
+                if self
+                    .function_positions
+                    .get(&last)
+                    .copied()
+                    .unwrap_or(u32::MAX)
+                    >= self
+                        .function_positions
+                        .get(&original)
+                        .copied()
+                        .unwrap_or(u32::MAX)
+                {
+                    last
+                } else {
+                    original
+                },
+            ),
+            (Some(original), None) => Some(original),
+            (None, last) => last,
+        }
+    }
+
     fn write_use_list_block(
         &mut self,
         function: Option<FuncId>,
@@ -2903,15 +2941,27 @@ impl<'a> Writer<'a> {
     ) -> Result<()> {
         let mut records = Vec::new();
         for order in &self.module.use_list_orders {
-            if order.function != function {
+            if self.use_list_scope(order) != function {
                 continue;
             }
             let value = self.use_list_value_id(order, body)?;
-            let mut record: Vec<u64> = order
-                .indices
-                .iter()
-                .map(|index| u64::from(*index))
-                .collect();
+            // Function locals and constants materialize in reverse creation
+            // order, while the module keeps ranks in creation order.
+            let mut record: Vec<u64> = match order.target {
+                UseListTarget::Function(_) | UseListTarget::Local(_) | UseListTarget::Const(_) => {
+                    order
+                        .indices
+                        .iter()
+                        .rev()
+                        .map(|index| u64::from(*index))
+                        .collect()
+                }
+                _ => order
+                    .indices
+                    .iter()
+                    .map(|index| u64::from(*index))
+                    .collect(),
+            };
             record.push(u64::from(value));
             records.push((matches!(order.target, UseListTarget::Block(_)), record));
         }

@@ -6602,7 +6602,7 @@ entry:
         .iter()
         .find(|order| order.function.is_some())
         .expect("local uselistorder");
-    assert_eq!(order.indices, vec![1, 0]);
+    assert_eq!(order.indices, vec![0, 1]);
     parse_module(&print_module(&module)).expect("reparse uselistorder per function");
 }
 
@@ -7821,8 +7821,9 @@ fn uselistorder_counts_a_call_as_a_use_of_its_callee() {
 #[test]
 fn a_later_call_does_not_invalidate_an_earlier_uselistorder() {
     // LLParser applies the directive to the two initializers it sees; the
-    // call below the directive is appended afterwards and must not make the
-    // two-index permutation look too short.
+    // call below the directive is added afterwards and must not make the
+    // two-index permutation look too short. The later use is newest, so it
+    // takes rank zero and the two earlier uses shift up.
     let source = "declare void @g()\n@a = global ptr @g\n@b = global ptr @g\n\
                   uselistorder ptr @g, { 1, 0 }\n\
                   define void @f() {\n  call void @g()\n  ret void\n}\n";
@@ -7830,5 +7831,5 @@ fn a_later_call_does_not_invalidate_an_earlier_uselistorder() {
     assert_eq!(module.use_list_orders.len(), 1);
     let order = &module.use_list_orders[0];
     assert!(matches!(order.target, UseListTarget::Function(_)));
-    assert_eq!(order.indices, vec![1, 0, 2]);
+    assert_eq!(order.indices, vec![1, 2, 0]);
 }

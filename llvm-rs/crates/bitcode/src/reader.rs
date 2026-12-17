@@ -8588,7 +8588,7 @@ impl Reader {
                 continue;
             }
             let (id, indices) = record.operands.split_last().expect("record has operands");
-            let indices = indices
+            let mut indices = indices
                 .iter()
                 .map(|index| {
                     u32::try_from(*index).map_err(|_| Error::bitcode("use-list index overflow"))
@@ -8618,6 +8618,12 @@ impl Reader {
                     },
                 }
             };
+            if matches!(
+                target,
+                UseListTarget::Function(_) | UseListTarget::Local(_) | UseListTarget::Const(_)
+            ) {
+                indices.reverse();
+            }
             self.module.use_list_orders.push(UseListOrder {
                 function,
                 target,

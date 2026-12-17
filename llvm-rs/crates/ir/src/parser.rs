@@ -6479,6 +6479,39 @@ struct SummaryVtableText {
     entries: Vec<(u64, u32)>,
 }
 
+/// The use-list ranks of one value, indexed by use creation order.
+///
+/// A new use gets rank zero and shifts every existing rank up; the ranks are
+/// materialized lazily so a module without directives never allocates them.
+#[derive(Default)]
+struct UseOrder {
+    total: u32,
+    ranks: Vec<u32>,
+}
+
+impl UseOrder {
+    fn record(&mut self) {
+        self.total += 1;
+    }
+
+    fn materialize(&mut self) {
+        let total = self.total as usize;
+        if self.ranks.len() == total {
+            return;
+        }
+        let old = self.ranks.len();
+        let mut ranks = vec![0u32; total];
+        for (id, rank) in ranks.iter_mut().enumerate().skip(old) {
+            *rank = (total - 1 - id) as u32;
+        }
+        let shift = (total - old) as u32;
+        for (rank, previous) in ranks.iter_mut().zip(&self.ranks) {
+            *rank = previous + shift;
+        }
+        self.ranks = ranks;
+    }
+}
+
 struct Parser<'a> {
     lexer: Lexer<'a>,
     tokens: TokenWindow<'a>,
@@ -6535,7 +6568,7 @@ struct Parser<'a> {
     saw_nonzero_addrspace: bool,
     program_addrspace: Cell<Option<u32>>,
     align_cache: Vec<Option<(u64, u64)>>,
-    use_orders: FastHashMap<UseKey, Vec<u32>>,
+    use_orders: FastHashMap<UseKey, UseOrder>,
     uselistorder: Vec<UseListOrder>,
     record_uses: bool,
     saw_debug_record: bool,
@@ -6902,11 +6935,15 @@ impl<'a> Parser<'a> {
 
     /// Applies one directive to the use list as it exists at this point.
     ///
-    /// LLParser sorts the uses already present when it reads the directive;
-    /// a use added below the directive must not make an earlier permutation
-    /// look too short.
+    /// LLParser assigns each existing use the rank at its current position,
+    /// then sorts by that rank. Ranks are indexed by use creation order, so a
+    /// later use is a new rank-zero entry that shifts the old ranks up.
     fn apply_uselistorder(&mut self, key: UseKey, indices: &[u32], span: Span) -> Result<()> {
-        let count = self.use_orders.get(&key).map_or(0, Vec::len);
+        let Some(order) = self.use_orders.get_mut(&key) else {
+            return Err(Error::parse_at("value has no uses", span));
+        };
+        order.materialize();
+        let count = order.ranks.len();
         if count == 0 {
             return Err(Error::parse_at("value has no uses", span));
         }
@@ -6945,9 +6982,9 @@ impl<'a> Parser<'a> {
                 span,
             ));
         }
-        let order = self.use_orders.get(&key).cloned().unwrap_or_default();
-        let reordered: Vec<u32> = indices.iter().map(|&index| order[index as usize]).collect();
-        self.use_orders.insert(key, reordered);
+        for rank in &mut order.ranks {
+            *rank = indices[*rank as usize];
+        }
         Ok(())
     }
 
@@ -6977,15 +7014,12 @@ impl<'a> Parser<'a> {
             if !emitted.insert(key) {
                 continue;
             }
-            let Some(indices) = self.use_orders.get(&key).cloned() else {
+            let Some(uses) = self.use_orders.get_mut(&key) else {
                 continue;
             };
-            if indices.len() < 2
-                || indices
-                    .iter()
-                    .enumerate()
-                    .all(|(index, value)| *value as usize == index)
-            {
+            uses.materialize();
+            let indices = uses.ranks.clone();
+            if indices.len() < 2 {
                 continue;
             }
             let target = match key {
@@ -11233,13 +11267,7 @@ impl<'a> Parser<'a> {
         if !self.record_uses {
             return;
         }
-        // The number is the use's position in creation order. A directive
-        // permutes the vector in place, and later uses append their new
-        // position, so the final vector is the permutation of the final
-        // use list.
-        let order = self.use_orders.entry(key).or_default();
-        let position = order.len() as u32;
-        order.push(position);
+        self.use_orders.entry(key).or_default().record();
     }
 
     fn constant_use_key(&self, id: ConstId) -> Option<UseKey> {
