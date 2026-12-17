@@ -5410,3 +5410,17 @@ entry:
     let read = read_bitcode(&bytes).expect("read");
     assert_eq!(read.globals[id].init, Some(value));
 }
+
+#[test]
+fn group_type_attribute_round_trips_without_a_retained_spelling() {
+    let source = r#"
+%a = type { i8, i8 }
+declare void @take(ptr %p) #0
+attributes #0 = { byval(%a) }
+"#;
+    let mut module = parse_module(source).expect("parse group type attribute");
+    let bytes = write_bitcode(&mut module).expect("write group type attribute");
+    let read = read_bitcode(&bytes).expect("read group type attribute");
+    let printed = print_module(&read);
+    assert!(printed.contains("byval(%a)"), "{printed}");
+}

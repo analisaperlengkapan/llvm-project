@@ -915,9 +915,12 @@ pub struct Module {
     /// The members of `named_types`, so registering one is O(1).
     named_type_set: FastHashSet<TypeId>,
     type_aliases: FastHashMap<Symbol, TypeId>,
-    /// The type each canonical type-attribute spelling parsed to. Keeps the
-    /// parsed handle so bitcode writing does not have to re-parse the text.
-    attribute_types: FastHashMap<String, TypeId>,
+    /// The type each canonical type-attribute spelling parsed to, with the
+    /// number of live attributes that use it. Group bodies are replaced
+    /// wholesale, so their spellings are released with the group.
+    attribute_types: FastHashMap<String, (TypeId, u32)>,
+    /// The type spellings each attribute group contributed, by group id.
+    attr_group_type_keys: FastHashMap<u32, Vec<String>>,
     attr_groups: Vec<(u32, String)>,
     /// Group ids come from untrusted textual IR. RandomState prevents an input
     /// from choosing colliding ids for every group.
@@ -985,12 +988,31 @@ impl Module {
 
     /// Records the type handle for a canonical type-attribute spelling.
     pub fn register_attribute_type(&mut self, text: String, ty: TypeId) {
-        self.attribute_types.entry(text).or_insert(ty);
+        self.attribute_types
+            .entry(text)
+            .and_modify(|(_, count)| *count += 1)
+            .or_insert((ty, 1));
     }
 
     /// Returns the type handle recorded for a type-attribute spelling.
     pub fn attribute_type(&self, text: &str) -> Option<TypeId> {
-        self.attribute_types.get(text).copied()
+        self.attribute_types.get(text).map(|(ty, _)| *ty)
+    }
+
+    fn release_attribute_types(&mut self, keys: &[String]) {
+        for key in keys {
+            match self.attribute_types.get(key).map(|(_, count)| *count) {
+                Some(1) => {
+                    self.attribute_types.remove(key);
+                }
+                Some(count) => {
+                    if let Some((_, live)) = self.attribute_types.get_mut(key) {
+                        *live = count - 1;
+                    }
+                }
+                None => {}
+            }
+        }
     }
 
     /// Returns the attribute groups in definition order.
@@ -1003,7 +1025,19 @@ impl Module {
     /// LLVM accepts duplicate `attributes #N` definitions; the last one wins
     /// but the group keeps its original position.
     pub fn push_attr_group(&mut self, id: u32, text: String) {
+        self.push_attr_group_with_types(id, text, Vec::new());
+    }
+
+    /// Adds or replaces an attribute group together with the type spellings
+    /// its body contributed.
+    pub fn push_attr_group_with_types(&mut self, id: u32, text: String, keys: Vec<String>) {
         self.attr_group_parts = OnceLock::new();
+        if let Some(old) = self.attr_group_type_keys.remove(&id) {
+            self.release_attribute_types(&old);
+        }
+        if !keys.is_empty() {
+            self.attr_group_type_keys.insert(id, keys);
+        }
         if let Some(index) = self.attr_group_index.get(&id).copied() {
             self.attr_groups[index].1 = text;
             return;
@@ -1017,6 +1051,12 @@ impl Module {
         &mut self,
         update: impl FnOnce(&mut Vec<(u32, String)>) -> R,
     ) -> R {
+        let keys: Vec<String> = self
+            .attr_group_type_keys
+            .drain()
+            .flat_map(|(_, keys)| keys)
+            .collect();
+        self.release_attribute_types(&keys);
         let result = update(&mut self.attr_groups);
         self.attr_group_parts = OnceLock::new();
         self.rebuild_attr_group_index();

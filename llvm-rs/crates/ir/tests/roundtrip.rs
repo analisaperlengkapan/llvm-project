@@ -7857,3 +7857,15 @@ fn a_later_call_does_not_invalidate_an_earlier_uselistorder() {
     assert!(matches!(order.target, UseListTarget::Function(_)));
     assert_eq!(order.indices, vec![1, 2, 0]);
 }
+
+#[test]
+fn replacing_an_attribute_group_releases_its_type_spellings() {
+    let mut source = String::from("%a = type { i8, i8 }\n");
+    for k in 1..=32 {
+        source.push_str(&format!("attributes #0 = {{ byval([{k} x %a]) }}\n"));
+    }
+    source.push_str("attributes #0 = { nounwind }\n");
+    let module = parse_module(&source).expect("parse replaced attribute groups");
+    assert!(module.attribute_type("[32 x %a]").is_none());
+    assert!(module.attribute_type("i8").is_none());
+}

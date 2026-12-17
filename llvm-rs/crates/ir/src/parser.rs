@@ -6578,6 +6578,9 @@ struct Parser<'a> {
     summary_vtable_refs: Vec<u32>,
     summary_text: SummaryText,
     pending_global_attr_groups: Vec<(GlobalId, Option<u32>, Vec<Attribute>)>,
+    /// Type spellings contributed by the attribute group being parsed, so
+    /// replacing the group can release them from the module index.
+    group_type_keys: Option<Vec<String>>,
 }
 
 impl<'a> Parser<'a> {
@@ -6638,6 +6641,7 @@ impl<'a> Parser<'a> {
             summary_vtable_refs: Vec::new(),
             summary_text: SummaryText::default(),
             pending_global_attr_groups: Vec::new(),
+            group_type_keys: None,
         }
     }
 
@@ -9213,6 +9217,7 @@ impl<'a> Parser<'a> {
         self.expect_punct('=')?;
         self.expect_punct('{')?;
         let mut attrs = Vec::new();
+        self.group_type_keys = Some(Vec::new());
         loop {
             self.skip_eol();
             if self.eat_punct('}') {
@@ -9245,11 +9250,12 @@ impl<'a> Parser<'a> {
             };
             attrs.push(normalize_group_attribute(attr));
         }
+        let keys = self.group_type_keys.take().unwrap_or_default();
         let text = canonicalize_attribute_group(&attrs);
         if text.is_empty() {
             return Err(self.error("attribute group has no attributes"));
         }
-        self.module.push_attr_group(group, text);
+        self.module.push_attr_group_with_types(group, text, keys);
         self.expect_eol()
     }
 
@@ -10286,6 +10292,9 @@ impl<'a> Parser<'a> {
             let mut type_text = String::new();
             write_type(&mut type_text, &self.module.types, ty);
             self.module.register_attribute_type(type_text.clone(), ty);
+            if let Some(keys) = &mut self.group_type_keys {
+                keys.push(type_text.clone());
+            }
             let mut text = String::with_capacity(name.len() + type_text.len() + 2);
             text.push_str(&name);
             text.push('(');

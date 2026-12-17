@@ -253,3 +253,19 @@ fn disassembles_several_inputs_to_default_names() {
         std::fs::remove_file(path).unwrap();
     }
 }
+
+#[test]
+fn assembler_rejects_personality_address_space_mismatch() {
+    let source = b"@g = global i32 0\ndefine void @f() personality ptr addrspace(1) @g {\nentry:\n  ret void\n}\n";
+    let output = run_with_stdin(
+        env!("CARGO_BIN_EXE_llvm-as-rust"),
+        &["/dev/stdin", "-o", "/dev/null"],
+        source,
+    );
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("personality pointer address space 1 does not match @g address space 0"),
+        "{stderr}"
+    );
+}
