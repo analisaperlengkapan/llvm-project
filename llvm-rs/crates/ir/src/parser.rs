@@ -5631,6 +5631,21 @@ pub fn upgrade_intrinsic_declarations(module: &mut Module) {
         let Some(info) = crate::intrinsics::attributes_for(&name) else {
             continue;
         };
+        // UpgradeIntrinsicFunction replaces a declaration's attributes with
+        // the intrinsic's own when its signature is valid. For ctlz and cttz
+        // the declaration keeps none of the attributes it was written with,
+        // so a `noundef` beside the flag's `immarg` does not survive.
+        if let Some(base) = bit_count_base(&name)
+            && bit_count_canonical_name(module, base, module.functions[id].ty).is_some()
+        {
+            let function = &mut module.functions[id];
+            function.attrs = empty_attributes();
+            function.ret_attrs = empty_attributes();
+            function.set_attr_group(None);
+            for index in 0..function.param_count() {
+                function.set_param_attrs(index, empty_attributes());
+            }
+        }
         let group_text = module.functions[id]
             .attr_group()
             .and_then(|group| module.attr_group_text(group))

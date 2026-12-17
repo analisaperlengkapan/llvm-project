@@ -7696,3 +7696,22 @@ fn one_parameter_bit_count_upgrades_take_the_intrinsic_attributes() {
         )
     );
 }
+
+#[test]
+fn valid_bit_count_declarations_take_exactly_the_intrinsic_attributes() {
+    // UpgradeIntrinsicFunction replaces the attributes of a declaration whose
+    // signature is valid with the intrinsic's own, so a `noundef` beside the
+    // flag's `immarg` is dropped instead of rejected, also on a canonical
+    // declaration that a remangled one is merged into. Expected output from
+    // the oracle at upstream 0170ef86aae8.
+    let expected = format!("declare i32 @llvm.ctlz.i32(i32, i1 immarg) #0\n{BIT_COUNT_ATTRS}");
+    for source in [
+        "declare i32 @llvm.ctlz.i32(i32, i1 noundef)\n",
+        "declare i32 @llvm.ctlz.i32.p0(i32, i1)\ndeclare i32 @llvm.ctlz.i32(i32, i1 noundef)\n",
+        "declare i32 @llvm.ctlz.i32(i32, i1 noundef)\ndeclare i32 @llvm.ctlz.i32.p0(i32, i1)\n",
+        "declare noundef i32 @llvm.ctlz.i32(i32 noundef, i1) cold\n",
+        "declare i32 @llvm.ctlz.i32(i32, i1) #1\nattributes #1 = { cold \"foo\"=\"bar\" }\n",
+    ] {
+        assert_eq!(printed_body(&roundtrip(source)), expected, "{source}");
+    }
+}
