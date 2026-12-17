@@ -51,7 +51,7 @@ class ScalingProbe(unittest.TestCase):
     def test_linear_tools_pass_without_a_second_measurement(self):
         runs = []
 
-        def best_of(command, count, timeout):
+        def best_of(command, count, timeout, reject=False):
             runs.append(count)
             return source_size(command) * 1e-7, ""
 
@@ -62,7 +62,7 @@ class ScalingProbe(unittest.TestCase):
     def test_a_quadratic_tool_fails_after_a_second_measurement(self):
         runs = []
 
-        def best_of(command, count, timeout):
+        def best_of(command, count, timeout, reject=False):
             runs.append(count)
             return source_size(command) ** 2 * 1e-10, ""
 
@@ -72,7 +72,7 @@ class ScalingProbe(unittest.TestCase):
         self.assertIn(9, runs)
 
     def test_one_noisy_measurement_does_not_fail(self):
-        def best_of(command, count, timeout):
+        def best_of(command, count, timeout, reject=False):
             seconds = source_size(command) * 1e-7
             # The first measurement of the larger module is four times slow.
             if count == 3 and source_size(command) > 500_000:
@@ -85,7 +85,7 @@ class ScalingProbe(unittest.TestCase):
     def test_a_linear_tool_does_not_fail_on_rounds_mixed_together(self):
         # Round one: 1 ms and 30 ms (30x); round two: 2 ms and 28 ms (14x).
         # The best of each size across rounds, 1 ms and 28 ms, is 28x.
-        def best_of(command, count, timeout):
+        def best_of(command, count, timeout, reject=False):
             large = source_size(command) > 500_000
             if count == 3:
                 return (0.030 if large else 0.001), ""
@@ -108,7 +108,7 @@ class ScalingProbe(unittest.TestCase):
             self.assertIn("must be at least 1", stderr.getvalue())
 
     def test_a_failing_tool_fails(self):
-        def best_of(command, count, timeout):
+        def best_of(command, count, timeout, reject=False):
             if Path(command[0]).name == "llvm-dis-rust":
                 return None, "exit 101: panicked"
             return source_size(command) * 1e-7, ""
@@ -120,7 +120,7 @@ class ScalingProbe(unittest.TestCase):
     def test_a_bitcode_shape_runs_only_the_disassembler(self):
         tools = set()
 
-        def best_of(command, count, timeout):
+        def best_of(command, count, timeout, reject=False):
             tools.add(Path(command[0]).name)
             self.assertTrue(command[-1].endswith(".bc"), command)
             return source_size(command) * 1e-7, ""
@@ -131,7 +131,7 @@ class ScalingProbe(unittest.TestCase):
         self.assertIn("rust dis -d", output)
 
     def test_a_quadratic_bitcode_shape_fails(self):
-        def best_of(command, count, timeout):
+        def best_of(command, count, timeout, reject=False):
             size = source_size(command)
             return size * size * 1e-12, ""
 

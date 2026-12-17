@@ -3073,6 +3073,7 @@ fn inline_group_text(function: &Function) -> String {
 
 pub(crate) fn ordered_named_types(module: &Module) -> Vec<TypeId> {
     let mut seen = FastHashSet::default();
+    let mut constants = FastHashSet::default();
     let mut ordered = Vec::with_capacity(module.named_types.len());
     for id in module
         .ordered_globals()
@@ -3083,7 +3084,7 @@ pub(crate) fn ordered_named_types(module: &Module) -> Vec<TypeId> {
         let global = &module.globals[id];
         collect_type_order(module, global.ty, &mut seen, &mut ordered);
         if let Some(init) = global.init {
-            collect_constant_types(module, init, &mut seen, &mut ordered);
+            collect_constant_types(module, init, &mut seen, &mut constants, &mut ordered);
         }
     }
     for id in module.ordered_functions() {
@@ -3098,6 +3099,7 @@ pub(crate) fn ordered_named_types(module: &Module) -> Vec<TypeId> {
                     module,
                     &function.insts[inst_id],
                     &mut seen,
+                    &mut constants,
                     &mut ordered,
                 );
             }
@@ -3107,7 +3109,7 @@ pub(crate) fn ordered_named_types(module: &Module) -> Vec<TypeId> {
         match metadata {
             Metadata::Value { ty, value } => {
                 collect_type_order(module, *ty, &mut seen, &mut ordered);
-                collect_constant_types(module, *value, &mut seen, &mut ordered);
+                collect_constant_types(module, *value, &mut seen, &mut constants, &mut ordered);
             }
             Metadata::LocalValue { ty, .. } => {
                 collect_type_order(module, *ty, &mut seen, &mut ordered);
@@ -3155,11 +3157,12 @@ fn collect_operand_types(
     module: &Module,
     operand: Operand,
     seen: &mut FastHashSet<TypeId>,
+    constants: &mut FastHashSet<ConstId>,
     ordered: &mut Vec<TypeId>,
 ) {
     collect_type_order(module, operand.ty, seen, ordered);
     if let OperandKind::Const(id) = operand.kind() {
-        collect_constant_types(module, id, seen, ordered);
+        collect_constant_types(module, id, seen, constants, ordered);
     }
 }
 
@@ -3167,65 +3170,92 @@ fn collect_constant_types(
     module: &Module,
     id: ConstId,
     seen: &mut FastHashSet<TypeId>,
+    constants: &mut FastHashSet<ConstId>,
     ordered: &mut Vec<TypeId>,
 ) {
-    collect_type_order(module, module.constant(id).ty, seen, ordered);
-    match &module.constant(id).kind {
-        ConstKind::Expr(ConstExpr::Gep(gep)) => {
-            collect_type_order(module, gep.source_ty, seen, ordered);
-            collect_operand_types(module, gep.ptr, seen, ordered);
-            for index in &gep.indices {
-                collect_operand_types(module, index.value, seen, ordered);
+    if !matches!(module.constant(id).kind, ConstKind::Expr(_)) {
+        if !constants.insert(id) {
+            return;
+        }
+        collect_type_order(module, module.constant(id).ty, seen, ordered);
+        return;
+    }
+
+    enum Step {
+        Type(TypeId),
+        Constant(ConstId),
+    }
+
+    let mut stack = vec![Step::Constant(id)];
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Type(ty) => collect_type_order(module, ty, seen, ordered),
+            Step::Constant(id) => {
+                if !constants.insert(id) {
+                    continue;
+                }
+                collect_type_order(module, module.constant(id).ty, seen, ordered);
+                let push_operand = |stack: &mut Vec<Step>, value: Operand| {
+                    if let OperandKind::Const(id) = value.kind() {
+                        stack.push(Step::Constant(id));
+                    }
+                    stack.push(Step::Type(value.ty));
+                };
+                match &module.constant(id).kind {
+                    ConstKind::Expr(ConstExpr::Gep(gep)) => {
+                        for index in gep.indices.iter().rev() {
+                            push_operand(&mut stack, index.value);
+                        }
+                        push_operand(&mut stack, gep.ptr);
+                        stack.push(Step::Type(gep.source_ty));
+                    }
+                    ConstKind::Expr(ConstExpr::Cast { value, .. })
+                    | ConstKind::Expr(ConstExpr::Unary { value, .. })
+                    | ConstKind::Expr(ConstExpr::DsoLocalEquivalent { value })
+                    | ConstKind::Expr(ConstExpr::NoCfi { value }) => {
+                        push_operand(&mut stack, *value);
+                    }
+                    ConstKind::Expr(ConstExpr::Select {
+                        cond,
+                        true_value,
+                        false_value,
+                    }) => {
+                        push_operand(&mut stack, *false_value);
+                        push_operand(&mut stack, *true_value);
+                        push_operand(&mut stack, *cond);
+                    }
+                    ConstKind::Expr(ConstExpr::Cmp { lhs, rhs, .. })
+                    | ConstKind::Expr(ConstExpr::Binary { lhs, rhs, .. }) => {
+                        push_operand(&mut stack, *rhs);
+                        push_operand(&mut stack, *lhs);
+                    }
+                    ConstKind::Expr(ConstExpr::InsertElement {
+                        vector,
+                        value,
+                        index,
+                    }) => {
+                        push_operand(&mut stack, *index);
+                        push_operand(&mut stack, *value);
+                        push_operand(&mut stack, *vector);
+                    }
+                    ConstKind::Expr(ConstExpr::ExtractElement { vector, index }) => {
+                        push_operand(&mut stack, *index);
+                        push_operand(&mut stack, *vector);
+                    }
+                    ConstKind::Expr(ConstExpr::ShuffleVector { lhs, rhs, mask }) => {
+                        push_operand(&mut stack, *mask);
+                        push_operand(&mut stack, *rhs);
+                        push_operand(&mut stack, *lhs);
+                    }
+                    ConstKind::Expr(ConstExpr::Ptrauth { operands }) => {
+                        for operand in operands.iter().rev() {
+                            push_operand(&mut stack, *operand);
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
-        ConstKind::Expr(ConstExpr::Cast { value, .. }) => {
-            collect_operand_types(module, *value, seen, ordered);
-        }
-        ConstKind::Expr(ConstExpr::Unary { value, .. }) => {
-            collect_operand_types(module, *value, seen, ordered);
-        }
-        ConstKind::Expr(ConstExpr::Select {
-            cond,
-            true_value,
-            false_value,
-        }) => {
-            collect_operand_types(module, *cond, seen, ordered);
-            collect_operand_types(module, *true_value, seen, ordered);
-            collect_operand_types(module, *false_value, seen, ordered);
-        }
-        ConstKind::Expr(ConstExpr::Cmp { lhs, rhs, .. })
-        | ConstKind::Expr(ConstExpr::Binary { lhs, rhs, .. }) => {
-            collect_operand_types(module, *lhs, seen, ordered);
-            collect_operand_types(module, *rhs, seen, ordered);
-        }
-        ConstKind::Expr(ConstExpr::DsoLocalEquivalent { value })
-        | ConstKind::Expr(ConstExpr::NoCfi { value }) => {
-            collect_operand_types(module, *value, seen, ordered);
-        }
-        ConstKind::Expr(ConstExpr::InsertElement {
-            vector,
-            value,
-            index,
-        }) => {
-            collect_operand_types(module, *vector, seen, ordered);
-            collect_operand_types(module, *value, seen, ordered);
-            collect_operand_types(module, *index, seen, ordered);
-        }
-        ConstKind::Expr(ConstExpr::ExtractElement { vector, index }) => {
-            collect_operand_types(module, *vector, seen, ordered);
-            collect_operand_types(module, *index, seen, ordered);
-        }
-        ConstKind::Expr(ConstExpr::ShuffleVector { lhs, rhs, mask }) => {
-            collect_operand_types(module, *lhs, seen, ordered);
-            collect_operand_types(module, *rhs, seen, ordered);
-            collect_operand_types(module, *mask, seen, ordered);
-        }
-        ConstKind::Expr(ConstExpr::Ptrauth { operands }) => {
-            for operand in operands {
-                collect_operand_types(module, *operand, seen, ordered);
-            }
-        }
-        _ => {}
     }
 }
 
@@ -3249,10 +3279,8 @@ fn collect_attribute_types(
             .and_then(|name| name.strip_suffix('"'))
             .and_then(unescape_name);
         let name = unquoted.as_deref().unwrap_or(name);
-        for &id in &module.named_types {
-            if module.types.name(id) == Some(name) {
-                collect_type_order(module, id, seen, ordered);
-            }
+        if let Some(id) = module.types.lookup_named(name) {
+            collect_type_order(module, id, seen, ordered);
         }
     }
 }
@@ -3261,6 +3289,7 @@ fn collect_instruction_types(
     module: &Module,
     inst: &Instruction,
     seen: &mut FastHashSet<TypeId>,
+    constants: &mut FastHashSet<ConstId>,
     ordered: &mut Vec<TypeId>,
 ) {
     match &inst.kind {
@@ -3270,15 +3299,15 @@ fn collect_instruction_types(
         InstKind::VaArg { ty, .. } => collect_type_order(module, *ty, seen, ordered),
         InstKind::LandingPad { ty, .. } => collect_type_order(module, *ty, seen, ordered),
         InstKind::Store { value, ptr, .. } => {
-            collect_operand_types(module, *value, seen, ordered);
-            collect_operand_types(module, *ptr, seen, ordered);
+            collect_operand_types(module, *value, seen, constants, ordered);
+            collect_operand_types(module, *ptr, seen, constants, ordered);
         }
         InstKind::ExtractValue { aggregate, .. } => {
-            collect_operand_types(module, *aggregate, seen, ordered);
+            collect_operand_types(module, *aggregate, seen, constants, ordered);
         }
         InstKind::InsertValue { data, .. } => {
-            collect_operand_types(module, data.aggregate, seen, ordered);
-            collect_operand_types(module, data.value, seen, ordered);
+            collect_operand_types(module, data.aggregate, seen, constants, ordered);
+            collect_operand_types(module, data.value, seen, constants, ordered);
         }
         InstKind::Call { data, .. }
         | InstKind::CallBr { data, .. }
@@ -3292,7 +3321,7 @@ fn collect_instruction_types(
             collect_attribute_types(module, &data.attrs, seen, ordered);
             for bundle in &data.operand_bundles {
                 for input in &bundle.inputs {
-                    collect_operand_types(module, *input, seen, ordered);
+                    collect_operand_types(module, *input, seen, constants, ordered);
                 }
             }
         }
@@ -3306,34 +3335,35 @@ fn collect_type_order(
     seen: &mut FastHashSet<TypeId>,
     ordered: &mut Vec<TypeId>,
 ) {
-    match module.types.get(id) {
-        Type::Struct { fields, name, .. } => {
-            if !seen.insert(id) {
-                return;
-            }
-            if name.is_some() {
-                ordered.push(id);
-            }
-            for field in fields {
-                collect_type_order(module, *field, seen, ordered);
-            }
+    if !matches!(
+        module.types.get(id),
+        Type::Struct { .. } | Type::Array { .. } | Type::Vector { .. } | Type::Function { .. }
+    ) {
+        return;
+    }
+    let mut stack = vec![id];
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
         }
-        Type::Array { elem, .. } | Type::Vector { elem, .. } => {
-            if !seen.insert(id) {
-                return;
+        match module.types.get(id) {
+            Type::Struct { fields, name, .. } => {
+                if name.is_some() {
+                    ordered.push(id);
+                }
+                for field in fields.iter().rev() {
+                    stack.push(*field);
+                }
             }
-            collect_type_order(module, *elem, seen, ordered);
+            Type::Array { elem, .. } | Type::Vector { elem, .. } => stack.push(*elem),
+            Type::Function { ret, params, .. } => {
+                for param in params.iter().rev() {
+                    stack.push(*param);
+                }
+                stack.push(*ret);
+            }
+            _ => {}
         }
-        Type::Function { ret, params, .. } => {
-            if !seen.insert(id) {
-                return;
-            }
-            collect_type_order(module, *ret, seen, ordered);
-            for param in params {
-                collect_type_order(module, *param, seen, ordered);
-            }
-        }
-        _ => {}
     }
 }
 
@@ -5171,38 +5201,392 @@ impl ConstantCache {
         }
         let constant = module.constant(id);
         let ConstKind::Aggregate(elems) = &constant.kind else {
-            return AggregateForm {
+            let form = AggregateForm {
                 zero: is_zero_constant(module, id),
                 uniform_vector: false,
             };
+            self.aggregate_forms.insert(id, form);
+            return form;
         };
-        let zero = elems.iter().all(|elem| self.is_zero(module, *elem));
-        let uniform_vector =
-            !elems.is_empty() && matches!(module.types.get(constant.ty), Type::Vector { .. }) && {
-                let first_kind = &module.constant(elems[0]).kind;
-                elems
-                    .iter()
-                    .all(|elem| module.constant(*elem).kind == *first_kind)
+        if !elems
+            .iter()
+            .any(|elem| matches!(module.constant(*elem).kind, ConstKind::Aggregate(_)))
+        {
+            let zero = elems.iter().all(|elem| is_zero_constant(module, *elem));
+            let uniform_vector = !elems.is_empty()
+                && matches!(module.types.get(constant.ty), Type::Vector { .. })
+                && {
+                    let first_kind = &module.constant(elems[0]).kind;
+                    elems
+                        .iter()
+                        .all(|elem| module.constant(*elem).kind == *first_kind)
+                };
+            let form = AggregateForm {
+                zero,
+                uniform_vector,
             };
-        let form = AggregateForm {
-            zero,
-            uniform_vector,
-        };
-        self.aggregate_forms.insert(id, form);
-        form
+            self.aggregate_forms.insert(id, form);
+            return form;
+        }
+        let mut entered = FastHashSet::default();
+        let mut stack = vec![(id, false)];
+        while let Some((id, expanded)) = stack.pop() {
+            if self.aggregate_forms.contains_key(&id) {
+                continue;
+            }
+            let constant = module.constant(id);
+            let ConstKind::Aggregate(elems) = &constant.kind else {
+                let form = AggregateForm {
+                    zero: is_zero_constant(module, id),
+                    uniform_vector: false,
+                };
+                self.aggregate_forms.insert(id, form);
+                continue;
+            };
+            if expanded {
+                let zero = elems.iter().all(|elem| match module.constant(*elem).kind {
+                    ConstKind::Aggregate(_) => self
+                        .aggregate_forms
+                        .get(elem)
+                        .map_or_else(|| is_zero_constant(module, *elem), |form| form.zero),
+                    _ => is_zero_constant(module, *elem),
+                });
+                let uniform_vector = !elems.is_empty()
+                    && matches!(module.types.get(constant.ty), Type::Vector { .. })
+                    && {
+                        let first_kind = &module.constant(elems[0]).kind;
+                        elems
+                            .iter()
+                            .all(|elem| module.constant(*elem).kind == *first_kind)
+                    };
+                self.aggregate_forms.insert(
+                    id,
+                    AggregateForm {
+                        zero,
+                        uniform_vector,
+                    },
+                );
+                continue;
+            }
+            if !entered.insert(id) {
+                continue;
+            }
+            stack.push((id, true));
+            for elem in elems.iter().rev() {
+                if matches!(module.constant(*elem).kind, ConstKind::Aggregate(_))
+                    && !self.aggregate_forms.contains_key(elem)
+                {
+                    stack.push((*elem, false));
+                }
+            }
+        }
+        self.aggregate_forms[&id]
     }
+}
 
-    /// `is_zero_constant`, with each aggregate's answer kept.
-    fn is_zero(&mut self, module: &Module, id: ConstId) -> bool {
-        match module.constant(id).kind {
-            ConstKind::Aggregate(_) => self.aggregate_form(module, id).zero,
-            _ => is_zero_constant(module, id),
+enum ConstantTask {
+    Constant(ConstId),
+    Operand(Operand),
+    TypedOperand(TypeId, Operand),
+    Type(TypeId),
+    Text(&'static str),
+    Char(char),
+}
+
+fn write_constant(module: &Module, id: ConstId, out: &mut String) {
+    write_constant_iter(module, id, out, &mut ConstantCache::default());
+}
+
+fn write_constant_iter(module: &Module, id: ConstId, out: &mut String, cache: &mut ConstantCache) {
+    if !matches!(
+        module.constant(id).kind,
+        ConstKind::Aggregate(_) | ConstKind::Expr(_)
+    ) {
+        write_constant_cached(module, id, out, cache);
+        return;
+    }
+    let mut tasks = vec![ConstantTask::Constant(id)];
+    while let Some(task) = tasks.pop() {
+        match task {
+            ConstantTask::Type(ty) => write_type(out, &module.types, ty),
+            ConstantTask::Text(text) => out.push_str(text),
+            ConstantTask::Char(ch) => out.push(ch),
+            ConstantTask::Operand(operand) => match operand.kind() {
+                OperandKind::Const(id) => tasks.push(ConstantTask::Constant(id)),
+                OperandKind::Global(id) => {
+                    out.push('@');
+                    write_global_name(out, module, id);
+                }
+                OperandKind::Function(id) => {
+                    out.push('@');
+                    write_function_name(out, module, id);
+                }
+                OperandKind::Local(_) => out.push_str("%<local>"),
+                OperandKind::Metadata(id) => {
+                    write_metadata_inline(module, id, &FastHashMap::default(), out)
+                }
+            },
+            ConstantTask::TypedOperand(ty, operand) => {
+                write_type(out, &module.types, ty);
+                out.push(' ');
+                tasks.push(ConstantTask::Operand(operand));
+            }
+            ConstantTask::Constant(id) => {
+                let constant = module.constant(id);
+                let ConstKind::Aggregate(elems) = &constant.kind else {
+                    if let ConstKind::Expr(expr) = &constant.kind {
+                        schedule_const_expr(module, constant.ty, expr, out, &mut tasks);
+                    } else {
+                        write_constant_cached(module, id, out, cache);
+                    }
+                    continue;
+                };
+                let form = cache.aggregate_form(module, id);
+                if !elems.is_empty() && form.zero {
+                    out.push_str("zeroinitializer");
+                    continue;
+                }
+                if let Type::Array { elem, .. } = module.types.get(constant.ty)
+                    && matches!(module.types.get(*elem), Type::Int(8) | Type::Byte(8))
+                    && let Some(bytes) = byte_array_bytes(module, elems)
+                {
+                    out.push('c');
+                    write_quoted_bytes(out, &bytes);
+                    continue;
+                }
+                if form.uniform_vector {
+                    let first = elems[0];
+                    let first_kind = &module.constant(first).kind;
+                    let fixed_pointer = matches!(
+                        module.types.get(constant.ty),
+                        Type::Vector {
+                            scalable: false,
+                            elem,
+                            ..
+                        } if matches!(module.types.get(*elem), Type::Pointer(_))
+                    );
+                    if fixed_pointer && !matches!(first_kind, ConstKind::Null) {
+                        // LLVM prints fixed vectors of non-null pointers as an
+                        // explicit element list rather than a splat.
+                    } else if matches!(first_kind, ConstKind::Int(0) | ConstKind::Float(0)) {
+                        out.push_str("zeroinitializer");
+                    } else {
+                        out.push_str("splat (");
+                        write_type(out, &module.types, module.constant(first).ty);
+                        out.push(' ');
+                        tasks.push(ConstantTask::Char(')'));
+                        tasks.push(ConstantTask::Constant(first));
+                    }
+                    if !fixed_pointer || matches!(first_kind, ConstKind::Null) {
+                        continue;
+                    }
+                }
+                let (open, close, padded) = match module.types.get(constant.ty) {
+                    Type::Array { .. } => ("[", "]", false),
+                    Type::Vector { .. } => ("<", ">", false),
+                    Type::Struct { packed: true, .. } => ("<{", "}>", true),
+                    Type::Struct { .. } => ("{", "}", true),
+                    _ => ("[", "]", false),
+                };
+                out.push_str(open);
+                if padded && !elems.is_empty() {
+                    out.push(' ');
+                }
+                tasks.push(ConstantTask::Text(close));
+                if padded && !elems.is_empty() {
+                    tasks.push(ConstantTask::Char(' '));
+                }
+                for (index, elem) in elems.iter().enumerate().rev() {
+                    tasks.push(ConstantTask::Constant(*elem));
+                    tasks.push(ConstantTask::Char(' '));
+                    tasks.push(ConstantTask::Type(module.constant(*elem).ty));
+                    if index > 0 {
+                        tasks.push(ConstantTask::Text(", "));
+                    }
+                }
+            }
         }
     }
 }
 
-fn write_constant(module: &Module, id: ConstId, out: &mut String) {
-    write_constant_cached(module, id, out, &mut ConstantCache::default());
+fn schedule_const_expr(
+    module: &Module,
+    result_ty: TypeId,
+    expr: &ConstExpr,
+    out: &mut String,
+    tasks: &mut Vec<ConstantTask>,
+) {
+    match expr {
+        ConstExpr::Gep(gep) => {
+            let GepExpr {
+                flags,
+                inrange,
+                source_ty,
+                ptr,
+                indices,
+            } = &**gep;
+            out.push_str("getelementptr ");
+            write_gep_flags(*flags, out);
+            if let Some((lower, upper)) = inrange {
+                out.push_str("inrange(");
+                write_i128(out, *lower);
+                out.push_str(", ");
+                write_i128(out, *upper);
+                out.push_str(") ");
+            }
+            out.push('(');
+            write_type(out, &module.types, *source_ty);
+            out.push_str(", ");
+            tasks.push(ConstantTask::Char(')'));
+            for index in indices.iter().rev() {
+                tasks.push(ConstantTask::Operand(index.value));
+                tasks.push(ConstantTask::Char(' '));
+                tasks.push(ConstantTask::Type(index.ty));
+                tasks.push(ConstantTask::Text(", "));
+            }
+            tasks.push(ConstantTask::TypedOperand(ptr.ty, *ptr));
+        }
+        ConstExpr::Unary { op, value } => {
+            out.push_str(match op {
+                0 => "fneg (",
+                _ => "unop (",
+            });
+            tasks.push(ConstantTask::Char(')'));
+            tasks.push(ConstantTask::TypedOperand(value.ty, *value));
+        }
+        ConstExpr::Select {
+            cond,
+            true_value,
+            false_value,
+        } => {
+            out.push_str("select (");
+            tasks.push(ConstantTask::Char(')'));
+            tasks.push(ConstantTask::TypedOperand(false_value.ty, *false_value));
+            tasks.push(ConstantTask::Text(", "));
+            tasks.push(ConstantTask::TypedOperand(true_value.ty, *true_value));
+            tasks.push(ConstantTask::Text(", "));
+            tasks.push(ConstantTask::TypedOperand(cond.ty, *cond));
+        }
+        ConstExpr::Cmp {
+            pred,
+            is_float,
+            lhs,
+            rhs,
+        } => {
+            if *is_float {
+                out.push_str("fcmp ");
+                out.push_str(
+                    FcmpPred::from_code(u64::from(*pred)).map_or("false", FcmpPred::as_str),
+                );
+            } else {
+                out.push_str("icmp ");
+                out.push_str(IcmpPred::from_code(u64::from(*pred)).map_or("eq", IcmpPred::as_str));
+            }
+            out.push_str(" (");
+            tasks.push(ConstantTask::Char(')'));
+            tasks.push(ConstantTask::TypedOperand(rhs.ty, *rhs));
+            tasks.push(ConstantTask::Text(", "));
+            tasks.push(ConstantTask::TypedOperand(lhs.ty, *lhs));
+        }
+        ConstExpr::Cast { op, value } => {
+            out.push_str(op.as_str());
+            out.push_str(" (");
+            tasks.push(ConstantTask::Char(')'));
+            tasks.push(ConstantTask::Type(result_ty));
+            tasks.push(ConstantTask::Text(" to "));
+            tasks.push(ConstantTask::TypedOperand(value.ty, *value));
+        }
+        ConstExpr::DsoLocalEquivalent { value } => {
+            out.push_str("dso_local_equivalent ");
+            tasks.push(ConstantTask::Operand(*value));
+        }
+        ConstExpr::NoCfi { value } => {
+            out.push_str("no_cfi ");
+            tasks.push(ConstantTask::Operand(*value));
+        }
+        ConstExpr::InsertElement {
+            vector,
+            value,
+            index,
+        } => {
+            out.push_str("insertelement (");
+            tasks.push(ConstantTask::Char(')'));
+            tasks.push(ConstantTask::TypedOperand(index.ty, *index));
+            tasks.push(ConstantTask::Text(", "));
+            tasks.push(ConstantTask::TypedOperand(value.ty, *value));
+            tasks.push(ConstantTask::Text(", "));
+            tasks.push(ConstantTask::TypedOperand(vector.ty, *vector));
+        }
+        ConstExpr::ExtractElement { vector, index } => {
+            out.push_str("extractelement (");
+            tasks.push(ConstantTask::Char(')'));
+            tasks.push(ConstantTask::TypedOperand(index.ty, *index));
+            tasks.push(ConstantTask::Text(", "));
+            tasks.push(ConstantTask::TypedOperand(vector.ty, *vector));
+        }
+        ConstExpr::ShuffleVector { lhs, rhs, mask } => {
+            if let Some((value_ty, value)) =
+                scalable_splat_value(module, result_ty, *lhs, *rhs, *mask)
+            {
+                out.push_str("splat (");
+                write_type(out, &module.types, value_ty);
+                out.push(' ');
+                tasks.push(ConstantTask::Char(')'));
+                tasks.push(ConstantTask::Constant(value));
+                return;
+            }
+            out.push_str("shufflevector (");
+            tasks.push(ConstantTask::Char(')'));
+            tasks.push(ConstantTask::TypedOperand(mask.ty, *mask));
+            tasks.push(ConstantTask::Text(", "));
+            tasks.push(ConstantTask::TypedOperand(rhs.ty, *rhs));
+            tasks.push(ConstantTask::Text(", "));
+            tasks.push(ConstantTask::TypedOperand(lhs.ty, *lhs));
+        }
+        ConstExpr::Ptrauth { operands } => {
+            out.push_str("ptrauth (");
+            let has_deact = operands.len() > 4
+                && !operand_is_null(module, operands[4])
+                && operand_is_global_value(module, operands[4]);
+            let has_addr =
+                has_deact || (operands.len() > 3 && !operand_is_null(module, operands[3]));
+            let has_disc =
+                operands.len() > 2 && (has_addr || !operand_is_zero(module, operands[2]));
+            let shown = 2 + usize::from(has_disc) + usize::from(has_addr) + usize::from(has_deact);
+            tasks.push(ConstantTask::Char(')'));
+            for (index, operand) in operands.iter().take(shown).enumerate().rev() {
+                tasks.push(ConstantTask::TypedOperand(operand.ty, *operand));
+                if index > 0 {
+                    tasks.push(ConstantTask::Text(", "));
+                }
+            }
+        }
+        ConstExpr::Binary {
+            op,
+            lhs,
+            rhs,
+            flags,
+        } => {
+            out.push_str(op.as_str());
+            if flags & 1 != 0 {
+                out.push_str(
+                    if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Shl) {
+                        " nuw"
+                    } else {
+                        " exact"
+                    },
+                );
+            }
+            if flags & 2 != 0 {
+                out.push_str(" nsw");
+            }
+            out.push_str(" (");
+            tasks.push(ConstantTask::Char(')'));
+            tasks.push(ConstantTask::TypedOperand(rhs.ty, *rhs));
+            tasks.push(ConstantTask::Text(", "));
+            tasks.push(ConstantTask::TypedOperand(lhs.ty, *lhs));
+        }
+    }
 }
 
 fn write_constant_cached(
@@ -5262,7 +5646,7 @@ fn write_constant_cached(
             out.push('!');
             write_quoted_bytes(out, text);
         }
-        ConstKind::Expr(expr) => write_const_expr(module, constant.ty, expr, out, cache),
+        ConstKind::Expr(_) => write_constant_iter(module, id, out, cache),
         ConstKind::Global(id) => {
             out.push('@');
             write_global_name(out, module, *id);
@@ -5316,74 +5700,7 @@ fn write_constant_cached(
             out.push_str(", ");
             write_quoted_bytes(out, constraints);
         }
-        ConstKind::Aggregate(elems) => {
-            let form = cache.aggregate_form(module, id);
-            if !elems.is_empty() && form.zero {
-                out.push_str("zeroinitializer");
-                return;
-            }
-            if let Type::Array { elem, .. } = module.types.get(constant.ty)
-                && matches!(module.types.get(*elem), Type::Int(8) | Type::Byte(8))
-                && let Some(bytes) = byte_array_bytes(module, elems)
-            {
-                out.push('c');
-                write_quoted_bytes(out, &bytes);
-                return;
-            }
-            if form.uniform_vector {
-                let first = elems[0];
-                let first_kind = &module.constant(first).kind;
-                {
-                    let fixed_pointer = matches!(
-                        module.types.get(constant.ty),
-                        Type::Vector {
-                            scalable: false,
-                            elem,
-                            ..
-                        } if matches!(module.types.get(*elem), Type::Pointer(_))
-                    );
-                    if fixed_pointer && !matches!(first_kind, ConstKind::Null) {
-                        // LLVM prints fixed vectors of non-null pointers as an
-                        // explicit element list rather than a splat.
-                    } else if matches!(first_kind, ConstKind::Int(0) | ConstKind::Float(0)) {
-                        out.push_str("zeroinitializer");
-                    } else {
-                        out.push_str("splat (");
-                        write_type(out, &module.types, module.constant(first).ty);
-                        out.push(' ');
-                        write_constant_cached(module, first, out, cache);
-                        out.push(')');
-                    }
-                    if !fixed_pointer || matches!(first_kind, ConstKind::Null) {
-                        return;
-                    }
-                }
-            }
-            let (open, close, padded) = match module.types.get(constant.ty) {
-                Type::Array { .. } => ("[", "]", false),
-                Type::Vector { .. } => ("<", ">", false),
-                Type::Struct { packed: true, .. } => ("<{", "}>", true),
-                Type::Struct { .. } => ("{", "}", true),
-                _ => ("[", "]", false),
-            };
-            out.push_str(open);
-            if padded && !elems.is_empty() {
-                out.push(' ');
-            }
-            for (index, elem) in elems.iter().enumerate() {
-                if index > 0 {
-                    out.push_str(", ");
-                }
-                let elem_constant = module.constant(*elem);
-                write_type(out, &module.types, elem_constant.ty);
-                out.push(' ');
-                write_constant_cached(module, *elem, out, cache);
-            }
-            if padded && !elems.is_empty() {
-                out.push(' ');
-            }
-            out.push_str(close);
-        }
+        ConstKind::Aggregate(_) => write_constant_iter(module, id, out, cache),
     }
 }
 
@@ -5487,12 +5804,20 @@ fn scalable_splat_value(
 }
 
 fn is_zero_constant(module: &Module, id: ConstId) -> bool {
-    match &module.constant(id).kind {
-        ConstKind::Int(0) | ConstKind::Null | ConstKind::ZeroInitializer => true,
-        ConstKind::Float(0) | ConstKind::Float128(0) => true,
-        ConstKind::Aggregate(elems) => elems.iter().all(|elem| is_zero_constant(module, *elem)),
-        _ => false,
+    let mut seen = FastHashSet::default();
+    let mut stack = vec![id];
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        match &module.constant(id).kind {
+            ConstKind::Int(0) | ConstKind::Null | ConstKind::ZeroInitializer => {}
+            ConstKind::Float(0) | ConstKind::Float128(0) => {}
+            ConstKind::Aggregate(elems) => stack.extend(elems.iter().copied()),
+            _ => return false,
+        }
     }
+    true
 }
 
 fn byte_array_bytes(module: &Module, elems: &[ConstId]) -> Option<Vec<u8>> {
@@ -5504,220 +5829,6 @@ fn byte_array_bytes(module: &Module, elems: &[ConstId]) -> Option<Vec<u8>> {
         bytes.push(u8::try_from(value).ok()?);
     }
     Some(bytes)
-}
-
-fn write_const_expr(
-    module: &Module,
-    result_ty: TypeId,
-    expr: &ConstExpr,
-    out: &mut String,
-    cache: &mut ConstantCache,
-) {
-    match expr {
-        ConstExpr::Gep(gep) => {
-            let GepExpr {
-                flags,
-                inrange,
-                source_ty,
-                ptr,
-                indices,
-            } = &**gep;
-            out.push_str("getelementptr ");
-            write_gep_flags(*flags, out);
-            if let Some((lower, upper)) = inrange {
-                out.push_str("inrange(");
-                write_i128(out, *lower);
-                out.push_str(", ");
-                write_i128(out, *upper);
-                out.push_str(") ");
-            }
-            out.push('(');
-            write_type(out, &module.types, *source_ty);
-            out.push_str(", ");
-            write_const_operand(module, *ptr, out, cache);
-            for index in indices {
-                out.push_str(", ");
-                write_type(out, &module.types, index.ty);
-                out.push(' ');
-                write_const_value(module, index.value, out, cache);
-            }
-            out.push(')');
-        }
-        ConstExpr::Unary { op, value } => {
-            out.push_str(match op {
-                0 => "fneg (",
-                _ => "unop (",
-            });
-            write_const_operand(module, *value, out, cache);
-            out.push(')');
-        }
-        ConstExpr::Select {
-            cond,
-            true_value,
-            false_value,
-        } => {
-            out.push_str("select (");
-            write_const_operand(module, *cond, out, cache);
-            out.push_str(", ");
-            write_const_operand(module, *true_value, out, cache);
-            out.push_str(", ");
-            write_const_operand(module, *false_value, out, cache);
-            out.push(')');
-        }
-        ConstExpr::Cmp {
-            pred,
-            is_float,
-            lhs,
-            rhs,
-        } => {
-            if *is_float {
-                out.push_str("fcmp ");
-                out.push_str(
-                    FcmpPred::from_code(u64::from(*pred)).map_or("false", FcmpPred::as_str),
-                );
-            } else {
-                out.push_str("icmp ");
-                out.push_str(IcmpPred::from_code(u64::from(*pred)).map_or("eq", IcmpPred::as_str));
-            }
-            out.push_str(" (");
-            write_const_operand(module, *lhs, out, cache);
-            out.push_str(", ");
-            write_const_operand(module, *rhs, out, cache);
-            out.push(')');
-        }
-        ConstExpr::Cast { op, value } => {
-            out.push_str(op.as_str());
-            out.push_str(" (");
-            write_const_operand(module, *value, out, cache);
-            out.push_str(" to ");
-            write_type(out, &module.types, result_ty);
-            out.push(')');
-        }
-        ConstExpr::DsoLocalEquivalent { value } => {
-            out.push_str("dso_local_equivalent ");
-            write_const_value(module, *value, out, cache);
-        }
-        ConstExpr::NoCfi { value } => {
-            out.push_str("no_cfi ");
-            write_const_value(module, *value, out, cache);
-        }
-        ConstExpr::InsertElement {
-            vector,
-            value,
-            index,
-        } => {
-            out.push_str("insertelement (");
-            write_const_operand(module, *vector, out, cache);
-            out.push_str(", ");
-            write_const_operand(module, *value, out, cache);
-            out.push_str(", ");
-            write_const_operand(module, *index, out, cache);
-            out.push(')');
-        }
-        ConstExpr::ExtractElement { vector, index } => {
-            out.push_str("extractelement (");
-            write_const_operand(module, *vector, out, cache);
-            out.push_str(", ");
-            write_const_operand(module, *index, out, cache);
-            out.push(')');
-        }
-        ConstExpr::ShuffleVector { lhs, rhs, mask } => {
-            if let Some((value_ty, value)) =
-                scalable_splat_value(module, result_ty, *lhs, *rhs, *mask)
-            {
-                out.push_str("splat (");
-                write_type(out, &module.types, value_ty);
-                out.push(' ');
-                write_constant_cached(module, value, out, cache);
-                out.push(')');
-                return;
-            }
-            out.push_str("shufflevector (");
-            write_const_operand(module, *lhs, out, cache);
-            out.push_str(", ");
-            write_const_operand(module, *rhs, out, cache);
-            out.push_str(", ");
-            write_const_operand(module, *mask, out, cache);
-            out.push(')');
-        }
-        ConstExpr::Ptrauth { operands } => {
-            out.push_str("ptrauth (");
-            let has_deact = operands.len() > 4
-                && !operand_is_null(module, operands[4])
-                && operand_is_global_value(module, operands[4]);
-            let has_addr =
-                has_deact || (operands.len() > 3 && !operand_is_null(module, operands[3]));
-            let has_disc =
-                operands.len() > 2 && (has_addr || !operand_is_zero(module, operands[2]));
-            let shown = 2 + usize::from(has_disc) + usize::from(has_addr) + usize::from(has_deact);
-            for (index, operand) in operands.iter().take(shown).enumerate() {
-                if index > 0 {
-                    out.push_str(", ");
-                }
-                write_const_operand(module, *operand, out, cache);
-            }
-            out.push(')');
-        }
-        ConstExpr::Binary {
-            op,
-            lhs,
-            rhs,
-            flags,
-        } => {
-            out.push_str(op.as_str());
-            if flags & 1 != 0 {
-                out.push_str(
-                    if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Shl) {
-                        " nuw"
-                    } else {
-                        " exact"
-                    },
-                );
-            }
-            if flags & 2 != 0 {
-                out.push_str(" nsw");
-            }
-            out.push_str(" (");
-            write_const_operand(module, *lhs, out, cache);
-            out.push_str(", ");
-            write_const_operand(module, *rhs, out, cache);
-            out.push(')');
-        }
-    }
-}
-
-fn write_const_operand(
-    module: &Module,
-    operand: Operand,
-    out: &mut String,
-    cache: &mut ConstantCache,
-) {
-    write_type(out, &module.types, operand.ty);
-    out.push(' ');
-    write_const_value(module, operand, out, cache);
-}
-
-fn write_const_value(
-    module: &Module,
-    operand: Operand,
-    out: &mut String,
-    cache: &mut ConstantCache,
-) {
-    match operand.kind() {
-        OperandKind::Const(id) => write_constant_cached(module, id, out, cache),
-        OperandKind::Global(id) => {
-            out.push('@');
-            write_global_name(out, module, id);
-        }
-        OperandKind::Function(id) => {
-            out.push('@');
-            write_function_name(out, module, id);
-        }
-        OperandKind::Local(_) => out.push_str("%<local>"),
-        OperandKind::Metadata(id) => {
-            write_metadata_inline(module, id, &FastHashMap::default(), out)
-        }
-    }
 }
 
 fn write_scalar_int(module: &Module, ty: TypeId, value: u128, out: &mut String) {

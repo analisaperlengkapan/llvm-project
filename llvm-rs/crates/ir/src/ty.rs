@@ -303,6 +303,11 @@ impl TypeTable {
         }
     }
 
+    /// Looks up a named struct without creating a placeholder.
+    pub fn lookup_named(&self, name: &str) -> Option<TypeId> {
+        self.named.get(name).copied()
+    }
+
     /// Returns the handle for a named struct, creating a placeholder if needed.
     pub fn named(&mut self, name: &str) -> TypeId {
         if let Some(&id) = self.named.get(name) {
@@ -709,8 +714,18 @@ fn float_index(kind: FloatKind) -> usize {
 ///
 /// Printing is on the hot path for `llvm-dis`; the `Display` implementation
 /// stays for diagnostics, but the printer uses this to avoid format machinery
-/// for the common scalar cases.
+/// for the common scalar cases. Recursion is bounded; deeper types use the
+/// iterative fallback.
 pub fn write_type(out: &mut String, table: &TypeTable, id: TypeId) {
+    write_type_at(out, table, id, 64);
+}
+
+fn write_type_at(out: &mut String, table: &TypeTable, id: TypeId, depth: u32) {
+    if depth == 0 {
+        write_type_deep(out, table, id);
+        return;
+    }
+
     const INT_NAMES: [&str; 129] = [
         "i0", "i1", "i2", "i3", "i4", "i5", "i6", "i7", "i8", "i9", "i10", "i11", "i12", "i13",
         "i14", "i15", "i16", "i17", "i18", "i19", "i20", "i21", "i22", "i23", "i24", "i25", "i26",
@@ -753,7 +768,7 @@ pub fn write_type(out: &mut String, table: &TypeTable, id: TypeId) {
             out.push('[');
             write_u64(out, *len);
             out.push_str(" x ");
-            write_type(out, table, *elem);
+            write_type_at(out, table, *elem, depth - 1);
             out.push(']');
         }
         Type::Vector {
@@ -767,7 +782,7 @@ pub fn write_type(out: &mut String, table: &TypeTable, id: TypeId) {
             }
             write_u64(out, u64::from(*len));
             out.push_str(" x ");
-            write_type(out, table, *elem);
+            write_type_at(out, table, *elem, depth - 1);
             out.push('>');
         }
         Type::Target { name, types, ints } => {
@@ -776,7 +791,7 @@ pub fn write_type(out: &mut String, table: &TypeTable, id: TypeId) {
             out.push('"');
             for ty in types {
                 out.push_str(", ");
-                write_type(out, table, *ty);
+                write_type_at(out, table, *ty, depth - 1);
             }
             for value in ints {
                 out.push_str(", ");
@@ -804,7 +819,7 @@ pub fn write_type(out: &mut String, table: &TypeTable, id: TypeId) {
                 if index > 0 {
                     out.push_str(", ");
                 }
-                write_type(out, table, *field);
+                write_type_at(out, table, *field, depth - 1);
             }
             out.push_str(if *packed { " }>" } else { " }" });
         }
@@ -813,13 +828,13 @@ pub fn write_type(out: &mut String, table: &TypeTable, id: TypeId) {
             params,
             varargs,
         } => {
-            write_type(out, table, *ret);
+            write_type_at(out, table, *ret, depth - 1);
             out.push_str(" (");
             for (index, param) in params.iter().enumerate() {
                 if index > 0 {
                     out.push_str(", ");
                 }
-                write_type(out, table, *param);
+                write_type_at(out, table, *param, depth - 1);
             }
             if *varargs {
                 if !params.is_empty() {
@@ -828,6 +843,207 @@ pub fn write_type(out: &mut String, table: &TypeTable, id: TypeId) {
                 out.push_str("...");
             }
             out.push(')');
+        }
+    }
+}
+
+fn write_type_deep(out: &mut String, table: &TypeTable, id: TypeId) {
+    const INT_NAMES: [&str; 129] = [
+        "i0", "i1", "i2", "i3", "i4", "i5", "i6", "i7", "i8", "i9", "i10", "i11", "i12", "i13",
+        "i14", "i15", "i16", "i17", "i18", "i19", "i20", "i21", "i22", "i23", "i24", "i25", "i26",
+        "i27", "i28", "i29", "i30", "i31", "i32", "i33", "i34", "i35", "i36", "i37", "i38", "i39",
+        "i40", "i41", "i42", "i43", "i44", "i45", "i46", "i47", "i48", "i49", "i50", "i51", "i52",
+        "i53", "i54", "i55", "i56", "i57", "i58", "i59", "i60", "i61", "i62", "i63", "i64", "i65",
+        "i66", "i67", "i68", "i69", "i70", "i71", "i72", "i73", "i74", "i75", "i76", "i77", "i78",
+        "i79", "i80", "i81", "i82", "i83", "i84", "i85", "i86", "i87", "i88", "i89", "i90", "i91",
+        "i92", "i93", "i94", "i95", "i96", "i97", "i98", "i99", "i100", "i101", "i102", "i103",
+        "i104", "i105", "i106", "i107", "i108", "i109", "i110", "i111", "i112", "i113", "i114",
+        "i115", "i116", "i117", "i118", "i119", "i120", "i121", "i122", "i123", "i124", "i125",
+        "i126", "i127", "i128",
+    ];
+
+    match table.get(id) {
+        Type::Void => {
+            out.push_str("void");
+            return;
+        }
+        Type::Label => {
+            out.push_str("label");
+            return;
+        }
+        Type::Token => {
+            out.push_str("token");
+            return;
+        }
+        Type::X86Mmx => {
+            out.push_str("x86_mmx");
+            return;
+        }
+        Type::Metadata => {
+            out.push_str("metadata");
+            return;
+        }
+        Type::Opaque => {
+            out.push_str("opaque");
+            return;
+        }
+        Type::Int(bits) if (*bits as usize) < INT_NAMES.len() => {
+            out.push_str(INT_NAMES[*bits as usize]);
+            return;
+        }
+        Type::Int(bits) => {
+            out.push('i');
+            write_u64(out, u64::from(*bits));
+            return;
+        }
+        Type::Byte(bits) => {
+            out.push('b');
+            write_u64(out, u64::from(*bits));
+            return;
+        }
+        Type::Float(kind) => {
+            out.push_str(kind.as_str());
+            return;
+        }
+        Type::Pointer(0) => {
+            out.push_str("ptr");
+            return;
+        }
+        Type::Pointer(addrspace) => {
+            out.push_str("ptr addrspace(");
+            write_u64(out, u64::from(*addrspace));
+            out.push(')');
+            return;
+        }
+        Type::Struct {
+            name: Some(name), ..
+        } => {
+            out.push('%');
+            let _ = write_name(out, name);
+            return;
+        }
+        _ => {}
+    }
+
+    enum Task {
+        Type(TypeId),
+        Str(&'static str),
+        Char(char),
+        U64(u64),
+    }
+
+    let mut tasks = vec![Task::Type(id)];
+    while let Some(task) = tasks.pop() {
+        match task {
+            Task::Str(text) => out.push_str(text),
+            Task::Char(ch) => out.push(ch),
+            Task::U64(value) => write_u64(out, value),
+            Task::Type(id) => match table.get(id) {
+                Type::Void => out.push_str("void"),
+                Type::Label => out.push_str("label"),
+                Type::Token => out.push_str("token"),
+                Type::X86Mmx => out.push_str("x86_mmx"),
+                Type::Metadata => out.push_str("metadata"),
+                Type::Opaque => out.push_str("opaque"),
+                Type::Int(bits) if (*bits as usize) < INT_NAMES.len() => {
+                    out.push_str(INT_NAMES[*bits as usize]);
+                }
+                Type::Int(bits) => {
+                    out.push('i');
+                    write_u64(out, u64::from(*bits));
+                }
+                Type::Byte(bits) => {
+                    out.push('b');
+                    write_u64(out, u64::from(*bits));
+                }
+                Type::Float(kind) => out.push_str(kind.as_str()),
+                Type::Pointer(0) => out.push_str("ptr"),
+                Type::Pointer(addrspace) => {
+                    out.push_str("ptr addrspace(");
+                    write_u64(out, u64::from(*addrspace));
+                    out.push(')');
+                }
+                Type::Array { elem, len } => {
+                    out.push('[');
+                    write_u64(out, *len);
+                    out.push_str(" x ");
+                    tasks.push(Task::Char(']'));
+                    tasks.push(Task::Type(*elem));
+                }
+                Type::Vector {
+                    elem,
+                    len,
+                    scalable,
+                } => {
+                    out.push('<');
+                    if *scalable {
+                        out.push_str("vscale x ");
+                    }
+                    write_u64(out, u64::from(*len));
+                    out.push_str(" x ");
+                    tasks.push(Task::Char('>'));
+                    tasks.push(Task::Type(*elem));
+                }
+                Type::Target { name, types, ints } => {
+                    out.push_str("target(\"");
+                    out.push_str(name);
+                    out.push('"');
+                    tasks.push(Task::Char(')'));
+                    for value in ints.iter().rev() {
+                        tasks.push(Task::U64(u64::from(*value)));
+                        tasks.push(Task::Str(", "));
+                    }
+                    for ty in types.iter().rev() {
+                        tasks.push(Task::Type(*ty));
+                        tasks.push(Task::Str(", "));
+                    }
+                }
+                Type::Struct {
+                    name: Some(name), ..
+                } => {
+                    out.push('%');
+                    let _ = write_name(out, name);
+                }
+                Type::Struct {
+                    fields,
+                    packed,
+                    name: None,
+                } => {
+                    if fields.is_empty() {
+                        out.push_str(if *packed { "<{}>" } else { "{}" });
+                        continue;
+                    }
+                    out.push_str(if *packed { "<{ " } else { "{ " });
+                    tasks.push(Task::Str(if *packed { " }>" } else { " }" }));
+                    for (index, field) in fields.iter().enumerate().rev() {
+                        tasks.push(Task::Type(*field));
+                        if index > 0 {
+                            tasks.push(Task::Str(", "));
+                        }
+                    }
+                }
+                Type::Function {
+                    ret,
+                    params,
+                    varargs,
+                } => {
+                    tasks.push(Task::Char(')'));
+                    if *varargs {
+                        tasks.push(Task::Str("..."));
+                        if !params.is_empty() {
+                            tasks.push(Task::Str(", "));
+                        }
+                    }
+                    for (index, param) in params.iter().enumerate().rev() {
+                        tasks.push(Task::Type(*param));
+                        if index > 0 {
+                            tasks.push(Task::Str(", "));
+                        }
+                    }
+                    tasks.push(Task::Str(" ("));
+                    tasks.push(Task::Type(*ret));
+                }
+            },
         }
     }
 }

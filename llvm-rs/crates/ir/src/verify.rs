@@ -450,25 +450,45 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
         let mut scope_declarations = Vec::new();
         for (inst_id, instruction) in function.insts.iter() {
             let inst_metadata = function.inst_metadata.get(inst_id);
-            verify_attachments(module, inst_metadata.nodes(), errors);
-            for attachment in inst_metadata.metadata {
-                if matches!(attachment.kind.as_str(), "alias.scope" | "noalias") {
-                    scope_lists.verify(module, attachment.node, false, errors);
+            // visitCallBase returns before visitInstruction and
+            // visitIntrinsicCall when the call's signature check fails: its
+            // attachments are not checked, and an intrinsic call is not
+            // collected. Debug records are, as C++ visits them first.
+            let call_failed = match &instruction.kind {
+                InstKind::Call { data, .. }
+                | InstKind::Invoke { data, .. }
+                | InstKind::CallBr { data, .. } => {
+                    let result_ty = function.inst_result(inst_id).and_then(|local| {
+                        function
+                            .locals
+                            .get(local as usize)
+                            .map(|_| function.local_type(local))
+                    });
+                    call_signature_error(module, data, result_ty).is_some()
                 }
-            }
-            if let Some(node) = inst_metadata.debug_loc
-                && !matches!(module.metadata(node), Metadata::Location { .. })
-            {
-                errors.push(Error::verify(
-                    "invalid !dbg attachment: expected DILocation",
-                ));
-            }
-            if let InstKind::Call { data, .. } = &instruction.kind
-                && let OperandKind::Function(callee) = data.callee.kind()
-                && module.name(module.functions[callee].name)
-                    == "llvm.experimental.noalias.scope.decl"
-            {
-                scope_declarations.push(data.args.first().map(|arg| arg.kind()));
+                _ => false,
+            };
+            if !call_failed {
+                verify_attachments(module, inst_metadata.nodes(), errors);
+                for attachment in inst_metadata.metadata {
+                    if matches!(attachment.kind.as_str(), "alias.scope" | "noalias") {
+                        scope_lists.verify(module, attachment.node, false, errors);
+                    }
+                }
+                if let Some(node) = inst_metadata.debug_loc
+                    && !matches!(module.metadata(node), Metadata::Location { .. })
+                {
+                    errors.push(Error::verify(
+                        "invalid !dbg attachment: expected DILocation",
+                    ));
+                }
+                if let InstKind::Call { data, .. } = &instruction.kind
+                    && let OperandKind::Function(callee) = data.callee.kind()
+                    && module.name(module.functions[callee].name)
+                        == "llvm.experimental.noalias.scope.decl"
+                {
+                    scope_declarations.push(data.args.first().map(|arg| arg.kind()));
+                }
             }
             for record in inst_metadata.debug_records {
                 if let Some(id) = record.debug_loc
@@ -493,13 +513,29 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
                 }
             }
         }
+        // verifyNoAliasScopeDecl: a declaration's own checks end the whole
+        // walk; errors in a list's scopes are reported and the walk goes on.
         for argument in scope_declarations {
-            match argument {
-                Some(OperandKind::Metadata(id)) => scope_lists.verify(module, id, true, errors),
-                _ => errors.push(Error::verify(
+            let Some(OperandKind::Metadata(id)) = argument else {
+                errors.push(Error::verify(
                     "llvm.experimental.noalias.scope.decl must have a MetadataAsValue argument",
-                )),
+                ));
+                break;
+            };
+            if !matches!(
+                module.metadata(id),
+                Metadata::Node { .. } | Metadata::Debug(_) | Metadata::Location { .. }
+            ) {
+                errors.push(Error::verify("!id.scope.list must point to an MDNode"));
+                break;
             }
+            if metadata_operand_prefix(module, id).map(|(count, _)| count) != Some(1) {
+                errors.push(Error::verify(
+                    "!id.scope.list must point to a list with a single scope",
+                ));
+                break;
+            }
+            scope_lists.verify(module, id, true, errors);
         }
     }
     for (_, global) in module.globals.iter() {
@@ -560,17 +596,66 @@ fn metadata_operands(module: &Module, id: MetadataId) -> Option<Vec<MetadataOper
                     Some(_) => return None,
                     None => MetadataOperand::Null,
                 });
-                view.extend(operands.iter().copied().map(|id| {
-                    if matches!(
-                        module.metadata(id),
-                        Metadata::Node { .. } | Metadata::Debug(_) | Metadata::Location { .. }
-                    ) {
-                        MetadataOperand::Node(id)
-                    } else {
+                view.extend(
+                    operands
+                        .iter()
+                        .map(|&operand| generic_node_operand(module, operand)),
+                );
+                Some(view)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// A `GenericDINode` operand as `metadata_operands` lists it.
+fn generic_node_operand(module: &Module, id: MetadataId) -> MetadataOperand {
+    if matches!(
+        module.metadata(id),
+        Metadata::Node { .. } | Metadata::Debug(_) | Metadata::Location { .. }
+    ) {
+        MetadataOperand::Node(id)
+    } else {
+        MetadataOperand::Inline(id)
+    }
+}
+
+/// How many operands `metadata_operands` would list for `id`, and the first
+/// three of them (`Null` past the end). A scope or domain check reads no
+/// more, so a wide node costs it nothing.
+fn metadata_operand_prefix(
+    module: &Module,
+    id: MetadataId,
+) -> Option<(usize, [MetadataOperand; 3])> {
+    let mut prefix = [
+        MetadataOperand::Null,
+        MetadataOperand::Null,
+        MetadataOperand::Null,
+    ];
+    match module.metadata(id) {
+        Metadata::Node { operands, .. } => {
+            for (slot, operand) in prefix.iter_mut().zip(operands) {
+                *slot = operand.clone();
+            }
+            Some((operands.len(), prefix))
+        }
+        Metadata::Debug(node) => match &node.kind {
+            crate::debug::DebugKind::Expression { .. } => Some((0, prefix)),
+            crate::debug::DebugKind::Generic {
+                header, operands, ..
+            } => {
+                prefix[0] = match *header {
+                    Some(id) if matches!(module.metadata(id), Metadata::String(_)) => {
                         MetadataOperand::Inline(id)
                     }
-                }));
-                Some(view)
+                    Some(_) => return None,
+                    None => MetadataOperand::Null,
+                };
+                for (slot, &operand) in prefix[1..].iter_mut().zip(operands) {
+                    *slot = generic_node_operand(module, operand);
+                }
+                Some((1 + operands.len(), prefix))
             }
             _ => None,
         },
@@ -630,10 +715,10 @@ fn verify_alias_scope_list(
 /// Verifier::visitAliasScopeMetadata: each check ends the scope's
 /// verification, so a scope reports at most its first error.
 fn alias_scope_error(module: &Module, id: MetadataId) -> Option<&'static str> {
-    let Some(operands) = metadata_operands(module, id) else {
+    let Some((count, operands)) = metadata_operand_prefix(module, id) else {
         return Some("scope must have two or three operands");
     };
-    if !(2..=3).contains(&operands.len()) {
+    if !(2..=3).contains(&count) {
         return Some("scope must have two or three operands");
     }
     let first_ok = matches!(
@@ -643,16 +728,16 @@ fn alias_scope_error(module: &Module, id: MetadataId) -> Option<&'static str> {
     if !first_ok {
         return Some("first scope operand must be self-referential or string");
     }
-    if operands.len() == 3 && !metadata_operand_string(module, &operands[2]) {
+    if count == 3 && !metadata_operand_string(module, &operands[2]) {
         return Some("third scope operand must be string (if used)");
     }
     let Some(domain) = metadata_operand_node(module, &operands[1]) else {
         return Some("second scope operand must be MDNode");
     };
-    let Some(domain_operands) = metadata_operands(module, domain) else {
+    let Some((domain_count, domain_operands)) = metadata_operand_prefix(module, domain) else {
         return Some("domain must have two or three operands");
     };
-    if !(2..=3).contains(&domain_operands.len()) {
+    if !(2..=3).contains(&domain_count) {
         return Some("domain must have two or three operands");
     }
     let first_ok = matches!(
@@ -665,7 +750,7 @@ fn alias_scope_error(module: &Module, id: MetadataId) -> Option<&'static str> {
     if !metadata_operand_is_bool(module, &domain_operands[1]) {
         return Some("second domain operand must be an i1 constant");
     }
-    if domain_operands.len() == 3 && !metadata_operand_string(module, &domain_operands[2]) {
+    if domain_count == 3 && !metadata_operand_string(module, &domain_operands[2]) {
         return Some("third domain operand must be string (if used)");
     }
     None
@@ -1577,6 +1662,51 @@ fn verify_call_signature(
     result_ty: Option<TypeId>,
     errors: &mut Vec<VerifyError>,
 ) -> bool {
+    match call_signature_error(module, data, result_ty) {
+        Some(message) => {
+            errors.push(Error::verify(message));
+            false
+        }
+        None => true,
+    }
+}
+
+/// Verifier::visitInstruction: whether an invoke may call `name`. Anything
+/// that is not an intrinsic may be invoked; of the intrinsics, only these.
+fn invokable_intrinsic(name: &str) -> bool {
+    // Overloaded ones carry a type suffix after a dot.
+    const INVOKABLE: [&str; 17] = [
+        "llvm.donothing",
+        "llvm.seh.try.begin",
+        "llvm.seh.try.end",
+        "llvm.seh.scope.begin",
+        "llvm.seh.scope.end",
+        "llvm.coro.resume",
+        "llvm.coro.destroy",
+        "llvm.coro.await.suspend.void",
+        "llvm.coro.await.suspend.bool",
+        "llvm.coro.await.suspend.handle",
+        "llvm.experimental.patchpoint.void",
+        "llvm.experimental.patchpoint",
+        "llvm.fake.use",
+        "llvm.experimental.gc.statepoint",
+        "llvm.wasm.throw",
+        "llvm.wasm.rethrow",
+        "llvm.bpf.unwind.exit",
+    ];
+    !name.starts_with("llvm.")
+        || INVOKABLE.iter().any(|base| {
+            name.strip_prefix(base)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+        })
+}
+
+/// The first signature error visitCallBase reports for a call, if any.
+fn call_signature_error(
+    module: &Module,
+    data: &CallData,
+    result_ty: Option<TypeId>,
+) -> Option<&'static str> {
     let Type::Function {
         ret,
         params,
@@ -1584,47 +1714,34 @@ fn verify_call_signature(
     } = module.types.get(data.fn_ty)
     else {
         // check_callee_pointer and the inline asm checks report this.
-        return true;
+        return None;
     };
     // A C++ call's type is its function type's return type by
     // construction. Here the call keeps both and its result slot apart: the
     // bitcode writer encodes the function type but numbers values by the
     // slots, so a mismatch would shift every later operand.
     if *ret != data.ret_ty {
-        errors.push(Error::verify(
-            "call return type does not match its function type",
-        ));
-        return false;
+        return Some("call return type does not match its function type");
     }
     let result_ok = match module.types.get(data.ret_ty) {
         Type::Void => result_ty.is_none(),
         _ => result_ty == Some(data.ret_ty),
     };
     if !result_ok {
-        errors.push(Error::verify("call result does not match its return type"));
-        return false;
+        return Some("call result does not match its return type");
     }
     if *varargs && data.args.len() < params.len() {
-        errors.push(Error::verify(
-            "Called function requires more parameters than were provided!",
-        ));
-        return false;
+        return Some("Called function requires more parameters than were provided!");
     }
     if !*varargs && data.args.len() != params.len() {
-        errors.push(Error::verify(
-            "Incorrect number of arguments passed to called function!",
-        ));
-        return false;
+        return Some("Incorrect number of arguments passed to called function!");
     }
     if params
         .iter()
         .zip(&data.args)
         .any(|(&param, arg)| param != arg.ty)
     {
-        errors.push(Error::verify(
-            "Call parameter type does not match function signature!",
-        ));
-        return false;
+        return Some("Call parameter type does not match function signature!");
     }
     // A call to an intrinsic must use the declaration's exact type: the
     // parser upgrades legacy declarations' calls, never a call alone.
@@ -1634,12 +1751,9 @@ fn verify_call_signature(
         && function.ty != data.fn_ty
         && module.name(function.name).starts_with("llvm.")
     {
-        errors.push(Error::verify(
-            "Intrinsic called with incompatible signature",
-        ));
-        return false;
+        return Some("Intrinsic called with incompatible signature");
     }
-    true
+    None
 }
 
 fn verify_call_attributes(
@@ -2812,6 +2926,16 @@ fn verify_instruction(
             }
             if verify_call_signature(module, data, result_ty, errors) {
                 verify_call_attributes(module, data, "an invoke", errors);
+                if let OperandKind::Function(id) = callee.kind()
+                    && let Some(target) = module.functions.try_get(id)
+                    && !invokable_intrinsic(module.name(target.name))
+                {
+                    errors.push(Error::verify(
+                        "Cannot invoke an intrinsic other than donothing, patchpoint, \
+                         statepoint, coro_resume, coro_destroy, clang.arc.attachedcall, \
+                         wasm.(re)throw or bpf.unwind.exit",
+                    ));
+                }
             }
             for bundle in operand_bundles {
                 for input in &bundle.inputs {

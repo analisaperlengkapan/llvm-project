@@ -219,27 +219,7 @@ fn finish_parsed_module(
     parser.module.drop_invalid_debug_records();
     parser.module.renumber_unnamed_locals();
     parser.module.assign_unnamed_slots();
-    parser.validate_uselistorder()?;
-    parser.module.use_list_orders = std::mem::take(&mut parser.uselistorder)
-        .into_iter()
-        .filter_map(|order| {
-            let target = if order.label {
-                UseListTarget::Block(order.block?)
-            } else {
-                match order.key? {
-                    UseKey::Local { local, .. } => UseListTarget::Local(local),
-                    UseKey::Const(id) => UseListTarget::Const(id),
-                    UseKey::Global(id) => UseListTarget::Global(id),
-                    UseKey::Function(id) => UseListTarget::Function(id),
-                }
-            };
-            Some(ModuleUseListOrder {
-                function: order.function,
-                target,
-                indices: order.indices,
-            })
-        })
-        .collect();
+    parser.module.use_list_orders = parser.finalize_uselistorder();
     let legacy_declarations = collect_legacy_intrinsic_declarations(&parser.module);
     let original_order: FastHashMap<FuncId, u32> = parser
         .module
@@ -247,7 +227,7 @@ fn finish_parsed_module(
         .iter()
         .map(|(id, _)| (id, parser.module.function_order_of(id)))
         .collect();
-    upgrade_ctlz_signatures(&mut parser.module)?;
+    upgrade_ctlz_signatures(&mut parser.module, &parser.implicit_functions)?;
     upgrade_legacy_intrinsic_names(&mut parser.module);
     upgrade_bf16_intrinsics(&mut parser.module);
     upgrade_masked_intrinsics(&mut parser.module);
@@ -271,9 +251,21 @@ fn finish_parsed_module(
     strip_invalid_tbaa(&mut parser.module);
     parser.module.upgrade_alias_scope_domains();
     upgrade_intrinsic_declarations(&mut parser.module);
+    // Each legacy declaration is looked up again after remangling, by the
+    // name it is remangled to: for ctlz and cttz, the one derived from the
+    // upgraded type.
     let legacy_targets: Vec<(FuncId, Symbol)> = legacy_declarations
         .iter()
-        .map(|id| (*id, parser.module.functions[*id].name))
+        .map(|id| {
+            let function = &parser.module.functions[*id];
+            let canonical = bit_count_base(parser.module.name(function.name))
+                .and_then(|base| bit_count_canonical_name(&parser.module, base, function.ty));
+            let target = match canonical {
+                Some(canonical) => parser.module.intern(&canonical),
+                None => function.name,
+            };
+            (*id, target)
+        })
         .collect();
     remangle_intrinsic_declarations(&mut parser.module);
     upgrade_intrinsic_declarations(&mut parser.module);
@@ -283,11 +275,8 @@ fn finish_parsed_module(
         let mut groups: FastHashMap<Symbol, Vec<FuncId>> = FastHashMap::default();
         for (id, requested) in implicit_functions {
             let function = &parser.module.functions[id];
-            let name = parser.module.name(function.name);
             if !parser.module.types.is_valid(function.ty)
                 || !(function.is_placeholder || function.is_declaration)
-                || name.starts_with("llvm.ctlz.")
-                || name.starts_with("llvm.cttz.")
             {
                 continue;
             }
@@ -310,18 +299,9 @@ fn finish_parsed_module(
     let mut legacy_ids: Vec<(u32, FuncId)> = legacy_targets
         .into_iter()
         .filter_map(|(old, target)| {
-            let target_name = parser.module.name(target).to_string();
             let id = parser
                 .module
                 .function_named(target)
-                .or_else(|| {
-                    let stripped = target_name.strip_suffix(".p0").filter(|_| {
-                        target_name.starts_with("llvm.ctlz.")
-                            || target_name.starts_with("llvm.cttz.")
-                    })?;
-                    let symbol = parser.module.intern(stripped);
-                    parser.module.function_named(symbol)
-                })
                 .or_else(|| (!parser.module.functions[old].is_placeholder).then_some(old))?;
             // A legacy declaration that collapses onto a pre-existing canonical
             // declaration must not move that declaration.
@@ -355,9 +335,7 @@ fn collect_legacy_intrinsic_declarations(module: &Module) -> Vec<FuncId> {
         .filter(|(_, function)| {
             let name = module.name(function.name);
             let params = function.param_count();
-            if (name.starts_with("llvm.ctlz.") || name.starts_with("llvm.cttz."))
-                && (params == 1 || name.ends_with(".p0"))
-            {
+            if bit_count_needs_upgrade(module, function, false) {
                 return true;
             }
             if name == "llvm.coro.end" && params == 2 {
@@ -724,7 +702,7 @@ fn take_align(text: &mut String) -> Option<u64> {
 fn normalize_function_aligns(module: &mut crate::module::Module) {
     let mut group_aligns = Vec::new();
     let mut empty_groups = Vec::new();
-    module.update_attr_groups(|groups| {
+    module.update_attr_groups_preserving_types(|groups| {
         for (id, text) in groups.iter_mut() {
             if let Some(align) = take_align(text) {
                 group_aligns.push((*id, align));
@@ -2605,15 +2583,85 @@ fn merge_intrinsic_attrs(existing: Vec<Attribute>, add: &str, is_function: bool)
     attrs
 }
 
+/// `llvm.ctlz` or `llvm.cttz` when `name` is that intrinsic, with or
+/// without a type suffix.
+fn bit_count_base(name: &str) -> Option<&'static str> {
+    ["llvm.ctlz", "llvm.cttz"].into_iter().find(|base| {
+        name.strip_prefix(base)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+    })
+}
+
+/// The name `remangleIntrinsicFunction` gives a declaration of `base`
+/// (llvm.ctlz or llvm.cttz) of type `ty`: `<base>.<T>`, derived from the
+/// overload type. It renames only a valid signature, `T (T, i1)` with T an
+/// integer or integer vector and no varargs, so any other type has none.
+fn bit_count_canonical_name(module: &Module, base: &str, ty: TypeId) -> Option<String> {
+    if !module.types.is_valid(ty) {
+        return None;
+    }
+    let Type::Function {
+        ret,
+        params,
+        varargs: false,
+    } = module.types.get(ty)
+    else {
+        return None;
+    };
+    let [value, flag] = params.as_slice() else {
+        return None;
+    };
+    let integer = match module.types.get(*value) {
+        Type::Int(_) => true,
+        Type::Vector { elem, .. } => matches!(module.types.get(*elem), Type::Int(_)),
+        _ => false,
+    };
+    (value == ret && integer && matches!(module.types.get(*flag), Type::Int(1)))
+        .then(|| format!("{base}.{}", mangle_type(&module.types, *value)))
+}
+
+/// Whether a declaration of llvm.ctlz or llvm.cttz with `function`'s
+/// type is one C++ upgrades: `UpgradeIntrinsicFunction` replaces a
+/// one-argument declaration, and `remangleIntrinsicFunction` a valid
+/// `T (T, i1)` one whose name is not the one derived from T. LLParser
+/// declares an undeclared one for each call, so its one-argument calls are
+/// upgraded too.
+fn bit_count_needs_upgrade(module: &Module, function: &Function, implicit: bool) -> bool {
+    let name = module.name(function.name);
+    let Some(base) = bit_count_base(name) else {
+        return false;
+    };
+    if !module.types.is_valid(function.ty) {
+        return false;
+    }
+    let Type::Function { params, .. } = module.types.get(function.ty) else {
+        return false;
+    };
+    match params.as_slice() {
+        // UpgradeIntrinsicFunction counts the fixed parameters only, and
+        // declares `T (T, i1)` whatever T is: the verifier then rejects a
+        // T that is not an integer.
+        [_] => name != base,
+        // remangleIntrinsicFunction needs a valid signature: an integer or
+        // integer vector, and no varargs.
+        [_, _] => bit_count_canonical_name(module, base, function.ty)
+            .is_some_and(|canonical| implicit || name != canonical),
+        _ => false,
+    }
+}
+
 /// Adds the attributes LLVM assigns to intrinsic declarations.
 ///
 /// `llvm-as` upgrades legacy intrinsic declarations while parsing. The
 /// canonical attribute sets live in `Intrinsics.td`, so the Rust reader applies
 /// the same table after the module has been parsed.
-fn upgrade_ctlz_signatures(module: &mut Module) -> Result<()> {
+fn upgrade_ctlz_signatures(
+    module: &mut Module,
+    implicit: &FastHashMap<FuncId, Symbol>,
+) -> Result<()> {
     // UpgradeIntrinsicFunction upgrades a declaration that takes one
-    // argument, or whose name it remangles (`.p0`, when the declaration
-    // already has the intrinsic's `T (T, i1)` signature);
+    // argument, or whose name it remangles (one that is not derived from T,
+    // when the declaration already has a valid `T (T, i1)` signature);
     // UpgradeIntrinsicCall then gives that declaration's one-argument calls
     // `i1 false`. A call without the flag to a declaration that needs no
     // upgrade is left as written, and the verifier rejects it as C++ does.
@@ -2621,43 +2669,32 @@ fn upgrade_ctlz_signatures(module: &mut Module) -> Result<()> {
     let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
     for id in ids {
         let function = &module.functions[id];
-        if !function.is_declaration {
+        if !function.is_declaration
+            || !bit_count_needs_upgrade(module, function, implicit.contains_key(&id))
+        {
             continue;
         }
-        let name = module.name(function.name);
-        if !name.starts_with("llvm.ctlz.") && !name.starts_with("llvm.cttz.") {
-            continue;
-        }
-        if function.param_count() != 1 {
-            if name.ends_with(".p0")
-                && let Type::Function {
-                    ret,
-                    params,
-                    varargs: false,
-                } = module.types.get(function.ty)
-                && let [value, flag] = params.as_slice()
-                && value == ret
-                && matches!(module.types.get(*flag), Type::Int(1))
-            {
-                upgraded.insert(id, function.ty);
-            }
-            continue;
-        }
-        let Type::Function { ret, params, .. } = module.types.get(function.ty) else {
+        let Type::Function { params, .. } = module.types.get(function.ty) else {
             continue;
         };
-        if params.len() != 1 {
-            continue;
+        if let [value] = params.as_slice() {
+            // getOrInsertDeclaration(ctlz, T) declares `T (T, i1)`, whatever
+            // the old declaration returned, with only the intrinsic's own
+            // attributes: none of the old declaration's carries over, so a
+            // `range` written for the old return type does not either.
+            // upgrade_intrinsic_declarations adds the intrinsic's attributes.
+            let value = *value;
+            let i1 = module.types.int(1);
+            let ty = module.types.function(value, vec![value, i1], false);
+            let function = &mut module.functions[id];
+            function.replace_signature(ty, &[(None, value), (None, i1)]);
+            function.ret_attrs = empty_attributes();
+            function.attrs = empty_attributes();
+            function.set_attr_group(None);
+            upgraded.insert(id, ty);
+        } else {
+            upgraded.insert(id, function.ty);
         }
-        let ret = *ret;
-        let mut params = params.clone();
-        let i1 = module.types.int(1);
-        params.push(i1);
-        let ty = module.types.function(ret, params, false);
-        let function = &mut module.functions[id];
-        function.add_param(None, i1, empty_attributes());
-        function.ty = ty;
-        upgraded.insert(id, ty);
     }
     if upgraded.is_empty() {
         return Ok(());
@@ -2688,13 +2725,16 @@ fn upgrade_ctlz_signatures(module: &mut Module) -> Result<()> {
                 continue;
             };
             let name = module.name(module.functions[callee].name);
-            if params.first() != Some(&arg.ty) {
+            let Some(&expected) = params.first() else {
+                continue;
+            };
+            if expected != arg.ty {
                 return Err(crate::nvvm::upgrade_error(
                     name,
                     &format!(
                         "passes '{}' where its upgrade takes '{}'",
                         module.types.display_bounded(arg.ty, 512),
-                        module.types.display_bounded(params[0], 512)
+                        module.types.display_bounded(expected, 512)
                     ),
                 ));
             }
@@ -5577,6 +5617,21 @@ pub fn upgrade_intrinsic_declarations(module: &mut Module) {
         let Some(info) = crate::intrinsics::attributes_for(&name) else {
             continue;
         };
+        // UpgradeIntrinsicFunction replaces a declaration's attributes with
+        // the intrinsic's own when its signature is valid. For ctlz and cttz
+        // the declaration keeps none of the attributes it was written with,
+        // so a `noundef` beside the flag's `immarg` does not survive.
+        if let Some(base) = bit_count_base(&name)
+            && bit_count_canonical_name(module, base, module.functions[id].ty).is_some()
+        {
+            let function = &mut module.functions[id];
+            function.attrs = empty_attributes();
+            function.ret_attrs = empty_attributes();
+            function.set_attr_group(None);
+            for index in 0..function.param_count() {
+                function.set_param_attrs(index, empty_attributes());
+            }
+        }
         let group_text = module.functions[id]
             .attr_group()
             .and_then(|group| module.attr_group_text(group))
@@ -5697,10 +5752,8 @@ fn remangle_intrinsic_declarations(module: &mut Module) {
         ) {
             return Some("llvm.thread.pointer.p0".to_string());
         }
-        if (name.starts_with("llvm.ctlz.") || name.starts_with("llvm.cttz."))
-            && let Some(stripped) = name.strip_suffix(".p0")
-        {
-            return Some(stripped.to_string());
+        if let Some(base) = bit_count_base(name) {
+            return bit_count_canonical_name(module, base, ty);
         }
         if name.starts_with("llvm.experimental.gc.get.pointer.base.")
             && let Some(stripped) = name.strip_suffix(".p0")
@@ -5784,7 +5837,7 @@ fn remangle_intrinsic_declarations(module: &mut Module) {
     if renames.is_empty() {
         return;
     }
-    renames.sort_by_key(|(id, _)| id.index());
+    renames.sort_by_key(|(id, _)| (module.function_order_of(*id), id.index()));
     let moves_to_end: Vec<bool> = renames
         .iter()
         .map(|(id, _)| {
@@ -5801,26 +5854,68 @@ fn remangle_intrinsic_declarations(module: &mut Module) {
         let temporary = module.intern(&format!(".remangle.{}", id.index()));
         module.rename_function(*id, temporary);
     }
+    // Merged declarations are retired as they are found and their
+    // references retargeted in one pass afterwards, so N merges cost one walk
+    // over the module rather than N.
+    let mut retired: Vec<(FuncId, FuncId)> = Vec::new();
     for ((id, canonical), move_to_end) in renames.into_iter().zip(moves_to_end) {
-        let canonical = module.intern(&canonical);
-        if let Some(existing) = module.function_named(canonical) {
-            let (survivor, victim) = if existing.index() < id.index() {
-                (existing, id)
-            } else {
-                (id, existing)
-            };
-            if module.functions[survivor].calling_conv == 0 {
-                module.functions[survivor].calling_conv = module.functions[victim].calling_conv;
+        let wanted = module.intern(&canonical);
+        // remangleIntrinsicFunction looks the wanted name up among all
+        // global values. It reuses a function of the same type; any other
+        // occupant is renamed `<name>.renamed` (made unique) with its uses
+        // left in place, and a new declaration takes the name.
+        if let Some(global) = module.global_named(wanted) {
+            let free = renamed_symbol(module, &canonical);
+            module.rename_global(global, free);
+        }
+        match module.function_named(wanted) {
+            Some(existing) if module.functions[existing].ty == module.functions[id].ty => {
+                // An existing declaration with the wanted name and type keeps
+                // its position for ctlz and cttz; the declaration it replaces
+                // is erased.
+                let keeps_existing = bit_count_base(&canonical).is_some();
+                let (survivor, victim) = if keeps_existing || existing.index() < id.index() {
+                    (existing, id)
+                } else {
+                    (id, existing)
+                };
+                if module.functions[survivor].calling_conv == 0 {
+                    module.functions[survivor].calling_conv = module.functions[victim].calling_conv;
+                }
+                module.retire_function(victim);
+                retired.push((victim, survivor));
+                module.rename_function(survivor, wanted);
             }
-            module.merge_function(victim, survivor);
-            module.rename_function(survivor, canonical);
-        } else {
-            module.rename_function(id, canonical);
-            if move_to_end {
-                module.move_function_to_end(id);
+            existing => {
+                if let Some(existing) = existing {
+                    let free = renamed_symbol(module, &canonical);
+                    module.rename_function(existing, free);
+                }
+                module.rename_function(id, wanted);
+                if move_to_end {
+                    module.move_function_to_end(id);
+                }
             }
         }
     }
+    module.redirect_functions(&retired);
+}
+
+/// The name `Value::setName` gives an occupant renamed to `<name>.renamed`:
+/// that name, or with `.N` appended when it is taken.
+fn renamed_symbol(module: &mut Module, name: &str) -> Symbol {
+    let base = format!("{name}.renamed");
+    let unused = |module: &mut Module, text: &str| {
+        let symbol = module.intern(text);
+        (module.global_named(symbol).is_none() && module.function_named(symbol).is_none())
+            .then_some(symbol)
+    };
+    if let Some(symbol) = unused(module, &base) {
+        return symbol;
+    }
+    (1u64..)
+        .find_map(|n| unused(module, &format!("{base}.{n}")))
+        .expect("an unused name")
 }
 
 fn token_text(kind: &TokenKind<'_>) -> String {
@@ -5991,6 +6086,10 @@ fn is_attr_keyword(text: &str) -> bool {
 }
 
 struct ParsedCall {
+    /// An argument that does not fit the explicit function type. LLParser
+    /// reports it once a call is parsed, but for an invoke or a callbr only
+    /// after the labels, so a malformed label is reported first.
+    arg_error: Option<Error>,
     fastmath: FastMath,
     calling_conv: u32,
     attrs: Vec<Attribute>,
@@ -6380,6 +6479,39 @@ struct SummaryVtableText {
     entries: Vec<(u64, u32)>,
 }
 
+/// The use-list ranks of one value, indexed by use creation order.
+///
+/// A new use gets rank zero and shifts every existing rank up; the ranks are
+/// materialized lazily so a module without directives never allocates them.
+#[derive(Default)]
+struct UseOrder {
+    total: u32,
+    ranks: Vec<u32>,
+}
+
+impl UseOrder {
+    fn record(&mut self) {
+        self.total += 1;
+    }
+
+    fn materialize(&mut self) {
+        let total = self.total as usize;
+        if self.ranks.len() == total {
+            return;
+        }
+        let old = self.ranks.len();
+        let mut ranks = vec![0u32; total];
+        for (id, rank) in ranks.iter_mut().enumerate().skip(old) {
+            *rank = (total - 1 - id) as u32;
+        }
+        let shift = (total - old) as u32;
+        for (rank, previous) in ranks.iter_mut().zip(&self.ranks) {
+            *rank = previous + shift;
+        }
+        self.ranks = ranks;
+    }
+}
+
 struct Parser<'a> {
     lexer: Lexer<'a>,
     tokens: TokenWindow<'a>,
@@ -6436,7 +6568,7 @@ struct Parser<'a> {
     saw_nonzero_addrspace: bool,
     program_addrspace: Cell<Option<u32>>,
     align_cache: Vec<Option<(u64, u64)>>,
-    value_uses: FastHashMap<UseKey, u32>,
+    use_orders: FastHashMap<UseKey, UseOrder>,
     uselistorder: Vec<UseListOrder>,
     record_uses: bool,
     saw_debug_record: bool,
@@ -6446,6 +6578,9 @@ struct Parser<'a> {
     summary_vtable_refs: Vec<u32>,
     summary_text: SummaryText,
     pending_global_attr_groups: Vec<(GlobalId, Option<u32>, Vec<Attribute>)>,
+    /// Type spellings contributed by the attribute group being parsed, so
+    /// replacing the group can release them from the module index.
+    group_type_keys: Option<Vec<String>>,
 }
 
 impl<'a> Parser<'a> {
@@ -6496,7 +6631,7 @@ impl<'a> Parser<'a> {
             saw_nonzero_addrspace: false,
             program_addrspace: Cell::new(None),
             align_cache: Vec::new(),
-            value_uses: FastHashMap::default(),
+            use_orders: FastHashMap::default(),
             uselistorder: Vec::new(),
             record_uses: true,
             saw_debug_record: false,
@@ -6506,6 +6641,7 @@ impl<'a> Parser<'a> {
             summary_vtable_refs: Vec::new(),
             summary_text: SummaryText::default(),
             pending_global_attr_groups: Vec::new(),
+            group_type_keys: None,
         }
     }
 
@@ -6712,6 +6848,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_uselistorder(&mut self, function: Option<&mut Function>) -> Result<()> {
+        let span = self.peek().span;
         self.advance();
         let mut label = false;
         let mut block = None;
@@ -6730,8 +6867,7 @@ impl<'a> Parser<'a> {
                 self.parse_value(function, ty)
                     .map(|operand| (self.operand_use_key(operand), operand.ty))
             } else {
-                self.parse_constant(ty)
-                    .map(|id| (self.constant_use_key(id), self.module.constant(id).ty))
+                self.parse_uselistorder_value(ty)
             };
             self.record_uses = previous;
             let (key, actual_ty) = result?;
@@ -6763,6 +6899,9 @@ impl<'a> Parser<'a> {
             break;
         }
         self.expect_eol()?;
+        if !label && let Some(key) = key {
+            self.apply_uselistorder(key, &indices, span)?;
+        }
         self.uselistorder.push(UseListOrder {
             key,
             indices,
@@ -6773,48 +6912,133 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn validate_uselistorder(&mut self) -> Result<()> {
-        for order in &self.uselistorder {
+    /// Resolves a module-level directive target without adding a constant.
+    ///
+    /// `parse_constant` would create a `ConstKind::Function` or
+    /// `ConstKind::Global` for `ptr @g`. That constant is not a use of `@g`;
+    /// leaving it in the pool made the merge pass count an extra use.
+    fn parse_uselistorder_value(&mut self, ty: TypeId) -> Result<(Option<UseKey>, TypeId)> {
+        if let TokenKind::Global(name) = &self.peek().kind {
+            let name = name.clone();
+            let quoted = self.peek().quoted;
+            if !is_unnamed_symbol(&name, quoted) {
+                let symbol = self.module.intern(&name);
+                if let Some(id) = self.module.function_named(symbol) {
+                    self.advance();
+                    return Ok((Some(UseKey::Function(id)), ty));
+                }
+                if let Some(id) = self.module.global_named(symbol) {
+                    self.advance();
+                    return Ok((Some(UseKey::Global(id)), ty));
+                }
+            }
+        }
+        let id = self.parse_constant(ty)?;
+        Ok((self.constant_use_key(id), self.module.constant(id).ty))
+    }
+
+    /// Applies one directive to the use list as it exists at this point.
+    ///
+    /// LLParser assigns each existing use the rank at its current position,
+    /// then sorts by that rank. Ranks are indexed by use creation order, so a
+    /// later use is a new rank-zero entry that shifts the old ranks up.
+    fn apply_uselistorder(&mut self, key: UseKey, indices: &[u32], span: Span) -> Result<()> {
+        let Some(order) = self.use_orders.get_mut(&key) else {
+            return Err(Error::parse_at("value has no uses", span));
+        };
+        order.materialize();
+        let count = order.ranks.len();
+        if count == 0 {
+            return Err(Error::parse_at("value has no uses", span));
+        }
+        if count == 1 {
+            return Err(Error::parse_at("value only has one use", span));
+        }
+        if indices.len() != count {
+            return Err(Error::parse_at(
+                format!("wrong number of indexes, expected {count}"),
+                span,
+            ));
+        }
+        let mut seen = vec![false; count];
+        for &index in indices {
+            let Some(slot) = seen.get_mut(index as usize) else {
+                return Err(Error::parse_at(
+                    "expected distinct uselistorder indexes in range [0, size)",
+                    span,
+                ));
+            };
+            if *slot {
+                return Err(Error::parse_at(
+                    "expected distinct uselistorder indexes in range [0, size)",
+                    span,
+                ));
+            }
+            *slot = true;
+        }
+        if indices
+            .iter()
+            .enumerate()
+            .all(|(index, value)| *value as usize == index)
+        {
+            return Err(Error::parse_at(
+                "expected uselistorder indexes to change the order",
+                span,
+            ));
+        }
+        for rank in &mut order.ranks {
+            *rank = indices[*rank as usize];
+        }
+        Ok(())
+    }
+
+    /// The final permutation of each value whose order a directive changed.
+    ///
+    /// A value may have several directives; only the order after the last
+    /// one is observable. Label orders are kept verbatim because their
+    /// predecessor lists are not tracked here.
+    fn finalize_uselistorder(&mut self) -> Vec<ModuleUseListOrder> {
+        let directives = std::mem::take(&mut self.uselistorder);
+        let mut emitted = FastHashSet::default();
+        let mut result = Vec::with_capacity(directives.len());
+        for order in directives {
             if order.label {
+                if let Some(block) = order.block {
+                    result.push(ModuleUseListOrder {
+                        function: order.function,
+                        target: UseListTarget::Block(block),
+                        indices: order.indices,
+                    });
+                }
                 continue;
             }
             let Some(key) = order.key else {
                 continue;
             };
-            let count = self.value_uses.get(&key).copied().unwrap_or(0);
-            if count == 0 {
-                return Err(self.error("value has no uses"));
+            if !emitted.insert(key) {
+                continue;
             }
-            if count == 1 {
-                return Err(self.error("value only has one use"));
+            let Some(uses) = self.use_orders.get_mut(&key) else {
+                continue;
+            };
+            uses.materialize();
+            let indices = uses.ranks.clone();
+            if indices.len() < 2 {
+                continue;
             }
-            if order.indices.len() != count as usize {
-                return Err(self.error(format!("wrong number of indexes, expected {count}")));
-            }
-            let mut seen = vec![false; count as usize];
-            for &index in &order.indices {
-                let Some(slot) = seen.get_mut(index as usize) else {
-                    return Err(
-                        self.error("expected distinct uselistorder indexes in range [0, size)")
-                    );
-                };
-                if *slot {
-                    return Err(
-                        self.error("expected distinct uselistorder indexes in range [0, size)")
-                    );
-                }
-                *slot = true;
-            }
-            if order
-                .indices
-                .iter()
-                .enumerate()
-                .all(|(index, value)| *value as usize == index)
-            {
-                return Err(self.error("expected uselistorder indexes to change the order"));
-            }
+            let target = match key {
+                UseKey::Local { local, .. } => UseListTarget::Local(local),
+                UseKey::Const(id) => UseListTarget::Const(id),
+                UseKey::Global(id) => UseListTarget::Global(id),
+                UseKey::Function(id) => UseListTarget::Function(id),
+            };
+            result.push(ModuleUseListOrder {
+                function: order.function,
+                target,
+                indices,
+            });
         }
-        Ok(())
+        result
     }
 
     fn parse_metadata_line(&mut self) -> Result<()> {
@@ -8993,6 +9217,7 @@ impl<'a> Parser<'a> {
         self.expect_punct('=')?;
         self.expect_punct('{')?;
         let mut attrs = Vec::new();
+        self.group_type_keys = Some(Vec::new());
         loop {
             self.skip_eol();
             if self.eat_punct('}') {
@@ -9025,11 +9250,12 @@ impl<'a> Parser<'a> {
             };
             attrs.push(normalize_group_attribute(attr));
         }
+        let keys = self.group_type_keys.take().unwrap_or_default();
         let text = canonicalize_attribute_group(&attrs);
         if text.is_empty() {
             return Err(self.error("attribute group has no attributes"));
         }
-        self.module.push_attr_group(group, text);
+        self.module.push_attr_group_with_types(group, text, keys);
         self.expect_eol()
     }
 
@@ -9579,6 +9805,7 @@ impl<'a> Parser<'a> {
         function.ty = self.module.types.function(ret_ty, param_types, varargs);
         let mut function_attrs = Vec::new();
         self.parse_trailing_attrs(&mut function, &mut function_attrs, !is_declaration)?;
+        self.record_function_header_uses(&function)?;
         if let Some(index) = function_attrs
             .iter()
             .position(|attr| attr.0 == "local_unnamed_addr")
@@ -9733,13 +9960,36 @@ impl<'a> Parser<'a> {
                                 let value = if let TokenKind::Global(_) = self.peek_kind() {
                                     let (name, span, quoted) = self.expect_global()?;
                                     let symbol = self.reference_symbol(&name, quoted, span)?;
-                                    let id = self
-                                        .module
-                                        .function_named(symbol)
-                                        .unwrap_or_else(|| self.module.function_or_insert(symbol));
-                                    Operand::function(ty, id)
+                                    if let Some(id) = self.module.global_named(symbol)
+                                        && self.module.types.is_valid(self.module.globals[id].ty)
+                                    {
+                                        let actual = self.module.globals[id].addrspace;
+                                        if let Type::Pointer(parsed) = self.module.types.get(ty)
+                                            && *parsed != actual
+                                        {
+                                            return Err(self.error(format!(
+                                                "personality pointer address space {parsed} does not match @{name} address space {actual}"
+                                            )));
+                                        }
+                                        Operand::global(ty, id)
+                                    } else if let Some(id) = self.module.function_named(symbol) {
+                                        let actual = self.module.functions[id].addrspace;
+                                        if let Type::Pointer(parsed) = self.module.types.get(ty)
+                                            && *parsed != actual
+                                        {
+                                            return Err(self.error(format!(
+                                                "personality pointer address space {parsed} does not match @{name} address space {actual}"
+                                            )));
+                                        }
+                                        Operand::function(ty, id)
+                                    } else {
+                                        Operand::function(
+                                            ty,
+                                            self.module.function_or_insert(symbol),
+                                        )
+                                    }
                                 } else {
-                                    self.parse_value(function, ty)?
+                                    self.parse_value_inner(function, ty)?
                                 };
                                 function.set_personality(Some(value));
                             }
@@ -9758,13 +10008,13 @@ impl<'a> Parser<'a> {
                             "prefix" => {
                                 self.advance();
                                 let ty = self.parse_type()?;
-                                let value = self.parse_value(function, ty)?;
+                                let value = self.parse_value_inner(function, ty)?;
                                 function.set_prefix(Some(value));
                             }
                             "prologue" => {
                                 self.advance();
                                 let ty = self.parse_type()?;
-                                let value = self.parse_value(function, ty)?;
+                                let value = self.parse_value_inner(function, ty)?;
                                 function.set_prologue(Some(value));
                             }
                             "align" => {
@@ -10039,10 +10289,16 @@ impl<'a> Parser<'a> {
             {
                 return Err(self.error("Attribute 'byval' does not support unsized types!"));
             }
-            let mut text = String::with_capacity(name.len() + 16);
+            let mut type_text = String::new();
+            write_type(&mut type_text, &self.module.types, ty);
+            self.module.register_attribute_type(type_text.clone(), ty);
+            if let Some(keys) = &mut self.group_type_keys {
+                keys.push(type_text.clone());
+            }
+            let mut text = String::with_capacity(name.len() + type_text.len() + 2);
             text.push_str(&name);
             text.push('(');
-            write_type(&mut text, &self.module.types, ty);
+            text.push_str(&type_text);
             text.push(')');
             return Ok(Attribute(text));
         }
@@ -11043,11 +11299,29 @@ impl<'a> Parser<'a> {
         Ok(id)
     }
 
+    fn parse_constant_unrecorded(&mut self, ty: TypeId) -> Result<ConstId> {
+        self.parse_constant_inner(ty)
+    }
+
+    fn record_aggregate_uses(&mut self, id: ConstId) {
+        let len = match &self.module.constant(id).kind {
+            ConstKind::Aggregate(elements) => elements.len(),
+            _ => return,
+        };
+        for index in 0..len {
+            let element = match &self.module.constant(id).kind {
+                ConstKind::Aggregate(elements) => elements[index],
+                _ => unreachable!(),
+            };
+            self.record_constant_use(element);
+        }
+    }
+
     fn record_use(&mut self, key: UseKey) {
         if !self.record_uses {
             return;
         }
-        *self.value_uses.entry(key).or_default() += 1;
+        self.use_orders.entry(key).or_default().record();
     }
 
     fn constant_use_key(&self, id: ConstId) -> Option<UseKey> {
@@ -11074,6 +11348,22 @@ impl<'a> Parser<'a> {
         if let Some(key) = self.constant_use_key(id) {
             self.record_use(key);
         }
+    }
+
+    fn record_function_header_uses(&mut self, function: &Function) -> Result<()> {
+        // LLParser installs header operands in this order after parsing them,
+        // independent of their textual order.
+        for operand in [
+            function.personality(),
+            function.prefix(),
+            function.prologue(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            self.record_operand_use(operand)?;
+        }
+        Ok(())
     }
 
     fn record_operand_use(&mut self, operand: Operand) -> Result<()> {
@@ -11419,18 +11709,22 @@ impl<'a> Parser<'a> {
                 if !self.eat_punct(']') {
                     loop {
                         let _ = self.parse_type()?;
-                        elems.push(self.parse_constant(elem_ty)?);
+                        elems.push(self.parse_constant_unrecorded(elem_ty)?);
                         if !self.eat_punct(',') {
                             break;
                         }
                     }
                     self.expect_punct(']')?;
                 }
-                Ok(if elems.is_empty() {
-                    self.module.const_poison(ty)
+                let (id, created) = if elems.is_empty() {
+                    (self.module.const_poison(ty), false)
                 } else {
-                    self.const_aggregate(ty, elems)
-                })
+                    self.const_aggregate_created(ty, elems)
+                };
+                if created {
+                    self.record_aggregate_uses(id);
+                }
+                Ok(id)
             }
             TokenKind::Punct('<') => {
                 if self.eat_punct('{') {
@@ -11446,18 +11740,22 @@ impl<'a> Parser<'a> {
                     if !self.eat_punct('>') {
                         loop {
                             let _ = self.parse_type()?;
-                            elems.push(self.parse_constant(elem_ty)?);
+                            elems.push(self.parse_constant_unrecorded(elem_ty)?);
                             if !self.eat_punct(',') {
                                 break;
                             }
                         }
                         self.expect_punct('>')?;
                     }
-                    Ok(if elems.is_empty() {
-                        self.module.const_undef(ty)
+                    let (id, created) = if elems.is_empty() {
+                        (self.module.const_undef(ty), false)
                     } else {
-                        self.const_aggregate(ty, elems)
-                    })
+                        self.const_aggregate_created(ty, elems)
+                    };
+                    if created {
+                        self.record_aggregate_uses(id);
+                    }
+                    Ok(id)
                 }
             }
             TokenKind::Punct('{') => self.parse_struct_constant(ty),
@@ -12102,6 +12400,10 @@ impl<'a> Parser<'a> {
     }
 
     fn const_aggregate(&mut self, ty: TypeId, elems: Vec<ConstId>) -> ConstId {
+        self.const_aggregate_created(ty, elems).0
+    }
+
+    fn const_aggregate_created(&mut self, ty: TypeId, elems: Vec<ConstId>) -> (ConstId, bool) {
         let vector_of_pointers = matches!(
             self.module.types.get(ty),
             Type::Vector { elem, .. } if matches!(self.module.types.get(*elem), Type::Pointer(_))
@@ -12115,24 +12417,32 @@ impl<'a> Parser<'a> {
                 )
             })
         {
-            return self.module.const_null(ty);
+            return (self.module.const_null(ty), false);
         }
         if !elems.is_empty() && elems.iter().all(|elem| self.is_zero_constant(*elem)) {
-            self.module.const_zero(ty)
+            (self.module.const_zero(ty), false)
         } else {
-            self.module.const_aggregate(ty, elems)
+            self.module.const_aggregate_created(ty, elems)
         }
     }
 
     fn is_zero_constant(&self, id: ConstId) -> bool {
-        match &self.module.constant(id).kind {
-            ConstKind::Int(0)
-            | ConstKind::Float(0)
-            | ConstKind::Null
-            | ConstKind::ZeroInitializer => true,
-            ConstKind::Aggregate(elems) => elems.iter().all(|elem| self.is_zero_constant(*elem)),
-            _ => false,
+        let mut seen = FastHashSet::default();
+        let mut stack = vec![id];
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            match &self.module.constant(id).kind {
+                ConstKind::Int(0)
+                | ConstKind::Float(0)
+                | ConstKind::Null
+                | ConstKind::ZeroInitializer => {}
+                ConstKind::Aggregate(elems) => stack.extend(elems.iter().copied()),
+                _ => return false,
+            }
         }
+        true
     }
 
     fn parse_struct_constant(&mut self, ty: TypeId) -> Result<ConstId> {
@@ -12150,7 +12460,7 @@ impl<'a> Parser<'a> {
                     .struct_body(ty)
                     .and_then(|(fields, _)| fields.get(index).copied())
                     .unwrap_or(ty);
-                elems.push(self.parse_constant(field_ty)?);
+                elems.push(self.parse_constant_unrecorded(field_ty)?);
                 index += 1;
                 if !self.eat_punct(',') {
                     break;
@@ -12158,11 +12468,15 @@ impl<'a> Parser<'a> {
             }
             self.expect_punct('}')?;
         }
-        Ok(if elems.is_empty() {
-            self.module.const_zero(ty)
+        let (id, created) = if elems.is_empty() {
+            (self.module.const_zero(ty), false)
         } else {
-            self.const_aggregate(ty, elems)
-        })
+            self.const_aggregate_created(ty, elems)
+        };
+        if created {
+            self.record_aggregate_uses(id);
+        }
+        Ok(id)
     }
 
     fn parse_value(&mut self, function: &mut Function, ty: TypeId) -> Result<Operand> {
@@ -12298,20 +12612,26 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_block_ref(&mut self, function: &mut Function) -> Result<BlockId> {
+        // LLParser's lexer reads a line break as space, here as anywhere.
+        self.skip_eol();
         self.expect_ident_is("label")?;
+        // LLParser::parseTypeAndValue: the lexer reads a line break as
+        // space, so a missing label is reported at the next token.
+        self.skip_eol();
         let token = self.take();
         let (name, slot) = match token.kind {
             TokenKind::Local(name) => {
                 let slot = !token.quoted && name.bytes().all(|byte| byte.is_ascii_digit());
                 (name, slot)
             }
-            TokenKind::Int(value) => (Cow::Owned(value.to_string()), true),
-            _ => {
+            // `label 0` is an integer constant, not `%0`.
+            TokenKind::Int(_) => {
                 return Err(Error::parse_at(
-                    "expected a basic block reference",
+                    "integer/byte constant must have integer/byte type",
                     token.span,
                 ));
             }
+            _ => return Err(Error::parse_at("expected value token", token.span)),
         };
         let symbol = self.block_symbol(&name, slot);
         Ok(self.block_or_insert(function, symbol))
@@ -12491,16 +12811,18 @@ impl<'a> Parser<'a> {
                 let quoted = self.peek().quoted;
                 self.advance();
                 let symbol = self.reference_symbol(&name, quoted, span)?;
-                if let Some(id) = self.module.function_named(symbol)
+                // The callee is a use of the function, which a uselistorder
+                // directive counts as LLParser does.
+                let operand = if let Some(id) = self.module.function_named(symbol)
                     && self.module.types.is_valid(self.module.functions[id].ty)
                 {
-                    Ok(Operand::function(self.module.functions[id].ty, id))
+                    Operand::function(self.module.functions[id].ty, id)
                 } else if let Some(id) = self.module.global_named(symbol)
                     && self.module.types.is_valid(self.module.globals[id].ty)
                 {
-                    Ok(Operand::global(self.module.globals[id].ty, id))
+                    Operand::global(self.module.globals[id].ty, id)
                 } else if let Some(id) = self.module.function_named(symbol) {
-                    Ok(Operand::function(INVALID_TYPE, id))
+                    Operand::function(INVALID_TYPE, id)
                 } else {
                     let id = self.module.function_or_insert(symbol);
                     self.implicit_functions.insert(id, symbol);
@@ -12508,8 +12830,10 @@ impl<'a> Parser<'a> {
                     if name.starts_with("llvm.") && !crate::intrinsics::is_known_intrinsic(name) {
                         self.implicit_intrinsics.entry(symbol).or_insert(span);
                     }
-                    Ok(Operand::function(INVALID_TYPE, id))
-                }
+                    Operand::function(INVALID_TYPE, id)
+                };
+                self.record_operand_use(operand)?;
+                Ok(operand)
             }
             TokenKind::Local(_) => {
                 let (name, numeric, _) = self.expect_local()?;
@@ -12533,7 +12857,9 @@ impl<'a> Parser<'a> {
                 if function.local_type(local) == INVALID_TYPE {
                     function.set_local_type(local, callee_ty);
                 }
-                Ok(Operand::local(function.local_type(local), local))
+                let operand = Operand::local(function.local_type(local), local);
+                self.record_operand_use(operand)?;
+                Ok(operand)
             }
             _ => {
                 let ty = self.parse_type()?;
@@ -13564,16 +13890,22 @@ impl<'a> Parser<'a> {
         self.skip_eol();
         self.expect_ident_is("to")?;
         let default_dest = self.parse_block_ref(function)?;
+        self.skip_eol();
         self.expect_punct('[')?;
+        self.skip_eol();
         let mut indirect_dests = Vec::new();
         if !self.eat_punct(']') {
             loop {
                 indirect_dests.push(self.parse_block_ref(function)?);
+                self.skip_eol();
                 if !self.eat_punct(',') {
                     break;
                 }
             }
             self.expect_punct(']')?;
+        }
+        if let Some(error) = call.arg_error {
+            return Err(error);
         }
         let result_ty = if self.module.types.get(call.ret_ty).is_void() {
             None
@@ -13610,6 +13942,9 @@ impl<'a> Parser<'a> {
         self.skip_eol();
         self.expect_ident_is("unwind")?;
         let unwind_dest = self.parse_block_ref(function)?;
+        if let Some(error) = call.arg_error {
+            return Err(error);
+        }
         let result_ty = if self.module.types.get(call.ret_ty).is_void() {
             None
         } else {
@@ -13954,6 +14289,9 @@ impl<'a> Parser<'a> {
         }
         self.skip_eol();
         self.expect_punct(')')?;
+        // A call reports a bad argument once it is parsed; an invoke or a
+        // callbr hands it on, to report after its labels.
+        let report_arg_error_now = mnemonic == "call";
         if let OperandKind::Function(id) = callee.kind() {
             let name = self.module.name(self.module.functions[id].name).to_string();
             if matches!(
@@ -13971,9 +14309,6 @@ impl<'a> Parser<'a> {
                     callee = Operand::function(self.module.functions[existing].ty, existing);
                 }
             }
-            if name.starts_with("llvm.ctlz.") || name.starts_with("llvm.cttz.") {
-                self.module.move_function_to_end(id);
-            }
         }
         self.parse_call_attrs(&mut attrs)?;
         let operand_bundles = self.parse_operand_bundles(function)?;
@@ -13990,7 +14325,11 @@ impl<'a> Parser<'a> {
                 for ty in params {
                     self.module.functions[id].add_param(None, ty, empty_attributes());
                 }
+                if report_arg_error_now && let Some(error) = arg_error {
+                    return Err(error);
+                }
                 return Ok(ParsedCall {
+                    arg_error,
                     fastmath,
                     calling_conv,
                     attrs,
@@ -14023,9 +14362,10 @@ impl<'a> Parser<'a> {
             crate::inline_asm::verify(&self.module.types, fn_ty, &data.constraints)
                 .map_err(|message| Error::parse_at(message, callee_span))?;
         }
-        if let Some(error) = arg_error {
-            return Err(error);
-        }
+        let arg_error = match arg_error {
+            Some(error) if report_arg_error_now => return Err(error),
+            other => other,
+        };
         if let OperandKind::Function(id) = callee.kind() {
             let name = self.module.name(self.module.functions[id].name);
             if name.starts_with("llvm.")
@@ -14046,6 +14386,7 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(ParsedCall {
+            arg_error,
             fastmath,
             calling_conv,
             attrs,
@@ -16805,7 +17146,6 @@ d:
         let module = parse_module(source).expect("parse");
         assert!(verify_module(&module).is_ok());
         let printed = print_module(&module);
-        println!("{printed}");
         assert!(
             printed.contains(
                 "switch i32 %x, label %d [\n    i32 0, label %a\n    i32 1, label %b\n  ]"

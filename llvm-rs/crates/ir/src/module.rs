@@ -643,6 +643,26 @@ pub enum UseListTarget {
     Block(BlockId),
 }
 
+/// One serialized reference to a function, used to keep use-list orders
+/// attached to the same call or initializer across a declaration merge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum UseEdge {
+    Operand {
+        function: FuncId,
+        inst: InstId,
+        operand: u32,
+    },
+    Global(GlobalId),
+    ConstOperand {
+        constant: ConstId,
+        operand: u32,
+    },
+    FunctionPart {
+        function: FuncId,
+        part: u8,
+    },
+}
+
 /// One `uselistorder` directive.
 #[derive(Clone, Debug)]
 pub struct UseListOrder {
@@ -895,6 +915,12 @@ pub struct Module {
     /// The members of `named_types`, so registering one is O(1).
     named_type_set: FastHashSet<TypeId>,
     type_aliases: FastHashMap<Symbol, TypeId>,
+    /// The type each canonical type-attribute spelling parsed to, with the
+    /// number of live attributes that use it. Group bodies are replaced
+    /// wholesale, so their spellings are released with the group.
+    attribute_types: FastHashMap<String, (TypeId, u32)>,
+    /// The type spellings each attribute group contributed, by group id.
+    attr_group_type_keys: FastHashMap<u32, Vec<String>>,
     attr_groups: Vec<(u32, String)>,
     /// Group ids come from untrusted textual IR. RandomState prevents an input
     /// from choosing colliding ids for every group.
@@ -960,6 +986,35 @@ impl Module {
         self.type_aliases.get(&name).copied()
     }
 
+    /// Records the type handle for a canonical type-attribute spelling.
+    pub fn register_attribute_type(&mut self, text: String, ty: TypeId) {
+        self.attribute_types
+            .entry(text)
+            .and_modify(|(_, count)| *count += 1)
+            .or_insert((ty, 1));
+    }
+
+    /// Returns the type handle recorded for a type-attribute spelling.
+    pub fn attribute_type(&self, text: &str) -> Option<TypeId> {
+        self.attribute_types.get(text).map(|(ty, _)| *ty)
+    }
+
+    fn release_attribute_types(&mut self, keys: &[String]) {
+        for key in keys {
+            match self.attribute_types.get(key).map(|(_, count)| *count) {
+                Some(1) => {
+                    self.attribute_types.remove(key);
+                }
+                Some(count) => {
+                    if let Some((_, live)) = self.attribute_types.get_mut(key) {
+                        *live = count - 1;
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+
     /// Returns the attribute groups in definition order.
     pub fn attr_groups(&self) -> &[(u32, String)] {
         &self.attr_groups
@@ -970,7 +1025,19 @@ impl Module {
     /// LLVM accepts duplicate `attributes #N` definitions; the last one wins
     /// but the group keeps its original position.
     pub fn push_attr_group(&mut self, id: u32, text: String) {
+        self.push_attr_group_with_types(id, text, Vec::new());
+    }
+
+    /// Adds or replaces an attribute group together with the type spellings
+    /// its body contributed.
+    pub fn push_attr_group_with_types(&mut self, id: u32, text: String, keys: Vec<String>) {
         self.attr_group_parts = OnceLock::new();
+        if let Some(old) = self.attr_group_type_keys.remove(&id) {
+            self.release_attribute_types(&old);
+        }
+        if !keys.is_empty() {
+            self.attr_group_type_keys.insert(id, keys);
+        }
         if let Some(index) = self.attr_group_index.get(&id).copied() {
             self.attr_groups[index].1 = text;
             return;
@@ -980,13 +1047,45 @@ impl Module {
     }
 
     /// Edits the attribute groups and refreshes their id index.
+    ///
+    /// Arbitrary edits can change type attributes, so all group-owned type
+    /// spellings are released.
     pub fn update_attr_groups<R>(
+        &mut self,
+        update: impl FnOnce(&mut Vec<(u32, String)>) -> R,
+    ) -> R {
+        let keys: Vec<String> = self
+            .attr_group_type_keys
+            .drain()
+            .flat_map(|(_, keys)| keys)
+            .collect();
+        self.release_attribute_types(&keys);
+        let result = update(&mut self.attr_groups);
+        self.attr_group_parts = OnceLock::new();
+        self.rebuild_attr_group_index();
+        result
+    }
+
+    /// Edits groups whose type attributes are unchanged, releasing only the
+    /// spellings of groups that the edit removed.
+    pub fn update_attr_groups_preserving_types<R>(
         &mut self,
         update: impl FnOnce(&mut Vec<(u32, String)>) -> R,
     ) -> R {
         let result = update(&mut self.attr_groups);
         self.attr_group_parts = OnceLock::new();
         self.rebuild_attr_group_index();
+        let removed: Vec<u32> = self
+            .attr_group_type_keys
+            .keys()
+            .copied()
+            .filter(|id| !self.attr_group_index.contains_key(id))
+            .collect();
+        for id in removed {
+            if let Some(keys) = self.attr_group_type_keys.remove(&id) {
+                self.release_attribute_types(&keys);
+            }
+        }
         result
     }
 
@@ -4963,66 +5062,77 @@ impl Module {
     }
 
     fn operand_has_removed_const_expr(&self, operand: Operand) -> bool {
-        let OperandKind::Const(cid) = operand.kind() else {
+        fn push_operand(stack: &mut Vec<ConstId>, operand: Operand) {
+            if let OperandKind::Const(id) = operand.kind() {
+                stack.push(id);
+            }
+        }
+
+        let OperandKind::Const(root) = operand.kind() else {
             return false;
         };
-        match &self.constants[cid].kind {
-            ConstKind::Expr(expr) => self.const_expr_has_removed(expr),
-            _ => false,
+        let mut seen = FastHashSet::default();
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let ConstKind::Expr(expr) = &self.constants[id].kind else {
+                continue;
+            };
+            if is_removed_const_expr(expr) {
+                return true;
+            }
+            match expr {
+                ConstExpr::Gep(gep) => {
+                    push_operand(&mut stack, gep.ptr);
+                    for index in &gep.indices {
+                        push_operand(&mut stack, index.value);
+                    }
+                }
+                ConstExpr::Cast { value, .. }
+                | ConstExpr::DsoLocalEquivalent { value }
+                | ConstExpr::NoCfi { value }
+                | ConstExpr::Unary { value, .. } => push_operand(&mut stack, *value),
+                ConstExpr::Select {
+                    cond,
+                    true_value,
+                    false_value,
+                } => {
+                    push_operand(&mut stack, *cond);
+                    push_operand(&mut stack, *true_value);
+                    push_operand(&mut stack, *false_value);
+                }
+                ConstExpr::Cmp { lhs, rhs, .. } | ConstExpr::Binary { lhs, rhs, .. } => {
+                    push_operand(&mut stack, *lhs);
+                    push_operand(&mut stack, *rhs);
+                }
+                ConstExpr::InsertElement {
+                    vector,
+                    value,
+                    index,
+                } => {
+                    push_operand(&mut stack, *vector);
+                    push_operand(&mut stack, *value);
+                    push_operand(&mut stack, *index);
+                }
+                ConstExpr::ExtractElement { vector, index } => {
+                    push_operand(&mut stack, *vector);
+                    push_operand(&mut stack, *index);
+                }
+                ConstExpr::ShuffleVector { lhs, rhs, mask } => {
+                    push_operand(&mut stack, *lhs);
+                    push_operand(&mut stack, *rhs);
+                    push_operand(&mut stack, *mask);
+                }
+                ConstExpr::Ptrauth { operands } => {
+                    for operand in operands {
+                        push_operand(&mut stack, *operand);
+                    }
+                }
+            }
         }
-    }
-
-    fn const_expr_has_removed(&self, expr: &ConstExpr) -> bool {
-        if is_removed_const_expr(expr) {
-            return true;
-        }
-        match expr {
-            ConstExpr::Gep(gep) => {
-                self.operand_has_removed_const_expr(gep.ptr)
-                    || gep
-                        .indices
-                        .iter()
-                        .any(|index| self.operand_has_removed_const_expr(index.value))
-            }
-            ConstExpr::Cast { value, .. }
-            | ConstExpr::DsoLocalEquivalent { value }
-            | ConstExpr::NoCfi { value }
-            | ConstExpr::Unary { value, .. } => self.operand_has_removed_const_expr(*value),
-            ConstExpr::Select {
-                cond,
-                true_value,
-                false_value,
-            } => {
-                self.operand_has_removed_const_expr(*cond)
-                    || self.operand_has_removed_const_expr(*true_value)
-                    || self.operand_has_removed_const_expr(*false_value)
-            }
-            ConstExpr::Cmp { lhs, rhs, .. } | ConstExpr::Binary { lhs, rhs, .. } => {
-                self.operand_has_removed_const_expr(*lhs)
-                    || self.operand_has_removed_const_expr(*rhs)
-            }
-            ConstExpr::InsertElement {
-                vector,
-                value,
-                index,
-            } => {
-                self.operand_has_removed_const_expr(*vector)
-                    || self.operand_has_removed_const_expr(*value)
-                    || self.operand_has_removed_const_expr(*index)
-            }
-            ConstExpr::ExtractElement { vector, index } => {
-                self.operand_has_removed_const_expr(*vector)
-                    || self.operand_has_removed_const_expr(*index)
-            }
-            ConstExpr::ShuffleVector { lhs, rhs, mask } => {
-                self.operand_has_removed_const_expr(*lhs)
-                    || self.operand_has_removed_const_expr(*rhs)
-                    || self.operand_has_removed_const_expr(*mask)
-            }
-            ConstExpr::Ptrauth { operands } => operands
-                .iter()
-                .any(|operand| self.operand_has_removed_const_expr(*operand)),
-        }
+        false
     }
 
     fn unique_block_symbol(&mut self, fid: FuncId, base: &'static str) -> Symbol {
@@ -5547,6 +5657,14 @@ impl Module {
             .unwrap_or(u32::MAX)
     }
 
+    /// Returns the source-order rank assigned to a global.
+    pub fn global_order_of(&self, id: GlobalId) -> u32 {
+        self.global_order
+            .get(id.index())
+            .copied()
+            .unwrap_or(u32::MAX)
+    }
+
     /// Moves a function to the end of the source order.
     pub fn move_function_to_end(&mut self, id: FuncId) {
         if self.function_order.len() <= id.index() {
@@ -5600,10 +5718,131 @@ impl Module {
             let source = self.functions[from].clone();
             self.functions[to].copy_signature_from(&source);
         }
-        let target_ty = self.functions[to].ty;
+        let old_name = self.functions[from].name;
+        if self.function_names.get(&old_name).copied() == Some(from) {
+            self.function_names.remove(&old_name);
+        }
+        self.redirect_functions(&[(from, to)]);
+        self.functions[from].ty = INVALID_TYPE;
+        self.functions[from].is_placeholder = true;
+    }
+
+    /// Retargets every instruction operand and constant that refers to the
+    /// first function of a pair onto the second, in one pass over the
+    /// module. A pair's target may itself be retargeted by a later pair; each
+    /// reference ends at the last function of the chain.
+    pub fn redirect_functions(&mut self, pairs: &[(FuncId, FuncId)]) {
+        if pairs.is_empty() {
+            return;
+        }
+        let len = pairs
+            .iter()
+            .map(|(from, to)| from.index().max(to.index()) + 1)
+            .max()
+            .unwrap_or(0);
+        let mut next: Vec<Option<FuncId>> = vec![None; len];
+        for (from, to) in pairs {
+            if from != to {
+                next[from.index()] = Some(*to);
+            }
+        }
+        // Resolve each chain once: a function's final target is that of the
+        // function it points at, and a chain can be no longer than the pairs.
+        let mut target: Vec<Option<FuncId>> = vec![None; len];
+        for (from, _) in pairs {
+            let mut chain = Vec::new();
+            let mut current = *from;
+            while let Some(step) = next.get(current.index()).copied().flatten() {
+                if let Some(resolved) = target[current.index()] {
+                    current = resolved;
+                    break;
+                }
+                chain.push(current);
+                current = step;
+                if chain.len() > pairs.len() {
+                    break;
+                }
+            }
+            for id in chain {
+                target[id.index()] = Some(current);
+            }
+        }
+        let target_types: Vec<Option<(FuncId, TypeId)>> = target
+            .iter()
+            .map(|to| to.map(|to| (to, self.functions[to].ty)))
+            .collect();
+        let lookup = |id: FuncId| target_types.get(id.index()).copied().flatten();
+        // Use-list work is only needed when a directive names a function
+        // whose references this rewrite retargets. Otherwise the one-pass
+        // operand rewrite below is the whole job.
+        let affected_final: FastHashSet<FuncId> = pairs
+            .iter()
+            .map(|(from, _)| target[from.index()].unwrap_or(*from))
+            .collect();
+        let mut first_orders: FastHashMap<FuncId, Vec<u32>> = FastHashMap::default();
+        for order in &self.use_list_orders {
+            if let UseListTarget::Function(id) = order.target {
+                first_orders
+                    .entry(id)
+                    .or_insert_with(|| order.indices.clone());
+            }
+        }
+        let needs_orders = first_orders.keys().any(|id| {
+            affected_final.contains(id) || target.get(id.index()).copied().flatten().is_some()
+        });
+        let mut desired: Option<FastHashMap<FuncId, Vec<UseEdge>>> = None;
+        let mut contributors: Option<FastHashMap<FuncId, Vec<FuncId>>> = None;
+        if needs_orders {
+            let mut original: FastHashSet<FuncId> = affected_final.clone();
+            for (from, to) in pairs {
+                original.insert(*from);
+                original.insert(*to);
+            }
+            let before = collect_function_uses(self, &original);
+            let mut ordered: FastHashMap<FuncId, Vec<UseEdge>> = FastHashMap::default();
+            for (id, edges) in before {
+                let mut edges = edges;
+                if let Some(order_indices) = first_orders.get(&id)
+                    && order_indices.len() == edges.len()
+                {
+                    let mut ranked: Vec<(u32, UseEdge)> = edges
+                        .iter()
+                        .enumerate()
+                        .map(|(index, edge)| (order_indices[index], *edge))
+                        .collect();
+                    ranked.sort_by_key(|(rank, _)| *rank);
+                    edges = ranked.into_iter().map(|(_, edge)| edge).collect();
+                } else {
+                    // Without a directive the final use list is the reverse
+                    // of creation order, as `Value::addUse` prepends.
+                    edges.reverse();
+                }
+                ordered.insert(id, edges);
+            }
+            let mut moved: FastHashMap<FuncId, Vec<FuncId>> = FastHashMap::default();
+            for (from, _) in pairs {
+                let final_id = target[from.index()].unwrap_or(*from);
+                if final_id != *from {
+                    let list = moved.entry(final_id).or_default();
+                    if !list.contains(from) {
+                        list.push(*from);
+                    }
+                }
+            }
+            for final_id in &affected_final {
+                let list = moved.entry(*final_id).or_default();
+                if !list.contains(final_id) {
+                    list.push(*final_id);
+                }
+            }
+            desired = Some(ordered);
+            contributors = Some(moved);
+        }
         let rewrite = |operand: &mut Operand| {
-            if matches!(operand.kind(), OperandKind::Function(id) if id == from) {
-                operand.ty = target_ty;
+            if let OperandKind::Function(id) = operand.kind()
+                && let Some((to, ty)) = lookup(id)
+            {
+                operand.ty = ty;
                 operand.set_kind(OperandKind::Function(to));
             }
         };
@@ -5615,27 +5854,87 @@ impl Module {
         for constant in self.constants.values_mut() {
             match &mut constant.kind {
                 ConstKind::Function(id) => {
-                    if *id == from {
+                    if let Some((to, _)) = lookup(*id) {
                         *id = to;
                     }
                 }
                 ConstKind::BlockAddress { function, .. } => {
-                    if *function == from {
+                    if let Some((to, _)) = lookup(*function) {
                         *function = to;
                     }
                 }
-                ConstKind::Expr(expr) => {
-                    for_each_const_expr_operand_mut(expr, rewrite);
-                }
+                ConstKind::Expr(expr) => for_each_const_expr_operand_mut(expr, rewrite),
                 _ => {}
             }
         }
-        let old_name = self.functions[from].name;
-        if self.function_names.get(&old_name).copied() == Some(from) {
-            self.function_names.remove(&old_name);
+        let (Some(desired), Some(contributors)) = (desired, contributors) else {
+            return;
+        };
+        // Calls keep their instruction positions after the rewrite, so the
+        // final permutation is built from the uses the writer will see.
+        let edges_after = collect_function_uses(self, &affected_final);
+        let mut rebuilt = Vec::new();
+        for final_id in &affected_final {
+            let Some(after) = edges_after.get(final_id) else {
+                continue;
+            };
+            let mut combined = Vec::new();
+            if let Some(list) = contributors.get(final_id) {
+                // Each merge prepends its victim's uses, so later merges end
+                // up ahead of earlier ones; the survivor's own uses stay last.
+                for contributor in list.iter().filter(|id| **id != *final_id).rev() {
+                    let Some(edges) = desired.get(contributor) else {
+                        continue;
+                    };
+                    // Moving a victim's uses reverses them, as
+                    // `replaceAllUsesWith` walks the list.
+                    combined.extend(edges.iter().rev().copied());
+                }
+                if let Some(edges) = desired.get(final_id) {
+                    combined.extend(edges.iter().copied());
+                }
+            }
+            let mut position: FastHashMap<UseEdge, u32> = FastHashMap::default();
+            for (index, edge) in combined.iter().enumerate() {
+                position.insert(*edge, index as u32);
+            }
+            let mut indices = Vec::with_capacity(after.len());
+            let mut complete = true;
+            for edge in after {
+                match position.get(edge) {
+                    Some(index) => indices.push(*index),
+                    None => {
+                        complete = false;
+                        break;
+                    }
+                }
+            }
+            if !complete || indices.len() != after.len() || indices.len() < 2 {
+                continue;
+            }
+            let scope = after
+                .iter()
+                .filter_map(|edge| match edge {
+                    UseEdge::Operand { function, .. } => Some(*function),
+                    _ => None,
+                })
+                .max_by_key(|function| self.function_order_of(*function));
+            rebuilt.push(UseListOrder {
+                function: scope,
+                target: UseListTarget::Function(*final_id),
+                indices,
+            });
         }
-        self.functions[from].ty = INVALID_TYPE;
-        self.functions[from].is_placeholder = true;
+        let old_orders = std::mem::take(&mut self.use_list_orders);
+        self.use_list_orders = old_orders
+            .into_iter()
+            .filter(|order| {
+                !matches!(order.target, UseListTarget::Function(id)
+                    if target.get(id.index()).copied().flatten().is_some()
+                        || affected_final.contains(&id))
+            })
+            .chain(rebuilt)
+            .collect();
     }
 
     /// Hides a function that an intrinsic upgrade replaced with other
@@ -6312,6 +6611,471 @@ impl Module {
         ids
     }
 
+    fn constant_use_key(&self, constant: ConstId) -> Option<(UseListTarget, Option<FuncId>)> {
+        match &self.constant(constant).kind {
+            ConstKind::Function(function) => Some((UseListTarget::Function(*function), None)),
+            ConstKind::Global(global) => Some((UseListTarget::Global(*global), None)),
+            ConstKind::Int(_)
+            | ConstKind::Float(_)
+            | ConstKind::Float128(_)
+            | ConstKind::Null
+            | ConstKind::Undef
+            | ConstKind::Poison
+            | ConstKind::ZeroInitializer => Some((UseListTarget::Const(constant), None)),
+            ConstKind::Aggregate(_)
+            | ConstKind::String(_)
+            | ConstKind::MetadataString(_)
+            | ConstKind::Expr(_)
+            | ConstKind::BlockAddress { .. }
+            | ConstKind::InlineAsm(_) => None,
+        }
+    }
+
+    fn collect_constant_use_edges(
+        &self,
+        constant: ConstId,
+        requested: &FastHashSet<(UseListTarget, Option<FuncId>)>,
+        visited: &mut FastHashSet<ConstId>,
+        edges: &mut Vec<((UseListTarget, Option<FuncId>), UseEdge)>,
+    ) {
+        enum Frame {
+            Enter(ConstId),
+            Emit(ConstId),
+        }
+
+        let mut stack = vec![Frame::Enter(constant)];
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Enter(id) => {
+                    if !visited.insert(id) {
+                        continue;
+                    }
+                    stack.push(Frame::Emit(id));
+                    match &self.constant(id).kind {
+                        ConstKind::Aggregate(elements) => {
+                            for element in elements.iter().rev() {
+                                stack.push(Frame::Enter(*element));
+                            }
+                        }
+                        ConstKind::Expr(expr) => {
+                            let mut children = Vec::new();
+                            for_each_const_expr_operand(expr, |value| {
+                                if let OperandKind::Const(id) = value.kind() {
+                                    children.push(id);
+                                }
+                            });
+                            for child in children.iter().rev() {
+                                stack.push(Frame::Enter(*child));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Frame::Emit(id) => match &self.constant(id).kind {
+                    ConstKind::Aggregate(elements) => {
+                        for (index, element) in elements.iter().enumerate() {
+                            if let Some(key) = self.constant_use_key(*element)
+                                && requested.contains(&key)
+                            {
+                                edges.push((
+                                    key,
+                                    UseEdge::ConstOperand {
+                                        constant: id,
+                                        operand: index as u32,
+                                    },
+                                ));
+                            }
+                        }
+                    }
+                    ConstKind::Expr(expr) => {
+                        let mut operand = 0;
+                        for_each_const_expr_operand(expr, |value| {
+                            let key = match value.kind() {
+                                OperandKind::Function(function) => {
+                                    Some((UseListTarget::Function(function), None))
+                                }
+                                OperandKind::Global(global) => {
+                                    Some((UseListTarget::Global(global), None))
+                                }
+                                OperandKind::Const(id) => self.constant_use_key(id),
+                                OperandKind::Local(_) | OperandKind::Metadata(_) => None,
+                            };
+                            if let Some(key) = key
+                                && requested.contains(&key)
+                            {
+                                edges.push((
+                                    key,
+                                    UseEdge::ConstOperand {
+                                        constant: id,
+                                        operand,
+                                    },
+                                ));
+                            }
+                            operand += 1;
+                        });
+                    }
+                    _ => {}
+                },
+            }
+        }
+    }
+
+    fn use_list_key(order: &UseListOrder) -> (UseListTarget, Option<FuncId>) {
+        match order.target {
+            UseListTarget::Local(_) => (order.target, order.function),
+            _ => (order.target, None),
+        }
+    }
+
+    /// Enumerates every requested use list once, keeping function-header,
+    /// body, and global-initializer uses separate so each materialization
+    /// order stays cheap.
+    fn use_list_edges_for_orders(
+        &self,
+        orders: &[UseListOrder],
+    ) -> FastHashMap<(UseListTarget, Option<FuncId>), (Vec<UseEdge>, Vec<UseEdge>)> {
+        #[derive(Default)]
+        struct Groups {
+            creation: Vec<UseEdge>,
+            header: Vec<UseEdge>,
+            body: Vec<UseEdge>,
+            global: Vec<UseEdge>,
+        }
+
+        let requested: FastHashSet<(UseListTarget, Option<FuncId>)> =
+            orders.iter().map(Self::use_list_key).collect();
+        let mut groups: FastHashMap<(UseListTarget, Option<FuncId>), Groups> =
+            FastHashMap::default();
+        if requested.is_empty() {
+            return FastHashMap::default();
+        }
+
+        // Global initializers are created at their definition position, which
+        // can follow a function that uses the same value.
+        let mut global_defs: Vec<(u32, GlobalId, ConstId)> = self
+            .globals
+            .iter()
+            .filter_map(|(global, value)| {
+                let init = value.init?;
+                self.types.is_valid(value.ty).then_some((
+                    self.global_order_of(global),
+                    global,
+                    init,
+                ))
+            })
+            .collect();
+        if !global_defs.windows(2).all(|pair| pair[0].0 <= pair[1].0) {
+            global_defs.sort_unstable_by_key(|(order, _, _)| *order);
+        }
+        let constant_key = |id: ConstId| match &self.constant(id).kind {
+            ConstKind::Function(function) => (UseListTarget::Function(*function), None),
+            ConstKind::Global(global) => (UseListTarget::Global(*global), None),
+            _ => (UseListTarget::Const(id), None),
+        };
+
+        let global_targets = requested.iter().any(|(target, _)| {
+            matches!(
+                target,
+                UseListTarget::Function(_) | UseListTarget::Global(_) | UseListTarget::Const(_)
+            )
+        });
+        let mut global_units: Vec<(u32, Vec<((UseListTarget, Option<FuncId>), UseEdge)>)> =
+            Vec::new();
+        if global_targets {
+            // Text creates global initializer uses in source order. Nested
+            // constants are constructed before their parents, so the
+            // traversal emits dependencies before direct operands.
+            let mut visited_forward: FastHashSet<ConstId> = FastHashSet::default();
+            for (order, global, init) in &global_defs {
+                let mut unit = Vec::new();
+                let key = constant_key(*init);
+                if requested.contains(&key) {
+                    unit.push((key, UseEdge::Global(*global)));
+                }
+                self.collect_constant_use_edges(*init, &requested, &mut visited_forward, &mut unit);
+                if !unit.is_empty() {
+                    global_units.push((*order, unit));
+                }
+            }
+
+            // The reader resolves variable initializers first, then aliases
+            // and ifuncs; each phase runs last-to-first and prepends every
+            // use. Keep the phases separate so aliases land ahead of
+            // variables, and process ifuncs before aliases as their records
+            // are written after aliases.
+            let collect_units =
+                |defs: &[(u32, GlobalId, ConstId)], visited: &mut FastHashSet<ConstId>| {
+                    let mut units = Vec::with_capacity(defs.len());
+                    for (_, global, init) in defs.iter().rev() {
+                        let mut unit = Vec::new();
+                        let key = constant_key(*init);
+                        if requested.contains(&key) {
+                            unit.push((key, UseEdge::Global(*global)));
+                        }
+                        self.collect_constant_use_edges(*init, &requested, visited, &mut unit);
+                        units.push(unit);
+                    }
+                    units
+                };
+            let mut visited_reverse: FastHashSet<ConstId> = FastHashSet::default();
+            let defs_of = |kind: GlobalKind| -> Vec<(u32, GlobalId, ConstId)> {
+                global_defs
+                    .iter()
+                    .copied()
+                    .filter(|(_, global, _)| self.globals[*global].kind == kind)
+                    .collect()
+            };
+            let variable_units =
+                collect_units(&defs_of(GlobalKind::Variable), &mut visited_reverse);
+            let mut indirect_units =
+                collect_units(&defs_of(GlobalKind::IFunc), &mut visited_reverse);
+            indirect_units.extend(collect_units(
+                &defs_of(GlobalKind::Alias),
+                &mut visited_reverse,
+            ));
+
+            let mut materialized_global = Vec::new();
+            for unit in indirect_units.iter().rev() {
+                materialized_global.extend(unit.iter().rev().copied());
+            }
+            for unit in variable_units.iter().rev() {
+                materialized_global.extend(unit.iter().rev().copied());
+            }
+            for (key, edge) in materialized_global {
+                groups.entry(key).or_default().global.push(edge);
+            }
+        }
+
+        let mut function_units: Vec<(u32, Vec<((UseListTarget, Option<FuncId>), UseEdge)>)> =
+            Vec::new();
+        for function_id in self.ordered_functions() {
+            let function = &self.functions[function_id];
+            let order = self.function_order_of(function_id);
+            let mut unit_edges = Vec::new();
+            let key_for = |operand: &Operand| match operand.kind() {
+                OperandKind::Function(id) => Some((UseListTarget::Function(id), None)),
+                OperandKind::Global(id) => Some((UseListTarget::Global(id), None)),
+                OperandKind::Const(id) => Some((UseListTarget::Const(id), None)),
+                OperandKind::Local(id) => Some((UseListTarget::Local(id), Some(function_id))),
+                OperandKind::Metadata(_) => None,
+            };
+            // LLParser installs header operands as personality, prefix,
+            // prologue; the reader's hung-off slots materialize them in the
+            // reverse order within each function.
+            for (part, operand) in [
+                (2, function.personality()),
+                (0, function.prefix()),
+                (1, function.prologue()),
+            ] {
+                if let Some(operand) = operand
+                    && let Some(key) = key_for(&operand)
+                    && requested.contains(&key)
+                {
+                    unit_edges.push((
+                        key,
+                        UseEdge::FunctionPart {
+                            function: function_id,
+                            part,
+                        },
+                    ));
+                }
+            }
+            for (part, operand) in [
+                (1, function.prologue()),
+                (0, function.prefix()),
+                (2, function.personality()),
+            ] {
+                if let Some(operand) = operand
+                    && let Some(key) = key_for(&operand)
+                    && requested.contains(&key)
+                {
+                    groups
+                        .entry(key)
+                        .or_default()
+                        .header
+                        .push(UseEdge::FunctionPart {
+                            function: function_id,
+                            part,
+                        });
+                }
+            }
+            for (_, block) in function.blocks_in_order() {
+                for inst in &block.insts {
+                    let mut operand_index = 0;
+                    for_each_operand(&function.insts[*inst].kind, |operand| {
+                        let Some(key) = key_for(operand) else {
+                            operand_index += 1;
+                            return;
+                        };
+                        if requested.contains(&key) {
+                            let edge = UseEdge::Operand {
+                                function: function_id,
+                                inst: *inst,
+                                operand: operand_index,
+                            };
+                            groups.entry(key).or_default().body.push(edge);
+                            unit_edges.push((key, edge));
+                        }
+                        operand_index += 1;
+                    });
+                }
+            }
+            if !unit_edges.is_empty() {
+                function_units.push((order, unit_edges));
+            }
+        }
+
+        // Merge the two order-sorted unit lists without sorting every edge.
+        let mut global_index = 0;
+        let mut function_index = 0;
+        while global_index < global_units.len() || function_index < function_units.len() {
+            let take_global = function_index == function_units.len()
+                || (global_index < global_units.len()
+                    && global_units[global_index].0 <= function_units[function_index].0);
+            if take_global {
+                let (_, edges) = &global_units[global_index];
+                for (key, edge) in edges {
+                    groups.entry(*key).or_default().creation.push(*edge);
+                }
+                global_index += 1;
+            } else {
+                for (key, edge) in &function_units[function_index].1 {
+                    groups.entry(*key).or_default().creation.push(*edge);
+                }
+                function_index += 1;
+            }
+        }
+
+        groups
+            .into_iter()
+            .map(|(key, groups)| {
+                // The reader materializes bodies backwards, then function
+                // headers in forward order, then global initializers.
+                let materialized = groups
+                    .body
+                    .iter()
+                    .rev()
+                    .chain(groups.header.iter())
+                    .chain(groups.global.iter())
+                    .copied()
+                    .collect();
+                (key, (groups.creation, materialized))
+            })
+            .collect()
+    }
+
+    /// Returns the serialized ranks for every use-list order in bitcode.
+    pub fn bitcode_use_list_records(&self, orders: &[UseListOrder]) -> Vec<Option<Vec<u32>>> {
+        let edges = self.use_list_edges_for_orders(orders);
+        orders
+            .iter()
+            .map(|order| {
+                if matches!(order.target, UseListTarget::Block(_)) {
+                    return None;
+                }
+                let (creation, materialized) = edges.get(&Self::use_list_key(order))?;
+                let desired = self.desired_use_list_edges(creation, &order.indices)?;
+                let mut positions = FastHashMap::default();
+                for (index, edge) in desired.iter().enumerate() {
+                    positions.insert(*edge, index as u32);
+                }
+                materialized
+                    .iter()
+                    .map(|edge| positions.get(edge).copied())
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Returns the serialized ranks for one use-list order in bitcode.
+    pub fn bitcode_use_list_record(&self, order: &UseListOrder) -> Option<Vec<u32>> {
+        self.bitcode_use_list_records(std::slice::from_ref(order))
+            .pop()
+            .flatten()
+    }
+
+    /// Converts serialized bitcode ranks back to text creation-order ranks.
+    pub fn use_list_indices_from_bitcode_all(
+        &self,
+        orders: &[UseListOrder],
+    ) -> Vec<Option<Vec<u32>>> {
+        let edges = self.use_list_edges_for_orders(orders);
+        orders
+            .iter()
+            .map(|order| {
+                if matches!(order.target, UseListTarget::Block(_)) {
+                    return None;
+                }
+                let (creation, materialized) = edges.get(&Self::use_list_key(order))?;
+                if order.indices.len() != materialized.len() {
+                    return None;
+                }
+                let mut desired = vec![None; order.indices.len()];
+                for (edge, rank) in materialized.iter().zip(&order.indices) {
+                    let slot = desired.get_mut(*rank as usize)?;
+                    if slot.replace(*edge).is_some() {
+                        return None;
+                    }
+                }
+                let desired: Vec<UseEdge> = desired.into_iter().collect::<Option<_>>()?;
+                let mut positions = FastHashMap::default();
+                for (index, edge) in desired.iter().enumerate() {
+                    positions.insert(*edge, index as u32);
+                }
+                creation
+                    .iter()
+                    .map(|edge| positions.get(edge).copied())
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn desired_use_list_edges(&self, creation: &[UseEdge], ranks: &[u32]) -> Option<Vec<UseEdge>> {
+        if ranks.len() != creation.len() {
+            return None;
+        }
+        let mut desired = vec![None; creation.len()];
+        for (edge, rank) in creation.iter().zip(ranks) {
+            let slot = desired.get_mut(*rank as usize)?;
+            if slot.replace(*edge).is_some() {
+                return None;
+            }
+        }
+        desired.into_iter().collect()
+    }
+
+    /// Maps each module-level value to the last function that uses it.
+    ///
+    /// A bitcode use-list record is applied when it is read. Values used by
+    /// function bodies must therefore be recorded after those bodies, not in
+    /// the module-level block that precedes them.
+    pub fn use_list_scopes(&self) -> FastHashMap<UseListTarget, FuncId> {
+        let mut scopes = FastHashMap::default();
+        for function_id in self.ordered_functions() {
+            let function = &self.functions[function_id];
+            let mut record = |operand: &Operand| match operand.kind() {
+                OperandKind::Function(id) => {
+                    scopes.insert(UseListTarget::Function(id), function_id);
+                }
+                OperandKind::Global(id) => {
+                    scopes.insert(UseListTarget::Global(id), function_id);
+                }
+                OperandKind::Const(id) => {
+                    scopes.insert(UseListTarget::Const(id), function_id);
+                }
+                OperandKind::Local(_) | OperandKind::Metadata(_) => {}
+            };
+            // Header operands are module-level users in LLVM's writer, so
+            // they do not choose a function scope on their own.
+            for (_, block) in function.blocks_in_order() {
+                for inst in &block.insts {
+                    for_each_operand(&function.insts[*inst].kind, &mut record);
+                }
+            }
+        }
+        scopes
+    }
+
     /// Adds a constant to the module pool, reusing an identical scalar.
     #[inline]
     pub fn add_constant(&mut self, constant: Constant) -> ConstId {
@@ -6754,7 +7518,23 @@ impl Module {
 
     /// Creates an aggregate constant.
     pub fn const_aggregate(&mut self, ty: TypeId, elems: Vec<ConstId>) -> ConstId {
-        self.add_constant(Constant::new(ty, ConstKind::Aggregate(elems)))
+        self.const_aggregate_created(ty, elems).0
+    }
+
+    /// Creates or reuses an aggregate constant, reporting whether it was new.
+    pub fn const_aggregate_created(&mut self, ty: TypeId, elems: Vec<ConstId>) -> (ConstId, bool) {
+        let key = AggregateKey {
+            ty,
+            elements: elems.clone(),
+        };
+        if let Some(&id) = self.aggregate_keys.get(&key) {
+            return (id, false);
+        }
+        let id = self
+            .constants
+            .alloc(Constant::new(ty, ConstKind::Aggregate(elems)));
+        self.aggregate_keys.insert(key, id);
+        (id, true)
     }
 
     /// Canonicalizes constant GEP index types the way LLVM's constant folder
@@ -7854,6 +8634,57 @@ fn is_supported_cast_op(op: CastOp) -> bool {
     )
 }
 
+fn for_each_const_expr_operand(expr: &ConstExpr, mut visit: impl FnMut(&Operand)) {
+    match expr {
+        ConstExpr::Gep(gep) => {
+            visit(&gep.ptr);
+            for index in &gep.indices {
+                visit(&index.value);
+            }
+        }
+        ConstExpr::Cast { value, .. }
+        | ConstExpr::DsoLocalEquivalent { value }
+        | ConstExpr::NoCfi { value } => visit(value),
+        ConstExpr::Unary { value, .. } => visit(value),
+        ConstExpr::Select {
+            cond,
+            true_value,
+            false_value,
+        } => {
+            visit(cond);
+            visit(true_value);
+            visit(false_value);
+        }
+        ConstExpr::Cmp { lhs, rhs, .. } | ConstExpr::Binary { lhs, rhs, .. } => {
+            visit(lhs);
+            visit(rhs);
+        }
+        ConstExpr::InsertElement {
+            vector,
+            value,
+            index,
+        } => {
+            visit(vector);
+            visit(value);
+            visit(index);
+        }
+        ConstExpr::ExtractElement { vector, index } => {
+            visit(vector);
+            visit(index);
+        }
+        ConstExpr::ShuffleVector { lhs, rhs, mask } => {
+            visit(lhs);
+            visit(rhs);
+            visit(mask);
+        }
+        ConstExpr::Ptrauth { operands } => {
+            for operand in operands {
+                visit(operand);
+            }
+        }
+    }
+}
+
 fn for_each_const_expr_operand_mut(expr: &mut ConstExpr, mut visit: impl FnMut(&mut Operand)) {
     match expr {
         ConstExpr::Gep(gep) => {
@@ -7935,7 +8766,12 @@ pub(crate) fn for_each_operand_mut(kind: &mut InstKind, mut visit: impl FnMut(&m
             visit(&mut data.cmp);
             visit(&mut data.new);
         }
-        InstKind::Gep { ptr, .. } => visit(ptr),
+        InstKind::Gep { ptr, indices, .. } => {
+            visit(ptr);
+            for index in indices {
+                visit(&mut index.value);
+            }
+        }
         InstKind::Call { data, .. } => {
             visit(&mut data.callee);
             for arg in &mut data.args {
@@ -8034,6 +8870,217 @@ pub(crate) fn for_each_operand_mut(kind: &mut InstKind, mut visit: impl FnMut(&m
         InstKind::CleanupRet { cleanup_pad, .. } => visit(cleanup_pad),
         InstKind::Fence { .. } | InstKind::Br { .. } | InstKind::Unreachable => {}
     }
+}
+
+pub(crate) fn for_each_operand(kind: &InstKind, mut visit: impl FnMut(&Operand)) {
+    match kind {
+        InstKind::Binary { lhs, rhs, .. } | InstKind::ICmp { lhs, rhs, .. } => {
+            visit(lhs);
+            visit(rhs);
+        }
+        InstKind::FCmp { lhs, rhs, .. } => {
+            visit(lhs);
+            visit(rhs);
+        }
+        InstKind::FNeg { value, .. } | InstKind::Cast { value, .. } => visit(value),
+        InstKind::Alloca { count, .. } => {
+            if let Some(count) = count {
+                visit(count);
+            }
+        }
+        InstKind::Load { ptr, .. } => visit(ptr),
+        InstKind::Store { value, ptr, .. } => {
+            visit(value);
+            visit(ptr);
+        }
+        InstKind::AtomicRmw { ptr, value, .. } => {
+            visit(ptr);
+            visit(value);
+        }
+        InstKind::CmpXchg { data } => {
+            visit(&data.ptr);
+            visit(&data.cmp);
+            visit(&data.new);
+        }
+        InstKind::Gep { ptr, indices, .. } => {
+            visit(ptr);
+            for index in indices {
+                visit(&index.value);
+            }
+        }
+        InstKind::Call { data, .. } => {
+            visit(&data.callee);
+            for arg in &data.args {
+                visit(arg);
+            }
+            for bundle in &data.operand_bundles {
+                for input in &bundle.inputs {
+                    visit(input);
+                }
+            }
+        }
+        InstKind::Phi { incoming, .. } => {
+            for (value, _) in incoming {
+                visit(value);
+            }
+        }
+        InstKind::Select {
+            cond,
+            on_true,
+            on_false,
+            ..
+        } => {
+            visit(cond);
+            visit(on_true);
+            visit(on_false);
+        }
+        InstKind::Ret { value } => {
+            if let Some(value) = value {
+                visit(value);
+            }
+        }
+        InstKind::CondBr { cond, .. } => visit(cond),
+        InstKind::Switch { value, .. } => visit(value),
+        InstKind::ExtractValue { aggregate, .. } => visit(aggregate),
+        InstKind::InsertValue { data } => {
+            visit(&data.aggregate);
+            visit(&data.value);
+        }
+        InstKind::ExtractElement { vector, index } => {
+            visit(vector);
+            visit(index);
+        }
+        InstKind::InsertElement {
+            vector,
+            value,
+            index,
+        } => {
+            visit(vector);
+            visit(value);
+            visit(index);
+        }
+        InstKind::ShuffleVector {
+            first,
+            second,
+            mask,
+        } => {
+            visit(first);
+            visit(second);
+            visit(mask);
+        }
+        InstKind::Freeze { value } => visit(value),
+        InstKind::VaArg { list, .. } => visit(list),
+        InstKind::IndirectBr { address, .. } => visit(address),
+        InstKind::CallBr { data, .. } | InstKind::Invoke { data, .. } => {
+            visit(&data.callee);
+            for arg in &data.args {
+                visit(arg);
+            }
+            for bundle in &data.operand_bundles {
+                for input in &bundle.inputs {
+                    visit(input);
+                }
+            }
+        }
+        InstKind::LandingPad { clauses, .. } => {
+            for (_, value) in clauses {
+                visit(value);
+            }
+        }
+        InstKind::Resume { value } => visit(value),
+        InstKind::CatchSwitch { data } => {
+            let parent_pad = &data.parent_pad;
+            if let Some(parent_pad) = parent_pad {
+                visit(parent_pad);
+            }
+        }
+        InstKind::CatchPad { parent_pad, args } | InstKind::CleanupPad { parent_pad, args } => {
+            if let Some(parent_pad) = parent_pad {
+                visit(parent_pad);
+            }
+            for arg in args {
+                visit(arg);
+            }
+        }
+        InstKind::CatchRet { catch_pad, .. } => visit(catch_pad),
+        InstKind::CleanupRet { cleanup_pad, .. } => visit(cleanup_pad),
+        InstKind::Fence { .. } | InstKind::Br { .. } | InstKind::Unreachable => {}
+    }
+}
+
+fn collect_function_uses(
+    module: &Module,
+    targets: &FastHashSet<FuncId>,
+) -> FastHashMap<FuncId, Vec<UseEdge>> {
+    let mut uses: FastHashMap<FuncId, Vec<UseEdge>> = FastHashMap::default();
+    let requested: FastHashSet<(UseListTarget, Option<FuncId>)> = targets
+        .iter()
+        .map(|id| (UseListTarget::Function(*id), None))
+        .collect();
+    let mut globals: Vec<GlobalId> = module
+        .globals
+        .iter()
+        .filter(|(_, value)| value.init.is_some() && module.types.is_valid(value.ty))
+        .map(|(global, _)| global)
+        .collect();
+    if !globals
+        .windows(2)
+        .all(|pair| module.global_order_of(pair[0]) <= module.global_order_of(pair[1]))
+    {
+        globals.sort_unstable_by_key(|global| module.global_order_of(*global));
+    }
+    let mut visited_constants: FastHashSet<ConstId> = FastHashSet::default();
+    for global in globals {
+        let value = &module.globals[global];
+        let init = value.init.expect("filtered globals have initializers");
+        if let ConstKind::Function(id) = module.constant(init).kind
+            && targets.contains(&id)
+        {
+            uses.entry(id).or_default().push(UseEdge::Global(global));
+        }
+        let mut nested = Vec::new();
+        module.collect_constant_use_edges(init, &requested, &mut visited_constants, &mut nested);
+        for (key, edge) in nested {
+            if let (UseListTarget::Function(id), None) = key {
+                uses.entry(id).or_default().push(edge);
+            }
+        }
+    }
+    for function in module.ordered_functions() {
+        let value = &module.functions[function];
+        for (part, operand) in [
+            (2, value.personality()),
+            (0, value.prefix()),
+            (1, value.prologue()),
+        ] {
+            if let Some(operand) = operand
+                && let OperandKind::Function(id) = operand.kind()
+                && targets.contains(&id)
+            {
+                uses.entry(id)
+                    .or_default()
+                    .push(UseEdge::FunctionPart { function, part });
+            }
+        }
+        for (_, block) in value.blocks_in_order() {
+            for inst in &block.insts {
+                let mut operand_index = 0;
+                for_each_operand(&value.insts[*inst].kind, |operand| {
+                    if let OperandKind::Function(id) = operand.kind()
+                        && targets.contains(&id)
+                    {
+                        uses.entry(id).or_default().push(UseEdge::Operand {
+                            function,
+                            inst: *inst,
+                            operand: operand_index,
+                        });
+                    }
+                    operand_index += 1;
+                });
+            }
+        }
+    }
+    uses
 }
 
 /// Adds the default layout entries that the assembly writer always

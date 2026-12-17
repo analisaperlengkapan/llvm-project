@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use llvm_rust_bitcode::{read_bitcode, write_bitcode};
 use llvm_rust_ir::{
-    ConstKind, DebugLocation, InstKind, Instruction, Metadata, MetadataAttachment, parse_module,
-    print_module, verify_module,
+    ConstExpr, ConstKind, Constant, DebugLocation, InstKind, Instruction, Metadata,
+    MetadataAttachment, Operand, parse_module, print_module, verify_module,
 };
 
 fn corpus() -> Vec<PathBuf> {
@@ -1779,6 +1779,44 @@ declare void @f(ptr byval({ {}, %"with space" }))
 }
 
 #[test]
+fn typed_attribute_does_not_expand_unrelated_type_graph() {
+    let mut source = String::from(
+        "declare void @take(ptr byval(i8))\n%t0 = type { i8, i8 }\nattributes #0 = { memory(argmem: read) }\ndefine void @use() #0 { ret void }\n",
+    );
+    for k in 1..=32 {
+        writeln!(source, "%t{k} = type [1 x {{ %t{}, %t{} }}]", k - 1, k - 1).expect("write alias");
+    }
+    let mut module = parse_module(&source).expect("parse doubling type graph");
+    assert!(module.attribute_type("i8").is_some());
+    let bytes = write_bitcode(&mut module).expect("write doubling type graph");
+    let mut read = read_bitcode(&bytes).expect("read doubling type graph");
+    verify_module(&read).expect("verify doubling type graph");
+    let printed = print_module(&read);
+    assert!(printed.contains("byval(i8)"), "{printed}");
+    write_bitcode(&mut read).expect("rewrite doubling type graph");
+}
+
+#[test]
+fn escaped_type_attribute_name_uses_the_parsed_type() {
+    let source = r#"
+%"Q\22" = type { i8 }
+%"Q\5C22" = type { i64 }
+@a = external global %"Q\22"
+@b = external global %"Q\5C22"
+declare void @take(ptr byval(%"Q\22"))
+"#;
+    let mut module = parse_module(source).expect("parse escaped type attribute");
+    verify_module(&module).expect("verify escaped type attribute");
+    let bytes = write_bitcode(&mut module).expect("write escaped type attribute");
+    let read = read_bitcode(&bytes).expect("read escaped type attribute");
+    let printed = print_module(&read);
+    assert!(
+        printed.contains(r#"declare void @take(ptr byval(%"Q\22"))"#),
+        "{printed}"
+    );
+    assert!(printed.contains(r#"%"Q\\22" = type { i64 }"#), "{printed}");
+}
+#[test]
 fn legacy_range_and_initializes_attributes_survive_bitcode() {
     let source = r#"
 declare void @writeback(ptr dead_on_unwind writable sret(i32) align 4)
@@ -3086,6 +3124,30 @@ first:
     assert_eq!(before, after);
     assert!(after.contains("; preds = %preexit, %first"), "{after}");
     assert!(after.contains("; preds = %0, %first"), "{after}");
+}
+
+#[test]
+fn a_later_call_keeps_the_final_uselistorder_in_bitcode() {
+    // The directive covers the two initializers, then the call below it adds
+    // a third use at the front of the list. The bitcode carries the final
+    // permutation, including that later use.
+    let source = "declare void @g()\n@a = global ptr @g\n@b = global ptr @g\n\
+                  uselistorder ptr @g, { 1, 0 }\n\
+                  define void @f() {\n  call void @g()\n  ret void\n}\n";
+    let mut module = parse_module(source).expect("parse");
+    assert_eq!(module.use_list_orders[0].indices, vec![1, 2, 0]);
+    // The reader materializes the initializers before the call, so the
+    // serialized ranks must leave that order unchanged.
+    assert_eq!(
+        module.bitcode_use_list_record(&module.use_list_orders[0]),
+        Some(vec![0, 1, 2])
+    );
+    let f_name = module.intern("f");
+    let f = module.function_named(f_name).expect("f");
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert_eq!(read.use_list_orders[0].function, Some(f));
+    assert_eq!(read.use_list_orders[0].indices, vec![1, 2, 0]);
 }
 
 #[test]
@@ -4842,4 +4904,523 @@ fn location_atom_groups_past_60_bits_read_as_zero() {
         print_module(&read),
         printed.replace("atomGroup: 1152921504606846975, ", "")
     );
+}
+
+#[test]
+fn merged_bit_count_declarations_retarget_their_use_list_orders() {
+    // `.p0` is remangled onto the existing llvm.ctlz.i32 and merged into it.
+    // The directive moves to the surviving function, but moving the uses
+    // walks the victim's list in reverse, so the two calls swap.
+    let source = "declare i32 @llvm.ctlz.i32.p0(i32, i1)\ndeclare i32 @llvm.ctlz.i32(i32, i1)\n\
+                  define i32 @f(i32 %x) {\n  %r = call i32 @llvm.ctlz.i32.p0(i32 %x, i1 true)\n  \
+                  %s = call i32 @llvm.ctlz.i32.p0(i32 %r, i1 false)\n  ret i32 %s\n}\n\
+                  uselistorder ptr @llvm.ctlz.i32.p0, { 1, 0 }\n";
+    let mut module = parse_module(source).expect("parse");
+    assert_eq!(module.use_list_orders.len(), 1);
+    assert_eq!(module.use_list_orders[0].indices, vec![1, 0]);
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert_eq!(read.use_list_orders[0].indices, vec![1, 0]);
+
+    // A survivor that gains no use keeps its own order.
+    let source = "declare i32 @llvm.ctlz.i32.p0(i32, i1)\ndeclare i32 @llvm.ctlz.i32(i32, i1)\n\
+                  define i32 @f(i32 %x) {\n  %r = call i32 @llvm.ctlz.i32(i32 %x, i1 true)\n  \
+                  %s = call i32 @llvm.ctlz.i32(i32 %r, i1 false)\n  ret i32 %s\n}\n\
+                  uselistorder ptr @llvm.ctlz.i32, { 1, 0 }\n";
+    let mut module = parse_module(source).expect("parse");
+    assert_eq!(module.use_list_orders.len(), 1);
+    assert_eq!(module.use_list_orders[0].indices, vec![0, 1]);
+    write_bitcode(&mut module).expect("write");
+}
+
+#[test]
+fn interleaved_calls_keep_the_victims_relative_order() {
+    // The canonical calls are `b` and `d`; the `.p0` calls are `a` and `c`.
+    // The victim's two calls move to the front of the survivor's list without
+    // disturbing their relative order, so the result is `a c b d`.
+    let source = "declare i32 @llvm.ctlz.i32.p0(i32, i1)\ndeclare i32 @llvm.ctlz.i32(i32, i1)\n\
+                  define i32 @f(i32 %x) {\n  %a = call i32 @llvm.ctlz.i32.p0(i32 %x, i1 true)\n  \
+                  %b = call i32 @llvm.ctlz.i32(i32 %a, i1 false)\n  \
+                  %c = call i32 @llvm.ctlz.i32.p0(i32 %b, i1 false)\n  \
+                  %d = call i32 @llvm.ctlz.i32(i32 %c, i1 false)\n  ret i32 %d\n  \
+                  uselistorder ptr @llvm.ctlz.i32, { 1, 0 }\n}\n";
+    let mut module = parse_module(source).expect("parse");
+    assert_eq!(module.use_list_orders.len(), 1);
+    assert_eq!(module.use_list_orders[0].indices, vec![0, 2, 1, 3]);
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert_eq!(read.use_list_orders[0].indices, vec![0, 2, 1, 3]);
+}
+
+#[test]
+fn a_use_list_record_follows_its_last_user() {
+    // The directive is written in `@first`, but `@later` adds another use.
+    // LLVM applies the record only after the last body, so the reader attaches
+    // it to `@later`.
+    let source = "declare void @g()\n\
+                  define void @first() {\n  call void @g()\n  call void @g()\n  ret void\n  \
+                  uselistorder ptr @g, { 1, 0 }\n}\n\
+                  define void @later() {\n  call void @g()\n  ret void\n}\n";
+    let mut module = parse_module(source).expect("parse");
+    let first_name = module.intern("first");
+    let later_name = module.intern("later");
+    let first = module.function_named(first_name);
+    let later = module.function_named(later_name).expect("later");
+    assert_eq!(module.use_list_orders[0].function, first);
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert_eq!(read.use_list_orders[0].function, Some(later));
+}
+
+#[test]
+fn a_gep_index_use_list_survives_bitcode() {
+    let source = r#"define ptr @f(ptr %p, i32 %n) {
+  %a = getelementptr i32, ptr %p, i32 %n
+  %b = getelementptr i32, ptr %p, i32 %n
+  ret ptr %a
+  uselistorder i32 %n, { 1, 0 }
+}
+"#;
+    let mut module = parse_module(source).expect("parse");
+    assert_eq!(module.use_list_orders.len(), 1);
+    assert_eq!(module.use_list_orders[0].indices, vec![0, 1]);
+    assert_eq!(
+        module.bitcode_use_list_record(&module.use_list_orders[0]),
+        Some(vec![1, 0])
+    );
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert_eq!(read.use_list_orders[0].indices, vec![0, 1]);
+}
+
+#[test]
+fn a_late_initializer_keeps_its_text_creation_order() {
+    let source = r#"@g = global i32 0
+define i32 @f() {
+  %v = load i32, ptr @g
+  ret i32 %v
+}
+@a = global ptr @g
+uselistorder ptr @g, { 1, 0 }
+"#;
+    let mut module = parse_module(source).expect("parse");
+    assert_eq!(module.use_list_orders[0].indices, vec![0, 1]);
+    assert_eq!(
+        module.bitcode_use_list_record(&module.use_list_orders[0]),
+        Some(vec![0, 1])
+    );
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    // The reader serializes globals before functions, so its creation order
+    // differs from the text; the observable use-list order must still match.
+    assert_eq!(
+        read.bitcode_use_list_record(&read.use_list_orders[0]),
+        Some(vec![0, 1])
+    );
+}
+
+#[test]
+fn shared_function_prefixes_keep_forward_reader_order() {
+    let source = r#"@g = global i32 0
+define void @f() prefix ptr @g {
+  ret void
+}
+define void @h() prefix ptr @g {
+  ret void
+}
+uselistorder ptr @g, { 1, 0 }
+"#;
+    let mut module = parse_module(source).expect("parse");
+    assert_eq!(module.use_list_orders[0].indices, vec![0, 1]);
+    assert_eq!(
+        module.bitcode_use_list_record(&module.use_list_orders[0]),
+        Some(vec![0, 1])
+    );
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert_eq!(read.use_list_orders[0].indices, vec![0, 1]);
+}
+
+#[test]
+fn a_prefix_and_a_body_use_keep_their_reader_order() {
+    let source = r#"@g = global i32 0
+define i32 @f() prefix ptr @g {
+  %v = load i32, ptr @g
+  ret i32 %v
+}
+define void @h() prefix ptr @g {
+  ret void
+}
+uselistorder ptr @g, { 2, 1, 0 }
+"#;
+    let mut module = parse_module(source).expect("parse");
+    assert_eq!(module.use_list_orders[0].indices, vec![0, 1, 2]);
+    assert_eq!(
+        module.bitcode_use_list_record(&module.use_list_orders[0]),
+        Some(vec![1, 0, 2])
+    );
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert_eq!(read.use_list_orders[0].indices, vec![0, 1, 2]);
+}
+
+#[test]
+fn a_prefix_a_body_use_and_a_late_initializer_keep_their_reader_order() {
+    let source = r#"@g = global i32 0
+@a = global ptr @g
+define i32 @f() prefix ptr @g {
+  %v = load i32, ptr @g
+  ret i32 %v
+}
+define void @h() prefix ptr @g {
+  ret void
+}
+uselistorder ptr @g, { 3, 2, 1, 0 }
+"#;
+    let mut module = parse_module(source).expect("parse");
+    assert_eq!(module.use_list_orders[0].indices, vec![0, 1, 2, 3]);
+    assert_eq!(
+        module.bitcode_use_list_record(&module.use_list_orders[0]),
+        Some(vec![2, 1, 3, 0])
+    );
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert_eq!(read.use_list_orders[0].indices, vec![0, 1, 2, 3]);
+}
+
+#[test]
+fn mixed_function_header_operands_keep_the_parser_creation_order() {
+    let source = r#"@g = global i32 0
+define void @f() prefix ptr @g prologue ptr @g personality ptr @g {
+  ret void
+}
+define void @h() prefix ptr @g prologue ptr @g personality ptr @g {
+  ret void
+}
+uselistorder ptr @g, { 5, 4, 3, 2, 1, 0 }
+"#;
+    let mut module = parse_module(source).expect("parse");
+    assert_eq!(module.use_list_orders[0].indices, vec![0, 1, 2, 3, 4, 5]);
+    assert_eq!(
+        module.bitcode_use_list_record(&module.use_list_orders[0]),
+        Some(vec![2, 1, 0, 5, 4, 3])
+    );
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert_eq!(read.use_list_orders[0].indices, vec![0, 1, 2, 3, 4, 5]);
+}
+
+#[test]
+fn aggregate_initializer_function_uses_keep_forward_global_order() {
+    let source = r#"declare void @f()
+@a = global { ptr } { ptr @f }
+@b = global { ptr, i32 } { ptr @f, i32 7 }
+uselistorder ptr @f, { 1, 0 }
+"#;
+    let mut module = parse_module(source).expect("parse");
+    assert_eq!(module.use_list_orders[0].indices, vec![0, 1]);
+    assert_eq!(
+        module.bitcode_use_list_record(&module.use_list_orders[0]),
+        Some(vec![0, 1])
+    );
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert_eq!(read.use_list_orders[0].indices, vec![0, 1]);
+}
+
+#[test]
+fn aggregate_initializer_fields_materialize_in_reverse_operand_order() {
+    let source = r#"declare void @f()
+@a = global { ptr, ptr, i32 } { ptr @f, ptr @f, i32 1 }
+@b = global { ptr, ptr, i32 } { ptr @f, ptr @f, i32 2 }
+uselistorder ptr @f, { 3, 2, 1, 0 }
+"#;
+    let mut module = parse_module(source).expect("parse");
+    assert_eq!(module.use_list_orders[0].indices, vec![0, 1, 2, 3]);
+    assert_eq!(
+        module.bitcode_use_list_record(&module.use_list_orders[0]),
+        Some(vec![1, 0, 3, 2])
+    );
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert_eq!(read.use_list_orders[0].indices, vec![0, 1, 2, 3]);
+}
+
+#[test]
+fn shared_nested_aggregate_creates_inner_uses_first() {
+    // LLVM constructs the inner struct before the outer one, so its @f use
+    // is created first even though the outer direct field is written first.
+    // Reusing the shared inner struct from @b must not create another use.
+    let source = r#"declare void @f()
+@a = global { ptr, { ptr } } { ptr @f, { ptr } { ptr @f } }
+@b = global { { ptr } } { { ptr } { ptr @f } }
+uselistorder ptr @f, { 1, 0 }
+"#;
+    let mut module = parse_module(source).expect("parse");
+    assert_eq!(module.use_list_orders[0].indices, vec![0, 1]);
+    assert_eq!(
+        module.bitcode_use_list_record(&module.use_list_orders[0]),
+        Some(vec![1, 0])
+    );
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert_eq!(read.use_list_orders[0].indices, vec![0, 1]);
+}
+
+#[test]
+fn alias_initializer_uses_precede_variable_initializers() {
+    // The reader resolves variables before aliases, then prepends the alias
+    // use, so the alias is first in the final list while @g is first in text.
+    let source = r#"define void @f() {
+  ret void
+}
+@g = global ptr @f
+@a = alias i8, ptr getelementptr (i8, ptr @f, i64 1)
+uselistorder ptr @f, { 1, 0 }
+"#;
+    let mut module = parse_module(source).expect("parse");
+    assert_eq!(module.use_list_orders[0].indices, vec![0, 1]);
+    assert_eq!(
+        module.bitcode_use_list_record(&module.use_list_orders[0]),
+        Some(vec![1, 0])
+    );
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert_eq!(read.use_list_orders[0].indices, vec![0, 1]);
+}
+
+#[test]
+fn declaration_header_operands_keep_their_module_level_order() {
+    let source = r#"@g = global i32 0
+declare void @f() prefix ptr @g prologue ptr @g personality ptr @g
+declare void @h() prefix ptr @g prologue ptr @g personality ptr @g
+uselistorder ptr @g, { 5, 4, 3, 2, 1, 0 }
+"#;
+    let mut module = parse_module(source).expect("parse");
+    assert_eq!(module.use_list_orders[0].indices, vec![0, 1, 2, 3, 4, 5]);
+    assert_eq!(
+        module.bitcode_use_list_record(&module.use_list_orders[0]),
+        Some(vec![2, 1, 0, 5, 4, 3])
+    );
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert_eq!(read.use_list_orders[0].indices, vec![0, 1, 2, 3, 4, 5]);
+}
+
+#[test]
+fn two_victim_merges_prepend_in_reverse_merge_order() {
+    // LLVM upgrades `.p0` then `.p1`, and each merge prepends its calls. The
+    // final order is therefore `d, c, a, b`, not `c, d, a, b`.
+    let source = "declare i32 @llvm.ctlz.i32.p0(i32, i1)\n\
+                  declare i32 @llvm.ctlz.i32(i32, i1)\n\
+                  declare i32 @llvm.ctlz.i32.p1(i32, i1)\n\
+                  define i32 @f(i32 %x) {\n  %a = call i32 @llvm.ctlz.i32(i32 %x, i1 true)\n  \
+                  %b = call i32 @llvm.ctlz.i32(i32 %a, i1 false)\n  \
+                  %c = call i32 @llvm.ctlz.i32.p0(i32 %b, i1 false)\n  \
+                  %d = call i32 @llvm.ctlz.i32.p1(i32 %c, i1 false)\n  ret i32 %d\n}\n\
+                  uselistorder ptr @llvm.ctlz.i32, { 1, 0 }\n";
+    let mut module = parse_module(source).expect("parse");
+    assert_eq!(module.use_list_orders.len(), 1);
+    assert_eq!(module.use_list_orders[0].indices, vec![2, 3, 1, 0]);
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert_eq!(read.use_list_orders[0].indices, vec![2, 3, 1, 0]);
+}
+
+#[test]
+fn a_forward_call_does_not_scramble_merged_use_ranks() {
+    // `@later` is allocated before `@first` by the call in `@root`, but its
+    // definition comes after it. Ranks follow definition order, so the
+    // directive moves `@first`'s call ahead of `@later`'s.
+    let source = "declare i32 @llvm.ctlz.i32(i32, i1)\n\
+                  declare i32 @llvm.ctlz.i32.p0(i32, i1)\n\
+                  define i32 @root(i32 %x) {\n  %r = call i32 @later(i32 %x)\n  ret i32 %r\n}\n\
+                  define i32 @first(i32 %x) {\n  \
+                  %a = call i32 @llvm.ctlz.i32(i32 %x, i1 true)\n  ret i32 %a\n}\n\
+                  define i32 @later(i32 %x) {\n  \
+                  %b = call i32 @llvm.ctlz.i32(i32 %x, i1 true)\n  \
+                  %c = call i32 @llvm.ctlz.i32.p0(i32 %b, i1 false)\n  ret i32 %c\n}\n\
+                  uselistorder ptr @llvm.ctlz.i32, { 1, 0 }\n";
+    let mut module = parse_module(source).expect("parse");
+    assert_eq!(module.use_list_orders.len(), 1);
+    assert_eq!(module.use_list_orders[0].indices, vec![1, 2, 0]);
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert_eq!(read.use_list_orders[0].indices, vec![1, 2, 0]);
+}
+
+#[test]
+fn noncommuting_directives_compose_in_order() {
+    // Two directives on the same global: the second applies to the order the
+    // first produced. Each index is the new position of the use currently at
+    // that position, so the stored ranks map through the second permutation.
+    let source = "@g = external global i32\n@a = global ptr @g\n@b = global ptr @g\n\
+                  @c = global ptr @g\nuselistorder ptr @g, { 1, 0, 2 }\n\
+                  uselistorder ptr @g, { 0, 2, 1 }\n";
+    let mut module = parse_module(source).expect("parse");
+    assert_eq!(module.use_list_orders.len(), 1);
+    assert_eq!(module.use_list_orders[0].indices, vec![1, 0, 2]);
+    assert_eq!(
+        module.bitcode_use_list_record(&module.use_list_orders[0]),
+        Some(vec![1, 0, 2])
+    );
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert_eq!(read.use_list_orders[0].indices, vec![1, 0, 2]);
+}
+
+#[test]
+fn a_victim_directive_does_not_survive_the_merge() {
+    // Both declarations have a directive. LLVM applies only the survivor's
+    // order after replaceAllUsesWith moves the victim's uses in reverse.
+    let source = "declare i32 @llvm.ctlz.i32.p0(i32, i1)\ndeclare i32 @llvm.ctlz.i32(i32, i1)\n\
+                  define i32 @f(i32 %x) {\n  %a = call i32 @llvm.ctlz.i32(i32 %x, i1 true)\n  \
+                  %b = call i32 @llvm.ctlz.i32(i32 %a, i1 false)\n  \
+                  %c = call i32 @llvm.ctlz.i32.p0(i32 %b, i1 false)\n  \
+                  %d = call i32 @llvm.ctlz.i32.p0(i32 %c, i1 false)\n  ret i32 %d\n}\n\
+                  uselistorder ptr @llvm.ctlz.i32, { 1, 0 }\n\
+                  uselistorder ptr @llvm.ctlz.i32.p0, { 1, 0 }\n";
+    let mut module = parse_module(source).expect("parse");
+    assert_eq!(module.use_list_orders.len(), 1);
+    assert_eq!(module.use_list_orders[0].indices, vec![2, 3, 1, 0]);
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert_eq!(read.use_list_orders[0].indices, vec![2, 3, 1, 0]);
+}
+
+#[test]
+fn a_merge_without_a_directive_records_no_use_order() {
+    let source = "declare i32 @llvm.ctlz.i32.p0(i32, i1)\ndeclare i32 @llvm.ctlz.i32(i32, i1)\n\
+                  define i32 @f(i32 %x) {\n  %r = call i32 @llvm.ctlz.i32(i32 %x, i1 true)\n  \
+                  %s = call i32 @llvm.ctlz.i32.p0(i32 %r, i1 false)\n  ret i32 %s\n}\n";
+    let mut module = parse_module(source).expect("parse");
+    assert!(module.use_list_orders.is_empty());
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert!(read.use_list_orders.is_empty());
+}
+
+#[test]
+fn a_merged_declaration_appends_its_calls_to_the_survivors_order() {
+    // The canonical function already has two calls. The `.p0` call migrates
+    // to the front of the survivor's use list, so the final permutation moves
+    // it before the two canonical calls.
+    let source = "declare i32 @llvm.ctlz.i32.p0(i32, i1)\ndeclare i32 @llvm.ctlz.i32(i32, i1)\n\
+                  define i32 @f(i32 %x) {\n  %r = call i32 @llvm.ctlz.i32(i32 %x, i1 true)\n  \
+                  %s = call i32 @llvm.ctlz.i32(i32 %r, i1 false)\n  \
+                  %t = call i32 @llvm.ctlz.i32.p0(i32 %s, i1 false)\n  ret i32 %t\n}\n\
+                  uselistorder ptr @llvm.ctlz.i32, { 1, 0 }\n";
+    let mut module = parse_module(source).expect("parse");
+    assert_eq!(module.use_list_orders.len(), 1);
+    assert_eq!(module.use_list_orders[0].indices, vec![1, 2, 0]);
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert_eq!(read.use_list_orders[0].indices, vec![1, 2, 0]);
+}
+
+#[test]
+fn deep_constant_graph_decodes_without_recursion() {
+    let source = r#"@deep = global <vscale x 2 x i32> zeroinitializer
+define void @f(i32 %x) {
+entry:
+  %a = add i32 %x, %x
+  ret void
+  uselistorder i32 %x, { 1, 0 }
+}
+"#;
+    let mut module = parse_module(source).expect("parse");
+    let symbol = module.intern("deep");
+    let id = module.global_named(symbol).expect("deep");
+    let i32_ty = module.types.int(32);
+    let ty = module.types.vector(i32_ty, 2, true);
+    let mut value = module.const_zero(ty);
+    let mask = module.const_zero(ty);
+    for _ in 0..50000 {
+        value = module.add_constant(Constant::new(
+            ty,
+            ConstKind::Expr(ConstExpr::ShuffleVector {
+                lhs: Operand::constant(ty, value),
+                rhs: Operand::constant(ty, value),
+                mask: Operand::constant(ty, mask),
+            }),
+        ));
+    }
+    module.globals[id].ty = ty;
+    module.globals[id].init = Some(value);
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert_eq!(read.globals[id].init, Some(value));
+}
+
+#[test]
+fn deep_aggregate_type_graph_round_trips_without_recursion() {
+    let source = r#"@deep = global i32 0
+define void @f(i32 %x) {
+entry:
+  %a = add i32 %x, %x
+  ret void
+  uselistorder i32 %x, { 1, 0 }
+}
+"#;
+    let mut module = parse_module(source).expect("parse");
+    let symbol = module.intern("deep");
+    let id = module.global_named(symbol).expect("deep");
+    let mut ty = module.types.int(32);
+    let mut value = module.const_int(ty, 0);
+    for _ in 0..20000 {
+        ty = module.types.array(ty, 1);
+        value = module.const_aggregate(ty, vec![value]);
+    }
+    module.globals[id].ty = ty;
+    module.globals[id].init = Some(value);
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    let text = print_module(&read);
+    assert!(text.contains("zeroinitializer"));
+    assert_eq!(read.globals[id].init, Some(value));
+}
+
+#[test]
+fn deep_removed_constant_graph_round_trips_without_recursion() {
+    let source = r#"@deep = global double 0.0
+define void @f(i32 %x) {
+entry:
+  %a = add i32 %x, %x
+  ret void
+  uselistorder i32 %x, { 1, 0 }
+}
+"#;
+    let mut module = parse_module(source).expect("parse");
+    let symbol = module.intern("deep");
+    let id = module.global_named(symbol).expect("deep");
+    let ty = module.types.float(llvm_rust_ir::FloatKind::Double);
+    let mut value = module.const_float(llvm_rust_ir::FloatKind::Double, 0.0);
+    for _ in 0..50000 {
+        value = module.add_constant(Constant::new(
+            ty,
+            ConstKind::Expr(ConstExpr::Unary {
+                op: 0,
+                value: Operand::constant(ty, value),
+            }),
+        ));
+    }
+    module.globals[id].ty = ty;
+    module.globals[id].init = Some(value);
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert_eq!(read.globals[id].init, Some(value));
+}
+
+#[test]
+fn group_type_attribute_round_trips_without_a_retained_spelling() {
+    let source = r#"
+%a = type { i8, i8 }
+declare void @take(ptr %p) #0
+attributes #0 = { byval(%a) }
+"#;
+    let mut module = parse_module(source).expect("parse group type attribute");
+    let bytes = write_bitcode(&mut module).expect("write group type attribute");
+    let read = read_bitcode(&bytes).expect("read group type attribute");
+    let printed = print_module(&read);
+    assert!(printed.contains("byval(%a)"), "{printed}");
 }

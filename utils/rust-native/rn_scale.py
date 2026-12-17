@@ -43,12 +43,21 @@ import argparse
 import os
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 import rn_typed_bitcode
 
 SHAPES = {}
+# Shapes whose input every tool must reject: only llvm-as runs, and exit
+# status 1 is the expected outcome. Error paths must stay linear too.
+REJECTED = set()
+
+
+def rejected(fn):
+    REJECTED.add(fn.__name__.rstrip("_"))
+    return fn
 
 
 def shape(base, rust_only=False):
@@ -175,6 +184,36 @@ def struct_chain(n):
 def named_types_wide(n):
     s = "".join(f"%t{k} = type {{ i32, i{k % 60 + 1} }}\n" for k in range(n))
     return s + "".join(f"@g{k} = global %t{k} zeroinitializer\n" for k in range(n))
+
+
+@shape(4000)
+def unused_opaque_types(n):
+    return "".join(f"%t{k} = type opaque\n" for k in range(n))
+
+
+@shape(2000)
+def byval_named_types(n):
+    s = "".join(f"%t{k} = type {{ i32 }}\n" for k in range(n))
+    s += "".join(
+        f"define void @f{k}(ptr byval(%t{k}) %p) {{\n  ret void\n}}\n"
+        for k in range(n)
+    )
+    return s
+
+
+@shape(2000)
+def byval_inline_types(n):
+    return "".join(
+        f"define void @f{k}(ptr byval([{k + 1} x i8]) %p) {{\n  ret void\n}}\n"
+        for k in range(n)
+    )
+
+
+@shape(2000)
+def empty_struct_attr_refs(n):
+    s = "".join(f"%t{k} = type {{}}\n" for k in range(n))
+    attrs = " ".join(f'"k{k}"="%t{k}"' for k in range(n))
+    return s + f"define void @f() {attrs} {{\n  ret void\n}}\n"
 
 
 @shape(4000)
@@ -322,6 +361,21 @@ def alias_scope_list_shared(n):
     s += "!0 = !{" + ", ".join(f"!{k + 2}" for k in range(n)) + "}\n"
     s += "!1 = distinct !{!1, i1 false, !\"domain\"}\n"
     return s + "".join(f"!{k + 2} = distinct !{{!{k + 2}, !1}}\n" for k in range(n))
+
+
+@shape(8000, rust_only=True)
+@rejected
+def alias_scope_wide_shared(n):
+    # One invalid scope of n operands in n different noalias lists. The
+    # verifier reports it for every list; reading the whole scope each time
+    # made that n * n. C++ is quadratic here too: it prints the scope with
+    # every error.
+    s = "define void @f(ptr %p) {\n"
+    s += "".join(f"  %v{k} = load i8, ptr %p, !noalias !{k + 2}\n" for k in range(n))
+    s += "  ret void\n}\n"
+    s += "!0 = !{!0, !1" + "".join(', !"x"' for _ in range(n)) + "}\n"
+    s += "!1 = distinct !{!1, i1 false}\n"
+    return s + "".join(f'!{k + 2} = !{{!0, !"l{k}"}}\n' for k in range(n))
 
 
 @shape(2000)
@@ -488,6 +542,36 @@ def upgraded_intrinsics_distinct(n):
     return s
 
 
+@shape(2000)
+def bit_count_spellings(n):
+    # Many differently spelled declarations of one ctlz overload, each with
+    # a call: all are remangled to llvm.ctlz.i32 and merged into one, so
+    # merging must not walk the module once per declaration.
+    s = "".join(f"declare i32 @llvm.ctlz.old{k}(i32, i1)\n" for k in range(n))
+    for k in range(n):
+        s += f"define i32 @f{k}(i32 %x) {{\n  %r = call i32 @llvm.ctlz.old{k}(i32 %x, i1 false)\n  ret i32 %r\n}}\n"
+    return s
+
+
+@shape(1000)
+def independent_intrinsic_merges_with_orders(n):
+    # Every overload has its own canonical declaration, old spelling and
+    # directive. A rebuild that rescans all directives per merged declaration
+    # compares N directives N times.
+    s = ""
+    for k in range(n):
+        w = 8 * (k + 1)
+        s += f"declare i{w} @llvm.ctlz.i{w}(i{w}, i1)\n"
+        s += f"declare i{w} @llvm.ctlz.i{w}.p0(i{w}, i1)\n"
+        s += f"define void @f{k}(i{w} %x) {{\n"
+        s += f"  %a = call i{w} @llvm.ctlz.i{w}(i{w} %x, i1 false)\n"
+        s += f"  %b = call i{w} @llvm.ctlz.i{w}(i{w} %a, i1 false)\n"
+        s += f"  %c = call i{w} @llvm.ctlz.i{w}.p0(i{w} %b, i1 false)\n"
+        s += "  ret void\n}\n"
+        s += f"uselistorder ptr @llvm.ctlz.i{w}, {{ 1, 0 }}\n"
+    return s
+
+
 @shape(4000)
 def fp16_conversions_one_block(n):
     # The upgrade replaces every call with two casts in its place; in one
@@ -624,35 +708,44 @@ def pin_to_one_cpu() -> None:
     os.sched_setaffinity(0, {CPU})
 
 
-def cpu_seconds(command: list[str], timeout: float) -> tuple[float | None, str]:
-    """CPU time of one run, or None and the reason it failed."""
-    process = subprocess.Popen(
-        command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, preexec_fn=pin_to_one_cpu
-    )
-    deadline = time.monotonic() + timeout
-    while True:
-        pid, status, usage = os.wait4(process.pid, os.WNOHANG)
-        if pid:
-            break
-        if time.monotonic() > deadline:
-            process.kill()
-            os.wait4(process.pid, 0)
-            return None, f"timed out after {timeout:.0f} s"
-        time.sleep(0.002)
-    error = process.stderr.read().decode(errors="replace").strip() if process.stderr else ""
-    if process.stderr:
-        process.stderr.close()
+def cpu_seconds(
+    command: list[str], timeout: float, reject: bool = False
+) -> tuple[float | None, str]:
+    """CPU time of one run, or None and the reason it failed. With `reject`,
+    the run must fail with exit status 1, as a tool does on invalid input."""
+    # stderr goes to a file, not a pipe: a tool that reports one error per
+    # construct would fill a pipe nobody reads until it exits, and block.
+    with tempfile.TemporaryFile() as stderr:
+        process = subprocess.Popen(
+            command, stdout=subprocess.DEVNULL, stderr=stderr, preexec_fn=pin_to_one_cpu
+        )
+        deadline = time.monotonic() + timeout
+        while True:
+            pid, status, usage = os.wait4(process.pid, os.WNOHANG)
+            if pid:
+                break
+            if time.monotonic() > deadline:
+                process.kill()
+                os.wait4(process.pid, 0)
+                return None, f"timed out after {timeout:.0f} s"
+            time.sleep(0.002)
+        stderr.seek(0)
+        error = stderr.read().decode(errors="replace").strip()
     code = os.waitstatus_to_exitcode(status)
-    if code != 0:
+    if reject and code == 0:
+        return None, "accepted an input it must reject"
+    if code != (1 if reject else 0):
         last = error.splitlines()[-1] if error else ""
         return None, f"exit {code}: {last[:160]}"
     return usage.ru_utime + usage.ru_stime, ""
 
 
-def best_of(command: list[str], runs: int, timeout: float) -> tuple[float | None, str]:
+def best_of(
+    command: list[str], runs: int, timeout: float, reject: bool = False
+) -> tuple[float | None, str]:
     best = None
     for _ in range(runs):
-        seconds, error = cpu_seconds(command, timeout)
+        seconds, error = cpu_seconds(command, timeout, reject)
         if seconds is None:
             return None, error
         best = seconds if best is None else min(best, seconds)
@@ -664,8 +757,8 @@ def measure(args, name: str, size: int, generate, rust_only: bool, runs: int) ->
     times: dict[str, float | None] = {}
     errors: dict[str, str] = {}
 
-    def record(key, command):
-        times[key], error = best_of(command, runs, args.timeout)
+    def record(key, command, reject=False):
+        times[key], error = best_of(command, runs, args.timeout, reject)
         if error:
             errors[key] = error
 
@@ -680,6 +773,11 @@ def measure(args, name: str, size: int, generate, rust_only: bool, runs: int) ->
         return times, errors
     source = args.out / f"{name}-{size}.ll"
     source.write_text(generated)
+    if name in REJECTED:
+        record("rust as", [str(rust / "llvm-as-rust"), "-o", os.devnull, str(source)], True)
+        if args.cxx_bin and not rust_only:
+            record("C++ as", [str(args.cxx_bin / "llvm-as"), "-o", os.devnull, str(source)], True)
+        return times, errors
     rust_bc = source.with_suffix(".r.bc")
     cxx_bc = source.with_suffix(".c.bc")
 
