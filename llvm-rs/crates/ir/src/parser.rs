@@ -5288,8 +5288,9 @@ fn upgrade_module_flags(module: &mut Module) {
     let mut swift = None;
     let mut appended = Vec::new();
     for root in roots {
-        let Metadata::Node { operands, .. } = module.metadata(root).clone() else {
-            continue;
+        let operands = match module.metadata(root) {
+            Metadata::Node { operands, .. } => operands,
+            _ => continue,
         };
         if operands.len() != 3 {
             continue;
@@ -5305,6 +5306,7 @@ fn upgrade_module_flags(module: &mut Module) {
             .unwrap_or(0);
         let value_id = metadata_operand_id(&operands[2]);
         let mut new_operands = operands.clone();
+        let original_operands = new_operands.clone();
         match key.as_slice() {
             b"Objective-C Image Info Version" => has_objc = true,
             b"Objective-C Class Properties" => has_class_properties = true,
@@ -5363,7 +5365,7 @@ fn upgrade_module_flags(module: &mut Module) {
             }
             _ => {}
         }
-        if new_operands != operands
+        if new_operands != original_operands
             && let Metadata::Node { operands, .. } = module.metadata.get_mut(root)
         {
             *operands = new_operands;
@@ -5444,6 +5446,10 @@ fn upgrade_tbaa_metadata(module: &mut Module) {
     let mut upgraded: FastHashMap<MetadataId, MetadataId> = FastHashMap::default();
     for (function_id, inst_id, attachment) in candidates {
         let old = attachment.node;
+        if let Some(&new) = upgraded.get(&old) {
+            updates.push((function_id, inst_id, attachment, new));
+            continue;
+        }
         let Metadata::Node { operands, .. } = module.metadata(old).clone() else {
             continue;
         };
@@ -5451,10 +5457,6 @@ fn upgrade_tbaa_metadata(module: &mut Module) {
             continue;
         }
         if matches!(operands[0], MetadataOperand::Node(_)) && operands.len() >= 3 {
-            continue;
-        }
-        if let Some(&new) = upgraded.get(&old) {
-            updates.push((function_id, inst_id, attachment, new));
             continue;
         }
         let new = if operands.len() == 3 {
@@ -7074,6 +7076,7 @@ struct Parser<'a> {
     pending_local_callee_addrspaces: Vec<PendingLocalCalleeAddrspace>,
     pending_block_addresses: Vec<(ConstId, FuncId, Symbol)>,
     pending_deref_expressions: Vec<(MetadataId, MetadataId)>,
+    deref_expressions: FastHashMap<MetadataId, MetadataId>,
     implicit_intrinsics: FastHashMap<Symbol, Span>,
     /// Named struct bodies in definition order, with where C++ would
     /// report the struct recursive (see `parse_top_level`).
@@ -7146,6 +7149,7 @@ impl<'a> Parser<'a> {
             pending_local_callee_addrspaces: Vec::new(),
             pending_block_addresses: Vec::new(),
             pending_deref_expressions: Vec::new(),
+            deref_expressions: FastHashMap::default(),
             implicit_intrinsics: FastHashMap::default(),
             struct_definitions: Vec::new(),
             implicit_functions: FastHashMap::default(),
@@ -9427,6 +9431,9 @@ impl<'a> Parser<'a> {
     }
 
     fn deref_expression(&mut self, expression: MetadataId) -> Result<MetadataId> {
+        if let Some(&id) = self.deref_expressions.get(&expression) {
+            return Ok(id);
+        }
         let elements = match self.module.metadata(expression) {
             Metadata::Debug(node) => match &node.kind {
                 DebugKind::Expression { elements } => elements.clone(),
@@ -9435,11 +9442,14 @@ impl<'a> Parser<'a> {
             Metadata::Placeholder => {
                 let id = self.module.add_metadata(Metadata::Placeholder);
                 self.pending_deref_expressions.push((id, expression));
+                self.deref_expressions.insert(expression, id);
                 return Ok(id);
             }
             _ => return Err(self.error("llvm.dbg.addr expression is not a DIExpression")),
         };
-        Ok(self.add_deref_expression(elements))
+        let id = self.add_deref_expression(elements);
+        self.deref_expressions.insert(expression, id);
+        Ok(id)
     }
 
     fn add_deref_expression(&mut self, mut elements: Vec<u64>) -> MetadataId {

@@ -481,6 +481,35 @@ DEBUG_HEAD = """!llvm.dbg.cu = !{!0}
 """
 
 
+@shape(2000, reader_only=True)
+def debug_subprograms_with_many_flags(n):
+    # Every DISubprogram asks for the debug-info version. A module with many
+    # flags must answer that once, not scan all flags per subprogram.
+    # Fixed-width names and ids keep the 8N source exactly 8x the N source.
+    width = 5  # the shape base is 2000, so 8N is 16000
+    flags = ", ".join(f"!{10000 + k}" for k in range(n))
+    s = "!llvm.dbg.cu = !{!0}\n"
+    s += f"!llvm.module.flags = !{{!2, !3, {flags}}}\n"
+    s += '!0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !1, producer: "x", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)\n'
+    s += '!1 = !DIFile(filename: "a.c", directory: "/")\n'
+    s += '!2 = !{i32 2, !"Debug Info Version", i32 3}\n'
+    s += '!3 = !{i32 7, !"Dwarf Version", i32 5}\n'
+    s += "!5 = !DISubroutineType(types: !{})\n"
+    for k in range(n):
+        name = f"{k:0{width}d}"
+        s += f"define void @f{name}() !dbg !{100000 + k} {{\n  ret void\n}}\n"
+        s += (
+            f'!{100000 + k} = distinct !DISubprogram(name: "f{name}", scope: !1, '
+            "file: !1, line: 1, type: !5, unit: !0, "
+            "spFlags: DISPFlagDefinition)\n"
+        )
+    s += "".join(
+        f'!{10000 + k} = !{{i32 7, !"F{k:0{width}d}", i32 {k:<{width}d}}}\n'
+        for k in range(n)
+    )
+    return s
+
+
 @shape(2000)
 def debug_locations(n):
     s = "define void @f(ptr %p) !dbg !4 {\n"
@@ -591,6 +620,22 @@ def loop_metadata_cyclic_diamond(n):
     return s
 
 
+@shape(2000)
+def old_loop_metadata_shared_wide_node(n):
+    # n loops share one wide pre-LLVM-7 loop node. Mapping its vectorizer
+    # properties must happen once per node, not once per attachment.
+    s = ""
+    for k in range(n):
+        s += (
+            f"define void @f{k}() {{\nentry:\n  br label %loop\nloop:\n"
+            "  br label %loop, !llvm.loop !0\n}\n"
+        )
+    s += "!0 = distinct !{" + ", ".join(["!0"] + [f"!{k + 1}" for k in range(n)]) + "}\n"
+    return s + "".join(
+        f'!{k + 1} = !{{!"llvm.vectorizer.unroll", i32 {k}}}\n' for k in range(n)
+    )
+
+
 @shape(1000)
 def loop_metadata_shared_chain(n):
     # n distinct loop IDs share one location-free chain of n tuples. A walk
@@ -622,10 +667,98 @@ def records_on_one_instruction(n):
     return s + f"!{n + 10} = !DILocation(line: 1, scope: !4)\n"
 
 
+@shape(4000)
+def tbaa_shared_wide_node(n):
+    # n instructions share one wide `!tbaa` node. The legacy-TBAA upgrade runs
+    # before invalid tags are stripped, so it must look the node up in its
+    # cache before cloning its operands.
+    operands = ", ".join("i64 0" for _ in range(n))
+    s = "define void @f() {\n"
+    s += "".join("  store i32 0, ptr null, !tbaa !0\n" for _ in range(n))
+    s += "  ret void\n}\n"
+    s += f'!0 = !{{!"x", !1, {operands}}}\n'
+    return s + '!1 = !{!"root"}\n'
+
+
+@shape(4000)
+def debug_shared_wide_attachment(n):
+    # n instructions share one wide non-debug attachment while the module has
+    # valid debug info. Checking that attachment's graph for locations must
+    # not walk the wide tuple once per instruction: only `!dbg` locations can
+    # fail that check.
+    operands = ", ".join("i64 0" for _ in range(n))
+    s = "define void @f() !dbg !4 {\n"
+    s += "".join("  store i32 0, ptr null, !tbaa !10\n" for _ in range(n))
+    s += "  ret void\n}\n" + DEBUG_HEAD
+    s += f'!10 = !{{!"x", !11, {operands}}}\n!11 = !{{!"root"}}\n'
+    return s
+
+
+@shape(4000, reader_only=True)
+def dbg_addr_wide_expression(n):
+    # n `llvm.dbg.addr` calls share one wide DIExpression. Appending DW_OP_deref
+    # must be done once per expression, not once per call. Printing is excluded:
+    # every record's text repeats the whole expression, so the output is
+    # quadratic even when the work is not.
+    expr = ", ".join("DW_OP_plus_uconst, 1" for _ in range(n))
+    s = "declare void @llvm.dbg.addr(metadata, metadata, metadata)\n"
+    s += "define void @f(ptr %p) !dbg !4 {\n"
+    s += "".join(
+        "  call void @llvm.dbg.addr(metadata ptr %p, metadata !7, metadata !8), "
+        "!dbg !9\n"
+        for _ in range(n)
+    )
+    s += "  ret void\n}\n" + DEBUG_HEAD
+    s += '!7 = !DILocalVariable(name: "p", arg: 1, scope: !4, file: !1, line: 1, type: !6)\n'
+    s += f"!8 = !DIExpression({expr})\n"
+    return s + "!9 = !DILocation(line: 1, column: 1, scope: !4)\n"
+
+
+@shape(4000)
+def swiftasync_entry_value_records(n):
+    # A wide parameter attribute list and one entry-value debug record per
+    # attribute: deciding whether the record may target the parameter must not
+    # rescan the whole list for every record.
+    attrs = " ".join(f'"a{k}"' for k in range(n))
+    s = f"define void @f(ptr {attrs} swiftasync %a) !dbg !4 {{\n"
+    s += "".join(
+        "  #dbg_value(ptr %a, !8, !DIExpression(DW_OP_LLVM_entry_value, 1), !9)\n"
+        for _ in range(n)
+    )
+    s += "  ret void\n}\n"
+    s += "!llvm.dbg.cu = !{!0}\n!llvm.module.flags = !{!2, !3}\n"
+    s += (
+        '!0 = distinct !DICompileUnit(language: DW_LANG_C, file: !1, '
+        'producer: "x", isOptimized: false, runtimeVersion: 0, '
+        "emissionKind: FullDebug)\n"
+    )
+    s += '!1 = !DIFile(filename: "a.c", directory: "/")\n'
+    s += '!2 = !{i32 7, !"Dwarf Version", i32 5}\n'
+    s += '!3 = !{i32 2, !"Debug Info Version", i32 3}\n'
+    s += (
+        '!4 = distinct !DISubprogram(name: "f", scope: !1, file: !1, line: 1, '
+        "type: !5, scopeLine: 1, spFlags: DISPFlagDefinition, unit: !0)\n"
+    )
+    s += "!5 = !DISubroutineType(types: !6)\n!6 = !{null, !7}\n"
+    s += '!7 = !DIBasicType(name: "ptr", size: 64, encoding: DW_ATE_unsigned)\n'
+    s += '!8 = !DILocalVariable(name: "a", arg: 1, scope: !4, file: !1, line: 1, type: !7)\n'
+    s += "!9 = !DILocation(line: 1, column: 1, scope: !4)\n"
+    return s
+
+
 @shape(2000)
 def module_flags(n):
     s = "!llvm.module.flags = !{" + ", ".join(f"!{k}" for k in range(n)) + "}\n"
     return s + "".join(f"!{k} = !{{i32 1, !\"f{k}\", i32 {k}}}\n" for k in range(n))
+
+
+@shape(4000)
+def module_flags_shared_wide_node(n):
+    # n module-flag roots name one wide node. Looking at the root's shape must
+    # not clone its operands before rejecting it.
+    operands = ", ".join("i32 0" for _ in range(n))
+    s = "!llvm.module.flags = !{" + ", ".join("!0" for _ in range(n)) + "}\n"
+    return s + f'!0 = !{{i32 2, !"Debug Info Version", i32 3, {operands}}}\n'
 
 
 @shape(2000)
@@ -778,6 +911,22 @@ def bit_count_spellings(n):
     return s
 
 
+@shape(2000)
+def bit_count_spellings_with_orders(n):
+    # The same merge as bit_count_spellings, but every retired declaration
+    # also has a use-list directive. Recording which declarations contribute
+    # to the one survivor's new order must not scan the contributors once per
+    # declaration.
+    s = "".join(f"declare i32 @llvm.ctlz.old{k}(i32, i1)\n" for k in range(n))
+    for k in range(n):
+        s += f"define i32 @f{k}(i32 %x) {{\n"
+        s += f"  %a = call i32 @llvm.ctlz.old{k}(i32 %x, i1 false)\n"
+        s += f"  %r = call i32 @llvm.ctlz.old{k}(i32 %a, i1 false)\n"
+        s += "  ret i32 %r\n}\n"
+        s += f"uselistorder ptr @llvm.ctlz.old{k}, {{ 1, 0 }}\n"
+    return s
+
+
 @shape(500)
 def independent_intrinsic_merges_with_orders(n):
     # Every overload has its own canonical declaration, old spelling and
@@ -895,6 +1044,34 @@ def shared_wide_attribute_group(n):
     return f"attributes #0 = {{ {attrs} }}\n" + "".join(
         f"define void @f{k}() #0 {{\n  ret void\n}}\n" for k in range(n)
     )
+
+
+@shape(2000)
+def shared_wide_group_debug_callees(n):
+    # n callee definitions share one wide attribute group, and a debug-bearing
+    # caller calls each of them: checking whether a callee is interposable must
+    # not rescan the shared group once per callee.
+    attrs = " ".join(f'"a{k}"' for k in range(n))
+    s = f"attributes #0 = {{ {attrs} }}\n"
+    s += "".join(f"define void @g{k}() #0 {{\n  ret void\n}}\n" for k in range(n))
+    s += "define void @f() !dbg !4 {\n"
+    s += "".join(f"  call void @g{k}()\n" for k in range(n))
+    s += "  ret void\n}\n"
+    s += "!llvm.dbg.cu = !{!0}\n!llvm.module.flags = !{!2, !3}\n"
+    s += (
+        '!0 = distinct !DICompileUnit(language: DW_LANG_C, file: !1, '
+        'producer: "x", isOptimized: false, runtimeVersion: 0, '
+        "emissionKind: FullDebug)\n"
+    )
+    s += '!1 = !DIFile(filename: "a.c", directory: "/")\n'
+    s += '!2 = !{i32 7, !"Dwarf Version", i32 5}\n'
+    s += '!3 = !{i32 2, !"Debug Info Version", i32 3}\n'
+    s += (
+        '!4 = distinct !DISubprogram(name: "f", scope: !1, file: !1, line: 1, '
+        "type: !5, scopeLine: 1, spFlags: DISPFlagDefinition, unit: !0)\n"
+    )
+    s += "!5 = !DISubroutineType(types: !6)\n!6 = !{null}\n"
+    return s
 
 
 @shape(1000, rust_only=True)
