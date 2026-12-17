@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use llvm_rust_bitcode::{read_bitcode, write_bitcode};
 use llvm_rust_ir::{
-    ConstKind, DebugLocation, InstKind, Instruction, Metadata, MetadataAttachment, parse_module,
-    print_module, verify_module,
+    ConstExpr, ConstKind, Constant, DebugLocation, InstKind, Instruction, Metadata,
+    MetadataAttachment, Operand, parse_module, print_module, verify_module,
 };
 
 fn corpus() -> Vec<PathBuf> {
@@ -5109,6 +5109,49 @@ uselistorder ptr @f, { 3, 2, 1, 0 }
 }
 
 #[test]
+fn shared_nested_aggregate_creates_inner_uses_first() {
+    // LLVM constructs the inner struct before the outer one, so its @f use
+    // is created first even though the outer direct field is written first.
+    // Reusing the shared inner struct from @b must not create another use.
+    let source = r#"declare void @f()
+@a = global { ptr, { ptr } } { ptr @f, { ptr } { ptr @f } }
+@b = global { { ptr } } { { ptr } { ptr @f } }
+uselistorder ptr @f, { 1, 0 }
+"#;
+    let mut module = parse_module(source).expect("parse");
+    assert_eq!(module.use_list_orders[0].indices, vec![0, 1]);
+    assert_eq!(
+        module.bitcode_use_list_record(&module.use_list_orders[0]),
+        Some(vec![1, 0])
+    );
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert_eq!(read.use_list_orders[0].indices, vec![0, 1]);
+}
+
+#[test]
+fn alias_initializer_uses_precede_variable_initializers() {
+    // The reader resolves variables before aliases, then prepends the alias
+    // use, so the alias is first in the final list while @g is first in text.
+    let source = r#"define void @f() {
+  ret void
+}
+@g = global ptr @f
+@a = alias i8, ptr getelementptr (i8, ptr @f, i64 1)
+uselistorder ptr @f, { 1, 0 }
+"#;
+    let mut module = parse_module(source).expect("parse");
+    assert_eq!(module.use_list_orders[0].indices, vec![0, 1]);
+    assert_eq!(
+        module.bitcode_use_list_record(&module.use_list_orders[0]),
+        Some(vec![1, 0])
+    );
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert_eq!(read.use_list_orders[0].indices, vec![0, 1]);
+}
+
+#[test]
 fn declaration_header_operands_keep_their_module_level_order() {
     let source = r#"@g = global i32 0
 declare void @f() prefix ptr @g prologue ptr @g personality ptr @g
@@ -5235,4 +5278,97 @@ fn a_merged_declaration_appends_its_calls_to_the_survivors_order() {
     let bytes = write_bitcode(&mut module).expect("write");
     let read = read_bitcode(&bytes).expect("read");
     assert_eq!(read.use_list_orders[0].indices, vec![1, 2, 0]);
+}
+
+#[test]
+fn deep_constant_graph_decodes_without_recursion() {
+    let source = r#"@deep = global <vscale x 2 x i32> zeroinitializer
+define void @f(i32 %x) {
+entry:
+  %a = add i32 %x, %x
+  ret void
+  uselistorder i32 %x, { 1, 0 }
+}
+"#;
+    let mut module = parse_module(source).expect("parse");
+    let symbol = module.intern("deep");
+    let id = module.global_named(symbol).expect("deep");
+    let i32_ty = module.types.int(32);
+    let ty = module.types.vector(i32_ty, 2, true);
+    let mut value = module.const_zero(ty);
+    let mask = module.const_zero(ty);
+    for _ in 0..50000 {
+        value = module.add_constant(Constant::new(
+            ty,
+            ConstKind::Expr(ConstExpr::ShuffleVector {
+                lhs: Operand::constant(ty, value),
+                rhs: Operand::constant(ty, value),
+                mask: Operand::constant(ty, mask),
+            }),
+        ));
+    }
+    module.globals[id].ty = ty;
+    module.globals[id].init = Some(value);
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert_eq!(read.globals[id].init, Some(value));
+}
+
+#[test]
+fn deep_aggregate_type_graph_round_trips_without_recursion() {
+    let source = r#"@deep = global i32 0
+define void @f(i32 %x) {
+entry:
+  %a = add i32 %x, %x
+  ret void
+  uselistorder i32 %x, { 1, 0 }
+}
+"#;
+    let mut module = parse_module(source).expect("parse");
+    let symbol = module.intern("deep");
+    let id = module.global_named(symbol).expect("deep");
+    let mut ty = module.types.int(32);
+    let mut value = module.const_int(ty, 0);
+    for _ in 0..20000 {
+        ty = module.types.array(ty, 1);
+        value = module.const_aggregate(ty, vec![value]);
+    }
+    module.globals[id].ty = ty;
+    module.globals[id].init = Some(value);
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    let text = print_module(&read);
+    assert!(text.contains("zeroinitializer"));
+    assert_eq!(read.globals[id].init, Some(value));
+}
+
+#[test]
+fn deep_removed_constant_graph_round_trips_without_recursion() {
+    let source = r#"@deep = global double 0.0
+define void @f(i32 %x) {
+entry:
+  %a = add i32 %x, %x
+  ret void
+  uselistorder i32 %x, { 1, 0 }
+}
+"#;
+    let mut module = parse_module(source).expect("parse");
+    let symbol = module.intern("deep");
+    let id = module.global_named(symbol).expect("deep");
+    let ty = module.types.float(llvm_rust_ir::FloatKind::Double);
+    let mut value = module.const_float(llvm_rust_ir::FloatKind::Double, 0.0);
+    for _ in 0..50000 {
+        value = module.add_constant(Constant::new(
+            ty,
+            ConstKind::Expr(ConstExpr::Unary {
+                op: 0,
+                value: Operand::constant(ty, value),
+            }),
+        ));
+    }
+    module.globals[id].ty = ty;
+    module.globals[id].init = Some(value);
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert_eq!(read.globals[id].init, Some(value));
 }

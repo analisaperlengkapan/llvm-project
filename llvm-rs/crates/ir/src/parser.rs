@@ -11287,6 +11287,24 @@ impl<'a> Parser<'a> {
         Ok(id)
     }
 
+    fn parse_constant_unrecorded(&mut self, ty: TypeId) -> Result<ConstId> {
+        self.parse_constant_inner(ty)
+    }
+
+    fn record_aggregate_uses(&mut self, id: ConstId) {
+        let len = match &self.module.constant(id).kind {
+            ConstKind::Aggregate(elements) => elements.len(),
+            _ => return,
+        };
+        for index in 0..len {
+            let element = match &self.module.constant(id).kind {
+                ConstKind::Aggregate(elements) => elements[index],
+                _ => unreachable!(),
+            };
+            self.record_constant_use(element);
+        }
+    }
+
     fn record_use(&mut self, key: UseKey) {
         if !self.record_uses {
             return;
@@ -11679,18 +11697,22 @@ impl<'a> Parser<'a> {
                 if !self.eat_punct(']') {
                     loop {
                         let _ = self.parse_type()?;
-                        elems.push(self.parse_constant(elem_ty)?);
+                        elems.push(self.parse_constant_unrecorded(elem_ty)?);
                         if !self.eat_punct(',') {
                             break;
                         }
                     }
                     self.expect_punct(']')?;
                 }
-                Ok(if elems.is_empty() {
-                    self.module.const_poison(ty)
+                let (id, created) = if elems.is_empty() {
+                    (self.module.const_poison(ty), false)
                 } else {
-                    self.const_aggregate(ty, elems)
-                })
+                    self.const_aggregate_created(ty, elems)
+                };
+                if created {
+                    self.record_aggregate_uses(id);
+                }
+                Ok(id)
             }
             TokenKind::Punct('<') => {
                 if self.eat_punct('{') {
@@ -11706,18 +11728,22 @@ impl<'a> Parser<'a> {
                     if !self.eat_punct('>') {
                         loop {
                             let _ = self.parse_type()?;
-                            elems.push(self.parse_constant(elem_ty)?);
+                            elems.push(self.parse_constant_unrecorded(elem_ty)?);
                             if !self.eat_punct(',') {
                                 break;
                             }
                         }
                         self.expect_punct('>')?;
                     }
-                    Ok(if elems.is_empty() {
-                        self.module.const_undef(ty)
+                    let (id, created) = if elems.is_empty() {
+                        (self.module.const_undef(ty), false)
                     } else {
-                        self.const_aggregate(ty, elems)
-                    })
+                        self.const_aggregate_created(ty, elems)
+                    };
+                    if created {
+                        self.record_aggregate_uses(id);
+                    }
+                    Ok(id)
                 }
             }
             TokenKind::Punct('{') => self.parse_struct_constant(ty),
@@ -12362,6 +12388,10 @@ impl<'a> Parser<'a> {
     }
 
     fn const_aggregate(&mut self, ty: TypeId, elems: Vec<ConstId>) -> ConstId {
+        self.const_aggregate_created(ty, elems).0
+    }
+
+    fn const_aggregate_created(&mut self, ty: TypeId, elems: Vec<ConstId>) -> (ConstId, bool) {
         let vector_of_pointers = matches!(
             self.module.types.get(ty),
             Type::Vector { elem, .. } if matches!(self.module.types.get(*elem), Type::Pointer(_))
@@ -12375,24 +12405,32 @@ impl<'a> Parser<'a> {
                 )
             })
         {
-            return self.module.const_null(ty);
+            return (self.module.const_null(ty), false);
         }
         if !elems.is_empty() && elems.iter().all(|elem| self.is_zero_constant(*elem)) {
-            self.module.const_zero(ty)
+            (self.module.const_zero(ty), false)
         } else {
-            self.module.const_aggregate(ty, elems)
+            self.module.const_aggregate_created(ty, elems)
         }
     }
 
     fn is_zero_constant(&self, id: ConstId) -> bool {
-        match &self.module.constant(id).kind {
-            ConstKind::Int(0)
-            | ConstKind::Float(0)
-            | ConstKind::Null
-            | ConstKind::ZeroInitializer => true,
-            ConstKind::Aggregate(elems) => elems.iter().all(|elem| self.is_zero_constant(*elem)),
-            _ => false,
+        let mut seen = FastHashSet::default();
+        let mut stack = vec![id];
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            match &self.module.constant(id).kind {
+                ConstKind::Int(0)
+                | ConstKind::Float(0)
+                | ConstKind::Null
+                | ConstKind::ZeroInitializer => {}
+                ConstKind::Aggregate(elems) => stack.extend(elems.iter().copied()),
+                _ => return false,
+            }
         }
+        true
     }
 
     fn parse_struct_constant(&mut self, ty: TypeId) -> Result<ConstId> {
@@ -12410,7 +12448,7 @@ impl<'a> Parser<'a> {
                     .struct_body(ty)
                     .and_then(|(fields, _)| fields.get(index).copied())
                     .unwrap_or(ty);
-                elems.push(self.parse_constant(field_ty)?);
+                elems.push(self.parse_constant_unrecorded(field_ty)?);
                 index += 1;
                 if !self.eat_punct(',') {
                     break;
@@ -12418,11 +12456,15 @@ impl<'a> Parser<'a> {
             }
             self.expect_punct('}')?;
         }
-        Ok(if elems.is_empty() {
-            self.module.const_zero(ty)
+        let (id, created) = if elems.is_empty() {
+            (self.module.const_zero(ty), false)
         } else {
-            self.const_aggregate(ty, elems)
-        })
+            self.const_aggregate_created(ty, elems)
+        };
+        if created {
+            self.record_aggregate_uses(id);
+        }
+        Ok(id)
     }
 
     fn parse_value(&mut self, function: &mut Function, ty: TypeId) -> Result<Operand> {
@@ -17092,7 +17134,6 @@ d:
         let module = parse_module(source).expect("parse");
         assert!(verify_module(&module).is_ok());
         let printed = print_module(&module);
-        println!("{printed}");
         assert!(
             printed.contains(
                 "switch i32 %x, label %d [\n    i32 0, label %a\n    i32 1, label %b\n  ]"

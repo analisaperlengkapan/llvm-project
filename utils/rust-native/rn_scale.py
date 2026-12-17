@@ -187,6 +187,36 @@ def named_types_wide(n):
 
 
 @shape(4000)
+def unused_opaque_types(n):
+    return "".join(f"%t{k} = type opaque\n" for k in range(n))
+
+
+@shape(2000)
+def byval_named_types(n):
+    s = "".join(f"%t{k} = type {{ i32 }}\n" for k in range(n))
+    s += "".join(
+        f"define void @f{k}(ptr byval(%t{k}) %p) {{\n  ret void\n}}\n"
+        for k in range(n)
+    )
+    return s
+
+
+@shape(2000)
+def byval_inline_types(n):
+    return "".join(
+        f"define void @f{k}(ptr byval([{k + 1} x i8]) %p) {{\n  ret void\n}}\n"
+        for k in range(n)
+    )
+
+
+@shape(2000)
+def empty_struct_attr_refs(n):
+    s = "".join(f"%t{k} = type {{}}\n" for k in range(n))
+    attrs = " ".join(f'"k{k}"="%t{k}"' for k in range(n))
+    return s + f"define void @f() {attrs} {{\n  ret void\n}}\n"
+
+
+@shape(4000)
 def array_types_distinct(n):
     return "".join(f"@g{k} = global [{k + 1} x i8] zeroinitializer\n" for k in range(n))
 

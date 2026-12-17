@@ -1268,42 +1268,35 @@ impl<'a> Writer<'a> {
         if let Some(id) = self.type_text_cache.borrow().get(needle) {
             return Ok(*id);
         }
-        for (id, _) in self.module.types.iter() {
-            if self.module.types.display(id).to_string() == needle {
-                let index = self.type_index(id)?;
-                self.type_text_cache
-                    .borrow_mut()
-                    .insert(needle.to_string(), index);
-                return Ok(index);
+        if let Some(name) = needle.strip_prefix('%')
+            && let Some(id) = self.module.types.lookup_named(name.trim_matches('"'))
+        {
+            let index = self.type_index(id)?;
+            self.type_text_cache
+                .borrow_mut()
+                .insert(needle.to_string(), index);
+            return Ok(index);
+        }
+        {
+            let mut cache = self.type_text_cache.borrow_mut();
+            for (id, _) in self.module.types.iter() {
+                let Ok(index) = self.type_index(id) else {
+                    continue;
+                };
+                let mut spelled = String::new();
+                write_type(&mut spelled, &self.module.types, id);
+                let compact: String = spelled.chars().filter(|ch| !ch.is_whitespace()).collect();
+                cache.entry(spelled).or_insert(index);
+                cache.entry(compact).or_insert(index);
             }
-            let mut canonical = String::new();
-            write_type(&mut canonical, &self.module.types, id);
-            if canonical == needle {
-                let index = self.type_index(id)?;
-                self.type_text_cache
-                    .borrow_mut()
-                    .insert(needle.to_string(), index);
-                return Ok(index);
-            }
+        }
+        if let Some(id) = self.type_text_cache.borrow().get(needle) {
+            return Ok(*id);
         }
         if !needle.contains('"') {
             let compact: String = needle.chars().filter(|ch| !ch.is_whitespace()).collect();
-            for (id, _) in self.module.types.iter() {
-                let candidate: String = self
-                    .module
-                    .types
-                    .display(id)
-                    .to_string()
-                    .chars()
-                    .filter(|ch| !ch.is_whitespace())
-                    .collect();
-                if candidate == compact {
-                    let index = self.type_index(id)?;
-                    self.type_text_cache
-                        .borrow_mut()
-                        .insert(needle.to_string(), index);
-                    return Ok(index);
-                }
+            if let Some(id) = self.type_text_cache.borrow().get(&compact) {
+                return Ok(*id);
             }
         }
         Err(Error::bitcode(format!(
@@ -5048,37 +5041,46 @@ fn encode_summary_flags(flags: SummaryFlags) -> u64 {
 
 fn enumerate_type_order(module: &Module) -> Vec<TypeId> {
     fn visit(module: &Module, id: TypeId, state: &mut [u8], order: &mut Vec<TypeId>) {
-        let index = id as usize;
-        if state.get(index).copied().unwrap_or(2) != 0 {
-            return;
+        let mut stack = vec![(id, false)];
+        while let Some((id, expanded)) = stack.pop() {
+            let index = id as usize;
+            if expanded {
+                state[index] = 2;
+                order.push(id);
+                continue;
+            }
+            if state.get(index).copied().unwrap_or(2) != 0 {
+                continue;
+            }
+            state[index] = 1;
+            stack.push((id, true));
+            match module.types.get(id) {
+                Type::Array { elem, .. } | Type::Vector { elem, .. } => {
+                    stack.push((*elem, false));
+                }
+                Type::Struct { fields, .. } => {
+                    for field in fields.iter().rev() {
+                        stack.push((*field, false));
+                    }
+                }
+                Type::Target { types, .. } => {
+                    for ty in types.iter().rev() {
+                        stack.push((*ty, false));
+                    }
+                }
+                Type::Function { ret, params, .. } => {
+                    for param in params.iter().rev() {
+                        stack.push((*param, false));
+                    }
+                    stack.push((*ret, false));
+                }
+                _ => {}
+            }
         }
-        state[index] = 1;
-        match module.types.get(id) {
-            Type::Array { elem, .. } => visit(module, *elem, state, order),
-            Type::Vector { elem, .. } => visit(module, *elem, state, order),
-            Type::Struct { fields, .. } => {
-                for field in fields {
-                    visit(module, *field, state, order);
-                }
-            }
-            Type::Target { types, .. } => {
-                for ty in types {
-                    visit(module, *ty, state, order);
-                }
-            }
-            Type::Function { ret, params, .. } => {
-                visit(module, *ret, state, order);
-                for param in params {
-                    visit(module, *param, state, order);
-                }
-            }
-            _ => {}
-        }
-        state[index] = 2;
-        order.push(id);
     }
 
     let mut roots = Vec::new();
+    let mut type_texts = None;
     for global in module.globals.values() {
         roots.push(global.ty);
     }
@@ -5087,17 +5089,22 @@ fn enumerate_type_order(module: &Module) -> Vec<TypeId> {
         for index in 0..function.locals.len() {
             roots.push(function.local_type(index as u32));
         }
-        collect_attribute_type_roots(module, &function.ret_attrs, &mut roots);
-        collect_attribute_type_roots(module, &function.attrs, &mut roots);
+        collect_attribute_type_roots(module, &function.ret_attrs, &mut roots, &mut type_texts);
+        collect_attribute_type_roots(module, &function.attrs, &mut roots, &mut type_texts);
         for index in 0..function.param_count() {
-            collect_attribute_type_roots(module, function.param_attrs(index), &mut roots);
+            collect_attribute_type_roots(
+                module,
+                function.param_attrs(index),
+                &mut roots,
+                &mut type_texts,
+            );
         }
         for (_, inst) in function.insts.iter() {
-            collect_inst_type_roots(module, inst, &mut roots);
+            collect_inst_type_roots(module, inst, &mut roots, &mut type_texts);
         }
     }
     for (_, text) in module.attr_groups() {
-        collect_attribute_text_roots(module, text, &mut roots);
+        collect_attribute_text_roots(module, text, &mut roots, &mut type_texts);
     }
     for (id, constant) in module.constants.iter() {
         match &constant.kind {
@@ -5124,8 +5131,10 @@ fn enumerate_type_order(module: &Module) -> Vec<TypeId> {
 
     let mut state = vec![0u8; module.types.len()];
     let mut order = Vec::with_capacity(module.types.len());
+    let mut used_types = None;
+    let mut name_refs = None;
     for (id, ty) in module.types.iter() {
-        if unused_opaque_type(module, id, ty) {
+        if unused_opaque_type(module, id, ty, &mut used_types, &mut name_refs) {
             continue;
         }
         if !reachable.contains(&id) {
@@ -5205,56 +5214,79 @@ fn push_operand_type(_module: &Module, roots: &mut Vec<TypeId>, operand: &Operan
 }
 
 fn type_named(module: &Module, name: &str) -> Option<TypeId> {
-    module.types.iter().find_map(|(id, ty)| match ty {
-        Type::Struct {
-            name: Some(existing),
-            ..
-        } if existing.as_ref() == name => Some(id),
-        _ => None,
-    })
+    module.types.lookup_named(name)
 }
 
-fn type_from_text(module: &Module, text: &str) -> Option<TypeId> {
+fn type_from_text(
+    module: &Module,
+    text: &str,
+    texts: &mut Option<FastHashMap<String, TypeId>>,
+) -> Option<TypeId> {
     let text = text.trim();
     if let Some(name) = text.strip_prefix('%') {
         return type_named(module, name.trim_matches('"'));
     }
-    let compact: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
-    module.types.iter().find_map(|(id, _)| {
-        let display = module.types.display(id).to_string();
-        if display == text {
-            return Some(id);
+    let texts = texts.get_or_insert_with(|| {
+        let mut texts = FastHashMap::default();
+        for (id, _) in module.types.iter() {
+            let mut spelled = String::new();
+            write_type(&mut spelled, &module.types, id);
+            let compact: String = spelled.chars().filter(|ch| !ch.is_whitespace()).collect();
+            texts.entry(spelled).or_insert(id);
+            texts.entry(compact).or_insert(id);
         }
-        let candidate: String = display.chars().filter(|ch| !ch.is_whitespace()).collect();
-        (candidate == compact).then_some(id)
-    })
+        texts
+    });
+    if let Some(id) = texts.get(text) {
+        return Some(*id);
+    }
+    if text.contains('"') {
+        return None;
+    }
+    let compact: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+    texts.get(&compact).copied()
 }
 
-fn collect_attribute_text_roots(module: &Module, text: &str, roots: &mut Vec<TypeId>) {
+fn collect_attribute_text_roots(
+    module: &Module,
+    text: &str,
+    roots: &mut Vec<TypeId>,
+    texts: &mut Option<FastHashMap<String, TypeId>>,
+) {
     let mut rest = text;
     while let Some(open) = rest.find('(') {
         let tail = &rest[open + 1..];
         let Some(close) = tail.find(')') else {
             break;
         };
-        if let Some(id) = type_from_text(module, &tail[..close]) {
+        if let Some(id) = type_from_text(module, &tail[..close], texts) {
             roots.push(id);
         }
         rest = &tail[close + 1..];
     }
 }
 
-fn collect_attribute_type_roots(module: &Module, attrs: &[Attribute], roots: &mut Vec<TypeId>) {
+fn collect_attribute_type_roots(
+    module: &Module,
+    attrs: &[Attribute],
+    roots: &mut Vec<TypeId>,
+    texts: &mut Option<FastHashMap<String, TypeId>>,
+) {
     for attr in attrs {
         if let Some((_, Some(text))) = parse_type_attribute(&attr.0)
-            && let Some(id) = type_from_text(module, text)
+            && let Some(id) = type_from_text(module, text, texts)
         {
             roots.push(id);
         }
     }
 }
 
-fn collect_inst_type_roots(module: &Module, inst: &Instruction, roots: &mut Vec<TypeId>) {
+fn collect_inst_type_roots(
+    module: &Module,
+    inst: &Instruction,
+    roots: &mut Vec<TypeId>,
+    texts: &mut Option<FastHashMap<String, TypeId>>,
+) {
     use InstKind::*;
     match &inst.kind {
         Binary { lhs, rhs, .. } | ICmp { lhs, rhs, .. } | FCmp { lhs, rhs, .. } => {
@@ -5315,10 +5347,10 @@ fn collect_inst_type_roots(module: &Module, inst: &Instruction, roots: &mut Vec<
                     push_operand_type(module, roots, input);
                 }
             }
-            collect_attribute_type_roots(module, &data.ret_attrs, roots);
-            collect_attribute_type_roots(module, &data.attrs, roots);
+            collect_attribute_type_roots(module, &data.ret_attrs, roots, texts);
+            collect_attribute_type_roots(module, &data.attrs, roots, texts);
             for attrs in &data.arg_attrs {
-                collect_attribute_type_roots(module, attrs, roots);
+                collect_attribute_type_roots(module, attrs, roots, texts);
             }
         }
         LandingPad { ty, clauses, .. } => {
@@ -5403,89 +5435,109 @@ fn collect_inst_type_roots(module: &Module, inst: &Instruction, roots: &mut Vec<
     }
 }
 
-fn unused_opaque_type(module: &Module, id: TypeId, ty: &Type) -> bool {
-    match ty {
-        Type::Opaque => !type_id_used(module, id),
-        Type::Struct { name, fields, .. } => {
-            name.is_some() && fields.is_empty() && !type_id_used(module, id)
-        }
-        _ => false,
-    }
-}
-
-fn type_id_used(module: &Module, target: TypeId) -> bool {
-    for (id, ty) in module.types.iter() {
-        if id == target || matches!(ty, Type::Opaque) {
-            continue;
-        }
-        if matches!(ty, Type::Struct { name: Some(_), fields, .. } if fields.is_empty()) {
-            continue;
-        }
-        if type_contains(module, id, target) {
-            return true;
-        }
-    }
-    for function in module.functions.values() {
-        for inst in function.insts.values() {
-            if instruction_uses_type(module, &inst.kind, target) {
-                return true;
+fn collect_used_types(module: &Module) -> FastHashSet<TypeId> {
+    let mut used = FastHashSet::default();
+    for (_, ty) in module.types.iter() {
+        match ty {
+            Type::Array { elem, .. } | Type::Vector { elem, .. } => {
+                used.insert(*elem);
             }
+            Type::Struct { fields, .. } => used.extend(fields.iter().copied()),
+            Type::Target { types, .. } => used.extend(types.iter().copied()),
+            Type::Function { ret, params, .. } => {
+                used.insert(*ret);
+                used.extend(params.iter().copied());
+            }
+            _ => {}
+        }
+    }
+    let mut roots = Vec::new();
+    let mut type_texts = None;
+    for function in module.functions.values() {
+        used.insert(function.ty);
+        for inst in function.insts.values() {
+            roots.clear();
+            collect_inst_type_roots(module, inst, &mut roots, &mut type_texts);
+            used.extend(roots.iter().copied());
         }
     }
     for global in module.globals.values() {
-        if global.ty == target {
-            return true;
-        }
-        if let Some(init) = global.init
-            && module.constant(init).ty == target
-        {
-            return true;
+        used.insert(global.ty);
+        if let Some(init) = global.init {
+            used.insert(module.constant(init).ty);
         }
     }
-    for (_, function) in module.functions.iter() {
-        if function.ty == target {
-            return true;
+    for constant in module.constants.values() {
+        used.insert(constant.ty);
+    }
+    used
+}
+
+#[derive(Default)]
+struct NameTrie {
+    nodes: Vec<FastHashMap<u8, usize>>,
+}
+
+impl NameTrie {
+    fn insert(&mut self, bytes: &[u8]) {
+        if self.nodes.is_empty() {
+            self.nodes.push(FastHashMap::default());
+        }
+        let mut node = 0;
+        for &byte in bytes {
+            let next = match self.nodes[node].get(&byte) {
+                Some(&next) => next,
+                None => {
+                    let next = self.nodes.len();
+                    self.nodes.push(FastHashMap::default());
+                    self.nodes[node].insert(byte, next);
+                    next
+                }
+            };
+            node = next;
         }
     }
-    for (_, constant) in module.constants.iter() {
-        if constant.ty == target {
-            return true;
+
+    fn contains_prefix(&self, bytes: &[u8]) -> bool {
+        let mut node = 0;
+        for &byte in bytes {
+            let Some(&next) = self.nodes.get(node).and_then(|edges| edges.get(&byte)) else {
+                return false;
+            };
+            node = next;
         }
+        true
     }
-    let Type::Struct {
-        name: Some(name), ..
-    } = module.types.get(target)
-    else {
-        return false;
-    };
-    let needle = format!("%{name}");
-    if module
-        .attr_groups()
-        .iter()
-        .any(|(_, text)| text.contains(&needle))
-    {
-        return true;
+}
+
+#[derive(Default)]
+struct NameReferences {
+    tokens: NameTrie,
+    summary: FastHashSet<String>,
+}
+
+fn add_percent_tokens(text: &str, tokens: &mut NameTrie) {
+    let mut rest = text;
+    while let Some(offset) = rest.find('%') {
+        let tail = &rest[offset..];
+        let end = tail[1..].find('%').map_or(tail.len(), |next| next + 1);
+        tokens.insert(&tail.as_bytes()[..end]);
+        rest = &tail[end..];
     }
-    if let Some(summary) = &module.summary
-        && (summary
-            .type_ids
-            .iter()
-            .any(|id| id.name == needle || id.name.as_str() == &**name)
-            || summary
-                .type_id_vtables
-                .iter()
-                .any(|table| table.name == needle || table.name.as_str() == &**name))
-    {
-        return true;
+}
+
+fn collect_name_references(module: &Module) -> NameReferences {
+    let mut references = NameReferences::default();
+    for (_, text) in module.attr_groups() {
+        add_percent_tokens(text, &mut references.tokens);
     }
-    let references = |attrs: &[Attribute]| attrs.iter().any(|attr| attr.0.contains(&needle));
     for function in module.functions.values() {
-        if references(&function.ret_attrs) || references(&function.attrs) {
-            return true;
+        for attr in function.ret_attrs.iter().chain(function.attrs.iter()) {
+            add_percent_tokens(&attr.0, &mut references.tokens);
         }
         for index in 0..function.param_count() {
-            if references(function.param_attrs(index)) {
-                return true;
+            for attr in function.param_attrs(index) {
+                add_percent_tokens(&attr.0, &mut references.tokens);
             }
         }
         for inst in function.insts.values() {
@@ -5495,90 +5547,51 @@ fn type_id_used(module: &Module, target: TypeId) -> bool {
                 | InstKind::CallBr { data, .. } => data,
                 _ => continue,
             };
-            if references(&data.ret_attrs) || references(&data.attrs) {
-                return true;
+            for attr in data.ret_attrs.iter().chain(data.attrs.iter()) {
+                add_percent_tokens(&attr.0, &mut references.tokens);
             }
-            if data.arg_attrs.iter().any(|attrs| references(attrs)) {
-                return true;
+            for attrs in &data.arg_attrs {
+                for attr in attrs.iter() {
+                    add_percent_tokens(&attr.0, &mut references.tokens);
+                }
             }
         }
     }
-    false
+    if let Some(summary) = &module.summary {
+        for id in &summary.type_ids {
+            references.summary.insert(id.name.to_string());
+        }
+        for table in &summary.type_id_vtables {
+            references.summary.insert(table.name.to_string());
+        }
+    }
+    references
 }
 
-fn type_matches(module: &Module, ty: TypeId, target: TypeId) -> bool {
-    ty == target || (module.types.is_valid(ty) && type_contains(module, ty, target))
-}
-
-fn instruction_uses_type(module: &Module, kind: &InstKind, target: TypeId) -> bool {
-    let operand = |operand: &Operand| type_matches(module, operand.ty, target);
-    match kind {
-        InstKind::Alloca { elem_ty, .. }
-        | InstKind::Load { ty: elem_ty, .. }
-        | InstKind::VaArg { ty: elem_ty, .. }
-        | InstKind::LandingPad { ty: elem_ty, .. } => type_matches(module, *elem_ty, target),
-        InstKind::Gep {
-            source_ty,
-            ptr,
-            indices,
-            ..
-        } => {
-            type_matches(module, *source_ty, target)
-                || operand(ptr)
-                || indices
-                    .iter()
-                    .any(|index| type_matches(module, index.ty, target) || operand(&index.value))
-        }
-        InstKind::Cast { value, to, .. } => operand(value) || type_matches(module, *to, target),
-        InstKind::Store { value, ptr, .. } | InstKind::AtomicRmw { value, ptr, .. } => {
-            operand(value) || operand(ptr)
-        }
-        InstKind::CmpXchg { data } => operand(&data.ptr) || operand(&data.cmp),
-        InstKind::Call { data, .. }
-        | InstKind::CallBr { data, .. }
-        | InstKind::Invoke { data, .. } => {
-            type_matches(module, data.fn_ty, target)
-                || type_matches(module, data.ret_ty, target)
-                || operand(&data.callee)
-                || data.args.iter().any(operand)
-        }
-        InstKind::Phi { incoming, .. } => incoming.iter().any(|(value, _)| operand(value)),
-        InstKind::Select {
-            cond,
-            on_true,
-            on_false,
-            ..
-        } => operand(cond) || operand(on_true) || operand(on_false),
-        InstKind::ExtractValue { aggregate, .. } => operand(aggregate),
-        InstKind::InsertValue { data } => operand(&data.aggregate),
-        InstKind::Resume { value } | InstKind::IndirectBr { address: value, .. } => operand(value),
-        InstKind::Ret { value } => value.is_some_and(|value| operand(&value)),
-        InstKind::CondBr { cond, .. } => operand(cond),
-        InstKind::Switch { value, .. } => operand(value),
-        _ => false,
-    }
-}
-
-fn type_contains(module: &Module, id: TypeId, target: TypeId) -> bool {
-    if id == target {
-        return true;
-    }
-    if !module.types.is_valid(id) {
-        return false;
-    }
-    match module.types.get(id) {
-        Type::Array { elem, .. } | Type::Vector { elem, .. } => {
-            type_contains(module, *elem, target)
-        }
-        Type::Struct { fields, .. } => fields
-            .iter()
-            .any(|field| type_contains(module, *field, target)),
-        Type::Target { types, .. } => types.iter().any(|ty| type_contains(module, *ty, target)),
-        Type::Function { ret, params, .. } => {
-            type_contains(module, *ret, target)
-                || params
-                    .iter()
-                    .any(|param| type_contains(module, *param, target))
+fn unused_opaque_type(
+    module: &Module,
+    id: TypeId,
+    ty: &Type,
+    used: &mut Option<FastHashSet<TypeId>>,
+    names: &mut Option<NameReferences>,
+) -> bool {
+    match ty {
+        Type::Opaque => !used
+            .get_or_insert_with(|| collect_used_types(module))
+            .contains(&id),
+        Type::Struct { name, fields, .. } if name.is_some() && fields.is_empty() => {
+            if used
+                .get_or_insert_with(|| collect_used_types(module))
+                .contains(&id)
+            {
+                return false;
+            }
+            let name = name.as_deref().expect("named struct");
+            let references = names.get_or_insert_with(|| collect_name_references(module));
+            let needle = format!("%{name}");
+            !(references.tokens.contains_prefix(needle.as_bytes())
+                || references.summary.contains(&needle)
+                || references.summary.contains(name))
         }
         _ => false,
     }
