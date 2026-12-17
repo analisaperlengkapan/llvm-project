@@ -5073,6 +5073,42 @@ uselistorder ptr @g, { 5, 4, 3, 2, 1, 0 }
 }
 
 #[test]
+fn aggregate_initializer_function_uses_keep_forward_global_order() {
+    let source = r#"declare void @f()
+@a = global { ptr } { ptr @f }
+@b = global { ptr, i32 } { ptr @f, i32 7 }
+uselistorder ptr @f, { 1, 0 }
+"#;
+    let mut module = parse_module(source).expect("parse");
+    assert_eq!(module.use_list_orders[0].indices, vec![0, 1]);
+    assert_eq!(
+        module.bitcode_use_list_record(&module.use_list_orders[0]),
+        Some(vec![0, 1])
+    );
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert_eq!(read.use_list_orders[0].indices, vec![0, 1]);
+}
+
+#[test]
+fn aggregate_initializer_fields_materialize_in_reverse_operand_order() {
+    let source = r#"declare void @f()
+@a = global { ptr, ptr, i32 } { ptr @f, ptr @f, i32 1 }
+@b = global { ptr, ptr, i32 } { ptr @f, ptr @f, i32 2 }
+uselistorder ptr @f, { 3, 2, 1, 0 }
+"#;
+    let mut module = parse_module(source).expect("parse");
+    assert_eq!(module.use_list_orders[0].indices, vec![0, 1, 2, 3]);
+    assert_eq!(
+        module.bitcode_use_list_record(&module.use_list_orders[0]),
+        Some(vec![1, 0, 3, 2])
+    );
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert_eq!(read.use_list_orders[0].indices, vec![0, 1, 2, 3]);
+}
+
+#[test]
 fn declaration_header_operands_keep_their_module_level_order() {
     let source = r#"@g = global i32 0
 declare void @f() prefix ptr @g prologue ptr @g personality ptr @g

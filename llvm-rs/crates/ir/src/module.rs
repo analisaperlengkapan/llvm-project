@@ -653,6 +653,10 @@ enum UseEdge {
         operand: u32,
     },
     Global(GlobalId),
+    ConstOperand {
+        constant: ConstId,
+        operand: u32,
+    },
     FunctionPart {
         function: FuncId,
         part: u8,
@@ -6517,6 +6521,79 @@ impl Module {
         ids
     }
 
+    fn constant_use_key(&self, constant: ConstId) -> Option<(UseListTarget, Option<FuncId>)> {
+        match &self.constant(constant).kind {
+            ConstKind::Function(function) => Some((UseListTarget::Function(*function), None)),
+            ConstKind::Global(global) => Some((UseListTarget::Global(*global), None)),
+            ConstKind::Int(_)
+            | ConstKind::Float(_)
+            | ConstKind::Float128(_)
+            | ConstKind::Null
+            | ConstKind::Undef
+            | ConstKind::Poison
+            | ConstKind::ZeroInitializer => Some((UseListTarget::Const(constant), None)),
+            ConstKind::Aggregate(_)
+            | ConstKind::String(_)
+            | ConstKind::MetadataString(_)
+            | ConstKind::Expr(_)
+            | ConstKind::BlockAddress { .. }
+            | ConstKind::InlineAsm(_) => None,
+        }
+    }
+
+    fn collect_constant_use_edges(
+        &self,
+        constant: ConstId,
+        requested: &FastHashSet<(UseListTarget, Option<FuncId>)>,
+        visited: &mut FastHashSet<ConstId>,
+        edges: &mut Vec<((UseListTarget, Option<FuncId>), UseEdge)>,
+    ) {
+        if !visited.insert(constant) {
+            return;
+        }
+        match &self.constant(constant).kind {
+            ConstKind::Aggregate(elements) => {
+                for (index, element) in elements.iter().enumerate() {
+                    if let Some(key) = self.constant_use_key(*element)
+                        && requested.contains(&key)
+                    {
+                        edges.push((
+                            key,
+                            UseEdge::ConstOperand {
+                                constant,
+                                operand: index as u32,
+                            },
+                        ));
+                    }
+                    self.collect_constant_use_edges(*element, requested, visited, edges);
+                }
+            }
+            ConstKind::Expr(expr) => {
+                let mut operand = 0;
+                for_each_const_expr_operand(expr, |value| {
+                    let key = match value.kind() {
+                        OperandKind::Function(function) => {
+                            Some((UseListTarget::Function(function), None))
+                        }
+                        OperandKind::Global(global) => Some((UseListTarget::Global(global), None)),
+                        OperandKind::Const(id) => self.constant_use_key(id),
+                        OperandKind::Local(_) | OperandKind::Metadata(_) => None,
+                    };
+                    if let Some(key) = key
+                        && requested.contains(&key)
+                    {
+                        edges.push((key, UseEdge::ConstOperand { constant, operand }));
+                    }
+                    if let OperandKind::Const(id) = value.kind() {
+                        self.collect_constant_use_edges(id, requested, visited, edges);
+                    }
+                    operand += 1;
+                });
+            }
+            _ => {}
+        }
+    }
+
     fn use_list_key(order: &UseListOrder) -> (UseListTarget, Option<FuncId>) {
         match order.target {
             UseListTarget::Local(_) => (order.target, order.function),
@@ -6549,31 +6626,60 @@ impl Module {
 
         // Global initializers are created at their definition position, which
         // can follow a function that uses the same value.
-        let mut global_units: Vec<(u32, (UseListTarget, Option<FuncId>), UseEdge)> = self
+        let mut global_defs: Vec<(u32, GlobalId, ConstId)> = self
             .globals
             .iter()
             .filter_map(|(global, value)| {
                 let init = value.init?;
-                if !self.types.is_valid(value.ty) {
-                    return None;
-                }
-                let key = match &self.constant(init).kind {
-                    ConstKind::Function(id) => (UseListTarget::Function(*id), None),
-                    ConstKind::Global(id) => (UseListTarget::Global(*id), None),
-                    _ => (UseListTarget::Const(init), None),
-                };
-                requested.contains(&key).then_some((
+                self.types.is_valid(value.ty).then_some((
                     self.global_order_of(global),
-                    key,
-                    UseEdge::Global(global),
+                    global,
+                    init,
                 ))
             })
             .collect();
-        if !global_units.windows(2).all(|pair| pair[0].0 <= pair[1].0) {
-            global_units.sort_unstable_by_key(|(order, _, _)| *order);
+        if !global_defs.windows(2).all(|pair| pair[0].0 <= pair[1].0) {
+            global_defs.sort_unstable_by_key(|(order, _, _)| *order);
         }
-        for (_, key, edge) in &global_units {
-            groups.entry(*key).or_default().global.push(*edge);
+        let constant_key = |id: ConstId| match &self.constant(id).kind {
+            ConstKind::Function(function) => (UseListTarget::Function(*function), None),
+            ConstKind::Global(global) => (UseListTarget::Global(*global), None),
+            _ => (UseListTarget::Const(id), None),
+        };
+
+        // Text creates global initializer uses in source order. The bitcode
+        // reader resolves initializers last-to-first and prepends each use,
+        // which leaves globals in forward order but operands reversed within
+        // each initializer.
+        let mut global_units: Vec<(u32, Vec<((UseListTarget, Option<FuncId>), UseEdge)>)> =
+            Vec::new();
+        let mut visited_forward: FastHashSet<ConstId> = FastHashSet::default();
+        for (order, global, init) in &global_defs {
+            let mut unit = Vec::new();
+            let key = constant_key(*init);
+            if requested.contains(&key) {
+                unit.push((key, UseEdge::Global(*global)));
+            }
+            self.collect_constant_use_edges(*init, &requested, &mut visited_forward, &mut unit);
+            if !unit.is_empty() {
+                global_units.push((*order, unit));
+            }
+        }
+
+        let mut materialized_global = Vec::new();
+        let mut visited_reverse: FastHashSet<ConstId> = FastHashSet::default();
+        for (_, global, init) in global_defs.iter().rev() {
+            let mut unit = Vec::new();
+            let key = constant_key(*init);
+            if requested.contains(&key) {
+                unit.push((key, UseEdge::Global(*global)));
+            }
+            self.collect_constant_use_edges(*init, &requested, &mut visited_reverse, &mut unit);
+            materialized_global.extend(unit);
+        }
+        materialized_global.reverse();
+        for (key, edge) in materialized_global {
+            groups.entry(key).or_default().global.push(edge);
         }
 
         let mut function_units: Vec<(u32, Vec<((UseListTarget, Option<FuncId>), UseEdge)>)> =
@@ -6663,8 +6769,10 @@ impl Module {
                 || (global_index < global_units.len()
                     && global_units[global_index].0 <= function_units[function_index].0);
             if take_global {
-                let (_, key, edge) = global_units[global_index];
-                groups.entry(key).or_default().creation.push(edge);
+                let (_, edges) = &global_units[global_index];
+                for (key, edge) in edges {
+                    groups.entry(*key).or_default().creation.push(*edge);
+                }
                 global_index += 1;
             } else {
                 for (key, edge) in &function_units[function_index].1 {
@@ -8346,6 +8454,57 @@ fn is_supported_cast_op(op: CastOp) -> bool {
     )
 }
 
+fn for_each_const_expr_operand(expr: &ConstExpr, mut visit: impl FnMut(&Operand)) {
+    match expr {
+        ConstExpr::Gep(gep) => {
+            visit(&gep.ptr);
+            for index in &gep.indices {
+                visit(&index.value);
+            }
+        }
+        ConstExpr::Cast { value, .. }
+        | ConstExpr::DsoLocalEquivalent { value }
+        | ConstExpr::NoCfi { value } => visit(value),
+        ConstExpr::Unary { value, .. } => visit(value),
+        ConstExpr::Select {
+            cond,
+            true_value,
+            false_value,
+        } => {
+            visit(cond);
+            visit(true_value);
+            visit(false_value);
+        }
+        ConstExpr::Cmp { lhs, rhs, .. } | ConstExpr::Binary { lhs, rhs, .. } => {
+            visit(lhs);
+            visit(rhs);
+        }
+        ConstExpr::InsertElement {
+            vector,
+            value,
+            index,
+        } => {
+            visit(vector);
+            visit(value);
+            visit(index);
+        }
+        ConstExpr::ExtractElement { vector, index } => {
+            visit(vector);
+            visit(index);
+        }
+        ConstExpr::ShuffleVector { lhs, rhs, mask } => {
+            visit(lhs);
+            visit(rhs);
+            visit(mask);
+        }
+        ConstExpr::Ptrauth { operands } => {
+            for operand in operands {
+                visit(operand);
+            }
+        }
+    }
+}
+
 fn for_each_const_expr_operand_mut(expr: &mut ConstExpr, mut visit: impl FnMut(&mut Operand)) {
     match expr {
         ConstExpr::Gep(gep) => {
@@ -8674,7 +8833,13 @@ fn collect_function_uses(
     targets: &FastHashSet<FuncId>,
 ) -> FastHashMap<FuncId, Vec<UseEdge>> {
     let mut uses: FastHashMap<FuncId, Vec<UseEdge>> = FastHashMap::default();
-    for (global, value) in module.globals.iter() {
+    let requested: FastHashSet<(UseListTarget, Option<FuncId>)> = targets
+        .iter()
+        .map(|id| (UseListTarget::Function(*id), None))
+        .collect();
+    let mut visited_constants: FastHashSet<ConstId> = FastHashSet::default();
+    for global in module.ordered_globals() {
+        let value = &module.globals[global];
         let Some(init) = value.init else {
             continue;
         };
@@ -8682,6 +8847,13 @@ fn collect_function_uses(
             && targets.contains(&id)
         {
             uses.entry(id).or_default().push(UseEdge::Global(global));
+        }
+        let mut nested = Vec::new();
+        module.collect_constant_use_edges(init, &requested, &mut visited_constants, &mut nested);
+        for (key, edge) in nested {
+            if let (UseListTarget::Function(id), None) = key {
+                uses.entry(id).or_default().push(edge);
+            }
         }
     }
     for function in module.ordered_functions() {
