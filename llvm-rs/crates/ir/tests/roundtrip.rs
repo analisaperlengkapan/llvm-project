@@ -7797,3 +7797,23 @@ fn many_bit_count_spellings_merge_into_one_declaration() {
         format!("{expected}declare i32 @llvm.ctlz.i32(i32, i1 immarg) #0\n{BIT_COUNT_ATTRS}")
     );
 }
+
+#[test]
+fn uselistorder_counts_a_call_as_a_use_of_its_callee() {
+    // LLParser counts the callee operand of a call, invoke or callbr as a use
+    // of the function or of the local pointer it names, so a directive over
+    // two calls is valid. The oracle at upstream 0170ef86aae8 accepts each.
+    for source in [
+        "declare i32 @g(i32, i1)\ndefine i32 @f(i32 %x) {\n  %r = call i32 @g(i32 %x, i1 true)\n  \
+         %s = call i32 @g(i32 %r, i1 false)\n  ret i32 %s\n}\nuselistorder ptr @g, { 1, 0 }\n",
+        "define i32 @f(i32 %x) {\n  %r = call i32 (i32, i1) @g(i32 %x, i1 true)\n  \
+         %s = call i32 (i32, i1) @g(i32 %r, i1 false)\n  ret i32 %s\n}\n\
+         declare i32 @g(i32, i1)\nuselistorder ptr @g, { 1, 0 }\n",
+        "define void @f(ptr %p) {\n  call void %p()\n  call void %p()\n  ret void\n  \
+         uselistorder ptr %p, { 1, 0 }\n}\n",
+    ] {
+        let module = parse_module(source)
+            .unwrap_or_else(|error| panic!("parse failed: {}", error.render("test.ll", source)));
+        assert_eq!(module.use_list_orders.len(), 1, "{source}");
+    }
+}

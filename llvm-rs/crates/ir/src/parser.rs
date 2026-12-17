@@ -12616,16 +12616,18 @@ impl<'a> Parser<'a> {
                 let quoted = self.peek().quoted;
                 self.advance();
                 let symbol = self.reference_symbol(&name, quoted, span)?;
-                if let Some(id) = self.module.function_named(symbol)
+                // The callee is a use of the function, which a uselistorder
+                // directive counts as LLParser does.
+                let operand = if let Some(id) = self.module.function_named(symbol)
                     && self.module.types.is_valid(self.module.functions[id].ty)
                 {
-                    Ok(Operand::function(self.module.functions[id].ty, id))
+                    Operand::function(self.module.functions[id].ty, id)
                 } else if let Some(id) = self.module.global_named(symbol)
                     && self.module.types.is_valid(self.module.globals[id].ty)
                 {
-                    Ok(Operand::global(self.module.globals[id].ty, id))
+                    Operand::global(self.module.globals[id].ty, id)
                 } else if let Some(id) = self.module.function_named(symbol) {
-                    Ok(Operand::function(INVALID_TYPE, id))
+                    Operand::function(INVALID_TYPE, id)
                 } else {
                     let id = self.module.function_or_insert(symbol);
                     self.implicit_functions.insert(id, symbol);
@@ -12633,8 +12635,10 @@ impl<'a> Parser<'a> {
                     if name.starts_with("llvm.") && !crate::intrinsics::is_known_intrinsic(name) {
                         self.implicit_intrinsics.entry(symbol).or_insert(span);
                     }
-                    Ok(Operand::function(INVALID_TYPE, id))
-                }
+                    Operand::function(INVALID_TYPE, id)
+                };
+                self.record_operand_use(operand)?;
+                Ok(operand)
             }
             TokenKind::Local(_) => {
                 let (name, numeric, _) = self.expect_local()?;
@@ -12658,7 +12662,9 @@ impl<'a> Parser<'a> {
                 if function.local_type(local) == INVALID_TYPE {
                     function.set_local_type(local, callee_ty);
                 }
-                Ok(Operand::local(function.local_type(local), local))
+                let operand = Operand::local(function.local_type(local), local);
+                self.record_operand_use(operand)?;
+                Ok(operand)
             }
             _ => {
                 let ty = self.parse_type()?;
