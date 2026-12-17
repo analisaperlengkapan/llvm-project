@@ -616,6 +616,7 @@ fn read_bitcode_named_impl(
         all_ones_constants: FastHashMap::default(),
         unfilled_constants: 0..0,
         all_ones_blocked: FastHashMap::default(),
+        deferred_bitcasts: FastHashSet::default(),
         pending_bitcast: None,
         values: Vec::with_capacity((bytes.len() / 64).clamp(16, 1 << 22)),
         pending_globals: Vec::new(),
@@ -1022,6 +1023,11 @@ struct Reader {
     /// Aggregates whose all-ones answer waits on an unfilled slot: the
     /// element to resume at (all before it are all ones) and the slot.
     all_ones_blocked: FastHashMap<ConstId, (usize, u32)>,
+    /// Bitcasts of this block whose fold waits for a slot read after them
+    /// (`fold_pending_bitcasts`). Their slots hold the cast expression, but
+    /// until the fold is decided they count as unfilled for
+    /// `all_ones_answer`, so a cast of one of them waits too.
+    deferred_bitcasts: FastHashSet<u32>,
     /// Set by a bitcast whose fold waits on an unfilled slot: its target
     /// type, source type and source. The block's reader folds it once
     /// every slot is filled, as C++ folds when it materializes the value.
@@ -4896,6 +4902,7 @@ impl Reader {
                 self.note_block_address(id, function, block);
             }
             if let Some(cast) = self.pending_bitcast.take() {
+                self.deferred_bitcasts.insert(id.raw());
                 pending_bitcasts.push((id, cast));
             }
         }
@@ -4905,13 +4912,35 @@ impl Reader {
 
     /// Folds the bitcasts whose source was not known when they were read,
     /// now that every slot of their block is filled.
+    ///
+    /// A cast whose source is another of these casts waits until that one is
+    /// decided, as C++ materializes an operand before its user: in record
+    /// order a user could be decided first and stay unfolded, and a second
+    /// write and read would then fold it. Each cast is asked once, and once
+    /// more when the cast it waits for is decided.
     fn fold_pending_bitcasts(&mut self, casts: Vec<(ConstId, (TypeId, TypeId, ConstId))>) {
-        for (id, (target, source_ty, value)) in casts {
+        let mut waiting: FastHashMap<u32, Vec<usize>> = FastHashMap::default();
+        let mut queue: Vec<usize> = (0..casts.len()).rev().collect();
+        while let Some(index) = queue.pop() {
+            let (id, (target, source_ty, value)) = casts[index];
+            if let AllOnes::Pending(slot) = self.all_ones_answer(value)
+                && self.deferred_bitcasts.contains(&slot)
+            {
+                waiting.entry(slot).or_default().push(index);
+                continue;
+            }
             if let Some(kind) = self.fold_bitcast(target, source_ty, value) {
                 self.module.constants[id] = Constant::new(target, kind);
             }
             self.pending_bitcast = None;
+            self.deferred_bitcasts.remove(&id.raw());
+            if let Some(users) = waiting.remove(&id.raw()) {
+                queue.extend(users.into_iter().rev());
+            }
         }
+        // Casts still waiting form a cycle, which the module's cycle check
+        // rejects: they stay expressions.
+        self.deferred_bitcasts.clear_for_reuse();
     }
 
     fn validate_constant_cycles(&self) -> Result<()> {
@@ -7612,6 +7641,7 @@ impl Reader {
                 self.note_block_address(id, function, block);
             }
             if let Some(cast) = self.pending_bitcast.take() {
+                self.deferred_bitcasts.insert(id.raw());
                 pending_bitcasts.push((id, cast));
             }
         }
@@ -7624,6 +7654,12 @@ impl Reader {
             ConstKind::Int(value) => Some(value),
             _ => None,
         }
+    }
+
+    /// A slot not read yet, or a bitcast whose fold waits for one.
+    fn slot_is_pending(&self, slot: u32) -> bool {
+        self.unfilled_constants.contains(&slot)
+            || (!self.deferred_bitcasts.is_empty() && self.deferred_bitcasts.contains(&slot))
     }
 
     #[cfg(test)]
@@ -7651,7 +7687,7 @@ impl Reader {
         while let Some(frame) = stack.pop() {
             match frame {
                 Frame::Eval(current) => {
-                    if self.unfilled_constants.contains(&current.raw()) {
+                    if self.slot_is_pending(current.raw()) {
                         values.push(AllOnes::Pending(current.raw()));
                         continue;
                     }
@@ -7661,7 +7697,7 @@ impl Reader {
                     }
                     let mut start = 0;
                     if let Some(&(resume, slot)) = self.all_ones_blocked.get(&current) {
-                        if self.unfilled_constants.contains(&slot) {
+                        if self.slot_is_pending(slot) {
                             values.push(AllOnes::Pending(slot));
                             continue;
                         }
@@ -12544,6 +12580,7 @@ mod tests {
             all_ones_constants: FastHashMap::default(),
             unfilled_constants: 0..0,
             all_ones_blocked: FastHashMap::default(),
+            deferred_bitcasts: FastHashSet::default(),
             pending_bitcast: None,
             values: Vec::new(),
             pending_globals: Vec::new(),
@@ -12679,6 +12716,80 @@ mod tests {
             let constant = reader.module.constant(ConstId::from_raw(raw));
             assert_eq!(constant.ty, vf);
             assert_eq!(constant.kind, ConstKind::Float(u64::from(u32::MAX)));
+        }
+    }
+
+    #[test]
+    fn a_bitcast_of_a_deferred_bitcast_folds_in_either_record_order() {
+        // One chain, i32 -1 -> <2 x i16> -> <4 x i8>, with the integer read
+        // last. C++ folds both casts when it materializes them; a second
+        // write and read must find nothing left to fold, so both casts fold
+        // on the first read, whichever of them comes first.
+        let orders: [(&str, Vec<(u64, Vec<u64>)>, u32, u32); 2] = [
+            // c0 = bitcast c2 to <2 x i16>; c1 = bitcast c0 to <4 x i8>.
+            (
+                "source first",
+                vec![
+                    (CST_SETTYPE, vec![1]),
+                    (CST_CE_CAST, vec![11, 0, 2]),
+                    (CST_SETTYPE, vec![2]),
+                    (CST_CE_CAST, vec![11, 1, 0]),
+                ],
+                0,
+                1,
+            ),
+            // c0 = bitcast c1 to <4 x i8>; c1 = bitcast c2 to <2 x i16>.
+            (
+                "user first",
+                vec![
+                    (CST_SETTYPE, vec![2]),
+                    (CST_CE_CAST, vec![11, 1, 1]),
+                    (CST_SETTYPE, vec![1]),
+                    (CST_CE_CAST, vec![11, 0, 2]),
+                ],
+                1,
+                0,
+            ),
+        ];
+        for (order, casts, halves, bytes) in orders {
+            let mut reader = test_reader(Vec::new());
+            let i32_ty = reader.module.types.int(32);
+            let i16_ty = reader.module.types.int(16);
+            let i8_ty = reader.module.types.int(8);
+            let v2i16 = reader.module.types.vector(i16_ty, 2, false);
+            let v4i8 = reader.module.types.vector(i8_ty, 4, false);
+            reader.types = vec![i32_ty, v2i16, v4i8];
+            let mut items: Vec<Item> = casts
+                .into_iter()
+                .chain([(CST_SETTYPE, vec![0]), (CST_INTEGER, vec![3])])
+                .map(|(code, operands)| {
+                    Item::Record(Record {
+                        code,
+                        operands: operands.into(),
+                        blob: None,
+                    })
+                })
+                .collect();
+            let block = Block {
+                id: CONSTANTS_BLOCK,
+                code_len: 4,
+                items: std::mem::take(&mut items),
+            };
+            reader
+                .read_constants(&block, true)
+                .unwrap_or_else(|error| panic!("{order}: {error}"));
+            let halves = reader.module.constant(ConstId::from_raw(halves));
+            assert_eq!(
+                (halves.ty, &halves.kind),
+                (v2i16, &ConstKind::Int(0xffff)),
+                "{order}"
+            );
+            let bytes = reader.module.constant(ConstId::from_raw(bytes));
+            assert_eq!(
+                (bytes.ty, &bytes.kind),
+                (v4i8, &ConstKind::Int(0xff)),
+                "{order}"
+            );
         }
     }
 

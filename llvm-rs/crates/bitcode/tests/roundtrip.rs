@@ -5021,3 +5021,35 @@ define void @f(ptr %p) {
         "{printed}"
     );
 }
+
+/// Reads `bytes`, writes the module again and reads that, returning the
+/// text of both reads.
+fn read_write_read(bytes: &[u8], what: &str) -> (String, String) {
+    let mut first = read_bitcode(bytes).unwrap_or_else(|error| panic!("read {what}: {error}"));
+    let first_text = print_module(&first);
+    let again =
+        write_bitcode(&mut first).unwrap_or_else(|error| panic!("write {what} again: {error}"));
+    let second = read_bitcode(&again).unwrap_or_else(|error| panic!("read {what} again: {error}"));
+    (first_text, print_module(&second))
+}
+
+#[test]
+fn writes_a_floating_point_splat_that_a_bitcast_folded_to() {
+    // The reader folds an all-ones bitcast to a vector of floats into a
+    // splat of the element (as LLVM's FoldBitCast does); writing the module
+    // again must encode it, as a CST_FLOAT record of the vector type.
+    let source = "@g = global <2 x float> bitcast (i64 -1 to <2 x float>)\n\
+                  @h = global <2 x double> bitcast (i128 -1 to <2 x double>)\n";
+    let mut module = parse_module(source).expect("parse float splats");
+    let bytes = write_bitcode(&mut module).expect("write float splats");
+    let (first, second) = read_write_read(&bytes, "float splats");
+    assert!(
+        first.contains("@g = global <2 x float> splat (float -nan(0x3FFFFF))"),
+        "{first}"
+    );
+    assert!(
+        first.contains("@h = global <2 x double> splat (double"),
+        "{first}"
+    );
+    assert_eq!(first, second);
+}
