@@ -2617,6 +2617,9 @@ fn bit_count_base(name: &str) -> Option<&'static str> {
 /// overload type. It renames only a valid signature, `T (T, i1)` with T an
 /// integer or integer vector and no varargs, so any other type has none.
 fn bit_count_canonical_name(module: &Module, base: &str, ty: TypeId) -> Option<String> {
+    if !module.types.is_valid(ty) {
+        return None;
+    }
     let Type::Function {
         ret,
         params,
@@ -2648,6 +2651,9 @@ fn bit_count_needs_upgrade(module: &Module, function: &Function, implicit: bool)
     let Some(base) = bit_count_base(name) else {
         return false;
     };
+    if !module.types.is_valid(function.ty) {
+        return false;
+    }
     let Type::Function { params, .. } = module.types.get(function.ty) else {
         return false;
     };

@@ -7715,3 +7715,17 @@ fn valid_bit_count_declarations_take_exactly_the_intrinsic_attributes() {
         assert_eq!(printed_body(&roundtrip(source)), expected, "{source}");
     }
 }
+
+#[test]
+fn global_named_like_a_bit_count_may_be_referenced_before_its_definition() {
+    // A reference that comes before the definition leaves an unresolved
+    // function placeholder with that name and no type; the bit-count upgrade
+    // must skip it instead of reading its type. Expected output from the
+    // oracle at upstream 0170ef86aae8.
+    for source in [
+        "@q = global ptr @llvm.ctlz.i32\n@llvm.ctlz.i32 = global i32 7\n",
+        "@q = global ptr @llvm.cttz\n@llvm.cttz = global i32 7\n",
+    ] {
+        assert_eq!(printed_body(&roundtrip(source)), source);
+    }
+}
