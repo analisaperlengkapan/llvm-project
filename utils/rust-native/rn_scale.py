@@ -39,10 +39,9 @@ It is measured with llvm-dis only:
 that, process start-up dominates). A shape over the limit is measured again
 with three times the runs before it counts: a linear tool grows 5 to 10
 times, a quadratic one about 64, and the second measurement keeps a noisy
-machine from failing the first kind. The limit of 10 is 1.25 times the 8x
-of a perfectly linear tool: it leaves room above n log n growth (10.4x at
-N=1,000) and the worst measured shape (about 9x), and catches n^1.5
-(22.6x) and quadratic (64x).
+machine from failing the first kind. The limit of 8 is the ideal 8x ratio;
+n log n (10.4 at N=1,000) and n^1.5 (22.6) both fail, and the worst measured
+shape is about 7.9x.
 """
 
 from __future__ import annotations
