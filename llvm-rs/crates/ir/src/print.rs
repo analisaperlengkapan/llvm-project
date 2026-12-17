@@ -3173,6 +3173,14 @@ fn collect_constant_types(
     constants: &mut FastHashSet<ConstId>,
     ordered: &mut Vec<TypeId>,
 ) {
+    if !matches!(module.constant(id).kind, ConstKind::Expr(_)) {
+        if !constants.insert(id) {
+            return;
+        }
+        collect_type_order(module, module.constant(id).ty, seen, ordered);
+        return;
+    }
+
     enum Step {
         Type(TypeId),
         Constant(ConstId),
@@ -3327,6 +3335,12 @@ fn collect_type_order(
     seen: &mut FastHashSet<TypeId>,
     ordered: &mut Vec<TypeId>,
 ) {
+    if !matches!(
+        module.types.get(id),
+        Type::Struct { .. } | Type::Array { .. } | Type::Vector { .. } | Type::Function { .. }
+    ) {
+        return;
+    }
     let mut stack = vec![id];
     while let Some(id) = stack.pop() {
         if !seen.insert(id) {
@@ -5185,6 +5199,35 @@ impl ConstantCache {
         if let Some(form) = self.aggregate_forms.get(&id) {
             return *form;
         }
+        let constant = module.constant(id);
+        let ConstKind::Aggregate(elems) = &constant.kind else {
+            let form = AggregateForm {
+                zero: is_zero_constant(module, id),
+                uniform_vector: false,
+            };
+            self.aggregate_forms.insert(id, form);
+            return form;
+        };
+        if !elems
+            .iter()
+            .any(|elem| matches!(module.constant(*elem).kind, ConstKind::Aggregate(_)))
+        {
+            let zero = elems.iter().all(|elem| is_zero_constant(module, *elem));
+            let uniform_vector = !elems.is_empty()
+                && matches!(module.types.get(constant.ty), Type::Vector { .. })
+                && {
+                    let first_kind = &module.constant(elems[0]).kind;
+                    elems
+                        .iter()
+                        .all(|elem| module.constant(*elem).kind == *first_kind)
+                };
+            let form = AggregateForm {
+                zero,
+                uniform_vector,
+            };
+            self.aggregate_forms.insert(id, form);
+            return form;
+        }
         let mut entered = FastHashSet::default();
         let mut stack = vec![(id, false)];
         while let Some((id, expanded)) = stack.pop() {
@@ -5255,6 +5298,13 @@ fn write_constant(module: &Module, id: ConstId, out: &mut String) {
 }
 
 fn write_constant_iter(module: &Module, id: ConstId, out: &mut String, cache: &mut ConstantCache) {
+    if !matches!(
+        module.constant(id).kind,
+        ConstKind::Aggregate(_) | ConstKind::Expr(_)
+    ) {
+        write_constant_cached(module, id, out, cache);
+        return;
+    }
     let mut tasks = vec![ConstantTask::Constant(id)];
     while let Some(task) = tasks.pop() {
         match task {

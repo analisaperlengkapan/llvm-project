@@ -5035,8 +5035,61 @@ fn encode_summary_flags(flags: SummaryFlags) -> u64 {
 }
 
 fn enumerate_type_order(module: &Module) -> Vec<TypeId> {
-    fn visit(module: &Module, id: TypeId, state: &mut [u8], order: &mut Vec<TypeId>) {
-        let mut stack = vec![(id, false)];
+    fn visit(
+        module: &Module,
+        id: TypeId,
+        state: &mut [u8],
+        order: &mut Vec<TypeId>,
+        stack: &mut Vec<(TypeId, bool)>,
+        depth: u32,
+    ) {
+        let index = id as usize;
+        if state.get(index).copied().unwrap_or(2) != 0 {
+            return;
+        }
+        if depth == 0 {
+            visit_iter(module, id, state, order, stack);
+            return;
+        }
+        state[index] = 1;
+        match module.types.get(id) {
+            Type::Array { elem, .. } | Type::Vector { elem, .. } => {
+                visit(module, *elem, state, order, stack, depth - 1);
+            }
+            Type::Struct { fields, .. } => {
+                for field in fields {
+                    visit(module, *field, state, order, stack, depth - 1);
+                }
+            }
+            Type::Target { types, .. } => {
+                for ty in types {
+                    visit(module, *ty, state, order, stack, depth - 1);
+                }
+            }
+            Type::Function { ret, params, .. } => {
+                visit(module, *ret, state, order, stack, depth - 1);
+                for param in params {
+                    visit(module, *param, state, order, stack, depth - 1);
+                }
+            }
+            _ => {}
+        }
+        state[index] = 2;
+        order.push(id);
+    }
+
+    fn visit_iter(
+        module: &Module,
+        id: TypeId,
+        state: &mut [u8],
+        order: &mut Vec<TypeId>,
+        stack: &mut Vec<(TypeId, bool)>,
+    ) {
+        if state.get(id as usize).copied().unwrap_or(2) != 0 {
+            return;
+        }
+        stack.clear();
+        stack.push((id, false));
         while let Some((id, expanded)) = stack.pop() {
             let index = id as usize;
             if expanded {
@@ -5126,9 +5179,17 @@ fn enumerate_type_order(module: &Module) -> Vec<TypeId> {
     }
     let mut reachable_state = vec![0u8; module.types.len()];
     let mut reachable_order = Vec::with_capacity(module.types.len());
+    let mut visit_stack = Vec::new();
     for root in roots {
         if (root as usize) < module.types.len() {
-            visit(module, root, &mut reachable_state, &mut reachable_order);
+            visit(
+                module,
+                root,
+                &mut reachable_state,
+                &mut reachable_order,
+                &mut visit_stack,
+                64,
+            );
         }
     }
     let reachable: FastHashSet<TypeId> = reachable_order.into_iter().collect();
@@ -5144,7 +5205,7 @@ fn enumerate_type_order(module: &Module) -> Vec<TypeId> {
         if !reachable.contains(&id) {
             continue;
         }
-        visit(module, id, &mut state, &mut order);
+        visit(module, id, &mut state, &mut order, &mut visit_stack, 64);
     }
     order
 }
