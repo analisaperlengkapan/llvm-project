@@ -7530,3 +7530,129 @@ fn bit_count_upgrades_follow_the_fixed_parameters_and_integer_types() {
         "{errors:?}"
     );
 }
+
+/// The printed module without comments, blank lines and the source file
+/// name, to compare with what `llvm-as | llvm-dis` prints for the same input.
+fn printed_body(printed: &str) -> String {
+    printed
+        .lines()
+        .filter(|line| {
+            !line.is_empty() && !line.starts_with(';') && !line.starts_with("source_filename")
+        })
+        .map(|line| format!("{line}\n"))
+        .collect()
+}
+
+const BIT_COUNT_ATTRS: &str = "attributes #0 = { nocallback nofree nosync nounwind speculatable \
+                               willreturn memory(none) }\n";
+
+#[test]
+fn bit_count_remangling_derives_the_name_from_the_overload_type() {
+    // remangleIntrinsicFunction renames a valid `T (T, i1)` declaration to
+    // the name Intrinsic::getName derives from T, whatever suffix it was
+    // written with, and UpgradeIntrinsicCall gives its one-argument calls
+    // `i1 false`. Expected output from the oracle at upstream 0170ef86aae8.
+    let call = "define i32 @f(i32 %x) {\n  %r = call i32 @llvm.ctlz.i64(i32 %x)\n  ret i32 %r\n}\n";
+    let declaration = "declare i32 @llvm.ctlz.i64(i32, i1)\n";
+    let expected = format!(
+        "define i32 @f(i32 %x) {{\n  %r = call i32 @llvm.ctlz.i32(i32 %x, i1 false)\n  \
+         ret i32 %r\n}}\ndeclare i32 @llvm.ctlz.i32(i32, i1 immarg) #0\n{BIT_COUNT_ATTRS}"
+    );
+    for source in [
+        format!("{declaration}{call}"),
+        format!("{call}{declaration}"),
+    ] {
+        assert_eq!(printed_body(&roundtrip(&source)), expected, "{source}");
+    }
+    // A call that passes the flag keeps it; only the name changes.
+    let printed = roundtrip(
+        "declare i32 @llvm.ctlz.i64(i32, i1)\n\
+         define i32 @f(i32 %x) {\n  %r = call i32 @llvm.ctlz.i64(i32 %x, i1 true)\n  ret i32 %r\n}\n",
+    );
+    assert!(
+        printed.contains("%r = call i32 @llvm.ctlz.i32(i32 %x, i1 true)")
+            && !printed.contains("llvm.ctlz.i64"),
+        "{printed}"
+    );
+    // Unused declarations, a vector overload and the bare name.
+    let printed = roundtrip(
+        "declare <2 x i8> @llvm.cttz.v4i8(<2 x i8>, i1)\n\
+         declare i16 @llvm.ctlz(i16, i1)\n\
+         declare i32 @llvm.ctlz.i8(i32)\n",
+    );
+    assert_eq!(
+        printed_body(&printed),
+        format!(
+            "declare <2 x i8> @llvm.cttz.v2i8(<2 x i8>, i1 immarg) #0\n\
+             declare i16 @llvm.ctlz.i16(i16, i1 immarg) #0\n\
+             declare i32 @llvm.ctlz.i32(i32, i1 immarg) #0\n{BIT_COUNT_ATTRS}"
+        )
+    );
+    // Two declarations whose suffixes are swapped trade names.
+    let printed = roundtrip(
+        "declare i16 @llvm.cttz.i8(i16, i1)\ndeclare i8 @llvm.cttz.i16(i8, i1)\n\
+         define i8 @f(i8 %x, i16 %y) {\n  %r = call i8 @llvm.cttz.i16(i8 %x)\n  \
+         %s = call i16 @llvm.cttz.i8(i16 %y)\n  ret i8 %r\n}\n",
+    );
+    assert_eq!(
+        printed_body(&printed),
+        format!(
+            "define i8 @f(i8 %x, i16 %y) {{\n  %r = call i8 @llvm.cttz.i8(i8 %x, i1 false)\n  \
+             %s = call i16 @llvm.cttz.i16(i16 %y, i1 false)\n  ret i8 %r\n}}\n\
+             declare i16 @llvm.cttz.i16(i16, i1 immarg) #0\n\
+             declare i8 @llvm.cttz.i8(i8, i1 immarg) #0\n{BIT_COUNT_ATTRS}"
+        )
+    );
+}
+
+#[test]
+fn bit_count_remangling_keeps_an_existing_canonical_declaration() {
+    // remangleIntrinsicFunction reuses a declaration that already has the
+    // derived name and type, in its place, and erases the misnamed one.
+    let body = "define i32 @f(i32 %x) {\n  %r = call i32 @llvm.ctlz.i64(i32 %x)\n  \
+                %s = call i32 @llvm.ctlz.i32(i32 %x, i1 true)\n  ret i32 %r\n}\n";
+    let calls = "define i32 @f(i32 %x) {\n  %r = call i32 @llvm.ctlz.i32(i32 %x, i1 false)\n  \
+                 %s = call i32 @llvm.ctlz.i32(i32 %x, i1 true)\n  ret i32 %r\n}\n";
+    let canonical = "declare i32 @llvm.ctlz.i32(i32, i1 immarg) #0\n";
+    let cases = [
+        (
+            "declare i32 @llvm.ctlz.i64(i32, i1)\ndeclare i32 @llvm.ctlz.i32(i32, i1)\n\
+             declare void @g()\n",
+            format!("{canonical}declare void @g()\n"),
+        ),
+        (
+            "declare void @g()\ndeclare i32 @llvm.ctlz.i32(i32, i1)\n\
+             declare i32 @llvm.ctlz.i64(i32, i1)\ndeclare void @h()\n",
+            format!("declare void @g()\n{canonical}declare void @h()\n"),
+        ),
+        (
+            "declare i32 @llvm.ctlz.i32(i32, i1)\ndeclare i32 @llvm.ctlz.i64(i32, i1)\n",
+            canonical.to_string(),
+        ),
+    ];
+    for (declarations, expected) in cases {
+        let printed = roundtrip(&format!("{declarations}{body}"));
+        assert_eq!(
+            printed_body(&printed),
+            format!("{expected}{calls}{BIT_COUNT_ATTRS}"),
+            "{declarations}"
+        );
+    }
+}
+
+#[test]
+fn remangled_bit_count_declaration_keeps_its_other_references() {
+    // divergence D-0017: C++ rewrites only the calls of a declaration it
+    // upgrades, then erases it with the global's reference still in place.
+    // Rust points every reference at the remangled declaration.
+    let printed = roundtrip(
+        "@p = global ptr @llvm.ctlz.i64\ndeclare i32 @llvm.ctlz.i64(i32, i1)\n\
+         define i32 @f(i32 %x) {\n  %r = call i32 @llvm.ctlz.i64(i32 %x)\n  ret i32 %r\n}\n",
+    );
+    assert!(
+        printed.contains("@p = global ptr @llvm.ctlz.i32\n")
+            && printed.contains("%r = call i32 @llvm.ctlz.i32(i32 %x, i1 false)")
+            && !printed.contains("llvm.ctlz.i64"),
+        "{printed}"
+    );
+}

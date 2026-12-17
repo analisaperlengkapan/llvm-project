@@ -271,9 +271,21 @@ fn finish_parsed_module(
     strip_invalid_tbaa(&mut parser.module);
     parser.module.upgrade_alias_scope_domains();
     upgrade_intrinsic_declarations(&mut parser.module);
+    // Each legacy declaration is looked up again after remangling, by the
+    // name it is remangled to: for ctlz and cttz, the one derived from the
+    // upgraded type.
     let legacy_targets: Vec<(FuncId, Symbol)> = legacy_declarations
         .iter()
-        .map(|id| (*id, parser.module.functions[*id].name))
+        .map(|id| {
+            let function = &parser.module.functions[*id];
+            let canonical = bit_count_base(parser.module.name(function.name))
+                .and_then(|base| bit_count_canonical_name(&parser.module, base, function.ty));
+            let target = match canonical {
+                Some(canonical) => parser.module.intern(&canonical),
+                None => function.name,
+            };
+            (*id, target)
+        })
         .collect();
     remangle_intrinsic_declarations(&mut parser.module);
     upgrade_intrinsic_declarations(&mut parser.module);
@@ -307,18 +319,9 @@ fn finish_parsed_module(
     let mut legacy_ids: Vec<(u32, FuncId)> = legacy_targets
         .into_iter()
         .filter_map(|(old, target)| {
-            let target_name = parser.module.name(target).to_string();
             let id = parser
                 .module
                 .function_named(target)
-                .or_else(|| {
-                    let stripped = target_name.strip_suffix(".p0").filter(|_| {
-                        target_name.starts_with("llvm.ctlz.")
-                            || target_name.starts_with("llvm.cttz.")
-                    })?;
-                    let symbol = parser.module.intern(stripped);
-                    parser.module.function_named(symbol)
-                })
                 .or_else(|| (!parser.module.functions[old].is_placeholder).then_some(old))?;
             // A legacy declaration that collapses onto a pre-existing canonical
             // declaration must not move that declaration.
@@ -2609,28 +2612,44 @@ fn bit_count_base(name: &str) -> Option<&'static str> {
     })
 }
 
+/// The name `remangleIntrinsicFunction` gives a declaration of `base`
+/// (llvm.ctlz or llvm.cttz) of type `ty`: `<base>.<T>`, derived from the
+/// overload type. It renames only a valid signature, `T (T, i1)` with T an
+/// integer or integer vector and no varargs, so any other type has none.
+fn bit_count_canonical_name(module: &Module, base: &str, ty: TypeId) -> Option<String> {
+    let Type::Function {
+        ret,
+        params,
+        varargs: false,
+    } = module.types.get(ty)
+    else {
+        return None;
+    };
+    let [value, flag] = params.as_slice() else {
+        return None;
+    };
+    let integer = match module.types.get(*value) {
+        Type::Int(_) => true,
+        Type::Vector { elem, .. } => matches!(module.types.get(*elem), Type::Int(_)),
+        _ => false,
+    };
+    (value == ret && integer && matches!(module.types.get(*flag), Type::Int(1)))
+        .then(|| format!("{base}.{}", mangle_type(&module.types, *value)))
+}
+
 /// Whether a declaration of llvm.ctlz or llvm.cttz with `function`'s
 /// type is one C++ upgrades: `UpgradeIntrinsicFunction` replaces a
-/// one-argument declaration, and `remangleIntrinsicFunction` a `T (T, i1)`
-/// one whose name is not `<base>.<T>`. LLParser declares an undeclared one
-/// for each call, so its one-argument calls are upgraded too.
+/// one-argument declaration, and `remangleIntrinsicFunction` a valid
+/// `T (T, i1)` one whose name is not the one derived from T. LLParser
+/// declares an undeclared one for each call, so its one-argument calls are
+/// upgraded too.
 fn bit_count_needs_upgrade(module: &Module, function: &Function, implicit: bool) -> bool {
     let name = module.name(function.name);
     let Some(base) = bit_count_base(name) else {
         return false;
     };
-    let Type::Function {
-        ret,
-        params,
-        varargs,
-    } = module.types.get(function.ty)
-    else {
+    let Type::Function { params, .. } = module.types.get(function.ty) else {
         return false;
-    };
-    let integer = |ty: TypeId| match module.types.get(ty) {
-        Type::Int(_) => true,
-        Type::Vector { elem, .. } => matches!(module.types.get(*elem), Type::Int(_)),
-        _ => false,
     };
     match params.as_slice() {
         // UpgradeIntrinsicFunction counts the fixed parameters only, and
@@ -2639,13 +2658,8 @@ fn bit_count_needs_upgrade(module: &Module, function: &Function, implicit: bool)
         [_] => name != base,
         // remangleIntrinsicFunction needs a valid signature: an integer or
         // integer vector, and no varargs.
-        [value, flag] => {
-            !varargs
-                && value == ret
-                && integer(*value)
-                && matches!(module.types.get(*flag), Type::Int(1))
-                && (implicit || name != format!("{base}.{}", mangle_type(&module.types, *value)))
-        }
+        [_, _] => bit_count_canonical_name(module, base, function.ty)
+            .is_some_and(|canonical| implicit || name != canonical),
         _ => false,
     }
 }
@@ -2660,8 +2674,8 @@ fn upgrade_ctlz_signatures(
     implicit: &FastHashMap<FuncId, Symbol>,
 ) -> Result<()> {
     // UpgradeIntrinsicFunction upgrades a declaration that takes one
-    // argument, or whose name it remangles (`.p0`, when the declaration
-    // already has the intrinsic's `T (T, i1)` signature);
+    // argument, or whose name it remangles (one that is not derived from T,
+    // when the declaration already has a valid `T (T, i1)` signature);
     // UpgradeIntrinsicCall then gives that declaration's one-argument calls
     // `i1 false`. A call without the flag to a declaration that needs no
     // upgrade is left as written, and the verifier rejects it as C++ does.
@@ -5732,10 +5746,8 @@ fn remangle_intrinsic_declarations(module: &mut Module) {
         ) {
             return Some("llvm.thread.pointer.p0".to_string());
         }
-        if (name.starts_with("llvm.ctlz.") || name.starts_with("llvm.cttz."))
-            && let Some(stripped) = name.strip_suffix(".p0")
-        {
-            return Some(stripped.to_string());
+        if let Some(base) = bit_count_base(name) {
+            return bit_count_canonical_name(module, base, ty);
         }
         if name.starts_with("llvm.experimental.gc.get.pointer.base.")
             && let Some(stripped) = name.strip_suffix(".p0")
@@ -5839,7 +5851,12 @@ fn remangle_intrinsic_declarations(module: &mut Module) {
     for ((id, canonical), move_to_end) in renames.into_iter().zip(moves_to_end) {
         let canonical = module.intern(&canonical);
         if let Some(existing) = module.function_named(canonical) {
-            let (survivor, victim) = if existing.index() < id.index() {
+            // remangleIntrinsicFunction reuses a declaration that already has
+            // the wanted name and type, which keeps its position; the
+            // bit-count declaration it replaces is erased.
+            let keeps_existing = bit_count_base(module.name(canonical)).is_some()
+                && module.functions[existing].ty == module.functions[id].ty;
+            let (survivor, victim) = if keeps_existing || existing.index() < id.index() {
                 (existing, id)
             } else {
                 (id, existing)
