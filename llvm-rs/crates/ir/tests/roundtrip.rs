@@ -7656,3 +7656,43 @@ fn remangled_bit_count_declaration_keeps_its_other_references() {
         "{printed}"
     );
 }
+
+#[test]
+fn one_parameter_bit_count_upgrades_take_the_intrinsic_attributes() {
+    // UpgradeIntrinsicFunction replaces a one-parameter declaration with
+    // getOrInsertDeclaration's, which has only the intrinsic's attributes:
+    // a `range` written for the old, wider return type is dropped, not
+    // checked against the new one. Expected output from the oracle at
+    // upstream 0170ef86aae8.
+    let declaration = format!("declare i32 @llvm.cttz.i32(i32, i1 immarg) #0\n{BIT_COUNT_ATTRS}");
+    for source in [
+        "declare range(i64 0, 64) i64 @llvm.cttz.i32(i32, ...)\n",
+        "declare range(i64 0, 64) i64 @llvm.cttz.i32(i32)\n",
+    ] {
+        assert_eq!(printed_body(&roundtrip(source)), declaration, "{source}");
+    }
+    let call = "define i32 @f(i32 %x) {\n  %r = call i32 @llvm.cttz.i32(i32 %x)\n  ret i32 %r\n}\n";
+    let printed = roundtrip(&format!(
+        "declare range(i64 0, 64) i64 @llvm.cttz.i32(i32, ...)\n{call}"
+    ));
+    assert_eq!(
+        printed_body(&printed),
+        format!(
+            "define i32 @f(i32 %x) {{\n  %r = call i32 @llvm.cttz.i32(i32 %x, i1 false)\n  \
+             ret i32 %r\n}}\n{declaration}"
+        )
+    );
+    // Nor do its other return, parameter or function attributes.
+    let printed = roundtrip(
+        "declare noundef range(i32 0, 5) i32 @llvm.ctlz.i32(i32 noundef) #1\n\
+         define i32 @f(i32 %x) {\n  %r = call i32 @llvm.ctlz.i32(i32 %x)\n  ret i32 %r\n}\n\
+         attributes #1 = { cold \"foo\"=\"bar\" }\n",
+    );
+    assert_eq!(
+        printed_body(&printed),
+        format!(
+            "define i32 @f(i32 %x) {{\n  %r = call i32 @llvm.ctlz.i32(i32 %x, i1 false)\n  \
+             ret i32 %r\n}}\ndeclare i32 @llvm.ctlz.i32(i32, i1 immarg) #0\n{BIT_COUNT_ATTRS}"
+        )
+    );
+}

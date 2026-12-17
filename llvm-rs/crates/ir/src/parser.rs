@@ -2693,13 +2693,18 @@ fn upgrade_ctlz_signatures(
         };
         if let [value] = params.as_slice() {
             // getOrInsertDeclaration(ctlz, T) declares `T (T, i1)`, whatever
-            // the old declaration returned.
+            // the old declaration returned, with only the intrinsic's own
+            // attributes: none of the old declaration's carries over, so a
+            // `range` written for the old return type does not either.
+            // upgrade_intrinsic_declarations adds the intrinsic's attributes.
             let value = *value;
             let i1 = module.types.int(1);
             let ty = module.types.function(value, vec![value, i1], false);
             let function = &mut module.functions[id];
-            function.add_param(None, i1, empty_attributes());
-            function.ty = ty;
+            function.replace_signature(ty, &[(None, value), (None, i1)]);
+            function.ret_attrs = empty_attributes();
+            function.attrs = empty_attributes();
+            function.set_attr_group(None);
             upgraded.insert(id, ty);
         } else {
             upgraded.insert(id, function.ty);
