@@ -476,6 +476,15 @@ impl BitWriter {
         self.deferred = Some((key, records));
     }
 
+    /// Reserves room for deferred records and their operands when the caller
+    /// knows how many it will emit.
+    pub fn reserve_deferred_records(&mut self, records: usize, operands: usize) {
+        if let Some((_, deferred)) = &mut self.deferred {
+            deferred.records.reserve(records);
+            deferred.operands.reserve(operands);
+        }
+    }
+
     /// Emits buffered records, choosing fixed-width abbreviations for the
     /// record shapes with the largest net bit savings.
     pub fn end_deferred_records(&mut self) {
@@ -1324,7 +1333,7 @@ fn parse_block_body_with_items(
         blockinfo.get(&id).cloned().unwrap_or_default()
     };
     items.clear();
-    items.reserve((size as usize / 2).clamp(4, 4096));
+    items.reserve((size as usize / 2).clamp(4, 65_536));
     let mut current_blockinfo_id = None;
     loop {
         let abbrev = reader.read_bits(code_len)?;

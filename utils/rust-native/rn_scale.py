@@ -34,15 +34,18 @@ It is measured with llvm-dis only:
   rust dis -d      llvm-dis-rust -disable-output (reader only)
   C++ dis          the oracle, for comparison                      (--cxx-bin)
 
---check fails when a Rust tool fails on a shape, or grows more than
---max-growth times from N to 8N (12 by default) while taking at least --min-ms at 8N (below
-that, process start-up dominates). A shape over the limit is measured again
-with three times the runs before it counts: a linear tool grows 5 to 10
-times, a quadratic one about 64, and the second measurement keeps a noisy
-machine from failing the first kind. The limit of 12 is 1.5 times the 8x
-of a perfectly linear tool: it leaves room above n log n growth (10.4x at
-N=1,000) and the worst measured shape (about 10x), and catches n^1.5
-(22.6x) and quadratic (64x).
+--check fails when a Rust tool fails on a shape, or grows faster than its
+input while taking at least --min-ms at 8N (below that, process start-up
+dominates). The growth is normalized to an 8x input: shapes with numbered
+names make the larger source more than 8 times larger (8.9x for some), and a
+linear tool grows with those bytes, not with the count. With G the input
+growth, the gate fails when T(8N)/T(N) > G * --max-growth / 8, so the default
+--max-growth 8 allows no time growth per byte. A shape over the limit is
+measured again with three times the runs before it counts: a linear tool
+grows 5 to 10 times, a quadratic one about 64, and the second measurement
+keeps a noisy machine from failing the first kind. The limit of 8 is the
+ideal ratio for an 8x input; n log n (10.4 at N=1,000) and n^1.5 (22.6) both
+fail, and the worst measured shape is about 7.9x.
 """
 
 from __future__ import annotations
@@ -220,6 +223,18 @@ def constexpr_globals(n):
 def constexpr_operands(n):
     s = "@base = global [16 x i8] zeroinitializer\n"
     return s + "@a = global [%d x ptr] [" % n + ", ".join(f"ptr getelementptr (i8, ptr @base, i64 {k})" for k in range(n)) + "]\n"
+
+
+@shape(4000, rust_only=True)
+def removed_constexpr_per_function(n):
+    # One removed constant expression per small function. Expansion picks a
+    # fresh `constexpr` local in each function; a module-wide dense bitmap
+    # per function makes that n * n.
+    s = "@foo = global i32 0\n"
+    for k in range(n):
+        s += f"define i32 @f{k}() {{\nentry:\n"
+        s += f"  ret i32 or (i32 ptrtoint (ptr @foo to i32), i32 {k + 1})\n}}\n"
+    return s
 
 
 @shape(4000)
@@ -416,6 +431,19 @@ def debug_locations(n):
     s += "".join(f"  store i32 {k}, ptr %p, !dbg !{k + 10}\n" for k in range(n))
     s += "  ret void\n}\n" + DEBUG_HEAD
     return s + "".join(f"!{k + 10} = !DILocation(line: {k + 1}, column: 1, scope: !4)\n" for k in range(n))
+
+
+@shape(2000, rust_only=True)
+def callee_many_attachments_many_calls(n):
+    # A defined callee with n non-debug attachments, called n times. Looking
+    # for its debug subprogram on every call is n * n; cache it per callee.
+    s = "define void @callee() "
+    s += " ".join(f"!k{k} !7" for k in range(n))
+    s += " {\n  ret void\n}\n"
+    s += "define void @f() !dbg !4 {\n"
+    s += "".join("  call void @callee()\n" for _ in range(n))
+    s += "  ret void\n}\n" + DEBUG_HEAD + "!7 = !{}\n"
+    return s
 
 
 @shape(2000)
@@ -694,13 +722,15 @@ def fp16_conversions_one_block(n):
 @shape(4000)
 def struct_return_calls(n):
     # One caller calls n old struct-return intrinsics: rewriting its block
-    # once per declaration made the pass quadratic.
+    # once per declaration made the pass quadratic. The names use a fixed
+    # width so the input itself grows exactly 8x, not 8.18x from longer
+    # indices, which would fail a linear tool.
     s = "%struct.S = type { i32, i32 }\n"
     for k in range(n):
-        s += f"declare %struct.S @llvm.aarch64.neon.ld{k}.v8i8.p0(ptr)\n"
+        s += f"declare %struct.S @llvm.aarch64.neon.ld{k:06d}.v8i8.p0(ptr)\n"
     s += "define void @f(ptr %p) {\n"
     for k in range(n):
-        s += f"  %r{k} = call %struct.S @llvm.aarch64.neon.ld{k}.v8i8.p0(ptr %p)\n"
+        s += f"  %r{k:06d} = call %struct.S @llvm.aarch64.neon.ld{k:06d}.v8i8.p0(ptr %p)\n"
     return s + "  ret void\n}\n"
 
 
@@ -992,15 +1022,22 @@ def best_of(command: list[str], runs: int, timeout: float) -> tuple[float | None
 
 def measure(
     args, name: str, size: int, generate, rust_only: bool, reader_only: bool, runs: int
-) -> tuple[dict, dict]:
+) -> tuple[dict, dict, dict]:
     rust = args.rust_bin
     times: dict[str, float | None] = {}
     errors: dict[str, str] = {}
+    input_bytes: dict[str, int] = {}
 
     def record(key, command):
         times[key], error = best_of(command, runs, args.timeout)
         if error:
             errors[key] = error
+        else:
+            try:
+                input_bytes[key] = os.path.getsize(command[-1])
+            except OSError:
+                # The faked tools in the tests do not write their output.
+                input_bytes[key] = len(generated.encode())
 
     generated = generate(size)
     if isinstance(generated, bytes):
@@ -1010,7 +1047,7 @@ def measure(
         record("rust dis -d", [str(rust / "llvm-dis-rust"), "-disable-output", str(bitcode)])
         if args.cxx_bin and not rust_only:
             record("C++ dis", [str(args.cxx_bin / "llvm-dis"), "-o", os.devnull, str(bitcode)])
-        return times, errors
+        return times, errors, input_bytes
     source = args.out / f"{name}-{size}.ll"
     source.write_text(generated)
     rust_bc = source.with_suffix(".r.bc")
@@ -1024,7 +1061,7 @@ def measure(
         )
         if "rust as" not in errors:
             record("rust dis -d", [str(rust / "llvm-dis-rust"), "-disable-output", str(rust_bc)])
-        return times, errors
+        return times, errors, input_bytes
 
     record("rust as", [str(rust / "llvm-as-rust"), "-o", str(rust_bc), str(source)])
     record("rust as -nv", [str(rust / "llvm-as-rust"), "-disable-verify", "-o", os.devnull, str(source)])
@@ -1036,7 +1073,7 @@ def measure(
         if "C++ as" not in errors:
             record("C++ dis", [str(args.cxx_bin / "llvm-dis"), "-o", os.devnull, str(cxx_bc)])
             record("rust dis (C++)", [str(rust / "llvm-dis-rust"), "-o", os.devnull, str(cxx_bc)])
-    return times, errors
+    return times, errors, input_bytes
 
 
 def positive_int(text: str) -> int:
@@ -1055,8 +1092,15 @@ def main() -> int:
     parser.add_argument("--shape", action="append", default=[], help="only this shape (repeatable)")
     parser.add_argument("--runs", type=positive_int, default=3, help="runs per tool and size, best taken")
     parser.add_argument("--timeout", type=float, default=120.0, help="seconds per run")
-    parser.add_argument("--max-growth", type=float, default=12.0)
-    parser.add_argument("--min-ms", type=float, default=25.0)
+    parser.add_argument(
+        "--max-growth",
+        type=float,
+        default=8.0,
+        help="time per input byte: 8 allows none (default), 10 allows 25%%",
+    )
+    parser.add_argument(
+        "--min-ms", type=float, default=25.0, help="skip shapes faster than this at 8N"
+    )
     parser.add_argument("--check", action="store_true", help="exit 1 on a failure or super-linear growth")
     parser.add_argument("--list", action="store_true", help="list the shapes and exit")
     args = parser.parse_args()
@@ -1074,33 +1118,51 @@ def main() -> int:
     for name, (base, generate, rust_only, reader_only) in SHAPES.items():
         if args.shape and name not in args.shape:
             continue
-        small, small_errors = measure(
+        small, small_errors, small_bytes = measure(
             args, name, base, generate, rust_only, reader_only, args.runs
         )
-        large, large_errors = measure(
+        large, large_errors, large_bytes = measure(
             args, name, base * 8, generate, rust_only, reader_only, args.runs
         )
 
+        def input_growth(key: str) -> float:
+            small_size = small_bytes.get(key, 0)
+            large_size = large_bytes.get(key, 0)
+            return large_size / small_size if small_size and large_size else 1.0
+
         def too_fast_growing() -> list[str]:
-            return [
-                key
-                for key in small
-                if key.startswith("rust")
-                and small.get(key)
-                and large.get(key) is not None
-                and large[key] * 1000 >= args.min_ms
-                and large[key] / small[key] > args.max_growth
-            ]
+            # Compare time and bytes by cross multiplication: a linear tool
+            # has large_time/small_time <= large_bytes/small_bytes, and
+            # --max-growth 8 means no growth per byte.
+            flagged = []
+            for key in small:
+                small_time, large_time = small.get(key), large.get(key)
+                small_size, large_size = small_bytes.get(key), large_bytes.get(key)
+                if (
+                    not key.startswith("rust")
+                    or not small_time
+                    or large_time is None
+                    or large_time * 1000 < args.min_ms
+                    or not small_size
+                    or not large_size
+                ):
+                    continue
+                if (
+                    large_time * small_size
+                    > small_time * large_size * args.max_growth / 8.0 * (1.0 + 1e-9)
+                ):
+                    flagged.append(key)
+            return flagged
 
         if too_fast_growing() and not small_errors and not large_errors:
             # Confirm on a second, longer measurement, which replaces the
             # first pair by pair: mixing the rounds (the best small time of
             # one, the best large time of the other) can make a linear tool
             # look super-linear.
-            again_small, _ = measure(
+            again_small, _, _ = measure(
                 args, name, base, generate, rust_only, reader_only, args.runs * 3
             )
-            again_large, _ = measure(
+            again_large, _, _ = measure(
                 args, name, base * 8, generate, rust_only, reader_only, args.runs * 3
             )
             for key in small:
@@ -1122,7 +1184,9 @@ def main() -> int:
             growth = b / a if a > 0 else float("inf")
             cells.append(f"{key} {a * 1000:.1f}->{b * 1000:.1f} ms ({growth:.1f}x)")
             if key in too_fast_growing():
-                flagged.append(f"{key} grows {growth:.0f}x from N to 8N")
+                flagged.append(
+                    f"{key} grows {growth:.0f}x from N to 8N for {input_growth(key):.2f}x input"
+                )
         print(f"{name} [N={base}]" + ("  <<< " + "; ".join(flagged) if flagged else ""))
         for cell in cells:
             print(f"    {cell}")

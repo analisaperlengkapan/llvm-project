@@ -4,7 +4,7 @@ use std::io::{self, BufWriter, Read, Write};
 use std::path::Path;
 use std::process::exit;
 
-use llvm_rust_bitcode::read_bitcode_named;
+use llvm_rust_bitcode::{read_bitcode_named_for_print, read_bitcode_named_without_output};
 use llvm_rust_ir::{Module, print_module_chunks};
 use llvm_rust_tools::cli::{self, Spec};
 use llvm_rust_tools::mmap_source::MappedSource;
@@ -89,12 +89,17 @@ fn disassemble(argv0: &str, input: &str, output: &str, dont_print: bool) -> Resu
     };
     let module_id = if from_stdin { "<stdin>" } else { input };
     // `ExitOnErr` with the banner "<argv0>: error: ".
-    let mut module = read_bitcode_named(bytes, Some(module_id), |consumed| {
+    let mut release = |consumed| {
         if let Some(mapped) = &mapped {
             mapped.release(consumed);
         }
-    })
-    .map_err(|error| format!("{argv0}: error: {}\n", error.message))?;
+    };
+    let read = if dont_print {
+        read_bitcode_named_without_output(bytes, Some(module_id), &mut release)
+    } else {
+        read_bitcode_named_for_print(bytes, Some(module_id), &mut release)
+    };
+    let mut module = read.map_err(|error| format!("{argv0}: error: {}\n", error.message))?;
     if module.source_filename.is_none() {
         module.source_filename = Some(module_id.to_string());
     }

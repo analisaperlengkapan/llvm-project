@@ -16,7 +16,7 @@ use crate::inst::{
 };
 use crate::linkage::{Linkage, Visibility};
 use crate::summary::ModuleSummary;
-use crate::ty::{FloatKind, INVALID_TYPE, Type, TypeId, TypeTable};
+use crate::ty::{FloatKind, INVALID_TYPE, Type, TypeId, TypeTable, write_u64};
 use crate::value::{Operand, OperandKind};
 
 /// Handle to a global variable.
@@ -703,27 +703,27 @@ impl SplitAttrGroup {
                 spans.push((begin as u32, end as u32));
             }
         };
-        for (offset, ch) in text.char_indices() {
+        for (offset, byte) in text.bytes().enumerate() {
             if in_string {
                 if escaped {
                     escaped = false;
-                } else if ch == '\\' {
+                } else if byte == b'\\' {
                     escaped = true;
-                } else if ch == '"' {
+                } else if byte == b'"' {
                     in_string = false;
                 }
                 continue;
             }
-            match ch {
-                '"' => in_string = true,
-                '(' | '[' | '{' => depth += 1,
-                ')' | ']' | '}' => match depth.checked_sub(1) {
+            match byte {
+                b'"' => in_string = true,
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => match depth.checked_sub(1) {
                     Some(value) => depth = value,
                     None => error = error.or(Some("unbalanced attribute parentheses")),
                 },
-                _ if ch.is_whitespace() && depth == 0 => {
+                _ if byte.is_ascii_whitespace() && depth == 0 => {
                     push(&mut spans, start, offset);
-                    start = offset + ch.len_utf8();
+                    start = offset + 1;
                 }
                 _ => {}
             }
@@ -851,6 +851,7 @@ struct ExpansionNames {
 struct UniqueNames {
     used: FastHashSet<Symbol>,
     next: FastHashMap<&'static str, u32>,
+    scratch: String,
 }
 
 impl UniqueNames {
@@ -858,6 +859,7 @@ impl UniqueNames {
         Self {
             used: used.collect(),
             next: FastHashMap::default(),
+            scratch: String::new(),
         }
     }
 
@@ -869,7 +871,11 @@ impl UniqueNames {
             let symbol = if index == 0 {
                 interner.intern(base)
             } else {
-                interner.intern(&format!("{base}{index}"))
+                let text = &mut self.scratch;
+                text.clear();
+                text.push_str(base);
+                write_u64(text, u64::from(index));
+                interner.intern(text)
             };
             index += 1;
             if self.used.insert(symbol) {
@@ -879,6 +885,9 @@ impl UniqueNames {
         }
     }
 }
+
+const ATTR_GROUP_DENSE_LIMIT: u32 = 1 << 20;
+const FUNCTION_NAME_DENSE_LIMIT: usize = 1 << 20;
 
 #[derive(Debug, Default)]
 pub struct Module {
@@ -922,13 +931,19 @@ pub struct Module {
     /// Group ids come from untrusted textual IR. RandomState prevents an input
     /// from choosing colliding ids for every group.
     attr_group_index: HashMap<u32, usize>,
+    /// Group indices for the dense id range, as `index + 1` (0 is absent).
+    attr_group_dense: Vec<u32>,
     /// Each group's text split into attributes, built on first use and
     /// dropped when a group changes. C++ keeps a group as one uniqued
     /// AttributeSet; without this, every reference to a group would split
     /// its text again, which is quadratic in the size of the module.
-    attr_group_parts: OnceLock<Vec<SplitAttrGroup>>,
+    attr_group_parts: Vec<OnceLock<SplitAttrGroup>>,
+    attr_group_attributes: Vec<Option<Arc<Vec<crate::inst::Attribute>>>>,
     global_names: FastHashMap<Symbol, GlobalId>,
     function_names: FastHashMap<Symbol, FuncId>,
+    /// Function ids by symbol for the dense symbol range, so the reader's
+    /// per-function name lookup does not hash.
+    function_name_dense: Vec<Option<FuncId>>,
     comdat_names: FastHashMap<Symbol, u32>,
     global_order: Vec<u32>,
     function_order: Vec<u32>,
@@ -941,6 +956,9 @@ pub struct Module {
     /// derived from. One upgrade pass can add many locals to one function;
     /// scanning every local for each would be quadratic.
     fresh_local_slots: FastHashMap<FuncId, (usize, u32)>,
+    /// Decimal text for printer-only local slots, indexed by slot.
+    slot_text: String,
+    slot_text_starts: Vec<u32>,
     sync_scopes: Vec<Symbol>,
     pub use_list_orders: Vec<UseListOrder>,
 }
@@ -1015,13 +1033,68 @@ impl Module {
     /// LLVM accepts duplicate `attributes #N` definitions; the last one wins
     /// but the group keeps its original position.
     pub fn push_attr_group(&mut self, id: u32, text: String) {
-        self.attr_group_parts = OnceLock::new();
-        if let Some(index) = self.attr_group_index.get(&id).copied() {
+        self.push_attr_group_with_spans(id, text, None);
+    }
+
+    /// Adds a group whose attribute spans are already known, avoiding a
+    /// second scan of its text.
+    pub fn push_attr_group_with_spans(
+        &mut self,
+        id: u32,
+        text: String,
+        spans: Option<Vec<(u32, u32)>>,
+    ) {
+        self.push_attr_group_with_parts(id, text, spans, None);
+    }
+
+    pub fn push_attr_group_with_parts(
+        &mut self,
+        id: u32,
+        text: String,
+        spans: Option<Vec<(u32, u32)>>,
+        attributes: Option<Arc<Vec<crate::inst::Attribute>>>,
+    ) {
+        let parts = spans.map(|spans| SplitAttrGroup {
+            spans: spans.into_boxed_slice(),
+            error: None,
+        });
+        if let Some(index) = self.attr_group_slot(id) {
             self.attr_groups[index].1 = text;
+            let slot = &mut self.attr_group_parts[index];
+            *slot = OnceLock::new();
+            if let Some(parts) = parts {
+                let _ = slot.set(parts);
+            }
+            self.attr_group_attributes[index] = attributes;
             return;
         }
-        self.attr_group_index.insert(id, self.attr_groups.len());
+        let slot = OnceLock::new();
+        if let Some(parts) = parts {
+            let _ = slot.set(parts);
+        }
+        let index = self.attr_groups.len();
+        if id < ATTR_GROUP_DENSE_LIMIT {
+            let slot = id as usize;
+            if self.attr_group_dense.len() <= slot {
+                self.attr_group_dense.resize(slot + 1, 0);
+            }
+            self.attr_group_dense[slot] = index as u32 + 1;
+        } else {
+            self.attr_group_index.insert(id, index);
+        }
         self.attr_groups.push((id, text));
+        self.attr_group_parts.push(slot);
+        self.attr_group_attributes.push(attributes);
+    }
+
+    pub fn attr_group_attributes(&self, id: u32) -> Option<&Arc<Vec<crate::inst::Attribute>>> {
+        let index = self.attr_group_slot(id)?;
+        self.attr_group_attributes.get(index)?.as_ref()
+    }
+
+    /// Position of an attribute group in definition order, for dense caches.
+    pub fn attr_group_position(&self, id: u32) -> Option<usize> {
+        self.attr_group_slot(id)
     }
 
     /// Edits the attribute groups and refreshes their id index.
@@ -1030,21 +1103,42 @@ impl Module {
         update: impl FnOnce(&mut Vec<(u32, String)>) -> R,
     ) -> R {
         let result = update(&mut self.attr_groups);
-        self.attr_group_parts = OnceLock::new();
+        self.attr_group_parts = self.attr_groups.iter().map(|_| OnceLock::new()).collect();
+        self.attr_group_attributes = vec![None; self.attr_groups.len()];
         self.rebuild_attr_group_index();
         result
     }
 
     fn rebuild_attr_group_index(&mut self) {
         self.attr_group_index.clear_for_reuse();
+        self.attr_group_dense.clear();
         for (index, (id, _)) in self.attr_groups.iter().enumerate() {
-            self.attr_group_index.entry(*id).or_insert(index);
+            if *id < ATTR_GROUP_DENSE_LIMIT {
+                let slot = *id as usize;
+                if self.attr_group_dense.len() <= slot {
+                    self.attr_group_dense.resize(slot + 1, 0);
+                }
+                if self.attr_group_dense[slot] == 0 {
+                    self.attr_group_dense[slot] = index as u32 + 1;
+                }
+            } else {
+                self.attr_group_index.entry(*id).or_insert(index);
+            }
         }
+    }
+
+    fn attr_group_slot(&self, id: u32) -> Option<usize> {
+        if let Some(&slot) = self.attr_group_dense.get(id as usize)
+            && slot != 0
+        {
+            return Some(slot as usize - 1);
+        }
+        self.attr_group_index.get(&id).copied()
     }
 
     /// Returns the text of the first attribute group with `id`.
     pub fn attr_group_text(&self, id: u32) -> Option<&str> {
-        let index = *self.attr_group_index.get(&id)?;
+        let index = self.attr_group_slot(id)?;
         self.attr_groups.get(index).map(|(_, text)| text.as_str())
     }
 
@@ -1054,17 +1148,12 @@ impl Module {
         &self,
         id: u32,
     ) -> Option<std::result::Result<AttrGroupParts<'_>, &'static str>> {
-        let index = *self.attr_group_index.get(&id)?;
+        let index = self.attr_group_slot(id)?;
         let text = self.attr_groups.get(index)?.1.as_str();
-        let split = &self
+        let split = self
             .attr_group_parts
-            .get_or_init(|| {
-                self.attr_groups
-                    .iter()
-                    .map(|(_, text)| SplitAttrGroup::new(text))
-                    .collect()
-            })
-            .get(index)?;
+            .get(index)?
+            .get_or_init(|| SplitAttrGroup::new(text));
         Some(match split.error {
             Some(error) => Err(error),
             None => Ok(AttrGroupParts {
@@ -1172,18 +1261,26 @@ impl Module {
             let mut const_map: Vec<Option<ConstId>> = vec![None; chunk.constants.len()];
             let mut map: Vec<Option<MetadataId>> = vec![None; chunk.metadata.len()];
             let mut resolve: Vec<MetadataId> = chunk.metadata.iter().map(|(id, _)| id).collect();
+            let mut path = Vec::new();
             for (&from, &to) in &chunk_redirects {
                 if from.index() >= resolve.len() || to.index() >= resolve.len() {
                     return None;
                 }
                 let mut target = to;
                 let mut steps = 0;
+                path.clear();
                 while let Some(&next) = chunk_redirects.get(&target) {
+                    path.push(target);
                     target = next;
                     steps += 1;
                     if steps > chunk_redirects.len() {
                         return None;
                     }
+                }
+                // Compress the chain so a long one costs O(n) overall, not
+                // once per redirect that starts below it.
+                for entry in path.drain(..) {
+                    resolve[entry.index()] = target;
                 }
                 resolve[from.index()] = target;
             }
@@ -2158,9 +2255,10 @@ impl Module {
             _ => id.index(),
         };
 
-        let mut parents: FastHashMap<MetadataId, FastHashSet<MetadataId>> = FastHashMap::default();
+        let metadata_len = self.metadata.len();
+        let mut parents: Vec<Vec<MetadataId>> = vec![Vec::new(); metadata_len];
         let mut queue = Vec::new();
-        let mut queued = FastHashSet::default();
+        let mut queued = vec![false; metadata_len];
         for &id in ids {
             let target = resolved_metadata_id(canonical, id);
             if target != id {
@@ -2173,7 +2271,8 @@ impl Module {
             else {
                 continue;
             };
-            if queued.insert(target) {
+            if !queued[target.index()] {
+                queued[target.index()] = true;
                 queue.push(target);
             }
             for operand in operands {
@@ -2182,17 +2281,17 @@ impl Module {
                     continue;
                 };
                 let child = resolved_metadata_id(canonical, *child);
-                parents.entry(child).or_default().insert(target);
+                parents[child.index()].push(target);
             }
         }
 
-        let mut keys: FastHashMap<MetadataId, MetadataNodeKey> = FastHashMap::default();
+        let mut keys: Vec<Option<MetadataNodeKey>> = vec![None; metadata_len];
         let mut nodes: FastHashMap<MetadataNodeKey, MetadataId> = FastHashMap::default();
         let mut cursor = 0;
         while cursor < queue.len() {
             let id = queue[cursor];
             cursor += 1;
-            queued.remove(&id);
+            queued[id.index()] = false;
             let target = resolved_metadata_id(canonical, id);
             if target != id {
                 continue;
@@ -2205,23 +2304,23 @@ impl Module {
                 continue;
             };
             let key = MetadataNodeKey::resolved(operands, canonical);
-            if keys.get(&target) == Some(&key) && nodes.get(&key) == Some(&target) {
+            if keys[target.index()].as_ref() == Some(&key) && nodes.get(&key) == Some(&target) {
                 continue;
             }
-            if let Some(old_key) = keys.remove(&target)
+            if let Some(old_key) = keys[target.index()].take()
                 && nodes.get(&old_key) == Some(&target)
             {
                 nodes.remove(&old_key);
             }
             let Some(existing) = nodes.get(&key).copied() else {
                 nodes.insert(key.clone(), target);
-                keys.insert(target, key);
+                keys[target.index()] = Some(key);
                 continue;
             };
             let existing = resolved_metadata_id(canonical, existing);
             if existing == target {
                 nodes.insert(key.clone(), target);
-                keys.insert(target, key);
+                keys[target.index()] = Some(key);
                 continue;
             }
             let target_rank = rank_of(target);
@@ -2233,20 +2332,21 @@ impl Module {
             };
             canonical.insert(drop, keep);
             for id in [drop, keep] {
-                if let Some(old_key) = keys.remove(&id)
+                if let Some(old_key) = keys[id.index()].take()
                     && nodes.get(&old_key) == Some(&id)
                 {
                     nodes.remove(&old_key);
                 }
             }
             nodes.insert(key.clone(), keep);
-            keys.insert(keep, key);
-            if let Some(moving) = parents.remove(&drop) {
-                let keep_parents = parents.entry(keep).or_default();
-                for &parent in &moving {
+            keys[keep.index()] = Some(key);
+            let moving = std::mem::take(&mut parents[drop.index()]);
+            if !moving.is_empty() {
+                parents[keep.index()].extend(moving);
+                for &parent in &parents[keep.index()] {
                     let parent = resolved_metadata_id(canonical, parent);
-                    keep_parents.insert(parent);
-                    if queued.insert(parent) {
+                    if !queued[parent.index()] {
+                        queued[parent.index()] = true;
                         queue.push(parent);
                     }
                 }
@@ -2255,12 +2355,12 @@ impl Module {
         debug_assert!(
             nodes
                 .iter()
-                .all(|(key, target)| keys.get(target) == Some(key))
+                .all(|(key, target)| { keys[target.index()].as_ref() == Some(key) })
         );
-        debug_assert!(
-            keys.iter()
-                .all(|(target, key)| nodes.get(key) == Some(target))
-        );
+        debug_assert!(keys.iter().enumerate().all(|(index, key)| {
+            key.as_ref()
+                .is_none_or(|key| nodes.get(key).is_some_and(|target| target.index() == index))
+        }));
     }
 
     /// LLVM makes a tuple distinct as soon as substitution creates a self
@@ -2437,12 +2537,24 @@ impl Module {
         // representative. Historical projection instead uses the earliest
         // defined member of each creation-key group, so an unvisited or
         // later-defined twin cannot delay sharing between earlier twins.
-        let mut groups: FastHashMap<MetadataNodeKey, Vec<MetadataId>> = FastHashMap::default();
+        let mut unique_keys: FastHashSet<MetadataNodeKey> = FastHashSet::default();
+        let mut has_duplicates = false;
         for (&id, raw) in &raw_operands {
-            groups
-                .entry(MetadataNodeKey::unresolved(raw, order, id, &self.metadata))
-                .or_default()
-                .push(id);
+            let key = MetadataNodeKey::unresolved(raw, order, id, &self.metadata);
+            if !unique_keys.insert(key) {
+                has_duplicates = true;
+                break;
+            }
+        }
+        drop(unique_keys);
+        let mut groups: FastHashMap<MetadataNodeKey, Vec<MetadataId>> = FastHashMap::default();
+        if has_duplicates {
+            for (&id, raw) in &raw_operands {
+                groups
+                    .entry(MetadataNodeKey::unresolved(raw, order, id, &self.metadata))
+                    .or_default()
+                    .push(id);
+            }
         }
         let mut historical_groups: FastHashMap<MetadataId, Arc<[MetadataId]>> =
             FastHashMap::default();
@@ -3516,6 +3628,8 @@ impl Module {
         let mut attach_stack: Vec<MetadataId> = Vec::new();
         let mut attach_visited: FastHashSet<MetadataId> = FastHashSet::default();
         let mut interposable: FastHashMap<FuncId, bool> = FastHashMap::default();
+        // A callee may be called many times; find its debug subprogram once.
+        let mut dbg_subprograms: FastHashMap<FuncId, bool> = FastHashMap::default();
         for (_, function) in self.functions.iter() {
             let function_sp = function
                 .metadata()
@@ -3582,20 +3696,21 @@ impl Module {
                     let is_interposable = *interposable.entry(callee_id).or_insert_with(|| {
                         self.function_is_interposable(callee, semantic_interposition)
                     });
-                    if !callee.is_declaration
-                        && !is_interposable
-                        && callee.metadata().iter().any(|attachment| {
-                            attachment.kind == "dbg"
-                                && matches!(
-                                    self.metadata(attachment.node),
-                                    Metadata::Debug(node)
-                                        if matches!(
-                                            node.kind,
-                                            crate::debug::DebugKind::Subprogram { .. }
-                                        )
-                                )
-                        })
-                    {
+                    let has_dbg_subprogram =
+                        *dbg_subprograms.entry(callee_id).or_insert_with(|| {
+                            callee.metadata().iter().any(|attachment| {
+                                attachment.kind == "dbg"
+                                    && matches!(
+                                        self.metadata(attachment.node),
+                                        Metadata::Debug(node)
+                                            if matches!(
+                                                node.kind,
+                                                crate::debug::DebugKind::Subprogram { .. }
+                                            )
+                                    )
+                            })
+                        });
+                    if !callee.is_declaration && !is_interposable && has_dbg_subprogram {
                         return true;
                     }
                 }
@@ -4717,7 +4832,7 @@ impl Module {
     pub fn add_function(&mut self, function: Function) -> FuncId {
         let name = function.name;
         let id = self.functions.alloc(function);
-        self.function_names.insert(name, id);
+        self.insert_function_name(name, id);
         self.record_function_order(id);
         id
     }
@@ -4744,7 +4859,52 @@ impl Module {
 
     /// Looks up a function by name.
     pub fn function_named(&self, name: Symbol) -> Option<FuncId> {
+        if let Some(id) = self
+            .function_name_dense
+            .get(name.raw() as usize)
+            .copied()
+            .flatten()
+        {
+            return Some(id);
+        }
         self.function_names.get(&name).copied()
+    }
+
+    fn insert_function_name(&mut self, name: Symbol, id: FuncId) {
+        if (name.raw() as usize) < FUNCTION_NAME_DENSE_LIMIT {
+            self.set_function_name_dense(name, id);
+        } else {
+            self.function_names.insert(name, id);
+        }
+    }
+
+    fn insert_function_name_if_absent(&mut self, name: Symbol, id: FuncId) {
+        if self.function_named(name).is_none() {
+            self.insert_function_name(name, id);
+        }
+    }
+
+    fn remove_function_name_if_matches(&mut self, name: Symbol, id: FuncId) {
+        if let Some(slot) = self.function_name_dense.get_mut(name.raw() as usize)
+            && *slot == Some(id)
+        {
+            *slot = None;
+            return;
+        }
+        if self.function_names.get(&name).copied() == Some(id) {
+            self.function_names.remove(&name);
+        }
+    }
+
+    fn set_function_name_dense(&mut self, name: Symbol, id: FuncId) {
+        let raw = name.raw() as usize;
+        if raw >= FUNCTION_NAME_DENSE_LIMIT {
+            return;
+        }
+        if self.function_name_dense.len() <= raw {
+            self.function_name_dense.resize(raw + 1, None);
+        }
+        self.function_name_dense[raw] = Some(id);
     }
 
     /// Renames a function, keeping its identity and operand references.
@@ -4767,12 +4927,10 @@ impl Module {
         if old == name {
             return;
         }
-        if self.function_names.get(&old).copied() == Some(id) {
-            self.function_names.remove(&old);
-        }
+        self.remove_function_name_if_matches(old, id);
         self.functions[id].name = name;
         self.unnamed_functions.remove(&id);
-        self.function_names.entry(name).or_insert(id);
+        self.insert_function_name_if_absent(name, id);
     }
 
     /// Mach-O has no COMDAT sections; LLVM drops them while reading old bitcode.
@@ -5505,15 +5663,21 @@ impl Module {
                 .blocks_in_order()
                 .map(|(block, _)| block)
                 .collect();
+            let mut pending = Vec::new();
+            // Reuse each block's old instruction buffer as the next block's
+            // output buffer, so a module of many small blocks does not
+            // allocate one vector per block.
+            let mut reordered = Vec::new();
             for block in blocks {
-                let original = self.functions[fid].blocks[block].insts.clone();
-                let mut reordered = Vec::with_capacity(original.len());
-                for inst in original {
+                let original = std::mem::take(&mut self.functions[fid].blocks[block].insts);
+                reordered.clear();
+                reordered.reserve(original.len());
+                for &inst in &original {
                     if matches!(self.functions[fid].insts[inst].kind, InstKind::Phi { .. }) {
                         reordered.push(inst);
                         continue;
                     }
-                    let mut pending = Vec::new();
+                    pending.clear();
                     let mut kind = std::mem::replace(
                         &mut self.functions[fid].insts[inst].kind,
                         InstKind::Ret { value: None },
@@ -5526,10 +5690,11 @@ impl Module {
                         }
                     });
                     self.functions[fid].insts[inst].kind = kind;
-                    reordered.extend(pending);
+                    reordered.append(&mut pending);
                     reordered.push(inst);
                 }
-                self.functions[fid].blocks[block].insts = reordered;
+                self.functions[fid].blocks[block].insts = std::mem::take(&mut reordered);
+                reordered = original;
             }
             self.expand_phi_const_exprs(fid);
         }
@@ -5542,10 +5707,16 @@ impl Module {
             .blocks_in_order()
             .map(|(block, _)| block)
             .collect();
-        // Edge blocks in the order they are made, and by (predecessor, target).
-        let mut edges: Vec<((BlockId, BlockId), BlockId)> = Vec::new();
-        let mut edge_of: FastHashMap<(BlockId, BlockId), BlockId> = FastHashMap::default();
+        // Edge blocks in the order they are made.
+        let mut edges: Vec<((BlockId, BlockId), BlockId)> = Vec::with_capacity(blocks.len());
         for target in blocks {
+            // A target's phis share one edge per predecessor. Most targets have
+            // one or two, where a linear scan beats a map; use the map after
+            // eight so a target with many predecessors stays linear.
+            let mut edge_of = [(BlockId::from_raw(0), BlockId::from_raw(0)); 8];
+            let mut edge_len = 0;
+            let mut edge_map: FastHashMap<BlockId, BlockId> = FastHashMap::default();
+            let mut edge_large = false;
             let phis: Vec<InstId> = self.functions[fid].blocks[target]
                 .insts
                 .iter()
@@ -5555,23 +5726,46 @@ impl Module {
                 })
                 .collect();
             for phi in phis {
-                let (incoming, fastmath) = match &self.functions[fid].insts[phi].kind {
+                let (mut incoming, fastmath) = match &mut self.functions[fid].insts[phi].kind {
                     InstKind::Phi {
                         incoming, fastmath, ..
-                    } => (incoming.clone(), *fastmath),
+                    } => (std::mem::take(incoming), *fastmath),
                     _ => continue,
                 };
-                let mut updated = Vec::with_capacity(incoming.len());
-                // The first value from each predecessor. Searching a list of
-                // them was quadratic in the number of incoming values.
-                let mut seen: FastHashMap<BlockId, Operand> = FastHashMap::default();
-                for (operand, pred) in incoming {
-                    let edge = edge_of.get(&(pred, target)).copied();
-                    if let Some(previous) = seen.get(&pred) {
+                // Rewrite in place: every incoming value yields at most one
+                // output, so the old buffer is also the new one.
+                let mut write = 0;
+                // The first value from each predecessor. Most phis have one or
+                // two incoming values, where a linear scan beats a hash map;
+                // switch to the map after eight to stay linear for wide phis.
+                let mut seen = [(BlockId::from_raw(0), Operand::local(0, 0)); 8];
+                let mut seen_len = 0;
+                let mut seen_map: FastHashMap<BlockId, Operand> = FastHashMap::default();
+                let mut large = false;
+                for read in 0..incoming.len() {
+                    let (operand, pred) = incoming[read];
+                    let edge = if edge_large {
+                        edge_map.get(&pred).copied()
+                    } else {
+                        edge_of[..edge_len]
+                            .iter()
+                            .find(|(seen, _)| *seen == pred)
+                            .map(|(_, edge)| *edge)
+                    };
+                    let previous = if large {
+                        seen_map.get(&pred).copied()
+                    } else {
+                        seen[..seen_len]
+                            .iter()
+                            .find(|(seen, _)| *seen == pred)
+                            .map(|(_, value)| *value)
+                    };
+                    if let Some(previous) = previous {
                         // LLVM keeps a duplicate incoming only while the edge
                         // has not been split off into a constexpr block.
                         if edge.is_none() {
-                            updated.push((*previous, pred));
+                            incoming[write] = (previous, pred);
+                            write += 1;
                         }
                         continue;
                     }
@@ -5582,7 +5776,16 @@ impl Module {
                                 let name = self.unique_block_symbol(fid, "phi.constexpr");
                                 let edge = self.functions[fid].add_block(Some(name));
                                 edges.push(((pred, target), edge));
-                                edge_of.insert((pred, target), edge);
+                                if edge_large {
+                                    edge_map.insert(pred, edge);
+                                } else {
+                                    edge_of[edge_len] = (pred, edge);
+                                    edge_len += 1;
+                                    if edge_len == 8 {
+                                        edge_map.extend(edge_of);
+                                        edge_large = true;
+                                    }
+                                }
                                 edge
                             }
                         };
@@ -5606,13 +5809,21 @@ impl Module {
                     } else {
                         operand
                     };
-                    seen.insert(pred, value);
-                    updated.push((value, pred));
+                    if large {
+                        seen_map.insert(pred, value);
+                    } else {
+                        seen[seen_len] = (pred, value);
+                        seen_len += 1;
+                        if seen_len == 8 {
+                            seen_map.extend(seen);
+                            large = true;
+                        }
+                    }
+                    incoming[write] = (value, pred);
+                    write += 1;
                 }
-                self.functions[fid].insts[phi].kind = InstKind::Phi {
-                    incoming: updated,
-                    fastmath,
-                };
+                incoming.truncate(write);
+                self.functions[fid].insts[phi].kind = InstKind::Phi { incoming, fastmath };
             }
         }
         if edges.is_empty() {
@@ -5620,8 +5831,6 @@ impl Module {
         }
         // Each target's phis are rewritten once for all of its edge blocks,
         // and the blocks are reordered once: per edge, both were linear.
-        let mut redirects: FastHashMap<BlockId, FastHashMap<BlockId, BlockId>> =
-            FastHashMap::default();
         let mut successor_redirects: FastHashMap<BlockId, FastHashMap<BlockId, BlockId>> =
             FastHashMap::default();
         let mut moves = Vec::with_capacity(edges.len());
@@ -5631,7 +5840,6 @@ impl Module {
                 .entry(from)
                 .or_default()
                 .insert(to, edge);
-            redirects.entry(to).or_default().insert(from, edge);
             moves.push((edge, to));
         }
         // One scan of each predecessor's terminator: a switch with many
@@ -5639,8 +5847,18 @@ impl Module {
         for (from, redirect) in successor_redirects {
             self.replace_successors(fid, from, &redirect);
         }
-        for (target, redirect) in &redirects {
-            self.redirect_phi_predecessors(fid, *target, redirect);
+        // Edges are made target by target, so a target's redirects are one
+        // contiguous slice; no per-target map is needed.
+        let mut start = 0;
+        while start < edges.len() {
+            let target = edges[start].0.1;
+            let mut redirect = Vec::new();
+            while start < edges.len() && edges[start].0.1 == target {
+                let ((from, _), edge) = edges[start];
+                redirect.push((from, edge));
+                start += 1;
+            }
+            self.redirect_phi_predecessors(fid, target, &redirect);
         }
         self.functions[fid].move_blocks_before(&moves);
     }
@@ -5651,8 +5869,15 @@ impl Module {
         &mut self,
         fid: FuncId,
         target: BlockId,
-        redirect: &FastHashMap<BlockId, BlockId>,
+        redirect: &[(BlockId, BlockId)],
     ) {
+        // Most targets have one redirect; a map only pays for wide ones.
+        let redirect_map = (redirect.len() > 8).then(|| {
+            redirect
+                .iter()
+                .copied()
+                .collect::<FastHashMap<BlockId, BlockId>>()
+        });
         let phis: Vec<InstId> = self.functions[fid].blocks[target]
             .insts
             .iter()
@@ -5669,9 +5894,16 @@ impl Module {
                     // to `target`, so its entries collapse to one. Unsplit
                     // predecessors keep one entry per edge, matching LLVM's
                     // BitcodeReader.
-                    let pred = match redirect.get(&pred) {
-                        Some(&edge) if !kept.insert(edge) => continue,
-                        Some(&edge) => edge,
+                    let edge = match &redirect_map {
+                        Some(map) => map.get(&pred).copied(),
+                        None => redirect
+                            .iter()
+                            .find(|(from, _)| *from == pred)
+                            .map(|(_, edge)| *edge),
+                    };
+                    let pred = match edge {
+                        Some(edge) if !kept.insert(edge) => continue,
+                        Some(edge) => edge,
                         None => pred,
                     };
                     rewritten.push((value, pred));
@@ -6240,27 +6472,22 @@ impl Module {
             return;
         };
         let intrinsic = self.intern("llvm.objc.clang.arc.use");
-        self.rename_function(id, intrinsic);
-        let function = &mut self.functions[id];
-        if function.attrs.iter().all(|attr| attr.0 != "nounwind") {
-            std::sync::Arc::make_mut(&mut function.attrs)
-                .push(crate::inst::Attribute("nounwind".into()));
+        let void_ty = self.types.void();
+        let fn_ty = self.types.function(void_ty, Vec::new(), true);
+        let target = match self.function_named(intrinsic) {
+            Some(target) => target,
+            None => self.add_function(Function::new(intrinsic, fn_ty)),
+        };
+        if self.functions[target].is_declaration {
+            self.functions[target].replace_signature(fn_ty, &[]);
         }
-        if self.functions[id].attr_group().is_some() {
-            let text = self.functions[id]
-                .attrs
-                .iter()
-                .map(|attr| attr.0.trim())
-                .collect::<Vec<_>>()
-                .join(" ");
-            let group = self
-                .attr_groups()
-                .iter()
-                .map(|(group, _)| *group)
-                .max()
-                .map_or(0, |group| group + 1);
-            self.push_attr_group(group, text);
-            self.functions[id].set_attr_group(Some(group));
+        if self.functions[target]
+            .attrs
+            .iter()
+            .all(|attr| attr.0 != "nounwind")
+        {
+            Arc::make_mut(&mut self.functions[target].attrs)
+                .push(crate::inst::Attribute("nounwind".into()));
         }
         let mut calls = Vec::new();
         for (function_id, function) in self.functions.iter() {
@@ -6276,11 +6503,75 @@ impl Module {
             if let InstKind::Call { data, .. } =
                 &mut self.functions[function_id].insts[inst_id].kind
             {
+                data.callee = Operand::function(fn_ty, target);
+                data.fn_ty = fn_ty;
+                data.ret_ty = void_ty;
+                data.arg_attrs.clear();
+                data.ret_attrs = Arc::new(Vec::new());
                 data.attr_group = None;
-                data.attrs = std::sync::Arc::new(Vec::new());
+                data.attrs = Arc::new(Vec::new());
             }
         }
-        self.move_function_to_end(id);
+        self.move_function_to_end(target);
+    }
+
+    /// Retires the legacy `clang.arc.use` declaration when every reference to
+    /// it has been redirected or resolved.
+    ///
+    /// Callers must run this after module-level operands (global initializers,
+    /// personalities, prefixes and prologues) are resolved: the bitcode reader
+    /// upgrades calls before those pending references exist.
+    pub fn retire_unused_clang_arc_use(&mut self) {
+        let legacy = self.intern("clang.arc.use");
+        let Some(id) = self.function_named(legacy) else {
+            return;
+        };
+        if !self.functions[id].is_declaration || self.function_has_other_use(id) {
+            return;
+        }
+        self.retire_function(id);
+        // The verifier ignores hidden `.remangle.` placeholders; the legacy
+        // name is no longer a declaration once its calls are redirected.
+        self.functions[id].name = self.intern(".remangle.clang.arc.use");
+    }
+
+    fn function_has_other_use(&mut self, id: FuncId) -> bool {
+        let mut used = false;
+        for function in self.functions.values_mut() {
+            if [
+                function.personality(),
+                function.prefix(),
+                function.prologue(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|operand| matches!(operand.kind(), OperandKind::Function(callee) if callee == id))
+            {
+                used = true;
+            }
+            for inst in function.insts.values_mut() {
+                for_each_operand_mut(&mut inst.kind, |operand| {
+                    if matches!(operand.kind(), OperandKind::Function(callee) if callee == id) {
+                        used = true;
+                    }
+                });
+            }
+        }
+        for constant in self.constants.values_mut() {
+            match &mut constant.kind {
+                ConstKind::Function(function) if *function == id => used = true,
+                ConstKind::BlockAddress { function, .. } if *function == id => {
+                    used = true;
+                }
+                ConstKind::Expr(expr) => for_each_const_expr_operand_mut(expr, |operand| {
+                    if matches!(operand.kind(), OperandKind::Function(callee) if callee == id) {
+                        used = true;
+                    }
+                }),
+                _ => {}
+            }
+        }
+        used
     }
 
     /// Returns the source-order rank assigned to a function.
@@ -6433,9 +6724,7 @@ impl Module {
                 continue;
             }
             let old_name = self.functions[from].name;
-            if self.function_names.get(&old_name).copied() == Some(from) {
-                self.function_names.remove(&old_name);
-            }
+            self.remove_function_name_if_matches(old_name, from);
             self.functions[from].ty = INVALID_TYPE;
             self.functions[from].is_placeholder = true;
         }
@@ -6445,9 +6734,7 @@ impl Module {
     /// declarations, without retargeting remaining uses.
     pub fn retire_function(&mut self, id: FuncId) {
         let name = self.functions[id].name;
-        if self.function_names.get(&name).copied() == Some(id) {
-            self.function_names.remove(&name);
-        }
+        self.remove_function_name_if_matches(name, id);
         self.functions[id].ty = INVALID_TYPE;
         self.functions[id].is_placeholder = true;
     }
@@ -6461,7 +6748,7 @@ impl Module {
         function.is_placeholder = true;
         function.addrspace = self.program_address_space();
         let id = self.functions.alloc(function);
-        self.function_names.insert(name, id);
+        self.insert_function_name(name, id);
         id
     }
 
@@ -6976,19 +7263,42 @@ impl Module {
                 next
             }
         };
-        let symbol = self.intern(&format!("{LOCAL_SLOT_PREFIX}{next}"));
+        let symbol = self.interner.intern_slot(next);
         let local = self.functions[function].add_local(Some(symbol), ty, inst);
         self.functions[function].set_local_name_is_slot(local, true);
         self.fresh_local_slots.insert(function, (len + 1, next + 1));
         local
     }
 
+    /// Returns the precomputed decimal text for printer-only `slot`.
+    #[inline]
+    pub fn slot_text(&self, slot: u32) -> Option<&str> {
+        let start = *self.slot_text_starts.get(slot as usize)? as usize;
+        let end = *self.slot_text_starts.get(slot as usize + 1)? as usize;
+        self.slot_text.get(start..end)
+    }
+
+    fn slot_name_matches(name: &str, slot: u32) -> bool {
+        name.strip_prefix(LOCAL_SLOT_PREFIX)
+            .is_some_and(|digits| digits.parse::<u32>() == Ok(slot))
+    }
+
     /// Renumbers unnamed local value slots in textual order. Upgrades that
     /// insert instructions can otherwise leave a higher-numbered cast before
     /// the original call result.
     pub fn renumber_unnamed_locals(&mut self) {
+        self.renumber_unnamed_locals_impl(true);
+    }
+
+    /// Assigns slot numbers for printing without interning their names.
+    pub fn renumber_unnamed_local_slots(&mut self) {
+        self.renumber_unnamed_locals_impl(false);
+    }
+
+    fn renumber_unnamed_locals_impl(&mut self, names: bool) {
         self.fresh_local_slots.clear_for_reuse();
         let function_ids: Vec<FuncId> = self.functions.iter().map(|(id, _)| id).collect();
+        let mut assignments: Vec<(FuncId, LocalId, u32)> = Vec::new();
         for fid in function_ids {
             let mut next = 0u32;
             let mut slots: Vec<(LocalId, u32)> = Vec::new();
@@ -7025,12 +7335,52 @@ impl Module {
                     }
                 }
             }
-            for (local, slot) in slots {
-                let symbol = self.intern(&format!("{LOCAL_SLOT_PREFIX}{slot}"));
+            if names {
+                assignments.extend(slots.into_iter().map(|(local, slot)| (fid, local, slot)));
+            } else {
                 let function = &mut self.functions[fid];
-                function.set_local_name(local, Some(symbol));
-                function.set_local_name_is_slot(local, true);
+                for (local, slot) in slots {
+                    function.set_local_slot(local, slot);
+                    function.set_local_name_is_slot(local, true);
+                }
             }
+        }
+        if !names {
+            let max_slot = self
+                .functions
+                .iter()
+                .filter_map(|(_, function)| function.local_slots_max())
+                .max()
+                .unwrap_or(0);
+            self.slot_text.clear();
+            self.slot_text_starts.clear();
+            self.slot_text.reserve(max_slot as usize * 6 + 16);
+            self.slot_text_starts.reserve(max_slot as usize + 2);
+            for slot in 0..=max_slot {
+                self.slot_text_starts.push(self.slot_text.len() as u32);
+                write_u64(&mut self.slot_text, u64::from(slot));
+            }
+            self.slot_text_starts.push(self.slot_text.len() as u32);
+            return;
+        }
+        self.interner.reserve(assignments.len());
+        if let Some(max_slot) = assignments.iter().map(|&(_, _, slot)| slot).max() {
+            self.interner.ensure_slots(max_slot as usize + 1);
+        }
+        for (fid, local, slot) in assignments {
+            let existing = self.functions[fid]
+                .local_name_is_slot(local)
+                .then(|| self.functions[fid].local_name(local))
+                .flatten();
+            if let Some(symbol) = existing
+                && Self::slot_name_matches(self.name(symbol), slot)
+            {
+                continue;
+            }
+            let symbol = self.interner.intern_slot(slot);
+            let function = &mut self.functions[fid];
+            function.set_local_name(local, Some(symbol));
+            function.set_local_name_is_slot(local, true);
         }
     }
 
@@ -7715,6 +8065,21 @@ impl Module {
     }
 
     /// Returns the function type of `id` when it has one.
+    /// The signature without copying its parameter list.
+    pub fn function_signature(&self, id: FuncId) -> Option<(TypeId, &[TypeId], bool)> {
+        if !self.types.is_valid(self.functions[id].ty) {
+            return None;
+        }
+        match self.types.get(self.functions[id].ty) {
+            Type::Function {
+                ret,
+                params,
+                varargs,
+            } => Some((*ret, params.as_slice(), *varargs)),
+            _ => None,
+        }
+    }
+
     pub fn function_type(&self, id: FuncId) -> Option<(TypeId, Vec<TypeId>, bool)> {
         if !self.types.is_valid(self.functions[id].ty) {
             return None;

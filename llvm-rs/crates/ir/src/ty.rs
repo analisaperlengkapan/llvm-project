@@ -265,8 +265,18 @@ impl TypeTable {
             } => Some(Arc::clone(name)),
             _ => None,
         };
+        if let Some(name) = &named
+            && let Some(&id) = self.named.get(name.as_ref())
+        {
+            if let Some(slot) = slot {
+                self.cache_primitive(slot, id);
+            }
+            return id;
+        }
         let key = TypeKey::from_type(&ty);
-        if let Some(&id) = self.map.get(&key) {
+        if !matches!(key, TypeKey::Named(_))
+            && let Some(&id) = self.map.get(&key)
+        {
             if let Some(slot) = slot {
                 self.cache_primitive(slot, id);
             }
@@ -277,7 +287,9 @@ impl TypeTable {
         self.types.push(ty);
         self.defined.push(defined);
         self.opaque.push(false);
-        self.map.insert(key, id);
+        if !matches!(key, TypeKey::Named(_)) {
+            self.map.insert(key, id);
+        }
         if let Some(name) = named {
             self.named.insert(name, id);
         }
@@ -319,7 +331,6 @@ impl TypeTable {
         });
         self.defined.push(false);
         self.opaque.push(false);
-        self.map.insert(TypeKey::Named(Arc::clone(&stored)), id);
         self.named.insert(stored, id);
         id
     }
@@ -344,10 +355,16 @@ impl TypeTable {
         if self.defined[id as usize] {
             return Err(format!("redefinition of type %{name}"));
         }
+        let stored = match &self.types[id as usize] {
+            Type::Struct {
+                name: Some(name), ..
+            } => Arc::clone(name),
+            _ => Arc::from(name),
+        };
         self.types[id as usize] = Type::Struct {
             fields,
             packed,
-            name: Some(Arc::from(name)),
+            name: Some(stored),
         };
         self.defined[id as usize] = true;
         self.opaque[id as usize] = false;
@@ -394,12 +411,10 @@ impl TypeTable {
         if self.named.get(&old).copied() == Some(id) {
             self.named.remove(&old);
         }
-        self.map.remove(&TypeKey::Named(Arc::clone(&old)));
         let new: Arc<str> = Arc::from(name);
         if let Type::Struct { name: stored, .. } = &mut self.types[id as usize] {
             *stored = Some(Arc::clone(&new));
         }
-        self.map.insert(TypeKey::Named(Arc::clone(&new)), id);
         self.named.insert(new, id);
     }
 
@@ -465,6 +480,12 @@ impl TypeTable {
 
     /// Returns the interned handle for a structurally equal type.
     pub fn find(&self, ty: &Type) -> Option<TypeId> {
+        if let Type::Struct {
+            name: Some(name), ..
+        } = ty
+        {
+            return self.named.get(name.as_ref()).copied();
+        }
         self.map.get(&TypeKey::from_type(ty)).copied()
     }
 

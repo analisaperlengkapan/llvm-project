@@ -11,7 +11,7 @@ commits named here hold the numbers.
 
 | Where | What | When |
 | --- | --- | --- |
-| `utils/rust-native/rn_scale.py`, `cargo xtask scale --check` | every tool measured at N and 8N on one shape per construct; fails over 12x (1.5x the ideal 8x) | `rn-oracle-gates` on every PR |
+| `utils/rust-native/rn_scale.py`, `cargo xtask scale --check` | every tool measured at N and 8N on one shape per construct; fails over 8x (the ideal ratio) | `rn-oracle-gates` on every PR |
 | `llvm-rs/clippy.toml` | `HashMap::clear` and `HashSet::clear` are disallowed: use `ClearForReuse` | `cargo xtask ci` (clippy `-D warnings`) |
 | `rn-port` skill | a new looped construct gets a shape | while porting |
 | `rn-parity-reviewer`, `rn-perf-analyst` | review against the list below | before a commit |
@@ -88,6 +88,14 @@ repeated construct.
     (`FastHasher::finish`), and test the distribution of realistic keys,
     not only that hashing runs. The probe shape is
     `global_attachments_with_module_flags`.
+12. **Hash maps for dense, index-keyed side tables.** Locals and
+    instructions already have dense ids. Keeping the overflow of a packed
+    field in `HashMap<LocalId, _>` or `HashMap<InstId, _>` paid hashing and
+    one allocation per entry once a module passed 4,095 types or 65,535
+    locals (`struct_return_calls`): use a `Vec` indexed by the id, with a
+    sentinel for empty slots. A type can also live in two maps (`map` and
+    `named`): one entry per named type doubled the table and cost
+    `named_types_wide` 11.9x until `named` became the only key.
 
 ## Before writing a loop over input
 

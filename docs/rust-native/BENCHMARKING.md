@@ -117,9 +117,9 @@ phi operands, attribute groups, named types, named metadata, debug records,
 ...) with N and with 8N copies of the construct, and measures the CPU time of
 `llvm-as-rust` (with and without the verifier) and `llvm-dis-rust`, best of
 3, with each tool pinned to one CPU. A linear tool takes 5 to 10 times as
-long on the larger module and a quadratic one about 64 times. More than 12
-times fails (`--max-growth`: 1.5 times the ideal 8, above n log n's 10.4 at
-N=1,000, below n^1.5's 22.6), when the larger module takes at least 25 ms (below that,
+long on the larger module and a quadratic one about 64 times. More than 8
+times fails (`--max-growth`: the ideal ratio; n log n reaches 10.4 at N=1,000
+and n^1.5 22.6, so both fail), when the larger module takes at least 25 ms (below that,
 process start-up dominates), and only if a second measurement with 9 runs
 agrees: on a loaded machine one measurement of a linear shape reached 17
 times. Ratios of CPU time on the same machine in the same run do not depend

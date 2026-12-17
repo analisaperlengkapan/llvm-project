@@ -300,22 +300,12 @@ fn md5(input: &[u8]) -> [u8; 16] {
         0xeb86d391,
     ];
 
-    let mut state = [0x67452301u32, 0xefcdab89, 0x98badcfe, 0x10325476];
-    let bit_len = (input.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity(input.len() + 72);
-    padded.extend_from_slice(input);
-    padded.push(0x80);
-    while padded.len() % 64 != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_le_bytes());
-
-    for chunk in padded.as_chunks::<64>().0 {
+    fn compress(state: &mut [u32; 4], chunk: &[u8], s: &[u32; 64], k: &[u32; 64]) {
         let mut words = [0u32; 16];
         for (word, bytes) in words.iter_mut().zip(chunk.as_chunks::<4>().0) {
             *word = u32::from_le_bytes(*bytes);
         }
-        let [mut a, mut b, mut c, mut d] = state;
+        let [mut a, mut b, mut c, mut d] = *state;
         for index in 0..64 {
             let (f, g) = match index {
                 0..=15 => ((b & c) | (!b & d), index),
@@ -325,9 +315,9 @@ fn md5(input: &[u8]) -> [u8; 16] {
             };
             let next = a
                 .wrapping_add(f)
-                .wrapping_add(K[index])
+                .wrapping_add(k[index])
                 .wrapping_add(words[g])
-                .rotate_left(S[index])
+                .rotate_left(s[index])
                 .wrapping_add(b);
             a = d;
             d = c;
@@ -338,6 +328,23 @@ fn md5(input: &[u8]) -> [u8; 16] {
         state[1] = state[1].wrapping_add(b);
         state[2] = state[2].wrapping_add(c);
         state[3] = state[3].wrapping_add(d);
+    }
+
+    let mut state = [0x67452301u32, 0xefcdab89, 0x98badcfe, 0x10325476];
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut offset = 0;
+    while offset + 64 <= input.len() {
+        compress(&mut state, &input[offset..offset + 64], &S, &K);
+        offset += 64;
+    }
+    let remainder = &input[offset..];
+    let mut tail = [0u8; 128];
+    tail[..remainder.len()].copy_from_slice(remainder);
+    tail[remainder.len()] = 0x80;
+    let padded_len = if remainder.len() < 56 { 64 } else { 128 };
+    tail[padded_len - 8..padded_len].copy_from_slice(&bit_len.to_le_bytes());
+    for chunk in tail[..padded_len].as_chunks::<64>().0 {
+        compress(&mut state, chunk, &S, &K);
     }
 
     let mut digest = [0u8; 16];

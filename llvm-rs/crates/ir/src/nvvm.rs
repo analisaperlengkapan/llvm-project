@@ -947,7 +947,7 @@ pub(crate) fn upgrade_nvvm_intrinsics(module: &mut Module) -> Result<()> {
                     item.block,
                     Instruction::new(InstKind::ExtractValue {
                         aggregate: Operand::local(pair_ty, pair),
-                        indices: Box::new([0]),
+                        indices: Arc::from([0]),
                     }),
                 );
                 module.functions[item.function].set_inst_result(extract, Some(old_result));

@@ -5,6 +5,10 @@
 //! intrinsics are accepted by namespace because their full overload sets are
 //! not enumerated here.
 
+use std::sync::OnceLock;
+
+use llvm_rust_support::FastHashMap;
+
 /// A sorted table of names stored as one byte string and the end offset of
 /// each name. A `&[&str]` table keeps a pointer per name, and in a
 /// position-independent binary every pointer is a relocation that the
@@ -662,9 +666,18 @@ pub(crate) struct IntrinsicAttrs {
 
 /// Returns the canonical attribute set for an intrinsic base name.
 pub(crate) fn attributes_for(name: &str) -> Option<IntrinsicAttrs> {
+    static INTRINSIC_INDEX: OnceLock<FastHashMap<&'static [u8], usize>> = OnceLock::new();
+    let index = INTRINSIC_INDEX.get_or_init(|| {
+        let mut index = FastHashMap::default();
+        index.reserve(INTRINSIC_NAMES.len());
+        for position in 0..INTRINSIC_NAMES.len() {
+            index.insert(INTRINSIC_NAMES.name(position), position);
+        }
+        index
+    });
     let mut candidate = name;
     loop {
-        if let Some(index) = INTRINSIC_NAMES.find(candidate) {
+        if let Some(&index) = index.get(candidate.as_bytes()) {
             let (fn_attrs, args) = INTRINSIC_ATTR_SETS[index];
             return Some(IntrinsicAttrs {
                 fn_attrs: FN_ATTRS[fn_attrs as usize],

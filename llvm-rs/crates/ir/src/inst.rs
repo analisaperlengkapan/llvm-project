@@ -16,6 +16,12 @@ use crate::value::Operand;
 /// Handle to an instruction inside a function.
 pub type InstId = llvm_rust_support::Idx<Instruction>;
 
+/// Indices of an `extractvalue` or `insertvalue`.
+///
+/// Shared, because expansion creates millions of one-index lists that are
+/// all either `[0]` or `[1]`.
+pub type AggregateIndices = Arc<[u32]>;
+
 /// Integer binary operators.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BinOp {
@@ -1356,7 +1362,7 @@ pub struct CmpXchgData {
 pub struct InsertValueData {
     pub aggregate: Operand,
     pub value: Operand,
-    pub indices: Vec<u32>,
+    pub indices: AggregateIndices,
 }
 
 /// Instruction payload.
@@ -1503,7 +1509,7 @@ pub enum InstKind {
     },
     ExtractValue {
         aggregate: Operand,
-        indices: Box<[u32]>,
+        indices: AggregateIndices,
     },
     InsertValue {
         data: Box<InsertValueData>,

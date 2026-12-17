@@ -7,5 +7,8 @@ pub mod bitstream;
 pub mod reader;
 pub mod writer;
 
-pub use reader::{read_bitcode, read_bitcode_named, read_bitcode_with_release};
+pub use reader::{
+    read_bitcode, read_bitcode_named, read_bitcode_named_for_print,
+    read_bitcode_named_without_output, read_bitcode_with_release,
+};
 pub use writer::{write_bitcode, write_bitcode_to_file};

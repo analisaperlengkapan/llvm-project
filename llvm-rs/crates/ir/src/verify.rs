@@ -1871,6 +1871,39 @@ fn verify_attribute_slot(
     {
         return;
     }
+    if let Some(key) = key
+        && let Some(Ok(parts)) = module.attr_group_parts(key.2)
+    {
+        let mut safe = true;
+        for part in parts {
+            if part.starts_with('#') {
+                safe = false;
+                break;
+            }
+            let name = part.split(['(', ' ', '=']).next().unwrap_or("");
+            if matches!(
+                name,
+                "builtin"
+                    | "safestack"
+                    | "mustprogress"
+                    | "align"
+                    | "immarg"
+                    | "memory"
+                    | "writable"
+                    | "initializes"
+                    | "allocalign"
+                    | "allocptr"
+                    | "range"
+            ) {
+                safe = false;
+                break;
+            }
+        }
+        if safe {
+            checked.groups.insert(key);
+            return;
+        }
+    }
     let before = errors.len();
     let mut texts = Vec::new();
     collect_effective_attribute_texts(module, attrs, 0, &mut texts);
@@ -2073,22 +2106,28 @@ fn verify_attribute_set(
         return;
     }
     let before = errors.len();
+    if let Some(group) = group
+        && let Some(text) = module.attr_group_text(group)
+        && !text.contains("allocsize")
+        && !text.contains("vscale_range")
+        && !text.contains('#')
+    {
+        checked.sets.insert((group, param_count));
+        if let Some(key) = expanded_key {
+            checked.expanded_sets.insert(key);
+        }
+        return;
+    }
     let (allocsize, vscale) = if let Some(group) = group {
         if let Some(cached) = checked.group_effective.get(&group) {
             cached.clone()
         } else {
-            let pair = (
-                effective_attribute(module, attrs, "allocsize"),
-                effective_attribute(module, attrs, "vscale_range"),
-            );
+            let pair = effective_attribute_pair(module, attrs, "allocsize", "vscale_range");
             checked.group_effective.insert(group, pair.clone());
             pair
         }
     } else {
-        (
-            effective_attribute(module, attrs, "allocsize"),
-            effective_attribute(module, attrs, "vscale_range"),
-        )
+        effective_attribute_pair(module, attrs, "allocsize", "vscale_range")
     };
     if allocsize.is_none() && vscale.is_none() {
         if let Some(group) = group {
@@ -2157,6 +2196,126 @@ fn verify_attribute_set(
         if let Some(key) = expanded_key {
             checked.expanded_sets.insert(key);
         }
+    }
+}
+
+fn effective_attribute_pair(
+    module: &Module,
+    attrs: &[Attribute],
+    first_name: &str,
+    second_name: &str,
+) -> (Option<String>, Option<String>) {
+    let mut first = None;
+    let mut second = None;
+    collect_effective_attribute_pair(
+        module,
+        attrs,
+        first_name,
+        second_name,
+        0,
+        &mut first,
+        &mut second,
+    );
+    (first, second)
+}
+
+fn collect_effective_attribute_pair(
+    module: &Module,
+    attrs: &[Attribute],
+    first_name: &str,
+    second_name: &str,
+    depth: usize,
+    first: &mut Option<String>,
+    second: &mut Option<String>,
+) {
+    if depth > 8 {
+        return;
+    }
+    for attr in attrs {
+        if !is_group_ref(&attr.0) {
+            apply_effective_attribute_pair(&attr.0, first_name, second_name, first, second);
+        }
+    }
+    for attr in attrs {
+        if let Some(number) = group_ref_number(&attr.0) {
+            expand_effective_group_pair(
+                module,
+                number,
+                first_name,
+                second_name,
+                depth + 1,
+                first,
+                second,
+            );
+        }
+    }
+}
+
+fn expand_effective_group_pair(
+    module: &Module,
+    number: u32,
+    first_name: &str,
+    second_name: &str,
+    depth: usize,
+    first: &mut Option<String>,
+    second: &mut Option<String>,
+) {
+    if depth > 8 {
+        return;
+    }
+    let Some(Ok(parts)) = module.attr_group_parts(number) else {
+        return;
+    };
+    for part in parts {
+        match part.strip_prefix('#') {
+            None => {
+                apply_trimmed_effective_attribute_pair(part, first_name, second_name, first, second)
+            }
+            Some(number) => {
+                if let Ok(number) = number.parse() {
+                    expand_effective_group_pair(
+                        module,
+                        number,
+                        first_name,
+                        second_name,
+                        depth + 1,
+                        first,
+                        second,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn apply_effective_attribute_pair(
+    text: &str,
+    first_name: &str,
+    second_name: &str,
+    first: &mut Option<String>,
+    second: &mut Option<String>,
+) {
+    apply_trimmed_effective_attribute_pair(text.trim(), first_name, second_name, first, second);
+}
+
+fn apply_trimmed_effective_attribute_pair(
+    text: &str,
+    first_name: &str,
+    second_name: &str,
+    first: &mut Option<String>,
+    second: &mut Option<String>,
+) {
+    for (name, current) in [(first_name, first), (second_name, second)] {
+        let Some(rest) = text.strip_prefix(name) else {
+            continue;
+        };
+        if !rest.starts_with('(') {
+            continue;
+        }
+        if name == "vscale_range" && is_absent_vscale_range(text) {
+            continue;
+        }
+        *current = Some(text.to_string());
     }
 }
 

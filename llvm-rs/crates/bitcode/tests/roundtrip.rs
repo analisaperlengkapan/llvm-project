@@ -4984,6 +4984,44 @@ fn loop_metadata_without_debug_locations_is_kept_whole() {
     }
 }
 
+#[test]
+fn legacy_arc_global_initializer_survives_reader_upgrade() {
+    let source = r#"
+declare void @arc_legacy(ptr)
+@keep = global ptr @arc_legacy
+define void @f(ptr %p) {
+  call void @arc_legacy(ptr %p)
+  ret void
+}
+"#;
+    let mut module = parse_module(source).expect("the legacy module parses");
+    let legacy_name = module.intern("clang.arc.use");
+    let legacy = module
+        .functions
+        .iter()
+        .find(|(_, function)| module.name(function.name) == "arc_legacy")
+        .map(|(id, _)| id)
+        .expect("the legacy declaration is present");
+    module.rename_function(legacy, legacy_name);
+
+    let bytes = write_bitcode(&mut module).expect("the legacy module encodes");
+    let read = read_bitcode(&bytes).expect("the legacy module decodes");
+    verify_module(&read).expect("the upgraded module verifies");
+    let printed = print_module(&read);
+    assert!(
+        printed.contains("declare void @clang.arc.use(ptr)"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("@keep = global ptr @clang.arc.use"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("call void (...) @llvm.objc.clang.arc.use(ptr %p)"),
+        "{printed}"
+    );
+}
+
 /// Reads `bytes`, writes the module again and reads that, returning the
 /// text of both reads.
 fn read_write_read(bytes: &[u8], what: &str) -> (String, String) {

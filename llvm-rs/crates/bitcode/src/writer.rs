@@ -459,6 +459,7 @@ struct Writer<'a> {
     module: &'a mut Module,
     stream: BitWriter,
     type_ids: Vec<u32>,
+    type_order: Vec<TypeId>,
     metadata_ids: Vec<u64>,
     metadata_order: Vec<MetadataId>,
     local_metadata_ids: FastHashMap<MetadataId, u32>,
@@ -470,6 +471,7 @@ struct Writer<'a> {
     const_ids: Vec<u32>,
     global_ids: Vec<GlobalId>,
     function_ids: Vec<FuncId>,
+    function_name_offsets: Vec<(u64, u64)>,
     alias_ids: Vec<GlobalId>,
     ifunc_ids: Vec<GlobalId>,
     globals: Vec<u32>,
@@ -497,9 +499,9 @@ struct Writer<'a> {
     sync_scope_names: Vec<String>,
     sync_scope_ids: FastHashMap<String, u64>,
     comdat_ids: Vec<u64>,
-    function_attr_lists: FastHashMap<FuncId, u32>,
+    function_attr_lists: Vec<u32>,
     function_aligns: FastHashMap<FuncId, u64>,
-    group_attr_lists: FastHashMap<u32, (u32, Option<u64>)>,
+    group_attr_lists: Vec<Option<(u32, Option<u64>)>>,
     /// Function and call-site attributes as written (`#0`, usually) to their
     /// expansion. Expanding them for each function and call made writing
     /// quadratic in the size of the module when they name a large group.
@@ -511,7 +513,8 @@ struct Writer<'a> {
     /// one-element list per call, so the pointer cache alone expanded,
     /// filtered and copied a wide group for every call.
     filtered_attributes: FastHashMap<(Option<u32>, usize, TypeId), Arc<Vec<Attribute>>>,
-    attr_group_expansions: FastHashMap<u32, Arc<Vec<Attribute>>>,
+    attr_group_expansions: Vec<Option<Arc<Vec<Attribute>>>>,
+    attr_group_expansion_fallback: FastHashMap<u32, Arc<Vec<Attribute>>>,
     /// The `align` value of an expanded function attribute set, by expansion
     /// pointer: functions that share a group must not each scan it, and a
     /// negative result is worth caching too.
@@ -649,14 +652,13 @@ impl<'a> Writer<'a> {
                 );
             }
         }
-        for &id in &function_ids {
+        let mut function_name_offsets = vec![(0, 0); function_ids.len()];
+        for (index, &id) in function_ids.iter().enumerate() {
             let function = &module.functions[id];
             if !module.is_unnamed_function(id) {
-                intern_shared(
-                    &mut strtab,
-                    &mut str_offsets,
-                    module.name_shared(function.name),
-                );
+                let name = module.name_shared(function.name);
+                let offset = intern_shared(&mut strtab, &mut str_offsets, Arc::clone(&name));
+                function_name_offsets[index] = (u64::from(offset), name.len() as u64);
             }
         }
         for &id in &alias_ids {
@@ -823,10 +825,13 @@ impl<'a> Writer<'a> {
                     .or_insert(id);
             }
         }
+        let function_count = module.functions.len();
+        let attr_group_count = module.attr_groups().len();
         Self {
             module,
             stream,
             type_ids,
+            type_order,
             metadata_ids,
             metadata_order,
             local_metadata_ids: FastHashMap::default(),
@@ -838,6 +843,7 @@ impl<'a> Writer<'a> {
             const_ids,
             global_ids,
             function_ids,
+            function_name_offsets,
             alias_ids,
             ifunc_ids,
             globals,
@@ -860,14 +866,15 @@ impl<'a> Writer<'a> {
             sync_scope_names,
             sync_scope_ids,
             comdat_ids,
-            function_attr_lists: FastHashMap::default(),
+            function_attr_lists: vec![0; function_count],
             function_aligns: FastHashMap::default(),
-            group_attr_lists: FastHashMap::default(),
+            group_attr_lists: vec![None; attr_group_count],
             function_attr_expansions: FastHashMap::default(),
             function_attr_expansions_arc: FastHashMap::default(),
             expanded_attributes_arc: FastHashMap::default(),
             filtered_attributes: FastHashMap::default(),
-            attr_group_expansions: FastHashMap::default(),
+            attr_group_expansions: vec![None; attr_group_count],
+            attr_group_expansion_fallback: FastHashMap::default(),
             function_attr_aligns: FastHashMap::default(),
             function_attr_sets: FastHashMap::default(),
             global_attr_lists: FastHashMap::default(),
@@ -1059,7 +1066,8 @@ impl<'a> Writer<'a> {
             .filter(|index| **index != u32::MAX)
             .count();
         self.stream.emit_record(TYPE_NUMENTRY, &[count as u64]);
-        for id in enumerate_type_order(self.module) {
+        for index in 0..self.type_order.len() {
+            let id = self.type_order[index];
             let ty = self.module.types.get(id).clone();
             self.write_type(id, &ty)?;
         }
@@ -1378,13 +1386,37 @@ impl<'a> Writer<'a> {
         if attrs.is_empty() {
             return Ok(Arc::default());
         }
-        if let Some(expanded) = self.function_attr_expansions.get(attrs) {
-            return Ok(Arc::clone(expanded));
-        }
         let group = (attrs.len() == 1)
             .then(|| attrs[0].0.trim().strip_prefix('#')?.parse::<u32>().ok())
             .flatten();
-        if let Some(expanded) = group.and_then(|group| self.attr_group_expansions.get(&group)) {
+        if let Some(group) = group {
+            let position = self.module.attr_group_position(group);
+            if let Some(position) = position
+                && let Some(expanded) = self.attr_group_expansions[position].as_ref()
+            {
+                return Ok(Arc::clone(expanded));
+            }
+            if position.is_none()
+                && let Some(expanded) = self.attr_group_expansion_fallback.get(&group)
+            {
+                return Ok(Arc::clone(expanded));
+            }
+            let expanded = match self.module.attr_group_attributes(group) {
+                Some(expanded) => Arc::clone(expanded),
+                None => Arc::new(expand_function_attributes(self.module, attrs)?),
+            };
+            match position {
+                Some(position) => {
+                    self.attr_group_expansions[position] = Some(Arc::clone(&expanded));
+                }
+                None => {
+                    self.attr_group_expansion_fallback
+                        .insert(group, Arc::clone(&expanded));
+                }
+            }
+            return Ok(expanded);
+        }
+        if let Some(expanded) = self.function_attr_expansions.get(attrs) {
             return Ok(Arc::clone(expanded));
         }
         let expanded = expand_function_attributes(self.module, attrs)?;
@@ -1408,10 +1440,6 @@ impl<'a> Writer<'a> {
                 shared
             }
         };
-        if let Some(group) = group {
-            self.attr_group_expansions
-                .insert(group, Arc::clone(&expanded));
-        }
         self.function_attr_expansions
             .insert(attrs.into(), Arc::clone(&expanded));
         Ok(expanded)
@@ -1430,18 +1458,19 @@ impl<'a> Writer<'a> {
         let group = (attrs.len() == 1)
             .then(|| attrs[0].0.trim().strip_prefix('#')?.parse::<u32>().ok())
             .flatten();
-        let key = Arc::as_ptr(attrs) as usize;
-        if group.is_some()
-            && let Some(expanded) = self.function_attr_expansions_arc.get(&key)
-        {
-            return Ok(Arc::clone(expanded));
-        }
-        let expanded = self.expand_function_attributes_cached(attrs)?;
-        if group.is_some() {
+        // A single group reference is already cached by group id; the pointer
+        // cache only pays for inline or multi-group lists.
+        if group.is_none() {
+            let key = Arc::as_ptr(attrs) as usize;
+            if let Some(expanded) = self.function_attr_expansions_arc.get(&key) {
+                return Ok(Arc::clone(expanded));
+            }
+            let expanded = self.expand_function_attributes_cached(attrs)?;
             self.function_attr_expansions_arc
                 .insert(key, Arc::clone(&expanded));
+            return Ok(expanded);
         }
-        Ok(expanded)
+        self.expand_function_attributes_cached(attrs)
     }
 
     /// Separates a function's `align` attribute from the rest, which the
@@ -1580,13 +1609,17 @@ impl<'a> Writer<'a> {
         };
         let mut entries = std::mem::take(&mut self.attr_entries);
         entries.clear();
-        let cached = group_key.and_then(|number| self.group_attr_lists.get(&number).copied());
+        let cached = group_key.and_then(|number| {
+            self.module
+                .attr_group_position(number)
+                .and_then(|position| self.group_attr_lists[position])
+        });
         if let Some((list, function_align)) = cached {
             if let Some(value) = function_align {
                 self.function_aligns.insert(function_id, value);
             }
             if list != 0 {
-                self.function_attr_lists.insert(function_id, list);
+                self.function_attr_lists[function_id.index()] = list;
             }
         } else {
             entries.reserve(6);
@@ -1614,6 +1647,10 @@ impl<'a> Writer<'a> {
             let expanded = self.expand_function_attributes_arc(&function.attrs)?;
             let (function_align, function_attrs) = if expanded.is_empty() {
                 (None, expanded)
+            } else if expanded.len() == 1 {
+                // Scanning one attribute costs less than caching its result
+                // in a map with an entry per function.
+                Self::split_function_align(expanded)
             } else {
                 let key = Arc::as_ptr(&expanded) as usize;
                 match self.function_attr_aligns.get(&key).copied() {
@@ -1637,10 +1674,12 @@ impl<'a> Writer<'a> {
             }
             let list = self.add_attr_list(&mut entries);
             if list != 0 {
-                self.function_attr_lists.insert(function_id, list);
+                self.function_attr_lists[function_id.index()] = list;
             }
-            if let Some(number) = group_key {
-                self.group_attr_lists.insert(number, (list, function_align));
+            if let Some(number) = group_key
+                && let Some(position) = self.module.attr_group_position(number)
+            {
+                self.group_attr_lists[position] = Some((list, function_align));
             }
         }
 
@@ -1695,6 +1734,8 @@ impl<'a> Writer<'a> {
 
     fn write_globals(&mut self) -> Result<()> {
         self.stream.begin_deferred_records(DEFERRED_GLOBALS);
+        self.stream
+            .reserve_deferred_records(self.global_ids.len(), self.global_ids.len() * 20);
         for index in 0..self.global_ids.len() {
             let global_id = self.global_ids[index];
             let unnamed = self.module.is_unnamed_global(global_id);
@@ -1874,6 +1915,8 @@ impl<'a> Writer<'a> {
 
     fn write_functions(&mut self) -> Result<()> {
         self.stream.begin_deferred_records(DEFERRED_FUNCTIONS);
+        self.stream
+            .reserve_deferred_records(self.function_ids.len(), self.function_ids.len() * 22);
         for index in 0..self.function_ids.len() {
             let function_id = self.function_ids[index];
             // Numbering the names again for each function was cubic in
@@ -1882,8 +1925,10 @@ impl<'a> Writer<'a> {
                 .gc()
                 .and_then(|gc| self.gc_ids.get(gc.as_str()).copied())
                 .unwrap_or(0);
+            let (name_offset, name_len) = self.function_name_offsets[index];
             let function = self.take_function(function_id);
-            let result = self.write_function_record(function_id, &function, gc_id);
+            let result =
+                self.write_function_record(function_id, &function, name_offset, name_len, gc_id);
             self.module.functions[function_id] = function;
             result?;
         }
@@ -1895,16 +1940,12 @@ impl<'a> Writer<'a> {
         &mut self,
         function_id: FuncId,
         function: &Function,
+        name_offset: u64,
+        name_len: u64,
         gc_id: u64,
     ) -> Result<()> {
-        let (name_offset, name_len) =
-            self.interned_name(function.name, self.module.is_unnamed_function(function_id))?;
         let type_id = self.type_index(function.ty)? as u64;
-        let attr_list = self
-            .function_attr_lists
-            .get(&function_id)
-            .copied()
-            .unwrap_or(0) as u64;
+        let attr_list = u64::from(self.function_attr_lists[function_id.index()]);
         let personality = match function.personality() {
             Some(personality) => self.operand_value_id(&personality)? as u64 + 1,
             None => 0,
