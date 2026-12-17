@@ -214,6 +214,7 @@ fn finish_parsed_module(
     normalize_function_aligns(&mut parser.module);
     resolve_global_attr_groups(&mut parser)?;
     parser.module.upgrade_clang_arc_use();
+    parser.module.retire_unused_clang_arc_use();
     let has_intrinsics = parser
         .module
         .functions
@@ -18269,6 +18270,40 @@ define void @f(ptr %p) {
         }
         assert_eq!(calls, 1);
         parse_module(&printed).expect("the upgraded module reparses");
+    }
+
+    #[test]
+    fn forward_call_with_a_numbered_type_prints_and_reparses() {
+        let source = "%0 = type { i32 }\ndefine void @caller() {\n  call void @later()\n  ret void\n}\ndeclare void @later()\ndefine void @uses_type() {\n  %x = freeze %0 poison\n  ret void\n}\n";
+        let module = parse_module(source).expect("the forward call parses");
+        let printed = print_module(&module);
+        assert!(printed.contains("%0 = type { i32 }"), "{printed}");
+        assert!(printed.contains("declare void @later()"), "{printed}");
+        parse_module(&printed).expect("the printed forward-call module reparses");
+    }
+
+    #[test]
+    fn legacy_arc_use_stays_when_a_function_prefix_uses_it() {
+        let source = r#"
+declare void @clang.arc.use(ptr)
+define void @f(ptr %p) prefix ptr @clang.arc.use {
+  call void @clang.arc.use(ptr %p)
+  ret void
+}
+"#;
+        let module = parse_module(source).expect("the ARC prefix parses");
+        verify_module(&module).expect("the partially upgraded ARC module verifies");
+        let printed = print_module(&module);
+        assert!(printed.contains("prefix ptr @clang.arc.use"), "{printed}");
+        assert!(
+            printed.contains("declare void @clang.arc.use(ptr)"),
+            "{printed}"
+        );
+        assert!(
+            printed.contains("call void (...) @llvm.objc.clang.arc.use(ptr %p)"),
+            "{printed}"
+        );
+        parse_module(&printed).expect("the partially upgraded module reparses");
     }
 
     #[test]

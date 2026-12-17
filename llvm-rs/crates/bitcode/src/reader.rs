@@ -869,6 +869,9 @@ fn read_bitcode_named_impl(
     reader.module.upgrade_alias_scope_domains();
     reader.module.drop_invalid_debug_info(true);
     reader.module.drop_invalid_debug_records();
+    // Retirement waits until personalities, prefixes, prologues and global
+    // initializers have been materialized from their pending references.
+    reader.module.retire_unused_clang_arc_use();
     if !matches!(finalize_names, FinalizeNames::None) {
         reader.module.assign_numeric_type_names();
         let t = std::time::Instant::now();

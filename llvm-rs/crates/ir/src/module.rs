@@ -6507,44 +6507,66 @@ impl Module {
                 data.attrs = Arc::new(Vec::new());
             }
         }
-        let mut has_other_use = false;
+        self.move_function_to_end(target);
+    }
+
+    /// Retires the legacy `clang.arc.use` declaration when every reference to
+    /// it has been redirected or resolved.
+    ///
+    /// Callers must run this after module-level operands (global initializers,
+    /// personalities, prefixes and prologues) are resolved: the bitcode reader
+    /// upgrades calls before those pending references exist.
+    pub fn retire_unused_clang_arc_use(&mut self) {
+        let legacy = self.intern("clang.arc.use");
+        let Some(id) = self.function_named(legacy) else {
+            return;
+        };
+        if !self.functions[id].is_declaration || self.function_has_other_use(id) {
+            return;
+        }
+        self.retire_function(id);
+        // The verifier ignores hidden `.remangle.` placeholders; the legacy
+        // name is no longer a declaration once its calls are redirected.
+        self.functions[id].name = self.intern(".remangle.clang.arc.use");
+    }
+
+    fn function_has_other_use(&mut self, id: FuncId) -> bool {
+        let mut used = false;
         for function in self.functions.values_mut() {
-            if let Some(personality) = function.personality()
-                && matches!(personality.kind(), OperandKind::Function(callee) if callee == id)
+            if [
+                function.personality(),
+                function.prefix(),
+                function.prologue(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|operand| matches!(operand.kind(), OperandKind::Function(callee) if callee == id))
             {
-                has_other_use = true;
+                used = true;
             }
             for inst in function.insts.values_mut() {
                 for_each_operand_mut(&mut inst.kind, |operand| {
                     if matches!(operand.kind(), OperandKind::Function(callee) if callee == id) {
-                        has_other_use = true;
+                        used = true;
                     }
                 });
             }
         }
         for constant in self.constants.values_mut() {
             match &mut constant.kind {
-                ConstKind::Function(function) if *function == id => has_other_use = true,
+                ConstKind::Function(function) if *function == id => used = true,
                 ConstKind::BlockAddress { function, .. } if *function == id => {
-                    has_other_use = true;
+                    used = true;
                 }
                 ConstKind::Expr(expr) => for_each_const_expr_operand_mut(expr, |operand| {
                     if matches!(operand.kind(), OperandKind::Function(callee) if callee == id) {
-                        has_other_use = true;
+                        used = true;
                     }
                 }),
                 _ => {}
             }
         }
-        self.move_function_to_end(target);
-        if has_other_use {
-            self.move_function_to_end(id);
-        } else if self.functions[id].is_declaration {
-            self.retire_function(id);
-            // The verifier ignores hidden `.remangle.` placeholders; the legacy
-            // name is no longer a declaration once its calls are redirected.
-            self.functions[id].name = self.intern(".remangle.clang.arc.use");
-        }
+        used
     }
 
     /// Returns the source-order rank assigned to a function.

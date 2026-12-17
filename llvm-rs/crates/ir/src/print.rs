@@ -3692,7 +3692,11 @@ fn collect_call_types<'a>(
 ) {
     collect_type_order(module, data.fn_ty, seen, ordered);
     collect_type_order(module, data.ret_ty, seen, ordered);
-    collect_operand_types(module, data.callee, seen, seen_constants, ordered);
+    // A forward call names its callee before the declaration is known; the
+    // call signature above is the authoritative type in that case.
+    if module.types.is_valid(data.callee.ty) {
+        collect_operand_types(module, data.callee, seen, seen_constants, ordered);
+    }
     for arg in &data.args {
         collect_operand_types(module, *arg, seen, seen_constants, ordered);
     }
