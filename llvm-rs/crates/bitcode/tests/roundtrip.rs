@@ -4843,3 +4843,31 @@ fn location_atom_groups_past_60_bits_read_as_zero() {
         printed.replace("atomGroup: 1152921504606846975, ", "")
     );
 }
+
+#[test]
+fn merged_bit_count_declarations_drop_their_stale_use_list_orders() {
+    // `.p0` is remangled onto the existing llvm.ctlz.i32 and merged into it.
+    // Its directive names a declaration that is no longer written, and the
+    // survivor gains the calls, so neither order holds: the writer must not
+    // fail with "use-list function is not emitted". C++ recreates the calls
+    // during the upgrade, and the oracle at upstream 0170ef86aae8 leaves no
+    // directive in its output for this module.
+    let source = "declare i32 @llvm.ctlz.i32.p0(i32, i1)\ndeclare i32 @llvm.ctlz.i32(i32, i1)\n\
+                  define i32 @f(i32 %x) {\n  %r = call i32 @llvm.ctlz.i32.p0(i32 %x, i1 true)\n  \
+                  %s = call i32 @llvm.ctlz.i32.p0(i32 %r, i1 false)\n  ret i32 %s\n}\n\
+                  uselistorder ptr @llvm.ctlz.i32.p0, { 1, 0 }\n";
+    let mut module = parse_module(source).expect("parse");
+    assert!(module.use_list_orders.is_empty());
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert!(!print_module(&read).contains("uselistorder"));
+
+    // A survivor that gains no use keeps its own order.
+    let source = "declare i32 @llvm.ctlz.i32.p0(i32, i1)\ndeclare i32 @llvm.ctlz.i32(i32, i1)\n\
+                  define i32 @f(i32 %x) {\n  %r = call i32 @llvm.ctlz.i32(i32 %x, i1 true)\n  \
+                  %s = call i32 @llvm.ctlz.i32(i32 %r, i1 false)\n  ret i32 %s\n}\n\
+                  uselistorder ptr @llvm.ctlz.i32, { 1, 0 }\n";
+    let mut module = parse_module(source).expect("parse");
+    assert_eq!(module.use_list_orders.len(), 1);
+    write_bitcode(&mut module).expect("write");
+}

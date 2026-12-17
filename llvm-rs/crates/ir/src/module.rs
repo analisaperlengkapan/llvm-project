@@ -5654,12 +5654,16 @@ impl Module {
             .map(|to| to.map(|to| (to, self.functions[to].ty)))
             .collect();
         let lookup = |id: FuncId| target_types.get(id.index()).copied().flatten();
+        // Functions that gained a reference: their recorded use-list orders
+        // no longer cover all of their uses.
+        let gained = vec![core::cell::Cell::new(false); len];
         let rewrite = |operand: &mut Operand| {
             if let OperandKind::Function(id) = operand.kind()
                 && let Some((to, ty)) = lookup(id)
             {
                 operand.ty = ty;
                 operand.set_kind(OperandKind::Function(to));
+                gained[to.index()].set(true);
             }
         };
         for function in self.functions.values_mut() {
@@ -5672,6 +5676,7 @@ impl Module {
                 ConstKind::Function(id) => {
                     if let Some((to, _)) = lookup(*id) {
                         *id = to;
+                        gained[to.index()].set(true);
                     }
                 }
                 ConstKind::BlockAddress { function, .. } => {
@@ -5685,6 +5690,21 @@ impl Module {
                 _ => {}
             }
         }
+        // A use-list order of a retargeted function names a function the
+        // writer no longer emits, and one of a function that gained uses
+        // permutes too few of them. The upgrade recreates those uses in C++,
+        // so neither order carries over; drop both rather than write an
+        // invalid use-list block.
+        let stale = |id: FuncId| {
+            next.get(id.index()).copied().flatten().is_some()
+                || gained.get(id.index()).is_some_and(core::cell::Cell::get)
+        };
+        self.use_list_orders.retain(|order| {
+            !matches!(order.target, UseListTarget::Function(id) if stale(id))
+                && !order
+                    .function
+                    .is_some_and(|function| next.get(function.index()).copied().flatten().is_some())
+        });
     }
 
     /// Hides a function that an intrinsic upgrade replaced with other
