@@ -3523,8 +3523,18 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
-    fn float_words(&self, ty: TypeId, bits: u64) -> Result<Vec<u64>> {
+    /// The element type of a vector, the type itself otherwise: a
+    /// `CST_FLOAT` record of a vector type is a splat, and its words encode
+    /// one element (as the C++ reader decodes them).
+    fn splat_element(&self, ty: TypeId) -> TypeId {
         match self.module.types.get(ty) {
+            Type::Vector { elem, .. } => *elem,
+            _ => ty,
+        }
+    }
+
+    fn float_words(&self, ty: TypeId, bits: u64) -> Result<Vec<u64>> {
+        match self.module.types.get(self.splat_element(ty)) {
             Type::Float(llvm_rust_ir::FloatKind::Half)
             | Type::Float(llvm_rust_ir::FloatKind::BFloat) => Ok(vec![bits & 0xffff]),
             Type::Float(llvm_rust_ir::FloatKind::Float) => Ok(vec![bits & 0xffff_ffff]),
@@ -3537,7 +3547,7 @@ impl<'a> Writer<'a> {
     }
 
     fn float128_words(&self, ty: TypeId, bits: u128) -> Result<Vec<u64>> {
-        match self.module.types.get(ty) {
+        match self.module.types.get(self.splat_element(ty)) {
             Type::Float(llvm_rust_ir::FloatKind::Fp128) => {
                 Ok(vec![bits as u64, (bits >> 64) as u64])
             }
