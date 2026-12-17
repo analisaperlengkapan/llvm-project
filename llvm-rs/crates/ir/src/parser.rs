@@ -702,7 +702,7 @@ fn take_align(text: &mut String) -> Option<u64> {
 fn normalize_function_aligns(module: &mut crate::module::Module) {
     let mut group_aligns = Vec::new();
     let mut empty_groups = Vec::new();
-    module.update_attr_groups(|groups| {
+    module.update_attr_groups_preserving_types(|groups| {
         for (id, text) in groups.iter_mut() {
             if let Some(align) = take_align(text) {
                 group_aligns.push((*id, align));

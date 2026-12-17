@@ -1047,6 +1047,9 @@ impl Module {
     }
 
     /// Edits the attribute groups and refreshes their id index.
+    ///
+    /// Arbitrary edits can change type attributes, so all group-owned type
+    /// spellings are released.
     pub fn update_attr_groups<R>(
         &mut self,
         update: impl FnOnce(&mut Vec<(u32, String)>) -> R,
@@ -1060,6 +1063,29 @@ impl Module {
         let result = update(&mut self.attr_groups);
         self.attr_group_parts = OnceLock::new();
         self.rebuild_attr_group_index();
+        result
+    }
+
+    /// Edits groups whose type attributes are unchanged, releasing only the
+    /// spellings of groups that the edit removed.
+    pub fn update_attr_groups_preserving_types<R>(
+        &mut self,
+        update: impl FnOnce(&mut Vec<(u32, String)>) -> R,
+    ) -> R {
+        let result = update(&mut self.attr_groups);
+        self.attr_group_parts = OnceLock::new();
+        self.rebuild_attr_group_index();
+        let removed: Vec<u32> = self
+            .attr_group_type_keys
+            .keys()
+            .copied()
+            .filter(|id| !self.attr_group_index.contains_key(id))
+            .collect();
+        for id in removed {
+            if let Some(keys) = self.attr_group_type_keys.remove(&id) {
+                self.release_attribute_types(&keys);
+            }
+        }
         result
     }
 

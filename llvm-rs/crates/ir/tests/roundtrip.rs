@@ -7869,3 +7869,10 @@ fn replacing_an_attribute_group_releases_its_type_spellings() {
     assert!(module.attribute_type("[32 x %a]").is_none());
     assert!(module.attribute_type("i8").is_none());
 }
+
+#[test]
+fn alignment_normalization_keeps_group_type_handles() {
+    let source = "attributes #0 = { byval([4 x i8]) }\n";
+    let module = parse_module(source).expect("parse group type attribute");
+    assert!(module.attribute_type("[4 x i8]").is_some());
+}
