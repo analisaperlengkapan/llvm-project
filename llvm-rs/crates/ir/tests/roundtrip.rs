@@ -1,6 +1,6 @@
 use llvm_rust_ir::{
-    InstKind, Metadata, Module, Operand, Type, TypeId, canonicalize_data_layout, parse_module,
-    print_module, upgrade_bf16_intrinsics, verify_module,
+    InstKind, Metadata, Module, Operand, Type, TypeId, UseListTarget, canonicalize_data_layout,
+    parse_module, print_module, upgrade_bf16_intrinsics, verify_module,
 };
 
 fn roundtrip(source: &str) -> String {
@@ -1211,6 +1211,18 @@ fn attribute_slots_and_types_are_verified() {
             "{source}: {errors:?}"
         );
     }
+}
+
+#[test]
+fn personality_rejects_global_address_space_mismatch() {
+    let source =
+        "@g = global i32 0\ndefine void @f() personality ptr addrspace(1) @g {\n  ret void\n}\n";
+    let error = parse_module(source).expect_err("mismatched personality address space must fail");
+    assert!(error.message.contains("address space"), "{error}");
+
+    let valid = "@g = global i32 0\ndefine void @f() personality ptr @g {\n  ret void\n}\n";
+    let module = parse_module(valid).expect("matching personality address space");
+    assert_eq!(module.functions.iter().count(), 1);
 }
 
 #[test]
@@ -6091,6 +6103,18 @@ fn folds_integer_constant_expressions() {
 }
 
 #[test]
+fn prints_a_shared_aggregate_after_computing_its_form() {
+    let source = "@g = global { { [1 x i32] }, [1 x i32] } { { [1 x i32] } { [1 x i32] [i32 1] }, [1 x i32] [i32 1] }\n";
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains(
+            "@g = global { { [1 x i32] }, [1 x i32] } { { [1 x i32] } { [1 x i32] [i32 1] }, [1 x i32] [i32 1] }"
+        ),
+        "{printed}"
+    );
+}
+
+#[test]
 fn canonicalizes_constant_gep_indices() {
     let source = r#"
 @z = global <2 x ptr> getelementptr ([3 x { i32, i32 }], <2 x ptr> zeroinitializer, <2 x i32> <i32 1, i32 2>, <2 x i32> <i32 2, i32 3>, <2 x i32> <i32 1, i32 1>)
@@ -6630,7 +6654,7 @@ entry:
         .iter()
         .find(|order| order.function.is_some())
         .expect("local uselistorder");
-    assert_eq!(order.indices, vec![1, 0]);
+    assert_eq!(order.indices, vec![0, 1]);
     parse_module(&print_module(&module)).expect("reparse uselistorder per function");
 }
 
@@ -7493,6 +7517,406 @@ fn unknown_intrinsics_are_reported_by_smallest_name() {
         "{rendered}"
     );
     assert!(rendered.starts_with("test.ll:3:13"), "{rendered}");
+}
+
+#[test]
+fn a_bare_integer_is_not_a_block_label() {
+    // LLParser reads `label 0` as an integer constant of label type, on the
+    // same line or the next; `%0` is the numbered block.
+    for (source, at) in [
+        (
+            "define void @f() {\nentry:\n  br label 0\n0:\n  ret void\n}\n",
+            "test.ll:3:12",
+        ),
+        (
+            "define void @f() {\nentry:\n  br label\n0\n0:\n  ret void\n}\n",
+            "test.ll:4:1",
+        ),
+    ] {
+        let error = parse_module(source).expect_err("bare integer label");
+        let rendered = error.render("test.ll", source);
+        assert!(rendered.starts_with(at), "{rendered}");
+        assert!(
+            rendered.contains("integer/byte constant must have integer/byte type"),
+            "{rendered}"
+        );
+    }
+    roundtrip("define void @f() {\nentry:\n  br label\n  %0\n0:\n  ret void\n}\n");
+}
+
+#[test]
+fn invoke_and_callbr_destinations_may_wrap() {
+    // A line break is space to LLParser: destinations may start a line,
+    // and a bad argument is still reported once they are read.
+    let invoke = |arg: &str| {
+        format!(
+            "declare void @g(i32)\ndeclare i32 @p(...)\n\
+             define void @f() personality ptr @p {{\n  invoke void (i32) @g({arg}) to\n  \
+             label %n unwind\n  label %e\nn:\n  ret void\ne:\n  \
+             %l = landingpad {{ ptr, i32 }} cleanup\n  ret void\n}}\n"
+        )
+    };
+    roundtrip(&invoke("i32 0"));
+    let source = invoke("i64 0");
+    let error = parse_module(&source).expect_err("mismatched argument");
+    let rendered = error.render("test.ll", &source);
+    assert!(
+        rendered.starts_with("test.ll:4:24")
+            && rendered.contains("argument is not of expected type 'i32'"),
+        "{rendered}"
+    );
+    roundtrip(
+        "define void @f(i32 %x) {\nentry:\n  callbr void asm \"\", \"r,!i\"(i32 %x)\n  \
+         to label %a [\n  label %b\n  ]\na:\n  ret void\nb:\n  ret void\n}\n",
+    );
+}
+
+#[test]
+fn bit_count_upgrades_follow_the_fixed_parameters_and_integer_types() {
+    // UpgradeIntrinsicFunction counts fixed parameters: a variadic
+    // one-parameter declaration is upgraded, and its call gains `i1 false`.
+    let printed = roundtrip(
+        "declare i32 @llvm.cttz.i32(i32, ...)\n\
+         define i32 @f(i32 %x) {\n  %r = call i32 @llvm.cttz.i32(i32 %x)\n  ret i32 %r\n}\n",
+    );
+    assert!(
+        printed.contains("call i32 @llvm.cttz.i32(i32 %x, i1 false)")
+            && printed.contains("declare i32 @llvm.cttz.i32(i32, i1 immarg)"),
+        "{printed}"
+    );
+    // remangleIntrinsicFunction needs an integer overload: a misnamed float
+    // declaration is not remangled, so its one-argument call stays wrong.
+    let source = "declare float @llvm.cttz.f32.old(float, i1)\n\
+                  define float @f(float %x) {\n  %r = call float @llvm.cttz.f32.old(float %x)\n  \
+                  ret float %r\n}\n";
+    let module = parse_module(source).expect("parse");
+    let errors = verify_module(&module).expect_err("float bit count");
+    assert!(
+        errors.iter().any(|error| error
+            .to_string()
+            .contains("Intrinsic called with incompatible signature")),
+        "{errors:?}"
+    );
+}
+
+fn printed_body(printed: &str) -> String {
+    printed
+        .lines()
+        .filter(|line| {
+            !line.is_empty() && !line.starts_with(';') && !line.starts_with("source_filename")
+        })
+        .map(|line| format!("{line}\n"))
+        .collect()
+}
+
+const BIT_COUNT_ATTRS: &str = "attributes #0 = { nocallback nofree nosync nounwind speculatable \
+                               willreturn memory(none) }\n";
+
+#[test]
+fn bit_count_remangling_derives_the_name_from_the_overload_type() {
+    // remangleIntrinsicFunction renames a valid `T (T, i1)` declaration to
+    // the name Intrinsic::getName derives from T, whatever suffix it was
+    // written with, and UpgradeIntrinsicCall gives its one-argument calls
+    // `i1 false`. Expected output from the oracle at upstream 0170ef86aae8.
+    let call = "define i32 @f(i32 %x) {\n  %r = call i32 @llvm.ctlz.i64(i32 %x)\n  ret i32 %r\n}\n";
+    let declaration = "declare i32 @llvm.ctlz.i64(i32, i1)\n";
+    let expected = format!(
+        "define i32 @f(i32 %x) {{\n  %r = call i32 @llvm.ctlz.i32(i32 %x, i1 false)\n  \
+         ret i32 %r\n}}\ndeclare i32 @llvm.ctlz.i32(i32, i1 immarg) #0\n{BIT_COUNT_ATTRS}"
+    );
+    for source in [
+        format!("{declaration}{call}"),
+        format!("{call}{declaration}"),
+    ] {
+        assert_eq!(printed_body(&roundtrip(&source)), expected, "{source}");
+    }
+    // A call that passes the flag keeps it; only the name changes.
+    let printed = roundtrip(
+        "declare i32 @llvm.ctlz.i64(i32, i1)\n\
+         define i32 @f(i32 %x) {\n  %r = call i32 @llvm.ctlz.i64(i32 %x, i1 true)\n  ret i32 %r\n}\n",
+    );
+    assert!(
+        printed.contains("%r = call i32 @llvm.ctlz.i32(i32 %x, i1 true)")
+            && !printed.contains("llvm.ctlz.i64"),
+        "{printed}"
+    );
+    // Unused declarations, a vector overload and the bare name.
+    let printed = roundtrip(
+        "declare <2 x i8> @llvm.cttz.v4i8(<2 x i8>, i1)\n\
+         declare i16 @llvm.ctlz(i16, i1)\n\
+         declare i32 @llvm.ctlz.i8(i32)\n",
+    );
+    assert_eq!(
+        printed_body(&printed),
+        format!(
+            "declare <2 x i8> @llvm.cttz.v2i8(<2 x i8>, i1 immarg) #0\n\
+             declare i16 @llvm.ctlz.i16(i16, i1 immarg) #0\n\
+             declare i32 @llvm.ctlz.i32(i32, i1 immarg) #0\n{BIT_COUNT_ATTRS}"
+        )
+    );
+    // Two declarations whose suffixes are swapped trade names.
+    let printed = roundtrip(
+        "declare i16 @llvm.cttz.i8(i16, i1)\ndeclare i8 @llvm.cttz.i16(i8, i1)\n\
+         define i8 @f(i8 %x, i16 %y) {\n  %r = call i8 @llvm.cttz.i16(i8 %x)\n  \
+         %s = call i16 @llvm.cttz.i8(i16 %y)\n  ret i8 %r\n}\n",
+    );
+    assert_eq!(
+        printed_body(&printed),
+        format!(
+            "define i8 @f(i8 %x, i16 %y) {{\n  %r = call i8 @llvm.cttz.i8(i8 %x, i1 false)\n  \
+             %s = call i16 @llvm.cttz.i16(i16 %y, i1 false)\n  ret i8 %r\n}}\n\
+             declare i16 @llvm.cttz.i16(i16, i1 immarg) #0\n\
+             declare i8 @llvm.cttz.i8(i8, i1 immarg) #0\n{BIT_COUNT_ATTRS}"
+        )
+    );
+}
+
+#[test]
+fn bit_count_remangling_keeps_an_existing_canonical_declaration() {
+    // remangleIntrinsicFunction reuses a declaration that already has the
+    // derived name and type, in its place, and erases the misnamed one.
+    let body = "define i32 @f(i32 %x) {\n  %r = call i32 @llvm.ctlz.i64(i32 %x)\n  \
+                %s = call i32 @llvm.ctlz.i32(i32 %x, i1 true)\n  ret i32 %r\n}\n";
+    let calls = "define i32 @f(i32 %x) {\n  %r = call i32 @llvm.ctlz.i32(i32 %x, i1 false)\n  \
+                 %s = call i32 @llvm.ctlz.i32(i32 %x, i1 true)\n  ret i32 %r\n}\n";
+    let canonical = "declare i32 @llvm.ctlz.i32(i32, i1 immarg) #0\n";
+    let cases = [
+        (
+            "declare i32 @llvm.ctlz.i64(i32, i1)\ndeclare i32 @llvm.ctlz.i32(i32, i1)\n\
+             declare void @g()\n",
+            format!("{canonical}declare void @g()\n"),
+        ),
+        (
+            "declare void @g()\ndeclare i32 @llvm.ctlz.i32(i32, i1)\n\
+             declare i32 @llvm.ctlz.i64(i32, i1)\ndeclare void @h()\n",
+            format!("declare void @g()\n{canonical}declare void @h()\n"),
+        ),
+        (
+            "declare i32 @llvm.ctlz.i32(i32, i1)\ndeclare i32 @llvm.ctlz.i64(i32, i1)\n",
+            canonical.to_string(),
+        ),
+    ];
+    for (declarations, expected) in cases {
+        let printed = roundtrip(&format!("{declarations}{body}"));
+        assert_eq!(
+            printed_body(&printed),
+            format!("{expected}{calls}{BIT_COUNT_ATTRS}"),
+            "{declarations}"
+        );
+    }
+}
+
+#[test]
+fn remangled_bit_count_declaration_keeps_its_other_references() {
+    // divergence D-0017: C++ rewrites only the calls of a declaration it
+    // upgrades, then erases it with the global's reference still in place.
+    // Rust points every reference at the remangled declaration.
+    let printed = roundtrip(
+        "@p = global ptr @llvm.ctlz.i64\ndeclare i32 @llvm.ctlz.i64(i32, i1)\n\
+         define i32 @f(i32 %x) {\n  %r = call i32 @llvm.ctlz.i64(i32 %x)\n  ret i32 %r\n}\n",
+    );
+    assert!(
+        printed.contains("@p = global ptr @llvm.ctlz.i32\n")
+            && printed.contains("%r = call i32 @llvm.ctlz.i32(i32 %x, i1 false)")
+            && !printed.contains("llvm.ctlz.i64"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn one_parameter_bit_count_upgrades_take_the_intrinsic_attributes() {
+    // UpgradeIntrinsicFunction replaces a one-parameter declaration with
+    // getOrInsertDeclaration's, which has only the intrinsic's attributes:
+    // a `range` written for the old, wider return type is dropped, not
+    // checked against the new one. Expected output from the oracle at
+    // upstream 0170ef86aae8.
+    let declaration = format!("declare i32 @llvm.cttz.i32(i32, i1 immarg) #0\n{BIT_COUNT_ATTRS}");
+    for source in [
+        "declare range(i64 0, 64) i64 @llvm.cttz.i32(i32, ...)\n",
+        "declare range(i64 0, 64) i64 @llvm.cttz.i32(i32)\n",
+    ] {
+        assert_eq!(printed_body(&roundtrip(source)), declaration, "{source}");
+    }
+    let call = "define i32 @f(i32 %x) {\n  %r = call i32 @llvm.cttz.i32(i32 %x)\n  ret i32 %r\n}\n";
+    let printed = roundtrip(&format!(
+        "declare range(i64 0, 64) i64 @llvm.cttz.i32(i32, ...)\n{call}"
+    ));
+    assert_eq!(
+        printed_body(&printed),
+        format!(
+            "define i32 @f(i32 %x) {{\n  %r = call i32 @llvm.cttz.i32(i32 %x, i1 false)\n  \
+             ret i32 %r\n}}\n{declaration}"
+        )
+    );
+    // Nor do its other return, parameter or function attributes.
+    let printed = roundtrip(
+        "declare noundef range(i32 0, 5) i32 @llvm.ctlz.i32(i32 noundef) #1\n\
+         define i32 @f(i32 %x) {\n  %r = call i32 @llvm.ctlz.i32(i32 %x)\n  ret i32 %r\n}\n\
+         attributes #1 = { cold \"foo\"=\"bar\" }\n",
+    );
+    assert_eq!(
+        printed_body(&printed),
+        format!(
+            "define i32 @f(i32 %x) {{\n  %r = call i32 @llvm.ctlz.i32(i32 %x, i1 false)\n  \
+             ret i32 %r\n}}\ndeclare i32 @llvm.ctlz.i32(i32, i1 immarg) #0\n{BIT_COUNT_ATTRS}"
+        )
+    );
+}
+
+#[test]
+fn valid_bit_count_declarations_take_exactly_the_intrinsic_attributes() {
+    // UpgradeIntrinsicFunction replaces the attributes of a declaration whose
+    // signature is valid with the intrinsic's own, so a `noundef` beside the
+    // flag's `immarg` is dropped instead of rejected, also on a canonical
+    // declaration that a remangled one is merged into. Expected output from
+    // the oracle at upstream 0170ef86aae8.
+    let expected = format!("declare i32 @llvm.ctlz.i32(i32, i1 immarg) #0\n{BIT_COUNT_ATTRS}");
+    for source in [
+        "declare i32 @llvm.ctlz.i32(i32, i1 noundef)\n",
+        "declare i32 @llvm.ctlz.i32.p0(i32, i1)\ndeclare i32 @llvm.ctlz.i32(i32, i1 noundef)\n",
+        "declare i32 @llvm.ctlz.i32(i32, i1 noundef)\ndeclare i32 @llvm.ctlz.i32.p0(i32, i1)\n",
+        "declare noundef i32 @llvm.ctlz.i32(i32 noundef, i1) cold\n",
+        "declare i32 @llvm.ctlz.i32(i32, i1) #1\nattributes #1 = { cold \"foo\"=\"bar\" }\n",
+    ] {
+        assert_eq!(printed_body(&roundtrip(source)), expected, "{source}");
+    }
+}
+
+#[test]
+fn global_named_like_a_bit_count_may_be_referenced_before_its_definition() {
+    // A reference that comes before the definition leaves an unresolved
+    // function placeholder with that name and no type; the bit-count upgrade
+    // must skip it instead of reading its type. Expected output from the
+    // oracle at upstream 0170ef86aae8.
+    for source in [
+        "@q = global ptr @llvm.ctlz.i32\n@llvm.ctlz.i32 = global i32 7\n",
+        "@q = global ptr @llvm.cttz\n@llvm.cttz = global i32 7\n",
+    ] {
+        assert_eq!(printed_body(&roundtrip(source)), source);
+    }
+}
+
+#[test]
+fn bit_count_remangling_renames_a_symbol_that_holds_the_wanted_name() {
+    // remangleIntrinsicFunction looks the wanted name up among all global
+    // values and reuses only a function of the same type. Any other occupant
+    // is renamed `<name>.renamed`, made unique, and keeps its uses; a new
+    // declaration takes the name. Expected output from the oracle at
+    // upstream 0170ef86aae8.
+    let cases = [
+        (
+            "@llvm.ctlz.i32 = global i32 7\n@q = global ptr @llvm.ctlz.i32\n\
+             declare i32 @llvm.ctlz.i64(i32, i1)\ndeclare i32 @llvm.ctlz.i32.p0(i32, i1)\n\
+             define i32 @f(i32 %x) {\n  %r = call i32 @llvm.ctlz.i64(i32 %x, i1 true)\n  \
+             %s = call i32 @llvm.ctlz.i32.p0(i32 %x, i1 false)\n  ret i32 %s\n}\n",
+            "@llvm.ctlz.i32.renamed = global i32 7\n@q = global ptr @llvm.ctlz.i32.renamed\n\
+             define i32 @f(i32 %x) {\n  %r = call i32 @llvm.ctlz.i32(i32 %x, i1 true)\n  \
+             %s = call i32 @llvm.ctlz.i32(i32 %x, i1 false)\n  ret i32 %s\n}\n",
+        ),
+        (
+            "@llvm.ctlz.i32 = global i32 7\n@llvm.ctlz.i32.renamed = global i32 8\n\
+             declare i32 @llvm.ctlz.i64(i32, i1)\n\
+             define i32 @f(i32 %x) {\n  %r = call i32 @llvm.ctlz.i64(i32 %x, i1 true)\n  \
+             %v = load i32, ptr @llvm.ctlz.i32\n  ret i32 %r\n}\n",
+            "@llvm.ctlz.i32.renamed.1 = global i32 7\n@llvm.ctlz.i32.renamed = global i32 8\n\
+             define i32 @f(i32 %x) {\n  %r = call i32 @llvm.ctlz.i32(i32 %x, i1 true)\n  \
+             %v = load i32, ptr @llvm.ctlz.i32.renamed.1, align 4\n  ret i32 %r\n}\n",
+        ),
+        (
+            "@g = global i32 7\n@llvm.ctlz.i32 = alias i32, ptr @g\n\
+             declare i32 @llvm.ctlz.i64(i32, i1)\n@p = global ptr @llvm.ctlz.i32\n",
+            "@g = global i32 7\n@p = global ptr @llvm.ctlz.i32.renamed\n\
+             @llvm.ctlz.i32.renamed = alias i32, ptr @g\n",
+        ),
+    ];
+    for (source, expected) in cases {
+        assert_eq!(
+            printed_body(&roundtrip(source)),
+            format!("{expected}declare i32 @llvm.ctlz.i32(i32, i1 immarg) #0\n{BIT_COUNT_ATTRS}"),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn many_bit_count_spellings_merge_into_one_declaration() {
+    // Every spelling is remangled to llvm.ctlz.i32 and merged into the first
+    // declaration given that name; each call ends at the survivor. Expected
+    // output from the oracle at upstream 0170ef86aae8.
+    let mut source = String::new();
+    let mut expected = String::new();
+    for k in 0..4 {
+        source.push_str(&format!("declare i32 @llvm.ctlz.old{k}(i32, i1)\n"));
+    }
+    for k in 0..4 {
+        source.push_str(&format!(
+            "define i32 @f{k}(i32 %x) {{\n  %r = call i32 @llvm.ctlz.old{k}(i32 %x, i1 false)\n  \
+             ret i32 %r\n}}\n"
+        ));
+        expected.push_str(&format!(
+            "define i32 @f{k}(i32 %x) {{\n  %r = call i32 @llvm.ctlz.i32(i32 %x, i1 false)\n  \
+             ret i32 %r\n}}\n"
+        ));
+    }
+    assert_eq!(
+        printed_body(&roundtrip(&source)),
+        format!("{expected}declare i32 @llvm.ctlz.i32(i32, i1 immarg) #0\n{BIT_COUNT_ATTRS}")
+    );
+}
+
+#[test]
+fn uselistorder_counts_a_call_as_a_use_of_its_callee() {
+    // LLParser counts the callee operand of a call, invoke or callbr as a use
+    // of the function or of the local pointer it names, so a directive over
+    // two calls is valid. The oracle at upstream 0170ef86aae8 accepts each.
+    for source in [
+        "declare i32 @g(i32, i1)\ndefine i32 @f(i32 %x) {\n  %r = call i32 @g(i32 %x, i1 true)\n  \
+         %s = call i32 @g(i32 %r, i1 false)\n  ret i32 %s\n}\nuselistorder ptr @g, { 1, 0 }\n",
+        "define i32 @f(i32 %x) {\n  %r = call i32 (i32, i1) @g(i32 %x, i1 true)\n  \
+         %s = call i32 (i32, i1) @g(i32 %r, i1 false)\n  ret i32 %s\n}\n\
+         declare i32 @g(i32, i1)\nuselistorder ptr @g, { 1, 0 }\n",
+        "define void @f(ptr %p) {\n  call void %p()\n  call void %p()\n  ret void\n  \
+         uselistorder ptr %p, { 1, 0 }\n}\n",
+    ] {
+        let module = parse_module(source)
+            .unwrap_or_else(|error| panic!("parse failed: {}", error.render("test.ll", source)));
+        assert_eq!(module.use_list_orders.len(), 1, "{source}");
+    }
+}
+
+#[test]
+fn a_later_call_does_not_invalidate_an_earlier_uselistorder() {
+    // LLParser applies the directive to the two initializers it sees; the
+    // call below the directive is added afterwards and must not make the
+    // two-index permutation look too short. The later use is newest, so it
+    // takes rank zero and the two earlier uses shift up.
+    let source = "declare void @g()\n@a = global ptr @g\n@b = global ptr @g\n\
+                  uselistorder ptr @g, { 1, 0 }\n\
+                  define void @f() {\n  call void @g()\n  ret void\n}\n";
+    let module = parse_module(source).expect("parse later call");
+    assert_eq!(module.use_list_orders.len(), 1);
+    let order = &module.use_list_orders[0];
+    assert!(matches!(order.target, UseListTarget::Function(_)));
+    assert_eq!(order.indices, vec![1, 2, 0]);
+}
+
+#[test]
+fn replacing_an_attribute_group_releases_its_type_spellings() {
+    let mut source = String::from("%a = type { i8, i8 }\n");
+    for k in 1..=32 {
+        source.push_str(&format!("attributes #0 = {{ byval([{k} x %a]) }}\n"));
+    }
+    source.push_str("attributes #0 = { nounwind }\n");
+    let module = parse_module(&source).expect("parse replaced attribute groups");
+    assert!(module.attribute_type("[32 x %a]").is_none());
+    assert!(module.attribute_type("i8").is_none());
+}
+
+#[test]
+fn alignment_normalization_keeps_group_type_handles() {
+    let source = "attributes #0 = { byval([4 x i8]) }\n";
+    let module = parse_module(source).expect("parse group type attribute");
+    assert!(module.attribute_type("[4 x i8]").is_some());
 }
 
 #[test]

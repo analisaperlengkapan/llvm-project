@@ -317,6 +317,11 @@ impl TypeTable {
         }
     }
 
+    /// Looks up a named struct without creating a placeholder.
+    pub fn lookup_named(&self, name: &str) -> Option<TypeId> {
+        self.named.get(name).copied()
+    }
+
     /// Returns the handle for a named struct, creating a placeholder if needed.
     pub fn named(&mut self, name: &str) -> TypeId {
         if let Some(&id) = self.named.get(name) {

@@ -2,7 +2,6 @@
 
 use llvm_rust_ir::debug::{DebugKind, DebugLocation, DebugNode, DebugRecord, DebugRecordKind};
 use llvm_rust_ir::inst::alignment_value;
-use llvm_rust_ir::names::unescape_bytes;
 use llvm_rust_ir::summary::{
     GlobalSummary, ImportType, ModuleSummary, RefKind, SummaryFlags, SummaryKind, TypeIdSummary,
     ValueSummary,
@@ -10,10 +9,10 @@ use llvm_rust_ir::summary::{
 use llvm_rust_ir::ty::write_type;
 use llvm_rust_ir::{
     Attribute, BinOp, BlockId, CallData, CastOp, CmpXchgData, ConstExpr, ConstId, ConstKind,
-    DEBUG_LOC_KIND, FastMath, FcmpPred, FloatKind, FuncId, Function, GepExpr, GlobalId, GlobalKind,
-    IcmpPred, InlineAsmData, InsertValueData, InstId, InstKind, Instruction, IntFlags, Linkage,
-    Metadata, MetadataAttachment, MetadataId, MetadataOperand, Module, Operand, OperandKind,
-    TailKind, Type, TypeId, UseListOrder, UseListTarget, Visibility,
+    DEBUG_LOC_KIND, FastMath, FcmpPred, FuncId, Function, GepExpr, GlobalId, GlobalKind, IcmpPred,
+    InlineAsmData, InsertValueData, InstId, InstKind, Instruction, IntFlags, Linkage, Metadata,
+    MetadataAttachment, MetadataId, MetadataOperand, Module, Operand, OperandKind, TailKind, Type,
+    TypeId, UseListOrder, UseListTarget, Visibility,
 };
 use llvm_rust_support::{
     ClearForReuse, Error, FastHashMap, FastHashSet, FastHasher, Result, Symbol,
@@ -471,6 +470,11 @@ struct Writer<'a> {
     const_ids: Vec<u32>,
     global_ids: Vec<GlobalId>,
     function_ids: Vec<FuncId>,
+    /// The serialized rank of every use-list order, computed before a body is
+    /// taken out of the module for writing.
+    use_list_records: Vec<Vec<u32>>,
+    /// Use-list order indices by the function whose body emits them.
+    use_list_orders_by_scope: FastHashMap<Option<FuncId>, Vec<usize>>,
     function_name_offsets: Vec<(u64, u64)>,
     alias_ids: Vec<GlobalId>,
     ifunc_ids: Vec<GlobalId>,
@@ -526,7 +530,8 @@ struct Writer<'a> {
     global_attr_lists: FastHashMap<GlobalId, u32>,
     call_attr_lists: FastHashMap<(FuncId, InstId), u32>,
     type_text_cache: std::cell::RefCell<FastHashMap<String, u32>>,
-    type_text_named: FastHashMap<Vec<u8>, TypeId>,
+    /// Type spellings indexed only up to the longest type attribute text.
+    type_text_index: std::cell::RefCell<Option<TypeTextIndex>>,
     encoded_attr_cache: std::cell::RefCell<FastHashMap<String, Vec<u64>>>,
     attr_entries: Vec<(u32, Arc<Vec<Attribute>>)>,
     attr_groups: Vec<u64>,
@@ -536,7 +541,6 @@ struct Writer<'a> {
     paramattr_lists: Vec<Arc<[u64]>>,
     paramattr_list_ids: FastHashMap<Arc<[u64]>, u32>,
     local_values: Vec<u32>,
-    use_list_orders_by_function: FastHashMap<Option<FuncId>, Vec<usize>>,
     function_blockinfo_count: Option<usize>,
     #[cfg(test)]
     split_attr_slots: bool,
@@ -559,6 +563,54 @@ impl<'a> Writer<'a> {
         }
         let global_ids: Vec<GlobalId> = module.ordered_globals().into_iter().collect();
         let function_ids: Vec<FuncId> = module.ordered_functions().into_iter().collect();
+        let function_positions: FastHashMap<FuncId, u32> = function_ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| (*id, index as u32))
+            .collect();
+        let use_list_scopes = module.use_list_scopes();
+        let computed = module.bitcode_use_list_records(&module.use_list_orders);
+        let use_list_records: Vec<Vec<u32>> = module
+            .use_list_orders
+            .iter()
+            .zip(computed)
+            .map(|(order, record)| {
+                record.unwrap_or_else(|| match order.target {
+                    // These targets materialize in reverse creation order,
+                    // so an unmodelled use list must be reversed like the
+                    // reader's fallback.
+                    UseListTarget::Function(_)
+                    | UseListTarget::Local(_)
+                    | UseListTarget::Const(_) => order.indices.iter().rev().copied().collect(),
+                    _ => order.indices.clone(),
+                })
+            })
+            .collect();
+        let mut use_list_orders_by_scope: FastHashMap<Option<FuncId>, Vec<usize>> =
+            FastHashMap::default();
+        for (index, order) in module.use_list_orders.iter().enumerate() {
+            let last = use_list_scopes.get(&order.target).copied();
+            let scope = match (order.function, last) {
+                (Some(original), Some(last)) => Some(
+                    if function_positions.get(&last).copied().unwrap_or(u32::MAX)
+                        >= function_positions
+                            .get(&original)
+                            .copied()
+                            .unwrap_or(u32::MAX)
+                    {
+                        last
+                    } else {
+                        original
+                    },
+                ),
+                (Some(original), None) => Some(original),
+                (None, last) => last,
+            };
+            use_list_orders_by_scope
+                .entry(scope)
+                .or_default()
+                .push(index);
+        }
         let alias_ids: Vec<GlobalId> = module.ordered_aliases().into_iter().collect();
         let ifunc_ids: Vec<GlobalId> = module.ordered_ifuncs().into_iter().collect();
         let used_comdats = module.used_comdats();
@@ -622,14 +674,6 @@ impl<'a> Writer<'a> {
                 .find(|(_, constant)| constant.ty == ty && constant.kind == ConstKind::Null)
                 .map(|(id, _)| id)
         });
-        let mut use_list_orders_by_function: FastHashMap<Option<FuncId>, Vec<usize>> =
-            FastHashMap::default();
-        for (index, order) in module.use_list_orders.iter().enumerate() {
-            use_list_orders_by_function
-                .entry(order.function)
-                .or_default()
-                .push(index);
-        }
         let mut strtab = Vec::new();
         let mut str_offsets = FastHashMap::default();
         let mut partition_offsets = FastHashMap::default();
@@ -814,17 +858,6 @@ impl<'a> Writer<'a> {
                 }
             }
         }
-        let mut type_text_named = FastHashMap::default();
-        for (id, ty) in module.types.iter() {
-            if let Type::Struct {
-                name: Some(name), ..
-            } = ty
-            {
-                type_text_named
-                    .entry(name.as_bytes().to_vec())
-                    .or_insert(id);
-            }
-        }
         let function_count = module.functions.len();
         let attr_group_count = module.attr_groups().len();
         Self {
@@ -843,6 +876,8 @@ impl<'a> Writer<'a> {
             const_ids,
             global_ids,
             function_ids,
+            use_list_records,
+            use_list_orders_by_scope,
             function_name_offsets,
             alias_ids,
             ifunc_ids,
@@ -880,7 +915,7 @@ impl<'a> Writer<'a> {
             global_attr_lists: FastHashMap::default(),
             call_attr_lists: FastHashMap::default(),
             type_text_cache: std::cell::RefCell::new(FastHashMap::default()),
-            type_text_named,
+            type_text_index: std::cell::RefCell::new(None),
             encoded_attr_cache: std::cell::RefCell::new(FastHashMap::default()),
             attr_entries: Vec::new(),
             attr_groups: Vec::new(),
@@ -890,7 +925,6 @@ impl<'a> Writer<'a> {
             paramattr_lists: Vec::new(),
             paramattr_list_ids: FastHashMap::default(),
             local_values: Vec::new(),
-            use_list_orders_by_function,
             function_blockinfo_count: None,
             #[cfg(test)]
             split_attr_slots: false,
@@ -1281,23 +1315,32 @@ impl<'a> Writer<'a> {
         if let Some(id) = self.type_text_cache.borrow().get(needle) {
             return Ok(*id);
         }
-        let found = if let Some(name) = whole_type_name(needle) {
-            unescape_bytes(name).and_then(|name| self.type_text_named.get(&name).copied())
-        } else if let Some(id) = parse_type_text(self.module, needle) {
-            Some(id)
-        } else {
-            find_type_text(self.module, needle)
+        if let Some(id) = self
+            .module
+            .attribute_type(needle)
+            .or_else(|| type_named_from_text(self.module, needle))
+        {
+            let index = self.type_index(id)?;
+            self.type_text_cache
+                .borrow_mut()
+                .insert(needle.to_string(), index);
+            return Ok(index);
+        }
+        let id = {
+            let mut index = self.type_text_index.borrow_mut();
+            let index = index.get_or_insert_with(|| TypeTextIndex::new(self.module));
+            index.get(needle)
         };
-        let Some(id) = found else {
-            return Err(Error::bitcode(format!(
-                "type attribute references unknown type `{text}`"
-            )));
-        };
-        let index = self.type_index(id)?;
-        self.type_text_cache
-            .borrow_mut()
-            .insert(needle.to_string(), index);
-        Ok(index)
+        if let Some(id) = id {
+            let index = self.type_index(id)?;
+            self.type_text_cache
+                .borrow_mut()
+                .insert(needle.to_string(), index);
+            return Ok(index);
+        }
+        Err(Error::bitcode(format!(
+            "type attribute references unknown type `{text}`"
+        )))
     }
 
     fn add_attr_list(&mut self, entries: &mut Vec<(u32, Arc<Vec<Attribute>>)>) -> u32 {
@@ -3127,9 +3170,9 @@ impl<'a> Writer<'a> {
     ) -> Result<()> {
         // Most functions, and most modules, have no use-list order.
         if self
-            .use_list_orders_by_function
+            .use_list_orders_by_scope
             .get(&function)
-            .is_none_or(|orders| orders.is_empty())
+            .is_none_or(|indices| indices.is_empty())
         {
             return Ok(());
         }
@@ -3144,24 +3187,20 @@ impl<'a> Writer<'a> {
             })
             .unwrap_or_default();
         let mut records = Vec::new();
-        let orders = self
-            .use_list_orders_by_function
-            .get(&function)
-            .cloned()
-            .unwrap_or_default();
-        for order_index in orders {
-            let order = &self.module.use_list_orders[order_index];
-            if matches!(order.target, UseListTarget::Block(_)) && body.is_none() {
-                return Err(Error::bitcode("use-list block has no function"));
+        if let Some(indices) = self.use_list_orders_by_scope.get(&function) {
+            for &index in indices {
+                let order = &self.module.use_list_orders[index];
+                if matches!(order.target, UseListTarget::Block(_)) && body.is_none() {
+                    return Err(Error::bitcode("use-list block has no function"));
+                }
+                let value = self.use_list_value_id(order, &block_positions)?;
+                let mut record: Vec<u64> = self.use_list_records[index]
+                    .iter()
+                    .map(|index| u64::from(*index))
+                    .collect();
+                record.push(u64::from(value));
+                records.push((matches!(order.target, UseListTarget::Block(_)), record));
             }
-            let value = self.use_list_value_id(order, &block_positions)?;
-            let mut record: Vec<u64> = order
-                .indices
-                .iter()
-                .map(|index| u64::from(*index))
-                .collect();
-            record.push(u64::from(value));
-            records.push((matches!(order.target, UseListTarget::Block(_)), record));
         }
         if records.is_empty() {
             return Ok(());
@@ -5247,32 +5286,70 @@ fn encode_summary_flags(flags: SummaryFlags) -> u64 {
 }
 
 fn enumerate_type_order(module: &Module) -> Vec<TypeId> {
-    /// Appends `root` and the types it reaches, children first. `stack` is
-    /// scratch space shared by every call: most roots are already visited,
-    /// and an allocation per root would cost more than the walk.
     fn visit(
         module: &Module,
-        root: TypeId,
+        id: TypeId,
+        state: &mut [u8],
+        order: &mut Vec<TypeId>,
+        stack: &mut Vec<(TypeId, bool)>,
+        depth: u32,
+    ) {
+        let index = id as usize;
+        if state.get(index).copied().unwrap_or(2) != 0 {
+            return;
+        }
+        if depth == 0 {
+            visit_iter(module, id, state, order, stack);
+            return;
+        }
+        state[index] = 1;
+        match module.types.get(id) {
+            Type::Array { elem, .. } | Type::Vector { elem, .. } => {
+                visit(module, *elem, state, order, stack, depth - 1);
+            }
+            Type::Struct { fields, .. } => {
+                for field in fields {
+                    visit(module, *field, state, order, stack, depth - 1);
+                }
+            }
+            Type::Target { types, .. } => {
+                for ty in types {
+                    visit(module, *ty, state, order, stack, depth - 1);
+                }
+            }
+            Type::Function { ret, params, .. } => {
+                visit(module, *ret, state, order, stack, depth - 1);
+                for param in params {
+                    visit(module, *param, state, order, stack, depth - 1);
+                }
+            }
+            _ => {}
+        }
+        state[index] = 2;
+        order.push(id);
+    }
+
+    fn visit_iter(
+        module: &Module,
+        id: TypeId,
         state: &mut [u8],
         order: &mut Vec<TypeId>,
         stack: &mut Vec<(TypeId, bool)>,
     ) {
-        if state.get(root as usize).copied().unwrap_or(2) != 0 {
+        if state.get(id as usize).copied().unwrap_or(2) != 0 {
             return;
         }
         stack.clear();
-        stack.push((root, false));
+        stack.push((id, false));
         while let Some((id, expanded)) = stack.pop() {
             let index = id as usize;
-            match state.get(index).copied().unwrap_or(2) {
-                2 => continue,
-                1 if expanded => {
-                    state[index] = 2;
-                    order.push(id);
-                    continue;
-                }
-                1 => continue,
-                _ => {}
+            if expanded {
+                state[index] = 2;
+                order.push(id);
+                continue;
+            }
+            if state.get(index).copied().unwrap_or(2) != 0 {
+                continue;
             }
             state[index] = 1;
             stack.push((id, true));
@@ -5301,8 +5378,8 @@ fn enumerate_type_order(module: &Module) -> Vec<TypeId> {
         }
     }
 
-    let mut lookup = TypeTextLookup::new(module);
     let mut roots = Vec::new();
+    let mut type_texts = None;
     for global in module.globals.values() {
         roots.push(global.ty);
     }
@@ -5311,22 +5388,31 @@ fn enumerate_type_order(module: &Module) -> Vec<TypeId> {
         for index in 0..function.locals.len() {
             roots.push(function.local_type(index as u32));
         }
-        collect_attribute_type_roots(module, &function.ret_attrs, &mut roots, &mut lookup);
-        collect_attribute_type_roots(module, &function.attrs, &mut roots, &mut lookup);
+        collect_attribute_type_roots(module, &function.ret_attrs, &mut roots, &mut type_texts);
+        collect_attribute_type_roots(module, &function.attrs, &mut roots, &mut type_texts);
         for index in 0..function.param_count() {
             collect_attribute_type_roots(
                 module,
                 function.param_attrs(index),
                 &mut roots,
-                &mut lookup,
+                &mut type_texts,
             );
         }
         for (_, inst) in function.insts.iter() {
-            collect_inst_type_roots(module, inst, &mut roots, &mut lookup);
+            collect_inst_type_roots(module, inst, &mut roots, &mut type_texts);
         }
     }
-    for (_, text) in module.attr_groups() {
-        collect_attribute_text_roots(module, text, &mut roots, &mut lookup);
+    for (group, _) in module.attr_groups() {
+        let Some(Ok(parts)) = module.attr_group_parts(*group) else {
+            continue;
+        };
+        for part in parts {
+            if let Some((_, Some(text))) = parse_type_attribute(part)
+                && let Some(id) = type_from_text(module, text, &mut type_texts)
+            {
+                roots.push(id);
+            }
+        }
     }
     for (id, constant) in module.constants.iter() {
         match &constant.kind {
@@ -5344,7 +5430,7 @@ fn enumerate_type_order(module: &Module) -> Vec<TypeId> {
     }
     let mut reachable_state = vec![0u8; module.types.len()];
     let mut reachable_order = Vec::with_capacity(module.types.len());
-    let mut stack = Vec::new();
+    let mut visit_stack = Vec::new();
     for root in roots {
         if (root as usize) < module.types.len() {
             visit(
@@ -5352,37 +5438,27 @@ fn enumerate_type_order(module: &Module) -> Vec<TypeId> {
                 root,
                 &mut reachable_state,
                 &mut reachable_order,
-                &mut stack,
+                &mut visit_stack,
+                64,
             );
         }
     }
-    drop(reachable_order);
+    let reachable: FastHashSet<TypeId> = reachable_order.into_iter().collect();
 
     let mut state = vec![0u8; module.types.len()];
     let mut order = Vec::with_capacity(module.types.len());
-    for (id, _) in module.types.iter() {
-        // Visited from a root above, so the module refers to it.
-        if reachable_state[id as usize] != 2 {
+    let mut used_types = None;
+    let mut name_refs = None;
+    for (id, ty) in module.types.iter() {
+        if unused_opaque_type(module, id, ty, &mut used_types, &mut name_refs) {
             continue;
         }
-        visit(module, id, &mut state, &mut order, &mut stack);
+        if !reachable.contains(&id) {
+            continue;
+        }
+        visit(module, id, &mut state, &mut order, &mut visit_stack, 64);
     }
     order
-}
-
-/// The struct name when `text` is exactly `%name` or `%"name"`, and not a
-/// longer type that starts with one, such as the function type `%S ()`.
-fn whole_type_name(text: &str) -> Option<&str> {
-    let name = text.strip_prefix('%')?;
-    if let Some(quoted) = name.strip_prefix('"') {
-        let inner = quoted.strip_suffix('"')?;
-        return (!inner.contains('"')).then_some(inner);
-    }
-    (!name.is_empty()
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"-$._".contains(&byte)))
-    .then_some(name)
 }
 
 fn collect_constant_type_roots(module: &Module, id: ConstId, roots: &mut Vec<TypeId>) {
@@ -5453,423 +5529,280 @@ fn push_operand_type(_module: &Module, roots: &mut Vec<TypeId>, operand: &Operan
     roots.push(operand.ty);
 }
 
-struct TypeTextParser<'a> {
-    text: &'a str,
-    pos: usize,
+fn type_named_from_text(module: &Module, text: &str) -> Option<TypeId> {
+    let name = text.strip_prefix('%')?;
+    if let Some(quoted) = name
+        .strip_prefix('"')
+        .and_then(|name| name.strip_suffix('"'))
+    {
+        return llvm_rust_ir::names::unescape_name(quoted)
+            .and_then(|name| module.types.lookup_named(&name));
+    }
+    module.types.lookup_named(name)
 }
 
-impl<'a> TypeTextParser<'a> {
-    fn new(text: &'a str) -> Self {
-        Self { text, pos: 0 }
-    }
+/// Type spellings for attributes whose parsed handle was not retained.
+///
+/// Only types whose spelling can fit in the longest type-attribute text are
+/// printed. A compact alias can otherwise expand exponentially, so indexing
+/// every interned type would exhaust memory for a module that never uses it.
+struct TypeTextIndex {
+    texts: FastHashMap<String, TypeId>,
+}
 
-    fn skip_ws(&mut self) {
-        while self
-            .text
-            .as_bytes()
-            .get(self.pos)
-            .is_some_and(u8::is_ascii_whitespace)
-        {
-            self.pos += 1;
-        }
-    }
-
-    fn peek(&self) -> Option<u8> {
-        self.text.as_bytes().get(self.pos).copied()
-    }
-
-    fn eat(&mut self, byte: u8) -> bool {
-        if self.peek() == Some(byte) {
-            self.pos += 1;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn starts(&self, text: &str) -> bool {
-        self.text[self.pos..].starts_with(text)
-    }
-
-    fn ident(&mut self) -> &'a str {
-        let start = self.pos;
-        while let Some(byte) = self.peek() {
-            if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'$' | b'-') {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-        &self.text[start..self.pos]
-    }
-
-    fn number(&mut self) -> Option<u64> {
-        self.skip_ws();
-        let start = self.pos;
-        while self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
-            self.pos += 1;
-        }
-        (self.pos > start).then(|| self.text[start..self.pos].parse().ok())?
-    }
-
-    fn quoted(&mut self) -> Option<String> {
-        self.skip_ws();
-        if !self.eat(b'"') {
-            return None;
-        }
-        let start = self.pos;
-        while let Some(byte) = self.peek() {
-            match byte {
-                b'\\' => self.pos += 2,
-                b'"' => break,
-                _ => self.pos += 1,
-            }
-        }
-        if self.peek() != Some(b'"') {
-            return None;
-        }
-        let raw = &self.text[start..self.pos];
-        self.pos += 1;
-        String::from_utf8(unescape_bytes(raw)?).ok()
-    }
-
-    fn name(&mut self) -> Option<String> {
-        self.skip_ws();
-        if self.peek() == Some(b'"') {
-            return self.quoted();
-        }
-        let start = self.pos;
-        while self.peek().is_some_and(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'$' | b'-')
-        }) {
-            self.pos += 1;
-        }
-        (self.pos > start).then(|| self.text[start..self.pos].to_string())
-    }
-
-    fn parse_type(&mut self, module: &Module, depth: usize) -> Option<TypeId> {
-        if depth > 128 {
-            return None;
-        }
-        let ty = self.parse_primary(module, depth)?;
-        self.skip_ws();
-        if self.peek() != Some(b'(') {
-            return Some(ty);
-        }
-        self.pos += 1;
-        let mut params = Vec::new();
-        let mut varargs = false;
-        self.skip_ws();
-        if self.eat(b')') {
-            return module.types.find(&Type::Function {
-                ret: ty,
-                params,
-                varargs,
-            });
-        }
-        loop {
-            self.skip_ws();
-            if self.starts("...") {
-                self.pos += 3;
-                varargs = true;
-                self.skip_ws();
-                self.eat(b')');
-                break;
-            }
-            params.push(self.parse_type(module, depth + 1)?);
-            self.skip_ws();
-            if self.eat(b',') {
+impl TypeTextIndex {
+    fn new(module: &Module) -> Self {
+        let max_len = max_type_attribute_text_len(module);
+        let bounds = type_spelling_lower_bounds(module);
+        let mut texts = FastHashMap::default();
+        for (id, _) in module.types.iter() {
+            if bounds[id as usize] > max_len as u64 {
                 continue;
             }
-            if self.eat(b')') {
-                break;
-            }
+            let mut spelled = String::new();
+            write_type(&mut spelled, &module.types, id);
+            let compact: String = spelled.chars().filter(|ch| !ch.is_whitespace()).collect();
+            texts.entry(spelled).or_insert(id);
+            texts.entry(compact).or_insert(id);
+        }
+        Self { texts }
+    }
+
+    fn get(&self, text: &str) -> Option<TypeId> {
+        if let Some(id) = self.texts.get(text) {
+            return Some(*id);
+        }
+        if text.contains('"') {
             return None;
         }
-        module.types.find(&Type::Function {
-            ret: ty,
+        let compact: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+        self.texts.get(&compact).copied()
+    }
+}
+
+fn max_type_attribute_text_len(module: &Module) -> usize {
+    fn note(attrs: &[Attribute], max: &mut usize) {
+        for attr in attrs {
+            if let Some((_, Some(text))) = parse_type_attribute(&attr.0) {
+                *max = (*max).max(text.len());
+            }
+        }
+    }
+
+    let mut max = 0;
+    for function in module.functions.values() {
+        note(&function.ret_attrs, &mut max);
+        note(&function.attrs, &mut max);
+        for index in 0..function.param_count() {
+            note(function.param_attrs(index), &mut max);
+        }
+        for inst in function.insts.values() {
+            let data = match &inst.kind {
+                InstKind::Call { data, .. }
+                | InstKind::Invoke { data, .. }
+                | InstKind::CallBr { data, .. } => data,
+                _ => continue,
+            };
+            note(&data.ret_attrs, &mut max);
+            note(&data.attrs, &mut max);
+            for attrs in &data.arg_attrs {
+                note(attrs, &mut max);
+            }
+        }
+    }
+    for (group, _) in module.attr_groups() {
+        let Some(Ok(parts)) = module.attr_group_parts(*group) else {
+            continue;
+        };
+        for part in parts {
+            if let Some((_, Some(text))) = parse_type_attribute(part) {
+                max = max.max(text.len());
+            }
+        }
+    }
+    max
+}
+
+fn digits_len(mut value: u64) -> u64 {
+    let mut len = 1;
+    while value >= 10 {
+        value /= 10;
+        len += 1;
+    }
+    len
+}
+
+fn compact_name_len(name: &str) -> u64 {
+    name.chars()
+        .filter(|ch| !ch.is_whitespace())
+        .map(|ch| ch.len_utf8() as u64)
+        .sum()
+}
+
+fn leaf_spelling_bound(module: &Module, id: TypeId) -> u64 {
+    let mut spelled = String::new();
+    write_type(&mut spelled, &module.types, id);
+    let compact: usize = spelled
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .map(|ch| ch.len_utf8())
+        .sum();
+    spelled.len().min(compact) as u64
+}
+
+fn aggregate_spelling_bound(ty: &Type, bounds: &[u64]) -> u64 {
+    let add = u64::saturating_add;
+    match ty {
+        Type::Array { elem, len } => add(
+            add(add(add(1, digits_len(*len)), 1), bounds[*elem as usize]),
+            1,
+        ),
+        Type::Vector {
+            elem,
+            len,
+            scalable,
+        } => {
+            let mut total = 1;
+            if *scalable {
+                total = add(total, 8);
+            }
+            total = add(total, digits_len(u64::from(*len)));
+            total = add(total, 1);
+            total = add(total, bounds[*elem as usize]);
+            add(total, 1)
+        }
+        Type::Struct {
+            fields,
+            packed,
+            name: None,
+        } => {
+            if fields.is_empty() {
+                return if *packed { 4 } else { 2 };
+            }
+            let mut total = 1;
+            for (index, field) in fields.iter().enumerate() {
+                if index > 0 {
+                    total = add(total, 1);
+                }
+                total = add(total, bounds[*field as usize]);
+            }
+            add(total, 1)
+        }
+        Type::Target { name, types, ints } => {
+            let mut total = add(add(8, compact_name_len(name)), 1);
+            let count = types.len() + ints.len();
+            if count > 0 {
+                total = add(total, (count - 1) as u64);
+            }
+            for ty in types {
+                total = add(total, bounds[*ty as usize]);
+            }
+            for value in ints {
+                total = add(total, digits_len(u64::from(*value)));
+            }
+            add(total, 1)
+        }
+        Type::Function {
+            ret,
             params,
             varargs,
-        })
+        } => {
+            let mut total = add(bounds[*ret as usize], 1);
+            if !params.is_empty() {
+                total = add(total, (params.len() - 1) as u64);
+            }
+            for param in params {
+                total = add(total, bounds[*param as usize]);
+            }
+            if *varargs {
+                total = add(total, 3);
+            }
+            add(total, 1)
+        }
+        _ => 0,
     }
+}
 
-    fn parse_primary(&mut self, module: &Module, depth: usize) -> Option<TypeId> {
-        self.skip_ws();
-        if self.eat(b'[') {
-            let len = self.number()?;
-            self.skip_ws();
-            if self.ident() != "x" {
-                return None;
-            }
-            let elem = self.parse_type(module, depth + 1)?;
-            self.skip_ws();
-            if !self.eat(b']') {
-                return None;
-            }
-            return module.types.find(&Type::Array { elem, len });
+fn type_spelling_lower_bounds(module: &Module) -> Vec<u64> {
+    let len = module.types.len();
+    let mut bounds = vec![0u64; len];
+    let mut state = vec![0u8; len];
+    for root in 0..len {
+        if state[root] == 2 {
+            continue;
         }
-        if self.eat(b'<') {
-            self.skip_ws();
-            if self.eat(b'{') {
-                let fields = self.struct_fields(module, depth)?;
-                self.skip_ws();
-                if !self.eat(b'}') || !self.eat(b'>') {
-                    return None;
-                }
-                return module.types.find(&Type::Struct {
-                    fields,
-                    packed: true,
-                    name: None,
-                });
-            }
-            let scalable = if self.starts("vscale") {
-                self.pos += "vscale".len();
-                self.skip_ws();
-                if self.ident() != "x" {
-                    return None;
-                }
-                true
-            } else {
-                false
-            };
-            let len = u32::try_from(self.number()?).ok()?;
-            self.skip_ws();
-            if self.ident() != "x" {
-                return None;
-            }
-            let elem = self.parse_type(module, depth + 1)?;
-            self.skip_ws();
-            if !self.eat(b'>') {
-                return None;
-            }
-            return module.types.find(&Type::Vector {
-                elem,
-                len,
-                scalable,
-            });
-        }
-        if self.eat(b'{') {
-            let fields = self.struct_fields(module, depth)?;
-            self.skip_ws();
-            if !self.eat(b'}') {
-                return None;
-            }
-            return module.types.find(&Type::Struct {
-                fields,
-                packed: false,
-                name: None,
-            });
-        }
-        if self.eat(b'%') {
-            let name = self.name()?;
-            return module.types.find(&Type::Struct {
-                fields: Vec::new(),
-                packed: false,
-                name: Some(Arc::from(name)),
-            });
-        }
-        if self.starts("target(") {
-            self.pos += "target(".len();
-            let name = self.quoted()?;
-            let mut types = Vec::new();
-            let mut ints = Vec::new();
-            loop {
-                self.skip_ws();
-                if self.eat(b')') {
-                    break;
-                }
-                if !self.eat(b',') {
-                    return None;
-                }
-                self.skip_ws();
-                if self.eat(b')') {
-                    break;
-                }
-                if let Some(ty) = self.parse_type(module, depth + 1) {
-                    types.push(ty);
-                } else {
-                    ints.push(u32::try_from(self.number()?).ok()?);
-                }
-            }
-            return module.types.find(&Type::Target {
-                name: Arc::from(name),
-                types,
-                ints,
-            });
-        }
-        let start = self.pos;
-        let ident = self.ident();
-        let ty = match ident {
-            "void" => Type::Void,
-            "label" => Type::Label,
-            "token" => Type::Token,
-            "metadata" => Type::Metadata,
-            "x86_mmx" => Type::X86Mmx,
-            "opaque" => Type::Opaque,
-            "half" => Type::Float(FloatKind::Half),
-            "bfloat" => Type::Float(FloatKind::BFloat),
-            "float" => Type::Float(FloatKind::Float),
-            "double" => Type::Float(FloatKind::Double),
-            "fp128" => Type::Float(FloatKind::Fp128),
-            "x86_fp80" => Type::Float(FloatKind::X86Fp80),
-            "ppc_fp128" => Type::Float(FloatKind::PpcFp128),
-            "ptr" => {
-                self.skip_ws();
-                let addrspace = if self.starts("addrspace") {
-                    self.pos += "addrspace".len();
-                    self.skip_ws();
-                    if !self.eat(b'(') {
-                        return None;
-                    }
-                    let addrspace = u32::try_from(self.number()?).ok()?;
-                    self.skip_ws();
-                    if !self.eat(b')') {
-                        return None;
-                    }
-                    addrspace
-                } else {
-                    0
-                };
-                Type::Pointer(addrspace)
-            }
-            _ => {
-                if let Some(bits) = ident.strip_prefix('i') {
-                    Type::Int(bits.parse().ok()?)
-                } else if let Some(bits) = ident.strip_prefix('b') {
-                    Type::Byte(bits.parse().ok()?)
-                } else {
-                    self.pos = start;
-                    return None;
-                }
-            }
-        };
-        module.types.find(&ty)
-    }
-
-    fn struct_fields(&mut self, module: &Module, depth: usize) -> Option<Vec<TypeId>> {
-        let mut fields = Vec::new();
-        self.skip_ws();
-        if self.peek() == Some(b'}') {
-            return Some(fields);
-        }
-        loop {
-            fields.push(self.parse_type(module, depth + 1)?);
-            self.skip_ws();
-            if self.eat(b',') {
+        let mut stack = vec![(root as TypeId, false)];
+        while let Some((id, expanded)) = stack.pop() {
+            let index = id as usize;
+            if state[index] == 2 {
                 continue;
             }
-            if self.peek() == Some(b'}') {
-                return Some(fields);
+            let ty = module.types.get(id);
+            let children: Vec<TypeId> = match ty {
+                Type::Array { elem, .. } | Type::Vector { elem, .. } => vec![*elem],
+                Type::Struct {
+                    fields, name: None, ..
+                } => fields.clone(),
+                Type::Target { types, .. } => types.clone(),
+                Type::Function { ret, params, .. } => {
+                    let mut children = Vec::with_capacity(params.len() + 1);
+                    children.push(*ret);
+                    children.extend(params);
+                    children
+                }
+                _ => Vec::new(),
+            };
+            if children.is_empty() {
+                bounds[index] = leaf_spelling_bound(module, id);
+                state[index] = 2;
+                continue;
             }
-            return None;
-        }
-    }
-}
-
-fn parse_type_text(module: &Module, text: &str) -> Option<TypeId> {
-    let mut parser = TypeTextParser::new(text);
-    let id = parser.parse_type(module, 0)?;
-    parser.skip_ws();
-    (parser.pos == parser.text.len()).then_some(id)
-}
-
-fn compact_type_text(text: &str) -> String {
-    text.chars().filter(|ch| !ch.is_whitespace()).collect()
-}
-
-fn find_type_text(module: &Module, text: &str) -> Option<TypeId> {
-    let compact = (!text.contains('"')).then(|| compact_type_text(text));
-    for (id, _) in module.types.iter() {
-        let display = module.types.display(id).to_string();
-        if display == text {
-            return Some(id);
-        }
-        let mut canonical = String::new();
-        write_type(&mut canonical, &module.types, id);
-        if canonical == text {
-            return Some(id);
-        }
-        if let Some(compact) = &compact
-            && !display.contains('"')
-            && compact_type_text(&display) == *compact
-        {
-            return Some(id);
-        }
-    }
-    None
-}
-
-/// Resolves the type names and type texts written in attributes. Named types
-/// are indexed once; structural type texts are parsed directly.
-struct TypeTextLookup {
-    named: FastHashMap<Vec<u8>, TypeId>,
-    cache: FastHashMap<String, Option<TypeId>>,
-}
-
-impl TypeTextLookup {
-    fn new(module: &Module) -> Self {
-        let mut named = FastHashMap::default();
-        for (id, ty) in module.types.iter() {
-            if let Type::Struct {
-                name: Some(name), ..
-            } = ty
-            {
-                named.entry(name.as_bytes().to_vec()).or_insert(id);
+            if expanded {
+                bounds[index] = aggregate_spelling_bound(ty, &bounds);
+                state[index] = 2;
+                continue;
+            }
+            if state[index] == 1 {
+                continue;
+            }
+            state[index] = 1;
+            stack.push((id, true));
+            for child in children.into_iter().rev() {
+                if state[child as usize] != 2 {
+                    stack.push((child, false));
+                }
             }
         }
-        Self {
-            named,
-            cache: FastHashMap::default(),
-        }
     }
-
-    fn get(&mut self, module: &Module, text: &str) -> Option<TypeId> {
-        let text = text.trim();
-        if let Some(name) = text.strip_prefix('%') {
-            return unescape_bytes(name.trim_matches('"'))
-                .and_then(|name| self.named.get(&name).copied());
-        }
-        if let Some(cached) = self.cache.get(text) {
-            return *cached;
-        }
-        if let Some(id) = parse_type_text(module, text) {
-            self.cache.insert(text.to_string(), Some(id));
-            return Some(id);
-        }
-        let found = find_type_text(module, text);
-        self.cache.insert(text.to_string(), found);
-        found
-    }
+    bounds
 }
 
-fn collect_attribute_text_roots(
+fn type_from_text(
     module: &Module,
     text: &str,
-    roots: &mut Vec<TypeId>,
-    lookup: &mut TypeTextLookup,
-) {
-    let mut rest = text;
-    while let Some(open) = rest.find('(') {
-        let tail = &rest[open + 1..];
-        let Some(close) = tail.find(')') else {
-            break;
-        };
-        if let Some(id) = lookup.get(module, &tail[..close]) {
-            roots.push(id);
-        }
-        rest = &tail[close + 1..];
+    texts: &mut Option<TypeTextIndex>,
+) -> Option<TypeId> {
+    let text = text.trim();
+    if let Some(id) = module.attribute_type(text) {
+        return Some(id);
     }
+    if text.starts_with('%') {
+        return type_named_from_text(module, text);
+    }
+    texts
+        .get_or_insert_with(|| TypeTextIndex::new(module))
+        .get(text)
 }
 
 fn collect_attribute_type_roots(
     module: &Module,
     attrs: &[Attribute],
     roots: &mut Vec<TypeId>,
-    lookup: &mut TypeTextLookup,
+    texts: &mut Option<TypeTextIndex>,
 ) {
     for attr in attrs {
         if let Some((_, Some(text))) = parse_type_attribute(&attr.0)
-            && let Some(id) = lookup.get(module, text)
+            && let Some(id) = type_from_text(module, text, texts)
         {
             roots.push(id);
         }
@@ -5880,7 +5813,7 @@ fn collect_inst_type_roots(
     module: &Module,
     inst: &Instruction,
     roots: &mut Vec<TypeId>,
-    lookup: &mut TypeTextLookup,
+    texts: &mut Option<TypeTextIndex>,
 ) {
     use InstKind::*;
     match &inst.kind {
@@ -5942,10 +5875,10 @@ fn collect_inst_type_roots(
                     push_operand_type(module, roots, input);
                 }
             }
-            collect_attribute_type_roots(module, &data.ret_attrs, roots, lookup);
-            collect_attribute_type_roots(module, &data.attrs, roots, lookup);
+            collect_attribute_type_roots(module, &data.ret_attrs, roots, texts);
+            collect_attribute_type_roots(module, &data.attrs, roots, texts);
             for attrs in &data.arg_attrs {
-                collect_attribute_type_roots(module, attrs, roots, lookup);
+                collect_attribute_type_roots(module, attrs, roots, texts);
             }
         }
         LandingPad { ty, clauses, .. } => {
@@ -6027,6 +5960,168 @@ fn collect_inst_type_roots(
         }
         IndirectBr { address, .. } => push_operand_type(module, roots, address),
         Br { .. } | Fence { .. } | Unreachable => {}
+    }
+}
+
+fn collect_used_types(module: &Module) -> FastHashSet<TypeId> {
+    let mut used = FastHashSet::default();
+    for (_, ty) in module.types.iter() {
+        match ty {
+            Type::Array { elem, .. } | Type::Vector { elem, .. } => {
+                used.insert(*elem);
+            }
+            Type::Struct { fields, .. } => used.extend(fields.iter().copied()),
+            Type::Target { types, .. } => used.extend(types.iter().copied()),
+            Type::Function { ret, params, .. } => {
+                used.insert(*ret);
+                used.extend(params.iter().copied());
+            }
+            _ => {}
+        }
+    }
+    let mut roots = Vec::new();
+    let mut type_texts = None;
+    for function in module.functions.values() {
+        used.insert(function.ty);
+        for inst in function.insts.values() {
+            roots.clear();
+            collect_inst_type_roots(module, inst, &mut roots, &mut type_texts);
+            used.extend(roots.iter().copied());
+        }
+    }
+    for global in module.globals.values() {
+        used.insert(global.ty);
+        if let Some(init) = global.init {
+            used.insert(module.constant(init).ty);
+        }
+    }
+    for constant in module.constants.values() {
+        used.insert(constant.ty);
+    }
+    used
+}
+
+#[derive(Default)]
+struct NameTrie {
+    nodes: Vec<FastHashMap<u8, usize>>,
+}
+
+impl NameTrie {
+    fn insert(&mut self, bytes: &[u8]) {
+        if self.nodes.is_empty() {
+            self.nodes.push(FastHashMap::default());
+        }
+        let mut node = 0;
+        for &byte in bytes {
+            let next = match self.nodes[node].get(&byte) {
+                Some(&next) => next,
+                None => {
+                    let next = self.nodes.len();
+                    self.nodes.push(FastHashMap::default());
+                    self.nodes[node].insert(byte, next);
+                    next
+                }
+            };
+            node = next;
+        }
+    }
+
+    fn contains_prefix(&self, bytes: &[u8]) -> bool {
+        let mut node = 0;
+        for &byte in bytes {
+            let Some(&next) = self.nodes.get(node).and_then(|edges| edges.get(&byte)) else {
+                return false;
+            };
+            node = next;
+        }
+        true
+    }
+}
+
+#[derive(Default)]
+struct NameReferences {
+    tokens: NameTrie,
+    summary: FastHashSet<String>,
+}
+
+fn add_percent_tokens(text: &str, tokens: &mut NameTrie) {
+    let mut rest = text;
+    while let Some(offset) = rest.find('%') {
+        let tail = &rest[offset..];
+        let end = tail[1..].find('%').map_or(tail.len(), |next| next + 1);
+        tokens.insert(&tail.as_bytes()[..end]);
+        rest = &tail[end..];
+    }
+}
+
+fn collect_name_references(module: &Module) -> NameReferences {
+    let mut references = NameReferences::default();
+    for (_, text) in module.attr_groups() {
+        add_percent_tokens(text, &mut references.tokens);
+    }
+    for function in module.functions.values() {
+        for attr in function.ret_attrs.iter().chain(function.attrs.iter()) {
+            add_percent_tokens(&attr.0, &mut references.tokens);
+        }
+        for index in 0..function.param_count() {
+            for attr in function.param_attrs(index) {
+                add_percent_tokens(&attr.0, &mut references.tokens);
+            }
+        }
+        for inst in function.insts.values() {
+            let data = match &inst.kind {
+                InstKind::Call { data, .. }
+                | InstKind::Invoke { data, .. }
+                | InstKind::CallBr { data, .. } => data,
+                _ => continue,
+            };
+            for attr in data.ret_attrs.iter().chain(data.attrs.iter()) {
+                add_percent_tokens(&attr.0, &mut references.tokens);
+            }
+            for attrs in &data.arg_attrs {
+                for attr in attrs.iter() {
+                    add_percent_tokens(&attr.0, &mut references.tokens);
+                }
+            }
+        }
+    }
+    if let Some(summary) = &module.summary {
+        for id in &summary.type_ids {
+            references.summary.insert(id.name.to_string());
+        }
+        for table in &summary.type_id_vtables {
+            references.summary.insert(table.name.to_string());
+        }
+    }
+    references
+}
+
+fn unused_opaque_type(
+    module: &Module,
+    id: TypeId,
+    ty: &Type,
+    used: &mut Option<FastHashSet<TypeId>>,
+    names: &mut Option<NameReferences>,
+) -> bool {
+    match ty {
+        Type::Opaque => !used
+            .get_or_insert_with(|| collect_used_types(module))
+            .contains(&id),
+        Type::Struct { name, fields, .. } if name.is_some() && fields.is_empty() => {
+            if used
+                .get_or_insert_with(|| collect_used_types(module))
+                .contains(&id)
+            {
+                return false;
+            }
+            let name = name.as_deref().expect("named struct");
+            let references = names.get_or_insert_with(|| collect_name_references(module));
+            let needle = format!("%{name}");
+            !(references.tokens.contains_prefix(needle.as_bytes())
+                || references.summary.contains(&needle)
+                || references.summary.contains(name))
+        }
+        _ => false,
     }
 }
 

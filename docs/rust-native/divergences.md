@@ -389,7 +389,8 @@ needs no test.
 
 - **Input:** `llvm-dis` of a module with `!DILabel(scope: !1, name: "",
   file: !2, line: 1)`, from text or from bitcode.
-- **C++** (oracle at upstream b20d3c89ef9d, assertions on):
+- **C++** (oracle at upstream b20d3c89ef9d, assertions on; reproduced again at
+  0170ef86aae8):
   - `LLParser::parseDILabel` requires `name` and reads an empty string as
     no string (`MDStringField`, `EmptyIs::Null`).
   - `writeDILabel` skips an empty name, so `llvm-dis` prints
@@ -405,7 +406,7 @@ needs no test.
 
 - **Input:** `llvm-as` on a one-argument call to a `llvm.ctlz` or
   `llvm.cttz` declaration that `UpgradeIntrinsicFunction` upgrades (one
-  parameter, or a remangled `.p0` name), when the call's own return or
+  parameter, or a `T (T, i1)` declaration whose name is remangled), when the call's own return or
   argument type differs from the upgraded declaration's:
   ```llvm
   declare i32 @llvm.ctlz.i32(i32)
@@ -415,7 +416,8 @@ needs no test.
   }
   ```
   Also a call returning `i64`, or passing `i64`, to that declaration.
-- **C++** (oracle at upstream b20d3c89ef9d, assertions on):
+- **C++** (oracle at upstream b20d3c89ef9d, assertions on; reproduced again at
+  0170ef86aae8):
   - `UpgradeIntrinsicCall` creates the new call from the old call's
     argument and the new declaration. A different argument type fails the
     assertion `Calling a function with a bad signature!` in
@@ -431,6 +433,27 @@ needs no test.
 - **Reason:** ADR-0010 exception 1.
 - **Upstream:** not reported yet. Found in review of the ctlz call upgrade
   (PR 23).
+
+## D-0017: upgraded ctlz/cttz declaration with a reference other than a call
+
+- **Input:** `llvm-as` on a `llvm.ctlz` or `llvm.cttz` declaration that
+  `UpgradeIntrinsicFunction` replaces (one parameter, or a `T (T, i1)`
+  declaration whose name is remangled), when something other than a call
+  refers to it:
+  ```llvm
+  @p = global ptr @llvm.ctlz.i64
+  declare i32 @llvm.ctlz.i64(i32, i1)
+  ```
+- **C++** (oracle at upstream 0170ef86aae8, assertions on):
+  `UpgradeCallsToIntrinsic` rewrites only the declaration's call users, then
+  erases it while the global still refers to it. That fails `Uses remain
+  when a value is destroyed!` (`UNREACHABLE` in `Value::~Value`); without
+  assertions the global keeps a dangling reference.
+- **Rust:** points every reference at the replacement declaration and prints
+  `@p = global ptr @llvm.ctlz.i32`.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found in review of the type-derived
+  ctlz/cttz remangling (PR 26).
 
 ## Closed
 
