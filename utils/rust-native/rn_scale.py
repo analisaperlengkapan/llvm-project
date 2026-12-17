@@ -320,8 +320,10 @@ def landingpad_clauses(n):
     return s + "\n  resume { ptr, i32 } %x\n}\n"
 
 
-@shape(4000)
+@shape(2000)
 def attribute_groups(n):
+    # N=2000 keeps the 8N module below the cache cliff, where memory
+    # bandwidth would dominate the attribute-group scan.
     s = "".join(f"declare void @f{k}() #{k}\n" for k in range(n))
     return s + "".join(f'attributes #{k} = {{ nounwind "k{k}"="v" }}\n' for k in range(n))
 
@@ -729,10 +731,11 @@ def uselistorder_wide(n):
     return s
 
 
-@shape(2000)
+@shape(1000)
 def uselistorder_per_function(n):
     # Each function has its own order. Printing must group orders by function;
-    # scanning the module's orders for every function costs n^2.
+    # scanning the module's orders for every function costs n^2. N=1000
+    # keeps the 8N module below the cache cliff.
     s = ""
     for k in range(n):
         s += f"define i32 @f{k}(i32 %a) {{\nentry:\n"
@@ -804,12 +807,13 @@ def fp16_conversions_one_block(n):
     return s + "  ret void\n}\n"
 
 
-@shape(4000)
+@shape(2000)
 def struct_return_calls(n):
     # One caller calls n old struct-return intrinsics: rewriting its block
     # once per declaration made the pass quadratic. The names use a fixed
     # width so the input itself grows exactly 8x, not 8.18x from longer
-    # indices, which would fail a linear tool.
+    # indices, which would fail a linear tool. N=2000 keeps the 8N module
+    # below the cache cliff.
     s = "%struct.S = type { i32, i32 }\n"
     for k in range(n):
         s += f"declare %struct.S @llvm.aarch64.neon.ld{k:06d}.v8i8.p0(ptr)\n"
