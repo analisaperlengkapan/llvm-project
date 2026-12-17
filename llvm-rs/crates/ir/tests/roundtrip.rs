@@ -7494,3 +7494,13 @@ fn unknown_intrinsics_are_reported_by_smallest_name() {
     );
     assert!(rendered.starts_with("test.ll:3:13"), "{rendered}");
 }
+
+#[test]
+fn a_quoted_local_that_looks_like_a_slot_stays_quoted() {
+    let printed = roundtrip(
+        "define i32 @f(i32 %x) {\nentry:\n  %\"\\01+0\" = add i32 %x, 1\n  \
+         %0 = add i32 %\"\\01+0\", 1\n  ret i32 %0\n}\n",
+    );
+    assert!(printed.contains("%\"\\01+0\""), "{printed}");
+    assert!(!printed.contains("%+0"), "{printed}");
+}

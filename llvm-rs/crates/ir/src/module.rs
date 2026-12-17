@@ -7279,8 +7279,7 @@ impl Module {
     }
 
     fn slot_name_matches(name: &str, slot: u32) -> bool {
-        name.strip_prefix(LOCAL_SLOT_PREFIX)
-            .is_some_and(|digits| digits.parse::<u32>() == Ok(slot))
+        name.strip_prefix(LOCAL_SLOT_PREFIX) == Some(slot.to_string().as_str())
     }
 
     /// Renumbers unnamed local value slots in textual order. Upgrades that

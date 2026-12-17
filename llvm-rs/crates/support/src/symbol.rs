@@ -108,7 +108,14 @@ fn short_cache_index(key: u64) -> usize {
 }
 
 fn slot_from_name(name: &str) -> Option<u32> {
-    name.strip_prefix('\u{1}')?.parse().ok()
+    let digits = name.strip_prefix('\u{1}')?;
+    if digits.is_empty()
+        || !digits.bytes().all(|byte| byte.is_ascii_digit())
+        || (digits.len() > 1 && digits.starts_with('0'))
+    {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 const HASH_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -394,6 +401,30 @@ mod tests {
         assert_eq!(interner.len(), 2);
         assert_eq!(interner.resolve(a), "add");
         assert_eq!(interner.resolve(b), "sub");
+    }
+
+    #[test]
+    fn only_canonical_decimal_names_are_slots() {
+        let mut interner = Interner::new();
+        for name in ["\u{1}+0", "\u{1}00", "\u{1}01"] {
+            let symbol = interner.intern(name);
+            assert!(
+                interner
+                    .slot_symbols
+                    .iter()
+                    .all(|slot| *slot != Some(symbol)),
+                "{name:?} entered the dense slot cache"
+            );
+            assert!(
+                interner
+                    .large_slot_symbols
+                    .values()
+                    .all(|cached| *cached != symbol),
+                "{name:?} entered the sparse slot cache"
+            );
+        }
+        let zero = interner.intern("\u{1}0");
+        assert_eq!(interner.slot_symbols.first(), Some(&Some(zero)));
     }
 
     #[test]
