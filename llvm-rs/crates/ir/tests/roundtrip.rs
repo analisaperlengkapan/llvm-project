@@ -7729,3 +7729,45 @@ fn global_named_like_a_bit_count_may_be_referenced_before_its_definition() {
         assert_eq!(printed_body(&roundtrip(source)), source);
     }
 }
+
+#[test]
+fn bit_count_remangling_renames_a_symbol_that_holds_the_wanted_name() {
+    // remangleIntrinsicFunction looks the wanted name up among all global
+    // values and reuses only a function of the same type. Any other occupant
+    // is renamed `<name>.renamed`, made unique, and keeps its uses; a new
+    // declaration takes the name. Expected output from the oracle at
+    // upstream 0170ef86aae8.
+    let cases = [
+        (
+            "@llvm.ctlz.i32 = global i32 7\n@q = global ptr @llvm.ctlz.i32\n\
+             declare i32 @llvm.ctlz.i64(i32, i1)\ndeclare i32 @llvm.ctlz.i32.p0(i32, i1)\n\
+             define i32 @f(i32 %x) {\n  %r = call i32 @llvm.ctlz.i64(i32 %x, i1 true)\n  \
+             %s = call i32 @llvm.ctlz.i32.p0(i32 %x, i1 false)\n  ret i32 %s\n}\n",
+            "@llvm.ctlz.i32.renamed = global i32 7\n@q = global ptr @llvm.ctlz.i32.renamed\n\
+             define i32 @f(i32 %x) {\n  %r = call i32 @llvm.ctlz.i32(i32 %x, i1 true)\n  \
+             %s = call i32 @llvm.ctlz.i32(i32 %x, i1 false)\n  ret i32 %s\n}\n",
+        ),
+        (
+            "@llvm.ctlz.i32 = global i32 7\n@llvm.ctlz.i32.renamed = global i32 8\n\
+             declare i32 @llvm.ctlz.i64(i32, i1)\n\
+             define i32 @f(i32 %x) {\n  %r = call i32 @llvm.ctlz.i64(i32 %x, i1 true)\n  \
+             %v = load i32, ptr @llvm.ctlz.i32\n  ret i32 %r\n}\n",
+            "@llvm.ctlz.i32.renamed.1 = global i32 7\n@llvm.ctlz.i32.renamed = global i32 8\n\
+             define i32 @f(i32 %x) {\n  %r = call i32 @llvm.ctlz.i32(i32 %x, i1 true)\n  \
+             %v = load i32, ptr @llvm.ctlz.i32.renamed.1, align 4\n  ret i32 %r\n}\n",
+        ),
+        (
+            "@g = global i32 7\n@llvm.ctlz.i32 = alias i32, ptr @g\n\
+             declare i32 @llvm.ctlz.i64(i32, i1)\n@p = global ptr @llvm.ctlz.i32\n",
+            "@g = global i32 7\n@p = global ptr @llvm.ctlz.i32.renamed\n\
+             @llvm.ctlz.i32.renamed = alias i32, ptr @g\n",
+        ),
+    ];
+    for (source, expected) in cases {
+        assert_eq!(
+            printed_body(&roundtrip(source)),
+            format!("{expected}declare i32 @llvm.ctlz.i32(i32, i1 immarg) #0\n{BIT_COUNT_ATTRS}"),
+            "{source}"
+        );
+    }
+}

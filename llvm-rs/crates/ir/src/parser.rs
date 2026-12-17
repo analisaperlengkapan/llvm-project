@@ -5875,30 +5875,61 @@ fn remangle_intrinsic_declarations(module: &mut Module) {
         module.rename_function(*id, temporary);
     }
     for ((id, canonical), move_to_end) in renames.into_iter().zip(moves_to_end) {
-        let canonical = module.intern(&canonical);
-        if let Some(existing) = module.function_named(canonical) {
-            // remangleIntrinsicFunction reuses a declaration that already has
-            // the wanted name and type, which keeps its position; the
-            // bit-count declaration it replaces is erased.
-            let keeps_existing = bit_count_base(module.name(canonical)).is_some()
-                && module.functions[existing].ty == module.functions[id].ty;
-            let (survivor, victim) = if keeps_existing || existing.index() < id.index() {
-                (existing, id)
-            } else {
-                (id, existing)
-            };
-            if module.functions[survivor].calling_conv == 0 {
-                module.functions[survivor].calling_conv = module.functions[victim].calling_conv;
+        let wanted = module.intern(&canonical);
+        // remangleIntrinsicFunction looks the wanted name up among all
+        // global values. It reuses a function of the same type; any other
+        // occupant is renamed `<name>.renamed` (made unique) with its uses
+        // left in place, and a new declaration takes the name.
+        if let Some(global) = module.global_named(wanted) {
+            let free = renamed_symbol(module, &canonical);
+            module.rename_global(global, free);
+        }
+        match module.function_named(wanted) {
+            Some(existing) if module.functions[existing].ty == module.functions[id].ty => {
+                // An existing declaration with the wanted name and type keeps
+                // its position for ctlz and cttz; the declaration it replaces
+                // is erased.
+                let keeps_existing = bit_count_base(&canonical).is_some();
+                let (survivor, victim) = if keeps_existing || existing.index() < id.index() {
+                    (existing, id)
+                } else {
+                    (id, existing)
+                };
+                if module.functions[survivor].calling_conv == 0 {
+                    module.functions[survivor].calling_conv = module.functions[victim].calling_conv;
+                }
+                module.merge_function(victim, survivor);
+                module.rename_function(survivor, wanted);
             }
-            module.merge_function(victim, survivor);
-            module.rename_function(survivor, canonical);
-        } else {
-            module.rename_function(id, canonical);
-            if move_to_end {
-                module.move_function_to_end(id);
+            existing => {
+                if let Some(existing) = existing {
+                    let free = renamed_symbol(module, &canonical);
+                    module.rename_function(existing, free);
+                }
+                module.rename_function(id, wanted);
+                if move_to_end {
+                    module.move_function_to_end(id);
+                }
             }
         }
     }
+}
+
+/// The name `Value::setName` gives an occupant renamed to `<name>.renamed`:
+/// that name, or with `.N` appended when it is taken.
+fn renamed_symbol(module: &mut Module, name: &str) -> Symbol {
+    let base = format!("{name}.renamed");
+    let unused = |module: &mut Module, text: &str| {
+        let symbol = module.intern(text);
+        (module.global_named(symbol).is_none() && module.function_named(symbol).is_none())
+            .then_some(symbol)
+    };
+    if let Some(symbol) = unused(module, &base) {
+        return symbol;
+    }
+    (1u64..)
+        .find_map(|n| unused(module, &format!("{base}.{n}")))
+        .expect("an unused name")
 }
 
 fn token_text(kind: &TokenKind<'_>) -> String {
