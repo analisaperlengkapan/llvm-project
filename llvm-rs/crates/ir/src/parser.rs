@@ -9957,8 +9957,24 @@ impl<'a> Parser<'a> {
                                     if let Some(id) = self.module.global_named(symbol)
                                         && self.module.types.is_valid(self.module.globals[id].ty)
                                     {
+                                        let actual = self.module.globals[id].addrspace;
+                                        if let Type::Pointer(parsed) = self.module.types.get(ty)
+                                            && *parsed != actual
+                                        {
+                                            return Err(self.error(format!(
+                                                "personality pointer address space {parsed} does not match @{name} address space {actual}"
+                                            )));
+                                        }
                                         Operand::global(ty, id)
                                     } else if let Some(id) = self.module.function_named(symbol) {
+                                        let actual = self.module.functions[id].addrspace;
+                                        if let Type::Pointer(parsed) = self.module.types.get(ty)
+                                            && *parsed != actual
+                                        {
+                                            return Err(self.error(format!(
+                                                "personality pointer address space {parsed} does not match @{name} address space {actual}"
+                                            )));
+                                        }
                                         Operand::function(ty, id)
                                     } else {
                                         Operand::function(

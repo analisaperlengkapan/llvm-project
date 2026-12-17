@@ -1214,6 +1214,18 @@ fn attribute_slots_and_types_are_verified() {
 }
 
 #[test]
+fn personality_rejects_global_address_space_mismatch() {
+    let source =
+        "@g = global i32 0\ndefine void @f() personality ptr addrspace(1) @g {\n  ret void\n}\n";
+    let error = parse_module(source).expect_err("mismatched personality address space must fail");
+    assert!(error.message.contains("address space"), "{error}");
+
+    let valid = "@g = global i32 0\ndefine void @f() personality ptr @g {\n  ret void\n}\n";
+    let module = parse_module(valid).expect("matching personality address space");
+    assert_eq!(module.functions.iter().count(), 1);
+}
+
+#[test]
 fn function_header_properties_reject_local_operands() {
     for property in ["prefix", "prologue", "personality"] {
         for name in ["x", "0"] {
