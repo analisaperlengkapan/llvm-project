@@ -501,7 +501,7 @@ struct Writer<'a> {
     comdat_ids: Vec<u64>,
     function_attr_lists: Vec<u32>,
     function_aligns: FastHashMap<FuncId, u64>,
-    group_attr_lists: FastHashMap<u32, (u32, Option<u64>)>,
+    group_attr_lists: Vec<Option<(u32, Option<u64>)>>,
     /// Function and call-site attributes as written (`#0`, usually) to their
     /// expansion. Expanding them for each function and call made writing
     /// quadratic in the size of the module when they name a large group.
@@ -513,7 +513,8 @@ struct Writer<'a> {
     /// one-element list per call, so the pointer cache alone expanded,
     /// filtered and copied a wide group for every call.
     filtered_attributes: FastHashMap<(Option<u32>, usize, TypeId), Arc<Vec<Attribute>>>,
-    attr_group_expansions: FastHashMap<u32, Arc<Vec<Attribute>>>,
+    attr_group_expansions: Vec<Option<Arc<Vec<Attribute>>>>,
+    attr_group_expansion_fallback: FastHashMap<u32, Arc<Vec<Attribute>>>,
     /// The `align` value of an expanded function attribute set, by expansion
     /// pointer: functions that share a group must not each scan it, and a
     /// negative result is worth caching too.
@@ -825,6 +826,7 @@ impl<'a> Writer<'a> {
             }
         }
         let function_count = module.functions.len();
+        let attr_group_count = module.attr_groups().len();
         Self {
             module,
             stream,
@@ -866,12 +868,13 @@ impl<'a> Writer<'a> {
             comdat_ids,
             function_attr_lists: vec![0; function_count],
             function_aligns: FastHashMap::default(),
-            group_attr_lists: FastHashMap::default(),
+            group_attr_lists: vec![None; attr_group_count],
             function_attr_expansions: FastHashMap::default(),
             function_attr_expansions_arc: FastHashMap::default(),
             expanded_attributes_arc: FastHashMap::default(),
             filtered_attributes: FastHashMap::default(),
-            attr_group_expansions: FastHashMap::default(),
+            attr_group_expansions: vec![None; attr_group_count],
+            attr_group_expansion_fallback: FastHashMap::default(),
             function_attr_aligns: FastHashMap::default(),
             function_attr_sets: FastHashMap::default(),
             global_attr_lists: FastHashMap::default(),
@@ -1387,15 +1390,30 @@ impl<'a> Writer<'a> {
             .then(|| attrs[0].0.trim().strip_prefix('#')?.parse::<u32>().ok())
             .flatten();
         if let Some(group) = group {
-            if let Some(expanded) = self.attr_group_expansions.get(&group) {
+            let position = self.module.attr_group_position(group);
+            if let Some(position) = position
+                && let Some(expanded) = self.attr_group_expansions[position].as_ref()
+            {
+                return Ok(Arc::clone(expanded));
+            }
+            if position.is_none()
+                && let Some(expanded) = self.attr_group_expansion_fallback.get(&group)
+            {
                 return Ok(Arc::clone(expanded));
             }
             let expanded = match self.module.attr_group_attributes(group) {
                 Some(expanded) => Arc::clone(expanded),
                 None => Arc::new(expand_function_attributes(self.module, attrs)?),
             };
-            self.attr_group_expansions
-                .insert(group, Arc::clone(&expanded));
+            match position {
+                Some(position) => {
+                    self.attr_group_expansions[position] = Some(Arc::clone(&expanded));
+                }
+                None => {
+                    self.attr_group_expansion_fallback
+                        .insert(group, Arc::clone(&expanded));
+                }
+            }
             return Ok(expanded);
         }
         if let Some(expanded) = self.function_attr_expansions.get(attrs) {
@@ -1422,10 +1440,6 @@ impl<'a> Writer<'a> {
                 shared
             }
         };
-        if let Some(group) = group {
-            self.attr_group_expansions
-                .insert(group, Arc::clone(&expanded));
-        }
         self.function_attr_expansions
             .insert(attrs.into(), Arc::clone(&expanded));
         Ok(expanded)
@@ -1595,7 +1609,11 @@ impl<'a> Writer<'a> {
         };
         let mut entries = std::mem::take(&mut self.attr_entries);
         entries.clear();
-        let cached = group_key.and_then(|number| self.group_attr_lists.get(&number).copied());
+        let cached = group_key.and_then(|number| {
+            self.module
+                .attr_group_position(number)
+                .and_then(|position| self.group_attr_lists[position])
+        });
         if let Some((list, function_align)) = cached {
             if let Some(value) = function_align {
                 self.function_aligns.insert(function_id, value);
@@ -1658,8 +1676,10 @@ impl<'a> Writer<'a> {
             if list != 0 {
                 self.function_attr_lists[function_id.index()] = list;
             }
-            if let Some(number) = group_key {
-                self.group_attr_lists.insert(number, (list, function_align));
+            if let Some(number) = group_key
+                && let Some(position) = self.module.attr_group_position(number)
+            {
+                self.group_attr_lists[position] = Some((list, function_align));
             }
         }
 

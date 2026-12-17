@@ -1092,6 +1092,11 @@ impl Module {
         self.attr_group_attributes.get(index)?.as_ref()
     }
 
+    /// Position of an attribute group in definition order, for dense caches.
+    pub fn attr_group_position(&self, id: u32) -> Option<usize> {
+        self.attr_group_slot(id)
+    }
+
     /// Edits the attribute groups and refreshes their id index.
     pub fn update_attr_groups<R>(
         &mut self,
