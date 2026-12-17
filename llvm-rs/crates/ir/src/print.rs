@@ -5185,7 +5185,7 @@ impl ConstantCache {
         if let Some(form) = self.aggregate_forms.get(&id) {
             return *form;
         }
-        let mut seen = FastHashSet::default();
+        let mut entered = FastHashSet::default();
         let mut stack = vec![(id, false)];
         while let Some((id, expanded)) = stack.pop() {
             if self.aggregate_forms.contains_key(&id) {
@@ -5202,7 +5202,10 @@ impl ConstantCache {
             };
             if expanded {
                 let zero = elems.iter().all(|elem| match module.constant(*elem).kind {
-                    ConstKind::Aggregate(_) => self.aggregate_forms[elem].zero,
+                    ConstKind::Aggregate(_) => self
+                        .aggregate_forms
+                        .get(elem)
+                        .map_or_else(|| is_zero_constant(module, *elem), |form| form.zero),
                     _ => is_zero_constant(module, *elem),
                 });
                 let uniform_vector = !elems.is_empty()
@@ -5222,11 +5225,13 @@ impl ConstantCache {
                 );
                 continue;
             }
+            if !entered.insert(id) {
+                continue;
+            }
             stack.push((id, true));
             for elem in elems.iter().rev() {
                 if matches!(module.constant(*elem).kind, ConstKind::Aggregate(_))
                     && !self.aggregate_forms.contains_key(elem)
-                    && seen.insert(*elem)
                 {
                     stack.push((*elem, false));
                 }

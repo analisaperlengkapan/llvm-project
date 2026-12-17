@@ -915,6 +915,9 @@ pub struct Module {
     /// The members of `named_types`, so registering one is O(1).
     named_type_set: FastHashSet<TypeId>,
     type_aliases: FastHashMap<Symbol, TypeId>,
+    /// The type each canonical type-attribute spelling parsed to. Keeps the
+    /// parsed handle so bitcode writing does not have to re-parse the text.
+    attribute_types: FastHashMap<String, TypeId>,
     attr_groups: Vec<(u32, String)>,
     /// Group ids come from untrusted textual IR. RandomState prevents an input
     /// from choosing colliding ids for every group.
@@ -978,6 +981,16 @@ impl Module {
     /// Resolves a named type alias.
     pub fn type_alias(&self, name: Symbol) -> Option<TypeId> {
         self.type_aliases.get(&name).copied()
+    }
+
+    /// Records the type handle for a canonical type-attribute spelling.
+    pub fn register_attribute_type(&mut self, text: String, ty: TypeId) {
+        self.attribute_types.entry(text).or_insert(ty);
+    }
+
+    /// Returns the type handle recorded for a type-attribute spelling.
+    pub fn attribute_type(&self, text: &str) -> Option<TypeId> {
+        self.attribute_types.get(text).copied()
     }
 
     /// Returns the attribute groups in definition order.

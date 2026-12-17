@@ -10283,10 +10283,13 @@ impl<'a> Parser<'a> {
             {
                 return Err(self.error("Attribute 'byval' does not support unsized types!"));
             }
-            let mut text = String::with_capacity(name.len() + 16);
+            let mut type_text = String::new();
+            write_type(&mut type_text, &self.module.types, ty);
+            self.module.register_attribute_type(type_text.clone(), ty);
+            let mut text = String::with_capacity(name.len() + type_text.len() + 2);
             text.push_str(&name);
             text.push('(');
-            write_type(&mut text, &self.module.types, ty);
+            text.push_str(&type_text);
             text.push(')');
             return Ok(Attribute(text));
         }

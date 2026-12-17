@@ -509,6 +509,8 @@ struct Writer<'a> {
     global_attr_lists: FastHashMap<GlobalId, u32>,
     call_attr_lists: FastHashMap<(FuncId, InstId), u32>,
     type_text_cache: std::cell::RefCell<FastHashMap<String, u32>>,
+    /// Type spellings indexed only up to the longest type attribute text.
+    type_text_index: std::cell::RefCell<Option<TypeTextIndex>>,
     encoded_attr_cache: std::cell::RefCell<FastHashMap<String, Vec<u64>>>,
     attr_entries: Vec<(u32, Arc<Vec<Attribute>>)>,
     attr_groups: Vec<u64>,
@@ -871,6 +873,7 @@ impl<'a> Writer<'a> {
             global_attr_lists: FastHashMap::default(),
             call_attr_lists: FastHashMap::default(),
             type_text_cache: std::cell::RefCell::new(FastHashMap::default()),
+            type_text_index: std::cell::RefCell::new(None),
             encoded_attr_cache: std::cell::RefCell::new(FastHashMap::default()),
             attr_entries: Vec::new(),
             attr_groups: Vec::new(),
@@ -1268,8 +1271,10 @@ impl<'a> Writer<'a> {
         if let Some(id) = self.type_text_cache.borrow().get(needle) {
             return Ok(*id);
         }
-        if let Some(name) = needle.strip_prefix('%')
-            && let Some(id) = self.module.types.lookup_named(name.trim_matches('"'))
+        if let Some(id) = self
+            .module
+            .attribute_type(needle)
+            .or_else(|| type_named_from_text(self.module, needle))
         {
             let index = self.type_index(id)?;
             self.type_text_cache
@@ -1277,27 +1282,17 @@ impl<'a> Writer<'a> {
                 .insert(needle.to_string(), index);
             return Ok(index);
         }
-        {
-            let mut cache = self.type_text_cache.borrow_mut();
-            for (id, _) in self.module.types.iter() {
-                let Ok(index) = self.type_index(id) else {
-                    continue;
-                };
-                let mut spelled = String::new();
-                write_type(&mut spelled, &self.module.types, id);
-                let compact: String = spelled.chars().filter(|ch| !ch.is_whitespace()).collect();
-                cache.entry(spelled).or_insert(index);
-                cache.entry(compact).or_insert(index);
-            }
-        }
-        if let Some(id) = self.type_text_cache.borrow().get(needle) {
-            return Ok(*id);
-        }
-        if !needle.contains('"') {
-            let compact: String = needle.chars().filter(|ch| !ch.is_whitespace()).collect();
-            if let Some(id) = self.type_text_cache.borrow().get(&compact) {
-                return Ok(*id);
-            }
+        let id = {
+            let mut index = self.type_text_index.borrow_mut();
+            let index = index.get_or_insert_with(|| TypeTextIndex::new(self.module));
+            index.get(needle)
+        };
+        if let Some(id) = id {
+            let index = self.type_index(id)?;
+            self.type_text_cache
+                .borrow_mut()
+                .insert(needle.to_string(), index);
+            return Ok(index);
         }
         Err(Error::bitcode(format!(
             "type attribute references unknown type `{text}`"
@@ -5103,8 +5098,17 @@ fn enumerate_type_order(module: &Module) -> Vec<TypeId> {
             collect_inst_type_roots(module, inst, &mut roots, &mut type_texts);
         }
     }
-    for (_, text) in module.attr_groups() {
-        collect_attribute_text_roots(module, text, &mut roots, &mut type_texts);
+    for (group, _) in module.attr_groups() {
+        let Some(Ok(parts)) = module.attr_group_parts(*group) else {
+            continue;
+        };
+        for part in parts {
+            if let Some((_, Some(text))) = parse_type_attribute(part)
+                && let Some(id) = type_from_text(module, text, &mut type_texts)
+            {
+                roots.push(id);
+            }
+        }
     }
     for (id, constant) in module.constants.iter() {
         match &constant.kind {
@@ -5213,64 +5217,276 @@ fn push_operand_type(_module: &Module, roots: &mut Vec<TypeId>, operand: &Operan
     roots.push(operand.ty);
 }
 
-fn type_named(module: &Module, name: &str) -> Option<TypeId> {
+fn type_named_from_text(module: &Module, text: &str) -> Option<TypeId> {
+    let name = text.strip_prefix('%')?;
+    if let Some(quoted) = name
+        .strip_prefix('"')
+        .and_then(|name| name.strip_suffix('"'))
+    {
+        return llvm_rust_ir::names::unescape_name(quoted)
+            .and_then(|name| module.types.lookup_named(&name));
+    }
     module.types.lookup_named(name)
 }
 
-fn type_from_text(
-    module: &Module,
-    text: &str,
-    texts: &mut Option<FastHashMap<String, TypeId>>,
-) -> Option<TypeId> {
-    let text = text.trim();
-    if let Some(name) = text.strip_prefix('%') {
-        return type_named(module, name.trim_matches('"'));
-    }
-    let texts = texts.get_or_insert_with(|| {
+/// Type spellings for attributes whose parsed handle was not retained.
+///
+/// Only types whose spelling can fit in the longest type-attribute text are
+/// printed. A compact alias can otherwise expand exponentially, so indexing
+/// every interned type would exhaust memory for a module that never uses it.
+struct TypeTextIndex {
+    texts: FastHashMap<String, TypeId>,
+}
+
+impl TypeTextIndex {
+    fn new(module: &Module) -> Self {
+        let max_len = max_type_attribute_text_len(module);
+        let bounds = type_spelling_lower_bounds(module);
         let mut texts = FastHashMap::default();
         for (id, _) in module.types.iter() {
+            if bounds[id as usize] > max_len as u64 {
+                continue;
+            }
             let mut spelled = String::new();
             write_type(&mut spelled, &module.types, id);
             let compact: String = spelled.chars().filter(|ch| !ch.is_whitespace()).collect();
             texts.entry(spelled).or_insert(id);
             texts.entry(compact).or_insert(id);
         }
-        texts
-    });
-    if let Some(id) = texts.get(text) {
-        return Some(*id);
+        Self { texts }
     }
-    if text.contains('"') {
-        return None;
+
+    fn get(&self, text: &str) -> Option<TypeId> {
+        if let Some(id) = self.texts.get(text) {
+            return Some(*id);
+        }
+        if text.contains('"') {
+            return None;
+        }
+        let compact: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+        self.texts.get(&compact).copied()
     }
-    let compact: String = text.chars().filter(|ch| !ch.is_whitespace()).collect();
-    texts.get(&compact).copied()
 }
 
-fn collect_attribute_text_roots(
+fn max_type_attribute_text_len(module: &Module) -> usize {
+    fn note(attrs: &[Attribute], max: &mut usize) {
+        for attr in attrs {
+            if let Some((_, Some(text))) = parse_type_attribute(&attr.0) {
+                *max = (*max).max(text.len());
+            }
+        }
+    }
+
+    let mut max = 0;
+    for function in module.functions.values() {
+        note(&function.ret_attrs, &mut max);
+        note(&function.attrs, &mut max);
+        for index in 0..function.param_count() {
+            note(function.param_attrs(index), &mut max);
+        }
+        for inst in function.insts.values() {
+            let data = match &inst.kind {
+                InstKind::Call { data, .. }
+                | InstKind::Invoke { data, .. }
+                | InstKind::CallBr { data, .. } => data,
+                _ => continue,
+            };
+            note(&data.ret_attrs, &mut max);
+            note(&data.attrs, &mut max);
+            for attrs in &data.arg_attrs {
+                note(attrs, &mut max);
+            }
+        }
+    }
+    for (group, _) in module.attr_groups() {
+        let Some(Ok(parts)) = module.attr_group_parts(*group) else {
+            continue;
+        };
+        for part in parts {
+            if let Some((_, Some(text))) = parse_type_attribute(part) {
+                max = max.max(text.len());
+            }
+        }
+    }
+    max
+}
+
+fn digits_len(mut value: u64) -> u64 {
+    let mut len = 1;
+    while value >= 10 {
+        value /= 10;
+        len += 1;
+    }
+    len
+}
+
+fn compact_name_len(name: &str) -> u64 {
+    name.chars()
+        .filter(|ch| !ch.is_whitespace())
+        .map(|ch| ch.len_utf8() as u64)
+        .sum()
+}
+
+fn leaf_spelling_bound(module: &Module, id: TypeId) -> u64 {
+    let mut spelled = String::new();
+    write_type(&mut spelled, &module.types, id);
+    let compact: usize = spelled
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .map(|ch| ch.len_utf8())
+        .sum();
+    spelled.len().min(compact) as u64
+}
+
+fn aggregate_spelling_bound(ty: &Type, bounds: &[u64]) -> u64 {
+    let add = u64::saturating_add;
+    match ty {
+        Type::Array { elem, len } => add(
+            add(add(add(1, digits_len(*len)), 1), bounds[*elem as usize]),
+            1,
+        ),
+        Type::Vector {
+            elem,
+            len,
+            scalable,
+        } => {
+            let mut total = 1;
+            if *scalable {
+                total = add(total, 8);
+            }
+            total = add(total, digits_len(u64::from(*len)));
+            total = add(total, 1);
+            total = add(total, bounds[*elem as usize]);
+            add(total, 1)
+        }
+        Type::Struct {
+            fields,
+            packed,
+            name: None,
+        } => {
+            if fields.is_empty() {
+                return if *packed { 4 } else { 2 };
+            }
+            let mut total = 1;
+            for (index, field) in fields.iter().enumerate() {
+                if index > 0 {
+                    total = add(total, 1);
+                }
+                total = add(total, bounds[*field as usize]);
+            }
+            add(total, 1)
+        }
+        Type::Target { name, types, ints } => {
+            let mut total = add(add(8, compact_name_len(name)), 1);
+            let count = types.len() + ints.len();
+            if count > 0 {
+                total = add(total, (count - 1) as u64);
+            }
+            for ty in types {
+                total = add(total, bounds[*ty as usize]);
+            }
+            for value in ints {
+                total = add(total, digits_len(u64::from(*value)));
+            }
+            add(total, 1)
+        }
+        Type::Function {
+            ret,
+            params,
+            varargs,
+        } => {
+            let mut total = add(bounds[*ret as usize], 1);
+            if !params.is_empty() {
+                total = add(total, (params.len() - 1) as u64);
+            }
+            for param in params {
+                total = add(total, bounds[*param as usize]);
+            }
+            if *varargs {
+                total = add(total, 3);
+            }
+            add(total, 1)
+        }
+        _ => 0,
+    }
+}
+
+fn type_spelling_lower_bounds(module: &Module) -> Vec<u64> {
+    let len = module.types.len();
+    let mut bounds = vec![0u64; len];
+    let mut state = vec![0u8; len];
+    for root in 0..len {
+        if state[root] == 2 {
+            continue;
+        }
+        let mut stack = vec![(root as TypeId, false)];
+        while let Some((id, expanded)) = stack.pop() {
+            let index = id as usize;
+            if state[index] == 2 {
+                continue;
+            }
+            let ty = module.types.get(id);
+            let children: Vec<TypeId> = match ty {
+                Type::Array { elem, .. } | Type::Vector { elem, .. } => vec![*elem],
+                Type::Struct {
+                    fields, name: None, ..
+                } => fields.clone(),
+                Type::Target { types, .. } => types.clone(),
+                Type::Function { ret, params, .. } => {
+                    let mut children = Vec::with_capacity(params.len() + 1);
+                    children.push(*ret);
+                    children.extend(params);
+                    children
+                }
+                _ => Vec::new(),
+            };
+            if children.is_empty() {
+                bounds[index] = leaf_spelling_bound(module, id);
+                state[index] = 2;
+                continue;
+            }
+            if expanded {
+                bounds[index] = aggregate_spelling_bound(ty, &bounds);
+                state[index] = 2;
+                continue;
+            }
+            if state[index] == 1 {
+                continue;
+            }
+            state[index] = 1;
+            stack.push((id, true));
+            for child in children.into_iter().rev() {
+                if state[child as usize] != 2 {
+                    stack.push((child, false));
+                }
+            }
+        }
+    }
+    bounds
+}
+
+fn type_from_text(
     module: &Module,
     text: &str,
-    roots: &mut Vec<TypeId>,
-    texts: &mut Option<FastHashMap<String, TypeId>>,
-) {
-    let mut rest = text;
-    while let Some(open) = rest.find('(') {
-        let tail = &rest[open + 1..];
-        let Some(close) = tail.find(')') else {
-            break;
-        };
-        if let Some(id) = type_from_text(module, &tail[..close], texts) {
-            roots.push(id);
-        }
-        rest = &tail[close + 1..];
+    texts: &mut Option<TypeTextIndex>,
+) -> Option<TypeId> {
+    let text = text.trim();
+    if let Some(id) = module.attribute_type(text) {
+        return Some(id);
     }
+    if text.starts_with('%') {
+        return type_named_from_text(module, text);
+    }
+    texts
+        .get_or_insert_with(|| TypeTextIndex::new(module))
+        .get(text)
 }
 
 fn collect_attribute_type_roots(
     module: &Module,
     attrs: &[Attribute],
     roots: &mut Vec<TypeId>,
-    texts: &mut Option<FastHashMap<String, TypeId>>,
+    texts: &mut Option<TypeTextIndex>,
 ) {
     for attr in attrs {
         if let Some((_, Some(text))) = parse_type_attribute(&attr.0)
@@ -5285,7 +5501,7 @@ fn collect_inst_type_roots(
     module: &Module,
     inst: &Instruction,
     roots: &mut Vec<TypeId>,
-    texts: &mut Option<FastHashMap<String, TypeId>>,
+    texts: &mut Option<TypeTextIndex>,
 ) {
     use InstKind::*;
     match &inst.kind {

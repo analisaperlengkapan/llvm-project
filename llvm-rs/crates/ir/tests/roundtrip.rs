@@ -6086,6 +6086,18 @@ fn folds_integer_constant_expressions() {
 }
 
 #[test]
+fn prints_a_shared_aggregate_after_computing_its_form() {
+    let source = "@g = global { { [1 x i32] }, [1 x i32] } { { [1 x i32] } { [1 x i32] [i32 1] }, [1 x i32] [i32 1] }\n";
+    let printed = roundtrip(source);
+    assert!(
+        printed.contains(
+            "@g = global { { [1 x i32] }, [1 x i32] } { { [1 x i32] } { [1 x i32] [i32 1] }, [1 x i32] [i32 1] }"
+        ),
+        "{printed}"
+    );
+}
+
+#[test]
 fn canonicalizes_constant_gep_indices() {
     let source = r#"
 @z = global <2 x ptr> getelementptr ([3 x { i32, i32 }], <2 x ptr> zeroinitializer, <2 x i32> <i32 1, i32 2>, <2 x i32> <i32 2, i32 3>, <2 x i32> <i32 1, i32 1>)

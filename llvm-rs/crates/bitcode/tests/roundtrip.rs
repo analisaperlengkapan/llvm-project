@@ -1779,6 +1779,44 @@ declare void @f(ptr byval({ {}, %"with space" }))
 }
 
 #[test]
+fn typed_attribute_does_not_expand_unrelated_type_graph() {
+    let mut source = String::from(
+        "declare void @take(ptr byval(i8))\n%t0 = type { i8, i8 }\nattributes #0 = { memory(argmem: read) }\ndefine void @use() #0 { ret void }\n",
+    );
+    for k in 1..=32 {
+        writeln!(source, "%t{k} = type [1 x {{ %t{}, %t{} }}]", k - 1, k - 1).expect("write alias");
+    }
+    let mut module = parse_module(&source).expect("parse doubling type graph");
+    assert!(module.attribute_type("i8").is_some());
+    let bytes = write_bitcode(&mut module).expect("write doubling type graph");
+    let mut read = read_bitcode(&bytes).expect("read doubling type graph");
+    verify_module(&read).expect("verify doubling type graph");
+    let printed = print_module(&read);
+    assert!(printed.contains("byval(i8)"), "{printed}");
+    write_bitcode(&mut read).expect("rewrite doubling type graph");
+}
+
+#[test]
+fn escaped_type_attribute_name_uses_the_parsed_type() {
+    let source = r#"
+%"Q\22" = type { i8 }
+%"Q\5C22" = type { i64 }
+@a = external global %"Q\22"
+@b = external global %"Q\5C22"
+declare void @take(ptr byval(%"Q\22"))
+"#;
+    let mut module = parse_module(source).expect("parse escaped type attribute");
+    verify_module(&module).expect("verify escaped type attribute");
+    let bytes = write_bitcode(&mut module).expect("write escaped type attribute");
+    let read = read_bitcode(&bytes).expect("read escaped type attribute");
+    let printed = print_module(&read);
+    assert!(
+        printed.contains(r#"declare void @take(ptr byval(%"Q\22"))"#),
+        "{printed}"
+    );
+    assert!(printed.contains(r#"%"Q\\22" = type { i64 }"#), "{printed}");
+}
+#[test]
 fn legacy_range_and_initializes_attributes_survive_bitcode() {
     let source = r#"
 declare void @writeback(ptr dead_on_unwind writable sret(i32) align 4)
