@@ -5600,10 +5600,65 @@ impl Module {
             let source = self.functions[from].clone();
             self.functions[to].copy_signature_from(&source);
         }
-        let target_ty = self.functions[to].ty;
+        let old_name = self.functions[from].name;
+        if self.function_names.get(&old_name).copied() == Some(from) {
+            self.function_names.remove(&old_name);
+        }
+        self.redirect_functions(&[(from, to)]);
+        self.functions[from].ty = INVALID_TYPE;
+        self.functions[from].is_placeholder = true;
+    }
+
+    /// Retargets every instruction operand and constant that refers to the
+    /// first function of a pair onto the second, in one pass over the
+    /// module. A pair's target may itself be retargeted by a later pair; each
+    /// reference ends at the last function of the chain.
+    pub fn redirect_functions(&mut self, pairs: &[(FuncId, FuncId)]) {
+        if pairs.is_empty() {
+            return;
+        }
+        let len = pairs
+            .iter()
+            .map(|(from, to)| from.index().max(to.index()) + 1)
+            .max()
+            .unwrap_or(0);
+        let mut next: Vec<Option<FuncId>> = vec![None; len];
+        for (from, to) in pairs {
+            if from != to {
+                next[from.index()] = Some(*to);
+            }
+        }
+        // Resolve each chain once: a function's final target is that of the
+        // function it points at, and a chain can be no longer than the pairs.
+        let mut target: Vec<Option<FuncId>> = vec![None; len];
+        for (from, _) in pairs {
+            let mut chain = Vec::new();
+            let mut current = *from;
+            while let Some(step) = next.get(current.index()).copied().flatten() {
+                if let Some(resolved) = target[current.index()] {
+                    current = resolved;
+                    break;
+                }
+                chain.push(current);
+                current = step;
+                if chain.len() > pairs.len() {
+                    break;
+                }
+            }
+            for id in chain {
+                target[id.index()] = Some(current);
+            }
+        }
+        let target_types: Vec<Option<(FuncId, TypeId)>> = target
+            .iter()
+            .map(|to| to.map(|to| (to, self.functions[to].ty)))
+            .collect();
+        let lookup = |id: FuncId| target_types.get(id.index()).copied().flatten();
         let rewrite = |operand: &mut Operand| {
-            if matches!(operand.kind(), OperandKind::Function(id) if id == from) {
-                operand.ty = target_ty;
+            if let OperandKind::Function(id) = operand.kind()
+                && let Some((to, ty)) = lookup(id)
+            {
+                operand.ty = ty;
                 operand.set_kind(OperandKind::Function(to));
             }
         };
@@ -5615,12 +5670,12 @@ impl Module {
         for constant in self.constants.values_mut() {
             match &mut constant.kind {
                 ConstKind::Function(id) => {
-                    if *id == from {
+                    if let Some((to, _)) = lookup(*id) {
                         *id = to;
                     }
                 }
                 ConstKind::BlockAddress { function, .. } => {
-                    if *function == from {
+                    if let Some((to, _)) = lookup(*function) {
                         *function = to;
                     }
                 }
@@ -5630,12 +5685,6 @@ impl Module {
                 _ => {}
             }
         }
-        let old_name = self.functions[from].name;
-        if self.function_names.get(&old_name).copied() == Some(from) {
-            self.function_names.remove(&old_name);
-        }
-        self.functions[from].ty = INVALID_TYPE;
-        self.functions[from].is_placeholder = true;
     }
 
     /// Hides a function that an intrinsic upgrade replaced with other

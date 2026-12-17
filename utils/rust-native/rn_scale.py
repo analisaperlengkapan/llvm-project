@@ -512,6 +512,17 @@ def upgraded_intrinsics_distinct(n):
     return s
 
 
+@shape(2000)
+def bit_count_spellings(n):
+    # Many differently spelled declarations of one ctlz overload, each with
+    # a call: all are remangled to llvm.ctlz.i32 and merged into one, so
+    # merging must not walk the module once per declaration.
+    s = "".join(f"declare i32 @llvm.ctlz.old{k}(i32, i1)\n" for k in range(n))
+    for k in range(n):
+        s += f"define i32 @f{k}(i32 %x) {{\n  %r = call i32 @llvm.ctlz.old{k}(i32 %x, i1 false)\n  ret i32 %r\n}}\n"
+    return s
+
+
 @shape(4000)
 def fp16_conversions_one_block(n):
     # The upgrade replaces every call with two casts in its place; in one

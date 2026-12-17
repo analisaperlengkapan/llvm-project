@@ -7771,3 +7771,29 @@ fn bit_count_remangling_renames_a_symbol_that_holds_the_wanted_name() {
         );
     }
 }
+
+#[test]
+fn many_bit_count_spellings_merge_into_one_declaration() {
+    // Every spelling is remangled to llvm.ctlz.i32 and merged into the first
+    // declaration given that name; each call ends at the survivor. Expected
+    // output from the oracle at upstream 0170ef86aae8.
+    let mut source = String::new();
+    let mut expected = String::new();
+    for k in 0..4 {
+        source.push_str(&format!("declare i32 @llvm.ctlz.old{k}(i32, i1)\n"));
+    }
+    for k in 0..4 {
+        source.push_str(&format!(
+            "define i32 @f{k}(i32 %x) {{\n  %r = call i32 @llvm.ctlz.old{k}(i32 %x, i1 false)\n  \
+             ret i32 %r\n}}\n"
+        ));
+        expected.push_str(&format!(
+            "define i32 @f{k}(i32 %x) {{\n  %r = call i32 @llvm.ctlz.i32(i32 %x, i1 false)\n  \
+             ret i32 %r\n}}\n"
+        ));
+    }
+    assert_eq!(
+        printed_body(&roundtrip(&source)),
+        format!("{expected}declare i32 @llvm.ctlz.i32(i32, i1 immarg) #0\n{BIT_COUNT_ATTRS}")
+    );
+}

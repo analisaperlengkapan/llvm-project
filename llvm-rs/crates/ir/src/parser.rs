@@ -5874,6 +5874,10 @@ fn remangle_intrinsic_declarations(module: &mut Module) {
         let temporary = module.intern(&format!(".remangle.{}", id.index()));
         module.rename_function(*id, temporary);
     }
+    // Merged declarations are retired as they are found and their
+    // references retargeted in one pass afterwards, so N merges cost one walk
+    // over the module rather than N.
+    let mut retired: Vec<(FuncId, FuncId)> = Vec::new();
     for ((id, canonical), move_to_end) in renames.into_iter().zip(moves_to_end) {
         let wanted = module.intern(&canonical);
         // remangleIntrinsicFunction looks the wanted name up among all
@@ -5898,7 +5902,8 @@ fn remangle_intrinsic_declarations(module: &mut Module) {
                 if module.functions[survivor].calling_conv == 0 {
                     module.functions[survivor].calling_conv = module.functions[victim].calling_conv;
                 }
-                module.merge_function(victim, survivor);
+                module.retire_function(victim);
+                retired.push((victim, survivor));
                 module.rename_function(survivor, wanted);
             }
             existing => {
@@ -5913,6 +5918,7 @@ fn remangle_intrinsic_declarations(module: &mut Module) {
             }
         }
     }
+    module.redirect_functions(&retired);
 }
 
 /// The name `Value::setName` gives an occupant renamed to `<name>.renamed`:
