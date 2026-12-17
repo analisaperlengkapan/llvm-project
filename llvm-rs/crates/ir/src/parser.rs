@@ -9799,6 +9799,7 @@ impl<'a> Parser<'a> {
         function.ty = self.module.types.function(ret_ty, param_types, varargs);
         let mut function_attrs = Vec::new();
         self.parse_trailing_attrs(&mut function, &mut function_attrs, !is_declaration)?;
+        self.record_function_header_uses(&function)?;
         if let Some(index) = function_attrs
             .iter()
             .position(|attr| attr.0 == "local_unnamed_addr")
@@ -9953,13 +9954,20 @@ impl<'a> Parser<'a> {
                                 let value = if let TokenKind::Global(_) = self.peek_kind() {
                                     let (name, span, quoted) = self.expect_global()?;
                                     let symbol = self.reference_symbol(&name, quoted, span)?;
-                                    let id = self
-                                        .module
-                                        .function_named(symbol)
-                                        .unwrap_or_else(|| self.module.function_or_insert(symbol));
-                                    Operand::function(ty, id)
+                                    if let Some(id) = self.module.global_named(symbol)
+                                        && self.module.types.is_valid(self.module.globals[id].ty)
+                                    {
+                                        Operand::global(ty, id)
+                                    } else if let Some(id) = self.module.function_named(symbol) {
+                                        Operand::function(ty, id)
+                                    } else {
+                                        Operand::function(
+                                            ty,
+                                            self.module.function_or_insert(symbol),
+                                        )
+                                    }
                                 } else {
-                                    self.parse_value(function, ty)?
+                                    self.parse_value_inner(function, ty)?
                                 };
                                 function.set_personality(Some(value));
                             }
@@ -9978,13 +9986,13 @@ impl<'a> Parser<'a> {
                             "prefix" => {
                                 self.advance();
                                 let ty = self.parse_type()?;
-                                let value = self.parse_value(function, ty)?;
+                                let value = self.parse_value_inner(function, ty)?;
                                 function.set_prefix(Some(value));
                             }
                             "prologue" => {
                                 self.advance();
                                 let ty = self.parse_type()?;
-                                let value = self.parse_value(function, ty)?;
+                                let value = self.parse_value_inner(function, ty)?;
                                 function.set_prologue(Some(value));
                             }
                             "align" => {
@@ -11294,6 +11302,22 @@ impl<'a> Parser<'a> {
         if let Some(key) = self.constant_use_key(id) {
             self.record_use(key);
         }
+    }
+
+    fn record_function_header_uses(&mut self, function: &Function) -> Result<()> {
+        // LLParser installs header operands in this order after parsing them,
+        // independent of their textual order.
+        for operand in [
+            function.personality(),
+            function.prefix(),
+            function.prologue(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            self.record_operand_use(operand)?;
+        }
+        Ok(())
     }
 
     fn record_operand_use(&mut self, operand: Operand) -> Result<()> {

@@ -5563,6 +5563,14 @@ impl Module {
             .unwrap_or(u32::MAX)
     }
 
+    /// Returns the source-order rank assigned to a global.
+    pub fn global_order_of(&self, id: GlobalId) -> u32 {
+        self.global_order
+            .get(id.index())
+            .copied()
+            .unwrap_or(u32::MAX)
+    }
+
     /// Moves a function to the end of the source order.
     pub fn move_function_to_end(&mut self, id: FuncId) {
         if self.function_order.len() <= id.index() {
@@ -6516,38 +6524,64 @@ impl Module {
         }
     }
 
-    /// Enumerates every requested use list once, keeping global initializer
-    /// uses separate from body uses so both materialization orders are cheap.
+    /// Enumerates every requested use list once, keeping function-header,
+    /// body, and global-initializer uses separate so each materialization
+    /// order stays cheap.
     fn use_list_edges_for_orders(
         &self,
         orders: &[UseListOrder],
     ) -> FastHashMap<(UseListTarget, Option<FuncId>), (Vec<UseEdge>, Vec<UseEdge>)> {
+        #[derive(Default)]
+        struct Groups {
+            creation: Vec<UseEdge>,
+            header: Vec<UseEdge>,
+            body: Vec<UseEdge>,
+            global: Vec<UseEdge>,
+        }
+
         let requested: FastHashSet<(UseListTarget, Option<FuncId>)> =
             orders.iter().map(Self::use_list_key).collect();
-        let mut edges: FastHashMap<(UseListTarget, Option<FuncId>), (Vec<UseEdge>, Vec<UseEdge>)> =
+        let mut groups: FastHashMap<(UseListTarget, Option<FuncId>), Groups> =
             FastHashMap::default();
         if requested.is_empty() {
-            return edges;
+            return FastHashMap::default();
         }
-        for (global, value) in self.globals.iter() {
-            let Some(init) = value.init else {
-                continue;
-            };
-            let key = match &self.constant(init).kind {
-                ConstKind::Function(id) => (UseListTarget::Function(*id), None),
-                ConstKind::Global(id) => (UseListTarget::Global(*id), None),
-                _ => (UseListTarget::Const(init), None),
-            };
-            if requested.contains(&key) {
-                edges
-                    .entry(key)
-                    .or_default()
-                    .0
-                    .push(UseEdge::Global(global));
-            }
+
+        // Global initializers are created at their definition position, which
+        // can follow a function that uses the same value.
+        let mut global_units: Vec<(u32, (UseListTarget, Option<FuncId>), UseEdge)> = self
+            .globals
+            .iter()
+            .filter_map(|(global, value)| {
+                let init = value.init?;
+                if !self.types.is_valid(value.ty) {
+                    return None;
+                }
+                let key = match &self.constant(init).kind {
+                    ConstKind::Function(id) => (UseListTarget::Function(*id), None),
+                    ConstKind::Global(id) => (UseListTarget::Global(*id), None),
+                    _ => (UseListTarget::Const(init), None),
+                };
+                requested.contains(&key).then_some((
+                    self.global_order_of(global),
+                    key,
+                    UseEdge::Global(global),
+                ))
+            })
+            .collect();
+        if !global_units.windows(2).all(|pair| pair[0].0 <= pair[1].0) {
+            global_units.sort_unstable_by_key(|(order, _, _)| *order);
         }
+        for (_, key, edge) in &global_units {
+            groups.entry(*key).or_default().global.push(*edge);
+        }
+
+        let mut function_units: Vec<(u32, Vec<((UseListTarget, Option<FuncId>), UseEdge)>)> =
+            Vec::new();
         for function_id in self.ordered_functions() {
             let function = &self.functions[function_id];
+            let order = self.function_order_of(function_id);
+            let mut unit_edges = Vec::new();
             let key_for = |operand: &Operand| match operand.kind() {
                 OperandKind::Function(id) => Some((UseListTarget::Function(id), None)),
                 OperandKind::Global(id) => Some((UseListTarget::Global(id), None)),
@@ -6555,15 +6589,44 @@ impl Module {
                 OperandKind::Local(id) => Some((UseListTarget::Local(id), Some(function_id))),
                 OperandKind::Metadata(_) => None,
             };
-            for (part, operand) in [(0, function.prefix()), (1, function.personality())] {
+            // LLParser installs header operands as personality, prefix,
+            // prologue; the reader's hung-off slots materialize them in the
+            // reverse order within each function.
+            for (part, operand) in [
+                (2, function.personality()),
+                (0, function.prefix()),
+                (1, function.prologue()),
+            ] {
                 if let Some(operand) = operand
                     && let Some(key) = key_for(&operand)
                     && requested.contains(&key)
                 {
-                    edges.entry(key).or_default().1.push(UseEdge::FunctionPart {
-                        function: function_id,
-                        part,
-                    });
+                    unit_edges.push((
+                        key,
+                        UseEdge::FunctionPart {
+                            function: function_id,
+                            part,
+                        },
+                    ));
+                }
+            }
+            for (part, operand) in [
+                (1, function.prologue()),
+                (0, function.prefix()),
+                (2, function.personality()),
+            ] {
+                if let Some(operand) = operand
+                    && let Some(key) = key_for(&operand)
+                    && requested.contains(&key)
+                {
+                    groups
+                        .entry(key)
+                        .or_default()
+                        .header
+                        .push(UseEdge::FunctionPart {
+                            function: function_id,
+                            part,
+                        });
                 }
             }
             for (_, block) in function.blocks_in_order() {
@@ -6575,27 +6638,58 @@ impl Module {
                             return;
                         };
                         if requested.contains(&key) {
-                            edges.entry(key).or_default().1.push(UseEdge::Operand {
+                            let edge = UseEdge::Operand {
                                 function: function_id,
                                 inst: *inst,
                                 operand: operand_index,
-                            });
+                            };
+                            groups.entry(key).or_default().body.push(edge);
+                            unit_edges.push((key, edge));
                         }
                         operand_index += 1;
                     });
                 }
             }
+            if !unit_edges.is_empty() {
+                function_units.push((order, unit_edges));
+            }
         }
-        edges
-    }
 
-    fn use_list_orders_for_edges(
-        edges: Option<&(Vec<UseEdge>, Vec<UseEdge>)>,
-    ) -> Option<(Vec<UseEdge>, Vec<UseEdge>)> {
-        let (global, body) = edges?;
-        let creation = global.iter().chain(body).copied().collect();
-        let materialized = body.iter().rev().chain(global).copied().collect();
-        Some((creation, materialized))
+        // Merge the two order-sorted unit lists without sorting every edge.
+        let mut global_index = 0;
+        let mut function_index = 0;
+        while global_index < global_units.len() || function_index < function_units.len() {
+            let take_global = function_index == function_units.len()
+                || (global_index < global_units.len()
+                    && global_units[global_index].0 <= function_units[function_index].0);
+            if take_global {
+                let (_, key, edge) = global_units[global_index];
+                groups.entry(key).or_default().creation.push(edge);
+                global_index += 1;
+            } else {
+                for (key, edge) in &function_units[function_index].1 {
+                    groups.entry(*key).or_default().creation.push(*edge);
+                }
+                function_index += 1;
+            }
+        }
+
+        groups
+            .into_iter()
+            .map(|(key, groups)| {
+                // The reader materializes bodies backwards, then function
+                // headers in forward order, then global initializers.
+                let materialized = groups
+                    .body
+                    .iter()
+                    .rev()
+                    .chain(groups.header.iter())
+                    .chain(groups.global.iter())
+                    .copied()
+                    .collect();
+                (key, (groups.creation, materialized))
+            })
+            .collect()
     }
 
     /// Returns the serialized ranks for every use-list order in bitcode.
@@ -6607,9 +6701,8 @@ impl Module {
                 if matches!(order.target, UseListTarget::Block(_)) {
                     return None;
                 }
-                let (creation, materialized) =
-                    Self::use_list_orders_for_edges(edges.get(&Self::use_list_key(order)))?;
-                let desired = self.desired_use_list_edges(&creation, &order.indices)?;
+                let (creation, materialized) = edges.get(&Self::use_list_key(order))?;
+                let desired = self.desired_use_list_edges(creation, &order.indices)?;
                 let mut positions = FastHashMap::default();
                 for (index, edge) in desired.iter().enumerate() {
                     positions.insert(*edge, index as u32);
@@ -6641,8 +6734,7 @@ impl Module {
                 if matches!(order.target, UseListTarget::Block(_)) {
                     return None;
                 }
-                let (creation, materialized) =
-                    Self::use_list_orders_for_edges(edges.get(&Self::use_list_key(order)))?;
+                let (creation, materialized) = edges.get(&Self::use_list_key(order))?;
                 if order.indices.len() != materialized.len() {
                     return None;
                 }
@@ -6701,12 +6793,8 @@ impl Module {
                 }
                 OperandKind::Local(_) | OperandKind::Metadata(_) => {}
             };
-            if let Some(operand) = function.prefix() {
-                record(&operand);
-            }
-            if let Some(operand) = function.personality() {
-                record(&operand);
-            }
+            // Header operands are module-level users in LLVM's writer, so
+            // they do not choose a function scope on their own.
             for (_, block) in function.blocks_in_order() {
                 for inst in &block.insts {
                     for_each_operand(&function.insts[*inst].kind, &mut record);
@@ -8339,7 +8427,12 @@ pub(crate) fn for_each_operand_mut(kind: &mut InstKind, mut visit: impl FnMut(&m
             visit(&mut data.cmp);
             visit(&mut data.new);
         }
-        InstKind::Gep { ptr, .. } => visit(ptr),
+        InstKind::Gep { ptr, indices, .. } => {
+            visit(ptr);
+            for index in indices {
+                visit(&mut index.value);
+            }
+        }
         InstKind::Call { data, .. } => {
             visit(&mut data.callee);
             for arg in &mut data.args {
@@ -8470,7 +8563,12 @@ pub(crate) fn for_each_operand(kind: &InstKind, mut visit: impl FnMut(&Operand))
             visit(&data.cmp);
             visit(&data.new);
         }
-        InstKind::Gep { ptr, .. } => visit(ptr),
+        InstKind::Gep { ptr, indices, .. } => {
+            visit(ptr);
+            for index in indices {
+                visit(&index.value);
+            }
+        }
         InstKind::Call { data, .. } => {
             visit(&data.callee);
             for arg in &data.args {
@@ -8588,7 +8686,11 @@ fn collect_function_uses(
     }
     for function in module.ordered_functions() {
         let value = &module.functions[function];
-        for (part, operand) in [(0, value.prefix()), (1, value.personality())] {
+        for (part, operand) in [
+            (2, value.personality()),
+            (0, value.prefix()),
+            (1, value.prologue()),
+        ] {
             if let Some(operand) = operand
                 && let OperandKind::Function(id) = operand.kind()
                 && targets.contains(&id)

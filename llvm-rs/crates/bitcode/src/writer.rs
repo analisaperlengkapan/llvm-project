@@ -550,7 +550,17 @@ impl<'a> Writer<'a> {
             .use_list_orders
             .iter()
             .zip(computed)
-            .map(|(order, record)| record.unwrap_or_else(|| order.indices.clone()))
+            .map(|(order, record)| {
+                record.unwrap_or_else(|| match order.target {
+                    // These targets materialize in reverse creation order,
+                    // so an unmodelled use list must be reversed like the
+                    // reader's fallback.
+                    UseListTarget::Function(_)
+                    | UseListTarget::Local(_)
+                    | UseListTarget::Const(_) => order.indices.iter().rev().copied().collect(),
+                    _ => order.indices.clone(),
+                })
+            })
             .collect();
         let mut use_list_orders_by_scope: FastHashMap<Option<FuncId>, Vec<usize>> =
             FastHashMap::default();
