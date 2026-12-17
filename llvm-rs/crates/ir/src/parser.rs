@@ -18196,6 +18196,35 @@ entry:
     }
 
     #[test]
+    fn freeze_operand_type_is_printed_and_reparses() {
+        let source =
+            "%0 = type { i32 }\ndefine void @f() {\n  %x = freeze %0 poison\n  ret void\n}\n";
+        let module = parse_module(source).expect("the freeze parses");
+        verify_module(&module).expect("the freeze module verifies");
+        let printed = print_module(&module);
+        assert!(printed.contains("%0 = type { i32 }"), "{printed}");
+        let reparsed = parse_module(&printed).expect("the printed module reparses");
+        assert!(
+            print_module(&reparsed).contains("%0 = type { i32 }"),
+            "the type survives a round trip"
+        );
+    }
+
+    #[test]
+    fn variadic_call_argument_type_is_printed_and_reparses() {
+        let source = "%0 = type { i32 }\ndeclare void @g(...)\ndefine void @f() {\n  call void (...) @g(%0 poison)\n  ret void\n}\n";
+        let module = parse_module(source).expect("the variadic call parses");
+        verify_module(&module).expect("the variadic call module verifies");
+        let printed = print_module(&module);
+        assert!(printed.contains("%0 = type { i32 }"), "{printed}");
+        let reparsed = parse_module(&printed).expect("the printed module reparses");
+        assert!(
+            print_module(&reparsed).contains("%0 = type { i32 }"),
+            "the type survives a round trip"
+        );
+    }
+
+    #[test]
     fn legacy_arc_use_upgrades_without_other_intrinsics() {
         let source = r#"
 declare void @clang.arc.use(ptr)
@@ -18205,9 +18234,69 @@ define void @f(ptr %p) {
 }
 "#;
         let module = parse_module(source).expect("the ARC call parses");
+        verify_module(&module).expect("the upgraded ARC module verifies");
         let printed = print_module(&module);
-        assert!(printed.contains("@llvm.objc.clang.arc.use"), "{printed}");
+        assert!(
+            printed.contains("declare void @llvm.objc.clang.arc.use(...)"),
+            "{printed}"
+        );
         assert!(!printed.contains("@clang.arc.use"), "{printed}");
+        assert!(
+            printed.contains("call void (...) @llvm.objc.clang.arc.use(ptr %p)"),
+            "{printed}"
+        );
+        let intrinsic = module
+            .functions
+            .iter()
+            .find(|(_, function)| module.name(function.name) == "llvm.objc.clang.arc.use")
+            .map(|(id, _)| id)
+            .expect("the intrinsic declaration is present");
+        let (ret, params, varargs) = module.function_type(intrinsic).expect("a function type");
+        assert!(matches!(module.types.get(ret), Type::Void));
+        assert!(params.is_empty());
+        assert!(varargs);
+        let mut calls = 0;
+        for (_, function) in module.functions.iter() {
+            for (_, inst) in function.insts.iter() {
+                if let InstKind::Call { data, .. } = &inst.kind
+                    && matches!(data.callee.kind(), OperandKind::Function(callee) if callee == intrinsic)
+                {
+                    calls += 1;
+                    assert_eq!(data.fn_ty, module.functions[intrinsic].ty);
+                    assert_eq!(data.args.len(), 1);
+                }
+            }
+        }
+        assert_eq!(calls, 1);
+        parse_module(&printed).expect("the upgraded module reparses");
+    }
+
+    #[test]
+    fn legacy_arc_use_stays_when_a_non_call_use_remains() {
+        let source = r#"
+declare void @clang.arc.use(ptr)
+@keep = global ptr @clang.arc.use
+define void @f(ptr %p) {
+  call void @clang.arc.use(ptr %p)
+  ret void
+}
+"#;
+        let module = parse_module(source).expect("the ARC call parses");
+        verify_module(&module).expect("the partially upgraded ARC module verifies");
+        let printed = print_module(&module);
+        assert!(
+            printed.contains("declare void @clang.arc.use(ptr)"),
+            "{printed}"
+        );
+        assert!(
+            printed.contains("declare void @llvm.objc.clang.arc.use(...)"),
+            "{printed}"
+        );
+        assert!(
+            printed.contains("call void (...) @llvm.objc.clang.arc.use(ptr %p)"),
+            "{printed}"
+        );
+        parse_module(&printed).expect("the partially upgraded module reparses");
     }
 
     #[test]

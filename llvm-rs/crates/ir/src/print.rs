@@ -3528,55 +3528,199 @@ fn collect_instruction_types<'a>(
     seen_attrs: &mut FastHashSet<(usize, usize)>,
 ) {
     match &inst.kind {
-        InstKind::Alloca { elem_ty, .. } => collect_type_order(module, *elem_ty, seen, ordered),
-        InstKind::Gep { source_ty, .. } => collect_type_order(module, *source_ty, seen, ordered),
-        InstKind::Load { ty, .. } => collect_type_order(module, *ty, seen, ordered),
-        InstKind::VaArg { ty, .. } => collect_type_order(module, *ty, seen, ordered),
-        InstKind::LandingPad { ty, .. } => collect_type_order(module, *ty, seen, ordered),
+        InstKind::Binary { lhs, rhs, .. }
+        | InstKind::ICmp { lhs, rhs, .. }
+        | InstKind::FCmp { lhs, rhs, .. } => {
+            collect_operand_types(module, *lhs, seen, seen_constants, ordered);
+            collect_operand_types(module, *rhs, seen, seen_constants, ordered);
+        }
+        InstKind::FNeg { value, .. } | InstKind::Freeze { value } | InstKind::Resume { value } => {
+            collect_operand_types(module, *value, seen, seen_constants, ordered);
+        }
+        InstKind::Alloca { elem_ty, count, .. } => {
+            collect_type_order(module, *elem_ty, seen, ordered);
+            if let Some(count) = *count {
+                collect_operand_types(module, count, seen, seen_constants, ordered);
+            }
+        }
+        InstKind::Load { ty, ptr, .. } => {
+            collect_type_order(module, *ty, seen, ordered);
+            collect_operand_types(module, *ptr, seen, seen_constants, ordered);
+        }
         InstKind::Store { value, ptr, .. } => {
             collect_operand_types(module, *value, seen, seen_constants, ordered);
             collect_operand_types(module, *ptr, seen, seen_constants, ordered);
         }
-        InstKind::ExtractValue { aggregate, .. } => {
-            collect_operand_types(module, *aggregate, seen, seen_constants, ordered);
+        InstKind::AtomicRmw { ptr, value, .. } => {
+            collect_operand_types(module, *ptr, seen, seen_constants, ordered);
+            collect_operand_types(module, *value, seen, seen_constants, ordered);
         }
-        InstKind::InsertValue { data, .. } => {
-            collect_operand_types(module, data.aggregate, seen, seen_constants, ordered);
-            collect_operand_types(module, data.value, seen, seen_constants, ordered);
+        InstKind::CmpXchg { data } => {
+            collect_operand_types(module, data.ptr, seen, seen_constants, ordered);
+            collect_operand_types(module, data.cmp, seen, seen_constants, ordered);
+            collect_operand_types(module, data.new, seen, seen_constants, ordered);
+        }
+        InstKind::Gep {
+            source_ty,
+            ptr,
+            indices,
+            ..
+        } => {
+            collect_type_order(module, *source_ty, seen, ordered);
+            collect_operand_types(module, *ptr, seen, seen_constants, ordered);
+            for index in indices {
+                collect_operand_types(module, index.value, seen, seen_constants, ordered);
+            }
         }
         InstKind::Call { data, .. }
         | InstKind::CallBr { data, .. }
-        | InstKind::Invoke { data, .. } => {
-            collect_type_order(module, data.fn_ty, seen, ordered);
-            collect_type_order(module, data.ret_ty, seen, ordered);
-            for attrs in data.arg_attrs.iter() {
-                collect_attribute_types(module, attrs, seen, ordered, named_by_name, seen_attrs);
-            }
-            collect_attribute_types(
-                module,
-                &data.ret_attrs,
-                seen,
-                ordered,
-                named_by_name,
-                seen_attrs,
-            );
-            if data.attr_group.is_none() {
-                collect_attribute_types(
-                    module,
-                    &data.attrs,
-                    seen,
-                    ordered,
-                    named_by_name,
-                    seen_attrs,
-                );
-            }
-            for bundle in &data.operand_bundles {
-                for input in &bundle.inputs {
-                    collect_operand_types(module, *input, seen, seen_constants, ordered);
-                }
+        | InstKind::Invoke { data, .. } => collect_call_types(
+            module,
+            data,
+            seen,
+            seen_constants,
+            ordered,
+            named_by_name,
+            seen_attrs,
+        ),
+        InstKind::LandingPad { ty, clauses, .. } => {
+            collect_type_order(module, *ty, seen, ordered);
+            for (_, operand) in clauses {
+                collect_operand_types(module, *operand, seen, seen_constants, ordered);
             }
         }
-        _ => {}
+        InstKind::CatchSwitch { data } => {
+            if let Some(parent_pad) = data.parent_pad {
+                collect_operand_types(module, parent_pad, seen, seen_constants, ordered);
+            }
+        }
+        InstKind::CatchPad { parent_pad, args } | InstKind::CleanupPad { parent_pad, args } => {
+            if let Some(parent_pad) = *parent_pad {
+                collect_operand_types(module, parent_pad, seen, seen_constants, ordered);
+            }
+            for arg in args.iter() {
+                collect_operand_types(module, *arg, seen, seen_constants, ordered);
+            }
+        }
+        InstKind::CatchRet { catch_pad, .. } => {
+            collect_operand_types(module, *catch_pad, seen, seen_constants, ordered);
+        }
+        InstKind::CleanupRet { cleanup_pad, .. } => {
+            collect_operand_types(module, *cleanup_pad, seen, seen_constants, ordered);
+        }
+        InstKind::Phi { incoming, .. } => {
+            for (operand, _) in incoming {
+                collect_operand_types(module, *operand, seen, seen_constants, ordered);
+            }
+        }
+        InstKind::Select {
+            cond,
+            on_true,
+            on_false,
+            ..
+        } => {
+            collect_operand_types(module, *cond, seen, seen_constants, ordered);
+            collect_operand_types(module, *on_true, seen, seen_constants, ordered);
+            collect_operand_types(module, *on_false, seen, seen_constants, ordered);
+        }
+        InstKind::Cast { value, to, .. } => {
+            collect_operand_types(module, *value, seen, seen_constants, ordered);
+            collect_type_order(module, *to, seen, ordered);
+        }
+        InstKind::Ret { value } => {
+            if let Some(value) = *value {
+                collect_operand_types(module, value, seen, seen_constants, ordered);
+            }
+        }
+        InstKind::CondBr { cond, .. } => {
+            collect_operand_types(module, *cond, seen, seen_constants, ordered);
+        }
+        InstKind::Switch { value, cases, .. } => {
+            collect_operand_types(module, *value, seen, seen_constants, ordered);
+            for (case, _) in cases.iter() {
+                collect_constant_types(module, *case, seen, seen_constants, ordered);
+            }
+        }
+        InstKind::ExtractValue { aggregate, .. } => {
+            collect_operand_types(module, *aggregate, seen, seen_constants, ordered);
+        }
+        InstKind::InsertValue { data } => {
+            collect_operand_types(module, data.aggregate, seen, seen_constants, ordered);
+            collect_operand_types(module, data.value, seen, seen_constants, ordered);
+        }
+        InstKind::ExtractElement { vector, index } => {
+            collect_operand_types(module, *vector, seen, seen_constants, ordered);
+            collect_operand_types(module, *index, seen, seen_constants, ordered);
+        }
+        InstKind::InsertElement {
+            vector,
+            value,
+            index,
+        } => {
+            collect_operand_types(module, *vector, seen, seen_constants, ordered);
+            collect_operand_types(module, *value, seen, seen_constants, ordered);
+            collect_operand_types(module, *index, seen, seen_constants, ordered);
+        }
+        InstKind::ShuffleVector {
+            first,
+            second,
+            mask,
+        } => {
+            collect_operand_types(module, *first, seen, seen_constants, ordered);
+            collect_operand_types(module, *second, seen, seen_constants, ordered);
+            collect_operand_types(module, *mask, seen, seen_constants, ordered);
+        }
+        InstKind::VaArg { list, ty } => {
+            collect_operand_types(module, *list, seen, seen_constants, ordered);
+            collect_type_order(module, *ty, seen, ordered);
+        }
+        InstKind::IndirectBr { address, .. } => {
+            collect_operand_types(module, *address, seen, seen_constants, ordered);
+        }
+        InstKind::Br { .. } | InstKind::Fence { .. } | InstKind::Unreachable => {}
+    }
+}
+
+fn collect_call_types<'a>(
+    module: &'a Module,
+    data: &CallData,
+    seen: &mut FastHashSet<TypeId>,
+    seen_constants: &mut FastHashSet<ConstId>,
+    ordered: &mut Vec<TypeId>,
+    named_by_name: &mut Option<FastHashMap<&'a str, TypeId>>,
+    seen_attrs: &mut FastHashSet<(usize, usize)>,
+) {
+    collect_type_order(module, data.fn_ty, seen, ordered);
+    collect_type_order(module, data.ret_ty, seen, ordered);
+    collect_operand_types(module, data.callee, seen, seen_constants, ordered);
+    for arg in &data.args {
+        collect_operand_types(module, *arg, seen, seen_constants, ordered);
+    }
+    for attrs in data.arg_attrs.iter() {
+        collect_attribute_types(module, attrs, seen, ordered, named_by_name, seen_attrs);
+    }
+    collect_attribute_types(
+        module,
+        &data.ret_attrs,
+        seen,
+        ordered,
+        named_by_name,
+        seen_attrs,
+    );
+    if data.attr_group.is_none() {
+        collect_attribute_types(
+            module,
+            &data.attrs,
+            seen,
+            ordered,
+            named_by_name,
+            seen_attrs,
+        );
+    }
+    for bundle in &data.operand_bundles {
+        for input in &bundle.inputs {
+            collect_operand_types(module, *input, seen, seen_constants, ordered);
+        }
     }
 }
 

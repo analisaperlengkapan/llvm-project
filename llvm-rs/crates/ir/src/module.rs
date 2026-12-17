@@ -6467,27 +6467,22 @@ impl Module {
             return;
         };
         let intrinsic = self.intern("llvm.objc.clang.arc.use");
-        self.rename_function(id, intrinsic);
-        let function = &mut self.functions[id];
-        if function.attrs.iter().all(|attr| attr.0 != "nounwind") {
-            std::sync::Arc::make_mut(&mut function.attrs)
-                .push(crate::inst::Attribute("nounwind".into()));
+        let void_ty = self.types.void();
+        let fn_ty = self.types.function(void_ty, Vec::new(), true);
+        let target = match self.function_named(intrinsic) {
+            Some(target) => target,
+            None => self.add_function(Function::new(intrinsic, fn_ty)),
+        };
+        if self.functions[target].is_declaration {
+            self.functions[target].replace_signature(fn_ty, &[]);
         }
-        if self.functions[id].attr_group().is_some() {
-            let text = self.functions[id]
-                .attrs
-                .iter()
-                .map(|attr| attr.0.trim())
-                .collect::<Vec<_>>()
-                .join(" ");
-            let group = self
-                .attr_groups()
-                .iter()
-                .map(|(group, _)| *group)
-                .max()
-                .map_or(0, |group| group + 1);
-            self.push_attr_group(group, text);
-            self.functions[id].set_attr_group(Some(group));
+        if self.functions[target]
+            .attrs
+            .iter()
+            .all(|attr| attr.0 != "nounwind")
+        {
+            Arc::make_mut(&mut self.functions[target].attrs)
+                .push(crate::inst::Attribute("nounwind".into()));
         }
         let mut calls = Vec::new();
         for (function_id, function) in self.functions.iter() {
@@ -6503,11 +6498,53 @@ impl Module {
             if let InstKind::Call { data, .. } =
                 &mut self.functions[function_id].insts[inst_id].kind
             {
+                data.callee = Operand::function(fn_ty, target);
+                data.fn_ty = fn_ty;
+                data.ret_ty = void_ty;
+                data.arg_attrs.clear();
+                data.ret_attrs = Arc::new(Vec::new());
                 data.attr_group = None;
-                data.attrs = std::sync::Arc::new(Vec::new());
+                data.attrs = Arc::new(Vec::new());
             }
         }
-        self.move_function_to_end(id);
+        let mut has_other_use = false;
+        for function in self.functions.values_mut() {
+            if let Some(personality) = function.personality()
+                && matches!(personality.kind(), OperandKind::Function(callee) if callee == id)
+            {
+                has_other_use = true;
+            }
+            for inst in function.insts.values_mut() {
+                for_each_operand_mut(&mut inst.kind, |operand| {
+                    if matches!(operand.kind(), OperandKind::Function(callee) if callee == id) {
+                        has_other_use = true;
+                    }
+                });
+            }
+        }
+        for constant in self.constants.values_mut() {
+            match &mut constant.kind {
+                ConstKind::Function(function) if *function == id => has_other_use = true,
+                ConstKind::BlockAddress { function, .. } if *function == id => {
+                    has_other_use = true;
+                }
+                ConstKind::Expr(expr) => for_each_const_expr_operand_mut(expr, |operand| {
+                    if matches!(operand.kind(), OperandKind::Function(callee) if callee == id) {
+                        has_other_use = true;
+                    }
+                }),
+                _ => {}
+            }
+        }
+        self.move_function_to_end(target);
+        if has_other_use {
+            self.move_function_to_end(id);
+        } else if self.functions[id].is_declaration {
+            self.retire_function(id);
+            // The verifier ignores hidden `.remangle.` placeholders; the legacy
+            // name is no longer a declaration once its calls are redirected.
+            self.functions[id].name = self.intern(".remangle.clang.arc.use");
+        }
     }
 
     /// Returns the source-order rank assigned to a function.
