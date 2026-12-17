@@ -459,6 +459,7 @@ struct Writer<'a> {
     module: &'a mut Module,
     stream: BitWriter,
     type_ids: Vec<u32>,
+    type_order: Vec<TypeId>,
     metadata_ids: Vec<u64>,
     metadata_order: Vec<MetadataId>,
     local_metadata_ids: FastHashMap<MetadataId, u32>,
@@ -827,6 +828,7 @@ impl<'a> Writer<'a> {
             module,
             stream,
             type_ids,
+            type_order,
             metadata_ids,
             metadata_order,
             local_metadata_ids: FastHashMap::default(),
@@ -1059,7 +1061,8 @@ impl<'a> Writer<'a> {
             .filter(|index| **index != u32::MAX)
             .count();
         self.stream.emit_record(TYPE_NUMENTRY, &[count as u64]);
-        for id in enumerate_type_order(self.module) {
+        for index in 0..self.type_order.len() {
+            let id = self.type_order[index];
             let ty = self.module.types.get(id).clone();
             self.write_type(id, &ty)?;
         }
@@ -1705,6 +1708,8 @@ impl<'a> Writer<'a> {
 
     fn write_globals(&mut self) -> Result<()> {
         self.stream.begin_deferred_records(DEFERRED_GLOBALS);
+        self.stream
+            .reserve_deferred_records(self.global_ids.len(), self.global_ids.len() * 20);
         for index in 0..self.global_ids.len() {
             let global_id = self.global_ids[index];
             let unnamed = self.module.is_unnamed_global(global_id);
@@ -1884,6 +1889,8 @@ impl<'a> Writer<'a> {
 
     fn write_functions(&mut self) -> Result<()> {
         self.stream.begin_deferred_records(DEFERRED_FUNCTIONS);
+        self.stream
+            .reserve_deferred_records(self.function_ids.len(), self.function_ids.len() * 22);
         for index in 0..self.function_ids.len() {
             let function_id = self.function_ids[index];
             // Numbering the names again for each function was cubic in
