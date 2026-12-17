@@ -5677,15 +5677,15 @@ impl Module {
             .iter()
             .map(|(from, _)| target[from.index()].unwrap_or(*from))
             .collect();
-        let order_targets: FastHashSet<FuncId> = self
-            .use_list_orders
-            .iter()
-            .filter_map(|order| match order.target {
-                UseListTarget::Function(id) => Some(id),
-                _ => None,
-            })
-            .collect();
-        let needs_orders = order_targets.iter().any(|id| {
+        let mut first_orders: FastHashMap<FuncId, Vec<u32>> = FastHashMap::default();
+        for order in &self.use_list_orders {
+            if let UseListTarget::Function(id) = order.target {
+                first_orders
+                    .entry(id)
+                    .or_insert_with(|| order.indices.clone());
+            }
+        }
+        let needs_orders = first_orders.keys().any(|id| {
             affected_final.contains(id) || target.get(id.index()).copied().flatten().is_some()
         });
         let mut desired: Option<FastHashMap<FuncId, Vec<UseEdge>>> = None;
@@ -5700,14 +5700,13 @@ impl Module {
             let mut ordered: FastHashMap<FuncId, Vec<UseEdge>> = FastHashMap::default();
             for (id, edges) in before {
                 let mut edges = edges;
-                if let Some(order) = self.use_list_orders.iter().find(
-                    |order| matches!(order.target, UseListTarget::Function(target) if target == id),
-                ) && order.indices.len() == edges.len()
+                if let Some(order_indices) = first_orders.get(&id)
+                    && order_indices.len() == edges.len()
                 {
                     let mut ranked: Vec<(u32, UseEdge)> = edges
                         .iter()
                         .enumerate()
-                        .map(|(index, edge)| (order.indices[index], *edge))
+                        .map(|(index, edge)| (order_indices[index], *edge))
                         .collect();
                     ranked.sort_by_key(|(rank, _)| *rank);
                     edges = ranked.into_iter().map(|(_, edge)| edge).collect();
@@ -5779,17 +5778,18 @@ impl Module {
             };
             let mut combined = Vec::new();
             if let Some(list) = contributors.get(final_id) {
-                for contributor in list {
+                // Each merge prepends its victim's uses, so later merges end
+                // up ahead of earlier ones; the survivor's own uses stay last.
+                for contributor in list.iter().filter(|id| **id != *final_id).rev() {
                     let Some(edges) = desired.get(contributor) else {
                         continue;
                     };
-                    if *contributor == *final_id {
-                        combined.extend(edges.iter().copied());
-                    } else {
-                        // Moving the victim's uses to the survivor reverses
-                        // the victim's list, as `replaceAllUsesWith` walks it.
-                        combined.extend(edges.iter().rev().copied());
-                    }
+                    // Moving a victim's uses reverses them, as
+                    // `replaceAllUsesWith` walks the list.
+                    combined.extend(edges.iter().rev().copied());
+                }
+                if let Some(edges) = desired.get(final_id) {
+                    combined.extend(edges.iter().copied());
                 }
             }
             let mut position: FastHashMap<UseEdge, u32> = FastHashMap::default();
@@ -6507,6 +6507,177 @@ impl Module {
             });
         }
         ids
+    }
+
+    fn use_list_key(order: &UseListOrder) -> (UseListTarget, Option<FuncId>) {
+        match order.target {
+            UseListTarget::Local(_) => (order.target, order.function),
+            _ => (order.target, None),
+        }
+    }
+
+    /// Enumerates every requested use list once, keeping global initializer
+    /// uses separate from body uses so both materialization orders are cheap.
+    fn use_list_edges_for_orders(
+        &self,
+        orders: &[UseListOrder],
+    ) -> FastHashMap<(UseListTarget, Option<FuncId>), (Vec<UseEdge>, Vec<UseEdge>)> {
+        let requested: FastHashSet<(UseListTarget, Option<FuncId>)> =
+            orders.iter().map(Self::use_list_key).collect();
+        let mut edges: FastHashMap<(UseListTarget, Option<FuncId>), (Vec<UseEdge>, Vec<UseEdge>)> =
+            FastHashMap::default();
+        if requested.is_empty() {
+            return edges;
+        }
+        for (global, value) in self.globals.iter() {
+            let Some(init) = value.init else {
+                continue;
+            };
+            let key = match &self.constant(init).kind {
+                ConstKind::Function(id) => (UseListTarget::Function(*id), None),
+                ConstKind::Global(id) => (UseListTarget::Global(*id), None),
+                _ => (UseListTarget::Const(init), None),
+            };
+            if requested.contains(&key) {
+                edges
+                    .entry(key)
+                    .or_default()
+                    .0
+                    .push(UseEdge::Global(global));
+            }
+        }
+        for function_id in self.ordered_functions() {
+            let function = &self.functions[function_id];
+            let key_for = |operand: &Operand| match operand.kind() {
+                OperandKind::Function(id) => Some((UseListTarget::Function(id), None)),
+                OperandKind::Global(id) => Some((UseListTarget::Global(id), None)),
+                OperandKind::Const(id) => Some((UseListTarget::Const(id), None)),
+                OperandKind::Local(id) => Some((UseListTarget::Local(id), Some(function_id))),
+                OperandKind::Metadata(_) => None,
+            };
+            for (part, operand) in [(0, function.prefix()), (1, function.personality())] {
+                if let Some(operand) = operand
+                    && let Some(key) = key_for(&operand)
+                    && requested.contains(&key)
+                {
+                    edges.entry(key).or_default().1.push(UseEdge::FunctionPart {
+                        function: function_id,
+                        part,
+                    });
+                }
+            }
+            for (_, block) in function.blocks_in_order() {
+                for inst in &block.insts {
+                    let mut operand_index = 0;
+                    for_each_operand(&function.insts[*inst].kind, |operand| {
+                        let Some(key) = key_for(operand) else {
+                            operand_index += 1;
+                            return;
+                        };
+                        if requested.contains(&key) {
+                            edges.entry(key).or_default().1.push(UseEdge::Operand {
+                                function: function_id,
+                                inst: *inst,
+                                operand: operand_index,
+                            });
+                        }
+                        operand_index += 1;
+                    });
+                }
+            }
+        }
+        edges
+    }
+
+    fn use_list_orders_for_edges(
+        edges: Option<&(Vec<UseEdge>, Vec<UseEdge>)>,
+    ) -> Option<(Vec<UseEdge>, Vec<UseEdge>)> {
+        let (global, body) = edges?;
+        let creation = global.iter().chain(body).copied().collect();
+        let materialized = body.iter().rev().chain(global).copied().collect();
+        Some((creation, materialized))
+    }
+
+    /// Returns the serialized ranks for every use-list order in bitcode.
+    pub fn bitcode_use_list_records(&self, orders: &[UseListOrder]) -> Vec<Option<Vec<u32>>> {
+        let edges = self.use_list_edges_for_orders(orders);
+        orders
+            .iter()
+            .map(|order| {
+                if matches!(order.target, UseListTarget::Block(_)) {
+                    return None;
+                }
+                let (creation, materialized) =
+                    Self::use_list_orders_for_edges(edges.get(&Self::use_list_key(order)))?;
+                let desired = self.desired_use_list_edges(&creation, &order.indices)?;
+                let mut positions = FastHashMap::default();
+                for (index, edge) in desired.iter().enumerate() {
+                    positions.insert(*edge, index as u32);
+                }
+                materialized
+                    .iter()
+                    .map(|edge| positions.get(edge).copied())
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Returns the serialized ranks for one use-list order in bitcode.
+    pub fn bitcode_use_list_record(&self, order: &UseListOrder) -> Option<Vec<u32>> {
+        self.bitcode_use_list_records(std::slice::from_ref(order))
+            .pop()
+            .flatten()
+    }
+
+    /// Converts serialized bitcode ranks back to text creation-order ranks.
+    pub fn use_list_indices_from_bitcode_all(
+        &self,
+        orders: &[UseListOrder],
+    ) -> Vec<Option<Vec<u32>>> {
+        let edges = self.use_list_edges_for_orders(orders);
+        orders
+            .iter()
+            .map(|order| {
+                if matches!(order.target, UseListTarget::Block(_)) {
+                    return None;
+                }
+                let (creation, materialized) =
+                    Self::use_list_orders_for_edges(edges.get(&Self::use_list_key(order)))?;
+                if order.indices.len() != materialized.len() {
+                    return None;
+                }
+                let mut desired = vec![None; order.indices.len()];
+                for (edge, rank) in materialized.iter().zip(&order.indices) {
+                    let slot = desired.get_mut(*rank as usize)?;
+                    if slot.replace(*edge).is_some() {
+                        return None;
+                    }
+                }
+                let desired: Vec<UseEdge> = desired.into_iter().collect::<Option<_>>()?;
+                let mut positions = FastHashMap::default();
+                for (index, edge) in desired.iter().enumerate() {
+                    positions.insert(*edge, index as u32);
+                }
+                creation
+                    .iter()
+                    .map(|edge| positions.get(edge).copied())
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn desired_use_list_edges(&self, creation: &[UseEdge], ranks: &[u32]) -> Option<Vec<UseEdge>> {
+        if ranks.len() != creation.len() {
+            return None;
+        }
+        let mut desired = vec![None; creation.len()];
+        for (edge, rank) in creation.iter().zip(ranks) {
+            let slot = desired.get_mut(*rank as usize)?;
+            if slot.replace(*edge).is_some() {
+                return None;
+            }
+        }
+        desired.into_iter().collect()
     }
 
     /// Maps each module-level value to the last function that uses it.
@@ -8415,7 +8586,8 @@ fn collect_function_uses(
             uses.entry(id).or_default().push(UseEdge::Global(global));
         }
     }
-    for (function, value) in module.functions.iter() {
+    for function in module.ordered_functions() {
+        let value = &module.functions[function];
         for (part, operand) in [(0, value.prefix()), (1, value.personality())] {
             if let Some(operand) = operand
                 && let OperandKind::Function(id) = operand.kind()

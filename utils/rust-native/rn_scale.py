@@ -523,6 +523,25 @@ def bit_count_spellings(n):
     return s
 
 
+@shape(1000)
+def independent_intrinsic_merges_with_orders(n):
+    # Every overload has its own canonical declaration, old spelling and
+    # directive. A rebuild that rescans all directives per merged declaration
+    # compares N directives N times.
+    s = ""
+    for k in range(n):
+        w = 8 * (k + 1)
+        s += f"declare i{w} @llvm.ctlz.i{w}(i{w}, i1)\n"
+        s += f"declare i{w} @llvm.ctlz.i{w}.p0(i{w}, i1)\n"
+        s += f"define void @f{k}(i{w} %x) {{\n"
+        s += f"  %a = call i{w} @llvm.ctlz.i{w}(i{w} %x, i1 false)\n"
+        s += f"  %b = call i{w} @llvm.ctlz.i{w}(i{w} %a, i1 false)\n"
+        s += f"  %c = call i{w} @llvm.ctlz.i{w}.p0(i{w} %b, i1 false)\n"
+        s += "  ret void\n}\n"
+        s += f"uselistorder ptr @llvm.ctlz.i{w}, {{ 1, 0 }}\n"
+    return s
+
+
 @shape(4000)
 def fp16_conversions_one_block(n):
     # The upgrade replaces every call with two casts in its place; in one

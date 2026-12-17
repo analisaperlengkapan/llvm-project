@@ -637,6 +637,7 @@ pub fn read_bitcode_named(
     // is a declaration), and before upgrades that rename globals.
     reader.upgrade_legacy_guids();
     reader.resolve_block_addresses()?;
+    reader.convert_use_list_orders();
     reader.fill_legacy_type_attributes();
     reader.upgrade_x86_intrcc_byval();
     reader.upgrade_amdgpu_unsafe_fp_atomics()?;
@@ -8582,13 +8583,34 @@ impl Reader {
         Ok(())
     }
 
+    /// Converts the serialized use-list ranks read from bitcode to the
+    /// creation-order ranks the module stores.
+    fn convert_use_list_orders(&mut self) {
+        let mut orders = std::mem::take(&mut self.module.use_list_orders);
+        let converted = self.module.use_list_indices_from_bitcode_all(&orders);
+        for (order, indices) in orders.iter_mut().zip(converted) {
+            if matches!(order.target, UseListTarget::Block(_)) {
+                continue;
+            }
+            if let Some(indices) = indices {
+                order.indices = indices;
+            } else if matches!(
+                order.target,
+                UseListTarget::Function(_) | UseListTarget::Local(_) | UseListTarget::Const(_)
+            ) {
+                order.indices.reverse();
+            }
+        }
+        self.module.use_list_orders = orders;
+    }
+
     fn read_use_lists(&mut self, block: &Block, state: Option<&mut FuncState>) -> Result<()> {
         for record in block.records() {
             if !matches!(record.code, 1 | 2) || record.operands.len() < 3 {
                 continue;
             }
             let (id, indices) = record.operands.split_last().expect("record has operands");
-            let mut indices = indices
+            let indices = indices
                 .iter()
                 .map(|index| {
                     u32::try_from(*index).map_err(|_| Error::bitcode("use-list index overflow"))
@@ -8618,12 +8640,6 @@ impl Reader {
                     },
                 }
             };
-            if matches!(
-                target,
-                UseListTarget::Function(_) | UseListTarget::Local(_) | UseListTarget::Const(_)
-            ) {
-                indices.reverse();
-            }
             self.module.use_list_orders.push(UseListOrder {
                 function,
                 target,

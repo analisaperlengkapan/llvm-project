@@ -3098,6 +3098,12 @@ fn a_later_call_keeps_the_final_uselistorder_in_bitcode() {
                   define void @f() {\n  call void @g()\n  ret void\n}\n";
     let mut module = parse_module(source).expect("parse");
     assert_eq!(module.use_list_orders[0].indices, vec![1, 2, 0]);
+    // The reader materializes the initializers before the call, so the
+    // serialized ranks must leave that order unchanged.
+    assert_eq!(
+        module.bitcode_use_list_record(&module.use_list_orders[0]),
+        Some(vec![0, 1, 2])
+    );
     let f_name = module.intern("f");
     let f = module.function_named(f_name).expect("f");
     let bytes = write_bitcode(&mut module).expect("write");
@@ -4906,6 +4912,68 @@ fn interleaved_calls_keep_the_victims_relative_order() {
     let bytes = write_bitcode(&mut module).expect("write");
     let read = read_bitcode(&bytes).expect("read");
     assert_eq!(read.use_list_orders[0].indices, vec![0, 2, 1, 3]);
+}
+
+#[test]
+fn a_use_list_record_follows_its_last_user() {
+    // The directive is written in `@first`, but `@later` adds another use.
+    // LLVM applies the record only after the last body, so the reader attaches
+    // it to `@later`.
+    let source = "declare void @g()\n\
+                  define void @first() {\n  call void @g()\n  call void @g()\n  ret void\n  \
+                  uselistorder ptr @g, { 1, 0 }\n}\n\
+                  define void @later() {\n  call void @g()\n  ret void\n}\n";
+    let mut module = parse_module(source).expect("parse");
+    let first_name = module.intern("first");
+    let later_name = module.intern("later");
+    let first = module.function_named(first_name);
+    let later = module.function_named(later_name).expect("later");
+    assert_eq!(module.use_list_orders[0].function, first);
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert_eq!(read.use_list_orders[0].function, Some(later));
+}
+
+#[test]
+fn two_victim_merges_prepend_in_reverse_merge_order() {
+    // LLVM upgrades `.p0` then `.p1`, and each merge prepends its calls. The
+    // final order is therefore `d, c, a, b`, not `c, d, a, b`.
+    let source = "declare i32 @llvm.ctlz.i32.p0(i32, i1)\n\
+                  declare i32 @llvm.ctlz.i32(i32, i1)\n\
+                  declare i32 @llvm.ctlz.i32.p1(i32, i1)\n\
+                  define i32 @f(i32 %x) {\n  %a = call i32 @llvm.ctlz.i32(i32 %x, i1 true)\n  \
+                  %b = call i32 @llvm.ctlz.i32(i32 %a, i1 false)\n  \
+                  %c = call i32 @llvm.ctlz.i32.p0(i32 %b, i1 false)\n  \
+                  %d = call i32 @llvm.ctlz.i32.p1(i32 %c, i1 false)\n  ret i32 %d\n}\n\
+                  uselistorder ptr @llvm.ctlz.i32, { 1, 0 }\n";
+    let mut module = parse_module(source).expect("parse");
+    assert_eq!(module.use_list_orders.len(), 1);
+    assert_eq!(module.use_list_orders[0].indices, vec![2, 3, 1, 0]);
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert_eq!(read.use_list_orders[0].indices, vec![2, 3, 1, 0]);
+}
+
+#[test]
+fn a_forward_call_does_not_scramble_merged_use_ranks() {
+    // `@later` is allocated before `@first` by the call in `@root`, but its
+    // definition comes after it. Ranks follow definition order, so the
+    // directive moves `@first`'s call ahead of `@later`'s.
+    let source = "declare i32 @llvm.ctlz.i32(i32, i1)\n\
+                  declare i32 @llvm.ctlz.i32.p0(i32, i1)\n\
+                  define i32 @root(i32 %x) {\n  %r = call i32 @later(i32 %x)\n  ret i32 %r\n}\n\
+                  define i32 @first(i32 %x) {\n  \
+                  %a = call i32 @llvm.ctlz.i32(i32 %x, i1 true)\n  ret i32 %a\n}\n\
+                  define i32 @later(i32 %x) {\n  \
+                  %b = call i32 @llvm.ctlz.i32(i32 %x, i1 true)\n  \
+                  %c = call i32 @llvm.ctlz.i32.p0(i32 %b, i1 false)\n  ret i32 %c\n}\n\
+                  uselistorder ptr @llvm.ctlz.i32, { 1, 0 }\n";
+    let mut module = parse_module(source).expect("parse");
+    assert_eq!(module.use_list_orders.len(), 1);
+    assert_eq!(module.use_list_orders[0].indices, vec![1, 2, 0]);
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert_eq!(read.use_list_orders[0].indices, vec![1, 2, 0]);
 }
 
 #[test]

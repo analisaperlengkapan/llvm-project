@@ -5837,7 +5837,7 @@ fn remangle_intrinsic_declarations(module: &mut Module) {
     if renames.is_empty() {
         return;
     }
-    renames.sort_by_key(|(id, _)| id.index());
+    renames.sort_by_key(|(id, _)| (module.function_order_of(*id), id.index()));
     let moves_to_end: Vec<bool> = renames
         .iter()
         .map(|(id, _)| {
