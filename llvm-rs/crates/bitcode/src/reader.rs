@@ -1,6 +1,8 @@
 //! LLVM bitcode reader for the Track B IR subset.
 
+use std::collections::hash_map::{Entry, RandomState};
 use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasher;
 use std::sync::Arc;
 
 use llvm_rust_ir::debug::{
@@ -15,20 +17,20 @@ use llvm_rust_ir::summary::{
 };
 use llvm_rust_ir::ty::INVALID_TYPE;
 use llvm_rust_ir::{
-    AtomicOrdering, AtomicRmwOp, Attribute, BinOp, BlockId, CallData, CastOp, CmpXchgData,
-    CodeModel, ComdatSelection, ConstExpr, ConstId, ConstKind, Constant, DllStorageClass, FastMath,
-    FcmpPred, FuncId, Function, GLOBAL_SANITIZE_ALL, GepExpr, GepIndex, Global, GlobalId,
-    GlobalKind, IcmpPred, InlineAsmData, InsertValueData, InstId, InstKind, IntFlags,
-    LandingPadClause, Linkage, LocalId, Metadata, MetadataAttachment, MetadataId, MetadataOperand,
-    Module, Operand, OperandBundle, OperandKind, SyncScope, TailKind, ThreadLocal, Type, TypeId,
-    UseListOrder, UseListTarget, Visibility, append_metadata_attachment, canonicalize_section_name,
-    decode_name_bytes,
+    AggregateIndices, AtomicOrdering, AtomicRmwOp, Attribute, BinOp, BlockId, CallData, CastOp,
+    CmpXchgData, CodeModel, ComdatSelection, ConstExpr, ConstId, ConstKind, Constant,
+    DllStorageClass, FastMath, FcmpPred, FuncId, Function, GLOBAL_SANITIZE_ALL, GepExpr, GepIndex,
+    Global, GlobalId, GlobalKind, IcmpPred, InlineAsmData, InsertValueData, InstId, InstKind,
+    IntFlags, LandingPadClause, Linkage, LocalId, Metadata, MetadataAttachment, MetadataId,
+    MetadataOperand, Module, Operand, OperandBundle, OperandKind, SyncScope, TailKind, ThreadLocal,
+    Type, TypeId, UseListOrder, UseListTarget, Visibility, append_metadata_attachment,
+    canonicalize_section_name, decode_name_bytes,
 };
-use llvm_rust_support::{Error, FastHashMap, FastHashSet, Result, Symbol};
+use llvm_rust_support::{ClearForReuse, Error, FastHashMap, FastHashSet, Result, Symbol};
 
 use crate::attrs::{
     PARAMATTR_CODE_ENTRY, PARAMATTR_GRP_CODE_ENTRY, decode_attribute_group, deduplicate_attributes,
-    merge_attributes,
+    merge_attribute_slices,
 };
 use crate::bitstream::{Block, Item, ModuleStream, Record};
 
@@ -476,6 +478,15 @@ impl ArgTypeIds {
 }
 
 /// Each constant's type ID is the type set before it (`CurTyID` in C++).
+enum AttrGroupBucket {
+    One(u32),
+    Many(Vec<u32>),
+}
+
+fn attribute_text_hash(state: &RandomState, text: &str) -> u64 {
+    state.hash_one(text)
+}
+
 fn note_constant_type_ids(block: &Block, base: u32, type_ids: &mut FastHashMap<u32, u32>) {
     let mut current = NO_TYPE_ID;
     let mut value = base;
@@ -535,7 +546,45 @@ pub fn read_bitcode_with_release(bytes: &[u8], release: impl FnMut(usize)) -> Re
 pub fn read_bitcode_named(
     bytes: &[u8],
     module_id: Option<&str>,
+    release: impl FnMut(usize),
+) -> Result<Module> {
+    read_bitcode_named_impl(bytes, module_id, release, FinalizeNames::All)
+}
+
+/// Reads a module for textual printing. Local slots get numbers directly,
+/// without interning a name for every slot; the printer reads them.
+pub fn read_bitcode_named_for_print(
+    bytes: &[u8],
+    module_id: Option<&str>,
+    release: impl FnMut(usize),
+) -> Result<Module> {
+    read_bitcode_named_impl(bytes, module_id, release, FinalizeNames::Slots)
+}
+
+/// Reads a module without assigning the textual names a printer needs.
+///
+/// `llvm-dis -disable-output` never prints the module, so slot numbering and
+/// numeric type names are pure work there.
+pub fn read_bitcode_named_without_output(
+    bytes: &[u8],
+    module_id: Option<&str>,
+    release: impl FnMut(usize),
+) -> Result<Module> {
+    read_bitcode_named_impl(bytes, module_id, release, FinalizeNames::None)
+}
+
+#[derive(Clone, Copy)]
+enum FinalizeNames {
+    None,
+    Slots,
+    All,
+}
+
+fn read_bitcode_named_impl(
+    bytes: &[u8],
+    module_id: Option<&str>,
     mut release: impl FnMut(usize),
+    finalize_names: FinalizeNames,
 ) -> Result<Module> {
     let (wrapper_offset, bytes) = unwrap_bitcode_wrapper(bytes)?;
     let mut stream = ModuleStream::open(bytes)?;
@@ -552,15 +601,23 @@ pub fn read_bitcode_named(
         old_pointer_elements: HashMap::new(),
         old_type_elements: HashMap::new(),
         old_function_param_pointees: HashMap::new(),
+        old_function_ret_pointees: HashMap::new(),
+        function_ret_pointees: HashMap::new(),
         old_function_param_types: HashMap::new(),
         old_function_param_types_by_id: HashMap::new(),
         function_param_pointees: HashMap::new(),
+        function_param_pointee_presence: Vec::new(),
         old_type_ids: OldTypeIds::default(),
         constant_type_index: None,
         asm_features: None,
         asm_cpu: None,
         types: Vec::new(),
         named_type_slots: FastHashSet::default(),
+        all_ones_constants: FastHashMap::default(),
+        unfilled_constants: 0..0,
+        all_ones_blocked: FastHashMap::default(),
+        deferred_bitcasts: FastHashSet::default(),
+        pending_bitcast: None,
         values: Vec::with_capacity((bytes.len() / 64).clamp(16, 1 << 22)),
         pending_globals: Vec::new(),
         pending_block_addresses: Vec::new(),
@@ -572,8 +629,14 @@ pub fn read_bitcode_named(
         defined_functions: Vec::with_capacity((bytes.len() / 512).clamp(4, 1 << 20)),
         next_body: 0,
         attr_groups: FastHashMap::default(),
-        attr_group_texts: HashMap::default(),
+        attr_group_texts: FastHashMap::default(),
+        attr_text_hash_state: RandomState::new(),
         list_attr_groups: FastHashMap::default(),
+        attr_has_implicit_section: FastHashMap::default(),
+        filled_pointer_attrs: FastHashMap::default(),
+        param_needs_fill: FastHashMap::default(),
+        x86_byval_cache: FastHashMap::default(),
+        without_align_cache: std::cell::RefCell::new(FastHashMap::default()),
         attr_lists: Vec::new(),
         need_upgrade_to_dgve: false,
         cu_subprograms: Vec::new(),
@@ -604,6 +667,8 @@ pub fn read_bitcode_named(
         saw_module_strtab: false,
         summary_type_ids: Vec::new(),
         summary_type_id_vtables: Vec::new(),
+        summary_type_id_vtable_index: FastHashMap::default(),
+        function_attr_list_cache: FastHashMap::default(),
     };
     if let Some(triple) = target_triple {
         reader.module.target_triple = Some(
@@ -714,8 +779,31 @@ pub fn read_bitcode_named(
         }
     }
     for (function_id, inst_id) in calls {
-        let kind = &mut reader.module.functions[function_id].insts[inst_id].kind;
-        let data = match kind {
+        let (returns_void, ret_update, arg_updates) = {
+            let data = match &reader.module.functions[function_id].insts[inst_id].kind {
+                InstKind::Call { data, .. }
+                | InstKind::Invoke { data, .. }
+                | InstKind::CallBr { data, .. } => data,
+                _ => continue,
+            };
+            let returns_void = matches!(
+                reader.module.types.get(data.ret_ty),
+                llvm_rust_ir::Type::Void
+            );
+            let ret_update = (!returns_void && !keeps_align(&reader.module.types, data.ret_ty))
+                .then(|| reader.without_align_cached(&data.ret_attrs));
+            let mut arg_updates = Vec::new();
+            for (index, arg) in data.args.iter().enumerate() {
+                if index >= data.arg_attrs.len() {
+                    break;
+                }
+                if !keeps_align(&reader.module.types, arg.ty) {
+                    arg_updates.push((index, reader.without_align_cached(&data.arg_attrs[index])));
+                }
+            }
+            (returns_void, ret_update, arg_updates)
+        };
+        let data = match &mut reader.module.functions[function_id].insts[inst_id].kind {
             InstKind::Call { data, .. }
             | InstKind::Invoke { data, .. }
             | InstKind::CallBr { data, .. } => data,
@@ -723,21 +811,13 @@ pub fn read_bitcode_named(
         };
         data.operand_bundles
             .retain(|bundle| bundle.tag != "clang.arc.attachedcall" || !bundle.inputs.is_empty());
-        if matches!(
-            reader.module.types.get(data.ret_ty),
-            llvm_rust_ir::Type::Void
-        ) {
+        if returns_void {
             data.ret_attrs = Arc::new(Vec::new());
-        } else if !keeps_align(&reader.module.types, data.ret_ty) {
-            data.ret_attrs = without_align(&data.ret_attrs);
+        } else if let Some(attrs) = ret_update {
+            data.ret_attrs = attrs;
         }
-        for (index, arg) in data.args.iter().enumerate() {
-            if index >= data.arg_attrs.len() {
-                break;
-            }
-            if !keeps_align(&reader.module.types, arg.ty) {
-                data.arg_attrs[index] = without_align(&data.arg_attrs[index]);
-            }
+        for (index, attrs) in arg_updates {
+            data.arg_attrs[index] = attrs;
         }
     }
     for &id in &function_ids {
@@ -751,12 +831,15 @@ pub fn read_bitcode_named(
         };
         if !keeps_align(&reader.module.types, ret) {
             let attrs = reader.module.functions[id].ret_attrs.clone();
-            reader.module.functions[id].ret_attrs = without_align(&attrs);
+            let attrs = reader.without_align_cached(&attrs);
+            reader.module.functions[id].ret_attrs = attrs;
         }
         for (index, param) in params.iter().enumerate() {
-            if !keeps_align(&reader.module.types, *param) {
-                let attrs = Arc::new(reader.module.functions[id].param_attrs(index).to_vec());
-                reader.module.functions[id].set_param_attrs(index, without_align(&attrs));
+            if !keeps_align(&reader.module.types, *param)
+                && let Some(attrs) = reader.module.functions[id].param_attrs_arc(index).cloned()
+            {
+                let attrs = reader.without_align_cached(&attrs);
+                reader.module.functions[id].set_param_attrs(index, attrs);
             }
         }
     }
@@ -772,9 +855,18 @@ pub fn read_bitcode_named(
     reader.module.upgrade_alias_scope_domains();
     reader.module.drop_invalid_debug_info(true);
     reader.module.drop_invalid_debug_records();
-    reader.module.assign_numeric_type_names();
-    reader.module.renumber_unnamed_locals();
-    reader.module.assign_unnamed_slots();
+    // Retirement waits until personalities, prefixes, prologues and global
+    // initializers have been materialized from their pending references.
+    reader.module.retire_unused_clang_arc_use();
+    if !matches!(finalize_names, FinalizeNames::None) {
+        reader.module.assign_numeric_type_names();
+        match finalize_names {
+            FinalizeNames::Slots => reader.module.renumber_unnamed_local_slots(),
+            FinalizeNames::All => reader.module.renumber_unnamed_locals(),
+            FinalizeNames::None => {}
+        }
+        reader.module.assign_unnamed_slots();
+    }
     Ok(reader.module)
 }
 
@@ -905,9 +997,16 @@ struct Reader {
     old_pointer_elements: HashMap<usize, TypeId>,
     old_type_elements: HashMap<usize, usize>,
     old_function_param_pointees: HashMap<usize, Vec<Option<TypeId>>>,
+    /// The pointee of each old function type's typed-pointer result, by
+    /// type slot, and of each function declared with one.
+    old_function_ret_pointees: HashMap<usize, TypeId>,
+    function_ret_pointees: HashMap<FuncId, TypeId>,
     old_function_param_types: HashMap<usize, Vec<TypeId>>,
     old_function_param_types_by_id: HashMap<TypeId, Vec<TypeId>>,
     function_param_pointees: HashMap<FuncId, Vec<Option<TypeId>>>,
+    /// Whether a function has an old typed-pointer parameter list, including
+    /// the empty list of a zero-parameter function.
+    function_param_pointee_presence: Vec<bool>,
     old_type_ids: OldTypeIds,
     constant_type_index: Option<u64>,
     asm_features: Option<String>,
@@ -916,6 +1015,24 @@ struct Reader {
     /// The named structs in `types`. Searching `types` for each named struct
     /// was quadratic in the size of the type table.
     named_type_slots: FastHashSet<TypeId>,
+    /// Whether a constant is all ones, cached per `ConstId` so a shared
+    /// nested aggregate is not rescanned for each use.
+    all_ones_constants: FastHashMap<ConstId, bool>,
+    /// Raw ids of the constant slots of the block being read that are not
+    /// filled yet: a forward reference still holds the slot's placeholder.
+    unfilled_constants: core::ops::Range<u32>,
+    /// Aggregates whose all-ones answer waits on an unfilled slot: the
+    /// element to resume at (all before it are all ones) and the slot.
+    all_ones_blocked: FastHashMap<ConstId, (usize, u32)>,
+    /// Bitcasts of this block whose fold waits for a slot read after them
+    /// (`fold_pending_bitcasts`). Their slots hold the cast expression, but
+    /// until the fold is decided they count as unfilled for
+    /// `all_ones_answer`, so a cast of one of them waits too.
+    deferred_bitcasts: FastHashSet<u32>,
+    /// Set by a bitcast whose fold waits on an unfilled slot: its target
+    /// type, source type and source. The block's reader folds it once
+    /// every slot is filled, as C++ folds when it materializes the value.
+    pending_bitcast: Option<(TypeId, TypeId, ConstId)>,
     values: Vec<ValueRef>,
     pending_globals: Vec<(GlobalId, u32)>,
     pending_block_addresses: Vec<(ConstId, u32, u32)>,
@@ -931,12 +1048,33 @@ struct Reader {
     defined_functions: Vec<FuncId>,
     next_body: usize,
     attr_groups: FastHashMap<u64, (u32, Arc<Vec<Attribute>>)>,
-    /// Attribute text comes from untrusted bitcode. RandomState prevents an
-    /// input from choosing colliding bodies for every group.
-    attr_group_texts: HashMap<String, u32>,
+    /// Attribute text comes from untrusted bitcode. `attr_text_hash_state`
+    /// keys the text hash so an input cannot choose colliding bodies.
+    attr_group_texts: FastHashMap<u64, AttrGroupBucket>,
+    attr_text_hash_state: RandomState,
     /// The group of each shared function attribute list, kept with the list
     /// so that its address stays its own (see `list_attribute_group`).
     list_attr_groups: FastHashMap<usize, (Arc<Vec<Attribute>>, u32)>,
+    attr_has_implicit_section: FastHashMap<usize, bool>,
+    /// `fill_pointer_type_attributes` results by attribute list, pointee and
+    /// `sret` type. A wide group shared by many calls must be scanned once,
+    /// not once per call.
+    filled_pointer_attrs: FastHashMap<
+        (usize, TypeId, Option<TypeId>),
+        (Arc<Vec<Attribute>>, Option<Arc<Vec<Attribute>>>),
+    >,
+    /// Whether each shared parameter attribute list names a type attribute,
+    /// so a wide group shared by many functions is scanned once.
+    param_needs_fill: FastHashMap<usize, (Arc<Vec<Attribute>>, bool)>,
+    /// The result of adding `byval(pointee)` to a shared parameter attribute
+    /// list, so many x86_intrcc functions sharing a wide list are not copied
+    /// once per function.
+    x86_byval_cache: FastHashMap<(usize, TypeId), (Arc<Vec<Attribute>>, Arc<Vec<Attribute>>)>,
+    /// `without_align` by attribute list, so a wide group shared by many
+    /// calls is scanned once. The key's list is retained so its address
+    /// cannot be reused while the entry lives.
+    without_align_cache:
+        std::cell::RefCell<FastHashMap<usize, (Arc<Vec<Attribute>>, Arc<Vec<Attribute>>)>>,
     attr_lists: Vec<AttributeList>,
     need_upgrade_to_dgve: bool,
     cu_subprograms: Vec<(MetadataId, MetadataId)>,
@@ -972,6 +1110,12 @@ struct Reader {
     saw_module_strtab: bool,
     summary_type_ids: Vec<TypeIdSummary>,
     summary_type_id_vtables: Vec<TypeIdCompatibleVtable>,
+    /// The position of each vtable name, so many vtable records do not each
+    /// scan every earlier table.
+    summary_type_id_vtable_index: FastHashMap<String, usize>,
+    /// The function-slot attributes of each attribute list, so globals that
+    /// share a wide list do not each scan it.
+    function_attr_list_cache: FastHashMap<u64, Option<Arc<Vec<Attribute>>>>,
 }
 
 impl Reader {
@@ -1679,6 +1823,7 @@ impl Reader {
                 _ => {}
             }
         }
+        self.summary_type_id_vtable_index.clear_for_reuse();
         self.module.summary = Some(ModuleSummary {
             modules,
             flags: self.summary_flags,
@@ -1845,21 +1990,19 @@ impl Reader {
         while slot + 1 < operands.len() {
             let offset = operands.at(slot)?;
             let value_guid = self.summary_guid(operands.at(slot + 1)?)?;
-            let table = if let Some(table) = self
-                .summary_type_id_vtables
-                .iter_mut()
-                .find(|table| table.name == name)
-            {
-                table
-            } else {
-                self.summary_type_id_vtables.push(TypeIdCompatibleVtable {
-                    guid: guid(&name),
-                    name: name.clone(),
-                    entries: Vec::new(),
-                });
-                self.summary_type_id_vtables
-                    .last_mut()
-                    .expect("just pushed")
+            let table = match self.summary_type_id_vtable_index.get(&name).copied() {
+                Some(index) => &mut self.summary_type_id_vtables[index],
+                None => {
+                    let index = self.summary_type_id_vtables.len();
+                    self.summary_type_id_vtables.push(TypeIdCompatibleVtable {
+                        guid: guid(&name),
+                        name: name.clone(),
+                        entries: Vec::new(),
+                    });
+                    self.summary_type_id_vtable_index
+                        .insert(name.clone(), index);
+                    &mut self.summary_type_id_vtables[index]
+                }
             };
             table.entries.push((offset, value_guid));
             slot += 2;
@@ -1973,6 +2116,7 @@ impl Reader {
             let mut list: Vec<(u32, Arc<Vec<Attribute>>)> = Vec::new();
             let mut positions: FastHashMap<u32, usize> = FastHashMap::default();
             let mut merged_slots: HashSet<u32> = HashSet::new();
+            let mut pending: FastHashMap<usize, Vec<Arc<Vec<Attribute>>>> = FastHashMap::default();
             for group in &record.operands {
                 let (index, attrs) =
                     self.attr_groups.get(group).cloned().ok_or_else(|| {
@@ -1983,22 +2127,28 @@ impl Reader {
                     list.push((index, attrs));
                     continue;
                 };
-                if attrs.is_empty() || Arc::ptr_eq(&list[position].1, &attrs) {
+                if attrs.is_empty()
+                    || (Arc::ptr_eq(&list[position].1, &attrs) && !pending.contains_key(&position))
+                {
                     continue;
                 }
-                let target_len = list[position].1.len();
-                let mut merged = Vec::with_capacity(target_len + attrs.len());
-                merged.extend(list[position].1.iter().cloned());
-                merge_attributes(&mut merged, &attrs);
+                pending.entry(position).or_default().push(attrs);
+            }
+            for (position, incoming) in pending {
+                let incoming: Vec<&[Attribute]> =
+                    incoming.iter().map(|attrs| attrs.as_slice()).collect();
+                let index = list[position].0;
+                let target = Arc::make_mut(&mut list[position].1);
+                let target_len = target.len();
+                merge_attribute_slices(target, &incoming);
                 let charge = if merged_slots.insert(index) {
-                    merged.len()
+                    target.len()
                 } else {
-                    merged.len().saturating_sub(target_len)
+                    target.len().saturating_sub(target_len)
                 };
                 self.attr_budget = self.attr_budget.checked_sub(charge).ok_or_else(|| {
                     Error::bitcode("merged attribute lists exceed the input size budget")
                 })?;
-                list[position].1 = Arc::new(merged);
             }
             self.seed_attr_groups(&list)?;
             self.attr_lists.push(Arc::new(list));
@@ -2009,36 +2159,94 @@ impl Reader {
     fn seed_attr_groups(&mut self, list: &[(u32, Arc<Vec<Attribute>>)]) -> Result<()> {
         for (index, attrs) in list {
             if *index == u32::MAX && !attrs.is_empty() {
-                self.attribute_group(attrs)?;
+                self.list_attribute_group(attrs)?;
             }
         }
         Ok(())
     }
 
+    fn set_function_param_pointees(&mut self, id: FuncId, pointees: Vec<Option<TypeId>>) {
+        let index = id.index();
+        if self.function_param_pointee_presence.len() <= index {
+            self.function_param_pointee_presence
+                .resize(index + 1, false);
+        }
+        self.function_param_pointee_presence[index] = true;
+        if !pointees.is_empty() {
+            self.function_param_pointees.insert(id, pointees);
+        }
+    }
+
+    fn has_function_param_pointees(&self, id: FuncId) -> bool {
+        self.function_param_pointee_presence
+            .get(id.index())
+            .copied()
+            .unwrap_or(false)
+    }
+
     fn attribute_group(&mut self, attrs: &[Attribute]) -> Result<u32> {
-        let text = attrs
-            .iter()
-            .map(|attr| attr.0.trim())
-            .collect::<Vec<_>>()
-            .join(" ");
-        if let Some(group) = self.attr_group_texts.get(&text) {
-            return Ok(*group);
+        self.attribute_group_with_arc(attrs, Some(Arc::new(attrs.to_vec())))
+    }
+
+    fn attribute_group_with_arc(
+        &mut self,
+        attrs: &[Attribute],
+        attributes: Option<Arc<Vec<Attribute>>>,
+    ) -> Result<u32> {
+        let capacity = attrs.iter().map(|attr| attr.0.len() + 1).sum();
+        let mut text = String::with_capacity(capacity);
+        for attr in attrs.iter() {
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(attr.0.trim());
+        }
+        let hash = attribute_text_hash(&self.attr_text_hash_state, &text);
+        if let Some(bucket) = self.attr_group_texts.get(&hash) {
+            match bucket {
+                AttrGroupBucket::One(group) => {
+                    if self.module.attr_group_text(*group) == Some(text.as_str()) {
+                        return Ok(*group);
+                    }
+                }
+                AttrGroupBucket::Many(groups) => {
+                    for &group in groups {
+                        if self.module.attr_group_text(group) == Some(text.as_str()) {
+                            return Ok(group);
+                        }
+                    }
+                }
+            }
         }
         let group = u32::try_from(self.module.attr_groups().len())
             .map_err(|_| Error::bitcode("too many attribute groups"))?;
-        self.module.push_attr_group(group, text.clone());
-        self.attr_group_texts.insert(text, group);
+        self.module
+            .push_attr_group_with_parts(group, text, None, attributes);
+        match self.attr_group_texts.entry(hash) {
+            Entry::Vacant(entry) => {
+                entry.insert(AttrGroupBucket::One(group));
+            }
+            Entry::Occupied(mut entry) => match entry.get_mut() {
+                AttrGroupBucket::One(existing) => {
+                    let existing = *existing;
+                    *entry.get_mut() = AttrGroupBucket::Many(vec![existing, group]);
+                }
+                AttrGroupBucket::Many(groups) => groups.push(group),
+            },
+        }
         Ok(group)
     }
 
     /// `attribute_group` for a list that many functions share: the text is
     /// joined once per list, not once per function.
     fn list_attribute_group(&mut self, attrs: &Arc<Vec<Attribute>>) -> Result<u32> {
+        // A list reaches this function once from its function and once while
+        // seeding the group table; cache by address so its text is joined once.
         let key = Arc::as_ptr(attrs) as usize;
         if let Some((_, group)) = self.list_attr_groups.get(&key) {
             return Ok(*group);
         }
-        let group = self.attribute_group(attrs)?;
+        let group = self.attribute_group_with_arc(attrs, Some(Arc::clone(attrs)))?;
         self.list_attr_groups
             .insert(key, (Arc::clone(attrs), group));
         Ok(group)
@@ -2054,6 +2262,23 @@ impl Reader {
             .get(index)
             .cloned()
             .ok_or_else(|| Error::bitcode(format!("unknown attribute list {id}")))
+    }
+
+    fn function_attributes_in_list(&mut self, id: u64) -> Result<Option<Arc<Vec<Attribute>>>> {
+        if id == 0 {
+            return Ok(None);
+        }
+        if let Some(cached) = self.function_attr_list_cache.get(&id) {
+            return Ok(cached.clone());
+        }
+        let attrs = self
+            .attribute_list(id)?
+            .iter()
+            .find(|(index, _)| *index == u32::MAX)
+            .map(|(_, attrs)| Arc::clone(attrs))
+            .filter(|attrs| !attrs.is_empty());
+        self.function_attr_list_cache.insert(id, attrs.clone());
+        Ok(attrs)
     }
 
     fn reserve_forward_named(
@@ -2441,6 +2666,20 @@ impl Reader {
                                 })
                                 .collect();
                             self.record_old_function_pointees(self.types.len() - 1, params);
+                            // [vararg, retty, paramty...]
+                            let ret_pointee = record.operands.get(1).and_then(|&index| {
+                                let index = index as usize;
+                                self.old_pointer_elements.get(&index).copied().or_else(|| {
+                                    self.old_type_elements
+                                        .get(&index)
+                                        .and_then(|elem| self.old_pointer_elements.get(elem))
+                                        .copied()
+                                })
+                            });
+                            if let Some(pointee) = ret_pointee {
+                                self.old_function_ret_pointees
+                                    .insert(self.types.len() - 1, pointee);
+                            }
                             let param_types = record
                                 .operands
                                 .iter()
@@ -2648,15 +2887,30 @@ impl Reader {
         })
     }
 
+    fn without_align_cached(&self, attrs: &Arc<Vec<Attribute>>) -> Arc<Vec<Attribute>> {
+        let key = Arc::as_ptr(attrs) as usize;
+        if let Some((_, cached)) = self.without_align_cache.borrow().get(&key) {
+            return Arc::clone(cached);
+        }
+        let result = without_align(attrs);
+        self.without_align_cache
+            .borrow_mut()
+            .insert(key, (Arc::clone(attrs), Arc::clone(&result)));
+        result
+    }
+
     fn fill_pointer_type_attributes(
-        &self,
+        &mut self,
         attrs: &Arc<Vec<Attribute>>,
         pointee: TypeId,
         sret_ty: Option<TypeId>,
     ) -> Option<Arc<Vec<Attribute>>> {
-        let mut changed = false;
-        let mut filled = Vec::with_capacity(attrs.len());
-        for attr in attrs.iter() {
+        let key = (Arc::as_ptr(attrs) as usize, pointee, sret_ty);
+        if let Some((_, cached)) = self.filled_pointer_attrs.get(&key) {
+            return cached.clone();
+        }
+        let mut filled: Option<Vec<Attribute>> = None;
+        for (index, attr) in attrs.iter().enumerate() {
             if matches!(
                 attr.0.as_str(),
                 "byval" | "sret" | "inalloca" | "preallocated" | "byref"
@@ -2666,18 +2920,21 @@ impl Reader {
                 } else {
                     pointee
                 };
+                let filled = filled.get_or_insert_with(|| attrs[..index].to_vec());
                 let mut text = String::with_capacity(attr.0.len() + 16);
                 text.push_str(&attr.0);
                 text.push('(');
                 llvm_rust_ir::ty::write_type(&mut text, &self.module.types, ty);
                 text.push(')');
                 filled.push(Attribute(text));
-                changed = true;
-            } else {
+            } else if let Some(filled) = filled.as_mut() {
                 filled.push(attr.clone());
             }
         }
-        changed.then(|| Arc::new(filled))
+        let filled = filled.map(Arc::new);
+        self.filled_pointer_attrs
+            .insert(key, (Arc::clone(attrs), filled.clone()));
+        filled
     }
 
     fn upgrade_legacy_mem_intrinsics(&mut self) {
@@ -2717,7 +2974,11 @@ impl Reader {
                 Some((id, ty, new_ty))
             })
             .collect();
+        if targets.is_empty() {
+            return;
+        }
 
+        let call_sites = self.call_sites_by_callee();
         for (fid, old_ty, new_ty) in targets {
             let old_attrs: Vec<_> = (0..5)
                 .map(|index| self.module.functions[fid].param_attrs_arc(index).cloned())
@@ -2742,55 +3003,53 @@ impl Reader {
             }
 
             let mut updates = Vec::new();
-            for (caller, function) in self.module.functions.iter() {
-                for (inst_id, inst) in function.insts.iter() {
-                    let data = match &inst.kind {
-                        InstKind::Call { data, .. }
-                        | InstKind::CallBr { data, .. }
-                        | InstKind::Invoke { data, .. } => data,
-                        _ => continue,
-                    };
-                    let is_callee = match data.callee.kind() {
-                        OperandKind::Function(callee) => callee == fid,
-                        OperandKind::Const(constant) => {
-                            matches!(
-                                self.module.constant(constant).kind,
-                                ConstKind::Function(callee) if callee == fid
-                            )
-                        }
-                        _ => false,
-                    };
-                    if !is_callee || data.fn_ty != old_ty || data.args.len() != 5 {
-                        continue;
+            for &(caller, _, inst_id) in call_sites.get(fid) {
+                let data = match &self.module.functions[caller].insts[inst_id].kind {
+                    InstKind::Call { data, .. }
+                    | InstKind::CallBr { data, .. }
+                    | InstKind::Invoke { data, .. } => data,
+                    _ => continue,
+                };
+                let is_callee = match data.callee.kind() {
+                    OperandKind::Function(callee) => callee == fid,
+                    OperandKind::Const(constant) => {
+                        matches!(
+                            self.module.constant(constant).kind,
+                            ConstKind::Function(callee) if callee == fid
+                        )
                     }
-                    let align = match data.args[3].kind() {
-                        OperandKind::Const(constant) => match self.module.constant(constant).kind {
-                            ConstKind::Int(value) => Some(value),
-                            _ => None,
-                        },
-                        _ => None,
-                    };
-                    let mut args = data.args.clone();
-                    args.remove(3);
-                    let mut arg_attrs = data.arg_attrs.clone();
-                    if arg_attrs.len() > 3 {
-                        arg_attrs.remove(3);
-                    }
-                    for attrs in arg_attrs.iter_mut().take(2) {
-                        let mut fixed: Vec<Attribute> = attrs
-                            .iter()
-                            .filter(|attr| !attr.0.starts_with("elementtype"))
-                            .cloned()
-                            .collect();
-                        if let Some(align) = align
-                            && !fixed.iter().any(|attr| attr.0.starts_with("align "))
-                        {
-                            fixed.push(Attribute(format!("align {align}")));
-                        }
-                        *attrs = Arc::new(fixed);
-                    }
-                    updates.push((caller, inst_id, args, arg_attrs, new_ty));
+                    _ => false,
+                };
+                if !is_callee || data.fn_ty != old_ty || data.args.len() != 5 {
+                    continue;
                 }
+                let align = match data.args[3].kind() {
+                    OperandKind::Const(constant) => match self.module.constant(constant).kind {
+                        ConstKind::Int(value) => Some(value),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let mut args = data.args.clone();
+                args.remove(3);
+                let mut arg_attrs = data.arg_attrs.clone();
+                if arg_attrs.len() > 3 {
+                    arg_attrs.remove(3);
+                }
+                for attrs in arg_attrs.iter_mut().take(2) {
+                    let mut fixed: Vec<Attribute> = attrs
+                        .iter()
+                        .filter(|attr| !attr.0.starts_with("elementtype"))
+                        .cloned()
+                        .collect();
+                    if let Some(align) = align
+                        && !fixed.iter().any(|attr| attr.0.starts_with("align "))
+                    {
+                        fixed.push(Attribute(format!("align {align}")));
+                    }
+                    *attrs = Arc::new(fixed);
+                }
+                updates.push((caller, inst_id, args, arg_attrs, new_ty));
             }
             for (caller, inst_id, args, arg_attrs, fn_ty) in updates {
                 match &mut self.module.functions[caller].insts[inst_id].kind {
@@ -2809,8 +3068,14 @@ impl Reader {
 
     fn upgrade_strictfp_calls(&mut self) -> Result<()> {
         let mut updates = Vec::new();
+        let mut has_strictfp: FastHashMap<usize, bool> = FastHashMap::default();
+        let mut call_has_strictfp: FastHashMap<usize, bool> = FastHashMap::default();
         for (fid, function) in self.module.functions.iter() {
-            if function.is_declaration || function.attrs.iter().any(|attr| attr.0 == "strictfp") {
+            let attrs = &function.attrs;
+            let strictfp = *has_strictfp
+                .entry(Arc::as_ptr(attrs) as usize)
+                .or_insert_with(|| attrs.iter().any(|attr| attr.0 == "strictfp"));
+            if function.is_declaration || strictfp {
                 continue;
             }
             for (inst_id, inst) in function.insts.iter() {
@@ -2820,7 +3085,10 @@ impl Reader {
                     | InstKind::Invoke { data, .. } => data,
                     _ => continue,
                 };
-                if !data.attrs.iter().any(|attr| attr.0 == "strictfp") {
+                let strictfp = *call_has_strictfp
+                    .entry(Arc::as_ptr(&data.attrs) as usize)
+                    .or_insert_with(|| data.attrs.iter().any(|attr| attr.0 == "strictfp"));
+                if !strictfp {
                     continue;
                 }
                 let mut attrs: Vec<Attribute> = data
@@ -2869,12 +3137,8 @@ impl Reader {
             if !self.module.types.is_valid(function.ty) {
                 continue;
             }
-            let (ret, params, varargs) = match self.module.types.get(function.ty) {
-                Type::Function {
-                    ret,
-                    params,
-                    varargs,
-                } => (*ret, params.clone(), *varargs),
+            let (ret, varargs) = match self.module.types.get(function.ty) {
+                Type::Function { ret, varargs, .. } => (*ret, *varargs),
                 _ => continue,
             };
             if !self.module.types.is_valid(ret) {
@@ -2885,67 +3149,117 @@ impl Reader {
                     fields,
                     packed: false,
                     name: Some(_),
-                } => fields.clone(),
+                } => fields,
                 _ => continue,
             };
             if fields.is_empty() {
                 continue;
             }
-            targets.push((fid, ret, params, varargs, fields));
+            targets.push((fid, ret, function.ty, varargs));
         }
-        for (fid, old_ret, params, varargs, fields) in targets {
-            let literal = self.module.types.intern(Type::Struct {
-                fields: fields.clone(),
-                packed: false,
-                name: None,
-            });
-            let new_fn_ty = self.module.types.function(literal, params, varargs);
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let call_sites = self.call_sites_by_callee();
+        type Expansion = (TypeId, TypeId, ConstId, Vec<TypeId>, Vec<AggregateIndices>);
+        let mut expansions: FastHashMap<(TypeId, TypeId), Expansion> = FastHashMap::default();
+        // One block rewrite and one caller rewrite after every target: doing
+        // either per target made a caller with many struct-return calls
+        // quadratic.
+        let mut pending_replacements: FastHashMap<FuncId, FastHashMap<LocalId, LocalId>> =
+            FastHashMap::default();
+        // Per block: the flat list of inserted instructions and the
+        // (old instruction, start, length) ranges that replace calls in it.
+        // One Vec per block instead of one per call keeps a caller with many
+        // struct-return calls from allocating a small Vec for every call.
+        let mut expansions_by_block: FastHashMap<
+            (FuncId, BlockId),
+            (Vec<InstId>, Vec<(InstId, u32, u32)>),
+        > = FastHashMap::default();
+        let mut original_blocks: FastHashMap<(FuncId, BlockId), Vec<InstId>> =
+            FastHashMap::default();
+        for (fid, old_ret, old_fn_ty, varargs) in targets {
+            let (literal, new_fn_ty, poison, fields, field_indices) =
+                expansions.entry((old_ret, old_fn_ty)).or_insert_with(|| {
+                    let fields = match self.module.types.get(old_ret) {
+                        Type::Struct { fields, .. } => fields.clone(),
+                        _ => unreachable!("target return type is a struct"),
+                    };
+                    let literal = self.module.types.intern(Type::Struct {
+                        fields: fields.clone(),
+                        packed: false,
+                        name: None,
+                    });
+                    let params = match self.module.types.get(old_fn_ty) {
+                        Type::Function { params, .. } => params.clone(),
+                        _ => unreachable!("target function type is a function"),
+                    };
+                    let new_fn_ty = self.module.types.function(literal, params, varargs);
+                    let poison = self.module.const_poison(old_ret);
+                    let field_indices = (0..fields.len())
+                        .map(|index| Arc::from([index as u32]))
+                        .collect();
+                    (literal, new_fn_ty, poison, fields, field_indices)
+                });
+            let (literal, new_fn_ty, poison) = (*literal, *new_fn_ty, *poison);
             self.module.functions[fid].ty = new_fn_ty;
 
-            let callers: Vec<FuncId> = self.module.functions.iter().map(|(id, _)| id).collect();
-            let mut grouped = Vec::new();
-            for caller in callers {
-                let function = &self.module.functions[caller];
-                for (block, data) in function.blocks.iter() {
-                    let sites: Vec<InstId> = data
-                        .insts
-                        .iter()
-                        .copied()
-                        .filter(|inst| {
-                            matches!(
-                                &function.insts[*inst].kind,
-                                InstKind::Call { data, .. }
-                                    if matches!(
-                                        data.callee.kind(),
-                                        OperandKind::Function(callee) if callee == fid
-                                    )
-                            )
-                        })
-                        .collect();
-                    if !sites.is_empty() {
-                        grouped.push((caller, block, sites));
-                    }
+            let sites = call_sites.get(fid);
+            for &(caller, block, inst) in sites {
+                if !matches!(
+                    &self.module.functions[caller].insts[inst].kind,
+                    InstKind::Call { data, .. }
+                        if matches!(
+                            data.callee.kind(),
+                            OperandKind::Function(callee) if callee == fid
+                        )
+                ) {
+                    continue;
+                }
+                original_blocks
+                    .entry((caller, block))
+                    .or_insert_with(|| self.module.functions[caller].blocks[block].insts.clone());
+                let (added, ranges) = expansions_by_block.entry((caller, block)).or_default();
+                let start = added.len() as u32;
+                let (old_local, result) = self.expand_struct_return_call(
+                    caller,
+                    block,
+                    inst,
+                    old_ret,
+                    poison,
+                    literal,
+                    fields,
+                    field_indices,
+                    new_fn_ty,
+                    added,
+                )?;
+                ranges.push((inst, start, added.len() as u32 - start));
+                pending_replacements
+                    .entry(caller)
+                    .or_default()
+                    .insert(old_local, result);
+            }
+        }
+        for ((caller, block), (added, ranges)) in expansions_by_block {
+            let base = original_blocks
+                .remove(&(caller, block))
+                .expect("every expanded block was captured");
+            let expansion_at: FastHashMap<InstId, (u32, u32)> = ranges
+                .into_iter()
+                .map(|(inst, start, length)| (inst, (start, length)))
+                .collect();
+            let mut order = Vec::with_capacity(base.len() + added.len());
+            for inst in base {
+                if let Some(&(start, length)) = expansion_at.get(&inst) {
+                    order.extend_from_slice(&added[start as usize..(start + length) as usize]);
+                } else {
+                    order.push(inst);
                 }
             }
-            for (caller, block, sites) in grouped {
-                let base = self.module.functions[caller].blocks[block].insts.clone();
-                let mut expansions = Vec::with_capacity(sites.len());
-                for inst in sites {
-                    let added = self.expand_struct_return_call(
-                        caller, block, inst, old_ret, literal, &fields, new_fn_ty,
-                    )?;
-                    expansions.push((inst, added));
-                }
-                let mut order = Vec::with_capacity(base.len());
-                for inst in base {
-                    if let Some((_, added)) = expansions.iter().find(|(old, _)| *old == inst) {
-                        order.extend(added.iter().copied());
-                    } else {
-                        order.push(inst);
-                    }
-                }
-                self.module.functions[caller].blocks[block].insts = order;
-            }
+            self.module.functions[caller].blocks[block].insts = order;
+        }
+        for (caller, replacements) in pending_replacements {
+            self.module.replace_local_uses_many(caller, &replacements);
         }
         Ok(())
     }
@@ -2956,66 +3270,56 @@ impl Reader {
         block: BlockId,
         inst: InstId,
         old_ret: TypeId,
+        poison: ConstId,
         literal: TypeId,
         fields: &[TypeId],
+        field_indices: &[AggregateIndices],
         new_fn_ty: TypeId,
-    ) -> Result<Vec<InstId>> {
-        let (old_local, mut call_inst, first_slot) = {
-            let function = &self.module.functions[caller];
+        added: &mut Vec<InstId>,
+    ) -> Result<(LocalId, LocalId)> {
+        let (old_local, mut call_inst) = {
+            let function = &mut self.module.functions[caller];
             let old_local = function
                 .inst_result(inst)
                 .ok_or_else(|| Error::bitcode("struct-return call has no result"))?;
-            let call_inst = function.insts[inst].clone();
-            let mut first_slot = next_unnamed_local_slot(function);
-            if function.local_name(old_local).is_none() || function.local_name_is_slot(old_local) {
-                first_slot -= 1;
-            }
-            (old_local, call_inst, first_slot)
+            // The old call leaves the block and its result slot; the arena
+            // slot stays but nothing reads it again.
+            let call_inst = std::mem::replace(
+                &mut function.insts[inst],
+                llvm_rust_ir::Instruction::new(InstKind::Unreachable),
+            );
+            (old_local, call_inst)
         };
-        let (tail, mut data) = match &call_inst.kind {
-            InstKind::Call { tail, data } => (*tail, (**data).clone()),
-            _ => return Err(Error::bitcode("struct-return site is not a call")),
+        let InstKind::Call { data, .. } = &mut call_inst.kind else {
+            return Err(Error::bitcode("struct-return site is not a call"));
         };
         data.ret_ty = literal;
         data.fn_ty = new_fn_ty;
-        call_inst.kind = InstKind::Call {
-            tail,
-            data: Box::new(data),
-        };
-        let symbols: Vec<_> = (0..1 + 2 * fields.len())
-            .map(|offset| {
-                self.module.intern(&format!(
-                    "{}{}",
-                    llvm_rust_ir::LOCAL_SLOT_PREFIX,
-                    first_slot + offset as u32
-                ))
-            })
-            .collect();
-
-        let poison = self.module.const_poison(old_ret);
         let mut aggregate = Operand::constant(old_ret, poison);
         let function = &mut self.module.functions[caller];
         let new_call = function.add_inst(block, call_inst);
         // The new call keeps the old one's attachments and debug records, as
         // a copy: the old call leaves the block but keeps its slot.
-        let attachments = function.inst_metadata.all_metadata(inst);
-        function.inst_metadata.set_metadata(new_call, attachments);
-        let records = function.inst_metadata.debug_records(inst).to_vec();
-        function.inst_metadata.set_debug_records(new_call, records);
-        let call_local = function.add_local(Some(symbols[0]), literal, new_call);
-        function.set_local_name_is_slot(call_local, true);
+        if function.inst_metadata.has_metadata(inst) {
+            let attachments = function.inst_metadata.all_metadata(inst);
+            function.inst_metadata.set_metadata(new_call, attachments);
+        }
+        if !function.inst_metadata.debug_records(inst).is_empty() {
+            let records = function.inst_metadata.debug_records(inst).to_vec();
+            function.inst_metadata.set_debug_records(new_call, records);
+        }
+        let call_local = function.add_local(None, literal, new_call);
         function.set_inst_result(new_call, Some(call_local));
-        let mut added = vec![new_call];
+        added.push(new_call);
         for (index, &field_ty) in fields.iter().enumerate() {
             let extract = function.add_inst(
                 block,
                 llvm_rust_ir::Instruction::new(InstKind::ExtractValue {
                     aggregate: Operand::local(literal, call_local),
-                    indices: vec![index as u32].into_boxed_slice(),
+                    indices: Arc::clone(&field_indices[index]),
                 }),
             );
-            let extracted = function.add_local(Some(symbols[1 + 2 * index]), field_ty, extract);
-            function.set_local_name_is_slot(extracted, true);
+            let extracted = function.add_local(None, field_ty, extract);
             function.set_inst_result(extract, Some(extracted));
             let insert = function.add_inst(
                 block,
@@ -3023,12 +3327,11 @@ impl Reader {
                     data: Box::new(InsertValueData {
                         aggregate,
                         value: Operand::local(field_ty, extracted),
-                        indices: vec![index as u32],
+                        indices: Arc::clone(&field_indices[index]),
                     }),
                 }),
             );
-            let inserted = function.add_local(Some(symbols[2 + 2 * index]), old_ret, insert);
-            function.set_local_name_is_slot(inserted, true);
+            let inserted = function.add_local(None, old_ret, insert);
             function.set_inst_result(insert, Some(inserted));
             aggregate = Operand::local(old_ret, inserted);
             added.push(extract);
@@ -3038,13 +3341,97 @@ impl Reader {
             OperandKind::Local(local) => local,
             _ => return Err(Error::bitcode("struct-return expansion produced no value")),
         };
-        self.module.replace_local_uses(caller, old_local, result);
         self.module.functions[caller].set_inst_result(inst, None);
-        Ok(added)
+        Ok((old_local, result))
+    }
+
+    /// Collects every call, invoke and callbr by the function it calls, so a
+    /// pass that rewrites the calls of many declarations does not scan the
+    /// module once per declaration.
+    fn call_sites_by_callee(&self) -> CallSites {
+        let mut counts = vec![0u32; self.module.functions.len() + 1];
+        self.for_each_call_site(|callee, _, _, _| counts[callee.index()] += 1);
+        let mut offsets = vec![0u32; counts.len() + 1];
+        for (index, count) in counts.iter().enumerate() {
+            offsets[index + 1] = offsets[index] + *count;
+        }
+        let mut sites = vec![
+            (
+                FuncId::from_raw(0),
+                BlockId::from_raw(0),
+                InstId::from_raw(0)
+            );
+            offsets[counts.len()] as usize
+        ];
+        let mut cursor = offsets.clone();
+        self.for_each_call_site(|callee, caller, block, inst| {
+            let index = callee.index();
+            let slot = &mut cursor[index];
+            sites[*slot as usize] = (caller, block, inst);
+            *slot += 1;
+        });
+        CallSites { offsets, sites }
+    }
+
+    fn for_each_call_site(&self, mut visit: impl FnMut(FuncId, FuncId, BlockId, InstId)) {
+        for (function_id, function) in self.module.functions.iter() {
+            for (block_id, block) in function.blocks.iter() {
+                for &inst_id in &block.insts {
+                    let inst = &function.insts[inst_id];
+                    let data = match &inst.kind {
+                        InstKind::Call { data, .. }
+                        | InstKind::CallBr { data, .. }
+                        | InstKind::Invoke { data, .. } => data,
+                        _ => continue,
+                    };
+                    let callee = match data.callee.kind() {
+                        OperandKind::Function(callee) => Some(callee),
+                        OperandKind::Const(constant) => match self.module.constant(constant).kind {
+                            ConstKind::Function(callee) => Some(callee),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(callee) = callee {
+                        visit(callee, function_id, block_id, inst_id);
+                    }
+                }
+            }
+        }
     }
 
     fn remangle_legacy_pointer_intrinsics(&mut self) {
+        let has_candidate = self.module.functions.iter().any(|(id, function)| {
+            function.is_declaration
+                && self.has_function_param_pointees(id)
+                && self.module.name(function.name).starts_with("llvm.")
+        });
+        if !has_candidate {
+            return;
+        }
+        const LEGACY_POINTER_OVERLOADS: [&str; 9] = [
+            "llvm.va_start",
+            "llvm.va_copy",
+            "llvm.va_end",
+            "llvm.returnaddress",
+            "llvm.frameaddress",
+            "llvm.stacksave",
+            "llvm.stackrestore",
+            "llvm.prefetch",
+            "llvm.clear_cache",
+        ];
+        let needs_remangle = self.module.functions.iter().any(|(_, function)| {
+            function.is_declaration
+                && self.module.name(function.name).starts_with("llvm.")
+                && (has_typed_pointer_suffix(self.module.name(function.name))
+                    || LEGACY_POINTER_OVERLOADS.contains(&self.module.name(function.name)))
+        });
+        if !needs_remangle {
+            return;
+        }
         let functions: Vec<FuncId> = self.module.functions.iter().map(|(id, _)| id).collect();
+        let call_sites = self.call_sites_by_callee();
+        let mut merges = Vec::new();
         for fid in functions {
             if !self.module.functions[fid].is_declaration {
                 continue;
@@ -3056,23 +3443,17 @@ impl Reader {
             if !name.starts_with("llvm.") {
                 continue;
             }
-            let Some(pointees) = self.function_param_pointees.get(&fid).cloned() else {
+            if !self.has_function_param_pointees(fid) {
                 continue;
-            };
+            }
+            let pointees = self
+                .function_param_pointees
+                .get(&fid)
+                .cloned()
+                .unwrap_or_default();
             let params = self.module.functions[fid].param_count();
             let mut canonical = name.clone();
             let mut element_types = Vec::new();
-            const LEGACY_POINTER_OVERLOADS: [&str; 9] = [
-                "llvm.va_start",
-                "llvm.va_copy",
-                "llvm.va_end",
-                "llvm.returnaddress",
-                "llvm.frameaddress",
-                "llvm.stacksave",
-                "llvm.stackrestore",
-                "llvm.prefetch",
-                "llvm.clear_cache",
-            ];
             if LEGACY_POINTER_OVERLOADS.contains(&canonical.as_str()) {
                 let returns_pointer = match self.module.types.get(self.module.functions[fid].ty) {
                     llvm_rust_ir::Type::Function { ret, .. } => {
@@ -3096,34 +3477,26 @@ impl Reader {
                 let Type::Pointer(addrspace) = self.module.types.get(param_ty) else {
                     continue;
                 };
-                let suffix = format!(
-                    "p{addrspace}{}",
-                    llvm_rust_ir::mangle_type(&self.module.types, pointee)
-                );
-                if canonical.contains(&suffix) {
-                    canonical = canonical.replace(&suffix, &format!("p{addrspace}"));
-                }
+                strip_pointee_suffix(&self.module.types, &mut canonical, *addrspace, pointee);
                 element_types.push((index, pointee));
             }
-            let old_pointers: Vec<(u32, TypeId)> = self
-                .old_pointer_elements
-                .iter()
-                .filter_map(|(index, pointee)| {
-                    let ty = self.type_at(*index as u64).ok()?;
-                    match self.module.types.get(ty) {
-                        Type::Pointer(addrspace) => Some((*addrspace, *pointee)),
+            // A typed-pointer suffix that no parameter explains is the
+            // result's: its pointee comes from the old function type, so each
+            // declaration checks one type, not every pointer in the module.
+            if has_typed_pointer_suffix(&canonical)
+                && let Some(&pointee) = self.function_ret_pointees.get(&fid)
+                && let Type::Function { ret, .. } =
+                    self.module.types.get(self.module.functions[fid].ty)
+                && let Some(addrspace) = match self.module.types.get(*ret) {
+                    Type::Pointer(addrspace) => Some(*addrspace),
+                    Type::Vector { elem, .. } => match self.module.types.get(*elem) {
+                        Type::Pointer(addrspace) => Some(*addrspace),
                         _ => None,
-                    }
-                })
-                .collect();
-            for (addrspace, pointee) in old_pointers {
-                let suffix = format!(
-                    "p{addrspace}{}",
-                    llvm_rust_ir::mangle_type(&self.module.types, pointee)
-                );
-                if canonical.contains(&suffix) {
-                    canonical = canonical.replace(&suffix, &format!("p{addrspace}"));
+                    },
+                    _ => None,
                 }
+            {
+                strip_pointee_suffix(&self.module.types, &mut canonical, addrspace, pointee);
             }
             if canonical == name {
                 continue;
@@ -3151,36 +3524,33 @@ impl Reader {
                 || name.starts_with("llvm.ptr.annotation.")
                 || name.starts_with("llvm.var.annotation")
                 || name.starts_with("llvm.annotation.");
-            for (function_id, function) in self.module.functions.iter() {
-                for (inst_id, inst) in function.insts.iter() {
-                    let data = match &inst.kind {
-                        InstKind::Call { data, .. }
-                        | InstKind::CallBr { data, .. }
-                        | InstKind::Invoke { data, .. } => data,
-                        _ => continue,
-                    };
-                    if !matches!(data.callee.kind(), OperandKind::Function(callee) if callee == fid)
-                    {
+            for &(function_id, _, inst_id) in call_sites.get(fid) {
+                let data = match &self.module.functions[function_id].insts[inst_id].kind {
+                    InstKind::Call { data, .. }
+                    | InstKind::CallBr { data, .. }
+                    | InstKind::Invoke { data, .. } => data,
+                    _ => continue,
+                };
+                if !matches!(data.callee.kind(), OperandKind::Function(callee) if callee == fid) {
+                    continue;
+                }
+                if skip_elementtype {
+                    continue;
+                }
+                for (index, pointee) in &element_types {
+                    if *index >= data.arg_attrs.len() {
                         continue;
                     }
-                    if skip_elementtype {
+                    let attrs = data.arg_attrs[*index].as_ref();
+                    if attrs.iter().any(|attr| attr.0.starts_with("elementtype")) {
                         continue;
                     }
-                    for (index, pointee) in &element_types {
-                        if *index >= data.arg_attrs.len() {
-                            continue;
-                        }
-                        let attrs = data.arg_attrs[*index].as_ref();
-                        if attrs.iter().any(|attr| attr.0.starts_with("elementtype")) {
-                            continue;
-                        }
-                        let mut text = String::from("elementtype(");
-                        llvm_rust_ir::ty::write_type(&mut text, &self.module.types, *pointee);
-                        text.push(')');
-                        let mut attrs = attrs.clone();
-                        attrs.push(Attribute(text));
-                        updates.push((function_id, inst_id, *index, Arc::new(attrs)));
-                    }
+                    let mut text = String::from("elementtype(");
+                    llvm_rust_ir::ty::write_type(&mut text, &self.module.types, *pointee);
+                    text.push(')');
+                    let mut attrs = attrs.clone();
+                    attrs.push(Attribute(text));
+                    updates.push((function_id, inst_id, *index, Arc::new(attrs)));
                 }
             }
             for (function_id, inst_id, index, attrs) in updates {
@@ -3193,24 +3563,37 @@ impl Reader {
             }
             let symbol = self.module.intern(&canonical);
             if let Some(existing) = self.module.function_named(symbol) {
-                self.module.merge_function(fid, existing);
+                merges.push((fid, existing));
             } else {
                 self.module.rename_function(fid, symbol);
                 self.module.move_function_to_end(fid);
             }
         }
+        self.module.merge_functions(&merges);
     }
 
     fn upgrade_denormal_fp_math(&mut self) -> Result<()> {
         const IEEE: (u8, u8) = (1, 1);
         let functions: Vec<FuncId> = self.module.functions.iter().map(|(id, _)| id).collect();
+        // Functions share attribute lists: scan and rewrite each list once.
+        let mut rewritten: FastHashMap<usize, Option<Arc<Vec<Attribute>>>> = FastHashMap::default();
         for fid in functions {
             let attrs = Arc::clone(&self.module.functions[fid].attrs);
+            let key = Arc::as_ptr(&attrs) as usize;
+            if let Some(rewritten) = rewritten.get(&key) {
+                if let Some(rewritten) = rewritten {
+                    let group = self.list_attribute_group(rewritten)?;
+                    self.module.functions[fid].attrs = Arc::clone(rewritten);
+                    self.module.functions[fid].set_attr_group(Some(group));
+                }
+                continue;
+            }
             // Copy the list only for a function that has the attributes.
             if !attrs.iter().any(|attr| {
                 string_attribute_value(&attr.0, "denormal-fp-math").is_some()
                     || string_attribute_value(&attr.0, "denormal-fp-math-f32").is_some()
             }) {
+                rewritten.insert(key, None);
                 continue;
             }
             let mut base = None;
@@ -3246,23 +3629,38 @@ impl Reader {
             retained.insert(position, Attribute(text));
             let retained = Arc::new(retained);
             self.module.functions[fid].attrs = Arc::clone(&retained);
-            let group = self.attribute_group(&retained)?;
+            let group = self.list_attribute_group(&retained)?;
             self.module.functions[fid].set_attr_group(Some(group));
+            rewritten.insert(key, Some(retained));
         }
         Ok(())
     }
 
     fn upgrade_amdgpu_unsafe_fp_atomics(&mut self) -> Result<()> {
         let functions: Vec<FuncId> = self.module.functions.iter().map(|(id, _)| id).collect();
+        let mut rewritten: FastHashMap<usize, Option<(Arc<Vec<Attribute>>, Option<u32>, bool)>> =
+            FastHashMap::default();
         for fid in functions {
             if self.module.functions[fid].is_declaration {
                 continue;
             }
             let attrs = Arc::clone(&self.module.functions[fid].attrs);
+            let key = Arc::as_ptr(&attrs) as usize;
+            if let Some(rewritten) = rewritten.get(&key).cloned() {
+                if let Some((attrs, group, enabled)) = rewritten {
+                    self.module.functions[fid].attrs = attrs;
+                    self.module.functions[fid].set_attr_group(group);
+                    if enabled {
+                        self.attach_amdgpu_atomic_metadata(fid);
+                    }
+                }
+                continue;
+            }
             if !attrs
                 .iter()
                 .any(|attr| string_attribute_value(&attr.0, "amdgpu-unsafe-fp-atomics").is_some())
             {
+                rewritten.insert(key, None);
                 continue;
             }
             let mut enabled = false;
@@ -3284,50 +3682,54 @@ impl Reader {
             let group = if retained.is_empty() {
                 None
             } else {
-                Some(self.attribute_group(&retained)?)
+                Some(self.list_attribute_group(&retained)?)
             };
             self.module.functions[fid].set_attr_group(group);
-            if !enabled {
-                continue;
-            }
-            let empty = self.module.add_metadata(Metadata::Node {
-                distinct: false,
-                operands: Vec::new(),
-            });
-            let insts: Vec<InstId> = self.module.functions[fid]
-                .insts
-                .iter()
-                .filter_map(|(inst, data)| {
-                    matches!(
-                        data.kind,
-                        InstKind::AtomicRmw { op, .. } if op.is_float()
-                    )
-                    .then_some(inst)
-                })
-                .collect();
-            for inst in insts {
-                let mut attachments = self.module.functions[fid]
-                    .inst_metadata
-                    .metadata_other_than_dbg(inst)
-                    .to_vec();
-                for kind in [
-                    "amdgpu.no.fine.grained.host.memory",
-                    "amdgpu.no.remote.memory.access",
-                    "amdgpu.ignore.denormal.mode",
-                ] {
-                    if !attachments.iter().any(|attachment| attachment.kind == kind) {
-                        attachments.push(MetadataAttachment {
-                            kind: kind.to_string(),
-                            node: empty,
-                        });
-                    }
-                }
-                self.module.functions[fid]
-                    .inst_metadata
-                    .set_metadata_other_than_dbg(inst, attachments);
+            rewritten.insert(key, Some((retained, group, enabled)));
+            if enabled {
+                self.attach_amdgpu_atomic_metadata(fid);
             }
         }
         Ok(())
+    }
+
+    fn attach_amdgpu_atomic_metadata(&mut self, fid: FuncId) {
+        let empty = self.module.add_metadata(Metadata::Node {
+            distinct: false,
+            operands: Vec::new(),
+        });
+        let insts: Vec<InstId> = self.module.functions[fid]
+            .insts
+            .iter()
+            .filter_map(|(inst, data)| {
+                matches!(
+                    data.kind,
+                    InstKind::AtomicRmw { op, .. } if op.is_float()
+                )
+                .then_some(inst)
+            })
+            .collect();
+        for inst in insts {
+            let mut attachments = self.module.functions[fid]
+                .inst_metadata
+                .metadata_other_than_dbg(inst)
+                .to_vec();
+            for kind in [
+                "amdgpu.no.fine.grained.host.memory",
+                "amdgpu.no.remote.memory.access",
+                "amdgpu.ignore.denormal.mode",
+            ] {
+                if !attachments.iter().any(|attachment| attachment.kind == kind) {
+                    attachments.push(MetadataAttachment {
+                        kind: kind.to_string(),
+                        node: empty,
+                    });
+                }
+            }
+            self.module.functions[fid]
+                .inst_metadata
+                .set_metadata_other_than_dbg(inst, attachments);
+        }
     }
 
     fn upgrade_x86_intrcc_byval(&mut self) {
@@ -3348,22 +3750,34 @@ impl Reader {
                 if !matches!(self.module.types.get(param_ty), Type::Pointer(_)) {
                     continue;
                 }
-                let attrs = self.module.functions[fid].param_attrs(index).to_vec();
+                let attrs = self.module.functions[fid]
+                    .param_attrs_arc(index)
+                    .cloned()
+                    .unwrap_or_default();
                 if attrs.iter().any(|attr| attr.0.starts_with("byval")) {
+                    continue;
+                }
+                let key = (Arc::as_ptr(&attrs) as usize, pointee);
+                if let Some((_, cached)) = self.x86_byval_cache.get(&key) {
+                    self.module.functions[fid].set_param_attrs(index, Arc::clone(cached));
                     continue;
                 }
                 let mut text = String::from("byval(");
                 llvm_rust_ir::ty::write_type(&mut text, &self.module.types, pointee);
                 text.push(')');
-                let mut attrs = attrs;
-                attrs.push(Attribute(text));
-                self.module.functions[fid].set_param_attrs(index, Arc::new(attrs));
+                let mut filled = attrs.as_ref().clone();
+                filled.push(Attribute(text));
+                let filled = Arc::new(filled);
+                self.x86_byval_cache
+                    .insert(key, (Arc::clone(&attrs), Arc::clone(&filled)));
+                self.module.functions[fid].set_param_attrs(index, filled);
             }
         }
     }
 
     fn fill_legacy_type_attributes(&mut self) {
         let functions: Vec<FuncId> = self.module.functions.iter().map(|(id, _)| id).collect();
+        let mut param_fills = Vec::new();
         for fid in functions {
             let Some(pointees) = self.function_param_pointees.get(&fid).cloned() else {
                 continue;
@@ -3380,13 +3794,16 @@ impl Reader {
                     .old_function_param_types_by_id
                     .get(&self.module.functions[fid].ty)
                     .and_then(|types| types.get(index).copied());
-                if let Some(filled) = self.fill_pointer_type_attributes(&attrs, pointee, sret_ty) {
-                    self.module.functions[fid].set_param_attrs(index, filled);
-                }
+                param_fills.push((fid, index, attrs, pointee, sret_ty));
+            }
+        }
+        for (fid, index, attrs, pointee, sret_ty) in param_fills {
+            if let Some(filled) = self.fill_pointer_type_attributes(&attrs, pointee, sret_ty) {
+                self.module.functions[fid].set_param_attrs(index, filled);
             }
         }
 
-        let mut updates = Vec::new();
+        let mut pending = Vec::new();
         for fid in self.module.functions.iter().map(|(id, _)| id) {
             if self.module.functions[fid].is_declaration {
                 continue;
@@ -3409,13 +3826,15 @@ impl Reader {
                         let Some(Some(pointee)) = pointees.get(index).copied() else {
                             continue;
                         };
-                        if let Some(filled) =
-                            self.fill_pointer_type_attributes(attrs, pointee, None)
-                        {
-                            updates.push((fid, inst, index, filled));
-                        }
+                        pending.push((fid, inst, index, Arc::clone(attrs), pointee));
                     }
                 }
+            }
+        }
+        let mut updates = Vec::new();
+        for (fid, inst, index, attrs, pointee) in pending {
+            if let Some(filled) = self.fill_pointer_type_attributes(&attrs, pointee, None) {
+                updates.push((fid, inst, index, filled));
             }
         }
         for (fid, inst, index, filled) in updates {
@@ -3767,16 +4186,9 @@ impl Reader {
         let attr_group = if attr_id == 0 {
             None
         } else {
-            let attrs = self
-                .attribute_list(attr_id)?
-                .iter()
-                .find(|(index, _)| *index == u32::MAX)
-                .map(|(_, attrs)| Arc::clone(attrs))
-                .unwrap_or_default();
-            if attrs.is_empty() {
-                None
-            } else {
-                Some(self.attribute_group(&attrs)?)
+            match self.function_attributes_in_list(attr_id)? {
+                Some(attrs) => Some(self.list_attribute_group(&attrs)?),
+                None => None,
             }
         };
         let sanitizer = record.operands.get(18).copied().unwrap_or(0);
@@ -4056,7 +4468,7 @@ impl Reader {
     }
 
     fn fix_legacy_param_attrs(
-        &self,
+        &mut self,
         function: &Function,
         index: usize,
         attrs: &Arc<Vec<Attribute>>,
@@ -4071,11 +4483,20 @@ impl Reader {
             "byref",
             "elementtype",
         ];
-        let needs_fill = attrs.iter().any(|attr| {
-            TYPE_ATTRS
-                .iter()
-                .any(|name| attr.0 == *name || attr.0 == format!("{name}(ptr)"))
-        });
+        let key = Arc::as_ptr(attrs) as usize;
+        let needs_fill = match self.param_needs_fill.get(&key) {
+            Some((_, needs_fill)) => *needs_fill,
+            None => {
+                let needs_fill = attrs.iter().any(|attr| {
+                    TYPE_ATTRS
+                        .iter()
+                        .any(|name| attr.0 == *name || attr.0 == format!("{name}(ptr)"))
+                });
+                self.param_needs_fill
+                    .insert(key, (Arc::clone(attrs), needs_fill));
+                needs_fill
+            }
+        };
         if !needs_fill {
             return attrs.clone();
         }
@@ -4170,7 +4591,7 @@ impl Reader {
                 u32::MAX => {
                     function.attrs = attrs.clone();
                     if !attrs.is_empty() {
-                        function.set_attr_group(Some(self.attribute_group(attrs)?));
+                        function.set_attr_group(Some(self.list_attribute_group(attrs)?));
                     }
                 }
                 _ => {
@@ -4232,7 +4653,19 @@ impl Reader {
                     .and_then(|fn_index| self.old_function_param_pointees.get(fn_index).cloned())
             });
         if let Some(pointees) = pointees {
-            self.function_param_pointees.insert(id, pointees);
+            self.set_function_param_pointees(id, pointees);
+        }
+        let ret_pointee = self
+            .old_function_ret_pointees
+            .get(&ptr_index)
+            .or_else(|| {
+                self.old_type_elements
+                    .get(&ptr_index)
+                    .and_then(|fn_index| self.old_function_ret_pointees.get(fn_index))
+            })
+            .copied();
+        if let Some(pointee) = ret_pointee {
+            self.function_ret_pointees.insert(id, pointee);
         }
         if !self.module.functions[id].is_declaration {
             self.defined_functions.push(id);
@@ -4302,17 +4735,42 @@ impl Reader {
             }
         }
         let type_index = record.operands.get(2).copied().unwrap_or(0) as usize;
-        let param_pointees = self.old_function_param_pointees.get(&type_index).cloned();
-        let old_param_types = self.old_function_param_types_by_id.get(&ty).cloned();
+        let param_pointees = if self.old_function_param_pointees.is_empty() {
+            None
+        } else {
+            self.old_function_param_pointees.get(&type_index).cloned()
+        };
+        let ret_pointee = if self.old_function_ret_pointees.is_empty() {
+            None
+        } else {
+            self.old_function_ret_pointees.get(&type_index).copied()
+        };
+        let old_param_types = if self.old_function_param_types_by_id.is_empty() {
+            None
+        } else {
+            self.old_function_param_types_by_id.get(&ty).cloned()
+        };
         let attr_list = self.attribute_list(record.operands.get(6).copied().unwrap_or(0))?;
         for (index, attrs) in attr_list.iter() {
+            // The module and reader caches each hold one reference. More
+            // means a function already shares this list, where the map pays.
+            let implicit_section = if Arc::strong_count(attrs) <= 3 {
+                attrs
+                    .iter()
+                    .any(|attr| attr.0.starts_with("\"implicit-section-name\"=\""))
+            } else {
+                *self
+                    .attr_has_implicit_section
+                    .entry(Arc::as_ptr(attrs) as usize)
+                    .or_insert_with(|| {
+                        attrs
+                            .iter()
+                            .any(|attr| attr.0.starts_with("\"implicit-section-name\"=\""))
+                    })
+            };
             match *index {
                 0 => function.ret_attrs = attrs.clone(),
-                u32::MAX
-                    if !attrs
-                        .iter()
-                        .any(|attr| attr.0.starts_with("\"implicit-section-name\"=\"")) =>
-                {
+                u32::MAX if !implicit_section => {
                     // Functions share the list: neither copy it nor join its
                     // text per function.
                     function.attrs = Arc::clone(attrs);
@@ -4364,7 +4822,10 @@ impl Reader {
         }
         let id = self.module.define_function_or_insert(function);
         if let Some(pointees) = param_pointees {
-            self.function_param_pointees.insert(id, pointees);
+            self.set_function_param_pointees(id, pointees);
+        }
+        if let Some(pointee) = ret_pointee {
+            self.function_ret_pointees.insert(id, pointee);
         }
         let personality = record.operands.get(16).copied().unwrap_or(0);
         if personality != 0 {
@@ -4428,17 +4889,59 @@ impl Reader {
         }
         self.values
             .extend(ids.iter().copied().map(ValueRef::Constant));
+        let slots_end = ids.last().map_or(0, |id| id.raw() + 1);
+        let mut pending_bitcasts = Vec::new();
         for (index, (code, ty, record, type_index)) in records.iter().enumerate() {
             let id = ids[index];
             self.constant_type_index = Some(*type_index);
-            let (kind, pending) =
-                self.read_constant_kind_with_locals(*code, *ty, record, None, 0)?;
+            self.unfilled_constants = id.raw()..slots_end;
+            let decoded = self.read_constant_kind_with_locals(*code, *ty, record, None, 0);
+            self.unfilled_constants = 0..0;
+            let (kind, pending) = decoded?;
             self.module.constants[id] = Constant::new(*ty, kind);
             if let Some((function, block)) = pending {
                 self.note_block_address(id, function, block);
             }
+            if let Some(cast) = self.pending_bitcast.take() {
+                self.deferred_bitcasts.insert(id.raw());
+                pending_bitcasts.push((id, cast));
+            }
         }
+        self.fold_pending_bitcasts(pending_bitcasts);
         Ok(())
+    }
+
+    /// Folds the bitcasts whose source was not known when they were read,
+    /// now that every slot of their block is filled.
+    ///
+    /// A cast whose source is another of these casts waits until that one is
+    /// decided, as C++ materializes an operand before its user: in record
+    /// order a user could be decided first and stay unfolded, and a second
+    /// write and read would then fold it. Each cast is asked once, and once
+    /// more when the cast it waits for is decided.
+    fn fold_pending_bitcasts(&mut self, casts: Vec<(ConstId, (TypeId, TypeId, ConstId))>) {
+        let mut waiting: FastHashMap<u32, Vec<usize>> = FastHashMap::default();
+        let mut queue: Vec<usize> = (0..casts.len()).rev().collect();
+        while let Some(index) = queue.pop() {
+            let (id, (target, source_ty, value)) = casts[index];
+            if let AllOnes::Pending(slot) = self.all_ones_answer(value)
+                && self.deferred_bitcasts.contains(&slot)
+            {
+                waiting.entry(slot).or_default().push(index);
+                continue;
+            }
+            if let Some(kind) = self.fold_bitcast(target, source_ty, value) {
+                self.module.constants[id] = Constant::new(target, kind);
+            }
+            self.pending_bitcast = None;
+            self.deferred_bitcasts.remove(&id.raw());
+            if let Some(users) = waiting.remove(&id.raw()) {
+                queue.extend(users.into_iter().rev());
+            }
+        }
+        // Casts still waiting form a cycle, which the module's cycle check
+        // rejects: they stay expressions.
+        self.deferred_bitcasts.clear_for_reuse();
     }
 
     fn validate_constant_cycles(&self) -> Result<()> {
@@ -6640,36 +7143,65 @@ impl Reader {
         }
     }
     fn debug_scope(&self, id: MetadataId) -> Option<MetadataId> {
-        match self.module.metadata(id) {
-            Metadata::Debug(debug) => match &debug.kind {
-                DebugKind::GlobalVariableExpression { variable, .. } => {
-                    variable.and_then(|variable| self.debug_scope(variable))
-                }
-                DebugKind::ImportedEntity { scope, .. }
-                | DebugKind::CompositeType { scope, .. }
-                | DebugKind::GlobalVariable { scope, .. } => *scope,
-                _ => None,
-            },
-            _ => None,
-        }
-    }
-
-    fn enclosing_subprogram(&self, scope: MetadataId) -> Option<MetadataId> {
-        let mut current = Some(scope);
+        let mut id = id;
         let mut seen = HashSet::new();
-        while let Some(id) = current {
+        loop {
             if !seen.insert(id) {
                 return None;
             }
             match self.module.metadata(id) {
                 Metadata::Debug(debug) => match &debug.kind {
-                    DebugKind::Subprogram { .. } => return Some(id),
-                    DebugKind::LexicalBlock { scope, .. }
-                    | DebugKind::LexicalBlockFile { scope, .. } => current = *scope,
+                    DebugKind::GlobalVariableExpression {
+                        variable: Some(variable),
+                        ..
+                    } => id = *variable,
+                    DebugKind::GlobalVariableExpression { variable: None, .. } => return None,
+                    DebugKind::ImportedEntity { scope, .. }
+                    | DebugKind::CompositeType { scope, .. }
+                    | DebugKind::GlobalVariable { scope, .. } => return *scope,
                     _ => return None,
                 },
                 _ => return None,
             }
+        }
+    }
+
+    fn enclosing_subprogram(
+        &self,
+        scope: MetadataId,
+        cache: &mut FastHashMap<MetadataId, Option<MetadataId>>,
+    ) -> Option<MetadataId> {
+        let mut current = Some(scope);
+        let mut seen = HashSet::new();
+        let mut path = Vec::new();
+        while let Some(id) = current {
+            if let Some(&cached) = cache.get(&id) {
+                for member in path {
+                    cache.insert(member, cached);
+                }
+                return cached;
+            }
+            if !seen.insert(id) {
+                break;
+            }
+            path.push(id);
+            match self.module.metadata(id) {
+                Metadata::Debug(debug) => match &debug.kind {
+                    DebugKind::Subprogram { .. } => {
+                        for member in path {
+                            cache.insert(member, Some(id));
+                        }
+                        return Some(id);
+                    }
+                    DebugKind::LexicalBlock { scope, .. }
+                    | DebugKind::LexicalBlockFile { scope, .. } => current = *scope,
+                    _ => break,
+                },
+                _ => break,
+            }
+        }
+        for member in path {
+            cache.insert(member, None);
         }
         None
     }
@@ -6683,6 +7215,8 @@ impl Reader {
             .flat_map(|(_, nodes)| nodes.iter().copied())
             .collect();
         let mut moved_by_sp: HashMap<MetadataId, Vec<MetadataId>> = HashMap::new();
+        let mut enclosing_cache: FastHashMap<MetadataId, Option<MetadataId>> =
+            FastHashMap::default();
         for cu in cus {
             let lists = match self.module.metadata(cu) {
                 Metadata::Debug(debug) => match &debug.kind {
@@ -6720,7 +7254,9 @@ impl Reader {
                                 )
                         )
                     });
-                    match scope.and_then(|scope| self.enclosing_subprogram(scope)) {
+                    match scope
+                        .and_then(|scope| self.enclosing_subprogram(scope, &mut enclosing_cache))
+                    {
                         Some(sp) => moved.push((sp, id)),
                         None => kept.push(MetadataOperand::Node(id)),
                     }
@@ -7082,19 +7618,35 @@ impl Reader {
                 ids[index] = self.module.add_constant_slot(*ty);
             }
         }
+        let mut pending_bitcasts = Vec::new();
+        // The reserved slots are consecutive; the last one ends the range.
+        let slots_end = records
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(index, _)| has_refs[*index])
+            .map_or(0, |(index, _)| ids[index].raw() + 1);
         for (index, (code, ty, record, type_index)) in records.iter().enumerate() {
             if !has_refs[index] {
                 continue;
             }
             let id = ids[index];
             self.constant_type_index = Some(*type_index);
-            let (kind, pending) =
-                self.read_constant_kind_with_locals(*code, *ty, record, Some(&ids), local_base)?;
+            self.unfilled_constants = id.raw()..slots_end;
+            let decoded =
+                self.read_constant_kind_with_locals(*code, *ty, record, Some(&ids), local_base);
+            self.unfilled_constants = 0..0;
+            let (kind, pending) = decoded?;
             self.module.constants[id] = Constant::new(*ty, kind);
             if let Some((function, block)) = pending {
                 self.note_block_address(id, function, block);
             }
+            if let Some(cast) = self.pending_bitcast.take() {
+                self.deferred_bitcasts.insert(id.raw());
+                pending_bitcasts.push((id, cast));
+            }
         }
+        self.fold_pending_bitcasts(pending_bitcasts);
         Ok(ids)
     }
 
@@ -7105,34 +7657,145 @@ impl Reader {
         }
     }
 
-    fn constant_is_all_ones(&self, id: ConstId) -> bool {
-        let constant = self.module.constant(id);
-        match &constant.kind {
-            ConstKind::Int(value) => match self.module.types.get(constant.ty) {
-                Type::Int(width) => *value & int_mask(*width) == int_mask(*width),
-                Type::Vector { elem, .. } => match self.module.types.get(*elem) {
-                    Type::Int(width) => *value & int_mask(*width) == int_mask(*width),
-                    _ => false,
-                },
-                _ => false,
-            },
-            ConstKind::Float(bits) => match self.module.types.get(constant.ty) {
-                Type::Float(llvm_rust_ir::FloatKind::Float) => {
-                    *bits & u64::from(u32::MAX) == u64::from(u32::MAX)
-                }
-                Type::Float(llvm_rust_ir::FloatKind::Double) => *bits == u64::MAX,
-                _ => false,
-            },
-            ConstKind::Aggregate(values) => {
-                !values.is_empty() && values.iter().all(|value| self.constant_is_all_ones(*value))
-            }
-            _ => false,
-        }
+    /// A slot not read yet, or a bitcast whose fold waits for one.
+    fn slot_is_pending(&self, slot: u32) -> bool {
+        self.unfilled_constants.contains(&slot)
+            || (!self.deferred_bitcasts.is_empty() && self.deferred_bitcasts.contains(&slot))
     }
 
-    fn fold_bitcast(&self, target: TypeId, source_ty: TypeId, value: ConstId) -> Option<ConstKind> {
-        if self.constant_is_all_ones(value) {
-            return match self.module.types.get(target) {
+    #[cfg(test)]
+    fn constant_is_all_ones(&mut self, id: ConstId) -> bool {
+        matches!(self.all_ones_answer(id), AllOnes::Yes)
+    }
+
+    /// Whether every bit of a constant is one, as LLVM's
+    /// `Constant::isAllOnesValue` sees it once forward references resolve.
+    ///
+    /// Answers are cached for the whole read. One that depends on a slot
+    /// not filled yet is `Pending`: it is not cached, but each aggregate on
+    /// the way remembers the element to resume at and the slot, so asking
+    /// again while the slot is empty costs one lookup, and asking after it
+    /// is filled resumes there. Many bitcasts of one wide vector with a
+    /// late element therefore walk it once.
+    fn all_ones_answer(&mut self, id: ConstId) -> AllOnes {
+        enum Frame {
+            Eval(ConstId),
+            Aggregate(ConstId, usize),
+        }
+        let mut visiting: FastHashSet<ConstId> = FastHashSet::default();
+        let mut stack = vec![Frame::Eval(id)];
+        let mut values: Vec<AllOnes> = Vec::new();
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Eval(current) => {
+                    if self.slot_is_pending(current.raw()) {
+                        values.push(AllOnes::Pending(current.raw()));
+                        continue;
+                    }
+                    if let Some(&ones) = self.all_ones_constants.get(&current) {
+                        values.push(if ones { AllOnes::Yes } else { AllOnes::No });
+                        continue;
+                    }
+                    let mut start = 0;
+                    if let Some(&(resume, slot)) = self.all_ones_blocked.get(&current) {
+                        if self.slot_is_pending(slot) {
+                            values.push(AllOnes::Pending(slot));
+                            continue;
+                        }
+                        start = resume;
+                    }
+                    if !visiting.insert(current) {
+                        self.all_ones_constants.insert(current, false);
+                        values.push(AllOnes::No);
+                        continue;
+                    }
+                    let constant = self.module.constant(current);
+                    let leaf = match &constant.kind {
+                        ConstKind::Int(value) => Some(match self.module.types.get(constant.ty) {
+                            Type::Int(width) => *value & int_mask(*width) == int_mask(*width),
+                            Type::Vector { elem, .. } => match self.module.types.get(*elem) {
+                                Type::Int(width) => *value & int_mask(*width) == int_mask(*width),
+                                _ => false,
+                            },
+                            _ => false,
+                        }),
+                        ConstKind::Float(bits) => Some(match self.module.types.get(constant.ty) {
+                            Type::Float(llvm_rust_ir::FloatKind::Float) => {
+                                *bits & u64::from(u32::MAX) == u64::from(u32::MAX)
+                            }
+                            Type::Float(llvm_rust_ir::FloatKind::Double) => *bits == u64::MAX,
+                            _ => false,
+                        }),
+                        // Check elements in order and stop at the first that
+                        // is not all ones, as LLVM does: a cyclic aggregate
+                        // costs no more than its elements before the cycle
+                        // check rejects it.
+                        ConstKind::Aggregate(elements) => match elements.get(start).copied() {
+                            Some(element) => {
+                                stack.push(Frame::Aggregate(current, start));
+                                stack.push(Frame::Eval(element));
+                                None
+                            }
+                            None => Some(false),
+                        },
+                        _ => Some(false),
+                    };
+                    if let Some(ones) = leaf {
+                        visiting.remove(&current);
+                        self.all_ones_constants.insert(current, ones);
+                        values.push(if ones { AllOnes::Yes } else { AllOnes::No });
+                    }
+                }
+                Frame::Aggregate(current, index) => {
+                    let answer = values.pop().unwrap_or(AllOnes::No);
+                    if let AllOnes::Yes = answer {
+                        let next = match &self.module.constant(current).kind {
+                            ConstKind::Aggregate(elements) => elements.get(index + 1).copied(),
+                            _ => None,
+                        };
+                        if let Some(element) = next {
+                            stack.push(Frame::Aggregate(current, index + 1));
+                            stack.push(Frame::Eval(element));
+                            continue;
+                        }
+                    }
+                    visiting.remove(&current);
+                    match answer {
+                        AllOnes::Pending(slot) => {
+                            self.all_ones_blocked.insert(current, (index, slot));
+                        }
+                        AllOnes::Yes | AllOnes::No => {
+                            self.all_ones_blocked.remove(&current);
+                            self.all_ones_constants
+                                .insert(current, matches!(answer, AllOnes::Yes));
+                        }
+                    }
+                    values.push(answer);
+                }
+            }
+        }
+        values.pop().unwrap_or(AllOnes::No)
+    }
+
+    fn fold_bitcast(
+        &mut self,
+        target: TypeId,
+        source_ty: TypeId,
+        value: ConstId,
+    ) -> Option<ConstKind> {
+        let answer = self.all_ones_answer(value);
+        if let AllOnes::Pending(_) = answer {
+            self.pending_bitcast = Some((target, source_ty, value));
+            return None;
+        }
+        if let AllOnes::Yes = answer {
+            // FoldBitCast: an all-ones value casts to the all-ones value of
+            // the target type, a vector's as a splat of its element's.
+            let element = match self.module.types.get(target) {
+                Type::Vector { elem, .. } => *elem,
+                _ => target,
+            };
+            return match self.module.types.get(element) {
                 Type::Int(width) => Some(ConstKind::Int(int_mask(*width))),
                 Type::Float(llvm_rust_ir::FloatKind::Float) => {
                     Some(ConstKind::Float(u64::from(u32::MAX)))
@@ -8465,7 +9128,9 @@ impl Reader {
             };
             let guid = global_guid(name, global.linkage, source.as_deref());
             let node = guid_node(&mut self.module, guid);
-            let mut attachments = self.module.globals[id].metadata().to_vec();
+            let existing = self.module.globals[id].metadata();
+            let mut attachments = Vec::with_capacity(existing.len() + 1);
+            attachments.extend_from_slice(existing);
             attachments.push(MetadataAttachment {
                 kind: "guid".to_string(),
                 node,
@@ -8486,7 +9151,9 @@ impl Reader {
             };
             let guid = global_guid(name, function.linkage, source.as_deref());
             let node = guid_node(&mut self.module, guid);
-            let mut attachments = self.module.functions[id].metadata().to_vec();
+            let existing = self.module.functions[id].metadata();
+            let mut attachments = Vec::with_capacity(existing.len() + 1);
+            attachments.extend_from_slice(existing);
             attachments.push(MetadataAttachment {
                 kind: "guid".to_string(),
                 node,
@@ -8998,7 +9665,7 @@ impl Reader {
                 block,
                 llvm_rust_ir::Instruction::new(InstKind::ExtractValue {
                     aggregate: Operand::local(result_ty, aggregate),
-                    indices: Box::new([0]),
+                    indices: Arc::from([0]),
                 }),
             );
             function.set_inst_result(extract, Some(extracted));
@@ -9655,7 +10322,7 @@ impl Reader {
                         flags: u8::from(record.code == FUNC_INST_INBOUNDS_GEP_OLD),
                         source_ty,
                         ptr,
-                        indices: indices.into_boxed_slice(),
+                        indices: indices.into(),
                     },
                     Some(result_ty),
                 ))
@@ -10086,7 +10753,7 @@ impl Reader {
                         flags,
                         source_ty,
                         ptr,
-                        indices: indices.into_boxed_slice(),
+                        indices: indices.into(),
                     },
                     Some(result_ty),
                 ))
@@ -10213,7 +10880,7 @@ impl Reader {
                 let call_attr_group = if call_attrs.is_empty() {
                     None
                 } else {
-                    Some(self.attribute_group(&call_attrs)?)
+                    Some(self.list_attribute_group(&call_attrs)?)
                 };
                 Ok((
                     InstKind::Call {
@@ -10302,7 +10969,7 @@ impl Reader {
                 let call_attr_group = if call_attrs.is_empty() {
                     None
                 } else {
-                    Some(self.attribute_group(&call_attrs)?)
+                    Some(self.list_attribute_group(&call_attrs)?)
                 };
                 let empty_attrs = Arc::new(Vec::new());
                 let mut arg_attrs = vec![empty_attrs; args.len()];
@@ -10452,7 +11119,7 @@ impl Reader {
                 let call_attr_group = if call_attrs.is_empty() {
                     None
                 } else {
-                    Some(self.attribute_group(&call_attrs)?)
+                    Some(self.list_attribute_group(&call_attrs)?)
                 };
                 let empty_attrs = Arc::new(Vec::new());
                 let mut arg_attrs = vec![empty_attrs; args.len()];
@@ -10616,7 +11283,7 @@ impl Reader {
                 let call_attr_group = if call_attrs.is_empty() {
                     None
                 } else {
-                    Some(self.attribute_group(&call_attrs)?)
+                    Some(self.list_attribute_group(&call_attrs)?)
                 };
                 let empty_attrs = Arc::new(Vec::new());
                 let mut arg_attrs = vec![empty_attrs; args.len()];
@@ -10996,7 +11663,7 @@ impl Reader {
                 Ok((
                     InstKind::ExtractValue {
                         aggregate,
-                        indices: indices.into_boxed_slice(),
+                        indices: indices.into(),
                     },
                     Some(result),
                 ))
@@ -11023,7 +11690,7 @@ impl Reader {
                         data: Box::new(InsertValueData {
                             aggregate,
                             value,
-                            indices,
+                            indices: indices.into(),
                         }),
                     },
                     Some(aggregate.ty),
@@ -11416,7 +12083,10 @@ fn denormal_fpenv_text(base: (u8, u8), f32_mode: (u8, u8)) -> String {
 }
 
 fn string_attribute_value<'a>(text: &'a str, name: &str) -> Option<Option<&'a str>> {
-    let rest = text.strip_prefix(&format!("\"{name}\""))?;
+    let rest = text
+        .strip_prefix('"')?
+        .strip_prefix(name)?
+        .strip_prefix('"')?;
     if rest.is_empty() {
         return Some(None);
     }
@@ -11425,30 +12095,6 @@ fn string_attribute_value<'a>(text: &'a str, name: &str) -> Option<Option<&'a st
         .strip_prefix('"')?
         .strip_suffix('"')?;
     Some(Some(value))
-}
-
-fn next_unnamed_local_slot(function: &Function) -> u32 {
-    let unnamed =
-        |id: LocalId| function.local_name(id).is_none() || function.local_name_is_slot(id);
-    let mut next = 0;
-    for index in 0..function.param_count() {
-        if unnamed(index as u32) {
-            next += 1;
-        }
-    }
-    for (_, block) in function.blocks_in_order() {
-        if block.name().is_none() || block.name_is_slot() {
-            next += 1;
-        }
-        for inst in &block.insts {
-            if let Some(result) = function.inst_result(*inst)
-                && unnamed(result)
-            {
-                next += 1;
-            }
-        }
-    }
-    next
 }
 
 fn decode_fastmath(bits: u64) -> FastMath {
@@ -11826,6 +12472,105 @@ fn read_vbr6(bytes: &[u8], bit: &mut usize) -> Result<u64> {
     }
 }
 
+/// Replaces each `p<addrspace>` followed by `pointee`'s mangled text in
+/// `name` with `p<addrspace>`, as remangling a typed-pointer intrinsic for
+/// opaque pointers does. The pointee is matched against the name instead of
+/// printing its mangled text: a compact type table can expand to far more
+/// text than the name holds.
+/// Call sites grouped by callee in one flat vector: one small module with a
+/// distinct callee per call would otherwise allocate a `Vec` per callee.
+struct CallSites {
+    offsets: Vec<u32>,
+    sites: Vec<(FuncId, BlockId, InstId)>,
+}
+
+impl CallSites {
+    fn get(&self, callee: FuncId) -> &[(FuncId, BlockId, InstId)] {
+        let start = self.offsets[callee.index()] as usize;
+        let end = self.offsets[callee.index() + 1] as usize;
+        &self.sites[start..end]
+    }
+}
+
+fn strip_pointee_suffix(
+    types: &llvm_rust_ir::TypeTable,
+    name: &mut String,
+    addrspace: u32,
+    pointee: TypeId,
+) {
+    let mut prefix_buf = [0u8; 16];
+    prefix_buf[0] = b'p';
+    let mut digits = [0u8; 10];
+    let mut count = 0;
+    let mut value = addrspace;
+    loop {
+        digits[count] = b'0' + (value % 10) as u8;
+        count += 1;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    for index in (0..count).rev() {
+        prefix_buf[1 + (count - 1 - index)] = digits[index];
+    }
+    let prefix = std::str::from_utf8(&prefix_buf[..1 + count]).expect("prefix is ASCII");
+    let mut search = 0;
+    let mut has_match = false;
+    while let Some(offset) = name[search..].find(prefix) {
+        let after = search + offset + prefix.len();
+        if llvm_rust_ir::mangle_type_matches(types, pointee, &name[after..]).is_some() {
+            has_match = true;
+            break;
+        }
+        search = after;
+    }
+    if !has_match {
+        return;
+    }
+    let mut rewritten = String::with_capacity(name.len());
+    let mut rest = name.as_str();
+    while let Some(offset) = rest.find(prefix) {
+        rewritten.push_str(&rest[..offset]);
+        let after = offset + prefix.len();
+        rewritten.push_str(prefix);
+        rest = match llvm_rust_ir::mangle_type_matches(types, pointee, &rest[after..]) {
+            Some(len) => &rest[after + len..],
+            None => &rest[after..],
+        };
+    }
+    rewritten.push_str(rest);
+    *name = rewritten;
+}
+
+/// Whether `name` has a `p<digits>` followed by more than a `.`: a pointer
+/// suffix that still names its pointee.
+fn has_typed_pointer_suffix(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.iter().enumerate().any(|(index, &byte)| {
+        if byte != b'p' {
+            return false;
+        }
+        let digits = bytes[index + 1..]
+            .iter()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        digits > 0
+            && bytes
+                .get(index + 1 + digits)
+                .is_some_and(|&next| next != b'.')
+    })
+}
+
+/// `Reader::all_ones_answer`: all ones, not all ones, or not known until
+/// the constant slot it names is filled.
+#[derive(Clone, Copy)]
+enum AllOnes {
+    Yes,
+    No,
+    Pending(u32),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -11844,13 +12589,21 @@ mod tests {
             old_pointer_elements: HashMap::new(),
             old_type_elements: HashMap::new(),
             old_function_param_pointees: HashMap::new(),
+            old_function_ret_pointees: HashMap::new(),
+            function_ret_pointees: HashMap::new(),
             old_function_param_types: HashMap::new(),
             old_function_param_types_by_id: HashMap::new(),
             function_param_pointees: HashMap::new(),
+            function_param_pointee_presence: Vec::new(),
             old_type_ids: OldTypeIds::default(),
             constant_type_index: None,
             types: Vec::new(),
             named_type_slots: FastHashSet::default(),
+            all_ones_constants: FastHashMap::default(),
+            unfilled_constants: 0..0,
+            all_ones_blocked: FastHashMap::default(),
+            deferred_bitcasts: FastHashSet::default(),
+            pending_bitcast: None,
             values: Vec::new(),
             pending_globals: Vec::new(),
             pending_personalities: Vec::new(),
@@ -11862,8 +12615,14 @@ mod tests {
             defined_functions: Vec::new(),
             next_body: 0,
             attr_groups,
-            attr_group_texts: HashMap::default(),
+            attr_group_texts: FastHashMap::default(),
+            attr_text_hash_state: RandomState::new(),
             list_attr_groups: FastHashMap::default(),
+            attr_has_implicit_section: FastHashMap::default(),
+            filled_pointer_attrs: FastHashMap::default(),
+            param_needs_fill: FastHashMap::default(),
+            x86_byval_cache: FastHashMap::default(),
+            without_align_cache: std::cell::RefCell::new(FastHashMap::default()),
             asm_cpu: None,
             asm_features: None,
             attr_lists: Vec::new(),
@@ -11896,6 +12655,8 @@ mod tests {
             saw_module_strtab: false,
             summary_type_ids: Vec::new(),
             summary_type_id_vtables: Vec::new(),
+            summary_type_id_vtable_index: FastHashMap::default(),
+            function_attr_list_cache: FastHashMap::default(),
         }
     }
 
@@ -11934,6 +12695,161 @@ mod tests {
             // opaque type.
             assert_eq!(reader.slot_pointee(2), Some(i8_ty));
             assert_eq!(reader.slot_pointee(3), Some(i32_ty));
+        }
+    }
+
+    #[test]
+    fn a_vector_with_a_late_all_ones_element_bitcasts_to_a_splat() {
+        // c0 = i32 -1; c1 = <4 x i32> <c0, c0, c0, c4>; c2, c3 = bitcast c1
+        // to <4 x float>; c4 = i32 -1. C++ folds both bitcasts to
+        // `splat (float -nan(0x3FFFFF))` once c4 is read.
+        let mut reader = test_reader(Vec::new());
+        let i32_ty = reader.module.types.int(32);
+        let v4 = reader.module.types.vector(i32_ty, 4, false);
+        let f32_ty = reader.module.types.float(llvm_rust_ir::FloatKind::Float);
+        let vf = reader.module.types.vector(f32_ty, 4, false);
+        reader.types = vec![i32_ty, v4, f32_ty, vf];
+        let record = |code, operands: Vec<u64>| {
+            Item::Record(Record {
+                code,
+                operands: operands.into(),
+                blob: None,
+            })
+        };
+        let block = Block {
+            id: CONSTANTS_BLOCK,
+            code_len: 4,
+            items: vec![
+                record(CST_SETTYPE, vec![0]),
+                record(CST_INTEGER, vec![3]),
+                record(CST_SETTYPE, vec![1]),
+                record(CST_AGGREGATE, vec![0, 0, 0, 4]),
+                record(CST_SETTYPE, vec![3]),
+                record(CST_CE_CAST, vec![11, 1, 1]),
+                record(CST_CE_CAST, vec![11, 1, 1]),
+                record(CST_SETTYPE, vec![0]),
+                record(CST_INTEGER, vec![3]),
+            ],
+        };
+        reader
+            .read_constants(&block, true)
+            .expect("forward constant reference");
+        for raw in [2, 3] {
+            let constant = reader.module.constant(ConstId::from_raw(raw));
+            assert_eq!(constant.ty, vf);
+            assert_eq!(constant.kind, ConstKind::Float(u64::from(u32::MAX)));
+        }
+    }
+
+    #[test]
+    fn a_bitcast_of_a_deferred_bitcast_folds_in_either_record_order() {
+        // One chain, i32 -1 -> <2 x i16> -> <4 x i8>, with the integer read
+        // last. C++ folds both casts when it materializes them; a second
+        // write and read must find nothing left to fold, so both casts fold
+        // on the first read, whichever of them comes first.
+        let orders: [(&str, Vec<(u64, Vec<u64>)>, u32, u32); 2] = [
+            // c0 = bitcast c2 to <2 x i16>; c1 = bitcast c0 to <4 x i8>.
+            (
+                "source first",
+                vec![
+                    (CST_SETTYPE, vec![1]),
+                    (CST_CE_CAST, vec![11, 0, 2]),
+                    (CST_SETTYPE, vec![2]),
+                    (CST_CE_CAST, vec![11, 1, 0]),
+                ],
+                0,
+                1,
+            ),
+            // c0 = bitcast c1 to <4 x i8>; c1 = bitcast c2 to <2 x i16>.
+            (
+                "user first",
+                vec![
+                    (CST_SETTYPE, vec![2]),
+                    (CST_CE_CAST, vec![11, 1, 1]),
+                    (CST_SETTYPE, vec![1]),
+                    (CST_CE_CAST, vec![11, 0, 2]),
+                ],
+                1,
+                0,
+            ),
+        ];
+        for (order, casts, halves, bytes) in orders {
+            let mut reader = test_reader(Vec::new());
+            let i32_ty = reader.module.types.int(32);
+            let i16_ty = reader.module.types.int(16);
+            let i8_ty = reader.module.types.int(8);
+            let v2i16 = reader.module.types.vector(i16_ty, 2, false);
+            let v4i8 = reader.module.types.vector(i8_ty, 4, false);
+            reader.types = vec![i32_ty, v2i16, v4i8];
+            let mut items: Vec<Item> = casts
+                .into_iter()
+                .chain([(CST_SETTYPE, vec![0]), (CST_INTEGER, vec![3])])
+                .map(|(code, operands)| {
+                    Item::Record(Record {
+                        code,
+                        operands: operands.into(),
+                        blob: None,
+                    })
+                })
+                .collect();
+            let block = Block {
+                id: CONSTANTS_BLOCK,
+                code_len: 4,
+                items: std::mem::take(&mut items),
+            };
+            reader
+                .read_constants(&block, true)
+                .unwrap_or_else(|error| panic!("{order}: {error}"));
+            let halves = reader.module.constant(ConstId::from_raw(halves));
+            assert_eq!(
+                (halves.ty, &halves.kind),
+                (v2i16, &ConstKind::Int(0xffff)),
+                "{order}"
+            );
+            let bytes = reader.module.constant(ConstId::from_raw(bytes));
+            assert_eq!(
+                (bytes.ty, &bytes.kind),
+                (v4i8, &ConstKind::Int(0xff)),
+                "{order}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_filled_all_ones_slot_folds_after_a_forward_reference() {
+        // v0 = bitcast (v1), read before v1 is; v1 = i32 -1; v2 = bitcast
+        // (v1). v0 met v1 as an unfilled slot: that must not be remembered
+        // as "not all ones", or v2 would not fold. v0 itself folds once the
+        // block is read, as C++ folds a forward reference when it
+        // materializes it.
+        let mut reader = test_reader(Vec::new());
+        let i32_ty = reader.module.types.int(32);
+        reader.types = vec![i32_ty];
+        let record = |code, operands: Vec<u64>| {
+            Item::Record(Record {
+                code,
+                operands: operands.into(),
+                blob: None,
+            })
+        };
+        let block = Block {
+            id: CONSTANTS_BLOCK,
+            code_len: 4,
+            items: vec![
+                record(CST_SETTYPE, vec![0]),
+                record(CST_CE_CAST, vec![11, 0, 1]),
+                record(CST_INTEGER, vec![3]), // -1, as a signed VBR
+                record(CST_CE_CAST, vec![11, 0, 1]),
+            ],
+        };
+        reader
+            .read_constants(&block, true)
+            .expect("forward constant reference");
+        for raw in [0, 2] {
+            assert_eq!(
+                reader.module.constant(ConstId::from_raw(raw)).kind,
+                ConstKind::Int(u128::from(u32::MAX))
+            );
         }
     }
 
@@ -11987,6 +12903,70 @@ mod tests {
         assert_eq!(
             reader.module.constant(ConstId::from_raw(1)).kind,
             ConstKind::Null
+        );
+    }
+
+    #[test]
+    fn a_forward_zero_index_folds_a_bitcode_gep() {
+        let mut reader = test_reader(Vec::new());
+        let ptr_ty = reader.module.types.pointer();
+        let i8_ty = reader.module.types.int(8);
+        let i32_ty = reader.module.types.int(32);
+        reader.types = vec![ptr_ty, i8_ty, i32_ty];
+        let block = Block {
+            id: CONSTANTS_BLOCK,
+            code_len: 4,
+            items: vec![
+                Item::Record(Record {
+                    code: CST_SETTYPE,
+                    operands: vec![0].into(),
+                    blob: None,
+                }),
+                Item::Record(Record {
+                    code: CST_CE_GEP,
+                    operands: vec![1, 0, 0, 3, 2, 1].into(),
+                    blob: None,
+                }),
+                Item::Record(Record {
+                    code: CST_SETTYPE,
+                    operands: vec![2].into(),
+                    blob: None,
+                }),
+                Item::Record(Record {
+                    code: CST_CE_CAST,
+                    operands: vec![11, 2, 2].into(),
+                    blob: None,
+                }),
+                Item::Record(Record {
+                    code: CST_SETTYPE,
+                    operands: vec![2].into(),
+                    blob: None,
+                }),
+                Item::Record(Record {
+                    code: CST_NULL,
+                    operands: Vec::new().into(),
+                    blob: None,
+                }),
+                Item::Record(Record {
+                    code: CST_SETTYPE,
+                    operands: vec![0].into(),
+                    blob: None,
+                }),
+                Item::Record(Record {
+                    code: CST_NULL,
+                    operands: Vec::new().into(),
+                    blob: None,
+                }),
+            ],
+        };
+        reader
+            .read_constants(&block, true)
+            .expect("forward zero GEP index");
+        reader.module.fold_trivial_constants();
+        assert_eq!(
+            reader.module.constant(ConstId::from_raw(0)).kind,
+            ConstKind::Null,
+            "GEP was not folded through its later zero index"
         );
     }
 
@@ -12081,6 +13061,41 @@ mod tests {
         let second_group = reader.attribute_group(&second).expect("second group");
         assert_eq!(first_group, second_group);
         assert_eq!(reader.module.attr_groups().len(), 1);
+    }
+
+    #[test]
+    fn a_repeated_group_after_a_merge_restores_its_value() {
+        let mut reader = test_reader(vec![
+            (1, 1, vec![attr("align 8")]),
+            (2, 1, vec![attr("align 32")]),
+        ]);
+        let block = Block {
+            id: PARAMATTR_BLOCK,
+            code_len: 0,
+            items: vec![Item::Record(attr_list_record(&[1, 2, 1]))],
+        };
+        reader.read_attr_lists(&block).expect("read attr lists");
+        let list = reader.attribute_list(1).expect("attribute list");
+        let arg = list
+            .iter()
+            .find(|(index, _)| *index == 1)
+            .expect("argument attributes");
+        assert_eq!(arg.1.as_ref(), &[attr("align 8")]);
+    }
+
+    #[test]
+    fn a_cyclic_aggregate_is_not_all_ones() {
+        let mut reader = test_reader(Vec::new());
+        let i32_ty = reader.module.types.int(32);
+        let aggregate_ty = reader.module.types.array(i32_ty, 1);
+        let first = reader.module.add_constant_slot(aggregate_ty);
+        let second = reader.module.add_constant_slot(aggregate_ty);
+        reader.module.constants[first] =
+            Constant::new(aggregate_ty, ConstKind::Aggregate(vec![second]));
+        reader.module.constants[second] =
+            Constant::new(aggregate_ty, ConstKind::Aggregate(vec![first]));
+        assert!(!reader.constant_is_all_ones(first));
+        assert!(!reader.constant_is_all_ones(second));
     }
 
     #[test]

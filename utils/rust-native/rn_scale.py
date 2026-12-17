@@ -21,6 +21,11 @@ the machine matters little:
   rust dis (C++)   llvm-dis-rust on the bitcode C++ llvm-as wrote  (--cxx-bin)
   C++ as, C++ dis  the oracle, for comparison                      (--cxx-bin)
 
+A shape marked reader-only measures the parser, writer and reader but not
+printing: some inputs, like many functions sharing one wide parameter group,
+must expand that group into every function when printed, so only the tools
+whose output is linear in the input are measured.
+
 A bitcode shape writes the bitcode itself (rn_typed_bitcode.py), for what
 no llvm-as writes: typed pointers, or one constant shared by many users.
 It is measured with llvm-dis only:
@@ -29,12 +34,18 @@ It is measured with llvm-dis only:
   rust dis -d      llvm-dis-rust -disable-output (reader only)
   C++ dis          the oracle, for comparison                      (--cxx-bin)
 
---check fails when a Rust tool fails on a shape, or grows more than
---max-growth times from N to 8N while taking at least --min-ms at 8N (below
-that, process start-up dominates). A shape over the limit is measured again
-with three times the runs before it counts: a linear tool grows 5 to 10
-times, a quadratic one about 64, and the second measurement keeps a noisy
-machine from failing the first kind.
+--check fails when a Rust tool fails on a shape, or grows faster than its
+input while taking at least --min-ms at 8N (below that, process start-up
+dominates). The growth is normalized to an 8x input: shapes with numbered
+names make the larger source more than 8 times larger (8.9x for some), and a
+linear tool grows with those bytes, not with the count. With G the input
+growth, the gate fails when T(8N)/T(N) > G * --max-growth / 8, so the default
+--max-growth 8 allows no time growth per byte. A shape over the limit is
+measured again with three times the runs before it counts: a linear tool
+grows 5 to 10 times, a quadratic one about 64, and the second measurement
+keeps a noisy machine from failing the first kind. The limit of 8 is the
+ideal ratio for an 8x input; n log n (10.4 at N=1,000) and n^1.5 (22.6) both
+fail, and the worst measured shape is about 7.9x.
 """
 
 from __future__ import annotations
@@ -60,9 +71,9 @@ def rejected(fn):
     return fn
 
 
-def shape(base, rust_only=False):
+def shape(base, rust_only=False, reader_only=False):
     def wrap(fn):
-        SHAPES[fn.__name__.rstrip("_")] = (base, fn, rust_only)
+        SHAPES[fn.__name__.rstrip("_")] = (base, fn, rust_only, reader_only)
         return fn
 
     return wrap
@@ -253,6 +264,18 @@ def constexpr_operands(n):
     return s + "@a = global [%d x ptr] [" % n + ", ".join(f"ptr getelementptr (i8, ptr @base, i64 {k})" for k in range(n)) + "]\n"
 
 
+@shape(4000, rust_only=True)
+def removed_constexpr_per_function(n):
+    # One removed constant expression per small function. Expansion picks a
+    # fresh `constexpr` local in each function; a module-wide dense bitmap
+    # per function makes that n * n.
+    s = "@foo = global i32 0\n"
+    for k in range(n):
+        s += f"define i32 @f{k}() {{\nentry:\n"
+        s += f"  ret i32 or (i32 ptrtoint (ptr @foo to i32), i32 {k + 1})\n}}\n"
+    return s
+
+
 @shape(4000)
 def aliases(n):
     return "@g = global i32 0\n" + "".join(f"@a{k} = alias i32, ptr @g\n" for k in range(n))
@@ -297,8 +320,10 @@ def landingpad_clauses(n):
     return s + "\n  resume { ptr, i32 } %x\n}\n"
 
 
-@shape(4000)
+@shape(2000)
 def attribute_groups(n):
+    # N=2000 keeps the 8N module below the cache cliff, where memory
+    # bandwidth would dominate the attribute-group scan.
     s = "".join(f"declare void @f{k}() #{k}\n" for k in range(n))
     return s + "".join(f'attributes #{k} = {{ nounwind "k{k}"="v" }}\n' for k in range(n))
 
@@ -322,10 +347,68 @@ def metadata_tuple_wide(n):
     return "!n = !{!0}\n!0 = !{" + ", ".join(f"i32 {k}" for k in range(n)) + "}\n"
 
 
+@shape(1000)
+def metadata_nested_constant(n):
+    # One metadata operand wraps a chain of single-field named structs. Keying
+    # each aggregate by a deep copy of its children makes the cache quadratic
+    # in the nesting depth.
+    s = "%s0 = type { i32 }\n"
+    for k in range(1, n + 1):
+        s += f"%s{k} = type {{ %s{k - 1} }}\n"
+    value = "%s0 { i32 1 }"
+    for k in range(1, n + 1):
+        value = f"%s{k} {{ {value} }}"
+    return s + f"!root = !{{!0}}\n!0 = !{{{value}}}\n"
+
+
 @shape(4000)
 def metadata_nodes(n):
     s = "!n = !{" + ", ".join(f"!{k}" for k in range(n)) + "}\n"
     return s + "".join(f"!{k} = !{{i32 {k}}}\n" for k in range(n))
+
+
+@shape(2000)
+def self_referential_metadata(n):
+    # Every node points at itself. The canonicalizer must not look for an
+    # earlier twin of each node: no earlier node can project to a later one.
+    s = "".join(f"!{k} = !{{!{k}}}\n" for k in range(n))
+    return s + "!n = !{" + ", ".join(f"!{k}" for k in range(n)) + "}\n"
+
+
+@shape(2000)
+def self_referential_with_candidates(n):
+    # n plain nodes defined before n self-referential nodes. Projecting every
+    # earlier candidate for every self node is quadratic; candidates are
+    # indexed by the child they name.
+    s = "".join(f'!{k} = !{{!"s{k}"}}\n' for k in range(n))
+    s += "".join(f"!{n + k} = !{{!{n + k}}}\n" for k in range(n))
+    s += "!z = !{" + ", ".join(f"!{n + k}" for k in range(n)) + "}\n"
+    return s
+
+
+@shape(2000)
+def self_referential_merge_pairs(n):
+    # A candidate and a self-referential node with the same creation key in
+    # each pair. Rescanning candidates, or rewriting every node representative,
+    # once per merge is quadratic; both are indexed or deferred to `canonical`.
+    s = ""
+    for k in range(n):
+        s += f"!{2 * k} = !{{!{2 * k + 1}}}\n!{2 * k + 1} = !{{!{2 * k + 1}}}\n"
+    s += "!z = !{" + ", ".join(f"!{2 * k + 1}" for k in range(n)) + "}\n"
+    return s
+
+
+@shape(2000)
+def forward_group_projection(n):
+    # Many nodes share one creation key (a forward reference), then one
+    # self-referential node projects each of them. Expanding the whole
+    # historical group per projection is quadratic; a group projects to its
+    # earliest member plus any member that redirects outside the group.
+    s = "".join(f"!{k} = !{{!{n}}}\n" for k in range(n))
+    s += f"!{n} = !{{i32 0}}\n"
+    s += "".join(f"!{n + 1 + k} = !{{!{n + 1 + k}, !{k}}}\n" for k in range(n))
+    s += "!z = !{" + ", ".join(f"!{n + 1 + k}" for k in range(n)) + "}\n"
+    return s
 
 
 @shape(4000)
@@ -363,7 +446,7 @@ def alias_scope_list_shared(n):
     return s + "".join(f"!{k + 2} = distinct !{{!{k + 2}, !1}}\n" for k in range(n))
 
 
-@shape(8000, rust_only=True)
+@shape(4000, rust_only=True)
 @rejected
 def alias_scope_wide_shared(n):
     # One invalid scope of n operands in n different noalias lists. The
@@ -406,6 +489,121 @@ def debug_locations(n):
     return s + "".join(f"!{k + 10} = !DILocation(line: {k + 1}, column: 1, scope: !4)\n" for k in range(n))
 
 
+@shape(2000, rust_only=True)
+def callee_many_attachments_many_calls(n):
+    # A defined callee with n non-debug attachments, called n times. Looking
+    # for its debug subprogram on every call is n * n; cache it per callee.
+    s = "define void @callee() "
+    s += " ".join(f"!k{k} !7" for k in range(n))
+    s += " {\n  ret void\n}\n"
+    s += "define void @f() !dbg !4 {\n"
+    s += "".join("  call void @callee()\n" for _ in range(n))
+    s += "  ret void\n}\n" + DEBUG_HEAD + "!7 = !{}\n"
+    return s
+
+
+@shape(2000)
+def debug_inlined_chain(n):
+    # One deep inlinedAt chain, shared by n instructions. Walking the chain
+    # once per instruction is quadratic; caching per function is linear.
+    base = 10
+    s = "define void @f(ptr %p) !dbg !4 {\n"
+    s += "".join(f"  store i32 {k}, ptr %p, !dbg !{base + n - 1}\n" for k in range(n))
+    s += "  ret void\n}\n" + DEBUG_HEAD
+    s += f"!{base} = !DILocation(line: 1, scope: !4)\n"
+    s += f"!7 = distinct !DISubprogram(name: \"g\", scope: !1, file: !1, line: 1, type: !5, unit: !0, spFlags: DISPFlagDefinition)\n"
+    for k in range(1, n):
+        s += f"!{base + k} = !DILocation(line: {k + 1}, scope: !7, inlinedAt: !{base + k - 1})\n"
+    return s
+
+
+@shape(2000)
+def debug_merge_chain(n):
+    # Two identical inlinedAt chains: the shared tail merges first, then one
+    # parent per pass becomes equal. Re-scanning every node per pass is
+    # quadratic; following only the merged node's parents is linear.
+    a = 10
+    b = 100_000
+    s = f"define void @f() !dbg !4 {{\n  ret void, !dbg !{a}\n}}\n" + DEBUG_HEAD
+    for base in (a, b):
+        for k in range(n):
+            tail = f", inlinedAt: !{base + k + 1}" if k + 1 < n else ""
+            s += f"!{base + k} = !DILocation(line: 1, scope: !4{tail})\n"
+    return s
+
+
+@shape(2000)
+def generic_debug_merge_chain(n):
+    # Two identical GenericDINode operand chains merge one level per pass.
+    # Re-scanning every node per pass is quadratic; only the merged node's
+    # parents can become equal, so the work is linear.
+    a = 10
+    b = 100_000
+    s = ""
+    for base in (a, b):
+        for k in range(n):
+            tail = f", operands: {{!{base + k + 1}}}" if k + 1 < n else ""
+            s += f"!{base + k} = !GenericDINode(tag: DW_TAG_entry_point{tail})\n"
+    return s
+
+
+@shape(2000)
+def byval_distinct_types(n):
+    # Every function has a distinct structural type in a byval attribute.
+    # Resolving each text by scanning the type table is quadratic; indexing
+    # the table once keeps the writer linear.
+    return "".join(
+        f"define void @f{k}(ptr byval([{k + 1} x i8]) %p) {{\n  ret void\n}}\n"
+        for k in range(n)
+    )
+
+
+@shape(10000)
+def loop_metadata_chain(n):
+    # A deep llvm.loop metadata chain, stripped after invalid debug info.
+    # Recursing once per link overflows the stack; an explicit stack is linear.
+    s = '!llvm.module.flags = !{!0}\n!0 = !{i32 2, !"Debug Info Version", i32 3}\n'
+    s += '!llvm.dbg.foo = !{!1}\n!1 = !{!"x"}\n!10 = !{!11}\n'
+    for k in range(11, 10 + n):
+        s += f"!{k} = !{{!{k + 1}}}\n"
+    s += f'!{10 + n} = !{{!"llvm.loop.unroll.disable"}}\n'
+    s += "define void @f(i1 %c) {\nentry:\n"
+    s += "  br i1 %c, label %a, label %b, !llvm.loop !10\na:\n  ret void\nb:\n  ret void\n}\n"
+    return s
+
+
+@shape(1000)
+def loop_metadata_cyclic_diamond(n):
+    # Cyclic loop metadata with a diamond at every level. Re-walking a
+    # context-dependent false answer doubles the work per level; one visited
+    # set per loop ID keeps it linear.
+    s = '!llvm.dbg.cu = !{}\n!0 = distinct !{!0, !1}\n'
+    next_id = 1
+    for _ in range(n):
+        a, b, c, nxt = next_id, next_id + 1, next_id + 2, next_id + 3
+        s += f"!{a} = distinct !{{!{b}, !{c}}}\n"
+        s += f"!{b} = distinct !{{!{nxt}, !0}}\n"
+        s += f"!{c} = distinct !{{!{nxt}, !0}}\n"
+        next_id = nxt
+    s += f'!{next_id} = distinct !{{!0, !"llvm.loop.mustprogress"}}\n'
+    s += "define void @f() {\nentry:\n  br label %loop\nloop:\n"
+    s += "  br label %loop, !llvm.loop !0\n}\n"
+    return s
+
+
+@shape(1000)
+def loop_metadata_shared_chain(n):
+    # n distinct loop IDs share one location-free chain of n tuples. A walk
+    # per loop ID that keeps no answer across loop IDs costs n * n.
+    s = "!llvm.dbg.cu = !{}\n"
+    for k in range(n):
+        s += f"define void @f{k}() {{\nentry:\n  br label %loop\nloop:\n"
+        s += f"  br label %loop, !llvm.loop !{k}\n}}\n"
+    s += "".join(f"!{k} = distinct !{{!{k}, !{n}}}\n" for k in range(n))
+    s += "".join(f'!{n + i} = !{{!"llvm.loop.x{i}", !{n + i + 1}}}\n' for i in range(n - 1))
+    return s + f'!{2 * n - 1} = !{{!"llvm.loop.mustprogress"}}\n'
+
+
 @shape(2000)
 def debug_records(n):
     s = "define void @f(i32 %a) !dbg !4 {\n"
@@ -428,6 +626,18 @@ def records_on_one_instruction(n):
 def module_flags(n):
     s = "!llvm.module.flags = !{" + ", ".join(f"!{k}" for k in range(n)) + "}\n"
     return s + "".join(f"!{k} = !{{i32 1, !\"f{k}\", i32 {k}}}\n" for k in range(n))
+
+
+@shape(2000)
+def global_attachments_with_module_flags(n):
+    # One global attachment per flag: each attachment asks whether the module
+    # has a debug compile unit or a debug-info version. Rescanning named
+    # metadata per attachment made writing quadratic.
+    s = "".join(f"@g{k} = global i32 0, !dbg !0\n" for k in range(n))
+    s += "!0 = !{}\n"
+    s += "".join(f"!{k + 1} = !{{i32 2, !\"flag{k}\", i32 0}}\n" for k in range(n))
+    s += "!llvm.module.flags = !{" + ", ".join(f"!{k + 1}" for k in range(n)) + "}\n"
+    return s
 
 
 @shape(2000)
@@ -521,6 +731,21 @@ def uselistorder_wide(n):
     return s
 
 
+@shape(1000)
+def uselistorder_per_function(n):
+    # Each function has its own order. Printing must group orders by function;
+    # scanning the module's orders for every function costs n^2. N=1000
+    # keeps the 8N module below the cache cliff.
+    s = ""
+    for k in range(n):
+        s += f"define i32 @f{k}(i32 %a) {{\nentry:\n"
+        s += f"  %x{k} = add i32 %a, 0\n"
+        s += f"  %y{k} = add i32 %a, 1\n"
+        s += f"  ret i32 %x{k}\n"
+        s += "  uselistorder i32 %a, { 1, 0 }\n}\n"
+    return s
+
+
 @shape(2000)
 def upgraded_intrinsic_calls(n):
     # The old name is remangled for opaque pointers on every module load.
@@ -553,11 +778,12 @@ def bit_count_spellings(n):
     return s
 
 
-@shape(1000)
+@shape(500)
 def independent_intrinsic_merges_with_orders(n):
     # Every overload has its own canonical declaration, old spelling and
     # directive. A rebuild that rescans all directives per merged declaration
-    # compares N directives N times.
+    # compares N directives N times. N=500 keeps the 8N module below the
+    # cache cliff, where memory bandwidth would dominate the pass itself.
     s = ""
     for k in range(n):
         w = 8 * (k + 1)
@@ -578,6 +804,31 @@ def fp16_conversions_one_block(n):
     # block, placing them must not scan the block once per call.
     s = "declare i16 @llvm.convert.to.fp16(float)\ndefine void @f(float %x) {\n"
     s += "".join(f"  %r{k} = call i16 @llvm.convert.to.fp16(float %x)\n" for k in range(n))
+    return s + "  ret void\n}\n"
+
+
+@shape(2000)
+def struct_return_calls(n):
+    # One caller calls n old struct-return intrinsics: rewriting its block
+    # once per declaration made the pass quadratic. The names use a fixed
+    # width so the input itself grows exactly 8x, not 8.18x from longer
+    # indices, which would fail a linear tool. N=2000 keeps the 8N module
+    # below the cache cliff.
+    s = "%struct.S = type { i32, i32 }\n"
+    for k in range(n):
+        s += f"declare %struct.S @llvm.aarch64.neon.ld{k:06d}.v8i8.p0(ptr)\n"
+    s += "define void @f(ptr %p) {\n"
+    for k in range(n):
+        s += f"  %r{k:06d} = call %struct.S @llvm.aarch64.neon.ld{k:06d}.v8i8.p0(ptr %p)\n"
+    return s + "  ret void\n}\n"
+
+
+@shape(4000)
+def nvvm_fresh_locals(n):
+    # Each upgrade inserts casts with new slot locals; finding the next slot
+    # must not scan every local already added.
+    s = "declare float @llvm.nvvm.h2f(i16)\ndefine void @f(i16 %x) {\n"
+    s += "".join(f"  %r{k} = call float @llvm.nvvm.h2f(i16 %x)\n" for k in range(n))
     return s + "  ret void\n}\n"
 
 
@@ -636,6 +887,78 @@ def shared_long_attribute(n):
     return s + "".join(f"define void @f{k}() #0 {{\n  ret void\n}}\n" for k in range(n))
 
 
+@shape(1000)
+def shared_wide_attribute_group(n):
+    # n functions sharing one group with n attributes: expanding, joining or
+    # copying the group per function is quadratic.
+    attrs = " ".join(f'"a{k}"' for k in range(n))
+    return f"attributes #0 = {{ {attrs} }}\n" + "".join(
+        f"define void @f{k}() #0 {{\n  ret void\n}}\n" for k in range(n)
+    )
+
+
+@shape(1000, rust_only=True)
+def shared_wide_parameter_group_calls(n):
+    # n calls to one declaration whose parameter group has n attributes: the
+    # verifier expanded that group again for every call. Rust only: C++ text
+    # has no `#N` on a parameter ("expected ')' at end of argument list"),
+    # which only llvm-rs's parser accepts.
+    attrs = " ".join(f'"a{k}"' for k in range(n))
+    s = f"attributes #0 = {{ {attrs} }}\ndeclare void @g(i32 #0)\n"
+    s += "define void @f() {\n"
+    s += "".join("  call void @g(i32 0)\n" for _ in range(n))
+    return s + "  ret void\n}\n"
+
+
+@shape(4000, rust_only=True, reader_only=True)
+def shared_wide_param_group_functions(n):
+    # n functions sharing one wide parameter group. Printing expands the group
+    # into every declaration, so only the parser, writer and reader are
+    # measured: each of them must scan the group once, not once per function.
+    # Rust only, for the `#N` on a parameter that C++ text has no syntax for.
+    attrs = " ".join(f'"a{k}"' for k in range(n))
+    return f"attributes #0 = {{ {attrs} }}\n" + "".join(
+        f"declare void @g{k}(i32 #0)\n" for k in range(n)
+    )
+
+
+@shape(1000)
+def shared_wide_call_group(n):
+    # n calls sharing one group with n attributes.
+    attrs = " ".join(f'"a{k}"' for k in range(n))
+    s = f"attributes #0 = {{ {attrs} }}\ndeclare void @g()\ndefine void @f() {{\n"
+    s += "".join("  call void @g() #0\n" for _ in range(n))
+    return s + "  ret void\n}\n"
+
+
+@shape(1000)
+def shared_wide_function_group_align(n):
+    # n functions sharing one group of n attributes and `align=16`, which
+    # becomes each function's alignment: splitting the alignment out of the
+    # shared list again for every function copies the whole list.
+    attrs = " ".join(f'"a{k}"' for k in range(n))
+    s = f"attributes #0 = {{ {attrs} align=16 }}\n"
+    return s + "".join(f"define void @f{k}() #0 {{\n  ret void\n}}\n" for k in range(n))
+
+
+@shape(1000)
+def shared_wide_global_group(n):
+    # n globals sharing one group with n attributes.
+    attrs = " ".join(f'"a{k}"' for k in range(n))
+    s = f"attributes #0 = {{ {attrs} }}\n"
+    return s + "".join(f"@g{k} = global i32 0 #0\n" for k in range(n))
+
+
+@shape(1000)
+def shared_wide_call_group_with_arg_attrs(n):
+    # n call attribute lists that share a wide group and add one distinct
+    # argument attribute each: seeding the group per list is quadratic.
+    attrs = " ".join(f'"a{k}"' for k in range(n))
+    s = f"attributes #0 = {{ {attrs} }}\ndeclare void @g(i32)\ndefine void @f() {{\n"
+    s += "".join(f'  call void @g(i32 "b{k}" 0) #0\n' for k in range(n))
+    return s + "  ret void\n}\n"
+
+
 @shape(2000)
 def gc_names(n):
     return "".join(f'define void @f{k}() gc "g{k}" {{\n  ret void\n}}\n' for k in range(n))
@@ -663,6 +986,21 @@ def callbr_dests(n):
     s += ", ".join(f"label %i{k}" for k in range(n))
     s += "]\nd:\n  ret void\n"
     s += "".join(f"i{k}:\n  ret void\n" for k in range(n))
+    return s + "}\n"
+
+
+@shape(4000, rust_only=True)
+def switch_phi_constexprs(n):
+    # One switch edge per target, each phi taking a removed constexpr: the
+    # switch must be rewritten once, not once per edge.
+    s = "@foo = global i32 0\ndefine i32 @f(i32 %x) {\nentry:\n  switch i32 %x, label %c0 ["
+    s += "".join(f" i32 {k}, label %c{k}" for k in range(1, n))
+    s += " ]\n"
+    for k in range(n):
+        s += (
+            f"c{k}:\n  %r{k} = phi i32 [ or (i32 ptrtoint (ptr @foo to i32), i32 {k + 1}), %entry ]\n"
+            f"  ret i32 %r{k}\n"
+        )
     return s + "}\n"
 
 
@@ -702,6 +1040,34 @@ def shared_splat_elements(n):
 def shared_zero_elements(n):
     """A global [N x [N x i32]] of one shared zero array."""
     return rn_typed_bitcode.shared_zero_elements(n)
+
+
+@shape(2000)
+def shared_zero_dag(n):
+    """N nested [2 x ...] zero arrays, each constant used twice by the next."""
+    return rn_typed_bitcode.shared_zero_dag(n)
+
+
+@shape(2000)
+def forward_vector_bitcasts(n):
+    """N bitcasts of one N-lane all-ones vector whose last lane is defined
+    after them: a provisional answer must not be recomputed per bitcast."""
+    return rn_typed_bitcode.forward_vector_bitcasts(n)
+
+
+@shape(2000)
+def chained_deferred_bitcasts(n):
+    """N bitcasts, each of the next, the last of an all-ones constant defined
+    after them: each waits on its source, and the chain must fold without a
+    walk of it per bitcast."""
+    return rn_typed_bitcode.chained_deferred_bitcasts(n)
+
+
+@shape(1000)
+def legacy_struct_access(n):
+    """N typed-pointer struct-access declarations, one per struct: remangling
+    each must not scan every pointer type of the module."""
+    return rn_typed_bitcode.legacy_struct_access(n)
 
 
 def pin_to_one_cpu() -> None:
@@ -752,15 +1118,24 @@ def best_of(
     return best, ""
 
 
-def measure(args, name: str, size: int, generate, rust_only: bool, runs: int) -> tuple[dict, dict]:
+def measure(
+    args, name: str, size: int, generate, rust_only: bool, reader_only: bool, runs: int
+) -> tuple[dict, dict, dict]:
     rust = args.rust_bin
     times: dict[str, float | None] = {}
     errors: dict[str, str] = {}
+    input_bytes: dict[str, int] = {}
 
     def record(key, command, reject=False):
         times[key], error = best_of(command, runs, args.timeout, reject)
         if error:
             errors[key] = error
+        else:
+            try:
+                input_bytes[key] = os.path.getsize(command[-1])
+            except OSError:
+                # The faked tools in the tests do not write their output.
+                input_bytes[key] = len(generated.encode())
 
     generated = generate(size)
     if isinstance(generated, bytes):
@@ -770,16 +1145,26 @@ def measure(args, name: str, size: int, generate, rust_only: bool, runs: int) ->
         record("rust dis -d", [str(rust / "llvm-dis-rust"), "-disable-output", str(bitcode)])
         if args.cxx_bin and not rust_only:
             record("C++ dis", [str(args.cxx_bin / "llvm-dis"), "-o", os.devnull, str(bitcode)])
-        return times, errors
+        return times, errors, input_bytes
     source = args.out / f"{name}-{size}.ll"
     source.write_text(generated)
     if name in REJECTED:
         record("rust as", [str(rust / "llvm-as-rust"), "-o", os.devnull, str(source)], True)
         if args.cxx_bin and not rust_only:
             record("C++ as", [str(args.cxx_bin / "llvm-as"), "-o", os.devnull, str(source)], True)
-        return times, errors
+        return times, errors, input_bytes
     rust_bc = source.with_suffix(".r.bc")
     cxx_bc = source.with_suffix(".c.bc")
+
+    if reader_only:
+        record("rust as", [str(rust / "llvm-as-rust"), "-o", str(rust_bc), str(source)])
+        record(
+            "rust as -nv",
+            [str(rust / "llvm-as-rust"), "-disable-verify", "-o", os.devnull, str(source)],
+        )
+        if "rust as" not in errors:
+            record("rust dis -d", [str(rust / "llvm-dis-rust"), "-disable-output", str(rust_bc)])
+        return times, errors, input_bytes
 
     record("rust as", [str(rust / "llvm-as-rust"), "-o", str(rust_bc), str(source)])
     record("rust as -nv", [str(rust / "llvm-as-rust"), "-disable-verify", "-o", os.devnull, str(source)])
@@ -791,7 +1176,7 @@ def measure(args, name: str, size: int, generate, rust_only: bool, runs: int) ->
         if "C++ as" not in errors:
             record("C++ dis", [str(args.cxx_bin / "llvm-dis"), "-o", os.devnull, str(cxx_bc)])
             record("rust dis (C++)", [str(rust / "llvm-dis-rust"), "-o", os.devnull, str(cxx_bc)])
-    return times, errors
+    return times, errors, input_bytes
 
 
 def positive_int(text: str) -> int:
@@ -810,14 +1195,22 @@ def main() -> int:
     parser.add_argument("--shape", action="append", default=[], help="only this shape (repeatable)")
     parser.add_argument("--runs", type=positive_int, default=3, help="runs per tool and size, best taken")
     parser.add_argument("--timeout", type=float, default=120.0, help="seconds per run")
-    parser.add_argument("--max-growth", type=float, default=24.0)
-    parser.add_argument("--min-ms", type=float, default=25.0)
+    parser.add_argument(
+        "--max-growth",
+        type=float,
+        default=8.0,
+        help="time per input byte: 8 allows none (default), 10 allows 25%%",
+    )
+    parser.add_argument(
+        "--min-ms", type=float, default=25.0, help="skip shapes faster than this at 8N"
+    )
     parser.add_argument("--check", action="store_true", help="exit 1 on a failure or super-linear growth")
     parser.add_argument("--list", action="store_true", help="list the shapes and exit")
     args = parser.parse_args()
     if args.list:
-        for name, (base, _, rust_only) in SHAPES.items():
-            print(f"{name:28s} N={base}{'  (Rust only)' if rust_only else ''}")
+        for name, (base, _, rust_only, reader_only) in SHAPES.items():
+            note = "  (reader only)" if reader_only else "  (Rust only)" if rust_only else ""
+            print(f"{name:28s} N={base}{note}")
         return 0
     unknown = [name for name in args.shape if name not in SHAPES]
     if unknown:
@@ -825,30 +1218,56 @@ def main() -> int:
     args.out.mkdir(parents=True, exist_ok=True)
 
     problems = []
-    for name, (base, generate, rust_only) in SHAPES.items():
+    for name, (base, generate, rust_only, reader_only) in SHAPES.items():
         if args.shape and name not in args.shape:
             continue
-        small, small_errors = measure(args, name, base, generate, rust_only, args.runs)
-        large, large_errors = measure(args, name, base * 8, generate, rust_only, args.runs)
+        small, small_errors, small_bytes = measure(
+            args, name, base, generate, rust_only, reader_only, args.runs
+        )
+        large, large_errors, large_bytes = measure(
+            args, name, base * 8, generate, rust_only, reader_only, args.runs
+        )
+
+        def input_growth(key: str) -> float:
+            small_size = small_bytes.get(key, 0)
+            large_size = large_bytes.get(key, 0)
+            return large_size / small_size if small_size and large_size else 1.0
 
         def too_fast_growing() -> list[str]:
-            return [
-                key
-                for key in small
-                if key.startswith("rust")
-                and small.get(key)
-                and large.get(key) is not None
-                and large[key] * 1000 >= args.min_ms
-                and large[key] / small[key] > args.max_growth
-            ]
+            # Compare time and bytes by cross multiplication: a linear tool
+            # has large_time/small_time <= large_bytes/small_bytes, and
+            # --max-growth 8 means no growth per byte.
+            flagged = []
+            for key in small:
+                small_time, large_time = small.get(key), large.get(key)
+                small_size, large_size = small_bytes.get(key), large_bytes.get(key)
+                if (
+                    not key.startswith("rust")
+                    or not small_time
+                    or large_time is None
+                    or large_time * 1000 < args.min_ms
+                    or not small_size
+                    or not large_size
+                ):
+                    continue
+                if (
+                    large_time * small_size
+                    > small_time * large_size * args.max_growth / 8.0 * (1.0 + 1e-9)
+                ):
+                    flagged.append(key)
+            return flagged
 
         if too_fast_growing() and not small_errors and not large_errors:
             # Confirm on a second, longer measurement, which replaces the
             # first pair by pair: mixing the rounds (the best small time of
             # one, the best large time of the other) can make a linear tool
             # look super-linear.
-            again_small, _ = measure(args, name, base, generate, rust_only, args.runs * 3)
-            again_large, _ = measure(args, name, base * 8, generate, rust_only, args.runs * 3)
+            again_small, _, _ = measure(
+                args, name, base, generate, rust_only, reader_only, args.runs * 3
+            )
+            again_large, _, _ = measure(
+                args, name, base * 8, generate, rust_only, reader_only, args.runs * 3
+            )
             for key in small:
                 if again_small.get(key) is not None and again_large.get(key) is not None:
                     small[key], large[key] = again_small[key], again_large[key]
@@ -868,7 +1287,9 @@ def main() -> int:
             growth = b / a if a > 0 else float("inf")
             cells.append(f"{key} {a * 1000:.1f}->{b * 1000:.1f} ms ({growth:.1f}x)")
             if key in too_fast_growing():
-                flagged.append(f"{key} grows {growth:.0f}x from N to 8N")
+                flagged.append(
+                    f"{key} grows {growth:.0f}x from N to 8N for {input_growth(key):.2f}x input"
+                )
         print(f"{name} [N={base}]" + ("  <<< " + "; ".join(flagged) if flagged else ""))
         for cell in cells:
             print(f"    {cell}")

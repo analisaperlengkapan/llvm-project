@@ -4,14 +4,14 @@ Every llvm-rs tool must take time and memory linear in its input (rule R2,
 the scaling probe). The perf guard cannot see a quadratic path: its corpus
 has fixed sizes, and a construct repeated a few times costs nothing.
 Fuzzing, review and `rn_scale.py` found many quadratic paths in M1; the
-ten patterns below cover them, each with the fix that replaced it. The
+eleven patterns below cover them, each with the fix that replaced it. The
 commits named here hold the numbers.
 
 ## How it is enforced
 
 | Where | What | When |
 | --- | --- | --- |
-| `utils/rust-native/rn_scale.py`, `cargo xtask scale --check` | every tool measured at N and 8N on one shape per construct; fails over 24x | `rn-oracle-gates` on every PR |
+| `utils/rust-native/rn_scale.py`, `cargo xtask scale --check` | every tool measured at N and 8N on one shape per construct; fails over 8x (the ideal ratio) | `rn-oracle-gates` on every PR |
 | `llvm-rs/clippy.toml` | `HashMap::clear` and `HashSet::clear` are disallowed: use `ClearForReuse` | `cargo xtask ci` (clippy `-D warnings`) |
 | `rn-port` skill | a new looped construct gets a shape | while porting |
 | `rn-parity-reviewer`, `rn-perf-analyst` | review against the list below | before a commit |
@@ -69,7 +69,9 @@ repeated construct.
    stack and a state per node (`types_reaching_a_cycle`,
    `first_recursive_definition`); make queries that run before the
    verifier safe on invalid input (`reject recursive structs where C++
-   does, and size them safely`).
+   does, and size them safely`). Reusing a per-root answer as context
+   makes a diamond double the work at every level; mark each node visited
+   once per root (`loop_metadata_cyclic_diamond`).
 9. **Checking each definition against everything before it.** C++ walks
    each new struct body's whole subtree (`StructType::checkBody`), which
    is quadratic for a chain. Find the same answer in one linear pass, and
@@ -79,6 +81,21 @@ repeated construct.
     a `std` `HashMap` (random seed per process) both scans every entry and
     gives a different answer from run to run. Keep the answer in a map
     filled in input order, or pick by a stable rule (lowest index).
+11. **A hash function that clusters the keys it is given.** `FastHasher`
+    mixed short ASCII keys so weakly that `"flag0"`, `"flag1"`, ...
+    landed in a handful of buckets: inserting n metadata strings became
+    n² while every loop looked linear. Avalanche the final value
+    (`FastHasher::finish`), and test the distribution of realistic keys,
+    not only that hashing runs. The probe shape is
+    `global_attachments_with_module_flags`.
+12. **Hash maps for dense, index-keyed side tables.** Locals and
+    instructions already have dense ids. Keeping the overflow of a packed
+    field in `HashMap<LocalId, _>` or `HashMap<InstId, _>` paid hashing and
+    one allocation per entry once a module passed 4,095 types or 65,535
+    locals (`struct_return_calls`): use a `Vec` indexed by the id, with a
+    sentinel for empty slots. A type can also live in two maps (`map` and
+    `named`): one entry per named type doubled the table and cost
+    `named_types_wide` 11.9x until `named` became the only key.
 
 ## Before writing a loop over input
 

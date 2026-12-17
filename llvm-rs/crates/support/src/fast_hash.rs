@@ -25,7 +25,14 @@ impl FastHasher {
 
 impl Hasher for FastHasher {
     fn finish(&self) -> u64 {
-        self.0
+        // The byte mixer leaves short ASCII keys clustered in a few low
+        // buckets (`"flag0"`, `"flag1"`, ... collided thousands deep), which
+        // made metadata-string interning quadratic. One xor-shift, multiply
+        // and xor-shift spread every key; further rounds cost more than they
+        // buy.
+        let mut value = self.0 ^ (self.0 >> 32);
+        value = value.wrapping_mul(0xd6e8_feb8_6659_fd93);
+        value ^ (value >> 32)
     }
 
     fn write(&mut self, bytes: &[u8]) {
@@ -149,6 +156,20 @@ impl<T, S: Default> ClearForReuse for HashSet<T, S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_string_keys_spread_across_buckets() {
+        let mut buckets = [0usize; 1024];
+        let mut hasher = FastHasher::default();
+        for index in 0..1000 {
+            use core::hash::Hash;
+            format!("flag{index}").hash(&mut hasher);
+            buckets[(hasher.finish() as usize) & 1023] += 1;
+            hasher = FastHasher::default();
+        }
+        let deepest = *buckets.iter().max().expect("buckets");
+        assert!(deepest < 10, "one bucket holds {deepest} keys");
+    }
 
     #[test]
     fn clearing_for_reuse_drops_storage_a_small_use_left_large() {

@@ -43,6 +43,15 @@ Scaling shapes (rn_scale.py), N given:
   shared_vector_index   N GEPs share one N-lane struct index vector
   shared_splat_elements a global [N x <N x i32>] of one shared splat vector
   shared_zero_elements  a global [N x [N x i32]] of one shared zero array
+  shared_zero_dag       a global of N nested [2 x ...] arrays of zero, each
+                        level one constant used twice by the next
+  forward_vector_bitcasts N bitcasts of one <N x i32> of all-ones whose last
+                        element is a constant defined after the bitcasts
+  chained_deferred_bitcasts N bitcasts, each of the next, the last of an
+                        i32 -1 defined after them
+  legacy_struct_access  N named structs, each with one typed-pointer
+                        declaration of llvm.preserve.struct.access.index
+                        that returns i32*
 """
 import sys
 
@@ -52,8 +61,11 @@ METADATA_BLOCK, METADATA_NODE, TYPE_METADATA, INST_CALL = 15, 3, 16, 34
 MODULE_VERSION, MODULE_GLOBALVAR, MODULE_FUNCTION = 1, 7, 8
 TYPE_NUMENTRY, TYPE_VOID, TYPE_INTEGER, TYPE_POINTER = 1, 2, 7, 8
 TYPE_ARRAY, TYPE_VECTOR, TYPE_STRUCT_ANON, TYPE_FUNCTION = 11, 12, 18, 21
+TYPE_STRUCT_NAME, TYPE_STRUCT_NAMED = 19, 20
+VALUE_SYMTAB_BLOCK, VST_ENTRY = 14, 1
 CST_SETTYPE, CST_NULL, CST_INTEGER, CST_AGGREGATE, CST_DATA = 1, 2, 4, 7, 22
 CST_INLINEASM_OLD2, CALL_EXPLICIT_TYPE = 23, 1 << 15
+CST_CE_CAST, CAST_BITCAST, TYPE_FLOAT = 11, 11, 3
 INST_DECLAREBLOCKS, INST_CAST, INST_EXTRACTELT, INST_RET, INST_BR = 1, 3, 6, 10, 11
 INST_PHI, INST_LOAD, INST_STOREATOMIC, INST_GEP = 16, 20, 42, 43
 
@@ -276,6 +288,10 @@ def zero_dag(depth=64) -> bytes:
     return module(lambda w: global_of(w, types, constants))
 
 
+def shared_zero_dag(n) -> bytes:
+    return zero_dag(n)
+
+
 def metadata_fixture(variant) -> bytes:
     def body(w):
         if variant == "metadata_fwd_ref_block":
@@ -375,6 +391,104 @@ def phi_repeat_unresolved() -> bytes:
     return module(body)
 
 
+def forward_vector_bitcasts(n) -> bytes:
+    """@0 = global i32 -1, and in the module constants block: c0 = i32 -1,
+    c1 = <n x i32> <c0, ..., c0, late>, n bitcasts of c1 to <n x float>, and
+    late = i32 -1 after them. Each bitcast asks whether c1 is all ones while
+    `late` is not filled yet: the answer is provisional, and must not cost a
+    walk of c1 per bitcast."""
+    def body(w):
+        # 0 i32, 1 <n x i32>, 2 float, 3 <n x float>, 4 i32*
+        w.types([
+            (TYPE_INTEGER, [32]),
+            (TYPE_VECTOR, [n, 0]),
+            (TYPE_FLOAT, []),
+            (TYPE_VECTOR, [n, 2]),
+            (TYPE_POINTER, [0, 0]),
+        ])
+        late = n + 3  # value IDs: @0 = 0, then constant k is k + 1
+        # GLOBALVAR: [pointer type, isconst, initid + 1, linkage, align, section]
+        w.record(MODULE_GLOBALVAR, [4, 0, late + 1, 0, 0, 0])
+        w.enter(CONSTANTS_BLOCK, 4)
+        w.record(CST_SETTYPE, [0])
+        w.record(CST_INTEGER, [3])  # -1, as a signed VBR
+        w.record(CST_SETTYPE, [1])
+        w.record(CST_AGGREGATE, [1] * (n - 1) + [late])
+        w.record(CST_SETTYPE, [3])
+        for _ in range(n):
+            w.record(CST_CE_CAST, [CAST_BITCAST, 1, 2])
+        w.record(CST_SETTYPE, [0])
+        w.record(CST_INTEGER, [3])
+        w.end()
+
+    return module(body)
+
+
+def chained_deferred_bitcasts(n) -> bytes:
+    """@0 = global <2 x i16> c0, and in the module constants block: n
+    bitcasts where ck casts c(k+1), alternating <2 x i16> and <4 x i8>, the
+    last casting `late` = i32 -1 defined after them. Every bitcast waits on
+    the one after it, and each must still fold to all ones when the block
+    ends, without a walk of the chain per bitcast."""
+    def body(w):
+        # 0 i32, 1 i16, 2 i8, 3 <2 x i16>, 4 <4 x i8>, 5 <2 x i16>*
+        w.types([
+            (TYPE_INTEGER, [32]),
+            (TYPE_INTEGER, [16]),
+            (TYPE_INTEGER, [8]),
+            (TYPE_VECTOR, [2, 1]),
+            (TYPE_VECTOR, [4, 2]),
+            (TYPE_POINTER, [3, 0]),
+        ])
+        # Value IDs: @0 = 0, then constant k is k + 1; late is constant n.
+        w.record(MODULE_GLOBALVAR, [5, 0, 1 + 1, 0, 0, 0])
+        w.enter(CONSTANTS_BLOCK, 4)
+        for k in range(n):
+            w.record(CST_SETTYPE, [3 if k % 2 == 0 else 4])
+            last = k == n - 1
+            source_ty = 0 if last else (4 if k % 2 == 0 else 3)
+            w.record(CST_CE_CAST, [CAST_BITCAST, source_ty, k + 2])
+        w.record(CST_SETTYPE, [0])
+        w.record(CST_INTEGER, [3])  # -1, as a signed VBR
+        w.end()
+
+    return module(body)
+
+
+def legacy_struct_access(n) -> bytes:
+    """N named structs %struct.sK = { i32 }, each with a declaration
+    i32* @llvm.preserve.struct.access.index.p0i32.p0s_struct.sKs(
+    %struct.sK*, i32, i32). Both pointer suffixes must be remangled away:
+    the parameter's from the parameter's pointee, the result's from the
+    result's."""
+    def body(w):
+        # Slots: 0 i32, 1 i32*, then per struct K at 2 + 4K: the struct,
+        # its pointer, the function type and its pointer. A STRUCT_NAME
+        # record names the next named struct and takes no slot.
+        w.enter(TYPE_BLOCK_NEW, 4)
+        w.record(TYPE_NUMENTRY, [2 + 4 * n])
+        w.record(TYPE_INTEGER, [32])
+        w.record(TYPE_POINTER, [0, 0])
+        for k in range(n):
+            struct = 2 + 4 * k
+            w.record(TYPE_STRUCT_NAME, list(f"struct.s{k}".encode()))
+            w.record(TYPE_STRUCT_NAMED, [0, 0])  # { i32 }
+            w.record(TYPE_POINTER, [struct, 0])
+            w.record(TYPE_FUNCTION, [0, 1, struct + 1, 0, 0])  # i32* (%struct.sK*, i32, i32)
+            w.record(TYPE_POINTER, [struct + 2, 0])
+        w.end()
+        for k in range(n):
+            # FUNCTION: [type, cc, isproto, linkage, paramattr, ...]
+            w.record(MODULE_FUNCTION, [2 + 4 * k + 3, 0, 1, 0, 0, 0, 0, 0])
+        w.enter(VALUE_SYMTAB_BLOCK, 4)
+        for k in range(n):
+            name = f"llvm.preserve.struct.access.index.p0i32.p0s_struct.s{k}s"
+            w.record(VST_ENTRY, [k, *name.encode()])
+        w.end()
+
+    return module(body)
+
+
 FIXTURES = {
     "store": lambda: pointer_fixture("store"),
     "load": lambda: pointer_fixture("load"),
@@ -395,6 +509,10 @@ SHAPES = {
     "shared_vector_index": shared_vector_index,
     "shared_splat_elements": shared_splat_elements,
     "shared_zero_elements": shared_zero_elements,
+    "shared_zero_dag": zero_dag,
+    "legacy_struct_access": legacy_struct_access,
+    "forward_vector_bitcasts": forward_vector_bitcasts,
+    "chained_deferred_bitcasts": chained_deferred_bitcasts,
 }
 
 

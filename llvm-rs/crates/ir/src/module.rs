@@ -3,7 +3,7 @@
 use llvm_rust_support::{ClearForReuse, FastHashSet};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use llvm_rust_support::{Arena, Error, FastHashMap, Idx, Interner, Result, Symbol};
 
@@ -16,7 +16,7 @@ use crate::inst::{
 };
 use crate::linkage::{Linkage, Visibility};
 use crate::summary::ModuleSummary;
-use crate::ty::{FloatKind, INVALID_TYPE, Type, TypeId, TypeTable};
+use crate::ty::{FloatKind, INVALID_TYPE, Type, TypeId, TypeTable, write_u64};
 use crate::value::{Operand, OperandKind};
 
 /// Handle to a global variable.
@@ -373,10 +373,28 @@ struct AggregateKey {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum MetadataValueKey {
     Scalar(ConstantKey),
-    Aggregate(TypeId, Vec<MetadataValueKey>),
+    Aggregate(TypeId, Vec<u32>),
     String(TypeId, Vec<u8>),
     MetadataString(TypeId, Vec<u8>),
     Unsupported(TypeId, ConstId),
+}
+
+#[derive(Default)]
+struct MetadataValueKeyInterner {
+    ids: FastHashMap<MetadataValueKey, u32>,
+    next: u32,
+}
+
+impl MetadataValueKeyInterner {
+    fn intern(&mut self, key: MetadataValueKey) -> u32 {
+        if let Some(&id) = self.ids.get(&key) {
+            return id;
+        }
+        let id = self.next;
+        self.next += 1;
+        self.ids.insert(key, id);
+        id
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -705,27 +723,27 @@ impl SplitAttrGroup {
                 spans.push((begin as u32, end as u32));
             }
         };
-        for (offset, ch) in text.char_indices() {
+        for (offset, byte) in text.bytes().enumerate() {
             if in_string {
                 if escaped {
                     escaped = false;
-                } else if ch == '\\' {
+                } else if byte == b'\\' {
                     escaped = true;
-                } else if ch == '"' {
+                } else if byte == b'"' {
                     in_string = false;
                 }
                 continue;
             }
-            match ch {
-                '"' => in_string = true,
-                '(' | '[' | '{' => depth += 1,
-                ')' | ']' | '}' => match depth.checked_sub(1) {
+            match byte {
+                b'"' => in_string = true,
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => match depth.checked_sub(1) {
                     Some(value) => depth = value,
                     None => error = error.or(Some("unbalanced attribute parentheses")),
                 },
-                _ if ch.is_whitespace() && depth == 0 => {
+                _ if byte.is_ascii_whitespace() && depth == 0 => {
                     push(&mut spans, start, offset);
-                    start = offset + ch.len_utf8();
+                    start = offset + 1;
                 }
                 _ => {}
             }
@@ -853,6 +871,7 @@ struct ExpansionNames {
 struct UniqueNames {
     used: FastHashSet<Symbol>,
     next: FastHashMap<&'static str, u32>,
+    scratch: String,
 }
 
 impl UniqueNames {
@@ -860,6 +879,7 @@ impl UniqueNames {
         Self {
             used: used.collect(),
             next: FastHashMap::default(),
+            scratch: String::new(),
         }
     }
 
@@ -871,7 +891,11 @@ impl UniqueNames {
             let symbol = if index == 0 {
                 interner.intern(base)
             } else {
-                interner.intern(&format!("{base}{index}"))
+                let text = &mut self.scratch;
+                text.clear();
+                text.push_str(base);
+                write_u64(text, u64::from(index));
+                interner.intern(text)
             };
             index += 1;
             if self.used.insert(symbol) {
@@ -881,6 +905,9 @@ impl UniqueNames {
         }
     }
 }
+
+const ATTR_GROUP_DENSE_LIMIT: u32 = 1 << 20;
+const FUNCTION_NAME_DENSE_LIMIT: usize = 1 << 20;
 
 #[derive(Debug, Default)]
 pub struct Module {
@@ -896,6 +923,11 @@ pub struct Module {
     expansion_names: Option<ExpansionNames>,
     /// Filled while `expand_removed_const_exprs` runs.
     scalable_types: ScalableTypes,
+    /// Sizedness by type, with the `TypeTable` generation it was built for.
+    sized_types: RwLock<(u64, FastHashMap<TypeId, bool>)>,
+    /// Bit widths by type, with the `TypeTable` generation and data layout
+    /// they were built for.
+    bit_widths: RwLock<(u64, u64, FastHashMap<TypeId, Option<u64>>)>,
     metadata_liveness_cache: OnceLock<(Vec<MetadataId>, FastHashSet<MetadataId>)>,
     metadata_strings: FastHashMap<Arc<[u8]>, MetadataId>,
     metadata_values: FastHashMap<(TypeId, ConstId), MetadataId>,
@@ -925,13 +957,19 @@ pub struct Module {
     /// Group ids come from untrusted textual IR. RandomState prevents an input
     /// from choosing colliding ids for every group.
     attr_group_index: HashMap<u32, usize>,
+    /// Group indices for the dense id range, as `index + 1` (0 is absent).
+    attr_group_dense: Vec<u32>,
     /// Each group's text split into attributes, built on first use and
     /// dropped when a group changes. C++ keeps a group as one uniqued
     /// AttributeSet; without this, every reference to a group would split
     /// its text again, which is quadratic in the size of the module.
-    attr_group_parts: OnceLock<Vec<SplitAttrGroup>>,
+    attr_group_parts: Vec<OnceLock<SplitAttrGroup>>,
+    attr_group_attributes: Vec<Option<Arc<Vec<crate::inst::Attribute>>>>,
     global_names: FastHashMap<Symbol, GlobalId>,
     function_names: FastHashMap<Symbol, FuncId>,
+    /// Function ids by symbol for the dense symbol range, so the reader's
+    /// per-function name lookup does not hash.
+    function_name_dense: Vec<Option<FuncId>>,
     comdat_names: FastHashMap<Symbol, u32>,
     global_order: Vec<u32>,
     function_order: Vec<u32>,
@@ -940,6 +978,13 @@ pub struct Module {
     unnamed_functions: FastHashSet<FuncId>,
     unnamed_global_slots: FastHashMap<GlobalId, u32>,
     unnamed_function_slots: FastHashMap<FuncId, u32>,
+    /// Next fresh local slot for upgrades, with the local count it was
+    /// derived from. One upgrade pass can add many locals to one function;
+    /// scanning every local for each would be quadratic.
+    fresh_local_slots: FastHashMap<FuncId, (usize, u32)>,
+    /// Decimal text for printer-only local slots, indexed by slot.
+    slot_text: String,
+    slot_text_starts: Vec<u32>,
     sync_scopes: Vec<Symbol>,
     pub use_list_orders: Vec<UseListOrder>,
 }
@@ -956,6 +1001,24 @@ fn ids_in_order<K: Copy>(ids: &[K], order: &[u32], index: impl Fn(K) -> usize) -
         previous = Some(value);
     }
     true
+}
+
+/// Per-root marks for `Module::reaches_debug_location`: a generation avoids
+/// clearing the arrays for every loop ID. `location_free` outlives the
+/// roots: it records nodes from which no location is reachable at all, so
+/// loop IDs that share a location-free graph walk it once.
+#[derive(Default)]
+struct Reachability {
+    visited: Vec<u32>,
+    reachable: Vec<u32>,
+    /// The generation of the walk whose stack holds the node.
+    on_stack: Vec<u32>,
+    /// DFS order and low link (lowest order a back edge below reaches),
+    /// valid for nodes visited in the current generation.
+    order: Vec<u32>,
+    low: Vec<u32>,
+    location_free: Vec<bool>,
+    generation: u32,
 }
 
 impl Module {
@@ -1031,19 +1094,97 @@ impl Module {
     /// Adds or replaces an attribute group together with the type spellings
     /// its body contributed.
     pub fn push_attr_group_with_types(&mut self, id: u32, text: String, keys: Vec<String>) {
-        self.attr_group_parts = OnceLock::new();
+        self.push_attr_group_full(id, text, None, None, keys);
+    }
+
+    /// Adds a group whose attribute spans are already known, avoiding a
+    /// second scan of its text.
+    pub fn push_attr_group_with_spans(
+        &mut self,
+        id: u32,
+        text: String,
+        spans: Option<Vec<(u32, u32)>>,
+    ) {
+        self.push_attr_group_full(id, text, spans, None, Vec::new());
+    }
+
+    pub fn push_attr_group_with_parts(
+        &mut self,
+        id: u32,
+        text: String,
+        spans: Option<Vec<(u32, u32)>>,
+        attributes: Option<Arc<Vec<crate::inst::Attribute>>>,
+    ) {
+        self.push_attr_group_full(id, text, spans, attributes, Vec::new());
+    }
+
+    /// Adds or replaces a group with known spans, attributes and type keys.
+    pub fn push_attr_group_with_parts_and_types(
+        &mut self,
+        id: u32,
+        text: String,
+        spans: Option<Vec<(u32, u32)>>,
+        attributes: Option<Arc<Vec<crate::inst::Attribute>>>,
+        keys: Vec<String>,
+    ) {
+        self.push_attr_group_full(id, text, spans, attributes, keys);
+    }
+
+    fn push_attr_group_full(
+        &mut self,
+        id: u32,
+        text: String,
+        spans: Option<Vec<(u32, u32)>>,
+        attributes: Option<Arc<Vec<crate::inst::Attribute>>>,
+        keys: Vec<String>,
+    ) {
         if let Some(old) = self.attr_group_type_keys.remove(&id) {
             self.release_attribute_types(&old);
         }
         if !keys.is_empty() {
             self.attr_group_type_keys.insert(id, keys);
         }
-        if let Some(index) = self.attr_group_index.get(&id).copied() {
+        let parts = spans.map(|spans| SplitAttrGroup {
+            spans: spans.into_boxed_slice(),
+            error: None,
+        });
+        if let Some(index) = self.attr_group_slot(id) {
             self.attr_groups[index].1 = text;
+            let slot = &mut self.attr_group_parts[index];
+            *slot = OnceLock::new();
+            if let Some(parts) = parts {
+                let _ = slot.set(parts);
+            }
+            self.attr_group_attributes[index] = attributes;
             return;
         }
-        self.attr_group_index.insert(id, self.attr_groups.len());
+        let slot = OnceLock::new();
+        if let Some(parts) = parts {
+            let _ = slot.set(parts);
+        }
+        let index = self.attr_groups.len();
+        if id < ATTR_GROUP_DENSE_LIMIT {
+            let dense = id as usize;
+            if self.attr_group_dense.len() <= dense {
+                self.attr_group_dense.resize(dense + 1, 0);
+            }
+            self.attr_group_dense[dense] = index as u32 + 1;
+        } else {
+            self.attr_group_index.insert(id, index);
+        }
         self.attr_groups.push((id, text));
+        self.attr_group_parts.push(slot);
+        self.attr_group_attributes.push(attributes);
+    }
+
+    pub fn attr_group_attributes(&self, id: u32) -> Option<&Arc<Vec<crate::inst::Attribute>>> {
+        let index = self.attr_group_slot(id)?;
+        self.attr_group_attributes.get(index)?.as_ref()
+    }
+
+    /// Position of an attribute group in definition order, for dense caches.
+    pub fn attr_group_position(&self, id: u32) -> Option<usize> {
+        self.attr_group_slot(id)
     }
 
     /// Edits the attribute groups and refreshes their id index.
@@ -1061,7 +1202,8 @@ impl Module {
             .collect();
         self.release_attribute_types(&keys);
         let result = update(&mut self.attr_groups);
-        self.attr_group_parts = OnceLock::new();
+        self.attr_group_parts = self.attr_groups.iter().map(|_| OnceLock::new()).collect();
+        self.attr_group_attributes = vec![None; self.attr_groups.len()];
         self.rebuild_attr_group_index();
         result
     }
@@ -1073,13 +1215,14 @@ impl Module {
         update: impl FnOnce(&mut Vec<(u32, String)>) -> R,
     ) -> R {
         let result = update(&mut self.attr_groups);
-        self.attr_group_parts = OnceLock::new();
+        self.attr_group_parts = self.attr_groups.iter().map(|_| OnceLock::new()).collect();
+        self.attr_group_attributes = vec![None; self.attr_groups.len()];
         self.rebuild_attr_group_index();
         let removed: Vec<u32> = self
             .attr_group_type_keys
             .keys()
             .copied()
-            .filter(|id| !self.attr_group_index.contains_key(id))
+            .filter(|id| self.attr_group_slot(*id).is_none())
             .collect();
         for id in removed {
             if let Some(keys) = self.attr_group_type_keys.remove(&id) {
@@ -1091,14 +1234,34 @@ impl Module {
 
     fn rebuild_attr_group_index(&mut self) {
         self.attr_group_index.clear_for_reuse();
+        self.attr_group_dense.clear();
         for (index, (id, _)) in self.attr_groups.iter().enumerate() {
-            self.attr_group_index.entry(*id).or_insert(index);
+            if *id < ATTR_GROUP_DENSE_LIMIT {
+                let slot = *id as usize;
+                if self.attr_group_dense.len() <= slot {
+                    self.attr_group_dense.resize(slot + 1, 0);
+                }
+                if self.attr_group_dense[slot] == 0 {
+                    self.attr_group_dense[slot] = index as u32 + 1;
+                }
+            } else {
+                self.attr_group_index.entry(*id).or_insert(index);
+            }
         }
+    }
+
+    fn attr_group_slot(&self, id: u32) -> Option<usize> {
+        if let Some(&slot) = self.attr_group_dense.get(id as usize)
+            && slot != 0
+        {
+            return Some(slot as usize - 1);
+        }
+        self.attr_group_index.get(&id).copied()
     }
 
     /// Returns the text of the first attribute group with `id`.
     pub fn attr_group_text(&self, id: u32) -> Option<&str> {
-        let index = *self.attr_group_index.get(&id)?;
+        let index = self.attr_group_slot(id)?;
         self.attr_groups.get(index).map(|(_, text)| text.as_str())
     }
 
@@ -1108,17 +1271,12 @@ impl Module {
         &self,
         id: u32,
     ) -> Option<std::result::Result<AttrGroupParts<'_>, &'static str>> {
-        let index = *self.attr_group_index.get(&id)?;
+        let index = self.attr_group_slot(id)?;
         let text = self.attr_groups.get(index)?.1.as_str();
-        let split = &self
+        let split = self
             .attr_group_parts
-            .get_or_init(|| {
-                self.attr_groups
-                    .iter()
-                    .map(|(_, text)| SplitAttrGroup::new(text))
-                    .collect()
-            })
-            .get(index)?;
+            .get(index)?
+            .get_or_init(|| SplitAttrGroup::new(text));
         Some(match split.error {
             Some(error) => Err(error),
             None => Ok(AttrGroupParts {
@@ -1226,18 +1384,26 @@ impl Module {
             let mut const_map: Vec<Option<ConstId>> = vec![None; chunk.constants.len()];
             let mut map: Vec<Option<MetadataId>> = vec![None; chunk.metadata.len()];
             let mut resolve: Vec<MetadataId> = chunk.metadata.iter().map(|(id, _)| id).collect();
+            let mut path = Vec::new();
             for (&from, &to) in &chunk_redirects {
                 if from.index() >= resolve.len() || to.index() >= resolve.len() {
                     return None;
                 }
                 let mut target = to;
                 let mut steps = 0;
+                path.clear();
                 while let Some(&next) = chunk_redirects.get(&target) {
+                    path.push(target);
                     target = next;
                     steps += 1;
                     if steps > chunk_redirects.len() {
                         return None;
                     }
+                }
+                // Compress the chain so a long one costs O(n) overall, not
+                // once per redirect that starts below it.
+                for entry in path.drain(..) {
+                    resolve[entry.index()] = target;
                 }
                 resolve[from.index()] = target;
             }
@@ -1387,14 +1553,10 @@ impl Module {
                     let canonical = *resolve.get(root.index())?;
                     mapped_roots.push(*map.get(canonical.index())?.as_ref()?);
                 }
-                if let Some(index) = self
-                    .named_metadata
-                    .iter()
-                    .position(|(existing, _)| self.name(*existing) == name_text)
-                {
+                let symbol = self.intern(&name_text);
+                if let Some(index) = self.named_metadata.position_of(symbol) {
                     self.named_metadata.roots_mut(index).extend(mapped_roots);
                 } else {
-                    let symbol = self.intern(&name_text);
                     self.named_metadata.insert(symbol, mapped_roots);
                 }
             }
@@ -1435,43 +1597,106 @@ impl Module {
     fn merge_metadata_constant(
         &mut self,
         src: &Module,
-        value: ConstId,
+        root: ConstId,
         type_map: &mut [Option<TypeId>],
         const_map: &mut [Option<ConstId>],
     ) -> Option<ConstId> {
-        if let Some(id) = const_map.get(value.index()).copied().flatten() {
-            return Some(id);
+        enum Frame {
+            Eval(ConstId),
+            Finish(ConstId, TypeId, usize),
         }
-        let ty = self.merge_metadata_type(src, src.constants[value].ty, type_map)?;
-        let dest = match &src.constants[value].kind {
-            ConstKind::Int(bits) => self.const_int(ty, *bits),
-            ConstKind::Float(bits) => self.const_float_bits(ty, *bits),
-            ConstKind::Float128(bits) => self.const_float128(ty, *bits),
-            ConstKind::Null => self.const_null(ty),
-            ConstKind::Undef => self.const_undef(ty),
-            ConstKind::Poison => self.const_poison(ty),
-            ConstKind::ZeroInitializer => self.const_zero(ty),
-            ConstKind::String(bytes) => {
-                self.add_constant(Constant::new(ty, ConstKind::String(bytes.clone())))
-            }
-            ConstKind::MetadataString(bytes) => {
-                self.add_constant(Constant::new(ty, ConstKind::MetadataString(bytes.clone())))
-            }
-            ConstKind::Aggregate(elements) => {
-                let mut mapped = Vec::with_capacity(elements.len());
-                for element in elements {
-                    mapped.push(self.merge_metadata_constant(src, *element, type_map, const_map)?);
+        let mut stack = vec![Frame::Eval(root)];
+        let mut values: Vec<Option<ConstId>> = Vec::new();
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Eval(value) => {
+                    if let Some(id) = const_map.get(value.index()).copied().flatten() {
+                        values.push(Some(id));
+                        continue;
+                    }
+                    let Some(ty) = self.merge_metadata_type(src, src.constants[value].ty, type_map)
+                    else {
+                        values.push(None);
+                        continue;
+                    };
+                    match &src.constants[value].kind {
+                        ConstKind::Aggregate(elements) => {
+                            stack.push(Frame::Finish(value, ty, elements.len()));
+                            for element in elements.iter().rev() {
+                                stack.push(Frame::Eval(*element));
+                            }
+                        }
+                        ConstKind::Int(bits) => {
+                            let id = self.const_int(ty, *bits);
+                            const_map[value.index()] = Some(id);
+                            values.push(Some(id));
+                        }
+                        ConstKind::Float(bits) => {
+                            let id = self.const_float_bits(ty, *bits);
+                            const_map[value.index()] = Some(id);
+                            values.push(Some(id));
+                        }
+                        ConstKind::Float128(bits) => {
+                            let id = self.const_float128(ty, *bits);
+                            const_map[value.index()] = Some(id);
+                            values.push(Some(id));
+                        }
+                        ConstKind::Null => {
+                            let id = self.const_null(ty);
+                            const_map[value.index()] = Some(id);
+                            values.push(Some(id));
+                        }
+                        ConstKind::Undef => {
+                            let id = self.const_undef(ty);
+                            const_map[value.index()] = Some(id);
+                            values.push(Some(id));
+                        }
+                        ConstKind::Poison => {
+                            let id = self.const_poison(ty);
+                            const_map[value.index()] = Some(id);
+                            values.push(Some(id));
+                        }
+                        ConstKind::ZeroInitializer => {
+                            let id = self.const_zero(ty);
+                            const_map[value.index()] = Some(id);
+                            values.push(Some(id));
+                        }
+                        ConstKind::String(bytes) => {
+                            let id = self
+                                .add_constant(Constant::new(ty, ConstKind::String(bytes.clone())));
+                            const_map[value.index()] = Some(id);
+                            values.push(Some(id));
+                        }
+                        ConstKind::MetadataString(bytes) => {
+                            let id = self.add_constant(Constant::new(
+                                ty,
+                                ConstKind::MetadataString(bytes.clone()),
+                            ));
+                            const_map[value.index()] = Some(id);
+                            values.push(Some(id));
+                        }
+                        ConstKind::Expr(_)
+                        | ConstKind::Global(_)
+                        | ConstKind::Function(_)
+                        | ConstKind::BlockAddress { .. }
+                        | ConstKind::InlineAsm(_) => values.push(None),
+                    }
                 }
-                self.const_aggregate(ty, mapped)
+                Frame::Finish(value, ty, count) => {
+                    let start = values.len().saturating_sub(count);
+                    let children = values.split_off(start);
+                    if children.iter().any(Option::is_none) {
+                        values.push(None);
+                        continue;
+                    }
+                    let mapped = children.into_iter().flatten().collect();
+                    let id = self.const_aggregate(ty, mapped);
+                    const_map[value.index()] = Some(id);
+                    values.push(Some(id));
+                }
             }
-            ConstKind::Expr(_)
-            | ConstKind::Global(_)
-            | ConstKind::Function(_)
-            | ConstKind::BlockAddress { .. }
-            | ConstKind::InlineAsm(_) => return None,
-        };
-        const_map[value.index()] = Some(dest);
-        Some(dest)
+        }
+        values.pop().flatten()
     }
 
     pub fn intern_metadata_string(&mut self, bytes: &[u8]) -> MetadataId {
@@ -1491,35 +1716,95 @@ impl Module {
         id
     }
 
-    fn metadata_value_key(&self, id: ConstId, visiting: &mut Vec<bool>) -> MetadataValueKey {
-        let constant = self.constants.get(id);
-        let ty = constant.ty;
-        match &constant.kind {
-            ConstKind::Aggregate(elements) => {
-                let index = id.index();
-                if visiting.get(index).copied().unwrap_or(false) {
-                    return MetadataValueKey::Unsupported(ty, id);
-                }
-                if visiting.len() <= index {
-                    visiting.resize(index + 1, false);
-                }
-                visiting[index] = true;
-                let key = MetadataValueKey::Aggregate(
-                    ty,
-                    elements
-                        .iter()
-                        .map(|element| self.metadata_value_key(*element, visiting))
-                        .collect(),
-                );
-                visiting[index] = false;
-                key
-            }
-            ConstKind::String(bytes) => MetadataValueKey::String(ty, bytes.clone()),
-            ConstKind::MetadataString(bytes) => MetadataValueKey::MetadataString(ty, bytes.clone()),
-            _ => ConstantKey::new(constant)
-                .map(MetadataValueKey::Scalar)
-                .unwrap_or(MetadataValueKey::Unsupported(ty, id)),
+    fn metadata_value_key(
+        &self,
+        root: ConstId,
+        visiting: &mut Vec<bool>,
+        cache: &mut FastHashMap<ConstId, u32>,
+        keys: &mut MetadataValueKeyInterner,
+    ) -> u32 {
+        enum Frame {
+            Eval(ConstId),
+            Finish(ConstId, usize),
         }
+        // Most values are scalars, whose key is the constant itself: intern
+        // it directly. Only aggregates and strings, which can be large or
+        // shared, are worth the cache and the walk.
+        let constant = self.constants.get(root);
+        if !matches!(
+            constant.kind,
+            ConstKind::Aggregate(_) | ConstKind::String(_) | ConstKind::MetadataString(_)
+        ) {
+            return keys.intern(
+                ConstantKey::new(constant)
+                    .map(MetadataValueKey::Scalar)
+                    .unwrap_or(MetadataValueKey::Unsupported(constant.ty, root)),
+            );
+        }
+        let mut stack = vec![Frame::Eval(root)];
+        let mut values: Vec<u32> = Vec::new();
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Eval(id) => {
+                    if let Some(&key) = cache.get(&id) {
+                        values.push(key);
+                        continue;
+                    }
+                    let constant = self.constants.get(id);
+                    let ty = constant.ty;
+                    match &constant.kind {
+                        ConstKind::Aggregate(elements) => {
+                            let index = id.index();
+                            if visiting.get(index).copied().unwrap_or(false) {
+                                values.push(keys.intern(MetadataValueKey::Unsupported(ty, id)));
+                                continue;
+                            }
+                            if visiting.len() <= index {
+                                visiting.resize(index + 1, false);
+                            }
+                            visiting[index] = true;
+                            stack.push(Frame::Finish(id, elements.len()));
+                            for element in elements.iter().rev() {
+                                stack.push(Frame::Eval(*element));
+                            }
+                        }
+                        ConstKind::String(bytes) => {
+                            let key = keys.intern(MetadataValueKey::String(ty, bytes.clone()));
+                            cache.insert(id, key);
+                            values.push(key);
+                        }
+                        ConstKind::MetadataString(bytes) => {
+                            let key =
+                                keys.intern(MetadataValueKey::MetadataString(ty, bytes.clone()));
+                            cache.insert(id, key);
+                            values.push(key);
+                        }
+                        _ => {
+                            let key = keys.intern(
+                                ConstantKey::new(constant)
+                                    .map(MetadataValueKey::Scalar)
+                                    .unwrap_or(MetadataValueKey::Unsupported(ty, id)),
+                            );
+                            cache.insert(id, key);
+                            values.push(key);
+                        }
+                    }
+                }
+                Frame::Finish(id, count) => {
+                    let start = values.len().saturating_sub(count);
+                    let mut children = values.split_off(start);
+                    children.reverse();
+                    let ty = self.constants.get(id).ty;
+                    visiting[id.index()] = false;
+                    let key = keys.intern(MetadataValueKey::Aggregate(ty, children));
+                    cache.insert(id, key);
+                    values.push(key);
+                }
+            }
+        }
+        values
+            .pop()
+            .unwrap_or_else(|| keys.intern(MetadataValueKey::Unsupported(0, root)))
     }
 
     fn add_metadata_string_rc(&mut self, text: Arc<[u8]>) -> MetadataId {
@@ -1630,7 +1915,7 @@ impl Module {
             std::mem::take(&mut self.metadata_redirects),
         );
         let mut nodes: FastHashMap<MetadataNodeKey, MetadataId> = FastHashMap::default();
-        let mut values: FastHashMap<MetadataValueKey, MetadataId> = FastHashMap::default();
+        let mut values: FastHashMap<u32, MetadataId> = FastHashMap::default();
         let order = MetadataOrder::new(
             self.metadata.len(),
             &self.metadata_definition_order,
@@ -1744,11 +2029,51 @@ impl Module {
                 } if operands.is_empty()
             )
         });
+        let normalize_child = |module: &Self,
+                               child: MetadataId,
+                               canonical: &CanonicalMap,
+                               empty: Option<MetadataId>| {
+            let child = resolved_metadata_id(canonical, child);
+            match module.metadata(child) {
+                Metadata::Node {
+                    distinct: false,
+                    operands,
+                } if operands.is_empty() => empty.unwrap_or(child),
+                _ => child,
+            }
+        };
+        let mut parents: FastHashMap<MetadataId, Vec<MetadataId>> = FastHashMap::default();
+        for &id in ids {
+            if resolved_metadata_id(canonical, id) != id {
+                continue;
+            }
+            let Metadata::Debug(node) = self.metadata(id) else {
+                continue;
+            };
+            if node.distinct {
+                continue;
+            }
+            let DebugKind::Generic {
+                header, operands, ..
+            } = &node.kind
+            else {
+                continue;
+            };
+            for child in header.iter().chain(operands.iter()) {
+                let child = normalize_child(self, *child, canonical, empty);
+                parents.entry(child).or_default().push(id);
+            }
+        }
+        let mut candidates: Vec<MetadataId> = ids.to_vec();
+        let mut next_candidates = Vec::new();
+        let mut keys: FastHashMap<MetadataId, (u32, Option<MetadataId>, Vec<MetadataId>)> =
+            FastHashMap::default();
+        let mut seen: FastHashMap<(u32, Option<MetadataId>, Vec<MetadataId>), MetadataId> =
+            FastHashMap::default();
         loop {
-            let mut seen: FastHashMap<(u32, Option<MetadataId>, Vec<MetadataId>), MetadataId> =
-                FastHashMap::default();
             let mut changed = false;
-            for &id in ids {
+            let mut merged_now: Vec<MetadataId> = Vec::new();
+            for &id in &candidates {
                 if resolved_metadata_id(canonical, id) != id {
                     continue;
                 }
@@ -1766,32 +2091,60 @@ impl Module {
                 else {
                     continue;
                 };
-                let normalize = |child: MetadataId| {
-                    let child = resolved_metadata_id(canonical, child);
-                    match self.metadata(child) {
-                        Metadata::Node {
-                            distinct: false,
-                            operands,
-                        } if operands.is_empty() => empty.unwrap_or(child),
-                        _ => child,
-                    }
-                };
-                let header = header.map(normalize);
-                let operands: Vec<MetadataId> = operands.iter().copied().map(normalize).collect();
+                let header = header.map(|child| normalize_child(self, child, canonical, empty));
+                let operands: Vec<MetadataId> = operands
+                    .iter()
+                    .map(|child| normalize_child(self, *child, canonical, empty))
+                    .collect();
                 if header == Some(id) || operands.contains(&id) {
                     continue;
                 }
                 let key = (*tag, header, operands);
-                if let Some(&existing) = seen.get(&key) {
-                    canonical.insert(id, existing);
-                    changed = true;
-                } else {
-                    seen.insert(key, id);
+                if let Some(old_key) = keys.get(&id)
+                    && old_key != &key
+                    && seen.get(old_key) == Some(&id)
+                {
+                    seen.remove(old_key);
                 }
+                if let Some(&existing) = seen.get(&key) {
+                    let existing = resolved_metadata_id(canonical, existing);
+                    if existing != id {
+                        canonical.insert(id, existing);
+                        if let Some(old_key) = keys.remove(&id)
+                            && seen.get(&old_key) == Some(&id)
+                        {
+                            seen.remove(&old_key);
+                        }
+                        merged_now.push(id);
+                        changed = true;
+                        continue;
+                    }
+                }
+                if seen.get(&key).copied() != Some(id) {
+                    seen.insert(key.clone(), id);
+                }
+                keys.insert(id, key);
             }
             if !changed {
                 break;
             }
+            next_candidates.clear();
+            let mut queued = FastHashSet::default();
+            for &id in &merged_now {
+                let Some(parents) = parents.get(&id) else {
+                    continue;
+                };
+                for &parent in parents {
+                    if resolved_metadata_id(canonical, parent) == parent && queued.insert(parent) {
+                        next_candidates.push(parent);
+                    }
+                }
+            }
+            next_candidates.sort_unstable();
+            if next_candidates.is_empty() {
+                break;
+            }
+            std::mem::swap(&mut candidates, &mut next_candidates);
         }
     }
 
@@ -1839,9 +2192,19 @@ impl Module {
     /// a fixed point so a merge can expose two newly equal parents.
     fn uniquify_debug_metadata(&mut self, ids: &[MetadataId], canonical: &mut CanonicalMap) {
         let mut refs = Vec::new();
-        let mut merged: FastHashSet<MetadataId> = FastHashSet::default();
+        // Built when a round first merges something: most modules have no
+        // duplicate debug node, and never need it. By then the first round
+        // has remapped every node's operands, so the operands as written
+        // are the resolved children this map is keyed by.
+        let mut parents: Option<DebugParents> = None;
         let mut candidates: Vec<MetadataId> = ids.to_vec();
         let mut next_candidates = Vec::new();
+        let mut seen: FastHashMap<u64, HashBucket> = FastHashMap::default();
+        // Each node's hash in `seen`, by id; 0 for none (hashes are odd).
+        let mut hash_of = vec![0u64; self.metadata.len()];
+        let mut odr_seen: FastHashMap<crate::debug::DebugKind, MetadataId> = FastHashMap::default();
+        let mut odr_key_of: FastHashMap<MetadataId, crate::debug::DebugKind> =
+            FastHashMap::default();
         loop {
             for &id in &candidates {
                 let target = resolved_metadata_id(canonical, id);
@@ -1859,12 +2222,8 @@ impl Module {
                     _ => {}
                 }
             }
-            let mut seen: FastHashMap<u64, MetadataId> = FastHashMap::default();
-            let mut chain: FastHashMap<MetadataId, MetadataId> = FastHashMap::default();
-            let mut odr_seen: FastHashMap<crate::debug::DebugKind, MetadataId> =
-                FastHashMap::default();
             let mut changed = false;
-            merged.clear_for_reuse();
+            let mut merged_now: Vec<MetadataId> = Vec::new();
             for &id in &candidates {
                 if resolved_metadata_id(canonical, id) != id {
                     continue;
@@ -1891,74 +2250,91 @@ impl Module {
                 if refs.contains(&id) {
                     continue;
                 }
-                let hash = hasher.finish();
+                let hash = hasher.finish() | 1;
                 let mut equal = None;
-                let mut cursor = seen.get(&hash).copied();
-                while let Some(existing) = cursor {
-                    if same_debug_content(self.metadata(existing), metadata) {
-                        equal = Some(existing);
-                        break;
+                if let Some(existing) = seen.get(&hash) {
+                    for &candidate in existing.as_slice() {
+                        let candidate = resolved_metadata_id(canonical, candidate);
+                        if candidate != id && same_debug_content(self.metadata(candidate), metadata)
+                        {
+                            equal = Some(candidate);
+                            break;
+                        }
                     }
-                    cursor = chain.get(&existing).copied();
                 }
                 if let Some(existing) = equal {
                     canonical.insert(id, existing);
-                    merged.insert(id);
-                    merged.insert(existing);
+                    remove_hashed_metadata(&mut seen, &mut hash_of, id);
+                    if let Some(key) = odr_key_of.remove(&id)
+                        && odr_seen.get(&key) == Some(&id)
+                    {
+                        odr_seen.remove(&key);
+                    }
+                    merged_now.push(id);
                     changed = true;
                     continue;
                 }
-                if let Some(existing) = seen.insert(hash, id) {
-                    chain.insert(id, existing);
+                if hash_of[id.index()] != hash {
+                    remove_hashed_metadata(&mut seen, &mut hash_of, id);
+                    hash_of[id.index()] = hash;
+                    match seen.entry(hash) {
+                        std::collections::hash_map::Entry::Occupied(mut bucket) => {
+                            bucket.get_mut().push(id);
+                        }
+                        std::collections::hash_map::Entry::Vacant(bucket) => {
+                            bucket.insert(HashBucket::One(id));
+                        }
+                    }
                 }
                 let Some(key) = node.and_then(|node| self.odr_member_key(node, canonical)) else {
+                    if let Some(old_key) = odr_key_of.remove(&id)
+                        && odr_seen.get(&old_key) == Some(&id)
+                    {
+                        odr_seen.remove(&old_key);
+                    }
                     continue;
                 };
+                if let Some(old_key) = odr_key_of.get(&id)
+                    && old_key != &key
+                    && odr_seen.get(old_key) == Some(&id)
+                {
+                    odr_seen.remove(old_key);
+                }
+                odr_key_of.insert(id, key.clone());
                 if let Some(&existing) = odr_seen.get(&key) {
-                    canonical.insert(id, existing);
-                    merged.insert(id);
-                    merged.insert(existing);
-                    changed = true;
-                } else {
+                    let existing = resolved_metadata_id(canonical, existing);
+                    if existing != id {
+                        canonical.insert(id, existing);
+                        remove_hashed_metadata(&mut seen, &mut hash_of, id);
+                        odr_key_of.remove(&id);
+                        merged_now.push(id);
+                        changed = true;
+                        continue;
+                    }
+                }
+                if odr_seen.get(&key).copied() != Some(id) {
                     odr_seen.insert(key, id);
                 }
             }
             if !changed {
                 break;
             }
-            self.debug_merge_parents(ids, canonical, &merged, &mut refs, &mut next_candidates);
+            next_candidates.clear();
+            let parents = parents.get_or_insert_with(|| DebugParents::new(self, ids, &mut refs));
+            let mut queued = FastHashSet::default();
+            for &id in &merged_now {
+                for &parent in parents.of(id) {
+                    if resolved_metadata_id(canonical, parent) == parent && queued.insert(parent) {
+                        next_candidates.push(parent);
+                    }
+                }
+            }
+            next_candidates.sort_unstable();
             if next_candidates.is_empty() {
                 break;
             }
             std::mem::swap(&mut candidates, &mut next_candidates);
         }
-    }
-
-    fn debug_merge_parents(
-        &self,
-        ids: &[MetadataId],
-        canonical: &CanonicalMap,
-        merged: &FastHashSet<MetadataId>,
-        refs: &mut Vec<MetadataId>,
-        parents: &mut Vec<MetadataId>,
-    ) {
-        parents.clear();
-        for &id in ids {
-            if resolved_metadata_id(canonical, id) != id {
-                continue;
-            }
-            refs.clear();
-            match self.metadata(id) {
-                Metadata::Debug(node) => node.push_metadata_refs(refs),
-                Metadata::Location { location, .. } => location.push_metadata_refs(refs),
-                _ => continue,
-            }
-            if refs.iter().any(|child| merged.contains(child)) {
-                parents.push(id);
-            }
-        }
-        parents.sort_unstable();
-        parents.dedup();
     }
 
     /// Merges non-distinct acyclic nodes by their resolved operands.
@@ -2002,9 +2378,10 @@ impl Module {
             _ => id.index(),
         };
 
-        let mut parents: FastHashMap<MetadataId, FastHashSet<MetadataId>> = FastHashMap::default();
+        let metadata_len = self.metadata.len();
+        let mut parents: Vec<Vec<MetadataId>> = vec![Vec::new(); metadata_len];
         let mut queue = Vec::new();
-        let mut queued = FastHashSet::default();
+        let mut queued = vec![false; metadata_len];
         for &id in ids {
             let target = resolved_metadata_id(canonical, id);
             if target != id {
@@ -2017,7 +2394,8 @@ impl Module {
             else {
                 continue;
             };
-            if queued.insert(target) {
+            if !queued[target.index()] {
+                queued[target.index()] = true;
                 queue.push(target);
             }
             for operand in operands {
@@ -2026,17 +2404,17 @@ impl Module {
                     continue;
                 };
                 let child = resolved_metadata_id(canonical, *child);
-                parents.entry(child).or_default().insert(target);
+                parents[child.index()].push(target);
             }
         }
 
-        let mut keys: FastHashMap<MetadataId, MetadataNodeKey> = FastHashMap::default();
+        let mut keys: Vec<Option<MetadataNodeKey>> = vec![None; metadata_len];
         let mut nodes: FastHashMap<MetadataNodeKey, MetadataId> = FastHashMap::default();
         let mut cursor = 0;
         while cursor < queue.len() {
             let id = queue[cursor];
             cursor += 1;
-            queued.remove(&id);
+            queued[id.index()] = false;
             let target = resolved_metadata_id(canonical, id);
             if target != id {
                 continue;
@@ -2049,23 +2427,23 @@ impl Module {
                 continue;
             };
             let key = MetadataNodeKey::resolved(operands, canonical);
-            if keys.get(&target) == Some(&key) && nodes.get(&key) == Some(&target) {
+            if keys[target.index()].as_ref() == Some(&key) && nodes.get(&key) == Some(&target) {
                 continue;
             }
-            if let Some(old_key) = keys.remove(&target)
+            if let Some(old_key) = keys[target.index()].take()
                 && nodes.get(&old_key) == Some(&target)
             {
                 nodes.remove(&old_key);
             }
             let Some(existing) = nodes.get(&key).copied() else {
                 nodes.insert(key.clone(), target);
-                keys.insert(target, key);
+                keys[target.index()] = Some(key);
                 continue;
             };
             let existing = resolved_metadata_id(canonical, existing);
             if existing == target {
                 nodes.insert(key.clone(), target);
-                keys.insert(target, key);
+                keys[target.index()] = Some(key);
                 continue;
             }
             let target_rank = rank_of(target);
@@ -2077,20 +2455,21 @@ impl Module {
             };
             canonical.insert(drop, keep);
             for id in [drop, keep] {
-                if let Some(old_key) = keys.remove(&id)
+                if let Some(old_key) = keys[id.index()].take()
                     && nodes.get(&old_key) == Some(&id)
                 {
                     nodes.remove(&old_key);
                 }
             }
             nodes.insert(key.clone(), keep);
-            keys.insert(keep, key);
-            if let Some(moving) = parents.remove(&drop) {
-                let keep_parents = parents.entry(keep).or_default();
-                for &parent in &moving {
+            keys[keep.index()] = Some(key);
+            let moving = std::mem::take(&mut parents[drop.index()]);
+            if !moving.is_empty() {
+                parents[keep.index()].extend(moving);
+                for &parent in &parents[keep.index()] {
                     let parent = resolved_metadata_id(canonical, parent);
-                    keep_parents.insert(parent);
-                    if queued.insert(parent) {
+                    if !queued[parent.index()] {
+                        queued[parent.index()] = true;
                         queue.push(parent);
                     }
                 }
@@ -2099,12 +2478,12 @@ impl Module {
         debug_assert!(
             nodes
                 .iter()
-                .all(|(key, target)| keys.get(target) == Some(key))
+                .all(|(key, target)| { keys[target.index()].as_ref() == Some(key) })
         );
-        debug_assert!(
-            keys.iter()
-                .all(|(target, key)| nodes.get(key) == Some(target))
-        );
+        debug_assert!(keys.iter().enumerate().all(|(index, key)| {
+            key.as_ref()
+                .is_none_or(|key| nodes.get(key).is_some_and(|target| target.index() == index))
+        }));
     }
 
     /// LLVM makes a tuple distinct as soon as substitution creates a self
@@ -2156,6 +2535,7 @@ impl Module {
         time: usize,
         redirects: &FastHashMap<MetadataId, (MetadataId, usize)>,
         historical_groups: &FastHashMap<MetadataId, Arc<[MetadataId]>>,
+        external_redirects: &FastHashMap<MetadataId, Vec<MetadataId>>,
         order: &MetadataOrder,
     ) -> MetadataId {
         let key = |id: MetadataId| (order.get(id).unwrap_or(id.index()), id.index());
@@ -2190,13 +2570,19 @@ impl Module {
                 && let Some(members) = historical_groups.get(&current)
                 && expanded_groups.insert(members[0])
             {
-                for &member in members.iter() {
-                    if order
-                        .get(member)
-                        .is_some_and(|member_order| member_order < time)
-                        && visited.insert(member)
-                    {
-                        pending.push(member);
+                let first = members[0];
+                if visited.insert(first) {
+                    pending.push(first);
+                }
+                if let Some(sources) = external_redirects.get(&first) {
+                    for &source in sources {
+                        if order
+                            .get(source)
+                            .is_some_and(|source_order| source_order < time)
+                            && visited.insert(source)
+                        {
+                            pending.push(source);
+                        }
                     }
                 }
             }
@@ -2209,6 +2595,7 @@ impl Module {
         time: usize,
         redirects: &FastHashMap<MetadataId, (MetadataId, usize)>,
         historical_groups: &FastHashMap<MetadataId, Arc<[MetadataId]>>,
+        external_redirects: &FastHashMap<MetadataId, Vec<MetadataId>>,
         order: &MetadataOrder,
     ) -> Vec<MetadataOperand> {
         raw.iter()
@@ -2220,6 +2607,7 @@ impl Module {
                         time,
                         redirects,
                         historical_groups,
+                        external_redirects,
                         order,
                     ))
                 }
@@ -2229,6 +2617,7 @@ impl Module {
                         time,
                         redirects,
                         historical_groups,
+                        external_redirects,
                         order,
                     ))
                 }
@@ -2241,7 +2630,7 @@ impl Module {
         ids: &[MetadataId],
         canonical: &mut CanonicalMap,
         nodes: &mut FastHashMap<MetadataNodeKey, MetadataId>,
-        values: &mut FastHashMap<MetadataValueKey, MetadataId>,
+        values: &mut FastHashMap<u32, MetadataId>,
         order: &MetadataOrder,
     ) {
         enum Frame {
@@ -2250,6 +2639,8 @@ impl Module {
         }
         let mut visiting = vec![false; self.metadata.len()];
         let mut constant_visiting = vec![false; self.constants.len()];
+        let mut constant_keys: FastHashMap<ConstId, u32> = FastHashMap::default();
+        let mut value_keys = MetadataValueKeyInterner::default();
         let mut self_ref_nodes: FastHashMap<MetadataNodeKey, MetadataId> = FastHashMap::default();
         let raw_operands: FastHashMap<MetadataId, Vec<MetadataOperand>> = ids
             .iter()
@@ -2261,16 +2652,32 @@ impl Module {
                 _ => None,
             })
             .collect();
+        // Indexes for the cyclic-tuple fallback below, built the first time
+        // it runs: most modules never reach it, and the index by child costs
+        // an entry per operand of every tuple.
+        let mut fallback: Option<FallbackCandidates<'_>> = None;
         // Final canonicalization may pick a later twin as the arena
         // representative. Historical projection instead uses the earliest
         // defined member of each creation-key group, so an unvisited or
         // later-defined twin cannot delay sharing between earlier twins.
-        let mut groups: FastHashMap<MetadataNodeKey, Vec<MetadataId>> = FastHashMap::default();
+        let mut unique_keys: FastHashSet<MetadataNodeKey> = FastHashSet::default();
+        let mut has_duplicates = false;
         for (&id, raw) in &raw_operands {
-            groups
-                .entry(MetadataNodeKey::unresolved(raw, order, id, &self.metadata))
-                .or_default()
-                .push(id);
+            let key = MetadataNodeKey::unresolved(raw, order, id, &self.metadata);
+            if !unique_keys.insert(key) {
+                has_duplicates = true;
+                break;
+            }
+        }
+        drop(unique_keys);
+        let mut groups: FastHashMap<MetadataNodeKey, Vec<MetadataId>> = FastHashMap::default();
+        if has_duplicates {
+            for (&id, raw) in &raw_operands {
+                groups
+                    .entry(MetadataNodeKey::unresolved(raw, order, id, &self.metadata))
+                    .or_default()
+                    .push(id);
+            }
         }
         let mut historical_groups: FastHashMap<MetadataId, Arc<[MetadataId]>> =
             FastHashMap::default();
@@ -2284,6 +2691,11 @@ impl Module {
                 historical_groups.insert(id, members.clone());
             }
         }
+        // A group projects to its earliest member unless some member redirects
+        // outside it. Redirects inside a group cannot beat that earliest
+        // member, so only outside redirects need to be revisited per lookup.
+        let mut external_redirects: FastHashMap<MetadataId, Vec<MetadataId>> =
+            FastHashMap::default();
         // Projecting an operand to an earlier definition order must not see a
         // merge that only became valid later. Parser redirects become valid at
         // the definition that caused them; interned tuple merges become valid
@@ -2292,6 +2704,15 @@ impl Module {
             .iter()
             .map(|(from, to)| (from, (to, order.get(from).unwrap_or(usize::MAX))))
             .collect();
+        for (&from, &(to, _)) in &redirect_times {
+            note_external_redirect(
+                &historical_groups,
+                &mut external_redirects,
+                canonical,
+                from,
+                to,
+            );
+        }
         let mut distinct_nodes: FastHashSet<MetadataId> = ids
             .iter()
             .filter(|&&id| matches!(self.metadata(id), Metadata::Node { distinct: true, .. }))
@@ -2316,8 +2737,12 @@ impl Module {
                                     canonical.insert(id, id);
                                 }
                                 Metadata::Value { value, .. } => {
-                                    let key =
-                                        self.metadata_value_key(*value, &mut constant_visiting);
+                                    let key = self.metadata_value_key(
+                                        *value,
+                                        &mut constant_visiting,
+                                        &mut constant_keys,
+                                        &mut value_keys,
+                                    );
                                     let target = *values.entry(key).or_insert(id);
                                     canonical.insert(id, target);
                                 }
@@ -2413,6 +2838,7 @@ impl Module {
                         } else {
                             let mut target = match nodes.get(&original_key).copied() {
                                 Some(existing) => {
+                                    let existing = resolved_metadata_id(canonical, existing);
                                     if existing != id {
                                         merge_valid_order = Some(
                                             creation_order.max(order.get(existing).unwrap_or(0)),
@@ -2435,6 +2861,7 @@ impl Module {
                                 );
                                 match self_ref_nodes.get(&key).copied() {
                                     Some(existing) => {
+                                        let existing = resolved_metadata_id(canonical, existing);
                                         target = existing;
                                         if let Some(entry) = nodes.get_mut(&original_key) {
                                             *entry = existing;
@@ -2453,12 +2880,55 @@ impl Module {
                                                     creation_order,
                                                     &redirect_times,
                                                     &historical_groups,
+                                                    &external_redirects,
                                                     order,
                                                 )
                                             })
-                                            && let Some(candidate) = raw_operands
+                                        {
+                                            let self_contained =
+                                                creation_operands.iter().any(|operand| {
+                                                    matches!(
+                                                        operand,
+                                                        MetadataOperand::Inline(child)
+                                                            | MetadataOperand::Node(child)
+                                                            if *child == id
+                                                    )
+                                                });
+                                            let anchor = raw_operands.get(&id).and_then(|raw| {
+                                                raw.iter().find_map(|operand| match operand {
+                                                    MetadataOperand::Inline(child)
+                                                    | MetadataOperand::Node(child)
+                                                        if resolved_metadata_id(
+                                                            canonical, *child,
+                                                        ) == id =>
+                                                    {
+                                                        Some(*child)
+                                                    }
+                                                    _ => None,
+                                                })
+                                            });
+                                            let indexed = anchor.filter(|anchor| {
+                                                !redirect_times.contains_key(anchor)
+                                                    && order.get(*anchor).is_none_or(
+                                                        |anchor_order| {
+                                                            anchor_order >= creation_order
+                                                        },
+                                                    )
+                                            });
+                                            let (candidate_raw, candidates_by_child) = fallback
+                                                .get_or_insert_with(|| {
+                                                    fallback_candidates(&raw_operands)
+                                                });
+                                            let candidates = match indexed {
+                                                Some(anchor) => candidates_by_child
+                                                    .get(&anchor)
+                                                    .map(Vec::as_slice),
+                                                None => Some(candidate_raw.as_slice()),
+                                            };
+                                            let candidate = candidates
+                                                .unwrap_or(&[])
                                                 .iter()
-                                                .filter_map(|(&other, raw)| {
+                                                .filter_map(|&(other, raw)| {
                                                     let other =
                                                         resolved_metadata_id(canonical, other);
                                                     if other == id
@@ -2479,12 +2949,37 @@ impl Module {
                                                     {
                                                         return None;
                                                     }
+                                                    // Projection only picks nodes defined
+                                                    // before `creation_order`; a candidate
+                                                    // with no such operand cannot produce a
+                                                    // self-reference to the later node.
+                                                    if self_contained
+                                                        && !raw.iter().any(|operand| {
+                                                            let child = match operand {
+                                                                MetadataOperand::Inline(child)
+                                                                | MetadataOperand::Node(child) => {
+                                                                    *child
+                                                                }
+                                                                MetadataOperand::Null => {
+                                                                    return false;
+                                                                }
+                                                            };
+                                                            order.get(child).is_none_or(
+                                                                |child_order| {
+                                                                    child_order >= creation_order
+                                                                },
+                                                            )
+                                                        })
+                                                    {
+                                                        return None;
+                                                    }
                                                     let projected =
                                                         Self::metadata_operands_at_order(
                                                             raw,
                                                             creation_order,
                                                             &redirect_times,
                                                             &historical_groups,
+                                                            &external_redirects,
                                                             order,
                                                         );
                                                     (projected == creation_operands)
@@ -2492,16 +2987,15 @@ impl Module {
                                                 })
                                                 .min_by_key(|other| {
                                                     order.get(*other).unwrap_or(usize::MAX)
-                                                })
-                                        {
-                                            target = candidate;
-                                            merge_valid_order = Some(creation_order);
-                                            for value in nodes.values_mut() {
-                                                if *value == id {
-                                                    *value = candidate;
-                                                }
+                                                });
+                                            if let Some(candidate) = candidate {
+                                                target = candidate;
+                                                merge_valid_order = Some(creation_order);
+                                                // Stale representatives in `nodes`
+                                                // resolve through `canonical` on
+                                                // their next lookup.
+                                                nodes.insert(original_key.clone(), candidate);
                                             }
-                                            nodes.insert(original_key.clone(), candidate);
                                         }
                                         self_ref_nodes.insert(key, target);
                                     }
@@ -2520,7 +3014,17 @@ impl Module {
                         if target != id
                             && let Some(valid_order) = merge_valid_order
                         {
+                            let first_redirect = !redirect_times.contains_key(&id);
                             redirect_times.entry(id).or_insert((target, valid_order));
+                            if first_redirect {
+                                note_external_redirect(
+                                    &historical_groups,
+                                    &mut external_redirects,
+                                    canonical,
+                                    id,
+                                    target,
+                                );
+                            }
                         }
                         let node_distinct =
                             distinct || originally_self_referential || self_referential;
@@ -2994,23 +3498,26 @@ impl Module {
     }
 
     fn function_has_attribute(&self, function: &Function, name: &str) -> bool {
-        if function.attrs.iter().any(|attr| attr.0.trim() == name) {
-            return true;
-        }
         let group_has = |group: u32| {
             self.attr_group_text(group).is_some_and(|text| {
                 text.split_whitespace()
                     .any(|token| token.trim_matches(|ch| matches!(ch, '{' | '}' | ',')) == name)
             })
         };
-        function.attr_group().is_some_and(group_has)
-            || function.attrs.iter().any(|attr| {
-                attr.0
-                    .trim()
-                    .strip_prefix('#')
-                    .and_then(|id| id.parse().ok())
-                    .is_some_and(group_has)
-            })
+        // A resolved group already contains every attribute in `attrs`.
+        if let Some(group) = function.attr_group() {
+            return group_has(group);
+        }
+        if function.attrs.iter().any(|attr| attr.0.trim() == name) {
+            return true;
+        }
+        function.attrs.iter().any(|attr| {
+            attr.0
+                .trim()
+                .strip_prefix('#')
+                .and_then(|id| id.parse().ok())
+                .is_some_and(group_has)
+        })
     }
 
     fn function_is_dso_local(&self, function: &Function) -> bool {
@@ -3231,48 +3738,7 @@ impl Module {
             | crate::debug::DebugKind::ObjCProperty { line, .. } => *line,
             _ => 0,
         };
-        let scope_subprogram = |mut id: MetadataId| -> Option<MetadataId> {
-            let mut seen = Vec::new();
-            loop {
-                if seen.contains(&id) {
-                    return None;
-                }
-                seen.push(id);
-                match self.metadata(id) {
-                    Metadata::Debug(node) => match &node.kind {
-                        crate::debug::DebugKind::Subprogram { .. } => return Some(id),
-                        crate::debug::DebugKind::LexicalBlock { scope, .. }
-                        | crate::debug::DebugKind::LexicalBlockFile { scope, .. } => {
-                            id = (*scope)?;
-                        }
-                        _ => return None,
-                    },
-                    _ => return None,
-                }
-            }
-        };
-        let mut location_seen: Vec<MetadataId> = Vec::new();
-        let location_in_function =
-            |id: MetadataId, function_sp: MetadataId, seen: &mut Vec<MetadataId>| -> bool {
-                let mut current = Some(id);
-                seen.clear();
-                while let Some(id) = current {
-                    if seen.contains(&id) {
-                        return false;
-                    }
-                    seen.push(id);
-                    match self.metadata(id) {
-                        Metadata::Location { location, .. } => {
-                            if location.scope.and_then(scope_subprogram) == Some(function_sp) {
-                                return true;
-                            }
-                            current = location.inlined_at;
-                        }
-                        _ => return false,
-                    }
-                }
-                false
-            };
+        let mut location_scopes: Option<LocationScopes> = None;
         for root in &debug_cu_roots {
             if !matches!(
                 self.metadata(*root),
@@ -3284,6 +3750,9 @@ impl Module {
         }
         let mut attach_stack: Vec<MetadataId> = Vec::new();
         let mut attach_visited: FastHashSet<MetadataId> = FastHashSet::default();
+        let mut interposable: FastHashMap<FuncId, bool> = FastHashMap::default();
+        // A callee may be called many times; find its debug subprogram once.
+        let mut dbg_subprograms: FastHashMap<FuncId, bool> = FastHashMap::default();
         for (_, function) in self.functions.iter() {
             let function_sp = function
                 .metadata()
@@ -3344,23 +3813,27 @@ impl Module {
                 };
                 if let Some(data) = call_data
                     && inst_metadata.debug_loc.is_none()
-                    && let OperandKind::Function(callee) = data.callee.kind()
+                    && let OperandKind::Function(callee_id) = data.callee.kind()
                 {
-                    let callee = &self.functions[callee];
-                    if !callee.is_declaration
-                        && !self.function_is_interposable(callee, semantic_interposition)
-                        && callee.metadata().iter().any(|attachment| {
-                            attachment.kind == "dbg"
-                                && matches!(
-                                    self.metadata(attachment.node),
-                                    Metadata::Debug(node)
-                                        if matches!(
-                                            node.kind,
-                                            crate::debug::DebugKind::Subprogram { .. }
-                                        )
-                                )
-                        })
-                    {
+                    let callee = &self.functions[callee_id];
+                    let is_interposable = *interposable.entry(callee_id).or_insert_with(|| {
+                        self.function_is_interposable(callee, semantic_interposition)
+                    });
+                    let has_dbg_subprogram =
+                        *dbg_subprograms.entry(callee_id).or_insert_with(|| {
+                            callee.metadata().iter().any(|attachment| {
+                                attachment.kind == "dbg"
+                                    && matches!(
+                                        self.metadata(attachment.node),
+                                        Metadata::Debug(node)
+                                            if matches!(
+                                                node.kind,
+                                                crate::debug::DebugKind::Subprogram { .. }
+                                            )
+                                    )
+                            })
+                        });
+                    if !callee.is_declaration && !is_interposable && has_dbg_subprogram {
                         return true;
                     }
                 }
@@ -3394,7 +3867,9 @@ impl Module {
                         match self.metadata(id) {
                             Metadata::Location { .. } => {
                                 if kind == crate::inst::DEBUG_LOC_KIND
-                                    && !location_in_function(id, function_sp, &mut location_seen)
+                                    && !location_scopes
+                                        .get_or_insert_with(|| LocationScopes::new(self))
+                                        .location_in_function(self, id, function_sp)
                                 {
                                     return true;
                                 }
@@ -3775,6 +4250,123 @@ impl Module {
         matches!(self.metadata(id), Metadata::Location { .. })
     }
 
+    /// Whether a `DILocation` is reachable from `root` through metadata
+    /// tuples, as `isDILocationReachable` finds. One `Visited` set per root
+    /// visits each node once; a node met again while it is being walked
+    /// counts as not reaching one, so an answer can depend on the root:
+    /// `second` in `first -> second -> first -> location` is false from
+    /// `first` but true from `second`.
+    ///
+    /// A node is kept as location-free across roots only when its walk met
+    /// no node above it still being walked (its low link is its own
+    /// order): then nothing reachable from it reaches a location, from any
+    /// root. Nodes `processed` by an earlier strip are not walked again: a
+    /// dropped one (false) held only locations, and a kept one (true) has
+    /// none left.
+    fn reaches_debug_location(
+        &self,
+        root: MetadataId,
+        reach: &mut Reachability,
+        processed: &FastHashMap<MetadataId, bool>,
+    ) -> bool {
+        let len = self.metadata.len();
+        if reach.visited.len() < len {
+            reach.visited.resize(len, 0);
+            reach.reachable.resize(len, 0);
+            reach.on_stack.resize(len, 0);
+            reach.order.resize(len, 0);
+            reach.low.resize(len, 0);
+            reach.location_free.resize(len, false);
+        }
+        reach.generation = reach.generation.wrapping_add(1);
+        if reach.generation == 0 {
+            reach.visited.fill(0);
+            reach.reachable.fill(0);
+            reach.on_stack.fill(0);
+            reach.generation = 1;
+        }
+        let generation = reach.generation;
+        match self.metadata(root) {
+            Metadata::Location { .. } => return true,
+            Metadata::Node { .. } => {}
+            _ => return false,
+        }
+        if reach.location_free[root.index()] {
+            return false;
+        }
+        let mut next_order = 0u32;
+        let mut enter = |reach: &mut Reachability, id: MetadataId| {
+            let index = id.index();
+            reach.visited[index] = generation;
+            reach.on_stack[index] = generation;
+            reach.order[index] = next_order;
+            reach.low[index] = next_order;
+            next_order += 1;
+        };
+        // (node, next operand); a child marks its parent when it reaches one.
+        let mut stack = vec![(root, 0usize)];
+        enter(reach, root);
+        while let Some(&(id, next)) = stack.last() {
+            let index = id.index();
+            let Metadata::Node { operands, .. } = self.metadata(id) else {
+                unreachable!("only tuples are walked");
+            };
+            let Some(operand) = operands.get(next) else {
+                stack.pop();
+                reach.on_stack[index] = 0;
+                let reaches = reach.reachable[index] == generation;
+                if !reaches && reach.low[index] == reach.order[index] {
+                    reach.location_free[index] = true;
+                }
+                if let Some(&(parent, _)) = stack.last() {
+                    if reaches {
+                        reach.reachable[parent.index()] = generation;
+                    }
+                    reach.low[parent.index()] = reach.low[parent.index()].min(reach.low[index]);
+                }
+                continue;
+            };
+            if let Some(top) = stack.last_mut() {
+                top.1 += 1;
+            }
+            let (MetadataOperand::Inline(child) | MetadataOperand::Node(child)) = *operand else {
+                continue;
+            };
+            let child_index = child.index();
+            match self.metadata(child) {
+                Metadata::Location { .. } => {
+                    reach.reachable[index] = generation;
+                }
+                Metadata::Node { .. } => {
+                    if reach.location_free[child_index] {
+                        continue;
+                    }
+                    match processed.get(&child) {
+                        Some(false) => {
+                            reach.reachable[child_index] = generation;
+                            reach.reachable[index] = generation;
+                            continue;
+                        }
+                        Some(true) => continue,
+                        None => {}
+                    }
+                    if reach.reachable[child_index] == generation {
+                        reach.reachable[index] = generation;
+                    } else if reach.on_stack[child_index] == generation {
+                        reach.low[index] = reach.low[index].min(reach.order[child_index]);
+                    } else if reach.visited[child_index] == generation {
+                        reach.low[index] = reach.low[index].min(reach.low[child_index]);
+                    } else {
+                        enter(reach, child);
+                        stack.push((child, 0));
+                    }
+                }
+                _ => {}
+            }
+        }
+        reach.reachable[root.index()] == generation
+    }
+
     /// Removes debug locations from one loop-metadata graph.
     ///
     /// Returns false when no optimization hint remains and the attachment
@@ -3782,50 +4374,125 @@ impl Module {
     fn strip_loop_debug_locations(
         &mut self,
         id: MetadataId,
-        visited: &mut FastHashSet<MetadataId>,
+        processed: &mut FastHashMap<MetadataId, bool>,
+        visiting: &mut FastHashSet<MetadataId>,
+        reach: &mut Reachability,
     ) -> bool {
-        if !visited.insert(id) {
+        if let Some(&has_hint) = processed.get(&id) {
+            return has_hint;
+        }
+        // stripDebugLocFromLoopID returns a loop ID that reaches no debug
+        // location unchanged, and stripLoopMDLoc keeps such an operand.
+        if !self.reaches_debug_location(id, reach, processed) {
+            processed.insert(id, true);
             return true;
+        }
+        struct Frame {
+            id: MetadataId,
+            distinct: bool,
+            operands: Vec<MetadataOperand>,
+            index: usize,
+            kept: Vec<MetadataOperand>,
+            has_hint: bool,
+            parent_operand: Option<MetadataOperand>,
         }
         let (distinct, operands) = match self.metadata(id) {
             Metadata::Node { distinct, operands } => (*distinct, operands.clone()),
-            _ => return false,
+            _ => {
+                processed.insert(id, false);
+                return false;
+            }
         };
-        let mut kept = Vec::with_capacity(operands.len());
-        let mut has_hint = false;
-        for (index, operand) in operands.iter().enumerate() {
-            let child = match operand {
+        visiting.insert(id);
+        let mut stack = vec![Frame {
+            id,
+            distinct,
+            index: 0,
+            kept: Vec::with_capacity(operands.len()),
+            operands,
+            has_hint: false,
+            parent_operand: None,
+        }];
+        let mut returned: Option<(bool, MetadataOperand)> = None;
+        loop {
+            let top = stack.len() - 1;
+            if let Some((keep, operand)) = returned.take() {
+                if keep {
+                    stack[top].kept.push(operand);
+                    stack[top].has_hint = true;
+                }
+                continue;
+            }
+            if stack[top].index == stack[top].operands.len() {
+                let frame = stack.pop().expect("frame");
+                visiting.remove(&frame.id);
+                processed.insert(frame.id, frame.has_hint);
+                if frame.has_hint {
+                    *self.metadata.get_mut(frame.id) = Metadata::Node {
+                        distinct: frame.distinct,
+                        operands: frame.kept,
+                    };
+                }
+                let Some(operand) = frame.parent_operand else {
+                    return frame.has_hint;
+                };
+                returned = Some((frame.has_hint, operand));
+                continue;
+            }
+            let operand = stack[top].operands[stack[top].index].clone();
+            stack[top].index += 1;
+            let child = match &operand {
                 MetadataOperand::Null => {
-                    kept.push(MetadataOperand::Null);
+                    stack[top].kept.push(operand);
                     continue;
                 }
                 MetadataOperand::Inline(child) | MetadataOperand::Node(child) => *child,
             };
-            if index == 0 && child == id {
-                kept.push(operand.clone());
+            if stack[top].index == 1 && child == stack[top].id {
+                stack[top].kept.push(operand);
                 continue;
             }
             if self.is_debug_location(child) {
                 continue;
             }
+            if matches!(self.metadata(child), Metadata::Node { .. })
+                && reach.reachable[child.index()] != reach.generation
+            {
+                stack[top].kept.push(operand);
+                stack[top].has_hint = true;
+                continue;
+            }
             if matches!(self.metadata(child), Metadata::Node { .. }) {
-                if self.strip_loop_debug_locations(child, visited) {
-                    kept.push(operand.clone());
-                    has_hint = true;
+                if let Some(&has_hint) = processed.get(&child) {
+                    if has_hint {
+                        stack[top].kept.push(operand);
+                        stack[top].has_hint = true;
+                    }
+                    continue;
+                }
+                if visiting.insert(child) {
+                    let (distinct, operands) = match self.metadata(child) {
+                        Metadata::Node { distinct, operands } => (*distinct, operands.clone()),
+                        _ => unreachable!("matched a metadata node"),
+                    };
+                    stack.push(Frame {
+                        id: child,
+                        distinct,
+                        index: 0,
+                        kept: Vec::with_capacity(operands.len()),
+                        operands,
+                        has_hint: false,
+                        parent_operand: Some(operand),
+                    });
+                } else {
+                    stack[top].kept.push(operand);
+                    stack[top].has_hint = true;
                 }
             } else {
-                kept.push(operand.clone());
-                has_hint = true;
+                stack[top].kept.push(operand);
+                stack[top].has_hint = true;
             }
         }
-        if !has_hint {
-            return false;
-        }
-        *self.metadata.get_mut(id) = Metadata::Node {
-            distinct,
-            operands: kept,
-        };
-        true
     }
 
     fn strip_all_loop_debug_locations(&mut self) -> FastHashSet<MetadataId> {
@@ -3842,9 +4509,12 @@ impl Module {
             .map(|attachment| attachment.node)
             .collect();
         let mut removed = FastHashSet::default();
+        // Loop attachments share graphs: each node is stripped once.
+        let mut processed = FastHashMap::default();
+        let mut reach = Reachability::default();
         for root in roots {
-            let mut visited = FastHashSet::default();
-            if !self.strip_loop_debug_locations(root, &mut visited) {
+            let mut visiting = FastHashSet::default();
+            if !self.strip_loop_debug_locations(root, &mut processed, &mut visiting, &mut reach) {
                 removed.insert(root);
             }
         }
@@ -3874,7 +4544,7 @@ impl Module {
         if let Some(debug_cu) = debug_cu {
             self.named_metadata.retain(|(name, _)| *name != debug_cu);
         }
-        let dbg_names: Vec<Symbol> = self
+        let dbg_names: FastHashSet<Symbol> = self
             .named_metadata
             .iter()
             .filter(|(name, _)| self.name(*name).starts_with("llvm.dbg."))
@@ -4285,7 +4955,7 @@ impl Module {
     pub fn add_function(&mut self, function: Function) -> FuncId {
         let name = function.name;
         let id = self.functions.alloc(function);
-        self.function_names.insert(name, id);
+        self.insert_function_name(name, id);
         self.record_function_order(id);
         id
     }
@@ -4312,7 +4982,52 @@ impl Module {
 
     /// Looks up a function by name.
     pub fn function_named(&self, name: Symbol) -> Option<FuncId> {
+        if let Some(id) = self
+            .function_name_dense
+            .get(name.raw() as usize)
+            .copied()
+            .flatten()
+        {
+            return Some(id);
+        }
         self.function_names.get(&name).copied()
+    }
+
+    fn insert_function_name(&mut self, name: Symbol, id: FuncId) {
+        if (name.raw() as usize) < FUNCTION_NAME_DENSE_LIMIT {
+            self.set_function_name_dense(name, id);
+        } else {
+            self.function_names.insert(name, id);
+        }
+    }
+
+    fn insert_function_name_if_absent(&mut self, name: Symbol, id: FuncId) {
+        if self.function_named(name).is_none() {
+            self.insert_function_name(name, id);
+        }
+    }
+
+    fn remove_function_name_if_matches(&mut self, name: Symbol, id: FuncId) {
+        if let Some(slot) = self.function_name_dense.get_mut(name.raw() as usize)
+            && *slot == Some(id)
+        {
+            *slot = None;
+            return;
+        }
+        if self.function_names.get(&name).copied() == Some(id) {
+            self.function_names.remove(&name);
+        }
+    }
+
+    fn set_function_name_dense(&mut self, name: Symbol, id: FuncId) {
+        let raw = name.raw() as usize;
+        if raw >= FUNCTION_NAME_DENSE_LIMIT {
+            return;
+        }
+        if self.function_name_dense.len() <= raw {
+            self.function_name_dense.resize(raw + 1, None);
+        }
+        self.function_name_dense[raw] = Some(id);
     }
 
     /// Renames a function, keeping its identity and operand references.
@@ -4335,12 +5050,10 @@ impl Module {
         if old == name {
             return;
         }
-        if self.function_names.get(&old).copied() == Some(id) {
-            self.function_names.remove(&old);
-        }
+        self.remove_function_name_if_matches(old, id);
         self.functions[id].name = name;
         self.unnamed_functions.remove(&id);
-        self.function_names.entry(name).or_insert(id);
+        self.insert_function_name_if_absent(name, id);
     }
 
     /// Mach-O has no COMDAT sections; LLVM drops them while reading old bitcode.
@@ -4550,31 +5263,36 @@ impl Module {
         if targets.is_empty() {
             return;
         }
+        let target_ids: FastHashSet<FuncId> = targets.iter().map(|(id, _)| *id).collect();
         let mut calls = Vec::new();
         let mut call_order = Vec::new();
+        let mut seen_calls: FastHashSet<FuncId> = FastHashSet::default();
         for (function_id, function) in self.functions.iter() {
             for (inst_id, inst) in function.insts.iter() {
                 if let InstKind::Call { data, .. } = &inst.kind
                     && let OperandKind::Function(callee) = data.callee.kind()
-                    && targets.iter().any(|(id, _)| *id == callee)
+                    && target_ids.contains(&callee)
                 {
                     calls.push((function_id, inst_id, callee));
-                    if !call_order.contains(&callee) {
+                    if seen_calls.insert(callee) {
                         call_order.push(callee);
                     }
                 }
             }
         }
-        let mut remapped = Vec::new();
+        let mut other_uses: FastHashSet<FuncId> = FastHashSet::default();
+        for (_, function) in self.functions.iter() {
+            for (_, inst) in function.insts.iter() {
+                if let InstKind::Invoke { data, .. } | InstKind::CallBr { data, .. } = &inst.kind
+                    && let OperandKind::Function(callee) = data.callee.kind()
+                {
+                    other_uses.insert(callee);
+                }
+            }
+        }
+        let mut remapped = FastHashMap::default();
         for (id, canonical) in targets {
-            let has_other_uses = self.functions.iter().any(|(_, function)| {
-                function.insts.iter().any(|(_, inst)| match &inst.kind {
-                    InstKind::Invoke { data, .. } | InstKind::CallBr { data, .. } => {
-                        matches!(data.callee.kind(), OperandKind::Function(callee) if callee == id)
-                    }
-                    _ => false,
-                })
-            });
+            let has_other_uses = other_uses.contains(&id);
             let symbol = self.intern(canonical);
             let replacement = if has_other_uses {
                 match self.function_named(symbol) {
@@ -4593,13 +5311,10 @@ impl Module {
                 self.rename_function(id, symbol);
                 id
             };
-            remapped.push((id, replacement));
+            remapped.insert(id, replacement);
         }
         for (function_id, inst_id, old) in calls {
-            let new = remapped
-                .iter()
-                .find_map(|(from, to)| (*from == old).then_some(*to))
-                .unwrap_or(old);
+            let new = remapped.get(&old).copied().unwrap_or(old);
             let ty = self.functions[new].ty;
             if let InstKind::Call { data, .. } =
                 &mut self.functions[function_id].insts[inst_id].kind
@@ -4611,15 +5326,17 @@ impl Module {
             }
         }
         let mut order = Vec::new();
+        let mut in_order: FastHashSet<FuncId> = FastHashSet::default();
         let clang_arc_use = self.intern("llvm.objc.clang.arc.use");
         if let Some(id) = self.function_named(clang_arc_use) {
             order.push(id);
+            in_order.insert(id);
         }
         for old in call_order {
-            if let Some((_, new)) = remapped.iter().find(|(from, _)| *from == old)
-                && !order.contains(new)
+            if let Some(&new) = remapped.get(&old)
+                && in_order.insert(new)
             {
-                order.push(*new);
+                order.push(new);
             }
         }
         for id in order {
@@ -4806,11 +5523,27 @@ impl Module {
     /// Rewrites every operand in `fid` that refers to local `old` so it refers
     /// to `new` instead.
     pub fn replace_local_uses(&mut self, fid: FuncId, old: LocalId, new: LocalId) {
+        let mut replacements = FastHashMap::default();
+        replacements.insert(old, new);
+        self.replace_local_uses_many(fid, &replacements);
+    }
+
+    /// Rewrites every use of the mapped locals in one pass over the function.
+    pub fn replace_local_uses_many(
+        &mut self,
+        fid: FuncId,
+        replacements: &FastHashMap<LocalId, LocalId>,
+    ) {
+        if replacements.is_empty() {
+            return;
+        }
         let function = &mut self.functions[fid];
         let insts: Vec<InstId> = function.insts.iter().map(|(id, _)| id).collect();
         for inst in insts {
             for_each_operand_mut(&mut function.insts[inst].kind, |operand| {
-                if matches!(operand.kind(), OperandKind::Local(local) if local == old) {
+                if let OperandKind::Local(local) = operand.kind()
+                    && let Some(&new) = replacements.get(&local)
+                {
                     *operand = Operand::local(operand.ty, new);
                 }
             });
@@ -4818,41 +5551,199 @@ impl Module {
     }
 
     pub fn fold_trivial_constants(&mut self) {
-        loop {
-            let ids: Vec<ConstId> = self.constants.iter().map(|(id, _)| id).collect();
-            let mut changed = false;
-            for id in ids {
-                let source = match &self.constants[id].kind {
-                    ConstKind::Expr(ConstExpr::Cast {
-                        op: CastOp::BitCast,
-                        value,
-                    }) => match value.kind() {
-                        OperandKind::Const(source) => source,
-                        _ => continue,
-                    },
-                    ConstKind::Expr(ConstExpr::Gep(gep))
-                        if gep.inrange.is_none()
-                            && gep.indices.iter().all(|index| {
-                                operand_const_id(index.value).is_some_and(|index| {
-                                    matches!(self.constant(index).kind, ConstKind::Int(0))
-                                })
-                            }) =>
-                    {
-                        match gep.ptr.kind() {
-                            OperandKind::Const(source) => source,
-                            _ => continue,
+        fn folds_to_zero(
+            constants: &ConstantPool,
+            root: ConstId,
+            visiting: &mut FastHashSet<ConstId>,
+            results: &mut FastHashMap<ConstId, bool>,
+        ) -> bool {
+            enum Frame {
+                Eval(ConstId),
+                Finish(ConstId),
+                GepSource(ConstId),
+                GepIndex(ConstId, usize),
+            }
+            let mut stack = vec![Frame::Eval(root)];
+            let mut values: Vec<bool> = Vec::new();
+            while let Some(frame) = stack.pop() {
+                match frame {
+                    Frame::Eval(id) => {
+                        if let Some(&value) = results.get(&id) {
+                            values.push(value);
+                            continue;
+                        }
+                        if !visiting.insert(id) {
+                            results.insert(id, false);
+                            values.push(false);
+                            continue;
+                        }
+                        match &constants[id].kind {
+                            ConstKind::Int(0) => {
+                                visiting.remove(&id);
+                                results.insert(id, true);
+                                values.push(true);
+                            }
+                            ConstKind::Expr(ConstExpr::Cast {
+                                op: CastOp::BitCast,
+                                value,
+                            }) => match value.kind() {
+                                OperandKind::Const(source) => {
+                                    stack.push(Frame::Finish(id));
+                                    stack.push(Frame::Eval(source));
+                                }
+                                _ => {
+                                    visiting.remove(&id);
+                                    results.insert(id, false);
+                                    values.push(false);
+                                }
+                            },
+                            ConstKind::Expr(ConstExpr::Gep(gep)) if gep.inrange.is_none() => {
+                                match operand_const_id(gep.ptr) {
+                                    Some(source) => {
+                                        stack.push(Frame::GepSource(id));
+                                        stack.push(Frame::Eval(source));
+                                    }
+                                    None => {
+                                        visiting.remove(&id);
+                                        results.insert(id, false);
+                                        values.push(false);
+                                    }
+                                }
+                            }
+                            _ => {
+                                visiting.remove(&id);
+                                results.insert(id, false);
+                                values.push(false);
+                            }
                         }
                     }
-                    _ => continue,
-                };
-                if source == id || self.constants[source].ty != self.constants[id].ty {
-                    continue;
+                    Frame::Finish(id) => {
+                        let value = values.pop().unwrap_or(false);
+                        visiting.remove(&id);
+                        results.insert(id, value);
+                        values.push(value);
+                    }
+                    Frame::GepSource(id) => {
+                        if !values.pop().unwrap_or(false) {
+                            visiting.remove(&id);
+                            results.insert(id, false);
+                            values.push(false);
+                        } else {
+                            stack.push(Frame::GepIndex(id, 0));
+                        }
+                    }
+                    Frame::GepIndex(id, next) => {
+                        if !values.pop().unwrap_or(false) {
+                            visiting.remove(&id);
+                            results.insert(id, false);
+                            values.push(false);
+                            continue;
+                        }
+                        let ConstKind::Expr(ConstExpr::Gep(gep)) = &constants[id].kind else {
+                            visiting.remove(&id);
+                            results.insert(id, false);
+                            values.push(false);
+                            continue;
+                        };
+                        if next == gep.indices.len() {
+                            visiting.remove(&id);
+                            results.insert(id, true);
+                            values.push(true);
+                        } else if let Some(index) = operand_const_id(gep.indices[next].value) {
+                            stack.push(Frame::GepIndex(id, next + 1));
+                            stack.push(Frame::Eval(index));
+                        } else {
+                            visiting.remove(&id);
+                            results.insert(id, false);
+                            values.push(false);
+                        }
+                    }
                 }
-                self.constants[id].kind = self.constants[source].kind.clone();
-                changed = true;
             }
-            if !changed {
-                break;
+            values.pop().unwrap_or(false)
+        }
+
+        fn trivial_source(
+            constants: &ConstantPool,
+            id: ConstId,
+            zero_results: &mut FastHashMap<ConstId, bool>,
+        ) -> Option<ConstId> {
+            let source = match &constants[id].kind {
+                ConstKind::Expr(ConstExpr::Cast {
+                    op: CastOp::BitCast,
+                    value,
+                }) => match value.kind() {
+                    OperandKind::Const(source) => source,
+                    _ => return None,
+                },
+                ConstKind::Expr(ConstExpr::Gep(gep))
+                    if gep.inrange.is_none()
+                        && gep.indices.iter().all(|index| {
+                            operand_const_id(index.value).is_some_and(|index| {
+                                folds_to_zero(
+                                    constants,
+                                    index,
+                                    &mut FastHashSet::default(),
+                                    zero_results,
+                                )
+                            })
+                        }) =>
+                {
+                    match gep.ptr.kind() {
+                        OperandKind::Const(source) => source,
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            };
+            (source != id && constants[source].ty == constants[id].ty).then_some(source)
+        }
+
+        let ids: Vec<ConstId> = self.constants.iter().map(|(id, _)| id).collect();
+        let mut resolved: FastHashMap<ConstId, ConstId> = FastHashMap::default();
+        let mut zero_results: FastHashMap<ConstId, bool> = FastHashMap::default();
+        for id in ids {
+            if resolved.contains_key(&id) {
+                continue;
+            }
+            // Nearly every constant folds to nothing: settle those without a
+            // chain walk, which costs a set and a path apiece. A chain that
+            // reaches one later finds it the same way.
+            let Some(first) = trivial_source(&self.constants, id, &mut zero_results) else {
+                continue;
+            };
+            let mut path = vec![id];
+            let mut seen: FastHashSet<ConstId> = FastHashSet::default();
+            seen.insert(id);
+            let mut current = first;
+            let mut cycle = false;
+            loop {
+                if let Some(&target) = resolved.get(&current) {
+                    current = target;
+                    break;
+                }
+                if !seen.insert(current) {
+                    cycle = true;
+                    break;
+                }
+                match trivial_source(&self.constants, current, &mut zero_results) {
+                    Some(source) => {
+                        path.push(current);
+                        current = source;
+                    }
+                    None => break,
+                }
+            }
+            if cycle {
+                resolved.insert(id, current);
+                continue;
+            }
+            let kind = self.constants[current].kind.clone();
+            for entry in path {
+                if entry != current {
+                    self.constants[entry].kind = kind.clone();
+                }
+                resolved.insert(entry, current);
             }
         }
     }
@@ -4895,15 +5786,21 @@ impl Module {
                 .blocks_in_order()
                 .map(|(block, _)| block)
                 .collect();
+            let mut pending = Vec::new();
+            // Reuse each block's old instruction buffer as the next block's
+            // output buffer, so a module of many small blocks does not
+            // allocate one vector per block.
+            let mut reordered = Vec::new();
             for block in blocks {
-                let original = self.functions[fid].blocks[block].insts.clone();
-                let mut reordered = Vec::with_capacity(original.len());
-                for inst in original {
+                let original = std::mem::take(&mut self.functions[fid].blocks[block].insts);
+                reordered.clear();
+                reordered.reserve(original.len());
+                for &inst in &original {
                     if matches!(self.functions[fid].insts[inst].kind, InstKind::Phi { .. }) {
                         reordered.push(inst);
                         continue;
                     }
-                    let mut pending = Vec::new();
+                    pending.clear();
                     let mut kind = std::mem::replace(
                         &mut self.functions[fid].insts[inst].kind,
                         InstKind::Ret { value: None },
@@ -4916,10 +5813,11 @@ impl Module {
                         }
                     });
                     self.functions[fid].insts[inst].kind = kind;
-                    reordered.extend(pending);
+                    reordered.append(&mut pending);
                     reordered.push(inst);
                 }
-                self.functions[fid].blocks[block].insts = reordered;
+                self.functions[fid].blocks[block].insts = std::mem::take(&mut reordered);
+                reordered = original;
             }
             self.expand_phi_const_exprs(fid);
         }
@@ -4932,10 +5830,16 @@ impl Module {
             .blocks_in_order()
             .map(|(block, _)| block)
             .collect();
-        // Edge blocks in the order they are made, and by (predecessor, target).
-        let mut edges: Vec<((BlockId, BlockId), BlockId)> = Vec::new();
-        let mut edge_of: FastHashMap<(BlockId, BlockId), BlockId> = FastHashMap::default();
+        // Edge blocks in the order they are made.
+        let mut edges: Vec<((BlockId, BlockId), BlockId)> = Vec::with_capacity(blocks.len());
         for target in blocks {
+            // A target's phis share one edge per predecessor. Most targets have
+            // one or two, where a linear scan beats a map; use the map after
+            // eight so a target with many predecessors stays linear.
+            let mut edge_of = [(BlockId::from_raw(0), BlockId::from_raw(0)); 8];
+            let mut edge_len = 0;
+            let mut edge_map: FastHashMap<BlockId, BlockId> = FastHashMap::default();
+            let mut edge_large = false;
             let phis: Vec<InstId> = self.functions[fid].blocks[target]
                 .insts
                 .iter()
@@ -4945,23 +5849,46 @@ impl Module {
                 })
                 .collect();
             for phi in phis {
-                let (incoming, fastmath) = match &self.functions[fid].insts[phi].kind {
+                let (mut incoming, fastmath) = match &mut self.functions[fid].insts[phi].kind {
                     InstKind::Phi {
                         incoming, fastmath, ..
-                    } => (incoming.clone(), *fastmath),
+                    } => (std::mem::take(incoming), *fastmath),
                     _ => continue,
                 };
-                let mut updated = Vec::with_capacity(incoming.len());
-                // The first value from each predecessor. Searching a list of
-                // them was quadratic in the number of incoming values.
-                let mut seen: FastHashMap<BlockId, Operand> = FastHashMap::default();
-                for (operand, pred) in incoming {
-                    let edge = edge_of.get(&(pred, target)).copied();
-                    if let Some(previous) = seen.get(&pred) {
+                // Rewrite in place: every incoming value yields at most one
+                // output, so the old buffer is also the new one.
+                let mut write = 0;
+                // The first value from each predecessor. Most phis have one or
+                // two incoming values, where a linear scan beats a hash map;
+                // switch to the map after eight to stay linear for wide phis.
+                let mut seen = [(BlockId::from_raw(0), Operand::local(0, 0)); 8];
+                let mut seen_len = 0;
+                let mut seen_map: FastHashMap<BlockId, Operand> = FastHashMap::default();
+                let mut large = false;
+                for read in 0..incoming.len() {
+                    let (operand, pred) = incoming[read];
+                    let edge = if edge_large {
+                        edge_map.get(&pred).copied()
+                    } else {
+                        edge_of[..edge_len]
+                            .iter()
+                            .find(|(seen, _)| *seen == pred)
+                            .map(|(_, edge)| *edge)
+                    };
+                    let previous = if large {
+                        seen_map.get(&pred).copied()
+                    } else {
+                        seen[..seen_len]
+                            .iter()
+                            .find(|(seen, _)| *seen == pred)
+                            .map(|(_, value)| *value)
+                    };
+                    if let Some(previous) = previous {
                         // LLVM keeps a duplicate incoming only while the edge
                         // has not been split off into a constexpr block.
                         if edge.is_none() {
-                            updated.push((*previous, pred));
+                            incoming[write] = (previous, pred);
+                            write += 1;
                         }
                         continue;
                     }
@@ -4972,7 +5899,16 @@ impl Module {
                                 let name = self.unique_block_symbol(fid, "phi.constexpr");
                                 let edge = self.functions[fid].add_block(Some(name));
                                 edges.push(((pred, target), edge));
-                                edge_of.insert((pred, target), edge);
+                                if edge_large {
+                                    edge_map.insert(pred, edge);
+                                } else {
+                                    edge_of[edge_len] = (pred, edge);
+                                    edge_len += 1;
+                                    if edge_len == 8 {
+                                        edge_map.extend(edge_of);
+                                        edge_large = true;
+                                    }
+                                }
                                 edge
                             }
                         };
@@ -4996,13 +5932,21 @@ impl Module {
                     } else {
                         operand
                     };
-                    seen.insert(pred, value);
-                    updated.push((value, pred));
+                    if large {
+                        seen_map.insert(pred, value);
+                    } else {
+                        seen[seen_len] = (pred, value);
+                        seen_len += 1;
+                        if seen_len == 8 {
+                            seen_map.extend(seen);
+                            large = true;
+                        }
+                    }
+                    incoming[write] = (value, pred);
+                    write += 1;
                 }
-                self.functions[fid].insts[phi].kind = InstKind::Phi {
-                    incoming: updated,
-                    fastmath,
-                };
+                incoming.truncate(write);
+                self.functions[fid].insts[phi].kind = InstKind::Phi { incoming, fastmath };
             }
         }
         if edges.is_empty() {
@@ -5010,17 +5954,34 @@ impl Module {
         }
         // Each target's phis are rewritten once for all of its edge blocks,
         // and the blocks are reordered once: per edge, both were linear.
-        let mut redirects: FastHashMap<BlockId, FastHashMap<BlockId, BlockId>> =
+        let mut successor_redirects: FastHashMap<BlockId, FastHashMap<BlockId, BlockId>> =
             FastHashMap::default();
         let mut moves = Vec::with_capacity(edges.len());
         for &((from, to), edge) in &edges {
             self.functions[fid].add_inst(edge, Instruction::new(InstKind::Br { dest: to }));
-            self.replace_successor(fid, from, to, edge);
-            redirects.entry(to).or_default().insert(from, edge);
+            successor_redirects
+                .entry(from)
+                .or_default()
+                .insert(to, edge);
             moves.push((edge, to));
         }
-        for (target, redirect) in &redirects {
-            self.redirect_phi_predecessors(fid, *target, redirect);
+        // One scan of each predecessor's terminator: a switch with many
+        // rewritten targets was scanned once per target.
+        for (from, redirect) in successor_redirects {
+            self.replace_successors(fid, from, &redirect);
+        }
+        // Edges are made target by target, so a target's redirects are one
+        // contiguous slice; no per-target map is needed.
+        let mut start = 0;
+        while start < edges.len() {
+            let target = edges[start].0.1;
+            let mut redirect = Vec::new();
+            while start < edges.len() && edges[start].0.1 == target {
+                let ((from, _), edge) = edges[start];
+                redirect.push((from, edge));
+                start += 1;
+            }
+            self.redirect_phi_predecessors(fid, target, &redirect);
         }
         self.functions[fid].move_blocks_before(&moves);
     }
@@ -5031,8 +5992,15 @@ impl Module {
         &mut self,
         fid: FuncId,
         target: BlockId,
-        redirect: &FastHashMap<BlockId, BlockId>,
+        redirect: &[(BlockId, BlockId)],
     ) {
+        // Most targets have one redirect; a map only pays for wide ones.
+        let redirect_map = (redirect.len() > 8).then(|| {
+            redirect
+                .iter()
+                .copied()
+                .collect::<FastHashMap<BlockId, BlockId>>()
+        });
         let phis: Vec<InstId> = self.functions[fid].blocks[target]
             .insts
             .iter()
@@ -5049,9 +6017,16 @@ impl Module {
                     // to `target`, so its entries collapse to one. Unsplit
                     // predecessors keep one entry per edge, matching LLVM's
                     // BitcodeReader.
-                    let pred = match redirect.get(&pred) {
-                        Some(&edge) if !kept.insert(edge) => continue,
-                        Some(&edge) => edge,
+                    let edge = match &redirect_map {
+                        Some(map) => map.get(&pred).copied(),
+                        None => redirect
+                            .iter()
+                            .find(|(from, _)| *from == pred)
+                            .map(|(_, edge)| *edge),
+                    };
+                    let pred = match edge {
+                        Some(edge) if !kept.insert(edge) => continue,
+                        Some(edge) => edge,
                         None => pred,
                     };
                     rewritten.push((value, pred));
@@ -5162,12 +6137,17 @@ impl Module {
             })
     }
 
-    fn replace_successor(&mut self, fid: FuncId, block: BlockId, old: BlockId, new: BlockId) {
+    fn replace_successors(
+        &mut self,
+        fid: FuncId,
+        block: BlockId,
+        redirect: &FastHashMap<BlockId, BlockId>,
+    ) {
         let Some(inst) = self.functions[fid].blocks[block].insts.last().copied() else {
             return;
         };
         let replace = |dest: &mut BlockId| {
-            if *dest == old {
+            if let Some(&new) = redirect.get(dest) {
                 *dest = new;
             }
         };
@@ -5584,6 +6564,7 @@ impl Module {
                 continue;
             };
             let function = &mut self.functions[item.function];
+            let original_len = function.blocks[item.block].insts.len();
             let ptrtoint = function.add_inst(
                 item.block,
                 crate::inst::Instruction::new(crate::inst::InstKind::Cast {
@@ -5606,13 +6587,16 @@ impl Module {
             );
             function.set_local_type(old_result, item.to);
             function.set_inst_result(inttoptr, Some(old_result));
-            let ids = &mut function.blocks[item.block].insts;
-            ids.retain(|id| *id != ptrtoint && *id != inttoptr);
-            if let Some(position) = ids.iter().position(|id| *id == item.inst) {
-                ids[position] = ptrtoint;
-                ids.insert(position + 1, inttoptr);
-            }
+            function.defer_inst_replacement(
+                item.block,
+                original_len,
+                item.inst,
+                &[ptrtoint, inttoptr],
+            );
             function.set_inst_result(item.inst, None);
+        }
+        for function in self.functions.values_mut() {
+            function.flush_inst_replacements();
         }
     }
 
@@ -5622,10 +6606,21 @@ impl Module {
             return;
         };
         let intrinsic = self.intern("llvm.objc.clang.arc.use");
-        self.rename_function(id, intrinsic);
-        let function = &mut self.functions[id];
-        if function.attrs.iter().all(|attr| attr.0 != "nounwind") {
-            std::sync::Arc::make_mut(&mut function.attrs)
+        let void_ty = self.types.void();
+        let fn_ty = self.types.function(void_ty, Vec::new(), true);
+        let target = match self.function_named(intrinsic) {
+            Some(target) => target,
+            None => self.add_function(Function::new(intrinsic, fn_ty)),
+        };
+        if self.functions[target].is_declaration {
+            self.functions[target].replace_signature(fn_ty, &[]);
+        }
+        if self.functions[target]
+            .attrs
+            .iter()
+            .all(|attr| attr.0 != "nounwind")
+        {
+            Arc::make_mut(&mut self.functions[target].attrs)
                 .push(crate::inst::Attribute("nounwind".into()));
         }
         let mut calls = Vec::new();
@@ -5642,11 +6637,75 @@ impl Module {
             if let InstKind::Call { data, .. } =
                 &mut self.functions[function_id].insts[inst_id].kind
             {
+                data.callee = Operand::function(fn_ty, target);
+                data.fn_ty = fn_ty;
+                data.ret_ty = void_ty;
+                data.arg_attrs.clear();
+                data.ret_attrs = Arc::new(Vec::new());
                 data.attr_group = None;
-                data.attrs = std::sync::Arc::new(Vec::new());
+                data.attrs = Arc::new(Vec::new());
             }
         }
-        self.move_function_to_end(id);
+        self.move_function_to_end(target);
+    }
+
+    /// Retires the legacy `clang.arc.use` declaration when every reference to
+    /// it has been redirected or resolved.
+    ///
+    /// Callers must run this after module-level operands (global initializers,
+    /// personalities, prefixes and prologues) are resolved: the bitcode reader
+    /// upgrades calls before those pending references exist.
+    pub fn retire_unused_clang_arc_use(&mut self) {
+        let legacy = self.intern("clang.arc.use");
+        let Some(id) = self.function_named(legacy) else {
+            return;
+        };
+        if !self.functions[id].is_declaration || self.function_has_other_use(id) {
+            return;
+        }
+        self.retire_function(id);
+        // The verifier ignores hidden `.remangle.` placeholders; the legacy
+        // name is no longer a declaration once its calls are redirected.
+        self.functions[id].name = self.intern(".remangle.clang.arc.use");
+    }
+
+    fn function_has_other_use(&mut self, id: FuncId) -> bool {
+        let mut used = false;
+        for function in self.functions.values_mut() {
+            if [
+                function.personality(),
+                function.prefix(),
+                function.prologue(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|operand| matches!(operand.kind(), OperandKind::Function(callee) if callee == id))
+            {
+                used = true;
+            }
+            for inst in function.insts.values_mut() {
+                for_each_operand_mut(&mut inst.kind, |operand| {
+                    if matches!(operand.kind(), OperandKind::Function(callee) if callee == id) {
+                        used = true;
+                    }
+                });
+            }
+        }
+        for constant in self.constants.values_mut() {
+            match &mut constant.kind {
+                ConstKind::Function(function) if *function == id => used = true,
+                ConstKind::BlockAddress { function, .. } if *function == id => {
+                    used = true;
+                }
+                ConstKind::Expr(expr) => for_each_const_expr_operand_mut(expr, |operand| {
+                    if matches!(operand.kind(), OperandKind::Function(callee) if callee == id) {
+                        used = true;
+                    }
+                }),
+                _ => {}
+            }
+        }
+        used
     }
 
     /// Returns the source-order rank assigned to a function.
@@ -5711,20 +6770,72 @@ impl Module {
     /// Used when an auto-upgraded intrinsic declaration collapses onto an
     /// existing canonical declaration.
     pub fn merge_function(&mut self, from: FuncId, to: FuncId) {
-        if from == to {
+        self.merge_functions(&[(from, to)]);
+    }
+
+    /// `merge_function` for many pairs in one module walk.
+    ///
+    /// A pass that collapses many declarations otherwise scans every
+    /// instruction and constant once per pair.
+    pub fn merge_functions(&mut self, merges: &[(FuncId, FuncId)]) {
+        let mut redirect: FastHashMap<FuncId, FuncId> = FastHashMap::default();
+        for &(from, to) in merges {
+            if from != to {
+                redirect.insert(from, to);
+            }
+        }
+        if redirect.is_empty() {
             return;
         }
-        if self.functions[from].param_count() > self.functions[to].param_count() {
-            let source = self.functions[from].clone();
-            self.functions[to].copy_signature_from(&source);
+        let mut resolved: FastHashMap<FuncId, FuncId> = FastHashMap::default();
+        for &id in redirect.keys() {
+            let mut current = id;
+            let mut path = Vec::new();
+            let mut seen: FastHashSet<FuncId> = FastHashSet::default();
+            loop {
+                if let Some(&target) = resolved.get(&current) {
+                    current = target;
+                    break;
+                }
+                if !seen.insert(current) {
+                    break;
+                }
+                path.push(current);
+                let Some(&next) = redirect.get(&current) else {
+                    break;
+                };
+                current = next;
+            }
+            for entry in path {
+                resolved.insert(entry, current);
+            }
         }
-        let old_name = self.functions[from].name;
-        if self.function_names.get(&old_name).copied() == Some(from) {
-            self.function_names.remove(&old_name);
+        resolved.retain(|id, target| id != target);
+        if resolved.is_empty() {
+            return;
         }
-        self.redirect_functions(&[(from, to)]);
-        self.functions[from].ty = INVALID_TYPE;
-        self.functions[from].is_placeholder = true;
+        for &(from, to) in merges {
+            if from == to {
+                continue;
+            }
+            let target = resolved.get(&to).copied().unwrap_or(to);
+            if target != from
+                && self.functions[from].param_count() > self.functions[target].param_count()
+            {
+                let source = self.functions[from].clone();
+                self.functions[target].copy_signature_from(&source);
+            }
+        }
+        self.redirect_functions(merges);
+        for &(from, to) in merges {
+            if from == to {
+                continue;
+            }
+            let old_name = self.functions[from].name;
+            self.remove_function_name_if_matches(old_name, from);
+            self.functions[from].ty = INVALID_TYPE;
+            self.functions[from].is_placeholder = true;
+        }
     }
 
     /// Retargets every instruction operand and constant that refers to the
@@ -5941,9 +7052,7 @@ impl Module {
     /// declarations, without retargeting remaining uses.
     pub fn retire_function(&mut self, id: FuncId) {
         let name = self.functions[id].name;
-        if self.function_names.get(&name).copied() == Some(id) {
-            self.function_names.remove(&name);
-        }
+        self.remove_function_name_if_matches(name, id);
         self.functions[id].ty = INVALID_TYPE;
         self.functions[id].is_placeholder = true;
     }
@@ -5957,7 +7066,7 @@ impl Module {
         function.is_placeholder = true;
         function.addrspace = self.program_address_space();
         let id = self.functions.alloc(function);
-        self.function_names.insert(name, id);
+        self.insert_function_name(name, id);
         id
     }
 
@@ -6447,11 +7556,66 @@ impl Module {
         }
     }
 
+    /// Adds a local whose slot name is not used by the function yet.
+    ///
+    /// The next slot is cached by function and local count, so a pass that
+    /// inserts many locals does not rescan every local each time.
+    pub fn fresh_local(&mut self, function: FuncId, ty: TypeId, inst: InstId) -> LocalId {
+        let len = self.functions[function].locals.len();
+        let next = match self.fresh_local_slots.get(&function) {
+            Some(&(cached_len, next)) if cached_len == len => next,
+            _ => {
+                let mut next = 0u32;
+                for index in 0..len as u32 {
+                    let Some(name) = self.functions[function].local_name(index) else {
+                        continue;
+                    };
+                    if let Some(slot) = self
+                        .name(name)
+                        .strip_prefix(LOCAL_SLOT_PREFIX)
+                        .and_then(|text| text.parse::<u32>().ok())
+                    {
+                        next = next.max(slot + 1);
+                    }
+                }
+                next
+            }
+        };
+        let symbol = self.interner.intern_slot(next);
+        let local = self.functions[function].add_local(Some(symbol), ty, inst);
+        self.functions[function].set_local_name_is_slot(local, true);
+        self.fresh_local_slots.insert(function, (len + 1, next + 1));
+        local
+    }
+
+    /// Returns the precomputed decimal text for printer-only `slot`.
+    #[inline]
+    pub fn slot_text(&self, slot: u32) -> Option<&str> {
+        let start = *self.slot_text_starts.get(slot as usize)? as usize;
+        let end = *self.slot_text_starts.get(slot as usize + 1)? as usize;
+        self.slot_text.get(start..end)
+    }
+
+    fn slot_name_matches(name: &str, slot: u32) -> bool {
+        name.strip_prefix(LOCAL_SLOT_PREFIX) == Some(slot.to_string().as_str())
+    }
+
     /// Renumbers unnamed local value slots in textual order. Upgrades that
     /// insert instructions can otherwise leave a higher-numbered cast before
     /// the original call result.
     pub fn renumber_unnamed_locals(&mut self) {
+        self.renumber_unnamed_locals_impl(true);
+    }
+
+    /// Assigns slot numbers for printing without interning their names.
+    pub fn renumber_unnamed_local_slots(&mut self) {
+        self.renumber_unnamed_locals_impl(false);
+    }
+
+    fn renumber_unnamed_locals_impl(&mut self, names: bool) {
+        self.fresh_local_slots.clear_for_reuse();
         let function_ids: Vec<FuncId> = self.functions.iter().map(|(id, _)| id).collect();
+        let mut assignments: Vec<(FuncId, LocalId, u32)> = Vec::new();
         for fid in function_ids {
             let mut next = 0u32;
             let mut slots: Vec<(LocalId, u32)> = Vec::new();
@@ -6488,12 +7652,52 @@ impl Module {
                     }
                 }
             }
-            for (local, slot) in slots {
-                let symbol = self.intern(&format!("{LOCAL_SLOT_PREFIX}{slot}"));
+            if names {
+                assignments.extend(slots.into_iter().map(|(local, slot)| (fid, local, slot)));
+            } else {
                 let function = &mut self.functions[fid];
-                function.set_local_name(local, Some(symbol));
-                function.set_local_name_is_slot(local, true);
+                for (local, slot) in slots {
+                    function.set_local_slot(local, slot);
+                    function.set_local_name_is_slot(local, true);
+                }
             }
+        }
+        if !names {
+            let max_slot = self
+                .functions
+                .iter()
+                .filter_map(|(_, function)| function.local_slots_max())
+                .max()
+                .unwrap_or(0);
+            self.slot_text.clear();
+            self.slot_text_starts.clear();
+            self.slot_text.reserve(max_slot as usize * 6 + 16);
+            self.slot_text_starts.reserve(max_slot as usize + 2);
+            for slot in 0..=max_slot {
+                self.slot_text_starts.push(self.slot_text.len() as u32);
+                write_u64(&mut self.slot_text, u64::from(slot));
+            }
+            self.slot_text_starts.push(self.slot_text.len() as u32);
+            return;
+        }
+        self.interner.reserve(assignments.len());
+        if let Some(max_slot) = assignments.iter().map(|&(_, _, slot)| slot).max() {
+            self.interner.ensure_slots(max_slot as usize + 1);
+        }
+        for (fid, local, slot) in assignments {
+            let existing = self.functions[fid]
+                .local_name_is_slot(local)
+                .then(|| self.functions[fid].local_name(local))
+                .flatten();
+            if let Some(symbol) = existing
+                && Self::slot_name_matches(self.name(symbol), slot)
+            {
+                continue;
+            }
+            let symbol = self.interner.intern_slot(slot);
+            let function = &mut self.functions[fid];
+            function.set_local_name(local, Some(symbol));
+            function.set_local_name_is_slot(local, true);
         }
     }
 
@@ -7659,6 +8863,21 @@ impl Module {
     }
 
     /// Returns the function type of `id` when it has one.
+    /// The signature without copying its parameter list.
+    pub fn function_signature(&self, id: FuncId) -> Option<(TypeId, &[TypeId], bool)> {
+        if !self.types.is_valid(self.functions[id].ty) {
+            return None;
+        }
+        match self.types.get(self.functions[id].ty) {
+            Type::Function {
+                ret,
+                params,
+                varargs,
+            } => Some((*ret, params.as_slice(), *varargs)),
+            _ => None,
+        }
+    }
+
     pub fn function_type(&self, id: FuncId) -> Option<(TypeId, Vec<TypeId>, bool)> {
         if !self.types.is_valid(self.functions[id].ty) {
             return None;
@@ -7725,6 +8944,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pointer_widths_follow_data_layout_changes() {
+        // The width cache must not outlive a write to the public layout:
+        // pointer sizes, and so a vector of pointers, depend on it.
+        let mut module = Module::new();
+        let ptr = module.types.pointer();
+        let pair = module.types.vector(ptr, 2, false);
+        assert_eq!(module.type_bit_width(ptr), Some(64));
+        assert_eq!(module.type_store_size(pair), 16);
+        module.data_layout = Some("e-p:32:32".into());
+        assert_eq!(module.type_bit_width(ptr), Some(32));
+        assert_eq!(module.type_bit_width(pair), Some(64));
+        assert_eq!(module.type_store_size(pair), 8);
+    }
+
+    #[test]
     #[cfg(target_pointer_width = "64")]
     fn metadata_layout_stays_compact() {
         // A module with debug info stores one entry per metadata node, and
@@ -7732,6 +8966,55 @@ mod tests {
         // must not grow the 32-byte entry.
         assert_eq!(core::mem::size_of::<crate::debug::DebugLocation>(), 24);
         assert_eq!(core::mem::size_of::<Metadata>(), 32);
+    }
+
+    #[test]
+    fn a_deep_bitcast_chain_folds_without_recursion() {
+        let mut module = Module::new();
+        let ty = module.types.int(32);
+        let mut id = module.const_int(ty, 0);
+        for _ in 0..100_000 {
+            let value = Operand::constant(ty, id);
+            let kind = ConstKind::Expr(ConstExpr::Cast {
+                op: CastOp::BitCast,
+                value,
+            });
+            id = module.add_constant(Constant::new(ty, kind));
+        }
+        module.fold_trivial_constants();
+        assert_eq!(module.constant(id).kind, ConstKind::Int(0));
+    }
+
+    #[test]
+    fn a_gep_with_a_bitcast_zero_index_folds_to_its_source() {
+        let mut module = Module::new();
+        let i8_ty = module.types.int(8);
+        let i64_ty = module.types.int(64);
+        let ptr_ty = module.types.pointer();
+        let zero = module.const_int(i64_ty, 0);
+        let bitcast_zero = module.add_constant(Constant::new(
+            i64_ty,
+            ConstKind::Expr(ConstExpr::Cast {
+                op: CastOp::BitCast,
+                value: Operand::constant(i64_ty, zero),
+            }),
+        ));
+        let null = module.const_null(ptr_ty);
+        let gep = module.add_constant(Constant::new(
+            ptr_ty,
+            ConstKind::Expr(ConstExpr::Gep(Box::new(crate::constant::GepExpr {
+                flags: 0,
+                inrange: None,
+                source_ty: i8_ty,
+                ptr: Operand::constant(ptr_ty, null),
+                indices: vec![GepIndex {
+                    ty: i64_ty,
+                    value: Operand::constant(i64_ty, bitcast_zero),
+                }],
+            }))),
+        ));
+        module.fold_trivial_constants();
+        assert_eq!(module.constant(gep).kind, ConstKind::Null);
     }
 
     #[test]
@@ -8120,6 +9403,226 @@ mod tests {
     }
 
     #[test]
+    fn a_gep_with_a_later_zero_bitcast_index_folds() {
+        let mut module = Module::new();
+        let i8_ty = module.types.int(8);
+        let i32_ty = module.types.int(32);
+        let ptr_ty = module.types.pointer();
+        let name = module.intern("base");
+        let global = module.global_or_insert(name);
+        module.globals[global].ty = i8_ty;
+        let global_value = module.add_constant(Constant::new(ptr_ty, ConstKind::Global(global)));
+        // The GEP is recorded before the index it refers to, as the bitcode
+        // reader does when it allocates constant slots first.
+        let bitcast = module.add_constant_slot(i32_ty);
+        let gep = module.add_constant(Constant::new(
+            ptr_ty,
+            ConstKind::Expr(ConstExpr::Gep(Box::new(crate::constant::GepExpr {
+                flags: 0,
+                inrange: None,
+                source_ty: i8_ty,
+                ptr: Operand::constant(ptr_ty, global_value),
+                indices: vec![GepIndex {
+                    ty: i32_ty,
+                    value: Operand::constant(i32_ty, bitcast),
+                }],
+            }))),
+        ));
+        let zero = module.const_int(i32_ty, 0);
+        module.constants[bitcast] = Constant::new(
+            i32_ty,
+            ConstKind::Expr(ConstExpr::Cast {
+                op: CastOp::BitCast,
+                value: Operand::constant(i32_ty, zero),
+            }),
+        );
+        module.fold_trivial_constants();
+        assert!(
+            matches!(module.constants[gep].kind, ConstKind::Global(id) if id == global),
+            "{:?}",
+            module.constants[gep].kind
+        );
+    }
+
+    #[test]
+    fn deep_zero_bitcast_chain_folds_without_recursion() {
+        let mut module = Module::new();
+        let i8_ty = module.types.int(8);
+        let i32_ty = module.types.int(32);
+        let ptr_ty = module.types.pointer();
+        let name = module.intern("base");
+        let global = module.global_or_insert(name);
+        module.globals[global].ty = i8_ty;
+        let global_value = module.add_constant(Constant::new(ptr_ty, ConstKind::Global(global)));
+        let index = module.add_constant_slot(i32_ty);
+        let gep = module.add_constant(Constant::new(
+            ptr_ty,
+            ConstKind::Expr(ConstExpr::Gep(Box::new(crate::constant::GepExpr {
+                flags: 0,
+                inrange: None,
+                source_ty: i8_ty,
+                ptr: Operand::constant(ptr_ty, global_value),
+                indices: vec![GepIndex {
+                    ty: i32_ty,
+                    value: Operand::constant(i32_ty, index),
+                }],
+            }))),
+        ));
+        let zero = module.const_int(i32_ty, 0);
+        let mut current = zero;
+        for _ in 0..100_000 {
+            current = module.add_constant(Constant::new(
+                i32_ty,
+                ConstKind::Expr(ConstExpr::Cast {
+                    op: CastOp::BitCast,
+                    value: Operand::constant(i32_ty, current),
+                }),
+            ));
+        }
+        module.constants[index] = module.constants[current].clone();
+        module.fold_trivial_constants();
+        assert!(
+            matches!(module.constants[gep].kind, ConstKind::Global(id) if id == global),
+            "{:?}",
+            module.constants[gep].kind
+        );
+    }
+
+    #[test]
+    fn debug_location_reachability_does_not_depend_on_the_root_order() {
+        let mut module = Module::new();
+        let location = module.add_metadata(Metadata::Location {
+            distinct: false,
+            location: crate::debug::DebugLocation {
+                line: 1,
+                column: 0,
+                atom_rank: 0,
+                implicit_code: false,
+                scope: None,
+                inlined_at: None,
+                atom_group: 0,
+            },
+        });
+        let first = module.add_metadata(Metadata::Node {
+            distinct: true,
+            operands: Vec::new(),
+        });
+        let second = module.add_metadata(Metadata::Node {
+            distinct: true,
+            operands: Vec::new(),
+        });
+        // first -> second, first -> location; second -> first. `second`
+        // reaches the location through `first`, but a walk that starts at
+        // `first` meets `second` while `first` is still being walked.
+        *module.metadata.get_mut(first) = Metadata::Node {
+            distinct: true,
+            operands: vec![
+                MetadataOperand::Node(second),
+                MetadataOperand::Inline(location),
+            ],
+        };
+        *module.metadata.get_mut(second) = Metadata::Node {
+            distinct: true,
+            operands: vec![MetadataOperand::Node(first)],
+        };
+        let mut reach = Reachability::default();
+        let processed = FastHashMap::default();
+        assert!(module.reaches_debug_location(first, &mut reach, &processed));
+        assert!(module.reaches_debug_location(second, &mut reach, &processed));
+    }
+
+    #[test]
+    fn cyclic_diamond_loop_metadata_strips_without_rewalking() {
+        const LEVELS: usize = 20;
+        let mut module = Module::new();
+        let node = |module: &mut Module| {
+            module.add_metadata(Metadata::Node {
+                distinct: true,
+                operands: Vec::new(),
+            })
+        };
+        let root = node(&mut module);
+        let mut levels = Vec::with_capacity(LEVELS);
+        for _ in 0..LEVELS {
+            levels.push((node(&mut module), node(&mut module), node(&mut module)));
+        }
+        let last = node(&mut module);
+        let hint = module.add_metadata(Metadata::String(
+            b"llvm.loop.mustprogress".as_slice().into(),
+        ));
+        *module.metadata.get_mut(root) = Metadata::Node {
+            distinct: true,
+            operands: vec![
+                MetadataOperand::Node(root),
+                MetadataOperand::Node(levels[0].0),
+            ],
+        };
+        for (index, &(a, b, c)) in levels.iter().enumerate() {
+            let next = levels.get(index + 1).map_or(last, |level| level.0);
+            *module.metadata.get_mut(a) = Metadata::Node {
+                distinct: true,
+                operands: vec![MetadataOperand::Node(b), MetadataOperand::Node(c)],
+            };
+            for id in [b, c] {
+                *module.metadata.get_mut(id) = Metadata::Node {
+                    distinct: true,
+                    operands: vec![MetadataOperand::Node(next), MetadataOperand::Node(root)],
+                };
+            }
+        }
+        *module.metadata.get_mut(last) = Metadata::Node {
+            distinct: true,
+            operands: vec![MetadataOperand::Node(root), MetadataOperand::Inline(hint)],
+        };
+
+        let void = module.types.void();
+        let fnty = module.types.function(void, Vec::new(), false);
+        let mut function = Function::new(module.intern("f"), fnty);
+        function.is_declaration = false;
+        let entry = function.add_block(None);
+        let inst = function.add_inst(entry, Instruction::new(InstKind::Ret { value: None }));
+        let fid = module.add_function(function);
+        module.functions[fid]
+            .inst_metadata
+            .set_metadata_other_than_dbg(
+                inst,
+                vec![MetadataAttachment {
+                    kind: "llvm.loop".to_string(),
+                    node: root,
+                }],
+            );
+
+        // No DILocation is reachable, so the loop ID stays unchanged. The
+        // point is that the diamond does not double the work per level.
+        assert!(module.strip_all_loop_debug_locations().is_empty());
+    }
+
+    #[test]
+    fn bit_width_tracks_data_layout_changes() {
+        let mut module = Module::new();
+        let ptr = module.types.pointer();
+        assert_eq!(module.type_bit_width(ptr), Some(64));
+        module.data_layout = Some("e-p:32:32".to_string());
+        assert_eq!(module.type_bit_width(ptr), Some(32));
+        let vector = module.types.vector(ptr, 2, false);
+        assert_eq!(module.type_store_size(vector), 8);
+        module.data_layout = Some("e-p:64:64".to_string());
+        assert_eq!(module.type_bit_width(ptr), Some(64));
+        assert_eq!(module.type_store_size(vector), 16);
+    }
+
+    #[test]
+    fn deeply_nested_arrays_have_a_bit_width() {
+        let mut module = Module::new();
+        let mut ty = module.types.int(8);
+        for _ in 0..100_000 {
+            ty = module.types.array(ty, 1);
+        }
+        assert_eq!(module.type_bit_width(ty), Some(8));
+        assert_eq!(module.type_bit_width(ty), Some(8));
+    }
+
+    #[test]
     fn target_extensions_follow_llvm_layout_rules() {
         let mut module = Module::new();
         let void = module.types.void();
@@ -8446,6 +9949,311 @@ mod tests {
             "parents must share after child merge"
         );
     }
+
+    #[test]
+    fn generic_debug_uniquify_reprocesses_parents_after_child_merge() {
+        let mut module = Module::new();
+        let generic = |module: &mut Module, operands: Vec<MetadataId>| {
+            module.add_metadata(Metadata::Debug(Box::new(DebugNode {
+                distinct: false,
+                kind: crate::debug::DebugKind::Generic {
+                    tag: 1,
+                    header: None,
+                    operands,
+                },
+            })))
+        };
+        let first_child = generic(&mut module, Vec::new());
+        let second_child = generic(&mut module, Vec::new());
+        let first_parent = generic(&mut module, vec![first_child]);
+        let second_parent = generic(&mut module, vec![second_child]);
+        let root = module.add_metadata(Metadata::Node {
+            distinct: false,
+            operands: vec![
+                MetadataOperand::Node(first_parent),
+                MetadataOperand::Node(second_parent),
+            ],
+        });
+        let name = module.intern("n");
+        module.named_metadata.insert(name, vec![root]);
+        module.uniquify_metadata();
+        let Metadata::Node { operands, .. } = module.metadata(root) else {
+            panic!("root metadata changed kind");
+        };
+        assert_eq!(
+            operands[0], operands[1],
+            "parents must share after child merge"
+        );
+    }
+}
+
+fn note_external_redirect(
+    historical_groups: &FastHashMap<MetadataId, Arc<[MetadataId]>>,
+    external: &mut FastHashMap<MetadataId, Vec<MetadataId>>,
+    canonical: &CanonicalMap,
+    source: MetadataId,
+    target: MetadataId,
+) {
+    let Some(members) = historical_groups.get(&source) else {
+        return;
+    };
+    let group = members[0];
+    let target = resolved_metadata_id(canonical, target);
+    if historical_groups.get(&target).map(|members| members[0]) != Some(group) {
+        external.entry(group).or_default().push(source);
+    }
+}
+
+/// What `debug_info_has_issues` learns about scopes and locations, by
+/// metadata id. Dense tables keep each check free of hashing and
+/// allocation, and remembering every entry on a walked path keeps many
+/// locations on one deep inline chain linear.
+struct LocationScopes {
+    /// The subprogram each scope belongs to: 0 unknown, 1 being walked,
+    /// 2 none, otherwise the subprogram's raw id plus 3.
+    scope: Vec<u32>,
+    /// The function each location was last checked against (raw id plus 1,
+    /// 0 for none), and the answer: 0 being walked, 1 no, 2 yes.
+    location: Vec<(u32, u8)>,
+    scope_path: Vec<MetadataId>,
+    location_path: Vec<MetadataId>,
+}
+
+impl LocationScopes {
+    fn new(module: &Module) -> Self {
+        Self {
+            scope: vec![0; module.metadata.len()],
+            location: vec![(0, 0); module.metadata.len()],
+            scope_path: Vec::new(),
+            location_path: Vec::new(),
+        }
+    }
+
+    /// The subprogram a scope belongs to, through lexical blocks.
+    fn scope_subprogram(&mut self, module: &Module, mut id: MetadataId) -> Option<MetadataId> {
+        self.scope_path.clear();
+        let result = loop {
+            match self.scope.get(id.index()).copied() {
+                Some(0) => {}
+                Some(value @ 3..) => break Some(MetadataId::from_raw(value - 3)),
+                _ => break None,
+            }
+            self.scope[id.index()] = 1;
+            self.scope_path.push(id);
+            match module.metadata(id) {
+                Metadata::Debug(node) => match &node.kind {
+                    crate::debug::DebugKind::Subprogram { .. } => break Some(id),
+                    crate::debug::DebugKind::LexicalBlock { scope, .. }
+                    | crate::debug::DebugKind::LexicalBlockFile { scope, .. } => {
+                        let Some(scope) = *scope else {
+                            break None;
+                        };
+                        id = scope;
+                    }
+                    _ => break None,
+                },
+                _ => break None,
+            }
+        };
+        let answer = result.map_or(2, |subprogram| subprogram.raw() + 3);
+        for id in self.scope_path.drain(..) {
+            self.scope[id.index()] = answer;
+        }
+        result
+    }
+
+    /// Whether a debug location, following `inlinedAt`, names `function_sp`.
+    fn location_in_function(
+        &mut self,
+        module: &Module,
+        id: MetadataId,
+        function_sp: MetadataId,
+    ) -> bool {
+        let key = function_sp.raw() + 1;
+        let mut current = Some(id);
+        let mut path = core::mem::take(&mut self.location_path);
+        path.clear();
+        let result = loop {
+            let Some(id) = current else {
+                break false;
+            };
+            let Some(&(checked, answer)) = self.location.get(id.index()) else {
+                break false;
+            };
+            if checked == key {
+                break answer == 2;
+            }
+            self.location[id.index()] = (key, 0);
+            path.push(id);
+            match module.metadata(id) {
+                Metadata::Location { location, .. } => {
+                    let scope = location
+                        .scope
+                        .and_then(|scope| self.scope_subprogram(module, scope));
+                    if scope == Some(function_sp) {
+                        break true;
+                    }
+                    current = location.inlined_at;
+                }
+                _ => break false,
+            }
+        };
+        let answer = if result { 2 } else { 1 };
+        for id in path.drain(..) {
+            self.location[id.index()] = (key, answer);
+        }
+        self.location_path = path;
+        result
+    }
+}
+
+/// The raw tuples `canonicalize_metadata`'s cyclic-tuple fallback may
+/// project onto a self-referential node, and the same indexed by child.
+type FallbackCandidates<'a> = (
+    Vec<(MetadataId, &'a [MetadataOperand])>,
+    FastHashMap<MetadataId, Vec<(MetadataId, &'a [MetadataOperand])>>,
+);
+
+fn fallback_candidates(
+    raw_operands: &FastHashMap<MetadataId, Vec<MetadataOperand>>,
+) -> FallbackCandidates<'_> {
+    // A candidate is a raw node that is not self-referential. Keeping this
+    // list separate avoids scanning every self-referential node in the
+    // module for each of them.
+    let candidate_raw: Vec<(MetadataId, &[MetadataOperand])> = raw_operands
+        .iter()
+        .filter(|(id, raw)| {
+            !raw.iter().any(|operand| {
+                matches!(
+                    operand,
+                    MetadataOperand::Inline(child) | MetadataOperand::Node(child)
+                        if child == *id
+                )
+            })
+        })
+        .map(|(&id, raw)| (id, raw.as_slice()))
+        .collect();
+    // Without redirects or historical groups a candidate can only project
+    // onto a self-referential node if it names the same raw child, so index
+    // candidates by their children instead of scanning all of them.
+    let mut candidates_by_child: FastHashMap<MetadataId, Vec<(MetadataId, &[MetadataOperand])>> =
+        FastHashMap::default();
+    for &(other, raw) in &candidate_raw {
+        for operand in raw {
+            if let MetadataOperand::Inline(child) | MetadataOperand::Node(child) = operand {
+                candidates_by_child
+                    .entry(*child)
+                    .or_default()
+                    .push((other, raw));
+            }
+        }
+    }
+    (candidate_raw, candidates_by_child)
+}
+
+/// The debug nodes and locations that refer to each metadata entry, in
+/// `ids` order, as one flat list with an offset per entry: two passes and
+/// no allocation per child.
+struct DebugParents {
+    offsets: Vec<u32>,
+    parents: Vec<MetadataId>,
+}
+
+impl DebugParents {
+    fn new(module: &Module, ids: &[MetadataId], refs: &mut Vec<MetadataId>) -> Self {
+        let mut for_each_ref = |each: &mut dyn FnMut(MetadataId, MetadataId)| {
+            for &id in ids {
+                refs.clear();
+                match module.metadata(id) {
+                    Metadata::Debug(node) => node.push_metadata_refs(refs),
+                    Metadata::Location { location, .. } => location.push_metadata_refs(refs),
+                    _ => continue,
+                }
+                for &child in refs.iter() {
+                    each(id, child);
+                }
+            }
+        };
+        let mut offsets = vec![0u32; module.metadata.len() + 1];
+        for_each_ref(&mut |_, child| {
+            if let Some(count) = offsets.get_mut(child.index() + 1) {
+                *count += 1;
+            }
+        });
+        for index in 1..offsets.len() {
+            offsets[index] += offsets[index - 1];
+        }
+        let total = offsets.last().copied().unwrap_or(0) as usize;
+        let mut next = offsets.clone();
+        let mut parents = vec![MetadataId::from_raw(0); total];
+        for_each_ref(&mut |id, child| {
+            if let Some(slot) = next.get_mut(child.index()) {
+                parents[*slot as usize] = id;
+                *slot += 1;
+            }
+        });
+        Self { offsets, parents }
+    }
+
+    fn of(&self, child: MetadataId) -> &[MetadataId] {
+        let index = child.index();
+        match (self.offsets.get(index), self.offsets.get(index + 1)) {
+            (Some(&start), Some(&end)) => &self.parents[start as usize..end as usize],
+            _ => &[],
+        }
+    }
+}
+
+/// The debug nodes that share one hash in `uniquify_debug_metadata`:
+/// nearly always one, which needs no allocation.
+enum HashBucket {
+    One(MetadataId),
+    Many(Vec<MetadataId>),
+}
+
+impl HashBucket {
+    fn as_slice(&self) -> &[MetadataId] {
+        match self {
+            Self::One(id) => core::slice::from_ref(id),
+            Self::Many(ids) => ids,
+        }
+    }
+
+    fn push(&mut self, id: MetadataId) {
+        match self {
+            Self::One(first) => *self = Self::Many(vec![*first, id]),
+            Self::Many(ids) => ids.push(id),
+        }
+    }
+
+    /// Removes `id`, and returns whether the bucket is now empty.
+    fn remove(&mut self, id: MetadataId) -> bool {
+        match self {
+            Self::One(first) => *first == id,
+            Self::Many(ids) => {
+                if let Some(index) = ids.iter().position(|&entry| entry == id) {
+                    ids.swap_remove(index);
+                }
+                ids.is_empty()
+            }
+        }
+    }
+}
+
+fn remove_hashed_metadata(
+    seen: &mut FastHashMap<u64, HashBucket>,
+    hash_of: &mut [u64],
+    id: MetadataId,
+) {
+    let hash = core::mem::take(&mut hash_of[id.index()]);
+    if hash == 0 {
+        return;
+    }
+    if let Some(bucket) = seen.get_mut(&hash)
+        && bucket.remove(id)
+    {
+        seen.remove(&hash);
+    }
 }
 
 fn resolved_metadata_id<M: MetadataLookup + ?Sized>(
@@ -8737,6 +10545,13 @@ fn for_each_const_expr_operand_mut(expr: &mut ConstExpr, mut visit: impl FnMut(&
 }
 
 pub(crate) fn for_each_operand_mut(kind: &mut InstKind, mut visit: impl FnMut(&mut Operand)) {
+    for_each_operand_mut_dyn(kind, &mut visit);
+}
+
+// One copy of the walk for every caller: inlined per closure, the match over
+// every instruction kind was about 13 KiB of code at each call site.
+#[inline(never)]
+fn for_each_operand_mut_dyn(kind: &mut InstKind, visit: &mut dyn FnMut(&mut Operand)) {
     match kind {
         InstKind::Binary { lhs, rhs, .. } | InstKind::ICmp { lhs, rhs, .. } => {
             visit(lhs);
@@ -9209,74 +11024,195 @@ impl Module {
             .unwrap_or((1, 8))
     }
 
+    /// A cheap fingerprint of the public `data_layout` field. The cache cannot
+    /// observe direct writes to it, so every lookup checks this.
+    fn layout_fingerprint(&self) -> u64 {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.data_layout.hash(&mut hasher);
+        hasher.finish()
+    }
+
     pub(crate) fn type_bit_width(&self, ty: TypeId) -> Option<u64> {
+        // Scalars, nearly every query, need neither the cache nor the layout
+        // fingerprint (a hash of the whole data layout string).
         match self.types.get(ty) {
-            Type::Int(bits) | Type::Byte(bits) => Some(u64::from(*bits)),
-            Type::Float(kind) => Some(u64::from(kind.bits())),
-            Type::Pointer(addrspace) => Some(self.pointer_bits(*addrspace)),
-            Type::Array { elem, len } => self.type_bit_width(*elem)?.checked_mul(*len),
-            Type::Vector { elem, len, .. } => {
-                self.type_bit_width(*elem)?.checked_mul(u64::from(*len))
-            }
-            Type::Struct { .. } => self.type_store_size(ty).checked_mul(8),
-            Type::X86Mmx => Some(64),
-            Type::Target { name, types, ints } => match self.target_layout(name, types, ints) {
-                TargetLayout::Pointer(addrspace) => Some(self.pointer_bits(addrspace)),
-                TargetLayout::Int(bits) => Some(u64::from(bits)),
-                TargetLayout::Array { elem_bits, len } => {
-                    Some(self.target_array_size(elem_bits, len).checked_mul(8)?)
-                }
-                TargetLayout::ScalableVector { elem_bits, len } => {
-                    Some(u64::from(elem_bits).checked_mul(len)?)
-                }
-                TargetLayout::Void => None,
-            },
-            _ => None,
+            Type::Int(bits) | Type::Byte(bits) => return Some(u64::from(*bits)),
+            Type::Float(kind) => return Some(u64::from(kind.bits())),
+            Type::Pointer(addrspace) => return Some(self.pointer_bits(*addrspace)),
+            Type::X86Mmx => return Some(64),
+            _ => {}
         }
+        let generation = self.types.generation();
+        let layout = self.layout_fingerprint();
+        if let Ok(cache) = self.bit_widths.read()
+            && cache.0 == generation
+            && cache.1 == layout
+            && let Some(&width) = cache.2.get(&ty)
+        {
+            return width;
+        }
+        enum Frame {
+            Eval(TypeId),
+            Finish(TypeId),
+        }
+        let mut computed: FastHashMap<TypeId, Option<u64>> = FastHashMap::default();
+        let mut values: Vec<Option<u64>> = Vec::new();
+        let mut stack = vec![Frame::Eval(ty)];
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Eval(id) => {
+                    if let Some(&width) = computed.get(&id) {
+                        values.push(width);
+                        continue;
+                    }
+                    if let Ok(cache) = self.bit_widths.read()
+                        && cache.0 == generation
+                        && cache.1 == layout
+                        && let Some(&width) = cache.2.get(&id)
+                    {
+                        computed.insert(id, width);
+                        values.push(width);
+                        continue;
+                    }
+                    let width = match self.types.get(id) {
+                        Type::Int(bits) | Type::Byte(bits) => Some(u64::from(*bits)),
+                        Type::Float(kind) => Some(u64::from(kind.bits())),
+                        Type::Pointer(addrspace) => Some(self.pointer_bits(*addrspace)),
+                        Type::Array { elem, .. } | Type::Vector { elem, .. } => {
+                            stack.push(Frame::Finish(id));
+                            stack.push(Frame::Eval(*elem));
+                            continue;
+                        }
+                        Type::Struct { .. } => self.type_store_size(id).checked_mul(8),
+                        Type::X86Mmx => Some(64),
+                        Type::Target { name, types, ints } => {
+                            match self.target_layout(name, types, ints) {
+                                TargetLayout::Pointer(addrspace) => {
+                                    Some(self.pointer_bits(addrspace))
+                                }
+                                TargetLayout::Int(bits) => Some(u64::from(bits)),
+                                TargetLayout::Array { elem_bits, len } => {
+                                    Some(self.target_array_size(elem_bits, len).checked_mul(8)?)
+                                }
+                                TargetLayout::ScalableVector { elem_bits, len } => {
+                                    Some(u64::from(elem_bits).checked_mul(len)?)
+                                }
+                                TargetLayout::Void => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    computed.insert(id, width);
+                    values.push(width);
+                }
+                Frame::Finish(id) => {
+                    let elem_width = values.pop().unwrap_or(None);
+                    let len = match self.types.get(id) {
+                        Type::Array { len, .. } => *len,
+                        Type::Vector { len, .. } => u64::from(*len),
+                        _ => unreachable!("only arrays and vectors push a finish frame"),
+                    };
+                    let width = elem_width.and_then(|bits| bits.checked_mul(len));
+                    computed.insert(id, width);
+                    values.push(width);
+                }
+            }
+        }
+        let result = values.pop().unwrap_or(None);
+        if let Ok(mut cache) = self.bit_widths.write() {
+            if cache.0 != generation || cache.1 != layout {
+                cache.0 = generation;
+                cache.1 = layout;
+                cache.2.clear_for_reuse();
+            }
+            cache.2.extend(computed);
+        }
+        result
     }
 
     /// Returns true when a type has a complete by-value layout.
     pub fn is_sized_type(&self, ty: TypeId) -> bool {
+        // Scalars, nearly every query, are sized without the cache's lock.
         if matches!(
             self.types.get(ty),
             Type::Int(_) | Type::Byte(_) | Type::Float(_) | Type::Pointer(_) | Type::X86Mmx
         ) {
             return true;
         }
-        self.is_sized_type_inner(ty, &mut FastHashSet::default(), &mut FastHashMap::default())
-    }
-
-    fn is_sized_type_inner(
-        &self,
-        ty: TypeId,
-        active: &mut FastHashSet<TypeId>,
-        completed: &mut FastHashMap<TypeId, bool>,
-    ) -> bool {
-        if let Some(sized) = completed.get(&ty) {
-            return *sized;
+        let generation = self.types.generation();
+        {
+            let cache = self
+                .sized_types
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cache.0 == generation
+                && let Some(&sized) = cache.1.get(&ty)
+            {
+                return sized;
+            }
         }
-        if !active.insert(ty) {
-            return false;
+        let mut cache = self
+            .sized_types
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.0 != generation {
+            cache.0 = generation;
+            cache.1.clear_for_reuse();
         }
-        let sized = match self.types.get(ty) {
-            Type::Int(_) | Type::Byte(_) | Type::Float(_) | Type::Pointer(_) | Type::X86Mmx => true,
-            Type::Array { elem, .. } | Type::Vector { elem, .. } => {
-                self.is_sized_type_inner(*elem, active, completed)
+        if let Some(&sized) = cache.1.get(&ty) {
+            return sized;
+        }
+        // Post-order walk with an explicit stack: input depth must not grow
+        // the Rust stack, and shared or recursive types must be visited once.
+        let mut stack = vec![(ty, false)];
+        let mut active = FastHashSet::default();
+        while let Some((id, exit)) = stack.pop() {
+            if cache.1.contains_key(&id) {
+                continue;
             }
-            Type::Struct { fields, .. } => {
-                !self.types.is_opaque(ty)
-                    && fields
-                        .iter()
-                        .all(|field| self.is_sized_type_inner(*field, active, completed))
+            if !exit {
+                if !active.insert(id) {
+                    cache.1.insert(id, false);
+                    continue;
+                }
+                stack.push((id, true));
+                match self.types.get(id) {
+                    Type::Array { elem, .. } | Type::Vector { elem, .. } => {
+                        stack.push((*elem, false));
+                    }
+                    Type::Struct { fields, .. } if !self.types.is_opaque(id) => {
+                        for field in fields.iter().rev() {
+                            stack.push((*field, false));
+                        }
+                    }
+                    _ => {}
+                }
+            } else {
+                active.remove(&id);
+                let sized = match self.types.get(id) {
+                    Type::Int(_)
+                    | Type::Byte(_)
+                    | Type::Float(_)
+                    | Type::Pointer(_)
+                    | Type::X86Mmx => true,
+                    Type::Array { elem, .. } | Type::Vector { elem, .. } => {
+                        cache.1.get(elem).copied().unwrap_or(false)
+                    }
+                    Type::Struct { fields, .. } => {
+                        !self.types.is_opaque(id)
+                            && fields
+                                .iter()
+                                .all(|field| cache.1.get(field).copied().unwrap_or(false))
+                    }
+                    Type::Target { name, types, ints } => {
+                        !matches!(self.target_layout(name, types, ints), TargetLayout::Void)
+                    }
+                    _ => false,
+                };
+                cache.1.insert(id, sized);
             }
-            Type::Target { name, types, ints } => {
-                !matches!(self.target_layout(name, types, ints), TargetLayout::Void)
-            }
-            _ => false,
-        };
-        active.remove(&ty);
-        completed.insert(ty, sized);
-        sized
+        }
+        cache.1.get(&ty).copied().unwrap_or(false)
     }
 
     /// Returns the allocation size of a type in bytes.
@@ -10034,8 +11970,16 @@ pub fn upgrade_debug_intrinsics(module: &mut Module) {
                     carry = Vec::new();
                 }
             }
-            for inst_id in removed {
-                module.functions[function_id].remove_inst(block_id, inst_id);
+            if !removed.is_empty() {
+                let removed_set: FastHashSet<_> = removed.iter().copied().collect();
+                let function = &mut module.functions[function_id];
+                function.blocks[block_id]
+                    .insts
+                    .retain(|id| !removed_set.contains(id));
+                for inst_id in removed {
+                    function.set_inst_result(inst_id, None);
+                    function.inst_metadata.clear(inst_id);
+                }
             }
         }
     }

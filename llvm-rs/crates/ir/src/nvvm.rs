@@ -5,7 +5,7 @@ use std::sync::Arc;
 use llvm_rust_support::{Error, FastHashSet, Result, Symbol};
 
 use crate::constant::ConstKind;
-use crate::function::{BlockId, FuncId, Function, LOCAL_SLOT_PREFIX, LocalId, empty_attributes};
+use crate::function::{BlockId, FuncId, Function, LocalId, empty_attributes};
 use crate::inst::{
     AtomicOrdering, AtomicRmwOp, CallData, CastOp, CmpXchgData, FastMath, IcmpPred, InstKind,
     Instruction, MetadataAttachment, SyncScope, TailKind, alignment,
@@ -40,23 +40,7 @@ fn fresh_local(
     ty: TypeId,
     inst: crate::inst::InstId,
 ) -> LocalId {
-    let mut next = 0u32;
-    for index in 0..module.functions[function].locals.len() as u32 {
-        let Some(name) = module.functions[function].local_name(index) else {
-            continue;
-        };
-        if let Some(slot) = module
-            .name(name)
-            .strip_prefix(LOCAL_SLOT_PREFIX)
-            .and_then(|text| text.parse::<u32>().ok())
-        {
-            next = next.max(slot + 1);
-        }
-    }
-    let symbol = module.intern(&format!("{LOCAL_SLOT_PREFIX}{next}"));
-    let local = module.functions[function].add_local(Some(symbol), ty, inst);
-    module.functions[function].set_local_name_is_slot(local, true);
-    local
+    module.fresh_local(function, ty, inst)
 }
 
 fn call_data(
@@ -138,13 +122,8 @@ fn replace(
     old: crate::inst::InstId,
     new: &[crate::inst::InstId],
 ) {
-    let ids = &mut function.blocks[block].insts;
-    ids.retain(|id| !new.contains(id));
-    if let Some(position) = ids.iter().position(|id| *id == old) {
-        ids.splice(position..=position, new.iter().copied());
-    } else {
-        ids.extend(new.iter().copied());
-    }
+    let original_len = function.blocks[block].insts.len().saturating_sub(new.len());
+    function.defer_inst_replacement(block, original_len, old, new);
     function.set_inst_result(old, None);
 }
 
@@ -171,20 +150,24 @@ fn sync_scope(module: &mut Module, name: &str, callee: &str) -> Result<SyncScope
 /// What an upgrade reports for a 254th custom scope (divergence D-0007).
 pub(crate) const TOO_MANY_SCOPES: &str = "a 254th custom synchronization scope, past LLVM's limit";
 
-fn has_callers(module: &Module, callee: FuncId) -> bool {
-    module.functions.iter().any(|(_, function)| {
-        function.blocks.iter().any(|(_, block)| {
-            block.insts.iter().any(|&inst| {
+fn called_functions(module: &Module) -> FastHashSet<FuncId> {
+    let mut called = FastHashSet::default();
+    for (_, function) in module.functions.iter() {
+        for (_, block) in function.blocks.iter() {
+            for &inst in &block.insts {
                 let data = match &function.insts[inst].kind {
                     InstKind::Call { data, .. }
                     | InstKind::CallBr { data, .. }
                     | InstKind::Invoke { data, .. } => data,
-                    _ => return false,
+                    _ => continue,
                 };
-                matches!(data.callee.kind(), OperandKind::Function(id) if id == callee)
-            })
-        })
-    })
+                if let OperandKind::Function(id) = data.callee.kind() {
+                    called.insert(id);
+                }
+            }
+        }
+    }
+    called
 }
 
 /// Whether `name`, declared with `param_count` parameters, is an NVVM
@@ -964,7 +947,7 @@ pub(crate) fn upgrade_nvvm_intrinsics(module: &mut Module) -> Result<()> {
                     item.block,
                     Instruction::new(InstKind::ExtractValue {
                         aggregate: Operand::local(pair_ty, pair),
-                        indices: Box::new([0]),
+                        indices: Arc::from([0]),
                     }),
                 );
                 module.functions[item.function].set_inst_result(extract, Some(old_result));
@@ -1326,6 +1309,9 @@ pub(crate) fn upgrade_nvvm_intrinsics(module: &mut Module) -> Result<()> {
         }
     }
 
+    for function in module.functions.values_mut() {
+        function.flush_inst_replacements();
+    }
     let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
     for id in ids {
         let name = module.name(module.functions[id].name).to_string();
@@ -1333,9 +1319,14 @@ pub(crate) fn upgrade_nvvm_intrinsics(module: &mut Module) -> Result<()> {
             retire.insert(id);
         }
     }
-    for id in retire {
-        if !has_callers(module, id) {
-            module.retire_function(id);
+    // Most modules have no old intrinsic to retire: scan for callers only
+    // when one does.
+    if !retire.is_empty() {
+        let called = called_functions(module);
+        for id in retire {
+            if !called.contains(&id) {
+                module.retire_function(id);
+            }
         }
     }
     Ok(())

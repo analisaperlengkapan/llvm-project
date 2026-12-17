@@ -4,7 +4,7 @@
 //! source order across worker threads. Error order matches the serial verifier.
 
 use llvm_rust_ir::{
-    FuncId, Module, VerifyError, verify_function_errors, verify_module, verify_module_globals,
+    FuncId, Module, VerifyError, verify_functions_errors, verify_module, verify_module_globals,
     verify_module_tail,
 };
 
@@ -17,8 +17,8 @@ pub fn verify_module_parallel(module: &Module) -> Result<(), Vec<VerifyError>> {
         .min(3)
         .min(ids.len().max(1));
     if workers <= 1 || ids.len() <= 1 {
-        for id in ids {
-            errors.extend(verify_function_errors(module, id));
+        for function_errors in verify_functions_errors(module, &ids) {
+            errors.extend(function_errors);
         }
         return verify_module_tail(module, errors);
     }
@@ -26,12 +26,7 @@ pub fn verify_module_parallel(module: &Module) -> Result<(), Vec<VerifyError>> {
     let results = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
         for chunk_ids in ids.chunks(chunk) {
-            handles.push(scope.spawn(move || {
-                chunk_ids
-                    .iter()
-                    .map(|&id| verify_function_errors(module, id))
-                    .collect::<Vec<_>>()
-            }));
+            handles.push(scope.spawn(move || verify_functions_errors(module, chunk_ids)));
         }
         handles
             .into_iter()

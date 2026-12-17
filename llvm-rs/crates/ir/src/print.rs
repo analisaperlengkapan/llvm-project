@@ -15,7 +15,8 @@ use crate::inst::{
 };
 use crate::linkage::{Linkage, Visibility};
 use crate::module::{
-    Global, GlobalId, GlobalKind, Metadata, MetadataId, MetadataOperand, Module, UseListTarget,
+    Global, GlobalId, GlobalKind, Metadata, MetadataId, MetadataOperand, Module, UseListOrder,
+    UseListTarget,
 };
 use crate::names::{
     encode_name_bytes, quote_name, unescape_name, write_metadata_identifier, write_name,
@@ -25,7 +26,7 @@ use crate::summary::{
     GlobalSummary, RefKind, SummaryCall, SummaryFlags, SummaryKind, SummaryRef, TypeIdSummary,
     WpdByArg, WpdResolution,
 };
-use crate::ty::{FloatKind, Type, TypeId, write_i128, write_type, write_u64};
+use crate::ty::{FloatKind, Type, TypeId, TypeTable, write_i128, write_type, write_u64};
 
 fn write_optional_calling_conv(out: &mut String, calling_conv: u32) {
     if let Some(vlen) = crate::riscv_vls_cc_vlen(calling_conv) {
@@ -82,7 +83,7 @@ pub fn print_module_chunks(
 
 /// How much text the chunked printer collects in a run of globals or
 /// metadata nodes before it hands the text on.
-const CHUNK_BYTES: usize = 64 * 1024;
+const CHUNK_BYTES: usize = 512 * 1024;
 
 /// Hands `out` on once it holds [`CHUNK_BYTES`]. Callers flush only between
 /// two items of one section, never after its last item: the code that joins
@@ -220,6 +221,7 @@ fn print_module_into(
     let mut inline_groups: FastHashMap<FuncId, u32> = FastHashMap::default();
     let groups = module.attr_groups();
     let mut group_texts: Vec<String> = Vec::with_capacity(groups.len());
+    let mut group_comments_text: Vec<Option<String>> = Vec::with_capacity(groups.len());
     // Attribute text comes from untrusted IR. RandomState prevents an input
     // from choosing colliding bodies for every group.
     let mut group_positions: HashMap<String, u32> = HashMap::with_capacity(groups.len());
@@ -228,15 +230,16 @@ fn print_module_into(
         let function = &module.functions[*id];
         if let Some(raw) = function.attr_group() {
             referenced.insert(raw);
-        }
-        for attr in function.attrs.iter() {
-            if let Some(raw) = attr
-                .0
-                .trim()
-                .strip_prefix('#')
-                .and_then(|id| id.parse().ok())
-            {
-                referenced.insert(raw);
+        } else {
+            for attr in function.attrs.iter() {
+                if let Some(raw) = attr
+                    .0
+                    .trim()
+                    .strip_prefix('#')
+                    .and_then(|id| id.parse().ok())
+                {
+                    referenced.insert(raw);
+                }
             }
         }
         for (_, inst) in function.insts.iter() {
@@ -246,15 +249,16 @@ fn print_module_into(
             {
                 if let Some(raw) = data.attr_group {
                     referenced.insert(raw);
-                }
-                for attr in data.attrs.iter() {
-                    if let Some(raw) = attr
-                        .0
-                        .trim()
-                        .strip_prefix('#')
-                        .and_then(|id| id.parse().ok())
-                    {
-                        referenced.insert(raw);
+                } else {
+                    for attr in data.attrs.iter() {
+                        if let Some(raw) = attr
+                            .0
+                            .trim()
+                            .strip_prefix('#')
+                            .and_then(|id| id.parse().ok())
+                        {
+                            referenced.insert(raw);
+                        }
                     }
                 }
             }
@@ -274,10 +278,16 @@ fn print_module_into(
                 continue;
             }
             if let Some(text) = module.attr_group_text(raw) {
-                let text = group_body_text(text);
+                let (text, comment) = group_body_and_comment_cached(
+                    text,
+                    module
+                        .attr_group_attributes(raw)
+                        .map(|attrs| attrs.as_slice()),
+                );
                 let printed = *group_positions.entry(text.clone()).or_insert_with(|| {
                     let index = group_texts.len() as u32;
                     group_texts.push(text);
+                    group_comments_text.push(comment);
                     index
                 });
                 group_map.insert(raw, printed);
@@ -288,10 +298,16 @@ fn print_module_into(
                     && !group_map.contains_key(&raw)
                     && let Some(text) = module.attr_group_text(raw)
                 {
-                    let text = group_body_text(text);
+                    let (text, comment) = group_body_and_comment_cached(
+                        text,
+                        module
+                            .attr_group_attributes(raw)
+                            .map(|attrs| attrs.as_slice()),
+                    );
                     let printed = *group_positions.entry(text.clone()).or_insert_with(|| {
                         let index = group_texts.len() as u32;
                         group_texts.push(text);
+                        group_comments_text.push(comment);
                         index
                     });
                     group_map.insert(raw, printed);
@@ -303,8 +319,10 @@ fn print_module_into(
                     Some(group) => *group,
                     None => {
                         let group = group_texts.len() as u32;
+                        let comment = comment_from_normalized(&text);
                         group_positions.insert(text.clone(), group);
                         group_texts.push(text);
+                        group_comments_text.push((!comment.is_empty()).then_some(comment));
                         group
                     }
                 };
@@ -316,19 +334,37 @@ fn print_module_into(
         if !referenced.contains(raw) || group_map.contains_key(raw) {
             continue;
         }
-        let text = group_body_text(text);
+        let (text, comment) = group_body_and_comment_cached(
+            text,
+            module
+                .attr_group_attributes(*raw)
+                .map(|attrs| attrs.as_slice()),
+        );
         let printed = *group_positions.entry(text.clone()).or_insert_with(|| {
             let index = group_texts.len() as u32;
             group_texts.push(text);
+            group_comments_text.push(comment);
             index
         });
         group_map.insert(*raw, printed);
     }
 
     let (ordered_metadata, metadata_ids) = metadata_numbering(module);
+    let mut use_list_orders: FastHashMap<FuncId, Vec<UseListOrder>> = FastHashMap::default();
+    for order in &module.use_list_orders {
+        if let (Some(function), UseListTarget::Block(_)) = (order.function, order.target) {
+            use_list_orders
+                .entry(function)
+                .or_default()
+                .push(order.clone());
+        }
+    }
     let mut cache = PrintCache {
         metadata_ids,
+        types: FastHashMap::default(),
         constants: ConstantCache::default(),
+        statepoints: FastHashMap::default(),
+        use_list_orders,
     };
     let globals = module.ordered_globals();
     for (index, id) in globals.iter().enumerate() {
@@ -393,18 +429,29 @@ fn print_module_into(
 
     let mut first_function = true;
     // The "Function Attrs" comment of each printed group, made once.
-    let mut group_comments: Vec<Option<Option<String>>> = vec![None; group_texts.len()];
+    let mut group_comments: Vec<Option<Option<String>>> =
+        group_comments_text.into_iter().map(Some).collect();
     for id in ordered_functions {
         let function = &module.functions[id];
         if !first_function {
             out.push('\n');
         }
         first_function = false;
-        let comment = match function.attr_group().and_then(|raw| group_map.get(&raw)) {
-            Some(&printed) => group_comments[printed as usize]
+        let printed = function
+            .attr_group()
+            .and_then(|raw| group_map.get(&raw).copied())
+            .or_else(|| inline_groups.get(&id).copied())
+            .or_else(|| single_group_ref(function, &group_map));
+        let inline_comment = if printed.is_none() {
+            function_attr_text(function, &group_map, &group_texts)
+        } else {
+            None
+        };
+        let comment = match printed {
+            Some(printed) => group_comments[printed as usize]
                 .get_or_insert_with(|| function_attr_text(function, &group_map, &group_texts))
-                .clone(),
-            None => function_attr_text(function, &group_map, &group_texts),
+                .as_deref(),
+            None => inline_comment.as_deref(),
         };
         if let Some(text) = comment {
             let _ = writeln!(out, "; Function Attrs: {text}");
@@ -423,8 +470,10 @@ fn print_module_into(
             inline_groups.get(&id).copied(),
             &mut cache,
             program_addrspace,
+            emit,
+            chunked,
             out,
-        );
+        )?;
         if chunked && !out.is_empty() {
             emitted_blank = out.ends_with("\n\n");
             emit(out)?;
@@ -2790,6 +2839,38 @@ fn write_metadata_local_value(
 }
 
 fn group_body_text(text: &str) -> String {
+    group_body_and_comment(text).0
+}
+
+fn group_body_and_comment(text: &str) -> (String, Option<String>) {
+    if !text.contains("align(") && !text.contains("alignstack(") && !text.contains("=\"\"") {
+        let attrs = crate::parser::split_attribute_body(text);
+        let mut previous_rank = None;
+        let mut previous_string = None;
+        let mut seen_string = false;
+        let canonical = attrs.iter().all(|attr| {
+            if attr.starts_with('"') {
+                if previous_string.is_some_and(|previous| previous > *attr) {
+                    return false;
+                }
+                previous_string = Some(*attr);
+                seen_string = true;
+                return true;
+            }
+            if seen_string {
+                return false;
+            }
+            let rank = attribute_rank(attr);
+            if previous_rank.is_some_and(|previous| previous > rank) {
+                return false;
+            }
+            previous_rank = Some(rank);
+            true
+        });
+        if canonical {
+            return body_and_comment_from_attrs(&attrs);
+        }
+    }
     let mut out = String::with_capacity(text.len());
     let mut index = 0;
     let mut quoted = false;
@@ -2865,7 +2946,110 @@ fn group_body_text(text: &str) -> String {
     enums.sort_by_key(|attr| attribute_rank(attr));
     strings.sort();
     enums.extend(strings);
-    enums.join(" ")
+    body_and_comment_from_attrs(&enums)
+}
+
+fn body_and_comment_from_attrs(attrs: &[&str]) -> (String, Option<String>) {
+    let capacity = attrs.iter().map(|attr| attr.len() + 1).sum();
+    let mut body = String::with_capacity(capacity);
+    let mut comment = String::new();
+    for attr in attrs {
+        if !body.is_empty() {
+            body.push(' ');
+        }
+        body.push_str(attr);
+        if attr.starts_with('"') {
+            continue;
+        }
+        if !comment.is_empty() {
+            comment.push(' ');
+        }
+        match attr.strip_prefix("alignstack=") {
+            Some(value) => {
+                comment.push_str("alignstack(");
+                comment.push_str(value);
+                comment.push(')');
+            }
+            None => comment.push_str(attr),
+        }
+    }
+    (body, (!comment.is_empty()).then_some(comment))
+}
+
+fn group_body_and_comment_cached(
+    text: &str,
+    attrs: Option<&[crate::Attribute]>,
+) -> (String, Option<String>) {
+    let Some(attrs) = attrs else {
+        return group_body_and_comment(text);
+    };
+    if text.contains("align(") || text.contains("alignstack(") || text.contains("=\"\"") {
+        return group_body_and_comment(text);
+    }
+    if attributes_are_canonical(attrs) {
+        return body_and_comment_from_attribute_slice(attrs);
+    }
+    sorted_attribute_text_and_comment(attrs)
+}
+
+fn attributes_are_canonical(attrs: &[crate::Attribute]) -> bool {
+    match attrs {
+        [] | [_] => return true,
+        [first, second] if !first.0.starts_with('"') && second.0.starts_with('"') => {
+            return true;
+        }
+        _ => {}
+    }
+    let mut previous_rank = None;
+    let mut previous_string = None;
+    let mut seen_string = false;
+    for attr in attrs {
+        let text = attr.0.as_str();
+        if text.starts_with('"') {
+            if previous_string.is_some_and(|previous| previous > text) {
+                return false;
+            }
+            previous_string = Some(text);
+            seen_string = true;
+            continue;
+        }
+        if seen_string {
+            return false;
+        }
+        let rank = attribute_rank(text);
+        if previous_rank.is_some_and(|previous| previous > rank) {
+            return false;
+        }
+        previous_rank = Some(rank);
+    }
+    true
+}
+
+fn body_and_comment_from_attribute_slice(attrs: &[crate::Attribute]) -> (String, Option<String>) {
+    let capacity = attrs.iter().map(|attr| attr.0.len() + 1).sum();
+    let mut body = String::with_capacity(capacity);
+    let mut comment = String::new();
+    for attr in attrs {
+        if !body.is_empty() {
+            body.push(' ');
+        }
+        body.push_str(&attr.0);
+        if attr.0.starts_with('"') {
+            continue;
+        }
+        if !comment.is_empty() {
+            comment.push(' ');
+        }
+        match attr.0.strip_prefix("alignstack=") {
+            Some(value) => {
+                comment.push_str("alignstack(");
+                comment.push_str(value);
+                comment.push(')');
+            }
+            None => comment.push_str(&attr.0),
+        }
+    }
+    (body, (!comment.is_empty()).then_some(comment))
 }
 
 /// Canonical non-string attribute order, from generated `Attributes.inc`.
@@ -2978,6 +3162,10 @@ const ATTRIBUTE_ORDER: &[&str] = &[
     "initializes",
 ];
 fn sorted_attribute_text(attrs: &[crate::Attribute]) -> String {
+    sorted_attribute_text_and_comment(attrs).0
+}
+
+fn sorted_attribute_text_and_comment(attrs: &[crate::Attribute]) -> (String, Option<String>) {
     let mut enums: Vec<&str> = Vec::with_capacity(attrs.len());
     let mut strings: Vec<&str> = Vec::new();
     for attr in attrs {
@@ -2990,7 +3178,7 @@ fn sorted_attribute_text(attrs: &[crate::Attribute]) -> String {
     enums.sort_by_key(|attr| attribute_rank(attr));
     strings.sort();
     enums.extend(strings);
-    enums.join(" ")
+    body_and_comment_from_attrs(&enums)
 }
 
 fn attribute_rank(attr: &str) -> usize {
@@ -3005,6 +3193,24 @@ fn parse_group_ref(text: &str) -> Option<u32> {
     text.trim().strip_prefix('#')?.parse().ok()
 }
 
+/// The printed group of a function whose attributes are exactly one group
+/// reference and no inline group attributes.
+fn single_group_ref(function: &Function, group_map: &FastHashMap<u32, u32>) -> Option<u32> {
+    let mut group = None;
+    for attr in function.attrs.iter() {
+        match parse_group_ref(&attr.0) {
+            Some(raw) => {
+                if group.replace(*group_map.get(&raw)?).is_some() {
+                    return None;
+                }
+            }
+            None if is_group_attribute(&attr.0) => return None,
+            None => {}
+        }
+    }
+    group
+}
+
 fn function_attr_text(
     function: &Function,
     group_map: &FastHashMap<u32, u32>,
@@ -3012,7 +3218,7 @@ fn function_attr_text(
 ) -> Option<String> {
     if let Some(group) = function.attr_group() {
         let index = *group_map.get(&group)? as usize;
-        let text = comment_attribute_text(group_texts.get(index)?);
+        let text = comment_from_normalized(group_texts.get(index)?);
         return (!text.is_empty()).then_some(text);
     }
     let text = inline_group_text(function);
@@ -3037,7 +3243,11 @@ fn function_attr_text(
 }
 
 fn comment_attribute_text(text: &str) -> String {
-    crate::parser::split_attribute_body(&group_body_text(text))
+    comment_from_normalized(&group_body_text(text))
+}
+
+fn comment_from_normalized(text: &str) -> String {
+    crate::parser::split_attribute_body(text)
         .into_iter()
         .filter(|attr| !attr.starts_with('"'))
         .map(|attr| match attr.strip_prefix("alignstack=") {
@@ -3072,8 +3282,25 @@ fn inline_group_text(function: &Function) -> String {
 }
 
 pub(crate) fn ordered_named_types(module: &Module) -> Vec<TypeId> {
+    if module.named_types.is_empty() {
+        return Vec::new();
+    }
+    let is_numeric = |id: TypeId| {
+        module
+            .types
+            .name(id)
+            .is_some_and(|name| !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit()))
+    };
+    if let [id] = module.named_types.as_slice()
+        && !module.types.is_opaque(*id)
+        && !is_numeric(*id)
+    {
+        return vec![*id];
+    }
     let mut seen = FastHashSet::default();
-    let mut constants = FastHashSet::default();
+    let mut seen_constants: FastHashSet<ConstId> = FastHashSet::default();
+    let mut seen_attrs: FastHashSet<(usize, usize)> = FastHashSet::default();
+    let mut named_by_name: Option<FastHashMap<&str, TypeId>> = None;
     let mut ordered = Vec::with_capacity(module.named_types.len());
     for id in module
         .ordered_globals()
@@ -3084,14 +3311,21 @@ pub(crate) fn ordered_named_types(module: &Module) -> Vec<TypeId> {
         let global = &module.globals[id];
         collect_type_order(module, global.ty, &mut seen, &mut ordered);
         if let Some(init) = global.init {
-            collect_constant_types(module, init, &mut seen, &mut constants, &mut ordered);
+            collect_constant_types(module, init, &mut seen, &mut seen_constants, &mut ordered);
         }
     }
     for id in module.ordered_functions() {
         let function = &module.functions[id];
         collect_type_order(module, function.ty, &mut seen, &mut ordered);
         for index in 0..function.param_count() {
-            collect_attribute_types(module, function.param_attrs(index), &mut seen, &mut ordered);
+            collect_attribute_types(
+                module,
+                function.param_attrs(index),
+                &mut seen,
+                &mut ordered,
+                &mut named_by_name,
+                &mut seen_attrs,
+            );
         }
         for (_, block) in function.blocks_in_order() {
             for &inst_id in &block.insts {
@@ -3099,8 +3333,10 @@ pub(crate) fn ordered_named_types(module: &Module) -> Vec<TypeId> {
                     module,
                     &function.insts[inst_id],
                     &mut seen,
-                    &mut constants,
+                    &mut seen_constants,
                     &mut ordered,
+                    &mut named_by_name,
+                    &mut seen_attrs,
                 );
             }
         }
@@ -3109,7 +3345,13 @@ pub(crate) fn ordered_named_types(module: &Module) -> Vec<TypeId> {
         match metadata {
             Metadata::Value { ty, value } => {
                 collect_type_order(module, *ty, &mut seen, &mut ordered);
-                collect_constant_types(module, *value, &mut seen, &mut constants, &mut ordered);
+                collect_constant_types(
+                    module,
+                    *value,
+                    &mut seen,
+                    &mut seen_constants,
+                    &mut ordered,
+                );
             }
             Metadata::LocalValue { ty, .. } => {
                 collect_type_order(module, *ty, &mut seen, &mut ordered);
@@ -3117,12 +3359,6 @@ pub(crate) fn ordered_named_types(module: &Module) -> Vec<TypeId> {
             _ => {}
         }
     }
-    let is_numeric = |id: TypeId| {
-        module
-            .types
-            .name(id)
-            .is_some_and(|name| !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit()))
-    };
     let mut result: Vec<TypeId> = ordered
         .iter()
         .copied()
@@ -3157,12 +3393,12 @@ fn collect_operand_types(
     module: &Module,
     operand: Operand,
     seen: &mut FastHashSet<TypeId>,
-    constants: &mut FastHashSet<ConstId>,
+    seen_constants: &mut FastHashSet<ConstId>,
     ordered: &mut Vec<TypeId>,
 ) {
     collect_type_order(module, operand.ty, seen, ordered);
     if let OperandKind::Const(id) = operand.kind() {
-        collect_constant_types(module, id, seen, constants, ordered);
+        collect_constant_types(module, id, seen, seen_constants, ordered);
     }
 }
 
@@ -3170,11 +3406,11 @@ fn collect_constant_types(
     module: &Module,
     id: ConstId,
     seen: &mut FastHashSet<TypeId>,
-    constants: &mut FastHashSet<ConstId>,
+    seen_constants: &mut FastHashSet<ConstId>,
     ordered: &mut Vec<TypeId>,
 ) {
     if !matches!(module.constant(id).kind, ConstKind::Expr(_)) {
-        if !constants.insert(id) {
+        if !seen_constants.insert(id) {
             return;
         }
         collect_type_order(module, module.constant(id).ty, seen, ordered);
@@ -3191,7 +3427,7 @@ fn collect_constant_types(
         match step {
             Step::Type(ty) => collect_type_order(module, ty, seen, ordered),
             Step::Constant(id) => {
-                if !constants.insert(id) {
+                if !seen_constants.insert(id) {
                     continue;
                 }
                 collect_type_order(module, module.constant(id).ty, seen, ordered);
@@ -3259,12 +3495,29 @@ fn collect_constant_types(
     }
 }
 
-fn collect_attribute_types(
-    module: &Module,
+fn collect_attribute_types<'a>(
+    module: &'a Module,
     attrs: &[Attribute],
     seen: &mut FastHashSet<TypeId>,
     ordered: &mut Vec<TypeId>,
+    named_by_name: &mut Option<FastHashMap<&'a str, TypeId>>,
+    seen_attrs: &mut FastHashSet<(usize, usize)>,
 ) {
+    if attrs.is_empty() || !seen_attrs.insert((attrs.as_ptr() as usize, attrs.len())) {
+        return;
+    }
+    if !attrs.iter().any(|attr| attr.0.contains('(')) {
+        return;
+    }
+    let named_by_name = named_by_name.get_or_insert_with(|| {
+        let mut by_name = FastHashMap::default();
+        for &id in &module.named_types {
+            if let Some(name) = module.types.name(id) {
+                by_name.entry(name).or_insert(id);
+            }
+        }
+        by_name
+    });
     for attr in attrs {
         let text = attr.0.trim();
         let Some((_, rest)) = text.split_once('(') else {
@@ -3279,53 +3532,219 @@ fn collect_attribute_types(
             .and_then(|name| name.strip_suffix('"'))
             .and_then(unescape_name);
         let name = unquoted.as_deref().unwrap_or(name);
-        if let Some(id) = module.types.lookup_named(name) {
+        if let Some(&id) = named_by_name.get(name) {
             collect_type_order(module, id, seen, ordered);
         }
     }
 }
 
-fn collect_instruction_types(
-    module: &Module,
+fn collect_instruction_types<'a>(
+    module: &'a Module,
     inst: &Instruction,
     seen: &mut FastHashSet<TypeId>,
-    constants: &mut FastHashSet<ConstId>,
+    seen_constants: &mut FastHashSet<ConstId>,
     ordered: &mut Vec<TypeId>,
+    named_by_name: &mut Option<FastHashMap<&'a str, TypeId>>,
+    seen_attrs: &mut FastHashSet<(usize, usize)>,
 ) {
     match &inst.kind {
-        InstKind::Alloca { elem_ty, .. } => collect_type_order(module, *elem_ty, seen, ordered),
-        InstKind::Gep { source_ty, .. } => collect_type_order(module, *source_ty, seen, ordered),
-        InstKind::Load { ty, .. } => collect_type_order(module, *ty, seen, ordered),
-        InstKind::VaArg { ty, .. } => collect_type_order(module, *ty, seen, ordered),
-        InstKind::LandingPad { ty, .. } => collect_type_order(module, *ty, seen, ordered),
+        InstKind::Binary { lhs, rhs, .. }
+        | InstKind::ICmp { lhs, rhs, .. }
+        | InstKind::FCmp { lhs, rhs, .. } => {
+            collect_operand_types(module, *lhs, seen, seen_constants, ordered);
+            collect_operand_types(module, *rhs, seen, seen_constants, ordered);
+        }
+        InstKind::FNeg { value, .. } | InstKind::Freeze { value } | InstKind::Resume { value } => {
+            collect_operand_types(module, *value, seen, seen_constants, ordered);
+        }
+        InstKind::Alloca { elem_ty, count, .. } => {
+            collect_type_order(module, *elem_ty, seen, ordered);
+            if let Some(count) = *count {
+                collect_operand_types(module, count, seen, seen_constants, ordered);
+            }
+        }
+        InstKind::Load { ty, ptr, .. } => {
+            collect_type_order(module, *ty, seen, ordered);
+            collect_operand_types(module, *ptr, seen, seen_constants, ordered);
+        }
         InstKind::Store { value, ptr, .. } => {
-            collect_operand_types(module, *value, seen, constants, ordered);
-            collect_operand_types(module, *ptr, seen, constants, ordered);
+            collect_operand_types(module, *value, seen, seen_constants, ordered);
+            collect_operand_types(module, *ptr, seen, seen_constants, ordered);
         }
-        InstKind::ExtractValue { aggregate, .. } => {
-            collect_operand_types(module, *aggregate, seen, constants, ordered);
+        InstKind::AtomicRmw { ptr, value, .. } => {
+            collect_operand_types(module, *ptr, seen, seen_constants, ordered);
+            collect_operand_types(module, *value, seen, seen_constants, ordered);
         }
-        InstKind::InsertValue { data, .. } => {
-            collect_operand_types(module, data.aggregate, seen, constants, ordered);
-            collect_operand_types(module, data.value, seen, constants, ordered);
+        InstKind::CmpXchg { data } => {
+            collect_operand_types(module, data.ptr, seen, seen_constants, ordered);
+            collect_operand_types(module, data.cmp, seen, seen_constants, ordered);
+            collect_operand_types(module, data.new, seen, seen_constants, ordered);
+        }
+        InstKind::Gep {
+            source_ty,
+            ptr,
+            indices,
+            ..
+        } => {
+            collect_type_order(module, *source_ty, seen, ordered);
+            collect_operand_types(module, *ptr, seen, seen_constants, ordered);
+            for index in indices {
+                collect_operand_types(module, index.value, seen, seen_constants, ordered);
+            }
         }
         InstKind::Call { data, .. }
         | InstKind::CallBr { data, .. }
-        | InstKind::Invoke { data, .. } => {
-            collect_type_order(module, data.fn_ty, seen, ordered);
-            collect_type_order(module, data.ret_ty, seen, ordered);
-            for attrs in data.arg_attrs.iter() {
-                collect_attribute_types(module, attrs, seen, ordered);
-            }
-            collect_attribute_types(module, &data.ret_attrs, seen, ordered);
-            collect_attribute_types(module, &data.attrs, seen, ordered);
-            for bundle in &data.operand_bundles {
-                for input in &bundle.inputs {
-                    collect_operand_types(module, *input, seen, constants, ordered);
-                }
+        | InstKind::Invoke { data, .. } => collect_call_types(
+            module,
+            data,
+            seen,
+            seen_constants,
+            ordered,
+            named_by_name,
+            seen_attrs,
+        ),
+        InstKind::LandingPad { ty, clauses, .. } => {
+            collect_type_order(module, *ty, seen, ordered);
+            for (_, operand) in clauses {
+                collect_operand_types(module, *operand, seen, seen_constants, ordered);
             }
         }
-        _ => {}
+        InstKind::CatchSwitch { data } => {
+            if let Some(parent_pad) = data.parent_pad {
+                collect_operand_types(module, parent_pad, seen, seen_constants, ordered);
+            }
+        }
+        InstKind::CatchPad { parent_pad, args } | InstKind::CleanupPad { parent_pad, args } => {
+            if let Some(parent_pad) = *parent_pad {
+                collect_operand_types(module, parent_pad, seen, seen_constants, ordered);
+            }
+            for arg in args.iter() {
+                collect_operand_types(module, *arg, seen, seen_constants, ordered);
+            }
+        }
+        InstKind::CatchRet { catch_pad, .. } => {
+            collect_operand_types(module, *catch_pad, seen, seen_constants, ordered);
+        }
+        InstKind::CleanupRet { cleanup_pad, .. } => {
+            collect_operand_types(module, *cleanup_pad, seen, seen_constants, ordered);
+        }
+        InstKind::Phi { incoming, .. } => {
+            for (operand, _) in incoming {
+                collect_operand_types(module, *operand, seen, seen_constants, ordered);
+            }
+        }
+        InstKind::Select {
+            cond,
+            on_true,
+            on_false,
+            ..
+        } => {
+            collect_operand_types(module, *cond, seen, seen_constants, ordered);
+            collect_operand_types(module, *on_true, seen, seen_constants, ordered);
+            collect_operand_types(module, *on_false, seen, seen_constants, ordered);
+        }
+        InstKind::Cast { value, to, .. } => {
+            collect_operand_types(module, *value, seen, seen_constants, ordered);
+            collect_type_order(module, *to, seen, ordered);
+        }
+        InstKind::Ret { value } => {
+            if let Some(value) = *value {
+                collect_operand_types(module, value, seen, seen_constants, ordered);
+            }
+        }
+        InstKind::CondBr { cond, .. } => {
+            collect_operand_types(module, *cond, seen, seen_constants, ordered);
+        }
+        InstKind::Switch { value, cases, .. } => {
+            collect_operand_types(module, *value, seen, seen_constants, ordered);
+            for (case, _) in cases.iter() {
+                collect_constant_types(module, *case, seen, seen_constants, ordered);
+            }
+        }
+        InstKind::ExtractValue { aggregate, .. } => {
+            collect_operand_types(module, *aggregate, seen, seen_constants, ordered);
+        }
+        InstKind::InsertValue { data } => {
+            collect_operand_types(module, data.aggregate, seen, seen_constants, ordered);
+            collect_operand_types(module, data.value, seen, seen_constants, ordered);
+        }
+        InstKind::ExtractElement { vector, index } => {
+            collect_operand_types(module, *vector, seen, seen_constants, ordered);
+            collect_operand_types(module, *index, seen, seen_constants, ordered);
+        }
+        InstKind::InsertElement {
+            vector,
+            value,
+            index,
+        } => {
+            collect_operand_types(module, *vector, seen, seen_constants, ordered);
+            collect_operand_types(module, *value, seen, seen_constants, ordered);
+            collect_operand_types(module, *index, seen, seen_constants, ordered);
+        }
+        InstKind::ShuffleVector {
+            first,
+            second,
+            mask,
+        } => {
+            collect_operand_types(module, *first, seen, seen_constants, ordered);
+            collect_operand_types(module, *second, seen, seen_constants, ordered);
+            collect_operand_types(module, *mask, seen, seen_constants, ordered);
+        }
+        InstKind::VaArg { list, ty } => {
+            collect_operand_types(module, *list, seen, seen_constants, ordered);
+            collect_type_order(module, *ty, seen, ordered);
+        }
+        InstKind::IndirectBr { address, .. } => {
+            collect_operand_types(module, *address, seen, seen_constants, ordered);
+        }
+        InstKind::Br { .. } | InstKind::Fence { .. } | InstKind::Unreachable => {}
+    }
+}
+
+fn collect_call_types<'a>(
+    module: &'a Module,
+    data: &CallData,
+    seen: &mut FastHashSet<TypeId>,
+    seen_constants: &mut FastHashSet<ConstId>,
+    ordered: &mut Vec<TypeId>,
+    named_by_name: &mut Option<FastHashMap<&'a str, TypeId>>,
+    seen_attrs: &mut FastHashSet<(usize, usize)>,
+) {
+    collect_type_order(module, data.fn_ty, seen, ordered);
+    collect_type_order(module, data.ret_ty, seen, ordered);
+    // A forward call names its callee before the declaration is known; the
+    // call signature above is the authoritative type in that case.
+    if module.types.is_valid(data.callee.ty) {
+        collect_operand_types(module, data.callee, seen, seen_constants, ordered);
+    }
+    for arg in &data.args {
+        collect_operand_types(module, *arg, seen, seen_constants, ordered);
+    }
+    for attrs in data.arg_attrs.iter() {
+        collect_attribute_types(module, attrs, seen, ordered, named_by_name, seen_attrs);
+    }
+    collect_attribute_types(
+        module,
+        &data.ret_attrs,
+        seen,
+        ordered,
+        named_by_name,
+        seen_attrs,
+    );
+    if data.attr_group.is_none() {
+        collect_attribute_types(
+            module,
+            &data.attrs,
+            seen,
+            ordered,
+            named_by_name,
+            seen_attrs,
+        );
+    }
+    for bundle in &data.operand_bundles {
+        for input in &bundle.inputs {
+            collect_operand_types(module, *input, seen, seen_constants, ordered);
+        }
     }
 }
 
@@ -3574,10 +3993,12 @@ fn print_function(
     inline_group: Option<u32>,
     cache: &mut PrintCache,
     program_addrspace: u32,
+    emit: &mut dyn FnMut(&str) -> std::io::Result<()>,
+    chunked: bool,
     out: &mut String,
-) {
-    let Some((ret, params, varargs)) = module.function_type(id) else {
-        return;
+) -> std::io::Result<()> {
+    let Some((ret, params, varargs)) = module.function_signature(id) else {
+        return Ok(());
     };
     out.push_str(if function.is_declaration {
         "declare "
@@ -3616,7 +4037,7 @@ fn print_function(
         out.push_str(&attr.0);
         out.push(' ');
     }
-    write_type(out, &module.types, ret);
+    write_type_cached(out, &module.types, ret, cache);
     out.push_str(" @");
     write_function_name(out, module, id);
     out.push('(');
@@ -3624,7 +4045,7 @@ fn print_function(
         if index > 0 {
             out.push_str(", ");
         }
-        write_type(out, &module.types, function.local_type(index as u32));
+        write_type_cached(out, &module.types, function.local_type(index as u32), cache);
         let attrs = sorted_attribute_text(function.param_attrs(index));
         if !attrs.is_empty() {
             out.push(' ');
@@ -3660,15 +4081,18 @@ fn print_function(
         out.push_str(" #");
         write_u64(out, u64::from(group));
     }
-    for attr in function.attrs.iter() {
-        if let Some(old) = parse_group_ref(&attr.0) {
-            if let Some(group) = group_map.get(&old) {
-                out.push_str(" #");
-                write_u64(out, u64::from(*group));
+    // A resolved group already contains every attribute in `attrs`.
+    if function.attr_group().is_none() {
+        for attr in function.attrs.iter() {
+            if let Some(old) = parse_group_ref(&attr.0) {
+                if let Some(group) = group_map.get(&old) {
+                    out.push_str(" #");
+                    write_u64(out, u64::from(*group));
+                }
+            } else if !is_group_attribute(&attr.0) && !attr.0.starts_with('"') {
+                out.push(' ');
+                out.push_str(&attr.0);
             }
-        } else if !is_group_attribute(&attr.0) && !attr.0.starts_with('"') {
-            out.push(' ');
-            out.push_str(&attr.0);
         }
     }
     if let Some(section) = function.section() {
@@ -3714,7 +4138,7 @@ fn print_function(
     }
     if function.is_declaration {
         out.push('\n');
-        return;
+        return Ok(());
     }
     for attachment in function.metadata() {
         out.push_str(" !");
@@ -3723,8 +4147,16 @@ fn print_function(
         write_metadata_operand(module, attachment.node, cache, out);
     }
     out.push_str(" {\n");
-    let mut predecessors = block_predecessors(function);
-    apply_use_list_orders(module, id, &mut predecessors);
+    let (mut predecessors, statepoints) = block_predecessors(module, function);
+    cache.statepoints = statepoints;
+    {
+        let orders = cache
+            .use_list_orders
+            .get(&id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        apply_use_list_orders(orders, &mut predecessors);
+    }
     let block_positions = block_slot_numbers(function);
     for (index, (block_id, block)) in function.blocks_in_order().enumerate() {
         if index > 0 {
@@ -3790,12 +4222,24 @@ fn print_function(
                 out,
             );
             out.push('\n');
+            if chunked && out.len() >= CHUNK_BYTES {
+                emit(out)?;
+                out.clear();
+            }
         }
     }
     out.push_str("}\n");
+    Ok(())
 }
 
 fn write_local_name(out: &mut String, module: &Module, function: &Function, id: LocalId) {
+    if let Some(slot) = function.local_slot(id) {
+        match module.slot_text(slot) {
+            Some(text) => out.push_str(text),
+            None => write_u64(out, u64::from(slot)),
+        }
+        return;
+    }
     let Some(name) = function.local_name(id) else {
         out.push('0');
         return;
@@ -3826,16 +4270,21 @@ fn block_slot_numbers(function: &Function) -> Vec<Option<usize>> {
             next += 1;
         }
     }
-    for (block_id, block) in function.blocks_in_order() {
+    let mut blocks = function.blocks_in_order().peekable();
+    while let Some((block_id, block)) = blocks.next() {
         if block.name().is_none() || block.name_is_slot() {
             slots[block_id.index()] = Some(next);
             next += 1;
         }
-        for inst_id in &block.insts {
-            if let Some(result) = function.inst_result(*inst_id)
-                && unnamed(result)
-            {
-                next += 1;
+        // A later block's label only needs the locals before it, so the last
+        // block's instructions cannot affect any slot number.
+        if blocks.peek().is_some() {
+            for inst_id in &block.insts {
+                if let Some(result) = function.inst_result(*inst_id)
+                    && unnamed(result)
+                {
+                    next += 1;
+                }
             }
         }
     }
@@ -3884,11 +4333,8 @@ fn write_block_label(
     }
 }
 
-fn apply_use_list_orders(module: &Module, function: FuncId, predecessors: &mut [Vec<BlockId>]) {
-    for order in &module.use_list_orders {
-        if order.function != Some(function) {
-            continue;
-        }
+fn apply_use_list_orders(orders: &[UseListOrder], predecessors: &mut [Vec<BlockId>]) {
+    for order in orders {
         let UseListTarget::Block(block) = order.target else {
             continue;
         };
@@ -3917,10 +4363,26 @@ fn apply_use_list_orders(module: &Module, function: FuncId, predecessors: &mut [
     }
 }
 
-fn block_predecessors(function: &Function) -> Vec<Vec<BlockId>> {
+fn block_predecessors(
+    module: &Module,
+    function: &Function,
+) -> (Vec<Vec<BlockId>>, FastHashMap<LocalId, InstId>) {
     let mut predecessors = vec![Vec::new(); function.blocks.len()];
+    let mut statepoints = FastHashMap::default();
+    let mut statepoint_invokes = FastHashMap::default();
     for (block_id, block) in function.blocks_in_order() {
         for &inst_id in &block.insts {
+            if let InstKind::Call { data, .. } | InstKind::Invoke { data, .. } =
+                &function.insts[inst_id].kind
+                && is_statepoint(module, data)
+            {
+                if let Some(local) = function.inst_result(inst_id) {
+                    statepoints.entry(local).or_insert(inst_id);
+                }
+                if let InstKind::Invoke { unwind_dest, .. } = &function.insts[inst_id].kind {
+                    statepoint_invokes.entry(*unwind_dest).or_insert(inst_id);
+                }
+            }
             let mut add = |dest: BlockId| {
                 if let Some(list) = predecessors.get_mut(dest.index()) {
                     list.push(block_id);
@@ -3982,7 +4444,19 @@ fn block_predecessors(function: &Function) -> Vec<Vec<BlockId>> {
             }
         }
     }
-    predecessors
+    for (block_id, block) in function.blocks_in_order() {
+        let Some(&statepoint) = statepoint_invokes.get(&block_id) else {
+            continue;
+        };
+        for &inst_id in &block.insts {
+            if matches!(function.insts[inst_id].kind, InstKind::LandingPad { .. })
+                && let Some(local) = function.inst_result(inst_id)
+            {
+                statepoints.entry(local).or_insert(statepoint);
+            }
+        }
+    }
+    (predecessors, statepoints)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4534,7 +5008,7 @@ fn write_instruction(
                 let constant = module.constant(*case);
                 write_type(out, &module.types, constant.ty);
                 out.push(' ');
-                write_constant(module, *case, out);
+                write_constant_cached(module, *case, out, &mut cache.constants);
                 out.push_str(", label %");
                 write_block_label(out, module, function, *block, positions);
             }
@@ -4543,7 +5017,7 @@ fn write_instruction(
         InstKind::ExtractValue { aggregate, indices } => {
             out.push_str("extractvalue ");
             write_operand(module, function, *aggregate, cache, out);
-            for index in indices {
+            for index in indices.iter() {
                 out.push_str(", ");
                 write_i128(out, i128::from(*index));
             }
@@ -4558,7 +5032,7 @@ fn write_instruction(
             write_operand(module, function, *aggregate, cache, out);
             out.push_str(", ");
             write_operand(module, function, *value, cache, out);
-            for index in indices {
+            for index in indices.iter() {
                 out.push_str(", ");
                 write_i128(out, i128::from(*index));
             }
@@ -4752,7 +5226,7 @@ fn write_call(
         Type::Function { varargs: true, .. } => fn_ty,
         _ => ret_ty,
     };
-    write_type(out, &module.types, ty);
+    write_type_cached(out, &module.types, ty, cache);
     out.push(' ');
     write_callee(module, function, callee, cache, out);
     out.push('(');
@@ -4765,7 +5239,7 @@ fn write_call(
             out.push_str(&comment);
             out.push_str(" */ ");
         }
-        write_type(out, &module.types, arg.ty);
+        write_type_cached(out, &module.types, arg.ty, cache);
         out.push(' ');
         if let Some(attrs) = arg_attrs.get(index) {
             for attr in attrs.iter() {
@@ -4815,7 +5289,7 @@ fn write_call(
                 if position > 0 {
                     out.push_str(", ");
                 }
-                write_type(out, &module.types, input.ty);
+                write_type_cached(out, &module.types, input.ty, cache);
                 out.push(' ');
                 write_value(module, function, *input, cache, out);
             }
@@ -4937,6 +5411,17 @@ fn write_pad_args(
     out.push(']');
 }
 
+fn write_type_cached(out: &mut String, table: &TypeTable, id: TypeId, cache: &mut PrintCache) {
+    if let Some(text) = cache.types.get(&id) {
+        out.push_str(text);
+        return;
+    }
+    let start = out.len();
+    write_type(out, table, id);
+    let text = out[start..].to_string();
+    cache.types.insert(id, text);
+}
+
 fn write_operand(
     module: &Module,
     function: &Function,
@@ -4944,7 +5429,7 @@ fn write_operand(
     cache: &mut PrintCache,
     out: &mut String,
 ) {
-    write_type(out, &module.types, operand.ty);
+    write_type_cached(out, &module.types, operand.ty, cache);
     out.push(' ');
     write_value(module, function, operand, cache, out);
 }
@@ -4970,7 +5455,7 @@ fn write_gc_relocate_comment(
     ) else {
         return;
     };
-    let Some(statepoint) = statepoint_for_token(module, function, args[0]) else {
+    let Some(statepoint) = statepoint_for_token(function, args[0], cache) else {
         let undef = matches!(
             args[0].kind(),
             OperandKind::Const(id)
@@ -5037,44 +5522,18 @@ fn is_statepoint(module: &Module, data: &CallData) -> bool {
 }
 
 fn statepoint_for_token<'a>(
-    module: &Module,
     function: &'a Function,
     token: Operand,
+    cache: &PrintCache,
 ) -> Option<&'a CallData> {
     let OperandKind::Local(local) = token.kind() else {
         return None;
     };
-    for (inst_id, inst) in function.insts.iter() {
-        if function.inst_result(inst_id) != Some(local) {
-            continue;
-        }
-        match &inst.kind {
-            InstKind::Call { data, .. } | InstKind::Invoke { data, .. } => {
-                if is_statepoint(module, data) {
-                    return Some(data);
-                }
-            }
-            InstKind::LandingPad { .. } => {
-                let block = function
-                    .blocks
-                    .iter()
-                    .find(|(_, block)| block.insts.contains(&inst_id))
-                    .map(|(id, _)| id)?;
-                for (_, candidate) in function.insts.iter() {
-                    if let InstKind::Invoke {
-                        data, unwind_dest, ..
-                    } = &candidate.kind
-                        && *unwind_dest == block
-                        && is_statepoint(module, data)
-                    {
-                        return Some(data);
-                    }
-                }
-            }
-            _ => {}
-        }
+    let inst_id = *cache.statepoints.get(&local)?;
+    match &function.insts[inst_id].kind {
+        InstKind::Call { data, .. } | InstKind::Invoke { data, .. } => Some(data),
+        _ => None,
     }
-    None
 }
 
 fn write_value(
@@ -5123,7 +5582,7 @@ fn write_shuffle_mask(
         return;
     };
     let constant = module.constant(id);
-    let print_elements = |out: &mut String, values: &[ConstId]| {
+    let print_elements = |out: &mut String, values: &[ConstId], cache: &mut ConstantCache| {
         write_type(out, &module.types, operand.ty);
         out.push_str(" <");
         for (index, value) in values.iter().enumerate() {
@@ -5132,7 +5591,7 @@ fn write_shuffle_mask(
             }
             write_type(out, &module.types, module.constant(*value).ty);
             out.push(' ');
-            write_constant(module, *value, out);
+            write_constant_cached(module, *value, out, cache);
         }
         out.push('>');
     };
@@ -5143,9 +5602,11 @@ fn write_shuffle_mask(
         }
         ConstKind::Aggregate(values)
             if !values.is_empty()
-                && !values.iter().all(|value| is_zero_constant(module, *value)) =>
+                && !values
+                    .iter()
+                    .all(|value| cache.constants.is_zero(module, *value)) =>
         {
-            print_elements(out, values);
+            print_elements(out, values, &mut cache.constants);
         }
         ConstKind::Int(value) => {
             write_type(out, &module.types, operand.ty);
@@ -5168,7 +5629,16 @@ fn write_shuffle_mask(
 /// metadata numbering, and what printing constants caches.
 struct PrintCache {
     metadata_ids: FastHashMap<MetadataId, u32>,
+    /// Type text by id: one function signature or struct literal is printed
+    /// once per operand otherwise.
+    types: FastHashMap<TypeId, String>,
     constants: ConstantCache,
+    /// The statepoint that defines each gc token and landingpad result of
+    /// the function being printed, so a gc.relocate comment costs O(1).
+    statepoints: FastHashMap<LocalId, InstId>,
+    /// Block use-list orders grouped by function, so printing a function does
+    /// not scan every order in the module.
+    use_list_orders: FastHashMap<FuncId, Vec<UseListOrder>>,
 }
 
 /// What printing constants computes once per module, because many users,
@@ -5281,6 +5751,14 @@ impl ConstantCache {
             }
         }
         self.aggregate_forms[&id]
+    }
+
+    /// `is_zero_constant`, with each aggregate's answer kept.
+    fn is_zero(&mut self, module: &Module, id: ConstId) -> bool {
+        match module.constant(id).kind {
+            ConstKind::Aggregate(_) => self.aggregate_form(module, id).zero,
+            _ => is_zero_constant(module, id),
+        }
     }
 }
 
@@ -6005,7 +6483,7 @@ fn write_fastmath(flags: FastMath, out: &mut String) {
 
 #[cfg(test)]
 mod tests {
-    use super::{print_module, print_module_chunks};
+    use super::{group_body_text, print_module, print_module_chunks};
     use crate::module::Module;
     use crate::parse_module;
     use crate::summary::{
@@ -6167,6 +6645,18 @@ mod tests {
         assert!(text.contains(
             "^2 = typeid: (name: \"_ZTS1A\", summary: (typeTestRes: (kind: single, sizeM1BitWidth: 64), wpdResolutions: ((offset: 16, wpdRes: (kind: singleImpl, singleImplName: \"A\", resByArg: (args: (1, 2), byArg: (kind: indir, byte: 2, bit: 3))))))) ; guid = 123"
         ));
+    }
+
+    #[test]
+    fn group_body_sorts_string_attributes() {
+        assert_eq!(
+            group_body_text("\"b\"=\"2\" \"a\"=\"1\""),
+            "\"a\"=\"1\" \"b\"=\"2\""
+        );
+        assert_eq!(
+            group_body_text("nounwind \"a\"=\"1\""),
+            "nounwind \"a\"=\"1\""
+        );
     }
 
     #[test]

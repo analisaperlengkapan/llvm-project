@@ -40,11 +40,11 @@ pub use function::{
     calling_conv_name, parse_calling_conv, riscv_vls_cc_from_vlen, riscv_vls_cc_vlen,
 };
 pub use inst::{
-    AtomicOrdering, AtomicRmwOp, Attribute, BinOp, CallData, CastOp, CatchSwitchData, CmpXchgData,
-    DEBUG_LOC_KIND, FastMath, FcmpPred, GepIndex, IcmpPred, InsertValueData, InstId, InstKind,
-    InstMetadata, InstMetadataEntry, Instruction, IntFlags, LandingPadClause, MetadataAttachment,
-    OperandBundle, SyncScope, TailKind, UnOp, append_metadata_attachment,
-    merge_metadata_attachments, set_metadata_attachment,
+    AggregateIndices, AtomicOrdering, AtomicRmwOp, Attribute, BinOp, CallData, CastOp,
+    CatchSwitchData, CmpXchgData, DEBUG_LOC_KIND, FastMath, FcmpPred, GepIndex, IcmpPred,
+    InsertValueData, InstId, InstKind, InstMetadata, InstMetadataEntry, Instruction, IntFlags,
+    LandingPadClause, MetadataAttachment, OperandBundle, SyncScope, TailKind, UnOp,
+    append_metadata_attachment, merge_metadata_attachments, set_metadata_attachment,
 };
 pub use linkage::{Linkage, Visibility};
 pub use module::{
@@ -57,16 +57,17 @@ pub use module::{
 };
 pub use names::{decode_name_bytes, encode_name_bytes};
 pub use parser::{
-    ParseError, PrefixParse, lex_count, mangle_type, metadata_suffix_start, parse_metadata_chunk,
-    parse_module, parse_module_with_release, parse_prefix, upgrade_annotation_intrinsics,
-    upgrade_bf16_intrinsics, upgrade_intrinsic_declarations, upgrade_legacy_intrinsic_names,
-    upgrade_mem_intrinsics,
+    ParseError, PrefixParse, lex_count, mangle_type, mangle_type_matches, metadata_suffix_start,
+    parse_metadata_chunk, parse_module, parse_module_with_release, parse_prefix,
+    upgrade_annotation_intrinsics, upgrade_bf16_intrinsics, upgrade_intrinsic_declarations,
+    upgrade_legacy_intrinsic_names, upgrade_mem_intrinsics,
 };
 pub use print::{print_module, print_module_chunks};
 pub use ty::{FloatKind, Type, TypeId, TypeTable, UNNAMED_TYPE_PREFIX};
 pub use value::{Operand, OperandKind};
 pub use verify::{
-    VerifyError, verify_function_errors, verify_module, verify_module_globals, verify_module_tail,
+    VerifyError, verify_function_errors, verify_functions_errors, verify_module,
+    verify_module_globals, verify_module_tail,
 };
 
 // Parallel parsing, verification, and codegen rely on immutable module reads

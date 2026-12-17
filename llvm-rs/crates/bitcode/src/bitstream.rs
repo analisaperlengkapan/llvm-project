@@ -476,6 +476,15 @@ impl BitWriter {
         self.deferred = Some((key, records));
     }
 
+    /// Reserves room for deferred records and their operands when the caller
+    /// knows how many it will emit.
+    pub fn reserve_deferred_records(&mut self, records: usize, operands: usize) {
+        if let Some((_, deferred)) = &mut self.deferred {
+            deferred.records.reserve(records);
+            deferred.operands.reserve(operands);
+        }
+    }
+
     /// Emits buffered records, choosing fixed-width abbreviations for the
     /// record shapes with the largest net bit savings.
     pub fn end_deferred_records(&mut self) {
@@ -1324,7 +1333,7 @@ fn parse_block_body_with_items(
         blockinfo.get(&id).cloned().unwrap_or_default()
     };
     items.clear();
-    items.reserve((size as usize / 2).clamp(4, 4096));
+    items.reserve((size as usize / 2).clamp(4, 65_536));
     let mut current_blockinfo_id = None;
     loop {
         let abbrev = reader.read_bits(code_len)?;
@@ -1536,13 +1545,26 @@ fn build_record_plan(records: &DeferredRecords, code_len: u32, capacity: usize) 
     }
 
     let mut groups: Vec<Group> = Vec::new();
+    // Consecutive records nearly always share a group, and a block has a
+    // few: check the last group, then scan, and hash only once there are
+    // many (a scan per record over many groups would be quadratic).
+    const SCAN_LIMIT: usize = 16;
+    let mut group_index: FastHashMap<(u32, usize), usize> = FastHashMap::default();
+    let mut last = usize::MAX;
     for (code, operands) in records.iter() {
-        let index = match groups
-            .iter()
-            .position(|group| group.code == code && group.arity == operands.len())
-        {
+        let arity = operands.len();
+        let is = |group: &Group| group.code == code && group.arity == arity;
+        let found = if groups.get(last).is_some_and(is) {
+            Some(last)
+        } else if groups.len() <= SCAN_LIMIT {
+            groups.iter().position(is)
+        } else {
+            group_index.get(&(code, arity)).copied()
+        };
+        let index = match found {
             Some(index) => index,
             None => {
+                let index = groups.len();
                 groups.push(Group {
                     code,
                     arity: operands.len(),
@@ -1550,9 +1572,11 @@ fn build_record_plan(records: &DeferredRecords, code_len: u32, capacity: usize) 
                     raw_bits: 0,
                     widths: vec![1; operands.len()],
                 });
-                groups.len() - 1
+                group_index.insert((code, operands.len()), index);
+                index
             }
         };
+        last = index;
         let group = &mut groups[index];
         group.count += 1;
         group.raw_bits += u64::from(code_len)

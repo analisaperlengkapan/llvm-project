@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use llvm_rust_ir::names::{quote_bytes, unescape_bytes};
+use llvm_rust_ir::names::{unescape_bytes, write_quoted_bytes};
 use llvm_rust_ir::ty::{write_i128, write_type, write_u64};
 use llvm_rust_ir::{Attribute, Module, TypeId, TypeTable};
 use llvm_rust_support::{Error, FastHashMap, Result};
@@ -198,6 +198,7 @@ fn type_attribute_code(text: &str) -> Option<u64> {
 
 /// Merges `incoming` into `existing` with LLVM's last-writer-wins rule for
 /// attributes of the same kind or string key.
+#[cfg(test)]
 pub(crate) fn merge_attributes(existing: &mut Vec<Attribute>, incoming: &[Attribute]) {
     deduplicate_attributes(existing);
     let mut positions: FastHashMap<AttributeKey, usize> = existing
@@ -206,6 +207,21 @@ pub(crate) fn merge_attributes(existing: &mut Vec<Attribute>, incoming: &[Attrib
         .map(|(index, attr)| (attribute_key(attr), index))
         .collect();
     merge_attributes_at(existing, &mut positions, incoming);
+}
+
+/// Merges many attribute lists in turn with one positions map, so repeated
+/// groups in one bitcode list cost their total length, not the growing
+/// length of `existing` once per group.
+pub(crate) fn merge_attribute_slices(existing: &mut Vec<Attribute>, incoming: &[&[Attribute]]) {
+    deduplicate_attributes(existing);
+    let mut positions: FastHashMap<AttributeKey, usize> = existing
+        .iter()
+        .enumerate()
+        .map(|(index, attr)| (attribute_key(attr), index))
+        .collect();
+    for attrs in incoming {
+        merge_attributes_at(existing, &mut positions, attrs);
+    }
 }
 
 /// `merge_attributes` with the caller keeping the positions of the keys
@@ -234,9 +250,62 @@ fn is_absent_attribute(attr: &Attribute) -> bool {
     llvm_rust_ir::is_absent_vscale_range(&attr.0)
 }
 
+fn string_kind_without_escape(text: &str) -> Option<&str> {
+    let rest = text.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    let kind = &rest[..end];
+    (!kind.contains('\\')).then_some(kind)
+}
+
+fn attribute_kind_name(text: &str) -> &str {
+    string_kind_without_escape(text)
+        .unwrap_or_else(|| text.split([' ', '(', '=']).next().unwrap_or(text))
+}
+
+fn same_attribute_kind(left: &Attribute, right: &Attribute) -> bool {
+    let left_text = left.0.trim();
+    let right_text = right.0.trim();
+    if left_text == right_text {
+        return true;
+    }
+    if attribute_kind_name(left_text) != attribute_kind_name(right_text) {
+        return false;
+    }
+    if let (Some(left_kind), Some(right_kind)) = (
+        string_kind_without_escape(left_text),
+        string_kind_without_escape(right_text),
+    ) {
+        return left_kind == right_kind;
+    }
+    attribute_key(left) == attribute_key(right)
+}
+
 /// Collapses duplicate attributes in one decoded group, keeping the last value
 /// for each kind or string key.
 pub(crate) fn deduplicate_attributes(attrs: &mut Vec<Attribute>) {
+    // Most groups hold a handful of attributes. A linear scan avoids building
+    // and hashing a map, and string kinds are compared as slices, for every
+    // group in a module that has one group per function.
+    if attrs.len() <= 8 {
+        let mut write = 0;
+        for read in 0..attrs.len() {
+            if is_absent_attribute(&attrs[read]) {
+                continue;
+            }
+            let duplicate =
+                (0..write).find(|&position| same_attribute_kind(&attrs[position], &attrs[read]));
+            if let Some(position) = duplicate {
+                attrs[position] = attrs[read].clone();
+            } else {
+                if write != read {
+                    attrs.swap(write, read);
+                }
+                write += 1;
+            }
+        }
+        attrs.truncate(write);
+        return;
+    }
     let mut positions: FastHashMap<AttributeKey, usize> = FastHashMap::default();
     let mut write = 0;
     for read in 0..attrs.len() {
@@ -1327,7 +1396,7 @@ fn resolve_function_attributes(
     let mut legacy_memory = MemoryEffects::unknown();
     let mut legacy_memory_seen = false;
     let mut modern_memory = None;
-    for attr in attrs {
+    for mut attr in attrs {
         let text = attr.0.trim();
         if text.starts_with("memory(") {
             let parsed = parse_memory_attribute_parts(text)
@@ -1337,7 +1406,10 @@ fn resolve_function_attributes(
             legacy_memory = legacy_memory.intersect(effect);
             legacy_memory_seen = true;
         } else {
-            resolved.push(Attribute(text.to_string()));
+            if text.len() != attr.0.len() {
+                attr.0 = text.to_string();
+            }
+            resolved.push(attr);
         }
     }
     if legacy_memory_seen {
@@ -1364,6 +1436,15 @@ pub(crate) fn expand_function_attributes(
     module: &Module,
     attrs: &[Attribute],
 ) -> Result<Vec<Attribute>> {
+    // A single group reference has no inline list to merge: resolving the
+    // group is the whole expansion.
+    if let [attr] = attrs
+        && attr.0.trim_start().starts_with('#')
+    {
+        let mut group_attrs = Vec::new();
+        expand_attribute(module, attr, 0, &mut group_attrs)?;
+        return resolve_function_attributes(group_attrs, module.target_triple.as_deref());
+    }
     let mut expanded = Vec::new();
     let mut positions = FastHashMap::default();
     let inline: Vec<Attribute> = attrs
@@ -1401,7 +1482,7 @@ pub(crate) fn decode_attribute_group(
     let index = u32::try_from(record.operands[1])
         .map_err(|_| Error::bitcode("parameter attribute index overflow"))?;
     let is_aarch64 = is_aarch64_triple(target_triple);
-    let mut attrs = Vec::new();
+    let mut attrs = Vec::with_capacity((record.operands.len() - 2) / 2);
     let mut legacy_memory = MemoryEffects::unknown();
     let mut legacy_memory_seen = false;
     let mut modern_memory = None;
@@ -1455,20 +1536,19 @@ pub(crate) fn decode_attribute_group(
                 } else {
                     None
                 };
-                let kind = quote_bytes(&kind);
-                match (kind.as_str(), value.as_deref()) {
-                    ("\"nooutline\"", None) => attrs.push(Attribute("nooutline".to_string())),
-                    ("\"null-pointer-is-valid\"", Some(b"true")) => {
+                match (kind.as_slice(), value.as_deref()) {
+                    (b"nooutline", None) => attrs.push(Attribute("nooutline".to_string())),
+                    (b"null-pointer-is-valid", Some(b"true")) => {
                         attrs.push(Attribute("null_pointer_is_valid".to_string()));
                     }
-                    ("\"null-pointer-is-valid\"", Some(_)) => {}
-                    ("\"no-frame-pointer-elim\"", Some(b"true")) => {
+                    (b"null-pointer-is-valid", Some(_)) => {}
+                    (b"no-frame-pointer-elim", Some(b"true")) => {
                         attrs.push(Attribute("\"frame-pointer\"=\"all\"".to_string()));
                     }
-                    ("\"no-frame-pointer-elim\"", Some(_)) => {
+                    (b"no-frame-pointer-elim", Some(_)) => {
                         attrs.push(Attribute("\"frame-pointer\"=\"none\"".to_string()));
                     }
-                    ("\"no-frame-pointer-elim-non-leaf\"", _) => {
+                    (b"no-frame-pointer-elim-non-leaf", _) => {
                         if !attrs
                             .iter()
                             .any(|attr| attr.0 == "\"frame-pointer\"=\"all\"")
@@ -1476,14 +1556,21 @@ pub(crate) fn decode_attribute_group(
                             attrs.push(Attribute("\"frame-pointer\"=\"non-leaf\"".to_string()));
                         }
                     }
-                    ("\"uniform-work-group-size\"", Some(b"true")) => {
+                    (b"uniform-work-group-size", Some(b"true")) => {
                         attrs.push(Attribute("\"uniform-work-group-size\"".to_string()));
                     }
-                    ("\"uniform-work-group-size\"", Some(_)) => {}
-                    _ => attrs.push(Attribute(match value {
-                        Some(value) => format!("{kind}={}", quote_bytes(&value)),
-                        None => kind,
-                    })),
+                    (b"uniform-work-group-size", Some(_)) => {}
+                    _ => {
+                        let mut text = String::with_capacity(
+                            kind.len() + value.as_ref().map_or(2, Vec::len) + 4,
+                        );
+                        write_quoted_bytes(&mut text, &kind);
+                        if let Some(value) = value {
+                            text.push('=');
+                            write_quoted_bytes(&mut text, &value);
+                        }
+                        attrs.push(Attribute(text));
+                    }
                 }
             }
             7 => {
@@ -2414,6 +2501,13 @@ mod tests {
                 Attribute(canonical.to_string())
             );
         }
+    }
+
+    #[test]
+    fn deduplicate_treats_equals_and_parenthesized_forms_as_the_same_kind() {
+        let mut values = attrs(&["align=8", "noundef", "align(16)"]);
+        deduplicate_attributes(&mut values);
+        assert_eq!(values, attrs(&["align(16)", "noundef"]));
     }
 
     #[test]

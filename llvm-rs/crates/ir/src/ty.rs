@@ -189,6 +189,7 @@ pub struct TypeTable {
     last_function: Option<(TypeId, Vec<TypeId>, bool, TypeId)>,
     last_array: Option<(TypeId, u64, TypeId)>,
     last_vector: Option<(TypeId, u32, bool, TypeId)>,
+    generation: u64,
 }
 
 impl Default for TypeTable {
@@ -206,6 +207,7 @@ impl Default for TypeTable {
             last_function: None,
             last_array: None,
             last_vector: None,
+            generation: 0,
         }
     }
 }
@@ -263,8 +265,18 @@ impl TypeTable {
             } => Some(Arc::clone(name)),
             _ => None,
         };
+        if let Some(name) = &named
+            && let Some(&id) = self.named.get(name.as_ref())
+        {
+            if let Some(slot) = slot {
+                self.cache_primitive(slot, id);
+            }
+            return id;
+        }
         let key = TypeKey::from_type(&ty);
-        if let Some(&id) = self.map.get(&key) {
+        if !matches!(key, TypeKey::Named(_))
+            && let Some(&id) = self.map.get(&key)
+        {
             if let Some(slot) = slot {
                 self.cache_primitive(slot, id);
             }
@@ -275,7 +287,9 @@ impl TypeTable {
         self.types.push(ty);
         self.defined.push(defined);
         self.opaque.push(false);
-        self.map.insert(key, id);
+        if !matches!(key, TypeKey::Named(_)) {
+            self.map.insert(key, id);
+        }
         if let Some(name) = named {
             self.named.insert(name, id);
         }
@@ -322,7 +336,6 @@ impl TypeTable {
         });
         self.defined.push(false);
         self.opaque.push(false);
-        self.map.insert(TypeKey::Named(Arc::clone(&stored)), id);
         self.named.insert(stored, id);
         id
     }
@@ -332,6 +345,7 @@ impl TypeTable {
         let id = self.named(name);
         self.defined[id as usize] = true;
         self.opaque[id as usize] = true;
+        self.generation = self.generation.wrapping_add(1);
         id
     }
 
@@ -346,13 +360,20 @@ impl TypeTable {
         if self.defined[id as usize] {
             return Err(format!("redefinition of type %{name}"));
         }
+        let stored = match &self.types[id as usize] {
+            Type::Struct {
+                name: Some(name), ..
+            } => Arc::clone(name),
+            _ => Arc::from(name),
+        };
         self.types[id as usize] = Type::Struct {
             fields,
             packed,
-            name: Some(Arc::from(name)),
+            name: Some(stored),
         };
         self.defined[id as usize] = true;
         self.opaque[id as usize] = false;
+        self.generation = self.generation.wrapping_add(1);
         Ok(id)
     }
 
@@ -377,6 +398,11 @@ impl TypeTable {
         self.opaque[id as usize]
     }
 
+    /// A counter that changes when a named type gains a body.
+    pub const fn generation(&self) -> u64 {
+        self.generation
+    }
+
     /// Returns true when the type is a named struct.
     pub fn is_named(&self, id: TypeId) -> bool {
         matches!(self.types[id as usize], Type::Struct { name: Some(_), .. })
@@ -390,12 +416,10 @@ impl TypeTable {
         if self.named.get(&old).copied() == Some(id) {
             self.named.remove(&old);
         }
-        self.map.remove(&TypeKey::Named(Arc::clone(&old)));
         let new: Arc<str> = Arc::from(name);
         if let Type::Struct { name: stored, .. } = &mut self.types[id as usize] {
             *stored = Some(Arc::clone(&new));
         }
-        self.map.insert(TypeKey::Named(Arc::clone(&new)), id);
         self.named.insert(new, id);
     }
 
@@ -457,6 +481,17 @@ impl TypeTable {
     /// Returns true when no types are interned.
     pub fn is_empty(&self) -> bool {
         self.types.is_empty()
+    }
+
+    /// Returns the interned handle for a structurally equal type.
+    pub fn find(&self, ty: &Type) -> Option<TypeId> {
+        if let Type::Struct {
+            name: Some(name), ..
+        } = ty
+        {
+            return self.named.get(name.as_ref()).copied();
+        }
+        self.map.get(&TypeKey::from_type(ty)).copied()
     }
 
     /// Iterates over all types and their handles.
@@ -710,22 +745,28 @@ fn float_index(kind: FloatKind) -> usize {
     }
 }
 
-/// Writes a type directly into `out`, bypassing `core::fmt`.
-///
-/// Printing is on the hot path for `llvm-dis`; the `Display` implementation
-/// stays for diagnostics, but the printer uses this to avoid format machinery
-/// for the common scalar cases. Recursion is bounded; deeper types use the
-/// iterative fallback.
-pub fn write_type(out: &mut String, table: &TypeTable, id: TypeId) {
-    write_type_at(out, table, id, 64);
+/// One step of [`write_type`]'s walk: a type still to print, or text that
+/// follows one.
+#[derive(Clone, Copy)]
+enum TypeTextItem {
+    Type(TypeId),
+    Text(&'static str),
+    U64(u64),
 }
 
-fn write_type_at(out: &mut String, table: &TypeTable, id: TypeId, depth: u32) {
-    if depth == 0 {
-        write_type_deep(out, table, id);
-        return;
-    }
+std::thread_local! {
+    /// [`write_type`]'s stack, kept between calls: printing a module writes
+    /// a type for nearly every operand, and an allocation each time would
+    /// cost more than the walk.
+    static TYPE_TEXT_STACK: core::cell::RefCell<Vec<TypeTextItem>> =
+        const { core::cell::RefCell::new(Vec::new()) };
+}
 
+/// Writes the spelling of a type that has no element types: everything but
+/// arrays, vectors, target types, literal structs and function types.
+/// Returns false, writing nothing, for those.
+#[inline]
+fn write_leaf_type(out: &mut String, ty: &Type) -> bool {
     const INT_NAMES: [&str; 129] = [
         "i0", "i1", "i2", "i3", "i4", "i5", "i6", "i7", "i8", "i9", "i10", "i11", "i12", "i13",
         "i14", "i15", "i16", "i17", "i18", "i19", "i20", "i21", "i22", "i23", "i24", "i25", "i26",
@@ -739,7 +780,7 @@ fn write_type_at(out: &mut String, table: &TypeTable, id: TypeId, depth: u32) {
         "i115", "i116", "i117", "i118", "i119", "i120", "i121", "i122", "i123", "i124", "i125",
         "i126", "i127", "i128",
     ];
-    match table.get(id) {
+    match ty {
         Type::Void => out.push_str("void"),
         Type::Label => out.push_str("label"),
         Type::Token => out.push_str("token"),
@@ -764,11 +805,57 @@ fn write_type_at(out: &mut String, table: &TypeTable, id: TypeId, depth: u32) {
             write_u64(out, u64::from(*addrspace));
             out.push(')');
         }
+        Type::Struct {
+            name: Some(name), ..
+        } => {
+            out.push('%');
+            let _ = write_name(out, name);
+        }
+        Type::Array { .. }
+        | Type::Vector { .. }
+        | Type::Target { .. }
+        | Type::Struct { name: None, .. }
+        | Type::Function { .. } => return false,
+    }
+    true
+}
+
+/// Writes a type directly into `out`, bypassing `core::fmt`.
+///
+/// Printing is on the hot path for `llvm-dis`; the `Display` implementation
+/// stays for diagnostics, but the printer uses this to avoid format machinery
+/// for the common scalar cases.
+pub fn write_type(out: &mut String, table: &TypeTable, id: TypeId) {
+    write_type_at_depth(out, table, id, 0);
+}
+
+/// How deep [`write_type`] recurses before it continues on an explicit
+/// stack. Real types nest a few levels; recursion keeps them at one
+/// dispatch per type, and the stack keeps a deep input from overflowing
+/// the call stack.
+const TYPE_TEXT_RECURSION_LIMIT: u32 = 64;
+
+fn write_type_at_depth(out: &mut String, table: &TypeTable, id: TypeId, depth: u32) {
+    let ty = table.get(id);
+    if write_leaf_type(out, ty) {
+        return;
+    }
+    if depth >= TYPE_TEXT_RECURSION_LIMIT {
+        // The stack is reused; should a walk ever start inside another, it
+        // takes its own.
+        TYPE_TEXT_STACK.with(|cell| match cell.try_borrow_mut() {
+            Ok(mut stack) => write_nested_type(out, table, id, &mut stack),
+            Err(_) => write_nested_type(out, table, id, &mut Vec::new()),
+        });
+        return;
+    }
+    let child = |out: &mut String, child: TypeId| write_type_at_depth(out, table, child, depth + 1);
+    match ty {
         Type::Array { elem, len } => {
             out.push('[');
             write_u64(out, *len);
             out.push_str(" x ");
-            write_type_at(out, table, *elem, depth - 1);
+            child(out, *elem);
             out.push(']');
         }
         Type::Vector {
@@ -782,28 +869,21 @@ fn write_type_at(out: &mut String, table: &TypeTable, id: TypeId, depth: u32) {
             }
             write_u64(out, u64::from(*len));
             out.push_str(" x ");
-            write_type_at(out, table, *elem, depth - 1);
+            child(out, *elem);
             out.push('>');
         }
         Type::Target { name, types, ints } => {
-            out.push_str("target(\"");
-            out.push_str(name);
-            out.push('"');
+            out.push_str("target(");
+            crate::names::write_quoted_bytes(out, name.as_bytes());
             for ty in types {
                 out.push_str(", ");
-                write_type_at(out, table, *ty, depth - 1);
+                child(out, *ty);
             }
             for value in ints {
                 out.push_str(", ");
                 write_u64(out, u64::from(*value));
             }
             out.push(')');
-        }
-        Type::Struct {
-            name: Some(name), ..
-        } => {
-            out.push('%');
-            let _ = write_name(out, name);
         }
         Type::Struct {
             fields,
@@ -819,7 +899,7 @@ fn write_type_at(out: &mut String, table: &TypeTable, id: TypeId, depth: u32) {
                 if index > 0 {
                     out.push_str(", ");
                 }
-                write_type_at(out, table, *field, depth - 1);
+                child(out, *field);
             }
             out.push_str(if *packed { " }>" } else { " }" });
         }
@@ -828,13 +908,13 @@ fn write_type_at(out: &mut String, table: &TypeTable, id: TypeId, depth: u32) {
             params,
             varargs,
         } => {
-            write_type_at(out, table, *ret, depth - 1);
+            child(out, *ret);
             out.push_str(" (");
             for (index, param) in params.iter().enumerate() {
                 if index > 0 {
                     out.push_str(", ");
                 }
-                write_type_at(out, table, *param, depth - 1);
+                child(out, *param);
             }
             if *varargs {
                 if !params.is_empty() {
@@ -844,206 +924,110 @@ fn write_type_at(out: &mut String, table: &TypeTable, id: TypeId, depth: u32) {
             }
             out.push(')');
         }
+        _ => unreachable!("write_leaf_type printed this type"),
     }
 }
 
-fn write_type_deep(out: &mut String, table: &TypeTable, id: TypeId) {
-    const INT_NAMES: [&str; 129] = [
-        "i0", "i1", "i2", "i3", "i4", "i5", "i6", "i7", "i8", "i9", "i10", "i11", "i12", "i13",
-        "i14", "i15", "i16", "i17", "i18", "i19", "i20", "i21", "i22", "i23", "i24", "i25", "i26",
-        "i27", "i28", "i29", "i30", "i31", "i32", "i33", "i34", "i35", "i36", "i37", "i38", "i39",
-        "i40", "i41", "i42", "i43", "i44", "i45", "i46", "i47", "i48", "i49", "i50", "i51", "i52",
-        "i53", "i54", "i55", "i56", "i57", "i58", "i59", "i60", "i61", "i62", "i63", "i64", "i65",
-        "i66", "i67", "i68", "i69", "i70", "i71", "i72", "i73", "i74", "i75", "i76", "i77", "i78",
-        "i79", "i80", "i81", "i82", "i83", "i84", "i85", "i86", "i87", "i88", "i89", "i90", "i91",
-        "i92", "i93", "i94", "i95", "i96", "i97", "i98", "i99", "i100", "i101", "i102", "i103",
-        "i104", "i105", "i106", "i107", "i108", "i109", "i110", "i111", "i112", "i113", "i114",
-        "i115", "i116", "i117", "i118", "i119", "i120", "i121", "i122", "i123", "i124", "i125",
-        "i126", "i127", "i128",
-    ];
-
-    match table.get(id) {
-        Type::Void => {
-            out.push_str("void");
-            return;
+fn write_nested_type(
+    out: &mut String,
+    table: &TypeTable,
+    id: TypeId,
+    stack: &mut Vec<TypeTextItem>,
+) {
+    use TypeTextItem as Item;
+    stack.clear();
+    stack.push(Item::Type(id));
+    while let Some(item) = stack.pop() {
+        let id = match item {
+            Item::Type(id) => id,
+            Item::Text(text) => {
+                out.push_str(text);
+                continue;
+            }
+            Item::U64(value) => {
+                write_u64(out, value);
+                continue;
+            }
+        };
+        let ty = table.get(id);
+        if write_leaf_type(out, ty) {
+            continue;
         }
-        Type::Label => {
-            out.push_str("label");
-            return;
-        }
-        Type::Token => {
-            out.push_str("token");
-            return;
-        }
-        Type::X86Mmx => {
-            out.push_str("x86_mmx");
-            return;
-        }
-        Type::Metadata => {
-            out.push_str("metadata");
-            return;
-        }
-        Type::Opaque => {
-            out.push_str("opaque");
-            return;
-        }
-        Type::Int(bits) if (*bits as usize) < INT_NAMES.len() => {
-            out.push_str(INT_NAMES[*bits as usize]);
-            return;
-        }
-        Type::Int(bits) => {
-            out.push('i');
-            write_u64(out, u64::from(*bits));
-            return;
-        }
-        Type::Byte(bits) => {
-            out.push('b');
-            write_u64(out, u64::from(*bits));
-            return;
-        }
-        Type::Float(kind) => {
-            out.push_str(kind.as_str());
-            return;
-        }
-        Type::Pointer(0) => {
-            out.push_str("ptr");
-            return;
-        }
-        Type::Pointer(addrspace) => {
-            out.push_str("ptr addrspace(");
-            write_u64(out, u64::from(*addrspace));
-            out.push(')');
-            return;
-        }
-        Type::Struct {
-            name: Some(name), ..
-        } => {
-            out.push('%');
-            let _ = write_name(out, name);
-            return;
-        }
-        _ => {}
-    }
-
-    enum Task {
-        Type(TypeId),
-        Str(&'static str),
-        Char(char),
-        U64(u64),
-    }
-
-    let mut tasks = vec![Task::Type(id)];
-    while let Some(task) = tasks.pop() {
-        match task {
-            Task::Str(text) => out.push_str(text),
-            Task::Char(ch) => out.push(ch),
-            Task::U64(value) => write_u64(out, value),
-            Task::Type(id) => match table.get(id) {
-                Type::Void => out.push_str("void"),
-                Type::Label => out.push_str("label"),
-                Type::Token => out.push_str("token"),
-                Type::X86Mmx => out.push_str("x86_mmx"),
-                Type::Metadata => out.push_str("metadata"),
-                Type::Opaque => out.push_str("opaque"),
-                Type::Int(bits) if (*bits as usize) < INT_NAMES.len() => {
-                    out.push_str(INT_NAMES[*bits as usize]);
+        match ty {
+            Type::Array { elem, len } => {
+                out.push('[');
+                write_u64(out, *len);
+                out.push_str(" x ");
+                stack.push(Item::Text("]"));
+                stack.push(Item::Type(*elem));
+            }
+            Type::Vector {
+                elem,
+                len,
+                scalable,
+            } => {
+                out.push('<');
+                if *scalable {
+                    out.push_str("vscale x ");
                 }
-                Type::Int(bits) => {
-                    out.push('i');
-                    write_u64(out, u64::from(*bits));
+                write_u64(out, u64::from(*len));
+                out.push_str(" x ");
+                stack.push(Item::Text(">"));
+                stack.push(Item::Type(*elem));
+            }
+            Type::Target { name, types, ints } => {
+                out.push_str("target(");
+                crate::names::write_quoted_bytes(out, name.as_bytes());
+                stack.push(Item::Text(")"));
+                for value in ints.iter().rev() {
+                    stack.push(Item::U64(u64::from(*value)));
+                    stack.push(Item::Text(", "));
                 }
-                Type::Byte(bits) => {
-                    out.push('b');
-                    write_u64(out, u64::from(*bits));
+                for ty in types.iter().rev() {
+                    stack.push(Item::Type(*ty));
+                    stack.push(Item::Text(", "));
                 }
-                Type::Float(kind) => out.push_str(kind.as_str()),
-                Type::Pointer(0) => out.push_str("ptr"),
-                Type::Pointer(addrspace) => {
-                    out.push_str("ptr addrspace(");
-                    write_u64(out, u64::from(*addrspace));
-                    out.push(')');
+            }
+            Type::Struct {
+                fields,
+                packed,
+                name: None,
+            } => {
+                if fields.is_empty() {
+                    out.push_str(if *packed { "<{}>" } else { "{}" });
+                    continue;
                 }
-                Type::Array { elem, len } => {
-                    out.push('[');
-                    write_u64(out, *len);
-                    out.push_str(" x ");
-                    tasks.push(Task::Char(']'));
-                    tasks.push(Task::Type(*elem));
-                }
-                Type::Vector {
-                    elem,
-                    len,
-                    scalable,
-                } => {
-                    out.push('<');
-                    if *scalable {
-                        out.push_str("vscale x ");
-                    }
-                    write_u64(out, u64::from(*len));
-                    out.push_str(" x ");
-                    tasks.push(Task::Char('>'));
-                    tasks.push(Task::Type(*elem));
-                }
-                Type::Target { name, types, ints } => {
-                    out.push_str("target(\"");
-                    out.push_str(name);
-                    out.push('"');
-                    tasks.push(Task::Char(')'));
-                    for value in ints.iter().rev() {
-                        tasks.push(Task::U64(u64::from(*value)));
-                        tasks.push(Task::Str(", "));
-                    }
-                    for ty in types.iter().rev() {
-                        tasks.push(Task::Type(*ty));
-                        tasks.push(Task::Str(", "));
+                out.push_str(if *packed { "<{ " } else { "{ " });
+                stack.push(Item::Text(if *packed { " }>" } else { " }" }));
+                for (index, field) in fields.iter().enumerate().rev() {
+                    stack.push(Item::Type(*field));
+                    if index > 0 {
+                        stack.push(Item::Text(", "));
                     }
                 }
-                Type::Struct {
-                    name: Some(name), ..
-                } => {
-                    out.push('%');
-                    let _ = write_name(out, name);
-                }
-                Type::Struct {
-                    fields,
-                    packed,
-                    name: None,
-                } => {
-                    if fields.is_empty() {
-                        out.push_str(if *packed { "<{}>" } else { "{}" });
-                        continue;
-                    }
-                    out.push_str(if *packed { "<{ " } else { "{ " });
-                    tasks.push(Task::Str(if *packed { " }>" } else { " }" }));
-                    for (index, field) in fields.iter().enumerate().rev() {
-                        tasks.push(Task::Type(*field));
-                        if index > 0 {
-                            tasks.push(Task::Str(", "));
-                        }
+            }
+            Type::Function {
+                ret,
+                params,
+                varargs,
+            } => {
+                stack.push(Item::Text(")"));
+                if *varargs {
+                    stack.push(Item::Text("..."));
+                    if !params.is_empty() {
+                        stack.push(Item::Text(", "));
                     }
                 }
-                Type::Function {
-                    ret,
-                    params,
-                    varargs,
-                } => {
-                    tasks.push(Task::Char(')'));
-                    if *varargs {
-                        tasks.push(Task::Str("..."));
-                        if !params.is_empty() {
-                            tasks.push(Task::Str(", "));
-                        }
+                for (index, param) in params.iter().enumerate().rev() {
+                    stack.push(Item::Type(*param));
+                    if index > 0 {
+                        stack.push(Item::Text(", "));
                     }
-                    for (index, param) in params.iter().enumerate().rev() {
-                        tasks.push(Task::Type(*param));
-                        if index > 0 {
-                            tasks.push(Task::Str(", "));
-                        }
-                    }
-                    tasks.push(Task::Str(" ("));
-                    tasks.push(Task::Type(*ret));
                 }
-            },
+                stack.push(Item::Text(" ("));
+                stack.push(Item::Type(*ret));
+            }
+            _ => unreachable!("write_leaf_type printed this type"),
         }
     }
 }
@@ -1253,6 +1237,107 @@ impl fmt::Display for TypeDisplay<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deeply_nested_types_print_without_recursion() {
+        let mut types = TypeTable::new();
+        let mut id = types.int(8);
+        for _ in 0..100_000 {
+            id = types.array(id, 1);
+        }
+        let mut out = String::new();
+        write_type(&mut out, &types, id);
+        assert!(out.starts_with("[1 x [1 x "));
+        assert!(out.ends_with("]]]"));
+    }
+
+    #[test]
+    fn recursive_and_stack_type_printing_agree() {
+        // write_type recurses to TYPE_TEXT_RECURSION_LIMIT and then walks
+        // the rest on a stack: both must spell every kind of type alike.
+        let mut types = TypeTable::new();
+        let i8_ty = types.int(8);
+        let i32_ty = types.int(32);
+        let wide = types.int(1000);
+        let ptr = types.pointer();
+        let ptr5 = types.pointer_in(5);
+        let half = types.float(FloatKind::Half);
+        let named = types.named("pair");
+        let vec4 = types.vector(i32_ty, 4, false);
+        let scalable = types.vector(i8_ty, 16, true);
+        let array = types.array(vec4, 3);
+        let empty = types.intern(Type::Struct {
+            fields: Vec::new(),
+            packed: false,
+            name: None,
+        });
+        let packed_empty = types.intern(Type::Struct {
+            fields: Vec::new(),
+            packed: true,
+            name: None,
+        });
+        let literal = types.intern(Type::Struct {
+            fields: vec![i32_ty, ptr, array, empty],
+            packed: false,
+            name: None,
+        });
+        let packed = types.intern(Type::Struct {
+            fields: vec![literal, named, half, packed_empty],
+            packed: true,
+            name: None,
+        });
+        let target = types.intern(Type::Target {
+            name: Arc::from("spirv.Image\"x"),
+            types: vec![i32_ty, packed],
+            ints: vec![0, 7],
+        });
+        let no_params = types.function(literal, Vec::new(), false);
+        let only_varargs = types.function(ptr, Vec::new(), true);
+        let function = types.function(packed, vec![ptr5, target, scalable, wide], true);
+        let mut deep = function;
+        for len in 0..(TYPE_TEXT_RECURSION_LIMIT + 5) {
+            deep = match len % 3 {
+                0 => types.array(deep, u64::from(len)),
+                1 => types.function(i8_ty, vec![deep, i8_ty], false),
+                _ => types.intern(Type::Struct {
+                    fields: vec![deep, half],
+                    packed: false,
+                    name: None,
+                }),
+            };
+        }
+        for id in [
+            i8_ty,
+            wide,
+            ptr5,
+            named,
+            scalable,
+            array,
+            empty,
+            packed_empty,
+            literal,
+            packed,
+            target,
+            no_params,
+            only_varargs,
+            function,
+            deep,
+        ] {
+            let mut recursive = String::new();
+            write_type(&mut recursive, &types, id);
+            let mut walked = String::new();
+            write_nested_type(&mut walked, &types, id, &mut Vec::new());
+            assert_eq!(recursive, walked);
+        }
+        let mut out = String::new();
+        write_type(&mut out, &types, function);
+        assert_eq!(
+            out,
+            "<{ { i32, ptr, [3 x <4 x i32>], {} }, %pair, half, <{}> }> (ptr addrspace(5), \
+             target(\"spirv.Image\\22x\", i32, <{ { i32, ptr, [3 x <4 x i32>], {} }, %pair, half, \
+             <{}> }>, 0, 7), <vscale x 16 x i8>, i1000, ...)"
+        );
+    }
 
     #[test]
     fn first_recursive_definition_is_the_one_that_closed_the_cycle() {

@@ -1437,6 +1437,23 @@ fn allocsize_and_vscale_are_verified() {
 }
 
 #[test]
+fn numbered_allocsize_group_is_checked_for_each_signature() {
+    let source = r#"
+declare ptr @wide(i64, i64) #0
+declare ptr @narrow(i64) #0
+attributes #0 = { allocsize(1) }
+"#;
+    let module = parse_module(source).expect("parse shared allocsize group");
+    let errors = verify_module(&module).expect_err("narrow signature must be checked");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.to_string().contains("out of bounds")),
+        "{errors:?}"
+    );
+}
+
+#[test]
 fn call_site_allocsize_is_verified() {
     let source = r#"
 declare ptr @alloc(i64, i64)
@@ -6517,6 +6534,17 @@ define void @f(ptr %p, ptr addrspace(1) %q) {
 }
 
 #[test]
+fn zero_gep_index_through_bitcast_folds() {
+    let source = r#"
+@x = global i8 0
+@y = global ptr getelementptr (i8, ptr @x, i64 bitcast (i64 0 to i64))
+"#;
+    let module = parse_module(source).expect("parse zero gep through bitcast");
+    let printed = print_module(&module);
+    assert!(printed.contains("@y = global ptr @x"), "{printed}");
+}
+
+#[test]
 fn removes_lifetime_call_through_nonzero_gep() {
     let source = r#"
 declare void @llvm.lifetime.start(i64, ptr)
@@ -7476,6 +7504,22 @@ fn inline_asm_calls_are_verified_as_verifyinlineasmcall_does() {
 }
 
 #[test]
+fn unknown_intrinsics_are_reported_by_smallest_name() {
+    // LLParser walks ForwardRefVals, a std::map by name: of several
+    // undeclared unknown intrinsics it reports the smallest name, wherever
+    // the calls are and whatever order a hash map holds them in.
+    let source = "define void @f() {\n  call void @llvm.zzz.unknown()\n  \
+                  call void @llvm.aaa.unknown()\n  call void @llvm.mmm.unknown()\n  ret void\n}\n";
+    let error = parse_module(source).expect_err("unknown intrinsics");
+    let rendered = error.render("test.ll", source);
+    assert!(
+        rendered.contains("unknown intrinsic 'llvm.aaa.unknown'"),
+        "{rendered}"
+    );
+    assert!(rendered.starts_with("test.ll:3:13"), "{rendered}");
+}
+
+#[test]
 fn a_bare_integer_is_not_a_block_label() {
     // LLParser reads `label 0` as an integer constant of label type, on the
     // same line or the next; `%0` is the numbered block.
@@ -7555,8 +7599,6 @@ fn bit_count_upgrades_follow_the_fixed_parameters_and_integer_types() {
     );
 }
 
-/// The printed module without comments, blank lines and the source file
-/// name, to compare with what `llvm-as | llvm-dis` prints for the same input.
 fn printed_body(printed: &str) -> String {
     printed
         .lines()
@@ -7875,4 +7917,14 @@ fn alignment_normalization_keeps_group_type_handles() {
     let source = "attributes #0 = { byval([4 x i8]) }\n";
     let module = parse_module(source).expect("parse group type attribute");
     assert!(module.attribute_type("[4 x i8]").is_some());
+}
+
+#[test]
+fn a_quoted_local_that_looks_like_a_slot_stays_quoted() {
+    let printed = roundtrip(
+        "define i32 @f(i32 %x) {\nentry:\n  %\"\\01+0\" = add i32 %x, 1\n  \
+         %0 = add i32 %\"\\01+0\", 1\n  ret i32 %0\n}\n",
+    );
+    assert!(printed.contains("%\"\\01+0\""), "{printed}");
+    assert!(!printed.contains("%+0"), "{printed}");
 }

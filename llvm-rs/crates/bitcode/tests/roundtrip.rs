@@ -1758,6 +1758,54 @@ fn missing_debug_version_drops_attachments_on_bitcode_read() {
 }
 
 #[test]
+fn distinct_wide_parameter_lists_survive_content_deduplication() {
+    let source = r#"
+attributes #0 = { nounwind "a" "b" "c" "d" "e" "f" "g" "h" "i" }
+declare void @f(ptr noundef #0, ptr noundef #0, ptr nonnull #0)
+"#;
+    let mut module = parse_module(source).expect("parse wide parameter lists");
+    verify_module(&module).expect("verify wide parameter lists");
+    let bytes = write_bitcode(&mut module).expect("write wide parameter lists");
+    let read = read_bitcode(&bytes).expect("read wide parameter lists");
+    verify_module(&read).expect("verify read wide parameter lists");
+    let printed = print_module(&read);
+    let declaration = printed
+        .lines()
+        .find(|line| line.starts_with("declare void @f("))
+        .unwrap_or_else(|| panic!("missing declaration: {printed}"));
+    assert_eq!(declaration.matches("noundef").count(), 2, "{printed}");
+    assert_eq!(declaration.matches("nonnull").count(), 1, "{printed}");
+}
+
+#[test]
+fn target_type_attribute_name_keeps_literal_escapes() {
+    // The target name contains a literal backslash followed by `54`. Printing
+    // the decoded name unescaped would make the type-text parser read `\54`
+    // as the escape for `T` and select the other, pointer-sized target type.
+    let source = r#"
+@g = external global target("spirv.Type", 0, 16, 8)
+declare void @f(ptr byval(target("spirv.\5C54ype", 0, 16, 8)))
+"#;
+    let mut module = parse_module(source).expect("parse target type attribute");
+    verify_module(&module).expect("verify target type attribute");
+    let bytes = write_bitcode(&mut module).expect("write target type attribute");
+    let mut read = read_bitcode(&bytes).expect("read target type attribute");
+    verify_module(&read).expect("verify read target type attribute");
+    let printed = print_module(&read);
+    assert!(
+        printed.contains(r#"byval(target("spirv.\\54ype", 0, 16, 8))"#),
+        "{printed}"
+    );
+    assert!(
+        printed.contains(r#"target("spirv.Type", 0, 16, 8)"#),
+        "{printed}"
+    );
+    let bytes = write_bitcode(&mut read).expect("rewrite target type attribute");
+    let reread = read_bitcode(&bytes).expect("reread target type attribute");
+    assert_eq!(printed, print_module(&reread));
+}
+
+#[test]
 fn aggregate_type_attribute_with_quoted_name_roundtrips() {
     let source = r#"
 %"with space" = type { i8 }
@@ -3521,6 +3569,36 @@ define void @f(ptr %p, float %v) "amdgpu-unsafe-fp-atomics"="true" {
 }
 
 #[test]
+fn shared_amdgpu_attribute_rewrites_every_function() {
+    let source = r#"
+define void @f(ptr %p, float %v) "amdgpu-unsafe-fp-atomics"="true" {
+  %x = atomicrmw fadd ptr %p, float %v seq_cst, align 4
+  ret void
+}
+define void @g(ptr %p, float %v) "amdgpu-unsafe-fp-atomics"="true" {
+  %x = atomicrmw fadd ptr %p, float %v seq_cst, align 4
+  ret void
+}
+"#;
+    let mut module = parse_module(source).expect("parse shared amdgpu attr");
+    let bytes = write_bitcode(&mut module).expect("write shared amdgpu attr");
+    let read = read_bitcode(&bytes).expect("read shared amdgpu attr");
+    verify_module(&read).expect("verify shared amdgpu upgrade");
+    let text = print_module(&read);
+    assert_eq!(
+        text.matches("!amdgpu.no.fine.grained.host.memory").count(),
+        2,
+        "both functions need the metadata:\n{text}"
+    );
+    assert_eq!(
+        text.matches("!amdgpu.ignore.denormal.mode").count(),
+        2,
+        "both functions need the metadata:\n{text}"
+    );
+    assert!(!text.contains("amdgpu-unsafe-fp-atomics"), "{text}");
+}
+
+#[test]
 fn upgrades_denormal_fp_math_attributes() {
     let source = r#"
 define void @f() "denormal-fp-math"="preserve-sign" {
@@ -4907,6 +4985,23 @@ fn location_atom_groups_past_60_bits_read_as_zero() {
 }
 
 #[test]
+fn type_attribute_naming_a_function_type_with_a_struct_result() {
+    // `%S ()` starts like the struct name `%S`; the writer must resolve the
+    // whole function type (CodeGen/*/statepoint-call-lowering.ll).
+    let source = "%S = type { i64 }\n\
+        declare %S @f()\n\
+        declare void @g(ptr)\n\
+        define void @h() {\n  call void @g(ptr elementtype(%S ()) @f)\n  ret void\n}\n";
+    let mut module = parse_module(source).expect("parse");
+    let bytes = write_bitcode(&mut module).expect("write");
+    let printed = print_module(&read_bitcode(&bytes).expect("read"));
+    assert!(
+        printed.contains("call void @g(ptr elementtype(%S ()) @f)"),
+        "{printed}"
+    );
+}
+
+#[test]
 fn merged_bit_count_declarations_retarget_their_use_list_orders() {
     // `.p0` is remangled onto the existing llvm.ctlz.i32 and merged into it.
     // The directive moves to the surviving function, but moving the uses
@@ -5017,6 +5112,51 @@ uselistorder ptr @g, { 1, 0 }
         read.bitcode_use_list_record(&read.use_list_orders[0]),
         Some(vec![0, 1])
     );
+}
+
+#[test]
+fn typed_pointer_intrinsics_remangle_return_pointees() {
+    // llvm/test/Bitcode/upgrade-elementtype.ll.bc: the `.p0i32` in
+    // `llvm.preserve.struct.access.index.p0i32.p0s_struct.s` is the return
+    // type's pointee, which no parameter explains; C++ remangles it from the
+    // module's old pointer types to `.p0.p0`. The `.ll` is the C++ oracle's.
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let bytes = fs::read(fixtures.join("typed_pointer_return_remangle.bc")).expect("fixture");
+    let expected =
+        fs::read_to_string(fixtures.join("typed_pointer_return_remangle.ll")).expect("C++ output");
+    let read = read_bitcode(&bytes).expect("read");
+    let printed = print_module(&read);
+    let body = |text: &str| {
+        text.lines()
+            .skip_while(|line| !line.starts_with("define"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(body(&printed), body(&expected));
+}
+
+#[test]
+fn loop_metadata_without_debug_locations_is_kept_whole() {
+    // A module without "Debug Info Version" has its loop metadata stripped
+    // of debug locations on read. stripDebugLocFromLoopID returns a loop ID
+    // that reaches no DILocation unchanged, so the access group `!0` (an
+    // empty node, with no hint of its own) stays in both lists
+    // (Transforms/Inline/parallel-loop-md.ll).
+    for loop_id in ["!1 = distinct !{!1, !2}", "!1 = distinct !{!0, !2}"] {
+        let source = format!(
+            "define void @f(ptr %p) {{\nentry:\n  br label %l\nl:\n  \
+             %v = load i32, ptr %p, !llvm.access.group !0\n  br label %l, !llvm.loop !1\n}}\n\
+             !0 = distinct !{{}}\n{loop_id}\n!2 = !{{!\"llvm.loop.parallel_accesses\", !0}}\n"
+        );
+        let mut module = parse_module(&source).expect("parse");
+        let bytes = write_bitcode(&mut module).expect("write");
+        let printed = print_module(&read_bitcode(&bytes).expect("read"));
+        assert!(printed.contains(loop_id), "{printed}");
+        assert!(
+            printed.contains("!2 = !{!\"llvm.loop.parallel_accesses\", !0}"),
+            "{printed}"
+        );
+    }
 }
 
 #[test]
@@ -5423,4 +5563,72 @@ attributes #0 = { byval(%a) }
     let read = read_bitcode(&bytes).expect("read group type attribute");
     let printed = print_module(&read);
     assert!(printed.contains("byval(%a)"), "{printed}");
+}
+
+#[test]
+fn legacy_arc_global_initializer_survives_reader_upgrade() {
+    let source = r#"
+declare void @arc_legacy(ptr)
+@keep = global ptr @arc_legacy
+define void @f(ptr %p) {
+  call void @arc_legacy(ptr %p)
+  ret void
+}
+"#;
+    let mut module = parse_module(source).expect("the legacy module parses");
+    let legacy_name = module.intern("clang.arc.use");
+    let legacy = module
+        .functions
+        .iter()
+        .find(|(_, function)| module.name(function.name) == "arc_legacy")
+        .map(|(id, _)| id)
+        .expect("the legacy declaration is present");
+    module.rename_function(legacy, legacy_name);
+
+    let bytes = write_bitcode(&mut module).expect("the legacy module encodes");
+    let read = read_bitcode(&bytes).expect("the legacy module decodes");
+    verify_module(&read).expect("the upgraded module verifies");
+    let printed = print_module(&read);
+    assert!(
+        printed.contains("declare void @clang.arc.use(ptr)"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("@keep = global ptr @clang.arc.use"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("call void (...) @llvm.objc.clang.arc.use(ptr %p)"),
+        "{printed}"
+    );
+}
+
+fn read_write_read(bytes: &[u8], what: &str) -> (String, String) {
+    let mut first = read_bitcode(bytes).unwrap_or_else(|error| panic!("read {what}: {error}"));
+    let first_text = print_module(&first);
+    let again =
+        write_bitcode(&mut first).unwrap_or_else(|error| panic!("write {what} again: {error}"));
+    let second = read_bitcode(&again).unwrap_or_else(|error| panic!("read {what} again: {error}"));
+    (first_text, print_module(&second))
+}
+
+#[test]
+fn writes_a_floating_point_splat_that_a_bitcast_folded_to() {
+    // The reader folds an all-ones bitcast to a vector of floats into a
+    // splat of the element (as LLVM's FoldBitCast does); writing the module
+    // again must encode it, as a CST_FLOAT record of the vector type.
+    let source = "@g = global <2 x float> bitcast (i64 -1 to <2 x float>)\n\
+                  @h = global <2 x double> bitcast (i128 -1 to <2 x double>)\n";
+    let mut module = parse_module(source).expect("parse float splats");
+    let bytes = write_bitcode(&mut module).expect("write float splats");
+    let (first, second) = read_write_read(&bytes, "float splats");
+    assert!(
+        first.contains("@g = global <2 x float> splat (float -nan(0x3FFFFF))"),
+        "{first}"
+    );
+    assert!(
+        first.contains("@h = global <2 x double> splat (double"),
+        "{first}"
+    );
+    assert_eq!(first, second);
 }
