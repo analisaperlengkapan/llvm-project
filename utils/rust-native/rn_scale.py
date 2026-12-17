@@ -38,8 +38,9 @@ It is measured with llvm-dis only:
 input while taking at least --min-ms at 8N (below that, process start-up
 dominates). The growth is normalized to an 8x input: shapes with numbered
 names make the larger source more than 8 times larger (8.9x for some), and a
-linear tool grows with those bytes, not with the count. --max-growth is the
-limit on time per input byte (8 by default). A shape over the limit is
+linear tool grows with those bytes, not with the count. With G the input
+growth, the gate fails when T(8N)/T(N) > G * --max-growth / 8, so the default
+--max-growth 8 allows no time growth per byte. A shape over the limit is
 measured again with three times the runs before it counts: a linear tool
 grows 5 to 10 times, a quadratic one about 64, and the second measurement
 keeps a noisy machine from failing the first kind. The limit of 8 is the
@@ -1127,20 +1128,31 @@ def main() -> int:
         def input_growth(key: str) -> float:
             small_size = small_bytes.get(key, 0)
             large_size = large_bytes.get(key, 0)
-            return large_size / small_size if small_size else 1.0
+            return large_size / small_size if small_size and large_size else 1.0
 
         def too_fast_growing() -> list[str]:
-            # Normalize to an 8x input: a linear tool's time tracks its bytes.
-            return [
-                key
-                for key in small
-                if key.startswith("rust")
-                and small.get(key)
-                and large.get(key) is not None
-                and large[key] * 1000 >= args.min_ms
-                and large[key] / small[key]
-                > args.max_growth * input_growth(key) / 8.0 * (1.0 + 1e-9)
-            ]
+            # Compare time and bytes by cross multiplication: a linear tool
+            # has large_time/small_time <= large_bytes/small_bytes, and
+            # --max-growth 8 means no growth per byte.
+            flagged = []
+            for key in small:
+                small_time, large_time = small.get(key), large.get(key)
+                small_size, large_size = small_bytes.get(key), large_bytes.get(key)
+                if (
+                    not key.startswith("rust")
+                    or not small_time
+                    or large_time is None
+                    or large_time * 1000 < args.min_ms
+                    or not small_size
+                    or not large_size
+                ):
+                    continue
+                if (
+                    large_time * small_size
+                    > small_time * large_size * args.max_growth / 8.0 * (1.0 + 1e-9)
+                ):
+                    flagged.append(key)
+            return flagged
 
         if too_fast_growing() and not small_errors and not large_errors:
             # Confirm on a second, longer measurement, which replaces the

@@ -79,6 +79,16 @@ class ScalingProbe(unittest.TestCase):
         self.assertEqual(code, 1, output)
         self.assertIn("functions: rust as grows", output)
 
+    def test_an_exact_eight_times_shape_rejects_eight_point_one_times(self):
+        # struct_return_calls now grows exactly 8x; a raw 8.1x time is over.
+        def best_of(command, count, timeout):
+            size = source_size(command)
+            return size * 1e-7 * (1.01 if size > 1_000_000 else 1.0), ""
+
+        code, output = self.probe(best_of, shape="struct_return_calls")
+        self.assertEqual(code, 1, output)
+        self.assertIn("struct_return_calls: rust as grows", output)
+
     def test_a_tenth_of_a_percent_per_byte_growth_fails(self):
         # `functions` input grows 8.208x; 1.001x per byte is still over.
         def best_of(command, count, timeout):
