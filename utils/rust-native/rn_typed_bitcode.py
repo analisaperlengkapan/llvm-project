@@ -47,6 +47,8 @@ Scaling shapes (rn_scale.py), N given:
                         level one constant used twice by the next
   forward_vector_bitcasts N bitcasts of one <N x i32> of all-ones whose last
                         element is a constant defined after the bitcasts
+  chained_deferred_bitcasts N bitcasts, each of the next, the last of an
+                        i32 -1 defined after them
   legacy_struct_access  N named structs, each with one typed-pointer
                         declaration of llvm.preserve.struct.access.index
                         that returns i32*
@@ -422,6 +424,37 @@ def forward_vector_bitcasts(n) -> bytes:
     return module(body)
 
 
+def chained_deferred_bitcasts(n) -> bytes:
+    """@0 = global <2 x i16> c0, and in the module constants block: n
+    bitcasts where ck casts c(k+1), alternating <2 x i16> and <4 x i8>, the
+    last casting `late` = i32 -1 defined after them. Every bitcast waits on
+    the one after it, and each must still fold to all ones when the block
+    ends, without a walk of the chain per bitcast."""
+    def body(w):
+        # 0 i32, 1 i16, 2 i8, 3 <2 x i16>, 4 <4 x i8>, 5 <2 x i16>*
+        w.types([
+            (TYPE_INTEGER, [32]),
+            (TYPE_INTEGER, [16]),
+            (TYPE_INTEGER, [8]),
+            (TYPE_VECTOR, [2, 1]),
+            (TYPE_VECTOR, [4, 2]),
+            (TYPE_POINTER, [3, 0]),
+        ])
+        # Value IDs: @0 = 0, then constant k is k + 1; late is constant n.
+        w.record(MODULE_GLOBALVAR, [5, 0, 1 + 1, 0, 0, 0])
+        w.enter(CONSTANTS_BLOCK, 4)
+        for k in range(n):
+            w.record(CST_SETTYPE, [3 if k % 2 == 0 else 4])
+            last = k == n - 1
+            source_ty = 0 if last else (4 if k % 2 == 0 else 3)
+            w.record(CST_CE_CAST, [CAST_BITCAST, source_ty, k + 2])
+        w.record(CST_SETTYPE, [0])
+        w.record(CST_INTEGER, [3])  # -1, as a signed VBR
+        w.end()
+
+    return module(body)
+
+
 def legacy_struct_access(n) -> bytes:
     """N named structs %struct.sK = { i32 }, each with a declaration
     i32* @llvm.preserve.struct.access.index.p0i32.p0s_struct.sKs(
@@ -479,6 +512,7 @@ SHAPES = {
     "shared_zero_dag": zero_dag,
     "legacy_struct_access": legacy_struct_access,
     "forward_vector_bitcasts": forward_vector_bitcasts,
+    "chained_deferred_bitcasts": chained_deferred_bitcasts,
 }
 
 

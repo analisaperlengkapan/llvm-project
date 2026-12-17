@@ -936,6 +936,14 @@ def forward_vector_bitcasts(n):
     return rn_typed_bitcode.forward_vector_bitcasts(n)
 
 
+@shape(2000)
+def chained_deferred_bitcasts(n):
+    """N bitcasts, each of the next, the last of an all-ones constant defined
+    after them: each waits on its source, and the chain must fold without a
+    walk of it per bitcast."""
+    return rn_typed_bitcode.chained_deferred_bitcasts(n)
+
+
 @shape(1000)
 def legacy_struct_access(n):
     """N typed-pointer struct-access declarations, one per struct: remangling
