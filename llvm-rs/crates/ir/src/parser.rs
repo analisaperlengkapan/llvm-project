@@ -506,13 +506,35 @@ fn is_legacy_nvvm_intrinsic(name: &str, params: usize) -> bool {
 
 fn resolve_global_attr_groups(parser: &mut Parser<'_>) -> core::result::Result<(), ParseError> {
     let pending = std::mem::take(&mut parser.pending_global_attr_groups);
-    let mut next_group = parser
-        .module
-        .attr_groups()
-        .iter()
-        .map(|(id, _)| *id)
-        .max()
-        .map_or(Some(0), |id| id.checked_add(1));
+    // Combined groups take ids above the largest written one; when that is
+    // u32::MAX (`#4294967295` is valid), they take the lowest free ids. Ids
+    // are renumbered when printed, so only their uniqueness matters.
+    let mut used: FastHashSet<u32> = FastHashSet::default();
+    let mut largest = None;
+    if !pending.is_empty() {
+        for (id, _) in parser.module.attr_groups().iter() {
+            used.insert(*id);
+            largest = largest.max(Some(*id));
+        }
+    }
+    let mut cursor = largest.map_or(0, |id| u64::from(id) + 1);
+    let mut wrapped = false;
+    let mut next_group = move || -> Option<u32> {
+        loop {
+            if cursor > u64::from(u32::MAX) {
+                if wrapped {
+                    return None;
+                }
+                wrapped = true;
+                cursor = 0;
+            }
+            let id = cursor as u32;
+            cursor += 1;
+            if used.insert(id) {
+                return Some(id);
+            }
+        }
+    };
     let mut combined: FastHashMap<(Option<u32>, String), u32> = FastHashMap::default();
     for (global, base, inline) in pending {
         // A group reference alone keeps the group: it is already canonical,
@@ -555,10 +577,9 @@ fn resolve_global_attr_groups(parser: &mut Parser<'_>) -> core::result::Result<(
         strings.sort_by(|left, right| attribute_key(&left.0).cmp(attribute_key(&right.0)));
         keywords.extend(strings);
         let body = canonicalize_attribute_group(&keywords).text;
-        let Some(id) = next_group else {
+        let Some(id) = next_group() else {
             return Err(parser.error("too many attribute groups".to_string()));
         };
-        next_group = id.checked_add(1);
         parser.module.push_attr_group(id, body);
         parser.module.globals[global].attr_group = Some(id);
         combined.insert((base, inline_text), id);

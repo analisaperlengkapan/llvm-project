@@ -7928,3 +7928,18 @@ fn a_quoted_local_that_looks_like_a_slot_stays_quoted() {
     assert!(printed.contains("%\"\\01+0\""), "{printed}");
     assert!(!printed.contains("%+0"), "{printed}");
 }
+
+#[test]
+fn global_attribute_group_combines_after_the_largest_group_id() {
+    // Group ids go up to u32::MAX. A global with inline attributes and
+    // `#4294967295` needs a new combined group; C++ accepts the module and
+    // prints `#0 = { "a"="b" "k"="v" }`.
+    let printed = roundtrip(
+        "@g = global i32 0 \"k\"=\"v\" #4294967295\nattributes #4294967295 = { \"a\"=\"b\" }\n",
+    );
+    assert!(printed.contains("@g = global i32 0 #0\n"), "{printed}");
+    assert!(
+        printed.contains("attributes #0 = { \"a\"=\"b\" \"k\"=\"v\" }"),
+        "{printed}"
+    );
+}
