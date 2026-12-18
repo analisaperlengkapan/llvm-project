@@ -1751,6 +1751,7 @@ struct AttrCheckCache {
     expanded: FastHashSet<(AttrSlot, Option<TypeId>, usize, usize)>,
     expanded_sets: FastHashSet<(usize, usize, usize)>,
     immarg_ranges: FastHashMap<AttrIdentity, Option<(i128, i128)>>,
+    immarg_lists: FastHashSet<AttrIdentity>,
     captures_ret_only: FastHashMap<AttrIdentity, bool>,
     element_type: FastHashMap<AttrIdentity, bool>,
 }
@@ -2058,40 +2059,129 @@ fn verify_call_attributes(
             verify_captures_ret(module, attrs, data.ret_ty, context, checked, errors);
         }
     }
-    verify_immarg_ranges(module, data, context, checked, errors);
+    verify_immarg_operands(module, data, context, checked, errors);
 }
 
-fn verify_immarg_ranges(
+fn collect_immarg_info(module: &Module, attrs: &[Attribute]) -> (bool, Option<(i128, i128)>) {
+    let mut immarg = false;
+    let mut range = None;
+    for attr in attrs {
+        scan_immarg_text(&attr.0, &mut immarg, &mut range);
+    }
+    for attr in attrs {
+        if let Some(number) = group_ref_number(&attr.0) {
+            scan_immarg_group(module, number, 0, &mut immarg, &mut range);
+        }
+    }
+    (immarg, range)
+}
+
+fn scan_immarg_text(text: &str, immarg: &mut bool, range: &mut Option<(i128, i128)>) {
+    if text.trim() == "immarg" {
+        *immarg = true;
+    }
+    if range.is_none()
+        && let Some((_, lower, upper)) = range_attribute_bounds(text)
+    {
+        *range = Some((lower, upper));
+    }
+}
+
+fn scan_immarg_group(
+    module: &Module,
+    number: u32,
+    depth: usize,
+    immarg: &mut bool,
+    range: &mut Option<(i128, i128)>,
+) {
+    if depth > 8 {
+        return;
+    }
+    let Some(Ok(parts)) = module.attr_group_parts(number) else {
+        return;
+    };
+    for part in parts {
+        match part.strip_prefix('#').map(str::parse) {
+            Some(Ok(number)) => scan_immarg_group(module, number, depth + 1, immarg, range),
+            _ => scan_immarg_text(part, immarg, range),
+        }
+    }
+}
+
+fn immarg_info(
+    module: &Module,
+    attrs: &[Attribute],
+    checked: &mut AttrCheckCache,
+) -> (bool, Option<(i128, i128)>) {
+    if attrs.is_empty() {
+        return (false, None);
+    }
+    let identity = attr_identity(attrs);
+    if let Some(range) = checked.immarg_ranges.get(&identity) {
+        return (checked.immarg_lists.contains(&identity), *range);
+    }
+    let (immarg, range) = collect_immarg_info(module, attrs);
+    checked.immarg_ranges.insert(identity, range);
+    if immarg {
+        checked.immarg_lists.insert(identity);
+    }
+    (immarg, range)
+}
+
+fn is_immediate_operand(module: &Module, operand: Operand) -> bool {
+    if matches!(module.types.get(operand.ty), Type::Vector { .. }) {
+        return false;
+    }
+    let OperandKind::Const(id) = operand.kind() else {
+        return false;
+    };
+    matches!(
+        module.constant(id).kind,
+        ConstKind::Int(_) | ConstKind::Float(_) | ConstKind::Float128(_)
+    )
+}
+
+fn verify_immarg_operands(
     module: &Module,
     data: &CallData,
     context: &str,
     checked: &mut AttrCheckCache,
     errors: &mut Vec<VerifyError>,
 ) {
-    let OperandKind::Function(callee) = data.callee.kind() else {
-        return;
+    let function = match data.callee.kind() {
+        OperandKind::Function(callee) => module.functions.try_get(callee),
+        _ => None,
     };
-    let function = &module.functions[callee];
     for (index, arg) in data.args.iter().enumerate() {
-        let attrs = function.param_attrs(index);
-        if attrs.is_empty() {
-            continue;
+        let call_attrs = data
+            .arg_attrs
+            .get(index)
+            .map_or(&[][..], |attrs| attrs.as_slice());
+        let (call_immarg, call_range) = if call_attrs.is_empty() {
+            (false, None)
+        } else if call_attrs.len() == 1 && group_ref_number(&call_attrs[0].0).is_some() {
+            immarg_info(module, call_attrs, checked)
+        } else {
+            collect_immarg_info(module, call_attrs)
+        };
+        let callee_attrs = function.map_or(&[][..], |function| function.param_attrs(index));
+        let (callee_immarg, callee_range) = immarg_info(module, callee_attrs, checked);
+        if call_immarg && !callee_immarg {
+            errors.push(Error::verify(format!(
+                "immarg may not apply only to call sites in {context}"
+            )));
         }
-        let range = *checked
-            .immarg_ranges
-            .entry(attr_identity(attrs))
-            .or_insert_with(|| {
-                let mut texts = Vec::new();
-                collect_effective_attribute_texts(module, attrs, 0, &mut texts);
-                if !texts.contains(&"immarg") {
-                    return None;
-                }
-                texts
-                    .iter()
-                    .find_map(|text| range_attribute_bounds(text))
-                    .map(|(_, lower, upper)| (lower, upper))
-            });
-        let Some((lower, upper)) = range else {
+        if (call_immarg || callee_immarg) && call_range.is_some() {
+            errors.push(Error::verify(format!(
+                "range for immarg cannot be specified at call-site in {context}"
+            )));
+        }
+        if (call_immarg || callee_immarg) && !is_immediate_operand(module, *arg) {
+            errors.push(Error::verify(format!(
+                "immarg operand has non-immediate parameter in {context}"
+            )));
+        }
+        let Some((lower, upper)) = callee_range.filter(|_| callee_immarg) else {
             continue;
         };
         let Some(value) = signed_constant_value(module, *arg) else {

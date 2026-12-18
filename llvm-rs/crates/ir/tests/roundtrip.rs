@@ -5308,6 +5308,39 @@ define void @g() {
 }
 
 #[test]
+fn enforces_immarg_operands_are_immediate() {
+    for (source, expected) in [
+        (
+            "declare void @f(i32 immarg)\ndefine void @g(i32 %x) {\n  call void @f(i32 %x)\n  ret void\n}\n",
+            "immarg operand has non-immediate parameter",
+        ),
+        (
+            "declare void @f(i32)\ndefine void @g() {\n  call void @f(i32 immarg 0)\n  ret void\n}\n",
+            "immarg may not apply only to call sites",
+        ),
+        (
+            "declare void @f(i32 immarg)\ndefine void @g() {\n  call void @f(i32 immarg range(i32 0, 4) 0)\n  ret void\n}\n",
+            "range for immarg cannot be specified at call-site",
+        ),
+    ] {
+        let module = parse_module(source).expect("parse immarg call");
+        let errors = verify_module(&module).expect_err("immarg call must be rejected");
+        assert!(
+            errors
+                .iter()
+                .any(|error| format!("{error}").contains(expected)),
+            "{source}: {errors:?}"
+        );
+    }
+    roundtrip(
+        "declare void @f(i32 immarg)\ndefine void @g() {\n  call void @f(i32 0)\n  ret void\n}\n",
+    );
+    roundtrip(
+        "declare void @f(i32 range(i32 0, 4))\ndefine void @g(i32 %x) {\n  call void @f(i32 %x)\n  call void @f(i32 %x)\n  ret void\n}\n",
+    );
+}
+
+#[test]
 fn validates_mustprogress_and_call_align_positions() {
     for source in [
         "define void @f(i8 mustprogress %a) {\n  ret void\n}\n",
