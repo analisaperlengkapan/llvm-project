@@ -1744,6 +1744,33 @@ fn attr_identity(attrs: &[Attribute]) -> AttrIdentity {
 }
 
 const IMMARG_CACHE_LEN: usize = 16;
+const ATTR_CACHE_LEN: usize = 32;
+
+fn attr_cache_slot(identity: AttrIdentity) -> usize {
+    let group = identity.group.map_or(0, |number| number as usize);
+    (identity.ptr.wrapping_mul(0x9e37_79b1) ^ identity.len.rotate_left(7) ^ group)
+        & (ATTR_CACHE_LEN - 1)
+}
+
+fn expanded_slot(key: (AttrSlot, Option<TypeId>, usize, usize)) -> usize {
+    let (slot, ty, ptr, len) = key;
+    let tag = match slot {
+        AttrSlot::Function => 1,
+        AttrSlot::Call => 2,
+        AttrSlot::Return => 3,
+        AttrSlot::Param => 4,
+    };
+    (ptr.wrapping_mul(0x9e37_79b1)
+        ^ len.rotate_left(7)
+        ^ (ty.unwrap_or(u32::MAX) as usize).rotate_left(13)
+        ^ tag)
+        & (ATTR_CACHE_LEN - 1)
+}
+
+fn expanded_set_slot(key: (usize, usize, usize)) -> usize {
+    let (a, b, c) = key;
+    (a.wrapping_mul(0x9e37_79b1) ^ b.rotate_left(7) ^ c.rotate_left(13)) & (ATTR_CACHE_LEN - 1)
+}
 
 #[derive(Clone, Copy, Default)]
 struct ImmargCacheEntry {
@@ -1752,16 +1779,68 @@ struct ImmargCacheEntry {
     range: Option<(i128, i128)>,
 }
 
+#[derive(Clone, Copy, Default)]
+struct BoolCacheEntry {
+    key: Option<AttrIdentity>,
+    value: bool,
+}
+
+#[derive(Default)]
+struct AttrBoolCache {
+    entries: [BoolCacheEntry; ATTR_CACHE_LEN],
+}
+
+impl AttrBoolCache {
+    fn get_or_insert_with(
+        &mut self,
+        identity: AttrIdentity,
+        compute: impl FnOnce() -> bool,
+    ) -> bool {
+        let cached = self.entries[attr_cache_slot(identity)];
+        if cached.key == Some(identity) {
+            return cached.value;
+        }
+        let value = compute();
+        self.entries[attr_cache_slot(identity)] = BoolCacheEntry {
+            key: Some(identity),
+            value,
+        };
+        value
+    }
+}
+
+struct AttrSetCache<K: Copy + Eq> {
+    entries: [Option<K>; ATTR_CACHE_LEN],
+}
+
+impl<K: Copy + Eq> Default for AttrSetCache<K> {
+    fn default() -> Self {
+        Self {
+            entries: [None; ATTR_CACHE_LEN],
+        }
+    }
+}
+
+impl<K: Copy + Eq> AttrSetCache<K> {
+    fn contains(&self, key: K, slot: usize) -> bool {
+        self.entries[slot] == Some(key)
+    }
+
+    fn insert(&mut self, key: K, slot: usize) {
+        self.entries[slot] = Some(key);
+    }
+}
+
 #[derive(Default)]
 struct AttrCheckCache {
     groups: FastHashSet<(AttrSlot, Option<u32>, u32)>,
     sets: FastHashSet<(u32, usize)>,
     group_effective: FastHashMap<u32, (Option<String>, Option<String>)>,
-    expanded: FastHashSet<(AttrSlot, Option<TypeId>, usize, usize)>,
-    expanded_sets: FastHashSet<(usize, usize, usize)>,
+    expanded: AttrSetCache<(AttrSlot, Option<TypeId>, usize, usize)>,
+    expanded_sets: AttrSetCache<(usize, usize, usize)>,
     immarg_cache: [ImmargCacheEntry; IMMARG_CACHE_LEN],
-    captures_ret_only: FastHashMap<AttrIdentity, bool>,
-    element_type: FastHashMap<AttrIdentity, bool>,
+    captures_ret_only: AttrBoolCache,
+    element_type: AttrBoolCache,
 }
 
 fn verify_function_attributes(
@@ -1834,10 +1913,9 @@ fn verify_captures_ret(
     if attrs.is_empty() {
         return;
     }
-    let ret_only = *checked
+    let ret_only = checked
         .captures_ret_only
-        .entry(attr_identity(attrs))
-        .or_insert_with(|| {
+        .get_or_insert_with(attr_identity(attrs), || {
             effective_attribute(module, attrs, "captures")
                 .as_deref()
                 .is_some_and(captures_ret_only)
@@ -2079,9 +2157,7 @@ fn immarg_info(
         return (false, None);
     }
     let identity = attr_identity(attrs);
-    let group = identity.group.map_or(0, |number| number as usize);
-    let slot = (identity.ptr.wrapping_mul(0x9e37_79b1) ^ identity.len.rotate_left(7) ^ group)
-        & (IMMARG_CACHE_LEN - 1);
+    let slot = attr_cache_slot(identity) & (IMMARG_CACHE_LEN - 1);
     let cached = checked.immarg_cache[slot];
     if cached.key == Some(identity) {
         return (cached.immarg, cached.range);
@@ -2262,7 +2338,7 @@ fn verify_attribute_slot(
         .is_none()
         .then_some((slot, ty, attrs.as_ptr() as usize, attrs.len()));
     if key.is_some_and(|key| checked.groups.contains(&key))
-        || expanded_key.is_some_and(|key| checked.expanded.contains(&key))
+        || expanded_key.is_some_and(|key| checked.expanded.contains(key, expanded_slot(key)))
     {
         return;
     }
@@ -2413,7 +2489,7 @@ fn verify_attribute_slot(
             checked.groups.insert(key);
         }
         if let Some(key) = expanded_key {
-            checked.expanded.insert(key);
+            checked.expanded.insert(key, expanded_slot(key));
         }
     }
 }
@@ -2496,7 +2572,8 @@ fn verify_attribute_set(
             .is_none()
             .then_some((attrs.as_ptr() as usize, attrs.len(), param_count));
     if group.is_some_and(|group| checked.sets.contains(&(group, param_count)))
-        || expanded_key.is_some_and(|key| checked.expanded_sets.contains(&key))
+        || expanded_key
+            .is_some_and(|key| checked.expanded_sets.contains(key, expanded_set_slot(key)))
     {
         return;
     }
@@ -2509,7 +2586,7 @@ fn verify_attribute_set(
     {
         checked.sets.insert((group, param_count));
         if let Some(key) = expanded_key {
-            checked.expanded_sets.insert(key);
+            checked.expanded_sets.insert(key, expanded_set_slot(key));
         }
         return;
     }
@@ -2529,7 +2606,7 @@ fn verify_attribute_set(
             checked.sets.insert((group, param_count));
         }
         if let Some(key) = expanded_key {
-            checked.expanded_sets.insert(key);
+            checked.expanded_sets.insert(key, expanded_set_slot(key));
         }
         return;
     }
@@ -2589,7 +2666,7 @@ fn verify_attribute_set(
             checked.sets.insert((group, param_count));
         }
         if let Some(key) = expanded_key {
-            checked.expanded_sets.insert(key);
+            checked.expanded_sets.insert(key, expanded_set_slot(key));
         }
     }
 }
@@ -3203,10 +3280,9 @@ fn verify_inline_asm_call(
             break;
         };
         let element_type = data.arg_attrs.get(arg_no).is_some_and(|attrs| {
-            *checked
+            checked
                 .element_type
-                .entry(attr_identity(attrs))
-                .or_insert_with(|| {
+                .get_or_insert_with(attr_identity(attrs), || {
                     let mut texts = Vec::new();
                     collect_effective_attribute_texts(module, attrs, 0, &mut texts);
                     texts
