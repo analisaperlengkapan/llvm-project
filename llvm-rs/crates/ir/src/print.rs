@@ -114,7 +114,7 @@ fn print_module_into(
         write_quoted_bytes(out, value.as_bytes());
         out.push('\n');
     }
-    if let Some(value) = &module.data_layout {
+    if let Some(value) = module.data_layout() {
         out.push_str("target datalayout = ");
         write_quoted_bytes(out, value.as_bytes());
         out.push('\n');
@@ -125,7 +125,7 @@ fn print_module_into(
         out.push('\n');
     }
     if (module.source_filename.is_some()
-        || module.data_layout.is_some()
+        || module.data_layout().is_some()
         || module.target_triple.is_some())
         && module.has_body()
     {

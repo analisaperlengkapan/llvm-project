@@ -716,11 +716,10 @@ fn read_bitcode_named_impl(
     reader.module.fold_trivial_constants();
     reader.module.expand_removed_const_exprs();
     reader.upgrade_global_ctors_dtors();
-    if let Some(layout) = reader.module.data_layout.clone() {
-        reader.module.data_layout = Some(llvm_rust_ir::canonicalize_data_layout(
-            &layout,
-            reader.module.target_triple.as_deref(),
-        ));
+    if let Some(layout) = reader.module.data_layout().map(str::to_owned) {
+        let layout =
+            llvm_rust_ir::canonicalize_data_layout(&layout, reader.module.target_triple.as_deref());
+        reader.module.set_data_layout(Some(layout));
     }
     let intrinsic_names: Vec<_> = reader
         .module
@@ -1165,10 +1164,11 @@ impl Reader {
                 MODULE_DATALAYOUT => {
                     let layout = bytes_to_utf8(&record.operands)
                         .ok_or_else(|| Error::bitcode("data layout is not valid UTF-8"))?;
-                    self.module.data_layout = Some(llvm_rust_ir::canonicalize_data_layout(
+                    let layout = llvm_rust_ir::canonicalize_data_layout(
                         &layout,
                         self.module.target_triple.as_deref(),
-                    ));
+                    );
+                    self.module.set_data_layout(Some(layout));
                 }
                 MODULE_ASM => {
                     let text: Vec<u8> = record.operands.iter().map(|b| *b as u8).collect();

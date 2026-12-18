@@ -85,6 +85,16 @@ def functions(n):
 
 
 @shape(4000)
+def wide_datalayout_vector_casts(n):
+    # Every vector width query once hashed the whole layout string to key a
+    # cache: O(layout length x queries).
+    s = 'target datalayout = "' + "-".join(["e"] * n) + '"\n'
+    s += "define void @f(<2 x i32> %v) {\n"
+    s += "".join(f"  %a{k} = bitcast <2 x i32> %v to i64\n" for k in range(n))
+    return s + "  ret void\n}\n"
+
+
+@shape(4000)
 def declarations(n):
     return "".join(f"declare void @f{k}()\n" for k in range(n))
 

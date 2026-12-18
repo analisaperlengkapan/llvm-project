@@ -1515,8 +1515,7 @@ fn is_float_literal(text: &str) -> bool {
 
 fn alloca_address_space(module: &Module) -> u32 {
     module
-        .data_layout
-        .as_deref()
+        .data_layout()
         .and_then(|layout| {
             layout
                 .split('-')
@@ -7283,7 +7282,7 @@ impl<'a> Parser<'a> {
                             "datalayout" => {
                                 crate::module::validate_data_layout(&value)
                                     .map_err(|message| self.error(message))?;
-                                self.module.data_layout = Some(value);
+                                self.module.set_data_layout(Some(value));
                                 self.program_addrspace.set(None);
                                 self.align_cache.clear();
                             }

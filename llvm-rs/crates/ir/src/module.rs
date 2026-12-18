@@ -914,7 +914,11 @@ pub struct Module {
     pub source_filename: Option<String>,
     pub summary: Option<ModuleSummary>,
     pub target_triple: Option<String>,
-    pub data_layout: Option<String>,
+    /// Read with [`Module::data_layout`], write with
+    /// [`Module::set_data_layout`]: the setter bumps `layout_generation`, which
+    /// keys every cache that depends on the layout.
+    data_layout: Option<String>,
+    layout_generation: u64,
     pub module_asm: Vec<ModuleAsm>,
     pub metadata: Arena<Metadata>,
     pub metadata_nodes: Vec<MetadataId>,
@@ -9008,7 +9012,7 @@ mod tests {
         let pair = module.types.vector(ptr, 2, false);
         assert_eq!(module.type_bit_width(ptr), Some(64));
         assert_eq!(module.type_store_size(pair), 16);
-        module.data_layout = Some("e-p:32:32".into());
+        module.set_data_layout(Some("e-p:32:32".into()));
         assert_eq!(module.type_bit_width(ptr), Some(32));
         assert_eq!(module.type_bit_width(pair), Some(64));
         assert_eq!(module.type_store_size(pair), 8);
@@ -9379,7 +9383,7 @@ mod tests {
         let i64_ty = module.types.int(64);
         assert_eq!(module.abi_alignment(i64_ty), 4);
         assert_eq!(module.preferred_alignment(i64_ty), 8);
-        module.data_layout = Some("e-i128:128:128".to_string());
+        module.set_data_layout(Some("e-i128:128:128".to_string()));
         assert_eq!(module.abi_alignment(i128_ty), 16);
         assert_eq!(module.preferred_alignment(i128_ty), 16);
     }
@@ -9387,7 +9391,7 @@ mod tests {
     #[test]
     fn packed_struct_abi_alignment_is_one() {
         let mut module = Module::new();
-        module.data_layout = Some("e-a:64:64".to_string());
+        module.set_data_layout(Some("e-a:64:64".to_string()));
         let i32_ty = module.types.int(32);
         let packed = module.types.intern(Type::Struct {
             fields: vec![i32_ty],
@@ -9402,7 +9406,7 @@ mod tests {
         assert_eq!(module.abi_alignment(packed), 1);
         assert_eq!(module.preferred_alignment(packed), 8);
         assert_eq!(module.abi_alignment(unpacked), 8);
-        module.data_layout = Some("e-a:64:64-p1:128:128".to_string());
+        module.set_data_layout(Some("e-a:64:64-p1:128:128".to_string()));
         let pointer = module.types.pointer_in(1);
         let packed_pointer = module.types.intern(Type::Struct {
             fields: vec![pointer],
@@ -9416,7 +9420,7 @@ mod tests {
     #[test]
     fn array_gep_stride_uses_element_allocation_size() {
         let mut module = Module::new();
-        module.data_layout = Some("e-i32:64".to_string());
+        module.set_data_layout(Some("e-i32:64".to_string()));
         let i32_ty = module.types.int(32);
         let array = module.types.array(i32_ty, 2);
         assert_eq!(module.type_alloc_size(i32_ty), 8);
@@ -9658,11 +9662,11 @@ mod tests {
         let mut module = Module::new();
         let ptr = module.types.pointer();
         assert_eq!(module.type_bit_width(ptr), Some(64));
-        module.data_layout = Some("e-p:32:32".to_string());
+        module.set_data_layout(Some("e-p:32:32".to_string()));
         assert_eq!(module.type_bit_width(ptr), Some(32));
         let vector = module.types.vector(ptr, 2, false);
         assert_eq!(module.type_store_size(vector), 8);
-        module.data_layout = Some("e-p:64:64".to_string());
+        module.set_data_layout(Some("e-p:64:64".to_string()));
         assert_eq!(module.type_bit_width(ptr), Some(64));
         assert_eq!(module.type_store_size(vector), 16);
     }
@@ -9697,7 +9701,7 @@ mod tests {
         assert_eq!(module.type_store_size(image), 8);
         assert_eq!(module.abi_alignment(image), 8);
 
-        module.data_layout = Some("e-p:32:32".to_string());
+        module.set_data_layout(Some("e-p:32:32".to_string()));
         assert_eq!(module.type_store_size(image), 4);
         assert_eq!(module.abi_alignment(image), 4);
         assert_eq!(module.preferred_alignment(image), 4);
@@ -9746,7 +9750,7 @@ mod tests {
     #[test]
     fn vector_alignment_respects_element_alignment_flag() {
         let mut module = Module::new();
-        module.data_layout = Some("e-i32:64-ve".to_string());
+        module.set_data_layout(Some("e-i32:64-ve".to_string()));
         let i32_ty = module.types.int(32);
         let vector = module.types.intern(Type::Vector {
             elem: i32_ty,
@@ -9756,15 +9760,15 @@ mod tests {
         assert_eq!(module.abi_alignment(vector), 8);
         assert_eq!(module.preferred_alignment(vector), 8);
 
-        module.data_layout = Some("e-i32:64".to_string());
+        module.set_data_layout(Some("e-i32:64".to_string()));
         assert_eq!(module.abi_alignment(vector), 16);
         assert_eq!(module.preferred_alignment(vector), 16);
 
-        module.data_layout = Some("e-i32:64-v128:32".to_string());
+        module.set_data_layout(Some("e-i32:64-v128:32".to_string()));
         assert_eq!(module.abi_alignment(vector), 4);
         assert_eq!(module.preferred_alignment(vector), 4);
 
-        module.data_layout = Some("e-i32:64-v128:32-ve".to_string());
+        module.set_data_layout(Some("e-i32:64-v128:32-ve".to_string()));
         assert_eq!(module.abi_alignment(vector), 4);
         assert_eq!(module.preferred_alignment(vector), 4);
 
@@ -9774,9 +9778,9 @@ mod tests {
             len: 4,
             scalable: false,
         });
-        module.data_layout = Some("e-i32:64-ve".to_string());
+        module.set_data_layout(Some("e-i32:64-ve".to_string()));
         assert_eq!(module.abi_alignment(vector), 8);
-        module.data_layout = Some("e-i32:64".to_string());
+        module.set_data_layout(Some("e-i32:64".to_string()));
         assert_eq!(module.abi_alignment(vector), 16);
 
         let float_ty = module.types.float(FloatKind::Float);
@@ -9785,7 +9789,7 @@ mod tests {
             len: 1,
             scalable: false,
         });
-        module.data_layout = Some("e-i32:64-ve".to_string());
+        module.set_data_layout(Some("e-i32:64-ve".to_string()));
         assert_eq!(module.abi_alignment(float_vector), 4);
         assert_eq!(module.preferred_alignment(float_vector), 4);
 
@@ -9795,11 +9799,11 @@ mod tests {
             len: 1,
             scalable: false,
         });
-        module.data_layout = Some("e-p:64:64-p1:32:32-ve".to_string());
+        module.set_data_layout(Some("e-p:64:64-p1:32:32-ve".to_string()));
         assert_eq!(module.abi_alignment(ptr_vector), 4);
         assert_eq!(module.preferred_alignment(ptr_vector), 4);
 
-        module.data_layout = Some("e-f32:64-f32:32-ve".to_string());
+        module.set_data_layout(Some("e-f32:64-f32:32-ve".to_string()));
         assert_eq!(module.abi_alignment(float_vector), 4);
         assert_eq!(module.preferred_alignment(float_vector), 4);
     }
@@ -9807,8 +9811,9 @@ mod tests {
     #[test]
     fn layout_spellings_normalize_and_keep_last_entry() {
         let mut module = Module::new();
-        module.data_layout =
-            Some("e-p0:32:32-p0:32:64-p:32:32-f32:32-f32:64-f032:32-a:64:64-a0:32:32".to_string());
+        module.set_data_layout(Some(
+            "e-p0:32:32-p0:32:64-p:32:32-f32:32-f32:64-f032:32-a:64:64-a0:32:32".to_string(),
+        ));
         let ptr = module.types.pointer_in(0);
         assert_eq!(module.pointer_size(0), 4);
         assert_eq!(module.abi_alignment(ptr), 4);
@@ -9843,7 +9848,7 @@ mod tests {
     #[test]
     fn pointer_width_and_flags_are_preserved() {
         let mut module = Module::new();
-        module.data_layout = Some("e-p0:36:32-v64:256".to_string());
+        module.set_data_layout(Some("e-p0:36:32-v64:256".to_string()));
         let ptr2 = module.types.pointer_in(2);
         assert_eq!(module.pointer_size(2), 5);
         assert_eq!(module.pointer_bits(2), 36);
@@ -9856,11 +9861,11 @@ mod tests {
         assert_eq!(module.type_bit_width(vector), Some(72));
         assert_eq!(module.abi_alignment(vector), 16);
 
-        module.data_layout = Some("e-p0:32:32".to_string());
+        module.set_data_layout(Some("e-p0:32:32".to_string()));
         let ptr1 = module.types.pointer_in(1);
         assert_eq!(module.abi_alignment(ptr1), 4);
 
-        module.data_layout = Some("e-p0:32:32-pe200:64:64:64:32".to_string());
+        module.set_data_layout(Some("e-p0:32:32-pe200:64:64:64:32".to_string()));
         let ptr200 = module.types.pointer_in(200);
         assert_eq!(module.pointer_size(200), 8);
         assert_eq!(module.abi_alignment(ptr200), 8);
@@ -9870,7 +9875,7 @@ mod tests {
     #[test]
     fn vector_override_precedes_element_alignment() {
         let mut module = Module::new();
-        module.data_layout = Some("e-i32:64-v128:32-ve".to_string());
+        module.set_data_layout(Some("e-i32:64-v128:32-ve".to_string()));
         let i32_ty = module.types.int(32);
         let vector = module.types.intern(Type::Vector {
             elem: i32_ty,
@@ -9884,7 +9889,7 @@ mod tests {
     #[test]
     fn spirv_type_array_uses_padded_element_stride() {
         let mut module = Module::new();
-        module.data_layout = Some("e-i64:128".to_string());
+        module.set_data_layout(Some("e-i64:128".to_string()));
         let ty = module.types.intern(Type::Target {
             name: "spirv.Type".into(),
             types: Vec::new(),
@@ -10957,6 +10962,17 @@ fn collect_function_uses(
 /// Adds the default layout entries that the assembly writer always
 /// prints, so textual and bitcode round trips agree with `llvm-dis`.
 impl Module {
+    /// The module's data layout string, if it has one.
+    pub fn data_layout(&self) -> Option<&str> {
+        self.data_layout.as_deref()
+    }
+
+    /// Replaces the data layout and invalidates every layout-keyed cache.
+    pub fn set_data_layout(&mut self, layout: Option<String>) {
+        self.data_layout = layout;
+        self.layout_generation = self.layout_generation.wrapping_add(1);
+    }
+
     /// Returns the data layout's default program address space.
     pub fn program_address_space(&self) -> u32 {
         self.data_layout
@@ -11080,12 +11096,11 @@ impl Module {
             .unwrap_or((1, 8))
     }
 
-    /// A cheap fingerprint of the public `data_layout` field. The cache cannot
-    /// observe direct writes to it, so every lookup checks this.
+    /// Identifies the current data layout for the caches. It changes on every
+    /// [`Module::set_data_layout`], so a lookup costs O(1) however long the
+    /// layout string is.
     fn layout_fingerprint(&self) -> u64 {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        self.data_layout.hash(&mut hasher);
-        hasher.finish()
+        self.layout_generation
     }
 
     pub(crate) fn type_bit_width(&self, ty: TypeId) -> Option<u64> {

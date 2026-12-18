@@ -955,7 +955,7 @@ impl<'a> Writer<'a> {
             let operands: Vec<u64> = triple.bytes().map(|b| b as u64).collect();
             self.stream.emit_record(MODULE_TRIPLE, &operands);
         }
-        if let Some(layout) = &self.module.data_layout {
+        if let Some(layout) = self.module.data_layout() {
             let operands: Vec<u64> = layout.bytes().map(|b| b as u64).collect();
             self.stream.emit_record(MODULE_DATALAYOUT, &operands);
         }
