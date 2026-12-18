@@ -192,7 +192,12 @@ impl Interner {
         self.slot_symbols.resize(count, None);
         for slot in 0..count {
             if self.slot_symbols[slot].is_none() {
-                let symbol = self.push_slot(slot as u32);
+                // `intern` files a slot name at or above the dense limit in
+                // `large_slot_symbols`: reuse it, or the text gets two symbols.
+                let symbol = match self.large_slot_symbols.get(&(slot as u32)) {
+                    Some(&symbol) => symbol,
+                    None => self.push_slot(slot as u32),
+                };
                 self.slot_symbols[slot] = Some(symbol);
             }
         }
@@ -483,5 +488,17 @@ mod tests {
                 format!("name{index}")
             );
         }
+    }
+
+    #[test]
+    fn ensure_slots_reuses_a_large_slot_interned_by_name() {
+        let mut interner = Interner::new();
+        let large = SLOT_SYMBOL_DENSE_LIMIT + 4;
+        let by_name = interner.intern(&format!("\u{1}{large}"));
+        let before = interner.len();
+        interner.ensure_slots(large as usize + 1);
+        assert_eq!(interner.intern_slot(large), by_name);
+        // One symbol per slot below the count, the large one included.
+        assert_eq!(interner.len(), before + large as usize);
     }
 }
