@@ -587,6 +587,29 @@ fn resolve_global_attr_groups(parser: &mut Parser<'_>) -> core::result::Result<(
     Ok(())
 }
 
+/// LLParser's getTypeString: the type's spelling, except that a named
+/// struct at the top prints with its body, `%T = type { i32 }`.
+fn llparser_type_string(types: &crate::ty::TypeTable, ty: TypeId) -> String {
+    let name = types.display(ty).to_string();
+    if !types.is_named(ty) {
+        return name;
+    }
+    if types.is_opaque(ty) || !types.is_defined(ty) {
+        return format!("{name} = type opaque");
+    }
+    let (fields, packed) = types.struct_body(ty).unwrap_or((&[], false));
+    let mut body = String::from(if packed { "<{" } else { "{" });
+    for (index, field) in fields.iter().enumerate() {
+        body.push_str(if index == 0 { " " } else { ", " });
+        body.push_str(&types.display(*field).to_string());
+    }
+    if !fields.is_empty() {
+        body.push(' ');
+    }
+    body.push_str(if packed { "}>" } else { "}" });
+    format!("{name} = type {body}")
+}
+
 fn minmax_type_suffix(types: &crate::ty::TypeTable, ty: &Type) -> Option<String> {
     match ty {
         Type::Int(bits) | Type::Byte(bits) => Some(format!("i{bits}")),
@@ -6994,14 +7017,35 @@ enum AggregateOpener {
 }
 
 struct AggregateFrame {
+    /// The type written before the aggregate, which LLParser's
+    /// convertValIDToValue checks the built constant against.
     ty: TypeId,
     opener: AggregateOpener,
-    elem_ty: Option<TypeId>,
-    index: usize,
+    /// LLParser's `ID.Loc`: the opening bracket.
+    open: Span,
+    /// LLParser's `FirstEltLoc`: the token after the opening bracket.
+    first: Span,
+    /// The written type of the first element.
+    first_ty: Option<TypeId>,
+    /// The first element whose written type differs from the first
+    /// element's (arrays, vectors) or from the struct field (structs).
+    mismatch: Option<usize>,
     values: Vec<ConstId>,
 }
 
 impl AggregateFrame {
+    fn new(ty: TypeId, opener: AggregateOpener, open: Span, first: Span) -> Self {
+        Self {
+            ty,
+            opener,
+            open,
+            first,
+            first_ty: None,
+            mismatch: None,
+            values: Vec::new(),
+        }
+    }
+
     fn close(&self) -> char {
         match self.opener {
             AggregateOpener::Array => ']',
@@ -7009,15 +7053,28 @@ impl AggregateFrame {
             AggregateOpener::Struct | AggregateOpener::PackedStruct => '}',
         }
     }
-}
 
-fn aggregate_child_ty(frame: &AggregateFrame, types: &crate::ty::TypeTable) -> TypeId {
-    match frame.opener {
-        AggregateOpener::Array | AggregateOpener::Vector => frame.elem_ty.unwrap_or(frame.ty),
-        AggregateOpener::Struct | AggregateOpener::PackedStruct => types
-            .struct_body(frame.ty)
-            .and_then(|(fields, _)| fields.get(frame.index).copied())
-            .unwrap_or(frame.ty),
+    /// Notes the written type of the next element, in O(1).
+    fn note_element_type(&mut self, elem_ty: TypeId, types: &crate::ty::TypeTable) {
+        let index = self.values.len();
+        if self.mismatch.is_some() {
+            return;
+        }
+        match self.opener {
+            AggregateOpener::Array | AggregateOpener::Vector => match self.first_ty {
+                None => self.first_ty = Some(elem_ty),
+                Some(first) if first != elem_ty => self.mismatch = Some(index),
+                Some(_) => {}
+            },
+            AggregateOpener::Struct | AggregateOpener::PackedStruct => {
+                if let Some((fields, _)) = types.struct_body(self.ty)
+                    && let Some(&field) = fields.get(index)
+                    && field != elem_ty
+                {
+                    self.mismatch = Some(index);
+                }
+            }
+        }
     }
 }
 
@@ -12014,9 +12071,12 @@ impl<'a> Parser<'a> {
                     _ => self.module.const_float_bits(ty, bits as u64),
                 })
             }
-            TokenKind::CStr(bytes) => Ok(self
-                .module
-                .add_constant(Constant::new(ty, ConstKind::String(bytes.into_owned())))),
+            TokenKind::CStr(bytes) => {
+                self.check_string_constant_type(ty, bytes.len(), span)?;
+                Ok(self
+                    .module
+                    .add_constant(Constant::new(ty, ConstKind::String(bytes.into_owned()))))
+            }
             TokenKind::MetaStr(bytes) => Ok(self.module.add_constant(Constant::new(
                 ty,
                 ConstKind::MetadataString(bytes.into_owned()),
@@ -12296,15 +12356,19 @@ impl<'a> Parser<'a> {
                 }
                 Ok(self.module.add_constant(Constant::new(ty, kind)))
             }
-            TokenKind::Punct('[') => self.parse_aggregate_constant(ty, AggregateOpener::Array),
+            TokenKind::Punct('[') => {
+                self.parse_aggregate_constant(ty, AggregateOpener::Array, span)
+            }
             TokenKind::Punct('<') => {
                 if self.eat_punct('{') {
-                    self.parse_aggregate_constant(ty, AggregateOpener::PackedStruct)
+                    self.parse_aggregate_constant(ty, AggregateOpener::PackedStruct, span)
                 } else {
-                    self.parse_aggregate_constant(ty, AggregateOpener::Vector)
+                    self.parse_aggregate_constant(ty, AggregateOpener::Vector, span)
                 }
             }
-            TokenKind::Punct('{') => self.parse_aggregate_constant(ty, AggregateOpener::Struct),
+            TokenKind::Punct('{') => {
+                self.parse_aggregate_constant(ty, AggregateOpener::Struct, span)
+            }
             TokenKind::Local(name) => Err(Error::parse_at(
                 format!("local value %{name} is not a constant"),
                 span,
@@ -12314,6 +12378,34 @@ impl<'a> Parser<'a> {
                 span,
             )),
         }
+    }
+
+    /// LLParser builds `c"..."` as `[N x i8]` (`[N x b8]` for an array of
+    /// bytes) and convertValIDToValue checks it against the written type.
+    fn check_string_constant_type(&self, ty: TypeId, len: usize, span: Span) -> Result<()> {
+        let types = &self.module.types;
+        if !types.is_valid(ty) {
+            return Ok(());
+        }
+        let (byte, matches) = match types.get(ty) {
+            Type::Array { elem, len: n } => match types.get(*elem) {
+                Type::Byte(bits) => (true, *bits == 8 && *n == len as u64),
+                Type::Int(bits) => (false, *bits == 8 && *n == len as u64),
+                _ => (false, false),
+            },
+            _ => (false, false),
+        };
+        if matches {
+            return Ok(());
+        }
+        Err(Error::parse_at(
+            format!(
+                "constant expression type mismatch: got type '[{len} x {}]' but expected '{}'",
+                if byte { "b8" } else { "i8" },
+                llparser_type_string(types, ty)
+            ),
+            span,
+        ))
     }
 
     fn parse_const_insertelement(&mut self, result_ty: TypeId, span: Span) -> Result<ConstId> {
@@ -13012,33 +13104,22 @@ impl<'a> Parser<'a> {
         self.zero_constants.get(&id).copied().unwrap_or(false)
     }
 
-    fn parse_aggregate_constant(&mut self, ty: TypeId, opener: AggregateOpener) -> Result<ConstId> {
-        let elem_ty = match opener {
-            AggregateOpener::Array => match self.module.types.get(ty) {
-                Type::Array { elem, .. } | Type::Vector { elem, .. } => Some(*elem),
-                _ => return Err(self.error("array constant used with a non-array type")),
-            },
-            AggregateOpener::Vector => match self.module.types.get(ty) {
-                Type::Vector { elem, .. } => Some(*elem),
-                _ => return Err(self.error("vector constant used with a non-vector type")),
-            },
-            AggregateOpener::Struct | AggregateOpener::PackedStruct => {
-                if self.module.types.struct_body(ty).is_none() {
-                    return Err(self.error("struct constant used with a non-struct type"));
-                }
-                None
-            }
-        };
-        let mut stack = vec![AggregateFrame {
-            ty,
-            opener,
-            elem_ty,
-            index: 0,
-            values: Vec::new(),
-        }];
+    /// LLParser's parseValID for `[`, `<`, `<{` and `{` followed by
+    /// convertValIDToValue: each element is parsed with its own written
+    /// type, and the built aggregate is checked when it closes, so the
+    /// errors and their order match. `open` is the opening bracket, already
+    /// taken (with the `{` of a packed struct).
+    fn parse_aggregate_constant(
+        &mut self,
+        ty: TypeId,
+        opener: AggregateOpener,
+        open: Span,
+    ) -> Result<ConstId> {
+        let first = self.peek().span;
+        let mut stack = vec![AggregateFrame::new(ty, opener, open, first)];
         loop {
             let frame = stack.last().expect("aggregate frame");
-            if frame.index == 0 && self.eat_punct(frame.close()) {
+            if frame.values.is_empty() && self.eat_punct(frame.close()) {
                 if matches!(frame.opener, AggregateOpener::PackedStruct) {
                     self.expect_punct('>')?;
                 }
@@ -13047,82 +13128,137 @@ impl<'a> Parser<'a> {
                 }
                 continue;
             }
-            let expected = aggregate_child_ty(frame, &self.module.types);
-            let _ = self.parse_type()?;
-            match self.peek_kind() {
-                TokenKind::Punct('[') => {
-                    self.take();
-                    let elem_ty = match self.module.types.get(expected) {
-                        Type::Array { elem, .. } | Type::Vector { elem, .. } => Some(*elem),
-                        _ => return Err(self.error("array constant used with a non-array type")),
-                    };
-                    stack.push(AggregateFrame {
-                        ty: expected,
-                        opener: AggregateOpener::Array,
-                        elem_ty,
-                        index: 0,
-                        values: Vec::new(),
-                    });
+            let elem_ty = self.parse_type()?;
+            let frame = stack.last_mut().expect("aggregate frame");
+            frame.note_element_type(elem_ty, &self.module.types);
+            let open = self.peek().span;
+            let opener = match self.peek_kind() {
+                TokenKind::Punct('[') => Some(AggregateOpener::Array),
+                TokenKind::Punct('{') => Some(AggregateOpener::Struct),
+                TokenKind::Punct('<') => Some(AggregateOpener::Vector),
+                _ => None,
+            };
+            if let Some(mut opener) = opener {
+                self.take();
+                if matches!(opener, AggregateOpener::Vector) && self.eat_punct('{') {
+                    opener = AggregateOpener::PackedStruct;
                 }
-                TokenKind::Punct('{') => {
-                    self.take();
-                    if self.module.types.struct_body(expected).is_none() {
-                        return Err(self.error("struct constant used with a non-struct type"));
+                let first = self.peek().span;
+                stack.push(AggregateFrame::new(elem_ty, opener, open, first));
+                continue;
+            }
+            let value = self.parse_constant_inner(elem_ty)?;
+            let frame = stack.last_mut().expect("aggregate frame");
+            frame.values.push(value);
+            if !self.eat_punct(',')
+                && let Some(root) = self.pop_aggregate_frame(&mut stack, false)?
+            {
+                return Ok(root);
+            }
+        }
+    }
+
+    /// LLParser's checks on a parsed aggregate: parseValID's element checks,
+    /// then convertValIDToValue's against the written type.
+    fn check_aggregate_frame(&self, frame: &AggregateFrame) -> Result<()> {
+        let types = &self.module.types;
+        let len = frame.values.len();
+        match frame.opener {
+            AggregateOpener::Array | AggregateOpener::Vector => {
+                let vector = matches!(frame.opener, AggregateOpener::Vector);
+                let Some(first_ty) = frame.first_ty else {
+                    if vector {
+                        return Err(Error::parse_at(
+                            "constant vector must not be empty",
+                            frame.open,
+                        ));
                     }
-                    stack.push(AggregateFrame {
-                        ty: expected,
-                        opener: AggregateOpener::Struct,
-                        elem_ty: None,
-                        index: 0,
-                        values: Vec::new(),
-                    });
+                    if !matches!(types.get(frame.ty), Type::Array { len: 0, .. }) {
+                        return Err(Error::parse_at(
+                            "invalid empty array initializer",
+                            frame.open,
+                        ));
+                    }
+                    return Ok(());
+                };
+                if vector
+                    && !matches!(
+                        types.get(first_ty),
+                        Type::Int(_) | Type::Byte(_) | Type::Float(_) | Type::Pointer(_)
+                    )
+                {
+                    return Err(Error::parse_at(
+                        "vector elements must have integer, byte, pointer or floating point type",
+                        frame.first,
+                    ));
                 }
-                TokenKind::Punct('<') => {
-                    self.take();
-                    let opener = if self.eat_punct('{') {
-                        AggregateOpener::PackedStruct
+                if let Some(index) = frame.mismatch {
+                    // LLParser's message has no closing quote.
+                    return Err(Error::parse_at(
+                        format!(
+                            "{} element #{index} is not of type '{}",
+                            if vector { "vector" } else { "array" },
+                            llparser_type_string(types, first_ty)
+                        ),
+                        frame.first,
+                    ));
+                }
+                let matches = match types.get(frame.ty) {
+                    Type::Array { elem, len: n } => {
+                        !vector && *elem == first_ty && *n == len as u64
+                    }
+                    Type::Vector {
+                        elem,
+                        len: n,
+                        scalable,
+                    } => vector && !*scalable && *elem == first_ty && *n as usize == len,
+                    _ => false,
+                };
+                if !matches {
+                    let got = if vector {
+                        format!("<{len} x {}>", types.display(first_ty))
                     } else {
-                        AggregateOpener::Vector
+                        format!("[{len} x {}]", types.display(first_ty))
                     };
-                    let elem_ty = match opener {
-                        AggregateOpener::Vector => match self.module.types.get(expected) {
-                            Type::Vector { elem, .. } => Some(*elem),
-                            _ => {
-                                return Err(
-                                    self.error("vector constant used with a non-vector type")
-                                );
-                            }
-                        },
-                        _ => {
-                            if self.module.types.struct_body(expected).is_none() {
-                                return Err(
-                                    self.error("struct constant used with a non-struct type")
-                                );
-                            }
-                            None
-                        }
-                    };
-                    stack.push(AggregateFrame {
-                        ty: expected,
-                        opener,
-                        elem_ty,
-                        index: 0,
-                        values: Vec::new(),
-                    });
+                    return Err(Error::parse_at(
+                        format!(
+                            "constant expression type mismatch: got type '{got}' but expected '{}'",
+                            llparser_type_string(types, frame.ty)
+                        ),
+                        frame.open,
+                    ));
                 }
-                _ => {
-                    let value = self.parse_constant_inner(expected)?;
-                    let frame = stack.last_mut().expect("aggregate frame");
-                    frame.values.push(value);
-                    frame.index += 1;
-                    if !self.eat_punct(',')
-                        && let Some(root) = self.pop_aggregate_frame(&mut stack, false)?
-                    {
-                        return Ok(root);
-                    }
+            }
+            AggregateOpener::Struct | AggregateOpener::PackedStruct => {
+                let Some((fields, packed)) = types.struct_body(frame.ty) else {
+                    return Err(Error::parse_at(
+                        "constant expression type mismatch",
+                        frame.open,
+                    ));
+                };
+                if fields.len() != len {
+                    return Err(Error::parse_at(
+                        "initializer with struct type has wrong # elements",
+                        frame.open,
+                    ));
+                }
+                if packed != matches!(frame.opener, AggregateOpener::PackedStruct) {
+                    return Err(Error::parse_at(
+                        "packed'ness of initializer and type don't match",
+                        frame.open,
+                    ));
+                }
+                if let Some(index) = frame.mismatch {
+                    return Err(Error::parse_at(
+                        format!(
+                            "element {index} of struct initializer doesn't match struct element type"
+                        ),
+                        frame.open,
+                    ));
                 }
             }
         }
+        Ok(())
     }
 
     /// Closes the top frame unless `closed` is already true, attaches it to
@@ -13140,6 +13276,7 @@ impl<'a> Parser<'a> {
                     self.expect_punct('>')?;
                 }
             }
+            self.check_aggregate_frame(&frame)?;
             let (id, created) = match (frame.opener, frame.values.is_empty()) {
                 (AggregateOpener::Array, true) => (self.module.const_poison(frame.ty), false),
                 (AggregateOpener::Vector, true) => (self.module.const_undef(frame.ty), false),
@@ -13155,7 +13292,6 @@ impl<'a> Parser<'a> {
                 return Ok(Some(id));
             };
             parent.values.push(id);
-            parent.index += 1;
             if self.eat_punct(',') {
                 return Ok(None);
             }

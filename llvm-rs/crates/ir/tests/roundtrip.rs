@@ -7991,3 +7991,168 @@ fn uselistorder_checks_like_llparser() {
         assert!(module.use_list_orders.is_empty(), "{directive}");
     }
 }
+
+/// Asserts that `source` is rejected with C++ llvm-as's message at its
+/// line and column, given as `line:col: message`.
+fn assert_rejected_like_llparser(source: &str, expected: &str) {
+    let error = parse_module(source).expect_err(source);
+    let rendered = error.render("test.ll", source);
+    let (at, message) = expected
+        .split_once(": ")
+        .expect("expected is `line:col: message`");
+    let want = format!("test.ll:{at}: error: parse error: {message}\n");
+    assert!(
+        rendered.starts_with(&want),
+        "{source}\nwant: {want}got:  {rendered}"
+    );
+}
+
+#[test]
+fn aggregate_constant_element_types_are_checked_like_llparser() {
+    // LLParser parses each element with its written type, then checks the
+    // elements against the first (arrays, vectors) or the struct fields,
+    // and the built constant against the written type. Messages and
+    // columns are C++ llvm-as's; the array and vector ones lack the
+    // closing quote there too.
+    for (source, expected) in [
+        (
+            "@g = global [2 x i32] [i32 1, i64 2]\n",
+            "1:24: array element #1 is not of type 'i32",
+        ),
+        (
+            "@g = global { i32, i8 } { i32 1, i32 2 }\n",
+            "1:25: element 1 of struct initializer doesn't match struct element type",
+        ),
+        (
+            "@g = global <2 x i32> <i32 1, i64 2>\n",
+            "1:24: vector element #1 is not of type 'i32",
+        ),
+        (
+            "@g = global <{ i32, i8 }> <{ i32 1, i32 2 }>\n",
+            "1:27: element 1 of struct initializer doesn't match struct element type",
+        ),
+        (
+            "@g = global { i32, i8 } <{ i32 1, i8 2 }>\n",
+            "1:25: packed'ness of initializer and type don't match",
+        ),
+        (
+            "@g = global <{ i32, i8 }> { i32 1, i8 2 }\n",
+            "1:27: packed'ness of initializer and type don't match",
+        ),
+        (
+            "@g = global { i32, i8 } { i32 1 }\n",
+            "1:25: initializer with struct type has wrong # elements",
+        ),
+        (
+            "@g = global { i32 } { i32 1, i32 2 }\n",
+            "1:21: initializer with struct type has wrong # elements",
+        ),
+        (
+            "@g = global i32 { i32 1 }\n",
+            "1:17: constant expression type mismatch",
+        ),
+        (
+            "@g = global [2 x i32] [i32 1]\n",
+            "1:23: constant expression type mismatch: got type '[1 x i32]' but expected '[2 x i32]'",
+        ),
+        (
+            "@g = global [2 x i32] [i64 1, i64 2]\n",
+            "1:23: constant expression type mismatch: got type '[2 x i64]' but expected '[2 x i32]'",
+        ),
+        (
+            "@g = global <2 x i32> [i32 1, i32 2]\n",
+            "1:23: constant expression type mismatch: got type '[2 x i32]' but expected '<2 x i32>'",
+        ),
+        (
+            "@g = global [2 x i32] <i32 1, i32 2>\n",
+            "1:23: constant expression type mismatch: got type '<2 x i32>' but expected '[2 x i32]'",
+        ),
+        (
+            "@g = global <vscale x 2 x i32> <i32 1, i32 2>\n",
+            "1:32: constant expression type mismatch: got type '<2 x i32>' but expected '<vscale x 2 x i32>'",
+        ),
+        (
+            "@g = global [2 x i32] []\n",
+            "1:23: invalid empty array initializer",
+        ),
+        (
+            "@g = global <2 x i32> <>\n",
+            "1:23: constant vector must not be empty",
+        ),
+        (
+            "@g = global <1 x i32> <[1 x i32] [i32 1]>\n",
+            "1:24: vector elements must have integer, byte, pointer or floating point type",
+        ),
+        // Nested aggregates: the inner one is checked against its own
+        // written type when it closes.
+        (
+            "@g = global [2 x [1 x i32]] [[1 x i32] [i32 1], [1 x i64] [i64 2]]\n",
+            "1:30: array element #1 is not of type '[1 x i32]",
+        ),
+        (
+            "@g = global [2 x [1 x i32]] [[1 x i32] [i32 1], [1 x i32] [i64 2]]\n",
+            "1:59: constant expression type mismatch: got type '[1 x i64]' but expected '[1 x i32]'",
+        ),
+        (
+            "@g = global [1 x { i32, i8 }] [{ i32, i32 } { i32 1, i32 2 }]\n",
+            "1:31: constant expression type mismatch: got type '[1 x { i32, i32 }]' but expected '[1 x { i32, i8 }]'",
+        ),
+        (
+            "@g = global [2 x <{ i8, i32 }>] [<{ i8, i32 }> <{ i8 1, i32 2 }>, <{ i8, i32 }> <{ i8 1, i8 2 }>]\n",
+            "1:81: element 1 of struct initializer doesn't match struct element type",
+        ),
+        (
+            "@g = global { [2 x i32] } { [2 x i32] [i32 1, i8 2] }\n",
+            "1:40: array element #1 is not of type 'i32",
+        ),
+        (
+            "@g = global [2 x ptr] [ptr null, i32 0]\n",
+            "1:24: array element #1 is not of type 'ptr",
+        ),
+        // getTypeString spells a named struct at the top with its body.
+        (
+            "%T = type { i32, i8 }\n@g = global [2 x %T] [%T { i32 1, i8 2 }, { i32, i8 } zeroinitializer]\n",
+            "2:23: array element #1 is not of type '%T = type { i32, i8 }",
+        ),
+        // `c"..."` is `[N x i8]` (`[N x b8]` for bytes).
+        (
+            "@g = global [2 x i8] c\"abc\"\n",
+            "1:22: constant expression type mismatch: got type '[3 x i8]' but expected '[2 x i8]'",
+        ),
+        (
+            "@g = global [1 x b16] c\"a\"\n",
+            "1:23: constant expression type mismatch: got type '[1 x b8]' but expected '[1 x b16]'",
+        ),
+        // The same constants as instruction operands and in metadata.
+        (
+            "define void @f(ptr %p) {\n  store [2 x i32] [i32 1, i8 2], ptr %p\n  ret void\n}\n",
+            "2:20: array element #1 is not of type 'i32",
+        ),
+        (
+            "define { i32, i8 } @f() {\n  ret { i32, i8 } { i32 1, i16 2 }\n}\n",
+            "2:19: element 1 of struct initializer doesn't match struct element type",
+        ),
+        (
+            "define <2 x i32> @f() {\n  %x = add <2 x i32> <i32 1, i64 2>, zeroinitializer\n  ret <2 x i32> %x\n}\n",
+            "2:23: vector element #1 is not of type 'i32",
+        ),
+        (
+            "!named = !{!0}\n!0 = !{[2 x i32] [i32 1, i64 2]}\n",
+            "2:19: array element #1 is not of type 'i32",
+        ),
+    ] {
+        assert_rejected_like_llparser(source, expected);
+    }
+    for source in [
+        "@g = global [0 x i32] []\n",
+        "@g = global {} {}\n",
+        "@g = global [1 x [0 x i32]] [[0 x i32] []]\n",
+        "@g = global [1 x b8] c\"a\"\n",
+        "%T = type { i32, i8 }\n@g = global [2 x %T] [%T { i32 1, i8 2 }, %T zeroinitializer]\n",
+        "@g = global [2 x <2 x i32>] [<2 x i32> <i32 1, i32 2>, <2 x i32> splat (i32 3)]\n",
+        "@g = global [2 x <{ i8, i32 }>] [<{ i8, i32 }> <{ i8 1, i32 2 }>, <{ i8, i32 }> <{ i8 1, i32 2 }>]\n",
+        "@g = global { ptr, i32 } { ptr @h, i32 1 }\n@h = global i32 0\n",
+    ] {
+        roundtrip(source);
+    }
+}
