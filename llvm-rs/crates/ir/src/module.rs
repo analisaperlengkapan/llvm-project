@@ -986,6 +986,7 @@ pub struct Module {
     slot_text: String,
     slot_text_starts: Vec<u32>,
     sync_scopes: Vec<Symbol>,
+    sync_scope_ids: FastHashMap<Symbol, u8>,
     pub use_list_orders: Vec<UseListOrder>,
 }
 
@@ -1305,14 +1306,15 @@ impl Module {
     pub fn intern_sync_scope(&mut self, name: &str) -> Option<u8> {
         const MAX_CUSTOM: usize = u8::MAX as usize - 2;
         let symbol = self.intern(name);
-        if let Some(index) = self.sync_scopes.iter().position(|scope| *scope == symbol) {
-            return Some(index as u8);
+        if let Some(&index) = self.sync_scope_ids.get(&symbol) {
+            return Some(index);
         }
         if self.sync_scopes.len() >= MAX_CUSTOM {
             return None;
         }
         let index = self.sync_scopes.len() as u8;
         self.sync_scopes.push(symbol);
+        self.sync_scope_ids.insert(symbol, index);
         Some(index)
     }
 
@@ -3497,18 +3499,25 @@ impl Module {
         self.module_flag_value(b"SemanticInterposition") == Some(1)
     }
 
-    fn function_has_attribute(&self, function: &Function, name: &str) -> bool {
-        let group_has = |group: u32| {
-            self.attr_group_text(group).is_some_and(|text| {
-                text.split_whitespace()
-                    .any(|token| token.trim_matches(|ch| matches!(ch, '{' | '}' | ',')) == name)
+    fn function_has_noipa(
+        &self,
+        function: &Function,
+        group_cache: &mut FastHashMap<u32, bool>,
+    ) -> bool {
+        let group_has = |group: u32, cache: &mut FastHashMap<u32, bool>| {
+            *cache.entry(group).or_insert_with(|| {
+                self.attr_group_text(group).is_some_and(|text| {
+                    text.split_whitespace().any(|token| {
+                        token.trim_matches(|ch| matches!(ch, '{' | '}' | ',')) == "noipa"
+                    })
+                })
             })
         };
         // A resolved group already contains every attribute in `attrs`.
         if let Some(group) = function.attr_group() {
-            return group_has(group);
+            return group_has(group, group_cache);
         }
-        if function.attrs.iter().any(|attr| attr.0.trim() == name) {
+        if function.attrs.iter().any(|attr| attr.0.trim() == "noipa") {
             return true;
         }
         function.attrs.iter().any(|attr| {
@@ -3516,7 +3525,7 @@ impl Module {
                 .trim()
                 .strip_prefix('#')
                 .and_then(|id| id.parse().ok())
-                .is_some_and(group_has)
+                .is_some_and(|group| group_has(group, group_cache))
         })
     }
 
@@ -3526,8 +3535,13 @@ impl Module {
             || (function.visibility.implies_dso_local() && function.linkage != Linkage::ExternWeak)
     }
 
-    fn function_is_interposable(&self, function: &Function, semantic_interposition: bool) -> bool {
-        (!function.is_declaration && self.function_has_attribute(function, "noipa"))
+    fn function_is_interposable(
+        &self,
+        function: &Function,
+        semantic_interposition: bool,
+        noipa_groups: &mut FastHashMap<u32, bool>,
+    ) -> bool {
+        (!function.is_declaration && self.function_has_noipa(function, noipa_groups))
             || function.linkage.is_interposable()
             || (!self.function_is_dso_local(function) && semantic_interposition)
     }
@@ -3751,6 +3765,8 @@ impl Module {
         let mut attach_stack: Vec<MetadataId> = Vec::new();
         let mut attach_visited: FastHashSet<MetadataId> = FastHashSet::default();
         let mut interposable: FastHashMap<FuncId, bool> = FastHashMap::default();
+        // Many callees can share one wide attribute group.
+        let mut noipa_groups: FastHashMap<u32, bool> = FastHashMap::default();
         // A callee may be called many times; find its debug subprogram once.
         let mut dbg_subprograms: FastHashMap<FuncId, bool> = FastHashMap::default();
         for (_, function) in self.functions.iter() {
@@ -3769,6 +3785,7 @@ impl Module {
             let Some(function_sp) = function_sp else {
                 continue;
             };
+            let mut swiftasync_params: Option<Vec<bool>> = None;
             for (inst_id, inst) in function.insts.iter() {
                 let inst_metadata = function.inst_metadata.get(inst_id);
                 for record in inst_metadata.debug_records {
@@ -3791,9 +3808,20 @@ impl Module {
                         Some(Metadata::LocalValue { local, .. }) => {
                             let index = *local as usize;
                             index < function.param_count()
-                                && function.param_attrs_arc(index).is_some_and(|attrs| {
-                                    attrs.iter().any(|attr| attr.0.contains("swiftasync"))
-                                })
+                                && swiftasync_params
+                                    .get_or_insert_with(|| {
+                                        (0..function.param_count())
+                                            .map(|index| {
+                                                function
+                                                    .param_attrs(index)
+                                                    .iter()
+                                                    .any(|attr| attr.0.contains("swiftasync"))
+                                            })
+                                            .collect()
+                                    })
+                                    .get(index)
+                                    .copied()
+                                    .unwrap_or(false)
                         }
                         Some(Metadata::Value { value, .. }) => matches!(
                             self.constant(*value).kind,
@@ -3817,7 +3845,11 @@ impl Module {
                 {
                     let callee = &self.functions[callee_id];
                     let is_interposable = *interposable.entry(callee_id).or_insert_with(|| {
-                        self.function_is_interposable(callee, semantic_interposition)
+                        self.function_is_interposable(
+                            callee,
+                            semantic_interposition,
+                            &mut noipa_groups,
+                        )
                     });
                     let has_dbg_subprogram =
                         *dbg_subprograms.entry(callee_id).or_insert_with(|| {
@@ -3856,6 +3888,11 @@ impl Module {
                         )
                     {
                         return true;
+                    }
+                    // Only a `!dbg` location can fail this walk; a tuple's
+                    // location children are ignored for every other kind.
+                    if kind != crate::inst::DEBUG_LOC_KIND {
+                        continue;
                     }
                     attach_stack.clear();
                     attach_stack.push(node);
@@ -5090,6 +5127,53 @@ impl Module {
         }
     }
 
+    fn legacy_loop_mapping(&self, node: MetadataId) -> Option<Vec<(&'static str, MetadataId)>> {
+        let Metadata::Node { operands, .. } = self.metadata(node) else {
+            return None;
+        };
+        let mut mapped = Vec::new();
+        for operand in operands {
+            let MetadataOperand::Node(child) = operand else {
+                continue;
+            };
+            if *child == node {
+                continue;
+            }
+            let Metadata::Node {
+                operands: child_operands,
+                ..
+            } = self.metadata(*child)
+            else {
+                continue;
+            };
+            let [key_operand, value_operand] = child_operands.as_slice() else {
+                continue;
+            };
+            let (MetadataOperand::Inline(key) | MetadataOperand::Node(key)) = key_operand else {
+                continue;
+            };
+            let (MetadataOperand::Inline(value) | MetadataOperand::Node(value)) = value_operand
+            else {
+                continue;
+            };
+            let Metadata::String(key) = self.metadata(*key) else {
+                continue;
+            };
+            let key = match key.as_ref() {
+                b"llvm.vectorizer.unroll" => "llvm.loop.interleave.count",
+                b"llvm.vectorizer.width" => "llvm.loop.vectorize.width",
+                b"llvm.vectorizer.enable" => "llvm.loop.vectorize.enable",
+                _ => continue,
+            };
+            if let Some(existing) = mapped.iter_mut().find(|(old, _)| *old == key) {
+                existing.1 = *value;
+            } else {
+                mapped.push((key, *value));
+            }
+        }
+        (!mapped.is_empty()).then_some(mapped)
+    }
+
     /// Rewrites the pre-LLVM-7 `llvm.vectorizer.*` loop metadata onto the
     /// modern `llvm.loop.*` keys, wrapping the old loop node.
     pub fn upgrade_legacy_loop_metadata(&mut self) {
@@ -5103,88 +5187,63 @@ impl Module {
                 }
             }
         }
-        let mut updates = Vec::new();
+        let mut updates: FastHashMap<(FuncId, InstId), Vec<(MetadataAttachment, MetadataId)>> =
+            FastHashMap::default();
+        let mut wrappers: FastHashMap<MetadataId, Option<MetadataId>> = FastHashMap::default();
         for (function_id, inst_id, attachment) in candidates {
-            let Metadata::Node { operands, .. } = self.metadata(attachment.node) else {
+            let wrapper = match wrappers.get(&attachment.node) {
+                Some(wrapper) => *wrapper,
+                None => {
+                    let wrapper = self.upgraded_legacy_loop_node(attachment.node);
+                    wrappers.insert(attachment.node, wrapper);
+                    wrapper
+                }
+            };
+            let Some(wrapper) = wrapper else {
                 continue;
             };
-            let mut mapped = Vec::new();
-            for operand in operands {
-                let MetadataOperand::Node(child) = operand else {
-                    continue;
-                };
-                if *child == attachment.node {
-                    continue;
-                }
-                let Metadata::Node {
-                    operands: child_operands,
-                    ..
-                } = self.metadata(*child)
-                else {
-                    continue;
-                };
-                let [key_operand, value_operand] = child_operands.as_slice() else {
-                    continue;
-                };
-                let (MetadataOperand::Inline(key) | MetadataOperand::Node(key)) = key_operand
-                else {
-                    continue;
-                };
-                let (MetadataOperand::Inline(value) | MetadataOperand::Node(value)) = value_operand
-                else {
-                    continue;
-                };
-                let Metadata::String(key) = self.metadata(*key) else {
-                    continue;
-                };
-                let key = match key.as_ref() {
-                    b"llvm.vectorizer.unroll" => "llvm.loop.interleave.count",
-                    b"llvm.vectorizer.width" => "llvm.loop.vectorize.width",
-                    b"llvm.vectorizer.enable" => "llvm.loop.vectorize.enable",
-                    _ => continue,
-                };
-                if let Some(existing) = mapped.iter_mut().find(|(old, _)| *old == key) {
-                    existing.1 = *value;
-                } else {
-                    mapped.push((key, *value));
-                }
-            }
-            if mapped.is_empty() {
-                continue;
-            }
-            let enable_key = self.add_metadata_string(b"llvm.loop.vectorize.enable".to_vec());
-            let mut new_operands = vec![MetadataOperand::Node(attachment.node)];
-            let mut enable = None;
-            for (key, value) in mapped {
-                let key = self.add_metadata_string(key.as_bytes().to_vec());
-                let node = self.add_metadata(Metadata::Node {
-                    distinct: false,
-                    operands: vec![MetadataOperand::Inline(key), MetadataOperand::Inline(value)],
-                });
-                if key == enable_key {
-                    enable = Some(node);
-                }
-                new_operands.push(MetadataOperand::Node(node));
-            }
-            if let Some(enable) = enable {
-                new_operands.push(MetadataOperand::Node(enable));
-            }
-            let wrapper = self.add_metadata(Metadata::Node {
-                distinct: false,
-                operands: new_operands,
-            });
-            updates.push((function_id, inst_id, attachment, wrapper));
+            updates
+                .entry((function_id, inst_id))
+                .or_default()
+                .push((attachment, wrapper));
         }
-        for (function_id, inst_id, attachment, wrapper) in updates {
+        for ((function_id, inst_id), changes) in updates {
             let inst_metadata = &mut self.functions[function_id].inst_metadata;
             let mut metadata = inst_metadata.metadata_other_than_dbg(inst_id).to_vec();
-            for existing in &mut metadata {
-                if existing.kind == attachment.kind && existing.node == attachment.node {
-                    existing.node = wrapper;
+            for (attachment, wrapper) in changes {
+                for existing in &mut metadata {
+                    if existing.kind == attachment.kind && existing.node == attachment.node {
+                        existing.node = wrapper;
+                    }
                 }
             }
             inst_metadata.set_metadata_other_than_dbg(inst_id, metadata);
         }
+    }
+
+    fn upgraded_legacy_loop_node(&mut self, node: MetadataId) -> Option<MetadataId> {
+        let mapped = self.legacy_loop_mapping(node)?;
+        let enable_key = self.add_metadata_string(b"llvm.loop.vectorize.enable".to_vec());
+        let mut new_operands = vec![MetadataOperand::Node(node)];
+        let mut enable = None;
+        for (key, value) in mapped {
+            let key = self.add_metadata_string(key.as_bytes().to_vec());
+            let node = self.add_metadata(Metadata::Node {
+                distinct: false,
+                operands: vec![MetadataOperand::Inline(key), MetadataOperand::Inline(value)],
+            });
+            if key == enable_key {
+                enable = Some(node);
+            }
+            new_operands.push(MetadataOperand::Node(node));
+        }
+        if let Some(enable) = enable {
+            new_operands.push(MetadataOperand::Node(enable));
+        }
+        Some(self.add_metadata(Metadata::Node {
+            distinct: false,
+            operands: new_operands,
+        }))
     }
 
     /// Returns true when the old named-metadata ObjC ARC marker is present.
@@ -6931,19 +6990,16 @@ impl Module {
                 ordered.insert(id, edges);
             }
             let mut moved: FastHashMap<FuncId, Vec<FuncId>> = FastHashMap::default();
+            let mut moved_seen: FastHashSet<(FuncId, FuncId)> = FastHashSet::default();
             for (from, _) in pairs {
                 let final_id = target[from.index()].unwrap_or(*from);
-                if final_id != *from {
-                    let list = moved.entry(final_id).or_default();
-                    if !list.contains(from) {
-                        list.push(*from);
-                    }
+                if final_id != *from && moved_seen.insert((final_id, *from)) {
+                    moved.entry(final_id).or_default().push(*from);
                 }
             }
             for final_id in &affected_final {
-                let list = moved.entry(*final_id).or_default();
-                if !list.contains(final_id) {
-                    list.push(*final_id);
+                if moved_seen.insert((*final_id, *final_id)) {
+                    moved.entry(*final_id).or_default().push(*final_id);
                 }
             }
             desired = Some(ordered);
@@ -11825,6 +11881,7 @@ pub fn upgrade_debug_intrinsics(module: &mut Module) {
         module: &mut Module,
         kind: &InstKind,
         debug_loc: MetadataId,
+        deref_cache: &mut FastHashMap<MetadataId, MetadataId>,
     ) -> Option<DebugRecord> {
         let InstKind::Call { data, .. } = kind else {
             return None;
@@ -11876,7 +11933,13 @@ pub fn upgrade_debug_intrinsics(module: &mut Module) {
                 record.location = metadata_arg(&data.args, 0);
                 record.variable = metadata_arg(&data.args, 1);
                 let expression = metadata_arg(&data.args, 2)?;
-                record.expression = Some(deref_expression(module, expression)?);
+                record.expression = Some(if let Some(&cached) = deref_cache.get(&expression) {
+                    cached
+                } else {
+                    let id = deref_expression(module, expression)?;
+                    deref_cache.insert(expression, id);
+                    id
+                });
             }
             "label" => {
                 record.kind = DebugRecordKind::Label;
@@ -11908,6 +11971,8 @@ pub fn upgrade_debug_intrinsics(module: &mut Module) {
         return;
     }
     let function_ids: Vec<_> = module.functions.iter().map(|(id, _)| id).collect();
+    // Many `llvm.dbg.addr` calls can share one wide `DIExpression`.
+    let mut deref_cache: FastHashMap<MetadataId, MetadataId> = FastHashMap::default();
     for function_id in function_ids {
         let block_ids: Vec<_> = module.functions[function_id]
             .blocks
@@ -11937,7 +12002,7 @@ pub fn upgrade_debug_intrinsics(module: &mut Module) {
                 if is_debug {
                     removed.push(inst_id);
                     if let Some(loc) = debug_loc
-                        && let Some(mut record) = record_for(module, &kind, loc)
+                        && let Some(mut record) = record_for(module, &kind, loc, &mut deref_cache)
                     {
                         if record.kind == DebugRecordKind::Declare
                             && let Some(expression) = record.expression

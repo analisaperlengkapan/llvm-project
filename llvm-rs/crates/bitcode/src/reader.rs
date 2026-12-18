@@ -635,9 +635,11 @@ fn read_bitcode_named_impl(
         attr_has_implicit_section: FastHashMap::default(),
         filled_pointer_attrs: FastHashMap::default(),
         param_needs_fill: FastHashMap::default(),
+        fixed_param_attrs: FastHashMap::default(),
         x86_byval_cache: FastHashMap::default(),
         without_align_cache: std::cell::RefCell::new(FastHashMap::default()),
         attr_lists: Vec::new(),
+        debug_info_version: None,
         need_upgrade_to_dgve: false,
         cu_subprograms: Vec::new(),
         attr_budget: bytes.len().saturating_mul(8).saturating_add(4096),
@@ -1066,6 +1068,9 @@ struct Reader {
     /// Whether each shared parameter attribute list names a type attribute,
     /// so a wide group shared by many functions is scanned once.
     param_needs_fill: FastHashMap<usize, (Arc<Vec<Attribute>>, bool)>,
+    /// `fix_legacy_param_attrs` results by list, pointee and `sret` type, so a
+    /// wide list shared by many parameters is copied once.
+    fixed_param_attrs: FastHashMap<(usize, Option<TypeId>, Option<TypeId>), Arc<Vec<Attribute>>>,
     /// The result of adding `byval(pointee)` to a shared parameter attribute
     /// list, so many x86_intrcc functions sharing a wide list are not copied
     /// once per function.
@@ -1076,6 +1081,9 @@ struct Reader {
     without_align_cache:
         std::cell::RefCell<FastHashMap<usize, (Arc<Vec<Attribute>>, Arc<Vec<Attribute>>)>>,
     attr_lists: Vec<AttributeList>,
+    /// `Module::debug_info_version`, computed once: every DISubprogram asks
+    /// for it, and each scan walks every module flag.
+    debug_info_version: Option<Option<u128>>,
     need_upgrade_to_dgve: bool,
     cu_subprograms: Vec<(MetadataId, MetadataId)>,
     attr_budget: usize,
@@ -4507,6 +4515,10 @@ impl Reader {
                 Type::Function { params, .. } => params.get(index).copied(),
                 _ => None,
             });
+        let cache_key = (Arc::as_ptr(attrs) as usize, pointee, sret_ty);
+        if let Some(fixed) = self.fixed_param_attrs.get(&cache_key) {
+            return Arc::clone(fixed);
+        }
         let mut fixed = attrs.as_ref().clone();
         for attr in &mut fixed {
             let Some(name) = TYPE_ATTRS
@@ -4525,7 +4537,9 @@ impl Reader {
             text.push(')');
             attr.0 = text;
         }
-        Arc::new(fixed)
+        let fixed = Arc::new(fixed);
+        self.fixed_param_attrs.insert(cache_key, Arc::clone(&fixed));
+        fixed
     }
 
     fn read_function_v1(&mut self, record: &Record) -> Result<()> {
@@ -4585,6 +4599,18 @@ impl Reader {
         } else {
             Arc::new(Vec::new())
         };
+        // One lookup per function: a param attribute list can name every
+        // parameter, and cloning the pointee list per entry was quadratic.
+        let old_param_types = self.old_function_param_types.get(&ptr_index).cloned();
+        let old_pointees = self
+            .old_function_param_pointees
+            .get(&ptr_index)
+            .cloned()
+            .or_else(|| {
+                self.old_type_elements
+                    .get(&ptr_index)
+                    .and_then(|index| self.old_function_param_pointees.get(index).cloned())
+            });
         for (index, attrs) in attr_list.iter() {
             match *index {
                 0 => function.ret_attrs = attrs.clone(),
@@ -4597,17 +4623,6 @@ impl Reader {
                 _ => {
                     let param = *index as usize - 1;
                     if param < function.param_count() {
-                        let old_param_types =
-                            self.old_function_param_types.get(&ptr_index).cloned();
-                        let old_pointees = self
-                            .old_function_param_pointees
-                            .get(&ptr_index)
-                            .cloned()
-                            .or_else(|| {
-                                self.old_type_elements.get(&ptr_index).and_then(|index| {
-                                    self.old_function_param_pointees.get(index).cloned()
-                                })
-                            });
                         let attrs = self.fix_legacy_param_attrs(
                             &function,
                             param,
@@ -5962,6 +5977,15 @@ impl Reader {
         Ok(())
     }
 
+    fn debug_info_version(&mut self) -> Option<u128> {
+        if let Some(version) = self.debug_info_version {
+            return version;
+        }
+        let version = self.module.debug_info_version();
+        self.debug_info_version = Some(version);
+        version
+    }
+
     fn read_debug_subprogram(&mut self, record: &Record) -> Result<()> {
         if record.operands.len() < 18 {
             return Err(Error::bitcode("invalid DISubprogram record"));
@@ -5969,7 +5993,7 @@ impl Reader {
         let operands = &record.operands;
         let has_unit = operands.at(0)? & 2 != 0;
         let has_sp_flags = operands.at(0)? & 4 != 0;
-        if !has_sp_flags && self.module.debug_info_version().unwrap_or(0) < 5 {
+        if !has_sp_flags && self.debug_info_version().unwrap_or(0) < 5 {
             let mut sp_flags = 0;
             if operands.at(7)? != 0 {
                 sp_flags |= 4;
@@ -6658,6 +6682,9 @@ impl Reader {
                             "duplicate named metadata `!{name}`"
                         )));
                     }
+                    if name == "llvm.module.flags" {
+                        self.debug_info_version = None;
+                    }
                     index += 1;
                 }
                 METADATA_LOCATION => self.read_debug_location(record)?,
@@ -6787,6 +6814,9 @@ impl Reader {
     }
 
     fn read_metadata_attachments(&mut self, block: &Block, state: &mut FuncState) -> Result<()> {
+        // Records for one instruction are merged together: merging each record
+        // as it arrives rebuilds the attachment index for every record.
+        let mut pending: FastHashMap<InstId, Vec<MetadataAttachment>> = FastHashMap::default();
         for record in block.records() {
             if record.code != METADATA_ATTACHMENT {
                 continue;
@@ -6812,8 +6842,9 @@ impl Reader {
                 .try_get(inst)
                 .ok_or_else(|| Error::bitcode("metadata attachment instruction is out of range"))?;
             let attachments = self.decode_attachment_pairs(record.operands.slice(1..)?)?;
-            // Merged in place: copying the list for each record was
-            // quadratic in the records for one instruction.
+            pending.entry(inst).or_default().extend(attachments);
+        }
+        for (inst, attachments) in pending {
             self.module.functions[state.id]
                 .inst_metadata
                 .merge_metadata(inst, attachments);
@@ -12621,11 +12652,13 @@ mod tests {
             attr_has_implicit_section: FastHashMap::default(),
             filled_pointer_attrs: FastHashMap::default(),
             param_needs_fill: FastHashMap::default(),
+            fixed_param_attrs: FastHashMap::default(),
             x86_byval_cache: FastHashMap::default(),
             without_align_cache: std::cell::RefCell::new(FastHashMap::default()),
             asm_cpu: None,
             asm_features: None,
             attr_lists: Vec::new(),
+            debug_info_version: None,
             need_upgrade_to_dgve: false,
             cu_subprograms: Vec::new(),
             attr_budget: 4096,
