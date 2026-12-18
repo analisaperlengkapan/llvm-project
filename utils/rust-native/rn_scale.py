@@ -934,9 +934,14 @@ def bit_count_spellings(n):
     # Many differently spelled declarations of one ctlz overload, each with
     # a call: all are remangled to llvm.ctlz.i32 and merged into one, so
     # merging must not walk the module once per declaration.
-    s = "".join(f"declare i32 @llvm.ctlz.old{k}(i32, i1)\n" for k in range(n))
+    # Fixed-width names keep the 8N source exactly 8x the N source.
+    width = 5  # the shape base is 2000, so 8N is 16000
+    s = "".join(
+        f"declare i32 @llvm.ctlz.old{k:0{width}d}(i32, i1)\n" for k in range(n)
+    )
     for k in range(n):
-        s += f"define i32 @f{k}(i32 %x) {{\n  %r = call i32 @llvm.ctlz.old{k}(i32 %x, i1 false)\n  ret i32 %r\n}}\n"
+        name = f"{k:0{width}d}"
+        s += f"define i32 @f{name}(i32 %x) {{\n  %r = call i32 @llvm.ctlz.old{name}(i32 %x, i1 false)\n  ret i32 %r\n}}\n"
     return s
 
 
@@ -946,13 +951,17 @@ def bit_count_spellings_with_orders(n):
     # also has a use-list directive. Recording which declarations contribute
     # to the one survivor's new order must not scan the contributors once per
     # declaration.
-    s = "".join(f"declare i32 @llvm.ctlz.old{k}(i32, i1)\n" for k in range(n))
+    width = 5  # the shape base is 2000, so 8N is 16000
+    s = "".join(
+        f"declare i32 @llvm.ctlz.old{k:0{width}d}(i32, i1)\n" for k in range(n)
+    )
     for k in range(n):
-        s += f"define i32 @f{k}(i32 %x) {{\n"
-        s += f"  %a = call i32 @llvm.ctlz.old{k}(i32 %x, i1 false)\n"
-        s += f"  %r = call i32 @llvm.ctlz.old{k}(i32 %a, i1 false)\n"
+        name = f"{k:0{width}d}"
+        s += f"define i32 @f{name}(i32 %x) {{\n"
+        s += f"  %a = call i32 @llvm.ctlz.old{name}(i32 %x, i1 false)\n"
+        s += f"  %r = call i32 @llvm.ctlz.old{name}(i32 %a, i1 false)\n"
         s += "  ret i32 %r\n}\n"
-        s += f"uselistorder ptr @llvm.ctlz.old{k}, {{ 1, 0 }}\n"
+        s += f"uselistorder ptr @llvm.ctlz.old{name}, {{ 1, 0 }}\n"
     return s
 
 
