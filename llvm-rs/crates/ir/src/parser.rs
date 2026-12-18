@@ -87,6 +87,7 @@ pub struct PrefixParse<'a> {
 pub fn parse_prefix(source: &str) -> core::result::Result<PrefixParse<'_>, ParseError> {
     let mut parser = Parser::new(Lexer::new(source));
     parser.record_uses = source.contains("uselistorder");
+    parser.intern_exprs = parser.record_uses;
     parser
         .module
         .functions
@@ -169,6 +170,7 @@ pub fn parse_module_with_release<'a>(
 ) -> core::result::Result<Module, ParseError> {
     let mut parser = Parser::new(Lexer::new(source));
     parser.record_uses = source.contains("uselistorder");
+    parser.intern_exprs = parser.record_uses;
     parser.release = Some(Box::new(release));
     parser
         .module
@@ -7090,6 +7092,15 @@ struct Parser<'a> {
     use_orders: FastHashMap<UseKey, UseOrder>,
     uselistorder: Vec<UseListOrder>,
     record_uses: bool,
+    /// LLVM uniques constant expressions, so a repeated expression is one
+    /// value whose operands are used once. Only modules with `uselistorder`
+    /// directives intern them, as nothing else can observe the difference.
+    intern_exprs: bool,
+    const_exprs: FastHashMap<(TypeId, ConstExpr), ConstId>,
+    /// Uses seen while a constant is parsed; they are dropped when the
+    /// constant turns out to be one that already exists.
+    const_depth: u32,
+    pending_uses: Vec<UseKey>,
     saw_debug_record: bool,
     saw_debug_intrinsic: bool,
     forward_global_types: FastHashMap<Symbol, TypeId>,
@@ -7155,6 +7166,10 @@ impl<'a> Parser<'a> {
             use_orders: FastHashMap::default(),
             uselistorder: Vec::new(),
             record_uses: true,
+            intern_exprs: false,
+            const_exprs: FastHashMap::default(),
+            const_depth: 0,
+            pending_uses: Vec::new(),
             saw_debug_record: false,
             saw_debug_intrinsic: false,
             forward_global_types: FastHashMap::default(),
@@ -7419,7 +7434,14 @@ impl<'a> Parser<'a> {
         self.expect_eol()?;
         // ConstantData (integers, floats, null, undef, poison, zero) has no
         // use list in C++: `sortUseListOrder` ignores the directive.
-        if matches!(key, Some(UseKey::Const(_))) {
+        // Arrays and vectors of simple numbers are ConstantDataSequential.
+        if let Some(UseKey::Const(id)) = key
+            && (self.is_constant_data_sequential(id)
+                || !matches!(
+                    self.module.constant(id).kind,
+                    ConstKind::Aggregate(_) | ConstKind::Expr(_)
+                ))
+        {
             return Ok(());
         }
         if !label && let Some(key) = key {
@@ -7433,6 +7455,31 @@ impl<'a> Parser<'a> {
             block,
         });
         Ok(())
+    }
+
+    /// `ConstantDataSequential::isElementTypeCompatible` with only integer
+    /// and floating-point elements: such an aggregate is ConstantData.
+    fn is_constant_data_sequential(&self, id: ConstId) -> bool {
+        let constant = self.module.constant(id);
+        let ConstKind::Aggregate(elements) = &constant.kind else {
+            return false;
+        };
+        let elem = match self.module.types.get(constant.ty) {
+            Type::Array { elem, .. } | Type::Vector { elem, .. } => *elem,
+            _ => return false,
+        };
+        matches!(
+            self.module.types.get(elem),
+            Type::Int(8 | 16 | 32 | 64)
+                | Type::Float(
+                    FloatKind::Half | FloatKind::BFloat | FloatKind::Float | FloatKind::Double
+                )
+        ) && elements.iter().all(|element| {
+            matches!(
+                self.module.constant(*element).kind,
+                ConstKind::Int(_) | ConstKind::Float(_)
+            )
+        })
     }
 
     /// LLParser `parseUseListOrderIndexes`: the list is checked on its own,
@@ -11997,7 +12044,50 @@ impl<'a> Parser<'a> {
         if !self.record_uses {
             return;
         }
+        if self.const_depth > 0 {
+            self.pending_uses.push(key);
+            return;
+        }
         self.use_orders.entry(key).or_default().record();
+    }
+
+    /// Parses a constant, reusing an identical constant expression.
+    ///
+    /// LLParser builds each expression through `ConstantExpr::get`, which
+    /// returns the existing expression: its operands gain no new uses.
+    fn parse_constant_inner(&mut self, ty: TypeId) -> Result<ConstId> {
+        if !self.intern_exprs {
+            return self.parse_constant_value(ty);
+        }
+        let before = self.module.constants.len();
+        let pending = self.pending_uses.len();
+        self.const_depth += 1;
+        let result = self.parse_constant_value(ty);
+        self.const_depth -= 1;
+        let mut id = result?;
+        if id.index() >= before
+            && let ConstKind::Expr(expr) = &self.module.constant(id).kind
+        {
+            let key = (self.module.constant(id).ty, expr.clone());
+            match self.const_exprs.entry(key) {
+                std::collections::hash_map::Entry::Occupied(entry) => {
+                    if id.index() + 1 == self.module.constants.len() {
+                        self.module.constants.pop();
+                    }
+                    id = *entry.get();
+                    self.pending_uses.truncate(pending);
+                }
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(id);
+                }
+            }
+        }
+        if self.const_depth == 0 {
+            for key in std::mem::take(&mut self.pending_uses) {
+                self.use_orders.entry(key).or_default().record();
+            }
+        }
+        Ok(id)
     }
 
     fn constant_use_key(&self, id: ConstId) -> Option<UseKey> {
@@ -12010,9 +12100,12 @@ impl<'a> Parser<'a> {
             | ConstKind::Null
             | ConstKind::Undef
             | ConstKind::Poison
-            | ConstKind::ZeroInitializer => UseKey::Const(id),
-            ConstKind::Aggregate(_)
-            | ConstKind::String(_)
+            | ConstKind::ZeroInitializer
+            | ConstKind::Aggregate(_) => UseKey::Const(id),
+            // Without interning, a repeated expression is a second constant
+            // and its uses cannot be counted as LLParser counts them.
+            ConstKind::Expr(_) if self.intern_exprs => UseKey::Const(id),
+            ConstKind::String(_)
             | ConstKind::MetadataString(_)
             | ConstKind::Expr(_)
             | ConstKind::BlockAddress { .. }
@@ -12062,7 +12155,7 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
-    fn parse_constant_inner(&mut self, ty: TypeId) -> Result<ConstId> {
+    fn parse_constant_value(&mut self, ty: TypeId) -> Result<ConstId> {
         let token = self.take();
         let span = token.span;
         let quoted = token.quoted;

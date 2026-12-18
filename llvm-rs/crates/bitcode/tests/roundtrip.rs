@@ -3258,6 +3258,54 @@ fn metadata_references_are_not_uses_for_uselistorder() {
 }
 
 #[test]
+fn uselistorder_applies_to_a_constant_expression() {
+    // LLParser uniques the expression, so both stores use one value whose
+    // use list the directive orders, at module level or in the function.
+    let body = "@g = global i32 0\n\
+                define void @f() {\n  store i32 1, ptr getelementptr (i8, ptr @g, i64 1)\n\
+                store i32 2, ptr getelementptr (i8, ptr @g, i64 1)\n  ret void\n";
+    let directive = "uselistorder ptr getelementptr (i8, ptr @g, i64 1), { 1, 0 }\n";
+    for source in [
+        format!("{body}}}\n{directive}"),
+        format!("{body}  {directive}}}\n"),
+    ] {
+        let mut module = parse_module(&source).expect("parse");
+        assert_eq!(module.use_list_orders.len(), 1, "{source}");
+        assert_eq!(
+            module.bitcode_use_list_record(&module.use_list_orders[0]),
+            Some(vec![1, 0]),
+            "{source}"
+        );
+        let bytes = write_bitcode(&mut module).expect("write");
+        let read = read_bitcode(&bytes).expect("read");
+        assert_eq!(read.use_list_orders.len(), 1, "{source}");
+    }
+}
+
+#[test]
+fn a_repeated_constant_expression_uses_its_operands_once() {
+    // @g has two uses: the uniqued expression and the last store.
+    let source = "@g = global i32 0\n\
+                  define void @f() {\n  store i32 1, ptr getelementptr (i8, ptr @g, i64 1)\n\
+                  store i32 2, ptr getelementptr (i8, ptr @g, i64 1)\n  store i32 3, ptr @g\n\
+                  ret void\n}\nuselistorder ptr @g, { 1, 0 }\n";
+    let module = parse_module(source).expect("parse");
+    assert_eq!(module.use_list_orders.len(), 1);
+    // Ranks in creation order: the expression's use, then the store's.
+    assert_eq!(module.use_list_orders[0].indices, vec![0, 1]);
+}
+
+#[test]
+fn uselistorder_on_constant_data_aggregate_is_ignored() {
+    // [2 x i32] of integers is a ConstantDataArray, which has no use list.
+    let source = "define void @f() {\n  store [2 x i32] [i32 1, i32 2], ptr null\n\
+                  store [2 x i32] [i32 1, i32 2], ptr null\n  ret void\n}\n\
+                  uselistorder [2 x i32] [i32 1, i32 2], { 1, 0 }\n";
+    let module = parse_module(source).expect("parse");
+    assert!(module.use_list_orders.is_empty());
+}
+
+#[test]
 fn basic_type_null_and_zero_size_stay_distinct() {
     let mut module = parse_module(
         r#"

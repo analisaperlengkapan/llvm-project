@@ -23,7 +23,7 @@ pub type InstId = llvm_rust_support::Idx<Instruction>;
 pub type AggregateIndices = Arc<[u32]>;
 
 /// Integer binary operators.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BinOp {
     Add,
     Sub,
@@ -120,7 +120,7 @@ impl UnOp {
 }
 
 /// Cast operators.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CastOp {
     Trunc,
     ZExt,
@@ -502,7 +502,7 @@ pub fn alignment_value(align: Alignment) -> Option<u64> {
 }
 
 /// One `getelementptr` index.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct GepIndex {
     pub ty: TypeId,
     pub value: Operand,
