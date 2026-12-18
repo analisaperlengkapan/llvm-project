@@ -1,7 +1,7 @@
 {
  "schema": 1,
  "generated_by": "utils/rust-native/rn_lit.py",
- "upstream_base": "591f81f9cc44ac1a2116cd569b8484b04b4ec0c9",
+ "upstream_base": "d049f49a266580bcf95fc2bec6722dfdc89bbe88",
  "substitutions": {
   "llvm-as": "llvm-as-rust",
   "llvm-dis": "llvm-dis-rust"
@@ -13,13 +13,13 @@
  ],
  "summary": {
   "all": {
-   "FAIL": 527,
+   "FAIL": 530,
    "PASS": 785,
    "UNSUPPORTED": 35,
    "XFAIL": 1
   },
   "exercising_rust_tools": {
-   "FAIL": 523,
+   "FAIL": 526,
    "PASS": 607,
    "UNSUPPORTED": 33,
    "XFAIL": 1
@@ -2134,6 +2134,10 @@
    "code": "PASS",
    "rust": true
   },
+  "Assembler/thinlto-sectioninfo.ll": {
+   "code": "FAIL",
+   "rust": true
+  },
   "Assembler/thinlto-summary-escaped-names.ll": {
    "code": "FAIL",
    "rust": true
@@ -2588,6 +2592,10 @@
   },
   "Bitcode/calling-conventions.3.2.ll": {
    "code": "PASS",
+   "rust": true
+  },
+  "Bitcode/captures-ret-upgrade.ll": {
+   "code": "FAIL",
    "rust": true
   },
   "Bitcode/case-ranges-3.3.ll": {
@@ -3348,6 +3356,10 @@
   },
   "Bitcode/upgrade-importedentity.ll": {
    "code": "PASS",
+   "rust": true
+  },
+  "Bitcode/upgrade-incompatible-call-attr-prof-23.1.ll": {
+   "code": "FAIL",
    "rust": true
   },
   "Bitcode/upgrade-incompatible-func-attr-11.0.ll": {
