@@ -3230,6 +3230,34 @@ fn a_use_list_the_reader_already_builds_gets_no_record() {
 }
 
 #[test]
+fn metadata_references_are_not_uses_for_uselistorder() {
+    // ValueAsMetadata and LocalAsMetadata do not use the value: the
+    // directive counts the two stores only, wherever the metadata is.
+    for source in [
+        "@g = global i32 0\n!named = !{!1}\n!1 = !{ptr @g}\n\
+         define void @f() {\n  store i32 1, ptr @g\n  store i32 2, ptr @g\n  ret void\n}\n\
+         uselistorder ptr @g, { 1, 0 }\n",
+        "@g = global i32 0\n\
+         define void @f() {\n  store i32 1, ptr @g\n  store i32 2, ptr @g, !foo !0\n  ret void\n}\n\
+         uselistorder ptr @g, { 1, 0 }\n!0 = !{ptr @g}\n",
+        "declare void @llvm.dbg.value(metadata, metadata, metadata)\n\
+         define void @f(i32 %x) {\n  %a = add i32 %x, 1\n\
+         call void @llvm.dbg.value(metadata i32 %x, metadata !1, metadata !DIExpression())\n\
+         %b = add i32 %x, 2\n  ret void\n  uselistorder i32 %x, { 1, 0 }\n}\n!1 = !{}\n",
+    ] {
+        let mut module = parse_module(source).expect("parse");
+        assert_eq!(
+            module.bitcode_use_list_record(&module.use_list_orders[0]),
+            Some(vec![1, 0]),
+            "{source}"
+        );
+        let bytes = write_bitcode(&mut module).expect("write");
+        let read = read_bitcode(&bytes).expect("read");
+        assert_eq!(read.use_list_orders.len(), 1, "{source}");
+    }
+}
+
+#[test]
 fn basic_type_null_and_zero_size_stay_distinct() {
     let mut module = parse_module(
         r#"

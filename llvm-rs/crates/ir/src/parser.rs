@@ -9308,7 +9308,12 @@ impl<'a> Parser<'a> {
             let Some(function) = function else {
                 return Err(self.error("function-local metadata requires a function body"));
             };
-            let operand = self.parse_value_forward(function, ty)?;
+            // LocalAsMetadata refers to the value without a use.
+            let previous = self.record_uses;
+            self.record_uses = false;
+            let operand = self.parse_value_forward(function, ty);
+            self.record_uses = previous;
+            let operand = operand?;
             let OperandKind::Local(local) = operand.kind() else {
                 unreachable!("local metadata parser produced a non-local operand");
             };
@@ -9323,7 +9328,9 @@ impl<'a> Parser<'a> {
             self.mark_metadata_resolved(id);
             return Ok(MetadataOperand::Inline(id));
         }
-        let value = self.parse_constant(ty)?;
+        // ValueAsMetadata is not a use of the value; only the operands of a
+        // constant built here are.
+        let value = self.parse_constant_inner(ty)?;
         let id = self.module.add_metadata(Metadata::Value { ty, value });
         self.mark_metadata_resolved(id);
         Ok(MetadataOperand::Inline(id))
