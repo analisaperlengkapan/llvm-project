@@ -1743,6 +1743,15 @@ fn attr_identity(attrs: &[Attribute]) -> AttrIdentity {
     }
 }
 
+const IMMARG_CACHE_LEN: usize = 16;
+
+#[derive(Clone, Copy, Default)]
+struct ImmargCacheEntry {
+    key: Option<AttrIdentity>,
+    immarg: bool,
+    range: Option<(i128, i128)>,
+}
+
 #[derive(Default)]
 struct AttrCheckCache {
     groups: FastHashSet<(AttrSlot, Option<u32>, u32)>,
@@ -1750,8 +1759,7 @@ struct AttrCheckCache {
     group_effective: FastHashMap<u32, (Option<String>, Option<String>)>,
     expanded: FastHashSet<(AttrSlot, Option<TypeId>, usize, usize)>,
     expanded_sets: FastHashSet<(usize, usize, usize)>,
-    immarg_ranges: FastHashMap<AttrIdentity, Option<(i128, i128)>>,
-    immarg_lists: FastHashSet<AttrIdentity>,
+    immarg_cache: [ImmargCacheEntry; IMMARG_CACHE_LEN],
     captures_ret_only: FastHashMap<AttrIdentity, bool>,
     element_type: FastHashMap<AttrIdentity, bool>,
 }
@@ -2062,6 +2070,31 @@ fn verify_call_attributes(
     verify_immarg_operands(module, data, context, checked, errors);
 }
 
+fn immarg_info(
+    module: &Module,
+    attrs: &[Attribute],
+    checked: &mut AttrCheckCache,
+) -> (bool, Option<(i128, i128)>) {
+    if attrs.is_empty() {
+        return (false, None);
+    }
+    let identity = attr_identity(attrs);
+    let group = identity.group.map_or(0, |number| number as usize);
+    let slot = (identity.ptr.wrapping_mul(0x9e37_79b1) ^ identity.len.rotate_left(7) ^ group)
+        & (IMMARG_CACHE_LEN - 1);
+    let cached = checked.immarg_cache[slot];
+    if cached.key == Some(identity) {
+        return (cached.immarg, cached.range);
+    }
+    let (immarg, range) = collect_immarg_info(module, attrs);
+    checked.immarg_cache[slot] = ImmargCacheEntry {
+        key: Some(identity),
+        immarg,
+        range,
+    };
+    (immarg, range)
+}
+
 fn collect_immarg_info(module: &Module, attrs: &[Attribute]) -> (bool, Option<(i128, i128)>) {
     let mut immarg = false;
     let mut range = None;
@@ -2108,26 +2141,6 @@ fn scan_immarg_group(
     }
 }
 
-fn immarg_info(
-    module: &Module,
-    attrs: &[Attribute],
-    checked: &mut AttrCheckCache,
-) -> (bool, Option<(i128, i128)>) {
-    if attrs.is_empty() {
-        return (false, None);
-    }
-    let identity = attr_identity(attrs);
-    if let Some(range) = checked.immarg_ranges.get(&identity) {
-        return (checked.immarg_lists.contains(&identity), *range);
-    }
-    let (immarg, range) = collect_immarg_info(module, attrs);
-    checked.immarg_ranges.insert(identity, range);
-    if immarg {
-        checked.immarg_lists.insert(identity);
-    }
-    (immarg, range)
-}
-
 fn is_immediate_operand(module: &Module, operand: Operand) -> bool {
     if matches!(module.types.get(operand.ty), Type::Vector { .. }) {
         return false;
@@ -2152,18 +2165,19 @@ fn verify_immarg_operands(
         OperandKind::Function(callee) => module.functions.try_get(callee),
         _ => None,
     };
+    let has_call_attrs = data.arg_attrs.iter().any(|attrs| !attrs.is_empty());
+    let has_callee_attrs = function.is_some_and(|function| {
+        (0..data.args.len()).any(|index| !function.param_attrs(index).is_empty())
+    });
+    if !has_call_attrs && !has_callee_attrs {
+        return;
+    }
     for (index, arg) in data.args.iter().enumerate() {
         let call_attrs = data
             .arg_attrs
             .get(index)
             .map_or(&[][..], |attrs| attrs.as_slice());
-        let (call_immarg, call_range) = if call_attrs.is_empty() {
-            (false, None)
-        } else if call_attrs.len() == 1 && group_ref_number(&call_attrs[0].0).is_some() {
-            immarg_info(module, call_attrs, checked)
-        } else {
-            collect_immarg_info(module, call_attrs)
-        };
+        let (call_immarg, call_range) = immarg_info(module, call_attrs, checked);
         let callee_attrs = function.map_or(&[][..], |function| function.param_attrs(index));
         let (callee_immarg, callee_range) = immarg_info(module, callee_attrs, checked);
         if call_immarg && !callee_immarg {
