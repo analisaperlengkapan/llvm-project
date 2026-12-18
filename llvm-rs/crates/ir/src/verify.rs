@@ -238,6 +238,18 @@ pub fn verify_functions_errors(module: &Module, ids: &[FuncId]) -> Vec<Vec<Verif
         .collect()
 }
 
+/// Verifies the listed functions into one error list, preserving source order.
+pub fn verify_functions_errors_flat(module: &Module, ids: &[FuncId]) -> Vec<VerifyError> {
+    let mut checked = AttrCheckCache::default();
+    let mut errors = Vec::new();
+    for &id in ids {
+        if let Some(function) = module.functions.try_get(id) {
+            verify_function_entry(module, id, function, &mut checked, &mut errors);
+        }
+    }
+    errors
+}
+
 fn verify_function_entry(
     module: &Module,
     id: FuncId,

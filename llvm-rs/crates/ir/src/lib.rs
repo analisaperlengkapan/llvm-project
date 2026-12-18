@@ -66,8 +66,8 @@ pub use print::{print_module, print_module_chunks};
 pub use ty::{FloatKind, Type, TypeId, TypeTable, UNNAMED_TYPE_PREFIX};
 pub use value::{Operand, OperandKind};
 pub use verify::{
-    VerifyError, verify_function_errors, verify_functions_errors, verify_module,
-    verify_module_globals, verify_module_tail,
+    VerifyError, verify_function_errors, verify_functions_errors, verify_functions_errors_flat,
+    verify_module, verify_module_globals, verify_module_tail,
 };
 
 // Parallel parsing, verification, and codegen rely on immutable module reads
