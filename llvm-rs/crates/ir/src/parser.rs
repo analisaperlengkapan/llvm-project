@@ -7097,9 +7097,14 @@ struct Parser<'a> {
     /// directives intern them, as nothing else can observe the difference.
     intern_exprs: bool,
     const_exprs: FastHashMap<(TypeId, ConstExpr), ConstId>,
-    /// Uses seen while a constant is parsed; they are dropped when the
-    /// constant turns out to be one that already exists.
-    const_depth: u32,
+    /// The uses each constant being parsed makes of its operands, one frame
+    /// per nesting level. A frame counts only if its constant is built: not
+    /// when it already existed or folded to another constant.
+    use_frames: Vec<Vec<UseKey>>,
+    /// Constants returned by the frames under the current one.
+    frame_results: Vec<ConstId>,
+    /// Uses of the constants built so far, in the order LLVM creates them:
+    /// a constant's operand uses follow those of the constants inside it.
     pending_uses: Vec<UseKey>,
     saw_debug_record: bool,
     saw_debug_intrinsic: bool,
@@ -7168,7 +7173,8 @@ impl<'a> Parser<'a> {
             record_uses: true,
             intern_exprs: false,
             const_exprs: FastHashMap::default(),
-            const_depth: 0,
+            use_frames: Vec::new(),
+            frame_results: Vec::new(),
             pending_uses: Vec::new(),
             saw_debug_record: false,
             saw_debug_intrinsic: false,
@@ -12044,8 +12050,8 @@ impl<'a> Parser<'a> {
         if !self.record_uses {
             return;
         }
-        if self.const_depth > 0 {
-            self.pending_uses.push(key);
+        if let Some(frame) = self.use_frames.last_mut() {
+            frame.push(key);
             return;
         }
         self.use_orders.entry(key).or_default().record();
@@ -12054,38 +12060,54 @@ impl<'a> Parser<'a> {
     /// Parses a constant, reusing an identical constant expression.
     ///
     /// LLParser builds each expression through `ConstantExpr::get`, which
-    /// returns the existing expression: its operands gain no new uses.
+    /// returns the existing expression or a folded value. Only a constant
+    /// that is built uses its operands, and it makes those uses after the
+    /// constants nested in it.
     fn parse_constant_inner(&mut self, ty: TypeId) -> Result<ConstId> {
         if !self.intern_exprs {
             return self.parse_constant_value(ty);
         }
         let before = self.module.constants.len();
-        let pending = self.pending_uses.len();
-        self.const_depth += 1;
+        let results = self.frame_results.len();
+        self.use_frames.push(Vec::new());
         let result = self.parse_constant_value(ty);
-        self.const_depth -= 1;
+        let frame = self.use_frames.pop().expect("use frame");
         let mut id = result?;
-        if id.index() >= before
-            && let ConstKind::Expr(expr) = &self.module.constant(id).kind
-        {
-            let key = (self.module.constant(id).ty, expr.clone());
-            match self.const_exprs.entry(key) {
-                std::collections::hash_map::Entry::Occupied(entry) => {
-                    if id.index() + 1 == self.module.constants.len() {
-                        self.module.constants.pop();
+        // A fold can return one of the constants just parsed inside this one.
+        let mut built = id.index() >= before && !self.frame_results[results..].contains(&id);
+        self.frame_results.truncate(results);
+        if built {
+            match &self.module.constant(id).kind {
+                ConstKind::Expr(expr) => {
+                    let key = (self.module.constant(id).ty, expr.clone());
+                    match self.const_exprs.entry(key) {
+                        std::collections::hash_map::Entry::Occupied(entry) => {
+                            if *entry.get() != id && id.index() + 1 == self.module.constants.len() {
+                                self.module.constants.pop();
+                            }
+                            id = *entry.get();
+                            built = false;
+                        }
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            entry.insert(id);
+                        }
                     }
-                    id = *entry.get();
-                    self.pending_uses.truncate(pending);
                 }
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(id);
-                }
+                ConstKind::Aggregate(_) => {}
+                // A scalar folded from an expression uses nothing.
+                _ => built = false,
             }
         }
-        if self.const_depth == 0 {
+        if built {
+            self.pending_uses.extend(frame);
+        }
+        if self.use_frames.is_empty() {
+            self.frame_results.clear();
             for key in std::mem::take(&mut self.pending_uses) {
                 self.use_orders.entry(key).or_default().record();
             }
+        } else {
+            self.frame_results.push(id);
         }
         Ok(id)
     }

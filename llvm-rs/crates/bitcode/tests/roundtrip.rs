@@ -3306,6 +3306,26 @@ fn uselistorder_on_constant_data_aggregate_is_ignored() {
 }
 
 #[test]
+fn a_cast_that_folds_away_makes_no_use() {
+    // `bitcast ptr to ptr` folds to the expression it casts: LLParser builds
+    // no cast, so the expression has two uses, the two initializers, and
+    // the directive gives the order the reader builds (no record).
+    let source = "@g = global i32 0\n\
+                  @x = global ptr bitcast (ptr getelementptr (i8, ptr @g, i64 1) to ptr)\n\
+                  @y = global ptr getelementptr (i8, ptr @g, i64 1)\n\
+                  uselistorder ptr getelementptr (i8, ptr @g, i64 1), { 1, 0 }\n";
+    let mut module = parse_module(source).expect("parse");
+    assert_eq!(module.use_list_orders.len(), 1);
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert!(
+        read.use_list_orders.is_empty(),
+        "{:?}",
+        read.use_list_orders
+    );
+}
+
+#[test]
 fn basic_type_null_and_zero_size_stay_distinct() {
     let mut module = parse_module(
         r#"
