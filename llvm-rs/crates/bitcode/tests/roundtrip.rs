@@ -3191,12 +3191,42 @@ fn a_later_call_keeps_the_final_uselistorder_in_bitcode() {
         module.bitcode_use_list_record(&module.use_list_orders[0]),
         Some(vec![0, 1, 2])
     );
-    let f_name = module.intern("f");
-    let f = module.function_named(f_name).expect("f");
+    // C++ writes no record for a list the reader already builds in order.
     let bytes = write_bitcode(&mut module).expect("write");
     let read = read_bitcode(&bytes).expect("read");
-    assert_eq!(read.use_list_orders[0].function, Some(f));
-    assert_eq!(read.use_list_orders[0].indices, vec![1, 2, 0]);
+    assert!(
+        read.use_list_orders.is_empty(),
+        "{:?}",
+        read.use_list_orders
+    );
+}
+
+#[test]
+fn a_use_list_the_reader_already_builds_gets_no_record() {
+    // The directive puts @g's uses in the order the reader creates them, so
+    // predictValueUseListOrderImpl finds the list sorted and writes nothing;
+    // an identity record was written before.
+    let source = "@g = global i32 0\n@a = global ptr @g\n@b = global ptr @g\n\
+                  define void @f() {\n  store i32 1, ptr @g\n  ret void\n}\n\
+                  uselistorder ptr @g, { 0, 2, 1 }\n";
+    let mut module = parse_module(source).expect("parse");
+    assert_eq!(
+        module.bitcode_use_list_record(&module.use_list_orders[0]),
+        Some(vec![0, 1, 2])
+    );
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert!(
+        read.use_list_orders.is_empty(),
+        "{:?}",
+        read.use_list_orders
+    );
+    // Another order still gets its record.
+    let source = source.replace("{ 0, 2, 1 }", "{ 1, 0, 2 }");
+    let mut module = parse_module(&source).expect("parse");
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert_eq!(read.use_list_orders.len(), 1);
 }
 
 #[test]
@@ -5006,7 +5036,8 @@ fn type_attribute_naming_a_function_type_with_a_struct_result() {
 fn merged_bit_count_declarations_retarget_their_use_list_orders() {
     // `.p0` is remangled onto the existing llvm.ctlz.i32 and merged into it.
     // The directive moves to the surviving function, but moving the uses
-    // walks the victim's list in reverse, so the two calls swap.
+    // walks the victim's list in reverse, so the two calls swap back to the
+    // order the reader builds, and C++ writes no record.
     let source = "declare i32 @llvm.ctlz.i32.p0(i32, i1)\ndeclare i32 @llvm.ctlz.i32(i32, i1)\n\
                   define i32 @f(i32 %x) {\n  %r = call i32 @llvm.ctlz.i32.p0(i32 %x, i1 true)\n  \
                   %s = call i32 @llvm.ctlz.i32.p0(i32 %r, i1 false)\n  ret i32 %s\n}\n\
@@ -5016,7 +5047,11 @@ fn merged_bit_count_declarations_retarget_their_use_list_orders() {
     assert_eq!(module.use_list_orders[0].indices, vec![1, 0]);
     let bytes = write_bitcode(&mut module).expect("write");
     let read = read_bitcode(&bytes).expect("read");
-    assert_eq!(read.use_list_orders[0].indices, vec![1, 0]);
+    assert!(
+        read.use_list_orders.is_empty(),
+        "{:?}",
+        read.use_list_orders
+    );
 
     // A survivor that gains no use keeps its own order.
     let source = "declare i32 @llvm.ctlz.i32.p0(i32, i1)\ndeclare i32 @llvm.ctlz.i32(i32, i1)\n\
@@ -5105,13 +5140,15 @@ uselistorder ptr @g, { 1, 0 }
         module.bitcode_use_list_record(&module.use_list_orders[0]),
         Some(vec![0, 1])
     );
+    // The reader serializes globals before functions, so its creation order
+    // differs from the text; here it already gives the wanted order, so C++
+    // writes no record.
     let bytes = write_bitcode(&mut module).expect("write");
     let read = read_bitcode(&bytes).expect("read");
-    // The reader serializes globals before functions, so its creation order
-    // differs from the text; the observable use-list order must still match.
-    assert_eq!(
-        read.bitcode_use_list_record(&read.use_list_orders[0]),
-        Some(vec![0, 1])
+    assert!(
+        read.use_list_orders.is_empty(),
+        "{:?}",
+        read.use_list_orders
     );
 }
 
@@ -5179,7 +5216,12 @@ uselistorder ptr @g, { 1, 0 }
     );
     let bytes = write_bitcode(&mut module).expect("write");
     let read = read_bitcode(&bytes).expect("read");
-    assert_eq!(read.use_list_orders[0].indices, vec![0, 1]);
+    // C++ writes no record for a list the reader already builds.
+    assert!(
+        read.use_list_orders.is_empty(),
+        "{:?}",
+        read.use_list_orders
+    );
 }
 
 #[test]
@@ -5266,7 +5308,12 @@ uselistorder ptr @f, { 1, 0 }
     );
     let bytes = write_bitcode(&mut module).expect("write");
     let read = read_bitcode(&bytes).expect("read");
-    assert_eq!(read.use_list_orders[0].indices, vec![0, 1]);
+    // C++ writes no record for a list the reader already builds.
+    assert!(
+        read.use_list_orders.is_empty(),
+        "{:?}",
+        read.use_list_orders
+    );
 }
 
 #[test]

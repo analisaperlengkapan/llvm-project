@@ -3193,6 +3193,17 @@ impl<'a> Writer<'a> {
                 if matches!(order.target, UseListTarget::Block(_)) && body.is_none() {
                     return Err(Error::bitcode("use-list block has no function"));
                 }
+                // predictValueUseListOrderImpl: a list the reader already
+                // builds in the wanted order needs no record.
+                let ranks = &self.use_list_records[index];
+                if !matches!(order.target, UseListTarget::Block(_))
+                    && ranks
+                        .iter()
+                        .enumerate()
+                        .all(|(at, rank)| *rank as usize == at)
+                {
+                    continue;
+                }
                 let value = self.use_list_value_id(order, &block_positions)?;
                 let mut record: Vec<u64> = self.use_list_records[index]
                     .iter()
