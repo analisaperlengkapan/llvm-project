@@ -6954,6 +6954,7 @@ impl Module {
             .map(|(from, _)| target[from.index()].unwrap_or(*from))
             .collect();
         let mut first_orders: FastHashMap<FuncId, Vec<u32>> = FastHashMap::default();
+        first_orders.reserve(self.use_list_orders.len());
         for order in &self.use_list_orders {
             if let UseListTarget::Function(id) = order.target {
                 first_orders
@@ -6964,8 +6965,8 @@ impl Module {
         let needs_orders = first_orders.keys().any(|id| {
             affected_final.contains(id) || target.get(id.index()).copied().flatten().is_some()
         });
-        let mut desired: Option<FastHashMap<FuncId, Vec<UseEdge>>> = None;
-        let mut contributors: Option<FastHashMap<FuncId, Vec<FuncId>>> = None;
+        let mut desired: Option<Vec<Vec<UseEdge>>> = None;
+        let mut contributors: Option<Vec<Vec<FuncId>>> = None;
         if needs_orders {
             let mut original: FastHashSet<FuncId> = affected_final.clone();
             for (from, to) in pairs {
@@ -6973,10 +6974,10 @@ impl Module {
                 original.insert(*to);
             }
             let before = collect_function_uses(self, &original);
-            let mut ordered: FastHashMap<FuncId, Vec<UseEdge>> = FastHashMap::default();
-            for (id, edges) in before {
+            let mut ordered: Vec<Vec<UseEdge>> = vec![Vec::new(); before.len()];
+            for (id, edges) in before.into_iter().enumerate() {
                 let mut edges = edges;
-                if let Some(order_indices) = first_orders.get(&id)
+                if let Some(order_indices) = first_orders.get(&FuncId::from_raw(id as u32))
                     && order_indices.len() == edges.len()
                 {
                     let mut ranked: Vec<(u32, UseEdge)> = edges
@@ -6991,19 +6992,20 @@ impl Module {
                     // of creation order, as `Value::addUse` prepends.
                     edges.reverse();
                 }
-                ordered.insert(id, edges);
+                ordered[id] = edges;
             }
-            let mut moved: FastHashMap<FuncId, Vec<FuncId>> = FastHashMap::default();
+            let mut moved: Vec<Vec<FuncId>> = vec![Vec::new(); self.functions.len()];
             let mut moved_seen: FastHashSet<(FuncId, FuncId)> = FastHashSet::default();
+            moved_seen.reserve(pairs.len());
             for (from, _) in pairs {
                 let final_id = target[from.index()].unwrap_or(*from);
                 if final_id != *from && moved_seen.insert((final_id, *from)) {
-                    moved.entry(final_id).or_default().push(*from);
+                    moved[final_id.index()].push(*from);
                 }
             }
             for final_id in &affected_final {
                 if moved_seen.insert((*final_id, *final_id)) {
-                    moved.entry(*final_id).or_default().push(*final_id);
+                    moved[final_id.index()].push(*final_id);
                 }
             }
             desired = Some(ordered);
@@ -7046,26 +7048,30 @@ impl Module {
         let edges_after = collect_function_uses(self, &affected_final);
         let mut rebuilt = Vec::new();
         for final_id in &affected_final {
-            let Some(after) = edges_after.get(final_id) else {
+            let Some(after) = edges_after.get(final_id.index()) else {
                 continue;
             };
+            if after.is_empty() {
+                continue;
+            }
             let mut combined = Vec::new();
-            if let Some(list) = contributors.get(final_id) {
+            if let Some(list) = contributors.get(final_id.index()) {
                 // Each merge prepends its victim's uses, so later merges end
                 // up ahead of earlier ones; the survivor's own uses stay last.
                 for contributor in list.iter().filter(|id| **id != *final_id).rev() {
-                    let Some(edges) = desired.get(contributor) else {
+                    let Some(edges) = desired.get(contributor.index()) else {
                         continue;
                     };
                     // Moving a victim's uses reverses them, as
                     // `replaceAllUsesWith` walks the list.
                     combined.extend(edges.iter().rev().copied());
                 }
-                if let Some(edges) = desired.get(final_id) {
+                if let Some(edges) = desired.get(final_id.index()) {
                     combined.extend(edges.iter().copied());
                 }
             }
             let mut position: FastHashMap<UseEdge, u32> = FastHashMap::default();
+            position.reserve(combined.len());
             for (index, edge) in combined.iter().enumerate() {
                 position.insert(*edge, index as u32);
             }
@@ -10967,15 +10973,15 @@ pub(crate) fn for_each_operand(kind: &InstKind, mut visit: impl FnMut(&Operand))
     }
 }
 
-fn collect_function_uses(
-    module: &Module,
-    targets: &FastHashSet<FuncId>,
-) -> FastHashMap<FuncId, Vec<UseEdge>> {
-    let mut uses: FastHashMap<FuncId, Vec<UseEdge>> = FastHashMap::default();
-    let requested: FastHashSet<(UseListTarget, Option<FuncId>)> = targets
-        .iter()
-        .map(|id| (UseListTarget::Function(*id), None))
-        .collect();
+fn collect_function_uses(module: &Module, targets: &FastHashSet<FuncId>) -> Vec<Vec<UseEdge>> {
+    let mut uses: Vec<Vec<UseEdge>> = vec![Vec::new(); module.functions.len()];
+    let mut requested: FastHashSet<(UseListTarget, Option<FuncId>)> = FastHashSet::default();
+    requested.reserve(targets.len());
+    requested.extend(
+        targets
+            .iter()
+            .map(|id| (UseListTarget::Function(*id), None)),
+    );
     let mut globals: Vec<GlobalId> = module
         .globals
         .iter()
@@ -10995,13 +11001,13 @@ fn collect_function_uses(
         if let ConstKind::Function(id) = module.constant(init).kind
             && targets.contains(&id)
         {
-            uses.entry(id).or_default().push(UseEdge::Global(global));
+            uses[id.index()].push(UseEdge::Global(global));
         }
         let mut nested = Vec::new();
         module.collect_constant_use_edges(init, &requested, &mut visited_constants, &mut nested);
         for (key, edge) in nested {
             if let (UseListTarget::Function(id), None) = key {
-                uses.entry(id).or_default().push(edge);
+                uses[id.index()].push(edge);
             }
         }
     }
@@ -11016,9 +11022,7 @@ fn collect_function_uses(
                 && let OperandKind::Function(id) = operand.kind()
                 && targets.contains(&id)
             {
-                uses.entry(id)
-                    .or_default()
-                    .push(UseEdge::FunctionPart { function, part });
+                uses[id.index()].push(UseEdge::FunctionPart { function, part });
             }
         }
         for (_, block) in value.blocks_in_order() {
@@ -11028,7 +11032,7 @@ fn collect_function_uses(
                     if let OperandKind::Function(id) = operand.kind()
                         && targets.contains(&id)
                     {
-                        uses.entry(id).or_default().push(UseEdge::Operand {
+                        uses[id.index()].push(UseEdge::Operand {
                             function,
                             inst: *inst,
                             operand: operand_index,
