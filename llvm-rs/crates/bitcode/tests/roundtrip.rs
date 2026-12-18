@@ -5666,3 +5666,39 @@ fn implicit_section_name_becomes_the_section_in_version_1_modules() {
             .all(|list| std::sync::Arc::ptr_eq(list, lists[0]))
     );
 }
+
+#[test]
+fn x86_intrcc_upgrade_makes_only_the_first_parameter_byval() {
+    // rn_typed_bitcode.py x86_intrcc_two_pointers: declare x86_intrcc
+    // void @f(i32*, i32*). C++ adds byval(i32) to parameter 0 only; the
+    // `.ll` is the C++ oracle's.
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let bytes =
+        fs::read(fixtures.join("typed_pointer_x86_intrcc_two_pointers.bc")).expect("fixture");
+    let expected = fs::read_to_string(fixtures.join("typed_pointer_x86_intrcc_two_pointers.ll"))
+        .expect("C++ output");
+    let printed = print_module(&read_bitcode(&bytes).expect("read"));
+    let body = |text: &str| {
+        text.lines()
+            .filter(|line| line.starts_with("declare"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(body(&printed), body(&expected));
+}
+
+#[test]
+fn x86_intrcc_upgrade_rejects_a_first_parameter_without_element_type() {
+    // rn_typed_bitcode.py x86_intrcc_int_arg: declare x86_intrcc
+    // void @f(i32). C++: "Missing param element type for x86_intrcc
+    // upgrade".
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let bytes = fs::read(fixtures.join("typed_pointer_x86_intrcc_int_arg.bc")).expect("fixture");
+    let error = read_bitcode(&bytes).expect_err("C++ rejects it");
+    assert!(
+        error
+            .to_string()
+            .contains("Missing param element type for x86_intrcc upgrade"),
+        "{error}"
+    );
+}

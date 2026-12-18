@@ -35,6 +35,12 @@ whose `.ll` files are `llvm-dis` output from the C++ oracle):
                     a phi with two entries from one predecessor: the first
                     takes i32 10, the repeat names value 1003, which no
                     record defines (C++ reads only the first)
+  x86_intrcc_two_pointers
+                    an x86_intrcc declaration of void (i32*, i32*): only the
+                    first parameter becomes byval(i32)
+  x86_intrcc_int_arg
+                    an x86_intrcc declaration of void (i32), which C++
+                    rejects: its first parameter has no element type
   implicit_section  three version 1 declarations sharing an attribute list
                     with "implicit-section-name"="sec", which C++ turns into
                     their section in every module version
@@ -529,6 +535,27 @@ def implicit_section_shared_list(n) -> bytes:
     return module(body)
 
 
+def x86_intrcc_declaration(param) -> bytes:
+    """declare x86_intrcc void @f(PARAM...), PARAM i32* or i32."""
+    def body(w):
+        # Slots: 0 void, 1 i32, 2 i32*, 3 the function type, 4 its pointer.
+        params = [2, 2] if param == "pointers" else [1]
+        w.types([
+            (TYPE_VOID, []),
+            (TYPE_INTEGER, [32]),
+            (TYPE_POINTER, [1, 0]),
+            (TYPE_FUNCTION, [0, 0, *params]),
+            (TYPE_POINTER, [3, 0]),
+        ])
+        # FUNCTION: [type, cc, isproto, linkage, paramattr, ...]; 83 is x86_intrcc.
+        w.record(MODULE_FUNCTION, [4, 83, 1, 0, 0, 0, 0, 0])
+        w.enter(VALUE_SYMTAB_BLOCK, 4)
+        w.record(VST_ENTRY, [0, *b"f"])
+        w.end()
+
+    return module(body)
+
+
 FIXTURES = {
     "store": lambda: pointer_fixture("store"),
     "load": lambda: pointer_fixture("load"),
@@ -544,6 +571,8 @@ FIXTURES = {
     },
     "inline_asm_elementtype": inline_asm_elementtype,
     "phi_repeat_unresolved": phi_repeat_unresolved,
+    "x86_intrcc_two_pointers": lambda: x86_intrcc_declaration("pointers"),
+    "x86_intrcc_int_arg": lambda: x86_intrcc_declaration("int"),
     "implicit_section": lambda: implicit_section_shared_list(3),
 }
 SHAPES = {

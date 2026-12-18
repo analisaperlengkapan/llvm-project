@@ -707,7 +707,7 @@ fn read_bitcode_named_impl(
     reader.resolve_block_addresses()?;
     reader.convert_use_list_orders();
     reader.fill_legacy_type_attributes();
-    reader.upgrade_x86_intrcc_byval();
+    reader.upgrade_x86_intrcc_byval()?;
     reader.upgrade_amdgpu_unsafe_fp_atomics()?;
     reader.upgrade_denormal_fp_math()?;
     reader.upgrade_legacy_mem_intrinsics();
@@ -1082,10 +1082,11 @@ struct Reader {
     /// `fix_legacy_param_attrs` results by list, pointee and `sret` type, so a
     /// wide list shared by many parameters is copied once.
     fixed_param_attrs: FastHashMap<(usize, Option<TypeId>, Option<TypeId>), Arc<Vec<Attribute>>>,
-    /// The result of adding `byval(pointee)` to a shared parameter attribute
-    /// list, so many x86_intrcc functions sharing a wide list are not copied
-    /// once per function.
-    x86_byval_cache: FastHashMap<(usize, TypeId), (Arc<Vec<Attribute>>, Arc<Vec<Attribute>>)>,
+    /// The x86_intrcc upgrade of a shared first-parameter attribute list by
+    /// pointee (`None`: the list already has byval), so many functions
+    /// sharing a wide list are neither scanned nor copied once each.
+    x86_byval_cache:
+        FastHashMap<(usize, Option<TypeId>), (Arc<Vec<Attribute>>, Option<Arc<Vec<Attribute>>>)>,
     /// `without_align` by attribute list, so a wide group shared by many
     /// calls is scanned once. The key's list is retained so its address
     /// cannot be reused while the entry lives.
@@ -3837,47 +3838,55 @@ impl Reader {
         }
     }
 
-    fn upgrade_x86_intrcc_byval(&mut self) {
+    /// C++ `parseFunctionRecord`: an x86_intrcc function whose first
+    /// parameter is not byval gets `byval(pointee)` there, and is an error
+    /// when that parameter has no element type. Other parameters are left
+    /// alone.
+    fn upgrade_x86_intrcc_byval(&mut self) -> Result<()> {
         let functions: Vec<FuncId> = self.module.functions.iter().map(|(id, _)| id).collect();
         for fid in functions {
-            if self.module.functions[fid].calling_conv != 83 {
+            let function = &self.module.functions[fid];
+            if function.calling_conv != 83 || function.param_count() == 0 {
                 continue;
             }
-            let Some(pointees) = self.function_param_pointees.get(&fid).cloned() else {
-                continue;
+            let param_ty = function.local_type(0);
+            let attrs = function.param_attrs_arc(0).cloned().unwrap_or_default();
+            let pointee = self
+                .function_param_pointees
+                .get(&fid)
+                .and_then(|pointees| pointees.first().copied().flatten())
+                .filter(|_| matches!(self.module.types.get(param_ty), Type::Pointer(_)));
+            // Many functions can share one list: look the answer up before
+            // scanning it.
+            let key = (Arc::as_ptr(&attrs) as usize, pointee);
+            let upgrade = match self.x86_byval_cache.get(&key) {
+                Some((_, upgrade)) => upgrade.clone(),
+                None => {
+                    let upgrade = if attrs.iter().any(|attr| attr.0.starts_with("byval")) {
+                        None
+                    } else {
+                        let pointee = pointee.ok_or_else(|| {
+                            Error::bitcode("Missing param element type for x86_intrcc upgrade")
+                        })?;
+                        let mut text = String::from("byval(");
+                        llvm_rust_ir::ty::write_type(&mut text, &self.module.types, pointee);
+                        text.push(')');
+                        let mut filled = attrs.as_ref().clone();
+                        filled.push(Attribute(text));
+                        Some(Arc::new(filled))
+                    };
+                    // The entry keeps `attrs` alive, so its address stays
+                    // its own.
+                    self.x86_byval_cache
+                        .insert(key, (Arc::clone(&attrs), upgrade.clone()));
+                    upgrade
+                }
             };
-            let params = self.module.functions[fid].param_count();
-            for index in 0..params {
-                let Some(Some(pointee)) = pointees.get(index).copied() else {
-                    continue;
-                };
-                let param_ty = self.module.functions[fid].local_type(index as u32);
-                if !matches!(self.module.types.get(param_ty), Type::Pointer(_)) {
-                    continue;
-                }
-                let attrs = self.module.functions[fid]
-                    .param_attrs_arc(index)
-                    .cloned()
-                    .unwrap_or_default();
-                if attrs.iter().any(|attr| attr.0.starts_with("byval")) {
-                    continue;
-                }
-                let key = (Arc::as_ptr(&attrs) as usize, pointee);
-                if let Some((_, cached)) = self.x86_byval_cache.get(&key) {
-                    self.module.functions[fid].set_param_attrs(index, Arc::clone(cached));
-                    continue;
-                }
-                let mut text = String::from("byval(");
-                llvm_rust_ir::ty::write_type(&mut text, &self.module.types, pointee);
-                text.push(')');
-                let mut filled = attrs.as_ref().clone();
-                filled.push(Attribute(text));
-                let filled = Arc::new(filled);
-                self.x86_byval_cache
-                    .insert(key, (Arc::clone(&attrs), Arc::clone(&filled)));
-                self.module.functions[fid].set_param_attrs(index, filled);
+            if let Some(filled) = upgrade {
+                self.module.functions[fid].set_param_attrs(0, filled);
             }
         }
+        Ok(())
     }
 
     fn fill_legacy_type_attributes(&mut self) {
