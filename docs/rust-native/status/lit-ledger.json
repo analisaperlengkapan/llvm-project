@@ -13,14 +13,14 @@
  ],
  "summary": {
   "all": {
-   "FAIL": 527,
-   "PASS": 785,
+   "FAIL": 514,
+   "PASS": 798,
    "UNSUPPORTED": 35,
    "XFAIL": 1
   },
   "exercising_rust_tools": {
-   "FAIL": 523,
-   "PASS": 607,
+   "FAIL": 510,
+   "PASS": 620,
    "UNSUPPORTED": 33,
    "XFAIL": 1
   }
@@ -107,7 +107,7 @@
    "rust": true
   },
   "Assembler/2003-04-15-ConstantInitAssertion.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/2003-04-25-UnresolvedGlobalReference.ll": {
@@ -139,7 +139,7 @@
    "rust": true
   },
   "Assembler/2003-05-21-MalformedStructCrash.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/2003-08-20-ConstantExprGEP-Fold.ll": {
@@ -1091,7 +1091,7 @@
    "rust": true
   },
   "Assembler/implicit-intrinsic-declaration-invalid2.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/implicit-intrinsic-declaration-invalid3.ll": {
@@ -1487,11 +1487,11 @@
    "rust": true
   },
   "Assembler/invalid-immarg2.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-immarg3.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-immarg4.ll": {
@@ -1619,11 +1619,11 @@
    "rust": true
   },
   "Assembler/invalid-safestack-param.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-safestack-return.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-select-fast-math-flags.ll": {
@@ -1707,7 +1707,7 @@
    "rust": true
   },
   "Assembler/invalid_denormal_fpenv.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invoke-bpf-unwind-exit.ll": {
@@ -1815,11 +1815,11 @@
    "rust": true
   },
   "Assembler/mustprogress-parse-error-0.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/mustprogress-parse-error-1.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/mustprogress-parse-error-2.ll": {
@@ -2027,7 +2027,7 @@
    "rust": false
   },
   "Assembler/skip-value-numbers-invalid.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/skip-value-numbers.ll": {
@@ -4567,7 +4567,7 @@
    "rust": true
   },
   "Verifier/intrinsic-addr-taken.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/intrinsic-bad-arg-type1.ll": {
@@ -5207,7 +5207,7 @@
    "rust": true
   },
   "Verifier/swifterror2.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/swifterror3.ll": {
