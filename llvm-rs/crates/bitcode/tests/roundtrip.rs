@@ -3326,6 +3326,58 @@ fn a_cast_that_folds_away_makes_no_use() {
 }
 
 #[test]
+fn use_lists_include_uses_from_constant_expressions() {
+    // Records match C++ llvm-as for uses made by expressions and aggregates
+    // in global initializers and in function bodies, including a value
+    // whose only body use is inside an expression.
+    let cases = [
+        (
+            "@g = global i32 0\n@p = global ptr getelementptr (i8, ptr @g, i64 1)\n\
+             define ptr @f() {\n  store i32 1, ptr @g\n\
+             ret ptr getelementptr (i8, ptr @g, i64 2)\n}\n\
+             uselistorder ptr @g, { 1, 2, 0 }\n",
+            vec![1, 2, 0],
+        ),
+        (
+            "@g = global i32 0\n\
+             define void @f() {\n  store i32 1, ptr getelementptr (i8, ptr @g, i64 1)\n\
+             store i32 2, ptr getelementptr (i8, ptr @g, i64 1)\n  store i32 3, ptr @g\n\
+             ret void\n}\nuselistorder ptr @g, { 1, 0 }\n",
+            vec![1, 0],
+        ),
+        (
+            "@g = global i32 0\n@p = global ptr @g\n\
+             define ptr @f() {\n  ret ptr getelementptr (i8, ptr @g, i64 2)\n}\n\
+             uselistorder ptr @g, { 1, 0 }\n",
+            vec![1, 0],
+        ),
+        (
+            "@g = global i32 0\n@arr = global [2 x ptr] [ptr @g, ptr @g]\n\
+             define void @f() {\n  store [2 x ptr] [ptr @g, ptr @g], ptr null\n\
+             store [2 x ptr] [ptr @g, ptr null], ptr null\n  ret void\n}\n\
+             uselistorder ptr @g, { 1, 2, 0 }\n",
+            vec![1, 2, 0],
+        ),
+    ];
+    for (source, record) in cases {
+        let mut module = parse_module(source).expect("parse");
+        assert_eq!(
+            module.bitcode_use_list_record(&module.use_list_orders[0]),
+            Some(record),
+            "{source}"
+        );
+        let bytes = write_bitcode(&mut module).expect("write");
+        let read = read_bitcode(&bytes).expect("read");
+        assert_eq!(read.use_list_orders.len(), 1, "{source}");
+        // The record is read back into the directive that was written.
+        assert_eq!(
+            read.use_list_orders[0].indices, module.use_list_orders[0].indices,
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn basic_type_null_and_zero_size_stay_distinct() {
     let mut module = parse_module(
         r#"

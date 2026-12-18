@@ -7885,11 +7885,11 @@ impl Module {
             | ConstKind::Null
             | ConstKind::Undef
             | ConstKind::Poison
-            | ConstKind::ZeroInitializer => Some((UseListTarget::Const(constant), None)),
-            ConstKind::Aggregate(_)
-            | ConstKind::String(_)
+            | ConstKind::ZeroInitializer
+            | ConstKind::Aggregate(_)
+            | ConstKind::Expr(_) => Some((UseListTarget::Const(constant), None)),
+            ConstKind::String(_)
             | ConstKind::MetadataString(_)
-            | ConstKind::Expr(_)
             | ConstKind::BlockAddress { .. }
             | ConstKind::InlineAsm(_) => None,
         }
@@ -8043,25 +8043,10 @@ impl Module {
                 UseListTarget::Function(_) | UseListTarget::Global(_) | UseListTarget::Const(_)
             )
         });
-        let mut global_units: Vec<(u32, Vec<((UseListTarget, Option<FuncId>), UseEdge)>)> =
-            Vec::new();
+        // Constants reachable from global initializers; the reader builds
+        // them before any function body.
+        let mut visited_reverse: FastHashSet<ConstId> = FastHashSet::default();
         if global_targets {
-            // Text creates global initializer uses in source order. Nested
-            // constants are constructed before their parents, so the
-            // traversal emits dependencies before direct operands.
-            let mut visited_forward: FastHashSet<ConstId> = FastHashSet::default();
-            for (order, global, init) in &global_defs {
-                let mut unit = Vec::new();
-                let key = constant_key(*init);
-                if requested.contains(&key) {
-                    unit.push((key, UseEdge::Global(*global)));
-                }
-                self.collect_constant_use_edges(*init, &requested, &mut visited_forward, &mut unit);
-                if !unit.is_empty() {
-                    global_units.push((*order, unit));
-                }
-            }
-
             // The reader resolves variable initializers first, then aliases
             // and ifuncs; each phase runs last-to-first and prepends every
             // use. Keep the phases separate so aliases land ahead of
@@ -8081,7 +8066,6 @@ impl Module {
                     }
                     units
                 };
-            let mut visited_reverse: FastHashSet<ConstId> = FastHashSet::default();
             let defs_of = |kind: GlobalKind| -> Vec<(u32, GlobalId, ConstId)> {
                 global_defs
                     .iter()
@@ -8110,8 +8094,21 @@ impl Module {
             }
         }
 
-        let mut function_units: Vec<(u32, Vec<((UseListTarget, Option<FuncId>), UseEdge)>)> =
-            Vec::new();
+        enum UnitItem {
+            Edge((UseListTarget, Option<FuncId>), UseEdge),
+            /// The uses made by a constant expression or aggregate when it
+            /// is first built.
+            Constant(ConstId),
+        }
+        let is_user = |id: ConstId| {
+            matches!(
+                self.constant(id).kind,
+                ConstKind::Expr(_) | ConstKind::Aggregate(_)
+            )
+        };
+        let mut visited_body = visited_reverse;
+        let mut nested = Vec::new();
+        let mut function_units: Vec<(u32, Vec<UnitItem>)> = Vec::new();
         for function_id in self.ordered_functions() {
             let function = &self.functions[function_id];
             let order = self.function_order_of(function_id);
@@ -8135,7 +8132,7 @@ impl Module {
                     && let Some(key) = key_for(&operand)
                     && requested.contains(&key)
                 {
-                    unit_edges.push((
+                    unit_edges.push(UnitItem::Edge(
                         key,
                         UseEdge::FunctionPart {
                             function: function_id,
@@ -8165,6 +8162,26 @@ impl Module {
             }
             for (_, block) in function.blocks_in_order() {
                 for inst in &block.insts {
+                    // Both LLParser and the reader build an instruction's new
+                    // constants, and their uses, before the instruction.
+                    if global_targets {
+                        for_each_operand(&function.insts[*inst].kind, |operand| {
+                            if let OperandKind::Const(id) = operand.kind()
+                                && is_user(id)
+                            {
+                                unit_edges.push(UnitItem::Constant(id));
+                                self.collect_constant_use_edges(
+                                    id,
+                                    &requested,
+                                    &mut visited_body,
+                                    &mut nested,
+                                );
+                            }
+                        });
+                        for (key, edge) in nested.drain(..) {
+                            groups.entry(key).or_default().body.push(edge);
+                        }
+                    }
                     let mut operand_index = 0;
                     for_each_operand(&function.insts[*inst].kind, |operand| {
                         let Some(key) = key_for(operand) else {
@@ -8178,7 +8195,7 @@ impl Module {
                                 operand: operand_index,
                             };
                             groups.entry(key).or_default().body.push(edge);
-                            unit_edges.push((key, edge));
+                            unit_edges.push(UnitItem::Edge(key, edge));
                         }
                         operand_index += 1;
                     });
@@ -8189,7 +8206,17 @@ impl Module {
             }
         }
 
+        // Text creates uses in source order. Nested constants are built
+        // before their parents, and a constant built earlier makes no new
+        // uses, so the traversal shares one visited set across the module.
         // Merge the two order-sorted unit lists without sorting every edge.
+        if !function_units.windows(2).all(|pair| pair[0].0 <= pair[1].0) {
+            function_units.sort_by_key(|(order, _)| *order);
+        }
+        let global_units: &[(u32, GlobalId, ConstId)] =
+            if global_targets { &global_defs } else { &[] };
+        let mut visited_forward: FastHashSet<ConstId> = FastHashSet::default();
+        let mut unit = Vec::new();
         let mut global_index = 0;
         let mut function_index = 0;
         while global_index < global_units.len() || function_index < function_units.len() {
@@ -8197,16 +8224,29 @@ impl Module {
                 || (global_index < global_units.len()
                     && global_units[global_index].0 <= function_units[function_index].0);
             if take_global {
-                let (_, edges) = &global_units[global_index];
-                for (key, edge) in edges {
-                    groups.entry(*key).or_default().creation.push(*edge);
+                let (_, global, init) = global_units[global_index];
+                let key = constant_key(init);
+                if requested.contains(&key) {
+                    unit.push((key, UseEdge::Global(global)));
                 }
+                self.collect_constant_use_edges(init, &requested, &mut visited_forward, &mut unit);
                 global_index += 1;
             } else {
-                for (key, edge) in &function_units[function_index].1 {
-                    groups.entry(*key).or_default().creation.push(*edge);
+                for item in &function_units[function_index].1 {
+                    match item {
+                        UnitItem::Edge(key, edge) => unit.push((*key, *edge)),
+                        UnitItem::Constant(id) => self.collect_constant_use_edges(
+                            *id,
+                            &requested,
+                            &mut visited_forward,
+                            &mut unit,
+                        ),
+                    }
                 }
                 function_index += 1;
+            }
+            for (key, edge) in unit.drain(..) {
+                groups.entry(key).or_default().creation.push(edge);
             }
         }
 
@@ -8315,25 +8355,68 @@ impl Module {
     /// the module-level block that precedes them.
     pub fn use_list_scopes(&self) -> FastHashMap<UseListTarget, FuncId> {
         let mut scopes = FastHashMap::default();
-        for function_id in self.ordered_functions() {
+        if self.use_list_orders.is_empty() {
+            return scopes;
+        }
+        // Walk functions backwards so the first function that reaches a
+        // value is the last one using it. A constant expression or aggregate
+        // makes its uses when the reader first builds it inside a body, so
+        // the values it reaches take the same scope; one visited set keeps
+        // the walk linear.
+        let mut visited: FastHashSet<ConstId> = FastHashSet::default();
+        let mut stack = Vec::new();
+        for function_id in self.ordered_functions().into_iter().rev() {
             let function = &self.functions[function_id];
-            let mut record = |operand: &Operand| match operand.kind() {
-                OperandKind::Function(id) => {
-                    scopes.insert(UseListTarget::Function(id), function_id);
-                }
-                OperandKind::Global(id) => {
-                    scopes.insert(UseListTarget::Global(id), function_id);
-                }
-                OperandKind::Const(id) => {
-                    scopes.insert(UseListTarget::Const(id), function_id);
-                }
-                OperandKind::Local(_) | OperandKind::Metadata(_) => {}
+            let mut record = |operand: &Operand| {
+                let target = match operand.kind() {
+                    OperandKind::Function(id) => UseListTarget::Function(id),
+                    OperandKind::Global(id) => UseListTarget::Global(id),
+                    OperandKind::Const(id) => {
+                        stack.push(id);
+                        UseListTarget::Const(id)
+                    }
+                    OperandKind::Local(_) | OperandKind::Metadata(_) => return,
+                };
+                scopes.entry(target).or_insert(function_id);
             };
             // Header operands are module-level users in LLVM's writer, so
             // they do not choose a function scope on their own.
             for (_, block) in function.blocks_in_order() {
                 for inst in &block.insts {
                     for_each_operand(&function.insts[*inst].kind, &mut record);
+                }
+            }
+            while let Some(id) = stack.pop() {
+                if !visited.insert(id) {
+                    continue;
+                }
+                let mut reach = |target: UseListTarget, child: Option<ConstId>| {
+                    scopes.entry(target).or_insert(function_id);
+                    if let Some(child) = child {
+                        stack.push(child);
+                    }
+                };
+                match &self.constant(id).kind {
+                    ConstKind::Aggregate(elements) => {
+                        for element in elements {
+                            if let Some((target, _)) = self.constant_use_key(*element) {
+                                reach(target, Some(*element));
+                            }
+                        }
+                    }
+                    ConstKind::Expr(expr) => {
+                        for_each_const_expr_operand(expr, |value| match value.kind() {
+                            OperandKind::Function(id) => reach(UseListTarget::Function(id), None),
+                            OperandKind::Global(id) => reach(UseListTarget::Global(id), None),
+                            OperandKind::Const(child) => {
+                                if let Some((target, _)) = self.constant_use_key(child) {
+                                    reach(target, Some(child));
+                                }
+                            }
+                            OperandKind::Local(_) | OperandKind::Metadata(_) => {}
+                        })
+                    }
+                    _ => {}
                 }
             }
         }

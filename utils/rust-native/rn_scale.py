@@ -889,6 +889,25 @@ def uselistorder_per_function(n):
     return s
 
 
+@shape(1000)
+def uselistorder_constant_expressions(n):
+    # Every function uses a shared constant expression over @g and one of its
+    # own, each written twice; the repeats are one uniqued expression, so the
+    # shared one has three uses per function, one from inside the function's
+    # own expression. Predicting its use list must visit each expression
+    # once, not once per function or per use.
+    s = "@g = global [64 x i8] zeroinitializer\n"
+    shared = "getelementptr (i8, ptr @g, i64 1)"
+    for k in range(n):
+        own = f"getelementptr (i8, ptr {shared}, i64 {k + 2})"
+        s += f"define void @f{k}() {{\n"
+        s += f"  store ptr {shared}, ptr {own}\n"
+        s += f"  store ptr {own}, ptr {shared}\n"
+        s += "  ret void\n}\n"
+    s += f"uselistorder ptr {shared}, {{ " + ", ".join(str(3 * n - 1 - k) for k in range(3 * n)) + " }\n"
+    return s
+
+
 @shape(2000)
 def upgraded_intrinsic_calls(n):
     # The old name is remangled for opaque pointers on every module load.
