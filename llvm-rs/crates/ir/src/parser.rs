@@ -84,30 +84,6 @@ pub struct PrefixParse<'a> {
     parser: Parser<'a>,
 }
 
-/// Estimates the top-level function count from the first 64 KiB so a large
-/// module with evenly spread functions grows its arena once, not per doubling.
-fn estimate_function_capacity(source: &str) -> usize {
-    const SAMPLE: usize = 64 * 1024;
-    let bytes = source.as_bytes();
-    let sample = &bytes[..bytes.len().min(SAMPLE)];
-    let count = sample
-        .split(|&byte| byte == b'\n')
-        .filter(|line| {
-            let start = line
-                .iter()
-                .position(|&byte| byte != b' ' && byte != b'\t')
-                .unwrap_or(line.len());
-            let line = &line[start..];
-            line.starts_with(b"define ") || line.starts_with(b"declare ")
-        })
-        .count();
-    if bytes.len() <= SAMPLE {
-        return count;
-    }
-    let scaled = count.saturating_mul(bytes.len()) / sample.len();
-    scaled.saturating_add(scaled / 8)
-}
-
 pub fn parse_prefix(source: &str) -> core::result::Result<PrefixParse<'_>, ParseError> {
     let mut parser = Parser::new(Lexer::new(source));
     parser.record_uses = source.contains("uselistorder");
@@ -115,11 +91,11 @@ pub fn parse_prefix(source: &str) -> core::result::Result<PrefixParse<'_>, Parse
     parser
         .module
         .functions
-        .reserve(estimate_function_capacity(source).clamp(4, 1 << 20));
+        .reserve((source.len() / 512).clamp(4, 1 << 20));
     parser
         .module
         .constants
-        .reserve((source.len() / 1024).clamp(16, 1 << 22));
+        .reserve((source.len() / 128).clamp(16, 1 << 22));
     parser.ensure(2);
     parser.parse_top_level()?;
     if let Some(error) = parser.lex_error {
@@ -199,11 +175,11 @@ pub fn parse_module_with_release<'a>(
     parser
         .module
         .functions
-        .reserve(estimate_function_capacity(source).clamp(4, 1 << 20));
+        .reserve((source.len() / 512).clamp(4, 1 << 20));
     parser
         .module
         .constants
-        .reserve((source.len() / 1024).clamp(16, 1 << 22));
+        .reserve((source.len() / 128).clamp(16, 1 << 22));
     parser.ensure(2);
     parser.parse_top_level()?;
     if let Some(error) = parser.lex_error {
