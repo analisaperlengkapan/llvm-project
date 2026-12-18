@@ -1257,6 +1257,13 @@ def legacy_struct_access(n):
     return rn_typed_bitcode.legacy_struct_access(n)
 
 
+@shape(1000)
+def implicit_section_shared_list(n):
+    """N declarations share one attribute list of "implicit-section-name" and
+    N string attributes: the reader must strip the section once per list."""
+    return rn_typed_bitcode.implicit_section_shared_list(n)
+
+
 def pin_to_one_cpu() -> None:
     os.sched_setaffinity(0, {CPU})
 

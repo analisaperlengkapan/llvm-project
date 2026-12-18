@@ -5632,3 +5632,37 @@ fn writes_a_floating_point_splat_that_a_bitcast_folded_to() {
     );
     assert_eq!(first, second);
 }
+
+#[test]
+fn implicit_section_name_becomes_the_section_in_version_1_modules() {
+    // rn_typed_bitcode.py implicit_section: three version 1 declarations
+    // share a function attribute list with "implicit-section-name"="sec".
+    // C++ `UpgradeFunctionAttributes` moves it to the section whatever the
+    // module version; the version 1 reader kept it as an attribute. The
+    // `.ll` is the C++ oracle's.
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let bytes = fs::read(fixtures.join("typed_pointer_implicit_section.bc")).expect("fixture");
+    let expected =
+        fs::read_to_string(fixtures.join("typed_pointer_implicit_section.ll")).expect("C++ output");
+    let read = read_bitcode(&bytes).expect("read");
+    let printed = print_module(&read);
+    let body = |text: &str| {
+        text.lines()
+            .skip_while(|line| !line.starts_with("declare"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(body(&printed), body(&expected));
+    // The three functions share the stripped list.
+    let lists: Vec<_> = read
+        .functions
+        .iter()
+        .map(|(_, function)| &function.attrs)
+        .collect();
+    assert_eq!(lists.len(), 3);
+    assert!(
+        lists
+            .iter()
+            .all(|list| std::sync::Arc::ptr_eq(list, lists[0]))
+    );
+}

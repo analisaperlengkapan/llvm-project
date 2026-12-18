@@ -633,6 +633,7 @@ fn read_bitcode_named_impl(
         attr_text_hash_state: RandomState::new(),
         list_attr_groups: FastHashMap::default(),
         attr_has_implicit_section: FastHashMap::default(),
+        implicit_section_splits: FastHashMap::default(),
         filled_pointer_attrs: FastHashMap::default(),
         param_needs_fill: FastHashMap::default(),
         fixed_param_attrs: FastHashMap::default(),
@@ -989,6 +990,14 @@ struct OldTypeIds {
     struct_indices: FastHashMap<ConstId, Option<u128>>,
 }
 
+/// A function attribute list split into its implicit section and the rest.
+#[derive(Clone)]
+struct ImplicitSectionSplit {
+    attrs: Arc<Vec<Attribute>>,
+    section: Option<Arc<str>>,
+    group: Option<u32>,
+}
+
 struct Reader {
     module: Module,
     strtab: Vec<u8>,
@@ -1057,6 +1066,9 @@ struct Reader {
     /// so that its address stays its own (see `list_attribute_group`).
     list_attr_groups: FastHashMap<usize, (Arc<Vec<Attribute>>, u32)>,
     attr_has_implicit_section: FastHashMap<usize, bool>,
+    /// A function attribute list with `"implicit-section-name"`, by address,
+    /// with that list kept alive, and the list without it.
+    implicit_section_splits: FastHashMap<usize, (Arc<Vec<Attribute>>, ImplicitSectionSplit)>,
     /// `fill_pointer_type_attributes` results by attribute list, pointee and
     /// `sret` type. A wide group shared by many calls must be scanned once,
     /// not once per call.
@@ -2247,6 +2259,91 @@ impl Reader {
 
     /// `attribute_group` for a list that many functions share: the text is
     /// joined once per list, not once per function.
+    /// Sets a function's attribute list. Like C++ `UpgradeFunctionAttributes`,
+    /// an `"implicit-section-name"` attribute becomes the function's section.
+    fn set_function_attrs(
+        &mut self,
+        function: &mut Function,
+        attrs: &Arc<Vec<Attribute>>,
+    ) -> Result<()> {
+        // The module and reader caches each hold one reference. More
+        // means a function already shares this list, where the map pays.
+        let implicit_section = if Arc::strong_count(attrs) <= 3 {
+            attrs
+                .iter()
+                .any(|attr| attr.0.starts_with("\"implicit-section-name\"=\""))
+        } else {
+            *self
+                .attr_has_implicit_section
+                .entry(Arc::as_ptr(attrs) as usize)
+                .or_insert_with(|| {
+                    attrs
+                        .iter()
+                        .any(|attr| attr.0.starts_with("\"implicit-section-name\"=\""))
+                })
+        };
+        if !implicit_section {
+            // Functions share the list: neither copy it nor join its text
+            // per function.
+            function.attrs = Arc::clone(attrs);
+            if !attrs.is_empty() {
+                function.set_attr_group(Some(self.list_attribute_group(attrs)?));
+            }
+            return Ok(());
+        }
+        // Many functions can share one list: strip the section,
+        // build the list and join its text once per list, not
+        // once per function.
+        let key = Arc::as_ptr(attrs) as usize;
+        let split = match self.implicit_section_splits.get(&key) {
+            Some(split) => split.clone(),
+            None => {
+                let mut section = None;
+                let stripped: Vec<Attribute> = attrs
+                    .iter()
+                    .filter(|attr| {
+                        if let Some(value) = attr
+                            .0
+                            .strip_prefix("\"implicit-section-name\"=\"")
+                            .and_then(|rest| rest.strip_suffix('"'))
+                        {
+                            section = Some(Arc::<str>::from(value));
+                            false
+                        } else {
+                            true
+                        }
+                    })
+                    .cloned()
+                    .collect();
+                let stripped = Arc::new(stripped);
+                let group = if stripped.is_empty() {
+                    None
+                } else {
+                    Some(self.list_attribute_group(&stripped)?)
+                };
+                let split = ImplicitSectionSplit {
+                    attrs: stripped,
+                    section,
+                    group,
+                };
+                // The entry keeps `attrs` alive, so its address
+                // stays its own.
+                self.implicit_section_splits
+                    .insert(key, (Arc::clone(attrs), split.clone()));
+                (Arc::clone(attrs), split)
+            }
+        }
+        .1;
+        if let Some(section) = split.section {
+            function.set_section(Some(section));
+        }
+        function.attrs = split.attrs;
+        if let Some(group) = split.group {
+            function.set_attr_group(Some(group));
+        }
+        Ok(())
+    }
+
     fn list_attribute_group(&mut self, attrs: &Arc<Vec<Attribute>>) -> Result<u32> {
         // A list reaches this function once from its function and once while
         // seeding the group table; cache by address so its text is joined once.
@@ -4614,12 +4711,7 @@ impl Reader {
         for (index, attrs) in attr_list.iter() {
             match *index {
                 0 => function.ret_attrs = attrs.clone(),
-                u32::MAX => {
-                    function.attrs = attrs.clone();
-                    if !attrs.is_empty() {
-                        function.set_attr_group(Some(self.list_attribute_group(attrs)?));
-                    }
-                }
+                u32::MAX => self.set_function_attrs(&mut function, attrs)?,
                 _ => {
                     let param = *index as usize - 1;
                     if param < function.param_count() {
@@ -4767,56 +4859,9 @@ impl Reader {
         };
         let attr_list = self.attribute_list(record.operands.get(6).copied().unwrap_or(0))?;
         for (index, attrs) in attr_list.iter() {
-            // The module and reader caches each hold one reference. More
-            // means a function already shares this list, where the map pays.
-            let implicit_section = if Arc::strong_count(attrs) <= 3 {
-                attrs
-                    .iter()
-                    .any(|attr| attr.0.starts_with("\"implicit-section-name\"=\""))
-            } else {
-                *self
-                    .attr_has_implicit_section
-                    .entry(Arc::as_ptr(attrs) as usize)
-                    .or_insert_with(|| {
-                        attrs
-                            .iter()
-                            .any(|attr| attr.0.starts_with("\"implicit-section-name\"=\""))
-                    })
-            };
             match *index {
                 0 => function.ret_attrs = attrs.clone(),
-                u32::MAX if !implicit_section => {
-                    // Functions share the list: neither copy it nor join its
-                    // text per function.
-                    function.attrs = Arc::clone(attrs);
-                    if !attrs.is_empty() {
-                        function.set_attr_group(Some(self.list_attribute_group(attrs)?));
-                    }
-                }
-                u32::MAX => {
-                    let mut attrs = attrs.as_ref().clone();
-                    let mut implicit_section = None;
-                    attrs.retain(|attr| {
-                        if let Some(value) = attr
-                            .0
-                            .strip_prefix("\"implicit-section-name\"=\"")
-                            .and_then(|rest| rest.strip_suffix('"'))
-                        {
-                            implicit_section = Some(value.to_string());
-                            false
-                        } else {
-                            true
-                        }
-                    });
-                    if let Some(section) = implicit_section {
-                        function.set_section(Some(Arc::from(section.as_str())));
-                    }
-                    let attrs = Arc::new(attrs);
-                    function.attrs = attrs.clone();
-                    if !attrs.is_empty() {
-                        function.set_attr_group(Some(self.attribute_group(&attrs)?));
-                    }
-                }
+                u32::MAX => self.set_function_attrs(&mut function, attrs)?,
                 _ => {
                     let param = *index as usize - 1;
                     if param >= function.param_count() {
@@ -12650,6 +12695,7 @@ mod tests {
             attr_text_hash_state: RandomState::new(),
             list_attr_groups: FastHashMap::default(),
             attr_has_implicit_section: FastHashMap::default(),
+            implicit_section_splits: FastHashMap::default(),
             filled_pointer_attrs: FastHashMap::default(),
             param_needs_fill: FastHashMap::default(),
             fixed_param_attrs: FastHashMap::default(),
