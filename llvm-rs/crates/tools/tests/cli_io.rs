@@ -269,3 +269,39 @@ fn assembler_rejects_personality_address_space_mismatch() {
         "{stderr}"
     );
 }
+
+#[test]
+fn dump_assembly_starts_with_the_module_id() {
+    // llvm-as -d prints the module as AssemblyWriter does, starting with
+    // `; ModuleID = '<buffer name>'`.
+    let input_path = temp_path("dump-module-id.ll");
+    std::fs::write(&input_path, "@g = global i32 1\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_llvm-as-rust"))
+        .arg("-d")
+        .arg(&input_path)
+        .args(["-o", "/dev/null"])
+        .output()
+        .expect("run llvm-as-rust");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let expected = format!(
+        "Here's the assembly:\n; ModuleID = '{}'\nsource_filename = ",
+        input_path.display()
+    );
+    assert!(stderr.starts_with(&expected), "{stderr}");
+    let piped = run_with_stdin(
+        env!("CARGO_BIN_EXE_llvm-as-rust"),
+        &["-d", "-", "-o", "/dev/null"],
+        b"@g = global i32 1\n",
+    );
+    let stderr = String::from_utf8_lossy(&piped.stderr);
+    assert!(
+        stderr.starts_with("Here's the assembly:\n; ModuleID = '<stdin>'\n"),
+        "{stderr}"
+    );
+    std::fs::remove_file(input_path).unwrap();
+}
