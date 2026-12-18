@@ -3106,8 +3106,9 @@ fn resolve_implicit_bit_counts(
         implicit.remove(&id);
         module.retire_function(id);
         let mut order: Vec<(String, TypeId)> = Vec::new();
+        let mut seen: FastHashSet<&str> = FastHashSet::default();
         for (_, name, ty, _) in &plan {
-            if !order.iter().any(|(seen, _)| seen == name) {
+            if seen.insert(name.as_str()) {
                 order.push((name.clone(), *ty));
             }
         }
