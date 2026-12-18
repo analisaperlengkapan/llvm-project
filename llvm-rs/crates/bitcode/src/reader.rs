@@ -701,6 +701,14 @@ fn read_bitcode_named_impl(
     reader.validate_constant_cycles()?;
     reader.resolve_personalities()?;
     reader.resolve_globals()?;
+    // BitcodeReader::rememberAndSkipFunctionBodies: materializing a function
+    // with a body before any function block was seen fails, after the module
+    // block and its global initializers have been read.
+    if reader.next_body == 0 && !reader.defined_functions.is_empty() {
+        return Err(Error::bitcode(
+            "Trying to materialize functions before seeing function blocks",
+        ));
+    }
     // After resolve_globals, which sets initializers (a variable without one
     // is a declaration), and before upgrades that rename globals.
     reader.upgrade_legacy_guids();

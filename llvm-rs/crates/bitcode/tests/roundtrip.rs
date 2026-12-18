@@ -5705,3 +5705,19 @@ fn x86_intrcc_upgrade_rejects_a_first_parameter_without_element_type() {
         "{error}"
     );
 }
+
+#[test]
+fn a_function_body_without_any_function_block_is_rejected() {
+    // llvm/test/Bitcode/Inputs/invalid-no-function-block.bc: a defined
+    // function and no FUNCTION_BLOCK. C++ fails in
+    // rememberAndSkipFunctionBodies when llvm-dis materializes it
+    // (llvm/test/Bitcode/invalid.test, NO-FUNCTION-BLOCK).
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/no_function_block.bc");
+    let bytes = fs::read(path).expect("read no-function-block fixture");
+    let error = read_error(&bytes);
+    assert!(
+        error.contains("Trying to materialize functions before seeing function blocks"),
+        "{error}"
+    );
+}
