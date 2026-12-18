@@ -8156,3 +8156,81 @@ fn aggregate_constant_element_types_are_checked_like_llparser() {
         roundtrip(source);
     }
 }
+
+#[test]
+fn numbered_locals_are_checked_like_llparser() {
+    // LLParser::checkValueID: arguments, blocks and instructions share one
+    // numbering per function that only goes up (gaps are fine), and an
+    // unlabeled block takes a number too. Messages and columns are C++
+    // llvm-as's: an argument at its type, a label at the label, an
+    // instruction at its name.
+    for (source, expected) in [
+        (
+            "define i32 @f() {\n  %0 = add i32 0, 0\n  %2 = add i32 0, 0\n  ret i32 %0\n}\n",
+            "2:3: instruction expected to be numbered '%1' or greater",
+        ),
+        (
+            "define i32 @f() {\n  %1 = add i32 0, 0\n  %0 = add i32 0, 0\n  ret i32 %0\n}\n",
+            "3:3: instruction expected to be numbered '%2' or greater",
+        ),
+        (
+            "define void @f() {\n  %5 = alloca i32\n  alloca i32\n  %6 = alloca i32\n  ret void\n}\n",
+            "4:3: instruction expected to be numbered '%7' or greater",
+        ),
+        (
+            "define i32 @f(i32 %0) {\n  %0 = add i32 0, 0\n  ret i32 %0\n}\n",
+            "2:3: instruction expected to be numbered '%2' or greater",
+        ),
+        (
+            "define void @f() {\n\"\":\n  %0 = alloca i32\n  ret void\n}\n",
+            "3:3: instruction expected to be numbered '%1' or greater",
+        ),
+        (
+            "define i32 @f(i32 %1, i32 %0) {\n  ret i32 %0\n}\n",
+            "1:23: argument expected to be numbered '%2' or greater",
+        ),
+        (
+            "define i32 @f(i32, i32 %0) {\n  ret i32 %0\n}\n",
+            "1:20: argument expected to be numbered '%1' or greater",
+        ),
+        (
+            "declare void @g(i32 %1, i32 %1)\n",
+            "1:25: argument expected to be numbered '%2' or greater",
+        ),
+        (
+            "define i32 @f(i32 %0) {\n0:\n  ret i32 %0\n}\n",
+            "2:1: label expected to be numbered '1' or greater",
+        ),
+        (
+            "define void @f() {\n  %1 = alloca i32\n  br label %0\n0:\n  ret void\n}\n",
+            "4:1: label expected to be numbered '2' or greater",
+        ),
+        (
+            "define void @f() {\n  ret void\n  ret void\n1:\n  ret void\n}\n",
+            "4:1: label expected to be numbered '2' or greater",
+        ),
+        // setInstName's check before the number.
+        (
+            "define void @f() {\n  %x = store i32 0, ptr null\n  ret void\n}\n",
+            "2:3: instructions returning void cannot have a name",
+        ),
+        (
+            "declare void @g()\ndefine void @f() {\n  %0 = call void @g()\n  ret void\n}\n",
+            "3:3: instructions returning void cannot have a name",
+        ),
+    ] {
+        assert_rejected_like_llparser(source, expected);
+    }
+    for source in [
+        "define i32 @f(i32 %1, i32) {\n  ret i32 %1\n}\n",
+        "define void @f(i32 %x, i32 %0) {\n  ret void\n}\n",
+        "define void @f(i32 %3) {\n  %5 = alloca i32\n  %7 = alloca i32\n  ret void\n}\n",
+        "define void @f() {\n  %\"0\" = alloca i32\n  ret void\n}\n",
+        "define void @f() {\nentry:\n  %0 = alloca i32\n  br label %1\n1:\n  ret void\n}\n",
+        "define void @f() {\n  br label %2\n  br label %2\n2:\n  ret void\n}\n",
+        "define i32 @f(i32 %0) {\n3:\n  ret i32 %0\n}\n",
+        "declare void @g(i32 %4294967295, i32 %0)\n",
+    ] {
+        roundtrip(source);
+    }
+}

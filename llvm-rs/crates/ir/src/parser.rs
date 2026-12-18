@@ -10418,12 +10418,15 @@ impl<'a> Parser<'a> {
         self.skip_eol();
         let mut param_types = Vec::new();
         let mut varargs = false;
+        // LLParser::parseArgumentList's CurValID, for declarations too.
+        let mut next_arg_id = 0u32;
         if !self.at_punct(')') {
             loop {
                 if self.eat_ellipsis() {
                     varargs = true;
                     break;
                 }
+                let type_loc = self.peek().span;
                 let ty = self.parse_type()?;
                 let param_attrs = into_attributes(self.parse_param_attrs()?);
                 let param_name = match self.peek_kind() {
@@ -10435,6 +10438,24 @@ impl<'a> Parser<'a> {
                     }
                     _ => None,
                 };
+                match &param_name {
+                    Some((name, true)) => {
+                        if let Ok(id) = name.parse::<u32>() {
+                            if id < next_arg_id {
+                                return Err(Error::parse_at(
+                                    format!(
+                                        "argument expected to be numbered '%{next_arg_id}' or greater"
+                                    ),
+                                    type_loc,
+                                ));
+                            }
+                            // C++'s unsigned wraps.
+                            next_arg_id = id.wrapping_add(1);
+                        }
+                    }
+                    Some(_) => {}
+                    None => next_arg_id = next_arg_id.wrapping_add(1),
+                }
                 let (local_symbol, local_key) = if is_declaration {
                     (param_name.map(|(name, _)| self.module.intern(&name)), None)
                 } else {
@@ -11541,6 +11562,8 @@ impl<'a> Parser<'a> {
                     block
                 }
             };
+            // LLParser's NameLoc: the instruction's first token.
+            let name_loc = self.peek().span;
             let result_name = if let TokenKind::Local(name) = self.peek_kind() {
                 if matches!(self.peek_kind_at(1), TokenKind::Punct('=')) {
                     let name = name.clone();
@@ -11580,6 +11603,12 @@ impl<'a> Parser<'a> {
                 }
                 self.saw_debug_intrinsic = true;
                 if result_name.is_some() {
+                    if result_ty.is_none() {
+                        return Err(Error::parse_at(
+                            "instructions returning void cannot have a name",
+                            name_loc,
+                        ));
+                    }
                     return Err(self.error("debug intrinsic unexpectedly produced a value"));
                 }
                 if let Some(record) = self.upgrade_debug_intrinsic(&kind, &attachments)? {
@@ -11600,9 +11629,17 @@ impl<'a> Parser<'a> {
             }
             current_terminated = terminated;
             if result_name.is_some() && result_ty.is_none() {
-                return Err(self.error("instruction does not produce a value"));
+                return Err(Error::parse_at(
+                    "instructions returning void cannot have a name",
+                    name_loc,
+                ));
             }
             if let Some(ty) = result_ty {
+                if let Some((name, true)) = &result_name
+                    && let Ok(value) = name.parse::<u32>()
+                {
+                    self.check_value_id("instruction", "%", value, name_loc)?;
+                }
                 let (symbol, name, numeric) = self.local_symbol(result_name)?;
                 let local = if !self.saw_forward_local {
                     let local = function.add_local(Some(symbol), ty, inst_id);
@@ -11685,10 +11722,26 @@ impl<'a> Parser<'a> {
         }
         let is_slot = !quoted && name.bytes().all(|byte| byte.is_ascii_digit());
         if is_slot && let Ok(value) = name.parse::<u32>() {
+            self.check_value_id("label", "", value, token.span)?;
             self.next_value = self.next_value.max(value.saturating_add(1));
         }
         let symbol = self.block_symbol(&name, is_slot);
         Ok((symbol, is_slot))
+    }
+
+    /// LLParser::checkValueID against the function's next number: values
+    /// and blocks share one numbering, which only goes up.
+    fn check_value_id(&self, kind: &str, prefix: &str, id: u32, loc: Span) -> Result<()> {
+        if id < self.next_value {
+            return Err(Error::parse_at(
+                format!(
+                    "{kind} expected to be numbered '{prefix}{}' or greater",
+                    self.next_value
+                ),
+                loc,
+            ));
+        }
+        Ok(())
     }
 
     fn auto_block_name(&mut self) -> Symbol {
