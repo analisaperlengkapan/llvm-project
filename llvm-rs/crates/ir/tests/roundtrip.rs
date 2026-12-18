@@ -5029,7 +5029,6 @@ exit:
   ret i32 %y
   uselistorder i32 7, { 1, 0 }
   uselistorder i32 %x, { 1, 0 }
-  uselistorder label %exit, { 0 }
 }"#,
         r#"@g = global i32 0
 @a1 = alias i32, ptr @g
@@ -6178,7 +6177,9 @@ first:
 }
 "#;
     let module = parse_module(source).expect("parse use-list orders");
-    assert_eq!(module.use_list_orders.len(), 5);
+    // `i32 7` is ConstantData, which has no use list: C++ ignores its
+    // directive, so only the other four are kept.
+    assert_eq!(module.use_list_orders.len(), 4);
     let printed = print_module(&module);
     assert!(printed.contains("; preds = %preexit, %first"), "{printed}");
     assert!(printed.contains("; preds = %0, %first"), "{printed}");
@@ -7942,4 +7943,51 @@ fn global_attribute_group_combines_after_the_largest_group_id() {
         printed.contains("attributes #0 = { \"a\"=\"b\" \"k\"=\"v\" }"),
         "{printed}"
     );
+}
+
+#[test]
+fn uselistorder_checks_like_llparser() {
+    // LLParser checks the index list before the value's uses, rejects a
+    // global reference that is not a pointer, and ignores directives on
+    // ConstantData, which has no use list. Messages and columns are C++'s.
+    let module = |directive: &str| {
+        format!(
+            "@g = global i32 0\ndefine void @f() {{\n  store i32 1, ptr @g\n  store i32 2, ptr @g\n  store i32 3, ptr @g\n  br label %bb\nbb:\n  ret void\n}}\n{directive}\n"
+        )
+    };
+    for (directive, expected) in [
+        (
+            "uselistorder i32 @g, {1,0,2}",
+            "10:18: error: parse error: global variable reference must have pointer type",
+        ),
+        (
+            "uselistorder ptr @g, {}",
+            "10:23: error: parse error: expected non-empty list of uselistorder indexes",
+        ),
+        (
+            "uselistorder ptr @g, {0}",
+            "10:22: error: parse error: expected >= 2 uselistorder indexes",
+        ),
+        (
+            "uselistorder ptr @g, {0,0,1}",
+            "10:22: error: parse error: expected distinct uselistorder indexes in range [0, size)",
+        ),
+        (
+            "uselistorder ptr @g, {0,1}",
+            "10:22: error: parse error: expected uselistorder indexes to change the order",
+        ),
+        (
+            "uselistorder ptr @g, {1,0}",
+            "10:1: error: parse error: wrong number of indexes, expected 3",
+        ),
+    ] {
+        let source = module(directive);
+        let error = parse_module(&source).expect_err(directive);
+        let rendered = error.render("test.ll", &source);
+        assert!(rendered.contains(expected), "{directive}: {rendered}");
+    }
+    for directive in ["uselistorder i32 99, {1,0}", "uselistorder i32 1, {1,0,2}"] {
+        let module = parse_module(&module(directive)).expect(directive);
+        assert!(module.use_list_orders.is_empty(), "{directive}");
+    }
 }

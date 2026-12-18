@@ -7413,6 +7413,7 @@ impl<'a> Parser<'a> {
             None
         } else {
             let ty = self.parse_type()?;
+            let value_span = self.peek().span;
             let previous = self.record_uses;
             self.record_uses = false;
             let result = if let Some(function) = function {
@@ -7423,6 +7424,14 @@ impl<'a> Parser<'a> {
             };
             self.record_uses = previous;
             let (key, actual_ty) = result?;
+            if matches!(key, Some(UseKey::Global(_) | UseKey::Function(_)))
+                && !matches!(self.module.types.get(ty), Type::Pointer(_))
+            {
+                return Err(Error::parse_at(
+                    "global variable reference must have pointer type",
+                    value_span,
+                ));
+            }
             if actual_ty != ty && matches!(key, Some(UseKey::Local { .. })) {
                 return Err(self.error(format!(
                     "uselistorder type '{}' does not match the value type '{}'",
@@ -7433,24 +7442,13 @@ impl<'a> Parser<'a> {
             key
         };
         self.expect_punct(',')?;
-        self.expect_punct('{')?;
-        let mut indices = Vec::new();
-        loop {
-            if self.eat_punct('}') {
-                break;
-            }
-            let value = self.expect_int()?;
-            indices.push(
-                u32::try_from(value)
-                    .map_err(|_| self.error("uselistorder index is out of range"))?,
-            );
-            if self.eat_punct(',') {
-                continue;
-            }
-            self.expect_punct('}')?;
-            break;
-        }
+        let indices = self.parse_uselistorder_indexes()?;
         self.expect_eol()?;
+        // ConstantData (integers, floats, null, undef, poison, zero) has no
+        // use list in C++: `sortUseListOrder` ignores the directive.
+        if matches!(key, Some(UseKey::Const(_))) {
+            return Ok(());
+        }
         if !label && let Some(key) = key {
             self.apply_uselistorder(key, &indices, span)?;
         }
@@ -7462,6 +7460,51 @@ impl<'a> Parser<'a> {
             block,
         });
         Ok(())
+    }
+
+    /// LLParser `parseUseListOrderIndexes`: the list is checked on its own,
+    /// before the value's uses, with the same messages at the same places.
+    fn parse_uselistorder_indexes(&mut self) -> Result<Vec<u32>> {
+        let open = self.peek().span;
+        self.expect_punct('{')?;
+        if self.at_punct('}') {
+            return Err(self.error("expected non-empty list of uselistorder indexes"));
+        }
+        let mut indices: Vec<u32> = Vec::new();
+        // C++ keeps a wrapping sum of index - position and the largest index.
+        let mut offset = 0u32;
+        let mut max = 0u32;
+        let mut ordered = true;
+        loop {
+            let value = self.expect_int()?;
+            let index = u32::try_from(value)
+                .map_err(|_| self.error("uselistorder index is out of range"))?;
+            let position = indices.len() as u32;
+            offset = offset.wrapping_add(index.wrapping_sub(position));
+            max = max.max(index);
+            ordered &= index == position;
+            indices.push(index);
+            if !self.eat_punct(',') {
+                break;
+            }
+        }
+        self.expect_punct('}')?;
+        if indices.len() < 2 {
+            return Err(Error::parse_at("expected >= 2 uselistorder indexes", open));
+        }
+        if offset != 0 || max as usize >= indices.len() {
+            return Err(Error::parse_at(
+                "expected distinct uselistorder indexes in range [0, size)",
+                open,
+            ));
+        }
+        if ordered {
+            return Err(Error::parse_at(
+                "expected uselistorder indexes to change the order",
+                open,
+            ));
+        }
+        Ok(indices)
     }
 
     /// Resolves a module-level directive target without adding a constant.
@@ -7527,16 +7570,6 @@ impl<'a> Parser<'a> {
                 ));
             }
             *slot = true;
-        }
-        if indices
-            .iter()
-            .enumerate()
-            .all(|(index, value)| *value as usize == index)
-        {
-            return Err(Error::parse_at(
-                "expected uselistorder indexes to change the order",
-                span,
-            ));
         }
         for rank in &mut order.ranks {
             *rank = indices[*rank as usize];
