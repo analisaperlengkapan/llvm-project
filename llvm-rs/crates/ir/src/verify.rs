@@ -329,12 +329,135 @@ pub fn verify_module_tail(
     module: &Module,
     mut errors: Vec<VerifyError>,
 ) -> Result<(), Vec<VerifyError>> {
+    verify_intrinsic_users(module, &mut errors);
     verify_metadata(module, &mut errors);
 
     if errors.is_empty() {
         Ok(())
     } else {
         Err(errors)
+    }
+}
+
+/// An intrinsic may only be the callee of a call with its own function type,
+/// as `Function::hasAddressTaken` sees it in the C++ verifier. Any other use
+/// (a global initializer, a constant, an argument, a stored value) takes its
+/// address.
+fn verify_intrinsic_users(module: &Module, errors: &mut Vec<VerifyError>) {
+    let intrinsics: FastHashSet<FuncId> = module
+        .functions
+        .iter()
+        .filter(|(_, function)| {
+            !function.is_placeholder && module.name(function.name).starts_with("llvm.")
+        })
+        .map(|(id, _)| id)
+        .collect();
+    if intrinsics.is_empty() {
+        return;
+    }
+    let mut taken: FastHashSet<FuncId> = FastHashSet::default();
+    let mut visited: FastHashSet<crate::constant::ConstId> = FastHashSet::default();
+    let mut visit = |operand: &Operand, taken: &mut FastHashSet<FuncId>| {
+        let mut stack = Vec::new();
+        match operand.kind() {
+            OperandKind::Function(id) => {
+                if intrinsics.contains(&id) {
+                    taken.insert(id);
+                }
+            }
+            OperandKind::Const(id) => stack.push(id),
+            _ => {}
+        }
+        while let Some(id) = stack.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            match &module.constant(id).kind {
+                ConstKind::Function(function) => {
+                    if intrinsics.contains(function) {
+                        taken.insert(*function);
+                    }
+                }
+                ConstKind::Aggregate(elements) => stack.extend(elements.iter().copied()),
+                ConstKind::Expr(expr) => {
+                    crate::module::for_each_const_expr_operand(expr, |value| match value.kind() {
+                        OperandKind::Function(function) => {
+                            if intrinsics.contains(&function) {
+                                taken.insert(function);
+                            }
+                        }
+                        OperandKind::Const(child) => stack.push(child),
+                        _ => {}
+                    });
+                }
+                _ => {}
+            }
+        }
+    };
+    let callee_of = |operand: &Operand| match operand.kind() {
+        OperandKind::Function(id) => Some(id),
+        OperandKind::Const(id) => match module.constant(id).kind {
+            ConstKind::Function(id) => Some(id),
+            _ => None,
+        },
+        _ => None,
+    };
+    for (_, global) in module.globals.iter() {
+        if let Some(init) = global.init {
+            visit(
+                &Operand::constant(module.constant(init).ty, init),
+                &mut taken,
+            );
+        }
+    }
+    for (_, function) in module.functions.iter() {
+        if function.is_placeholder {
+            continue;
+        }
+        if let Some(personality) = function.personality() {
+            visit(&personality, &mut taken);
+        }
+        if let Some(prefix) = function.prefix() {
+            visit(&prefix, &mut taken);
+        }
+        if let Some(prologue) = function.prologue() {
+            visit(&prologue, &mut taken);
+        }
+        for (_, block) in function.blocks_in_order() {
+            for &inst in &block.insts {
+                let kind = &function.insts[inst].kind;
+                let data = match kind {
+                    InstKind::Call { data, .. }
+                    | InstKind::Invoke { data, .. }
+                    | InstKind::CallBr { data, .. } => data,
+                    _ => {
+                        crate::module::for_each_operand(kind, |operand| visit(operand, &mut taken));
+                        continue;
+                    }
+                };
+                match callee_of(&data.callee) {
+                    Some(id)
+                        if intrinsics.contains(&id) && module.functions[id].ty == data.fn_ty => {}
+                    _ => visit(&data.callee, &mut taken),
+                }
+                for arg in &data.args {
+                    visit(arg, &mut taken);
+                }
+                for bundle in &data.operand_bundles {
+                    if bundle.tag == "clang.arc.attachedcall" {
+                        continue;
+                    }
+                    for input in &bundle.inputs {
+                        visit(input, &mut taken);
+                    }
+                }
+            }
+        }
+    }
+    for (id, _) in module.functions.iter() {
+        if taken.contains(&id) {
+            errors.push(Error::verify("Invalid user of intrinsic instruction!"));
+        }
     }
 }
 
@@ -1068,6 +1191,47 @@ fn types_reaching_a_cycle(types: &TypeTable) -> Vec<bool> {
     reaches
 }
 
+/// `Intrinsic::isSignatureValid`'s message for llvm.ctlz and llvm.cttz,
+/// `[llvm_anyint_ty] (LLVMMatchType<0>, llvm_i1_ty)`, or `None` when the
+/// signature is valid.
+pub(crate) fn bit_count_signature_error(
+    module: &Module,
+    ret: TypeId,
+    params: &[TypeId],
+    varargs: bool,
+) -> Option<String> {
+    let types = &module.types;
+    if !is_int_or_int_vector(module, ret) {
+        return Some(format!(
+            "intrinsic return type (overload type 0) expected any integer or integer vector, but got {}",
+            types.display(ret)
+        ));
+    }
+    if params.len() != 2 {
+        return Some(format!(
+            "intrinsic has incorrect number of args. Expected 2, but got {}",
+            params.len()
+        ));
+    }
+    if params[0] != ret {
+        return Some(format!(
+            "intrinsic argument 0 type (matching overload type 0) expected {}, but got {}",
+            types.display(ret),
+            types.display(params[0])
+        ));
+    }
+    if !matches!(types.get(params[1]), Type::Int(1)) {
+        return Some(format!(
+            "intrinsic argument 1 type expected i1, but got {}",
+            types.display(params[1])
+        ));
+    }
+    if varargs {
+        return Some("intrinsic was defined with variable arguments!".to_string());
+    }
+    None
+}
+
 fn intrinsic_base_is(name: &str, base: &str) -> bool {
     name == base
         || name
@@ -1134,6 +1298,19 @@ fn verify_intrinsic_signature(
             errors.push(Error::verify(format!(
                 "intrinsic @{name} must take and return the same floating-point type"
             )));
+        }
+        return;
+    }
+    if ["llvm.ctlz", "llvm.cttz"]
+        .iter()
+        .any(|base| intrinsic_base_is(name, base))
+    {
+        let varargs = matches!(
+            module.types.get(function.ty),
+            Type::Function { varargs: true, .. }
+        );
+        if let Some(message) = bit_count_signature_error(module, ret, params, varargs) {
+            errors.push(Error::verify(message));
         }
         return;
     }

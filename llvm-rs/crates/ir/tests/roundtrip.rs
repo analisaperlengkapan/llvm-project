@@ -7708,11 +7708,21 @@ fn bit_count_remangling_keeps_an_existing_canonical_declaration() {
 fn remangled_bit_count_declaration_keeps_its_other_references() {
     // divergence D-0017: C++ rewrites only the calls of a declaration it
     // upgrades, then erases it with the global's reference still in place.
-    // Rust points every reference at the remangled declaration.
-    let printed = roundtrip(
+    // Rust points every reference at the remangled declaration, and the
+    // verifier rejects the global's use of an intrinsic as C++ does.
+    let module = parse_module(
         "@p = global ptr @llvm.ctlz.i64\ndeclare i32 @llvm.ctlz.i64(i32, i1)\n\
          define i32 @f(i32 %x) {\n  %r = call i32 @llvm.ctlz.i64(i32 %x)\n  ret i32 %r\n}\n",
+    )
+    .expect("parse");
+    let errors = verify_module(&module).expect_err("a global refers to an intrinsic");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.message == "Invalid user of intrinsic instruction!"),
+        "{errors:?}"
     );
+    let printed = print_module(&module);
     assert!(
         printed.contains("@p = global ptr @llvm.ctlz.i32\n")
             && printed.contains("%r = call i32 @llvm.ctlz.i32(i32 %x, i1 false)")
@@ -8364,4 +8374,205 @@ fn attribute_placement_is_checked_like_llparser() {
             panic!("{}", error.render("test.ll", source));
         }
     }
+}
+
+/// The `define`, call and `declare` lines of a printed module, without
+/// attribute group numbers.
+fn body_lines(printed: &str) -> Vec<String> {
+    printed
+        .lines()
+        .filter(|line| {
+            line.starts_with("define") || line.starts_with("declare") || line.starts_with("  %")
+        })
+        .map(|line| match line.find(" #") {
+            Some(at) if line.starts_with("declare") => line[..at].to_owned(),
+            _ => line.to_owned(),
+        })
+        .collect()
+}
+
+#[test]
+fn implicit_bit_counts_are_declared_per_call_like_llparser() {
+    // LLParser resolves each call of an undeclared llvm.ctlz/cttz on its
+    // own, newest call first: a valid signature declares the overload it
+    // names, a one-argument call is upgraded with `i1 false`. The forward
+    // reference is then dropped, so declarations follow first need.
+    for (source, expected) in [
+        (
+            "define void @f() {\n  %a = call i32 @llvm.ctlz.i32(i32 1)\n  %b = call i64 @llvm.ctlz.i32(i64 1)\n  ret void\n}\n",
+            vec![
+                "define void @f() {",
+                "  %a = call i32 @llvm.ctlz.i32(i32 1, i1 false)",
+                "  %b = call i64 @llvm.ctlz.i64(i64 1, i1 false)",
+                "declare i64 @llvm.ctlz.i64(i64, i1 immarg)",
+                "declare i32 @llvm.ctlz.i32(i32, i1 immarg)",
+            ],
+        ),
+        (
+            "define void @f() {\n  %a = call i32 @llvm.ctlz.i32(i32 1)\n  %b = call i64 @llvm.ctlz.i32(i64 1, i1 true)\n  %c = call i16 @llvm.cttz.i16(i16 1, i1 false)\n  %d = call i32 @llvm.umax.i32(i32 1, i32 2)\n  %e = call i8 @llvm.ctlz.i32(i8 1)\n  ret void\n}\n",
+            vec![
+                "define void @f() {",
+                "  %a = call i32 @llvm.ctlz.i32(i32 1, i1 false)",
+                "  %b = call i64 @llvm.ctlz.i64(i64 1, i1 true)",
+                "  %c = call i16 @llvm.cttz.i16(i16 1, i1 false)",
+                "  %d = call i32 @llvm.umax.i32(i32 1, i32 2)",
+                "  %e = call i8 @llvm.ctlz.i8(i8 1, i1 false)",
+                "declare i8 @llvm.ctlz.i8(i8, i1 immarg)",
+                "declare i64 @llvm.ctlz.i64(i64, i1 immarg)",
+                "declare i32 @llvm.ctlz.i32(i32, i1 immarg)",
+                "declare i16 @llvm.cttz.i16(i16, i1 immarg)",
+                "declare i32 @llvm.umax.i32(i32, i32)",
+            ],
+        ),
+        (
+            "define void @f() {\n  %a = call i32 @llvm.ctlz.i32(i32 1, i1 false)\n  %b = call i64 @llvm.ctlz.i32(i64 1, i1 false)\n  %c = call i32 @llvm.ctlz.i32(i32 2, i1 false)\n  ret void\n}\n",
+            vec![
+                "define void @f() {",
+                "  %a = call i32 @llvm.ctlz.i32(i32 1, i1 false)",
+                "  %b = call i64 @llvm.ctlz.i64(i64 1, i1 false)",
+                "  %c = call i32 @llvm.ctlz.i32(i32 2, i1 false)",
+                "declare i32 @llvm.ctlz.i32(i32, i1 immarg)",
+                "declare i64 @llvm.ctlz.i64(i64, i1 immarg)",
+            ],
+        ),
+    ] {
+        let printed = roundtrip(source);
+        assert_eq!(body_lines(&printed), expected, "{printed}");
+    }
+}
+
+#[test]
+fn implicit_bit_count_errors_match_llparser() {
+    // An implicit call whose signature is neither valid nor upgradable gets
+    // `Intrinsic::isSignatureValid`'s message at the reference. Using the
+    // name as a value instead of a callee is its own error.
+    for (source, expected) in [
+        (
+            "define i32 @f() {\n  %a = call i32 @llvm.ctlz.i32(i32 1, i32 0)\n  ret i32 %a\n}\n",
+            "2:17: error: parse error: intrinsic argument 1 type expected i1, but got i32",
+        ),
+        (
+            "define i32 @f() {\n  %a = call i32 @llvm.ctlz.i32(i64 1, i1 false)\n  ret i32 %a\n}\n",
+            "2:17: error: parse error: intrinsic argument 0 type (matching overload type 0) expected i32, but got i64",
+        ),
+        (
+            "define i32 @g() {\n  %a = call float @llvm.ctlz.f32(float 1.0, i1 false)\n  ret i32 0\n}\n",
+            "2:19: error: parse error: intrinsic return type (overload type 0) expected any integer or integer vector, but got float",
+        ),
+        (
+            "@p = global ptr @llvm.ctlz.i32\n",
+            "1:17: error: parse error: intrinsic can only be used as callee",
+        ),
+        (
+            "define void @f() {\n  store ptr @llvm.ctlz.i32, ptr null\n  ret void\n}\n",
+            "2:13: error: parse error: intrinsic can only be used as callee",
+        ),
+        (
+            "define void @f() {\n  call i32 @llvm.ctlz.i32(i32 1, i1 0)\n  store ptr @llvm.ctlz.i32, ptr null\n  ret void\n}\n",
+            "2:12: error: parse error: intrinsic can only be used as callee",
+        ),
+    ] {
+        let error = parse_module(source).expect_err(source);
+        let rendered = error.render("test.ll", source);
+        assert!(rendered.contains(expected), "{source}: {rendered}");
+    }
+}
+
+#[test]
+fn verifier_checks_bit_count_signatures() {
+    // `Intrinsic::isSignatureValid` for declared ctlz/cttz, in its order.
+    for (source, expected) in [
+        (
+            "declare i32 @llvm.ctlz.i32(i32, i32)\n",
+            "intrinsic argument 1 type expected i1, but got i32",
+        ),
+        (
+            "declare float @llvm.ctlz.f32(float, i1)\n",
+            "intrinsic return type (overload type 0) expected any integer or integer vector, but got float",
+        ),
+        (
+            "declare i32 @llvm.cttz.i32(i32, i1, ...)\n",
+            "intrinsic was defined with variable arguments!",
+        ),
+        (
+            "declare i32 @llvm.cttz.i64(i32, i1, i1)\n",
+            "intrinsic has incorrect number of args. Expected 2, but got 3",
+        ),
+        (
+            "declare i32 @llvm.ctlz.i32(i64, i1)\n",
+            "intrinsic argument 0 type (matching overload type 0) expected i32, but got i64",
+        ),
+    ] {
+        let module = parse_module(source).expect(source);
+        let errors = verify_module(&module).expect_err(source);
+        assert!(
+            errors.iter().any(|error| error.message == expected),
+            "{source}: {errors:?}"
+        );
+    }
+    let module = parse_module("declare i32 @llvm.ctlz.i32(i32, i1)\n").expect("valid ctlz");
+    verify_module(&module).expect("valid ctlz verifies");
+}
+
+#[test]
+fn verifier_rejects_intrinsics_used_as_values() {
+    // `Function::hasAddressTaken` in the C++ verifier: an intrinsic may only
+    // be the callee of a call with its own type.
+    for source in [
+        "@p = global ptr @llvm.ctpop.i32\ndeclare i32 @llvm.ctpop.i32(i32)\n",
+        "@p = global [1 x ptr] [ptr @llvm.ctpop.i32]\ndeclare i32 @llvm.ctpop.i32(i32)\n",
+        "declare i32 @llvm.ctpop.i32(i32)\ndefine void @f(ptr %q) {\n  store ptr @llvm.ctpop.i32, ptr %q\n  ret void\n}\n",
+        "declare i32 @llvm.ctpop.i32(i32)\ndeclare void @g(ptr)\ndefine void @f() {\n  call void @g(ptr @llvm.ctpop.i32)\n  ret void\n}\n",
+    ] {
+        let module = parse_module(source).expect(source);
+        let errors = verify_module(&module).expect_err(source);
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.message == "Invalid user of intrinsic instruction!"),
+            "{source}: {errors:?}"
+        );
+    }
+    roundtrip(
+        "declare i32 @llvm.ctpop.i32(i32)\ndefine i32 @f() {\n  %a = call i32 @llvm.ctpop.i32(i32 1)\n  ret i32 %a\n}\n",
+    );
+}
+
+#[test]
+fn uselistorder_label_counts_terminator_uses() {
+    // LLParser counts each terminator operand that names the block. A
+    // blockaddress is still a placeholder at the directive and a phi keeps
+    // its blocks outside the operand list, so neither counts.
+    for (body, expected) in [
+        (
+            "a:\n  br i1 %c, label %b, label %b\nb:\n  ret ptr null\n  uselistorder label %b, { 1, 0, 2 }",
+            "error: parse error: wrong number of indexes, expected 2",
+        ),
+        (
+            "a:\n  br label %b\nb:\n  ret ptr null\n  uselistorder label %b, { 1, 0 }",
+            "error: parse error: value only has one use",
+        ),
+        (
+            "a:\n  ret ptr null\nb:\n  ret ptr null\n  uselistorder label %b, { 1, 0 }",
+            "error: parse error: value has no uses",
+        ),
+        (
+            "a:\n  br i1 %c, label %b, label %e\nb:\n  ret ptr null\ne:\n  ret ptr blockaddress(@f, %b)\n  uselistorder label %b, { 1, 0 }",
+            "error: parse error: value only has one use",
+        ),
+        (
+            "a:\n  br i1 %c, label %b, label %e\nb:\n  ret ptr null\ne:\n  indirectbr ptr blockaddress(@f, %b), [label %b, label %b]\n  uselistorder label %b, { 1, 0, 2, 3 }",
+            "error: parse error: wrong number of indexes, expected 3",
+        ),
+    ] {
+        let source = format!("define ptr @f(i1 %c) {{\n{body}\n}}\n");
+        let error = parse_module(&source).expect_err(body);
+        let rendered = error.render("test.ll", &source);
+        assert!(rendered.contains(expected), "{body}: {rendered}");
+    }
+    let module = parse_module(
+        "define void @f(i32 %c) {\na:\n  switch i32 %c, label %b [ i32 0, label %b\n                            i32 1, label %d ]\nd:\n  br label %b\nb:\n  ret void\n  uselistorder label %b, { 1, 0, 2 }\n}\n",
+    )
+    .expect("three uses of %b");
+    assert_eq!(module.use_list_orders.len(), 1);
 }

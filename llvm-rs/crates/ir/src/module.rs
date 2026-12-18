@@ -10586,7 +10586,7 @@ fn is_supported_cast_op(op: CastOp) -> bool {
     )
 }
 
-fn for_each_const_expr_operand(expr: &ConstExpr, mut visit: impl FnMut(&Operand)) {
+pub(crate) fn for_each_const_expr_operand(expr: &ConstExpr, mut visit: impl FnMut(&Operand)) {
     match expr {
         ConstExpr::Gep(gep) => {
             visit(&gep.ptr);

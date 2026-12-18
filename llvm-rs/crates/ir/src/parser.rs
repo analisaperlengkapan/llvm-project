@@ -230,6 +230,15 @@ fn finish_parsed_module(
     parser.module.renumber_unnamed_locals();
     parser.module.assign_unnamed_slots();
     parser.module.use_list_orders = parser.finalize_uselistorder();
+    if has_intrinsics {
+        // LLParser's validateEndOfModule declares an intrinsic called before
+        // any declaration once per call, from that call's own type.
+        resolve_implicit_bit_counts(
+            &mut parser.module,
+            &mut parser.implicit_functions,
+            &parser.implicit_spans,
+        )?;
+    }
     let legacy_declarations = if has_intrinsics {
         collect_legacy_intrinsic_declarations(&parser.module)
     } else {
@@ -2990,6 +2999,163 @@ fn bit_count_needs_upgrade(module: &Module, function: &Function, implicit: bool)
             .is_some_and(|canonical| implicit || name != canonical),
         _ => false,
     }
+}
+
+/// LLParser's validateEndOfModule for llvm.ctlz and llvm.cttz called before
+/// any declaration: each call is resolved on its own, from its own function
+/// type. A valid `T (T, i1)` call gets the declaration named for T; a
+/// one-argument call is upgraded to that declaration with `i1 false`
+/// (UpgradeIntrinsicFunction and UpgradeIntrinsicCall); any other call is an
+/// error, with `Intrinsic::isSignatureValid`'s message, at the first
+/// reference to the name. The uses are walked as C++ walks the use list,
+/// newest first, and the first invalid one is the one reported.
+fn resolve_implicit_bit_counts(
+    module: &mut Module,
+    implicit: &mut FastHashMap<FuncId, Symbol>,
+    spans: &FastHashMap<FuncId, Span>,
+) -> Result<()> {
+    let mut candidates: Vec<(FuncId, Symbol)> = implicit
+        .iter()
+        .filter(|(id, _)| {
+            let function = &module.functions[**id];
+            function.is_declaration
+                && module.types.is_valid(function.ty)
+                && bit_count_base(module.name(function.name)).is_some()
+        })
+        .map(|(id, symbol)| (*id, *symbol))
+        .collect();
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    candidates.sort_by(|a, b| module.name(a.1).cmp(module.name(b.1)));
+    let wanted: FastHashSet<FuncId> = candidates.iter().map(|(id, _)| *id).collect();
+    // Every call to one of these functions, in source order.
+    let mut calls: FastHashMap<FuncId, Vec<(FuncId, crate::inst::InstId)>> = FastHashMap::default();
+    for (owner, function) in module.functions.iter() {
+        for block in function.blocks.values() {
+            for &inst in &block.insts {
+                let data = match &function.insts[inst].kind {
+                    InstKind::Call { data, .. }
+                    | InstKind::Invoke { data, .. }
+                    | InstKind::CallBr { data, .. } => data,
+                    _ => continue,
+                };
+                if let OperandKind::Function(callee) = data.callee.kind()
+                    && wanted.contains(&callee)
+                {
+                    calls.entry(callee).or_default().push((owner, inst));
+                }
+            }
+        }
+    }
+    let i1 = module.types.int(1);
+    for (id, requested) in candidates {
+        let base = bit_count_base(module.name(module.functions[id].name)).expect("bit count");
+        let uses = calls.remove(&id).unwrap_or_default();
+        // (call, declaration name, declaration type, adds the flag)
+        let mut plan: Vec<((FuncId, crate::inst::InstId), String, TypeId, bool)> = Vec::new();
+        for &(owner, inst) in uses.iter().rev() {
+            let fn_ty = match &module.functions[owner].insts[inst].kind {
+                InstKind::Call { data, .. }
+                | InstKind::Invoke { data, .. }
+                | InstKind::CallBr { data, .. } => data.fn_ty,
+                _ => continue,
+            };
+            if let Some(name) = bit_count_canonical_name(module, base, fn_ty) {
+                plan.push(((owner, inst), name, fn_ty, false));
+                continue;
+            }
+            let Type::Function {
+                ret,
+                params,
+                varargs,
+            } = module.types.get(fn_ty).clone()
+            else {
+                continue;
+            };
+            let written = module.name(module.functions[id].name).to_string();
+            if params.len() == 1 && written != base {
+                // UpgradeIntrinsicFunction declares `T (T, i1)` for the
+                // argument's T; UpgradeIntrinsicCall then needs the call to
+                // return T (divergence D-0016).
+                let value = params[0];
+                if ret != value {
+                    return Err(crate::nvvm::upgrade_error(
+                        &written,
+                        &format!(
+                            "returns '{}' where its upgrade returns '{}'",
+                            module.types.display_bounded(ret, 512),
+                            module.types.display_bounded(value, 512)
+                        ),
+                    ));
+                }
+                let ty = module.types.function(value, vec![value, i1], false);
+                let name = format!("{base}.{}", mangle_type(&module.types, value));
+                plan.push(((owner, inst), name, ty, true));
+                continue;
+            }
+            let message = crate::verify::bit_count_signature_error(module, ret, &params, varargs)
+                .unwrap_or_else(|| "invalid intrinsic signature".to_string());
+            let span = spans.get(&id).copied().unwrap_or_default();
+            return Err(Error::parse_at(message, span));
+        }
+        // LLParser replaces the forward reference with the declarations it
+        // creates, in the order it first needs each one: newest call first.
+        // The implicit declarations are moved below in reverse order of
+        // creation, so create them in reverse of that order.
+        implicit.remove(&id);
+        module.retire_function(id);
+        let mut order: Vec<(String, TypeId)> = Vec::new();
+        for (_, name, ty, _) in &plan {
+            if !order.iter().any(|(seen, _)| seen == name) {
+                order.push((name.clone(), *ty));
+            }
+        }
+        let mut targets: FastHashMap<String, FuncId> = FastHashMap::default();
+        for (name, ty) in order.into_iter().rev() {
+            let symbol = module.intern(&name);
+            // getOrInsertDeclaration returns a function that already has the
+            // name, whatever its type; the verifier then checks the call.
+            let target = match module.function_named(symbol) {
+                Some(existing) => existing,
+                None => {
+                    let target = module.function_or_insert(symbol);
+                    let params = match module.types.get(ty) {
+                        Type::Function { params, .. } => params.clone(),
+                        _ => Vec::new(),
+                    };
+                    let signature: Vec<(Option<Symbol>, TypeId)> =
+                        params.iter().map(|&ty| (None, ty)).collect();
+                    let declaration = &mut module.functions[target];
+                    declaration.replace_signature(ty, &signature);
+                    declaration.is_declaration = true;
+                    declaration.is_placeholder = false;
+                    implicit.insert(target, requested);
+                    target
+                }
+            };
+            targets.insert(name, target);
+        }
+        for ((owner, inst), name, ty, add_flag) in plan {
+            let target = targets[&name];
+            let flag = add_flag.then(|| Operand::constant(i1, module.const_int(i1, 0)));
+            let data = match &mut module.functions[owner].insts[inst].kind {
+                InstKind::Call { data, .. }
+                | InstKind::Invoke { data, .. }
+                | InstKind::CallBr { data, .. } => data,
+                _ => continue,
+            };
+            data.callee = Operand::function(ty, target);
+            data.fn_ty = ty;
+            if let Some(flag) = flag {
+                data.args.push(flag);
+                if !data.arg_attrs.is_empty() {
+                    data.arg_attrs.push(empty_attributes());
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Adds the attributes LLVM assigns to intrinsic declarations.
@@ -7073,10 +7239,16 @@ struct Parser<'a> {
     pending_deref_expressions: Vec<(MetadataId, MetadataId)>,
     deref_expressions: FastHashMap<MetadataId, MetadataId>,
     implicit_intrinsics: FastHashMap<Symbol, Span>,
+    /// The first reference to an undeclared `llvm.` name that is not a
+    /// call's callee: LLParser rejects it, as intrinsics can only be called.
+    intrinsic_non_callee: FastHashMap<Symbol, Span>,
     /// Named struct bodies in definition order, with where C++ would
     /// report the struct recursive (see `parse_top_level`).
     struct_definitions: Vec<(TypeId, Span)>,
     implicit_functions: FastHashMap<FuncId, Symbol>,
+    /// Where each implicitly declared function was first referenced:
+    /// LLParser reports an invalid intrinsic signature there.
+    implicit_spans: FastHashMap<FuncId, Span>,
     release: Option<Box<dyn FnMut(usize) + 'a>>,
     // Once an operand names a local before its definition, definitions must
     // reuse the placeholder; before that they can skip the name lookup.
@@ -7160,8 +7332,10 @@ impl<'a> Parser<'a> {
             pending_deref_expressions: Vec::new(),
             deref_expressions: FastHashMap::default(),
             implicit_intrinsics: FastHashMap::default(),
+            intrinsic_non_callee: FastHashMap::default(),
             struct_definitions: Vec::new(),
             implicit_functions: FastHashMap::default(),
+            implicit_spans: FastHashMap::default(),
             release: None,
             saw_forward_local: false,
             saw_nonzero_addrspace: false,
@@ -7270,13 +7444,42 @@ impl<'a> Parser<'a> {
             if self.at_eof() {
                 // C++ walks ForwardRefVals, a std::map by name, and reports
                 // the first: the smallest name, whatever the hash order.
-                if let Some((name, span)) = self
+                let mut failures: Vec<(&str, String, Span)> = self
                     .implicit_intrinsics
                     .iter()
-                    .map(|(symbol, span)| (self.module.name(*symbol), *span))
-                    .min_by(|a, b| a.0.cmp(b.0))
-                {
-                    return Err(Error::parse_at(format!("unknown intrinsic '{name}'"), span));
+                    .map(|(symbol, span)| {
+                        let name = self.module.name(*symbol);
+                        (name, format!("unknown intrinsic '{name}'"), *span)
+                    })
+                    .collect();
+                for (&symbol, &span) in &self.intrinsic_non_callee {
+                    let function = self.module.function_named(symbol);
+                    let defined_function = function.is_some_and(|id| {
+                        !self.module.functions[id].is_placeholder
+                            && !self.implicit_functions.contains_key(&id)
+                    });
+                    let defined_global = self
+                        .module
+                        .global_named(symbol)
+                        .is_some_and(|id| self.module.types.is_valid(self.module.globals[id].ty));
+                    if defined_function || defined_global {
+                        continue;
+                    }
+                    // Reported where the name was first referenced.
+                    let span = match function.and_then(|id| self.implicit_spans.get(&id)) {
+                        Some(callee) if callee.start < span.start => *callee,
+                        _ => span,
+                    };
+                    let name = self.module.name(symbol);
+                    failures.retain(|(other, _, _)| *other != name);
+                    failures.push((
+                        name,
+                        "intrinsic can only be used as callee".to_string(),
+                        span,
+                    ));
+                }
+                if let Some((_, message, span)) = failures.into_iter().min_by(|a, b| a.0.cmp(b.0)) {
+                    return Err(Error::parse_at(message, span));
                 }
                 return Ok(());
             }
@@ -7393,13 +7596,13 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_uselistorder(&mut self, function: Option<&mut Function>) -> Result<()> {
+    fn parse_uselistorder(&mut self, mut function: Option<&mut Function>) -> Result<()> {
         let span = self.peek().span;
         self.advance();
         let mut label = false;
         let mut block = None;
         let key = if self.eat_ident("label") {
-            let Some(function) = function else {
+            let Some(function) = function.as_deref_mut() else {
                 return Err(self.error("uselistorder label outside a function"));
             };
             block = Some(self.parse_phi_block(function)?);
@@ -7410,7 +7613,7 @@ impl<'a> Parser<'a> {
             let value_span = self.peek().span;
             let previous = self.record_uses;
             self.record_uses = false;
-            let result = if let Some(function) = function {
+            let result = if let Some(function) = function.as_deref_mut() {
                 self.parse_value(function, ty)
                     .map(|operand| (self.operand_use_key(operand), operand.ty))
             } else {
@@ -7452,6 +7655,9 @@ impl<'a> Parser<'a> {
         }
         if !label && let Some(key) = key {
             self.apply_uselistorder(key, &indices, span)?;
+        }
+        if label && let (Some(function), Some(block)) = (function.as_deref(), block) {
+            check_use_count(block_use_count(function, block), indices.len(), span)?;
         }
         self.uselistorder.push(UseListOrder {
             key,
@@ -7569,18 +7775,7 @@ impl<'a> Parser<'a> {
         };
         order.materialize();
         let count = order.ranks.len();
-        if count == 0 {
-            return Err(Error::parse_at("value has no uses", span));
-        }
-        if count == 1 {
-            return Err(Error::parse_at("value only has one use", span));
-        }
-        if indices.len() != count {
-            return Err(Error::parse_at(
-                format!("wrong number of indexes, expected {count}"),
-                span,
-            ));
-        }
+        check_use_count(count, indices.len(), span)?;
         let mut seen = vec![false; count];
         for &index in indices {
             let Some(slot) = seen.get_mut(index as usize) else {
@@ -10373,6 +10568,7 @@ impl<'a> Parser<'a> {
         let (name, span, quoted) = self.expect_global()?;
         let symbol = self.definition_symbol(&name, quoted, "function", span)?;
         self.implicit_intrinsics.remove(&symbol);
+        self.intrinsic_non_callee.remove(&symbol);
         let unnamed = is_unnamed_symbol(&name, quoted);
         let mut function = if is_declaration {
             Function::new(symbol, 0)
@@ -12230,6 +12426,15 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Global(name) => {
                 let symbol = self.reference_symbol(&name, quoted, span)?;
+                if self.module.global_named(symbol).is_none()
+                    && self.module.name(symbol).starts_with("llvm.")
+                    && self
+                        .module
+                        .function_named(symbol)
+                        .is_none_or(|id| self.module.functions[id].is_placeholder)
+                {
+                    self.intrinsic_non_callee.entry(symbol).or_insert(span);
+                }
                 let kind = if let Some(id) = self.module.function_named(symbol) {
                     ConstKind::Function(id)
                 } else if let Some(id) = self.module.global_named(symbol) {
@@ -13475,6 +13680,14 @@ impl<'a> Parser<'a> {
             {
                 return Ok(Operand::global(ty, id));
             }
+            if self.module.name(symbol).starts_with("llvm.")
+                && self
+                    .module
+                    .function_named(symbol)
+                    .is_none_or(|id| self.module.functions[id].is_placeholder)
+            {
+                self.intrinsic_non_callee.entry(symbol).or_insert(span);
+            }
             return Ok(if let Some(id) = self.module.function_named(symbol) {
                 Operand::function(ty, id)
             } else {
@@ -13784,6 +13997,7 @@ impl<'a> Parser<'a> {
                 } else {
                     let id = self.module.function_or_insert(symbol);
                     self.implicit_functions.insert(id, symbol);
+                    self.implicit_spans.entry(id).or_insert(span);
                     let name = self.module.name(symbol);
                     if name.starts_with("llvm.") && !crate::intrinsics::is_known_intrinsic(name) {
                         self.implicit_intrinsics.entry(symbol).or_insert(span);
@@ -13861,6 +14075,7 @@ impl<'a> Parser<'a> {
         } else {
             let id = self.module.function_or_insert(symbol);
             self.implicit_functions.insert(id, symbol);
+            self.implicit_spans.entry(id).or_insert(span);
             let addrspace = expected_addrspace.unwrap_or_else(|| self.program_address_space());
             let ty = self.module.types.pointer_in(addrspace);
             let operand = Operand::function(ty, id);
@@ -17218,6 +17433,92 @@ fn mask_int(value: u128, bits: u32) -> u128 {
     } else {
         value & ((1u128 << bits) - 1)
     }
+}
+
+/// LLParser `sortUseListOrder`: the checks on the number of uses, in order.
+fn check_use_count(count: usize, indexes: usize, span: Span) -> Result<()> {
+    if count == 0 {
+        return Err(Error::parse_at("value has no uses", span));
+    }
+    if count == 1 {
+        return Err(Error::parse_at("value only has one use", span));
+    }
+    if indexes != count {
+        return Err(Error::parse_at(
+            format!("wrong number of indexes, expected {count}"),
+            span,
+        ));
+    }
+    Ok(())
+}
+
+/// Uses of a block when LLParser reaches `uselistorder label`: one per
+/// terminator operand that names it. A `blockaddress` of this function is
+/// still a placeholder then (it is resolved when the function ends), and a
+/// phi keeps its blocks outside the operand list, so neither counts.
+fn block_use_count(function: &Function, block: BlockId) -> usize {
+    let mut count = 0;
+    let mut add = |dest: BlockId| count += usize::from(dest == block);
+    for (_, current) in function.blocks_in_order() {
+        let Some(&last) = current.insts.last() else {
+            continue;
+        };
+        match &function.insts[last].kind {
+            InstKind::Br { dest } => add(*dest),
+            InstKind::CondBr {
+                then_block,
+                else_block,
+                ..
+            } => {
+                add(*then_block);
+                add(*else_block);
+            }
+            InstKind::Switch { default, cases, .. } => {
+                add(*default);
+                for (_, dest) in cases.iter() {
+                    add(*dest);
+                }
+            }
+            InstKind::IndirectBr { destinations, .. } => {
+                for dest in destinations.iter() {
+                    add(*dest);
+                }
+            }
+            InstKind::Invoke {
+                normal_dest,
+                unwind_dest,
+                ..
+            } => {
+                add(*normal_dest);
+                add(*unwind_dest);
+            }
+            InstKind::CallBr {
+                default_dest,
+                indirect_dests,
+                ..
+            } => {
+                add(*default_dest);
+                for dest in indirect_dests.iter() {
+                    add(*dest);
+                }
+            }
+            InstKind::CatchSwitch { data } => {
+                for dest in data.handlers.iter() {
+                    add(*dest);
+                }
+                if let Some(dest) = data.unwind_dest {
+                    add(dest);
+                }
+            }
+            InstKind::CatchRet { successor, .. } => add(*successor),
+            InstKind::CleanupRet {
+                unwind_dest: Some(dest),
+                ..
+            } => add(*dest),
+            _ => {}
+        }
+    }
+    count
 }
 
 #[cfg(test)]
