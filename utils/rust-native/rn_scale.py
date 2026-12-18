@@ -1103,29 +1103,18 @@ def shared_wide_group_debug_callees(n):
     return s
 
 
-@shape(1000, rust_only=True)
+@shape(1000)
 def shared_wide_parameter_group_calls(n):
-    # n calls to one declaration whose parameter group has n attributes: the
-    # verifier expanded that group again for every call. Rust only: C++ text
-    # has no `#N` on a parameter ("expected ')' at end of argument list"),
-    # which only llvm-rs's parser accepts.
+    # n calls to one declaration whose parameter has n attributes: the
+    # verifier expanded that list again for every call. The attributes are
+    # written inline, as C++ text has no `#N` on a parameter ("expected ')'
+    # at end of argument list"). n functions sharing one wide group are
+    # measured by shared_wide_attribute_group.
     attrs = " ".join(f'"a{k}"' for k in range(n))
-    s = f"attributes #0 = {{ {attrs} }}\ndeclare void @g(i32 #0)\n"
+    s = f"declare void @g(i32 {attrs})\n"
     s += "define void @f() {\n"
     s += "".join("  call void @g(i32 0)\n" for _ in range(n))
     return s + "  ret void\n}\n"
-
-
-@shape(4000, rust_only=True, reader_only=True)
-def shared_wide_param_group_functions(n):
-    # n functions sharing one wide parameter group. Printing expands the group
-    # into every declaration, so only the parser, writer and reader are
-    # measured: each of them must scan the group once, not once per function.
-    # Rust only, for the `#N` on a parameter that C++ text has no syntax for.
-    attrs = " ".join(f'"a{k}"' for k in range(n))
-    return f"attributes #0 = {{ {attrs} }}\n" + "".join(
-        f"declare void @g{k}(i32 #0)\n" for k in range(n)
-    )
 
 
 @shape(1000)
