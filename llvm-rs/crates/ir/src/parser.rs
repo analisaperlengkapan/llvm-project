@@ -205,6 +205,7 @@ fn finish_parsed_module(
     }
     parser.module.resolve_forward_references();
     parser.module.resolve_forward_operands()?;
+    let source = parser.lexer.source;
     let program_addrspace = parser.module.program_address_space();
     let explicit_addrspaces = std::mem::take(&mut parser.explicit_function_addrspaces);
     for function in parser.module.functions.values_mut() {
@@ -256,28 +257,97 @@ fn finish_parsed_module(
     };
     if has_intrinsics {
         upgrade_ctlz_signatures(&mut parser.module, &parser.implicit_functions)?;
-        upgrade_legacy_intrinsic_names(&mut parser.module);
-        upgrade_bf16_intrinsics(&mut parser.module);
-        upgrade_masked_intrinsics(&mut parser.module);
-        upgrade_annotation_intrinsics(&mut parser.module);
-        upgrade_lifetime_intrinsics(&mut parser.module);
-        upgrade_coro_end_intrinsic(&mut parser.module);
-        upgrade_objectsize_intrinsics(&mut parser.module);
-        remove_stackprotectorcheck(&mut parser.module);
-        upgrade_vector_splice(&mut parser.module);
-        upgrade_x86_mask3_intrinsics(&mut parser.module);
-        upgrade_experimental_names(&mut parser.module);
-        upgrade_target_names(&mut parser.module);
-        upgrade_amdgpu_wmma(&mut parser.module);
-        upgrade_amdgpu_atomics(&mut parser.module)?;
-        crate::sve::upgrade_aarch64_intrinsics(&mut parser.module);
-        crate::nvvm::upgrade_nvvm_intrinsics(&mut parser.module)?;
-        upgrade_ptest_intrinsics(&mut parser.module);
-        upgrade_mem_intrinsics(&mut parser.module);
+        if source.contains("llvm.flt.rounds")
+            || source.contains("llvm.aarch64.neon.addp")
+            || source.contains("llvm.aarch64.sve.rev")
+            || source.contains("llvm.aarch64.sme.ftmopa")
+            || source.contains("llvm.experimental.vector.reduce")
+            || source.contains("llvm.wasm.laneselect")
+            || source.contains("llvm.experimental.vp.strided")
+        {
+            upgrade_legacy_intrinsic_names(&mut parser.module);
+        }
+        if source.contains("bfdot") || source.contains("bfmmla") || source.contains("bfmlal") {
+            upgrade_bf16_intrinsics(&mut parser.module);
+        }
+        if source.contains("llvm.masked.") {
+            upgrade_masked_intrinsics(&mut parser.module);
+        }
+        if source.contains("llvm.va_")
+            || source.contains("llvm.eh.typeid")
+            || source.contains("llvm.experimental.vector.")
+            || source.contains("llvm.powi")
+            || source.contains("llvm.objectsize")
+            || source.contains("llvm.var.annotation")
+            || source.contains("llvm.ptr.annotation")
+            || source.contains("llvm.annotation.")
+        {
+            upgrade_annotation_intrinsics(&mut parser.module);
+        }
+        if source.contains("llvm.lifetime") {
+            upgrade_lifetime_intrinsics(&mut parser.module);
+        }
+        if source.contains("llvm.coro.end") {
+            upgrade_coro_end_intrinsic(&mut parser.module);
+        }
+        if source.contains("llvm.objectsize") {
+            upgrade_objectsize_intrinsics(&mut parser.module);
+        }
+        if source.contains("llvm.stackprotectorcheck") {
+            remove_stackprotectorcheck(&mut parser.module);
+        }
+        if source.contains("llvm.vector.splice")
+            || source.contains("llvm.experimental.vector.splice")
+        {
+            upgrade_vector_splice(&mut parser.module);
+        }
+        if source.contains("llvm.x86.avx512.mask3") {
+            upgrade_x86_mask3_intrinsics(&mut parser.module);
+        }
+        if source.contains("llvm.experimental.stepvector")
+            || source.contains("llvm.experimental.vector.partial.reduce.add")
+            || source.contains("llvm.experimental.vector.reverse")
+            || source.contains("llvm.invariant.group.barrier")
+        {
+            upgrade_experimental_names(&mut parser.module);
+        }
+        if source.contains("llvm.amdgcn.alignbit")
+            || source.contains("llvm.amdgcn.ldexp")
+            || source.contains("llvm.arm.neon.vclz")
+            || source.contains("llvm.arm.neon.vcnt")
+            || source.contains("llvm.aarch64.neon.ld")
+            || source.contains("llvm.aarch64.neon.st")
+            || source.contains("llvm.wasm.laneselect")
+            || source.contains("llvm.wasm.dot")
+            || source.contains("llvm.wasm.fma")
+            || source.contains("llvm.wasm.fms")
+        {
+            upgrade_target_names(&mut parser.module);
+        }
+        if source.contains("llvm.amdgcn.") {
+            upgrade_amdgpu_wmma(&mut parser.module);
+            upgrade_amdgpu_atomics(&mut parser.module)?;
+        }
+        if source.contains("llvm.aarch64.sve") {
+            crate::sve::upgrade_aarch64_intrinsics(&mut parser.module);
+        }
+        if source.contains("llvm.nvvm") {
+            crate::nvvm::upgrade_nvvm_intrinsics(&mut parser.module)?;
+        }
+        if source.contains("llvm.x86.sse41.ptest") {
+            upgrade_ptest_intrinsics(&mut parser.module);
+        }
+        if source.contains("llvm.mem") {
+            upgrade_mem_intrinsics(&mut parser.module);
+        }
     }
-    upgrade_module_flags(&mut parser.module);
-    upgrade_tbaa_metadata(&mut parser.module);
-    strip_invalid_tbaa(&mut parser.module);
+    if source.contains("llvm.module.flags") {
+        upgrade_module_flags(&mut parser.module);
+    }
+    if source.contains("!tbaa") {
+        upgrade_tbaa_metadata(&mut parser.module);
+        strip_invalid_tbaa(&mut parser.module);
+    }
     parser.module.upgrade_alias_scope_domains();
     if has_intrinsics {
         // Each legacy declaration is looked up again after remangling, by the
