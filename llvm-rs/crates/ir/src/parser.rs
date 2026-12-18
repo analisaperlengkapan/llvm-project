@@ -6484,134 +6484,50 @@ fn push_attr_arg(out: &mut String, kind: &TokenKind<'_>) {
     }
 }
 
-fn is_function_only_attr(text: &str) -> bool {
-    matches!(text, "allocsize" | "vscale_range" | "allockind")
+/// Where an attribute list stands, for LLParser's "this attribute does not
+/// apply to ..." checks.
+#[derive(Clone, Copy)]
+enum AttrPlace {
+    /// parseFnAttributeValuePairs: functions, call sites, attribute groups
+    /// and globals.
+    Function,
+    /// parseOptionalParamAttrs: parameters and call arguments.
+    Parameter,
+    /// parseOptionalReturnAttrs.
+    Return,
 }
 
-fn is_value_attr_keyword(text: &str) -> bool {
-    is_attr_keyword(text) && !is_function_only_attr(text)
+/// The keywords parseOptionalParamOrReturnAttrs reads: tokenToAttribute's
+/// and `nocapture`. Any other keyword ends the list.
+fn is_param_or_return_attr_keyword(text: &str) -> bool {
+    crate::attrs::attribute_positions(text).is_some() || text == "nocapture"
 }
 
-fn is_attr_keyword(text: &str) -> bool {
-    matches!(
-        text,
-        "alwaysinline"
-            | "builtin"
-            | "cold"
-            | "convergent"
-            | "disable_sanitizer_instrumentation"
-            | "hot"
-            | "inaccessiblememonly"
-            | "inaccessiblemem_or_argmemonly"
-            | "inlinehint"
-            | "jumptable"
-            | "memory"
-            | "minsize"
-            | "mustprogress"
-            | "naked"
-            | "nobuiltin"
-            | "nocallback"
-            | "nocf_check"
-            | "nodivergences"
-            | "noduplicate"
-            | "noinline"
-            | "nomerge"
-            | "noredzone"
-            | "nonlazybind"
-            | "noprofile"
-            | "norecurse"
-            | "noreturn"
-            | "nosync"
-            | "nounwind"
-            | "null_pointer_is_valid"
-            | "optdebug"
-            | "optforfuzzing"
-            | "optnone"
-            | "optsize"
-            | "presplitcoroutine"
-            | "readnone"
-            | "readonly"
-            | "returns_twice"
-            | "safestack"
-            | "speculatable"
-            | "speculative_load_hardening"
-            | "ssp"
-            | "sspreq"
-            | "sspstrong"
-            | "strictfp"
-            | "uwtable"
-            | "willreturn"
-            | "nofree"
-            | "nosanitize_coverage"
-            | "noundef"
-            | "zeroext"
-            | "signext"
-            | "inreg"
-            | "noalias"
-            | "nonnull"
-            | "align"
-            | "alignstack"
-            | "allocsize"
-            | "allockind"
-            | "vscale_range"
-            | "dereferenceable"
-            | "dereferenceable_or_null"
-            | "byval"
-            | "byref"
-            | "sret"
-            | "elementtype"
-            | "swiftself"
-            | "swifterror"
-            | "immarg"
-            | "returned"
-            | "nofpclass"
-            | "range"
-            | "captures"
-            | "denormal_fpenv"
-            | "allocalign"
-            | "allocptr"
-            | "nest"
-            | "nocapture"
-            | "writeonly"
-            | "dead_on_unwind"
-            | "writable"
-            | "initializes"
-            | "preallocated"
-            | "inalloca"
-            | "sanitize_address"
-            | "sanitize_memory"
-            | "sanitize_thread"
-            | "sanitize_hwaddress"
-            | "sanitize_memtag"
-            | "shadowcallstack"
-            | "preserve_allcc"
-            | "preserve_mostcc"
-            | "swiftcc"
-            | "tailcc"
-            | "fastcc"
-            | "coldcc"
-            | "argmemonly"
-            | "coro_elide_safe"
-            | "coro_only_destroy_when_complete"
-            | "dead_on_return"
-            | "flatten"
-            | "fn_ret_thunk_extern"
-            | "hybrid_patchable"
-            | "nodivergencesource"
-            | "noext"
-            | "nocreateundeforpoison"
-            | "noimplicitfloat"
-            | "noipa"
-            | "nooutline"
-            | "nosanitize_bounds"
-            | "sanitize_alloc_token"
-            | "sanitize_numerical_stability"
-            | "sanitize_realtime"
-            | "sanitize_realtime_blocking"
-            | "sanitize_type"
-            | "skipprofile"
-            | "swiftasync"
-    )
+/// LLParser's check after parseEnumAttribute: the attribute `name` at
+/// `span` must have the property of `place` (canUseAsFnAttr,
+/// canUseAsParamAttr, canUseAsRetAttr). Keywords upgradeMemoryAttr reads
+/// and `align` (moved to the function's alignment) pass as function
+/// attributes; keywords tokenToAttribute does not know are left alone.
+fn attribute_placement_error(name: &str, place: AttrPlace, span: Span) -> Option<Error> {
+    use crate::attrs::{FN_ATTR, PARAM_ATTR, RET_ATTR};
+    let positions = crate::attrs::attribute_positions(name)?;
+    let (allowed, message) = match place {
+        AttrPlace::Function => (
+            positions & FN_ATTR != 0
+                || name == "align"
+                || crate::attrs::LEGACY_MEMORY_KEYWORDS.contains(&name),
+            "this attribute does not apply to functions",
+        ),
+        AttrPlace::Parameter => (
+            positions & PARAM_ATTR != 0,
+            "this attribute does not apply to parameters",
+        ),
+        AttrPlace::Return => (
+            positions & RET_ATTR != 0,
+            "this attribute does not apply to return values",
+        ),
+    };
+    (!allowed).then(|| Error::parse_at(message, span))
 }
 
 struct ParsedCall {
@@ -9866,9 +9782,13 @@ impl<'a> Parser<'a> {
         self.expect_punct('{')?;
         let mut attrs = Vec::new();
         self.group_type_keys = Some(Vec::new());
+        let mut misplaced = None;
         loop {
             self.skip_eol();
             if self.eat_punct('}') {
+                if let Some(error) = misplaced {
+                    return Err(error);
+                }
                 break;
             }
             if self.at_eof() {
@@ -9892,7 +9812,7 @@ impl<'a> Parser<'a> {
                     return Err(self.error("expected '=' here"));
                 }
                 TokenKind::Ident(name) if crate::attrs::is_attribute_keyword(name) => {
-                    self.parse_attribute()?
+                    self.parse_placed_attribute(AttrPlace::Function, &mut misplaced)?
                 }
                 _ => return Err(self.error("unterminated attribute group")),
             };
@@ -10294,12 +10214,13 @@ impl<'a> Parser<'a> {
         let mut local_unnamed_addr = false;
         let mut calling_conv = 0;
         let mut ret_attrs = Vec::new();
+        let mut misplaced_ret_attr = None;
         // LLParser's LinkageLoc: the first token of the function header.
         let linkage_loc = self.peek().span;
         loop {
             let text = match self.peek_kind() {
                 TokenKind::Ident(text) => text.clone(),
-                TokenKind::AttrGroup(_) | TokenKind::Str(_) => {
+                TokenKind::Str(_) => {
                     ret_attrs.push(self.parse_attribute_token()?);
                     continue;
                 }
@@ -10376,11 +10297,16 @@ impl<'a> Parser<'a> {
                         .map_err(|_| self.error("calling convention is out of range"))?;
                     self.advance();
                 }
-                other if is_value_attr_keyword(other) => {
-                    ret_attrs.push(self.parse_attribute()?);
+                other if is_param_or_return_attr_keyword(other) => {
+                    ret_attrs.push(
+                        self.parse_placed_attribute(AttrPlace::Return, &mut misplaced_ret_attr)?,
+                    );
                 }
                 _ => break,
             }
+        }
+        if let Some(error) = misplaced_ret_attr {
+            return Err(error);
         }
         let ret_ty = self.parse_type()?;
         check_local_linkage(linkage, visibility, dll_storage, linkage_loc)?;
@@ -10558,24 +10484,27 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_param_attrs(&mut self) -> Result<Vec<Attribute>> {
+        // parseOptionalParamOrReturnAttrs takes no attribute group
+        // reference: `#0` ends the list.
         let starts_attribute = match self.peek_kind() {
-            TokenKind::Ident(text) => is_value_attr_keyword(text),
-            TokenKind::AttrGroup(_) | TokenKind::Str(_) => true,
+            TokenKind::Ident(text) => is_param_or_return_attr_keyword(text),
+            TokenKind::Str(_) => true,
             _ => false,
         };
         if !starts_attribute {
             return Ok(Vec::new());
         }
         let mut attrs = Vec::with_capacity(4);
+        let mut misplaced = None;
         loop {
             match self.peek_kind() {
-                TokenKind::Ident(text) if is_value_attr_keyword(text) => {
-                    attrs.push(self.parse_attribute()?);
+                TokenKind::Ident(text) if is_param_or_return_attr_keyword(text) => {
+                    attrs.push(self.parse_placed_attribute(AttrPlace::Parameter, &mut misplaced)?);
                 }
-                TokenKind::AttrGroup(_) | TokenKind::Str(_) => {
+                TokenKind::Str(_) => {
                     attrs.push(self.parse_attribute_token()?);
                 }
-                _ => return Ok(attrs),
+                _ => return misplaced.map_or(Ok(attrs), Err),
             }
         }
     }
@@ -10586,7 +10515,18 @@ impl<'a> Parser<'a> {
         attrs: &mut Vec<Attribute>,
         stop_at_brace: bool,
     ) -> Result<()> {
+        // parseFnAttributeValuePairs reports a misplaced attribute when its
+        // list ends, at the first token that is not an attribute.
+        let mut misplaced = None;
         loop {
+            let in_list = match self.peek_kind() {
+                TokenKind::AttrGroup(_) | TokenKind::Str(_) | TokenKind::Eol => true,
+                TokenKind::Ident(text) => crate::attrs::is_attribute_keyword(text),
+                _ => false,
+            };
+            if !in_list && let Some(error) = misplaced.take() {
+                return Err(error);
+            }
             if stop_at_brace && self.at_punct('{') {
                 return Ok(());
             }
@@ -10597,7 +10537,7 @@ impl<'a> Parser<'a> {
                 self.advance();
                 if !stop_at_brace {
                     match self.peek_kind() {
-                        TokenKind::Ident(text) if is_attr_keyword(text) => {}
+                        TokenKind::Ident(text) if crate::attrs::is_attribute_keyword(text) => {}
                         TokenKind::Ident(text)
                             if matches!(
                                 &**text,
@@ -10614,7 +10554,7 @@ impl<'a> Parser<'a> {
                                     | "local_unnamed_addr"
                                     | "comdat"
                             ) => {}
-                        _ => return Ok(()),
+                        _ => return misplaced.map_or(Ok(()), Err),
                     }
                 }
                 continue;
@@ -10626,8 +10566,10 @@ impl<'a> Parser<'a> {
                 }
                 TokenKind::Str(_) => attrs.push(self.parse_attribute_token()?),
                 TokenKind::Ident(text) => {
-                    if is_attr_keyword(&text) {
-                        attrs.push(self.parse_attribute()?);
+                    if crate::attrs::is_attribute_keyword(&text) {
+                        attrs.push(
+                            self.parse_placed_attribute(AttrPlace::Function, &mut misplaced)?,
+                        );
                     } else {
                         match &*text {
                             "personality" => {
@@ -10729,11 +10671,12 @@ impl<'a> Parser<'a> {
                                     function.set_comdat(Some(function.name));
                                 }
                             }
-                            other => {
-                                return Err(
-                                    self.error(format!("unsupported function attribute `{other}`"))
-                                );
+                            // parseFnAttributeValuePairs stops at a keyword that
+                            // is no attribute, as at the tokens below.
+                            _ if function.is_declaration => {
+                                return Err(self.error("expected top-level entity"));
                             }
+                            _ => return Err(self.error("expected '{' in function body")),
                         }
                     }
                 }
@@ -10765,6 +10708,26 @@ impl<'a> Parser<'a> {
                 _ => return Err(self.error("expected '{' in function body")),
             }
         }
+    }
+
+    /// Parses a keyword attribute in an attribute list at `place`. LLParser
+    /// reports a misplaced attribute once the list ends, and a later one
+    /// replaces an earlier one, so the error waits in `misplaced`.
+    fn parse_placed_attribute(
+        &mut self,
+        place: AttrPlace,
+        misplaced: &mut Option<Error>,
+    ) -> Result<Attribute> {
+        let span = self.peek().span;
+        let error = match self.peek_kind() {
+            TokenKind::Ident(name) => attribute_placement_error(name, place, span),
+            _ => None,
+        };
+        let attr = self.parse_attribute()?;
+        if error.is_some() {
+            *misplaced = error;
+        }
+        Ok(attr)
     }
 
     fn parse_attribute_token(&mut self) -> Result<Attribute> {
@@ -15065,6 +15028,7 @@ impl<'a> Parser<'a> {
             }
         }
         let mut ret_attrs = Vec::new();
+        let mut misplaced_ret_attr = None;
         let mut callee_addrspace = None;
         loop {
             if matches!(self.peek_kind(), TokenKind::Ident(text) if &**text == "addrspace") {
@@ -15086,12 +15050,17 @@ impl<'a> Parser<'a> {
                 continue;
             }
             match self.peek_kind().clone() {
-                TokenKind::Ident(text) if is_value_attr_keyword(&text) => {
-                    ret_attrs.push(self.parse_attribute()?);
+                TokenKind::Ident(text) if is_param_or_return_attr_keyword(&text) => {
+                    ret_attrs.push(
+                        self.parse_placed_attribute(AttrPlace::Return, &mut misplaced_ret_attr)?,
+                    );
                 }
                 TokenKind::Str(_) => ret_attrs.push(self.parse_attribute_token()?),
                 _ => break,
             }
+        }
+        if let Some(error) = misplaced_ret_attr {
+            return Err(error);
         }
         let ty = self.parse_type()?;
         let ret_ty = match self.module.types.get(ty) {
@@ -15303,25 +15272,32 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_call_attrs(&mut self, attrs: &mut Vec<Attribute>) -> Result<()> {
+        let mut misplaced = None;
+        let done = |misplaced: Option<Error>| misplaced.map_or(Ok(()), Err);
         loop {
             match self.peek_kind().clone() {
-                TokenKind::Eol | TokenKind::Eof => return Ok(()),
-                TokenKind::Punct('}') => return Ok(()),
+                TokenKind::Eol | TokenKind::Eof => return done(misplaced),
+                TokenKind::Punct('}') => return done(misplaced),
                 TokenKind::AttrGroup(value) => {
                     self.advance();
                     attrs.push(group_reference_attribute(value));
                 }
                 TokenKind::Str(_) => attrs.push(self.parse_attribute_token()?),
-                TokenKind::Ident(text) if is_attr_keyword(&text) => {
-                    attrs.push(self.parse_attribute()?);
+                TokenKind::Ident(text) if crate::attrs::is_attribute_keyword(&text) => {
+                    attrs.push(self.parse_placed_attribute(AttrPlace::Function, &mut misplaced)?);
                 }
                 TokenKind::Punct(',') if matches!(self.peek_kind_at(1), TokenKind::Meta(_)) => {
-                    return Ok(());
+                    return done(misplaced);
                 }
-                TokenKind::Punct(',') => self.advance(),
-                TokenKind::Meta(_) => return Ok(()),
+                TokenKind::Punct(',') => {
+                    if let Some(error) = misplaced.take() {
+                        return Err(error);
+                    }
+                    self.advance();
+                }
+                TokenKind::Meta(_) => return done(misplaced),
                 TokenKind::Punct('!') => self.skip_line(),
-                _ => return Ok(()),
+                _ => return done(misplaced),
             }
         }
     }

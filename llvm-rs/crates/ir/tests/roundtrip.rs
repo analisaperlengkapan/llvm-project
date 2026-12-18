@@ -1193,14 +1193,11 @@ declare ptr @alloc(i64) allockind("alloc,alloc,zeroed")
 #[test]
 fn attribute_slots_and_types_are_verified() {
     for (source, expected) in [
-        ("declare void @f() writable", "writable"),
         ("declare void @f(i32 range(i16 0, 10))", "range"),
         ("declare void @f(ptr allocalign)", "allocalign"),
         ("declare void @f(i64 allocptr)", "allocptr"),
         ("declare void @f(i32 initializes((0, 4)))", "initializes"),
         ("declare range(i32 0, 10) void @f()", "range"),
-        ("declare void @f(ptr memory(target_mem: read))", "memory"),
-        ("declare memory(read) void @f()", "memory"),
     ] {
         let module = parse_module(source).expect("parse invalid attribute placement");
         let errors = verify_module(&module).expect_err("attribute placement must be rejected");
@@ -7905,7 +7902,7 @@ fn a_later_call_does_not_invalidate_an_earlier_uselistorder() {
 fn replacing_an_attribute_group_releases_its_type_spellings() {
     let mut source = String::from("%a = type { i8, i8 }\n");
     for k in 1..=32 {
-        source.push_str(&format!("attributes #0 = {{ byval([{k} x %a]) }}\n"));
+        source.push_str(&format!("attributes #0 = {{ preallocated([{k} x %a]) }}\n"));
     }
     source.push_str("attributes #0 = { nounwind }\n");
     let module = parse_module(&source).expect("parse replaced attribute groups");
@@ -7915,7 +7912,7 @@ fn replacing_an_attribute_group_releases_its_type_spellings() {
 
 #[test]
 fn alignment_normalization_keeps_group_type_handles() {
-    let source = "attributes #0 = { byval([4 x i8]) }\n";
+    let source = "attributes #0 = { preallocated([4 x i8]) }\n";
     let module = parse_module(source).expect("parse group type attribute");
     assert!(module.attribute_type("[4 x i8]").is_some());
 }
@@ -8232,5 +8229,139 @@ fn numbered_locals_are_checked_like_llparser() {
         "declare void @g(i32 %4294967295, i32 %0)\n",
     ] {
         roundtrip(source);
+    }
+}
+
+#[test]
+fn attribute_placement_is_checked_like_llparser() {
+    // parseFnAttributeValuePairs and parseOptionalParamOrReturnAttrs check
+    // each keyword attribute against its Attributes.td properties
+    // (FnAttr, ParamAttr, RetAttr). The error waits until the list ends,
+    // and a later misplaced attribute replaces an earlier one. Messages and
+    // columns are C++ llvm-as's.
+    for (source, expected) in [
+        (
+            "define void @f(i32 noreturn %x) { ret void }\n",
+            "1:20: this attribute does not apply to parameters",
+        ),
+        (
+            "define void @f(i32 noreturn nounwind %x) { ret void }\n",
+            "1:29: this attribute does not apply to parameters",
+        ),
+        (
+            "declare void @g(i32 noreturn %x, i32 nounwind %y)\n",
+            "1:21: this attribute does not apply to parameters",
+        ),
+        (
+            "declare void @g(i32 allocsize(0))\n",
+            "1:21: this attribute does not apply to parameters",
+        ),
+        (
+            "declare void @f(ptr memory(target_mem: read))\n",
+            "1:21: this attribute does not apply to parameters",
+        ),
+        (
+            "define noreturn void @f() { ret void }\n",
+            "1:8: this attribute does not apply to return values",
+        ),
+        (
+            "declare byval(i32) ptr @g()\n",
+            "1:9: this attribute does not apply to return values",
+        ),
+        (
+            "declare readnone void @g()\n",
+            "1:9: this attribute does not apply to return values",
+        ),
+        (
+            "declare memory(read) void @f()\n",
+            "1:9: this attribute does not apply to return values",
+        ),
+        (
+            "declare dead_on_return ptr @g()\n",
+            "1:9: this attribute does not apply to return values",
+        ),
+        (
+            "define void @f() nonnull { ret void }\n",
+            "1:18: this attribute does not apply to functions",
+        ),
+        (
+            "declare void @f() writable\n",
+            "1:19: this attribute does not apply to functions",
+        ),
+        (
+            "declare void @g() \"a\" nonnull \"b\"\n",
+            "1:23: this attribute does not apply to functions",
+        ),
+        (
+            "declare void @g() nonnull\n nounwind\n",
+            "1:19: this attribute does not apply to functions",
+        ),
+        (
+            "declare void @g() nofpclass(nan)\n",
+            "1:19: this attribute does not apply to functions",
+        ),
+        (
+            "attributes #0 = { nonnull nounwind noalias }\n",
+            "1:36: this attribute does not apply to functions",
+        ),
+        (
+            "attributes #0 = { byval([4 x i8]) }\n",
+            "1:19: this attribute does not apply to functions",
+        ),
+        // Call sites: return, argument and function attributes.
+        (
+            "define void @f(ptr %x) {\n  call void @f(ptr noreturn %x)\n  ret void\n}\n",
+            "2:20: this attribute does not apply to parameters",
+        ),
+        (
+            "define void @f(ptr %p) {\n  call void @f(ptr nonnull noreturn readnone %p)\n  ret void\n}\n",
+            "2:28: this attribute does not apply to parameters",
+        ),
+        (
+            "define void @f(ptr %x) {\n  call noreturn void @f(ptr %x)\n  ret void\n}\n",
+            "2:8: this attribute does not apply to return values",
+        ),
+        (
+            "define void @f(ptr %x) {\n  call void @f(ptr %x) nonnull\n  ret void\n}\n",
+            "2:24: this attribute does not apply to functions",
+        ),
+        (
+            "define void @f() {\n  call void @f() nonnull [ \"x\"() ]\n  ret void\n}\n",
+            "2:18: this attribute does not apply to functions",
+        ),
+        (
+            "define void @f() personality ptr null {\n  invoke noreturn void @f()\n    to label %a unwind label %b\na:\n  ret void\nb:\n  %l = landingpad { ptr, i32 } cleanup\n  ret void\n}\n",
+            "2:10: this attribute does not apply to return values",
+        ),
+        // A parse error later in the list replaces the placement error.
+        (
+            "declare void @g(i32 noreturn align(3) %x)\n",
+            "1:35: alignment is not a power of two",
+        ),
+        (
+            "declare void @g(ptr noreturn nofpclass(bogus) %x)\n",
+            "1:40: expected nofpclass test mask",
+        ),
+    ] {
+        assert_rejected_like_llparser(source, expected);
+    }
+    for source in [
+        // Several places, legacy memory keywords, `align` as a function
+        // attribute, `nocapture` and string attributes.
+        "declare noundef nonnull inreg ptr @g(ptr noundef nonnull inreg align 8 dereferenceable(8) %x) nounwind align 16\n",
+        "declare void @g(ptr nofree) nofree\n",
+        "declare void @g(ptr preallocated(i32)) preallocated(i32)\n",
+        "declare void @g(i32 alignstack(4)) alignstack(4)\n",
+        "declare alignstack(4) void @g()\n",
+        "define void @f() readnone {\n  ret void\n}\n",
+        "attributes #0 = { readnone argmemonly }\n",
+        "attributes #0 = { preallocated([4 x i8]) }\n",
+        "declare void @g(ptr nocapture)\n",
+        "define \"foo\" void @f(ptr \"bar\" %x) \"baz\" {\n  ret void\n}\n",
+        "declare range(i32 0, 1) i32 @g(i32 range(i32 0, 1))\n",
+    ] {
+        if let Err(error) = parse_module(source) {
+            panic!("{}", error.render("test.ll", source));
+        }
     }
 }

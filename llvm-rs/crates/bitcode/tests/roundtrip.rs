@@ -1759,9 +1759,10 @@ fn missing_debug_version_drops_attachments_on_bitcode_read() {
 
 #[test]
 fn distinct_wide_parameter_lists_survive_content_deduplication() {
+    // LLParser takes no attribute group in a parameter list: the wide lists
+    // are written out.
     let source = r#"
-attributes #0 = { nounwind "a" "b" "c" "d" "e" "f" "g" "h" "i" }
-declare void @f(ptr noundef #0, ptr noundef #0, ptr nonnull #0)
+declare void @f(ptr noundef "a" "b" "c" "d" "e" "f" "g" "h" "i", ptr noundef "a" "b" "c" "d" "e" "f" "g" "h" "i", ptr nonnull "a" "b" "c" "d" "e" "f" "g" "h" "i")
 "#;
     let mut module = parse_module(source).expect("parse wide parameter lists");
     verify_module(&module).expect("verify wide parameter lists");
@@ -5556,13 +5557,15 @@ fn group_type_attribute_round_trips_without_a_retained_spelling() {
     let source = r#"
 %a = type { i8, i8 }
 declare void @take(ptr %p) #0
-attributes #0 = { byval(%a) }
+attributes #0 = { preallocated(%a) }
 "#;
+    // `preallocated` is the type attribute that applies to functions, so
+    // LLParser takes it in a group (`byval` does not apply to functions).
     let mut module = parse_module(source).expect("parse group type attribute");
     let bytes = write_bitcode(&mut module).expect("write group type attribute");
     let read = read_bitcode(&bytes).expect("read group type attribute");
     let printed = print_module(&read);
-    assert!(printed.contains("byval(%a)"), "{printed}");
+    assert!(printed.contains("preallocated(%a)"), "{printed}");
 }
 
 #[test]
