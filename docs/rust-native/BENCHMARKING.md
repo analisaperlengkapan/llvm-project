@@ -90,8 +90,10 @@ the working tree's `dist` profile) and compares them with the working
 tree's, in the same job, interleaved. It covers each `guard` input of the
 manifest (`mixed-1000`, `rustc-debug`, `metadata-4000`) and both tools.
 
-- **Gated:** instructions (median of 3) and peak RSS (minimum of 11).
-  More than +3% on any one value fails, with exit status 1.
+- **Gated:** instructions (median of 3) and peak heap (DHAT `t-gmax`,
+  median of 2) fail above +1%; peak RSS (minimum of 11) fails above +3%,
+  because mapped code enters it in 64 KiB blocks (ADR-0011). A failure
+  exits with status 1.
 - **Invalid measurement:** a gated value whose repeats spread by more than
   0.5% is not a measurement. The guard exits 2 rather than judge noise.
 - **Reported, not gated:** `.text` bytes, every sample, and whether base

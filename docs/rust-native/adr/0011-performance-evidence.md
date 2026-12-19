@@ -41,7 +41,7 @@ paraphrase of it.
 | --- | --- | --- | --- |
 | **instructions** | valgrind cachegrind `I refs` of one run, under `taskset -c 0` | yes | yes |
 | **peak RSS** | `/usr/bin/time %M` of one run of a fresh copy of the binary (written in one `write`), under `taskset -c 0` and `setarch <arch> -R` (ASLR off) | yes: repeats to the KiB | yes |
-| **peak heap** | valgrind DHAT `t-gmax` bytes, under `taskset -c 0` | yes | no (reported) |
+| **peak heap** | valgrind DHAT `t-gmax` bytes, under `taskset -c 0` | yes: repeats to the byte | yes |
 | **wall time** | `perf_counter` around fork, exec and wait, under `taskset -c 0` | no | never |
 | **CPU time** | `ru_utime + ru_stime` of the child | no | never |
 | **.text bytes** | the ELF `.text` section size | yes | no (reported) |
@@ -107,9 +107,15 @@ with an output change.
 `cargo xtask perf-guard <base>` measures base and head on the same machine,
 in the same job, interleaved (base, head, base, head, ...).
 
-- **What is gated:** instructions (median of 3) and peak RSS (minimum of
-  11), for every guard input and both tools.
-- **Regression:** head/base − 1 > 3% on any one of those values.
+- **What is gated**, for every guard input and both tools:
+  - instructions (median of 3) and peak heap (median of 2): a regression
+    is head/base − 1 > **1%**;
+  - peak RSS (minimum of 11): a regression is head/base − 1 > **3%**.
+- **Why RSS gets 3%.** Mapped code enters peak RSS in 64 KiB fault-around
+  blocks. One block is about 0.9% of the smallest guarded RSS, about 7 MiB.
+  The RSS of a given binary is deterministic, but an unrelated change to
+  the code layout can move it by a block. Instructions and heap measure the
+  work itself, with no such step, so they get the tighter limit.
 - **Invalid measurement:** the repeats of a gated value spread by more than
   0.5% ((max − min) / min). Then the guard exits 2 instead of judging
   noise. A deterministic metric that does not repeat means the environment
@@ -119,6 +125,7 @@ in the same job, interleaved (base, head, base, head, ...).
   spreads, and whether base and head wrote the same output.
 - **Where the report goes:** a JSON file and a Markdown table. CI appends
   the table to the job summary.
+- **Rule R2** in AGENTS.md states these limits.
 
 Wall time is never gated per PR. On a shared runner it varies by more than
 3%, so a wall-time gate would fail at random. Instructions are a proxy for
@@ -175,6 +182,11 @@ every input and both tools, after the validity check.
 - **ASLR on, minimum of many runs.** That is the method this ADR replaces.
   The two RSS modes still crossed the tolerance, and the result depended on
   how the linker wrote the file.
+- **Dropping peak RSS from the guard, gating only instructions and heap
+  at 1%.** That was proposed when RSS, measured with ASLR on, moved by
+  2.7% between runs of the same revision. With ASLR off on fresh copies
+  it repeats to within 0.04%. And it is the metric ADR-0007 sets a gate
+  on, so it stays guarded.
 - **Gating `.text` bytes.** Code size is real memory, but peak RSS already
   includes the pages that are actually mapped. Gating both would count it
   twice.

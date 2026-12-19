@@ -4,13 +4,17 @@
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 """Perf guard: compare llvm-rs tools built from a base and a head revision.
 
-Rule R2 forbids a regression of more than 3%. ADR-0011 defines the guard:
+Rule R2 forbids regressions; ADR-0011 defines the guard:
 
-  * gated metrics, both deterministic, on every guard input of
+  * gated metrics, all deterministic, on every guard input of
     bench-inputs/manifest.json and both tools (llvm-as-rust, and llvm-dis-rust
     on the bitcode C++ llvm-as writes):
-      - instructions executed (cachegrind I refs), median of --runs;
-      - peak RSS (fresh copy, ASLR off, one CPU), minimum of --rss-runs;
+      - instructions executed (cachegrind I refs), median of --runs, +1%;
+      - peak heap (DHAT t-gmax), median of --heap-runs, +1%;
+      - peak RSS (fresh copy, ASLR off, one CPU), minimum of --rss-runs,
+        +3%: mapped code enters it in 64 KiB fault-around blocks, about 0.9%
+        of the smallest guarded RSS, so an unrelated layout shift moves it
+        by one block;
   * reported, not gated: each tool's .text bytes, the spread of the repeated
     measurements, and whether base and head wrote the same output;
   * a gated metric whose repeated measurements spread by more than
@@ -50,14 +54,18 @@ def main() -> int:
     parser.add_argument("--valgrind", default=os.environ.get("VALGRIND", "valgrind"))
     parser.add_argument("--runs", type=int, default=3, help="cachegrind runs per side and case")
     parser.add_argument("--rss-runs", type=int, default=11, help="peak RSS runs per side and case")
-    parser.add_argument("--tolerance", type=float, default=0.03)
+    parser.add_argument("--heap-runs", type=int, default=2, help="DHAT runs per side and case")
+    parser.add_argument("--tolerance", type=float, default=0.01,
+                        help="for instructions and peak heap (default 1%%)")
+    parser.add_argument("--rss-tolerance", type=float, default=0.03,
+                        help="for peak RSS (default 3%%)")
     parser.add_argument("--max-spread", type=float, default=0.005,
                         help="largest relative spread of a gated metric's repeats (default 0.5%%)")
     parser.add_argument("--json", type=Path, help="write the full report, with every sample, here")
     parser.add_argument("--markdown", type=Path, help="write a summary table here (appended)")
     args = parser.parse_args()
-    if args.runs < 1 or args.rss_runs < 1:
-        parser.error("--runs and --rss-runs must be at least 1")
+    if min(args.runs, args.rss_runs, args.heap_runs) < 1:
+        parser.error("--runs, --heap-runs and --rss-runs must be at least 1")
 
     try:
         m.aslr_off_prefix()
@@ -78,9 +86,9 @@ def main() -> int:
               f"{case['base']:,.0f} -> {case['head']:,.0f} ({100 * case['change']:+.2f}%)")
     verdict = "INVALID" if invalid else ("FAIL" if regressions else "PASS")
     report["verdict"] = verdict
-    print(f"rn_perf_guard: {verdict}: {len(regressions)} regressions beyond "
-          f"{100 * args.tolerance:.0f}%, {len(invalid)} invalid measurements, "
-          f"{len(report['cases'])} gated values")
+    print(f"rn_perf_guard: {verdict}: {len(regressions)} regressions (beyond "
+          f"{100 * args.tolerance:g}% for instructions and heap, {100 * args.rss_tolerance:g}% "
+          f"for peak RSS), {len(invalid)} invalid measurements, {len(report['cases'])} gated values")
     if args.json:
         args.json.parent.mkdir(parents=True, exist_ok=True)
         args.json.write_text(json.dumps(report, indent=1, default=str) + "\n")
@@ -97,7 +105,8 @@ def guard(args, inputs: dict[str, dict]) -> dict:
         "generated_by": "utils/rust-native/rn_perf_guard.py",
         "method": "docs/rust-native/adr/0011-performance-evidence.md",
         "environment": m.environment(args.valgrind),
-        "settings": {"runs": args.runs, "rss_runs": args.rss_runs, "tolerance": args.tolerance,
+        "settings": {"runs": args.runs, "heap_runs": args.heap_runs, "rss_runs": args.rss_runs,
+                     "tolerance": args.tolerance, "rss_tolerance": args.rss_tolerance,
                      "max_spread": args.max_spread, "pin": "taskset -c 0",
                      "aslr": " ".join(m.aslr_off_prefix())},
         "binaries": {},
@@ -132,9 +141,12 @@ def guard(args, inputs: dict[str, dict]) -> dict:
                     outputs[side] = path.read_bytes()
                 report["outputs"].append({"input": name, "tool": tool,
                                           "same": outputs["base"] == outputs["head"]})
-                for metric, measure, runs, summarize in (
-                    ("instructions", lambda c: m.instructions(args.valgrind, c), args.runs, statistics.median),
-                    ("peak RSS KiB", m.peak_rss_kib, args.rss_runs, min),
+                for metric, measure, runs, summarize, tolerance in (
+                    ("instructions", lambda c: m.instructions(args.valgrind, c), args.runs,
+                     statistics.median, args.tolerance),
+                    ("peak heap bytes", lambda c: m.heap_peak_bytes(args.valgrind, c), args.heap_runs,
+                     statistics.median, args.tolerance),
+                    ("peak RSS KiB", m.peak_rss_kib, args.rss_runs, min, args.rss_tolerance),
                 ):
                     samples = {"base": [], "head": []}
                     for _ in range(runs):
@@ -149,17 +161,18 @@ def guard(args, inputs: dict[str, dict]) -> dict:
                         "base": base, "head": head, "change": change,
                         "base_samples": samples["base"], "head_samples": samples["head"],
                         "base_spread": base_spread, "head_spread": head_spread,
+                        "tolerance": tolerance,
                         "invalid": max(base_spread, head_spread) > args.max_spread,
-                        "regression": change > args.tolerance,
+                        "regression": change > tolerance,
                     })
     return report
 
 
 def print_table(report: dict) -> None:
-    print(f"{'input':<20}{'tool':<15}{'metric':<14}{'base':>16}{'head':>16}{'change':>9}")
+    print(f"{'input':<20}{'tool':<15}{'metric':<16}{'base':>16}{'head':>16}{'change':>9}")
     for tool, sides in report["binaries"].items():
         base, head = sides["base"]["text_bytes"], sides["head"]["text_bytes"]
-        print(f"{'(binary)':<20}{tool:<15}{'.text bytes':<14}{base:>16,}{head:>16,}"
+        print(f"{'(binary)':<20}{tool:<15}{'.text bytes':<16}{base:>16,}{head:>16,}"
               f"{100 * (head / base - 1):>+8.2f}%  (reported, not gated)")
     for case in report["cases"]:
         flag = "  REGRESSION" if case["regression"] else ""
@@ -175,10 +188,11 @@ def markdown(report: dict) -> str:
     lines = [
         "## Perf guard (ADR-0011)",
         "",
-        f"**{report.get('verdict', '?')}**: a gated value fails above "
-        f"+{100 * report['settings']['tolerance']:.0f}%. Instructions: median of "
-        f"{report['settings']['runs']} cachegrind runs. Peak RSS: minimum of "
-        f"{report['settings']['rss_runs']} runs, fresh copies, ASLR off. One CPU.",
+        f"**{report.get('verdict', '?')}**. Instructions (median of {report['settings']['runs']} "
+        f"cachegrind runs) and peak heap (median of {report['settings']['heap_runs']} DHAT runs) fail "
+        f"above +{100 * report['settings']['tolerance']:g}%; peak RSS (minimum of "
+        f"{report['settings']['rss_runs']} runs, fresh copies, ASLR off) above "
+        f"+{100 * report['settings']['rss_tolerance']:g}%. One CPU.",
         "",
         "| input | tool | metric | base | head | change | spread base / head |",
         "| --- | --- | --- | ---: | ---: | ---: | ---: |",
