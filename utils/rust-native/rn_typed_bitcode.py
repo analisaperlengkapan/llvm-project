@@ -35,6 +35,15 @@ whose `.ll` files are `llvm-dis` output from the C++ oracle):
                     a phi with two entries from one predecessor: the first
                     takes i32 10, the repeat names value 1003, which no
                     record defines (C++ reads only the first)
+  x86_intrcc_two_pointers
+                    an x86_intrcc declaration of void (i32*, i32*): only the
+                    first parameter becomes byval(i32)
+  x86_intrcc_int_arg
+                    an x86_intrcc declaration of void (i32), which C++
+                    rejects: its first parameter has no element type
+  implicit_section  three version 1 declarations sharing an attribute list
+                    with "implicit-section-name"="sec", which C++ turns into
+                    their section in every module version
 In every pointer variant the lowest pointer slot of the type table is an
 unrelated i64*, so a reader that takes the element type from the opaque
 pointer type instead of the pointer's own type ID reads i64.
@@ -52,6 +61,9 @@ Scaling shapes (rn_scale.py), N given:
   legacy_struct_access  N named structs, each with one typed-pointer
                         declaration of llvm.preserve.struct.access.index
                         that returns i32*
+  implicit_section_shared_list
+                        N declarations sharing one function attribute list
+                        of "implicit-section-name" and N string attributes
 """
 import sys
 
@@ -62,6 +74,8 @@ MODULE_VERSION, MODULE_GLOBALVAR, MODULE_FUNCTION = 1, 7, 8
 TYPE_NUMENTRY, TYPE_VOID, TYPE_INTEGER, TYPE_POINTER = 1, 2, 7, 8
 TYPE_ARRAY, TYPE_VECTOR, TYPE_STRUCT_ANON, TYPE_FUNCTION = 11, 12, 18, 21
 TYPE_STRUCT_NAME, TYPE_STRUCT_NAMED = 19, 20
+PARAMATTR_BLOCK, PARAMATTR_GROUP_BLOCK, PARAMATTR_ENTRY, PARAMATTR_GRP_ENTRY = 9, 10, 2, 3
+ATTR_STRING_VALUE, FUNCTION_INDEX = 4, 0xFFFFFFFF
 VALUE_SYMTAB_BLOCK, VST_ENTRY = 14, 1
 CST_SETTYPE, CST_NULL, CST_INTEGER, CST_AGGREGATE, CST_DATA = 1, 2, 4, 7, 22
 CST_INLINEASM_OLD2, CALL_EXPLICIT_TYPE = 23, 1 << 15
@@ -489,6 +503,59 @@ def legacy_struct_access(n) -> bytes:
     return module(body)
 
 
+def implicit_section_shared_list(n) -> bytes:
+    """N declarations void @fK() sharing one function attribute list:
+    "implicit-section-name"="sec" and N string attributes "kJ"="vJ". The
+    reader moves the section out of the list; it must do that once per
+    list, not once per function. Text IR cannot carry the attribute: both
+    parsers turn it into a section when they read it."""
+    def string_attr(key, value):
+        return [ATTR_STRING_VALUE, *key.encode(), 0, *value.encode(), 0]
+
+    def body(w):
+        group = [1, FUNCTION_INDEX, *string_attr("implicit-section-name", "sec")]
+        for k in range(n):
+            group += string_attr(f"k{k}", f"v{k}")
+        w.enter(PARAMATTR_GROUP_BLOCK, 3)
+        w.record(PARAMATTR_GRP_ENTRY, group)
+        w.end()
+        w.enter(PARAMATTR_BLOCK, 3)
+        w.record(PARAMATTR_ENTRY, [1])
+        w.end()
+        # Slots: 0 void, 1 void (), 2 void ()*.
+        w.types([(TYPE_VOID, []), (TYPE_FUNCTION, [0, 0]), (TYPE_POINTER, [1, 0])])
+        for _ in range(n):
+            # FUNCTION: [type, cc, isproto, linkage, paramattr, ...]
+            w.record(MODULE_FUNCTION, [2, 0, 1, 0, 1, 0, 0, 0])
+        w.enter(VALUE_SYMTAB_BLOCK, 4)
+        for k in range(n):
+            w.record(VST_ENTRY, [k, *f"f{k}".encode()])
+        w.end()
+
+    return module(body)
+
+
+def x86_intrcc_declaration(param) -> bytes:
+    """declare x86_intrcc void @f(PARAM...), PARAM i32* or i32."""
+    def body(w):
+        # Slots: 0 void, 1 i32, 2 i32*, 3 the function type, 4 its pointer.
+        params = [2, 2] if param == "pointers" else [1]
+        w.types([
+            (TYPE_VOID, []),
+            (TYPE_INTEGER, [32]),
+            (TYPE_POINTER, [1, 0]),
+            (TYPE_FUNCTION, [0, 0, *params]),
+            (TYPE_POINTER, [3, 0]),
+        ])
+        # FUNCTION: [type, cc, isproto, linkage, paramattr, ...]; 83 is x86_intrcc.
+        w.record(MODULE_FUNCTION, [4, 83, 1, 0, 0, 0, 0, 0])
+        w.enter(VALUE_SYMTAB_BLOCK, 4)
+        w.record(VST_ENTRY, [0, *b"f"])
+        w.end()
+
+    return module(body)
+
+
 FIXTURES = {
     "store": lambda: pointer_fixture("store"),
     "load": lambda: pointer_fixture("load"),
@@ -504,6 +571,9 @@ FIXTURES = {
     },
     "inline_asm_elementtype": inline_asm_elementtype,
     "phi_repeat_unresolved": phi_repeat_unresolved,
+    "x86_intrcc_two_pointers": lambda: x86_intrcc_declaration("pointers"),
+    "x86_intrcc_int_arg": lambda: x86_intrcc_declaration("int"),
+    "implicit_section": lambda: implicit_section_shared_list(3),
 }
 SHAPES = {
     "shared_vector_index": shared_vector_index,
@@ -513,6 +583,7 @@ SHAPES = {
     "legacy_struct_access": legacy_struct_access,
     "forward_vector_bitcasts": forward_vector_bitcasts,
     "chained_deferred_bitcasts": chained_deferred_bitcasts,
+    "implicit_section_shared_list": implicit_section_shared_list,
 }
 
 

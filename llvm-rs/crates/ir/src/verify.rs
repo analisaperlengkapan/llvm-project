@@ -329,12 +329,135 @@ pub fn verify_module_tail(
     module: &Module,
     mut errors: Vec<VerifyError>,
 ) -> Result<(), Vec<VerifyError>> {
+    verify_intrinsic_users(module, &mut errors);
     verify_metadata(module, &mut errors);
 
     if errors.is_empty() {
         Ok(())
     } else {
         Err(errors)
+    }
+}
+
+/// An intrinsic may only be the callee of a call with its own function type,
+/// as `Function::hasAddressTaken` sees it in the C++ verifier. Any other use
+/// (a global initializer, a constant, an argument, a stored value) takes its
+/// address.
+fn verify_intrinsic_users(module: &Module, errors: &mut Vec<VerifyError>) {
+    let intrinsics: FastHashSet<FuncId> = module
+        .functions
+        .iter()
+        .filter(|(_, function)| {
+            !function.is_placeholder && module.name(function.name).starts_with("llvm.")
+        })
+        .map(|(id, _)| id)
+        .collect();
+    if intrinsics.is_empty() {
+        return;
+    }
+    let mut taken: FastHashSet<FuncId> = FastHashSet::default();
+    let mut visited: FastHashSet<crate::constant::ConstId> = FastHashSet::default();
+    let mut visit = |operand: &Operand, taken: &mut FastHashSet<FuncId>| {
+        let mut stack = Vec::new();
+        match operand.kind() {
+            OperandKind::Function(id) => {
+                if intrinsics.contains(&id) {
+                    taken.insert(id);
+                }
+            }
+            OperandKind::Const(id) => stack.push(id),
+            _ => {}
+        }
+        while let Some(id) = stack.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            match &module.constant(id).kind {
+                ConstKind::Function(function) => {
+                    if intrinsics.contains(function) {
+                        taken.insert(*function);
+                    }
+                }
+                ConstKind::Aggregate(elements) => stack.extend(elements.iter().copied()),
+                ConstKind::Expr(expr) => {
+                    crate::module::for_each_const_expr_operand(expr, |value| match value.kind() {
+                        OperandKind::Function(function) => {
+                            if intrinsics.contains(&function) {
+                                taken.insert(function);
+                            }
+                        }
+                        OperandKind::Const(child) => stack.push(child),
+                        _ => {}
+                    });
+                }
+                _ => {}
+            }
+        }
+    };
+    let callee_of = |operand: &Operand| match operand.kind() {
+        OperandKind::Function(id) => Some(id),
+        OperandKind::Const(id) => match module.constant(id).kind {
+            ConstKind::Function(id) => Some(id),
+            _ => None,
+        },
+        _ => None,
+    };
+    for (_, global) in module.globals.iter() {
+        if let Some(init) = global.init {
+            visit(
+                &Operand::constant(module.constant(init).ty, init),
+                &mut taken,
+            );
+        }
+    }
+    for (_, function) in module.functions.iter() {
+        if function.is_placeholder {
+            continue;
+        }
+        if let Some(personality) = function.personality() {
+            visit(&personality, &mut taken);
+        }
+        if let Some(prefix) = function.prefix() {
+            visit(&prefix, &mut taken);
+        }
+        if let Some(prologue) = function.prologue() {
+            visit(&prologue, &mut taken);
+        }
+        for (_, block) in function.blocks_in_order() {
+            for &inst in &block.insts {
+                let kind = &function.insts[inst].kind;
+                let data = match kind {
+                    InstKind::Call { data, .. }
+                    | InstKind::Invoke { data, .. }
+                    | InstKind::CallBr { data, .. } => data,
+                    _ => {
+                        crate::module::for_each_operand(kind, |operand| visit(operand, &mut taken));
+                        continue;
+                    }
+                };
+                match callee_of(&data.callee) {
+                    Some(id)
+                        if intrinsics.contains(&id) && module.functions[id].ty == data.fn_ty => {}
+                    _ => visit(&data.callee, &mut taken),
+                }
+                for arg in &data.args {
+                    visit(arg, &mut taken);
+                }
+                for bundle in &data.operand_bundles {
+                    if bundle.tag == "clang.arc.attachedcall" {
+                        continue;
+                    }
+                    for input in &bundle.inputs {
+                        visit(input, &mut taken);
+                    }
+                }
+            }
+        }
+    }
+    for (id, _) in module.functions.iter() {
+        if taken.contains(&id) {
+            errors.push(Error::verify("Invalid user of intrinsic instruction!"));
+        }
     }
 }
 
@@ -1068,6 +1191,47 @@ fn types_reaching_a_cycle(types: &TypeTable) -> Vec<bool> {
     reaches
 }
 
+/// `Intrinsic::isSignatureValid`'s message for llvm.ctlz and llvm.cttz,
+/// `[llvm_anyint_ty] (LLVMMatchType<0>, llvm_i1_ty)`, or `None` when the
+/// signature is valid.
+pub(crate) fn bit_count_signature_error(
+    module: &Module,
+    ret: TypeId,
+    params: &[TypeId],
+    varargs: bool,
+) -> Option<String> {
+    let types = &module.types;
+    if !is_int_or_int_vector(module, ret) {
+        return Some(format!(
+            "intrinsic return type (overload type 0) expected any integer or integer vector, but got {}",
+            types.display(ret)
+        ));
+    }
+    if params.len() != 2 {
+        return Some(format!(
+            "intrinsic has incorrect number of args. Expected 2, but got {}",
+            params.len()
+        ));
+    }
+    if params[0] != ret {
+        return Some(format!(
+            "intrinsic argument 0 type (matching overload type 0) expected {}, but got {}",
+            types.display(ret),
+            types.display(params[0])
+        ));
+    }
+    if !matches!(types.get(params[1]), Type::Int(1)) {
+        return Some(format!(
+            "intrinsic argument 1 type expected i1, but got {}",
+            types.display(params[1])
+        ));
+    }
+    if varargs {
+        return Some("intrinsic was defined with variable arguments!".to_string());
+    }
+    None
+}
+
 fn intrinsic_base_is(name: &str, base: &str) -> bool {
     name == base
         || name
@@ -1134,6 +1298,19 @@ fn verify_intrinsic_signature(
             errors.push(Error::verify(format!(
                 "intrinsic @{name} must take and return the same floating-point type"
             )));
+        }
+        return;
+    }
+    if ["llvm.ctlz", "llvm.cttz"]
+        .iter()
+        .any(|base| intrinsic_base_is(name, base))
+    {
+        let varargs = matches!(
+            module.types.get(function.ty),
+            Type::Function { varargs: true, .. }
+        );
+        if let Some(message) = bit_count_signature_error(module, ret, params, varargs) {
+            errors.push(Error::verify(message));
         }
         return;
     }
@@ -1566,16 +1743,104 @@ fn attr_identity(attrs: &[Attribute]) -> AttrIdentity {
     }
 }
 
+const IMMARG_CACHE_LEN: usize = 16;
+const ATTR_CACHE_LEN: usize = 32;
+
+fn attr_cache_slot(identity: AttrIdentity) -> usize {
+    let group = identity.group.map_or(0, |number| number as usize);
+    (identity.ptr.wrapping_mul(0x9e37_79b1) ^ identity.len.rotate_left(7) ^ group)
+        & (ATTR_CACHE_LEN - 1)
+}
+
+fn expanded_slot(key: (AttrSlot, Option<TypeId>, usize, usize)) -> usize {
+    let (slot, ty, ptr, len) = key;
+    let tag = match slot {
+        AttrSlot::Function => 1,
+        AttrSlot::Call => 2,
+        AttrSlot::Return => 3,
+        AttrSlot::Param => 4,
+    };
+    (ptr.wrapping_mul(0x9e37_79b1)
+        ^ len.rotate_left(7)
+        ^ (ty.unwrap_or(u32::MAX) as usize).rotate_left(13)
+        ^ tag)
+        & (ATTR_CACHE_LEN - 1)
+}
+
+fn expanded_set_slot(key: (usize, usize, usize)) -> usize {
+    let (a, b, c) = key;
+    (a.wrapping_mul(0x9e37_79b1) ^ b.rotate_left(7) ^ c.rotate_left(13)) & (ATTR_CACHE_LEN - 1)
+}
+
+#[derive(Clone, Copy, Default)]
+struct ImmargCacheEntry {
+    key: Option<AttrIdentity>,
+    immarg: bool,
+    range: Option<(i128, i128)>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct BoolCacheEntry {
+    key: Option<AttrIdentity>,
+    value: bool,
+}
+
+#[derive(Default)]
+struct AttrBoolCache {
+    entries: [BoolCacheEntry; ATTR_CACHE_LEN],
+}
+
+impl AttrBoolCache {
+    fn get_or_insert_with(
+        &mut self,
+        identity: AttrIdentity,
+        compute: impl FnOnce() -> bool,
+    ) -> bool {
+        let cached = self.entries[attr_cache_slot(identity)];
+        if cached.key == Some(identity) {
+            return cached.value;
+        }
+        let value = compute();
+        self.entries[attr_cache_slot(identity)] = BoolCacheEntry {
+            key: Some(identity),
+            value,
+        };
+        value
+    }
+}
+
+struct AttrSetCache<K: Copy + Eq> {
+    entries: [Option<K>; ATTR_CACHE_LEN],
+}
+
+impl<K: Copy + Eq> Default for AttrSetCache<K> {
+    fn default() -> Self {
+        Self {
+            entries: [None; ATTR_CACHE_LEN],
+        }
+    }
+}
+
+impl<K: Copy + Eq> AttrSetCache<K> {
+    fn contains(&self, key: K, slot: usize) -> bool {
+        self.entries[slot] == Some(key)
+    }
+
+    fn insert(&mut self, key: K, slot: usize) {
+        self.entries[slot] = Some(key);
+    }
+}
+
 #[derive(Default)]
 struct AttrCheckCache {
     groups: FastHashSet<(AttrSlot, Option<u32>, u32)>,
     sets: FastHashSet<(u32, usize)>,
     group_effective: FastHashMap<u32, (Option<String>, Option<String>)>,
-    expanded: FastHashSet<(AttrSlot, Option<TypeId>, usize, usize)>,
-    expanded_sets: FastHashSet<(usize, usize, usize)>,
-    immarg_ranges: FastHashMap<AttrIdentity, Option<(i128, i128)>>,
-    captures_ret_only: FastHashMap<AttrIdentity, bool>,
-    element_type: FastHashMap<AttrIdentity, bool>,
+    expanded: AttrSetCache<(AttrSlot, Option<TypeId>, usize, usize)>,
+    expanded_sets: AttrSetCache<(usize, usize, usize)>,
+    immarg_cache: [ImmargCacheEntry; IMMARG_CACHE_LEN],
+    captures_ret_only: AttrBoolCache,
+    element_type: AttrBoolCache,
 }
 
 fn verify_function_attributes(
@@ -1648,10 +1913,9 @@ fn verify_captures_ret(
     if attrs.is_empty() {
         return;
     }
-    let ret_only = *checked
+    let ret_only = checked
         .captures_ret_only
-        .entry(attr_identity(attrs))
-        .or_insert_with(|| {
+        .get_or_insert_with(attr_identity(attrs), || {
             effective_attribute(module, attrs, "captures")
                 .as_deref()
                 .is_some_and(captures_ret_only)
@@ -1881,40 +2145,133 @@ fn verify_call_attributes(
             verify_captures_ret(module, attrs, data.ret_ty, context, checked, errors);
         }
     }
-    verify_immarg_ranges(module, data, context, checked, errors);
+    verify_immarg_operands(module, data, context, checked, errors);
 }
 
-fn verify_immarg_ranges(
+fn immarg_info(
+    module: &Module,
+    attrs: &[Attribute],
+    checked: &mut AttrCheckCache,
+) -> (bool, Option<(i128, i128)>) {
+    if attrs.is_empty() {
+        return (false, None);
+    }
+    let identity = attr_identity(attrs);
+    let slot = attr_cache_slot(identity) & (IMMARG_CACHE_LEN - 1);
+    let cached = checked.immarg_cache[slot];
+    if cached.key == Some(identity) {
+        return (cached.immarg, cached.range);
+    }
+    let (immarg, range) = collect_immarg_info(module, attrs);
+    checked.immarg_cache[slot] = ImmargCacheEntry {
+        key: Some(identity),
+        immarg,
+        range,
+    };
+    (immarg, range)
+}
+
+fn collect_immarg_info(module: &Module, attrs: &[Attribute]) -> (bool, Option<(i128, i128)>) {
+    let mut immarg = false;
+    let mut range = None;
+    for attr in attrs {
+        scan_immarg_text(&attr.0, &mut immarg, &mut range);
+    }
+    for attr in attrs {
+        if let Some(number) = group_ref_number(&attr.0) {
+            scan_immarg_group(module, number, 0, &mut immarg, &mut range);
+        }
+    }
+    (immarg, range)
+}
+
+fn scan_immarg_text(text: &str, immarg: &mut bool, range: &mut Option<(i128, i128)>) {
+    if text.trim() == "immarg" {
+        *immarg = true;
+    }
+    if range.is_none()
+        && let Some((_, lower, upper)) = range_attribute_bounds(text)
+    {
+        *range = Some((lower, upper));
+    }
+}
+
+fn scan_immarg_group(
+    module: &Module,
+    number: u32,
+    depth: usize,
+    immarg: &mut bool,
+    range: &mut Option<(i128, i128)>,
+) {
+    if depth > 8 {
+        return;
+    }
+    let Some(Ok(parts)) = module.attr_group_parts(number) else {
+        return;
+    };
+    for part in parts {
+        match part.strip_prefix('#').map(str::parse) {
+            Some(Ok(number)) => scan_immarg_group(module, number, depth + 1, immarg, range),
+            _ => scan_immarg_text(part, immarg, range),
+        }
+    }
+}
+
+fn is_immediate_operand(module: &Module, operand: Operand) -> bool {
+    if matches!(module.types.get(operand.ty), Type::Vector { .. }) {
+        return false;
+    }
+    let OperandKind::Const(id) = operand.kind() else {
+        return false;
+    };
+    matches!(
+        module.constant(id).kind,
+        ConstKind::Int(_) | ConstKind::Float(_) | ConstKind::Float128(_)
+    )
+}
+
+fn verify_immarg_operands(
     module: &Module,
     data: &CallData,
     context: &str,
     checked: &mut AttrCheckCache,
     errors: &mut Vec<VerifyError>,
 ) {
-    let OperandKind::Function(callee) = data.callee.kind() else {
-        return;
+    let function = match data.callee.kind() {
+        OperandKind::Function(callee) => module.functions.try_get(callee),
+        _ => None,
     };
-    let function = &module.functions[callee];
+    let has_call_attrs = data.arg_attrs.iter().any(|attrs| !attrs.is_empty());
+    let has_callee_attrs = function.is_some_and(|function| {
+        (0..data.args.len()).any(|index| !function.param_attrs(index).is_empty())
+    });
+    if !has_call_attrs && !has_callee_attrs {
+        return;
+    }
     for (index, arg) in data.args.iter().enumerate() {
-        let attrs = function.param_attrs(index);
-        if attrs.is_empty() {
-            continue;
+        let call_attrs = data
+            .arg_attrs
+            .get(index)
+            .map_or(&[][..], |attrs| attrs.as_slice());
+        let (call_immarg, call_range) = immarg_info(module, call_attrs, checked);
+        let callee_attrs = function.map_or(&[][..], |function| function.param_attrs(index));
+        let (callee_immarg, callee_range) = immarg_info(module, callee_attrs, checked);
+        if call_immarg && !callee_immarg {
+            errors.push(Error::verify(format!(
+                "immarg may not apply only to call sites in {context}"
+            )));
         }
-        let range = *checked
-            .immarg_ranges
-            .entry(attr_identity(attrs))
-            .or_insert_with(|| {
-                let mut texts = Vec::new();
-                collect_effective_attribute_texts(module, attrs, 0, &mut texts);
-                if !texts.contains(&"immarg") {
-                    return None;
-                }
-                texts
-                    .iter()
-                    .find_map(|text| range_attribute_bounds(text))
-                    .map(|(_, lower, upper)| (lower, upper))
-            });
-        let Some((lower, upper)) = range else {
+        if (call_immarg || callee_immarg) && call_range.is_some() {
+            errors.push(Error::verify(format!(
+                "range for immarg cannot be specified at call-site in {context}"
+            )));
+        }
+        if (call_immarg || callee_immarg) && !is_immediate_operand(module, *arg) {
+            errors.push(Error::verify(format!(
+                "immarg operand has non-immediate parameter in {context}"
+            )));
+        }
+        let Some((lower, upper)) = callee_range.filter(|_| callee_immarg) else {
             continue;
         };
         let Some(value) = signed_constant_value(module, *arg) else {
@@ -1981,7 +2338,7 @@ fn verify_attribute_slot(
         .is_none()
         .then_some((slot, ty, attrs.as_ptr() as usize, attrs.len()));
     if key.is_some_and(|key| checked.groups.contains(&key))
-        || expanded_key.is_some_and(|key| checked.expanded.contains(&key))
+        || expanded_key.is_some_and(|key| checked.expanded.contains(key, expanded_slot(key)))
     {
         return;
     }
@@ -2132,7 +2489,7 @@ fn verify_attribute_slot(
             checked.groups.insert(key);
         }
         if let Some(key) = expanded_key {
-            checked.expanded.insert(key);
+            checked.expanded.insert(key, expanded_slot(key));
         }
     }
 }
@@ -2215,7 +2572,8 @@ fn verify_attribute_set(
             .is_none()
             .then_some((attrs.as_ptr() as usize, attrs.len(), param_count));
     if group.is_some_and(|group| checked.sets.contains(&(group, param_count)))
-        || expanded_key.is_some_and(|key| checked.expanded_sets.contains(&key))
+        || expanded_key
+            .is_some_and(|key| checked.expanded_sets.contains(key, expanded_set_slot(key)))
     {
         return;
     }
@@ -2228,7 +2586,7 @@ fn verify_attribute_set(
     {
         checked.sets.insert((group, param_count));
         if let Some(key) = expanded_key {
-            checked.expanded_sets.insert(key);
+            checked.expanded_sets.insert(key, expanded_set_slot(key));
         }
         return;
     }
@@ -2248,7 +2606,7 @@ fn verify_attribute_set(
             checked.sets.insert((group, param_count));
         }
         if let Some(key) = expanded_key {
-            checked.expanded_sets.insert(key);
+            checked.expanded_sets.insert(key, expanded_set_slot(key));
         }
         return;
     }
@@ -2308,7 +2666,7 @@ fn verify_attribute_set(
             checked.sets.insert((group, param_count));
         }
         if let Some(key) = expanded_key {
-            checked.expanded_sets.insert(key);
+            checked.expanded_sets.insert(key, expanded_set_slot(key));
         }
     }
 }
@@ -2922,10 +3280,9 @@ fn verify_inline_asm_call(
             break;
         };
         let element_type = data.arg_attrs.get(arg_no).is_some_and(|attrs| {
-            *checked
+            checked
                 .element_type
-                .entry(attr_identity(attrs))
-                .or_insert_with(|| {
+                .get_or_insert_with(attr_identity(attrs), || {
                     let mut texts = Vec::new();
                     collect_effective_attribute_texts(module, attrs, 0, &mut texts);
                     texts

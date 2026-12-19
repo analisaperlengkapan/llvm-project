@@ -1092,16 +1092,69 @@ impl Function {
         // A block moved twice, or moved before a block that moves too,
         // depends on the order of the moves: apply them one at a time.
         if unique != moves.len() || moves.iter().any(|(_, before)| moved[before.index()]) {
-            for &(block, before) in moves {
-                let mut order: Vec<BlockId> = self.blocks_in_order().map(|(id, _)| id).collect();
-                order.retain(|id| *id != block);
-                let position = order
-                    .iter()
-                    .position(|id| *id == before)
-                    .unwrap_or(order.len());
-                order.insert(position, block);
-                self.set_block_order(order);
+            const NONE: usize = usize::MAX;
+            let mut prev = vec![NONE; self.blocks.len()];
+            let mut next = vec![NONE; self.blocks.len()];
+            let mut linked = vec![false; self.blocks.len()];
+            let mut head = NONE;
+            let mut tail = NONE;
+            for (id, _) in self.blocks_in_order() {
+                let slot = id.index();
+                prev[slot] = tail;
+                if tail == NONE {
+                    head = slot;
+                } else {
+                    next[tail] = slot;
+                }
+                tail = slot;
+                linked[slot] = true;
             }
+            for &(block, before) in moves {
+                let slot = block.index();
+                let target = before.index();
+                if linked[slot] {
+                    let (before_slot, after_slot) = (prev[slot], next[slot]);
+                    if before_slot == NONE {
+                        head = after_slot;
+                    } else {
+                        next[before_slot] = after_slot;
+                    }
+                    if after_slot == NONE {
+                        tail = before_slot;
+                    } else {
+                        prev[after_slot] = before_slot;
+                    }
+                    linked[slot] = false;
+                }
+                if linked[target] {
+                    let before_slot = prev[target];
+                    prev[slot] = before_slot;
+                    next[slot] = target;
+                    if before_slot == NONE {
+                        head = slot;
+                    } else {
+                        next[before_slot] = slot;
+                    }
+                    prev[target] = slot;
+                } else {
+                    prev[slot] = tail;
+                    next[slot] = NONE;
+                    if tail == NONE {
+                        head = slot;
+                    } else {
+                        next[tail] = slot;
+                    }
+                    tail = slot;
+                }
+                linked[slot] = true;
+            }
+            let mut order = Vec::with_capacity(self.defined_blocks as usize + moves.len());
+            let mut slot = head;
+            while slot != NONE {
+                order.push(BlockId::from_raw(slot as u32));
+                slot = next[slot];
+            }
+            self.set_block_order(order);
             return;
         }
         if let Some(&(_, before)) = moves.first()
