@@ -1,0 +1,35 @@
+{
+ "about": "Benchmark inputs (ADR-0011). Each is generated from this repository by its command, run from the repository root; {out} is the output path, {src} this directory, {scratch} a fresh working directory. `guard`: measured by the per-PR perf guard. `adr_0007_gate`: the input the ADR-0007 milestone gate is judged on.",
+ "inputs": [
+  {
+   "name": "mixed-1000",
+   "about": "1,000 synthetic functions mixing every instruction kind; no metadata (the M1 gate corpus)",
+   "generate": ["python3", "-I", "llvm-rs/tests/bench.py", "--emit", "{out}", "--emit-only"],
+   "guard": true,
+   "adr_0007_gate": true
+  },
+  {
+   "name": "rustc-debug",
+   "about": "a 90-line Rust program compiled by the pinned rustc at opt-level=0 with full debug info: 815 functions, about 57,000 metadata nodes",
+   "generate": ["rustc", "--edition", "2024", "-C", "opt-level=0", "-C", "debuginfo=2", "-C", "codegen-units=1", "--remap-path-prefix", "{src}=/bench-inputs", "--remap-path-prefix", "{scratch}=/bench-scratch", "--emit", "llvm-ir", "-o", "{out}", "{src}/rustc_debug.rs"],
+   "requires_rustc": true,
+   "guard": true
+  },
+  {
+   "name": "metadata-4000",
+   "about": "module-level metadata from 4,000 generated functions",
+   "generate": ["python3", "-I", "llvm-rs/tests/bench.py", "--metadata", "--functions", "4000", "--emit", "{out}", "--emit-only"],
+   "guard": true
+  },
+  {
+   "name": "debug-records-4000",
+   "about": "4,000 functions with every debug record kind",
+   "generate": ["python3", "-I", "llvm-rs/tests/bench.py", "--debug-records", "--functions", "4000", "--emit", "{out}", "--emit-only"]
+  },
+  {
+   "name": "constants-4000",
+   "about": "globals with constant initializers from 4,000 generated entries",
+   "generate": ["python3", "-I", "llvm-rs/tests/bench.py", "--constants", "--functions", "4000", "--emit", "{out}", "--emit-only"]
+  }
+ ]
+}
