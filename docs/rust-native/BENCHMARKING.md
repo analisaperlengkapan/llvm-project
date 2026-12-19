@@ -85,27 +85,33 @@ machine and in the same run, by two metrics:
 
 - **instructions executed**, counted by valgrind's cachegrind (median of 3);
   rustc-perf uses the same metric for its CI;
-- **peak RSS** from `/usr/bin/time` (minimum of 11). Under ASLR the same
-  binary's peak RSS is bimodal, 3-4% apart, so a median of 3 failed the
-  guard at random. RSS noise only adds pages, and the minimum of many cheap
-  runs finds the low mode. Turning ASLR off (`setarch -R`) does not help: it
-  pins each build to one mode by its layout.
+- **peak heap bytes**, from valgrind's DHAT (`At t-gmax`), one run each.
 
-Both run under `taskset -c 0`, so the tools use one thread and the result does
-not depend on the core count. More than 3% on either metric fails. The
-`rn-oracle-gates` workflow runs it on every push and PR against the base
+Both repeat from run to run: instruction counts of identical binaries differ
+by a few hundred in hundreds of millions, and the heap peak repeats to the
+byte. More than 1% on either metric fails. Both run under `taskset -c 0`, so
+the tools use one thread and the result does not depend on the core count.
+
+Peak RSS from `/usr/bin/time` (minimum of 11) is printed beside them, marked
+`(not gated)`. Under ASLR the same binary's peak RSS is bimodal, 3-4% apart,
+and even the minimum of 11 runs moved by 2.7% between CI runs of the same
+base revision (8,880 to 9,120 KiB on 2026-12-18), so it cannot carry a 1%
+tolerance. Turning ASLR off (`setarch -R`) does not help: it pins each build
+to one mode by its layout. The heap peak is the part of RSS the code
+controls; code size and stack show only in RSS.
+
+The `rn-oracle-gates` workflow runs it on every push and PR against the base
 revision, on a free hosted runner. A manual or scripted dispatch takes the
 base from its `base` input. Without it, the base is the first parent on
 `rust-native` and the merge base with `rust-native` elsewhere. The guard
 never skips, because `oracle-gates` is a required check for merges into
 `rust-native`.
 
-Why not wall time: shared CI machines vary by more than 3% from run to run,
-so a wall-time gate would fail at random. Instruction counts of identical
-binaries repeat to a small fraction of a percent. They are a proxy, though:
-they miss cache and branch-prediction effects, so a change that is faster
-with more instructions can trip the guard. Say so in the PR and back it with
-wall-time numbers from `cargo xtask bench` on a quiet machine.
+Why not wall time: shared CI machines vary by more than 1% from run to run,
+so a wall-time gate would fail at random. Instruction counts are a proxy,
+though: they miss cache and branch-prediction effects, so a change that is
+faster with more instructions can trip the guard. Say so in the PR and back
+it with wall-time numbers from `cargo xtask bench` on a quiet machine.
 
 ## Scaling probe (rule R2)
 
