@@ -144,10 +144,11 @@ pub fn is_attribute_keyword(name: &str) -> bool {
 /// attribute keyword `name` may appear, or `None` when LLParser's
 /// `tokenToAttribute` does not know it.
 pub fn attribute_positions(name: &str) -> Option<u8> {
-    ATTRIBUTE_KEYWORDS
-        .binary_search_by_key(&name, |&(keyword, _)| keyword)
-        .ok()
-        .map(|index| ATTRIBUTE_KEYWORDS[index].1)
+    // The parser asks once per attribute it reads, so a hash lookup instead
+    // of a binary search over 109 strings.
+    static POSITIONS: std::sync::LazyLock<llvm_rust_support::FastHashMap<&'static str, u8>> =
+        std::sync::LazyLock::new(|| ATTRIBUTE_KEYWORDS.iter().copied().collect());
+    POSITIONS.get(name).copied()
 }
 
 /// Parses `name(first)` or `name(first, second)` into its integer operands.
