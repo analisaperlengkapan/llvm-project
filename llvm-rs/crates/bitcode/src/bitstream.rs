@@ -1333,7 +1333,11 @@ fn parse_block_body_with_items(
         blockinfo.get(&id).cloned().unwrap_or_default()
     };
     items.clear();
-    items.reserve((size as usize / 2).clamp(4, 65_536));
+    // A guess from the block's size in words, capped: one item is about
+    // 90 bytes, and a large metadata block reserving 65,536 of them kept
+    // 5.6 MB at llvm-dis-rust's peak on rustc -g output. Past the cap the
+    // vector doubles, which stays linear.
+    items.reserve((size as usize / 2).clamp(4, 4096));
     let mut current_blockinfo_id = None;
     loop {
         let abbrev = reader.read_bits(code_len)?;
