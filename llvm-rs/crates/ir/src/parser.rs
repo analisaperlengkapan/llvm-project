@@ -4725,7 +4725,29 @@ fn upgrade_experimental_names(module: &mut Module) {
     }
 }
 
+/// The intrinsic `name` belongs to when it is `base` or `base` with overload
+/// suffixes; none of the bases below is a prefix of another intrinsic.
+fn is_intrinsic_named(name: &str, base: &str) -> bool {
+    name.strip_prefix(base)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+}
+
+/// UpgradeIntrinsicFunction's legacy AMDGPU wmma cases: the iu8 forms without
+/// the clamp operand gain `i1 false`, and six float forms with matrix A and B
+/// modifiers lose them. No other wmma or swmmac intrinsic is upgraded.
 fn upgrade_amdgpu_wmma(module: &mut Module) {
+    const WITHOUT_CLAMP: [(&str, usize); 2] = [
+        ("llvm.amdgcn.wmma.i32.16x16x64.iu8", 7),
+        ("llvm.amdgcn.swmmac.i32.16x16x128.iu8", 8),
+    ];
+    const WITH_MODIFIERS: [&str; 6] = [
+        "llvm.amdgcn.wmma.f32.16x16x4.f32",
+        "llvm.amdgcn.wmma.f32.16x16x32.bf16",
+        "llvm.amdgcn.wmma.f32.16x16x32.f16",
+        "llvm.amdgcn.wmma.f16.16x16x32.f16",
+        "llvm.amdgcn.wmma.bf16.16x16x32.bf16",
+        "llvm.amdgcn.wmma.bf16f32.16x16x32.bf16",
+    ];
     if !module.functions.iter().any(|(_, function)| {
         let name = module.name(function.name);
         name.starts_with("llvm.amdgcn.wmma.") || name.starts_with("llvm.amdgcn.swmmac.")
@@ -4738,30 +4760,23 @@ fn upgrade_amdgpu_wmma(module: &mut Module) {
     let call_sites = call_sites_by_callee(module);
     for id in ids {
         let name = module.name(module.functions[id].name).to_string();
-        if !name.starts_with("llvm.amdgcn.wmma.") && !name.starts_with("llvm.amdgcn.swmmac.") {
-            continue;
-        }
         let ty = module.functions[id].ty;
         let Type::Function { ret, params, .. } = module.types.get(ty).clone() else {
             continue;
         };
-        let is_iu = name.contains(".iu8");
-        let new_params = if is_iu {
-            if name.starts_with("llvm.amdgcn.swmmac.") {
-                if params.len() != 8 {
-                    continue;
-                }
-            } else if params.len() != 7 {
-                continue;
-            }
+        let adds_clamp = WITHOUT_CLAMP
+            .iter()
+            .any(|&(base, count)| is_intrinsic_named(&name, base) && params.len() == count);
+        let drops_modifiers = !adds_clamp
+            && params.len() == 8
+            && WITH_MODIFIERS
+                .iter()
+                .any(|base| is_intrinsic_named(&name, base));
+        let new_params = if adds_clamp {
             let mut params = params.clone();
             params.push(i1_ty);
             params
-        } else if params.len() == 6 {
-            vec![
-                i1_ty, params[0], i1_ty, params[1], params[2], params[3], params[4], params[5],
-            ]
-        } else if params.len() == 8 {
+        } else if drops_modifiers {
             vec![
                 params[1], params[3], params[4], params[5], params[6], params[7],
             ]
@@ -4778,11 +4793,8 @@ fn upgrade_amdgpu_wmma(module: &mut Module) {
                 else {
                     continue;
                 };
-                if is_iu {
+                if adds_clamp {
                     data.args.push(Operand::constant(i1_ty, false_value));
-                } else if data.args.len() == 6 {
-                    data.args.insert(0, Operand::constant(i1_ty, false_value));
-                    data.args.insert(2, Operand::constant(i1_ty, false_value));
                 } else if data.args.len() == 8 {
                     data.args.remove(2);
                     data.args.remove(0);
@@ -10739,7 +10751,10 @@ impl<'a> Parser<'a> {
             }
         }
         self.skip_eol();
-        self.expect_punct(')')?;
+        // parseArgumentList's message, after an argument or the ellipsis.
+        if !self.eat_punct(')') {
+            return Err(self.error("expected ')' at end of argument list"));
+        }
         function.ty = self.module.types.function(ret_ty, param_types, varargs);
         let mut function_attrs = Vec::new();
         self.parse_trailing_attrs(&mut function, &mut function_attrs, !is_declaration)?;
@@ -15547,7 +15562,15 @@ impl<'a> Parser<'a> {
             arg_attrs.push(empty_attributes());
         }
         self.skip_eol();
-        self.expect_punct(')')?;
+        // parseParameterList's messages: an argument not followed by `)`
+        // wants a comma; the ellipsis must end the list.
+        if !self.eat_punct(')') {
+            return Err(self.error(if varargs {
+                "expected ')' at end of argument list"
+            } else {
+                "expected ',' in argument list"
+            }));
+        }
         // A call reports a bad argument once it is parsed; an invoke or a
         // callbr hands it on, to report after its labels.
         let report_arg_error_now = mnemonic == "call";

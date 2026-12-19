@@ -6884,6 +6884,56 @@ define void @f() {
 }
 
 #[test]
+fn wmma_upgrades_only_the_intrinsics_autoupgrade_names() {
+    // An iu4 call with today's six operands is not a legacy form: its implicit
+    // declaration keeps the call's parameters, so the immarg operands are
+    // constants (UpgradeIntrinsicFunction upgrades no other wmma).
+    let source = "define <8 x i32> @f(i32 %b) {\n  %r = call <8 x i32> @llvm.amdgcn.wmma.i32.16x16x16.iu4.v8i32.i32(i1 0, i32 %b, i1 0, i32 %b, <8 x i32> zeroinitializer, i1 0)\n  ret <8 x i32> %r\n}\n";
+    let module = parse_module(source).expect("iu4 wmma");
+    verify_module(&module).expect("iu4 wmma verifies");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("declare <8 x i32> @llvm.amdgcn.wmma.i32.16x16x16.iu4.v8i32.i32(i1 immarg, i32, i1 immarg, i32, <8 x i32>, i1 immarg)"),
+        "{printed}"
+    );
+    // The legacy forms gain the clamp operand or lose the A and B modifiers.
+    let source = "define <8 x i32> @a(<2 x i32> %x, <8 x i32> %c) {\n  %r = call <8 x i32> @llvm.amdgcn.wmma.i32.16x16x64.iu8.v8i32.v2i32(i1 false, <2 x i32> %x, i1 false, <2 x i32> %x, <8 x i32> %c, i1 false, i1 false)\n  ret <8 x i32> %r\n}\ndefine <8 x float> @b(<2 x float> %x, <8 x float> %c) {\n  %r = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x4.f32.v8f32.v2f32(i1 false, <2 x float> %x, i1 false, <2 x float> %x, i16 0, <8 x float> %c, i1 false, i1 false)\n  ret <8 x float> %r\n}\n";
+    let module = parse_module(source).expect("legacy wmma forms");
+    verify_module(&module).expect("legacy wmma forms verify");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("(i1 false, <2 x i32> %x, i1 false, <2 x i32> %x, <8 x i32> %c, i1 false, i1 false, i1 false)"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("@llvm.amdgcn.wmma.f32.16x16x4.f32.v8f32.v2f32(<2 x float> %x, <2 x float> %x, i16 0, <8 x float> %c, i1 false, i1 false)"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn argument_list_errors_match_llparser() {
+    for (source, expected) in [
+        (
+            "define void @f(i32 #0) { ret void }\nattributes #0 = { noundef }\n",
+            "expected ')' at end of argument list",
+        ),
+        (
+            "declare void @g(i32)\ndefine void @f() {\n  call void @g(i32 1 i32 2)\n  ret void\n}\n",
+            "expected ',' in argument list",
+        ),
+        (
+            "declare void @g(i32, ...)\ndefine void @f(...) {\n  musttail call void (i32, ...) @g(i32 1, ... i32 2)\n  ret void\n}\n",
+            "expected ')' at end of argument list",
+        ),
+    ] {
+        let error = parse_module(source).expect_err("bad argument list");
+        let text = format!("{error}");
+        assert!(text.contains(expected), "{source}: {text}");
+    }
+}
+
+#[test]
 fn legacy_wmma_keeps_named_result() {
     let source = r#"
 declare <16 x float> @llvm.amdgcn.wmma.f32.16x16x4.f32(<16 x float>, <16 x float>, i16, <16 x float>, i1, i1)
