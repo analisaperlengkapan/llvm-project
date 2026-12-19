@@ -4,194 +4,201 @@
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 """Perf guard: compare llvm-rs tools built from a base and a head revision.
 
-Rule R2 forbids a regression of more than 3%. Wall time on a shared CI
-machine varies by more than that, so the guard uses two metrics that do not
-depend on the machine's load (docs/rust-native/BENCHMARKING.md):
+Rule R2 forbids a regression of more than 3%. ADR-0011 defines the guard:
 
-  * instructions executed, counted by valgrind's cachegrind (median of
-    --runs), the same metric rustc-perf uses for its CI;
-  * peak RSS from /usr/bin/time (minimum of --rss-runs), with ASLR off.
+  * gated metrics, both deterministic, on every guard input of
+    bench-inputs/manifest.json and both tools (llvm-as-rust, and llvm-dis-rust
+    on the bitcode C++ llvm-as writes):
+      - instructions executed (cachegrind I refs), median of --runs;
+      - peak RSS (fresh copy, ASLR off, one CPU), minimum of --rss-runs;
+  * reported, not gated: each tool's .text bytes, the spread of the repeated
+    measurements, and whether base and head wrote the same output;
+  * a gated metric whose repeated measurements spread by more than
+    --max-spread is not a valid measurement: the guard fails with exit
+    status 2 rather than judge noise.
 
-It also prints each tool's `.text` size, which is exact and does not vary
-between runs. That line is reported, not gated: it shows when a peak RSS change
-comes from mapped code rather than from the heap.
-
-Both measure copies of the tools that the guard writes the same way, so the
-page cache holds both binaries alike. Both run under `taskset -c 0`, so the
-tools use one thread (their pools follow the CPU affinity mask) and the
-numbers do not depend on the core count. Base and head run on the same machine
-in the same job, so no stored baseline is involved. Wall time against the C++
-oracle is measured separately with rn_bench.py on a quiet machine.
+Base and head run on the same machine, interleaved, in the same job, so no
+stored baseline is involved. Wall time against the C++ oracle is measured by
+rn_bench.py on a quiet machine. Exit status: 0 pass, 1 regression, 2 the
+measurement could not be made as ADR-0011 requires.
 """
 
 from __future__ import annotations
 
 import argparse
-import functools
+import json
 import os
-import platform
-import re
 import statistics
-import struct
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
-TIME = "/usr/bin/time"
-I_REFS = re.compile(r"I\s+refs:\s+([\d,]+)")
+import rn_measure as m
 
-
-def instructions(valgrind: str, command: list[str]) -> int:
-    # taskset outside valgrind: the guest inherits the affinity mask, while
-    # valgrind would not follow an exec from taskset.
-    result = subprocess.run(
-        ["taskset", "-c", "0", valgrind, "--tool=cachegrind", "--cache-sim=no",
-         "--cachegrind-out-file=/dev/null", *command],
-        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-    if result.returncode != 0:
-        sys.exit(f"rn_perf_guard: failed under valgrind: {' '.join(command)}\n{result.stderr[-2000:]}")
-    counts = I_REFS.findall(result.stderr)
-    if not counts:
-        sys.exit(f"rn_perf_guard: no instruction count in valgrind output:\n{result.stderr[-2000:]}")
-    return int(counts[-1].replace(",", ""))
-
-
-def text_bytes(binary: Path) -> int:
-    """Size of the `.text` section of a 64-bit little-endian ELF file."""
-    data = binary.read_bytes()
-    if data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
-        sys.exit(f"rn_perf_guard: not a 64-bit little-endian ELF file: {binary}")
-    shoff, = struct.unpack_from("<Q", data, 0x28)
-    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", data, 0x3A)
-
-    def section(index: int) -> tuple[int, int, int]:
-        name, = struct.unpack_from("<I", data, shoff + index * shentsize)
-        offset, size = struct.unpack_from("<QQ", data, shoff + index * shentsize + 0x18)
-        return name, offset, size
-
-    _, names, _ = section(shstrndx)
-    for index in range(shnum):
-        name, _, size = section(index)
-        if data[names + name:data.index(b"\0", names + name)] == b".text":
-            return size
-    sys.exit(f"rn_perf_guard: no .text section in {binary}")
-
-
-def fresh_copy(binary: Path, directory: Path) -> Path:
-    """Write `binary` into `directory` in one write, the same way for both sides.
-
-    Peak RSS counts the tool's own file pages, and how many of them a page fault
-    maps depends on how the page cache holds the file, which follows how the
-    file was written. The linker writes base and head differently, so on
-    2026-12-16 two builds of llvm-dis-rust whose code differed by 720 bytes of
-    `.text` measured 7,992 and 7,704 KiB (ASLR off, the same each run), and
-    7,808 and 7,808 once both were copied by this function.
-    """
-    directory.mkdir(parents=True, exist_ok=True)
-    copy = directory / binary.name
-    copy.write_bytes(binary.read_bytes())
-    copy.chmod(0o755)
-    return copy
-
-
-@functools.cache
-def aslr_off_prefix() -> tuple[str, ...]:
-    """`setarch <arch> -R`, or nothing where the sandbox forbids it.
-
-    Turning ASLR off needs the personality syscall, which some container
-    seccomp profiles deny. There the guard warns and measures both sides
-    with ASLR on, the minimum of --rss-runs, which holds the noise to the
-    low mode in most runs.
-    """
-    prefix = ("setarch", platform.machine(), "-R")
-    probe = subprocess.run([*prefix, "true"], stdout=subprocess.DEVNULL,
-                           stderr=subprocess.PIPE, text=True)
-    if probe.returncode == 0:
-        return prefix
-    reason = probe.stderr.strip().splitlines()[-1] if probe.stderr.strip() else f"exit {probe.returncode}"
-    print(f"rn_perf_guard: warning: cannot turn ASLR off ({reason}); "
-          "measuring peak RSS with ASLR on for both revisions", file=sys.stderr)
-    return ()
-
-
-def peak_rss_kib(command: list[str]) -> int:
-    with tempfile.NamedTemporaryFile("r", suffix=".time") as report:
-        result = subprocess.run([TIME, "-f", "%M", "-o", report.name, "taskset", "-c", "0",
-                                 *aslr_off_prefix(), *command],
-                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-        if result.returncode != 0:
-            detail = result.stderr.strip()[-2000:]
-            sys.exit(f"rn_perf_guard: command failed: {' '.join(command)}\n{detail}")
-        return int(report.read().strip().splitlines()[-1])
+TOOLS = ("llvm-as-rust", "llvm-dis-rust")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--base-bin", type=Path, required=True, help="release tools built from the base revision")
-    parser.add_argument("--head-bin", type=Path, required=True, help="release tools built from the head revision")
-    parser.add_argument("--corpus", type=Path, required=True, help="textual IR input (.ll)")
+    parser.add_argument("--base-bin", type=Path, required=True, help="tools built from the base revision")
+    parser.add_argument("--head-bin", type=Path, required=True, help="tools built from the head revision")
     parser.add_argument("--llvm-as", type=Path, required=True,
-                        help="C++ llvm-as that makes the bitcode input for the disassembler case")
+                        help="C++ llvm-as that writes the bitcode input of the llvm-dis case")
+    parser.add_argument("--inputs-dir", type=Path, default=m.REPO_ROOT / "build/bench-corpus")
+    parser.add_argument("--input", action="append", dest="inputs",
+                        help="an input of the manifest (repeatable); default: every `guard` input")
     parser.add_argument("--valgrind", default=os.environ.get("VALGRIND", "valgrind"))
-    parser.add_argument("--runs", type=int, default=3, help="cachegrind runs per binary and case")
-    parser.add_argument("--rss-runs", type=int, default=11, help="peak RSS runs per binary and case")
+    parser.add_argument("--runs", type=int, default=3, help="cachegrind runs per side and case")
+    parser.add_argument("--rss-runs", type=int, default=11, help="peak RSS runs per side and case")
     parser.add_argument("--tolerance", type=float, default=0.03)
+    parser.add_argument("--max-spread", type=float, default=0.005,
+                        help="largest relative spread of a gated metric's repeats (default 0.5%%)")
+    parser.add_argument("--json", type=Path, help="write the full report, with every sample, here")
+    parser.add_argument("--markdown", type=Path, help="write a summary table here (appended)")
     args = parser.parse_args()
+    if args.runs < 1 or args.rss_runs < 1:
+        parser.error("--runs and --rss-runs must be at least 1")
 
+    try:
+        m.aslr_off_prefix()
+        names = args.inputs or [entry["name"] for entry in m.load_manifest() if entry.get("guard")]
+        inputs = m.materialize(names, args.inputs_dir)
+        report = guard(args, inputs)
+    except m.MeasurementError as error:
+        return m.fail("rn_perf_guard", error)
+
+    regressions = [case for case in report["cases"] if case["regression"]]
+    invalid = [case for case in report["cases"] if case["invalid"]]
+    print_table(report)
+    for case in invalid:
+        print(f"INVALID {case['input']} {case['tool']} {case['metric']}: repeats spread "
+              f"{100 * max(case['base_spread'], case['head_spread']):.2f}% (> {100 * args.max_spread:.2f}%)")
+    for case in regressions:
+        print(f"PERF-REGRESSION {case['input']} {case['tool']}: {case['metric']} "
+              f"{case['base']:,.0f} -> {case['head']:,.0f} ({100 * case['change']:+.2f}%)")
+    verdict = "INVALID" if invalid else ("FAIL" if regressions else "PASS")
+    report["verdict"] = verdict
+    print(f"rn_perf_guard: {verdict}: {len(regressions)} regressions beyond "
+          f"{100 * args.tolerance:.0f}%, {len(invalid)} invalid measurements, "
+          f"{len(report['cases'])} gated values")
+    if args.json:
+        args.json.parent.mkdir(parents=True, exist_ok=True)
+        args.json.write_text(json.dumps(report, indent=1, default=str) + "\n")
+    if args.markdown:
+        args.markdown.parent.mkdir(parents=True, exist_ok=True)
+        with open(args.markdown, "a") as out:
+            out.write(markdown(report))
+    return 2 if invalid else (1 if regressions else 0)
+
+
+def guard(args, inputs: dict[str, dict]) -> dict:
+    report = {
+        "schema": 2,
+        "generated_by": "utils/rust-native/rn_perf_guard.py",
+        "method": "docs/rust-native/adr/0011-performance-evidence.md",
+        "environment": m.environment(args.valgrind),
+        "settings": {"runs": args.runs, "rss_runs": args.rss_runs, "tolerance": args.tolerance,
+                     "max_spread": args.max_spread, "pin": "taskset -c 0",
+                     "aslr": " ".join(m.aslr_off_prefix())},
+        "binaries": {},
+        "inputs": {name: {k: (str(v) if k == "path" else v) for k, v in info.items()}
+                   for name, info in inputs.items()},
+        "cases": [],
+        "outputs": [],
+    }
     with tempfile.TemporaryDirectory(prefix="rn-perf-guard-") as tmp:
         work = Path(tmp)
-        bitcode = work / "input.bc"
-        subprocess.run([args.llvm_as, args.corpus, "-o", bitcode], check=True)
-
-        def cases(bin_dir: Path, side: str) -> dict[str, list[str]]:
-            assembler = fresh_copy(bin_dir / "llvm-as-rust", work / side)
-            disassembler = fresh_copy(bin_dir / "llvm-dis-rust", work / side)
-            return {
-                "assemble": [str(assembler), str(args.corpus), "-o", str(work / "out.bc")],
-                "disassemble (C++ bitcode)": [str(disassembler), str(bitcode), "-o", os.devnull],
+        sides = {side: m.copy_tools(bin_dir, work / side, TOOLS)
+                 for side, bin_dir in (("base", args.base_bin), ("head", args.head_bin))}
+        for tool in TOOLS:
+            report["binaries"][tool] = {
+                side: {"sha256": m.sha256(sides[side][tool]), "text_bytes": m.text_bytes(sides[side][tool])}
+                for side in sides
             }
+        for name, info in inputs.items():
+            source = info["path"]
+            bitcode = work / f"{name}.bc"
+            m.run_checked([str(args.llvm_as), str(source), "-o", str(bitcode)])
+            for tool, input_path in (("llvm-as-rust", source), ("llvm-dis-rust", bitcode)):
+                def command(side: str, output: str) -> list[str]:
+                    return [str(sides[side][tool]), str(input_path), "-o", output]
 
-        base_cases, head_cases = cases(args.base_bin, "base"), cases(args.head_bin, "head")
-        regressions = []
-        print(f"{'case':<27}{'metric':<14}{'base':>16}{'head':>16}{'change':>9}")
-        for tool in ("llvm-as-rust", "llvm-dis-rust"):
-            base = text_bytes(args.base_bin / tool)
-            head = text_bytes(args.head_bin / tool)
-            print(f"{tool:<27}{'.text bytes':<14}{base:>16,}{head:>16,}"
-                  f"{100 * (head / base - 1):>+8.2f}%  (reported, not gated)")
-        for name in base_cases:
-            # Peak RSS under ASLR is bimodal, with a high mode 3-4% above the
-            # low one: the guard's whole tolerance. On 2026-12-12, 40 runs of
-            # llvm-as-rust on the bench corpus gave about 10,368 KiB in 31 and
-            # 10,720 in 9 for one build, and 38 to 2 for another, and a median
-            # of 3 failed the guard at random. With ASLR off each binary as
-            # the linker wrote it stayed in one mode, but which mode followed
-            # the file's page-cache state, not its code (see fresh_copy). With
-            # both copied the same way and ASLR off, a binary gives the same
-            # peak RSS on every run: on 2026-12-16 two separate copies of each
-            # of nine builds repeated to the KiB. The minimum of a few runs
-            # still guards against a stray high one; instruction counts keep
-            # the median of a few slow runs.
-            for metric, measure, runs, summarize in (
-                ("instructions", lambda command: instructions(args.valgrind, command), args.runs,
-                 statistics.median),
-                ("peak RSS KiB", peak_rss_kib, args.rss_runs, min),
-            ):
-                # Interleave base and head so drift affects both alike.
-                pairs = [(measure(base_cases[name]), measure(head_cases[name])) for _ in range(runs)]
-                base = summarize([b for b, _ in pairs])
-                head = summarize([h for _, h in pairs])
-                change = head / base - 1
-                flag = "  REGRESSION" if change > args.tolerance else ""
-                print(f"{name:<27}{metric:<14}{base:>16,.0f}{head:>16,.0f}{100 * change:>+8.2f}%{flag}")
-                if flag:
-                    regressions.append(f"{name}: {metric} {base:,.0f} -> {head:,.0f} (+{100 * change:.2f}%)")
+                # Same output? Reported: a performance change next to an
+                # output change compares different work.
+                outputs = {}
+                for side in sides:
+                    path = work / f"{side}-{name}-{tool}.out"
+                    m.run_checked(command(side, str(path)))
+                    outputs[side] = path.read_bytes()
+                report["outputs"].append({"input": name, "tool": tool,
+                                          "same": outputs["base"] == outputs["head"]})
+                for metric, measure, runs, summarize in (
+                    ("instructions", lambda c: m.instructions(args.valgrind, c), args.runs, statistics.median),
+                    ("peak RSS KiB", m.peak_rss_kib, args.rss_runs, min),
+                ):
+                    samples = {"base": [], "head": []}
+                    for _ in range(runs):
+                        # Interleaved: drift over the job affects both alike.
+                        for side in ("base", "head"):
+                            samples[side].append(measure(command(side, os.devnull)))
+                    base, head = summarize(samples["base"]), summarize(samples["head"])
+                    change = head / base - 1
+                    base_spread, head_spread = m.spread(samples["base"]), m.spread(samples["head"])
+                    report["cases"].append({
+                        "input": name, "tool": tool, "metric": metric,
+                        "base": base, "head": head, "change": change,
+                        "base_samples": samples["base"], "head_samples": samples["head"],
+                        "base_spread": base_spread, "head_spread": head_spread,
+                        "invalid": max(base_spread, head_spread) > args.max_spread,
+                        "regression": change > args.tolerance,
+                    })
+    return report
 
-    for line in regressions:
-        print(f"PERF-REGRESSION {line}")
-    print(f"rn_perf_guard: {len(regressions)} regressions beyond {100 * args.tolerance:.0f}%")
-    return 1 if regressions else 0
+
+def print_table(report: dict) -> None:
+    print(f"{'input':<20}{'tool':<15}{'metric':<14}{'base':>16}{'head':>16}{'change':>9}")
+    for tool, sides in report["binaries"].items():
+        base, head = sides["base"]["text_bytes"], sides["head"]["text_bytes"]
+        print(f"{'(binary)':<20}{tool:<15}{'.text bytes':<14}{base:>16,}{head:>16,}"
+              f"{100 * (head / base - 1):>+8.2f}%  (reported, not gated)")
+    for case in report["cases"]:
+        flag = "  REGRESSION" if case["regression"] else ""
+        flag += "  INVALID" if case["invalid"] else ""
+        print(f"{case['input']:<20}{case['tool']:<15}{case['metric']:<14}{case['base']:>16,.0f}"
+              f"{case['head']:>16,.0f}{100 * case['change']:>+8.2f}%{flag}")
+    changed = [f"{o['input']}/{o['tool']}" for o in report["outputs"] if not o["same"]]
+    if changed:
+        print(f"output differs between base and head (reported): {', '.join(changed)}")
+
+
+def markdown(report: dict) -> str:
+    lines = [
+        "## Perf guard (ADR-0011)",
+        "",
+        f"**{report.get('verdict', '?')}**: a gated value fails above "
+        f"+{100 * report['settings']['tolerance']:.0f}%. Instructions: median of "
+        f"{report['settings']['runs']} cachegrind runs. Peak RSS: minimum of "
+        f"{report['settings']['rss_runs']} runs, fresh copies, ASLR off. One CPU.",
+        "",
+        "| input | tool | metric | base | head | change | spread base / head |",
+        "| --- | --- | --- | ---: | ---: | ---: | ---: |",
+    ]
+    for case in report["cases"]:
+        mark = " **regression**" if case["regression"] else ""
+        mark += " **invalid**" if case["invalid"] else ""
+        lines.append(f"| {case['input']} | {case['tool']} | {case['metric']} | {case['base']:,.0f} | "
+                     f"{case['head']:,.0f} | {100 * case['change']:+.2f}%{mark} | "
+                     f"{100 * case['base_spread']:.2f}% / {100 * case['head_spread']:.2f}% |")
+    lines += ["", "| tool | .text bytes base | head | change (reported) |", "| --- | ---: | ---: | ---: |"]
+    for tool, sides in report["binaries"].items():
+        base, head = sides["base"]["text_bytes"], sides["head"]["text_bytes"]
+        lines.append(f"| {tool} | {base:,} | {head:,} | {100 * (head / base - 1):+.2f}% |")
+    lines += ["", "| input | bytes | sha256 | about |", "| --- | ---: | --- | --- |"]
+    for name, info in report["inputs"].items():
+        lines.append(f"| {name} | {info['bytes']:,} | `{info['sha256'][:16]}` | {info['about']} |")
+    changed = [f"{o['input']}/{o['tool']}" for o in report["outputs"] if not o["same"]]
+    lines += ["", f"Output differs between base and head: {', '.join(changed) if changed else 'none'}.", ""]
+    return "\n".join(lines) + "\n"
 
 
 if __name__ == "__main__":
