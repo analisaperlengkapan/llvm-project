@@ -4760,7 +4760,14 @@ fn upgrade_amdgpu_wmma(module: &mut Module) {
     let call_sites = call_sites_by_callee(module);
     for id in ids {
         let name = module.name(module.functions[id].name).to_string();
+        if !name.starts_with("llvm.amdgcn.wmma.") && !name.starts_with("llvm.amdgcn.swmmac.") {
+            continue;
+        }
+        // A function only referenced, as by a personality, has no type yet.
         let ty = module.functions[id].ty;
+        if !module.types.is_valid(ty) {
+            continue;
+        }
         let Type::Function { ret, params, .. } = module.types.get(ty).clone() else {
             continue;
         };
