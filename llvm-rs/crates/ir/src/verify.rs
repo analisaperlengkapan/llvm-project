@@ -2344,6 +2344,30 @@ fn verify_masked_memory_alignment(module: &Module, data: &CallData, errors: &mut
     }
 }
 
+/// Verifier::visitIntrinsicCall for `llvm.is.fpclass`: the test mask has
+/// only the ten FPClassTest bits. C++ reports it with no value after it.
+fn verify_is_fpclass_mask(module: &Module, data: &CallData, errors: &mut Vec<VerifyError>) {
+    let OperandKind::Function(id) = data.callee.kind() else {
+        return;
+    };
+    let Some(function) = module.functions.try_get(id) else {
+        return;
+    };
+    if !intrinsic_base_is(module.name(function.name), "llvm.is.fpclass") {
+        return;
+    }
+    let Some(OperandKind::Const(mask)) = data.args.get(1).map(|arg| arg.kind()) else {
+        return;
+    };
+    if let ConstKind::Int(value) = module.constant(mask).kind
+        && value & !0x3ff != 0
+    {
+        errors.push(without_dump(Error::verify(
+            "unsupported bits for llvm.is.fpclass test mask",
+        )));
+    }
+}
+
 /// Verifier::visitCallBase: the arguments match the call's function type.
 /// Returns false, as C++ stops checking the call, when they do not.
 fn verify_call_signature(
@@ -4045,6 +4069,7 @@ fn verify_instruction(
                 }
             }
             verify_masked_memory_alignment(module, data, errors);
+            verify_is_fpclass_mask(module, data, errors);
         }
         InstKind::CallBr {
             data,

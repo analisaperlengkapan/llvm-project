@@ -13,14 +13,14 @@
  ],
  "summary": {
   "all": {
-   "FAIL": 464,
-   "PASS": 851,
+   "FAIL": 463,
+   "PASS": 852,
    "UNSUPPORTED": 35,
    "XFAIL": 1
   },
   "exercising_rust_tools": {
-   "FAIL": 460,
-   "PASS": 673,
+   "FAIL": 459,
+   "PASS": 674,
    "UNSUPPORTED": 33,
    "XFAIL": 1
   }
@@ -4739,7 +4739,7 @@
    "rust": false
   },
   "Verifier/llvm.is.fpclass.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/llvm.loop-cu-strip-followup.ll": {
