@@ -11288,20 +11288,34 @@ impl<'a> Parser<'a> {
             return Ok(Attribute(text));
         }
         if name.as_ref() == "allockind" {
-            if !self.at_punct('(') {
-                return Err(self.error("expected '(' after `allockind`"));
+            // LLParser::parseAllocKind: the names are checked here, their
+            // combination by the verifier.
+            if !self.eat_punct('(') {
+                return Err(self.error("expected '('"));
             }
-            self.expect_punct('(')?;
-            let names = self.expect_string()?;
-            self.expect_punct(')')?;
-            let spelling = format!("allockind(\"{names}\")");
-            let mask = crate::attrs::parse_allockind(&spelling)
-                .ok_or_else(|| self.error(format!("invalid allocation kind `{names}`")))?;
+            let kind_span = self.peek().span;
+            let TokenKind::Str(bytes) = self.peek_kind().clone() else {
+                return Err(Error::parse_at("expected allockind value", kind_span));
+            };
+            self.advance();
+            let names = String::from_utf8_lossy(&bytes);
+            let mut mask = 0;
+            for kind in names.split(',') {
+                mask |= crate::attrs::allockind_bit(kind).ok_or_else(|| {
+                    Error::parse_at(format!("unknown allockind {kind}"), kind_span)
+                })?;
+            }
+            if !self.eat_punct(')') {
+                return Err(self.error("expected ')'"));
+            }
+            if mask == 0 {
+                return Err(Error::parse_at("expected allockind value", kind_span));
+            }
             return Ok(Attribute(crate::attrs::allockind_text(mask)));
         }
         if name.as_ref() == "memory" {
             if !self.at_punct('(') {
-                return Err(self.error("expected '(' after `memory`"));
+                return Err(self.error("expected '('"));
             }
             let mut text = String::with_capacity(name.len() + 16);
             text.push_str(&name);

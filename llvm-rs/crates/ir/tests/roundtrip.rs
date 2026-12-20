@@ -1389,14 +1389,41 @@ entry:
 
 #[test]
 fn invalid_allockind_is_rejected() {
+    // LLParser rejects unknown or missing names; the Verifier rejects the
+    // combinations, with C++'s messages.
     for source in [
-        "declare ptr @a(i64) allockind(\"alloc,free\")",
-        "declare ptr @a(i64) allockind(\"free,zeroed\")",
-        "declare ptr @a(i64) allockind(\"alloc,zeroed,uninitialized\")",
         "declare ptr @a(i64) allockind(\"bogus\")",
         "declare ptr @a(i64) allockind",
+        "declare ptr @a(i64) allockind(\"\")",
     ] {
         assert!(parse_module(source).is_err(), "{source}");
+    }
+    for (source, message) in [
+        (
+            "declare ptr @a(i64) allockind(\"alloc,free\")",
+            "'allockind()' requires exactly one of alloc, realloc, and free",
+        ),
+        (
+            "declare void @a(i64) allockind(\"free,zeroed\")",
+            "'allockind(\"free\")' doesn't allow uninitialized, zeroed, or aligned modifiers.",
+        ),
+        (
+            "declare ptr @a(i64) allockind(\"alloc,zeroed,uninitialized\")",
+            "'allockind()' can't be both zeroed and uninitialized",
+        ),
+        (
+            "declare ptr @a(ptr) allockind(\"free\")",
+            "'allockind(\"free\")' requires a void or integer return type",
+        ),
+    ] {
+        let module = parse_module(source).expect(source);
+        let errors = verify_module(&module).expect_err(source);
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.message.starts_with(message)),
+            "{source}: {errors:?}"
+        );
     }
 }
 

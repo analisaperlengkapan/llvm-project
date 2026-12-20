@@ -1890,6 +1890,56 @@ fn param_kinds(module: &Module, attrs: &[Attribute], checked: &mut AttrCheckCach
     kinds
 }
 
+/// The allockind mask of a function's or call's attributes, groups
+/// included; each group is read once.
+fn allockind_mask(
+    module: &Module,
+    attrs: &[Attribute],
+    checked: &mut AttrCheckCache,
+) -> Option<u64> {
+    let mut mask = None;
+    for attr in attrs {
+        let text = attr.0.trim();
+        if let Some(number) = group_ref_number(text) {
+            let found = *checked.allockind_groups.entry(number).or_insert_with(|| {
+                let mut texts = Vec::new();
+                collect_group_texts(module, number, 1, &mut texts);
+                texts
+                    .iter()
+                    .rev()
+                    .find(|text| text.starts_with("allockind("))
+                    .and_then(|text| crate::attrs::parse_allockind(text))
+            });
+            mask = found.or(mask);
+        } else if text.starts_with("allockind(") {
+            mask = crate::attrs::parse_allockind(text).or(mask);
+        }
+    }
+    mask
+}
+
+/// Verifier::verifyFunctionAttrs on `allockind`, for a function or a call
+/// returning `ret`. Like C++'s `CheckFailed`, every failure is reported.
+fn verify_allockind(
+    module: &Module,
+    attrs: &[Attribute],
+    ret: TypeId,
+    context: &str,
+    checked: &mut AttrCheckCache,
+    errors: &mut Vec<VerifyError>,
+) {
+    if attrs.is_empty() {
+        return;
+    }
+    let Some(mask) = allockind_mask(module, attrs, checked) else {
+        return;
+    };
+    let void_or_int = matches!(module.types.get(ret), Type::Void | Type::Int(_));
+    for message in crate::attrs::allockind_errors(mask, void_or_int) {
+        errors.push(Error::verify(format!("{message} in {context}")));
+    }
+}
+
 /// `Type::canLosslesslyBitCastTo`, for the `returned` attribute. Vectors of
 /// pointers have no primitive size in LLVM, so any two of them compare
 /// equal; llvm-rs has no `x86_amx` type.
@@ -2014,6 +2064,8 @@ struct AttrCheckCache {
     captures_ret_only: AttrBoolCache,
     element_type: AttrBoolCache,
     param_kinds: AttrKindsCache,
+    /// The allockind mask each attribute group sets, if any.
+    allockind_groups: FastHashMap<u32, Option<u64>>,
 }
 
 fn verify_function_attributes(
@@ -2094,6 +2146,7 @@ fn verify_function_attributes(
         checked,
         errors,
     );
+    verify_allockind(module, &function.attrs, ret, &context, checked, errors);
 }
 
 /// Verifier::verifyFunctionAttrs: a parameter that is captured through the
@@ -2344,6 +2397,7 @@ fn verify_call_attributes(
     if data.arg_attrs.iter().any(|attrs| !attrs.is_empty()) {
         verify_call_parameter_kinds(module, data, fixed, context, checked, errors);
     }
+    verify_allockind(module, &data.attrs, data.ret_ty, context, checked, errors);
     verify_immarg_operands(module, data, context, checked, errors);
 }
 

@@ -13,14 +13,14 @@
  ],
  "summary": {
   "all": {
-   "FAIL": 512,
-   "PASS": 803,
+   "FAIL": 509,
+   "PASS": 806,
    "UNSUPPORTED": 35,
    "XFAIL": 1
   },
   "exercising_rust_tools": {
-   "FAIL": 508,
-   "PASS": 625,
+   "FAIL": 505,
+   "PASS": 628,
    "UNSUPPORTED": 33,
    "XFAIL": 1
   }
@@ -463,11 +463,11 @@
    "rust": true
   },
   "Assembler/allockind-missing.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/allockind.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/amdgcn-intrinsic-attributes.ll": {
@@ -3899,7 +3899,7 @@
    "rust": true
   },
   "Verifier/allockind.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/allocsize.ll": {
