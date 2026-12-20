@@ -286,6 +286,10 @@ fn run(argv0: &str) -> std::result::Result<(), String> {
         for error in &errors {
             message.push_str(&error.message);
             message.push('\n');
+            for note in &error.notes {
+                message.push_str(note);
+                message.push('\n');
+            }
         }
         return Err(message);
     }

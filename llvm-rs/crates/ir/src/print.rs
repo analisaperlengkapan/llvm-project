@@ -61,9 +61,44 @@ pub fn print_module(module: &Module) -> String {
             + module.named_types.len().saturating_mul(32)
             + 4096,
     );
-    print_module_into(module, &mut result, &mut |_| Ok(()), false)
+    print_module_into(module, &mut result, &mut |_| Ok(()), false, None)
         .expect("writing to String cannot fail");
     result
+}
+
+/// The text of each wanted instruction as [`print_module`] prints it: two
+/// leading spaces, its result, its operands and its attachments, numbered
+/// as in the whole module. The verifier prints it after a message, as
+/// C++'s `CheckFailed` does. One print of the module serves every
+/// instruction.
+pub(crate) fn instruction_texts(
+    module: &Module,
+    wanted: FastHashSet<(FuncId, InstId)>,
+    wanted_args: FastHashSet<(FuncId, InstId, u32)>,
+) -> (
+    FastHashMap<(FuncId, InstId), String>,
+    FastHashMap<(FuncId, InstId, u32), String>,
+) {
+    let mut capture = InstructionCapture {
+        wanted,
+        wanted_args,
+        texts: FastHashMap::default(),
+        arg_texts: FastHashMap::default(),
+    };
+    let mut out = String::new();
+    // Each function's text is dropped once printed; only the captures stay.
+    let _ = print_module_into(module, &mut out, &mut |_| Ok(()), true, Some(&mut capture));
+    (capture.texts, capture.arg_texts)
+}
+
+/// The instructions `instruction_texts` wants, and their text once printed;
+/// and the call arguments it wants, each as `<type> <value>` (C++'s
+/// `printAsOperand` with its type).
+struct InstructionCapture {
+    wanted: FastHashSet<(FuncId, InstId)>,
+    wanted_args: FastHashSet<(FuncId, InstId, u32)>,
+    texts: FastHashMap<(FuncId, InstId), String>,
+    arg_texts: FastHashMap<(FuncId, InstId, u32), String>,
 }
 
 /// Prints a module in chunks, flushing after each function.
@@ -78,7 +113,7 @@ pub fn print_module_chunks(
     emit: &mut dyn FnMut(&str) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     let mut chunk = String::new();
-    print_module_into(module, &mut chunk, emit, true)
+    print_module_into(module, &mut chunk, emit, true, None)
 }
 
 /// How much text the chunked printer collects in a run of globals or
@@ -106,6 +141,7 @@ fn print_module_into(
     out: &mut String,
     emit: &mut dyn FnMut(&str) -> std::io::Result<()>,
     chunked: bool,
+    capture: Option<&mut InstructionCapture>,
 ) -> std::io::Result<()> {
     let program_addrspace = module.program_address_space();
     let mut emitted_blank = false;
@@ -365,6 +401,7 @@ fn print_module_into(
         constants: ConstantCache::default(),
         statepoints: FastHashMap::default(),
         use_list_orders,
+        capture,
     };
     let globals = module.ordered_globals();
     for (index, id) in globals.iter().enumerate() {
@@ -4203,6 +4240,7 @@ fn print_function(
                 write_debug_record(module, record, &cache.metadata_ids, out);
                 out.push('\n');
             }
+            let line_start = out.len();
             out.push_str("  ");
             if let Some(result) = function.inst_result(inst_id) {
                 out.push('%');
@@ -4221,6 +4259,32 @@ fn print_function(
                 program_addrspace,
                 out,
             );
+            if let Some(capture) = cache.capture.as_deref_mut()
+                && capture.wanted.contains(&(id, inst_id))
+            {
+                capture
+                    .texts
+                    .insert((id, inst_id), out[line_start..].to_string());
+                if let InstKind::Call { data, .. }
+                | InstKind::Invoke { data, .. }
+                | InstKind::CallBr { data, .. } = &inst.kind
+                {
+                    for (index, arg) in data.args.iter().enumerate() {
+                        let key = (id, inst_id, index as u32);
+                        let wanted = cache
+                            .capture
+                            .as_deref()
+                            .is_some_and(|capture| capture.wanted_args.contains(&key));
+                        if wanted {
+                            let mut text = String::new();
+                            write_operand(module, function, *arg, cache, &mut text);
+                            if let Some(capture) = cache.capture.as_deref_mut() {
+                                capture.arg_texts.insert(key, text);
+                            }
+                        }
+                    }
+                }
+            }
             out.push('\n');
             if chunked && out.len() >= CHUNK_BYTES {
                 emit(out)?;
@@ -5627,7 +5691,7 @@ fn write_shuffle_mask(
 
 /// What printing a module computes once and reuses for every value: the
 /// metadata numbering, and what printing constants caches.
-struct PrintCache {
+struct PrintCache<'a> {
     metadata_ids: FastHashMap<MetadataId, u32>,
     /// Type text by id: one function signature or struct literal is printed
     /// once per operand otherwise.
@@ -5639,6 +5703,8 @@ struct PrintCache {
     /// Block use-list orders grouped by function, so printing a function does
     /// not scan every order in the module.
     use_list_orders: FastHashMap<FuncId, Vec<UseListOrder>>,
+    /// Instructions whose text `instruction_texts` collects.
+    capture: Option<&'a mut InstructionCapture>,
 }
 
 /// What printing constants computes once per module, because many users,

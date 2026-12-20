@@ -9213,3 +9213,45 @@ fn bitcasts_of_constants_fold_like_fold_bit_cast() {
         );
     }
 }
+
+/// C++'s Verifier prints the failing instruction after the message, and
+/// the argument first when the check names one; `notes` carries those
+/// lines, numbered as the whole module prints. A check C++ reports with
+/// no value gets no note.
+#[test]
+fn verifier_errors_carry_the_values_cpp_prints() {
+    let module = parse_module(
+        "define void @f(ptr %p, i32 %x, i1 %flag) {\n  %1 = add i32 %x, 1\n  %b = bitcast ptr %p to b1\n  %c = call i32 @llvm.ctlz.i32(i32 %1, i1 %flag)\n  ret void\n}\ndeclare i32 @llvm.ctlz.i32(i32, i1 immarg)\n",
+    )
+    .expect("parse");
+    let errors = verify_module(&module).expect_err("invalid module");
+    let bitcast = errors
+        .iter()
+        .find(|error| error.message == "Invalid bitcast")
+        .expect("Invalid bitcast");
+    assert_eq!(bitcast.notes, ["  %b = bitcast ptr %p to b1"]);
+    let immarg = errors
+        .iter()
+        .find(|error| {
+            error
+                .message
+                .starts_with("immarg operand has non-immediate parameter")
+        })
+        .expect("immarg");
+    assert_eq!(
+        immarg.notes,
+        [
+            "i1 %flag",
+            "  %c = call i32 @llvm.ctlz.i32(i32 %1, i1 %flag)"
+        ]
+    );
+    let module = parse_module(
+        "declare ptr @h(ptr)\ndefine void @g(ptr %p) {\n  %r = call ptr @h(ptr %p) allockind(\"free\")\n  ret void\n}\n",
+    )
+    .expect("parse");
+    let errors = verify_module(&module).expect_err("allockind");
+    assert!(
+        errors.iter().all(|error| error.notes.is_empty()),
+        "{errors:?}"
+    );
+}

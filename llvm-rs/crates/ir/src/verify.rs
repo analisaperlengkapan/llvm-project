@@ -322,7 +322,7 @@ fn verify_function_entry(
             module.name(function.name)
         )));
     }
-    verify_function(module, function, ret, checked, errors);
+    verify_function(module, id, function, ret, checked, errors);
 }
 
 pub fn verify_module_tail(
@@ -331,11 +331,114 @@ pub fn verify_module_tail(
 ) -> Result<(), Vec<VerifyError>> {
     verify_intrinsic_users(module, &mut errors);
     verify_metadata(module, &mut errors);
+    render_instruction_dumps(module, &mut errors);
 
     if errors.is_empty() {
         Ok(())
     } else {
         Err(errors)
+    }
+}
+
+/// A note on an error raised while verifying an instruction: the mark, then
+/// the function and instruction ids, and a call argument's index if C++
+/// prints that argument too. `render_instruction_dumps` replaces it with
+/// the text C++'s `CheckFailed` prints after the message.
+const DUMP_MARK: char = '\u{1}';
+
+/// A note on an error that C++ reports with no value after it
+/// (`CheckFailed(message)`): no instruction is printed for it.
+const NO_DUMP: &str = "\u{2}";
+
+/// A note on an error that C++ reports with a call argument and then the
+/// call (`Check(..., ArgVal, &Call)`): the mark, then the argument's index.
+const ARG_MARK: char = '\u{3}';
+
+fn without_dump(mut error: VerifyError) -> VerifyError {
+    error.notes.push(NO_DUMP.to_string());
+    error
+}
+
+fn with_arg_dump(mut error: VerifyError, index: usize) -> VerifyError {
+    error.notes.push(format!("{ARG_MARK}{index}"));
+    error
+}
+
+fn mark_instruction_dump(error: &mut VerifyError, func_id: FuncId, inst_id: InstId) {
+    if error
+        .notes
+        .iter()
+        .any(|note| note == NO_DUMP || note.starts_with(DUMP_MARK))
+    {
+        return;
+    }
+    let arg = error
+        .notes
+        .iter()
+        .position(|note| note.starts_with(ARG_MARK))
+        .map(|at| error.notes.remove(at)[ARG_MARK.len_utf8()..].to_string());
+    error.notes.push(match arg {
+        Some(index) => format!("{DUMP_MARK}{} {} {index}", func_id.raw(), inst_id.raw()),
+        None => format!("{DUMP_MARK}{} {}", func_id.raw(), inst_id.raw()),
+    });
+}
+
+/// Replaces every dump note with the marked instruction's text (and its
+/// argument's, if asked), printed once for all of them, and drops the other
+/// marks. An error about the module's own structure (an index out of range)
+/// means printing it is not safe, and then no dump is printed.
+fn render_instruction_dumps(module: &Module, errors: &mut [VerifyError]) {
+    let parse = |note: &str| -> Option<(FuncId, InstId, Option<u32>)> {
+        let mut fields = note.strip_prefix(DUMP_MARK)?.split(' ');
+        let func = FuncId::from_raw(fields.next()?.parse().ok()?);
+        let inst = InstId::from_raw(fields.next()?.parse().ok()?);
+        let arg = match fields.next() {
+            Some(index) => Some(index.parse().ok()?),
+            None => None,
+        };
+        Some((func, inst, arg))
+    };
+    let malformed = errors.iter().any(|error| {
+        error.message.contains(" is out of range")
+            || error.message.contains("does not point back")
+            || error.message.contains("targets an unknown block")
+    });
+    let mut wanted = FastHashSet::default();
+    let mut wanted_args = FastHashSet::default();
+    for error in errors.iter() {
+        for note in &error.notes {
+            if let Some((func, inst, arg)) = parse(note) {
+                wanted.insert((func, inst));
+                if let Some(index) = arg {
+                    wanted_args.insert((func, inst, index));
+                }
+            }
+        }
+    }
+    let (texts, arg_texts) = if wanted.is_empty() || malformed {
+        Default::default()
+    } else {
+        crate::print::instruction_texts(module, wanted, wanted_args)
+    };
+    for error in errors {
+        if error.notes.is_empty() {
+            continue;
+        }
+        let notes = std::mem::take(&mut error.notes);
+        for note in notes {
+            let Some((func, inst, arg)) = parse(&note) else {
+                if note != NO_DUMP && !note.starts_with(ARG_MARK) {
+                    error.notes.push(note);
+                }
+                continue;
+            };
+            if let Some(text) = arg.and_then(|index| arg_texts.get(&(func, inst, index))) {
+                error.notes.push(text.clone());
+            }
+            if let Some(text) = texts.get(&(func, inst)) {
+                error.notes.push(text.clone());
+            }
+        }
     }
 }
 
@@ -1936,7 +2039,9 @@ fn verify_allockind(
     };
     let void_or_int = matches!(module.types.get(ret), Type::Void | Type::Int(_));
     for message in crate::attrs::allockind_errors(mask, void_or_int) {
-        errors.push(Error::verify(format!("{message} in {context}")));
+        errors.push(without_dump(Error::verify(format!(
+            "{message} in {context}"
+        ))));
     }
 }
 
@@ -2597,9 +2702,12 @@ fn verify_immarg_operands(
             )));
         }
         if (call_immarg || callee_immarg) && !is_immediate_operand(module, *arg) {
-            errors.push(Error::verify(format!(
-                "immarg operand has non-immediate parameter in {context}"
-            )));
+            errors.push(with_arg_dump(
+                Error::verify(format!(
+                    "immarg operand has non-immediate parameter in {context}"
+                )),
+                index,
+            ));
         }
         let Some((lower, upper)) = callee_range.filter(|_| callee_immarg) else {
             continue;
@@ -3199,6 +3307,7 @@ fn apply_trimmed_effective_attribute(text: &str, name: &str, current: &mut Optio
 
 fn verify_function(
     module: &Module,
+    func_id: FuncId,
     function: &Function,
     ret: crate::ty::TypeId,
     checked: &mut AttrCheckCache,
@@ -3308,6 +3417,7 @@ fn verify_function(
                     )));
                 }
             }
+            let before = errors.len();
             verify_instruction(
                 module,
                 function,
@@ -3318,6 +3428,9 @@ fn verify_function(
                 checked,
                 errors,
             );
+            for error in &mut errors[before..] {
+                mark_instruction_dump(error, func_id, inst_id);
+            }
             if let InstKind::Phi { incoming, .. } = &inst.kind {
                 verify_phi_predecessors(
                     module,

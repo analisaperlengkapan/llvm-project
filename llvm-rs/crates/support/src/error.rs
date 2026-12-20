@@ -33,6 +33,9 @@ pub struct Error {
     pub kind: ErrorKind,
     pub message: String,
     pub span: Option<Span>,
+    /// Lines printed after the message, one each: the values C++'s Verifier
+    /// prints after a failed check (the instruction, an operand).
+    pub notes: Vec<String>,
 }
 
 impl Error {
@@ -42,6 +45,7 @@ impl Error {
             kind,
             message: message.into(),
             span: None,
+            notes: Vec::new(),
         }
     }
 
@@ -51,6 +55,7 @@ impl Error {
             kind,
             message: message.into(),
             span: Some(span),
+            notes: Vec::new(),
         }
     }
 

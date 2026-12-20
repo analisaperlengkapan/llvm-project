@@ -13,14 +13,14 @@
  ],
  "summary": {
   "all": {
-   "FAIL": 469,
-   "PASS": 846,
+   "FAIL": 464,
+   "PASS": 851,
    "UNSUPPORTED": 35,
    "XFAIL": 1
   },
   "exercising_rust_tools": {
-   "FAIL": 465,
-   "PASS": 668,
+   "FAIL": 460,
+   "PASS": 673,
    "UNSUPPORTED": 33,
    "XFAIL": 1
   }
@@ -4007,11 +4007,11 @@
    "rust": true
   },
   "Verifier/bitcast-byte-scalable-neg.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/bitcast-byte-width-neg.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/bitcast-byte-width-pos.ll": {
@@ -4151,7 +4151,7 @@
    "rust": true
   },
   "Verifier/cttz-undef-arg.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/dbg-difile-crash.ll": {
@@ -4563,7 +4563,7 @@
    "rust": true
   },
   "Verifier/inline-asm-indirect-operand.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/inline-history-metadata.ll": {
@@ -5343,7 +5343,7 @@
    "rust": true
   },
   "Verifier/va_arg-aggregate.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/value-profile.ll": {
