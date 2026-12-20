@@ -5429,6 +5429,71 @@ fn validates_safestack_and_builtin_positions() {
     );
 }
 
+/// LLParser::parseTargetDefinitions: `target` and `source_filename` lead
+/// the module, the last data layout is the one parsed, and the errors are
+/// C++'s, at its locations.
+#[test]
+fn target_definitions_lead_the_module() {
+    let cases = [
+        (
+            "define void @f() {\n  ret void\n}\ntarget datalayout = \"e\"\n",
+            "expected top-level entity",
+            "target datalayout",
+        ),
+        (
+            "@g = global i32 0\nsource_filename = \"x\"\n",
+            "expected top-level entity",
+            "source_filename",
+        ),
+        ("target foo = \"x\"\n", "unknown target property", "foo"),
+        (
+            "target triple \"x\"\n",
+            "expected '=' after target triple",
+            "\"x\"",
+        ),
+        (
+            "target datalayout \"x\"\n",
+            "expected '=' after target datalayout",
+            "\"x\"",
+        ),
+        (
+            "source_filename \"x\"\n",
+            "expected '=' after source_filename",
+            "\"x\"",
+        ),
+        ("global i32 0\n", "expected top-level entity", "global"),
+    ];
+    for (source, message, at) in &cases {
+        let error = parse_module(source).expect_err(message);
+        assert_eq!(error.message, *message, "{source}");
+        let span = error.span.expect("a located error");
+        assert_eq!(
+            span.start as usize,
+            source.find(at).expect("location text"),
+            "{source}"
+        );
+    }
+    // Only the last data layout is parsed: an invalid one before it is
+    // never read, and an invalid last one fails at its string.
+    let module = parse_module(
+        "target datalayout = \"A99999999\"\ntarget datalayout = \"e\"\n@g = global i32 0\n",
+    )
+    .expect("the last layout counts");
+    assert_eq!(module.data_layout(), Some("e"));
+    let source =
+        "target datalayout = \"e\"\ntarget datalayout = \"A99999999\"\n@g = global i32 0\n";
+    let error = parse_module(source).expect_err("an invalid last layout");
+    assert_eq!(error.message, "address space must be a 24-bit integer");
+    assert_eq!(
+        error.span.expect("a located error").start as usize,
+        source.rfind('"').expect("quote") - 10
+    );
+    roundtrip(
+        "source_filename = \"a\"\ntarget triple = \"x86_64-unknown-linux-gnu\"\n\
+target datalayout = \"e-m:e-i64:64\"\nsource_filename = \"b\"\n@g = global i32 0\n",
+    );
+}
+
 /// ConstantFoldCastInstruction folds a cast of poison, undef or a null
 /// value before looking at the opcode; the outputs are C++ llvm-as and
 /// llvm-dis's.

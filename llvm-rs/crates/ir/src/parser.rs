@@ -7538,8 +7538,28 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_top_level_entities(&mut self) -> Result<()> {
+        // LLParser::parseTargetDefinitions: `target` and `source_filename`
+        // lines lead the module, and the data layout is parsed when they
+        // end, so only the last one counts. Neither may come later.
+        let mut leading = true;
+        let mut layout: Option<(String, Span)> = None;
         loop {
             self.skip_eol();
+            if leading
+                && !matches!(
+                    self.peek_kind(),
+                    TokenKind::Ident(text) if &**text == "target" || &**text == "source_filename"
+                )
+            {
+                leading = false;
+                if let Some((value, span)) = layout.take() {
+                    crate::module::validate_data_layout(&value)
+                        .map_err(|message| Error::parse_at(message, span))?;
+                    self.module.set_data_layout(Some(value));
+                    self.program_addrspace.set(None);
+                    self.align_cache.clear();
+                }
+            }
             if self.at_eof() {
                 // C++ walks ForwardRefVals, a std::map by name, and reports
                 // the first: the smallest name, whatever the hash order.
@@ -7584,31 +7604,37 @@ impl<'a> Parser<'a> {
             }
             match self.peek_kind().clone() {
                 TokenKind::Ident(text) => match &*text {
+                    "source_filename" | "target" if !leading => {
+                        return Err(self.error("expected top-level entity"));
+                    }
                     "source_filename" => {
                         self.advance();
-                        self.expect_punct('=')?;
+                        if !self.eat_punct('=') {
+                            return Err(self.error("expected '=' after source_filename"));
+                        }
                         self.module.source_filename = Some(self.expect_string()?);
                         self.expect_eol()?;
                     }
                     "target" => {
                         self.advance();
-                        let which = self.expect_ident()?;
-                        self.expect_punct('=')?;
+                        let which = match self.peek_kind() {
+                            TokenKind::Ident(which)
+                                if &**which == "triple" || &**which == "datalayout" =>
+                            {
+                                which.clone()
+                            }
+                            _ => return Err(self.error("unknown target property")),
+                        };
+                        self.advance();
+                        if !self.eat_punct('=') {
+                            return Err(self.error(format!("expected '=' after target {which}")));
+                        }
+                        let span = self.peek().span;
                         let value = self.expect_string()?;
-                        match which.as_str() {
-                            "datalayout" => {
-                                crate::module::validate_data_layout(&value)
-                                    .map_err(|message| self.error(message))?;
-                                self.module.set_data_layout(Some(value));
-                                self.program_addrspace.set(None);
-                                self.align_cache.clear();
-                            }
-                            "triple" => self.module.target_triple = Some(value),
-                            other => {
-                                return Err(
-                                    self.error(format!("unknown target property `{other}`"))
-                                );
-                            }
+                        if &*which == "datalayout" {
+                            layout = Some((value, span));
+                        } else {
+                            self.module.target_triple = Some(value);
                         }
                         self.expect_eol()?;
                     }
@@ -7663,9 +7689,7 @@ impl<'a> Parser<'a> {
                     "define" => self.parse_function(false)?,
                     "uselistorder" => self.parse_uselistorder(None)?,
                     "uselistorder_bb" => self.skip_line(),
-                    other => {
-                        return Err(self.error(format!("unexpected top-level keyword `{other}`")));
-                    }
+                    _ => return Err(self.error("expected top-level entity")),
                 },
                 TokenKind::Local(_) => self.parse_type_definition()?,
                 TokenKind::Global(_) => self.parse_global()?,
@@ -17705,28 +17729,30 @@ mod tests {
 
     #[test]
     fn implicit_atomic_alignment_tracks_layout_directives() {
-        let source = r#"
-target datalayout = "e-p:64:64"
-define void @f(ptr %p) {
-  %a = cmpxchg ptr %p, ptr null, ptr null seq_cst seq_cst
-  ret void
-}
-target datalayout = "e-p:32:32"
-define void @g(ptr %p) {
-  %b = cmpxchg ptr %p, ptr null, ptr null seq_cst seq_cst
-  ret void
-}
-"#;
-        let module = parse_module(source).expect("parse layout directives");
-        let mut aligns = Vec::new();
-        for (_, function) in module.functions.iter() {
-            for (_, inst) in function.insts.iter() {
-                if let InstKind::CmpXchg { data } = &inst.kind {
-                    aligns.push(crate::inst::alignment_value(data.align));
+        let aligns = |layout: &str| {
+            let source = format!(
+                "target datalayout = \"{layout}\"\n\
+                 define void @f(ptr %p) {{\n  \
+                 %a = cmpxchg ptr %p, ptr null, ptr null seq_cst seq_cst\n  ret void\n}}\n"
+            );
+            let module = parse_module(&source).expect("parse layout directive");
+            let mut aligns = Vec::new();
+            for (_, function) in module.functions.iter() {
+                for (_, inst) in function.insts.iter() {
+                    if let InstKind::CmpXchg { data } = &inst.kind {
+                        aligns.push(crate::inst::alignment_value(data.align));
+                    }
                 }
             }
-        }
-        assert_eq!(aligns, vec![Some(8), Some(4)]);
+            aligns
+        };
+        assert_eq!(aligns("e-p:64:64"), vec![Some(8)]);
+        assert_eq!(aligns("e-p:32:32"), vec![Some(4)]);
+        // LLParser takes the layout only before the first other entity.
+        let error =
+            parse_module("define void @f() {\n  ret void\n}\ntarget datalayout = \"e-p:32:32\"\n")
+                .expect_err("a layout after a function");
+        assert_eq!(error.message, "expected top-level entity");
     }
 
     #[test]

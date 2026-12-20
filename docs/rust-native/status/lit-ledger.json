@@ -13,14 +13,14 @@
  ],
  "summary": {
   "all": {
-   "FAIL": 513,
-   "PASS": 802,
+   "FAIL": 512,
+   "PASS": 803,
    "UNSUPPORTED": 35,
    "XFAIL": 1
   },
   "exercising_rust_tools": {
-   "FAIL": 509,
-   "PASS": 624,
+   "FAIL": 508,
+   "PASS": 625,
    "UNSUPPORTED": 33,
    "XFAIL": 1
   }
@@ -263,7 +263,7 @@
    "rust": true
   },
   "Assembler/2007-08-06-AliasInvalid.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/2007-09-10-AliasFwdRef.ll": {
