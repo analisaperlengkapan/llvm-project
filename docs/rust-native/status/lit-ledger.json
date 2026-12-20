@@ -13,14 +13,14 @@
  ],
  "summary": {
   "all": {
-   "FAIL": 509,
-   "PASS": 806,
+   "FAIL": 505,
+   "PASS": 810,
    "UNSUPPORTED": 35,
    "XFAIL": 1
   },
   "exercising_rust_tools": {
-   "FAIL": 505,
-   "PASS": 628,
+   "FAIL": 501,
+   "PASS": 632,
    "UNSUPPORTED": 33,
    "XFAIL": 1
   }
@@ -451,11 +451,11 @@
    "rust": true
   },
   "Assembler/alloca-invalid-type-2.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/alloca-invalid-type.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/alloca-size-one.ll": {
@@ -3599,7 +3599,7 @@
    "rust": true
   },
   "Verifier/2008-03-01-AllocaSized.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/2008-09-02-FunctionNotes2.ll": {
@@ -5287,7 +5287,7 @@
    "rust": true
   },
   "Verifier/token3.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Verifier/token4.ll": {

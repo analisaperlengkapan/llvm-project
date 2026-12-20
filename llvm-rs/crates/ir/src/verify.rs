@@ -3698,9 +3698,43 @@ fn verify_instruction(
         InstKind::FNeg { value, .. } => {
             check_operand(module, function, *value, errors, "operand");
         }
-        InstKind::Alloca { elem_ty, count, .. } => {
+        InstKind::Alloca {
+            elem_ty,
+            count,
+            swifterror,
+            ..
+        } => {
             if *elem_ty as usize >= module.types.len() {
                 errors.push(Error::verify("alloca element type is out of range"));
+            } else {
+                // Verifier::visitAllocaInst; the parser only checks the size
+                // of an alloca without an alignment.
+                if !module.is_sized_type(*elem_ty) {
+                    errors.push(Error::verify("Cannot allocate unsized type"));
+                }
+                if let Some(count) = count
+                    && !matches!(module.types.get(count.ty), Type::Int(_))
+                {
+                    errors.push(Error::verify("Alloca array size must have integer type"));
+                }
+                if *swifterror {
+                    if !matches!(module.types.get(*elem_ty), Type::Pointer(_)) {
+                        errors.push(Error::verify("swifterror alloca must have pointer type"));
+                    }
+                    // AllocaInst::isArrayAllocation: a count that is not
+                    // the constant 1.
+                    let array = count.is_some_and(|count| match count.kind() {
+                        OperandKind::Const(id) => {
+                            !matches!(module.constant(id).kind, ConstKind::Int(1))
+                        }
+                        _ => true,
+                    });
+                    if array {
+                        errors.push(Error::verify(
+                            "swifterror alloca must not be array allocation",
+                        ));
+                    }
+                }
             }
             if let Some(count) = count {
                 check_operand(module, function, *count, errors, "alloca count");

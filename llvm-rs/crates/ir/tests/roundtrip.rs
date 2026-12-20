@@ -3200,7 +3200,15 @@ entry:
   ret void
 }
 "#;
-    assert!(parse_module(source).is_err());
+    // With an alignment, LLParser leaves the size to the Verifier.
+    let module = parse_module(source).expect("an aligned alloca parses");
+    let errors = verify_module(&module).expect_err("an unsized alloca");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.message == "Cannot allocate unsized type"),
+        "{errors:?}"
+    );
 }
 
 #[test]

@@ -14389,9 +14389,15 @@ impl<'a> Parser<'a> {
                         break;
                     }
                 }
+                // LLParser::parseAlloc: the element type first, its size only
+                // when no alignment is given, both reported at the type.
+                let ty_span = self.peek().span;
                 let elem_ty = self.parse_type()?;
-                if !self.module.is_sized_type(elem_ty) {
-                    return Err(self.error("alloca of unsized type"));
+                if matches!(
+                    self.module.types.get(elem_ty),
+                    Type::Void | Type::Label | Type::Metadata | Type::Token | Type::Function { .. }
+                ) {
+                    return Err(Error::parse_at("invalid type for alloca", ty_span));
                 }
                 let mut count = None;
                 let mut align = None;
@@ -14421,6 +14427,9 @@ impl<'a> Parser<'a> {
                     }
                 }
                 if align.is_none() {
+                    if !self.module.is_sized_type(elem_ty) {
+                        return Err(Error::parse_at("Cannot allocate unsized type", ty_span));
+                    }
                     align = Some(self.alignment(elem_ty, true));
                 }
                 let ptr = self.module.types.pointer_in(addrspace);
