@@ -5,9 +5,11 @@
 """Unit tests for rn_measure.py and the benchmark manifest (ADR-0011)."""
 
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import rn_measure as m
 
@@ -43,6 +45,35 @@ class Measure(unittest.TestCase):
         with tempfile.TemporaryDirectory() as out:
             with self.assertRaises(m.MeasurementError):
                 m.materialize(["no-such-input"], Path(out))
+
+
+class Tmpfs(unittest.TestCase):
+    """Peak RSS needs the tools' copies on a tmpfs; anything else is an error."""
+
+    MOUNTS = [(Path("/"), "ext4"), (Path("/dev/shm"), "tmpfs"), (Path("/data"), "xfs"),
+              (Path("/data/ram"), "tmpfs")]
+
+    def root(self, directory: str | None) -> Path:
+        environment = {} if directory is None else {"RN_MEASURE_TMPFS": directory}
+        with (
+            mock.patch.object(m, "mount_table", return_value=self.MOUNTS),
+            mock.patch.dict(os.environ, environment, clear=False),
+            mock.patch.object(os, "access", return_value=True),
+        ):
+            if directory is None:
+                os.environ.pop("RN_MEASURE_TMPFS", None)
+            return m.tmpfs_root()
+
+    def test_dev_shm_is_the_default(self):
+        self.assertEqual(self.root(None), Path("/dev/shm"))
+
+    def test_a_directory_inside_a_tmpfs_is_accepted(self):
+        self.assertEqual(self.root("/data/ram/work"), Path("/data/ram/work"))
+
+    def test_a_disk_directory_is_an_error_not_a_fallback(self):
+        for directory in ["/tmp", "/data", "/data/ramdisk"]:
+            with self.assertRaises(m.MeasurementError, msg=directory):
+                self.root(directory)
 
 
 class Manifest(unittest.TestCase):

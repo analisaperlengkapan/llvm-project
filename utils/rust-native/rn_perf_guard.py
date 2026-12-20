@@ -34,7 +34,6 @@ import json
 import os
 import statistics
 import sys
-import tempfile
 from pathlib import Path
 
 import rn_measure as m
@@ -115,7 +114,7 @@ def guard(args, inputs: dict[str, dict]) -> dict:
         "cases": [],
         "outputs": [],
     }
-    with tempfile.TemporaryDirectory(prefix="rn-perf-guard-") as tmp:
+    with m.tool_directory("rn-perf-guard-") as tmp:
         work = Path(tmp)
         sides = {side: m.copy_tools(bin_dir, work / side, TOOLS)
                  for side, bin_dir in (("base", args.base_bin), ("head", args.head_bin))}

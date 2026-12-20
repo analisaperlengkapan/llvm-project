@@ -35,7 +35,6 @@ import os
 import random
 import statistics
 import sys
-import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -138,7 +137,7 @@ def bench(args, builds: list[tuple[str, Path]], inputs: dict[str, dict]) -> dict
         "rows": [],
     }
     report["environment"]["rustc"] = m.tool_version(["rustc", "--version"])
-    with tempfile.TemporaryDirectory(prefix="rn-bench-") as tmp:
+    with m.tool_directory("rn-bench-") as tmp:
         work = Path(tmp)
         sides = {"C++": m.copy_tools(args.oracle_bin, work / "cpp", ("llvm-as", "llvm-dis"))}
         for label, directory in builds:

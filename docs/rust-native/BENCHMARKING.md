@@ -38,8 +38,8 @@ ADR-0011 (`adr/0011-performance-evidence.md`) defines every metric, input,
 build rule, validity check and verdict. In short:
 
 - **Deterministic metrics** decide per-PR gates: instructions (cachegrind)
-  and peak RSS (a fresh copy of the binary, `taskset -c 0`, ASLR off with
-  `setarch -R`). Peak RSS with ASLR on is not a measurement: the tools stop
+  and peak RSS (a fresh copy of the binary on a tmpfs, `taskset -c 0`, ASLR
+  off with `setarch -R`). Peak RSS with ASLR on is not a measurement: the tools stop
   with an error instead.
 - **Equal work first.** A Rust number counts only when its output equals
   C++'s on that input. A row that differs is INVALID.

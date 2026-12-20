@@ -40,7 +40,7 @@ paraphrase of it.
 | Metric | Definition | Deterministic | Gated per PR |
 | --- | --- | --- | --- |
 | **instructions** | valgrind cachegrind `I refs` of one run, under `taskset -c 0` | yes | yes |
-| **peak RSS** | `/usr/bin/time %M` of one run of a fresh copy of the binary (written in one `write`), under `taskset -c 0` and `setarch <arch> -R` (ASLR off) | yes: repeats to the KiB | yes |
+| **peak RSS** | `/usr/bin/time %M` of one run of a fresh copy of the binary (written in one `write` to a tmpfs), under `taskset -c 0` and `setarch <arch> -R` (ASLR off) | yes: repeats to the KiB | yes |
 | **peak heap** | valgrind DHAT `t-gmax` bytes, under `taskset -c 0` | yes: repeats to the byte | yes |
 | **wall time** | `perf_counter` around fork, exec and wait, under `taskset -c 0` | no | never |
 | **CPU time** | `ru_utime + ru_stime` of the child | no | never |
@@ -185,8 +185,10 @@ every input and both tools, after the validity check.
 - **Dropping peak RSS from the guard, gating only instructions and heap
   at 1%.** That was proposed when RSS, measured with ASLR on, moved by
   2.7% between runs of the same revision. With ASLR off on fresh copies
-  it repeats to within 0.04%. And it is the metric ADR-0007 sets a gate
-  on, so it stays guarded.
+  it repeats to within 0.04%, as long as the copies are on a tmpfs: on a
+  disk file system the page cache can map a different number of the
+  binary's pages from run to run (see `rn_measure.tmpfs_root`). And it is
+  the metric ADR-0007 sets a gate on, so it stays guarded.
 - **Gating `.text` bytes.** Code size is real memory, but peak RSS already
   includes the pages that are actually mapped. Gating both would count it
   twice.

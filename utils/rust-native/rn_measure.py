@@ -9,8 +9,9 @@ ADR-0011 defines every metric measured here. In short:
   * instructions: valgrind cachegrind `I refs` of one run, pinned to one CPU
     (deterministic: the same binary and input give the same count);
   * peak heap: valgrind DHAT `t-gmax` bytes (deterministic);
-  * peak RSS: `/usr/bin/time %M` of a fresh copy of the binary, pinned to one
-    CPU, with ASLR off (deterministic to the KiB; see `fresh_copy`);
+  * peak RSS: `/usr/bin/time %M` of a fresh copy of the binary on a tmpfs,
+    pinned to one CPU, with ASLR off (deterministic to the KiB; see
+    `fresh_copy` and `tool_directory`);
   * wall and CPU time: `perf_counter` around fork/exec/wait and the child's
     `ru_utime + ru_stime`, pinned to one CPU (noisy: never gated per PR);
   * .text bytes: from the ELF section headers (exact).
@@ -76,6 +77,47 @@ def text_bytes(binary: Path) -> int:
         if data[names + name:data.index(b"\0", names + name)] == b".text":
             return size
     raise MeasurementError(f"no .text section in {binary}")
+
+
+def mount_table() -> list[tuple[Path, str]]:
+    """Mount points and their file system types, from /proc/self/mounts."""
+    mounts = []
+    try:
+        with open("/proc/self/mounts") as table:
+            for line in table:
+                fields = line.split()
+                if len(fields) >= 3:
+                    mounts.append((Path(fields[1].replace("\\040", " ")), fields[2]))
+    except OSError as error:
+        raise MeasurementError(f"cannot read /proc/self/mounts: {error}") from error
+    return mounts
+
+
+def tmpfs_root() -> Path:
+    """The tmpfs that holds the tools' copies: RN_MEASURE_TMPFS, else /dev/shm.
+
+    Peak RSS counts the binary's own file pages that page faults map, and on a
+    disk file system that depends on how the page cache holds the file at the
+    time: on 2026-12-20, eleven runs of one fresh copy of llvm-as-rust on ext4
+    spread by 0.9% and 1.5% in two of three trials (rustc-debug, ASLR off),
+    and by at most 0.03% in every trial on tmpfs, whose pages stay in memory
+    as written. A directory that is not a tmpfs is an error, not a fallback.
+    """
+    root = Path(os.environ.get("RN_MEASURE_TMPFS", "/dev/shm")).resolve()
+    # The deepest mount point that contains the root decides.
+    containing = [(point, kind) for point, kind in mount_table() if root == point or point in root.parents]
+    if not containing or max(containing, key=lambda mount: len(mount[0].parts))[1] != "tmpfs":
+        raise MeasurementError(
+            f"{root} is not on a tmpfs: peak RSS needs the tools on one "
+            "(set RN_MEASURE_TMPFS to a tmpfs directory)")
+    if not os.access(root, os.W_OK):
+        raise MeasurementError(f"{root} is not writable")
+    return root
+
+
+def tool_directory(prefix: str) -> tempfile.TemporaryDirectory:
+    """A scratch directory on `tmpfs_root()` for the tools' copies and outputs."""
+    return tempfile.TemporaryDirectory(prefix=prefix, dir=tmpfs_root())
 
 
 def fresh_copy(binary: Path, directory: Path) -> Path:
