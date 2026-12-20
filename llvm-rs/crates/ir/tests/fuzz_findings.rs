@@ -20,7 +20,7 @@ fn an_aliasee_needs_a_type_unless_it_starts_with_a_cast_or_gep() {
         "@g = global i32 0\n@a = alias i32, @g\n",
     ] {
         let error = parse_error(source);
-        assert!(error.contains("expected a type"), "{source}: {error}");
+        assert!(error.ends_with("expected type"), "{source}: {error}");
     }
     let source = "@g = global [2 x i8] zeroinitializer\n\
                   @a = alias i8, getelementptr (i8, ptr @g, i64 1)\n";

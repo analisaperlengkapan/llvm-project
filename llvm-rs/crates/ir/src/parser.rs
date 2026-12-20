@@ -1264,7 +1264,7 @@ impl<'a> Lexer<'a> {
                         Some(offset) => self.pos += offset + 2,
                         None => {
                             return Err(Error::parse_at(
-                                "unterminated C-style comment",
+                                "unterminated comment",
                                 Span::new(start, self.bytes.len()),
                             ));
                         }
@@ -9677,7 +9677,8 @@ impl<'a> Parser<'a> {
         let ty = self.parse_type()?;
         if matches!(self.peek_kind(), TokenKind::Local(_)) {
             let Some(function) = function else {
-                return Err(self.error("function-local metadata requires a function body"));
+                // LLParser::parseValueAsMetadata: no function, no locals.
+                return Err(self.error("invalid use of function-local name"));
             };
             // LocalAsMetadata refers to the value without a use.
             let previous = self.record_uses;
@@ -9690,7 +9691,7 @@ impl<'a> Parser<'a> {
             };
             let function = self
                 .current_function
-                .ok_or_else(|| self.error("function-local metadata requires a function body"))?;
+                .ok_or_else(|| self.error("invalid use of function-local name"))?;
             let id = self.module.add_metadata(Metadata::LocalValue {
                 function,
                 ty,
@@ -9965,7 +9966,7 @@ impl<'a> Parser<'a> {
             self.advance();
             Ok(())
         } else {
-            Err(self.error("expected `,` in debug record"))
+            Err(self.error("Expected ',' here"))
         }
     }
 
@@ -10552,7 +10553,7 @@ impl<'a> Parser<'a> {
         if let Some(id) = self.module.global_named(symbol)
             && self.module.globals[id].ty != INVALID_TYPE
         {
-            return Err(self.error(format!("redefinition of global @{name}")));
+            return Err(self.error(format!("redefinition of global '@{name}'")));
         }
         let id = self.module.define_global_or_insert(global);
         if unnamed {
@@ -11191,10 +11192,7 @@ impl<'a> Parser<'a> {
             self.skip_eol();
             let token = self.take();
             let TokenKind::Ident(ty) = token.kind else {
-                return Err(Error::parse_at(
-                    format!("expected a type, found {:?}", token.kind),
-                    token.span,
-                ));
+                return Err(Error::parse_at("expected type", token.span));
             };
             let bitwidth = ty
                 .strip_prefix('i')
@@ -11327,7 +11325,7 @@ impl<'a> Parser<'a> {
         }
         if is_type_attribute(name.as_ref()) {
             if !self.at_punct('(') {
-                return Err(self.error(format!("expected '(' after `{name}`")));
+                return Err(self.error("expected '('"));
             }
             self.expect_punct('(')?;
             let ty = self.parse_type()?;
@@ -11867,10 +11865,13 @@ impl<'a> Parser<'a> {
         let mut seen_uselistorder = false;
         loop {
             self.skip_eol();
-            if self.eat_punct('}') {
+            if self.at_punct('}') {
                 if !pending_debug_records.is_empty() {
-                    return Err(self.error("debug record without a following instruction"));
+                    // LLParser reads the `}` as the instruction the record
+                    // belongs to.
+                    return Err(self.error("expected instruction opcode"));
                 }
+                self.advance();
                 return Ok(());
             }
             if self.at_eof() {
@@ -12018,7 +12019,7 @@ impl<'a> Parser<'a> {
                     let local = function.add_local(Some(symbol), ty, inst_id);
                     if self.local_bind(name, numeric, local).is_some() {
                         return Err(self.error(format!(
-                            "redefinition of local value %{}",
+                            "multiple definition of local value named '{}'",
                             self.module.name(symbol)
                         )));
                     }
@@ -12041,7 +12042,7 @@ impl<'a> Parser<'a> {
                         }
                         Some(_) => {
                             return Err(self.error(format!(
-                                "redefinition of local value %{}",
+                                "multiple definition of local value named '{}'",
                                 self.module.name(symbol)
                             )));
                         }
@@ -12240,7 +12241,7 @@ impl<'a> Parser<'a> {
                             _ => return Err(self.error(format!("invalid byte type `{other}`"))),
                         }
                     } else {
-                        return Err(self.error(format!("expected a type, found `{other}`")));
+                        return Err(self.error("expected type"));
                     }
                 }
             },
@@ -12294,11 +12295,8 @@ impl<'a> Parser<'a> {
                     name: None,
                 })
             }
-            other => {
-                return Err(Error::parse_at(
-                    format!("expected a type, found {other:?}"),
-                    span,
-                ));
+            _ => {
+                return Err(Error::parse_at("expected type", span));
             }
         };
         let mut base = base;
@@ -12838,6 +12836,12 @@ impl<'a> Parser<'a> {
                         ConstKind::Int(0)
                     }
                     "zeroinitializer" => ConstKind::ZeroInitializer,
+                    other if is_removed_constexpr(other) => {
+                        return Err(Error::parse_at(
+                            format!("{other} constexprs are no longer supported"),
+                            span,
+                        ));
+                    }
                     other => {
                         return Err(self.error(format!("unsupported constant `{other}`")));
                     }
@@ -13816,7 +13820,7 @@ impl<'a> Parser<'a> {
             if local_ty != ty {
                 return Err(Error::parse_at(
                     format!(
-                        "`%{}` defined with type '{}' but expected '{}'",
+                        "'%{}' defined with type '{}' but expected '{}'",
                         name,
                         self.module.types.display_bounded(local_ty, 512),
                         self.module.types.display_bounded(ty, 512)
@@ -13877,7 +13881,7 @@ impl<'a> Parser<'a> {
                 if local_ty != ty {
                     return Err(Error::parse_at(
                         format!(
-                            "`%{}` defined with type '{}' but expected '{}'",
+                            "'%{}' defined with type '{}' but expected '{}'",
                             name,
                             self.module.types.display_bounded(local_ty, 512),
                             self.module.types.display_bounded(ty, 512)
@@ -14453,7 +14457,9 @@ impl<'a> Parser<'a> {
                 if !self.module.is_sized_type(ty) {
                     return Err(self.error("load of unsized type"));
                 }
-                self.expect_punct(',')?;
+                if !self.eat_punct(',') {
+                    return Err(self.error("expected comma after load's type"));
+                }
                 let ptr_ty = self.parse_type()?;
                 let ptr = self.parse_value_forward(function, ptr_ty)?;
                 let (syncscope, ordering) = if atomic {
@@ -14634,7 +14640,9 @@ impl<'a> Parser<'a> {
                 self.advance();
                 let flags = self.parse_gep_flags();
                 let source_ty = self.parse_type()?;
-                self.expect_punct(',')?;
+                if !self.eat_punct(',') {
+                    return Err(self.error("expected comma after getelementptr's type"));
+                }
                 let ptr_ty = self.parse_type()?;
                 let ptr = self.parse_value_forward(function, ptr_ty)?;
                 let mut indices = Vec::new();
@@ -14810,7 +14818,7 @@ impl<'a> Parser<'a> {
                     .module
                     .types
                     .aggregate_indexed(aggregate_ty, &indices)
-                    .ok_or_else(|| self.error("invalid extractvalue indices"))?;
+                    .ok_or_else(|| self.error("invalid indices for extractvalue"))?;
                 Ok((
                     InstKind::ExtractValue {
                         aggregate,
@@ -14834,7 +14842,7 @@ impl<'a> Parser<'a> {
                     .module
                     .types
                     .aggregate_indexed(aggregate_ty, &indices)
-                    .ok_or_else(|| self.error("invalid insertvalue indices"))?;
+                    .ok_or_else(|| self.error("invalid indices for insertvalue"))?;
                 if expected != value_ty {
                     return Err(self.error("insertvalue element type does not match the index"));
                 }
@@ -17526,6 +17534,43 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// The constant expressions LLParser::parseValID names in "<op> constexprs
+/// are no longer supported".
+fn is_removed_constexpr(name: &str) -> bool {
+    matches!(
+        name,
+        "extractvalue"
+            | "insertvalue"
+            | "udiv"
+            | "sdiv"
+            | "urem"
+            | "srem"
+            | "fadd"
+            | "fsub"
+            | "fmul"
+            | "fdiv"
+            | "frem"
+            | "and"
+            | "or"
+            | "lshr"
+            | "ashr"
+            | "shl"
+            | "mul"
+            | "fneg"
+            | "select"
+            | "zext"
+            | "sext"
+            | "fptrunc"
+            | "fpext"
+            | "uitofp"
+            | "sitofp"
+            | "fptoui"
+            | "fptosi"
+            | "icmp"
+            | "fcmp"
+    )
+}
+
 /// LLParser's isValidVisibilityForLinkage and
 /// isValidDLLStorageClassForLinkage.
 fn check_local_linkage(
@@ -18352,14 +18397,14 @@ indirect:
         ] {
             // LLParser::parseAliasOrIFunc: "expected type".
             let error = parse_module(source).expect_err("untyped boolean target");
-            assert!(error.message.contains("expected a type"), "{error:?}");
+            assert_eq!(error.message, "expected type", "{error:?}");
         }
     }
 
     #[test]
     fn rejects_untyped_alias_target() {
         let error = parse_module("@a = alias i32, null").expect_err("untyped alias target");
-        assert!(error.message.contains("expected a type"), "{error:?}");
+        assert_eq!(error.message, "expected type", "{error:?}");
         let error = parse_module("@a = alias i32, i32 0").expect_err("integer alias target");
         assert!(error.message.contains("pointer type"), "{error:?}");
     }
