@@ -10662,6 +10662,7 @@ impl<'a> Parser<'a> {
         if let Some(error) = misplaced_ret_attr {
             return Err(error);
         }
+        let ret_span = self.peek().span;
         let ret_ty = self.parse_type()?;
         check_local_linkage(linkage, visibility, dll_storage, linkage_loc)?;
         let (name, span, quoted) = self.expect_global()?;
@@ -10794,6 +10795,19 @@ impl<'a> Parser<'a> {
             function.set_align(Some(value));
         }
         function.attrs = into_attributes(function_attrs);
+        // LLParser::parseFunctionHeader, before it looks up the name.
+        if function.param_count() > 0
+            && function
+                .param_attrs(0)
+                .iter()
+                .any(|attr| attr.0.trim().split(['(', ' ']).next() == Some("sret"))
+            && !self.module.types.get(ret_ty).is_void()
+        {
+            return Err(Error::parse_at(
+                "functions with 'sret' argument must return void",
+                ret_span,
+            ));
+        }
         if let Some(expected) = self.forward_global_types.get(&symbol).copied() {
             let actual = self.module.types.pointer_in(function.addrspace);
             if expected != actual {

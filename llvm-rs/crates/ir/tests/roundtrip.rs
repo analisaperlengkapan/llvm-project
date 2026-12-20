@@ -1921,6 +1921,151 @@ define void @f(ptr %p) {\n\
     }
 }
 
+/// Verifier::verifyFunctionAttrs on parameters, and visitCallBase on the
+/// variadic arguments of a call: each source fails with C++'s message.
+#[test]
+fn parameter_attributes_are_limited_like_verify_function_attrs() {
+    let call = |declare: &str, call: &str| {
+        format!("{declare}\ndefine void @h(ptr %p, i64 %x) {{\n  {call}\n  ret void\n}}\n")
+    };
+    let cases = [
+        (
+            "declare void @f(i32 immarg)\n".to_owned(),
+            "immarg attribute only applies to intrinsics",
+        ),
+        (
+            "declare void @f(ptr elementtype(i32))\n".to_owned(),
+            "Attribute 'elementtype' can only be applied to intrinsics and inline asm.",
+        ),
+        (
+            "declare void @f(ptr nest, ptr nest)\n".to_owned(),
+            "More than one parameter has attribute nest!",
+        ),
+        (
+            "declare i32 @f(i32 returned, i32 returned)\n".to_owned(),
+            "More than one parameter has attribute returned!",
+        ),
+        (
+            "declare i32 @f(i64 returned)\n".to_owned(),
+            "Incompatible argument and return types for 'returned' attribute",
+        ),
+        (
+            "declare ptr @f(ptr addrspace(1) returned)\n".to_owned(),
+            "Incompatible argument and return types for 'returned' attribute",
+        ),
+        (
+            "declare void @f(ptr sret(i32), ptr sret(i32))\n".to_owned(),
+            "Cannot have multiple 'sret' parameters!",
+        ),
+        (
+            "declare void @f(i32, i32, ptr sret(i32))\n".to_owned(),
+            "Attribute 'sret' is not on first or second parameter!",
+        ),
+        (
+            "declare i32 @f(i32, ptr sret(i32))\n".to_owned(),
+            "Invalid struct return type!",
+        ),
+        (
+            "declare void @f(ptr swiftself, ptr swiftself)\n".to_owned(),
+            "Cannot have multiple 'swiftself' parameters!",
+        ),
+        (
+            "declare void @f(ptr swiftasync, ptr swiftasync)\n".to_owned(),
+            "Cannot have multiple 'swiftasync' parameters!",
+        ),
+        (
+            "declare void @f(ptr swifterror, ptr swifterror)\n".to_owned(),
+            "Cannot have multiple 'swifterror' parameters!",
+        ),
+        (
+            "declare void @f(ptr inalloca(i32), i32)\n".to_owned(),
+            "inalloca isn't on the last parameter!",
+        ),
+        (
+            call("declare void @g(i32)", "call void @g(i32 immarg 1)"),
+            "immarg attribute only applies to intrinsics",
+        ),
+        // An indirect callee is no intrinsic either.
+        (
+            "define void @h(ptr %g) {\n  call void %g(i32 immarg 1)\n  ret void\n}\n".to_owned(),
+            "immarg attribute only applies to intrinsics",
+        ),
+        (
+            call(
+                "declare void @g(ptr)",
+                "call void @g(ptr elementtype(i32) %p)",
+            ),
+            "Attribute 'elementtype' can only be applied to intrinsics and inline asm.",
+        ),
+        (
+            call(
+                "declare void @g(ptr, ptr)",
+                "call void @g(ptr sret(i32) %p, ptr sret(i32) %p)",
+            ),
+            "Cannot have multiple 'sret' parameters!",
+        ),
+        (
+            call(
+                "declare void @v(...)",
+                "call void (...) @v(ptr sret(i32) %p)",
+            ),
+            "Attribute 'sret' cannot be used for vararg call arguments!",
+        ),
+        (
+            call(
+                "declare void @v(...)",
+                "call void (...) @v(ptr inalloca(i32) %p, i32 1)",
+            ),
+            "inalloca isn't on the last argument!",
+        ),
+        (
+            call(
+                "declare void @v(ptr, ...)",
+                "call void (ptr, ...) @v(ptr nest %p, ptr nest %p)",
+            ),
+            "More than one parameter has attribute nest!",
+        ),
+        (
+            call(
+                "declare i32 @v(...)",
+                "%r = call i32 (...) @v(i64 returned %x)",
+            ),
+            "Incompatible argument and return types for 'returned' attribute",
+        ),
+    ];
+    for (source, message) in &cases {
+        let module = parse_module(source).expect("parse parameter attributes");
+        let errors = verify_module(&module).expect_err(message);
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.to_string().contains(message)),
+            "{source}: {errors:?}"
+        );
+    }
+    for source in [
+        "declare void @llvm.foo(i32 immarg)\n".to_owned(),
+        "declare void @f(i32, ptr sret(i32))\n".to_owned(),
+        "declare <2 x i32> @f(<4 x i16> returned)\n".to_owned(),
+        "declare ptr @f(ptr returned, ptr nest)\n".to_owned(),
+        "declare void @f(i32, ptr inalloca(i32))\n".to_owned(),
+        "define void @h(ptr %p) {\n  call void asm \"\", \"=*m\"(ptr elementtype(i32) %p)\n  ret void\n}\n"
+            .to_owned(),
+        call("declare void @v(...)", "call void (...) @v(i32 1, ptr inalloca(i32) %p)"),
+    ] {
+        roundtrip(&source);
+    }
+    // LLParser::parseFunctionHeader rejects sret on the first parameter of a
+    // function that returns a value, at the return type.
+    let error =
+        parse_module("declare i32 @f(ptr sret(i32))\n").expect_err("sret with a return value");
+    assert_eq!(
+        error.message,
+        "functions with 'sret' argument must return void"
+    );
+    assert_eq!(error.span.expect("a located error").start, 8);
+}
+
 /// LLParser checks the arguments of a call, invoke or callbr against an
 /// explicit function type, with these messages and locations.
 #[test]
@@ -5286,9 +5431,10 @@ fn validates_safestack_and_builtin_positions() {
 
 #[test]
 fn enforces_immarg_range_at_call_sites() {
-    let source = r#"declare void @f(i32 immarg range(i32 -3, 4))
+    // immarg is for intrinsics only (verifyFunctionAttrs).
+    let source = r#"declare void @llvm.x.f(i32 immarg range(i32 -3, 4))
 define void @g() {
-  call void @f(i32 -4)
+  call void @llvm.x.f(i32 -4)
   ret void
 }
 "#;
@@ -5297,10 +5443,10 @@ define void @g() {
         "expected out-of-range immarg rejection"
     );
     roundtrip(
-        r#"declare void @f(i32 immarg range(i32 -3, 4))
+        r#"declare void @llvm.x.f(i32 immarg range(i32 -3, 4))
 define void @g() {
-  call void @f(i32 -3)
-  call void @f(i32 3)
+  call void @llvm.x.f(i32 -3)
+  call void @llvm.x.f(i32 3)
   ret void
 }
 "#,
@@ -5311,15 +5457,15 @@ define void @g() {
 fn enforces_immarg_operands_are_immediate() {
     for (source, expected) in [
         (
-            "declare void @f(i32 immarg)\ndefine void @g(i32 %x) {\n  call void @f(i32 %x)\n  ret void\n}\n",
+            "declare void @llvm.x.f(i32 immarg)\ndefine void @g(i32 %x) {\n  call void @llvm.x.f(i32 %x)\n  ret void\n}\n",
             "immarg operand has non-immediate parameter",
         ),
         (
-            "declare void @f(i32)\ndefine void @g() {\n  call void @f(i32 immarg 0)\n  ret void\n}\n",
+            "declare void @llvm.x.f(i32)\ndefine void @g() {\n  call void @llvm.x.f(i32 immarg 0)\n  ret void\n}\n",
             "immarg may not apply only to call sites",
         ),
         (
-            "declare void @f(i32 immarg)\ndefine void @g() {\n  call void @f(i32 immarg range(i32 0, 4) 0)\n  ret void\n}\n",
+            "declare void @llvm.x.f(i32 immarg)\ndefine void @g() {\n  call void @llvm.x.f(i32 immarg range(i32 0, 4) 0)\n  ret void\n}\n",
             "range for immarg cannot be specified at call-site",
         ),
     ] {
@@ -5333,7 +5479,7 @@ fn enforces_immarg_operands_are_immediate() {
         );
     }
     roundtrip(
-        "declare void @f(i32 immarg)\ndefine void @g() {\n  call void @f(i32 0)\n  ret void\n}\n",
+        "declare void @llvm.x.f(i32 immarg)\ndefine void @g() {\n  call void @llvm.x.f(i32 0)\n  ret void\n}\n",
     );
     roundtrip(
         "declare void @f(i32 range(i32 0, 4))\ndefine void @g(i32 %x) {\n  call void @f(i32 %x)\n  call void @f(i32 %x)\n  ret void\n}\n",
