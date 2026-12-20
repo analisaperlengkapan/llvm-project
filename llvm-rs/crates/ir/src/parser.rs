@@ -19178,8 +19178,10 @@ entry:
     #[test]
     fn pointer_byte_bitcasts_parse_and_the_verifier_checks_their_size() {
         // castIsValid accepts a pointer to or from a byte of any width; only
-        // the verifier compares sizes, under the module's data layout.
-        let source = "@g = global b32 bitcast (ptr null to b32)\n\
+        // the verifier compares sizes, under the module's data layout. (A
+        // null pointer would fold to `b32 0`, as in C++, so the constant
+        // casts a global.)
+        let source = "@g = global b32 bitcast (ptr @g to b32)\n\
                       define b64 @f(ptr %p) {\n  %x = bitcast ptr %p to b64\n  ret b64 %x\n}\n\
                       define b32 @h(ptr %p) {\n  %x = bitcast ptr %p to b32\n  ret b32 %x\n}\n";
         let module = parse_module(source).expect("pointer/byte bitcasts parse");

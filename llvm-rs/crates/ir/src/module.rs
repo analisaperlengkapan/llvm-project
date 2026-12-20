@@ -8568,6 +8568,37 @@ impl Module {
                 if matches!(op, CastOp::BitCast) && self.constant(value).ty == ty {
                     return Some(value);
                 }
+                // ConstantFoldCastInstruction, before any opcode: poison
+                // stays poison, undef stays undef (zero for the extensions
+                // and integer conversions), and a null value casts to the
+                // null value of the target, except through addrspacecast.
+                // The parser builds an all-zero aggregate as
+                // `zeroinitializer`, so one look at the kind is enough.
+                match self.constant(value).kind {
+                    ConstKind::Poison => return Some(self.const_poison(ty)),
+                    ConstKind::Undef => {
+                        return Some(
+                            if matches!(
+                                op,
+                                CastOp::ZExt | CastOp::SExt | CastOp::UIToFP | CastOp::SIToFP
+                            ) {
+                                self.const_null_value(ty)
+                            } else {
+                                self.const_undef(ty)
+                            },
+                        );
+                    }
+                    ConstKind::Int(0)
+                    | ConstKind::Float(0)
+                    | ConstKind::Float128(0)
+                    | ConstKind::Null
+                    | ConstKind::ZeroInitializer
+                        if *op != CastOp::AddrSpaceCast =>
+                    {
+                        return Some(self.const_null_value(ty));
+                    }
+                    _ => {}
+                }
                 let kind = self.constant(value).kind.clone();
                 match op {
                     CastOp::Trunc | CastOp::ZExt => {
@@ -8825,6 +8856,27 @@ impl Module {
     /// Creates a null constant.
     pub fn const_null(&mut self, ty: TypeId) -> ConstId {
         self.add_constant(Constant::new(ty, ConstKind::Null))
+    }
+
+    /// `Constant::getNullValue`: 0, +0.0, `null`, or `zeroinitializer`, as
+    /// the bitcode reader's null record builds them (a vector of pointers
+    /// is `null`, printed as a splat).
+    pub fn const_null_value(&mut self, ty: TypeId) -> ConstId {
+        match self.types.get(ty) {
+            Type::Int(_) | Type::Byte(_) => self.const_int(ty, 0),
+            Type::Float(FloatKind::X86Fp80 | FloatKind::Fp128 | FloatKind::PpcFp128) => {
+                self.const_float128(ty, 0)
+            }
+            Type::Float(_) => self.const_float_bits(ty, 0),
+            Type::Vector { elem, .. } if matches!(self.types.get(*elem), Type::Pointer(_)) => {
+                self.const_null(ty)
+            }
+            Type::Array { .. }
+            | Type::Struct { .. }
+            | Type::Vector { .. }
+            | Type::Target { .. } => self.const_zero(ty),
+            _ => self.const_null(ty),
+        }
     }
 
     /// Creates an `undef` constant.

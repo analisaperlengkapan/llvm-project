@@ -5429,6 +5429,68 @@ fn validates_safestack_and_builtin_positions() {
     );
 }
 
+/// ConstantFoldCastInstruction folds a cast of poison, undef or a null
+/// value before looking at the opcode; the outputs are C++ llvm-as and
+/// llvm-dis's.
+#[test]
+fn casts_of_null_undef_and_poison_fold_like_llvm() {
+    for (constant, folded) in [
+        ("i64 bitcast (<2 x i32> zeroinitializer to i64)", "i64 0"),
+        (
+            "<2 x i32> bitcast (i64 0 to <2 x i32>)",
+            "<2 x i32> zeroinitializer",
+        ),
+        ("i64 bitcast (<2 x float> zeroinitializer to i64)", "i64 0"),
+        (
+            "i128 bitcast (<4 x float> zeroinitializer to i128)",
+            "i128 0",
+        ),
+        (
+            "<2 x float> bitcast (i64 0 to <2 x float>)",
+            "<2 x float> zeroinitializer",
+        ),
+        ("i64 bitcast (<2 x i32> <i32 0, i32 0> to i64)", "i64 0"),
+        (
+            "<2 x ptr> inttoptr (<2 x i64> zeroinitializer to <2 x ptr>)",
+            "<2 x ptr> splat (ptr null)",
+        ),
+        (
+            "<2 x i64> ptrtoint (<2 x ptr> zeroinitializer to <2 x i64>)",
+            "<2 x i64> zeroinitializer",
+        ),
+        ("i32 ptrtoint (ptr addrspace(1) null to i32)", "i32 0"),
+        ("i8 trunc (i32 0 to i8)", "i8 0"),
+        ("i64 bitcast (<2 x i32> undef to i64)", "i64 undef"),
+        (
+            "<2 x i32> bitcast (i64 undef to <2 x i32>)",
+            "<2 x i32> undef",
+        ),
+        ("i32 ptrtoint (ptr poison to i32)", "i32 poison"),
+        ("ptr inttoptr (i64 undef to ptr)", "ptr undef"),
+        ("i8 trunc (i32 undef to i8)", "i8 undef"),
+        (
+            "ptr addrspacecast (ptr addrspace(1) undef to ptr)",
+            "ptr undef",
+        ),
+        // addrspacecast keeps a null value.
+        (
+            "ptr addrspacecast (ptr addrspace(1) null to ptr)",
+            "ptr addrspacecast (ptr addrspace(1) null to ptr)",
+        ),
+        // Not all zero: one lane is poison.
+        (
+            "i64 bitcast (<2 x i32> <i32 0, i32 poison> to i64)",
+            "i64 bitcast (<2 x i32> <i32 0, i32 poison> to i64)",
+        ),
+    ] {
+        let printed = roundtrip(&format!("@g = global {constant}\n"));
+        assert!(
+            printed.contains(&format!("@g = global {folded}\n")),
+            "{constant}:\n{printed}"
+        );
+    }
+}
+
 #[test]
 fn enforces_immarg_range_at_call_sites() {
     // immarg is for intrinsics only (verifyFunctionAttrs).
