@@ -8932,3 +8932,249 @@ fn uselistorder_label_counts_terminator_uses() {
     .expect("three uses of %b");
     assert_eq!(module.use_list_orders.len(), 1);
 }
+
+/// FoldBitCast: integer, byte and floating-point bits, element-wise vector
+/// casts, a scalar cast to a vector as a one-element vector, and splats of
+/// floating-point values (ConstantFP vectors in LLVM, unlike integer
+/// splats). The expected text is C++ llvm-as and llvm-dis's.
+#[test]
+fn bitcasts_of_constants_fold_like_fold_bit_cast() {
+    for (constant, folded) in [
+        ("i64 bitcast (double 1.0 to i64)", "i64 4607182418800017408"),
+        (
+            "double bitcast (i64 4607182418800017408 to double)",
+            "double 1.000000e+00",
+        ),
+        ("i32 bitcast (float 1.0 to i32)", "i32 1065353216"),
+        (
+            "float bitcast (i32 1065353216 to float)",
+            "float 1.000000e+00",
+        ),
+        (
+            "<2 x i32> bitcast (i64 5 to <2 x i32>)",
+            "<2 x i32> bitcast (<1 x i64> splat (i64 5) to <2 x i32>)",
+        ),
+        (
+            "i64 bitcast (<2 x i32> <i32 1, i32 2> to i64)",
+            "i64 bitcast (<2 x i32> <i32 1, i32 2> to i64)",
+        ),
+        (
+            "<4 x i16> bitcast (<2 x i32> <i32 1, i32 2> to <4 x i16>)",
+            "<4 x i16> bitcast (<2 x i32> <i32 1, i32 2> to <4 x i16>)",
+        ),
+        ("half bitcast (bfloat 1.0 to half)", "half 1.875000e+00"),
+        ("i16 bitcast (half 1.0 to i16)", "i16 15360"),
+        ("half bitcast (i16 15360 to half)", "half 1.000000e+00"),
+        (
+            "<2 x float> bitcast (<2 x i32> <i32 1065353216, i32 0> to <2 x float>)",
+            "<2 x float> <float 1.000000e+00, float 0.000000e+00>",
+        ),
+        (
+            "i64 bitcast (double -0.0 to i64)",
+            "i64 -9223372036854775808",
+        ),
+        (
+            "i32 bitcast (<2 x i16> <i16 1, i16 2> to i32)",
+            "i32 bitcast (<2 x i16> <i16 1, i16 2> to i32)",
+        ),
+        ("fp128 bitcast (i128 1 to fp128)", "fp128 6.475180e-4966"),
+        (
+            "i128 bitcast (fp128 0xL00000000000000003FFF000000000000 to i128)",
+            "i128 85065399433376081038215121361612832768",
+        ),
+        (
+            "<1 x i64> bitcast (double 1.0 to <1 x i64>)",
+            "<1 x i64> splat (i64 4607182418800017408)",
+        ),
+        (
+            "i64 bitcast (<1 x double> <double 1.0> to i64)",
+            "i64 4607182418800017408",
+        ),
+        (
+            "<2 x i32> bitcast (<1 x i64> <i64 5> to <2 x i32>)",
+            "<2 x i32> bitcast (<1 x i64> splat (i64 5) to <2 x i32>)",
+        ),
+        (
+            "i8 bitcast (<8 x i1> <i1 1, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0> to i8)",
+            "i8 bitcast (<8 x i1> <i1 true, i1 false, i1 false, i1 false, i1 false, i1 false, i1 false, i1 false> to i8)",
+        ),
+        (
+            "<8 x i1> bitcast (i8 3 to <8 x i1>)",
+            "<8 x i1> bitcast (<1 x i8> splat (i8 3) to <8 x i1>)",
+        ),
+        ("i32 bitcast (i32 -1 to i32)", "i32 -1"),
+        (
+            "<2 x i32> bitcast (i64 -1 to <2 x i32>)",
+            "<2 x i32> splat (i32 -1)",
+        ),
+        (
+            "x86_fp80 bitcast (i80 1 to x86_fp80)",
+            "x86_fp80 3.645200e-4951",
+        ),
+        (
+            "i80 bitcast (x86_fp80 0xK3FFF8000000000000000 to i80)",
+            "i80 302222231531620438900736",
+        ),
+        (
+            "fp128 bitcast (ppc_fp128 0xM3FF00000000000000000000000000000 to fp128)",
+            "fp128 f0x00000000000000003FF0000000000000",
+        ),
+        (
+            "ppc_fp128 bitcast (i128 1 to ppc_fp128)",
+            "ppc_fp128 bitcast (i128 1 to ppc_fp128)",
+        ),
+        (
+            "i128 bitcast (ppc_fp128 0xM3FF00000000000000000000000000000 to i128)",
+            "i128 bitcast (ppc_fp128 1.000000e+00 to i128)",
+        ),
+        ("b32 bitcast (i32 7 to b32)", "b32 7"),
+        ("i32 bitcast (b32 7 to i32)", "i32 7"),
+        ("float bitcast (b32 7 to float)", "float 9.809080e-45"),
+        ("b32 bitcast (float 1.0 to b32)", "b32 1065353216"),
+        (
+            "double bitcast (<1 x i64> <i64 5> to double)",
+            "double bitcast (<1 x i64> splat (i64 5) to double)",
+        ),
+        (
+            "<2 x b8> bitcast (i16 7 to <2 x b8>)",
+            "<2 x b8> bitcast (<1 x i16> splat (i16 7) to <2 x b8>)",
+        ),
+        (
+            "ppc_fp128 bitcast (fp128 0xL00000000000000003FFF000000000000 to ppc_fp128)",
+            "ppc_fp128 f0x3FFF0000000000000000000000000000",
+        ),
+        ("float bitcast (i32 -1 to float)", "float -nan(0x3FFFFF)"),
+        (
+            "<2 x float> bitcast (<2 x i32> splat (i32 -1) to <2 x float>)",
+            "<2 x float> splat (float -nan(0x3FFFFF))",
+        ),
+        ("i32 bitcast (float 0xFFFFFFFFE0000000 to i32)", "i32 -1"),
+        (
+            "<2 x double> bitcast (<4 x i32> <i32 0, i32 1072693248, i32 0, i32 1072693248> to <2 x double>)",
+            "<2 x double> bitcast (<4 x i32> <i32 0, i32 1072693248, i32 0, i32 1072693248> to <2 x double>)",
+        ),
+        (
+            "<2 x float> bitcast (<2 x i32> <i32 1065353216, i32 1> to <2 x float>)",
+            "<2 x float> <float 1.000000e+00, float 1.401300e-45>",
+        ),
+        (
+            "<2 x i32> bitcast (<2 x float> <float 1.0, float 2.0> to <2 x i32>)",
+            "<2 x i32> <i32 1065353216, i32 1073741824>",
+        ),
+        (
+            "<2 x half> bitcast (<2 x bfloat> <bfloat 1.0, bfloat 2.0> to <2 x half>)",
+            "<2 x half> <half 1.875000e+00, half 2.000000e+00>",
+        ),
+        (
+            "<4 x i32> bitcast (<4 x float> splat (float 1.0) to <4 x i32>)",
+            "<4 x i32> splat (i32 1065353216)",
+        ),
+        (
+            "<2 x i64> bitcast (<4 x float> splat (float 1.0) to <2 x i64>)",
+            "<2 x i64> bitcast (<4 x float> splat (float 1.000000e+00) to <2 x i64>)",
+        ),
+        (
+            "i32 bitcast (<1 x float> <float 1.0> to i32)",
+            "i32 1065353216",
+        ),
+        (
+            "double bitcast (<1 x i64> <i64 5> to double)",
+            "double bitcast (<1 x i64> splat (i64 5) to double)",
+        ),
+        (
+            "<1 x double> bitcast (i64 5 to <1 x double>)",
+            "<1 x double> splat (double 2.470330e-323)",
+        ),
+        (
+            "<2 x float> bitcast (double 1.0 to <2 x float>)",
+            "<2 x float> bitcast (<1 x double> splat (double 1.000000e+00) to <2 x float>)",
+        ),
+        (
+            "i64 bitcast (<2 x float> splat (float 1.0) to i64)",
+            "i64 bitcast (<2 x float> splat (float 1.000000e+00) to i64)",
+        ),
+        (
+            "<2 x i32> bitcast (<2 x float> <float 1.0, float undef> to <2 x i32>)",
+            "<2 x i32> <i32 1065353216, i32 undef>",
+        ),
+        (
+            "<2 x i32> bitcast (<2 x float> <float 1.0, float poison> to <2 x i32>)",
+            "<2 x i32> <i32 1065353216, i32 poison>",
+        ),
+        (
+            "<2 x i32> bitcast (<2 x float> <float 1.0, float 0.0> to <2 x i32>)",
+            "<2 x i32> <i32 1065353216, i32 0>",
+        ),
+        (
+            "<2 x i32> bitcast (<2 x float> <float -0.0, float 0.0> to <2 x i32>)",
+            "<2 x i32> <i32 -2147483648, i32 0>",
+        ),
+        (
+            "<2 x i8> bitcast (<2 x b8> <b8 1, b8 2> to <2 x i8>)",
+            "<2 x i8> <i8 1, i8 2>",
+        ),
+        ("i8 bitcast (<1 x b8> <b8 3> to i8)", "i8 3"),
+        (
+            "<4 x i8> bitcast (i32 -1 to <4 x i8>)",
+            "<4 x i8> splat (i8 -1)",
+        ),
+        (
+            "float bitcast (<2 x i16> splat (i16 -1) to float)",
+            "float -nan(0x3FFFFF)",
+        ),
+        (
+            "i80 bitcast (x86_fp80 0xK3FFF8000000000000000 to i80)",
+            "i80 302222231531620438900736",
+        ),
+        (
+            "x86_fp80 bitcast (i80 302222231531620438900736 to x86_fp80)",
+            "x86_fp80 1.000000e+00",
+        ),
+        (
+            "i128 bitcast (fp128 0xL00000000000000003FFF000000000000 to i128)",
+            "i128 85065399433376081038215121361612832768",
+        ),
+        (
+            "fp128 bitcast (i128 85065399433376081038215121361612832768 to fp128)",
+            "fp128 1.000000e+00",
+        ),
+        (
+            "<2 x i64> bitcast (<2 x double> <double 1.0, double 2.0> to <2 x i64>)",
+            "<2 x i64> <i64 4607182418800017408, i64 4611686018427387904>",
+        ),
+        (
+            "<1 x i128> bitcast (fp128 0xL00000000000000003FFF000000000000 to <1 x i128>)",
+            "<1 x i128> splat (i128 85065399433376081038215121361612832768)",
+        ),
+        (
+            "<2 x i32> bitcast (<2 x i32> <i32 1, i32 2> to <2 x i32>)",
+            "<2 x i32> <i32 1, i32 2>",
+        ),
+        (
+            "fp128 bitcast (ppc_fp128 0xM3FF00000000000000000000000000000 to fp128)",
+            "fp128 f0x00000000000000003FF0000000000000",
+        ),
+        (
+            "ppc_fp128 bitcast (fp128 0xL00000000000000003FFF000000000000 to ppc_fp128)",
+            "ppc_fp128 f0x3FFF0000000000000000000000000000",
+        ),
+        (
+            "ppc_fp128 bitcast (fp128 0xL0123456789ABCDEF0FEDCBA987654321 to ppc_fp128)",
+            "ppc_fp128 f0x0FEDCBA9876543210123456789ABCDEF",
+        ),
+        (
+            "ppc_fp128 bitcast (fp128 0xL00000000000000004000000000000000 to ppc_fp128)",
+            "ppc_fp128 f0x40000000000000000000000000000000",
+        ),
+        (
+            "fp128 bitcast (ppc_fp128 0xM3FF0000000000000BC90000000000000 to fp128)",
+            "fp128 f0xBC900000000000003FF0000000000000",
+        ),
+    ] {
+        let printed = roundtrip(&format!("@g = global {constant}\n"));
+        assert!(
+            printed.contains(&format!("@g = global {folded}\n")),
+            "{constant}:\n{printed}"
+        );
+    }
+}
