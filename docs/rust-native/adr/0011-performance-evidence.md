@@ -107,22 +107,32 @@ with an output change.
 `cargo xtask perf-guard <base>` measures base and head on the same machine,
 in the same job, interleaved (base, head, base, head, ...).
 
-- **What is gated**, for every guard input and both tools:
-  - instructions (median of 3) and peak heap (median of 2): a regression
-    is head/base − 1 > **1%**;
-  - peak RSS (minimum of 11): a regression is head/base − 1 > **3%**.
-- **Why RSS gets 3%.** Mapped code enters peak RSS in 64 KiB fault-around
-  blocks. One block is about 0.9% of the smallest guarded RSS, about 7 MiB.
-  The RSS of a given binary is deterministic, but an unrelated change to
-  the code layout can move it by a block. Instructions and heap measure the
-  work itself, with no such step, so they get the tighter limit.
+- **What is gated**, for both tools:
+  - instructions (median of 3) and peak heap (median of 2), on every guard
+    input: a regression is head/base − 1 > **1%**;
+  - peak RSS (minimum of 11), on the guard inputs the manifest marks
+    `rss_gate` (`rustc-debug`): a regression is head/base − 1 > **3%**.
+- **Why RSS gets 3%, and only on the large input.** The binary's mapped
+  code is part of peak RSS, and the kernel maps it in fault-around blocks
+  around the pages the run touches. The RSS of a given binary is
+  deterministic, but moving code moves that part by whole blocks: on
+  2026-12-20, a change that only shrank `.text` by 23 KiB moved peak RSS
+  by +384 KiB on `mixed-1000` (+4.6%) and −384 KiB on `rustc-debug`
+  (−0.9%), and builds before and after PR #25 differed by 788 KiB on
+  `mixed-1000` (−8.7%). Such steps are 5 to 10% of the small inputs'
+  7 to 9 MiB, more than any useful tolerance, and under 2% of
+  `rustc-debug`'s 41 MiB. So peak RSS is gated where a layout step stays
+  well under the tolerance, and reported for the other inputs. Real
+  allocation growth is caught on every input by the peak heap, which has
+  no such step and gets the tighter limit, like instructions.
 - **Invalid measurement:** the repeats of a gated value spread by more than
   0.5% ((max − min) / min). Then the guard exits 2 instead of judging
   noise. A deterministic metric that does not repeat means the environment
   is wrong.
 - **Exit status:** 0 pass, 1 regression, 2 invalid or not measurable.
-- **What is reported but not gated:** `.text` bytes, every sample, the
-  spreads, and whether base and head wrote the same output.
+- **What is reported but not gated:** peak RSS of the inputs without
+  `rss_gate`, `.text` bytes, every sample, the spreads, and whether base
+  and head wrote the same output.
 - **Where the report goes:** a JSON file and a Markdown table. CI appends
   the table to the job summary.
 - **Rule R2** in AGENTS.md states these limits.

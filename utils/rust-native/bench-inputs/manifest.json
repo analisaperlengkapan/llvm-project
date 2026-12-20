@@ -1,5 +1,5 @@
 {
- "about": "Benchmark inputs (ADR-0011). Each is generated from this repository by its command, run from the repository root; {out} is the output path, {src} this directory, {scratch} a fresh working directory. `guard`: measured by the per-PR perf guard. `adr_0007_gate`: the input the ADR-0007 milestone gate is judged on.",
+ "about": "Benchmark inputs (ADR-0011). Each is generated from this repository by its command, run from the repository root; {out} is the output path, {src} this directory, {scratch} a fresh working directory. `guard`: measured by the per-PR perf guard. `rss_gate`: its peak RSS is gated too (ADR-0011). `adr_0007_gate`: the input the ADR-0007 milestone gate is judged on.",
  "inputs": [
   {
    "name": "mixed-1000",
@@ -13,7 +13,8 @@
    "about": "a 90-line Rust program compiled by the pinned rustc at opt-level=0 with full debug info: 815 functions, about 57,000 metadata nodes",
    "generate": ["rustc", "--edition", "2024", "-C", "opt-level=0", "-C", "debuginfo=2", "-C", "codegen-units=1", "--remap-path-prefix", "{src}=/bench-inputs", "--remap-path-prefix", "{scratch}=/bench-scratch", "--emit", "llvm-ir", "-o", "{out}", "{src}/rustc_debug.rs"],
    "requires_rustc": true,
-   "guard": true
+   "guard": true,
+   "rss_gate": true
   },
   {
    "name": "metadata-4000",

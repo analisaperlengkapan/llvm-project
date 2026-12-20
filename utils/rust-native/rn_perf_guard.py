@@ -11,12 +11,14 @@ Rule R2 forbids regressions; ADR-0011 defines the guard:
     on the bitcode C++ llvm-as writes):
       - instructions executed (cachegrind I refs), median of --runs, +1%;
       - peak heap (DHAT t-gmax), median of --heap-runs, +1%;
-      - peak RSS (fresh copy, ASLR off, one CPU), minimum of --rss-runs,
-        +3%: mapped code enters it in 64 KiB fault-around blocks, about 0.9%
-        of the smallest guarded RSS, so an unrelated layout shift moves it
-        by one block;
-  * reported, not gated: each tool's .text bytes, the spread of the repeated
-    measurements, and whether base and head wrote the same output;
+      - peak RSS (fresh copy on a tmpfs, ASLR off, one CPU), minimum of
+        --rss-runs, +3%, on the inputs the manifest marks `rss_gate`: the
+        binary's mapped code is part of it, and moving code moves that part
+        by whole fault-around blocks (384 to 788 KiB measured), which is
+        under 2% of the large rustc input but 5 to 10% of the small ones;
+  * reported, not gated: peak RSS of the other inputs, each tool's .text
+    bytes, the spread of the repeated measurements, and whether base and
+    head wrote the same output;
   * a gated metric whose repeated measurements spread by more than
     --max-spread is not a valid measurement: the guard fails with exit
     status 2 rather than judge noise.
@@ -85,9 +87,11 @@ def main() -> int:
               f"{case['base']:,.0f} -> {case['head']:,.0f} ({100 * case['change']:+.2f}%)")
     verdict = "INVALID" if invalid else ("FAIL" if regressions else "PASS")
     report["verdict"] = verdict
+    gated = sum(1 for case in report["cases"] if case["gated"])
     print(f"rn_perf_guard: {verdict}: {len(regressions)} regressions (beyond "
           f"{100 * args.tolerance:g}% for instructions and heap, {100 * args.rss_tolerance:g}% "
-          f"for peak RSS), {len(invalid)} invalid measurements, {len(report['cases'])} gated values")
+          f"for peak RSS on the rss_gate inputs), {len(invalid)} invalid measurements, "
+          f"{gated} gated values")
     if args.json:
         args.json.parent.mkdir(parents=True, exist_ok=True)
         args.json.write_text(json.dumps(report, indent=1, default=str) + "\n")
@@ -155,14 +159,16 @@ def guard(args, inputs: dict[str, dict]) -> dict:
                     base, head = summarize(samples["base"]), summarize(samples["head"])
                     change = head / base - 1
                     base_spread, head_spread = m.spread(samples["base"]), m.spread(samples["head"])
+                    gated = metric != "peak RSS KiB" or bool(inputs[name].get("rss_gate"))
                     report["cases"].append({
                         "input": name, "tool": tool, "metric": metric,
                         "base": base, "head": head, "change": change,
                         "base_samples": samples["base"], "head_samples": samples["head"],
                         "base_spread": base_spread, "head_spread": head_spread,
                         "tolerance": tolerance,
-                        "invalid": max(base_spread, head_spread) > args.max_spread,
-                        "regression": change > tolerance,
+                        "gated": gated,
+                        "invalid": gated and max(base_spread, head_spread) > args.max_spread,
+                        "regression": gated and change > tolerance,
                     })
     return report
 
@@ -176,6 +182,7 @@ def print_table(report: dict) -> None:
     for case in report["cases"]:
         flag = "  REGRESSION" if case["regression"] else ""
         flag += "  INVALID" if case["invalid"] else ""
+        flag += "" if case["gated"] else "  (reported, not gated)"
         print(f"{case['input']:<20}{case['tool']:<15}{case['metric']:<14}{case['base']:>16,.0f}"
               f"{case['head']:>16,.0f}{100 * case['change']:>+8.2f}%{flag}")
     changed = [f"{o['input']}/{o['tool']}" for o in report["outputs"] if not o["same"]]
@@ -190,8 +197,9 @@ def markdown(report: dict) -> str:
         f"**{report.get('verdict', '?')}**. Instructions (median of {report['settings']['runs']} "
         f"cachegrind runs) and peak heap (median of {report['settings']['heap_runs']} DHAT runs) fail "
         f"above +{100 * report['settings']['tolerance']:g}%; peak RSS (minimum of "
-        f"{report['settings']['rss_runs']} runs, fresh copies, ASLR off) above "
-        f"+{100 * report['settings']['rss_tolerance']:g}%. One CPU.",
+        f"{report['settings']['rss_runs']} runs, fresh copies on a tmpfs, ASLR off) above "
+        f"+{100 * report['settings']['rss_tolerance']:g}% on the inputs marked `rss_gate`; on the "
+        "others it is reported only. One CPU.",
         "",
         "| input | tool | metric | base | head | change | spread base / head |",
         "| --- | --- | --- | ---: | ---: | ---: | ---: |",
@@ -199,6 +207,7 @@ def markdown(report: dict) -> str:
     for case in report["cases"]:
         mark = " **regression**" if case["regression"] else ""
         mark += " **invalid**" if case["invalid"] else ""
+        mark += "" if case["gated"] else " (not gated)"
         lines.append(f"| {case['input']} | {case['tool']} | {case['metric']} | {case['base']:,.0f} | "
                      f"{case['head']:,.0f} | {100 * case['change']:+.2f}%{mark} | "
                      f"{100 * case['base_spread']:.2f}% / {100 * case['head_spread']:.2f}% |")

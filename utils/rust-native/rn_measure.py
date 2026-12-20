@@ -341,6 +341,7 @@ def materialize(names: list[str] | None, out_dir: Path) -> dict[str, dict]:
             "about": entry["about"],
             "guard": entry.get("guard", False),
             "adr_0007_gate": entry.get("adr_0007_gate", False),
+            "rss_gate": entry.get("rss_gate", False),
         }
     if names is not None:
         missing = sorted(set(names) - set(inputs))

@@ -26,7 +26,7 @@ Keep it short: details live in `docs/rust-native/`.
   `-D warnings`, tests), the differential check, the lit ledger ratchet (no test
   that passed may fail), determinism (same output twice, 1 vs N threads),
   the perf guard (ADR-0011: no regression over 1% in instructions or
-  heap, 3% in peak RSS), the scaling probe (no tool grows
+  heap, 3% in peak RSS on the rustc input), the scaling probe (no tool grows
   faster than its input), and the unsafe ratchet (`unsafe_code`
   is forbidden; exceptions need an ADR). Changes reach `rust-native` only
   through pull requests from `rn/*` branches, merged once `gate` and
