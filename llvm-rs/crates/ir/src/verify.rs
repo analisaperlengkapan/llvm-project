@@ -1836,7 +1836,25 @@ impl ParamKinds {
     }
 }
 
-/// The `ParamKinds` of one parameter's attributes, groups included.
+/// The `ParamKinds` bit of one attribute's text.
+fn param_kind_bit(text: &str) -> u16 {
+    match text.split(['(', ' ', '=']).next().unwrap_or("") {
+        "nest" => ParamKinds::NEST,
+        "returned" => ParamKinds::RETURNED,
+        "sret" => ParamKinds::SRET,
+        "swiftself" => ParamKinds::SWIFTSELF,
+        "swiftasync" => ParamKinds::SWIFTASYNC,
+        "swifterror" => ParamKinds::SWIFTERROR,
+        "inalloca" => ParamKinds::INALLOCA,
+        "immarg" => ParamKinds::IMMARG,
+        "elementtype" => ParamKinds::ELEMENTTYPE,
+        _ => 0,
+    }
+}
+
+/// The `ParamKinds` of one parameter's attributes, groups included. Each
+/// call site has its own list, so a miss reads the texts in place and
+/// collects group texts only when the list names a group.
 fn param_kinds(module: &Module, attrs: &[Attribute], checked: &mut AttrCheckCache) -> ParamKinds {
     if attrs.is_empty() {
         return ParamKinds::default();
@@ -1847,22 +1865,25 @@ fn param_kinds(module: &Module, attrs: &[Attribute], checked: &mut AttrCheckCach
     if key == Some(identity) {
         return kinds;
     }
-    let mut texts = Vec::new();
-    collect_effective_attribute_texts(module, attrs, 0, &mut texts);
     let mut bits = 0;
-    for text in texts {
-        bits |= match text.split(['(', ' ', '=']).next().unwrap_or("") {
-            "nest" => ParamKinds::NEST,
-            "returned" => ParamKinds::RETURNED,
-            "sret" => ParamKinds::SRET,
-            "swiftself" => ParamKinds::SWIFTSELF,
-            "swiftasync" => ParamKinds::SWIFTASYNC,
-            "swifterror" => ParamKinds::SWIFTERROR,
-            "inalloca" => ParamKinds::INALLOCA,
-            "immarg" => ParamKinds::IMMARG,
-            "elementtype" => ParamKinds::ELEMENTTYPE,
-            _ => 0,
-        };
+    let mut groups = false;
+    for attr in attrs {
+        if is_group_ref(&attr.0) {
+            groups = true;
+        } else {
+            bits |= param_kind_bit(attr.0.trim());
+        }
+    }
+    if groups {
+        let mut texts = Vec::new();
+        for attr in attrs {
+            if let Some(number) = group_ref_number(&attr.0) {
+                collect_group_texts(module, number, 1, &mut texts);
+            }
+        }
+        for text in texts {
+            bits |= param_kind_bit(text);
+        }
     }
     let kinds = ParamKinds(bits);
     checked.param_kinds.entries[slot] = (Some(identity), kinds);
