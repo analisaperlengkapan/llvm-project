@@ -5632,3 +5632,20 @@ fn writes_a_floating_point_splat_that_a_bitcast_folded_to() {
     );
     assert_eq!(first, second);
 }
+
+/// The reader parses the data layout after its upgrade, like C++'s
+/// ResolveDataLayout, and fails with DataLayout::parse's message.
+#[test]
+fn reader_rejects_an_invalid_data_layout() {
+    let mut module = parse_module("@g = global i32 0\n").expect("parse module");
+    module.data_layout = Some("e-garbage".to_string());
+    let bytes = write_bitcode(&mut module).expect("write bitcode");
+    let error = read_bitcode(&bytes).expect_err("an invalid layout");
+    assert!(
+        error.to_string().contains("unknown specifier 'g'"),
+        "{error}"
+    );
+    module.data_layout = Some("e-m:e-i64:64".to_string());
+    let bytes = write_bitcode(&mut module).expect("write bitcode");
+    read_bitcode(&bytes).expect("a valid layout");
+}

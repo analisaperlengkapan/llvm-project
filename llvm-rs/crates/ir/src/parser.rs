@@ -16979,8 +16979,12 @@ define void @g(ptr %p) {
 
     #[test]
     fn atomic_explicit_alignment_skips_struct_layout() {
+        // DataLayout::parse rejects a zero ABI alignment, as C++ does, so no
+        // layout can make the struct's own alignment fail.
+        let error =
+            parse_module("target datalayout = \"i32:0\"\n").expect_err("a zero ABI alignment");
+        assert_eq!(error.message, "ABI alignment must be non-zero");
         let source = r#"
-target datalayout = "i32:0"
 define void @rmw(ptr %p) {
 entry:
   %a = atomicrmw xchg ptr %p, { i32 } zeroinitializer seq_cst, align 4

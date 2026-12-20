@@ -11547,37 +11547,281 @@ impl Module {
 
 const MAX_POINTER_BITS: u64 = (1 << 24) - 1;
 
-pub(crate) fn validate_data_layout(layout: &str) -> core::result::Result<(), String> {
-    const MAX_ADDRSPACE: u64 = (1 << 24) - 1;
-    for part in layout.split('-') {
-        if let Some(rest) = part.strip_prefix('A').or_else(|| part.strip_prefix('P')) {
-            if !matches!(rest.parse::<u64>(), Ok(value) if value <= MAX_ADDRSPACE) {
-                return Err("address space must be a 24-bit integer".to_string());
-            }
-            continue;
+/// `DataLayout::parse`, for its errors and their messages: the parser and
+/// the bitcode reader reject what it rejects, and the layout itself is read
+/// where it is used.
+pub fn validate_data_layout(layout: &str) -> core::result::Result<(), String> {
+    if layout.is_empty() {
+        return Ok(());
+    }
+    let mut names = FastHashSet::default();
+    for spec in layout.split('-') {
+        if spec.is_empty() {
+            return Err("empty specification is not allowed".to_string());
         }
-        let Some((name, rest)) = part.split_once(':') else {
-            continue;
+        validate_layout_spec(spec, &mut names)?;
+    }
+    Ok(())
+}
+
+fn layout_format_error(format: &str) -> String {
+    format!("malformed specification, must be of the form \"{format}\"")
+}
+
+/// `to_integer(Str, Value, 10)` into an `unsigned`: decimal digits only.
+fn layout_integer(text: &str) -> Option<u32> {
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+const LAYOUT_24_BITS: u32 = (1 << 24) - 1;
+
+/// DataLayout.cpp's parseAddrSpace.
+fn layout_addrspace(text: &str) -> core::result::Result<u32, String> {
+    if text.is_empty() {
+        return Err("address space component cannot be empty".to_string());
+    }
+    match layout_integer(text) {
+        Some(value) if value <= LAYOUT_24_BITS => Ok(value),
+        _ => Err("address space must be a 24-bit integer".to_string()),
+    }
+}
+
+/// DataLayout.cpp's parseAddrSpaceAndName: `<number>`, `(<name>)` or
+/// `<number>(<name>)`.
+fn layout_addrspace_and_name(text: &str) -> core::result::Result<(u32, &str), String> {
+    if text.is_empty() {
+        return Err("address space component cannot be empty".to_string());
+    }
+    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    let mut addrspace = 0;
+    if digits > 0 {
+        match text[..digits].parse::<u32>() {
+            Ok(value) if value <= LAYOUT_24_BITS => addrspace = value,
+            _ => return Err("address space must be a 24-bit integer".to_string()),
+        }
+    }
+    let rest = &text[digits..];
+    if rest.is_empty() {
+        return Ok((addrspace, ""));
+    }
+    if !rest.starts_with('(') {
+        return Err("address space must be a 24-bit integer".to_string());
+    }
+    if !rest.ends_with(')') || rest.len() == 2 {
+        return Err("Expected `( address space name )`".to_string());
+    }
+    let name = &rest[1..rest.len() - 1];
+    if matches!(name, "P" | "G" | "A") {
+        return Err("Cannot use predefined address space names P/G/A in data layout".to_string());
+    }
+    Ok((addrspace, name))
+}
+
+/// DataLayout.cpp's parseSize.
+fn layout_size(text: &str, name: &str) -> core::result::Result<u32, String> {
+    if text.is_empty() {
+        return Err(format!("{name} component cannot be empty"));
+    }
+    match layout_integer(text) {
+        Some(value) if value != 0 && value <= LAYOUT_24_BITS => Ok(value),
+        _ => Err(format!("{name} must be a non-zero 24-bit integer")),
+    }
+}
+
+/// DataLayout.cpp's parseAlignment: the alignment in bytes.
+fn layout_alignment(text: &str, name: &str, allow_zero: bool) -> core::result::Result<u32, String> {
+    if text.is_empty() {
+        return Err(format!("{name} alignment component cannot be empty"));
+    }
+    let value = match layout_integer(text) {
+        Some(value) if value <= u32::from(u16::MAX) => value,
+        _ => return Err(format!("{name} alignment must be a 16-bit integer")),
+    };
+    if value == 0 {
+        return if allow_zero {
+            Ok(1)
+        } else {
+            Err(format!("{name} alignment must be non-zero"))
         };
-        if name == "A" || name == "P" {
-            if !matches!(rest.parse::<u64>(), Ok(value) if value <= MAX_ADDRSPACE) {
-                return Err("address space must be a 24-bit integer".to_string());
-            }
-            continue;
-        }
-        let Some(addrspace) = parse_pointer_addrspace(name) else {
-            continue;
+    }
+    if value % 8 != 0 || !(value / 8).is_power_of_two() {
+        return Err(format!(
+            "{name} alignment must be a power of two times the byte width"
+        ));
+    }
+    Ok(value / 8)
+}
+
+/// The optional preferred alignment of a spec, at least its ABI alignment.
+fn layout_preferred(component: Option<&str>, abi: u32) -> core::result::Result<(), String> {
+    let preferred = match component {
+        Some(text) => layout_alignment(text, "preferred", false)?,
+        None => abi,
+    };
+    if preferred < abi {
+        return Err("preferred alignment cannot be less than the ABI alignment".to_string());
+    }
+    Ok(())
+}
+
+/// DataLayout::parseSpecification.
+fn validate_layout_spec<'a>(
+    spec: &'a str,
+    names: &mut FastHashSet<&'a str>,
+) -> core::result::Result<(), String> {
+    if let Some(rest) = spec.strip_prefix("ni") {
+        let Some(rest) = rest.strip_prefix(':') else {
+            return Err(layout_format_error(
+                "ni:<address space>[:<address space>]...",
+            ));
         };
-        if u64::from(addrspace) > MAX_ADDRSPACE {
-            return Err("address space must be a 24-bit integer".to_string());
+        for text in rest.split(':') {
+            if layout_addrspace(text)? == 0 {
+                return Err("address space 0 cannot be non-integral".to_string());
+            }
         }
-        let size = rest
-            .split(':')
-            .next()
-            .and_then(|value| value.parse::<u64>().ok());
-        if !matches!(size, Some(size) if size != 0 && size <= MAX_POINTER_BITS) {
-            return Err("pointer size must be a non-zero 24-bit integer".to_string());
+        return Ok(());
+    }
+    if spec == "ve" {
+        return Ok(());
+    }
+    let Some(specifier) = spec.chars().next() else {
+        return Err("empty specification is not allowed".to_string());
+    };
+    let rest = &spec[specifier.len_utf8()..];
+    match specifier {
+        'i' | 'f' | 'v' => {
+            // [ifv]<size>:<abi>[:<pref>]
+            let components: Vec<&str> = rest.split(':').collect();
+            if !(2..=3).contains(&components.len()) {
+                return Err(layout_format_error(&format!(
+                    "{specifier}<size>:<abi>[:<pref>]"
+                )));
+            }
+            let bits = layout_size(components[0], "size")?;
+            let abi = layout_alignment(components[1], "ABI", false)?;
+            if specifier == 'i' && bits == 8 && abi != 1 {
+                return Err("i8 must be 8-bit aligned".to_string());
+            }
+            layout_preferred(components.get(2).copied(), abi)
         }
+        'a' => {
+            // a<size>:<abi>[:<pref>], where a size must be zero.
+            let components: Vec<&str> = rest.split(':').collect();
+            if !(2..=3).contains(&components.len()) {
+                return Err(layout_format_error("a:<abi>[:<pref>]"));
+            }
+            if !components[0].is_empty() && layout_integer(components[0]) != Some(0) {
+                return Err("size must be zero".to_string());
+            }
+            let abi = layout_alignment(components[1], "ABI", true)?;
+            layout_preferred(components.get(2).copied(), abi)
+        }
+        'p' => validate_pointer_spec(rest, names),
+        's' => Ok(()),
+        'e' | 'E' => {
+            if rest.is_empty() {
+                Ok(())
+            } else {
+                Err("malformed specification, must be just 'e' or 'E'".to_string())
+            }
+        }
+        'n' => {
+            for text in rest.split(':') {
+                layout_size(text, "size")?;
+            }
+            Ok(())
+        }
+        'S' => {
+            if rest.is_empty() {
+                return Err(layout_format_error("S<size>"));
+            }
+            layout_alignment(rest, "stack natural", false).map(drop)
+        }
+        'F' => {
+            let Some(kind) = rest.chars().next() else {
+                return Err(layout_format_error("F<type><abi>"));
+            };
+            if kind != 'i' && kind != 'n' {
+                return Err(format!("unknown function pointer alignment type '{kind}'"));
+            }
+            layout_alignment(&rest[kind.len_utf8()..], "ABI", false).map(drop)
+        }
+        'P' | 'A' | 'G' => {
+            if rest.is_empty() {
+                return Err(layout_format_error(&format!("{specifier}<address space>")));
+            }
+            layout_addrspace(rest).map(drop)
+        }
+        'm' => {
+            let Some(mode) = rest.strip_prefix(':').filter(|mode| !mode.is_empty()) else {
+                return Err(layout_format_error("m:<mangling>"));
+            };
+            if matches!(mode, "e" | "l" | "o" | "m" | "w" | "x" | "a") {
+                Ok(())
+            } else {
+                Err("unknown mangling mode".to_string())
+            }
+        }
+        other => Err(format!("unknown specifier '{other}'")),
+    }
+}
+
+/// DataLayout::parsePointerSpec: p[<flags>][<n>][(<name>)]:<size>:<abi>[:<pref>[:<idx>]].
+fn validate_pointer_spec<'a>(
+    rest: &'a str,
+    names: &mut FastHashSet<&'a str>,
+) -> core::result::Result<(), String> {
+    let components: Vec<&str> = rest.split(':').collect();
+    if !(3..=5).contains(&components.len()) {
+        return Err(layout_format_error("p[<n>]:<size>:<abi>[:<pref>[:<idx>]]"));
+    }
+    let mut external = false;
+    let mut unstable = false;
+    let mut null_flag = false;
+    let mut addrspace_text = components[0];
+    while let Some(flag) = addrspace_text.chars().next() {
+        match flag {
+            'e' => external = true,
+            'u' => unstable = true,
+            'z' | 'o' => {
+                if null_flag {
+                    return Err("only one of 'z' or 'o' may be specified".to_string());
+                }
+                null_flag = true;
+            }
+            flag if flag.is_ascii_alphabetic() => {
+                return Err(format!(
+                    "'{flag}' is not a valid pointer specification flag"
+                ));
+            }
+            _ => break,
+        }
+        addrspace_text = &addrspace_text[1..];
+    }
+    let (addrspace, name) = if addrspace_text.is_empty() {
+        (0, "")
+    } else {
+        layout_addrspace_and_name(addrspace_text)?
+    };
+    if addrspace == 0 && (external || unstable) {
+        return Err("address space 0 cannot be unstable or have external state".to_string());
+    }
+    if !name.is_empty() && !names.insert(name) {
+        return Err(format!("address space name `{name}` already used"));
+    }
+    let bits = layout_size(components[1], "pointer size")?;
+    let abi = layout_alignment(components[2], "ABI", false)?;
+    layout_preferred(components.get(3).copied(), abi)?;
+    let index_bits = match components.get(4) {
+        Some(text) => layout_size(text, "index size")?,
+        None => bits,
+    };
+    if index_bits > bits {
+        return Err("index size cannot be larger than the pointer size".to_string());
     }
     Ok(())
 }

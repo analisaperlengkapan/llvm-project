@@ -1,6 +1,6 @@
 use llvm_rust_ir::{
     InstKind, Metadata, Module, Operand, Type, TypeId, UseListTarget, canonicalize_data_layout,
-    parse_module, print_module, upgrade_bf16_intrinsics, verify_module,
+    parse_module, print_module, upgrade_bf16_intrinsics, validate_data_layout, verify_module,
 };
 
 fn roundtrip(source: &str) -> String {
@@ -7927,4 +7927,325 @@ fn a_quoted_local_that_looks_like_a_slot_stays_quoted() {
     );
     assert!(printed.contains("%\"\\01+0\""), "{printed}");
     assert!(!printed.contains("%+0"), "{printed}");
+}
+
+/// DataLayout::parse: every layout here was given to C++ llvm-as, and the
+/// expected message is the one it printed (None: accepted).
+#[test]
+fn data_layouts_are_checked_like_data_layout_parse() {
+    for (layout, expected) in [
+        ("garbage", Some("unknown specifier 'g'")),
+        ("e", None),
+        ("E", None),
+        ("e-", Some("empty specification is not allowed")),
+        ("-e", Some("empty specification is not allowed")),
+        ("e--E", Some("empty specification is not allowed")),
+        (
+            "ex",
+            Some("malformed specification, must be just 'e' or 'E'"),
+        ),
+        ("s", None),
+        ("s0", None),
+        ("s:8", None),
+        ("n", Some("size component cannot be empty")),
+        ("n8", None),
+        ("n8:16:32:64", None),
+        ("n0", Some("size must be a non-zero 24-bit integer")),
+        ("n8:", Some("size component cannot be empty")),
+        ("n:8", Some("size component cannot be empty")),
+        ("n16777216", Some("size must be a non-zero 24-bit integer")),
+        ("nx", Some("size must be a non-zero 24-bit integer")),
+        (
+            "S",
+            Some("malformed specification, must be of the form \"S<size>\""),
+        ),
+        ("S0", Some("stack natural alignment must be non-zero")),
+        ("S128", None),
+        (
+            "S12",
+            Some("stack natural alignment must be a power of two times the byte width"),
+        ),
+        (
+            "S7",
+            Some("stack natural alignment must be a power of two times the byte width"),
+        ),
+        (
+            "Sx",
+            Some("stack natural alignment must be a 16-bit integer"),
+        ),
+        (
+            "F",
+            Some("malformed specification, must be of the form \"F<type><abi>\""),
+        ),
+        ("Fi8", None),
+        ("Fn32", None),
+        ("Fx8", Some("unknown function pointer alignment type 'x'")),
+        ("Fi", Some("ABI alignment component cannot be empty")),
+        ("Fi0", Some("ABI alignment must be non-zero")),
+        (
+            "Fi12",
+            Some("ABI alignment must be a power of two times the byte width"),
+        ),
+        (
+            "P",
+            Some("malformed specification, must be of the form \"P<address space>\""),
+        ),
+        ("P1", None),
+        ("P16777215", None),
+        ("P16777216", Some("address space must be a 24-bit integer")),
+        ("Px", Some("address space must be a 24-bit integer")),
+        ("A5", None),
+        (
+            "A",
+            Some("malformed specification, must be of the form \"A<address space>\""),
+        ),
+        ("G1", None),
+        (
+            "G",
+            Some("malformed specification, must be of the form \"G<address space>\""),
+        ),
+        ("Gq", Some("address space must be a 24-bit integer")),
+        (
+            "m",
+            Some("malformed specification, must be of the form \"m:<mangling>\""),
+        ),
+        (
+            "m:",
+            Some("malformed specification, must be of the form \"m:<mangling>\""),
+        ),
+        ("m:e", None),
+        ("m:l", None),
+        ("m:o", None),
+        ("m:m", None),
+        ("m:w", None),
+        ("m:x", None),
+        ("m:a", None),
+        ("m:q", Some("unknown mangling mode")),
+        ("m:ee", Some("unknown mangling mode")),
+        (
+            "me",
+            Some("malformed specification, must be of the form \"m:<mangling>\""),
+        ),
+        (
+            "i",
+            Some("malformed specification, must be of the form \"i<size>:<abi>[:<pref>]\""),
+        ),
+        (
+            "i8",
+            Some("malformed specification, must be of the form \"i<size>:<abi>[:<pref>]\""),
+        ),
+        ("i8:8", None),
+        ("i8:16", Some("i8 must be 8-bit aligned")),
+        ("i16:16", None),
+        (
+            "i16:16:8",
+            Some("preferred alignment cannot be less than the ABI alignment"),
+        ),
+        ("i16:16:32", None),
+        (
+            "i16:16:32:64",
+            Some("malformed specification, must be of the form \"i<size>:<abi>[:<pref>]\""),
+        ),
+        ("i0:8", Some("size must be a non-zero 24-bit integer")),
+        ("i16:0", Some("ABI alignment must be non-zero")),
+        (
+            "i16:9",
+            Some("ABI alignment must be a power of two times the byte width"),
+        ),
+        (
+            "i16:24",
+            Some("ABI alignment must be a power of two times the byte width"),
+        ),
+        ("i16:65536", Some("ABI alignment must be a 16-bit integer")),
+        (
+            "i16:65528",
+            Some("ABI alignment must be a power of two times the byte width"),
+        ),
+        (
+            "i16:8:",
+            Some("preferred alignment component cannot be empty"),
+        ),
+        ("i:8", Some("size component cannot be empty")),
+        (
+            "i16777216:8",
+            Some("size must be a non-zero 24-bit integer"),
+        ),
+        ("f80:128", None),
+        ("v128:128:128", None),
+        ("v0:128", Some("size must be a non-zero 24-bit integer")),
+        ("a:0:64", None),
+        ("a0:0:64", None),
+        ("a1:0:64", Some("size must be zero")),
+        ("a:8", None),
+        (
+            "a",
+            Some("malformed specification, must be of the form \"a:<abi>[:<pref>]\""),
+        ),
+        ("a:0", None),
+        ("a::8", Some("ABI alignment component cannot be empty")),
+        ("a:0:0", Some("preferred alignment must be non-zero")),
+        (
+            "a:16:8",
+            Some("preferred alignment cannot be less than the ABI alignment"),
+        ),
+        ("p:64:64:64", None),
+        ("p:64:64", None),
+        (
+            "p:64",
+            Some(
+                "malformed specification, must be of the form \"p[<n>]:<size>:<abi>[:<pref>[:<idx>]]\"",
+            ),
+        ),
+        (
+            "p:0:64",
+            Some("pointer size must be a non-zero 24-bit integer"),
+        ),
+        ("p:64:0", Some("ABI alignment must be non-zero")),
+        (
+            "p:64:64:32",
+            Some("preferred alignment cannot be less than the ABI alignment"),
+        ),
+        ("p:64:64:64:32", None),
+        (
+            "p:64:64:64:128",
+            Some("index size cannot be larger than the pointer size"),
+        ),
+        (
+            "p:64:64:64:64:64",
+            Some(
+                "malformed specification, must be of the form \"p[<n>]:<size>:<abi>[:<pref>[:<idx>]]\"",
+            ),
+        ),
+        ("p1:32:32", None),
+        (
+            "p16777216:32:32",
+            Some("address space must be a 24-bit integer"),
+        ),
+        ("p0:64:64", None),
+        ("pe1:64:64", None),
+        (
+            "pe:64:64",
+            Some("address space 0 cannot be unstable or have external state"),
+        ),
+        (
+            "pu:64:64",
+            Some("address space 0 cannot be unstable or have external state"),
+        ),
+        (
+            "pu0:64:64",
+            Some("address space 0 cannot be unstable or have external state"),
+        ),
+        ("pz1:64:64", None),
+        ("po1:64:64", None),
+        (
+            "pzo1:64:64",
+            Some("only one of 'z' or 'o' may be specified"),
+        ),
+        (
+            "pzz1:64:64",
+            Some("only one of 'z' or 'o' may be specified"),
+        ),
+        (
+            "pq1:64:64",
+            Some("'q' is not a valid pointer specification flag"),
+        ),
+        ("p1(foo):64:64", None),
+        ("p(foo):64:64", None),
+        (
+            "p1(foo):64:64-p2(foo):64:64",
+            Some("address space name `foo` already used"),
+        ),
+        (
+            "p1(P):64:64",
+            Some("Cannot use predefined address space names P/G/A in data layout"),
+        ),
+        (
+            "p1(A):64:64",
+            Some("Cannot use predefined address space names P/G/A in data layout"),
+        ),
+        ("p1(ab):64:64", None),
+        ("p1():64:64", Some("Expected `( address space name )`")),
+        ("p1(foo:64:64", Some("Expected `( address space name )`")),
+        ("p1x:64:64", Some("address space must be a 24-bit integer")),
+        (
+            "p-1:64:64",
+            Some(
+                "malformed specification, must be of the form \"p[<n>]:<size>:<abi>[:<pref>[:<idx>]]\"",
+            ),
+        ),
+        ("p+1:64:64", Some("address space must be a 24-bit integer")),
+        ("p 1:64:64", Some("address space must be a 24-bit integer")),
+        (
+            "p:64:64:64:0",
+            Some("index size must be a non-zero 24-bit integer"),
+        ),
+        (
+            "p:64:64:64:65:32",
+            Some(
+                "malformed specification, must be of the form \"p[<n>]:<size>:<abi>[:<pref>[:<idx>]]\"",
+            ),
+        ),
+        (
+            "ni",
+            Some(
+                "malformed specification, must be of the form \"ni:<address space>[:<address space>]...\"",
+            ),
+        ),
+        ("ni:", Some("address space component cannot be empty")),
+        ("ni:0", Some("address space 0 cannot be non-integral")),
+        ("ni:1", None),
+        ("ni:1:2", None),
+        ("ni:1:", Some("address space component cannot be empty")),
+        ("ni:x", Some("address space must be a 24-bit integer")),
+        (
+            "ni:16777216",
+            Some("address space must be a 24-bit integer"),
+        ),
+        (
+            "ni1",
+            Some(
+                "malformed specification, must be of the form \"ni:<address space>[:<address space>]...\"",
+            ),
+        ),
+        ("ve", None),
+        (
+            "vex",
+            Some("malformed specification, must be of the form \"v<size>:<abi>[:<pref>]\""),
+        ),
+        (
+            "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
+            None,
+        ),
+        ("e-m:o-i64:64-i128:128-n32:64-S128-Fn32", None),
+        ("E-m:e-p:32:32-Fi8-i64:64-v128:64:128-a:0:32-n32-S64", None),
+        (
+            "e-p:64:64-p1:64:64-p2:32:32-p3:32:32-p4:64:64-p5:32:32-p6:32:32-p7:160:256:256:32-p8:128:128:128:48-p9:192:256:256:32-i64:64-v16:16-v24:32-v32:32-v48:64-v96:128-v192:256-v256:256-v512:512-v1024:1024-v2048:2048-n32:64-S32-A5-G1-ni:7:8:9",
+            None,
+        ),
+    ] {
+        assert_eq!(
+            validate_data_layout(layout).err().as_deref(),
+            expected,
+            "{layout}"
+        );
+        let source = format!("target datalayout = \"{layout}\"\n");
+        match expected {
+            None => {
+                parse_module(&source).expect("a valid layout parses");
+            }
+            Some(message) => {
+                let error = parse_module(&source).expect_err(message);
+                assert_eq!(error.message, message, "{layout}");
+            }
+        }
+    }
+    // A non-ASCII specifier is named whole, where C++ prints its first byte.
+    assert_eq!(
+        validate_data_layout("\u{e9}").err().as_deref(),
+        Some("unknown specifier '\u{e9}'")
+    );
+    assert_eq!(
+        validate_data_layout("F\u{e9}8").err().as_deref(),
+        Some("unknown function pointer alignment type '\u{e9}'")
+    );
 }

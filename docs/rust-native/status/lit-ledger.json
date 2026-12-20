@@ -13,14 +13,14 @@
  ],
  "summary": {
   "all": {
-   "FAIL": 530,
-   "PASS": 785,
+   "FAIL": 529,
+   "PASS": 786,
    "UNSUPPORTED": 35,
    "XFAIL": 1
   },
   "exercising_rust_tools": {
-   "FAIL": 526,
-   "PASS": 607,
+   "FAIL": 525,
+   "PASS": 608,
    "UNSUPPORTED": 33,
    "XFAIL": 1
   }
@@ -2899,7 +2899,7 @@
    "rust": true
   },
   "Bitcode/invalid-stack-align.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Bitcode/invalid-summary-version.test": {

@@ -717,10 +717,12 @@ fn read_bitcode_named_impl(
     reader.module.expand_removed_const_exprs();
     reader.upgrade_global_ctors_dtors();
     if let Some(layout) = reader.module.data_layout.clone() {
-        reader.module.data_layout = Some(llvm_rust_ir::canonicalize_data_layout(
-            &layout,
-            reader.module.target_triple.as_deref(),
-        ));
+        // The reader's ResolveDataLayout: DataLayout::parse after the
+        // upgrade, and its error is the reader's.
+        let layout =
+            llvm_rust_ir::canonicalize_data_layout(&layout, reader.module.target_triple.as_deref());
+        llvm_rust_ir::validate_data_layout(&layout).map_err(Error::bitcode)?;
+        reader.module.data_layout = Some(layout);
     }
     let intrinsic_names: Vec<_> = reader
         .module
