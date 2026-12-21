@@ -13,14 +13,14 @@
  ],
  "summary": {
   "all": {
-   "FAIL": 384,
-   "PASS": 931,
+   "FAIL": 373,
+   "PASS": 942,
    "UNSUPPORTED": 35,
    "XFAIL": 1
   },
   "exercising_rust_tools": {
-   "FAIL": 380,
-   "PASS": 753,
+   "FAIL": 369,
+   "PASS": 764,
    "UNSUPPORTED": 33,
    "XFAIL": 1
   }
@@ -807,11 +807,11 @@
    "rust": true
   },
   "Assembler/dicompileunit-invalid-language-version.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/dicompileunit-invalid-language.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/dicompileunit.ll": {
@@ -1259,7 +1259,7 @@
    "rust": false
   },
   "Assembler/invalid-dicompileunit-dialect.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-dicompileunit-emissionkind-bad.ll": {
@@ -1267,7 +1267,7 @@
    "rust": true
   },
   "Assembler/invalid-dicompileunit-language-bad.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-dicompileunit-language-overflow.ll": {
@@ -1283,7 +1283,7 @@
    "rust": true
   },
   "Assembler/invalid-dicompileunit-uniqued.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-dicompositetype-missing-tag.ll": {
@@ -1307,7 +1307,7 @@
    "rust": true
   },
   "Assembler/invalid-diexpression-arg-negative.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-diexpression-deref-size-operand.ll": {
@@ -1387,7 +1387,7 @@
    "rust": true
   },
   "Assembler/invalid-dilocation-field-bad.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-dilocation-field-twice.ll": {
@@ -1419,7 +1419,7 @@
    "rust": true
   },
   "Assembler/invalid-disubprogram-uniqued-definition.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-disubrange-count-large.ll": {
@@ -1427,7 +1427,7 @@
    "rust": true
   },
   "Assembler/invalid-disubrange-count-negative.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-disubrange-count-node.ll": {
@@ -1567,7 +1567,7 @@
    "rust": true
   },
   "Assembler/invalid-metadata-has-type.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-name.ll": {
@@ -1631,7 +1631,7 @@
    "rust": true
   },
   "Assembler/invalid-specialized-mdnode.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-target-type-mixed.ll": {

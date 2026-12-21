@@ -1732,16 +1732,6 @@ impl Module {
         self.add_metadata_string_rc(Arc::from(bytes))
     }
 
-    /// Fills `id` with a metadata string, reusing an existing identical string.
-    pub fn define_metadata_string(&mut self, id: MetadataId, text: Arc<[u8]>) -> MetadataId {
-        if let Some(&existing) = self.metadata_strings.get(text.as_ref()) {
-            return existing;
-        }
-        self.metadata_strings.insert(Arc::clone(&text), id);
-        *self.metadata.get_mut(id) = Metadata::String(text);
-        id
-    }
-
     fn metadata_value_key(
         &self,
         root: ConstId,
