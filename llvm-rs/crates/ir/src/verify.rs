@@ -1136,7 +1136,7 @@ fn di_expression_op_size(op: u64) -> usize {
     match op {
         0x70..=0x8f => 2,
         0x1001 | 0x1000 | 0x1006 | 0x1007 | 0x92 => 3,
-        0x10 | 0x11 | 0x23 | 0x94 | 0x1002 | 0x1003 | 0x1005 | 0x90 => 2,
+        0x10 | 0x11 | 0x23 | 0x94 | 0x95 | 0x1002 | 0x1003 | 0x1005 | 0x90 => 2,
         _ => 1,
     }
 }
@@ -1150,8 +1150,15 @@ pub(crate) fn valid_di_expression(elements: &[u64]) -> bool {
             return false;
         }
         match op {
-            0x50..=0x8f => return true,
+            // DW_OP_lit*, DW_OP_reg* and DW_OP_breg*.
+            0x30..=0x8f => {}
             0x1000 => return index + size == elements.len(),
+            // DW_OP_deref_size and DW_OP_xderef_size: the size is one byte.
+            0x94 | 0x95 => {
+                if elements[index + 1] > u64::from(u8::MAX) {
+                    return false;
+                }
+            }
             0x9f => {
                 if index + size != elements.len() && elements[index + size] != 0x1000 {
                     return false;
@@ -1172,45 +1179,10 @@ pub(crate) fn valid_di_expression(elements: &[u64]) -> bool {
                     return false;
                 }
             }
-            0x06
-            | 0x10
-            | 0x11
-            | 0x12
-            | 0x14
-            | 0x17
-            | 0x18
-            | 0x19
-            | 0x1a
-            | 0x1b
-            | 0x1c
-            | 0x1d
-            | 0x1e
-            | 0x1f
-            | 0x20
-            | 0x21
-            | 0x22
-            | 0x23
-            | 0x24
-            | 0x25
-            | 0x26
-            | 0x27
-            | 0x29
-            | 0x2a
-            | 0x2b
-            | 0x2c
-            | 0x2d
-            | 0x2e
-            | 0x30..=0x4f
-            | 0x90
-            | 0x92
-            | 0x94
-            | 0x97
-            | 0x1001
-            | 0x1002
-            | 0x1004
-            | 0x1005
-            | 0x1006
-            | 0x1007 => {}
+            0x06 | 0x10 | 0x11 | 0x12 | 0x14 | 0x17 | 0x18 | 0x19 | 0x1a | 0x1b | 0x1c | 0x1d
+            | 0x1e | 0x1f | 0x20 | 0x21 | 0x22 | 0x23 | 0x24 | 0x25 | 0x26 | 0x27 | 0x29 | 0x2a
+            | 0x2b | 0x2c | 0x2d | 0x2e | 0x90 | 0x92 | 0x97 | 0x1001 | 0x1002 | 0x1004
+            | 0x1005 | 0x1006 | 0x1007 => {}
             _ => return false,
         }
         index += size;

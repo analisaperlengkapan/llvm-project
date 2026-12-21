@@ -13,14 +13,14 @@
  ],
  "summary": {
   "all": {
-   "FAIL": 463,
-   "PASS": 852,
+   "FAIL": 460,
+   "PASS": 855,
    "UNSUPPORTED": 35,
    "XFAIL": 1
   },
   "exercising_rust_tools": {
-   "FAIL": 459,
-   "PASS": 674,
+   "FAIL": 456,
+   "PASS": 677,
    "UNSUPPORTED": 33,
    "XFAIL": 1
   }
@@ -823,7 +823,7 @@
    "rust": true
   },
   "Assembler/diexpression.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/difile-empty-source.ll": {
@@ -1311,7 +1311,7 @@
    "rust": true
   },
   "Assembler/invalid-diexpression-deref-size-operand.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-diexpression-large.ll": {
@@ -1319,7 +1319,7 @@
    "rust": true
   },
   "Assembler/invalid-diexpression-verify.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/invalid-diexpression-xderef-size.ll": {

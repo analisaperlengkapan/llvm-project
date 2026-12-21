@@ -2494,7 +2494,16 @@ fn write_debug_node(
             write_u64(out, u64::from(*discriminator));
         }
         DebugKind::Expression { elements } => {
-            let mut index = 0;
+            // `writeDIExpression` names the operations of a valid
+            // expression only; an invalid one prints as plain numbers.
+            let valid = crate::verify::valid_di_expression(elements);
+            if !valid {
+                for element in elements {
+                    debug_value_sep(out, &mut first);
+                    write_u64(out, *element);
+                }
+            }
+            let mut index = if valid { 0 } else { elements.len() };
             while index < elements.len() {
                 let op = elements[index];
                 debug_value_sep(out, &mut first);
