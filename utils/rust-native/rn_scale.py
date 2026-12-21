@@ -556,6 +556,55 @@ def debug_inlined_chain(n):
     return s
 
 
+@shape(2000, rust_only=True)
+def debug_inlined_chain_each(n):
+    # A chain of n inlinedAt locations, each the location of one store. The
+    # verifier wants the outermost scope of every location: following the
+    # chain from each one is n * n, remembering where it ends is linear.
+    # C++ follows the chain each time.
+    base = 10
+    s = "define void @f(ptr %p) !dbg !4 {\n"
+    s += "".join(f"  store i32 {k}, ptr %p, !dbg !{base + k}\n" for k in range(n))
+    s += "  ret void\n}\n" + DEBUG_HEAD
+    s += f"!{base} = !DILocation(line: 1, scope: !4)\n"
+    s += '!7 = distinct !DISubprogram(name: "g", scope: !1, file: !1, line: 1, type: !5, unit: !0, spFlags: DISPFlagDefinition)\n'
+    for k in range(1, n):
+        s += f"!{base + k} = !DILocation(line: {k + 1}, scope: !7, inlinedAt: !{base + k - 1})\n"
+    return s
+
+
+@shape(2000, rust_only=True)
+def debug_nested_blocks_with_records(n):
+    # n nested lexical blocks, each with a variable and a record. Every
+    # record asks for the subprogram of its variable and of its location:
+    # walking up the blocks each time is n * n, remembering the answer per
+    # block is linear. C++ walks up each time.
+    s = "define void @f(i32 %a) !dbg !4 {\n"
+    for k in range(n):
+        node = 10 + 3 * k
+        s += f"    #dbg_value(i32 %a, !{node + 1}, !DIExpression(), !{node + 2})\n"
+        s += f"  %x{k} = add i32 %a, {k}, !dbg !{node + 2}\n"
+    s += "  ret void\n}\n" + DEBUG_HEAD
+    for k in range(n):
+        node = 10 + 3 * k
+        parent = "!4" if k == 0 else f"!{node - 3}"
+        s += f"!{node} = distinct !DILexicalBlock(scope: {parent}, file: !1, line: {k + 1})\n"
+        s += f'!{node + 1} = !DILocalVariable(name: "v{k}", scope: !{node}, file: !1, line: 1, type: !6)\n'
+        s += f"!{node + 2} = !DILocation(line: {k + 1}, scope: !{node})\n"
+    return s
+
+
+@shape(2000)
+def debug_invalid_record_per_block(n):
+    # One invalid record in each of n blocks: every message prints its
+    # block, `label %bK`. Numbering the blocks again for each is n * n.
+    s = "define void @f(i32 %a) !dbg !4 {\nentry:\n  br label %b0\n"
+    for k in range(n):
+        s += f"b{k}:\n    #dbg_value(i32 %a, !{{}}, !DIExpression(), !7)\n  br label %b{k + 1}\n"
+    s += f"b{n}:\n  ret void, !dbg !7\n}}\n" + DEBUG_HEAD
+    return s + "!7 = !DILocation(line: 1, scope: !4)\n"
+
+
 @shape(2000)
 def debug_merge_chain(n):
     # Two identical inlinedAt chains: the shared tail merges first, then one

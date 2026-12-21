@@ -5,7 +5,8 @@
 //! metadata chunks may reference numbers defined by another chunk.
 
 use llvm_rust_ir::{
-    Module, metadata_suffix_start, parse_metadata_chunk, parse_module, parse_prefix,
+    Module, metadata_suffix_start, parse_metadata_chunk, parse_module,
+    parse_module_without_debug_info_upgrade, parse_prefix,
 };
 use llvm_rust_support::{Error, Result};
 
@@ -36,6 +37,23 @@ fn chunk_ranges(suffix: &str, workers: usize) -> Vec<(usize, usize)> {
 /// Any split or merge failure falls back to the serial parser so diagnostics
 /// and unsupported inputs keep their existing behavior.
 pub fn parse_module_parallel(source: &str) -> Result<Module> {
+    parse_parallel(source, true)
+}
+
+/// [`parse_module_parallel`], keeping the module's debug info as written:
+/// see [`parse_module_without_debug_info_upgrade`].
+pub fn parse_module_parallel_without_debug_info_upgrade(source: &str) -> Result<Module> {
+    parse_parallel(source, false)
+}
+
+fn parse_parallel(source: &str, drop_invalid_debug_info: bool) -> Result<Module> {
+    let parse_module = |source: &str| {
+        if drop_invalid_debug_info {
+            parse_module(source)
+        } else {
+            parse_module_without_debug_info_upgrade(source)
+        }
+    };
     let Some(split) = metadata_suffix_start(source) else {
         return parse_module(source);
     };
@@ -54,7 +72,10 @@ pub fn parse_module_parallel(source: &str) -> Result<Module> {
             let chunk = &suffix[start..end];
             handles.push(scope.spawn(move || parse_metadata_chunk(chunk)));
         }
-        let prefix = parse_prefix(&source[..split]);
+        let mut prefix = parse_prefix(&source[..split]);
+        if !drop_invalid_debug_info && let Ok(prefix) = &mut prefix {
+            prefix.keep_debug_info();
+        }
         let mut chunks = Vec::with_capacity(handles.len());
         for handle in handles {
             let chunk = handle

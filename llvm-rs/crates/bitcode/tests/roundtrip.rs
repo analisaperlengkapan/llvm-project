@@ -2764,13 +2764,28 @@ fn reads_cpp_global_variable_debug_info() {
     );
 }
 
+/// The fixture's member with an expression for `extraData` breaks the
+/// C++ Verifier's `visitDIDerivedType`, a debug-info check; the rest of the
+/// module verifies.
+fn assert_only_extra_data_error(result: Result<(), Vec<llvm_rust_support::Error>>) {
+    let errors = result.expect_err("an expression is not a valid extraData");
+    let messages: Vec<&str> = errors.iter().map(|error| error.message.as_str()).collect();
+    assert_eq!(
+        messages,
+        [
+            "extraData must be ConstantAsMetadata, MDString, DIObjCProperty, or MDTuple with single ConstantAsMetadata operand"
+        ]
+    );
+    assert!(errors[0].is_debug_info());
+}
+
 #[test]
 fn derived_type_roundtrip() {
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/debug_derived_type.ll");
     let source = fs::read_to_string(path).expect("read derived type fixture");
     let mut module = parse_module(&source).expect("parse derived type fixture");
-    verify_module(&module).expect("verify derived type fixture");
+    assert_only_extra_data_error(verify_module(&module));
     let printed = print_module(&module);
     assert!(
         printed.contains(
@@ -2798,7 +2813,7 @@ fn derived_type_roundtrip() {
     );
     let bytes = write_bitcode(&mut module).expect("write derived type fixture");
     let read = read_bitcode(&bytes).expect("read derived type fixture");
-    verify_module(&read).expect("verify derived type bitcode");
+    assert_only_extra_data_error(verify_module(&read));
     assert_eq!(printed, print_module(&read));
 }
 
@@ -2808,7 +2823,7 @@ fn reads_cpp_derived_type() {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/debug_derived_type.bc");
     let bytes = fs::read(path).expect("read C++ derived type fixture");
     let module = read_bitcode(&bytes).expect("read C++ derived type fixture");
-    verify_module(&module).expect("verify C++ derived type fixture");
+    assert_only_extra_data_error(verify_module(&module));
     let printed = print_module(&module);
     assert!(
         printed.contains("tag: DW_TAG_pointer_type")
@@ -4444,15 +4459,17 @@ fn unchanged_scope_list_sees_a_later_upgrade_of_its_scope() {
 
 #[test]
 fn reads_cpp_noipa_call_without_debug_location() {
+    // `noipa` does not prevent inlining, so the call to a callee with a
+    // subprogram needs a location: C++'s llvm-dis warns "ignoring invalid
+    // debug info" and strips the module's debug info.
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/debug_noipa_call.bc");
     let bytes = fs::read(path).expect("read C++ noipa debug fixture");
     let module = read_bitcode(&bytes).expect("read C++ noipa debug fixture");
     verify_module(&module).expect("verify C++ noipa debug fixture");
     let printed = print_module(&module);
     assert!(
-        printed.contains("!DICompileUnit")
-            && printed.contains("!DISubprogram(name: \"callee\"")
-            && printed.contains("!DISubprogram(name: \"caller\"")
+        !printed.contains("!DICompileUnit")
+            && !printed.contains("!DISubprogram")
             && printed.contains("noipa"),
         "{printed}"
     );

@@ -457,6 +457,46 @@ needs no test.
 - **Upstream:** not reported yet. Found in review of the type-derived
   ctlz/cttz remangling (PR 26).
 
+## D-0018: legacy debug intrinsic call without a location, with -disable-verify
+
+- **Input:** `llvm-as -disable-verify` on a module whose function calls a
+  legacy debug intrinsic without a `!dbg` attachment:
+  ```llvm
+  call void @llvm.dbg.value(metadata i32 %a, metadata !12, metadata !DIExpression())
+  ```
+- **C++** (oracle at upstream 3aefa99cccd5, assertions on):
+  - The intrinsic upgrade makes a `#dbg_value` record without a location.
+  - `-disable-verify` skips `UpgradeDebugInfo`, which would strip it.
+  - The bitcode writer then fails the assertion `Metadata not in
+    slotcalculator!` in `ValueEnumerator::getMetadataID`.
+- **Rust:** makes the same record without a location. The bitcode writer
+  rejects the module with `debug record is missing its location`. Without
+  `-disable-verify`, both tools strip the debug info, as `UpgradeDebugInfo`
+  does.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found in review of the debug-info
+  verifier (PR 41).
+
+## D-0019: a cycle of inlinedAt locations
+
+- **Input:** `llvm-as` on a module with "Debug Info Version" 3 in which the
+  inlinedAt chain of an instruction's location returns to itself:
+  ```llvm
+  !13 = distinct !DILocation(line: 2, scope: !12, inlinedAt: !15)
+  !15 = distinct !DILocation(line: 2, scope: !10, inlinedAt: !13)
+  ```
+- **C++** (oracle at upstream 3aefa99cccd5, assertions on): the location
+  walk of `Verifier::visitFunction` calls
+  `DILocation::getInlinedAtScope`, which follows the chain without end.
+  `llvm-as` does not finish.
+- **Rust:** treats a chain that does not end as broken and skips that
+  location in the walk. The other checks still run. In the case found, they
+  report the scope cycle of the location's scope, and the debug info is
+  stripped.
+- **Reason:** ADR-0010 exception 3.
+- **Upstream:** not reported yet. Found in review of the debug-info
+  verifier (PR 41).
+
 ## Closed
 
 None yet.

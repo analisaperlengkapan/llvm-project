@@ -336,6 +336,26 @@ pub enum Metadata {
     },
 }
 
+/// What [`Module::upgrade_debug_info`] did, for the tool to report as C++
+/// does.
+#[derive(Debug)]
+pub enum DebugInfoUpgrade {
+    /// The module declares debug info version 3 and verifies: verifying it
+    /// again would find nothing.
+    Verified,
+    /// No debug info to strip, and no version 3 to verify.
+    Unchanged,
+    /// Version 3, and a check other than a debug-info one failed: C++
+    /// prints the errors and aborts ("Broken module found").
+    Broken(Vec<crate::verify::VerifyError>),
+    /// Version 3 with invalid debug info: the errors C++ prints before
+    /// "ignoring invalid debug info", and the debug info was stripped.
+    InvalidDebugInfo(Vec<crate::verify::VerifyError>),
+    /// Another version (0 if none): the debug info was stripped, and C++
+    /// warns "ignoring debug info with an invalid version".
+    InvalidVersion(u32),
+}
+
 /// Whether two debug entries are equal apart from distinctness: what LLVM
 /// compares when it uniques a specialized `MDNode`.
 fn same_debug_content(a: &Metadata, b: &Metadata) -> bool {
@@ -3458,7 +3478,7 @@ impl Module {
     }
 
     /// Returns the integer value of a `llvm.module.flags` entry.
-    fn module_flag_value(&self, key: &[u8]) -> Option<u128> {
+    pub(crate) fn module_flag_value(&self, key: &[u8]) -> Option<u128> {
         for (name, roots) in &self.named_metadata {
             if self.name(*name) != "llvm.module.flags" {
                 continue;
@@ -3499,38 +3519,10 @@ impl Module {
         self.module_flag_value(b"Debug Info Version")
     }
 
-    fn semantic_interposition(&self) -> bool {
-        self.module_flag_value(b"SemanticInterposition") == Some(1)
-    }
-
-    fn function_has_noipa(
-        &self,
-        function: &Function,
-        group_cache: &mut FastHashMap<u32, bool>,
-    ) -> bool {
-        let group_has = |group: u32, cache: &mut FastHashMap<u32, bool>| {
-            *cache.entry(group).or_insert_with(|| {
-                self.attr_group_text(group).is_some_and(|text| {
-                    text.split_whitespace().any(|token| {
-                        token.trim_matches(|ch| matches!(ch, '{' | '}' | ',')) == "noipa"
-                    })
-                })
-            })
-        };
-        // A resolved group already contains every attribute in `attrs`.
-        if let Some(group) = function.attr_group() {
-            return group_has(group, group_cache);
-        }
-        if function.attrs.iter().any(|attr| attr.0.trim() == "noipa") {
-            return true;
-        }
-        function.attrs.iter().any(|attr| {
-            attr.0
-                .trim()
-                .strip_prefix('#')
-                .and_then(|id| id.parse().ok())
-                .is_some_and(|group| group_has(group, group_cache))
-        })
+    /// `Module::getSemanticInterposition`.
+    pub(crate) fn semantic_interposition(&self) -> bool {
+        self.module_flag_value(b"SemanticInterposition")
+            .is_some_and(|value| value != 0)
     }
 
     fn function_is_dso_local(&self, function: &Function) -> bool {
@@ -3539,14 +3531,14 @@ impl Module {
             || (function.visibility.implies_dso_local() && function.linkage != Linkage::ExternWeak)
     }
 
-    fn function_is_interposable(
+    /// `GlobalValue::isInterposable(/*CheckNoIPA=*/false)`, as the verifier
+    /// asks it of a callee: `noipa` does not prevent inlining.
+    pub(crate) fn function_is_interposable(
         &self,
         function: &Function,
         semantic_interposition: bool,
-        noipa_groups: &mut FastHashMap<u32, bool>,
     ) -> bool {
-        (!function.is_declaration && self.function_has_noipa(function, noipa_groups))
-            || function.linkage.is_interposable()
+        function.linkage.is_interposable()
             || (!self.function_is_dso_local(function) && semantic_interposition)
     }
 
@@ -3769,8 +3761,6 @@ impl Module {
         let mut attach_stack: Vec<MetadataId> = Vec::new();
         let mut attach_visited: FastHashSet<MetadataId> = FastHashSet::default();
         let mut interposable: FastHashMap<FuncId, bool> = FastHashMap::default();
-        // Many callees can share one wide attribute group.
-        let mut noipa_groups: FastHashMap<u32, bool> = FastHashMap::default();
         // A callee may be called many times; find its debug subprogram once.
         let mut dbg_subprograms: FastHashMap<FuncId, bool> = FastHashMap::default();
         for (_, function) in self.functions.iter() {
@@ -3849,11 +3839,7 @@ impl Module {
                 {
                     let callee = &self.functions[callee_id];
                     let is_interposable = *interposable.entry(callee_id).or_insert_with(|| {
-                        self.function_is_interposable(
-                            callee,
-                            semantic_interposition,
-                            &mut noipa_groups,
-                        )
+                        self.function_is_interposable(callee, semantic_interposition)
                     });
                     let has_dbg_subprogram =
                         *dbg_subprograms.entry(callee_id).or_insert_with(|| {
@@ -4266,17 +4252,19 @@ impl Module {
                     .debug_records(iid)
                     .iter()
                     .filter(|record| {
-                        record.kind == crate::debug::DebugRecordKind::Label
-                            || record.variable.is_some_and(|variable| {
-                                matches!(
-                                    self.metadata(variable),
-                                    Metadata::Debug(node)
-                                        if matches!(
-                                            node.kind,
-                                            crate::debug::DebugKind::LocalVariable { .. }
-                                        )
-                                )
-                            })
+                        // A record from a legacy call without a location.
+                        record.debug_loc.is_some()
+                            && (record.kind == crate::debug::DebugRecordKind::Label
+                                || record.variable.is_some_and(|variable| {
+                                    matches!(
+                                        self.metadata(variable),
+                                        Metadata::Debug(node)
+                                            if matches!(
+                                                node.kind,
+                                                crate::debug::DebugKind::LocalVariable { .. }
+                                            )
+                                    )
+                                }))
                     })
                     .cloned()
                     .collect();
@@ -4573,38 +4561,279 @@ impl Module {
         if self.debug_info_version() == Some(3) && !self.debug_info_has_issues() {
             return;
         }
-        let debug_cu = self
+        let has_debug_cu = self
             .named_metadata
             .iter()
-            .find(|(name, _)| self.name(*name) == "llvm.dbg.cu")
-            .map(|(name, _)| *name);
-        if self.debug_info_version().is_none() && !missing_version_is_invalid && debug_cu.is_none()
-        {
+            .any(|(name, _)| self.name(*name) == "llvm.dbg.cu");
+        if self.debug_info_version().is_none() && !missing_version_is_invalid && !has_debug_cu {
             return;
         }
-        if let Some(debug_cu) = debug_cu {
-            self.named_metadata.retain(|(name, _)| *name != debug_cu);
+        self.strip_debug_info();
+    }
+
+    /// `DISubprogram::cleanupRetainedNodes`, which LLParser runs on every
+    /// distinct subprogram it parsed: a type in `retainedNodes` stays only
+    /// if its scope is local to that subprogram. The filtered list is a
+    /// uniqued tuple, as `MDTuple::get` returns: an equal one is reused.
+    pub fn cleanup_retained_nodes(&mut self) {
+        // `DILocalScope::getSubprogram` of a type's scope.
+        let type_subprogram = |module: &Module, ty: MetadataId| -> Option<MetadataId> {
+            let Metadata::Debug(node) = module.metadata.try_get(ty)? else {
+                return None;
+            };
+            let mut scope = match &node.kind {
+                crate::debug::DebugKind::BasicType { scope, .. }
+                | crate::debug::DebugKind::DerivedType { scope, .. }
+                | crate::debug::DebugKind::CompositeType { scope, .. }
+                | crate::debug::DebugKind::FixedPointType { scope, .. }
+                | crate::debug::DebugKind::SubrangeType { scope, .. } => (*scope)?,
+                _ => return None,
+            };
+            for _ in 0..module.metadata.len() {
+                let Metadata::Debug(node) = module.metadata.try_get(scope)? else {
+                    return None;
+                };
+                match &node.kind {
+                    crate::debug::DebugKind::Subprogram { .. } => return Some(scope),
+                    crate::debug::DebugKind::LexicalBlock { scope: parent, .. }
+                    | crate::debug::DebugKind::LexicalBlockFile { scope: parent, .. } => {
+                        scope = (*parent)?;
+                    }
+                    _ => return None,
+                }
+            }
+            None
+        };
+        let mut changes: Vec<(MetadataId, Vec<MetadataOperand>)> = Vec::new();
+        for (id, metadata) in self.metadata.iter() {
+            let Metadata::Debug(node) = metadata else {
+                continue;
+            };
+            let crate::debug::DebugKind::Subprogram {
+                retained_nodes: Some(list),
+                ..
+            } = &node.kind
+            else {
+                continue;
+            };
+            if !node.distinct {
+                continue;
+            }
+            let Some(Metadata::Node { operands, .. }) = self.metadata.try_get(*list) else {
+                continue;
+            };
+            let keep = |operand: &&MetadataOperand| match operand {
+                MetadataOperand::Inline(child) | MetadataOperand::Node(child) => {
+                    let is_type = matches!(
+                        self.metadata.try_get(*child),
+                        Some(Metadata::Debug(node)) if node.kind.is_type()
+                    );
+                    !is_type || type_subprogram(self, *child) == Some(id)
+                }
+                MetadataOperand::Null => true,
+            };
+            if operands.iter().all(|operand| keep(&operand)) {
+                continue;
+            }
+            changes.push((id, operands.iter().filter(keep).cloned().collect()));
         }
+        if changes.is_empty() {
+            return;
+        }
+        let key = |operands: &[MetadataOperand]| -> Vec<Option<MetadataId>> {
+            operands
+                .iter()
+                .map(|operand| match operand {
+                    MetadataOperand::Inline(id) | MetadataOperand::Node(id) => Some(*id),
+                    MetadataOperand::Null => None,
+                })
+                .collect()
+        };
+        let mut tuples: FastHashMap<Vec<Option<MetadataId>>, MetadataId> = FastHashMap::default();
+        for (id, metadata) in self.metadata.iter() {
+            if let Metadata::Node {
+                distinct: false,
+                operands,
+            } = metadata
+            {
+                tuples.entry(key(operands)).or_insert(id);
+            }
+        }
+        for (subprogram, operands) in changes {
+            let list = match tuples.get(&key(&operands)) {
+                Some(&list) => list,
+                None => {
+                    let list = self.metadata.alloc(Metadata::Node {
+                        distinct: false,
+                        operands: operands.clone(),
+                    });
+                    tuples.insert(key(&operands), list);
+                    list
+                }
+            };
+            if let Metadata::Debug(node) = self.metadata.get_mut(subprogram)
+                && let crate::debug::DebugKind::Subprogram { retained_nodes, .. } = &mut node.kind
+            {
+                *retained_nodes = Some(list);
+            }
+        }
+    }
+
+    /// `llvm::UpgradeDebugInfo` (llvm/lib/IR/AutoUpgrade.cpp), which LLParser
+    /// runs at the end of a module unless llvm-as is given
+    /// `-disable-verify`. A module that declares debug info version 3 is
+    /// verified with `verify`: a failed debug-info check strips the debug
+    /// info, any other failure is fatal. Any other version strips it.
+    pub fn upgrade_debug_info(
+        &mut self,
+        verify: impl FnOnce(&Module) -> core::result::Result<(), Vec<crate::verify::VerifyError>>,
+    ) -> DebugInfoUpgrade {
+        let version = self.debug_info_version_flag();
+        if version == 3 {
+            let Err(errors) = verify(self) else {
+                return DebugInfoUpgrade::Verified;
+            };
+            if errors.iter().any(|error| !error.is_debug_info()) {
+                return DebugInfoUpgrade::Broken(errors);
+            }
+            self.strip_debug_info();
+            return DebugInfoUpgrade::InvalidDebugInfo(errors);
+        }
+        if self.strip_debug_info() {
+            DebugInfoUpgrade::InvalidVersion(version)
+        } else {
+            DebugInfoUpgrade::Unchanged
+        }
+    }
+
+    /// The "Debug Info Version" module flag as `UpgradeDebugInfo` reads it:
+    /// the first flag with that name, 0 if its value is not an integer.
+    fn debug_info_version_flag(&self) -> u32 {
+        for (name, roots) in &self.named_metadata {
+            if self.name(*name) != "llvm.module.flags" {
+                continue;
+            }
+            for root in roots {
+                let Some(Metadata::Node { operands, .. }) = self.metadata.try_get(*root) else {
+                    continue;
+                };
+                if operands.len() < 3 {
+                    continue;
+                }
+                let operand_id = |operand: &MetadataOperand| match operand {
+                    MetadataOperand::Inline(id) | MetadataOperand::Node(id) => Some(*id),
+                    MetadataOperand::Null => None,
+                };
+                let is_key = operand_id(&operands[1]).is_some_and(|key| {
+                    matches!(
+                        self.metadata.try_get(key),
+                        Some(Metadata::String(text)) if text.as_ref() == b"Debug Info Version"
+                    )
+                });
+                if !is_key {
+                    continue;
+                }
+                return match operand_id(&operands[2]).and_then(|id| self.metadata.try_get(id)) {
+                    Some(Metadata::Value { value, .. }) => match self.constant(*value).kind {
+                        // `unsigned Version = CI->getZExtValue()`.
+                        ConstKind::Int(bits) => bits as u32,
+                        _ => 0,
+                    },
+                    _ => 0,
+                };
+            }
+        }
+        0
+    }
+
+    /// `llvm::StripDebugInfo`. Returns whether it removed what C++ counts
+    /// as a change: `llvm.dbg.*` or `llvm.gcov` named metadata, or a `!dbg`
+    /// attachment of a function, an instruction or a global.
+    pub fn strip_debug_info(&mut self) -> bool {
+        if self.metadata.is_empty() && self.named_metadata.is_empty() {
+            return false;
+        }
+        let modified = self.named_metadata.iter().any(|(name, _)| {
+            let name = self.name(*name);
+            name.starts_with("llvm.dbg.") || name == "llvm.gcov"
+        }) || self.globals.values().any(|global| {
+            global.kind == GlobalKind::Variable
+                && global
+                    .metadata()
+                    .iter()
+                    .any(|attachment| attachment.kind == "dbg")
+        }) || self.functions.values().any(|function| {
+            function
+                .metadata()
+                .iter()
+                .any(|attachment| attachment.kind == "dbg")
+                || function
+                    .inst_metadata
+                    .ids()
+                    .any(|inst| function.inst_metadata.debug_loc(inst).is_some())
+        });
+        // Without a debug node or a record there is nothing else to strip:
+        // no assignment id and no location in a loop. 4,000 plain named
+        // nodes otherwise cost llvm-as 4.6% in the strip's walk.
+        if modified
+            || self
+                .metadata
+                .values()
+                .any(|metadata| matches!(metadata, Metadata::Debug(_) | Metadata::Location { .. }))
+            || self.functions.values().any(|function| {
+                function
+                    .inst_metadata
+                    .ids()
+                    .any(|inst| !function.inst_metadata.debug_records(inst).is_empty())
+            })
+        {
+            self.strip_debug_info_unchecked();
+        }
+        modified
+    }
+
+    fn strip_debug_info_unchecked(&mut self) {
         let dbg_names: FastHashSet<Symbol> = self
             .named_metadata
             .iter()
-            .filter(|(name, _)| self.name(*name).starts_with("llvm.dbg."))
+            .filter(|(name, _)| {
+                let name = self.name(*name);
+                name.starts_with("llvm.dbg.") || name == "llvm.gcov"
+            })
             .map(|(name, _)| *name)
             .collect();
         self.named_metadata
             .retain(|(name, _)| !dbg_names.contains(name));
         let removed_loops = self.strip_all_loop_debug_locations();
+        // `stripDebugInfo` drops an instruction's location, assignment id,
+        // heap allocation site and the locations of its loop; a function or
+        // a global variable loses only `!dbg`. Aliases and ifuncs keep theirs.
         let keep = |attachment: &&MetadataAttachment| {
-            attachment.kind != "dbg"
-                && attachment.kind != "DIAssignID"
-                && !(attachment.kind == "llvm.loop" && removed_loops.contains(&attachment.node))
+            !matches!(
+                attachment.kind.as_str(),
+                "dbg" | "DIAssignID" | "heapallocsite"
+            ) && !(attachment.kind == "llvm.loop" && removed_loops.contains(&attachment.node))
         };
+        let keep_on_object = |attachment: &&MetadataAttachment| attachment.kind != "dbg";
         for global in self.globals.values_mut() {
-            let attachments = global.metadata().iter().filter(keep).cloned().collect();
+            if global.kind != GlobalKind::Variable {
+                continue;
+            }
+            let attachments = global
+                .metadata()
+                .iter()
+                .filter(keep_on_object)
+                .cloned()
+                .collect();
             global.set_metadata(attachments);
         }
         for function in self.functions.values_mut() {
-            let attachments = function.metadata().iter().filter(keep).cloned().collect();
+            let attachments = function
+                .metadata()
+                .iter()
+                .filter(keep_on_object)
+                .cloned()
+                .collect();
             function.set_metadata(attachments);
             let inst_metadata = &mut function.inst_metadata;
             for inst_id in inst_metadata.ids() {
@@ -4797,12 +5026,34 @@ impl Module {
                     && attachment.kind != "dbg"
                     && attachment.kind != "DIAssignID"
             };
+            let keep_on_object = |attachment: &&MetadataAttachment| {
+                !dead.contains(&attachment.node) && attachment.kind != "dbg"
+            };
             for global in self.globals.values_mut() {
-                let attachments = global.metadata().iter().filter(keep).cloned().collect();
+                let attachments = if global.kind == GlobalKind::Variable {
+                    global
+                        .metadata()
+                        .iter()
+                        .filter(keep_on_object)
+                        .cloned()
+                        .collect()
+                } else {
+                    global
+                        .metadata()
+                        .iter()
+                        .filter(|attachment| !dead.contains(&attachment.node))
+                        .cloned()
+                        .collect()
+                };
                 global.set_metadata(attachments);
             }
             for function in self.functions.values_mut() {
-                let attachments = function.metadata().iter().filter(keep).cloned().collect();
+                let attachments = function
+                    .metadata()
+                    .iter()
+                    .filter(keep_on_object)
+                    .cloned()
+                    .collect();
                 function.set_metadata(attachments);
                 let inst_metadata = &mut function.inst_metadata;
                 for inst_id in inst_metadata.ids() {
