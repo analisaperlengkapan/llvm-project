@@ -4788,6 +4788,43 @@ fn assert_debug_error(definition: &str, message: &str, at: &str) {
 }
 
 #[test]
+fn index_lists_and_record_types_fail_like_llparser() {
+    for (line, message, at) in [
+        (
+            "extractvalue { i32 } undef",
+            "expected ',' as start of index list",
+            "ret void",
+        ),
+        (
+            "extractvalue { i32 } undef, !dbg !0",
+            "expected index",
+            "!dbg",
+        ),
+        ("extractvalue { i32 } undef, -1", "expected integer", "-1"),
+        (
+            "extractvalue { i32 } undef, 4294967296",
+            "expected 32-bit integer (too large)",
+            "4294967296",
+        ),
+        (
+            "#dbg_other(!0)",
+            "expected debug record type here",
+            "dbg_other",
+        ),
+    ] {
+        let source = format!("define void @f() {{\n  {line}\n  ret void\n}}\n!0 = !{{}}\n");
+        let error = parse_module(&source).expect_err(line);
+        assert_eq!(error.message, message, "{line}");
+        let start = error.span.expect("span").start as usize;
+        assert!(
+            source[start..].starts_with(at),
+            "{line}: {:?}",
+            &source[start..]
+        );
+    }
+}
+
+#[test]
 fn debug_node_fields_are_checked_like_parse_md_field() {
     // LLParser checks each field's name and value as it reads them, and
     // the required fields at the closing parenthesis.

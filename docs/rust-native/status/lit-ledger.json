@@ -13,14 +13,14 @@
  ],
  "summary": {
   "all": {
-   "FAIL": 373,
-   "PASS": 942,
+   "FAIL": 371,
+   "PASS": 944,
    "UNSUPPORTED": 35,
    "XFAIL": 1
   },
   "exercising_rust_tools": {
-   "FAIL": 369,
-   "PASS": 764,
+   "FAIL": 367,
+   "PASS": 766,
    "UNSUPPORTED": 33,
    "XFAIL": 1
   }
@@ -759,7 +759,7 @@
    "rust": true
   },
   "Assembler/dbg-record-invalid-4.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/dbg-record-invalid-5.ll": {
@@ -943,7 +943,7 @@
    "rust": true
   },
   "Assembler/extractvalue-no-idx.ll": {
-   "code": "FAIL",
+   "code": "PASS",
    "rust": true
   },
   "Assembler/fast-math-flags.ll": {

@@ -9884,7 +9884,14 @@ impl<'a> Parser<'a> {
         }
         self.saw_debug_record = true;
         let Some(kind) = name.strip_prefix("dbg_").and_then(DebugRecordKind::parse) else {
-            return Err(self.error(format!("unsupported debug record `#{name}`")));
+            // At the type, after the `#`.
+            return Err(Error::parse_at(
+                "expected debug record type here",
+                Span {
+                    start: record_span.start + 1,
+                    end: record_span.end,
+                },
+            ));
         };
         let mut record = DebugRecord::new(kind);
         self.expect_punct('(')?;
@@ -15170,21 +15177,29 @@ impl<'a> Parser<'a> {
         Ok(actual)
     }
 
+    /// `LLParser::parseIndexList`.
     fn parse_aggregate_indices(&mut self) -> Result<Vec<u32>> {
         let mut indices = Vec::new();
-        loop {
+        self.skip_eol();
+        if !self.at_punct(',') {
+            return Err(self.error("expected ',' as start of index list"));
+        }
+        // `eat_punct` leaves the comma before a metadata attachment.
+        while self.eat_punct(',') {
             self.skip_eol();
-            if !self.eat_punct(',') {
-                break;
-            }
+            let Some((value, _)) = self.debug_integer().filter(|(_, negative)| !negative) else {
+                return Err(self.error("expected integer"));
+            };
+            let index = value
+                .and_then(|value| u32::try_from(value).ok())
+                .ok_or_else(|| self.error("expected 32-bit integer (too large)"))?;
+            self.advance();
+            indices.push(index);
             self.skip_eol();
-            let index = self.expect_int()?;
-            indices.push(
-                u32::try_from(index).map_err(|_| self.error("aggregate index is out of range"))?,
-            );
         }
         if indices.is_empty() {
-            return Err(self.error("aggregate instruction requires at least one index"));
+            self.advance();
+            return Err(self.error("expected index"));
         }
         Ok(indices)
     }
