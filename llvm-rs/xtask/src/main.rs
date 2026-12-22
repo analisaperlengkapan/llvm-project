@@ -414,9 +414,12 @@ fn with_profiles_of(base: &str, head: &str) -> String {
 /// Builds the tools at `rev` with the working tree's profiles (ADR-0011:
 /// base and head built alike, or a profile change is measured as a code
 /// change). Returns a short label for the revision and the directory of its
-/// tools, `build/rev-tools/<label>`. Every revision builds in one target
-/// directory: only the dependencies of a changed crate would be reused
-/// anyway, since the scratch worktree is new each time.
+/// tools, `build/rev-tools/<label>`.
+///
+/// The target directory starts empty. Cargo takes the crates of two
+/// worktrees for the same ones and compares file times only, so a build of
+/// another revision that is newer than this one's files would be reused, and
+/// the comparison would measure one binary twice.
 fn build_revision(rev: &str) -> Result<(String, PathBuf)> {
     let root = repo_root();
     let output = Command::new("git")
@@ -448,6 +451,9 @@ fn build_revision(rev: &str) -> Result<(String, PathBuf)> {
     fs::write(&base_manifest, with_profiles_of(&base_text, &head_manifest))
         .map_err(|error| format!("{}: {error}", base_manifest.display()))?;
     let target = root.join("build/llvm-rs-target-rev");
+    if target.exists() {
+        fs::remove_dir_all(&target).map_err(|error| format!("{}: {error}", target.display()))?;
+    }
     let built = run(cargo()
         .current_dir(worktree.join("llvm-rs"))
         .env("CARGO_TARGET_DIR", &target)

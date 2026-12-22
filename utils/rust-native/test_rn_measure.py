@@ -199,6 +199,8 @@ class Guard(unittest.TestCase):
         code, output = self.run_guard()
         self.assertEqual(code, 0, output)
         self.assertIn("PASS: 0 regressions", output)
+        # The fake tools have one hash, as a stale build would.
+        self.assertIn("base and head are the same binaries", output)
 
     def test_two_percent_more_fails_instructions_and_heap_but_not_rss(self):
         code, output = self.run_guard(head=1.02)

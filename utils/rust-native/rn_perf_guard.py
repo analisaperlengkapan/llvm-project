@@ -197,6 +197,16 @@ def print_table(report: dict) -> None:
     changed = [f"{o['input']}/{o['tool']}" for o in report["outputs"] if not o["same"]]
     if changed:
         print(f"output differs between base and head (reported): {', '.join(changed)}")
+    if same_binaries(report):
+        print(SAME_BINARIES)
+
+
+SAME_BINARIES = ("base and head are the same binaries: right for a change outside the tools' code, "
+                 "and otherwise a stale build")
+
+
+def same_binaries(report: dict) -> bool:
+    return all(sides["base"]["sha256"] == sides["head"]["sha256"] for sides in report["binaries"].values())
 
 
 def markdown(report: dict) -> str:
@@ -231,6 +241,8 @@ def markdown(report: dict) -> str:
     lines += ["", "| input | bytes | sha256 | about |", "| --- | ---: | --- | --- |"]
     for name, info in report["inputs"].items():
         lines.append(f"| {name} | {info['bytes']:,} | `{info['sha256'][:16]}` | {info['about']} |")
+    if same_binaries(report):
+        lines += ["", f"Note: {SAME_BINARIES}."]
     changed = [f"{o['input']}/{o['tool']}" for o in report["outputs"] if not o["same"]]
     lines += ["", f"Output differs between base and head: {', '.join(changed) if changed else 'none'}.", ""]
     return "\n".join(lines) + "\n"
