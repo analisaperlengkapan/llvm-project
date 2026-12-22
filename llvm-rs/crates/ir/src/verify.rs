@@ -6,24 +6,19 @@ use llvm_rust_support::{Error, FastHashMap, FastHashSet, Symbol};
 
 use crate::attrs::{is_absent_vscale_range, parse_u32_pair};
 use crate::constant::{ConstExpr, ConstKind};
-use crate::debug::{DebugKind, DebugNode};
-use crate::function::{FuncId, Function, LocalId};
+use crate::function::{BlockId, FuncId, Function, LocalId};
 use crate::inline_asm::{ConstraintKind, parse_constraints};
 use crate::inst::{
     AtomicOrdering, AtomicRmwOp, Attribute, CallData, CastOp, CmpXchgData, GepIndex,
     InsertValueData, InstId, InstKind, Instruction, LandingPadClause,
 };
 use crate::linkage::{Linkage, Visibility};
-use crate::module::{Global, GlobalKind, Metadata, MetadataId, MetadataOperand, Module};
+use crate::module::{Global, GlobalId, GlobalKind, Metadata, MetadataId, MetadataOperand, Module};
 use crate::ty::{Type, TypeId, TypeTable};
 use crate::value::{Operand, OperandKind};
 
 /// Verification error type.
 pub type VerifyError = Error;
-
-fn is_debug_type(module: &Module, id: MetadataId) -> bool {
-    matches!(module.metadata(id), Metadata::Debug(node) if node.kind.is_type())
-}
 
 /// Verifies module structure. Returns every error found.
 pub fn verify_module(module: &Module) -> Result<(), Vec<VerifyError>> {
@@ -322,14 +317,17 @@ fn verify_function_entry(
             module.name(function.name)
         )));
     }
-    verify_function(module, function, ret, checked, errors);
+    verify_function(module, id, function, ret, checked, errors);
 }
 
 pub fn verify_module_tail(
     module: &Module,
     mut errors: Vec<VerifyError>,
 ) -> Result<(), Vec<VerifyError>> {
+    verify_intrinsic_users(module, &mut errors);
     verify_metadata(module, &mut errors);
+    crate::verify_debug::verify_debug_info(module, &mut errors);
+    render_dumps(module, &mut errors);
 
     if errors.is_empty() {
         Ok(())
@@ -338,12 +336,331 @@ pub fn verify_module_tail(
     }
 }
 
+/// A value C++'s Verifier prints after a message (`VerifierSupport::Write`).
+/// An error carries it as a note until `render_dumps` replaces the note with
+/// the value's text: printing needs the whole module's slot numbering, so
+/// every value of every error is printed in one pass at the end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Dump {
+    /// An instruction, and a call argument printed before it (an index).
+    Inst(FuncId, InstId, Option<u32>),
+    /// A metadata node, string or value: `!N = ...`, `!"..."`, `i32 0`.
+    Metadata(MetadataId),
+    /// One of an instruction's debug records: `#dbg_value(...)`.
+    Record(FuncId, InstId, u32),
+    /// A basic block as an operand: `label %entry`.
+    Block(FuncId, BlockId),
+    /// A function as an operand: `ptr @f`.
+    Function(FuncId),
+    /// A global as an operand: `ptr @g`.
+    Global(GlobalId),
+    /// A named metadata node: `!name = !{...}` and an empty line.
+    NamedMetadata(u32),
+    /// An unsigned number, such as a line.
+    Number(u64),
+}
+
+/// The first character of a note that `render_dumps` replaces.
+const DUMP_MARK: char = '\u{1}';
+
+/// A note on an error that C++ reports with no value after it
+/// (`CheckFailed(message)`): no instruction is printed for it.
+const NO_DUMP: &str = "\u{2}";
+
+/// A note on an error that C++ reports with a call argument and then the
+/// call (`Check(..., ArgVal, &Call)`): the mark, then the argument's index.
+const ARG_MARK: char = '\u{3}';
+
+impl Dump {
+    fn note(self) -> String {
+        match self {
+            Dump::Inst(func, inst, Some(arg)) => {
+                format!("{DUMP_MARK}I {} {} {arg}", func.raw(), inst.raw())
+            }
+            Dump::Inst(func, inst, None) => format!("{DUMP_MARK}I {} {}", func.raw(), inst.raw()),
+            Dump::Metadata(id) => format!("{DUMP_MARK}M {}", id.raw()),
+            Dump::Record(func, inst, index) => {
+                format!("{DUMP_MARK}R {} {} {index}", func.raw(), inst.raw())
+            }
+            Dump::Block(func, block) => format!("{DUMP_MARK}B {} {}", func.raw(), block.raw()),
+            Dump::Function(func) => format!("{DUMP_MARK}F {}", func.raw()),
+            Dump::Global(global) => format!("{DUMP_MARK}G {}", global.raw()),
+            Dump::NamedMetadata(index) => format!("{DUMP_MARK}N {index}"),
+            Dump::Number(value) => format!("{DUMP_MARK}U {value}"),
+        }
+    }
+
+    fn parse(note: &str) -> Option<Self> {
+        let rest = note.strip_prefix(DUMP_MARK)?;
+        let mut fields = rest.split(' ');
+        let tag = fields.next()?;
+        let mut number = || -> Option<u32> { fields.next()?.parse().ok() };
+        Some(match tag {
+            "I" => {
+                let func = FuncId::from_raw(number()?);
+                let inst = InstId::from_raw(number()?);
+                Dump::Inst(func, inst, number())
+            }
+            "M" => Dump::Metadata(MetadataId::from_raw(number()?)),
+            "R" => Dump::Record(
+                FuncId::from_raw(number()?),
+                InstId::from_raw(number()?),
+                number()?,
+            ),
+            "B" => Dump::Block(FuncId::from_raw(number()?), BlockId::from_raw(number()?)),
+            "F" => Dump::Function(FuncId::from_raw(number()?)),
+            "G" => Dump::Global(GlobalId::from_raw(number()?)),
+            "N" => Dump::NamedMetadata(number()?),
+            "U" => Dump::Number(fields.next()?.parse().ok()?),
+            _ => return None,
+        })
+    }
+}
+
+/// Appends values to print after an error's message, in order.
+pub(crate) fn push_dumps(error: &mut VerifyError, dumps: &[Dump]) {
+    error.notes.extend(dumps.iter().map(|dump| dump.note()));
+}
+
+/// A note on an error about the module's own structure, such as an index out
+/// of range: printing the module is not safe.
+const MALFORMED: &str = "\u{4}";
+
+/// The most errors one call reports. C++ stops at the first failed `Check`
+/// of a visitor, but the checks of a call's attributes are functions of
+/// their own, and several can fail.
+const MAX_CALL_ERRORS: usize = 8;
+
+/// Keeps the errors of one instruction, `errors[before..]`, that C++ would
+/// report: the first, and for a call the first with each message. The text
+/// of the instruction follows each of them, so without a bound an
+/// instruction with n failures would print n times its own size.
+fn limit_instruction_errors(errors: &mut Vec<VerifyError>, before: usize, kind: &InstKind) {
+    if errors.len() - before < 2 {
+        return;
+    }
+    if !matches!(
+        kind,
+        InstKind::Call { .. } | InstKind::Invoke { .. } | InstKind::CallBr { .. }
+    ) {
+        errors.truncate(before + 1);
+        return;
+    }
+    let mut kept = before;
+    for at in before..errors.len() {
+        if errors[before..kept]
+            .iter()
+            .all(|error| error.message != errors[at].message)
+        {
+            errors.swap(kept, at);
+            kept += 1;
+            if kept - before == MAX_CALL_ERRORS {
+                break;
+            }
+        }
+    }
+    errors.truncate(kept);
+}
+
+fn malformed(message: impl Into<String>) -> VerifyError {
+    let mut error = Error::verify(message);
+    error.notes.push(MALFORMED.to_string());
+    error
+}
+
+fn without_dump(mut error: VerifyError) -> VerifyError {
+    error.notes.push(NO_DUMP.to_string());
+    error
+}
+
+fn with_arg_dump(mut error: VerifyError, index: usize) -> VerifyError {
+    error.notes.push(format!("{ARG_MARK}{index}"));
+    error
+}
+
+fn mark_instruction_dump(error: &mut VerifyError, func_id: FuncId, inst_id: InstId) {
+    if error
+        .notes
+        .iter()
+        .any(|note| note == NO_DUMP || note.starts_with(DUMP_MARK))
+    {
+        return;
+    }
+    let arg = error
+        .notes
+        .iter()
+        .position(|note| note.starts_with(ARG_MARK))
+        .and_then(|at| error.notes.remove(at)[ARG_MARK.len_utf8()..].parse().ok());
+    error.notes.push(Dump::Inst(func_id, inst_id, arg).note());
+}
+
+/// Replaces every dump note with the value's text, printed once for all of
+/// them, and drops the other marks. A `malformed` module is not safe to
+/// print, and gets no dump.
+fn render_dumps(module: &Module, errors: &mut [VerifyError]) {
+    if errors.iter().all(|error| error.notes.is_empty()) {
+        return;
+    }
+    let malformed = errors
+        .iter()
+        .any(|error| error.notes.iter().any(|note| note == MALFORMED));
+    let mut wanted = crate::print::DumpRequest::default();
+    for error in errors.iter() {
+        for note in &error.notes {
+            if let Some(dump) = Dump::parse(note) {
+                wanted.add(dump);
+            }
+        }
+    }
+    let texts = if malformed || wanted.is_empty() {
+        crate::print::DumpTexts::default()
+    } else {
+        crate::print::dump_texts(module, wanted)
+    };
+    for error in errors {
+        if error.notes.is_empty() {
+            continue;
+        }
+        let notes = std::mem::take(&mut error.notes);
+        for note in notes {
+            let Some(dump) = Dump::parse(&note) else {
+                if note != NO_DUMP && note != MALFORMED && !note.starts_with(ARG_MARK) {
+                    error.notes.push(note);
+                }
+                continue;
+            };
+            texts.push_text(dump, &mut error.notes);
+        }
+    }
+}
+
+/// An intrinsic may only be the callee of a call with its own function type,
+/// as `Function::hasAddressTaken` sees it in the C++ verifier. Any other use
+/// (a global initializer, a constant, an argument, a stored value) takes its
+/// address.
+fn verify_intrinsic_users(module: &Module, errors: &mut Vec<VerifyError>) {
+    let intrinsics: FastHashSet<FuncId> = module
+        .functions
+        .iter()
+        .filter(|(_, function)| {
+            !function.is_placeholder && module.name(function.name).starts_with("llvm.")
+        })
+        .map(|(id, _)| id)
+        .collect();
+    if intrinsics.is_empty() {
+        return;
+    }
+    let mut taken: FastHashSet<FuncId> = FastHashSet::default();
+    let mut visited: FastHashSet<crate::constant::ConstId> = FastHashSet::default();
+    let mut visit = |operand: &Operand, taken: &mut FastHashSet<FuncId>| {
+        let mut stack = Vec::new();
+        match operand.kind() {
+            OperandKind::Function(id) => {
+                if intrinsics.contains(&id) {
+                    taken.insert(id);
+                }
+            }
+            OperandKind::Const(id) => stack.push(id),
+            _ => {}
+        }
+        while let Some(id) = stack.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            match &module.constant(id).kind {
+                ConstKind::Function(function) => {
+                    if intrinsics.contains(function) {
+                        taken.insert(*function);
+                    }
+                }
+                ConstKind::Aggregate(elements) => stack.extend(elements.iter().copied()),
+                ConstKind::Expr(expr) => {
+                    crate::module::for_each_const_expr_operand(expr, |value| match value.kind() {
+                        OperandKind::Function(function) => {
+                            if intrinsics.contains(&function) {
+                                taken.insert(function);
+                            }
+                        }
+                        OperandKind::Const(child) => stack.push(child),
+                        _ => {}
+                    });
+                }
+                _ => {}
+            }
+        }
+    };
+    let callee_of = |operand: &Operand| match operand.kind() {
+        OperandKind::Function(id) => Some(id),
+        OperandKind::Const(id) => match module.constant(id).kind {
+            ConstKind::Function(id) => Some(id),
+            _ => None,
+        },
+        _ => None,
+    };
+    for (_, global) in module.globals.iter() {
+        if let Some(init) = global.init {
+            visit(
+                &Operand::constant(module.constant(init).ty, init),
+                &mut taken,
+            );
+        }
+    }
+    for (_, function) in module.functions.iter() {
+        if function.is_placeholder {
+            continue;
+        }
+        if let Some(personality) = function.personality() {
+            visit(&personality, &mut taken);
+        }
+        if let Some(prefix) = function.prefix() {
+            visit(&prefix, &mut taken);
+        }
+        if let Some(prologue) = function.prologue() {
+            visit(&prologue, &mut taken);
+        }
+        for (_, block) in function.blocks_in_order() {
+            for &inst in &block.insts {
+                let kind = &function.insts[inst].kind;
+                let data = match kind {
+                    InstKind::Call { data, .. }
+                    | InstKind::Invoke { data, .. }
+                    | InstKind::CallBr { data, .. } => data,
+                    _ => {
+                        crate::module::for_each_operand(kind, |operand| visit(operand, &mut taken));
+                        continue;
+                    }
+                };
+                match callee_of(&data.callee) {
+                    Some(id)
+                        if intrinsics.contains(&id) && module.functions[id].ty == data.fn_ty => {}
+                    _ => visit(&data.callee, &mut taken),
+                }
+                for arg in &data.args {
+                    visit(arg, &mut taken);
+                }
+                for bundle in &data.operand_bundles {
+                    if bundle.tag == "clang.arc.attachedcall" {
+                        continue;
+                    }
+                    for input in &bundle.inputs {
+                        visit(input, &mut taken);
+                    }
+                }
+            }
+        }
+    }
+    for (id, _) in module.functions.iter() {
+        if taken.contains(&id) {
+            errors.push(Error::verify("Invalid user of intrinsic instruction!"));
+        }
+    }
+}
+
 fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
-    let live = module.live_metadata_ref();
     for (id, metadata) in module.metadata.iter() {
         match metadata {
             Metadata::Placeholder => {
-                errors.push(Error::verify(format!(
+                errors.push(malformed(format!(
                     "metadata !{id:?} has an unresolved definition"
                 )));
             }
@@ -365,7 +682,7 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
                     errors.push(Error::verify("metadata local value type is invalid"));
                 } else if let Some(function) = module.functions.try_get(*function) {
                     if (*local as usize) >= function.locals.len() {
-                        errors.push(Error::verify(
+                        errors.push(malformed(
                             "metadata local value references an unknown local",
                         ));
                     } else if function.local_type(*local) != *ty {
@@ -374,7 +691,7 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
                         ));
                     }
                 } else {
-                    errors.push(Error::verify(
+                    errors.push(malformed(
                         "metadata local value references an unknown function",
                     ));
                 }
@@ -386,41 +703,31 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
                         MetadataOperand::Inline(id) | MetadataOperand::Node(id) => *id,
                     };
                     match module.metadata.try_get(referenced) {
-                        Some(Metadata::Placeholder) => errors.push(Error::verify(
+                        Some(Metadata::Placeholder) => errors.push(malformed(
                             "metadata node references an unresolved definition",
                         )),
                         Some(_) => {}
-                        None => {
-                            errors.push(Error::verify("metadata node references an unknown entry"))
-                        }
+                        None => errors.push(malformed("metadata node references an unknown entry")),
                     }
                 }
             }
             Metadata::Debug(_) | Metadata::Location { .. } => {
+                // The parser checks what LLParser does, and verify_debug.rs
+                // what the Verifier does; here only that every node exists.
                 let mut refs = Vec::new();
                 match metadata {
-                    Metadata::Debug(node) => {
-                        verify_debug_node(module, node, live.contains(&id), errors);
-                        node.push_metadata_refs(&mut refs);
-                    }
-                    Metadata::Location { location, .. } => {
-                        if location.scope.is_none() {
-                            errors.push(Error::verify(
-                                "missing required field 'scope' on !DILocation",
-                            ));
-                        }
-                        location.push_metadata_refs(&mut refs);
-                    }
+                    Metadata::Debug(node) => node.push_metadata_refs(&mut refs),
+                    Metadata::Location { location, .. } => location.push_metadata_refs(&mut refs),
                     _ => unreachable!("matched a debug entry"),
                 }
                 for referenced in refs {
                     match module.metadata.try_get(referenced) {
-                        Some(Metadata::Placeholder) => errors.push(Error::verify(
+                        Some(Metadata::Placeholder) => errors.push(malformed(
                             "debug metadata references an unresolved definition",
                         )),
                         Some(_) => {}
                         None => {
-                            errors.push(Error::verify("debug metadata references an unknown entry"))
+                            errors.push(malformed("debug metadata references an unknown entry"))
                         }
                     }
                 }
@@ -489,13 +796,6 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
                         scope_lists.verify(module, attachment.node, false, errors);
                     }
                 }
-                if let Some(node) = inst_metadata.debug_loc
-                    && !matches!(module.metadata(node), Metadata::Location { .. })
-                {
-                    errors.push(Error::verify(
-                        "invalid !dbg attachment: expected DILocation",
-                    ));
-                }
                 if let InstKind::Call { data, .. } = &instruction.kind
                     && let OperandKind::Function(callee) = data.callee.kind()
                     && module.name(module.functions[callee].name)
@@ -505,22 +805,15 @@ fn verify_metadata(module: &Module, errors: &mut Vec<VerifyError>) {
                 }
             }
             for record in inst_metadata.debug_records {
-                if let Some(id) = record.debug_loc
-                    && !matches!(module.metadata(id), Metadata::Location { .. })
-                {
-                    errors.push(Error::verify(
-                        "invalid !dbg metadata for debug record: expected DILocation",
-                    ));
-                }
                 let mut refs = Vec::new();
                 record.push_metadata_refs(&mut refs);
                 for id in refs {
                     match module.metadata.try_get(id) {
-                        Some(Metadata::Placeholder) => errors.push(Error::verify(
+                        Some(Metadata::Placeholder) => errors.push(malformed(
                             "debug record references an unresolved definition",
                         )),
                         Some(_) => {}
-                        None => errors.push(Error::verify(
+                        None => errors.push(malformed(
                             "debug record references an unknown metadata entry",
                         )),
                     }
@@ -624,7 +917,10 @@ fn metadata_operands(module: &Module, id: MetadataId) -> Option<Vec<MetadataOper
 }
 
 /// A `GenericDINode` operand as `metadata_operands` lists it.
-fn generic_node_operand(module: &Module, id: MetadataId) -> MetadataOperand {
+fn generic_node_operand(module: &Module, operand: Option<MetadataId>) -> MetadataOperand {
+    let Some(id) = operand else {
+        return MetadataOperand::Null;
+    };
     if matches!(
         module.metadata(id),
         Metadata::Node { .. } | Metadata::Debug(_) | Metadata::Location { .. }
@@ -787,130 +1083,11 @@ fn verify_symbol_visibility(
     }
 }
 
-fn verify_debug_node(
-    module: &Module,
-    node: &DebugNode,
-    reachable: bool,
-    errors: &mut Vec<VerifyError>,
-) {
-    match &node.kind {
-        DebugKind::CompileUnit {
-            language,
-            file,
-            emission_kind,
-            ..
-        } => {
-            if !node.distinct {
-                errors.push(Error::verify(
-                    "missing 'distinct', required for !DICompileUnit",
-                ));
-            }
-            if file.is_none() {
-                errors.push(Error::verify("'file' cannot be null on !DICompileUnit"));
-            }
-            if language & (1u64 << 63) == 0 && *language > 0xffff {
-                errors.push(Error::verify(
-                    "value for 'language' too large, limit is 65535",
-                ));
-            }
-            if *emission_kind > 3 {
-                errors.push(Error::verify("value for 'emissionKind' too large"));
-            }
-        }
-        DebugKind::Subprogram {
-            ty,
-            sp_flags,
-            containing_type,
-            ..
-        } => {
-            if ty.is_none() {
-                errors.push(Error::verify("'type' cannot be null on !DISubprogram"));
-            }
-            // LLVM only checks containing types on metadata the module uses.
-            if reachable
-                && let Some(containing_type) = *containing_type
-                && !is_debug_type(module, containing_type)
-            {
-                errors.push(Error::verify("invalid containing type on !DISubprogram"));
-            }
-            if *sp_flags & (1 << 3) != 0 && !node.distinct {
-                errors.push(Error::verify(
-                    "missing 'distinct', required for !DISubprogram that is a Definition",
-                ));
-            }
-        }
-        DebugKind::DerivedType { tag, .. } => {
-            if *tag == 0 || *tag > 0xffff {
-                errors.push(Error::verify("invalid or missing 'tag' on !DIDerivedType"));
-            }
-        }
-        DebugKind::CompositeType { tag, .. } => {
-            if *tag == 0 || *tag > 0xffff {
-                errors.push(Error::verify(
-                    "invalid or missing 'tag' on !DICompositeType",
-                ));
-            }
-        }
-        DebugKind::ImportedEntity { tag, scope, .. } => {
-            if *tag == 0 || *tag > 0xffff {
-                errors.push(Error::verify(
-                    "invalid or missing 'tag' on !DIImportedEntity",
-                ));
-            }
-            if scope.is_none() {
-                errors.push(Error::verify(
-                    "missing required field 'scope' on !DIImportedEntity",
-                ));
-            }
-        }
-        DebugKind::LexicalBlock { scope, .. } => {
-            if scope.is_none() {
-                errors.push(Error::verify(
-                    "missing required field 'scope' on !DILexicalBlock",
-                ));
-            }
-        }
-        DebugKind::LexicalBlockFile { scope, .. } => {
-            if scope.is_none() {
-                errors.push(Error::verify(
-                    "missing required field 'scope' on !DILexicalBlockFile",
-                ));
-            }
-        }
-        DebugKind::LocalVariable { scope, arg, .. } => {
-            if scope.is_none() {
-                errors.push(Error::verify(
-                    "missing required field 'scope' on !DILocalVariable",
-                ));
-            }
-            if *arg > 0xffff {
-                errors.push(Error::verify("value for 'arg' too large, limit is 65535"));
-            }
-        }
-        DebugKind::GlobalVariable { name, .. } => {
-            if let Some(name) = name
-                && matches!(module.metadata(*name), Metadata::String(bytes) if bytes.is_empty())
-            {
-                errors.push(Error::verify("'name' cannot be empty on !DIGlobalVariable"));
-            }
-        }
-        DebugKind::Expression { elements } => {
-            if reachable && !valid_di_expression(elements) {
-                errors.push(Error::verify("invalid expression"));
-            }
-        }
-        DebugKind::Generic { tag, .. } if *tag == 0 || *tag > 0xffff => {
-            errors.push(Error::verify("invalid or missing 'tag' on !GenericDINode"));
-        }
-        _ => {}
-    }
-}
-
-fn di_expression_op_size(op: u64) -> usize {
+pub(crate) fn di_expression_op_size(op: u64) -> usize {
     match op {
         0x70..=0x8f => 2,
         0x1001 | 0x1000 | 0x1006 | 0x1007 | 0x92 => 3,
-        0x10 | 0x11 | 0x23 | 0x94 | 0x1002 | 0x1003 | 0x1005 | 0x90 => 2,
+        0x10 | 0x11 | 0x23 | 0x94 | 0x95 | 0x1002 | 0x1003 | 0x1005 | 0x90 => 2,
         _ => 1,
     }
 }
@@ -924,8 +1101,15 @@ pub(crate) fn valid_di_expression(elements: &[u64]) -> bool {
             return false;
         }
         match op {
-            0x50..=0x8f => return true,
+            // DW_OP_lit*, DW_OP_reg* and DW_OP_breg*.
+            0x30..=0x8f => {}
             0x1000 => return index + size == elements.len(),
+            // DW_OP_deref_size and DW_OP_xderef_size: the size is one byte.
+            0x94 | 0x95 => {
+                if elements[index + 1] > u64::from(u8::MAX) {
+                    return false;
+                }
+            }
             0x9f => {
                 if index + size != elements.len() && elements[index + size] != 0x1000 {
                     return false;
@@ -946,45 +1130,10 @@ pub(crate) fn valid_di_expression(elements: &[u64]) -> bool {
                     return false;
                 }
             }
-            0x06
-            | 0x10
-            | 0x11
-            | 0x12
-            | 0x14
-            | 0x17
-            | 0x18
-            | 0x19
-            | 0x1a
-            | 0x1b
-            | 0x1c
-            | 0x1d
-            | 0x1e
-            | 0x1f
-            | 0x20
-            | 0x21
-            | 0x22
-            | 0x23
-            | 0x24
-            | 0x25
-            | 0x26
-            | 0x27
-            | 0x29
-            | 0x2a
-            | 0x2b
-            | 0x2c
-            | 0x2d
-            | 0x2e
-            | 0x30..=0x4f
-            | 0x90
-            | 0x92
-            | 0x94
-            | 0x97
-            | 0x1001
-            | 0x1002
-            | 0x1004
-            | 0x1005
-            | 0x1006
-            | 0x1007 => {}
+            0x06 | 0x10 | 0x11 | 0x12 | 0x14 | 0x17 | 0x18 | 0x19 | 0x1a | 0x1b | 0x1c | 0x1d
+            | 0x1e | 0x1f | 0x20 | 0x21 | 0x22 | 0x23 | 0x24 | 0x25 | 0x26 | 0x27 | 0x29 | 0x2a
+            | 0x2b | 0x2c | 0x2d | 0x2e | 0x90 | 0x92 | 0x97 | 0x1001 | 0x1002 | 0x1004
+            | 0x1005 | 0x1006 | 0x1007 => {}
             _ => return false,
         }
         index += size;
@@ -1068,6 +1217,62 @@ fn types_reaching_a_cycle(types: &TypeTable) -> Vec<bool> {
     reaches
 }
 
+/// Whether `Intrinsic::isSignatureValid` accepts a function named like an
+/// intrinsic, as far as this port checks signatures.
+pub(crate) fn intrinsic_signature_is_valid(module: &Module, function: &Function) -> bool {
+    // A placeholder has no type yet.
+    if !module.types.is_valid(function.ty) {
+        return false;
+    }
+    let Type::Function { ret, params, .. } = module.types.get(function.ty) else {
+        return false;
+    };
+    let mut errors = Vec::new();
+    verify_intrinsic_signature(module, function, *ret, params, &mut errors);
+    errors.is_empty()
+}
+
+/// `Intrinsic::isSignatureValid`'s message for llvm.ctlz and llvm.cttz,
+/// `[llvm_anyint_ty] (LLVMMatchType<0>, llvm_i1_ty)`, or `None` when the
+/// signature is valid.
+pub(crate) fn bit_count_signature_error(
+    module: &Module,
+    ret: TypeId,
+    params: &[TypeId],
+    varargs: bool,
+) -> Option<String> {
+    let types = &module.types;
+    if !is_int_or_int_vector(module, ret) {
+        return Some(format!(
+            "intrinsic return type (overload type 0) expected any integer or integer vector, but got {}",
+            types.display(ret)
+        ));
+    }
+    if params.len() != 2 {
+        return Some(format!(
+            "intrinsic has incorrect number of args. Expected 2, but got {}",
+            params.len()
+        ));
+    }
+    if params[0] != ret {
+        return Some(format!(
+            "intrinsic argument 0 type (matching overload type 0) expected {}, but got {}",
+            types.display(ret),
+            types.display(params[0])
+        ));
+    }
+    if !matches!(types.get(params[1]), Type::Int(1)) {
+        return Some(format!(
+            "intrinsic argument 1 type expected i1, but got {}",
+            types.display(params[1])
+        ));
+    }
+    if varargs {
+        return Some("intrinsic was defined with variable arguments!".to_string());
+    }
+    None
+}
+
 fn intrinsic_base_is(name: &str, base: &str) -> bool {
     name == base
         || name
@@ -1134,6 +1339,19 @@ fn verify_intrinsic_signature(
             errors.push(Error::verify(format!(
                 "intrinsic @{name} must take and return the same floating-point type"
             )));
+        }
+        return;
+    }
+    if ["llvm.ctlz", "llvm.cttz"]
+        .iter()
+        .any(|base| intrinsic_base_is(name, base))
+    {
+        let varargs = matches!(
+            module.types.get(function.ty),
+            Type::Function { varargs: true, .. }
+        );
+        if let Some(message) = bit_count_signature_error(module, ret, params, varargs) {
+            errors.push(Error::verify(message));
         }
         return;
     }
@@ -1566,16 +1784,333 @@ fn attr_identity(attrs: &[Attribute]) -> AttrIdentity {
     }
 }
 
+const IMMARG_CACHE_LEN: usize = 16;
+const ATTR_CACHE_LEN: usize = 32;
+
+fn attr_cache_slot(identity: AttrIdentity) -> usize {
+    let group = identity.group.map_or(0, |number| number as usize);
+    (identity.ptr.wrapping_mul(0x9e37_79b1) ^ identity.len.rotate_left(7) ^ group)
+        & (ATTR_CACHE_LEN - 1)
+}
+
+fn expanded_slot(key: (AttrSlot, Option<TypeId>, usize, usize)) -> usize {
+    let (slot, ty, ptr, len) = key;
+    let tag = match slot {
+        AttrSlot::Function => 1,
+        AttrSlot::Call => 2,
+        AttrSlot::Return => 3,
+        AttrSlot::Param => 4,
+    };
+    (ptr.wrapping_mul(0x9e37_79b1)
+        ^ len.rotate_left(7)
+        ^ (ty.unwrap_or(u32::MAX) as usize).rotate_left(13)
+        ^ tag)
+        & (ATTR_CACHE_LEN - 1)
+}
+
+fn expanded_set_slot(key: (usize, usize, usize)) -> usize {
+    let (a, b, c) = key;
+    (a.wrapping_mul(0x9e37_79b1) ^ b.rotate_left(7) ^ c.rotate_left(13)) & (ATTR_CACHE_LEN - 1)
+}
+
+#[derive(Clone, Copy, Default)]
+struct ImmargCacheEntry {
+    key: Option<AttrIdentity>,
+    immarg: bool,
+    range: Option<(i128, i128)>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct BoolCacheEntry {
+    key: Option<AttrIdentity>,
+    value: bool,
+}
+
+#[derive(Default)]
+struct AttrBoolCache {
+    entries: [BoolCacheEntry; ATTR_CACHE_LEN],
+}
+
+impl AttrBoolCache {
+    fn get_or_insert_with(
+        &mut self,
+        identity: AttrIdentity,
+        compute: impl FnOnce() -> bool,
+    ) -> bool {
+        let cached = self.entries[attr_cache_slot(identity)];
+        if cached.key == Some(identity) {
+            return cached.value;
+        }
+        let value = compute();
+        self.entries[attr_cache_slot(identity)] = BoolCacheEntry {
+            key: Some(identity),
+            value,
+        };
+        value
+    }
+}
+
+/// `ParamKinds` per attribute list, cached like `AttrBoolCache`.
+#[derive(Default)]
+struct AttrKindsCache {
+    entries: [(Option<AttrIdentity>, ParamKinds); ATTR_CACHE_LEN],
+}
+
+/// The parameter attributes `Verifier::verifyFunctionAttrs` limits to one
+/// parameter, to one position, or to intrinsics, as bits.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct ParamKinds(u16);
+
+impl ParamKinds {
+    const NEST: u16 = 1;
+    const RETURNED: u16 = 1 << 1;
+    const SRET: u16 = 1 << 2;
+    const SWIFTSELF: u16 = 1 << 3;
+    const SWIFTASYNC: u16 = 1 << 4;
+    const SWIFTERROR: u16 = 1 << 5;
+    const INALLOCA: u16 = 1 << 6;
+    const IMMARG: u16 = 1 << 7;
+    const ELEMENTTYPE: u16 = 1 << 8;
+
+    const fn has(self, kind: u16) -> bool {
+        self.0 & kind != 0
+    }
+}
+
+/// The `ParamKinds` bit of one attribute's text.
+fn param_kind_bit(text: &str) -> u16 {
+    match text.split(['(', ' ', '=']).next().unwrap_or("") {
+        "nest" => ParamKinds::NEST,
+        "returned" => ParamKinds::RETURNED,
+        "sret" => ParamKinds::SRET,
+        "swiftself" => ParamKinds::SWIFTSELF,
+        "swiftasync" => ParamKinds::SWIFTASYNC,
+        "swifterror" => ParamKinds::SWIFTERROR,
+        "inalloca" => ParamKinds::INALLOCA,
+        "immarg" => ParamKinds::IMMARG,
+        "elementtype" => ParamKinds::ELEMENTTYPE,
+        _ => 0,
+    }
+}
+
+/// The `ParamKinds` of one parameter's attributes, groups included. Each
+/// call site has its own list, so a miss reads the texts in place and
+/// collects group texts only when the list names a group.
+fn param_kinds(module: &Module, attrs: &[Attribute], checked: &mut AttrCheckCache) -> ParamKinds {
+    if attrs.is_empty() {
+        return ParamKinds::default();
+    }
+    let identity = attr_identity(attrs);
+    let slot = attr_cache_slot(identity);
+    let (key, kinds) = checked.param_kinds.entries[slot];
+    if key == Some(identity) {
+        return kinds;
+    }
+    let mut bits = 0;
+    let mut groups = false;
+    for attr in attrs {
+        if is_group_ref(&attr.0) {
+            groups = true;
+        } else {
+            bits |= param_kind_bit(attr.0.trim());
+        }
+    }
+    if groups {
+        let mut texts = Vec::new();
+        for attr in attrs {
+            if let Some(number) = group_ref_number(&attr.0) {
+                collect_group_texts(module, number, 1, &mut texts);
+            }
+        }
+        for text in texts {
+            bits |= param_kind_bit(text);
+        }
+    }
+    let kinds = ParamKinds(bits);
+    checked.param_kinds.entries[slot] = (Some(identity), kinds);
+    kinds
+}
+
+/// The allockind mask of a function's or call's attributes. LLParser merges
+/// the groups over the attributes written directly, whatever their order, so
+/// the last group that has one wins. Each group is read once.
+fn allockind_mask(
+    module: &Module,
+    attrs: &[Attribute],
+    checked: &mut AttrCheckCache,
+) -> Option<u64> {
+    let mut direct = None;
+    let mut grouped = None;
+    for attr in attrs {
+        let text = attr.0.trim();
+        if let Some(number) = group_ref_number(text) {
+            let found = *checked.allockind_groups.entry(number).or_insert_with(|| {
+                let mut texts = Vec::new();
+                collect_group_texts(module, number, 1, &mut texts);
+                texts
+                    .iter()
+                    .rev()
+                    .find(|text| text.starts_with("allockind("))
+                    .and_then(|text| crate::attrs::parse_allockind(text))
+            });
+            grouped = found.or(grouped);
+        } else if text.starts_with("allockind(") {
+            direct = crate::attrs::parse_allockind(text).or(direct);
+        }
+    }
+    grouped.or(direct)
+}
+
+/// Verifier::verifyFunctionAttrs on `allockind`, for a function or a call
+/// returning `ret`. Like C++'s `CheckFailed`, every failure is reported.
+fn verify_allockind(
+    module: &Module,
+    attrs: &[Attribute],
+    ret: TypeId,
+    context: &str,
+    checked: &mut AttrCheckCache,
+    errors: &mut Vec<VerifyError>,
+) {
+    if attrs.is_empty() {
+        return;
+    }
+    let Some(mask) = allockind_mask(module, attrs, checked) else {
+        return;
+    };
+    let void_or_int = matches!(module.types.get(ret), Type::Void | Type::Int(_));
+    for message in crate::attrs::allockind_errors(mask, void_or_int) {
+        errors.push(without_dump(Error::verify(format!(
+            "{message} in {context}"
+        ))));
+    }
+}
+
+/// `Type::canLosslesslyBitCastTo`, for the `returned` attribute. Vectors of
+/// pointers have no primitive size in LLVM, so any two of them compare
+/// equal; llvm-rs has no `x86_amx` type.
+fn can_losslessly_bitcast(module: &Module, from: TypeId, to: TypeId) -> bool {
+    if from == to {
+        return true;
+    }
+    let size = |ty: TypeId| match module.types.get(ty) {
+        Type::Void | Type::Function { .. } => None,
+        Type::Vector {
+            elem,
+            len,
+            scalable,
+        } => Some(Some((
+            u64::from(primitive_scalar_bits(module, *elem)) * u64::from(*len),
+            *scalable,
+        ))),
+        _ => Some(None),
+    };
+    match (size(from), size(to)) {
+        (Some(Some(from)), Some(Some(to))) => from == to,
+        _ => false,
+    }
+}
+
+/// The parameter checks of `Verifier::verifyFunctionAttrs`, for a function
+/// or for the fixed arguments of a call: `immarg` only on intrinsics,
+/// `elementtype` only on intrinsics and inline asm, at most one parameter
+/// with each of nest, returned, sret, swiftself, swiftasync and swifterror,
+/// `returned` only where the value can be the return value, sret on the
+/// first or second parameter and inalloca on the last. Like C++'s `Check`,
+/// the first failure ends them. Returns the kinds of every parameter, for
+/// the variadic arguments of a call.
+#[allow(clippy::too_many_arguments)]
+fn verify_parameter_kinds<'a>(
+    module: &Module,
+    params: impl ExactSizeIterator<Item = (&'a [Attribute], TypeId)>,
+    ret: TypeId,
+    is_intrinsic: bool,
+    is_inline_asm: bool,
+    context: &str,
+    checked: &mut AttrCheckCache,
+    errors: &mut Vec<VerifyError>,
+) -> ParamKinds {
+    let count = params.len();
+    let mut seen = ParamKinds::default();
+    let mut failed = false;
+    for (index, (attrs, ty)) in params.enumerate() {
+        let kinds = param_kinds(module, attrs, checked);
+        if kinds == ParamKinds::default() {
+            continue;
+        }
+        if failed {
+            seen.0 |= kinds.0;
+            continue;
+        }
+        let twice = |kind| kinds.has(kind) && seen.has(kind);
+        let message = if !is_intrinsic && kinds.has(ParamKinds::IMMARG) {
+            Some("immarg attribute only applies to intrinsics")
+        } else if !is_intrinsic && !is_inline_asm && kinds.has(ParamKinds::ELEMENTTYPE) {
+            Some("Attribute 'elementtype' can only be applied to intrinsics and inline asm.")
+        } else if twice(ParamKinds::NEST) {
+            Some("More than one parameter has attribute nest!")
+        } else if twice(ParamKinds::RETURNED) {
+            Some("More than one parameter has attribute returned!")
+        } else if kinds.has(ParamKinds::RETURNED) && !can_losslessly_bitcast(module, ty, ret) {
+            Some("Incompatible argument and return types for 'returned' attribute")
+        } else if twice(ParamKinds::SRET) {
+            Some("Cannot have multiple 'sret' parameters!")
+        } else if kinds.has(ParamKinds::SRET) && index > 1 {
+            Some("Attribute 'sret' is not on first or second parameter!")
+        } else if twice(ParamKinds::SWIFTSELF) {
+            Some("Cannot have multiple 'swiftself' parameters!")
+        } else if twice(ParamKinds::SWIFTASYNC) {
+            Some("Cannot have multiple 'swiftasync' parameters!")
+        } else if twice(ParamKinds::SWIFTERROR) {
+            Some("Cannot have multiple 'swifterror' parameters!")
+        } else if kinds.has(ParamKinds::INALLOCA) && index + 1 != count {
+            Some("inalloca isn't on the last parameter!")
+        } else {
+            None
+        };
+        if let Some(message) = message {
+            errors.push(Error::verify(format!("{message} in {context}")));
+            failed = true;
+        }
+        seen.0 |= kinds.0;
+    }
+    seen
+}
+
+struct AttrSetCache<K: Copy + Eq> {
+    entries: [Option<K>; ATTR_CACHE_LEN],
+}
+
+impl<K: Copy + Eq> Default for AttrSetCache<K> {
+    fn default() -> Self {
+        Self {
+            entries: [None; ATTR_CACHE_LEN],
+        }
+    }
+}
+
+impl<K: Copy + Eq> AttrSetCache<K> {
+    fn contains(&self, key: K, slot: usize) -> bool {
+        self.entries[slot] == Some(key)
+    }
+
+    fn insert(&mut self, key: K, slot: usize) {
+        self.entries[slot] = Some(key);
+    }
+}
+
 #[derive(Default)]
 struct AttrCheckCache {
     groups: FastHashSet<(AttrSlot, Option<u32>, u32)>,
     sets: FastHashSet<(u32, usize)>,
     group_effective: FastHashMap<u32, (Option<String>, Option<String>)>,
-    expanded: FastHashSet<(AttrSlot, Option<TypeId>, usize, usize)>,
-    expanded_sets: FastHashSet<(usize, usize, usize)>,
-    immarg_ranges: FastHashMap<AttrIdentity, Option<(i128, i128)>>,
-    captures_ret_only: FastHashMap<AttrIdentity, bool>,
-    element_type: FastHashMap<AttrIdentity, bool>,
+    expanded: AttrSetCache<(AttrSlot, Option<TypeId>, usize, usize)>,
+    expanded_sets: AttrSetCache<(usize, usize, usize)>,
+    immarg_cache: [ImmargCacheEntry; IMMARG_CACHE_LEN],
+    captures_ret_only: AttrBoolCache,
+    element_type: AttrBoolCache,
+    param_kinds: AttrKindsCache,
+    /// The allockind mask each attribute group sets, if any.
+    allockind_groups: FastHashMap<u32, Option<u64>>,
 }
 
 fn verify_function_attributes(
@@ -1586,6 +2121,7 @@ fn verify_function_attributes(
     checked: &mut AttrCheckCache,
     errors: &mut Vec<VerifyError>,
 ) {
+    let before = errors.len();
     verify_attribute_set(
         module,
         &function.attrs,
@@ -1595,6 +2131,10 @@ fn verify_function_attributes(
         checked,
         errors,
     );
+    // An allocsize error ends verifyFunctionAttrs before it reads allockind.
+    let allocsize_failed = errors[before..]
+        .iter()
+        .any(|error| error.message.starts_with("'allocsize'"));
     let context = format!("@{}", module.name(function.name));
     verify_attribute_slot(
         module,
@@ -1633,6 +2173,32 @@ fn verify_function_attributes(
             errors,
         );
     }
+    // Verifier::visitFunction checks `hasStructRetAttr` (sret on the first
+    // or second parameter) before the attributes themselves.
+    let sret = (0..params.len().min(2)).any(|index| {
+        param_kinds(module, function.param_attrs(index), checked).has(ParamKinds::SRET)
+    });
+    if sret && !module.types.get(ret).is_void() {
+        errors.push(Error::verify(format!(
+            "Invalid struct return type! in {context}"
+        )));
+    }
+    verify_parameter_kinds(
+        module,
+        params
+            .iter()
+            .enumerate()
+            .map(|(index, ty)| (function.param_attrs(index), *ty)),
+        ret,
+        module.name(function.name).starts_with("llvm."),
+        false,
+        &context,
+        checked,
+        errors,
+    );
+    if !allocsize_failed {
+        verify_allockind(module, &function.attrs, ret, &context, checked, errors);
+    }
 }
 
 /// Verifier::verifyFunctionAttrs: a parameter that is captured through the
@@ -1648,10 +2214,9 @@ fn verify_captures_ret(
     if attrs.is_empty() {
         return;
     }
-    let ret_only = *checked
+    let ret_only = checked
         .captures_ret_only
-        .entry(attr_identity(attrs))
-        .or_insert_with(|| {
+        .get_or_insert_with(attr_identity(attrs), || {
             effective_attribute(module, attrs, "captures")
                 .as_deref()
                 .is_some_and(captures_ret_only)
@@ -1723,6 +2288,30 @@ fn verify_masked_memory_alignment(module: &Module, data: &CallData, errors: &mut
         errors.push(Error::verify(
             "invalid alignment argument for masked memory intrinsic",
         ));
+    }
+}
+
+/// Verifier::visitIntrinsicCall for `llvm.is.fpclass`: the test mask has
+/// only the ten FPClassTest bits. C++ reports it with no value after it.
+fn verify_is_fpclass_mask(module: &Module, data: &CallData, errors: &mut Vec<VerifyError>) {
+    let OperandKind::Function(id) = data.callee.kind() else {
+        return;
+    };
+    let Some(function) = module.functions.try_get(id) else {
+        return;
+    };
+    if !intrinsic_base_is(module.name(function.name), "llvm.is.fpclass") {
+        return;
+    }
+    let Some(OperandKind::Const(mask)) = data.args.get(1).map(|arg| arg.kind()) else {
+        return;
+    };
+    if let ConstKind::Int(value) = module.constant(mask).kind
+        && value & !0x3ff != 0
+    {
+        errors.push(without_dump(Error::verify(
+            "unsupported bits for llvm.is.fpclass test mask",
+        )));
     }
 }
 
@@ -1881,40 +2470,220 @@ fn verify_call_attributes(
             verify_captures_ret(module, attrs, data.ret_ty, context, checked, errors);
         }
     }
-    verify_immarg_ranges(module, data, context, checked, errors);
+    if data.arg_attrs.iter().any(|attrs| !attrs.is_empty()) {
+        verify_call_parameter_kinds(module, data, fixed, context, checked, errors);
+    }
+    verify_allockind(module, &data.attrs, data.ret_ty, context, checked, errors);
+    verify_immarg_operands(module, data, context, checked, errors);
 }
 
-fn verify_immarg_ranges(
+/// `verifyFunctionAttrs` on a call's fixed arguments, then the checks
+/// `Verifier::visitCallBase` makes on its variadic ones.
+fn verify_call_parameter_kinds(
+    module: &Module,
+    data: &CallData,
+    fixed: usize,
+    context: &str,
+    checked: &mut AttrCheckCache,
+    errors: &mut Vec<VerifyError>,
+) {
+    // `getCalledFunction`: a direct callee whose type is the call's.
+    let callee_name = match data.callee.kind() {
+        OperandKind::Function(callee) => module
+            .functions
+            .try_get(callee)
+            .filter(|function| function.ty == data.fn_ty)
+            .map(|function| module.name(function.name)),
+        _ => None,
+    };
+    let is_inline_asm = matches!(
+        data.callee.kind(),
+        OperandKind::Const(callee) if matches!(
+            module.constants.try_get(callee).map(|constant| &constant.kind),
+            Some(ConstKind::InlineAsm(_))
+        )
+    );
+    let attrs_of = |index: usize| {
+        data.arg_attrs
+            .get(index)
+            .map_or(&[][..], |attrs| attrs.as_slice())
+    };
+    let fixed = fixed.min(data.args.len());
+    let mut seen = verify_parameter_kinds(
+        module,
+        data.args[..fixed]
+            .iter()
+            .enumerate()
+            .map(|(index, arg)| (attrs_of(index), arg.ty)),
+        data.ret_ty,
+        callee_name.is_some_and(|name| name.starts_with("llvm.")),
+        is_inline_asm,
+        context,
+        checked,
+        errors,
+    );
+    // A statepoint's variadic arguments carry the wrapped call's sret.
+    let statepoint = || {
+        callee_name.is_some_and(|name| {
+            name == "llvm.experimental.gc.statepoint"
+                || name.starts_with("llvm.experimental.gc.statepoint.")
+        })
+    };
+    for (index, arg) in data.args.iter().enumerate().skip(fixed) {
+        let kinds = param_kinds(module, attrs_of(index), checked);
+        let message = if kinds.has(ParamKinds::NEST) && seen.has(ParamKinds::NEST) {
+            Some("More than one parameter has attribute nest!")
+        } else if kinds.has(ParamKinds::RETURNED) && seen.has(ParamKinds::RETURNED) {
+            Some("More than one parameter has attribute returned!")
+        } else if kinds.has(ParamKinds::RETURNED)
+            && !can_losslessly_bitcast(module, arg.ty, data.ret_ty)
+        {
+            Some("Incompatible argument and return types for 'returned' attribute")
+        } else if kinds.has(ParamKinds::SRET) && !statepoint() {
+            Some("Attribute 'sret' cannot be used for vararg call arguments!")
+        } else if kinds.has(ParamKinds::INALLOCA) && index + 1 != data.args.len() {
+            Some("inalloca isn't on the last argument!")
+        } else {
+            None
+        };
+        if let Some(message) = message {
+            errors.push(Error::verify(format!("{message} in {context}")));
+            return;
+        }
+        seen.0 |= kinds.0 & (ParamKinds::NEST | ParamKinds::RETURNED);
+    }
+}
+
+fn immarg_info(
+    module: &Module,
+    attrs: &[Attribute],
+    checked: &mut AttrCheckCache,
+) -> (bool, Option<(i128, i128)>) {
+    if attrs.is_empty() {
+        return (false, None);
+    }
+    let identity = attr_identity(attrs);
+    let slot = attr_cache_slot(identity) & (IMMARG_CACHE_LEN - 1);
+    let cached = checked.immarg_cache[slot];
+    if cached.key == Some(identity) {
+        return (cached.immarg, cached.range);
+    }
+    let (immarg, range) = collect_immarg_info(module, attrs);
+    checked.immarg_cache[slot] = ImmargCacheEntry {
+        key: Some(identity),
+        immarg,
+        range,
+    };
+    (immarg, range)
+}
+
+fn collect_immarg_info(module: &Module, attrs: &[Attribute]) -> (bool, Option<(i128, i128)>) {
+    let mut immarg = false;
+    let mut range = None;
+    for attr in attrs {
+        scan_immarg_text(&attr.0, &mut immarg, &mut range);
+    }
+    for attr in attrs {
+        if let Some(number) = group_ref_number(&attr.0) {
+            scan_immarg_group(module, number, 0, &mut immarg, &mut range);
+        }
+    }
+    (immarg, range)
+}
+
+fn scan_immarg_text(text: &str, immarg: &mut bool, range: &mut Option<(i128, i128)>) {
+    if text.trim() == "immarg" {
+        *immarg = true;
+    }
+    if range.is_none()
+        && let Some((_, lower, upper)) = range_attribute_bounds(text)
+    {
+        *range = Some((lower, upper));
+    }
+}
+
+fn scan_immarg_group(
+    module: &Module,
+    number: u32,
+    depth: usize,
+    immarg: &mut bool,
+    range: &mut Option<(i128, i128)>,
+) {
+    if depth > 8 {
+        return;
+    }
+    let Some(Ok(parts)) = module.attr_group_parts(number) else {
+        return;
+    };
+    for part in parts {
+        match part.strip_prefix('#').map(str::parse) {
+            Some(Ok(number)) => scan_immarg_group(module, number, depth + 1, immarg, range),
+            _ => scan_immarg_text(part, immarg, range),
+        }
+    }
+}
+
+fn is_immediate_operand(module: &Module, operand: Operand) -> bool {
+    if matches!(module.types.get(operand.ty), Type::Vector { .. }) {
+        return false;
+    }
+    let OperandKind::Const(id) = operand.kind() else {
+        return false;
+    };
+    matches!(
+        module.constant(id).kind,
+        ConstKind::Int(_) | ConstKind::Float(_) | ConstKind::Float128(_)
+    )
+}
+
+fn verify_immarg_operands(
     module: &Module,
     data: &CallData,
     context: &str,
     checked: &mut AttrCheckCache,
     errors: &mut Vec<VerifyError>,
 ) {
-    let OperandKind::Function(callee) = data.callee.kind() else {
-        return;
+    let function = match data.callee.kind() {
+        OperandKind::Function(callee) => module.functions.try_get(callee),
+        _ => None,
     };
-    let function = &module.functions[callee];
+    let has_call_attrs = data.arg_attrs.iter().any(|attrs| !attrs.is_empty());
+    let has_callee_attrs = function.is_some_and(|function| {
+        (0..data.args.len()).any(|index| !function.param_attrs(index).is_empty())
+    });
+    if !has_call_attrs && !has_callee_attrs {
+        return;
+    }
     for (index, arg) in data.args.iter().enumerate() {
-        let attrs = function.param_attrs(index);
-        if attrs.is_empty() {
-            continue;
+        let call_attrs = data
+            .arg_attrs
+            .get(index)
+            .map_or(&[][..], |attrs| attrs.as_slice());
+        let (call_immarg, call_range) = immarg_info(module, call_attrs, checked);
+        let callee_attrs = function.map_or(&[][..], |function| function.param_attrs(index));
+        let (callee_immarg, callee_range) = immarg_info(module, callee_attrs, checked);
+        if call_immarg && !callee_immarg {
+            errors.push(with_arg_dump(
+                Error::verify(format!(
+                    "immarg may not apply only to call sites in {context}"
+                )),
+                index,
+            ));
         }
-        let range = *checked
-            .immarg_ranges
-            .entry(attr_identity(attrs))
-            .or_insert_with(|| {
-                let mut texts = Vec::new();
-                collect_effective_attribute_texts(module, attrs, 0, &mut texts);
-                if !texts.contains(&"immarg") {
-                    return None;
-                }
-                texts
-                    .iter()
-                    .find_map(|text| range_attribute_bounds(text))
-                    .map(|(_, lower, upper)| (lower, upper))
-            });
-        let Some((lower, upper)) = range else {
+        if (call_immarg || callee_immarg) && call_range.is_some() {
+            errors.push(Error::verify(format!(
+                "range for immarg cannot be specified at call-site in {context}"
+            )));
+        }
+        if (call_immarg || callee_immarg) && !is_immediate_operand(module, *arg) {
+            errors.push(with_arg_dump(
+                Error::verify(format!(
+                    "immarg operand has non-immediate parameter in {context}"
+                )),
+                index,
+            ));
+        }
+        let Some((lower, upper)) = callee_range.filter(|_| callee_immarg) else {
             continue;
         };
         let Some(value) = signed_constant_value(module, *arg) else {
@@ -1981,7 +2750,7 @@ fn verify_attribute_slot(
         .is_none()
         .then_some((slot, ty, attrs.as_ptr() as usize, attrs.len()));
     if key.is_some_and(|key| checked.groups.contains(&key))
-        || expanded_key.is_some_and(|key| checked.expanded.contains(&key))
+        || expanded_key.is_some_and(|key| checked.expanded.contains(key, expanded_slot(key)))
     {
         return;
     }
@@ -2132,7 +2901,7 @@ fn verify_attribute_slot(
             checked.groups.insert(key);
         }
         if let Some(key) = expanded_key {
-            checked.expanded.insert(key);
+            checked.expanded.insert(key, expanded_slot(key));
         }
     }
 }
@@ -2215,7 +2984,8 @@ fn verify_attribute_set(
             .is_none()
             .then_some((attrs.as_ptr() as usize, attrs.len(), param_count));
     if group.is_some_and(|group| checked.sets.contains(&(group, param_count)))
-        || expanded_key.is_some_and(|key| checked.expanded_sets.contains(&key))
+        || expanded_key
+            .is_some_and(|key| checked.expanded_sets.contains(key, expanded_set_slot(key)))
     {
         return;
     }
@@ -2228,7 +2998,7 @@ fn verify_attribute_set(
     {
         checked.sets.insert((group, param_count));
         if let Some(key) = expanded_key {
-            checked.expanded_sets.insert(key);
+            checked.expanded_sets.insert(key, expanded_set_slot(key));
         }
         return;
     }
@@ -2248,7 +3018,7 @@ fn verify_attribute_set(
             checked.sets.insert((group, param_count));
         }
         if let Some(key) = expanded_key {
-            checked.expanded_sets.insert(key);
+            checked.expanded_sets.insert(key, expanded_set_slot(key));
         }
         return;
     }
@@ -2308,7 +3078,7 @@ fn verify_attribute_set(
             checked.sets.insert((group, param_count));
         }
         if let Some(key) = expanded_key {
-            checked.expanded_sets.insert(key);
+            checked.expanded_sets.insert(key, expanded_set_slot(key));
         }
     }
 }
@@ -2511,6 +3281,7 @@ fn apply_trimmed_effective_attribute(text: &str, name: &str, current: &mut Optio
 
 fn verify_function(
     module: &Module,
+    func_id: FuncId,
     function: &Function,
     ret: crate::ty::TypeId,
     checked: &mut AttrCheckCache,
@@ -2609,17 +3380,18 @@ fn verify_function(
             }
             if let Some(result) = function.inst_result(inst_id) {
                 if result as usize >= function.locals.len() {
-                    errors.push(Error::verify(format!(
+                    errors.push(malformed(format!(
                         "instruction result in @{} is out of range",
                         module.name(function.name)
                     )));
                 } else if function.local(result).def() != Some(inst_id) {
-                    errors.push(Error::verify(format!(
+                    errors.push(malformed(format!(
                         "instruction result in @{} does not point back to the instruction",
                         module.name(function.name)
                     )));
                 }
             }
+            let before = errors.len();
             verify_instruction(
                 module,
                 function,
@@ -2630,6 +3402,10 @@ fn verify_function(
                 checked,
                 errors,
             );
+            limit_instruction_errors(errors, before, &inst.kind);
+            for error in &mut errors[before..] {
+                mark_instruction_dump(error, func_id, inst_id);
+            }
             if let InstKind::Phi { incoming, .. } = &inst.kind {
                 verify_phi_predecessors(
                     module,
@@ -2866,7 +3642,8 @@ fn constant_is_zero(
     result
 }
 
-fn switch_case_key(module: &Module, case: crate::constant::ConstId) -> Option<u128> {
+/// The value of a switch case, or `None` when it is not a constant integer.
+pub(crate) fn switch_case_key(module: &Module, case: crate::constant::ConstId) -> Option<u128> {
     match module.constant(case).kind {
         ConstKind::Int(value) => Some(value),
         ConstKind::ZeroInitializer => Some(0),
@@ -2901,10 +3678,13 @@ fn verify_inline_asm_call(
     else {
         return;
     };
-    let mut fail = |message: &str| errors.push(Error::verify(message));
     if asm.unwind && matches!(inst.kind, InstKind::CallBr { .. }) {
-        return fail("Unwinding from Callbr is not allowed");
+        errors.push(without_dump(Error::verify(
+            "Unwinding from Callbr is not allowed",
+        )));
+        return;
     }
+    let mut fail = |message: &str| errors.push(Error::verify(message));
     let mut arg_no = 0;
     let mut labels = 0;
     for constraint in parse_constraints(&asm.constraints) {
@@ -2922,10 +3702,9 @@ fn verify_inline_asm_call(
             break;
         };
         let element_type = data.arg_attrs.get(arg_no).is_some_and(|attrs| {
-            *checked
+            checked
                 .element_type
-                .entry(attr_identity(attrs))
-                .or_insert_with(|| {
+                .get_or_insert_with(attr_identity(attrs), || {
                     let mut texts = Vec::new();
                     collect_effective_attribute_texts(module, attrs, 0, &mut texts);
                     texts
@@ -3011,9 +3790,43 @@ fn verify_instruction(
         InstKind::FNeg { value, .. } => {
             check_operand(module, function, *value, errors, "operand");
         }
-        InstKind::Alloca { elem_ty, count, .. } => {
+        InstKind::Alloca {
+            elem_ty,
+            count,
+            swifterror,
+            ..
+        } => {
             if *elem_ty as usize >= module.types.len() {
-                errors.push(Error::verify("alloca element type is out of range"));
+                errors.push(malformed("alloca element type is out of range"));
+            } else {
+                // Verifier::visitAllocaInst; the parser only checks the size
+                // of an alloca without an alignment.
+                if !module.is_sized_type(*elem_ty) {
+                    errors.push(Error::verify("Cannot allocate unsized type"));
+                }
+                if let Some(count) = count
+                    && !matches!(module.types.get(count.ty), Type::Int(_))
+                {
+                    errors.push(Error::verify("Alloca array size must have integer type"));
+                }
+                if *swifterror {
+                    if !matches!(module.types.get(*elem_ty), Type::Pointer(_)) {
+                        errors.push(Error::verify("swifterror alloca must have pointer type"));
+                    }
+                    // AllocaInst::isArrayAllocation: a count that is not
+                    // the constant 1.
+                    let array = count.is_some_and(|count| match count.kind() {
+                        OperandKind::Const(id) => {
+                            !matches!(module.constant(id).kind, ConstKind::Int(1))
+                        }
+                        _ => true,
+                    });
+                    if array {
+                        errors.push(Error::verify(
+                            "swifterror alloca must not be array allocation",
+                        ));
+                    }
+                }
             }
             if let Some(count) = count {
                 check_operand(module, function, *count, errors, "alloca count");
@@ -3211,6 +4024,7 @@ fn verify_instruction(
                 }
             }
             verify_masked_memory_alignment(module, data, errors);
+            verify_is_fpclass_mask(module, data, errors);
         }
         InstKind::CallBr {
             data,
@@ -3228,18 +4042,9 @@ fn verify_instruction(
             for arg in args {
                 check_operand(module, function, *arg, errors, "callbr argument");
             }
-            verify_attribute_set(
-                module,
-                &data.attrs,
-                args.len(),
-                function,
-                Some("a callbr"),
-                checked,
-                errors,
-            );
-            if verify_call_signature(module, data, result_ty, errors) {
-                verify_call_attributes(module, data, "a callbr", checked, errors);
-            }
+            // visitCallBrInst does not call visitCallBase, so C++ checks no
+            // attribute of a callbr.
+            verify_call_signature(module, data, result_ty, errors);
             for bundle in operand_bundles {
                 for input in &bundle.inputs {
                     check_operand(
@@ -3304,9 +4109,7 @@ fn verify_instruction(
                     continue;
                 }
                 if function.blocks.try_get(*block).is_none() {
-                    errors.push(Error::verify(
-                        "callbr label argument targets an unknown block",
-                    ));
+                    errors.push(malformed("callbr label argument targets an unknown block"));
                 }
             }
         }
@@ -3328,6 +4131,7 @@ fn verify_instruction(
             }
             if verify_call_signature(module, data, result_ty, errors) {
                 verify_call_attributes(module, data, "an invoke", checked, errors);
+                verify_is_fpclass_mask(module, data, errors);
                 if let OperandKind::Function(id) = callee.kind()
                     && let Some(target) = module.functions.try_get(id)
                     && !invokable_intrinsic(module.name(target.name))
@@ -3509,7 +4313,7 @@ fn verify_instruction(
         InstKind::Cast { op, value, to, .. } => {
             check_operand(module, function, *value, errors, "cast value");
             if *to as usize >= module.types.len() {
-                errors.push(Error::verify("cast target type is out of range"));
+                errors.push(malformed("cast target type is out of range"));
             } else {
                 if result_ty != Some(*to) {
                     errors.push(Error::verify("cast result type does not match its target"));
@@ -3569,7 +4373,7 @@ fn verify_instruction(
                 let constant = module.constant(*case);
                 if constant.ty != value.ty {
                     errors.push(Error::verify(
-                        "switch case type does not match the value type",
+                        "Switch constants must all be same type as switch value!",
                     ));
                 }
                 check_block(function, *block, errors, "switch case target");
@@ -3927,14 +4731,14 @@ fn check_const_operand(
             Some(_) => errors.push(Error::verify(format!(
                 "{what} type does not match the constant"
             ))),
-            None => errors.push(Error::verify(format!("{what} constant is out of range"))),
+            None => errors.push(malformed(format!("{what} constant is out of range"))),
         },
         OperandKind::Global(id) => match module.globals.try_get(id) {
             Some(global) if module.types.is_valid(global.ty) => {}
             Some(_) => errors.push(Error::verify(format!(
                 "{what} refers to an undefined global"
             ))),
-            None => errors.push(Error::verify(format!("{what} global is out of range"))),
+            None => errors.push(malformed(format!("{what} global is out of range"))),
         },
         OperandKind::Function(id) => match module.functions.try_get(id) {
             Some(function) if module.types.is_valid(function.ty) => {}
@@ -3942,7 +4746,7 @@ fn check_const_operand(
             Some(_) => errors.push(Error::verify(format!(
                 "{what} refers to an undefined function"
             ))),
-            None => errors.push(Error::verify(format!("{what} function is out of range"))),
+            None => errors.push(malformed(format!("{what} function is out of range"))),
         },
         OperandKind::Local(_) => {
             errors.push(Error::verify(format!("{what} is a local value")));
@@ -3980,7 +4784,7 @@ fn check_operand(
     match operand.kind() {
         OperandKind::Local(id) => {
             if id as usize >= function.locals.len() {
-                errors.push(Error::verify(format!("{what} local value is out of range")));
+                errors.push(malformed(format!("{what} local value is out of range")));
             } else if function.local_type(id) != operand.ty {
                 errors.push(Error::verify(format!(
                     "{what} type does not match the local value"
@@ -3999,14 +4803,14 @@ fn check_operand(
             Some(_) => errors.push(Error::verify(format!(
                 "{what} type does not match the constant"
             ))),
-            None => errors.push(Error::verify(format!("{what} constant is out of range"))),
+            None => errors.push(malformed(format!("{what} constant is out of range"))),
         },
         OperandKind::Global(id) => match module.globals.try_get(id) {
             Some(global) if module.types.is_valid(global.ty) => {}
             Some(_) => errors.push(Error::verify(format!(
                 "{what} refers to an undefined global"
             ))),
-            None => errors.push(Error::verify(format!("{what} global is out of range"))),
+            None => errors.push(malformed(format!("{what} global is out of range"))),
         },
         OperandKind::Function(id) => match module.functions.try_get(id) {
             Some(function_ref) if module.types.is_valid(function_ref.ty) => {}
@@ -4014,11 +4818,11 @@ fn check_operand(
             Some(_) => errors.push(Error::verify(format!(
                 "{what} refers to an undefined function"
             ))),
-            None => errors.push(Error::verify(format!("{what} function is out of range"))),
+            None => errors.push(malformed(format!("{what} function is out of range"))),
         },
         OperandKind::Metadata(id) => {
             if module.metadata.try_get(id).is_none() {
-                errors.push(Error::verify(format!("{what} metadata is out of range")));
+                errors.push(malformed(format!("{what} metadata is out of range")));
             } else if !matches!(module.types.get(operand.ty), Type::Metadata) {
                 errors.push(Error::verify(format!(
                     "{what} metadata has a non-metadata type"
@@ -4185,7 +4989,7 @@ fn check_block(
     what: &str,
 ) {
     if block.index() >= function.blocks.len() {
-        errors.push(Error::verify(format!("{what} is out of range")));
+        errors.push(malformed(format!("{what} is out of range")));
     }
 }
 

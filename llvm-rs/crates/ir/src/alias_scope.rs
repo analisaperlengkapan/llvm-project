@@ -374,12 +374,10 @@ fn operand_at(module: &Module, id: MetadataId, index: usize) -> Option<MetadataO
                         None => MetadataOperand::Null,
                     });
                 };
-                operands.get(index).map(|&operand| {
-                    if is_node(module, operand) {
-                        MetadataOperand::Node(operand)
-                    } else {
-                        MetadataOperand::Inline(operand)
-                    }
+                operands.get(index).map(|&operand| match operand {
+                    Some(id) if is_node(module, id) => MetadataOperand::Node(id),
+                    Some(id) => MetadataOperand::Inline(id),
+                    None => MetadataOperand::Null,
                 })
             }
             _ => None,

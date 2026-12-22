@@ -23,7 +23,7 @@ pub type InstId = llvm_rust_support::Idx<Instruction>;
 pub type AggregateIndices = Arc<[u32]>;
 
 /// Integer binary operators.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BinOp {
     Add,
     Sub,
@@ -120,7 +120,7 @@ impl UnOp {
 }
 
 /// Cast operators.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CastOp {
     Trunc,
     ZExt,
@@ -502,7 +502,7 @@ pub fn alignment_value(align: Alignment) -> Option<u64> {
 }
 
 /// One `getelementptr` index.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct GepIndex {
     pub ty: TypeId,
     pub value: Operand,
@@ -851,6 +851,74 @@ impl fmt::Display for Attribute {
 pub struct MetadataAttachment {
     pub kind: String,
     pub node: MetadataId,
+}
+
+/// The order C++ gives a value's attachments: `getAllMetadata` sorts them by
+/// kind ID. Fixed kinds have the IDs of `llvm/IR/FixedMetadataKinds.def`;
+/// custom kinds rank after every fixed kind. A `match` rather than a table
+/// search: the reader ranks every attachment it decodes.
+pub fn metadata_kind_rank(kind: &str) -> usize {
+    match kind {
+        "dbg" => 0,
+        "tbaa" => 1,
+        "prof" => 2,
+        "fpmath" => 3,
+        "range" => 4,
+        "tbaa.struct" => 5,
+        "invariant.load" => 6,
+        "alias.scope" => 7,
+        "noalias" => 8,
+        "nontemporal" => 9,
+        "llvm.mem.parallel_loop_access" => 10,
+        "nonnull" => 11,
+        "dereferenceable" => 12,
+        "dereferenceable_or_null" => 13,
+        "make.implicit" => 14,
+        "unpredictable" => 15,
+        "invariant.group" => 16,
+        "align" => 17,
+        "llvm.loop" => 18,
+        "type" => 19,
+        "section_prefix" => 20,
+        "absolute_symbol" => 21,
+        "associated" => 22,
+        "callees" => 23,
+        "irr_loop" => 24,
+        "llvm.access.group" => 25,
+        "callback" => 26,
+        "llvm.preserve.access.index" => 27,
+        "vcall_visibility" => 28,
+        "noundef" => 29,
+        "annotation" => 30,
+        "nosanitize" => 31,
+        "func_sanitize" => 32,
+        "exclude" => 33,
+        "memprof" => 34,
+        "callsite" => 35,
+        "kcfi_type" => 36,
+        "pcsections" => 37,
+        "DIAssignID" => 38,
+        "coro.outside.frame" => 39,
+        "mmra" => 40,
+        "noalias.addrspace" => 41,
+        "callee_type" => 42,
+        "nofreeobj" => 43,
+        "captures" => 44,
+        "alloc_token" => 45,
+        "implicit.ref" => 46,
+        "nofpclass" => 47,
+        "call_target" => 48,
+        "inline_history" => 49,
+        "elf_section_properties" => 50,
+        "guid" => 51,
+        "mem.cache_hint" => 52,
+        "block.uniformity.profile" => 53,
+        "callgraph" => 54,
+        "metadata_section_kind" => 55,
+        "atomic.ignore.denormal.mode" => 56,
+        "flmd" => 57,
+        _ => 58,
+    }
 }
 
 /// Appends an attachment, preserving repeated kinds on global objects.

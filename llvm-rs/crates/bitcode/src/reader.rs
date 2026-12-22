@@ -9,7 +9,7 @@ use llvm_rust_ir::debug::{
     self, DebugKind, DebugLocation, DebugNode, DebugRecord, DebugRecordKind,
 };
 use llvm_rust_ir::inline_asm::{ConstraintKind, parse_constraints};
-use llvm_rust_ir::inst::alignment;
+use llvm_rust_ir::inst::{alignment, metadata_kind_rank};
 use llvm_rust_ir::summary::{
     AllocInfo, CallsiteInfo, GlobalSummary, ImportType, MibInfo, ModuleSummary, RefKind,
     SummaryCall, SummaryFlags, SummaryKind, SummaryModule, SummaryRef, TypeIdCompatibleVtable,
@@ -633,6 +633,7 @@ fn read_bitcode_named_impl(
         attr_text_hash_state: RandomState::new(),
         list_attr_groups: FastHashMap::default(),
         attr_has_implicit_section: FastHashMap::default(),
+        implicit_section_splits: FastHashMap::default(),
         filled_pointer_attrs: FastHashMap::default(),
         param_needs_fill: FastHashMap::default(),
         fixed_param_attrs: FastHashMap::default(),
@@ -700,13 +701,21 @@ fn read_bitcode_named_impl(
     reader.validate_constant_cycles()?;
     reader.resolve_personalities()?;
     reader.resolve_globals()?;
+    // BitcodeReader::rememberAndSkipFunctionBodies: materializing a function
+    // with a body before any function block was seen fails, after the module
+    // block and its global initializers have been read.
+    if reader.next_body == 0 && !reader.defined_functions.is_empty() {
+        return Err(Error::bitcode(
+            "Trying to materialize functions before seeing function blocks",
+        ));
+    }
     // After resolve_globals, which sets initializers (a variable without one
     // is a declaration), and before upgrades that rename globals.
     reader.upgrade_legacy_guids();
     reader.resolve_block_addresses()?;
     reader.convert_use_list_orders();
     reader.fill_legacy_type_attributes();
-    reader.upgrade_x86_intrcc_byval();
+    reader.upgrade_x86_intrcc_byval()?;
     reader.upgrade_amdgpu_unsafe_fp_atomics()?;
     reader.upgrade_denormal_fp_math()?;
     reader.upgrade_legacy_mem_intrinsics();
@@ -716,13 +725,13 @@ fn read_bitcode_named_impl(
     reader.module.fold_trivial_constants();
     reader.module.expand_removed_const_exprs();
     reader.upgrade_global_ctors_dtors();
-    if let Some(layout) = reader.module.data_layout.clone() {
+    if let Some(layout) = reader.module.data_layout().map(str::to_owned) {
         // The reader's ResolveDataLayout: DataLayout::parse after the
         // upgrade, and its error is the reader's.
         let layout =
             llvm_rust_ir::canonicalize_data_layout(&layout, reader.module.target_triple.as_deref());
         llvm_rust_ir::validate_data_layout(&layout).map_err(Error::bitcode)?;
-        reader.module.data_layout = Some(layout);
+        reader.module.set_data_layout(Some(layout));
     }
     let intrinsic_names: Vec<_> = reader
         .module
@@ -992,6 +1001,14 @@ struct OldTypeIds {
     struct_indices: FastHashMap<ConstId, Option<u128>>,
 }
 
+/// A function attribute list split into its implicit section and the rest.
+#[derive(Clone)]
+struct ImplicitSectionSplit {
+    attrs: Arc<Vec<Attribute>>,
+    section: Option<Arc<str>>,
+    group: Option<u32>,
+}
+
 struct Reader {
     module: Module,
     strtab: Vec<u8>,
@@ -1060,6 +1077,9 @@ struct Reader {
     /// so that its address stays its own (see `list_attribute_group`).
     list_attr_groups: FastHashMap<usize, (Arc<Vec<Attribute>>, u32)>,
     attr_has_implicit_section: FastHashMap<usize, bool>,
+    /// A function attribute list with `"implicit-section-name"`, by address,
+    /// with that list kept alive, and the list without it.
+    implicit_section_splits: FastHashMap<usize, (Arc<Vec<Attribute>>, ImplicitSectionSplit)>,
     /// `fill_pointer_type_attributes` results by attribute list, pointee and
     /// `sret` type. A wide group shared by many calls must be scanned once,
     /// not once per call.
@@ -1073,10 +1093,11 @@ struct Reader {
     /// `fix_legacy_param_attrs` results by list, pointee and `sret` type, so a
     /// wide list shared by many parameters is copied once.
     fixed_param_attrs: FastHashMap<(usize, Option<TypeId>, Option<TypeId>), Arc<Vec<Attribute>>>,
-    /// The result of adding `byval(pointee)` to a shared parameter attribute
-    /// list, so many x86_intrcc functions sharing a wide list are not copied
-    /// once per function.
-    x86_byval_cache: FastHashMap<(usize, TypeId), (Arc<Vec<Attribute>>, Arc<Vec<Attribute>>)>,
+    /// The x86_intrcc upgrade of a shared first-parameter attribute list by
+    /// pointee (`None`: the list already has byval), so many functions
+    /// sharing a wide list are neither scanned nor copied once each.
+    x86_byval_cache:
+        FastHashMap<(usize, Option<TypeId>), (Arc<Vec<Attribute>>, Option<Arc<Vec<Attribute>>>)>,
     /// `without_align` by attribute list, so a wide group shared by many
     /// calls is scanned once. The key's list is retained so its address
     /// cannot be reused while the entry lives.
@@ -1167,10 +1188,11 @@ impl Reader {
                 MODULE_DATALAYOUT => {
                     let layout = bytes_to_utf8(&record.operands)
                         .ok_or_else(|| Error::bitcode("data layout is not valid UTF-8"))?;
-                    self.module.data_layout = Some(llvm_rust_ir::canonicalize_data_layout(
+                    let layout = llvm_rust_ir::canonicalize_data_layout(
                         &layout,
                         self.module.target_triple.as_deref(),
-                    ));
+                    );
+                    self.module.set_data_layout(Some(layout));
                 }
                 MODULE_ASM => {
                     let text: Vec<u8> = record.operands.iter().map(|b| *b as u8).collect();
@@ -2249,6 +2271,91 @@ impl Reader {
 
     /// `attribute_group` for a list that many functions share: the text is
     /// joined once per list, not once per function.
+    /// Sets a function's attribute list. Like C++ `UpgradeFunctionAttributes`,
+    /// an `"implicit-section-name"` attribute becomes the function's section.
+    fn set_function_attrs(
+        &mut self,
+        function: &mut Function,
+        attrs: &Arc<Vec<Attribute>>,
+    ) -> Result<()> {
+        // The module and reader caches each hold one reference. More
+        // means a function already shares this list, where the map pays.
+        let implicit_section = if Arc::strong_count(attrs) <= 3 {
+            attrs
+                .iter()
+                .any(|attr| attr.0.starts_with("\"implicit-section-name\"=\""))
+        } else {
+            *self
+                .attr_has_implicit_section
+                .entry(Arc::as_ptr(attrs) as usize)
+                .or_insert_with(|| {
+                    attrs
+                        .iter()
+                        .any(|attr| attr.0.starts_with("\"implicit-section-name\"=\""))
+                })
+        };
+        if !implicit_section {
+            // Functions share the list: neither copy it nor join its text
+            // per function.
+            function.attrs = Arc::clone(attrs);
+            if !attrs.is_empty() {
+                function.set_attr_group(Some(self.list_attribute_group(attrs)?));
+            }
+            return Ok(());
+        }
+        // Many functions can share one list: strip the section,
+        // build the list and join its text once per list, not
+        // once per function.
+        let key = Arc::as_ptr(attrs) as usize;
+        let split = match self.implicit_section_splits.get(&key) {
+            Some(split) => split.clone(),
+            None => {
+                let mut section = None;
+                let stripped: Vec<Attribute> = attrs
+                    .iter()
+                    .filter(|attr| {
+                        if let Some(value) = attr
+                            .0
+                            .strip_prefix("\"implicit-section-name\"=\"")
+                            .and_then(|rest| rest.strip_suffix('"'))
+                        {
+                            section = Some(Arc::<str>::from(value));
+                            false
+                        } else {
+                            true
+                        }
+                    })
+                    .cloned()
+                    .collect();
+                let stripped = Arc::new(stripped);
+                let group = if stripped.is_empty() {
+                    None
+                } else {
+                    Some(self.list_attribute_group(&stripped)?)
+                };
+                let split = ImplicitSectionSplit {
+                    attrs: stripped,
+                    section,
+                    group,
+                };
+                // The entry keeps `attrs` alive, so its address
+                // stays its own.
+                self.implicit_section_splits
+                    .insert(key, (Arc::clone(attrs), split.clone()));
+                (Arc::clone(attrs), split)
+            }
+        }
+        .1;
+        if let Some(section) = split.section {
+            function.set_section(Some(section));
+        }
+        function.attrs = split.attrs;
+        if let Some(group) = split.group {
+            function.set_attr_group(Some(group));
+        }
+        Ok(())
+    }
+
     fn list_attribute_group(&mut self, attrs: &Arc<Vec<Attribute>>) -> Result<u32> {
         // A list reaches this function once from its function and once while
         // seeding the group table; cache by address so its text is joined once.
@@ -3742,47 +3849,55 @@ impl Reader {
         }
     }
 
-    fn upgrade_x86_intrcc_byval(&mut self) {
+    /// C++ `parseFunctionRecord`: an x86_intrcc function whose first
+    /// parameter is not byval gets `byval(pointee)` there, and is an error
+    /// when that parameter has no element type. Other parameters are left
+    /// alone.
+    fn upgrade_x86_intrcc_byval(&mut self) -> Result<()> {
         let functions: Vec<FuncId> = self.module.functions.iter().map(|(id, _)| id).collect();
         for fid in functions {
-            if self.module.functions[fid].calling_conv != 83 {
+            let function = &self.module.functions[fid];
+            if function.calling_conv != 83 || function.param_count() == 0 {
                 continue;
             }
-            let Some(pointees) = self.function_param_pointees.get(&fid).cloned() else {
-                continue;
+            let param_ty = function.local_type(0);
+            let attrs = function.param_attrs_arc(0).cloned().unwrap_or_default();
+            let pointee = self
+                .function_param_pointees
+                .get(&fid)
+                .and_then(|pointees| pointees.first().copied().flatten())
+                .filter(|_| matches!(self.module.types.get(param_ty), Type::Pointer(_)));
+            // Many functions can share one list: look the answer up before
+            // scanning it.
+            let key = (Arc::as_ptr(&attrs) as usize, pointee);
+            let upgrade = match self.x86_byval_cache.get(&key) {
+                Some((_, upgrade)) => upgrade.clone(),
+                None => {
+                    let upgrade = if attrs.iter().any(|attr| attr.0.starts_with("byval")) {
+                        None
+                    } else {
+                        let pointee = pointee.ok_or_else(|| {
+                            Error::bitcode("Missing param element type for x86_intrcc upgrade")
+                        })?;
+                        let mut text = String::from("byval(");
+                        llvm_rust_ir::ty::write_type(&mut text, &self.module.types, pointee);
+                        text.push(')');
+                        let mut filled = attrs.as_ref().clone();
+                        filled.push(Attribute(text));
+                        Some(Arc::new(filled))
+                    };
+                    // The entry keeps `attrs` alive, so its address stays
+                    // its own.
+                    self.x86_byval_cache
+                        .insert(key, (Arc::clone(&attrs), upgrade.clone()));
+                    upgrade
+                }
             };
-            let params = self.module.functions[fid].param_count();
-            for index in 0..params {
-                let Some(Some(pointee)) = pointees.get(index).copied() else {
-                    continue;
-                };
-                let param_ty = self.module.functions[fid].local_type(index as u32);
-                if !matches!(self.module.types.get(param_ty), Type::Pointer(_)) {
-                    continue;
-                }
-                let attrs = self.module.functions[fid]
-                    .param_attrs_arc(index)
-                    .cloned()
-                    .unwrap_or_default();
-                if attrs.iter().any(|attr| attr.0.starts_with("byval")) {
-                    continue;
-                }
-                let key = (Arc::as_ptr(&attrs) as usize, pointee);
-                if let Some((_, cached)) = self.x86_byval_cache.get(&key) {
-                    self.module.functions[fid].set_param_attrs(index, Arc::clone(cached));
-                    continue;
-                }
-                let mut text = String::from("byval(");
-                llvm_rust_ir::ty::write_type(&mut text, &self.module.types, pointee);
-                text.push(')');
-                let mut filled = attrs.as_ref().clone();
-                filled.push(Attribute(text));
-                let filled = Arc::new(filled);
-                self.x86_byval_cache
-                    .insert(key, (Arc::clone(&attrs), Arc::clone(&filled)));
-                self.module.functions[fid].set_param_attrs(index, filled);
+            if let Some(filled) = upgrade {
+                self.module.functions[fid].set_param_attrs(0, filled);
             }
         }
+        Ok(())
     }
 
     fn fill_legacy_type_attributes(&mut self) {
@@ -4616,12 +4731,7 @@ impl Reader {
         for (index, attrs) in attr_list.iter() {
             match *index {
                 0 => function.ret_attrs = attrs.clone(),
-                u32::MAX => {
-                    function.attrs = attrs.clone();
-                    if !attrs.is_empty() {
-                        function.set_attr_group(Some(self.list_attribute_group(attrs)?));
-                    }
-                }
+                u32::MAX => self.set_function_attrs(&mut function, attrs)?,
                 _ => {
                     let param = *index as usize - 1;
                     if param < function.param_count() {
@@ -4769,56 +4879,9 @@ impl Reader {
         };
         let attr_list = self.attribute_list(record.operands.get(6).copied().unwrap_or(0))?;
         for (index, attrs) in attr_list.iter() {
-            // The module and reader caches each hold one reference. More
-            // means a function already shares this list, where the map pays.
-            let implicit_section = if Arc::strong_count(attrs) <= 3 {
-                attrs
-                    .iter()
-                    .any(|attr| attr.0.starts_with("\"implicit-section-name\"=\""))
-            } else {
-                *self
-                    .attr_has_implicit_section
-                    .entry(Arc::as_ptr(attrs) as usize)
-                    .or_insert_with(|| {
-                        attrs
-                            .iter()
-                            .any(|attr| attr.0.starts_with("\"implicit-section-name\"=\""))
-                    })
-            };
             match *index {
                 0 => function.ret_attrs = attrs.clone(),
-                u32::MAX if !implicit_section => {
-                    // Functions share the list: neither copy it nor join its
-                    // text per function.
-                    function.attrs = Arc::clone(attrs);
-                    if !attrs.is_empty() {
-                        function.set_attr_group(Some(self.list_attribute_group(attrs)?));
-                    }
-                }
-                u32::MAX => {
-                    let mut attrs = attrs.as_ref().clone();
-                    let mut implicit_section = None;
-                    attrs.retain(|attr| {
-                        if let Some(value) = attr
-                            .0
-                            .strip_prefix("\"implicit-section-name\"=\"")
-                            .and_then(|rest| rest.strip_suffix('"'))
-                        {
-                            implicit_section = Some(value.to_string());
-                            false
-                        } else {
-                            true
-                        }
-                    });
-                    if let Some(section) = implicit_section {
-                        function.set_section(Some(Arc::from(section.as_str())));
-                    }
-                    let attrs = Arc::new(attrs);
-                    function.attrs = attrs.clone();
-                    if !attrs.is_empty() {
-                        function.set_attr_group(Some(self.attribute_group(&attrs)?));
-                    }
-                }
+                u32::MAX => self.set_function_attrs(&mut function, attrs)?,
                 _ => {
                     let param = *index as usize - 1;
                     if param >= function.param_count() {
@@ -6427,9 +6490,7 @@ impl Reader {
         };
         let mut operands = Vec::with_capacity(record.operands.len().saturating_sub(4));
         for value in record.operands.iter().skip(4) {
-            if let Some(id) = self.debug_metadata_opt(*value)? {
-                operands.push(id);
-            }
+            operands.push(self.debug_metadata_opt(*value)?);
         }
         self.push_debug(
             distinct,
@@ -8080,7 +8141,9 @@ impl Reader {
                         let word1 = record.operands.get(1).copied().unwrap_or(0);
                         let low = (word1 & 0xffff) | (word0 << 16);
                         let high = word0 >> 48;
-                        ConstKind::Float128(u128::from(low) | (u128::from(high) << 64))
+                        ConstKind::Float128(llvm_rust_ir::canonical_x86_fp80(
+                            u128::from(low) | (u128::from(high) << 64),
+                        ))
                     }
                 }
             }
@@ -12252,74 +12315,6 @@ fn decode_legacy_signed(value: u64) -> i64 {
     }
 }
 
-/// The order C++ gives a value's attachments: `getAllMetadata` sorts them by
-/// kind ID. Fixed kinds have the IDs of `llvm/IR/FixedMetadataKinds.def`;
-/// custom kinds rank after every fixed kind. A `match` rather than a table
-/// search: the reader ranks every attachment it decodes.
-fn metadata_kind_rank(kind: &str) -> usize {
-    match kind {
-        "dbg" => 0,
-        "tbaa" => 1,
-        "prof" => 2,
-        "fpmath" => 3,
-        "range" => 4,
-        "tbaa.struct" => 5,
-        "invariant.load" => 6,
-        "alias.scope" => 7,
-        "noalias" => 8,
-        "nontemporal" => 9,
-        "llvm.mem.parallel_loop_access" => 10,
-        "nonnull" => 11,
-        "dereferenceable" => 12,
-        "dereferenceable_or_null" => 13,
-        "make.implicit" => 14,
-        "unpredictable" => 15,
-        "invariant.group" => 16,
-        "align" => 17,
-        "llvm.loop" => 18,
-        "type" => 19,
-        "section_prefix" => 20,
-        "absolute_symbol" => 21,
-        "associated" => 22,
-        "callees" => 23,
-        "irr_loop" => 24,
-        "llvm.access.group" => 25,
-        "callback" => 26,
-        "llvm.preserve.access.index" => 27,
-        "vcall_visibility" => 28,
-        "noundef" => 29,
-        "annotation" => 30,
-        "nosanitize" => 31,
-        "func_sanitize" => 32,
-        "exclude" => 33,
-        "memprof" => 34,
-        "callsite" => 35,
-        "kcfi_type" => 36,
-        "pcsections" => 37,
-        "DIAssignID" => 38,
-        "coro.outside.frame" => 39,
-        "mmra" => 40,
-        "noalias.addrspace" => 41,
-        "callee_type" => 42,
-        "nofreeobj" => 43,
-        "captures" => 44,
-        "alloc_token" => 45,
-        "implicit.ref" => 46,
-        "nofpclass" => 47,
-        "call_target" => 48,
-        "inline_history" => 49,
-        "elf_section_properties" => 50,
-        "guid" => 51,
-        "mem.cache_hint" => 52,
-        "block.uniformity.profile" => 53,
-        "callgraph" => 54,
-        "metadata_section_kind" => 55,
-        "atomic.ignore.denormal.mode" => 56,
-        "flmd" => 57,
-        _ => 58,
-    }
-}
-
 fn decode_linkage(value: u64) -> Linkage {
     match value {
         1 | 16 => Linkage::Weak,
@@ -12652,6 +12647,7 @@ mod tests {
             attr_text_hash_state: RandomState::new(),
             list_attr_groups: FastHashMap::default(),
             attr_has_implicit_section: FastHashMap::default(),
+            implicit_section_splits: FastHashMap::default(),
             filled_pointer_attrs: FastHashMap::default(),
             param_needs_fill: FastHashMap::default(),
             fixed_param_attrs: FastHashMap::default(),

@@ -85,6 +85,16 @@ def functions(n):
 
 
 @shape(4000)
+def wide_datalayout_vector_casts(n):
+    # Every vector width query once hashed the whole layout string to key a
+    # cache: O(layout length x queries).
+    s = 'target datalayout = "' + "-".join(["e"] * n) + '"\n'
+    s += "define void @f(<2 x i32> %v) {\n"
+    s += "".join(f"  %a{k} = bitcast <2 x i32> %v to i64\n" for k in range(n))
+    return s + "  ret void\n}\n"
+
+
+@shape(4000)
 def declarations(n):
     return "".join(f"declare void @f{k}()\n" for k in range(n))
 
@@ -446,6 +456,15 @@ def alias_scope_list_shared(n):
     return s + "".join(f"!{k + 2} = distinct !{{!{k + 2}, !1}}\n" for k in range(n))
 
 
+@shape(8000)
+@rejected
+def call_with_failing_arguments(n):
+    # n arguments of one call each fail the same check. The call's text
+    # follows its message, so printing it for every one made that n * n.
+    s = "declare void @g(...)\ndefine void @f() {\n  call void (...) @g("
+    return s + ", ".join("i32 immarg 1" for _ in range(n)) + ")\n  ret void\n}\n"
+
+
 @shape(4000, rust_only=True)
 @rejected
 def alias_scope_wide_shared(n):
@@ -544,6 +563,55 @@ def debug_inlined_chain(n):
     for k in range(1, n):
         s += f"!{base + k} = !DILocation(line: {k + 1}, scope: !7, inlinedAt: !{base + k - 1})\n"
     return s
+
+
+@shape(2000, rust_only=True)
+def debug_inlined_chain_each(n):
+    # A chain of n inlinedAt locations, each the location of one store. The
+    # verifier wants the outermost scope of every location: following the
+    # chain from each one is n * n, remembering where it ends is linear.
+    # C++ follows the chain each time.
+    base = 10
+    s = "define void @f(ptr %p) !dbg !4 {\n"
+    s += "".join(f"  store i32 {k}, ptr %p, !dbg !{base + k}\n" for k in range(n))
+    s += "  ret void\n}\n" + DEBUG_HEAD
+    s += f"!{base} = !DILocation(line: 1, scope: !4)\n"
+    s += '!7 = distinct !DISubprogram(name: "g", scope: !1, file: !1, line: 1, type: !5, unit: !0, spFlags: DISPFlagDefinition)\n'
+    for k in range(1, n):
+        s += f"!{base + k} = !DILocation(line: {k + 1}, scope: !7, inlinedAt: !{base + k - 1})\n"
+    return s
+
+
+@shape(2000, rust_only=True)
+def debug_nested_blocks_with_records(n):
+    # n nested lexical blocks, each with a variable and a record. Every
+    # record asks for the subprogram of its variable and of its location:
+    # walking up the blocks each time is n * n, remembering the answer per
+    # block is linear. C++ walks up each time.
+    s = "define void @f(i32 %a) !dbg !4 {\n"
+    for k in range(n):
+        node = 10 + 3 * k
+        s += f"    #dbg_value(i32 %a, !{node + 1}, !DIExpression(), !{node + 2})\n"
+        s += f"  %x{k} = add i32 %a, {k}, !dbg !{node + 2}\n"
+    s += "  ret void\n}\n" + DEBUG_HEAD
+    for k in range(n):
+        node = 10 + 3 * k
+        parent = "!4" if k == 0 else f"!{node - 3}"
+        s += f"!{node} = distinct !DILexicalBlock(scope: {parent}, file: !1, line: {k + 1})\n"
+        s += f'!{node + 1} = !DILocalVariable(name: "v{k}", scope: !{node}, file: !1, line: 1, type: !6)\n'
+        s += f"!{node + 2} = !DILocation(line: {k + 1}, scope: !{node})\n"
+    return s
+
+
+@shape(2000)
+def debug_invalid_record_per_block(n):
+    # One invalid record in each of n blocks: every message prints its
+    # block, `label %bK`. Numbering the blocks again for each is n * n.
+    s = "define void @f(i32 %a) !dbg !4 {\nentry:\n  br label %b0\n"
+    for k in range(n):
+        s += f"b{k}:\n    #dbg_value(i32 %a, !{{}}, !DIExpression(), !7)\n  br label %b{k + 1}\n"
+    s += f"b{n}:\n  ret void, !dbg !7\n}}\n" + DEBUG_HEAD
+    return s + "!7 = !DILocation(line: 1, scope: !4)\n"
 
 
 @shape(2000)
@@ -879,6 +947,25 @@ def uselistorder_per_function(n):
     return s
 
 
+@shape(1000)
+def uselistorder_constant_expressions(n):
+    # Every function uses a shared constant expression over @g and one of its
+    # own, each written twice; the repeats are one uniqued expression, so the
+    # shared one has three uses per function, one from inside the function's
+    # own expression. Predicting its use list must visit each expression
+    # once, not once per function or per use.
+    s = "@g = global [64 x i8] zeroinitializer\n"
+    shared = "getelementptr (i8, ptr @g, i64 1)"
+    for k in range(n):
+        own = f"getelementptr (i8, ptr {shared}, i64 {k + 2})"
+        s += f"define void @f{k}() {{\n"
+        s += f"  store ptr {shared}, ptr {own}\n"
+        s += f"  store ptr {own}, ptr {shared}\n"
+        s += "  ret void\n}\n"
+    s += f"uselistorder ptr {shared}, {{ " + ", ".join(str(3 * n - 1 - k) for k in range(3 * n)) + " }\n"
+    return s
+
+
 @shape(2000)
 def upgraded_intrinsic_calls(n):
     # The old name is remangled for opaque pointers on every module load.
@@ -905,9 +992,14 @@ def bit_count_spellings(n):
     # Many differently spelled declarations of one ctlz overload, each with
     # a call: all are remangled to llvm.ctlz.i32 and merged into one, so
     # merging must not walk the module once per declaration.
-    s = "".join(f"declare i32 @llvm.ctlz.old{k}(i32, i1)\n" for k in range(n))
+    # Fixed-width names keep the 8N source exactly 8x the N source.
+    width = 5  # the shape base is 2000, so 8N is 16000
+    s = "".join(
+        f"declare i32 @llvm.ctlz.old{k:0{width}d}(i32, i1)\n" for k in range(n)
+    )
     for k in range(n):
-        s += f"define i32 @f{k}(i32 %x) {{\n  %r = call i32 @llvm.ctlz.old{k}(i32 %x, i1 false)\n  ret i32 %r\n}}\n"
+        name = f"{k:0{width}d}"
+        s += f"define i32 @f{name}(i32 %x) {{\n  %r = call i32 @llvm.ctlz.old{name}(i32 %x, i1 false)\n  ret i32 %r\n}}\n"
     return s
 
 
@@ -917,13 +1009,17 @@ def bit_count_spellings_with_orders(n):
     # also has a use-list directive. Recording which declarations contribute
     # to the one survivor's new order must not scan the contributors once per
     # declaration.
-    s = "".join(f"declare i32 @llvm.ctlz.old{k}(i32, i1)\n" for k in range(n))
+    width = 5  # the shape base is 2000, so 8N is 16000
+    s = "".join(
+        f"declare i32 @llvm.ctlz.old{k:0{width}d}(i32, i1)\n" for k in range(n)
+    )
     for k in range(n):
-        s += f"define i32 @f{k}(i32 %x) {{\n"
-        s += f"  %a = call i32 @llvm.ctlz.old{k}(i32 %x, i1 false)\n"
-        s += f"  %r = call i32 @llvm.ctlz.old{k}(i32 %a, i1 false)\n"
+        name = f"{k:0{width}d}"
+        s += f"define i32 @f{name}(i32 %x) {{\n"
+        s += f"  %a = call i32 @llvm.ctlz.old{name}(i32 %x, i1 false)\n"
+        s += f"  %r = call i32 @llvm.ctlz.old{name}(i32 %a, i1 false)\n"
         s += "  ret i32 %r\n}\n"
-        s += f"uselistorder ptr @llvm.ctlz.old{k}, {{ 1, 0 }}\n"
+        s += f"uselistorder ptr @llvm.ctlz.old{name}, {{ 1, 0 }}\n"
     return s
 
 
@@ -1074,29 +1170,18 @@ def shared_wide_group_debug_callees(n):
     return s
 
 
-@shape(1000, rust_only=True)
+@shape(1000)
 def shared_wide_parameter_group_calls(n):
-    # n calls to one declaration whose parameter group has n attributes: the
-    # verifier expanded that group again for every call. Rust only: C++ text
-    # has no `#N` on a parameter ("expected ')' at end of argument list"),
-    # which only llvm-rs's parser accepts.
+    # n calls to one declaration whose parameter has n attributes: the
+    # verifier expanded that list again for every call. The attributes are
+    # written inline, as C++ text has no `#N` on a parameter ("expected ')'
+    # at end of argument list"). n functions sharing one wide group are
+    # measured by shared_wide_attribute_group.
     attrs = " ".join(f'"a{k}"' for k in range(n))
-    s = f"attributes #0 = {{ {attrs} }}\ndeclare void @g(i32 #0)\n"
+    s = f"declare void @g(i32 {attrs})\n"
     s += "define void @f() {\n"
     s += "".join("  call void @g(i32 0)\n" for _ in range(n))
     return s + "  ret void\n}\n"
-
-
-@shape(4000, rust_only=True, reader_only=True)
-def shared_wide_param_group_functions(n):
-    # n functions sharing one wide parameter group. Printing expands the group
-    # into every declaration, so only the parser, writer and reader are
-    # measured: each of them must scan the group once, not once per function.
-    # Rust only, for the `#N` on a parameter that C++ text has no syntax for.
-    attrs = " ".join(f'"a{k}"' for k in range(n))
-    return f"attributes #0 = {{ {attrs} }}\n" + "".join(
-        f"declare void @g{k}(i32 #0)\n" for k in range(n)
-    )
 
 
 @shape(1000)
@@ -1181,6 +1266,19 @@ def switch_phi_constexprs(n):
     return s + "}\n"
 
 
+@shape(500)
+def nested_vector_bitcasts(n):
+    # n casts of one n-lane vector, back and forth between two types: each
+    # level folds element by element, to a vector already folded.
+    lanes = ", ".join(f"i32 {k + 1}" for k in range(n))
+    value, ty = f"<{lanes}>", "i32"
+    for _ in range(n):
+        other = "float" if ty == "i32" else "i32"
+        value = f"bitcast (<{n} x {ty}> {value} to <{n} x {other}>)"
+        ty = other
+    return f"@g = global <{n} x {ty}> {value}\n"
+
+
 @shape(1000, rust_only=True)
 def phi_removed_constexprs(n):
     # `or` is no longer a constant expression: C++ rejects the text, while
@@ -1245,6 +1343,13 @@ def legacy_struct_access(n):
     """N typed-pointer struct-access declarations, one per struct: remangling
     each must not scan every pointer type of the module."""
     return rn_typed_bitcode.legacy_struct_access(n)
+
+
+@shape(1000)
+def implicit_section_shared_list(n):
+    """N declarations share one attribute list of "implicit-section-name" and
+    N string attributes: the reader must strip the section once per list."""
+    return rn_typed_bitcode.implicit_section_shared_list(n)
 
 
 def pin_to_one_cpu() -> None:

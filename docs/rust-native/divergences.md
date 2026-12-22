@@ -449,11 +449,97 @@ needs no test.
   erases it while the global still refers to it. That fails `Uses remain
   when a value is destroyed!` (`UNREACHABLE` in `Value::~Value`); without
   assertions the global keeps a dangling reference.
-- **Rust:** points every reference at the replacement declaration and prints
-  `@p = global ptr @llvm.ctlz.i32`.
+- **Rust:** points every reference at the replacement declaration
+  (`@p = global ptr @llvm.ctlz.i32`). The verifier then rejects the module
+  with `Invalid user of intrinsic instruction!`, the message C++ gives for
+  that global when no upgrade is involved.
 - **Reason:** ADR-0010 exception 1.
 - **Upstream:** not reported yet. Found in review of the type-derived
   ctlz/cttz remangling (PR 26).
+
+## D-0018: legacy debug intrinsic call without a location, with -disable-verify
+
+- **Input:** `llvm-as -disable-verify` on a module whose function calls a
+  legacy debug intrinsic without a `!dbg` attachment:
+  ```llvm
+  call void @llvm.dbg.value(metadata i32 %a, metadata !12, metadata !DIExpression())
+  ```
+- **C++** (oracle at upstream 3aefa99cccd5, assertions on):
+  - The intrinsic upgrade makes a `#dbg_value` record without a location.
+  - `-disable-verify` skips `UpgradeDebugInfo`, which would strip it.
+  - The bitcode writer then fails the assertion `Metadata not in
+    slotcalculator!` in `ValueEnumerator::getMetadataID`.
+- **Rust:** makes the same record without a location. The bitcode writer
+  rejects the module with `debug record is missing its location`. Without
+  `-disable-verify`, both tools strip the debug info, as `UpgradeDebugInfo`
+  does.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found in review of the debug-info
+  verifier (PR 41).
+
+## D-0019: a cycle of inlinedAt locations
+
+- **Input:** `llvm-as` on a module with "Debug Info Version" 3 in which the
+  inlinedAt chain of an instruction's location returns to itself:
+  ```llvm
+  !13 = distinct !DILocation(line: 2, scope: !12, inlinedAt: !15)
+  !15 = distinct !DILocation(line: 2, scope: !10, inlinedAt: !13)
+  ```
+- **C++** (oracle at upstream 3aefa99cccd5, assertions on): the location
+  walk of `Verifier::visitFunction` calls
+  `DILocation::getInlinedAtScope`, which follows the chain without end.
+  `llvm-as` does not finish.
+- **Rust:** treats a chain that does not end as broken and skips that
+  location in the walk. The other checks still run. In the case found, they
+  report the scope cycle of the location's scope, and the debug info is
+  stripped.
+- **Reason:** ADR-0010 exception 3.
+- **Upstream:** not reported yet. Found in review of the debug-info
+  verifier (PR 41).
+
+## D-0020: inalloca on a variadic argument of a function without parameters
+
+- **Input:** `llvm-as` on a call that passes `inalloca` through `...` to a
+  function type with no fixed parameter:
+  ```llvm
+  declare void @v(...)
+  define void @f(ptr %p) {
+    call void (...) @v(i32 1, ptr inalloca(i32) %p)
+    ret void
+  }
+  ```
+- **C++** (oracle at upstream d049f49a2665): `Verifier::visitCallBase` sees
+  an `inalloca` argument and reads the operand of the last fixed parameter,
+  `FTy->getNumParams() - 1`. With no parameter that index wraps: the
+  assertion `i < arg_size() && "Out of bounds!"` in
+  `CallBase::getArgOperand` fails, and without assertions `llvm-as` crashes.
+- **Rust:** accepts the call. `inalloca` is on the last argument, which is
+  all `visitCallBase` asks of a variadic one.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found in review of the parameter attribute
+  checks (PR 37).
+
+## D-0021: debug-info field values that only an assertion rejects
+
+- **Input:** `llvm-as` on a specialized node with a value that LLParser
+  accepts and the node's class does not:
+  ```llvm
+  !0 = !DIBasicType(name: "a", flags: 2147483648)
+  !1 = !DIStringType(name: "a", stringLength: !{})
+  !2 = !DIFile(filename: "a", directory: "b", checksumkind: CSK_MD5, checksum: "")
+  ```
+- **C++** (oracle at upstream d049f49a2665):
+  - With assertions, `!0` fails `Enum value too large (or largest val too
+    small?)` in `BitmaskEnumDetail::Underlying`, and `!1` fails
+    `cast_if_present<Ty>() argument of incompatible type!` in the verifier.
+    Without assertions both are accepted and written back as they are.
+  - `!2` crashes with and without assertions: the empty checksum is a null
+    string, which `DIFile`'s checksum may not be.
+- **Rust:** accepts all three. The first two are kept as C++ without
+  assertions keeps them. The file of the last has no checksum.
+- **Reason:** ADR-0010 exception 1.
+- **Upstream:** not reported yet. Found in review of the debug-info field
+  parser (PR 42).
 
 ## Closed
 

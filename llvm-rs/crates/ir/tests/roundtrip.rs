@@ -1,6 +1,7 @@
 use llvm_rust_ir::{
-    InstKind, Metadata, Module, Operand, Type, TypeId, UseListTarget, canonicalize_data_layout,
-    parse_module, print_module, upgrade_bf16_intrinsics, validate_data_layout, verify_module,
+    DebugInfoUpgrade, InstKind, Metadata, Module, Operand, Type, TypeId, UseListTarget,
+    canonicalize_data_layout, parse_module, parse_module_without_debug_info_upgrade, print_module,
+    upgrade_bf16_intrinsics, validate_data_layout, verify_module,
 };
 
 fn roundtrip(source: &str) -> String {
@@ -1193,14 +1194,11 @@ declare ptr @alloc(i64) allockind("alloc,alloc,zeroed")
 #[test]
 fn attribute_slots_and_types_are_verified() {
     for (source, expected) in [
-        ("declare void @f() writable", "writable"),
         ("declare void @f(i32 range(i16 0, 10))", "range"),
         ("declare void @f(ptr allocalign)", "allocalign"),
         ("declare void @f(i64 allocptr)", "allocptr"),
         ("declare void @f(i32 initializes((0, 4)))", "initializes"),
         ("declare range(i32 0, 10) void @f()", "range"),
-        ("declare void @f(ptr memory(target_mem: read))", "memory"),
-        ("declare memory(read) void @f()", "memory"),
     ] {
         let module = parse_module(source).expect("parse invalid attribute placement");
         let errors = verify_module(&module).expect_err("attribute placement must be rejected");
@@ -1392,14 +1390,41 @@ entry:
 
 #[test]
 fn invalid_allockind_is_rejected() {
+    // LLParser rejects unknown or missing names; the Verifier rejects the
+    // combinations, with C++'s messages.
     for source in [
-        "declare ptr @a(i64) allockind(\"alloc,free\")",
-        "declare ptr @a(i64) allockind(\"free,zeroed\")",
-        "declare ptr @a(i64) allockind(\"alloc,zeroed,uninitialized\")",
         "declare ptr @a(i64) allockind(\"bogus\")",
         "declare ptr @a(i64) allockind",
+        "declare ptr @a(i64) allockind(\"\")",
     ] {
         assert!(parse_module(source).is_err(), "{source}");
+    }
+    for (source, message) in [
+        (
+            "declare ptr @a(i64) allockind(\"alloc,free\")",
+            "'allockind()' requires exactly one of alloc, realloc, and free",
+        ),
+        (
+            "declare void @a(i64) allockind(\"free,zeroed\")",
+            "'allockind(\"free\")' doesn't allow uninitialized, zeroed, or aligned modifiers.",
+        ),
+        (
+            "declare ptr @a(i64) allockind(\"alloc,zeroed,uninitialized\")",
+            "'allockind()' can't be both zeroed and uninitialized",
+        ),
+        (
+            "declare ptr @a(ptr) allockind(\"free\")",
+            "'allockind(\"free\")' requires a void or integer return type",
+        ),
+    ] {
+        let module = parse_module(source).expect(source);
+        let errors = verify_module(&module).expect_err(source);
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.message.starts_with(message)),
+            "{source}: {errors:?}"
+        );
     }
 }
 
@@ -1786,7 +1811,8 @@ entry:
         let error = parse_module(source).expect_err("mistyped operand must fail");
         assert!(
             error.message.contains("defined with type")
-                || error.message.contains("type does not match"),
+                || error.message.contains("type does not match")
+                || error.message.contains("disagree in type"),
             "unexpected error: {error}"
         );
     }
@@ -1921,6 +1947,298 @@ define void @f(ptr %p) {\n\
 }\n",
     ] {
         roundtrip(source);
+    }
+}
+
+/// Verifier::verifyFunctionAttrs on parameters, and visitCallBase on the
+/// variadic arguments of a call: each source fails with C++'s message.
+#[test]
+fn parameter_attributes_are_limited_like_verify_function_attrs() {
+    let call = |declare: &str, call: &str| {
+        format!("{declare}\ndefine void @h(ptr %p, i64 %x) {{\n  {call}\n  ret void\n}}\n")
+    };
+    let cases = [
+        (
+            "declare void @f(i32 immarg)\n".to_owned(),
+            "immarg attribute only applies to intrinsics",
+        ),
+        (
+            "declare void @f(ptr elementtype(i32))\n".to_owned(),
+            "Attribute 'elementtype' can only be applied to intrinsics and inline asm.",
+        ),
+        (
+            "declare void @f(ptr nest, ptr nest)\n".to_owned(),
+            "More than one parameter has attribute nest!",
+        ),
+        (
+            "declare i32 @f(i32 returned, i32 returned)\n".to_owned(),
+            "More than one parameter has attribute returned!",
+        ),
+        (
+            "declare i32 @f(i64 returned)\n".to_owned(),
+            "Incompatible argument and return types for 'returned' attribute",
+        ),
+        (
+            "declare ptr @f(ptr addrspace(1) returned)\n".to_owned(),
+            "Incompatible argument and return types for 'returned' attribute",
+        ),
+        (
+            "declare void @f(ptr sret(i32), ptr sret(i32))\n".to_owned(),
+            "Cannot have multiple 'sret' parameters!",
+        ),
+        (
+            "declare void @f(i32, i32, ptr sret(i32))\n".to_owned(),
+            "Attribute 'sret' is not on first or second parameter!",
+        ),
+        (
+            "declare i32 @f(i32, ptr sret(i32))\n".to_owned(),
+            "Invalid struct return type!",
+        ),
+        (
+            "declare void @f(ptr swiftself, ptr swiftself)\n".to_owned(),
+            "Cannot have multiple 'swiftself' parameters!",
+        ),
+        (
+            "declare void @f(ptr swiftasync, ptr swiftasync)\n".to_owned(),
+            "Cannot have multiple 'swiftasync' parameters!",
+        ),
+        (
+            "declare void @f(ptr swifterror, ptr swifterror)\n".to_owned(),
+            "Cannot have multiple 'swifterror' parameters!",
+        ),
+        (
+            "declare void @f(ptr inalloca(i32), i32)\n".to_owned(),
+            "inalloca isn't on the last parameter!",
+        ),
+        (
+            call("declare void @g(i32)", "call void @g(i32 immarg 1)"),
+            "immarg attribute only applies to intrinsics",
+        ),
+        // An indirect callee is no intrinsic either.
+        (
+            "define void @h(ptr %g) {\n  call void %g(i32 immarg 1)\n  ret void\n}\n".to_owned(),
+            "immarg attribute only applies to intrinsics",
+        ),
+        (
+            call(
+                "declare void @g(ptr)",
+                "call void @g(ptr elementtype(i32) %p)",
+            ),
+            "Attribute 'elementtype' can only be applied to intrinsics and inline asm.",
+        ),
+        (
+            call(
+                "declare void @g(ptr, ptr)",
+                "call void @g(ptr sret(i32) %p, ptr sret(i32) %p)",
+            ),
+            "Cannot have multiple 'sret' parameters!",
+        ),
+        (
+            call(
+                "declare void @v(...)",
+                "call void (...) @v(ptr sret(i32) %p)",
+            ),
+            "Attribute 'sret' cannot be used for vararg call arguments!",
+        ),
+        (
+            call(
+                "declare void @v(...)",
+                "call void (...) @v(ptr inalloca(i32) %p, i32 1)",
+            ),
+            "inalloca isn't on the last argument!",
+        ),
+        (
+            call(
+                "declare void @v(ptr, ...)",
+                "call void (ptr, ...) @v(ptr nest %p, ptr nest %p)",
+            ),
+            "More than one parameter has attribute nest!",
+        ),
+        (
+            call(
+                "declare i32 @v(...)",
+                "%r = call i32 (...) @v(i64 returned %x)",
+            ),
+            "Incompatible argument and return types for 'returned' attribute",
+        ),
+    ];
+    for (source, message) in &cases {
+        let module = parse_module(source).expect("parse parameter attributes");
+        let errors = verify_module(&module).expect_err(message);
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.to_string().contains(message)),
+            "{source}: {errors:?}"
+        );
+    }
+    for source in [
+        "declare void @llvm.foo(i32 immarg)\n".to_owned(),
+        "declare void @f(i32, ptr sret(i32))\n".to_owned(),
+        "declare <2 x i32> @f(<4 x i16> returned)\n".to_owned(),
+        "declare ptr @f(ptr returned, ptr nest)\n".to_owned(),
+        "declare void @f(i32, ptr inalloca(i32))\n".to_owned(),
+        "define void @h(ptr %p) {\n  call void asm \"\", \"=*m\"(ptr elementtype(i32) %p)\n  ret void\n}\n"
+            .to_owned(),
+        // divergence D-0020: C++ crashes on a variadic inalloca argument.
+        call("declare void @v(...)", "call void (...) @v(i32 1, ptr inalloca(i32) %p)"),
+        // visitCallBrInst never reaches the attribute checks of a call.
+        "define void @f(ptr %p) {\n  callbr void asm \"\", \"r,r,!i\"(ptr nest %p, ptr nest %p) \
+         to label %a [label %b]\na:\n  ret void\nb:\n  ret void\n}\n"
+            .to_owned(),
+        "define void @f() {\n  callbr void asm \"\", \"r,!i\"(i32 immarg 1) \
+         to label %a [label %b]\na:\n  ret void\nb:\n  ret void\n}\n"
+            .to_owned(),
+    ] {
+        roundtrip(&source);
+    }
+    // LLParser::parseFunctionHeader rejects sret on the first parameter of a
+    // function that returns a value, at the return type.
+    let error =
+        parse_module("declare i32 @f(ptr sret(i32))\n").expect_err("sret with a return value");
+    assert_eq!(
+        error.message,
+        "functions with 'sret' argument must return void"
+    );
+    assert_eq!(error.span.expect("a located error").start, 8);
+}
+
+/// UpgradeIntrinsicFunction replaces the attributes of an intrinsic's
+/// declaration before the verifier runs, so none it was written with counts.
+#[test]
+fn an_intrinsic_declaration_keeps_only_the_intrinsics_attributes() {
+    for (written, kept) in [
+        (
+            "declare i64 @llvm.objectsize.i64.p0(ptr returned, i1, i1, i1)",
+            "declare i64 @llvm.objectsize.i64.p0(ptr, i1 immarg, i1 immarg, i1 immarg) #0",
+        ),
+        (
+            "declare ptr @llvm.ptrmask.p0.i64(ptr nest, i64 sret(i32)) \"k\"=\"v\"",
+            "declare ptr @llvm.ptrmask.p0.i64(ptr, i64) #0",
+        ),
+        (
+            "declare void @llvm.memcpy.p0.p0.i64(ptr nest, ptr nest, i64, i1 immarg)",
+            "declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly captures(none), \
+             ptr noalias readonly captures(none), i64, i1 immarg) #0",
+        ),
+        (
+            "declare ptr @llvm.returnaddress.p0(i32) allocsize(4) vscale_range(0,3)",
+            "declare ptr @llvm.returnaddress.p0(i32 immarg) #0",
+        ),
+        // The range is as wide as the type it is on, written or not.
+        (
+            "declare range(i8 -1, 2) i8 @llvm.ucmp.i8.i64(i64, i64)",
+            "declare range(i8 -1, 2) i8 @llvm.ucmp.i8.i64(i64, i64) #0",
+        ),
+        (
+            "declare <2 x i16> @llvm.scmp.v2i16.v2i64(<2 x i64>, <2 x i64>)",
+            "declare range(i16 -1, 2) <2 x i16> @llvm.scmp.v2i16.v2i64(<2 x i64>, <2 x i64>) #0",
+        ),
+    ] {
+        let printed = roundtrip(&format!("{written}\n"));
+        assert!(printed.contains(kept), "{written}:\n{printed}");
+        assert!(!printed.contains("\"k\""), "{printed}");
+    }
+}
+
+/// LLParser::parseFunctionHeader checks the linkage at the header's first
+/// token before anything after the return type, and `builtin` at the
+/// attribute before `sret`.
+#[test]
+fn function_headers_fail_like_parse_function_header() {
+    for (source, message, start) in [
+        (
+            "declare private i32 @g(ptr sret(i32))\n",
+            "invalid linkage for function declaration",
+            8,
+        ),
+        (
+            "declare available_externally hidden void @g()\n",
+            "invalid linkage for function declaration",
+            8,
+        ),
+        (
+            "define extern_weak void @g() {\n  ret void\n}\n",
+            "invalid linkage for function definition",
+            7,
+        ),
+        (
+            "define common void @g() {\n  ret void\n}\n",
+            "invalid function linkage type",
+            7,
+        ),
+        (
+            "declare appending void @g()\n",
+            "invalid function linkage type",
+            8,
+        ),
+        (
+            "declare i32 @g(ptr sret(i32)) builtin\n",
+            "'builtin' attribute not valid on function",
+            30,
+        ),
+    ] {
+        let error = parse_module(source).expect_err(message);
+        assert_eq!(error.message, message, "{source}");
+        assert_eq!(
+            error.span.expect("a located error").start,
+            start,
+            "{source}"
+        );
+    }
+    roundtrip("declare extern_weak void @g()\n");
+}
+
+/// ConstantStruct, ConstantArray and ConstantVector::get turn an aggregate
+/// of only undef or only poison elements into undef or poison.
+#[test]
+fn uniform_undef_and_poison_aggregates_are_undef_and_poison() {
+    let printed = roundtrip(
+        "@a = global <2 x i32> <i32 undef, i32 undef>
+@b = global { i32, float } { i32 poison, float poison }
+@c = global [2 x [2 x i32]] [[2 x i32] [i32 undef, i32 undef], [2 x i32] undef]
+@d = global { i32, ptr } { i32 undef, ptr poison }
+@e = global i64 bitcast (<2 x i32> <i32 undef, i32 undef> to i64)
+@f = global i256 bitcast (<2 x fp128> <fp128 0.0, fp128 0.0> to i256)
+",
+    );
+    for line in [
+        "@a = global <2 x i32> undef\n",
+        "@b = global { i32, float } poison\n",
+        "@c = global [2 x [2 x i32]] undef\n",
+        "@d = global { i32, ptr } { i32 undef, ptr poison }\n",
+        "@e = global i64 undef\n",
+        "@f = global i256 0\n",
+    ] {
+        assert!(printed.contains(line), "{line}{printed}");
+    }
+}
+
+/// `APFloat` holds an x87 unnormal as a NaN and a pseudo-denormal as the
+/// value with exponent field one, so a constant's bits change when it is
+/// read. All-ones values above 128 bits stay expressions.
+#[test]
+fn bitcasts_of_x87_encodings_and_wide_all_ones_fold_like_llvm() {
+    // C++ prints the pseudo-infinity as snan(0x0) and reads that back with a
+    // payload, so `roundtrip` does not apply.
+    let module = parse_module("@c = global x86_fp80 0xK3FFF0000000000000000\n").expect("parse");
+    assert!(print_module(&module).contains("@c = global x86_fp80 +snan(0x0)\n"));
+    let printed = roundtrip(
+        "@a = global i80 bitcast (x86_fp80 0xK00010000000000000001 to i80)
+@b = global i80 bitcast (x86_fp80 0xK00008000000000000000 to i80)
+@d = global x86_fp80 bitcast (i80 18446744073709551617 to x86_fp80)
+@e = global i256 bitcast (<4 x i64> splat (i64 -1) to i256)
+@f = global i128 bitcast (<1 x ppc_fp128> <ppc_fp128 0xM3FF00000000000000000000000000000> to i128)
+",
+    );
+    for line in [
+        "@a = global i80 604444463063240877801473\n",
+        "@b = global i80 27670116110564327424\n",
+        "@d = global x86_fp80 +snan(0x1)\n",
+        "@e = global i256 bitcast (<4 x i64> splat (i64 -1) to i256)\n",
+        "@f = global i128 4607182418800017408\n",
+    ] {
+        assert!(printed.contains(line), "{line}{printed}");
     }
 }
 
@@ -3031,7 +3349,15 @@ entry:
   ret void
 }
 "#;
-    assert!(parse_module(source).is_err());
+    // With an alignment, LLParser leaves the size to the Verifier.
+    let module = parse_module(source).expect("an aligned alloca parses");
+    let errors = verify_module(&module).expect_err("an unsized alloca");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.message == "Cannot allocate unsized type"),
+        "{errors:?}"
+    );
 }
 
 #[test]
@@ -4354,14 +4680,12 @@ attributes #0 = { "custom"="keep align 16 here" align=16 }
 }
 
 #[test]
-fn numbered_metadata_strings_are_uniqued() {
+fn equal_metadata_strings_are_uniqued() {
     let source = r#"
 !named = !{!0}
-!0 = !{!1, !2}
-!1 = !"same"
-!2 = !"same"
+!0 = !{!"same", !"same"}
 "#;
-    let module = parse_module(source).expect("parse numbered metadata strings");
+    let module = parse_module(source).expect("parse metadata strings");
     let strings = module
         .metadata
         .iter()
@@ -4567,15 +4891,240 @@ entry:
 }
 
 #[test]
-fn numbered_metadata_strings_roundtrip() {
-    let source = r#"
-!named = !{!0}
-!0 = !{!1, !2}
-!1 = !"same"
-!2 = !"same"
-"#;
-    let printed = roundtrip(source);
-    assert_eq!(printed.matches(r#"!"same""#).count(), 1, "{printed}");
+fn metadata_definitions_are_nodes_like_llparser() {
+    // `parseStandaloneMetadata`: a number names a tuple or a specialized
+    // node, never a string or a value.
+    for (definition, message, at) in [
+        ("!\"text\"", "expected '{' here", "\"text\""),
+        ("!5", "expected '{' here", "5"),
+        ("i32 5", "unexpected type in metadata definition", "i32"),
+        (
+            "metadata !{}",
+            "unexpected type in metadata definition",
+            "metadata",
+        ),
+        ("5", "Expected '!' here", "5"),
+        ("distinct i32 5", "Expected '!' here", "i32"),
+        ("!DIFoo(x: 1)", "expected metadata type", "!DIFoo"),
+        ("!{!DIFoo()}", "expected metadata type", "!DIFoo"),
+        (
+            "!{}\n!0 = !{i32 1}\n!1 = !{}",
+            "Metadata id is already used",
+            "!1",
+        ),
+        (
+            "!{}\n!0 = !{}\n!1 = !{}",
+            "Metadata id is already used",
+            "!1",
+        ),
+    ] {
+        assert_debug_error(definition, message, at);
+    }
+}
+
+/// `!0 = <definition>` fails with `message` where `at` was last written.
+fn assert_debug_error(definition: &str, message: &str, at: &str) {
+    let source = format!("!0 = {definition}\n");
+    let error = parse_module(&source).expect_err(definition);
+    assert_eq!(error.message, message, "{definition}");
+    let start = error.span.expect("span").start as usize;
+    assert!(
+        source[start..].starts_with(at),
+        "{definition}: at {:?}",
+        &source[start..]
+    );
+}
+
+#[test]
+fn index_lists_and_record_types_fail_like_llparser() {
+    for (line, message, at) in [
+        (
+            "extractvalue { i32 } undef",
+            "expected ',' as start of index list",
+            "ret void",
+        ),
+        (
+            "extractvalue { i32 } undef, !dbg !0",
+            "expected index",
+            "!dbg",
+        ),
+        ("extractvalue { i32 } undef, -1", "expected integer", "-1"),
+        (
+            "extractvalue { i32 } undef, 4294967296",
+            "expected 32-bit integer (too large)",
+            "4294967296",
+        ),
+        (
+            "#dbg_other(!0)",
+            "expected debug record type here",
+            "dbg_other",
+        ),
+    ] {
+        let source = format!("define void @f() {{\n  {line}\n  ret void\n}}\n!0 = !{{}}\n");
+        let error = parse_module(&source).expect_err(line);
+        assert_eq!(error.message, message, "{line}");
+        let start = error.span.expect("span").start as usize;
+        assert!(
+            source[start..].starts_with(at),
+            "{line}: {:?}",
+            &source[start..]
+        );
+    }
+}
+
+#[test]
+fn debug_node_fields_are_checked_like_parse_md_field() {
+    // LLParser checks each field's name and value as it reads them, and
+    // the required fields at the closing parenthesis.
+    for (definition, message, at) in [
+        ("!DILocation(bad: 0)", "invalid field 'bad'", "bad"),
+        ("!DILocation(line 1)", "expected field label here", "line"),
+        (
+            "!DILocation(line: 1, line: 2)",
+            "field 'line' cannot be specified more than once",
+            "line: 2",
+        ),
+        (
+            "!DILocation(line: 1)",
+            "missing required field 'scope'",
+            ")",
+        ),
+        ("!DILocation(line: 1,)", "expected field label here", ")"),
+        (
+            "!DILocation(line: 1, !9)",
+            "expected field label here",
+            "!9",
+        ),
+        (
+            "!DIExpression(DW_OP_constu, !2)",
+            "expected unsigned integer",
+            "!2",
+        ),
+        (
+            "!GenericDINode(tag: 5, operands: {null,})",
+            "expected metadata operand",
+            "}",
+        ),
+        (
+            "!GenericDINode(tag: 5, operands: {null !1})",
+            "expected end of metadata node",
+            "!1",
+        ),
+        (
+            "!DIFile(filename: \"a\", directory: \"b\", checksumkind: null)",
+            "invalid checksum kind 'checksumkind'",
+            "null",
+        ),
+        ("!DIArgList()", "expected metadata type", "!DIArgList"),
+        (
+            "!DILocation(line: 1 scope: !1)",
+            "expected ')' here",
+            "scope",
+        ),
+        ("!DILocation(line: -1)", "expected unsigned integer", "-1"),
+        (
+            "!DILocation(column: 65536)",
+            "value for 'column' too large, limit is 65535",
+            "65536",
+        ),
+        ("!DILocation(scope: null)", "'scope' cannot be null", "null"),
+        ("!DILocation(scope: 5)", "expected metadata operand", "5"),
+        (
+            "!DILocation(isImplicitCode: 1)",
+            "expected 'true' or 'false'",
+            "1",
+        ),
+        (
+            "!DIFile(filename: null)",
+            "expected string constant",
+            "null",
+        ),
+        (
+            "!DIFile(filename: \"a\", directory: \"b\", checksumkind: CSK_X)",
+            "invalid checksum kind 'CSK_X'",
+            "CSK_X",
+        ),
+        (
+            "!DIGlobalVariable(name: \"\")",
+            "'name' cannot be empty",
+            "\"\"",
+        ),
+        (
+            "!DISubrange(count: -2)",
+            "value for 'count' too small, limit is -1",
+            "-2",
+        ),
+        ("!DISubrange(count: null)", "'count' cannot be null", "null"),
+        (
+            "!DIBasicType(tag: DW_TAG_x)",
+            "invalid DWARF tag 'DW_TAG_x'",
+            "DW_TAG_x",
+        ),
+        (
+            "!DIBasicType(tag: DW_ATE_signed)",
+            "expected DWARF tag",
+            "DW_ATE",
+        ),
+        (
+            "!DIBasicType(flags: DIFlagPublic | DIFlagX)",
+            "invalid debug info flag 'DIFlagX'",
+            "DIFlagX",
+        ),
+        (
+            "!DIBasicType(flags: DIFlagZero)",
+            "invalid debug info flag 'DIFlagZero'",
+            "DIFlagZero",
+        ),
+        (
+            "!DISubprogram(spFlags: DISPFlagX)",
+            "invalid subprogram debug info flag 'DISPFlagX'",
+            "DISPFlagX",
+        ),
+        (
+            "!DISubprogram(type: !{})",
+            "missing 'distinct', required for !DISubprogram that is a Definition",
+            "!DISubprogram",
+        ),
+        (
+            "!DICompileUnit(bad: 1)",
+            "missing 'distinct', required for !DICompileUnit",
+            "!DICompileUnit",
+        ),
+        (
+            "distinct !DICompileUnit(language: DW_LANG_x)",
+            "invalid DWARF language 'DW_LANG_x'",
+            "DW_LANG_x",
+        ),
+        (
+            "distinct !DICompileUnit(dialect: \"simt\")",
+            "expected DWARF language dialect",
+            "\"simt\"",
+        ),
+        (
+            "distinct !DICompileUnit(emissionKind: GNU)",
+            "expected emission kind",
+            "GNU",
+        ),
+        (
+            "!DIAssignID()",
+            "missing 'distinct', required for !DIAssignID()",
+            "!DIAssignID",
+        ),
+        (
+            "!DIExpression(DW_OP_x)",
+            "invalid DWARF op 'DW_OP_x'",
+            "DW_OP_x",
+        ),
+        ("!DIExpression(1, -1)", "expected unsigned integer", "-1"),
+        ("!DIExpression(1,,2)", "expected unsigned integer", ",2"),
+        (
+            "!DIExpression(18446744073709551616)",
+            "element too large, limit is 18446744073709551615",
+            "18446744073709551616",
+        ),
+    ] {
+        assert_debug_error(definition, message, at);
+    }
 }
 
 #[test]
@@ -4595,6 +5144,91 @@ fn small_function_does_not_keep_a_large_body_arena() {
         small.insts.capacity() < 64,
         "small function retained {} instruction slots",
         small.insts.capacity()
+    );
+}
+
+/// The values LLParser stores for debug-info fields, and how AsmWriter
+/// prints them.
+#[test]
+fn debug_node_fields_keep_their_values_like_llvm() {
+    for (node, printed_as) in [
+        // An integer bound is an i64 constant; a written type stays.
+        (
+            r#"!DISubrangeType(name: "r", lowerBound: 1, upperBound: i32 10, stride: -2)"#,
+            r#"!DISubrangeType(name: "r", baseType: null, lowerBound: i64 1, upperBound: i32 10, stride: i64 -2)"#,
+        ),
+        (
+            "!DISubrange(count: i32 7, lowerBound: i8 -3)",
+            "!DISubrange(count: 7, lowerBound: -3)",
+        ),
+        // Without a key there is no PtrAuthData, and UINT32_MAX is no
+        // address space.
+        (
+            "!DIDerivedType(tag: DW_TAG_pointer_type, baseType: null, align: 32, ptrAuthIsAddressDiscriminated: true)",
+            "!DIDerivedType(tag: DW_TAG_pointer_type, baseType: null, align: 32)",
+        ),
+        (
+            "!DIDerivedType(tag: DW_TAG_LLVM_ptrauth_type, baseType: null, ptrAuthKey: 2)",
+            "!DIDerivedType(tag: DW_TAG_LLVM_ptrauth_type, baseType: null, ptrAuthKey: 2, ptrAuthIsAddressDiscriminated: false, ptrAuthIsaPointer: false, ptrAuthAuthenticatesNullValues: false)",
+        ),
+        (
+            "!DIDerivedType(tag: DW_TAG_pointer_type, baseType: null, dwarfAddressSpace: 4294967295)",
+            "!DIDerivedType(tag: DW_TAG_pointer_type, baseType: null)",
+        ),
+        // The packed flags print as one name each.
+        (
+            "!DIDerivedType(tag: DW_TAG_inheritance, baseType: null, flags: DIFlagIndirectVirtualBase |\nDIFlagVirtualInheritance\n| DIFlagPublic)",
+            "!DIDerivedType(tag: DW_TAG_inheritance, baseType: null, flags: DIFlagPublic | DIFlagVirtualInheritance | DIFlagIndirectVirtualBase)",
+        ),
+        (
+            "!GenericDINode(tag: DW_TAG_label, operands: {null, !DIExpression()})",
+            "!GenericDINode(tag: DW_TAG_label, operands: {null, !DIExpression()})",
+        ),
+    ] {
+        let printed = roundtrip(&format!("!n = !{{!0}}\n!0 = {node}\n"));
+        assert!(
+            printed.contains(&format!("!0 = {printed_as}\n")),
+            "{node}:\n{printed}"
+        );
+    }
+    let printed = roundtrip(
+        r#"!n = !{!0}
+!0 = distinct !DISubprogram(name: "f", type: !1, thisAdjustment: -4, spFlags: 0, unit: null)
+!1 = !DISubroutineType(types: null)
+"#,
+    );
+    assert!(printed.contains("thisAdjustment: -4,"), "{printed}");
+    // `size: 0` is a constant and no size is null: two nodes, printed
+    // alike, so the text does not read back as two.
+    let module = parse_module(
+        "!n = !{!0, !1}\n!0 = !DIBasicType(name: \"a\", size: 0)\n!1 = !DIBasicType(name: \"a\")\n",
+    )
+    .expect("parse sizes");
+    let printed = print_module(&module);
+    assert!(printed.contains("!n = !{!0, !1}\n"), "{printed}");
+    assert!(
+        printed.contains("!1 = !DIBasicType(name: \"a\")\n"),
+        "{printed}"
+    );
+}
+
+/// divergence D-0021: C++ fails an assertion on these field values, or
+/// crashes on the last. Rust reads them as C++ without assertions does.
+#[test]
+fn debug_field_values_that_only_an_assertion_rejects_are_accepted() {
+    for node in [
+        "!DIBasicType(name: \"a\", flags: 2147483648)",
+        "!DIStringType(name: \"a\", stringLength: !{})",
+    ] {
+        let printed = roundtrip(&format!("!n = !{{!0}}\n!0 = {node}\n"));
+        assert!(printed.contains("!0 = !DI"), "{printed}");
+    }
+    let printed = roundtrip(
+        "!n = !{!0}\n!0 = !DIFile(filename: \"a\", directory: \"b\", checksumkind: CSK_MD5, checksum: \"\")\n",
+    );
+    assert!(
+        printed.contains("!0 = !DIFile(filename: \"a\", directory: \"b\")\n"),
+        "{printed}"
     );
 }
 
@@ -5029,7 +5663,6 @@ exit:
   ret i32 %y
   uselistorder i32 7, { 1, 0 }
   uselistorder i32 %x, { 1, 0 }
-  uselistorder label %exit, { 0 }
 }"#,
         r#"@g = global i32 0
 @a1 = alias i32, ptr @g
@@ -5288,11 +5921,139 @@ fn validates_safestack_and_builtin_positions() {
     );
 }
 
+/// LLParser::parseTargetDefinitions: `target` and `source_filename` lead
+/// the module, the last data layout is the one parsed, and the errors are
+/// C++'s, at its locations.
+#[test]
+fn target_definitions_lead_the_module() {
+    let cases = [
+        (
+            "define void @f() {\n  ret void\n}\ntarget datalayout = \"e\"\n",
+            "expected top-level entity",
+            "target datalayout",
+        ),
+        (
+            "@g = global i32 0\nsource_filename = \"x\"\n",
+            "expected top-level entity",
+            "source_filename",
+        ),
+        ("target foo = \"x\"\n", "unknown target property", "foo"),
+        (
+            "target triple \"x\"\n",
+            "expected '=' after target triple",
+            "\"x\"",
+        ),
+        (
+            "target datalayout \"x\"\n",
+            "expected '=' after target datalayout",
+            "\"x\"",
+        ),
+        (
+            "source_filename \"x\"\n",
+            "expected '=' after source_filename",
+            "\"x\"",
+        ),
+        ("global i32 0\n", "expected top-level entity", "global"),
+    ];
+    for (source, message, at) in &cases {
+        let error = parse_module(source).expect_err(message);
+        assert_eq!(error.message, *message, "{source}");
+        let span = error.span.expect("a located error");
+        assert_eq!(
+            span.start as usize,
+            source.find(at).expect("location text"),
+            "{source}"
+        );
+    }
+    // Only the last data layout is parsed: an invalid one before it is
+    // never read, and an invalid last one fails at its string.
+    let module = parse_module(
+        "target datalayout = \"A99999999\"\ntarget datalayout = \"e\"\n@g = global i32 0\n",
+    )
+    .expect("the last layout counts");
+    assert_eq!(module.data_layout(), Some("e"));
+    let source =
+        "target datalayout = \"e\"\ntarget datalayout = \"A99999999\"\n@g = global i32 0\n";
+    let error = parse_module(source).expect_err("an invalid last layout");
+    assert_eq!(error.message, "address space must be a 24-bit integer");
+    assert_eq!(
+        error.span.expect("a located error").start as usize,
+        source.rfind('"').expect("quote") - 10
+    );
+    roundtrip(
+        "source_filename = \"a\"\ntarget triple = \"x86_64-unknown-linux-gnu\"\n\
+target datalayout = \"e-m:e-i64:64\"\nsource_filename = \"b\"\n@g = global i32 0\n",
+    );
+}
+
+/// ConstantFoldCastInstruction folds a cast of poison, undef or a null
+/// value before looking at the opcode; the outputs are C++ llvm-as and
+/// llvm-dis's.
+#[test]
+fn casts_of_null_undef_and_poison_fold_like_llvm() {
+    for (constant, folded) in [
+        ("i64 bitcast (<2 x i32> zeroinitializer to i64)", "i64 0"),
+        (
+            "<2 x i32> bitcast (i64 0 to <2 x i32>)",
+            "<2 x i32> zeroinitializer",
+        ),
+        ("i64 bitcast (<2 x float> zeroinitializer to i64)", "i64 0"),
+        (
+            "i128 bitcast (<4 x float> zeroinitializer to i128)",
+            "i128 0",
+        ),
+        (
+            "<2 x float> bitcast (i64 0 to <2 x float>)",
+            "<2 x float> zeroinitializer",
+        ),
+        ("i64 bitcast (<2 x i32> <i32 0, i32 0> to i64)", "i64 0"),
+        (
+            "<2 x ptr> inttoptr (<2 x i64> zeroinitializer to <2 x ptr>)",
+            "<2 x ptr> splat (ptr null)",
+        ),
+        (
+            "<2 x i64> ptrtoint (<2 x ptr> zeroinitializer to <2 x i64>)",
+            "<2 x i64> zeroinitializer",
+        ),
+        ("i32 ptrtoint (ptr addrspace(1) null to i32)", "i32 0"),
+        ("i8 trunc (i32 0 to i8)", "i8 0"),
+        ("i64 bitcast (<2 x i32> undef to i64)", "i64 undef"),
+        (
+            "<2 x i32> bitcast (i64 undef to <2 x i32>)",
+            "<2 x i32> undef",
+        ),
+        ("i32 ptrtoint (ptr poison to i32)", "i32 poison"),
+        ("ptr inttoptr (i64 undef to ptr)", "ptr undef"),
+        ("i8 trunc (i32 undef to i8)", "i8 undef"),
+        (
+            "ptr addrspacecast (ptr addrspace(1) undef to ptr)",
+            "ptr undef",
+        ),
+        // addrspacecast keeps a null value.
+        (
+            "ptr addrspacecast (ptr addrspace(1) null to ptr)",
+            "ptr addrspacecast (ptr addrspace(1) null to ptr)",
+        ),
+        // Not all zero: one lane is poison.
+        (
+            "i64 bitcast (<2 x i32> <i32 0, i32 poison> to i64)",
+            "i64 bitcast (<2 x i32> <i32 0, i32 poison> to i64)",
+        ),
+    ] {
+        let printed = roundtrip(&format!("@g = global {constant}\n"));
+        assert!(
+            printed.contains(&format!("@g = global {folded}\n")),
+            "{constant}:\n{printed}"
+        );
+    }
+}
+
 #[test]
 fn enforces_immarg_range_at_call_sites() {
-    let source = r#"declare void @f(i32 immarg range(i32 -3, 4))
+    // immarg is for intrinsics only (verifyFunctionAttrs).
+    let source = r#"declare void @llvm.x.f(i32 immarg range(i32 -3, 4))
 define void @g() {
-  call void @f(i32 -4)
+  call void @llvm.x.f(i32 -4)
   ret void
 }
 "#;
@@ -5301,13 +6062,46 @@ define void @g() {
         "expected out-of-range immarg rejection"
     );
     roundtrip(
-        r#"declare void @f(i32 immarg range(i32 -3, 4))
+        r#"declare void @llvm.x.f(i32 immarg range(i32 -3, 4))
 define void @g() {
-  call void @f(i32 -3)
-  call void @f(i32 3)
+  call void @llvm.x.f(i32 -3)
+  call void @llvm.x.f(i32 3)
   ret void
 }
 "#,
+    );
+}
+
+#[test]
+fn enforces_immarg_operands_are_immediate() {
+    for (source, expected) in [
+        (
+            "declare void @llvm.x.f(i32 immarg)\ndefine void @g(i32 %x) {\n  call void @llvm.x.f(i32 %x)\n  ret void\n}\n",
+            "immarg operand has non-immediate parameter",
+        ),
+        (
+            "declare void @llvm.x.f(i32)\ndefine void @g() {\n  call void @llvm.x.f(i32 immarg 0)\n  ret void\n}\n",
+            "immarg may not apply only to call sites",
+        ),
+        (
+            "declare void @llvm.x.f(i32 immarg)\ndefine void @g() {\n  call void @llvm.x.f(i32 immarg range(i32 0, 4) 0)\n  ret void\n}\n",
+            "range for immarg cannot be specified at call-site",
+        ),
+    ] {
+        let module = parse_module(source).expect("parse immarg call");
+        let errors = verify_module(&module).expect_err("immarg call must be rejected");
+        assert!(
+            errors
+                .iter()
+                .any(|error| format!("{error}").contains(expected)),
+            "{source}: {errors:?}"
+        );
+    }
+    roundtrip(
+        "declare void @llvm.x.f(i32 immarg)\ndefine void @g() {\n  call void @llvm.x.f(i32 0)\n  ret void\n}\n",
+    );
+    roundtrip(
+        "declare void @f(i32 range(i32 0, 4))\ndefine void @g(i32 %x) {\n  call void @f(i32 %x)\n  call void @f(i32 %x)\n  ret void\n}\n",
     );
 }
 
@@ -5339,9 +6133,18 @@ fn rejects_trailing_commas_and_reordered_alloca_options() {
         );
     }
     roundtrip("define void @f() {\n  %p = alloca i32, align 4, addrspace(1)\n  ret void\n}\n");
-    roundtrip(
-        "define void @f() {\n  %p = alloca i32, i32 4, align 4, addrspace(1), !dbg !0\n  ret void\n}\n!0 = !DILocation(line: 1, scope: !1)\n!1 = !{}\n",
+    // The location's scope is no scope: the Verifier's CheckDI rejects it,
+    // so llvm-as would strip the debug info, but the attachment parses.
+    let source = "define void @f() {\n  %p = alloca i32, i32 4, align 4, addrspace(1), !dbg !0\n  ret void\n}\n!0 = !DILocation(line: 1, scope: !1)\n!1 = !{}\n";
+    let module = parse_module(source).expect("parse");
+    assert!(
+        print_module(&module).contains("%p = alloca i32, i32 4, align 4, addrspace(1), !dbg !0"),
+        "{}",
+        print_module(&module)
     );
+    let errors = verify_module(&module).expect_err("no scope");
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].message, "location requires a valid scope");
 }
 
 #[test]
@@ -5701,9 +6504,10 @@ fn validates_debug_attachment_locations() {
         rejects_or_fails_verification(source),
         "expected rejection for:\n{source}"
     );
-    let dropped = "define void @f() {\n  #dbg_value(i32 0, !0, !DIExpression(), !1)\n  ret void\n}\n!0 = !{}\n!1 = !{}\n";
-    let module = parse_module(dropped).expect("invalid debug record is dropped");
-    assert!(!print_module(&module).contains("#dbg_value"));
+    // LLParser rejects a record whose location is not a DILocation.
+    let source = "define void @f() {\n  #dbg_value(i32 0, !0, !DIExpression(), !1)\n  ret void\n}\n!0 = !{}\n!1 = !{}\n";
+    let error = parse_module(source).expect_err("invalid debug location");
+    assert_eq!(error.message, "invalid debug location");
 }
 
 #[test]
@@ -6178,7 +6982,9 @@ first:
 }
 "#;
     let module = parse_module(source).expect("parse use-list orders");
-    assert_eq!(module.use_list_orders.len(), 5);
+    // `i32 7` is ConstantData, which has no use list: C++ ignores its
+    // directive, so only the other four are kept.
+    assert_eq!(module.use_list_orders.len(), 4);
     let printed = print_module(&module);
     assert!(printed.contains("; preds = %preexit, %first"), "{printed}");
     assert!(printed.contains("; preds = %0, %first"), "{printed}");
@@ -6755,9 +7561,9 @@ declare void @llvm.dbg.value(metadata, i64, metadata, metadata)
 !0 = !{}
 !1 = !{}
 "#;
-    let module = parse_module(legacy).expect("invalid legacy debug variable");
-    let printed = print_module(&module);
-    assert!(!printed.contains("#dbg_value"), "{printed}");
+    // The call's `!dbg` is no location: LLParser rejects it.
+    let error = parse_module(legacy).expect_err("invalid !dbg");
+    assert_eq!(error.message, "invalid !dbg metadata");
 }
 
 #[test]
@@ -6835,21 +7641,193 @@ b:
     assert!(printed.contains("!\"expected\""), "{printed}");
 }
 
+/// parseAlloc starts from address space 0, whatever the data layout says,
+/// and the printer names any other one.
 #[test]
-fn prints_alloca_address_space_from_data_layout() {
-    let source = r#"
-target datalayout = "A5"
-define void @f() {
-  %p = alloca i32
-  ret void
-}
-"#;
-    let module = parse_module(source).expect("alloca address space layout");
-    let printed = print_module(&module);
+fn an_alloca_without_an_address_space_is_in_address_space_zero() {
+    let printed = roundtrip(
+        "target datalayout = \"A5\"\ndefine void @f() {\n  %p = alloca i32\n  \
+         %q = alloca i32, addrspace(5)\n  ret void\n}\n",
+    );
+    assert!(printed.contains("%p = alloca i32, align 4\n"), "{printed}");
     assert!(
-        printed.contains("alloca i32, align 4, addrspace(5)"),
+        printed.contains("%q = alloca i32, align 4, addrspace(5)\n"),
         "{printed}"
     );
+}
+
+/// LLParser merges attribute groups over the attributes written directly,
+/// before or after them.
+#[test]
+fn an_attribute_groups_allockind_overrides_a_direct_one() {
+    let source = |attrs: &str, group: &str| {
+        format!("declare ptr @a(i64) {attrs}\nattributes #0 = {{ allockind(\"{group}\") }}\n")
+    };
+    for attrs in ["#0 allockind(\"free\")", "allockind(\"free\") #0"] {
+        let module = parse_module(&source(attrs, "alloc")).expect("parse");
+        verify_module(&module).expect("the group's alloc counts");
+    }
+    let module = parse_module(&source("allockind(\"alloc\") #0", "free")).expect("parse");
+    let errors = verify_module(&module).expect_err("the group's free counts");
+    assert!(
+        errors[0]
+            .message
+            .starts_with("'allockind(\"free\")' requires a void or integer return type"),
+        "{errors:?}"
+    );
+}
+
+/// The errors and positions of LLParser's switch, extractvalue, insertvalue,
+/// alloca and redefinition checks.
+#[test]
+fn parse_errors_point_where_llparser_points() {
+    let body = |text: &str| {
+        format!("define void @f(i32 %x, ptr %p, {{ i32, i32 }} %a) {{\n  {text}\n  ret void\n}}\n")
+    };
+    for (text, message, at) in [
+        (
+            "switch i32 %x, label %b [ i32 1, label %b i32 1, label %b ]",
+            "duplicate case value in switch",
+            "i32 1, label %b ]",
+        ),
+        (
+            "switch i32 %x, label %b [ i32 undef, label %b ]",
+            "case value is not a constant integer",
+            "i32 undef",
+        ),
+        (
+            "switch ptr %p, label %b [ ptr null, label %b ]",
+            "switch condition must have integer type",
+            "ptr %p, label",
+        ),
+        (
+            "%r = extractvalue i32 %x, 0",
+            "extractvalue operand must be aggregate type",
+            "i32 %x, 0",
+        ),
+        (
+            "%r = extractvalue { i32, i32 } %a, 5",
+            "invalid indices for extractvalue",
+            "{ i32, i32 } %a, 5",
+        ),
+        (
+            "%r = insertvalue { i32, i32 } %a, i64 0, 1",
+            "insertvalue operand and field disagree in type: 'i64' instead of 'i32'",
+            "i64 0, 1",
+        ),
+        ("%r = alloca foo", "expected type", "foo"),
+        (
+            "%r = alloca void",
+            "void type only allowed for function results",
+            "void\n  ret",
+        ),
+        (
+            "%r = alloca i32, float 4.0",
+            "element count must have integer type",
+            "float 4.0",
+        ),
+        (
+            "%r = add i32 1, 2\n  %r = add i32 3, 4",
+            "multiple definition of local value named 'r'",
+            "%r = add i32 3",
+        ),
+    ] {
+        let source = body(text);
+        let error = parse_module(&source).expect_err(message);
+        assert_eq!(error.message, message, "{source}");
+        let start = error.span.expect("a located error").start as usize;
+        assert!(
+            source[start..].starts_with(at),
+            "{message}: {}",
+            &source[start..]
+        );
+    }
+    let source = "@a = global i32 0\n@a = global i32 0\n@b = global i32 0\n";
+    let error = parse_module(source).expect_err("redefinition");
+    assert_eq!(error.message, "redefinition of global '@a'");
+    assert_eq!(error.span.expect("a located error").start, 18);
+}
+
+/// A value of an instruction is printed after a message as the whole
+/// instruction, and one instruction's failures do not each print it.
+#[test]
+fn verifier_dumps_print_an_instruction_argument_in_full_and_are_bounded() {
+    let module = parse_module(
+        "declare ptr @llvm.returnaddress.p0(i32)\ndefine ptr @f(i32 %x) {\n  \
+         %n = add i32 %x, 1\n  %y = call ptr @llvm.returnaddress.p0(i32 %n)\n  ret ptr %y\n}\n",
+    )
+    .expect("parse");
+    let errors = verify_module(&module).expect_err("an immarg that is no immediate");
+    assert_eq!(
+        errors[0].notes,
+        [
+            "  %n = add i32 %x, 1",
+            "  %y = call ptr @llvm.returnaddress.p0(i32 %n)"
+        ]
+    );
+    let count = 200;
+    let source = format!(
+        "define void @f() {{\n  call void (...) @g({})\n  ret void\n}}\ndeclare void @g(...)\n",
+        vec!["i32 immarg 1"; count].join(", ")
+    );
+    let module = parse_module(&source).expect("parse");
+    let errors = verify_module(&module).expect_err("immarg on a call to a function");
+    let dumped: usize = errors
+        .iter()
+        .flat_map(|error| &error.notes)
+        .map(String::len)
+        .sum();
+    assert!(dumped < 9 * source.len(), "{dumped} bytes of notes");
+}
+
+#[test]
+fn wmma_upgrades_only_the_intrinsics_autoupgrade_names() {
+    // An iu4 call with today's six operands is not a legacy form: its implicit
+    // declaration keeps the call's parameters, so the immarg operands are
+    // constants (UpgradeIntrinsicFunction upgrades no other wmma).
+    let source = "define <8 x i32> @f(i32 %b) {\n  %r = call <8 x i32> @llvm.amdgcn.wmma.i32.16x16x16.iu4.v8i32.i32(i1 0, i32 %b, i1 0, i32 %b, <8 x i32> zeroinitializer, i1 0)\n  ret <8 x i32> %r\n}\n";
+    let module = parse_module(source).expect("iu4 wmma");
+    verify_module(&module).expect("iu4 wmma verifies");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("declare <8 x i32> @llvm.amdgcn.wmma.i32.16x16x16.iu4.v8i32.i32(i1 immarg, i32, i1 immarg, i32, <8 x i32>, i1 immarg)"),
+        "{printed}"
+    );
+    // The legacy forms gain the clamp operand or lose the A and B modifiers.
+    let source = "define <8 x i32> @a(<2 x i32> %x, <8 x i32> %c) {\n  %r = call <8 x i32> @llvm.amdgcn.wmma.i32.16x16x64.iu8.v8i32.v2i32(i1 false, <2 x i32> %x, i1 false, <2 x i32> %x, <8 x i32> %c, i1 false, i1 false)\n  ret <8 x i32> %r\n}\ndefine <8 x float> @b(<2 x float> %x, <8 x float> %c) {\n  %r = call <8 x float> @llvm.amdgcn.wmma.f32.16x16x4.f32.v8f32.v2f32(i1 false, <2 x float> %x, i1 false, <2 x float> %x, i16 0, <8 x float> %c, i1 false, i1 false)\n  ret <8 x float> %r\n}\n";
+    let module = parse_module(source).expect("legacy wmma forms");
+    verify_module(&module).expect("legacy wmma forms verify");
+    let printed = print_module(&module);
+    assert!(
+        printed.contains("(i1 false, <2 x i32> %x, i1 false, <2 x i32> %x, <8 x i32> %c, i1 false, i1 false, i1 false)"),
+        "{printed}"
+    );
+    assert!(
+        printed.contains("@llvm.amdgcn.wmma.f32.16x16x4.f32.v8f32.v2f32(<2 x float> %x, <2 x float> %x, i16 0, <8 x float> %c, i1 false, i1 false)"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn argument_list_errors_match_llparser() {
+    for (source, expected) in [
+        (
+            "define void @f(i32 #0) { ret void }\nattributes #0 = { noundef }\n",
+            "expected ')' at end of argument list",
+        ),
+        (
+            "declare void @g(i32)\ndefine void @f() {\n  call void @g(i32 1 i32 2)\n  ret void\n}\n",
+            "expected ',' in argument list",
+        ),
+        (
+            "declare void @g(i32, ...)\ndefine void @f(...) {\n  musttail call void (i32, ...) @g(i32 1, ... i32 2)\n  ret void\n}\n",
+            "expected ')' at end of argument list",
+        ),
+    ] {
+        let error = parse_module(source).expect_err("bad argument list");
+        let text = format!("{error}");
+        assert!(text.contains(expected), "{source}: {text}");
+    }
 }
 
 #[test]
@@ -7710,11 +8688,21 @@ fn bit_count_remangling_keeps_an_existing_canonical_declaration() {
 fn remangled_bit_count_declaration_keeps_its_other_references() {
     // divergence D-0017: C++ rewrites only the calls of a declaration it
     // upgrades, then erases it with the global's reference still in place.
-    // Rust points every reference at the remangled declaration.
-    let printed = roundtrip(
+    // Rust points every reference at the remangled declaration, and the
+    // verifier rejects the global's use of an intrinsic as C++ does.
+    let module = parse_module(
         "@p = global ptr @llvm.ctlz.i64\ndeclare i32 @llvm.ctlz.i64(i32, i1)\n\
          define i32 @f(i32 %x) {\n  %r = call i32 @llvm.ctlz.i64(i32 %x)\n  ret i32 %r\n}\n",
+    )
+    .expect("parse");
+    let errors = verify_module(&module).expect_err("a global refers to an intrinsic");
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.message == "Invalid user of intrinsic instruction!"),
+        "{errors:?}"
     );
+    let printed = print_module(&module);
     assert!(
         printed.contains("@p = global ptr @llvm.ctlz.i32\n")
             && printed.contains("%r = call i32 @llvm.ctlz.i32(i32 %x, i1 false)")
@@ -7904,7 +8892,7 @@ fn a_later_call_does_not_invalidate_an_earlier_uselistorder() {
 fn replacing_an_attribute_group_releases_its_type_spellings() {
     let mut source = String::from("%a = type { i8, i8 }\n");
     for k in 1..=32 {
-        source.push_str(&format!("attributes #0 = {{ byval([{k} x %a]) }}\n"));
+        source.push_str(&format!("attributes #0 = {{ preallocated([{k} x %a]) }}\n"));
     }
     source.push_str("attributes #0 = { nounwind }\n");
     let module = parse_module(&source).expect("parse replaced attribute groups");
@@ -7914,7 +8902,7 @@ fn replacing_an_attribute_group_releases_its_type_spellings() {
 
 #[test]
 fn alignment_normalization_keeps_group_type_handles() {
-    let source = "attributes #0 = { byval([4 x i8]) }\n";
+    let source = "attributes #0 = { preallocated([4 x i8]) }\n";
     let module = parse_module(source).expect("parse group type attribute");
     assert!(module.attribute_type("[4 x i8]").is_some());
 }
@@ -7927,6 +8915,1112 @@ fn a_quoted_local_that_looks_like_a_slot_stays_quoted() {
     );
     assert!(printed.contains("%\"\\01+0\""), "{printed}");
     assert!(!printed.contains("%+0"), "{printed}");
+}
+
+#[test]
+fn global_attribute_group_combines_after_the_largest_group_id() {
+    // Group ids go up to u32::MAX. A global with inline attributes and
+    // `#4294967295` needs a new combined group; C++ accepts the module and
+    // prints `#0 = { "a"="b" "k"="v" }`.
+    let printed = roundtrip(
+        "@g = global i32 0 \"k\"=\"v\" #4294967295\nattributes #4294967295 = { \"a\"=\"b\" }\n",
+    );
+    assert!(printed.contains("@g = global i32 0 #0\n"), "{printed}");
+    assert!(
+        printed.contains("attributes #0 = { \"a\"=\"b\" \"k\"=\"v\" }"),
+        "{printed}"
+    );
+}
+
+#[test]
+fn uselistorder_checks_like_llparser() {
+    // LLParser checks the index list before the value's uses, rejects a
+    // global reference that is not a pointer, and ignores directives on
+    // ConstantData, which has no use list. Messages and columns are C++'s.
+    let module = |directive: &str| {
+        format!(
+            "@g = global i32 0\ndefine void @f() {{\n  store i32 1, ptr @g\n  store i32 2, ptr @g\n  store i32 3, ptr @g\n  br label %bb\nbb:\n  ret void\n}}\n{directive}\n"
+        )
+    };
+    for (directive, expected) in [
+        (
+            "uselistorder i32 @g, {1,0,2}",
+            "10:18: error: parse error: global variable reference must have pointer type",
+        ),
+        (
+            "uselistorder ptr @g, {}",
+            "10:23: error: parse error: expected non-empty list of uselistorder indexes",
+        ),
+        (
+            "uselistorder ptr @g, {0}",
+            "10:22: error: parse error: expected >= 2 uselistorder indexes",
+        ),
+        (
+            "uselistorder ptr @g, {0,0,1}",
+            "10:22: error: parse error: expected distinct uselistorder indexes in range [0, size)",
+        ),
+        (
+            "uselistorder ptr @g, {0,1}",
+            "10:22: error: parse error: expected uselistorder indexes to change the order",
+        ),
+        (
+            "uselistorder ptr @g, {1,0}",
+            "10:1: error: parse error: wrong number of indexes, expected 3",
+        ),
+    ] {
+        let source = module(directive);
+        let error = parse_module(&source).expect_err(directive);
+        let rendered = error.render("test.ll", &source);
+        assert!(rendered.contains(expected), "{directive}: {rendered}");
+    }
+    for directive in ["uselistorder i32 99, {1,0}", "uselistorder i32 1, {1,0,2}"] {
+        let module = parse_module(&module(directive)).expect(directive);
+        assert!(module.use_list_orders.is_empty(), "{directive}");
+    }
+}
+
+/// Asserts that `source` is rejected with C++ llvm-as's message at its
+/// line and column, given as `line:col: message`.
+fn assert_rejected_like_llparser(source: &str, expected: &str) {
+    let error = parse_module(source).expect_err(source);
+    let rendered = error.render("test.ll", source);
+    let (at, message) = expected
+        .split_once(": ")
+        .expect("expected is `line:col: message`");
+    let want = format!("test.ll:{at}: error: parse error: {message}\n");
+    assert!(
+        rendered.starts_with(&want),
+        "{source}\nwant: {want}got:  {rendered}"
+    );
+}
+
+#[test]
+fn aggregate_constant_element_types_are_checked_like_llparser() {
+    // LLParser parses each element with its written type, then checks the
+    // elements against the first (arrays, vectors) or the struct fields,
+    // and the built constant against the written type. Messages and
+    // columns are C++ llvm-as's; the array and vector ones lack the
+    // closing quote there too.
+    for (source, expected) in [
+        (
+            "@g = global [2 x i32] [i32 1, i64 2]\n",
+            "1:24: array element #1 is not of type 'i32",
+        ),
+        (
+            "@g = global { i32, i8 } { i32 1, i32 2 }\n",
+            "1:25: element 1 of struct initializer doesn't match struct element type",
+        ),
+        (
+            "@g = global <2 x i32> <i32 1, i64 2>\n",
+            "1:24: vector element #1 is not of type 'i32",
+        ),
+        (
+            "@g = global <{ i32, i8 }> <{ i32 1, i32 2 }>\n",
+            "1:27: element 1 of struct initializer doesn't match struct element type",
+        ),
+        (
+            "@g = global { i32, i8 } <{ i32 1, i8 2 }>\n",
+            "1:25: packed'ness of initializer and type don't match",
+        ),
+        (
+            "@g = global <{ i32, i8 }> { i32 1, i8 2 }\n",
+            "1:27: packed'ness of initializer and type don't match",
+        ),
+        (
+            "@g = global { i32, i8 } { i32 1 }\n",
+            "1:25: initializer with struct type has wrong # elements",
+        ),
+        (
+            "@g = global { i32 } { i32 1, i32 2 }\n",
+            "1:21: initializer with struct type has wrong # elements",
+        ),
+        (
+            "@g = global i32 { i32 1 }\n",
+            "1:17: constant expression type mismatch",
+        ),
+        (
+            "@g = global [2 x i32] [i32 1]\n",
+            "1:23: constant expression type mismatch: got type '[1 x i32]' but expected '[2 x i32]'",
+        ),
+        (
+            "@g = global [2 x i32] [i64 1, i64 2]\n",
+            "1:23: constant expression type mismatch: got type '[2 x i64]' but expected '[2 x i32]'",
+        ),
+        (
+            "@g = global <2 x i32> [i32 1, i32 2]\n",
+            "1:23: constant expression type mismatch: got type '[2 x i32]' but expected '<2 x i32>'",
+        ),
+        (
+            "@g = global [2 x i32] <i32 1, i32 2>\n",
+            "1:23: constant expression type mismatch: got type '<2 x i32>' but expected '[2 x i32]'",
+        ),
+        (
+            "@g = global <vscale x 2 x i32> <i32 1, i32 2>\n",
+            "1:32: constant expression type mismatch: got type '<2 x i32>' but expected '<vscale x 2 x i32>'",
+        ),
+        (
+            "@g = global [2 x i32] []\n",
+            "1:23: invalid empty array initializer",
+        ),
+        (
+            "@g = global <2 x i32> <>\n",
+            "1:23: constant vector must not be empty",
+        ),
+        (
+            "@g = global <1 x i32> <[1 x i32] [i32 1]>\n",
+            "1:24: vector elements must have integer, byte, pointer or floating point type",
+        ),
+        // Nested aggregates: the inner one is checked against its own
+        // written type when it closes.
+        (
+            "@g = global [2 x [1 x i32]] [[1 x i32] [i32 1], [1 x i64] [i64 2]]\n",
+            "1:30: array element #1 is not of type '[1 x i32]",
+        ),
+        (
+            "@g = global [2 x [1 x i32]] [[1 x i32] [i32 1], [1 x i32] [i64 2]]\n",
+            "1:59: constant expression type mismatch: got type '[1 x i64]' but expected '[1 x i32]'",
+        ),
+        (
+            "@g = global [1 x { i32, i8 }] [{ i32, i32 } { i32 1, i32 2 }]\n",
+            "1:31: constant expression type mismatch: got type '[1 x { i32, i32 }]' but expected '[1 x { i32, i8 }]'",
+        ),
+        (
+            "@g = global [2 x <{ i8, i32 }>] [<{ i8, i32 }> <{ i8 1, i32 2 }>, <{ i8, i32 }> <{ i8 1, i8 2 }>]\n",
+            "1:81: element 1 of struct initializer doesn't match struct element type",
+        ),
+        (
+            "@g = global { [2 x i32] } { [2 x i32] [i32 1, i8 2] }\n",
+            "1:40: array element #1 is not of type 'i32",
+        ),
+        (
+            "@g = global [2 x ptr] [ptr null, i32 0]\n",
+            "1:24: array element #1 is not of type 'ptr",
+        ),
+        // getTypeString spells a named struct at the top with its body.
+        (
+            "%T = type { i32, i8 }\n@g = global [2 x %T] [%T { i32 1, i8 2 }, { i32, i8 } zeroinitializer]\n",
+            "2:23: array element #1 is not of type '%T = type { i32, i8 }",
+        ),
+        // `c"..."` is `[N x i8]` (`[N x b8]` for bytes).
+        (
+            "@g = global [2 x i8] c\"abc\"\n",
+            "1:22: constant expression type mismatch: got type '[3 x i8]' but expected '[2 x i8]'",
+        ),
+        (
+            "@g = global [1 x b16] c\"a\"\n",
+            "1:23: constant expression type mismatch: got type '[1 x b8]' but expected '[1 x b16]'",
+        ),
+        // The same constants as instruction operands and in metadata.
+        (
+            "define void @f(ptr %p) {\n  store [2 x i32] [i32 1, i8 2], ptr %p\n  ret void\n}\n",
+            "2:20: array element #1 is not of type 'i32",
+        ),
+        (
+            "define { i32, i8 } @f() {\n  ret { i32, i8 } { i32 1, i16 2 }\n}\n",
+            "2:19: element 1 of struct initializer doesn't match struct element type",
+        ),
+        (
+            "define <2 x i32> @f() {\n  %x = add <2 x i32> <i32 1, i64 2>, zeroinitializer\n  ret <2 x i32> %x\n}\n",
+            "2:23: vector element #1 is not of type 'i32",
+        ),
+        (
+            "!named = !{!0}\n!0 = !{[2 x i32] [i32 1, i64 2]}\n",
+            "2:19: array element #1 is not of type 'i32",
+        ),
+    ] {
+        assert_rejected_like_llparser(source, expected);
+    }
+    for source in [
+        "@g = global [0 x i32] []\n",
+        "@g = global {} {}\n",
+        "@g = global [1 x [0 x i32]] [[0 x i32] []]\n",
+        "@g = global [1 x b8] c\"a\"\n",
+        "%T = type { i32, i8 }\n@g = global [2 x %T] [%T { i32 1, i8 2 }, %T zeroinitializer]\n",
+        "@g = global [2 x <2 x i32>] [<2 x i32> <i32 1, i32 2>, <2 x i32> splat (i32 3)]\n",
+        "@g = global [2 x <{ i8, i32 }>] [<{ i8, i32 }> <{ i8 1, i32 2 }>, <{ i8, i32 }> <{ i8 1, i32 2 }>]\n",
+        "@g = global { ptr, i32 } { ptr @h, i32 1 }\n@h = global i32 0\n",
+    ] {
+        roundtrip(source);
+    }
+}
+
+#[test]
+fn numbered_locals_are_checked_like_llparser() {
+    // LLParser::checkValueID: arguments, blocks and instructions share one
+    // numbering per function that only goes up (gaps are fine), and an
+    // unlabeled block takes a number too. Messages and columns are C++
+    // llvm-as's: an argument at its type, a label at the label, an
+    // instruction at its name.
+    for (source, expected) in [
+        (
+            "define i32 @f() {\n  %0 = add i32 0, 0\n  %2 = add i32 0, 0\n  ret i32 %0\n}\n",
+            "2:3: instruction expected to be numbered '%1' or greater",
+        ),
+        (
+            "define i32 @f() {\n  %1 = add i32 0, 0\n  %0 = add i32 0, 0\n  ret i32 %0\n}\n",
+            "3:3: instruction expected to be numbered '%2' or greater",
+        ),
+        (
+            "define void @f() {\n  %5 = alloca i32\n  alloca i32\n  %6 = alloca i32\n  ret void\n}\n",
+            "4:3: instruction expected to be numbered '%7' or greater",
+        ),
+        (
+            "define i32 @f(i32 %0) {\n  %0 = add i32 0, 0\n  ret i32 %0\n}\n",
+            "2:3: instruction expected to be numbered '%2' or greater",
+        ),
+        (
+            "define void @f() {\n\"\":\n  %0 = alloca i32\n  ret void\n}\n",
+            "3:3: instruction expected to be numbered '%1' or greater",
+        ),
+        (
+            "define i32 @f(i32 %1, i32 %0) {\n  ret i32 %0\n}\n",
+            "1:23: argument expected to be numbered '%2' or greater",
+        ),
+        (
+            "define i32 @f(i32, i32 %0) {\n  ret i32 %0\n}\n",
+            "1:20: argument expected to be numbered '%1' or greater",
+        ),
+        (
+            "declare void @g(i32 %1, i32 %1)\n",
+            "1:25: argument expected to be numbered '%2' or greater",
+        ),
+        (
+            "define i32 @f(i32 %0) {\n0:\n  ret i32 %0\n}\n",
+            "2:1: label expected to be numbered '1' or greater",
+        ),
+        (
+            "define void @f() {\n  %1 = alloca i32\n  br label %0\n0:\n  ret void\n}\n",
+            "4:1: label expected to be numbered '2' or greater",
+        ),
+        (
+            "define void @f() {\n  ret void\n  ret void\n1:\n  ret void\n}\n",
+            "4:1: label expected to be numbered '2' or greater",
+        ),
+        // setInstName's check before the number.
+        (
+            "define void @f() {\n  %x = store i32 0, ptr null\n  ret void\n}\n",
+            "2:3: instructions returning void cannot have a name",
+        ),
+        (
+            "declare void @g()\ndefine void @f() {\n  %0 = call void @g()\n  ret void\n}\n",
+            "3:3: instructions returning void cannot have a name",
+        ),
+    ] {
+        assert_rejected_like_llparser(source, expected);
+    }
+    for source in [
+        "define i32 @f(i32 %1, i32) {\n  ret i32 %1\n}\n",
+        "define void @f(i32 %x, i32 %0) {\n  ret void\n}\n",
+        "define void @f(i32 %3) {\n  %5 = alloca i32\n  %7 = alloca i32\n  ret void\n}\n",
+        "define void @f() {\n  %\"0\" = alloca i32\n  ret void\n}\n",
+        "define void @f() {\nentry:\n  %0 = alloca i32\n  br label %1\n1:\n  ret void\n}\n",
+        "define void @f() {\n  br label %2\n  br label %2\n2:\n  ret void\n}\n",
+        "define i32 @f(i32 %0) {\n3:\n  ret i32 %0\n}\n",
+        "declare void @g(i32 %4294967295, i32 %0)\n",
+    ] {
+        roundtrip(source);
+    }
+}
+
+#[test]
+fn attribute_placement_is_checked_like_llparser() {
+    // parseFnAttributeValuePairs and parseOptionalParamOrReturnAttrs check
+    // each keyword attribute against its Attributes.td properties
+    // (FnAttr, ParamAttr, RetAttr). The error waits until the list ends,
+    // and a later misplaced attribute replaces an earlier one. Messages and
+    // columns are C++ llvm-as's.
+    for (source, expected) in [
+        (
+            "define void @f(i32 noreturn %x) { ret void }\n",
+            "1:20: this attribute does not apply to parameters",
+        ),
+        (
+            "define void @f(i32 noreturn nounwind %x) { ret void }\n",
+            "1:29: this attribute does not apply to parameters",
+        ),
+        (
+            "declare void @g(i32 noreturn %x, i32 nounwind %y)\n",
+            "1:21: this attribute does not apply to parameters",
+        ),
+        (
+            "declare void @g(i32 allocsize(0))\n",
+            "1:21: this attribute does not apply to parameters",
+        ),
+        (
+            "declare void @f(ptr memory(target_mem: read))\n",
+            "1:21: this attribute does not apply to parameters",
+        ),
+        (
+            "define noreturn void @f() { ret void }\n",
+            "1:8: this attribute does not apply to return values",
+        ),
+        (
+            "declare byval(i32) ptr @g()\n",
+            "1:9: this attribute does not apply to return values",
+        ),
+        (
+            "declare readnone void @g()\n",
+            "1:9: this attribute does not apply to return values",
+        ),
+        (
+            "declare memory(read) void @f()\n",
+            "1:9: this attribute does not apply to return values",
+        ),
+        (
+            "declare dead_on_return ptr @g()\n",
+            "1:9: this attribute does not apply to return values",
+        ),
+        (
+            "define void @f() nonnull { ret void }\n",
+            "1:18: this attribute does not apply to functions",
+        ),
+        (
+            "declare void @f() writable\n",
+            "1:19: this attribute does not apply to functions",
+        ),
+        (
+            "declare void @g() \"a\" nonnull \"b\"\n",
+            "1:23: this attribute does not apply to functions",
+        ),
+        (
+            "declare void @g() nonnull\n nounwind\n",
+            "1:19: this attribute does not apply to functions",
+        ),
+        (
+            "declare void @g() nofpclass(nan)\n",
+            "1:19: this attribute does not apply to functions",
+        ),
+        (
+            "attributes #0 = { nonnull nounwind noalias }\n",
+            "1:36: this attribute does not apply to functions",
+        ),
+        (
+            "attributes #0 = { byval([4 x i8]) }\n",
+            "1:19: this attribute does not apply to functions",
+        ),
+        // Call sites: return, argument and function attributes.
+        (
+            "define void @f(ptr %x) {\n  call void @f(ptr noreturn %x)\n  ret void\n}\n",
+            "2:20: this attribute does not apply to parameters",
+        ),
+        (
+            "define void @f(ptr %p) {\n  call void @f(ptr nonnull noreturn readnone %p)\n  ret void\n}\n",
+            "2:28: this attribute does not apply to parameters",
+        ),
+        (
+            "define void @f(ptr %x) {\n  call noreturn void @f(ptr %x)\n  ret void\n}\n",
+            "2:8: this attribute does not apply to return values",
+        ),
+        (
+            "define void @f(ptr %x) {\n  call void @f(ptr %x) nonnull\n  ret void\n}\n",
+            "2:24: this attribute does not apply to functions",
+        ),
+        (
+            "define void @f() {\n  call void @f() nonnull [ \"x\"() ]\n  ret void\n}\n",
+            "2:18: this attribute does not apply to functions",
+        ),
+        (
+            "define void @f() personality ptr null {\n  invoke noreturn void @f()\n    to label %a unwind label %b\na:\n  ret void\nb:\n  %l = landingpad { ptr, i32 } cleanup\n  ret void\n}\n",
+            "2:10: this attribute does not apply to return values",
+        ),
+        // A parse error later in the list replaces the placement error.
+        (
+            "declare void @g(i32 noreturn align(3) %x)\n",
+            "1:35: alignment is not a power of two",
+        ),
+        (
+            "declare void @g(ptr noreturn nofpclass(bogus) %x)\n",
+            "1:40: expected nofpclass test mask",
+        ),
+    ] {
+        assert_rejected_like_llparser(source, expected);
+    }
+    for source in [
+        // Several places, legacy memory keywords, `align` as a function
+        // attribute, `nocapture` and string attributes.
+        "declare noundef nonnull inreg ptr @g(ptr noundef nonnull inreg align 8 dereferenceable(8) %x) nounwind align 16\n",
+        "declare void @g(ptr nofree) nofree\n",
+        "declare void @g(ptr preallocated(i32)) preallocated(i32)\n",
+        "declare void @g(i32 alignstack(4)) alignstack(4)\n",
+        "declare alignstack(4) void @g()\n",
+        "define void @f() readnone {\n  ret void\n}\n",
+        "attributes #0 = { readnone argmemonly }\n",
+        "attributes #0 = { preallocated([4 x i8]) }\n",
+        "declare void @g(ptr nocapture)\n",
+        "define \"foo\" void @f(ptr \"bar\" %x) \"baz\" {\n  ret void\n}\n",
+        "declare range(i32 0, 1) i32 @g(i32 range(i32 0, 1))\n",
+    ] {
+        if let Err(error) = parse_module(source) {
+            panic!("{}", error.render("test.ll", source));
+        }
+    }
+}
+
+/// The `define`, call and `declare` lines of a printed module, without
+/// attribute group numbers.
+fn body_lines(printed: &str) -> Vec<String> {
+    printed
+        .lines()
+        .filter(|line| {
+            line.starts_with("define") || line.starts_with("declare") || line.starts_with("  %")
+        })
+        .map(|line| match line.find(" #") {
+            Some(at) if line.starts_with("declare") => line[..at].to_owned(),
+            _ => line.to_owned(),
+        })
+        .collect()
+}
+
+#[test]
+fn implicit_bit_counts_are_declared_per_call_like_llparser() {
+    // LLParser resolves each call of an undeclared llvm.ctlz/cttz on its
+    // own, newest call first: a valid signature declares the overload it
+    // names, a one-argument call is upgraded with `i1 false`. The forward
+    // reference is then dropped, so declarations follow first need.
+    for (source, expected) in [
+        (
+            "define void @f() {\n  %a = call i32 @llvm.ctlz.i32(i32 1)\n  %b = call i64 @llvm.ctlz.i32(i64 1)\n  ret void\n}\n",
+            vec![
+                "define void @f() {",
+                "  %a = call i32 @llvm.ctlz.i32(i32 1, i1 false)",
+                "  %b = call i64 @llvm.ctlz.i64(i64 1, i1 false)",
+                "declare i64 @llvm.ctlz.i64(i64, i1 immarg)",
+                "declare i32 @llvm.ctlz.i32(i32, i1 immarg)",
+            ],
+        ),
+        (
+            "define void @f() {\n  %a = call i32 @llvm.ctlz.i32(i32 1)\n  %b = call i64 @llvm.ctlz.i32(i64 1, i1 true)\n  %c = call i16 @llvm.cttz.i16(i16 1, i1 false)\n  %d = call i32 @llvm.umax.i32(i32 1, i32 2)\n  %e = call i8 @llvm.ctlz.i32(i8 1)\n  ret void\n}\n",
+            vec![
+                "define void @f() {",
+                "  %a = call i32 @llvm.ctlz.i32(i32 1, i1 false)",
+                "  %b = call i64 @llvm.ctlz.i64(i64 1, i1 true)",
+                "  %c = call i16 @llvm.cttz.i16(i16 1, i1 false)",
+                "  %d = call i32 @llvm.umax.i32(i32 1, i32 2)",
+                "  %e = call i8 @llvm.ctlz.i8(i8 1, i1 false)",
+                "declare i8 @llvm.ctlz.i8(i8, i1 immarg)",
+                "declare i64 @llvm.ctlz.i64(i64, i1 immarg)",
+                "declare i32 @llvm.ctlz.i32(i32, i1 immarg)",
+                "declare i16 @llvm.cttz.i16(i16, i1 immarg)",
+                "declare i32 @llvm.umax.i32(i32, i32)",
+            ],
+        ),
+        (
+            "define void @f() {\n  %a = call i32 @llvm.ctlz.i32(i32 1, i1 false)\n  %b = call i64 @llvm.ctlz.i32(i64 1, i1 false)\n  %c = call i32 @llvm.ctlz.i32(i32 2, i1 false)\n  ret void\n}\n",
+            vec![
+                "define void @f() {",
+                "  %a = call i32 @llvm.ctlz.i32(i32 1, i1 false)",
+                "  %b = call i64 @llvm.ctlz.i64(i64 1, i1 false)",
+                "  %c = call i32 @llvm.ctlz.i32(i32 2, i1 false)",
+                "declare i32 @llvm.ctlz.i32(i32, i1 immarg)",
+                "declare i64 @llvm.ctlz.i64(i64, i1 immarg)",
+            ],
+        ),
+    ] {
+        let printed = roundtrip(source);
+        assert_eq!(body_lines(&printed), expected, "{printed}");
+    }
+}
+
+#[test]
+fn implicit_bit_count_errors_match_llparser() {
+    // An implicit call whose signature is neither valid nor upgradable gets
+    // `Intrinsic::isSignatureValid`'s message at the reference. Using the
+    // name as a value instead of a callee is its own error.
+    for (source, expected) in [
+        (
+            "define i32 @f() {\n  %a = call i32 @llvm.ctlz.i32(i32 1, i32 0)\n  ret i32 %a\n}\n",
+            "2:17: error: parse error: intrinsic argument 1 type expected i1, but got i32",
+        ),
+        (
+            "define i32 @f() {\n  %a = call i32 @llvm.ctlz.i32(i64 1, i1 false)\n  ret i32 %a\n}\n",
+            "2:17: error: parse error: intrinsic argument 0 type (matching overload type 0) expected i32, but got i64",
+        ),
+        (
+            "define i32 @g() {\n  %a = call float @llvm.ctlz.f32(float 1.0, i1 false)\n  ret i32 0\n}\n",
+            "2:19: error: parse error: intrinsic return type (overload type 0) expected any integer or integer vector, but got float",
+        ),
+        (
+            "@p = global ptr @llvm.ctlz.i32\n",
+            "1:17: error: parse error: intrinsic can only be used as callee",
+        ),
+        (
+            "define void @f() {\n  store ptr @llvm.ctlz.i32, ptr null\n  ret void\n}\n",
+            "2:13: error: parse error: intrinsic can only be used as callee",
+        ),
+        (
+            "define void @f() {\n  call i32 @llvm.ctlz.i32(i32 1, i1 0)\n  store ptr @llvm.ctlz.i32, ptr null\n  ret void\n}\n",
+            "2:12: error: parse error: intrinsic can only be used as callee",
+        ),
+    ] {
+        let error = parse_module(source).expect_err(source);
+        let rendered = error.render("test.ll", source);
+        assert!(rendered.contains(expected), "{source}: {rendered}");
+    }
+}
+
+#[test]
+fn verifier_checks_bit_count_signatures() {
+    // `Intrinsic::isSignatureValid` for declared ctlz/cttz, in its order.
+    for (source, expected) in [
+        (
+            "declare i32 @llvm.ctlz.i32(i32, i32)\n",
+            "intrinsic argument 1 type expected i1, but got i32",
+        ),
+        (
+            "declare float @llvm.ctlz.f32(float, i1)\n",
+            "intrinsic return type (overload type 0) expected any integer or integer vector, but got float",
+        ),
+        (
+            "declare i32 @llvm.cttz.i32(i32, i1, ...)\n",
+            "intrinsic was defined with variable arguments!",
+        ),
+        (
+            "declare i32 @llvm.cttz.i64(i32, i1, i1)\n",
+            "intrinsic has incorrect number of args. Expected 2, but got 3",
+        ),
+        (
+            "declare i32 @llvm.ctlz.i32(i64, i1)\n",
+            "intrinsic argument 0 type (matching overload type 0) expected i32, but got i64",
+        ),
+    ] {
+        let module = parse_module(source).expect(source);
+        let errors = verify_module(&module).expect_err(source);
+        assert!(
+            errors.iter().any(|error| error.message == expected),
+            "{source}: {errors:?}"
+        );
+    }
+    let module = parse_module("declare i32 @llvm.ctlz.i32(i32, i1)\n").expect("valid ctlz");
+    verify_module(&module).expect("valid ctlz verifies");
+}
+
+#[test]
+fn verifier_rejects_intrinsics_used_as_values() {
+    // `Function::hasAddressTaken` in the C++ verifier: an intrinsic may only
+    // be the callee of a call with its own type.
+    for source in [
+        "@p = global ptr @llvm.ctpop.i32\ndeclare i32 @llvm.ctpop.i32(i32)\n",
+        "@p = global [1 x ptr] [ptr @llvm.ctpop.i32]\ndeclare i32 @llvm.ctpop.i32(i32)\n",
+        "declare i32 @llvm.ctpop.i32(i32)\ndefine void @f(ptr %q) {\n  store ptr @llvm.ctpop.i32, ptr %q\n  ret void\n}\n",
+        "declare i32 @llvm.ctpop.i32(i32)\ndeclare void @g(ptr)\ndefine void @f() {\n  call void @g(ptr @llvm.ctpop.i32)\n  ret void\n}\n",
+    ] {
+        let module = parse_module(source).expect(source);
+        let errors = verify_module(&module).expect_err(source);
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.message == "Invalid user of intrinsic instruction!"),
+            "{source}: {errors:?}"
+        );
+    }
+    roundtrip(
+        "declare i32 @llvm.ctpop.i32(i32)\ndefine i32 @f() {\n  %a = call i32 @llvm.ctpop.i32(i32 1)\n  ret i32 %a\n}\n",
+    );
+}
+
+#[test]
+fn uselistorder_label_counts_terminator_uses() {
+    // LLParser counts each terminator operand that names the block. A
+    // blockaddress is still a placeholder at the directive and a phi keeps
+    // its blocks outside the operand list, so neither counts.
+    for (body, expected) in [
+        (
+            "a:\n  br i1 %c, label %b, label %b\nb:\n  ret ptr null\n  uselistorder label %b, { 1, 0, 2 }",
+            "error: parse error: wrong number of indexes, expected 2",
+        ),
+        (
+            "a:\n  br label %b\nb:\n  ret ptr null\n  uselistorder label %b, { 1, 0 }",
+            "error: parse error: value only has one use",
+        ),
+        (
+            "a:\n  ret ptr null\nb:\n  ret ptr null\n  uselistorder label %b, { 1, 0 }",
+            "error: parse error: value has no uses",
+        ),
+        (
+            "a:\n  br i1 %c, label %b, label %e\nb:\n  ret ptr null\ne:\n  ret ptr blockaddress(@f, %b)\n  uselistorder label %b, { 1, 0 }",
+            "error: parse error: value only has one use",
+        ),
+        (
+            "a:\n  br i1 %c, label %b, label %e\nb:\n  ret ptr null\ne:\n  indirectbr ptr blockaddress(@f, %b), [label %b, label %b]\n  uselistorder label %b, { 1, 0, 2, 3 }",
+            "error: parse error: wrong number of indexes, expected 3",
+        ),
+    ] {
+        let source = format!("define ptr @f(i1 %c) {{\n{body}\n}}\n");
+        let error = parse_module(&source).expect_err(body);
+        let rendered = error.render("test.ll", &source);
+        assert!(rendered.contains(expected), "{body}: {rendered}");
+    }
+    let module = parse_module(
+        "define void @f(i32 %c) {\na:\n  switch i32 %c, label %b [ i32 0, label %b\n                            i32 1, label %d ]\nd:\n  br label %b\nb:\n  ret void\n  uselistorder label %b, { 1, 0, 2 }\n}\n",
+    )
+    .expect("three uses of %b");
+    assert_eq!(module.use_list_orders.len(), 1);
+}
+
+/// FoldBitCast: integer, byte and floating-point bits, element-wise vector
+/// casts, a scalar cast to a vector as a one-element vector, and splats of
+/// floating-point values (ConstantFP vectors in LLVM, unlike integer
+/// splats). The expected text is C++ llvm-as and llvm-dis's.
+#[test]
+fn bitcasts_of_constants_fold_like_fold_bit_cast() {
+    for (constant, folded) in [
+        ("i64 bitcast (double 1.0 to i64)", "i64 4607182418800017408"),
+        (
+            "double bitcast (i64 4607182418800017408 to double)",
+            "double 1.000000e+00",
+        ),
+        ("i32 bitcast (float 1.0 to i32)", "i32 1065353216"),
+        (
+            "float bitcast (i32 1065353216 to float)",
+            "float 1.000000e+00",
+        ),
+        (
+            "<2 x i32> bitcast (i64 5 to <2 x i32>)",
+            "<2 x i32> bitcast (<1 x i64> splat (i64 5) to <2 x i32>)",
+        ),
+        (
+            "i64 bitcast (<2 x i32> <i32 1, i32 2> to i64)",
+            "i64 bitcast (<2 x i32> <i32 1, i32 2> to i64)",
+        ),
+        (
+            "<4 x i16> bitcast (<2 x i32> <i32 1, i32 2> to <4 x i16>)",
+            "<4 x i16> bitcast (<2 x i32> <i32 1, i32 2> to <4 x i16>)",
+        ),
+        ("half bitcast (bfloat 1.0 to half)", "half 1.875000e+00"),
+        ("i16 bitcast (half 1.0 to i16)", "i16 15360"),
+        ("half bitcast (i16 15360 to half)", "half 1.000000e+00"),
+        (
+            "<2 x float> bitcast (<2 x i32> <i32 1065353216, i32 0> to <2 x float>)",
+            "<2 x float> <float 1.000000e+00, float 0.000000e+00>",
+        ),
+        (
+            "i64 bitcast (double -0.0 to i64)",
+            "i64 -9223372036854775808",
+        ),
+        (
+            "i32 bitcast (<2 x i16> <i16 1, i16 2> to i32)",
+            "i32 bitcast (<2 x i16> <i16 1, i16 2> to i32)",
+        ),
+        ("fp128 bitcast (i128 1 to fp128)", "fp128 6.475180e-4966"),
+        (
+            "i128 bitcast (fp128 0xL00000000000000003FFF000000000000 to i128)",
+            "i128 85065399433376081038215121361612832768",
+        ),
+        (
+            "<1 x i64> bitcast (double 1.0 to <1 x i64>)",
+            "<1 x i64> splat (i64 4607182418800017408)",
+        ),
+        (
+            "i64 bitcast (<1 x double> <double 1.0> to i64)",
+            "i64 4607182418800017408",
+        ),
+        (
+            "<2 x i32> bitcast (<1 x i64> <i64 5> to <2 x i32>)",
+            "<2 x i32> bitcast (<1 x i64> splat (i64 5) to <2 x i32>)",
+        ),
+        (
+            "i8 bitcast (<8 x i1> <i1 1, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0, i1 0> to i8)",
+            "i8 bitcast (<8 x i1> <i1 true, i1 false, i1 false, i1 false, i1 false, i1 false, i1 false, i1 false> to i8)",
+        ),
+        (
+            "<8 x i1> bitcast (i8 3 to <8 x i1>)",
+            "<8 x i1> bitcast (<1 x i8> splat (i8 3) to <8 x i1>)",
+        ),
+        ("i32 bitcast (i32 -1 to i32)", "i32 -1"),
+        (
+            "<2 x i32> bitcast (i64 -1 to <2 x i32>)",
+            "<2 x i32> splat (i32 -1)",
+        ),
+        (
+            "x86_fp80 bitcast (i80 1 to x86_fp80)",
+            "x86_fp80 3.645200e-4951",
+        ),
+        (
+            "i80 bitcast (x86_fp80 0xK3FFF8000000000000000 to i80)",
+            "i80 302222231531620438900736",
+        ),
+        (
+            "fp128 bitcast (ppc_fp128 0xM3FF00000000000000000000000000000 to fp128)",
+            "fp128 f0x00000000000000003FF0000000000000",
+        ),
+        (
+            "ppc_fp128 bitcast (i128 1 to ppc_fp128)",
+            "ppc_fp128 bitcast (i128 1 to ppc_fp128)",
+        ),
+        (
+            "i128 bitcast (ppc_fp128 0xM3FF00000000000000000000000000000 to i128)",
+            "i128 bitcast (ppc_fp128 1.000000e+00 to i128)",
+        ),
+        ("b32 bitcast (i32 7 to b32)", "b32 7"),
+        ("i32 bitcast (b32 7 to i32)", "i32 7"),
+        ("float bitcast (b32 7 to float)", "float 9.809080e-45"),
+        ("b32 bitcast (float 1.0 to b32)", "b32 1065353216"),
+        (
+            "double bitcast (<1 x i64> <i64 5> to double)",
+            "double bitcast (<1 x i64> splat (i64 5) to double)",
+        ),
+        (
+            "<2 x b8> bitcast (i16 7 to <2 x b8>)",
+            "<2 x b8> bitcast (<1 x i16> splat (i16 7) to <2 x b8>)",
+        ),
+        (
+            "ppc_fp128 bitcast (fp128 0xL00000000000000003FFF000000000000 to ppc_fp128)",
+            "ppc_fp128 f0x3FFF0000000000000000000000000000",
+        ),
+        ("float bitcast (i32 -1 to float)", "float -nan(0x3FFFFF)"),
+        (
+            "<2 x float> bitcast (<2 x i32> splat (i32 -1) to <2 x float>)",
+            "<2 x float> splat (float -nan(0x3FFFFF))",
+        ),
+        ("i32 bitcast (float 0xFFFFFFFFE0000000 to i32)", "i32 -1"),
+        (
+            "<2 x double> bitcast (<4 x i32> <i32 0, i32 1072693248, i32 0, i32 1072693248> to <2 x double>)",
+            "<2 x double> bitcast (<4 x i32> <i32 0, i32 1072693248, i32 0, i32 1072693248> to <2 x double>)",
+        ),
+        (
+            "<2 x float> bitcast (<2 x i32> <i32 1065353216, i32 1> to <2 x float>)",
+            "<2 x float> <float 1.000000e+00, float 1.401300e-45>",
+        ),
+        (
+            "<2 x i32> bitcast (<2 x float> <float 1.0, float 2.0> to <2 x i32>)",
+            "<2 x i32> <i32 1065353216, i32 1073741824>",
+        ),
+        (
+            "<2 x half> bitcast (<2 x bfloat> <bfloat 1.0, bfloat 2.0> to <2 x half>)",
+            "<2 x half> <half 1.875000e+00, half 2.000000e+00>",
+        ),
+        (
+            "<4 x i32> bitcast (<4 x float> splat (float 1.0) to <4 x i32>)",
+            "<4 x i32> splat (i32 1065353216)",
+        ),
+        (
+            "<2 x i64> bitcast (<4 x float> splat (float 1.0) to <2 x i64>)",
+            "<2 x i64> bitcast (<4 x float> splat (float 1.000000e+00) to <2 x i64>)",
+        ),
+        (
+            "i32 bitcast (<1 x float> <float 1.0> to i32)",
+            "i32 1065353216",
+        ),
+        (
+            "double bitcast (<1 x i64> <i64 5> to double)",
+            "double bitcast (<1 x i64> splat (i64 5) to double)",
+        ),
+        (
+            "<1 x double> bitcast (i64 5 to <1 x double>)",
+            "<1 x double> splat (double 2.470330e-323)",
+        ),
+        (
+            "<2 x float> bitcast (double 1.0 to <2 x float>)",
+            "<2 x float> bitcast (<1 x double> splat (double 1.000000e+00) to <2 x float>)",
+        ),
+        (
+            "i64 bitcast (<2 x float> splat (float 1.0) to i64)",
+            "i64 bitcast (<2 x float> splat (float 1.000000e+00) to i64)",
+        ),
+        (
+            "<2 x i32> bitcast (<2 x float> <float 1.0, float undef> to <2 x i32>)",
+            "<2 x i32> <i32 1065353216, i32 undef>",
+        ),
+        (
+            "<2 x i32> bitcast (<2 x float> <float 1.0, float poison> to <2 x i32>)",
+            "<2 x i32> <i32 1065353216, i32 poison>",
+        ),
+        (
+            "<2 x i32> bitcast (<2 x float> <float 1.0, float 0.0> to <2 x i32>)",
+            "<2 x i32> <i32 1065353216, i32 0>",
+        ),
+        (
+            "<2 x i32> bitcast (<2 x float> <float -0.0, float 0.0> to <2 x i32>)",
+            "<2 x i32> <i32 -2147483648, i32 0>",
+        ),
+        (
+            "<2 x i8> bitcast (<2 x b8> <b8 1, b8 2> to <2 x i8>)",
+            "<2 x i8> <i8 1, i8 2>",
+        ),
+        ("i8 bitcast (<1 x b8> <b8 3> to i8)", "i8 3"),
+        (
+            "<4 x i8> bitcast (i32 -1 to <4 x i8>)",
+            "<4 x i8> splat (i8 -1)",
+        ),
+        (
+            "float bitcast (<2 x i16> splat (i16 -1) to float)",
+            "float -nan(0x3FFFFF)",
+        ),
+        (
+            "i80 bitcast (x86_fp80 0xK3FFF8000000000000000 to i80)",
+            "i80 302222231531620438900736",
+        ),
+        (
+            "x86_fp80 bitcast (i80 302222231531620438900736 to x86_fp80)",
+            "x86_fp80 1.000000e+00",
+        ),
+        (
+            "i128 bitcast (fp128 0xL00000000000000003FFF000000000000 to i128)",
+            "i128 85065399433376081038215121361612832768",
+        ),
+        (
+            "fp128 bitcast (i128 85065399433376081038215121361612832768 to fp128)",
+            "fp128 1.000000e+00",
+        ),
+        (
+            "<2 x i64> bitcast (<2 x double> <double 1.0, double 2.0> to <2 x i64>)",
+            "<2 x i64> <i64 4607182418800017408, i64 4611686018427387904>",
+        ),
+        (
+            "<1 x i128> bitcast (fp128 0xL00000000000000003FFF000000000000 to <1 x i128>)",
+            "<1 x i128> splat (i128 85065399433376081038215121361612832768)",
+        ),
+        (
+            "<2 x i32> bitcast (<2 x i32> <i32 1, i32 2> to <2 x i32>)",
+            "<2 x i32> <i32 1, i32 2>",
+        ),
+        (
+            "fp128 bitcast (ppc_fp128 0xM3FF00000000000000000000000000000 to fp128)",
+            "fp128 f0x00000000000000003FF0000000000000",
+        ),
+        (
+            "ppc_fp128 bitcast (fp128 0xL00000000000000003FFF000000000000 to ppc_fp128)",
+            "ppc_fp128 f0x3FFF0000000000000000000000000000",
+        ),
+        (
+            "ppc_fp128 bitcast (fp128 0xL0123456789ABCDEF0FEDCBA987654321 to ppc_fp128)",
+            "ppc_fp128 f0x0FEDCBA9876543210123456789ABCDEF",
+        ),
+        (
+            "ppc_fp128 bitcast (fp128 0xL00000000000000004000000000000000 to ppc_fp128)",
+            "ppc_fp128 f0x40000000000000000000000000000000",
+        ),
+        (
+            "fp128 bitcast (ppc_fp128 0xM3FF0000000000000BC90000000000000 to fp128)",
+            "fp128 f0xBC900000000000003FF0000000000000",
+        ),
+    ] {
+        let printed = roundtrip(&format!("@g = global {constant}\n"));
+        assert!(
+            printed.contains(&format!("@g = global {folded}\n")),
+            "{constant}:\n{printed}"
+        );
+    }
+}
+
+/// C++'s Verifier prints the failing instruction after the message, and
+/// the argument first when the check names one; `notes` carries those
+/// lines, numbered as the whole module prints. A check C++ reports with
+/// no value gets no note.
+#[test]
+fn verifier_errors_carry_the_values_cpp_prints() {
+    let module = parse_module(
+        "define void @f(ptr %p, i32 %x, i1 %flag) {\n  %1 = add i32 %x, 1\n  %b = bitcast ptr %p to b1\n  %c = call i32 @llvm.ctlz.i32(i32 %1, i1 %flag)\n  ret void\n}\ndeclare i32 @llvm.ctlz.i32(i32, i1 immarg)\n",
+    )
+    .expect("parse");
+    let errors = verify_module(&module).expect_err("invalid module");
+    let bitcast = errors
+        .iter()
+        .find(|error| error.message == "Invalid bitcast")
+        .expect("Invalid bitcast");
+    assert_eq!(bitcast.notes, ["  %b = bitcast ptr %p to b1"]);
+    let immarg = errors
+        .iter()
+        .find(|error| {
+            error
+                .message
+                .starts_with("immarg operand has non-immediate parameter")
+        })
+        .expect("immarg");
+    assert_eq!(
+        immarg.notes,
+        [
+            "i1 %flag",
+            "  %c = call i32 @llvm.ctlz.i32(i32 %1, i1 %flag)"
+        ]
+    );
+    let module = parse_module(
+        "declare ptr @h(ptr)\ndefine void @g(ptr %p) {\n  %r = call ptr @h(ptr %p) allockind(\"free\")\n  ret void\n}\n",
+    )
+    .expect("parse");
+    let errors = verify_module(&module).expect_err("allockind");
+    assert!(
+        errors.iter().all(|error| error.notes.is_empty()),
+        "{errors:?}"
+    );
+}
+
+/// A module whose function has a subprogram; `records` and `metadata` add
+/// to its body and its metadata. The messages and the values after them are
+/// C++ llvm-as's, but for the node numbers: these follow the printed
+/// module, while C++ numbers nodes in the order LLParser created them.
+fn debug_module(records: &str, metadata: &str) -> String {
+    format!(
+        "define void @f(i32 %x) !dbg !4 {{\nentry:\n{records}  ret void, !dbg !6\n}}\n\n\
+         !llvm.dbg.cu = !{{!0}}\n!llvm.module.flags = !{{!3}}\n\n\
+         !0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !1, emissionKind: FullDebug)\n\
+         !1 = !DIFile(filename: \"a.c\", directory: \"/\")\n\
+         !3 = !{{i32 2, !\"Debug Info Version\", i32 3}}\n\
+         !4 = distinct !DISubprogram(name: \"f\", scope: !1, file: !1, line: 1, type: !7, \
+         spFlags: DISPFlagDefinition, unit: !0)\n\
+         !6 = !DILocation(line: 2, scope: !4)\n\
+         !7 = !DISubroutineType(types: !{{null}})\n{metadata}"
+    )
+}
+
+#[test]
+fn debug_info_checks_print_what_check_di_prints() {
+    let source = debug_module(
+        "    #dbg_value(i32 %x, !5, !DIExpression(), !6)\n",
+        "!5 = !{}\n",
+    );
+    let module = parse_module_without_debug_info_upgrade(&source).expect("parse");
+    let errors = verify_module(&module).expect_err("invalid record variable");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].is_debug_info());
+    assert_eq!(errors[0].message, "invalid #dbg record variable");
+    assert_eq!(
+        errors[0].notes,
+        [
+            "#dbg_value(i32 %x, !6, !DIExpression(), !7)",
+            "!6 = !{}",
+            "label %entry",
+            "ptr @f",
+        ]
+    );
+
+    let source = debug_module(
+        "",
+        "!8 = !DIBasicType(name: \"int\", line: 3)\n!named = !{!8}\n",
+    );
+    let module = parse_module_without_debug_info_upgrade(&source).expect("parse");
+    let errors = verify_module(&module).expect_err("line without file");
+    let messages: Vec<(&str, &[String])> = errors
+        .iter()
+        .map(|error| (error.message.as_str(), error.notes.as_slice()))
+        .collect();
+    assert_eq!(
+        messages,
+        [(
+            "line specified with no file",
+            &[
+                "!3 = !DIBasicType(name: \"int\", line: 3)".to_string(),
+                "3".to_string()
+            ][..]
+        )]
+    );
+}
+
+#[test]
+fn debug_locations_must_be_locations_like_llparser() {
+    // LLParser checks every record's location, then every `!dbg`
+    // attachment, once the module is parsed.
+    let source = debug_module(
+        "    #dbg_value(i32 %x, !8, !DIExpression(), !9)\n",
+        "!8 = !DILocalVariable(name: \"x\", scope: !4, type: !10)\n!9 = !{}\n!10 = !DIBasicType(name: \"int\")\n",
+    );
+    let error = parse_module_without_debug_info_upgrade(&source).expect_err("record");
+    assert_eq!(error.message, "invalid debug location");
+    assert_eq!(
+        &source[error.span.unwrap().start as usize..][..9],
+        "dbg_value"
+    );
+    let source =
+        debug_module("", "").replace("ret void, !dbg !6", "ret void, !dbg !8") + "!8 = !{}\n";
+    let error = parse_module(&source).expect_err("attachment");
+    assert_eq!(error.message, "invalid !dbg metadata");
+    assert_eq!(&source[error.span.unwrap().start as usize..][..4], "!dbg");
+}
+
+#[test]
+fn retained_nodes_keep_only_local_types_like_cleanup_retained_nodes() {
+    // A type whose scope is not local to the subprogram leaves its
+    // retained nodes before the module is verified.
+    let source = debug_module("", "").replace(
+        "spFlags: DISPFlagDefinition, unit: !0)",
+        "spFlags: DISPFlagDefinition, unit: !0, retainedNodes: !{!8})",
+    ) + "!8 = !DIBasicType(name: \"int\", size: 32, encoding: DW_ATE_signed)\n";
+    let module = parse_module_without_debug_info_upgrade(&source).expect("parse");
+    verify_module(&module).expect("a global type is no longer retained");
+    assert!(
+        print_module(&module).contains("retainedNodes: !"),
+        "{}",
+        print_module(&module)
+    );
+    assert!(!print_module(&module).contains("!DIBasicType"));
+}
+
+#[test]
+fn subrange_bounds_keep_their_sign() {
+    let source = debug_module("", "!8 = !DISubrange(count: i32 -5)\n!named = !{!8}\n");
+    let module = parse_module_without_debug_info_upgrade(&source).expect("parse");
+    assert!(print_module(&module).contains("!DISubrange(count: -5)"));
+    let errors = verify_module(&module).expect_err("count below -1");
+    assert_eq!(errors[0].message, "invalid subrange count");
+}
+
+#[test]
+fn inlined_at_cycles_end_the_location_walk() {
+    // divergence D-0019: C++'s getInlinedAtScope follows this chain without
+    // end. The walk treats it as broken, and verification finishes.
+    let source = debug_module("", "").replace("ret void, !dbg !6", "ret void, !dbg !8")
+        + "!8 = distinct !DILocation(line: 2, scope: !4, inlinedAt: !9)\n\
+           !9 = distinct !DILocation(line: 3, scope: !4, inlinedAt: !8)\n";
+    let module = parse_module_without_debug_info_upgrade(&source).expect("parse");
+    verify_module(&module).expect("the walk ends");
+}
+
+#[test]
+fn debug_info_is_upgraded_like_upgrade_debug_info() {
+    // Version 3 and valid: verified once, kept.
+    let mut module = parse_module_without_debug_info_upgrade(&debug_module("", "")).expect("parse");
+    assert!(matches!(
+        module.upgrade_debug_info(verify_module),
+        DebugInfoUpgrade::Verified
+    ));
+    assert!(print_module(&module).contains("!DICompileUnit"));
+
+    // Version 3 with a failed debug-info check: stripped.
+    let source = debug_module(
+        "    #dbg_value(i32 %x, !5, !DIExpression(), !6)\n",
+        "!5 = !{}\n",
+    );
+    let mut module = parse_module_without_debug_info_upgrade(&source).expect("parse");
+    let DebugInfoUpgrade::InvalidDebugInfo(errors) = module.upgrade_debug_info(verify_module)
+    else {
+        panic!("invalid debug info");
+    };
+    assert_eq!(errors[0].message, "invalid #dbg record variable");
+    let printed = print_module(&module);
+    assert!(
+        !printed.contains("!dbg") && !printed.contains("#dbg_") && !printed.contains("llvm.dbg.cu"),
+        "{printed}"
+    );
+    verify_module(&module).expect("stripped module verifies");
+
+    // Any other check: fatal, nothing stripped.
+    let source = debug_module("", "").replace(
+        "  ret void, !dbg !6",
+        "  call void @g(i32 immarg %x)\n  ret void, !dbg !6",
+    ) + "declare void @g(i32)\n";
+    let mut module = parse_module_without_debug_info_upgrade(&source).expect("parse");
+    assert!(matches!(
+        module.upgrade_debug_info(verify_module),
+        DebugInfoUpgrade::Broken(_)
+    ));
+    assert!(print_module(&module).contains("!DICompileUnit"));
+
+    // No version: stripped, and C++ warns that the version (0) is invalid.
+    let source = debug_module("", "").replace("!llvm.module.flags = !{!3}\n", "");
+    let mut module = parse_module_without_debug_info_upgrade(&source).expect("parse");
+    assert!(matches!(
+        module.upgrade_debug_info(verify_module),
+        DebugInfoUpgrade::InvalidVersion(0)
+    ));
+    assert!(!print_module(&module).contains("!DICompileUnit"));
+
+    // No debug info at all: nothing to report.
+    let mut module = parse_module_without_debug_info_upgrade("define void @g() {\n  ret void\n}\n")
+        .expect("parse");
+    assert!(matches!(
+        module.upgrade_debug_info(verify_module),
+        DebugInfoUpgrade::Unchanged
+    ));
 }
 
 /// DataLayout::parse: every layout here was given to C++ llvm-as, and the

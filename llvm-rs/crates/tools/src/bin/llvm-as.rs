@@ -5,12 +5,14 @@ use std::path::{Path, PathBuf};
 use std::process::exit;
 
 use llvm_rust_bitcode::{write_bitcode, write_bitcode_to_file};
-use llvm_rust_ir::{Module, parse_module, print_module_chunks};
+use llvm_rust_ir::{
+    DebugInfoUpgrade, Module, parse_module_without_debug_info_upgrade, print_module_chunks,
+};
 use llvm_rust_support::{Error, Result};
 use llvm_rust_tools::cli::{self, Spec};
 use llvm_rust_tools::diag;
 use llvm_rust_tools::mmap_source::MappedSource;
-use llvm_rust_tools::parallel::parse_module_parallel;
+use llvm_rust_tools::parallel::parse_module_parallel_without_debug_info_upgrade;
 use llvm_rust_tools::verify::verify_module_parallel;
 
 const SPECS: &[Spec] = &[
@@ -260,9 +262,9 @@ fn run(argv0: &str) -> std::result::Result<(), String> {
     // The parallel parser pays a split and metadata-merge cost that only
     // large modules amortize; ordinary modules parse faster on one thread.
     let mut module = if source.len() >= 8 * 1024 * 1024 {
-        parse_module_parallel(source)
+        parse_module_parallel_without_debug_info_upgrade(source)
     } else {
-        parse_module(source)
+        parse_module_without_debug_info_upgrade(source)
     }
     .map_err(|error| diag::render_source_error(argv0, &buffer, source, &error))?;
     if let Some(mapped) = &mapped {
@@ -279,18 +281,51 @@ fn run(argv0: &str) -> std::result::Result<(), String> {
     drop(mapped);
     drop(owned_source);
     module.cache_metadata_liveness();
-    if !args.flag("disable-verify")
+    // LLParser runs `UpgradeDebugInfo` at the end of the module, unless
+    // llvm-as is given `-disable-verify`; llvm-as then verifies the result.
+    let verify = !args.flag("disable-verify");
+    let mut verified = false;
+    if verify {
+        match module.upgrade_debug_info(verify_module_parallel) {
+            DebugInfoUpgrade::Verified => verified = true,
+            DebugInfoUpgrade::Unchanged => {}
+            DebugInfoUpgrade::Broken(errors) => {
+                let mut message = verifier_messages(&errors);
+                message.push_str("LLVM ERROR: Broken module found, compilation aborted!\n");
+                eprint!("{message}");
+                // `report_fatal_error` aborts.
+                std::process::abort();
+            }
+            DebugInfoUpgrade::InvalidDebugInfo(errors) => {
+                let mut message = verifier_messages(&errors);
+                message.push_str(&format!(
+                    "warning: ignoring invalid debug info in {buffer}\n"
+                ));
+                eprint!("{message}");
+            }
+            DebugInfoUpgrade::InvalidVersion(version) => {
+                eprintln!(
+                    "warning: ignoring debug info with an invalid version ({version}) in {buffer}"
+                );
+            }
+        }
+    }
+    if verify
+        && !verified
         && let Err(errors) = verify_module_parallel(&module)
     {
-        let mut message = format!("{argv0}: assembly parsed, but does not verify as correct!\n");
-        for error in &errors {
-            message.push_str(&error.message);
-            message.push('\n');
-        }
-        return Err(message);
+        return Err(format!(
+            "{argv0}: assembly parsed, but does not verify as correct!\n{}",
+            verifier_messages(&errors)
+        ));
     }
     if args.flag("d") {
         let mut text = String::from("Here's the assembly:\n");
+        // AssemblyWriter::printModule: the module identifier, which llvm-as
+        // sets to the buffer name, unless empty or spanning lines.
+        if !buffer.is_empty() && !buffer.contains('\n') {
+            text.push_str(&format!("; ModuleID = '{buffer}'\n"));
+        }
         print_module_chunks(&module, &mut |chunk| {
             text.push_str(chunk);
             Ok(())
@@ -327,6 +362,20 @@ fn run(argv0: &str) -> std::result::Result<(), String> {
     // The process is exiting; let the kernel reclaim the module and output
     // allocations instead of walking hundreds of thousands of arena entries.
     std::process::exit(0);
+}
+
+/// Each verifier message and the values printed after it, a line each.
+fn verifier_messages(errors: &[Error]) -> String {
+    let mut message = String::new();
+    for error in errors {
+        message.push_str(&error.message);
+        message.push('\n');
+        for note in &error.notes {
+            message.push_str(note);
+            message.push('\n');
+        }
+    }
+    message
 }
 
 /// `CheckBitcodeOutputToConsole` (llvm/lib/Support/SystemUtils.cpp).

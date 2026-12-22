@@ -33,9 +33,9 @@ notes = "arena, symbols, diagnostics; APFloat formatting partial"
 id = "ir-core"
 milestone = "M1"
 status = "partial"
-cpp = ["llvm/lib/IR/Module.cpp", "llvm/lib/IR/Function.cpp", "llvm/lib/IR/Instructions.cpp", "llvm/lib/IR/Constants.cpp", "llvm/lib/IR/Type.cpp", "llvm/lib/IR/Attributes.cpp", "llvm/lib/IR/Metadata.cpp", "llvm/lib/IR/DebugInfoMetadata.cpp", "llvm/lib/IR/InlineAsm.cpp", "llvm/include/llvm/IR"]
+cpp = ["llvm/lib/IR/Module.cpp", "llvm/lib/IR/Function.cpp", "llvm/lib/IR/Instructions.cpp", "llvm/lib/IR/Constants.cpp", "llvm/lib/IR/Type.cpp", "llvm/lib/IR/Attributes.cpp", "llvm/lib/IR/Metadata.cpp", "llvm/lib/IR/DebugInfoMetadata.cpp", "llvm/lib/IR/InlineAsm.cpp", "llvm/include/llvm/IR", "llvm/include/llvm/BinaryFormat/Dwarf.def"]
 tests = ["llvm/test/Assembler", "llvm/unittests/IR"]
-rust = ["llvm-rs/crates/ir/src/module.rs", "llvm-rs/crates/ir/src/function.rs", "llvm-rs/crates/ir/src/inst.rs", "llvm-rs/crates/ir/src/constant.rs", "llvm-rs/crates/ir/src/ty.rs", "llvm-rs/crates/ir/src/attrs.rs", "llvm-rs/crates/ir/src/debug.rs", "llvm-rs/crates/ir/src/inline_asm.rs", "llvm-rs/crates/ir/src/value.rs"]
+rust = ["llvm-rs/crates/ir/src/module.rs", "llvm-rs/crates/ir/src/function.rs", "llvm-rs/crates/ir/src/inst.rs", "llvm-rs/crates/ir/src/constant.rs", "llvm-rs/crates/ir/src/ty.rs", "llvm-rs/crates/ir/src/attrs.rs", "llvm-rs/crates/ir/src/debug.rs", "llvm-rs/crates/ir/src/dwarf_names.rs", "llvm-rs/crates/ir/src/inline_asm.rs", "llvm-rs/crates/ir/src/value.rs"]
 synced_upstream = "ef06fe5930a5a61971b02cef591ac1532fdea02d"
 notes = "GUIDs: Module::assigned_*_guid (getGUIDIfAssigned); 198656e89 adds no IR-level behaviour beyond the verifier rule"
 
@@ -45,7 +45,7 @@ milestone = "M1"
 status = "partial"
 cpp = ["llvm/lib/AsmParser", "llvm/include/llvm/AsmParser"]
 tests = ["llvm/test/Assembler"]
-rust = ["llvm-rs/crates/ir/src/parser.rs", "llvm-rs/crates/ir/src/names.rs"]
+rust = ["llvm-rs/crates/ir/src/parser.rs", "llvm-rs/crates/ir/src/names.rs", "llvm-rs/crates/ir/src/debug_fields.rs"]
 synced_upstream = "334b050eeef1a1c15e4dca6e111d042ae339c195"
 notes = "moves to crates/asmparser in the M1 split"
 
@@ -65,9 +65,9 @@ milestone = "M1"
 status = "partial"
 cpp = ["llvm/lib/IR/Verifier.cpp"]
 tests = ["llvm/test/Verifier"]
-rust = ["llvm-rs/crates/ir/src/verify.rs", "llvm-rs/crates/tools/src/verify.rs"]
+rust = ["llvm-rs/crates/ir/src/verify.rs", "llvm-rs/crates/ir/src/verify_debug.rs", "llvm-rs/crates/tools/src/verify.rs"]
 synced_upstream = "ef06fe5930a5a61971b02cef591ac1532fdea02d"
-notes = "diagnostics do not print the failing value yet (C++ prints it after the message); missing rules found in M0: captures(ret:) on non-pointer returns, aggregate va_arg, alias-scope domain operand"
+notes = "verify_debug.rs holds the CheckDI checks; values printed after a message number metadata as the printed module does, while C++ numbers nodes in the order LLParser created them; missing rules: dominance (Instruction does not dominate all uses!), self-referencing non-PHI values, entry block predecessors, MDFunctionLocalContext, DILayerLoc, DIProperty; call checks report every failure where C++ stops at the first, and some messages carry a ' in <context>' suffix C++ does not print"
 
 [[component]]
 id = "autoupgrade"
@@ -77,7 +77,7 @@ cpp = ["llvm/lib/IR/AutoUpgrade.cpp"]
 tests = ["llvm/test/Bitcode", "llvm/test/Assembler"]
 rust = ["llvm-rs/crates/ir/src/sve.rs", "llvm-rs/crates/ir/src/nvvm.rs", "llvm-rs/crates/ir/src/intrinsics.rs", "llvm-rs/crates/ir/src/alias_scope.rs"]
 synced_upstream = "ef06fe5930a5a61971b02cef591ac1532fdea02d"
-notes = "upgrade code is spread over parser.rs too; consolidate in the M1 split"
+notes = "upgrade code is spread over parser.rs too; consolidate in the M1 split. UpgradeDebugInfo is Module::upgrade_debug_info (module.rs), run by llvm-as; the bitcode reader and parse_module still drop invalid debug info with a heuristic instead of the verifier"
 
 [[component]]
 id = "intrinsics"

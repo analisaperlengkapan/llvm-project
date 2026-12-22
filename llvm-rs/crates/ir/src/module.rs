@@ -336,6 +336,26 @@ pub enum Metadata {
     },
 }
 
+/// What [`Module::upgrade_debug_info`] did, for the tool to report as C++
+/// does.
+#[derive(Debug)]
+pub enum DebugInfoUpgrade {
+    /// The module declares debug info version 3 and verifies: verifying it
+    /// again would find nothing.
+    Verified,
+    /// No debug info to strip, and no version 3 to verify.
+    Unchanged,
+    /// Version 3, and a check other than a debug-info one failed: C++
+    /// prints the errors and aborts ("Broken module found").
+    Broken(Vec<crate::verify::VerifyError>),
+    /// Version 3 with invalid debug info: the errors C++ prints before
+    /// "ignoring invalid debug info", and the debug info was stripped.
+    InvalidDebugInfo(Vec<crate::verify::VerifyError>),
+    /// Another version (0 if none): the debug info was stripped, and C++
+    /// warns "ignoring debug info with an invalid version".
+    InvalidVersion(u32),
+}
+
 /// Whether two debug entries are equal apart from distinctness: what LLVM
 /// compares when it uniques a specialized `MDNode`.
 fn same_debug_content(a: &Metadata, b: &Metadata) -> bool {
@@ -914,7 +934,11 @@ pub struct Module {
     pub source_filename: Option<String>,
     pub summary: Option<ModuleSummary>,
     pub target_triple: Option<String>,
-    pub data_layout: Option<String>,
+    /// Read with [`Module::data_layout`], write with
+    /// [`Module::set_data_layout`]: the setter bumps `layout_generation`, which
+    /// keys every cache that depends on the layout.
+    data_layout: Option<String>,
+    layout_generation: u64,
     pub module_asm: Vec<ModuleAsm>,
     pub metadata: Arena<Metadata>,
     pub metadata_nodes: Vec<MetadataId>,
@@ -941,6 +965,8 @@ pub struct Module {
     pub interner: Interner,
     constant_keys: FastHashMap<ConstantKey, ConstId>,
     aggregate_keys: FastHashMap<AggregateKey, ConstId>,
+    /// Folded element-wise bitcasts of vectors, by source and target type.
+    vector_bitcasts: FastHashMap<(ConstId, TypeId), ConstId>,
     last_constant: Option<(ConstantKey, ConstId)>,
     small_int32: Vec<Option<ConstId>>,
     pub named_types: Vec<TypeId>,
@@ -1708,16 +1734,6 @@ impl Module {
         self.add_metadata_string_rc(Arc::from(bytes))
     }
 
-    /// Fills `id` with a metadata string, reusing an existing identical string.
-    pub fn define_metadata_string(&mut self, id: MetadataId, text: Arc<[u8]>) -> MetadataId {
-        if let Some(&existing) = self.metadata_strings.get(text.as_ref()) {
-            return existing;
-        }
-        self.metadata_strings.insert(Arc::clone(&text), id);
-        *self.metadata.get_mut(id) = Metadata::String(text);
-        id
-    }
-
     fn metadata_value_key(
         &self,
         root: ConstId,
@@ -2061,16 +2077,16 @@ impl Module {
             else {
                 continue;
             };
-            for child in header.iter().chain(operands.iter()) {
+            for child in header.iter().chain(operands.iter().flatten()) {
                 let child = normalize_child(self, *child, canonical, empty);
                 parents.entry(child).or_default().push(id);
             }
         }
         let mut candidates: Vec<MetadataId> = ids.to_vec();
         let mut next_candidates = Vec::new();
-        let mut keys: FastHashMap<MetadataId, (u32, Option<MetadataId>, Vec<MetadataId>)> =
+        let mut keys: FastHashMap<MetadataId, (u32, Option<MetadataId>, Vec<Option<MetadataId>>)> =
             FastHashMap::default();
-        let mut seen: FastHashMap<(u32, Option<MetadataId>, Vec<MetadataId>), MetadataId> =
+        let mut seen: FastHashMap<(u32, Option<MetadataId>, Vec<Option<MetadataId>>), MetadataId> =
             FastHashMap::default();
         loop {
             let mut changed = false;
@@ -2094,11 +2110,11 @@ impl Module {
                     continue;
                 };
                 let header = header.map(|child| normalize_child(self, child, canonical, empty));
-                let operands: Vec<MetadataId> = operands
+                let operands: Vec<Option<MetadataId>> = operands
                     .iter()
-                    .map(|child| normalize_child(self, *child, canonical, empty))
+                    .map(|child| child.map(|child| normalize_child(self, child, canonical, empty)))
                     .collect();
-                if header == Some(id) || operands.contains(&id) {
+                if header == Some(id) || operands.contains(&Some(id)) {
                     continue;
                 }
                 let key = (*tag, header, operands);
@@ -3454,7 +3470,7 @@ impl Module {
     }
 
     /// Returns the integer value of a `llvm.module.flags` entry.
-    fn module_flag_value(&self, key: &[u8]) -> Option<u128> {
+    pub(crate) fn module_flag_value(&self, key: &[u8]) -> Option<u128> {
         for (name, roots) in &self.named_metadata {
             if self.name(*name) != "llvm.module.flags" {
                 continue;
@@ -3495,38 +3511,10 @@ impl Module {
         self.module_flag_value(b"Debug Info Version")
     }
 
-    fn semantic_interposition(&self) -> bool {
-        self.module_flag_value(b"SemanticInterposition") == Some(1)
-    }
-
-    fn function_has_noipa(
-        &self,
-        function: &Function,
-        group_cache: &mut FastHashMap<u32, bool>,
-    ) -> bool {
-        let group_has = |group: u32, cache: &mut FastHashMap<u32, bool>| {
-            *cache.entry(group).or_insert_with(|| {
-                self.attr_group_text(group).is_some_and(|text| {
-                    text.split_whitespace().any(|token| {
-                        token.trim_matches(|ch| matches!(ch, '{' | '}' | ',')) == "noipa"
-                    })
-                })
-            })
-        };
-        // A resolved group already contains every attribute in `attrs`.
-        if let Some(group) = function.attr_group() {
-            return group_has(group, group_cache);
-        }
-        if function.attrs.iter().any(|attr| attr.0.trim() == "noipa") {
-            return true;
-        }
-        function.attrs.iter().any(|attr| {
-            attr.0
-                .trim()
-                .strip_prefix('#')
-                .and_then(|id| id.parse().ok())
-                .is_some_and(|group| group_has(group, group_cache))
-        })
+    /// `Module::getSemanticInterposition`.
+    pub(crate) fn semantic_interposition(&self) -> bool {
+        self.module_flag_value(b"SemanticInterposition")
+            .is_some_and(|value| value != 0)
     }
 
     fn function_is_dso_local(&self, function: &Function) -> bool {
@@ -3535,14 +3523,14 @@ impl Module {
             || (function.visibility.implies_dso_local() && function.linkage != Linkage::ExternWeak)
     }
 
-    fn function_is_interposable(
+    /// `GlobalValue::isInterposable(/*CheckNoIPA=*/false)`, as the verifier
+    /// asks it of a callee: `noipa` does not prevent inlining.
+    pub(crate) fn function_is_interposable(
         &self,
         function: &Function,
         semantic_interposition: bool,
-        noipa_groups: &mut FastHashMap<u32, bool>,
     ) -> bool {
-        (!function.is_declaration && self.function_has_noipa(function, noipa_groups))
-            || function.linkage.is_interposable()
+        function.linkage.is_interposable()
             || (!self.function_is_dso_local(function) && semantic_interposition)
     }
 
@@ -3765,8 +3753,6 @@ impl Module {
         let mut attach_stack: Vec<MetadataId> = Vec::new();
         let mut attach_visited: FastHashSet<MetadataId> = FastHashSet::default();
         let mut interposable: FastHashMap<FuncId, bool> = FastHashMap::default();
-        // Many callees can share one wide attribute group.
-        let mut noipa_groups: FastHashMap<u32, bool> = FastHashMap::default();
         // A callee may be called many times; find its debug subprogram once.
         let mut dbg_subprograms: FastHashMap<FuncId, bool> = FastHashMap::default();
         for (_, function) in self.functions.iter() {
@@ -3845,11 +3831,7 @@ impl Module {
                 {
                     let callee = &self.functions[callee_id];
                     let is_interposable = *interposable.entry(callee_id).or_insert_with(|| {
-                        self.function_is_interposable(
-                            callee,
-                            semantic_interposition,
-                            &mut noipa_groups,
-                        )
+                        self.function_is_interposable(callee, semantic_interposition)
                     });
                     let has_dbg_subprogram =
                         *dbg_subprograms.entry(callee_id).or_insert_with(|| {
@@ -4262,17 +4244,19 @@ impl Module {
                     .debug_records(iid)
                     .iter()
                     .filter(|record| {
-                        record.kind == crate::debug::DebugRecordKind::Label
-                            || record.variable.is_some_and(|variable| {
-                                matches!(
-                                    self.metadata(variable),
-                                    Metadata::Debug(node)
-                                        if matches!(
-                                            node.kind,
-                                            crate::debug::DebugKind::LocalVariable { .. }
-                                        )
-                                )
-                            })
+                        // A record from a legacy call without a location.
+                        record.debug_loc.is_some()
+                            && (record.kind == crate::debug::DebugRecordKind::Label
+                                || record.variable.is_some_and(|variable| {
+                                    matches!(
+                                        self.metadata(variable),
+                                        Metadata::Debug(node)
+                                            if matches!(
+                                                node.kind,
+                                                crate::debug::DebugKind::LocalVariable { .. }
+                                            )
+                                    )
+                                }))
                     })
                     .cloned()
                     .collect();
@@ -4569,38 +4553,279 @@ impl Module {
         if self.debug_info_version() == Some(3) && !self.debug_info_has_issues() {
             return;
         }
-        let debug_cu = self
+        let has_debug_cu = self
             .named_metadata
             .iter()
-            .find(|(name, _)| self.name(*name) == "llvm.dbg.cu")
-            .map(|(name, _)| *name);
-        if self.debug_info_version().is_none() && !missing_version_is_invalid && debug_cu.is_none()
-        {
+            .any(|(name, _)| self.name(*name) == "llvm.dbg.cu");
+        if self.debug_info_version().is_none() && !missing_version_is_invalid && !has_debug_cu {
             return;
         }
-        if let Some(debug_cu) = debug_cu {
-            self.named_metadata.retain(|(name, _)| *name != debug_cu);
+        self.strip_debug_info();
+    }
+
+    /// `DISubprogram::cleanupRetainedNodes`, which LLParser runs on every
+    /// distinct subprogram it parsed: a type in `retainedNodes` stays only
+    /// if its scope is local to that subprogram. The filtered list is a
+    /// uniqued tuple, as `MDTuple::get` returns: an equal one is reused.
+    pub fn cleanup_retained_nodes(&mut self) {
+        // `DILocalScope::getSubprogram` of a type's scope.
+        let type_subprogram = |module: &Module, ty: MetadataId| -> Option<MetadataId> {
+            let Metadata::Debug(node) = module.metadata.try_get(ty)? else {
+                return None;
+            };
+            let mut scope = match &node.kind {
+                crate::debug::DebugKind::BasicType { scope, .. }
+                | crate::debug::DebugKind::DerivedType { scope, .. }
+                | crate::debug::DebugKind::CompositeType { scope, .. }
+                | crate::debug::DebugKind::FixedPointType { scope, .. }
+                | crate::debug::DebugKind::SubrangeType { scope, .. } => (*scope)?,
+                _ => return None,
+            };
+            for _ in 0..module.metadata.len() {
+                let Metadata::Debug(node) = module.metadata.try_get(scope)? else {
+                    return None;
+                };
+                match &node.kind {
+                    crate::debug::DebugKind::Subprogram { .. } => return Some(scope),
+                    crate::debug::DebugKind::LexicalBlock { scope: parent, .. }
+                    | crate::debug::DebugKind::LexicalBlockFile { scope: parent, .. } => {
+                        scope = (*parent)?;
+                    }
+                    _ => return None,
+                }
+            }
+            None
+        };
+        let mut changes: Vec<(MetadataId, Vec<MetadataOperand>)> = Vec::new();
+        for (id, metadata) in self.metadata.iter() {
+            let Metadata::Debug(node) = metadata else {
+                continue;
+            };
+            let crate::debug::DebugKind::Subprogram {
+                retained_nodes: Some(list),
+                ..
+            } = &node.kind
+            else {
+                continue;
+            };
+            if !node.distinct {
+                continue;
+            }
+            let Some(Metadata::Node { operands, .. }) = self.metadata.try_get(*list) else {
+                continue;
+            };
+            let keep = |operand: &&MetadataOperand| match operand {
+                MetadataOperand::Inline(child) | MetadataOperand::Node(child) => {
+                    let is_type = matches!(
+                        self.metadata.try_get(*child),
+                        Some(Metadata::Debug(node)) if node.kind.is_type()
+                    );
+                    !is_type || type_subprogram(self, *child) == Some(id)
+                }
+                MetadataOperand::Null => true,
+            };
+            if operands.iter().all(|operand| keep(&operand)) {
+                continue;
+            }
+            changes.push((id, operands.iter().filter(keep).cloned().collect()));
         }
+        if changes.is_empty() {
+            return;
+        }
+        let key = |operands: &[MetadataOperand]| -> Vec<Option<MetadataId>> {
+            operands
+                .iter()
+                .map(|operand| match operand {
+                    MetadataOperand::Inline(id) | MetadataOperand::Node(id) => Some(*id),
+                    MetadataOperand::Null => None,
+                })
+                .collect()
+        };
+        let mut tuples: FastHashMap<Vec<Option<MetadataId>>, MetadataId> = FastHashMap::default();
+        for (id, metadata) in self.metadata.iter() {
+            if let Metadata::Node {
+                distinct: false,
+                operands,
+            } = metadata
+            {
+                tuples.entry(key(operands)).or_insert(id);
+            }
+        }
+        for (subprogram, operands) in changes {
+            let list = match tuples.get(&key(&operands)) {
+                Some(&list) => list,
+                None => {
+                    let list = self.metadata.alloc(Metadata::Node {
+                        distinct: false,
+                        operands: operands.clone(),
+                    });
+                    tuples.insert(key(&operands), list);
+                    list
+                }
+            };
+            if let Metadata::Debug(node) = self.metadata.get_mut(subprogram)
+                && let crate::debug::DebugKind::Subprogram { retained_nodes, .. } = &mut node.kind
+            {
+                *retained_nodes = Some(list);
+            }
+        }
+    }
+
+    /// `llvm::UpgradeDebugInfo` (llvm/lib/IR/AutoUpgrade.cpp), which LLParser
+    /// runs at the end of a module unless llvm-as is given
+    /// `-disable-verify`. A module that declares debug info version 3 is
+    /// verified with `verify`: a failed debug-info check strips the debug
+    /// info, any other failure is fatal. Any other version strips it.
+    pub fn upgrade_debug_info(
+        &mut self,
+        verify: impl FnOnce(&Module) -> core::result::Result<(), Vec<crate::verify::VerifyError>>,
+    ) -> DebugInfoUpgrade {
+        let version = self.debug_info_version_flag();
+        if version == 3 {
+            let Err(errors) = verify(self) else {
+                return DebugInfoUpgrade::Verified;
+            };
+            if errors.iter().any(|error| !error.is_debug_info()) {
+                return DebugInfoUpgrade::Broken(errors);
+            }
+            self.strip_debug_info();
+            return DebugInfoUpgrade::InvalidDebugInfo(errors);
+        }
+        if self.strip_debug_info() {
+            DebugInfoUpgrade::InvalidVersion(version)
+        } else {
+            DebugInfoUpgrade::Unchanged
+        }
+    }
+
+    /// The "Debug Info Version" module flag as `UpgradeDebugInfo` reads it:
+    /// the first flag with that name, 0 if its value is not an integer.
+    fn debug_info_version_flag(&self) -> u32 {
+        for (name, roots) in &self.named_metadata {
+            if self.name(*name) != "llvm.module.flags" {
+                continue;
+            }
+            for root in roots {
+                let Some(Metadata::Node { operands, .. }) = self.metadata.try_get(*root) else {
+                    continue;
+                };
+                if operands.len() < 3 {
+                    continue;
+                }
+                let operand_id = |operand: &MetadataOperand| match operand {
+                    MetadataOperand::Inline(id) | MetadataOperand::Node(id) => Some(*id),
+                    MetadataOperand::Null => None,
+                };
+                let is_key = operand_id(&operands[1]).is_some_and(|key| {
+                    matches!(
+                        self.metadata.try_get(key),
+                        Some(Metadata::String(text)) if text.as_ref() == b"Debug Info Version"
+                    )
+                });
+                if !is_key {
+                    continue;
+                }
+                return match operand_id(&operands[2]).and_then(|id| self.metadata.try_get(id)) {
+                    Some(Metadata::Value { value, .. }) => match self.constant(*value).kind {
+                        // `unsigned Version = CI->getZExtValue()`.
+                        ConstKind::Int(bits) => bits as u32,
+                        _ => 0,
+                    },
+                    _ => 0,
+                };
+            }
+        }
+        0
+    }
+
+    /// `llvm::StripDebugInfo`. Returns whether it removed what C++ counts
+    /// as a change: `llvm.dbg.*` or `llvm.gcov` named metadata, or a `!dbg`
+    /// attachment of a function, an instruction or a global.
+    pub fn strip_debug_info(&mut self) -> bool {
+        if self.metadata.is_empty() && self.named_metadata.is_empty() {
+            return false;
+        }
+        let modified = self.named_metadata.iter().any(|(name, _)| {
+            let name = self.name(*name);
+            name.starts_with("llvm.dbg.") || name == "llvm.gcov"
+        }) || self.globals.values().any(|global| {
+            global.kind == GlobalKind::Variable
+                && global
+                    .metadata()
+                    .iter()
+                    .any(|attachment| attachment.kind == "dbg")
+        }) || self.functions.values().any(|function| {
+            function
+                .metadata()
+                .iter()
+                .any(|attachment| attachment.kind == "dbg")
+                || function
+                    .inst_metadata
+                    .ids()
+                    .any(|inst| function.inst_metadata.debug_loc(inst).is_some())
+        });
+        // Without a debug node or a record there is nothing else to strip:
+        // no assignment id and no location in a loop. 4,000 plain named
+        // nodes otherwise cost llvm-as 4.6% in the strip's walk.
+        if modified
+            || self
+                .metadata
+                .values()
+                .any(|metadata| matches!(metadata, Metadata::Debug(_) | Metadata::Location { .. }))
+            || self.functions.values().any(|function| {
+                function
+                    .inst_metadata
+                    .ids()
+                    .any(|inst| !function.inst_metadata.debug_records(inst).is_empty())
+            })
+        {
+            self.strip_debug_info_unchecked();
+        }
+        modified
+    }
+
+    fn strip_debug_info_unchecked(&mut self) {
         let dbg_names: FastHashSet<Symbol> = self
             .named_metadata
             .iter()
-            .filter(|(name, _)| self.name(*name).starts_with("llvm.dbg."))
+            .filter(|(name, _)| {
+                let name = self.name(*name);
+                name.starts_with("llvm.dbg.") || name == "llvm.gcov"
+            })
             .map(|(name, _)| *name)
             .collect();
         self.named_metadata
             .retain(|(name, _)| !dbg_names.contains(name));
         let removed_loops = self.strip_all_loop_debug_locations();
+        // `stripDebugInfo` drops an instruction's location, assignment id,
+        // heap allocation site and the locations of its loop; a function or
+        // a global variable loses only `!dbg`. Aliases and ifuncs keep theirs.
         let keep = |attachment: &&MetadataAttachment| {
-            attachment.kind != "dbg"
-                && attachment.kind != "DIAssignID"
-                && !(attachment.kind == "llvm.loop" && removed_loops.contains(&attachment.node))
+            !matches!(
+                attachment.kind.as_str(),
+                "dbg" | "DIAssignID" | "heapallocsite"
+            ) && !(attachment.kind == "llvm.loop" && removed_loops.contains(&attachment.node))
         };
+        let keep_on_object = |attachment: &&MetadataAttachment| attachment.kind != "dbg";
         for global in self.globals.values_mut() {
-            let attachments = global.metadata().iter().filter(keep).cloned().collect();
+            if global.kind != GlobalKind::Variable {
+                continue;
+            }
+            let attachments = global
+                .metadata()
+                .iter()
+                .filter(keep_on_object)
+                .cloned()
+                .collect();
             global.set_metadata(attachments);
         }
         for function in self.functions.values_mut() {
-            let attachments = function.metadata().iter().filter(keep).cloned().collect();
+            let attachments = function
+                .metadata()
+                .iter()
+                .filter(keep_on_object)
+                .cloned()
+                .collect();
             function.set_metadata(attachments);
             let inst_metadata = &mut function.inst_metadata;
             for inst_id in inst_metadata.ids() {
@@ -4793,12 +5018,34 @@ impl Module {
                     && attachment.kind != "dbg"
                     && attachment.kind != "DIAssignID"
             };
+            let keep_on_object = |attachment: &&MetadataAttachment| {
+                !dead.contains(&attachment.node) && attachment.kind != "dbg"
+            };
             for global in self.globals.values_mut() {
-                let attachments = global.metadata().iter().filter(keep).cloned().collect();
+                let attachments = if global.kind == GlobalKind::Variable {
+                    global
+                        .metadata()
+                        .iter()
+                        .filter(keep_on_object)
+                        .cloned()
+                        .collect()
+                } else {
+                    global
+                        .metadata()
+                        .iter()
+                        .filter(|attachment| !dead.contains(&attachment.node))
+                        .cloned()
+                        .collect()
+                };
                 global.set_metadata(attachments);
             }
             for function in self.functions.values_mut() {
-                let attachments = function.metadata().iter().filter(keep).cloned().collect();
+                let attachments = function
+                    .metadata()
+                    .iter()
+                    .filter(keep_on_object)
+                    .cloned()
+                    .collect();
                 function.set_metadata(attachments);
                 let inst_metadata = &mut function.inst_metadata;
                 for inst_id in inst_metadata.ids() {
@@ -6950,6 +7197,7 @@ impl Module {
             .map(|(from, _)| target[from.index()].unwrap_or(*from))
             .collect();
         let mut first_orders: FastHashMap<FuncId, Vec<u32>> = FastHashMap::default();
+        first_orders.reserve(self.use_list_orders.len());
         for order in &self.use_list_orders {
             if let UseListTarget::Function(id) = order.target {
                 first_orders
@@ -6960,8 +7208,8 @@ impl Module {
         let needs_orders = first_orders.keys().any(|id| {
             affected_final.contains(id) || target.get(id.index()).copied().flatten().is_some()
         });
-        let mut desired: Option<FastHashMap<FuncId, Vec<UseEdge>>> = None;
-        let mut contributors: Option<FastHashMap<FuncId, Vec<FuncId>>> = None;
+        let mut desired: Option<Vec<Vec<UseEdge>>> = None;
+        let mut contributors: Option<Vec<Vec<FuncId>>> = None;
         if needs_orders {
             let mut original: FastHashSet<FuncId> = affected_final.clone();
             for (from, to) in pairs {
@@ -6969,10 +7217,10 @@ impl Module {
                 original.insert(*to);
             }
             let before = collect_function_uses(self, &original);
-            let mut ordered: FastHashMap<FuncId, Vec<UseEdge>> = FastHashMap::default();
-            for (id, edges) in before {
+            let mut ordered: Vec<Vec<UseEdge>> = vec![Vec::new(); before.len()];
+            for (id, edges) in before.into_iter().enumerate() {
                 let mut edges = edges;
-                if let Some(order_indices) = first_orders.get(&id)
+                if let Some(order_indices) = first_orders.get(&FuncId::from_raw(id as u32))
                     && order_indices.len() == edges.len()
                 {
                     let mut ranked: Vec<(u32, UseEdge)> = edges
@@ -6987,19 +7235,20 @@ impl Module {
                     // of creation order, as `Value::addUse` prepends.
                     edges.reverse();
                 }
-                ordered.insert(id, edges);
+                ordered[id] = edges;
             }
-            let mut moved: FastHashMap<FuncId, Vec<FuncId>> = FastHashMap::default();
+            let mut moved: Vec<Vec<FuncId>> = vec![Vec::new(); self.functions.len()];
             let mut moved_seen: FastHashSet<(FuncId, FuncId)> = FastHashSet::default();
+            moved_seen.reserve(pairs.len());
             for (from, _) in pairs {
                 let final_id = target[from.index()].unwrap_or(*from);
                 if final_id != *from && moved_seen.insert((final_id, *from)) {
-                    moved.entry(final_id).or_default().push(*from);
+                    moved[final_id.index()].push(*from);
                 }
             }
             for final_id in &affected_final {
                 if moved_seen.insert((*final_id, *final_id)) {
-                    moved.entry(*final_id).or_default().push(*final_id);
+                    moved[final_id.index()].push(*final_id);
                 }
             }
             desired = Some(ordered);
@@ -7042,26 +7291,30 @@ impl Module {
         let edges_after = collect_function_uses(self, &affected_final);
         let mut rebuilt = Vec::new();
         for final_id in &affected_final {
-            let Some(after) = edges_after.get(final_id) else {
+            let Some(after) = edges_after.get(final_id.index()) else {
                 continue;
             };
+            if after.is_empty() {
+                continue;
+            }
             let mut combined = Vec::new();
-            if let Some(list) = contributors.get(final_id) {
+            if let Some(list) = contributors.get(final_id.index()) {
                 // Each merge prepends its victim's uses, so later merges end
                 // up ahead of earlier ones; the survivor's own uses stay last.
                 for contributor in list.iter().filter(|id| **id != *final_id).rev() {
-                    let Some(edges) = desired.get(contributor) else {
+                    let Some(edges) = desired.get(contributor.index()) else {
                         continue;
                     };
                     // Moving a victim's uses reverses them, as
                     // `replaceAllUsesWith` walks the list.
                     combined.extend(edges.iter().rev().copied());
                 }
-                if let Some(edges) = desired.get(final_id) {
+                if let Some(edges) = desired.get(final_id.index()) {
                     combined.extend(edges.iter().copied());
                 }
             }
             let mut position: FastHashMap<UseEdge, u32> = FastHashMap::default();
+            position.reserve(combined.len());
             for (index, edge) in combined.iter().enumerate() {
                 position.insert(*edge, index as u32);
             }
@@ -7881,11 +8134,11 @@ impl Module {
             | ConstKind::Null
             | ConstKind::Undef
             | ConstKind::Poison
-            | ConstKind::ZeroInitializer => Some((UseListTarget::Const(constant), None)),
-            ConstKind::Aggregate(_)
-            | ConstKind::String(_)
+            | ConstKind::ZeroInitializer
+            | ConstKind::Aggregate(_)
+            | ConstKind::Expr(_) => Some((UseListTarget::Const(constant), None)),
+            ConstKind::String(_)
             | ConstKind::MetadataString(_)
-            | ConstKind::Expr(_)
             | ConstKind::BlockAddress { .. }
             | ConstKind::InlineAsm(_) => None,
         }
@@ -8039,25 +8292,10 @@ impl Module {
                 UseListTarget::Function(_) | UseListTarget::Global(_) | UseListTarget::Const(_)
             )
         });
-        let mut global_units: Vec<(u32, Vec<((UseListTarget, Option<FuncId>), UseEdge)>)> =
-            Vec::new();
+        // Constants reachable from global initializers; the reader builds
+        // them before any function body.
+        let mut visited_reverse: FastHashSet<ConstId> = FastHashSet::default();
         if global_targets {
-            // Text creates global initializer uses in source order. Nested
-            // constants are constructed before their parents, so the
-            // traversal emits dependencies before direct operands.
-            let mut visited_forward: FastHashSet<ConstId> = FastHashSet::default();
-            for (order, global, init) in &global_defs {
-                let mut unit = Vec::new();
-                let key = constant_key(*init);
-                if requested.contains(&key) {
-                    unit.push((key, UseEdge::Global(*global)));
-                }
-                self.collect_constant_use_edges(*init, &requested, &mut visited_forward, &mut unit);
-                if !unit.is_empty() {
-                    global_units.push((*order, unit));
-                }
-            }
-
             // The reader resolves variable initializers first, then aliases
             // and ifuncs; each phase runs last-to-first and prepends every
             // use. Keep the phases separate so aliases land ahead of
@@ -8077,7 +8315,6 @@ impl Module {
                     }
                     units
                 };
-            let mut visited_reverse: FastHashSet<ConstId> = FastHashSet::default();
             let defs_of = |kind: GlobalKind| -> Vec<(u32, GlobalId, ConstId)> {
                 global_defs
                     .iter()
@@ -8106,8 +8343,21 @@ impl Module {
             }
         }
 
-        let mut function_units: Vec<(u32, Vec<((UseListTarget, Option<FuncId>), UseEdge)>)> =
-            Vec::new();
+        enum UnitItem {
+            Edge((UseListTarget, Option<FuncId>), UseEdge),
+            /// The uses made by a constant expression or aggregate when it
+            /// is first built.
+            Constant(ConstId),
+        }
+        let is_user = |id: ConstId| {
+            matches!(
+                self.constant(id).kind,
+                ConstKind::Expr(_) | ConstKind::Aggregate(_)
+            )
+        };
+        let mut visited_body = visited_reverse;
+        let mut nested = Vec::new();
+        let mut function_units: Vec<(u32, Vec<UnitItem>)> = Vec::new();
         for function_id in self.ordered_functions() {
             let function = &self.functions[function_id];
             let order = self.function_order_of(function_id);
@@ -8131,7 +8381,7 @@ impl Module {
                     && let Some(key) = key_for(&operand)
                     && requested.contains(&key)
                 {
-                    unit_edges.push((
+                    unit_edges.push(UnitItem::Edge(
                         key,
                         UseEdge::FunctionPart {
                             function: function_id,
@@ -8161,6 +8411,26 @@ impl Module {
             }
             for (_, block) in function.blocks_in_order() {
                 for inst in &block.insts {
+                    // Both LLParser and the reader build an instruction's new
+                    // constants, and their uses, before the instruction.
+                    if global_targets {
+                        for_each_operand(&function.insts[*inst].kind, |operand| {
+                            if let OperandKind::Const(id) = operand.kind()
+                                && is_user(id)
+                            {
+                                unit_edges.push(UnitItem::Constant(id));
+                                self.collect_constant_use_edges(
+                                    id,
+                                    &requested,
+                                    &mut visited_body,
+                                    &mut nested,
+                                );
+                            }
+                        });
+                        for (key, edge) in nested.drain(..) {
+                            groups.entry(key).or_default().body.push(edge);
+                        }
+                    }
                     let mut operand_index = 0;
                     for_each_operand(&function.insts[*inst].kind, |operand| {
                         let Some(key) = key_for(operand) else {
@@ -8174,7 +8444,7 @@ impl Module {
                                 operand: operand_index,
                             };
                             groups.entry(key).or_default().body.push(edge);
-                            unit_edges.push((key, edge));
+                            unit_edges.push(UnitItem::Edge(key, edge));
                         }
                         operand_index += 1;
                     });
@@ -8185,7 +8455,17 @@ impl Module {
             }
         }
 
+        // Text creates uses in source order. Nested constants are built
+        // before their parents, and a constant built earlier makes no new
+        // uses, so the traversal shares one visited set across the module.
         // Merge the two order-sorted unit lists without sorting every edge.
+        if !function_units.windows(2).all(|pair| pair[0].0 <= pair[1].0) {
+            function_units.sort_by_key(|(order, _)| *order);
+        }
+        let global_units: &[(u32, GlobalId, ConstId)] =
+            if global_targets { &global_defs } else { &[] };
+        let mut visited_forward: FastHashSet<ConstId> = FastHashSet::default();
+        let mut unit = Vec::new();
         let mut global_index = 0;
         let mut function_index = 0;
         while global_index < global_units.len() || function_index < function_units.len() {
@@ -8193,16 +8473,29 @@ impl Module {
                 || (global_index < global_units.len()
                     && global_units[global_index].0 <= function_units[function_index].0);
             if take_global {
-                let (_, edges) = &global_units[global_index];
-                for (key, edge) in edges {
-                    groups.entry(*key).or_default().creation.push(*edge);
+                let (_, global, init) = global_units[global_index];
+                let key = constant_key(init);
+                if requested.contains(&key) {
+                    unit.push((key, UseEdge::Global(global)));
                 }
+                self.collect_constant_use_edges(init, &requested, &mut visited_forward, &mut unit);
                 global_index += 1;
             } else {
-                for (key, edge) in &function_units[function_index].1 {
-                    groups.entry(*key).or_default().creation.push(*edge);
+                for item in &function_units[function_index].1 {
+                    match item {
+                        UnitItem::Edge(key, edge) => unit.push((*key, *edge)),
+                        UnitItem::Constant(id) => self.collect_constant_use_edges(
+                            *id,
+                            &requested,
+                            &mut visited_forward,
+                            &mut unit,
+                        ),
+                    }
                 }
                 function_index += 1;
+            }
+            for (key, edge) in unit.drain(..) {
+                groups.entry(key).or_default().creation.push(edge);
             }
         }
 
@@ -8311,25 +8604,68 @@ impl Module {
     /// the module-level block that precedes them.
     pub fn use_list_scopes(&self) -> FastHashMap<UseListTarget, FuncId> {
         let mut scopes = FastHashMap::default();
-        for function_id in self.ordered_functions() {
+        if self.use_list_orders.is_empty() {
+            return scopes;
+        }
+        // Walk functions backwards so the first function that reaches a
+        // value is the last one using it. A constant expression or aggregate
+        // makes its uses when the reader first builds it inside a body, so
+        // the values it reaches take the same scope; one visited set keeps
+        // the walk linear.
+        let mut visited: FastHashSet<ConstId> = FastHashSet::default();
+        let mut stack = Vec::new();
+        for function_id in self.ordered_functions().into_iter().rev() {
             let function = &self.functions[function_id];
-            let mut record = |operand: &Operand| match operand.kind() {
-                OperandKind::Function(id) => {
-                    scopes.insert(UseListTarget::Function(id), function_id);
-                }
-                OperandKind::Global(id) => {
-                    scopes.insert(UseListTarget::Global(id), function_id);
-                }
-                OperandKind::Const(id) => {
-                    scopes.insert(UseListTarget::Const(id), function_id);
-                }
-                OperandKind::Local(_) | OperandKind::Metadata(_) => {}
+            let mut record = |operand: &Operand| {
+                let target = match operand.kind() {
+                    OperandKind::Function(id) => UseListTarget::Function(id),
+                    OperandKind::Global(id) => UseListTarget::Global(id),
+                    OperandKind::Const(id) => {
+                        stack.push(id);
+                        UseListTarget::Const(id)
+                    }
+                    OperandKind::Local(_) | OperandKind::Metadata(_) => return,
+                };
+                scopes.entry(target).or_insert(function_id);
             };
             // Header operands are module-level users in LLVM's writer, so
             // they do not choose a function scope on their own.
             for (_, block) in function.blocks_in_order() {
                 for inst in &block.insts {
                     for_each_operand(&function.insts[*inst].kind, &mut record);
+                }
+            }
+            while let Some(id) = stack.pop() {
+                if !visited.insert(id) {
+                    continue;
+                }
+                let mut reach = |target: UseListTarget, child: Option<ConstId>| {
+                    scopes.entry(target).or_insert(function_id);
+                    if let Some(child) = child {
+                        stack.push(child);
+                    }
+                };
+                match &self.constant(id).kind {
+                    ConstKind::Aggregate(elements) => {
+                        for element in elements {
+                            if let Some((target, _)) = self.constant_use_key(*element) {
+                                reach(target, Some(*element));
+                            }
+                        }
+                    }
+                    ConstKind::Expr(expr) => {
+                        for_each_const_expr_operand(expr, |value| match value.kind() {
+                            OperandKind::Function(id) => reach(UseListTarget::Function(id), None),
+                            OperandKind::Global(id) => reach(UseListTarget::Global(id), None),
+                            OperandKind::Const(child) => {
+                                if let Some((target, _)) = self.constant_use_key(child) {
+                                    reach(target, Some(child));
+                                }
+                            }
+                            OperandKind::Local(_) | OperandKind::Metadata(_) => {}
+                        })
+                    }
+                    _ => {}
                 }
             }
         }
@@ -8475,6 +8811,37 @@ impl Module {
                 if matches!(op, CastOp::BitCast) && self.constant(value).ty == ty {
                     return Some(value);
                 }
+                // ConstantFoldCastInstruction, before any opcode: poison
+                // stays poison, undef stays undef (zero for the extensions
+                // and integer conversions), and a null value casts to the
+                // null value of the target, except through addrspacecast.
+                // The parser builds an all-zero aggregate as
+                // `zeroinitializer`, so one look at the kind is enough.
+                match self.constant(value).kind {
+                    ConstKind::Poison => return Some(self.const_poison(ty)),
+                    ConstKind::Undef => {
+                        return Some(
+                            if matches!(
+                                op,
+                                CastOp::ZExt | CastOp::SExt | CastOp::UIToFP | CastOp::SIToFP
+                            ) {
+                                self.const_null_value(ty)
+                            } else {
+                                self.const_undef(ty)
+                            },
+                        );
+                    }
+                    ConstKind::Int(0)
+                    | ConstKind::Float(0)
+                    | ConstKind::Float128(0)
+                    | ConstKind::Null
+                    | ConstKind::ZeroInitializer
+                        if *op != CastOp::AddrSpaceCast =>
+                    {
+                        return Some(self.const_null_value(ty));
+                    }
+                    _ => {}
+                }
                 let kind = self.constant(value).kind.clone();
                 match op {
                     CastOp::Trunc | CastOp::ZExt => {
@@ -8538,7 +8905,7 @@ impl Module {
                                 }),
                             )));
                         }
-                        self.fold_vector_bitcast(ty, value)
+                        self.fold_bitcast_value(ty, value)
                     }
                     _ => None,
                 }
@@ -8660,47 +9027,287 @@ impl Module {
         }
     }
 
-    fn fold_vector_bitcast(&mut self, ty: TypeId, value: ConstId) -> Option<ConstId> {
-        let Type::Vector { elem, len, .. } = self.types.get(ty) else {
-            return None;
+    /// The scalar class and vector shape a bitcast sees in `ty`.
+    fn bitcast_shape(&self, ty: TypeId) -> (BitcastScalar, Option<(u32, bool)>) {
+        let (scalar, shape) = match self.types.get(ty) {
+            Type::Vector {
+                elem,
+                len,
+                scalable,
+            } => (*elem, Some((*len, *scalable))),
+            _ => (ty, None),
         };
-        let dest_elem = *elem;
-        let dest_len = *len;
+        let class = match self.types.get(scalar) {
+            Type::Int(bits) => BitcastScalar::Int(*bits),
+            Type::Byte(bits) => BitcastScalar::Byte(*bits),
+            Type::Float(kind) => BitcastScalar::Float(*kind),
+            Type::Pointer(_) => BitcastScalar::Pointer,
+            _ => BitcastScalar::Other,
+        };
+        (class, shape)
+    }
+
+    /// The bits of an integer, byte or floating-point constant, or of the
+    /// one element of a splat of floating-point or byte values (LLVM keeps
+    /// those as ConstantFP and ConstantByte vectors, integer splats as data
+    /// vectors).
+    fn bitcast_source_bits(&self, value: ConstId, splat: bool) -> Option<u128> {
+        let element = if splat {
+            let ConstKind::Aggregate(elements) = &self.constant(value).kind else {
+                return None;
+            };
+            let first = *elements.first()?;
+            if elements.iter().any(|element| *element != first) {
+                return None;
+            }
+            first
+        } else {
+            value
+        };
+        match self.constant(element).kind {
+            ConstKind::Int(bits) | ConstKind::Float128(bits) => Some(bits),
+            ConstKind::Float(bits) => Some(u128::from(bits)),
+            _ => None,
+        }
+    }
+
+    /// A constant of scalar type `ty` (integer, byte or floating point) with
+    /// these bits.
+    fn bitcast_scalar_of_bits(&mut self, ty: TypeId, bits: u128) -> Option<ConstId> {
+        match *self.types.get(ty) {
+            Type::Int(width) | Type::Byte(width) => {
+                Some(self.const_int(ty, bits & int_mask(width)))
+            }
+            Type::Float(kind @ (FloatKind::X86Fp80 | FloatKind::Fp128 | FloatKind::PpcFp128)) => {
+                Some(self.const_float128(ty, bits & int_mask(kind.bits())))
+            }
+            Type::Float(kind) => {
+                Some(self.const_float_bits(ty, (bits & int_mask(kind.bits())) as u64))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `value` is all ones (`isAllOnesValue`): an integer, byte or
+    /// floating-point value with every bit set, or a vector of them.
+    fn bitcast_all_ones(&self, value: ConstId) -> bool {
+        let constant = self.constant(value);
+        // No value above 128 bits is all ones: it does not fit its kind.
+        let width = |ty: TypeId| match self.types.get(ty) {
+            Type::Int(bits) | Type::Byte(bits) => (*bits <= 128).then_some(*bits),
+            Type::Float(kind) => Some(kind.bits()),
+            _ => None,
+        };
+        match &constant.kind {
+            ConstKind::Int(bits) | ConstKind::Float128(bits) => {
+                width(constant.ty).is_some_and(|width| *bits & int_mask(width) == int_mask(width))
+            }
+            ConstKind::Float(bits) => width(constant.ty)
+                .is_some_and(|width| u128::from(*bits) & int_mask(width) == int_mask(width)),
+            ConstKind::Aggregate(elements) => {
+                matches!(self.types.get(constant.ty), Type::Vector { .. })
+                    && elements.first().is_some_and(|first| {
+                        elements.iter().all(|element| element == first)
+                            && self.bitcast_all_ones(*first)
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    /// `getAllOnesValue` for an integer, byte or floating-point type or a
+    /// fixed vector of one. None above 128 bits, the widest value a
+    /// constant holds: the expression stays, and C++ folds it.
+    fn bitcast_all_ones_value(&mut self, ty: TypeId) -> Option<ConstId> {
+        let (scalar, _) = self.bitcast_shape(ty);
+        if matches!(scalar, BitcastScalar::Int(bits) | BitcastScalar::Byte(bits) if bits > 128) {
+            return None;
+        }
+        match *self.types.get(ty) {
+            Type::Vector {
+                elem,
+                len,
+                scalable: false,
+            } => {
+                let element = self.bitcast_scalar_of_bits(elem, u128::MAX)?;
+                Some(self.const_aggregate(ty, vec![element; len as usize]))
+            }
+            _ => self.bitcast_scalar_of_bits(ty, u128::MAX),
+        }
+    }
+
+    /// One element of an element-wise vector bitcast, as
+    /// foldMaybeUndesirableCast folds it: poison, undef and null first.
+    fn fold_bitcast_element(&mut self, ty: TypeId, value: ConstId) -> Option<ConstId> {
+        match self.constant(value).kind {
+            ConstKind::Poison => Some(self.const_poison(ty)),
+            ConstKind::Undef => Some(self.const_undef(ty)),
+            ConstKind::Int(0)
+            | ConstKind::Float(0)
+            | ConstKind::Float128(0)
+            | ConstKind::Null
+            | ConstKind::ZeroInitializer => Some(self.const_null_value(ty)),
+            _ => self.fold_bitcast_value(ty, value),
+        }
+    }
+
+    /// ConstantFoldCastInstruction for a bitcast, after poison, undef, null
+    /// values and casts of casts: vectors of the same element count cast
+    /// element by element, then FoldBitCast. None keeps the expression; an
+    /// element that does not fold keeps the whole vector's expression,
+    /// where LLVM builds a vector of expressions.
+    fn fold_bitcast_value(&mut self, ty: TypeId, value: ConstId) -> Option<ConstId> {
         let source_ty = self.constant(value).ty;
-        let Type::Vector { elem, .. } = self.types.get(source_ty) else {
-            return None;
-        };
-        let source_elem = *elem;
-        let (source_value, all_same) = match &self.constant(value).kind {
-            ConstKind::ZeroInitializer => (0, true),
-            ConstKind::Aggregate(elements) if !elements.is_empty() => {
-                let first = match self.constant(elements[0]).kind {
-                    ConstKind::Int(value) => value,
-                    _ => return None,
+        if source_ty == ty {
+            return Some(value);
+        }
+        let (source, source_shape) = self.bitcast_shape(source_ty);
+        let (target, target_shape) = self.bitcast_shape(ty);
+        if let (Some(source_shape), Some(target_shape)) = (source_shape, target_shape)
+            && source_shape == target_shape
+        {
+            let (len, scalable) = target_shape;
+            let Type::Vector { elem, .. } = *self.types.get(ty) else {
+                return None;
+            };
+            if scalable {
+                return None;
+            }
+            let ConstKind::Aggregate(elements) = &self.constant(value).kind else {
+                return None;
+            };
+            if elements.len() != len as usize {
+                return None;
+            }
+            // Casts back and forth between two types meet the same two
+            // vectors again: without this, n casts of n lanes cost n * n.
+            if let Some(&folded) = self.vector_bitcasts.get(&(value, ty)) {
+                return Some(folded);
+            }
+            let elements = elements.clone();
+            let mut folded = Vec::with_capacity(elements.len());
+            let mut last: Option<(ConstId, ConstId)> = None;
+            for element in elements {
+                let result = match last {
+                    Some((from, to)) if from == element => to,
+                    _ => self.fold_bitcast_element(elem, element)?,
                 };
-                let all_same = elements.iter().all(|elem| {
-                    matches!(self.constant(*elem).kind, ConstKind::Int(value) if value == first)
-                });
-                (first, all_same)
+                last = Some((element, result));
+                folded.push(result);
             }
-            _ => return None,
+            let folded = self.const_aggregate(ty, folded);
+            self.vector_bitcasts.insert((value, ty), folded);
+            return Some(folded);
+        }
+        // FoldBitCast.
+        if target != BitcastScalar::Pointer && self.bitcast_all_ones(value) {
+            return self.bitcast_all_ones_value(ty);
+        }
+        // A scalar cast to a vector becomes a cast of a one-element vector,
+        // which folds when the target has one element too.
+        let to_vector = |module: &mut Self| -> Option<ConstId> {
+            let one = module.types.intern(Type::Vector {
+                elem: source_ty,
+                len: 1,
+                scalable: false,
+            });
+            let vector = module.const_aggregate(one, vec![value]);
+            Some(module.add_constant(Constant::new(
+                ty,
+                ConstKind::Expr(ConstExpr::Cast {
+                    op: CastOp::BitCast,
+                    value: Operand::constant(one, vector),
+                }),
+            )))
         };
-        let source_bits = self.types.get(source_elem).int_bits()?;
-        let dest_bits = self.types.get(dest_elem).int_bits()?;
-        if source_bits == 0 || dest_bits == 0 || source_bits > 128 || dest_bits > 128 {
-            return None;
-        }
-        let source_mask = int_mask(source_bits);
-        let dest_mask = int_mask(dest_bits);
-        let source_value = source_value & source_mask;
-        if all_same && (source_value == 0 || source_value == source_mask) {
-            if source_value == 0 {
-                return Some(self.const_zero(ty));
+        let same_width = |width: u32, scalar: BitcastScalar| match scalar {
+            BitcastScalar::Int(bits) | BitcastScalar::Byte(bits) => bits == width,
+            BitcastScalar::Float(kind) => kind.bits() == width,
+            _ => false,
+        };
+        let target_scalar = target_shape.is_none();
+        // FoldBitCast reads ConstantInt, ConstantByte and ConstantFP values
+        // (and splats of the last two); anything else, an expression above
+        // all, stays as it is.
+        let bits = self.bitcast_source_bits(value, source_shape.is_some())?;
+        match source {
+            // ConstantInt: integer splats are data vectors, so only a scalar.
+            BitcastScalar::Int(width) if source_shape.is_none() => {
+                if !target_scalar {
+                    return to_vector(self);
+                }
+                let fits = match target {
+                    BitcastScalar::Byte(bits) => bits == width,
+                    BitcastScalar::Float(kind) => {
+                        kind != FloatKind::PpcFp128 && kind.bits() == width
+                    }
+                    _ => false,
+                };
+                if fits {
+                    self.bitcast_scalar_of_bits(ty, bits)
+                } else {
+                    None
+                }
             }
-            let element = self.const_int(dest_elem, dest_mask);
-            return Some(self.const_aggregate(ty, vec![element; dest_len as usize]));
+            BitcastScalar::Byte(width) => {
+                if source_shape.is_none() && !target_scalar {
+                    return to_vector(self);
+                }
+                let fits = match target {
+                    BitcastScalar::Int(bits) => bits == width,
+                    BitcastScalar::Float(kind) => {
+                        kind != FloatKind::PpcFp128 && kind.bits() == width
+                    }
+                    _ => false,
+                };
+                // Only a scalar target is left: a vector of the same width
+                // has the same element count, cast above.
+                if fits && target_scalar {
+                    self.bitcast_scalar_of_bits(ty, bits)
+                } else {
+                    None
+                }
+            }
+            BitcastScalar::Float(kind) => {
+                if source_shape.is_none()
+                    && target_scalar
+                    && matches!(target, BitcastScalar::Float(_))
+                {
+                    // Half and bfloat share a width, and so do fp128 and
+                    // ppc_fp128. llvm-rs keeps a ppc_fp128's two doubles in
+                    // the other order from its APInt, so they swap halves.
+                    let BitcastScalar::Float(target_kind) = target else {
+                        return None;
+                    };
+                    let mut bits = bits;
+                    if kind == FloatKind::PpcFp128 {
+                        bits = bits.rotate_left(64);
+                    }
+                    if target_kind == FloatKind::PpcFp128 {
+                        bits = bits.rotate_left(64);
+                    }
+                    return self.bitcast_scalar_of_bits(ty, bits);
+                }
+                if source_shape.is_none() && !target_scalar {
+                    return to_vector(self);
+                }
+                // C++ keeps a scalar ppc_fp128 as it is (`isPPC_FP128Ty` is
+                // false for a vector of one).
+                let mut bits = bits;
+                if kind == FloatKind::PpcFp128 {
+                    source_shape?;
+                    bits = bits.rotate_left(64);
+                }
+                let fits = matches!(target, BitcastScalar::Int(_) | BitcastScalar::Byte(_))
+                    && same_width(kind.bits(), target);
+                if fits && target_scalar {
+                    self.bitcast_scalar_of_bits(ty, bits)
+                } else {
+                    None
+                }
+            }
+            _ => None,
         }
-        None
     }
 
     /// Reserves a constant slot without uniquing it.
@@ -8734,6 +9341,27 @@ impl Module {
         self.add_constant(Constant::new(ty, ConstKind::Null))
     }
 
+    /// `Constant::getNullValue`: 0, +0.0, `null`, or `zeroinitializer`, as
+    /// the bitcode reader's null record builds them (a vector of pointers
+    /// is `null`, printed as a splat).
+    pub fn const_null_value(&mut self, ty: TypeId) -> ConstId {
+        match self.types.get(ty) {
+            Type::Int(_) | Type::Byte(_) => self.const_int(ty, 0),
+            Type::Float(FloatKind::X86Fp80 | FloatKind::Fp128 | FloatKind::PpcFp128) => {
+                self.const_float128(ty, 0)
+            }
+            Type::Float(_) => self.const_float_bits(ty, 0),
+            Type::Vector { elem, .. } if matches!(self.types.get(*elem), Type::Pointer(_)) => {
+                self.const_null(ty)
+            }
+            Type::Array { .. }
+            | Type::Struct { .. }
+            | Type::Vector { .. }
+            | Type::Target { .. } => self.const_zero(ty),
+            _ => self.const_null(ty),
+        }
+    }
+
     /// Creates an `undef` constant.
     pub fn const_undef(&mut self, ty: TypeId) -> ConstId {
         self.add_constant(Constant::new(ty, ConstKind::Undef))
@@ -8756,6 +9384,10 @@ impl Module {
 
     /// Creates a wide floating-point constant from raw bits.
     pub fn const_float128(&mut self, ty: TypeId, bits: u128) -> ConstId {
+        let bits = match self.types.get(ty) {
+            Type::Float(FloatKind::X86Fp80) => crate::float::canonical_x86_fp80(bits),
+            _ => bits,
+        };
         self.add_constant(Constant::new(ty, ConstKind::Float128(bits)))
     }
 
@@ -9008,7 +9640,7 @@ mod tests {
         let pair = module.types.vector(ptr, 2, false);
         assert_eq!(module.type_bit_width(ptr), Some(64));
         assert_eq!(module.type_store_size(pair), 16);
-        module.data_layout = Some("e-p:32:32".into());
+        module.set_data_layout(Some("e-p:32:32".into()));
         assert_eq!(module.type_bit_width(ptr), Some(32));
         assert_eq!(module.type_bit_width(pair), Some(64));
         assert_eq!(module.type_store_size(pair), 8);
@@ -9379,7 +10011,7 @@ mod tests {
         let i64_ty = module.types.int(64);
         assert_eq!(module.abi_alignment(i64_ty), 4);
         assert_eq!(module.preferred_alignment(i64_ty), 8);
-        module.data_layout = Some("e-i128:128:128".to_string());
+        module.set_data_layout(Some("e-i128:128:128".to_string()));
         assert_eq!(module.abi_alignment(i128_ty), 16);
         assert_eq!(module.preferred_alignment(i128_ty), 16);
     }
@@ -9387,7 +10019,7 @@ mod tests {
     #[test]
     fn packed_struct_abi_alignment_is_one() {
         let mut module = Module::new();
-        module.data_layout = Some("e-a:64:64".to_string());
+        module.set_data_layout(Some("e-a:64:64".to_string()));
         let i32_ty = module.types.int(32);
         let packed = module.types.intern(Type::Struct {
             fields: vec![i32_ty],
@@ -9402,7 +10034,7 @@ mod tests {
         assert_eq!(module.abi_alignment(packed), 1);
         assert_eq!(module.preferred_alignment(packed), 8);
         assert_eq!(module.abi_alignment(unpacked), 8);
-        module.data_layout = Some("e-a:64:64-p1:128:128".to_string());
+        module.set_data_layout(Some("e-a:64:64-p1:128:128".to_string()));
         let pointer = module.types.pointer_in(1);
         let packed_pointer = module.types.intern(Type::Struct {
             fields: vec![pointer],
@@ -9416,7 +10048,7 @@ mod tests {
     #[test]
     fn array_gep_stride_uses_element_allocation_size() {
         let mut module = Module::new();
-        module.data_layout = Some("e-i32:64".to_string());
+        module.set_data_layout(Some("e-i32:64".to_string()));
         let i32_ty = module.types.int(32);
         let array = module.types.array(i32_ty, 2);
         assert_eq!(module.type_alloc_size(i32_ty), 8);
@@ -9658,11 +10290,11 @@ mod tests {
         let mut module = Module::new();
         let ptr = module.types.pointer();
         assert_eq!(module.type_bit_width(ptr), Some(64));
-        module.data_layout = Some("e-p:32:32".to_string());
+        module.set_data_layout(Some("e-p:32:32".to_string()));
         assert_eq!(module.type_bit_width(ptr), Some(32));
         let vector = module.types.vector(ptr, 2, false);
         assert_eq!(module.type_store_size(vector), 8);
-        module.data_layout = Some("e-p:64:64".to_string());
+        module.set_data_layout(Some("e-p:64:64".to_string()));
         assert_eq!(module.type_bit_width(ptr), Some(64));
         assert_eq!(module.type_store_size(vector), 16);
     }
@@ -9697,7 +10329,7 @@ mod tests {
         assert_eq!(module.type_store_size(image), 8);
         assert_eq!(module.abi_alignment(image), 8);
 
-        module.data_layout = Some("e-p:32:32".to_string());
+        module.set_data_layout(Some("e-p:32:32".to_string()));
         assert_eq!(module.type_store_size(image), 4);
         assert_eq!(module.abi_alignment(image), 4);
         assert_eq!(module.preferred_alignment(image), 4);
@@ -9746,7 +10378,7 @@ mod tests {
     #[test]
     fn vector_alignment_respects_element_alignment_flag() {
         let mut module = Module::new();
-        module.data_layout = Some("e-i32:64-ve".to_string());
+        module.set_data_layout(Some("e-i32:64-ve".to_string()));
         let i32_ty = module.types.int(32);
         let vector = module.types.intern(Type::Vector {
             elem: i32_ty,
@@ -9756,15 +10388,15 @@ mod tests {
         assert_eq!(module.abi_alignment(vector), 8);
         assert_eq!(module.preferred_alignment(vector), 8);
 
-        module.data_layout = Some("e-i32:64".to_string());
+        module.set_data_layout(Some("e-i32:64".to_string()));
         assert_eq!(module.abi_alignment(vector), 16);
         assert_eq!(module.preferred_alignment(vector), 16);
 
-        module.data_layout = Some("e-i32:64-v128:32".to_string());
+        module.set_data_layout(Some("e-i32:64-v128:32".to_string()));
         assert_eq!(module.abi_alignment(vector), 4);
         assert_eq!(module.preferred_alignment(vector), 4);
 
-        module.data_layout = Some("e-i32:64-v128:32-ve".to_string());
+        module.set_data_layout(Some("e-i32:64-v128:32-ve".to_string()));
         assert_eq!(module.abi_alignment(vector), 4);
         assert_eq!(module.preferred_alignment(vector), 4);
 
@@ -9774,9 +10406,9 @@ mod tests {
             len: 4,
             scalable: false,
         });
-        module.data_layout = Some("e-i32:64-ve".to_string());
+        module.set_data_layout(Some("e-i32:64-ve".to_string()));
         assert_eq!(module.abi_alignment(vector), 8);
-        module.data_layout = Some("e-i32:64".to_string());
+        module.set_data_layout(Some("e-i32:64".to_string()));
         assert_eq!(module.abi_alignment(vector), 16);
 
         let float_ty = module.types.float(FloatKind::Float);
@@ -9785,7 +10417,7 @@ mod tests {
             len: 1,
             scalable: false,
         });
-        module.data_layout = Some("e-i32:64-ve".to_string());
+        module.set_data_layout(Some("e-i32:64-ve".to_string()));
         assert_eq!(module.abi_alignment(float_vector), 4);
         assert_eq!(module.preferred_alignment(float_vector), 4);
 
@@ -9795,11 +10427,11 @@ mod tests {
             len: 1,
             scalable: false,
         });
-        module.data_layout = Some("e-p:64:64-p1:32:32-ve".to_string());
+        module.set_data_layout(Some("e-p:64:64-p1:32:32-ve".to_string()));
         assert_eq!(module.abi_alignment(ptr_vector), 4);
         assert_eq!(module.preferred_alignment(ptr_vector), 4);
 
-        module.data_layout = Some("e-f32:64-f32:32-ve".to_string());
+        module.set_data_layout(Some("e-f32:64-f32:32-ve".to_string()));
         assert_eq!(module.abi_alignment(float_vector), 4);
         assert_eq!(module.preferred_alignment(float_vector), 4);
     }
@@ -9807,8 +10439,9 @@ mod tests {
     #[test]
     fn layout_spellings_normalize_and_keep_last_entry() {
         let mut module = Module::new();
-        module.data_layout =
-            Some("e-p0:32:32-p0:32:64-p:32:32-f32:32-f32:64-f032:32-a:64:64-a0:32:32".to_string());
+        module.set_data_layout(Some(
+            "e-p0:32:32-p0:32:64-p:32:32-f32:32-f32:64-f032:32-a:64:64-a0:32:32".to_string(),
+        ));
         let ptr = module.types.pointer_in(0);
         assert_eq!(module.pointer_size(0), 4);
         assert_eq!(module.abi_alignment(ptr), 4);
@@ -9843,7 +10476,7 @@ mod tests {
     #[test]
     fn pointer_width_and_flags_are_preserved() {
         let mut module = Module::new();
-        module.data_layout = Some("e-p0:36:32-v64:256".to_string());
+        module.set_data_layout(Some("e-p0:36:32-v64:256".to_string()));
         let ptr2 = module.types.pointer_in(2);
         assert_eq!(module.pointer_size(2), 5);
         assert_eq!(module.pointer_bits(2), 36);
@@ -9856,11 +10489,11 @@ mod tests {
         assert_eq!(module.type_bit_width(vector), Some(72));
         assert_eq!(module.abi_alignment(vector), 16);
 
-        module.data_layout = Some("e-p0:32:32".to_string());
+        module.set_data_layout(Some("e-p0:32:32".to_string()));
         let ptr1 = module.types.pointer_in(1);
         assert_eq!(module.abi_alignment(ptr1), 4);
 
-        module.data_layout = Some("e-p0:32:32-pe200:64:64:64:32".to_string());
+        module.set_data_layout(Some("e-p0:32:32-pe200:64:64:64:32".to_string()));
         let ptr200 = module.types.pointer_in(200);
         assert_eq!(module.pointer_size(200), 8);
         assert_eq!(module.abi_alignment(ptr200), 8);
@@ -9870,7 +10503,7 @@ mod tests {
     #[test]
     fn vector_override_precedes_element_alignment() {
         let mut module = Module::new();
-        module.data_layout = Some("e-i32:64-v128:32-ve".to_string());
+        module.set_data_layout(Some("e-i32:64-v128:32-ve".to_string()));
         let i32_ty = module.types.int(32);
         let vector = module.types.intern(Type::Vector {
             elem: i32_ty,
@@ -9884,7 +10517,7 @@ mod tests {
     #[test]
     fn spirv_type_array_uses_padded_element_stride() {
         let mut module = Module::new();
-        module.data_layout = Some("e-i64:128".to_string());
+        module.set_data_layout(Some("e-i64:128".to_string()));
         let ty = module.types.intern(Type::Target {
             name: "spirv.Type".into(),
             types: Vec::new(),
@@ -10015,7 +10648,7 @@ mod tests {
                 kind: crate::debug::DebugKind::Generic {
                     tag: 1,
                     header: None,
-                    operands,
+                    operands: operands.into_iter().map(Some).collect(),
                 },
             })))
         };
@@ -10498,7 +11131,7 @@ fn is_supported_cast_op(op: CastOp) -> bool {
     )
 }
 
-fn for_each_const_expr_operand(expr: &ConstExpr, mut visit: impl FnMut(&Operand)) {
+pub(crate) fn for_each_const_expr_operand(expr: &ConstExpr, mut visit: impl FnMut(&Operand)) {
     match expr {
         ConstExpr::Gep(gep) => {
             visit(&gep.ptr);
@@ -10879,15 +11512,15 @@ pub(crate) fn for_each_operand(kind: &InstKind, mut visit: impl FnMut(&Operand))
     }
 }
 
-fn collect_function_uses(
-    module: &Module,
-    targets: &FastHashSet<FuncId>,
-) -> FastHashMap<FuncId, Vec<UseEdge>> {
-    let mut uses: FastHashMap<FuncId, Vec<UseEdge>> = FastHashMap::default();
-    let requested: FastHashSet<(UseListTarget, Option<FuncId>)> = targets
-        .iter()
-        .map(|id| (UseListTarget::Function(*id), None))
-        .collect();
+fn collect_function_uses(module: &Module, targets: &FastHashSet<FuncId>) -> Vec<Vec<UseEdge>> {
+    let mut uses: Vec<Vec<UseEdge>> = vec![Vec::new(); module.functions.len()];
+    let mut requested: FastHashSet<(UseListTarget, Option<FuncId>)> = FastHashSet::default();
+    requested.reserve(targets.len());
+    requested.extend(
+        targets
+            .iter()
+            .map(|id| (UseListTarget::Function(*id), None)),
+    );
     let mut globals: Vec<GlobalId> = module
         .globals
         .iter()
@@ -10907,13 +11540,13 @@ fn collect_function_uses(
         if let ConstKind::Function(id) = module.constant(init).kind
             && targets.contains(&id)
         {
-            uses.entry(id).or_default().push(UseEdge::Global(global));
+            uses[id.index()].push(UseEdge::Global(global));
         }
         let mut nested = Vec::new();
         module.collect_constant_use_edges(init, &requested, &mut visited_constants, &mut nested);
         for (key, edge) in nested {
             if let (UseListTarget::Function(id), None) = key {
-                uses.entry(id).or_default().push(edge);
+                uses[id.index()].push(edge);
             }
         }
     }
@@ -10928,9 +11561,7 @@ fn collect_function_uses(
                 && let OperandKind::Function(id) = operand.kind()
                 && targets.contains(&id)
             {
-                uses.entry(id)
-                    .or_default()
-                    .push(UseEdge::FunctionPart { function, part });
+                uses[id.index()].push(UseEdge::FunctionPart { function, part });
             }
         }
         for (_, block) in value.blocks_in_order() {
@@ -10940,7 +11571,7 @@ fn collect_function_uses(
                     if let OperandKind::Function(id) = operand.kind()
                         && targets.contains(&id)
                     {
-                        uses.entry(id).or_default().push(UseEdge::Operand {
+                        uses[id.index()].push(UseEdge::Operand {
                             function,
                             inst: *inst,
                             operand: operand_index,
@@ -10957,6 +11588,17 @@ fn collect_function_uses(
 /// Adds the default layout entries that the assembly writer always
 /// prints, so textual and bitcode round trips agree with `llvm-dis`.
 impl Module {
+    /// The module's data layout string, if it has one.
+    pub fn data_layout(&self) -> Option<&str> {
+        self.data_layout.as_deref()
+    }
+
+    /// Replaces the data layout and invalidates every layout-keyed cache.
+    pub fn set_data_layout(&mut self, layout: Option<String>) {
+        self.data_layout = layout;
+        self.layout_generation = self.layout_generation.wrapping_add(1);
+    }
+
     /// Returns the data layout's default program address space.
     pub fn program_address_space(&self) -> u32 {
         self.data_layout
@@ -11080,12 +11722,11 @@ impl Module {
             .unwrap_or((1, 8))
     }
 
-    /// A cheap fingerprint of the public `data_layout` field. The cache cannot
-    /// observe direct writes to it, so every lookup checks this.
+    /// Identifies the current data layout for the caches. It changes on every
+    /// [`Module::set_data_layout`], so a lookup costs O(1) however long the
+    /// layout string is.
     fn layout_fingerprint(&self) -> u64 {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        self.data_layout.hash(&mut hasher);
-        hasher.finish()
+        self.layout_generation
     }
 
     pub(crate) fn type_bit_width(&self, ty: TypeId) -> Option<u64> {
@@ -11988,6 +12629,16 @@ fn operand_const_id(operand: Operand) -> Option<ConstId> {
         OperandKind::Const(id) => Some(id),
         _ => None,
     }
+}
+
+/// What a bitcast sees in a type's scalar.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BitcastScalar {
+    Int(u32),
+    Byte(u32),
+    Float(FloatKind),
+    Pointer,
+    Other,
 }
 
 fn int_mask(bits: u32) -> u128 {

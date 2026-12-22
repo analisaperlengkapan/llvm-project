@@ -1,120 +1,128 @@
 //! Shared textual attribute semantics used by the parser, verifier, and
 //! bitcode layer.
 
+/// Attribute::canUseAsFnAttr: the attribute's `FnAttr` property.
+pub const FN_ATTR: u8 = 1;
+/// Attribute::canUseAsParamAttr: the attribute's `ParamAttr` property.
+pub const PARAM_ATTR: u8 = 2;
+/// Attribute::canUseAsRetAttr: the attribute's `RetAttr` property.
+pub const RET_ATTR: u8 = 4;
+
 /// The attribute keywords of `llvm/include/llvm/IR/Attributes.td` (enum, int,
 /// type and constant-range attributes): the identifiers `tokenToAttribute`
-/// in LLParser maps to an attribute. Sorted; `attribute_keywords_match_the_oracle`
-/// checks the list against the file.
-pub const ATTRIBUTE_KEYWORDS: &[&str] = &[
-    "align",
-    "alignstack",
-    "allocalign",
-    "allockind",
-    "allocptr",
-    "allocsize",
-    "alwaysinline",
-    "alwaysuniform",
-    "builtin",
-    "byref",
-    "byval",
-    "captures",
-    "cold",
-    "convergent",
-    "coro_elide_safe",
-    "coro_only_destroy_when_complete",
-    "dead_on_return",
-    "dead_on_unwind",
-    "denormal_fpenv",
-    "dereferenceable",
-    "dereferenceable_or_null",
-    "disable_sanitizer_instrumentation",
-    "elementtype",
-    "flatten",
-    "fn_ret_thunk_extern",
-    "hot",
-    "hybrid_patchable",
-    "immarg",
-    "inalloca",
-    "initializes",
-    "inlinehint",
-    "inreg",
-    "jumptable",
-    "likely_module_local",
-    "memory",
-    "minsize",
-    "mustprogress",
-    "naked",
-    "nest",
-    "noalias",
-    "nobuiltin",
-    "nocallback",
-    "nocf_check",
-    "nocreateundeforpoison",
-    "nodivergencesource",
-    "noduplicate",
-    "noext",
-    "nofpclass",
-    "nofree",
-    "nofreeobj",
-    "noimplicitfloat",
-    "noinline",
-    "noipa",
-    "nomerge",
-    "nonlazybind",
-    "nonnull",
-    "nooutline",
-    "noprofile",
-    "norecurse",
-    "noredzone",
-    "noreturn",
-    "nosanitize_bounds",
-    "nosanitize_coverage",
-    "nosync",
-    "noundef",
-    "nounwind",
-    "null_pointer_is_valid",
-    "optdebug",
-    "optforfuzzing",
-    "optnone",
-    "optsize",
-    "preallocated",
-    "presplitcoroutine",
-    "range",
-    "readnone",
-    "readonly",
-    "returned",
-    "returns_twice",
-    "safestack",
-    "sanitize_address",
-    "sanitize_alloc_token",
-    "sanitize_concurrency",
-    "sanitize_hwaddress",
-    "sanitize_memory",
-    "sanitize_memtag",
-    "sanitize_numerical_stability",
-    "sanitize_realtime",
-    "sanitize_realtime_blocking",
-    "sanitize_thread",
-    "sanitize_type",
-    "shadowcallstack",
-    "signext",
-    "skipprofile",
-    "speculatable",
-    "speculative_load_hardening",
-    "sret",
-    "ssp",
-    "sspreq",
-    "sspstrong",
-    "strictfp",
-    "swiftasync",
-    "swifterror",
-    "swiftself",
-    "uwtable",
-    "vscale_range",
-    "willreturn",
-    "writable",
-    "writeonly",
-    "zeroext",
+/// in LLParser maps to an attribute, with the places each may appear
+/// ([`FN_ATTR`], [`PARAM_ATTR`], [`RET_ATTR`]). Sorted;
+/// `attribute_keywords_match_the_oracle` checks the table against the file.
+pub const ATTRIBUTE_KEYWORDS: &[(&str, u8)] = &[
+    ("align", PARAM_ATTR | RET_ATTR),
+    ("alignstack", FN_ATTR | PARAM_ATTR | RET_ATTR),
+    ("allocalign", PARAM_ATTR),
+    ("allockind", FN_ATTR),
+    ("allocptr", PARAM_ATTR),
+    ("allocsize", FN_ATTR),
+    ("alwaysinline", FN_ATTR),
+    ("alwaysuniform", FN_ATTR),
+    ("builtin", FN_ATTR),
+    ("byref", PARAM_ATTR),
+    ("byval", PARAM_ATTR),
+    ("captures", PARAM_ATTR),
+    ("cold", FN_ATTR),
+    ("convergent", FN_ATTR),
+    ("coro_elide_safe", FN_ATTR),
+    ("coro_only_destroy_when_complete", FN_ATTR),
+    ("dead_on_return", PARAM_ATTR),
+    ("dead_on_unwind", PARAM_ATTR),
+    ("denormal_fpenv", FN_ATTR),
+    ("dereferenceable", PARAM_ATTR | RET_ATTR),
+    ("dereferenceable_or_null", PARAM_ATTR | RET_ATTR),
+    ("disable_sanitizer_instrumentation", FN_ATTR),
+    ("elementtype", PARAM_ATTR | RET_ATTR),
+    ("flatten", FN_ATTR),
+    ("fn_ret_thunk_extern", FN_ATTR),
+    ("hot", FN_ATTR),
+    ("hybrid_patchable", FN_ATTR),
+    ("immarg", PARAM_ATTR),
+    ("inalloca", PARAM_ATTR),
+    ("initializes", PARAM_ATTR),
+    ("inlinehint", FN_ATTR),
+    ("inreg", PARAM_ATTR | RET_ATTR),
+    ("jumptable", FN_ATTR),
+    ("likely_module_local", FN_ATTR),
+    ("memory", FN_ATTR),
+    ("minsize", FN_ATTR),
+    ("mustprogress", FN_ATTR),
+    ("naked", FN_ATTR),
+    ("nest", PARAM_ATTR),
+    ("noalias", PARAM_ATTR | RET_ATTR),
+    ("nobuiltin", FN_ATTR),
+    ("nocallback", FN_ATTR),
+    ("nocf_check", FN_ATTR),
+    ("nocreateundeforpoison", FN_ATTR),
+    ("nodivergencesource", FN_ATTR),
+    ("noduplicate", FN_ATTR),
+    ("noext", PARAM_ATTR | RET_ATTR),
+    ("nofpclass", PARAM_ATTR | RET_ATTR),
+    ("nofree", FN_ATTR | PARAM_ATTR),
+    ("nofreeobj", PARAM_ATTR | RET_ATTR),
+    ("noimplicitfloat", FN_ATTR),
+    ("noinline", FN_ATTR),
+    ("noipa", FN_ATTR),
+    ("nomerge", FN_ATTR),
+    ("nonlazybind", FN_ATTR),
+    ("nonnull", PARAM_ATTR | RET_ATTR),
+    ("nooutline", FN_ATTR),
+    ("noprofile", FN_ATTR),
+    ("norecurse", FN_ATTR),
+    ("noredzone", FN_ATTR),
+    ("noreturn", FN_ATTR),
+    ("nosanitize_bounds", FN_ATTR),
+    ("nosanitize_coverage", FN_ATTR),
+    ("nosync", FN_ATTR),
+    ("noundef", PARAM_ATTR | RET_ATTR),
+    ("nounwind", FN_ATTR),
+    ("null_pointer_is_valid", FN_ATTR),
+    ("optdebug", FN_ATTR),
+    ("optforfuzzing", FN_ATTR),
+    ("optnone", FN_ATTR),
+    ("optsize", FN_ATTR),
+    ("preallocated", FN_ATTR | PARAM_ATTR),
+    ("presplitcoroutine", FN_ATTR),
+    ("range", PARAM_ATTR | RET_ATTR),
+    ("readnone", PARAM_ATTR),
+    ("readonly", PARAM_ATTR),
+    ("returned", PARAM_ATTR),
+    ("returns_twice", FN_ATTR),
+    ("safestack", FN_ATTR),
+    ("sanitize_address", FN_ATTR),
+    ("sanitize_alloc_token", FN_ATTR),
+    ("sanitize_concurrency", FN_ATTR),
+    ("sanitize_hwaddress", FN_ATTR),
+    ("sanitize_memory", FN_ATTR),
+    ("sanitize_memtag", FN_ATTR),
+    ("sanitize_numerical_stability", FN_ATTR),
+    ("sanitize_realtime", FN_ATTR),
+    ("sanitize_realtime_blocking", FN_ATTR),
+    ("sanitize_thread", FN_ATTR),
+    ("sanitize_type", FN_ATTR),
+    ("shadowcallstack", FN_ATTR),
+    ("signext", PARAM_ATTR | RET_ATTR),
+    ("skipprofile", FN_ATTR),
+    ("speculatable", FN_ATTR),
+    ("speculative_load_hardening", FN_ATTR),
+    ("sret", PARAM_ATTR),
+    ("ssp", FN_ATTR),
+    ("sspreq", FN_ATTR),
+    ("sspstrong", FN_ATTR),
+    ("strictfp", FN_ATTR),
+    ("swiftasync", PARAM_ATTR),
+    ("swifterror", PARAM_ATTR),
+    ("swiftself", PARAM_ATTR),
+    ("uwtable", FN_ATTR),
+    ("vscale_range", FN_ATTR),
+    ("willreturn", FN_ATTR),
+    ("writable", PARAM_ATTR),
+    ("writeonly", PARAM_ATTR),
+    ("zeroext", PARAM_ATTR | RET_ATTR),
 ];
 
 /// Keywords that LLParser's `upgradeMemoryAttr` turns into `memory(...)`.
@@ -129,7 +137,18 @@ pub const LEGACY_MEMORY_KEYWORDS: &[&str] = &[
 
 /// Whether LLParser accepts `name` as an attribute keyword.
 pub fn is_attribute_keyword(name: &str) -> bool {
-    ATTRIBUTE_KEYWORDS.binary_search(&name).is_ok() || LEGACY_MEMORY_KEYWORDS.contains(&name)
+    attribute_positions(name).is_some() || LEGACY_MEMORY_KEYWORDS.contains(&name)
+}
+
+/// The places ([`FN_ATTR`], [`PARAM_ATTR`], [`RET_ATTR`]) where the
+/// attribute keyword `name` may appear, or `None` when LLParser's
+/// `tokenToAttribute` does not know it.
+pub fn attribute_positions(name: &str) -> Option<u8> {
+    // The parser asks once per attribute it reads, so a hash lookup instead
+    // of a binary search over 109 strings.
+    static POSITIONS: std::sync::LazyLock<llvm_rust_support::FastHashMap<&'static str, u8>> =
+        std::sync::LazyLock::new(|| ATTRIBUTE_KEYWORDS.iter().copied().collect());
+    POSITIONS.get(name).copied()
 }
 
 /// Parses `name(first)` or `name(first, second)` into its integer operands.
@@ -165,11 +184,10 @@ pub const ALLOCKIND_ZEROED: u64 = 16;
 /// Bit for `allockind("aligned")`.
 pub const ALLOCKIND_ALIGNED: u64 = 32;
 
-/// Parses an `allockind("...")` spelling into LLVM's allocation-kind mask.
-///
-/// Returns `None` for unknown names or for invalid combinations:
-/// exactly one of alloc, realloc, and free is required; free cannot carry a
-/// modifier; and zeroed and uninitialized are mutually exclusive.
+/// Parses an `allockind("...")` spelling into LLVM's allocation-kind mask,
+/// as LLParser::parseAllocKind does: every name must be known and at least
+/// one given. Which combinations are valid is the verifier's question
+/// (`allockind_errors`), as in C++.
 pub fn parse_allockind(text: &str) -> Option<u64> {
     let inner = text
         .trim()
@@ -179,33 +197,52 @@ pub fn parse_allockind(text: &str) -> Option<u64> {
     let inner = inner.strip_prefix('"')?.strip_suffix('"')?;
     let mut mask = 0u64;
     for name in inner.split(',') {
-        let bit = match name.trim() {
-            "alloc" => ALLOCKIND_ALLOC,
-            "realloc" => ALLOCKIND_REALLOC,
-            "free" => ALLOCKIND_FREE,
-            "uninitialized" => ALLOCKIND_UNINITIALIZED,
-            "zeroed" => ALLOCKIND_ZEROED,
-            "aligned" => ALLOCKIND_ALIGNED,
-            _ => return None,
-        };
-        mask |= bit;
+        mask |= allockind_bit(name)?;
     }
+    (mask != 0).then_some(mask)
+}
+
+/// The mask bit of one allockind name.
+pub fn allockind_bit(name: &str) -> Option<u64> {
+    Some(match name {
+        "alloc" => ALLOCKIND_ALLOC,
+        "realloc" => ALLOCKIND_REALLOC,
+        "free" => ALLOCKIND_FREE,
+        "uninitialized" => ALLOCKIND_UNINITIALIZED,
+        "zeroed" => ALLOCKIND_ZEROED,
+        "aligned" => ALLOCKIND_ALIGNED,
+        _ => return None,
+    })
+}
+
+/// The Verifier's allockind checks on a mask, in its order: exactly one of
+/// alloc, realloc and free; no modifier on free; free returns void or an
+/// integer (`returns_void_or_int`); not both zeroed and uninitialized.
+pub fn allockind_errors(mask: u64, returns_void_or_int: bool) -> Vec<&'static str> {
+    let mut errors = Vec::new();
     let primary = mask & (ALLOCKIND_ALLOC | ALLOCKIND_REALLOC | ALLOCKIND_FREE);
     if !matches!(
         primary,
         ALLOCKIND_ALLOC | ALLOCKIND_REALLOC | ALLOCKIND_FREE
     ) {
-        return None;
+        errors.push("'allockind()' requires exactly one of alloc, realloc, and free");
     }
-    if mask & ALLOCKIND_FREE != 0
-        && mask & (ALLOCKIND_UNINITIALIZED | ALLOCKIND_ZEROED | ALLOCKIND_ALIGNED) != 0
+    if primary == ALLOCKIND_FREE {
+        if mask & (ALLOCKIND_UNINITIALIZED | ALLOCKIND_ZEROED | ALLOCKIND_ALIGNED) != 0 {
+            errors.push(
+                "'allockind(\"free\")' doesn't allow uninitialized, zeroed, or aligned modifiers.",
+            );
+        }
+        if !returns_void_or_int {
+            errors.push("'allockind(\"free\")' requires a void or integer return type");
+        }
+    }
+    if mask & (ALLOCKIND_UNINITIALIZED | ALLOCKIND_ZEROED)
+        == ALLOCKIND_UNINITIALIZED | ALLOCKIND_ZEROED
     {
-        return None;
+        errors.push("'allockind()' can't be both zeroed and uninitialized");
     }
-    if mask & ALLOCKIND_UNINITIALIZED != 0 && mask & ALLOCKIND_ZEROED != 0 {
-        return None;
-    }
-    Some(mask)
+    errors
 }
 
 /// Formats an allocation-kind mask as LLVM's canonical `allockind("...")`.
@@ -366,15 +403,28 @@ mod tests {
             ]
             .iter()
             .any(|prefix| class.starts_with(prefix));
-            if let Some(name) = class
+            if let Some((name, rest)) = class
                 .split_once('<')
                 .map(|(_, rest)| rest.trim_start())
                 .and_then(|rest| rest.strip_prefix('"'))
                 .and_then(|rest| rest.split_once('"'))
-                .map(|(name, _)| name)
                 .filter(|_| is_keyword)
             {
-                names.push(name);
+                // The property list: `[FnAttr, ParamAttr]`.
+                let properties = rest
+                    .split_once('[')
+                    .and_then(|(_, rest)| rest.split_once(']'))
+                    .map_or("", |(list, _)| list);
+                let mut positions = 0;
+                for property in properties.split(',').map(str::trim) {
+                    positions |= match property {
+                        "FnAttr" => FN_ATTR,
+                        "ParamAttr" => PARAM_ATTR,
+                        "RetAttr" => RET_ATTR,
+                        _ => 0,
+                    };
+                }
+                names.push((name, positions));
             }
         }
         names.sort_unstable();
@@ -388,7 +438,8 @@ mod tests {
     }
 
     use super::{
-        ATTRIBUTE_KEYWORDS, ParsedMemory, allockind_text, is_absent_vscale_range, parse_allockind,
+        ALLOCKIND_FREE, ATTRIBUTE_KEYWORDS, FN_ATTR, PARAM_ATTR, ParsedMemory, RET_ATTR,
+        allockind_errors, allockind_text, is_absent_vscale_range, parse_allockind,
         parse_memory_attribute_parts, parse_u32_pair,
     };
 
@@ -400,12 +451,20 @@ mod tests {
             Some(49)
         );
         assert_eq!(allockind_text(49), "allockind(\"alloc,zeroed,aligned\")");
-        assert_eq!(parse_allockind("allockind(\"alloc,free\")"), None);
-        assert_eq!(parse_allockind("allockind(\"free,zeroed\")"), None);
-        assert_eq!(
-            parse_allockind("allockind(\"alloc,zeroed,uninitialized\")"),
-            None
-        );
+        // Unknown and missing names do not parse; invalid combinations do,
+        // and the verifier rejects them.
+        assert_eq!(parse_allockind("allockind(\"fjord\")"), None);
+        assert_eq!(parse_allockind("allockind(\"\")"), None);
+        for (text, errors) in [
+            ("allockind(\"alloc,free\")", 1),
+            ("allockind(\"free,zeroed\")", 1),
+            ("allockind(\"alloc,zeroed,uninitialized\")", 1),
+            ("allockind(\"aligned\")", 1),
+        ] {
+            let mask = parse_allockind(text).expect(text);
+            assert_eq!(allockind_errors(mask, true).len(), errors, "{text}");
+        }
+        assert_eq!(allockind_errors(ALLOCKIND_FREE, false).len(), 1);
         assert_eq!(parse_allockind("allockind(\"bogus\")"), None);
     }
 

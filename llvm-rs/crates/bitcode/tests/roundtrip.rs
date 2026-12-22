@@ -1759,9 +1759,10 @@ fn missing_debug_version_drops_attachments_on_bitcode_read() {
 
 #[test]
 fn distinct_wide_parameter_lists_survive_content_deduplication() {
+    // LLParser takes no attribute group in a parameter list: the wide lists
+    // are written out.
     let source = r#"
-attributes #0 = { nounwind "a" "b" "c" "d" "e" "f" "g" "h" "i" }
-declare void @f(ptr noundef #0, ptr noundef #0, ptr nonnull #0)
+declare void @f(ptr noundef "a" "b" "c" "d" "e" "f" "g" "h" "i", ptr noundef "a" "b" "c" "d" "e" "f" "g" "h" "i", ptr nonnull "a" "b" "c" "d" "e" "f" "g" "h" "i")
 "#;
     let mut module = parse_module(source).expect("parse wide parameter lists");
     verify_module(&module).expect("verify wide parameter lists");
@@ -2386,22 +2387,20 @@ lpad:
 }
 
 #[test]
-fn numbered_metadata_strings_survive_bitcode() {
+fn equal_metadata_strings_survive_bitcode() {
     let source = r#"
 !named = !{!0}
-!0 = !{!1, !2}
-!1 = !"same"
-!2 = !"same"
+!0 = !{!"same", !"same"}
 "#;
-    let mut module = parse_module(source).expect("parse numbered metadata strings");
-    let bytes = write_bitcode(&mut module).expect("write numbered metadata strings");
-    let read = read_bitcode(&bytes).expect("read numbered metadata strings");
+    let mut module = parse_module(source).expect("parse metadata strings");
+    let bytes = write_bitcode(&mut module).expect("write metadata strings");
+    let read = read_bitcode(&bytes).expect("read metadata strings");
     let strings = read
         .metadata
         .iter()
         .filter(|(_, metadata)| matches!(metadata, Metadata::String(_)))
         .count();
-    assert_eq!(strings, 1, "bitcode must keep one numbered string");
+    assert_eq!(strings, 1, "bitcode must keep one string");
     let root = read.named_metadata[0].1[0];
     let Metadata::Node { operands, .. } = read.metadata(root) else {
         panic!("named root is not a node");
@@ -2763,13 +2762,28 @@ fn reads_cpp_global_variable_debug_info() {
     );
 }
 
+/// The fixture's member with an expression for `extraData` breaks the
+/// C++ Verifier's `visitDIDerivedType`, a debug-info check; the rest of the
+/// module verifies.
+fn assert_only_extra_data_error(result: Result<(), Vec<llvm_rust_support::Error>>) {
+    let errors = result.expect_err("an expression is not a valid extraData");
+    let messages: Vec<&str> = errors.iter().map(|error| error.message.as_str()).collect();
+    assert_eq!(
+        messages,
+        [
+            "extraData must be ConstantAsMetadata, MDString, DIObjCProperty, or MDTuple with single ConstantAsMetadata operand"
+        ]
+    );
+    assert!(errors[0].is_debug_info());
+}
+
 #[test]
 fn derived_type_roundtrip() {
     let path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/debug_derived_type.ll");
     let source = fs::read_to_string(path).expect("read derived type fixture");
     let mut module = parse_module(&source).expect("parse derived type fixture");
-    verify_module(&module).expect("verify derived type fixture");
+    assert_only_extra_data_error(verify_module(&module));
     let printed = print_module(&module);
     assert!(
         printed.contains(
@@ -2797,7 +2811,7 @@ fn derived_type_roundtrip() {
     );
     let bytes = write_bitcode(&mut module).expect("write derived type fixture");
     let read = read_bitcode(&bytes).expect("read derived type fixture");
-    verify_module(&read).expect("verify derived type bitcode");
+    assert_only_extra_data_error(verify_module(&read));
     assert_eq!(printed, print_module(&read));
 }
 
@@ -2807,7 +2821,7 @@ fn reads_cpp_derived_type() {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/debug_derived_type.bc");
     let bytes = fs::read(path).expect("read C++ derived type fixture");
     let module = read_bitcode(&bytes).expect("read C++ derived type fixture");
-    verify_module(&module).expect("verify C++ derived type fixture");
+    assert_only_extra_data_error(verify_module(&module));
     let printed = print_module(&module);
     assert!(
         printed.contains("tag: DW_TAG_pointer_type")
@@ -3190,12 +3204,190 @@ fn a_later_call_keeps_the_final_uselistorder_in_bitcode() {
         module.bitcode_use_list_record(&module.use_list_orders[0]),
         Some(vec![0, 1, 2])
     );
-    let f_name = module.intern("f");
-    let f = module.function_named(f_name).expect("f");
+    // C++ writes no record for a list the reader already builds in order.
     let bytes = write_bitcode(&mut module).expect("write");
     let read = read_bitcode(&bytes).expect("read");
-    assert_eq!(read.use_list_orders[0].function, Some(f));
-    assert_eq!(read.use_list_orders[0].indices, vec![1, 2, 0]);
+    assert!(
+        read.use_list_orders.is_empty(),
+        "{:?}",
+        read.use_list_orders
+    );
+}
+
+#[test]
+fn a_use_list_the_reader_already_builds_gets_no_record() {
+    // The directive puts @g's uses in the order the reader creates them, so
+    // predictValueUseListOrderImpl finds the list sorted and writes nothing;
+    // an identity record was written before.
+    let source = "@g = global i32 0\n@a = global ptr @g\n@b = global ptr @g\n\
+                  define void @f() {\n  store i32 1, ptr @g\n  ret void\n}\n\
+                  uselistorder ptr @g, { 0, 2, 1 }\n";
+    let mut module = parse_module(source).expect("parse");
+    assert_eq!(
+        module.bitcode_use_list_record(&module.use_list_orders[0]),
+        Some(vec![0, 1, 2])
+    );
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert!(
+        read.use_list_orders.is_empty(),
+        "{:?}",
+        read.use_list_orders
+    );
+    // Another order still gets its record.
+    let source = source.replace("{ 0, 2, 1 }", "{ 1, 0, 2 }");
+    let mut module = parse_module(&source).expect("parse");
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert_eq!(read.use_list_orders.len(), 1);
+}
+
+#[test]
+fn metadata_references_are_not_uses_for_uselistorder() {
+    // ValueAsMetadata and LocalAsMetadata do not use the value: the
+    // directive counts the two stores only, wherever the metadata is.
+    for source in [
+        "@g = global i32 0\n!named = !{!1}\n!1 = !{ptr @g}\n\
+         define void @f() {\n  store i32 1, ptr @g\n  store i32 2, ptr @g\n  ret void\n}\n\
+         uselistorder ptr @g, { 1, 0 }\n",
+        "@g = global i32 0\n\
+         define void @f() {\n  store i32 1, ptr @g\n  store i32 2, ptr @g, !foo !0\n  ret void\n}\n\
+         uselistorder ptr @g, { 1, 0 }\n!0 = !{ptr @g}\n",
+        "declare void @llvm.dbg.value(metadata, metadata, metadata)\n\
+         define void @f(i32 %x) {\n  %a = add i32 %x, 1\n\
+         call void @llvm.dbg.value(metadata i32 %x, metadata !1, metadata !DIExpression())\n\
+         %b = add i32 %x, 2\n  ret void\n  uselistorder i32 %x, { 1, 0 }\n}\n!1 = !{}\n",
+    ] {
+        let mut module = parse_module(source).expect("parse");
+        assert_eq!(
+            module.bitcode_use_list_record(&module.use_list_orders[0]),
+            Some(vec![1, 0]),
+            "{source}"
+        );
+        let bytes = write_bitcode(&mut module).expect("write");
+        let read = read_bitcode(&bytes).expect("read");
+        assert_eq!(read.use_list_orders.len(), 1, "{source}");
+    }
+}
+
+#[test]
+fn uselistorder_applies_to_a_constant_expression() {
+    // LLParser uniques the expression, so both stores use one value whose
+    // use list the directive orders, at module level or in the function.
+    let body = "@g = global i32 0\n\
+                define void @f() {\n  store i32 1, ptr getelementptr (i8, ptr @g, i64 1)\n\
+                store i32 2, ptr getelementptr (i8, ptr @g, i64 1)\n  ret void\n";
+    let directive = "uselistorder ptr getelementptr (i8, ptr @g, i64 1), { 1, 0 }\n";
+    for source in [
+        format!("{body}}}\n{directive}"),
+        format!("{body}  {directive}}}\n"),
+    ] {
+        let mut module = parse_module(&source).expect("parse");
+        assert_eq!(module.use_list_orders.len(), 1, "{source}");
+        assert_eq!(
+            module.bitcode_use_list_record(&module.use_list_orders[0]),
+            Some(vec![1, 0]),
+            "{source}"
+        );
+        let bytes = write_bitcode(&mut module).expect("write");
+        let read = read_bitcode(&bytes).expect("read");
+        assert_eq!(read.use_list_orders.len(), 1, "{source}");
+    }
+}
+
+#[test]
+fn a_repeated_constant_expression_uses_its_operands_once() {
+    // @g has two uses: the uniqued expression and the last store.
+    let source = "@g = global i32 0\n\
+                  define void @f() {\n  store i32 1, ptr getelementptr (i8, ptr @g, i64 1)\n\
+                  store i32 2, ptr getelementptr (i8, ptr @g, i64 1)\n  store i32 3, ptr @g\n\
+                  ret void\n}\nuselistorder ptr @g, { 1, 0 }\n";
+    let module = parse_module(source).expect("parse");
+    assert_eq!(module.use_list_orders.len(), 1);
+    // Ranks in creation order: the expression's use, then the store's.
+    assert_eq!(module.use_list_orders[0].indices, vec![0, 1]);
+}
+
+#[test]
+fn uselistorder_on_constant_data_aggregate_is_ignored() {
+    // [2 x i32] of integers is a ConstantDataArray, which has no use list.
+    let source = "define void @f() {\n  store [2 x i32] [i32 1, i32 2], ptr null\n\
+                  store [2 x i32] [i32 1, i32 2], ptr null\n  ret void\n}\n\
+                  uselistorder [2 x i32] [i32 1, i32 2], { 1, 0 }\n";
+    let module = parse_module(source).expect("parse");
+    assert!(module.use_list_orders.is_empty());
+}
+
+#[test]
+fn a_cast_that_folds_away_makes_no_use() {
+    // `bitcast ptr to ptr` folds to the expression it casts: LLParser builds
+    // no cast, so the expression has two uses, the two initializers, and
+    // the directive gives the order the reader builds (no record).
+    let source = "@g = global i32 0\n\
+                  @x = global ptr bitcast (ptr getelementptr (i8, ptr @g, i64 1) to ptr)\n\
+                  @y = global ptr getelementptr (i8, ptr @g, i64 1)\n\
+                  uselistorder ptr getelementptr (i8, ptr @g, i64 1), { 1, 0 }\n";
+    let mut module = parse_module(source).expect("parse");
+    assert_eq!(module.use_list_orders.len(), 1);
+    let bytes = write_bitcode(&mut module).expect("write");
+    let read = read_bitcode(&bytes).expect("read");
+    assert!(
+        read.use_list_orders.is_empty(),
+        "{:?}",
+        read.use_list_orders
+    );
+}
+
+#[test]
+fn use_lists_include_uses_from_constant_expressions() {
+    // Records match C++ llvm-as for uses made by expressions and aggregates
+    // in global initializers and in function bodies, including a value
+    // whose only body use is inside an expression.
+    let cases = [
+        (
+            "@g = global i32 0\n@p = global ptr getelementptr (i8, ptr @g, i64 1)\n\
+             define ptr @f() {\n  store i32 1, ptr @g\n\
+             ret ptr getelementptr (i8, ptr @g, i64 2)\n}\n\
+             uselistorder ptr @g, { 1, 2, 0 }\n",
+            vec![1, 2, 0],
+        ),
+        (
+            "@g = global i32 0\n\
+             define void @f() {\n  store i32 1, ptr getelementptr (i8, ptr @g, i64 1)\n\
+             store i32 2, ptr getelementptr (i8, ptr @g, i64 1)\n  store i32 3, ptr @g\n\
+             ret void\n}\nuselistorder ptr @g, { 1, 0 }\n",
+            vec![1, 0],
+        ),
+        (
+            "@g = global i32 0\n@p = global ptr @g\n\
+             define ptr @f() {\n  ret ptr getelementptr (i8, ptr @g, i64 2)\n}\n\
+             uselistorder ptr @g, { 1, 0 }\n",
+            vec![1, 0],
+        ),
+        (
+            "@g = global i32 0\n@arr = global [2 x ptr] [ptr @g, ptr @g]\n\
+             define void @f() {\n  store [2 x ptr] [ptr @g, ptr @g], ptr null\n\
+             store [2 x ptr] [ptr @g, ptr null], ptr null\n  ret void\n}\n\
+             uselistorder ptr @g, { 1, 2, 0 }\n",
+            vec![1, 2, 0],
+        ),
+    ];
+    for (source, record) in cases {
+        let mut module = parse_module(source).expect("parse");
+        assert_eq!(
+            module.bitcode_use_list_record(&module.use_list_orders[0]),
+            Some(record),
+            "{source}"
+        );
+        let bytes = write_bitcode(&mut module).expect("write");
+        let read = read_bitcode(&bytes).expect("read");
+        assert_eq!(read.use_list_orders.len(), 1, "{source}");
+        // The record is read back into the directive that was written.
+        assert_eq!(
+            read.use_list_orders[0].indices, module.use_list_orders[0].indices,
+            "{source}"
+        );
+    }
 }
 
 #[test]
@@ -4265,15 +4457,17 @@ fn unchanged_scope_list_sees_a_later_upgrade_of_its_scope() {
 
 #[test]
 fn reads_cpp_noipa_call_without_debug_location() {
+    // `noipa` does not prevent inlining, so the call to a callee with a
+    // subprogram needs a location: C++'s llvm-dis warns "ignoring invalid
+    // debug info" and strips the module's debug info.
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/debug_noipa_call.bc");
     let bytes = fs::read(path).expect("read C++ noipa debug fixture");
     let module = read_bitcode(&bytes).expect("read C++ noipa debug fixture");
     verify_module(&module).expect("verify C++ noipa debug fixture");
     let printed = print_module(&module);
     assert!(
-        printed.contains("!DICompileUnit")
-            && printed.contains("!DISubprogram(name: \"callee\"")
-            && printed.contains("!DISubprogram(name: \"caller\"")
+        !printed.contains("!DICompileUnit")
+            && !printed.contains("!DISubprogram")
             && printed.contains("noipa"),
         "{printed}"
     );
@@ -5005,7 +5199,8 @@ fn type_attribute_naming_a_function_type_with_a_struct_result() {
 fn merged_bit_count_declarations_retarget_their_use_list_orders() {
     // `.p0` is remangled onto the existing llvm.ctlz.i32 and merged into it.
     // The directive moves to the surviving function, but moving the uses
-    // walks the victim's list in reverse, so the two calls swap.
+    // walks the victim's list in reverse, so the two calls swap back to the
+    // order the reader builds, and C++ writes no record.
     let source = "declare i32 @llvm.ctlz.i32.p0(i32, i1)\ndeclare i32 @llvm.ctlz.i32(i32, i1)\n\
                   define i32 @f(i32 %x) {\n  %r = call i32 @llvm.ctlz.i32.p0(i32 %x, i1 true)\n  \
                   %s = call i32 @llvm.ctlz.i32.p0(i32 %r, i1 false)\n  ret i32 %s\n}\n\
@@ -5015,7 +5210,11 @@ fn merged_bit_count_declarations_retarget_their_use_list_orders() {
     assert_eq!(module.use_list_orders[0].indices, vec![1, 0]);
     let bytes = write_bitcode(&mut module).expect("write");
     let read = read_bitcode(&bytes).expect("read");
-    assert_eq!(read.use_list_orders[0].indices, vec![1, 0]);
+    assert!(
+        read.use_list_orders.is_empty(),
+        "{:?}",
+        read.use_list_orders
+    );
 
     // A survivor that gains no use keeps its own order.
     let source = "declare i32 @llvm.ctlz.i32.p0(i32, i1)\ndeclare i32 @llvm.ctlz.i32(i32, i1)\n\
@@ -5104,13 +5303,15 @@ uselistorder ptr @g, { 1, 0 }
         module.bitcode_use_list_record(&module.use_list_orders[0]),
         Some(vec![0, 1])
     );
+    // The reader serializes globals before functions, so its creation order
+    // differs from the text; here it already gives the wanted order, so C++
+    // writes no record.
     let bytes = write_bitcode(&mut module).expect("write");
     let read = read_bitcode(&bytes).expect("read");
-    // The reader serializes globals before functions, so its creation order
-    // differs from the text; the observable use-list order must still match.
-    assert_eq!(
-        read.bitcode_use_list_record(&read.use_list_orders[0]),
-        Some(vec![0, 1])
+    assert!(
+        read.use_list_orders.is_empty(),
+        "{:?}",
+        read.use_list_orders
     );
 }
 
@@ -5178,7 +5379,12 @@ uselistorder ptr @g, { 1, 0 }
     );
     let bytes = write_bitcode(&mut module).expect("write");
     let read = read_bitcode(&bytes).expect("read");
-    assert_eq!(read.use_list_orders[0].indices, vec![0, 1]);
+    // C++ writes no record for a list the reader already builds.
+    assert!(
+        read.use_list_orders.is_empty(),
+        "{:?}",
+        read.use_list_orders
+    );
 }
 
 #[test]
@@ -5265,7 +5471,12 @@ uselistorder ptr @f, { 1, 0 }
     );
     let bytes = write_bitcode(&mut module).expect("write");
     let read = read_bitcode(&bytes).expect("read");
-    assert_eq!(read.use_list_orders[0].indices, vec![0, 1]);
+    // C++ writes no record for a list the reader already builds.
+    assert!(
+        read.use_list_orders.is_empty(),
+        "{:?}",
+        read.use_list_orders
+    );
 }
 
 #[test]
@@ -5556,13 +5767,15 @@ fn group_type_attribute_round_trips_without_a_retained_spelling() {
     let source = r#"
 %a = type { i8, i8 }
 declare void @take(ptr %p) #0
-attributes #0 = { byval(%a) }
+attributes #0 = { preallocated(%a) }
 "#;
+    // `preallocated` is the type attribute that applies to functions, so
+    // LLParser takes it in a group (`byval` does not apply to functions).
     let mut module = parse_module(source).expect("parse group type attribute");
     let bytes = write_bitcode(&mut module).expect("write group type attribute");
     let read = read_bitcode(&bytes).expect("read group type attribute");
     let printed = print_module(&read);
-    assert!(printed.contains("byval(%a)"), "{printed}");
+    assert!(printed.contains("preallocated(%a)"), "{printed}");
 }
 
 #[test]
@@ -5633,19 +5846,105 @@ fn writes_a_floating_point_splat_that_a_bitcast_folded_to() {
     assert_eq!(first, second);
 }
 
+#[test]
+fn implicit_section_name_becomes_the_section_in_version_1_modules() {
+    // rn_typed_bitcode.py implicit_section: three version 1 declarations
+    // share a function attribute list with "implicit-section-name"="sec".
+    // C++ `UpgradeFunctionAttributes` moves it to the section whatever the
+    // module version; the version 1 reader kept it as an attribute. The
+    // `.ll` is the C++ oracle's.
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let bytes = fs::read(fixtures.join("typed_pointer_implicit_section.bc")).expect("fixture");
+    let expected =
+        fs::read_to_string(fixtures.join("typed_pointer_implicit_section.ll")).expect("C++ output");
+    let read = read_bitcode(&bytes).expect("read");
+    let printed = print_module(&read);
+    let body = |text: &str| {
+        text.lines()
+            .skip_while(|line| !line.starts_with("declare"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(body(&printed), body(&expected));
+    // The three functions share the stripped list.
+    let lists: Vec<_> = read
+        .functions
+        .iter()
+        .map(|(_, function)| &function.attrs)
+        .collect();
+    assert_eq!(lists.len(), 3);
+    assert!(
+        lists
+            .iter()
+            .all(|list| std::sync::Arc::ptr_eq(list, lists[0]))
+    );
+}
+
+#[test]
+fn x86_intrcc_upgrade_makes_only_the_first_parameter_byval() {
+    // rn_typed_bitcode.py x86_intrcc_two_pointers: declare x86_intrcc
+    // void @f(i32*, i32*). C++ adds byval(i32) to parameter 0 only; the
+    // `.ll` is the C++ oracle's.
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let bytes =
+        fs::read(fixtures.join("typed_pointer_x86_intrcc_two_pointers.bc")).expect("fixture");
+    let expected = fs::read_to_string(fixtures.join("typed_pointer_x86_intrcc_two_pointers.ll"))
+        .expect("C++ output");
+    let printed = print_module(&read_bitcode(&bytes).expect("read"));
+    let body = |text: &str| {
+        text.lines()
+            .filter(|line| line.starts_with("declare"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert_eq!(body(&printed), body(&expected));
+}
+
+#[test]
+fn x86_intrcc_upgrade_rejects_a_first_parameter_without_element_type() {
+    // rn_typed_bitcode.py x86_intrcc_int_arg: declare x86_intrcc
+    // void @f(i32). C++: "Missing param element type for x86_intrcc
+    // upgrade".
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let bytes = fs::read(fixtures.join("typed_pointer_x86_intrcc_int_arg.bc")).expect("fixture");
+    let error = read_bitcode(&bytes).expect_err("C++ rejects it");
+    assert!(
+        error
+            .to_string()
+            .contains("Missing param element type for x86_intrcc upgrade"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_function_body_without_any_function_block_is_rejected() {
+    // llvm/test/Bitcode/Inputs/invalid-no-function-block.bc: a defined
+    // function and no FUNCTION_BLOCK. C++ fails in
+    // rememberAndSkipFunctionBodies when llvm-dis materializes it
+    // (llvm/test/Bitcode/invalid.test, NO-FUNCTION-BLOCK).
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/no_function_block.bc");
+    let bytes = fs::read(path).expect("read no-function-block fixture");
+    let error = read_error(&bytes);
+    assert!(
+        error.contains("Trying to materialize functions before seeing function blocks"),
+        "{error}"
+    );
+}
+
 /// The reader parses the data layout after its upgrade, like C++'s
 /// ResolveDataLayout, and fails with DataLayout::parse's message.
 #[test]
 fn reader_rejects_an_invalid_data_layout() {
     let mut module = parse_module("@g = global i32 0\n").expect("parse module");
-    module.data_layout = Some("e-garbage".to_string());
+    module.set_data_layout(Some("e-garbage".to_string()));
     let bytes = write_bitcode(&mut module).expect("write bitcode");
     let error = read_bitcode(&bytes).expect_err("an invalid layout");
     assert!(
         error.to_string().contains("unknown specifier 'g'"),
         "{error}"
     );
-    module.data_layout = Some("e-m:e-i64:64".to_string());
+    module.set_data_layout(Some("e-m:e-i64:64".to_string()));
     let bytes = write_bitcode(&mut module).expect("write bitcode");
     read_bitcode(&bytes).expect("a valid layout");
 }
