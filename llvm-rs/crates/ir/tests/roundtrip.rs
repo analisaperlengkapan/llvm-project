@@ -1811,7 +1811,8 @@ entry:
         let error = parse_module(source).expect_err("mistyped operand must fail");
         assert!(
             error.message.contains("defined with type")
-                || error.message.contains("type does not match"),
+                || error.message.contains("type does not match")
+                || error.message.contains("disagree in type"),
             "unexpected error: {error}"
         );
     }
@@ -2079,7 +2080,15 @@ fn parameter_attributes_are_limited_like_verify_function_attrs() {
         "declare void @f(i32, ptr inalloca(i32))\n".to_owned(),
         "define void @h(ptr %p) {\n  call void asm \"\", \"=*m\"(ptr elementtype(i32) %p)\n  ret void\n}\n"
             .to_owned(),
+        // divergence D-0020: C++ crashes on a variadic inalloca argument.
         call("declare void @v(...)", "call void (...) @v(i32 1, ptr inalloca(i32) %p)"),
+        // visitCallBrInst never reaches the attribute checks of a call.
+        "define void @f(ptr %p) {\n  callbr void asm \"\", \"r,r,!i\"(ptr nest %p, ptr nest %p) \
+         to label %a [label %b]\na:\n  ret void\nb:\n  ret void\n}\n"
+            .to_owned(),
+        "define void @f() {\n  callbr void asm \"\", \"r,!i\"(i32 immarg 1) \
+         to label %a [label %b]\na:\n  ret void\nb:\n  ret void\n}\n"
+            .to_owned(),
     ] {
         roundtrip(&source);
     }
@@ -2092,6 +2101,136 @@ fn parameter_attributes_are_limited_like_verify_function_attrs() {
         "functions with 'sret' argument must return void"
     );
     assert_eq!(error.span.expect("a located error").start, 8);
+}
+
+/// UpgradeIntrinsicFunction replaces the attributes of an intrinsic's
+/// declaration before the verifier runs, so none it was written with counts.
+#[test]
+fn an_intrinsic_declaration_keeps_only_the_intrinsics_attributes() {
+    for (written, kept) in [
+        (
+            "declare i64 @llvm.objectsize.i64.p0(ptr returned, i1, i1, i1)",
+            "declare i64 @llvm.objectsize.i64.p0(ptr, i1 immarg, i1 immarg, i1 immarg) #0",
+        ),
+        (
+            "declare ptr @llvm.ptrmask.p0.i64(ptr nest, i64 sret(i32)) \"k\"=\"v\"",
+            "declare ptr @llvm.ptrmask.p0.i64(ptr, i64) #0",
+        ),
+        (
+            "declare void @llvm.memcpy.p0.p0.i64(ptr nest, ptr nest, i64, i1 immarg)",
+            "declare void @llvm.memcpy.p0.p0.i64(ptr noalias writeonly captures(none), \
+             ptr noalias readonly captures(none), i64, i1 immarg) #0",
+        ),
+        (
+            "declare ptr @llvm.returnaddress.p0(i32) allocsize(4) vscale_range(0,3)",
+            "declare ptr @llvm.returnaddress.p0(i32 immarg) #0",
+        ),
+    ] {
+        let printed = roundtrip(&format!("{written}\n"));
+        assert!(printed.contains(kept), "{written}:\n{printed}");
+        assert!(!printed.contains("\"k\""), "{printed}");
+    }
+}
+
+/// LLParser::parseFunctionHeader checks the linkage at the header's first
+/// token before anything after the return type, and `builtin` at the
+/// attribute before `sret`.
+#[test]
+fn function_headers_fail_like_parse_function_header() {
+    for (source, message, start) in [
+        (
+            "declare private i32 @g(ptr sret(i32))\n",
+            "invalid linkage for function declaration",
+            8,
+        ),
+        (
+            "declare available_externally hidden void @g()\n",
+            "invalid linkage for function declaration",
+            8,
+        ),
+        (
+            "define extern_weak void @g() {\n  ret void\n}\n",
+            "invalid linkage for function definition",
+            7,
+        ),
+        (
+            "define common void @g() {\n  ret void\n}\n",
+            "invalid function linkage type",
+            7,
+        ),
+        (
+            "declare appending void @g()\n",
+            "invalid function linkage type",
+            8,
+        ),
+        (
+            "declare i32 @g(ptr sret(i32)) builtin\n",
+            "'builtin' attribute not valid on function",
+            30,
+        ),
+    ] {
+        let error = parse_module(source).expect_err(message);
+        assert_eq!(error.message, message, "{source}");
+        assert_eq!(
+            error.span.expect("a located error").start,
+            start,
+            "{source}"
+        );
+    }
+    roundtrip("declare extern_weak void @g()\n");
+}
+
+/// ConstantStruct, ConstantArray and ConstantVector::get turn an aggregate
+/// of only undef or only poison elements into undef or poison.
+#[test]
+fn uniform_undef_and_poison_aggregates_are_undef_and_poison() {
+    let printed = roundtrip(
+        "@a = global <2 x i32> <i32 undef, i32 undef>
+@b = global { i32, float } { i32 poison, float poison }
+@c = global [2 x [2 x i32]] [[2 x i32] [i32 undef, i32 undef], [2 x i32] undef]
+@d = global { i32, ptr } { i32 undef, ptr poison }
+@e = global i64 bitcast (<2 x i32> <i32 undef, i32 undef> to i64)
+@f = global i256 bitcast (<2 x fp128> <fp128 0.0, fp128 0.0> to i256)
+",
+    );
+    for line in [
+        "@a = global <2 x i32> undef\n",
+        "@b = global { i32, float } poison\n",
+        "@c = global [2 x [2 x i32]] undef\n",
+        "@d = global { i32, ptr } { i32 undef, ptr poison }\n",
+        "@e = global i64 undef\n",
+        "@f = global i256 0\n",
+    ] {
+        assert!(printed.contains(line), "{line}{printed}");
+    }
+}
+
+/// `APFloat` holds an x87 unnormal as a NaN and a pseudo-denormal as the
+/// value with exponent field one, so a constant's bits change when it is
+/// read. All-ones values above 128 bits stay expressions.
+#[test]
+fn bitcasts_of_x87_encodings_and_wide_all_ones_fold_like_llvm() {
+    // C++ prints the pseudo-infinity as snan(0x0) and reads that back with a
+    // payload, so `roundtrip` does not apply.
+    let module = parse_module("@c = global x86_fp80 0xK3FFF0000000000000000\n").expect("parse");
+    assert!(print_module(&module).contains("@c = global x86_fp80 +snan(0x0)\n"));
+    let printed = roundtrip(
+        "@a = global i80 bitcast (x86_fp80 0xK00010000000000000001 to i80)
+@b = global i80 bitcast (x86_fp80 0xK00008000000000000000 to i80)
+@d = global x86_fp80 bitcast (i80 18446744073709551617 to x86_fp80)
+@e = global i256 bitcast (<4 x i64> splat (i64 -1) to i256)
+@f = global i128 bitcast (<1 x ppc_fp128> <ppc_fp128 0xM3FF00000000000000000000000000000> to i128)
+",
+    );
+    for line in [
+        "@a = global i80 604444463063240877801473\n",
+        "@b = global i80 27670116110564327424\n",
+        "@d = global x86_fp80 +snan(0x1)\n",
+        "@e = global i256 bitcast (<4 x i64> splat (i64 -1) to i256)\n",
+        "@f = global i128 4607182418800017408\n",
+    ] {
+        assert!(printed.contains(line), "{line}{printed}");
+    }
 }
 
 /// LLParser checks the arguments of a call, invoke or callbr against an
@@ -7185,21 +7324,143 @@ b:
     assert!(printed.contains("!\"expected\""), "{printed}");
 }
 
+/// parseAlloc starts from address space 0, whatever the data layout says,
+/// and the printer names any other one.
 #[test]
-fn prints_alloca_address_space_from_data_layout() {
-    let source = r#"
-target datalayout = "A5"
-define void @f() {
-  %p = alloca i32
-  ret void
-}
-"#;
-    let module = parse_module(source).expect("alloca address space layout");
-    let printed = print_module(&module);
+fn an_alloca_without_an_address_space_is_in_address_space_zero() {
+    let printed = roundtrip(
+        "target datalayout = \"A5\"\ndefine void @f() {\n  %p = alloca i32\n  \
+         %q = alloca i32, addrspace(5)\n  ret void\n}\n",
+    );
+    assert!(printed.contains("%p = alloca i32, align 4\n"), "{printed}");
     assert!(
-        printed.contains("alloca i32, align 4, addrspace(5)"),
+        printed.contains("%q = alloca i32, align 4, addrspace(5)\n"),
         "{printed}"
     );
+}
+
+/// LLParser merges attribute groups over the attributes written directly,
+/// before or after them.
+#[test]
+fn an_attribute_groups_allockind_overrides_a_direct_one() {
+    let source = |attrs: &str, group: &str| {
+        format!("declare ptr @a(i64) {attrs}\nattributes #0 = {{ allockind(\"{group}\") }}\n")
+    };
+    for attrs in ["#0 allockind(\"free\")", "allockind(\"free\") #0"] {
+        let module = parse_module(&source(attrs, "alloc")).expect("parse");
+        verify_module(&module).expect("the group's alloc counts");
+    }
+    let module = parse_module(&source("allockind(\"alloc\") #0", "free")).expect("parse");
+    let errors = verify_module(&module).expect_err("the group's free counts");
+    assert!(
+        errors[0]
+            .message
+            .starts_with("'allockind(\"free\")' requires a void or integer return type"),
+        "{errors:?}"
+    );
+}
+
+/// The errors and positions of LLParser's switch, extractvalue, insertvalue,
+/// alloca and redefinition checks.
+#[test]
+fn parse_errors_point_where_llparser_points() {
+    let body = |text: &str| {
+        format!("define void @f(i32 %x, ptr %p, {{ i32, i32 }} %a) {{\n  {text}\n  ret void\n}}\n")
+    };
+    for (text, message, at) in [
+        (
+            "switch i32 %x, label %b [ i32 1, label %b i32 1, label %b ]",
+            "duplicate case value in switch",
+            "i32 1, label %b ]",
+        ),
+        (
+            "switch i32 %x, label %b [ i32 undef, label %b ]",
+            "case value is not a constant integer",
+            "i32 undef",
+        ),
+        (
+            "switch ptr %p, label %b [ ptr null, label %b ]",
+            "switch condition must have integer type",
+            "ptr %p, label",
+        ),
+        (
+            "%r = extractvalue i32 %x, 0",
+            "extractvalue operand must be aggregate type",
+            "i32 %x, 0",
+        ),
+        (
+            "%r = extractvalue { i32, i32 } %a, 5",
+            "invalid indices for extractvalue",
+            "{ i32, i32 } %a, 5",
+        ),
+        (
+            "%r = insertvalue { i32, i32 } %a, i64 0, 1",
+            "insertvalue operand and field disagree in type: 'i64' instead of 'i32'",
+            "i64 0, 1",
+        ),
+        ("%r = alloca foo", "expected type", "foo"),
+        (
+            "%r = alloca void",
+            "void type only allowed for function results",
+            "void\n  ret",
+        ),
+        (
+            "%r = alloca i32, float 4.0",
+            "element count must have integer type",
+            "float 4.0",
+        ),
+        (
+            "%r = add i32 1, 2\n  %r = add i32 3, 4",
+            "multiple definition of local value named 'r'",
+            "%r = add i32 3",
+        ),
+    ] {
+        let source = body(text);
+        let error = parse_module(&source).expect_err(message);
+        assert_eq!(error.message, message, "{source}");
+        let start = error.span.expect("a located error").start as usize;
+        assert!(
+            source[start..].starts_with(at),
+            "{message}: {}",
+            &source[start..]
+        );
+    }
+    let source = "@a = global i32 0\n@a = global i32 0\n@b = global i32 0\n";
+    let error = parse_module(source).expect_err("redefinition");
+    assert_eq!(error.message, "redefinition of global '@a'");
+    assert_eq!(error.span.expect("a located error").start, 18);
+}
+
+/// A value of an instruction is printed after a message as the whole
+/// instruction, and one instruction's failures do not each print it.
+#[test]
+fn verifier_dumps_print_an_instruction_argument_in_full_and_are_bounded() {
+    let module = parse_module(
+        "declare ptr @llvm.returnaddress.p0(i32)\ndefine ptr @f(i32 %x) {\n  \
+         %n = add i32 %x, 1\n  %y = call ptr @llvm.returnaddress.p0(i32 %n)\n  ret ptr %y\n}\n",
+    )
+    .expect("parse");
+    let errors = verify_module(&module).expect_err("an immarg that is no immediate");
+    assert_eq!(
+        errors[0].notes,
+        [
+            "  %n = add i32 %x, 1",
+            "  %y = call ptr @llvm.returnaddress.p0(i32 %n)"
+        ]
+    );
+    let count = 200;
+    let source = format!(
+        "define void @f() {{\n  call void (...) @g({})\n  ret void\n}}\ndeclare void @g(...)\n",
+        vec!["i32 immarg 1"; count].join(", ")
+    );
+    let module = parse_module(&source).expect("parse");
+    let errors = verify_module(&module).expect_err("immarg on a call to a function");
+    let dumped: usize = errors
+        .iter()
+        .flat_map(|error| &error.notes)
+        .map(String::len)
+        .sum();
+    assert!(dumped < 9 * source.len(), "{dumped} bytes of notes");
 }
 
 #[test]

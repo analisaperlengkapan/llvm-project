@@ -1679,18 +1679,6 @@ fn is_float_literal(text: &str) -> bool {
     text.bytes().any(|byte| matches!(byte, b'.' | b'e' | b'E'))
 }
 
-fn alloca_address_space(module: &Module) -> u32 {
-    module
-        .data_layout()
-        .and_then(|layout| {
-            layout
-                .split('-')
-                .find_map(|part| part.strip_prefix('A'))
-                .and_then(|value| value.parse().ok())
-        })
-        .unwrap_or(0)
-}
-
 fn canonical_range_bound(bitwidth: u32, value: i128) -> Option<i128> {
     if bitwidth == 0 {
         return None;
@@ -3013,30 +3001,15 @@ fn split_attr_tokens(text: &str) -> Vec<String> {
     out
 }
 
-fn merge_intrinsic_attrs(existing: Vec<Attribute>, add: &str, is_function: bool) -> Vec<Attribute> {
+/// The attributes in the text of an intrinsic's attribute list, in LLVM's
+/// order and each once.
+fn intrinsic_attributes(text: &str, is_function: bool) -> Vec<Attribute> {
     let mut seen = FastHashSet::default();
-    let mut attrs: Vec<Attribute> = existing
+    let mut attrs: Vec<Attribute> = split_attr_tokens(text)
         .into_iter()
-        .filter(|attr| !attr.0.trim().starts_with('#'))
-        .filter(|attr| seen.insert(attribute_key(&attr.0).to_string()))
+        .filter(|token| seen.insert(attribute_key(token).to_string()))
+        .map(Attribute)
         .collect();
-    for token in split_attr_tokens(add) {
-        let key = attribute_key(&token);
-        if key == "captures" {
-            attrs.retain(|attr| attribute_key(&attr.0) != "nocapture");
-            seen.clear_for_reuse();
-            seen.extend(attrs.iter().map(|attr| attribute_key(&attr.0).to_string()));
-        }
-        if is_function && key == "memory" {
-            attrs.retain(|attr| !is_memory_attribute(&attr.0));
-            seen.clear_for_reuse();
-            seen.extend(attrs.iter().map(|attr| attribute_key(&attr.0).to_string()));
-        }
-        if !seen.insert(key.to_string()) {
-            continue;
-        }
-        attrs.push(Attribute(token));
-    }
     if is_function && let Some(memory) = canonical_memory_attribute(&attrs) {
         attrs.retain(|attr| !is_memory_attribute(&attr.0));
         attrs.push(Attribute(memory));
@@ -6422,18 +6395,18 @@ fn zero_gep_index(module: &Module, index: &GepIndex) -> bool {
     }
 }
 
+/// The attributes `UpgradeIntrinsicFunction` gives every declaration of a
+/// known intrinsic whose signature is valid: the intrinsic's own. Whatever
+/// the declaration was written with is gone before the verifier runs.
 pub fn upgrade_intrinsic_declarations(module: &mut Module) {
     let ids: Vec<FuncId> = module.functions.iter().map(|(id, _)| id).collect();
-    let mut empty_merged: FastHashMap<(&'static str, bool), Arc<Vec<Attribute>>> =
-        FastHashMap::default();
-    let mut merge = |existing: Vec<Attribute>, add: &'static str, is_function: bool| {
-        if existing.is_empty() {
-            Arc::clone(empty_merged.entry((add, is_function)).or_insert_with(|| {
-                into_attributes(merge_intrinsic_attrs(Vec::new(), add, is_function))
-            }))
-        } else {
-            into_attributes(merge_intrinsic_attrs(existing, add, is_function))
-        }
+    let mut lists: FastHashMap<(&'static str, bool), Arc<Vec<Attribute>>> = FastHashMap::default();
+    let mut list = |text: &'static str, is_function: bool| {
+        Arc::clone(
+            lists
+                .entry((text, is_function))
+                .or_insert_with(|| into_attributes(intrinsic_attributes(text, is_function))),
+        )
     };
     for id in ids {
         let function = &module.functions[id];
@@ -6444,50 +6417,31 @@ pub fn upgrade_intrinsic_declarations(module: &mut Module) {
         let Some(info) = crate::intrinsics::attributes_for(name) else {
             continue;
         };
-        // UpgradeIntrinsicFunction replaces a declaration's attributes with
-        // the intrinsic's own when its signature is valid. For ctlz and cttz
-        // the declaration keeps none of the attributes it was written with,
-        // so a `noundef` beside the flag's `immarg` does not survive.
-        let bit_count = bit_count_base(name)
-            .and_then(|base| bit_count_canonical_name(module, base, function.ty))
-            .is_some();
-        if bit_count {
-            let function = &mut module.functions[id];
-            function.attrs = empty_attributes();
-            function.ret_attrs = empty_attributes();
-            function.set_attr_group(None);
-            for index in 0..function.param_count() {
+        if !crate::verify::intrinsic_signature_is_valid(module, function) {
+            continue;
+        }
+        let function = &mut module.functions[id];
+        function.attrs = list(info.fn_attrs, true);
+        function.ret_attrs = empty_attributes();
+        function.set_attr_group(None);
+        for index in 0..function.param_count() {
+            if !function.param_attrs(index).is_empty() {
                 function.set_param_attrs(index, empty_attributes());
             }
         }
-        let group_text = module.functions[id]
-            .attr_group()
-            .and_then(|group| module.attr_group_text(group))
-            .map(str::to_owned);
-        let function = &mut module.functions[id];
-        let mut function_attrs: Vec<Attribute> = function.attrs.iter().cloned().collect();
-        if let Some(text) = group_text {
-            function_attrs.extend(split_attr_tokens(&text).into_iter().map(Attribute));
-        }
-        function.attrs = merge(function_attrs, info.fn_attrs, true);
-        function.set_attr_group(None);
-
         for (arg_no, set) in info.args {
             let text = crate::intrinsics::arg_attr_text(*set);
             if text.is_empty() {
                 continue;
             }
             if *arg_no == 0 {
-                let attrs: Vec<Attribute> = function.ret_attrs.iter().cloned().collect();
-                function.ret_attrs = merge(attrs, text, false);
+                function.ret_attrs = list(text, false);
                 continue;
             }
             let index = *arg_no as usize - 1;
-            if index >= function.param_count() {
-                continue;
+            if index < function.param_count() {
+                function.set_param_attrs(index, list(text, false));
             }
-            let attrs = function.param_attrs(index).to_vec();
-            function.set_param_attrs(index, merge(attrs, text, false));
         }
     }
 }
@@ -10681,7 +10635,10 @@ impl<'a> Parser<'a> {
         if let Some(id) = self.module.global_named(symbol)
             && self.module.globals[id].ty != INVALID_TYPE
         {
-            return Err(self.error(format!("redefinition of global '@{name}'")));
+            return Err(Error::parse_at(
+                format!("redefinition of global '@{name}'"),
+                span,
+            ));
         }
         let id = self.module.define_global_or_insert(global);
         if unnamed {
@@ -10817,6 +10774,17 @@ impl<'a> Parser<'a> {
         }
         let ret_span = self.peek().span;
         let ret_ty = self.parse_type()?;
+        let linkage_error = match linkage {
+            Linkage::External => None,
+            Linkage::ExternWeak => {
+                (!is_declaration).then_some("invalid linkage for function definition")
+            }
+            Linkage::Appending | Linkage::Common => Some("invalid function linkage type"),
+            _ => is_declaration.then_some("invalid linkage for function declaration"),
+        };
+        if let Some(message) = linkage_error {
+            return Err(Error::parse_at(message, linkage_loc));
+        }
         check_local_linkage(linkage, visibility, dll_storage, linkage_loc)?;
         let (name, span, quoted) = self.expect_global()?;
         let symbol = self.definition_symbol(&name, quoted, "function", span)?;
@@ -10918,7 +10886,14 @@ impl<'a> Parser<'a> {
         }
         function.ty = self.module.types.function(ret_ty, param_types, varargs);
         let mut function_attrs = Vec::new();
-        self.parse_trailing_attrs(&mut function, &mut function_attrs, !is_declaration)?;
+        let builtin =
+            self.parse_trailing_attrs(&mut function, &mut function_attrs, !is_declaration)?;
+        if let Some(span) = builtin {
+            return Err(Error::parse_at(
+                "'builtin' attribute not valid on function",
+                span,
+            ));
+        }
         self.record_function_header_uses(&function)?;
         if let Some(index) = function_attrs
             .iter()
@@ -11035,15 +11010,18 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// parseFnAttributeValuePairs and the clauses after it. Returns where a
+    /// `builtin` was written (C++'s BuiltinLoc).
     fn parse_trailing_attrs(
         &mut self,
         function: &mut Function,
         attrs: &mut Vec<Attribute>,
         stop_at_brace: bool,
-    ) -> Result<()> {
+    ) -> Result<Option<Span>> {
         // parseFnAttributeValuePairs reports a misplaced attribute when its
         // list ends, at the first token that is not an attribute.
         let mut misplaced = None;
+        let mut builtin = None;
         loop {
             let in_list = match self.peek_kind() {
                 TokenKind::AttrGroup(_) | TokenKind::Str(_) | TokenKind::Eol => true,
@@ -11054,10 +11032,10 @@ impl<'a> Parser<'a> {
                 return Err(error);
             }
             if stop_at_brace && self.at_punct('{') {
-                return Ok(());
+                return Ok(builtin);
             }
             if self.at_eof() {
-                return Ok(());
+                return Ok(builtin);
             }
             if self.at_eol() {
                 self.advance();
@@ -11080,7 +11058,7 @@ impl<'a> Parser<'a> {
                                     | "local_unnamed_addr"
                                     | "comdat"
                             ) => {}
-                        _ => return misplaced.map_or(Ok(()), Err),
+                        _ => return misplaced.map_or(Ok(builtin), Err),
                     }
                 }
                 continue;
@@ -11093,6 +11071,9 @@ impl<'a> Parser<'a> {
                 TokenKind::Str(_) => attrs.push(self.parse_attribute_token()?),
                 TokenKind::Ident(text) => {
                     if crate::attrs::is_attribute_keyword(&text) {
+                        if &*text == "builtin" {
+                            builtin = Some(self.peek().span);
+                        }
                         attrs.push(
                             self.parse_placed_attribute(AttrPlace::Function, &mut misplaced)?,
                         );
@@ -12178,10 +12159,13 @@ impl<'a> Parser<'a> {
                 let local = if !self.saw_forward_local {
                     let local = function.add_local(Some(symbol), ty, inst_id);
                     if self.local_bind(name, numeric, local).is_some() {
-                        return Err(self.error(format!(
-                            "multiple definition of local value named '{}'",
-                            self.module.name(symbol)
-                        )));
+                        return Err(Error::parse_at(
+                            format!(
+                                "multiple definition of local value named '{}'",
+                                self.module.name(symbol)
+                            ),
+                            name_loc,
+                        ));
                     }
                     local
                 } else {
@@ -12201,10 +12185,13 @@ impl<'a> Parser<'a> {
                             existing
                         }
                         Some(_) => {
-                            return Err(self.error(format!(
-                                "multiple definition of local value named '{}'",
-                                self.module.name(symbol)
-                            )));
+                            return Err(Error::parse_at(
+                                format!(
+                                    "multiple definition of local value named '{}'",
+                                    self.module.name(symbol)
+                                ),
+                                name_loc,
+                            ));
                         }
                         None => {
                             let local = function.add_local(Some(symbol), ty, inst_id);
@@ -12401,7 +12388,7 @@ impl<'a> Parser<'a> {
                             _ => return Err(self.error(format!("invalid byte type `{other}`"))),
                         }
                     } else {
-                        return Err(self.error("expected type"));
+                        return Err(Error::parse_at("expected type", span));
                     }
                 }
             },
@@ -13687,6 +13674,14 @@ impl<'a> Parser<'a> {
         )))
     }
 
+    /// `Type::isAggregateType`.
+    fn is_aggregate_type(&self, ty: TypeId) -> bool {
+        matches!(
+            self.module.types.get(ty),
+            Type::Struct { .. } | Type::Array { .. }
+        )
+    }
+
     fn check_cast(&self, op: CastOp, from: TypeId, to: TypeId, span: Span) -> Result<()> {
         if crate::verify::cast_is_valid(&self.module, op, from, to) {
             return Ok(());
@@ -13721,6 +13716,21 @@ impl<'a> Parser<'a> {
         {
             return (self.module.const_null(ty), false);
         }
+        // ConstantStruct, ConstantArray and ConstantVector::get: all poison
+        // is poison and all undef is undef; a mix of the two stays.
+        let uniform = elems.first().is_some_and(|first| {
+            let kind = &self.module.constant(*first).kind;
+            matches!(kind, ConstKind::Undef | ConstKind::Poison)
+                && elems[1..]
+                    .iter()
+                    .all(|elem| self.module.constant(*elem).kind == *kind)
+        });
+        if uniform {
+            return match self.module.constant(elems[0]).kind {
+                ConstKind::Poison => (self.module.const_poison(ty), false),
+                _ => (self.module.const_undef(ty), false),
+            };
+        }
         if !elems.is_empty() && elems.iter().all(|elem| self.is_zero_constant(*elem)) {
             (self.module.const_zero(ty), false)
         } else {
@@ -13741,6 +13751,7 @@ impl<'a> Parser<'a> {
                 match &self.module.constant(current).kind {
                     ConstKind::Int(0)
                     | ConstKind::Float(0)
+                    | ConstKind::Float128(0)
                     | ConstKind::Null
                     | ConstKind::ZeroInitializer => Some(true),
                     ConstKind::Aggregate(elems) => {
@@ -14557,15 +14568,23 @@ impl<'a> Parser<'a> {
                 // when no alignment is given, both reported at the type.
                 let ty_span = self.peek().span;
                 let elem_ty = self.parse_type()?;
+                if self.module.types.get(elem_ty).is_void() {
+                    return Err(Error::parse_at(
+                        "void type only allowed for function results",
+                        ty_span,
+                    ));
+                }
                 if matches!(
                     self.module.types.get(elem_ty),
-                    Type::Void | Type::Label | Type::Metadata | Type::Token | Type::Function { .. }
+                    Type::Label | Type::Metadata | Type::Token | Type::Function { .. }
                 ) {
                     return Err(Error::parse_at("invalid type for alloca", ty_span));
                 }
-                let mut count = None;
+                let mut count: Option<Operand> = None;
+                let mut count_span = ty_span;
                 let mut align = None;
-                let mut addrspace = alloca_address_space(&self.module);
+                // Not the data layout's: parseAlloc starts from zero.
+                let mut addrspace = 0;
                 let mut saw_addrspace = false;
                 while self.eat_punct(',') {
                     if matches!(self.peek_kind(), TokenKind::Meta(_)) {
@@ -14586,9 +14605,18 @@ impl<'a> Parser<'a> {
                         self.expect_punct(')')?;
                         saw_addrspace = true;
                     } else {
+                        count_span = self.peek().span;
                         let count_ty = self.parse_type()?;
                         count = Some(self.parse_value_forward(function, count_ty)?);
                     }
+                }
+                if count
+                    .is_some_and(|count| !matches!(self.module.types.get(count.ty), Type::Int(_)))
+                {
+                    return Err(Error::parse_at(
+                        "element count must have integer type",
+                        count_span,
+                    ));
                 }
                 if align.is_none() {
                     if !self.module.is_sized_type(elem_ty) {
@@ -14936,20 +14964,42 @@ impl<'a> Parser<'a> {
             }
             "switch" => {
                 self.advance();
+                let condition_loc = self.peek().span;
                 let ty = self.parse_type()?;
                 let value = self.parse_value_forward(function, ty)?;
                 self.expect_punct(',')?;
                 let default = self.parse_block_ref(function)?;
                 self.expect_punct('[')?;
+                if !matches!(self.module.types.get(ty), Type::Int(_)) {
+                    return Err(Error::parse_at(
+                        "switch condition must have integer type",
+                        condition_loc,
+                    ));
+                }
                 let mut cases = Vec::new();
+                let mut seen = FastHashSet::default();
                 self.skip_eol();
                 if !self.eat_punct(']') {
                     loop {
                         self.skip_eol();
+                        let case_loc = self.peek().span;
                         let case_ty = self.parse_type()?;
                         let case_value = self.parse_constant(case_ty)?;
                         self.expect_punct(',')?;
                         let block = self.parse_block_ref(function)?;
+                        let Some(key) = crate::verify::switch_case_key(&self.module, case_value)
+                        else {
+                            return Err(Error::parse_at(
+                                "case value is not a constant integer",
+                                case_loc,
+                            ));
+                        };
+                        if !seen.insert((case_ty, key)) {
+                            return Err(Error::parse_at(
+                                "duplicate case value in switch",
+                                case_loc,
+                            ));
+                        }
                         cases.push((case_value, block));
                         self.skip_eol();
                         if self.at_punct(']') {
@@ -14969,16 +15019,25 @@ impl<'a> Parser<'a> {
             }
             "extractvalue" => {
                 self.advance();
+                let aggregate_loc = self.peek().span;
                 let aggregate_ty = self.parse_type()?;
                 let aggregate = self.parse_value_forward(function, aggregate_ty)?;
                 let aggregate_ty =
                     self.require_operand_type(aggregate, aggregate_ty, "extractvalue aggregate")?;
                 let indices = self.parse_aggregate_indices()?;
+                if !self.is_aggregate_type(aggregate_ty) {
+                    return Err(Error::parse_at(
+                        "extractvalue operand must be aggregate type",
+                        aggregate_loc,
+                    ));
+                }
                 let result_ty = self
                     .module
                     .types
                     .aggregate_indexed(aggregate_ty, &indices)
-                    .ok_or_else(|| self.error("invalid indices for extractvalue"))?;
+                    .ok_or_else(|| {
+                        Error::parse_at("invalid indices for extractvalue", aggregate_loc)
+                    })?;
                 Ok((
                     InstKind::ExtractValue {
                         aggregate,
@@ -14989,22 +15048,39 @@ impl<'a> Parser<'a> {
             }
             "insertvalue" => {
                 self.advance();
+                let aggregate_loc = self.peek().span;
                 let aggregate_ty = self.parse_type()?;
                 let aggregate = self.parse_value_forward(function, aggregate_ty)?;
                 let aggregate_ty =
                     self.require_operand_type(aggregate, aggregate_ty, "insertvalue aggregate")?;
                 self.expect_punct(',')?;
+                let value_loc = self.peek().span;
                 let value_ty = self.parse_type()?;
                 let value = self.parse_value_forward(function, value_ty)?;
                 let value_ty = self.require_operand_type(value, value_ty, "insertvalue value")?;
                 let indices = self.parse_aggregate_indices()?;
+                if !self.is_aggregate_type(aggregate_ty) {
+                    return Err(Error::parse_at(
+                        "insertvalue operand must be aggregate type",
+                        aggregate_loc,
+                    ));
+                }
                 let expected = self
                     .module
                     .types
                     .aggregate_indexed(aggregate_ty, &indices)
-                    .ok_or_else(|| self.error("invalid indices for insertvalue"))?;
+                    .ok_or_else(|| {
+                        Error::parse_at("invalid indices for insertvalue", aggregate_loc)
+                    })?;
                 if expected != value_ty {
-                    return Err(self.error("insertvalue element type does not match the index"));
+                    return Err(Error::parse_at(
+                        format!(
+                            "insertvalue operand and field disagree in type: '{}' instead of '{}'",
+                            self.module.types.display_bounded(value_ty, 512),
+                            self.module.types.display_bounded(expected, 512)
+                        ),
+                        value_loc,
+                    ));
                 }
                 Ok((
                     InstKind::InsertValue {

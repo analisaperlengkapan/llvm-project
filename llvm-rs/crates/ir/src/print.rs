@@ -4414,18 +4414,10 @@ fn print_function(
                 out.push('\n');
             }
             let line_start = out.len();
-            out.push_str("  ");
-            if let Some(result) = function.inst_result(inst_id) {
-                out.push('%');
-                write_local_name(out, module, function, result);
-                out.push_str(" = ");
-            }
-            write_instruction(
+            write_instruction_line(
                 module,
                 function,
                 inst_id,
-                inst,
-                function.inst_result(inst_id),
                 &block_positions,
                 group_map,
                 cache,
@@ -4450,7 +4442,25 @@ fn print_function(
                             .is_some_and(|capture| capture.wanted_args.contains(&key));
                         if wanted {
                             let mut text = String::new();
-                            write_operand(module, function, *arg, cache, &mut text);
+                            // VerifierSupport::Write: an instruction in
+                            // full, any other value as an operand.
+                            let def = match arg.kind() {
+                                OperandKind::Local(local) => function.local(local).def(),
+                                _ => None,
+                            };
+                            match def {
+                                Some(def) => write_instruction_line(
+                                    module,
+                                    function,
+                                    def,
+                                    &block_positions,
+                                    group_map,
+                                    cache,
+                                    program_addrspace,
+                                    &mut text,
+                                ),
+                                None => write_operand(module, function, *arg, cache, &mut text),
+                            }
                             if let Some(capture) = cache.capture.as_deref_mut() {
                                 capture.arg_texts.insert(key, text);
                             }
@@ -4696,6 +4706,40 @@ fn block_predecessors(
     (predecessors, statepoints)
 }
 
+/// An instruction's whole line, without the line break: two spaces, its
+/// result and the rest.
+#[allow(clippy::too_many_arguments)]
+fn write_instruction_line(
+    module: &Module,
+    function: &Function,
+    inst_id: InstId,
+    positions: &[Option<usize>],
+    group_map: &FastHashMap<u32, u32>,
+    cache: &mut PrintCache,
+    program_addrspace: u32,
+    out: &mut String,
+) {
+    let result = function.inst_result(inst_id);
+    out.push_str("  ");
+    if let Some(result) = result {
+        out.push('%');
+        write_local_name(out, module, function, result);
+        out.push_str(" = ");
+    }
+    write_instruction(
+        module,
+        function,
+        inst_id,
+        &function.insts[inst_id],
+        result,
+        positions,
+        group_map,
+        cache,
+        program_addrspace,
+        out,
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_instruction(
     module: &Module,
@@ -4786,7 +4830,7 @@ fn write_instruction(
                 out.push_str(", align ");
                 write_i128(out, i128::from(align.get()));
             }
-            if *addrspace != 0 || module.alloca_address_space() != 0 {
+            if *addrspace != 0 {
                 out.push_str(", addrspace(");
                 write_i128(out, i128::from(*addrspace));
                 out.push(')');
@@ -6641,21 +6685,6 @@ fn write_float128(module: &Module, ty: TypeId, bits: u128, out: &mut String) {
         out.push_str(&text);
         return;
     }
-    // C++ reads an x87 pseudo-denormal (exponent field zero, integer bit
-    // set) as the value with exponent field one, and writes that encoding
-    // back (`initFromAPInt`, `convertIEEEFloatToAPInt`). Its decimal check
-    // compares values, so both encodings must read back from the decimal as
-    // the one with exponent field one, which is also the hex fallback.
-    let bits = match kind {
-        FloatKind::X86Fp80 => {
-            let mut bits = bits & ((1u128 << 80) - 1);
-            if (bits >> 64) & 0x7fff == 0 && bits & (1u128 << 63) != 0 {
-                bits |= 1u128 << 64;
-            }
-            bits
-        }
-        _ => bits,
-    };
     if let Some(text) = crate::float::decimal_text(bits, kind)
         && crate::parser::parse_float_bits(&text, kind) == Some(bits)
     {
