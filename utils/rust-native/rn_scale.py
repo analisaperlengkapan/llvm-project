@@ -1208,6 +1208,19 @@ def switch_phi_constexprs(n):
     return s + "}\n"
 
 
+@shape(500)
+def nested_vector_bitcasts(n):
+    # n casts of one n-lane vector, back and forth between two types: each
+    # level folds element by element, to a vector already folded.
+    lanes = ", ".join(f"i32 {k + 1}" for k in range(n))
+    value, ty = f"<{lanes}>", "i32"
+    for _ in range(n):
+        other = "float" if ty == "i32" else "i32"
+        value = f"bitcast (<{n} x {ty}> {value} to <{n} x {other}>)"
+        ty = other
+    return f"@g = global <{n} x {ty}> {value}\n"
+
+
 @shape(1000, rust_only=True)
 def phi_removed_constexprs(n):
     # `or` is no longer a constant expression: C++ rejects the text, while

@@ -35,6 +35,7 @@ pub use attrs::{
 };
 pub use constant::{ConstExpr, ConstId, ConstKind, Constant, GepExpr, InlineAsmData};
 pub use debug::{DebugKind, DebugLocation, DebugNode, DebugRecord, DebugRecordKind};
+pub use float::canonical_x86_fp80;
 pub use function::{Block, BlockId, FuncId, Function, LOCAL_SLOT_PREFIX, Local, LocalId};
 pub use function::{
     calling_conv_name, parse_calling_conv, riscv_vls_cc_from_vlen, riscv_vls_cc_vlen,

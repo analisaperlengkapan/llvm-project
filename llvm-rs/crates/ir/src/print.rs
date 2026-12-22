@@ -6402,21 +6402,6 @@ fn write_float128(module: &Module, ty: TypeId, bits: u128, out: &mut String) {
         out.push_str(&text);
         return;
     }
-    // C++ reads an x87 pseudo-denormal (exponent field zero, integer bit
-    // set) as the value with exponent field one, and writes that encoding
-    // back (`initFromAPInt`, `convertIEEEFloatToAPInt`). Its decimal check
-    // compares values, so both encodings must read back from the decimal as
-    // the one with exponent field one, which is also the hex fallback.
-    let bits = match kind {
-        FloatKind::X86Fp80 => {
-            let mut bits = bits & ((1u128 << 80) - 1);
-            if (bits >> 64) & 0x7fff == 0 && bits & (1u128 << 63) != 0 {
-                bits |= 1u128 << 64;
-            }
-            bits
-        }
-        _ => bits,
-    };
     if let Some(text) = crate::float::decimal_text(bits, kind)
         && crate::parser::parse_float_bits(&text, kind) == Some(bits)
     {

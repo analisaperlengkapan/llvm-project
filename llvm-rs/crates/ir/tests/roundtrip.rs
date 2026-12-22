@@ -2066,6 +2066,59 @@ fn parameter_attributes_are_limited_like_verify_function_attrs() {
     assert_eq!(error.span.expect("a located error").start, 8);
 }
 
+/// ConstantStruct, ConstantArray and ConstantVector::get turn an aggregate
+/// of only undef or only poison elements into undef or poison.
+#[test]
+fn uniform_undef_and_poison_aggregates_are_undef_and_poison() {
+    let printed = roundtrip(
+        "@a = global <2 x i32> <i32 undef, i32 undef>
+@b = global { i32, float } { i32 poison, float poison }
+@c = global [2 x [2 x i32]] [[2 x i32] [i32 undef, i32 undef], [2 x i32] undef]
+@d = global { i32, ptr } { i32 undef, ptr poison }
+@e = global i64 bitcast (<2 x i32> <i32 undef, i32 undef> to i64)
+@f = global i256 bitcast (<2 x fp128> <fp128 0.0, fp128 0.0> to i256)
+",
+    );
+    for line in [
+        "@a = global <2 x i32> undef\n",
+        "@b = global { i32, float } poison\n",
+        "@c = global [2 x [2 x i32]] undef\n",
+        "@d = global { i32, ptr } { i32 undef, ptr poison }\n",
+        "@e = global i64 undef\n",
+        "@f = global i256 0\n",
+    ] {
+        assert!(printed.contains(line), "{line}{printed}");
+    }
+}
+
+/// `APFloat` holds an x87 unnormal as a NaN and a pseudo-denormal as the
+/// value with exponent field one, so a constant's bits change when it is
+/// read. All-ones values above 128 bits stay expressions.
+#[test]
+fn bitcasts_of_x87_encodings_and_wide_all_ones_fold_like_llvm() {
+    // C++ prints the pseudo-infinity as snan(0x0) and reads that back with a
+    // payload, so `roundtrip` does not apply.
+    let module = parse_module("@c = global x86_fp80 0xK3FFF0000000000000000\n").expect("parse");
+    assert!(print_module(&module).contains("@c = global x86_fp80 +snan(0x0)\n"));
+    let printed = roundtrip(
+        "@a = global i80 bitcast (x86_fp80 0xK00010000000000000001 to i80)
+@b = global i80 bitcast (x86_fp80 0xK00008000000000000000 to i80)
+@d = global x86_fp80 bitcast (i80 18446744073709551617 to x86_fp80)
+@e = global i256 bitcast (<4 x i64> splat (i64 -1) to i256)
+@f = global i128 bitcast (<1 x ppc_fp128> <ppc_fp128 0xM3FF00000000000000000000000000000> to i128)
+",
+    );
+    for line in [
+        "@a = global i80 604444463063240877801473\n",
+        "@b = global i80 27670116110564327424\n",
+        "@d = global x86_fp80 +snan(0x1)\n",
+        "@e = global i256 bitcast (<4 x i64> splat (i64 -1) to i256)\n",
+        "@f = global i128 4607182418800017408\n",
+    ] {
+        assert!(printed.contains(line), "{line}{printed}");
+    }
+}
+
 /// LLParser checks the arguments of a call, invoke or callbr against an
 /// explicit function type, with these messages and locations.
 #[test]

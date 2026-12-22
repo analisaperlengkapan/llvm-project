@@ -13543,6 +13543,21 @@ impl<'a> Parser<'a> {
         {
             return (self.module.const_null(ty), false);
         }
+        // ConstantStruct, ConstantArray and ConstantVector::get: all poison
+        // is poison and all undef is undef; a mix of the two stays.
+        let uniform = elems.first().is_some_and(|first| {
+            let kind = &self.module.constant(*first).kind;
+            matches!(kind, ConstKind::Undef | ConstKind::Poison)
+                && elems[1..]
+                    .iter()
+                    .all(|elem| self.module.constant(*elem).kind == *kind)
+        });
+        if uniform {
+            return match self.module.constant(elems[0]).kind {
+                ConstKind::Poison => (self.module.const_poison(ty), false),
+                _ => (self.module.const_undef(ty), false),
+            };
+        }
         if !elems.is_empty() && elems.iter().all(|elem| self.is_zero_constant(*elem)) {
             (self.module.const_zero(ty), false)
         } else {
@@ -13563,6 +13578,7 @@ impl<'a> Parser<'a> {
                 match &self.module.constant(current).kind {
                     ConstKind::Int(0)
                     | ConstKind::Float(0)
+                    | ConstKind::Float128(0)
                     | ConstKind::Null
                     | ConstKind::ZeroInitializer => Some(true),
                     ConstKind::Aggregate(elems) => {
