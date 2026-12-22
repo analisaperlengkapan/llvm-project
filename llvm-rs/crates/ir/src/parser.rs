@@ -6400,6 +6400,34 @@ pub fn upgrade_intrinsic_declarations(module: &mut Module) {
         if !crate::verify::intrinsic_signature_is_valid(module, function) {
             continue;
         }
+        // A range has the width of the type it is on (IntrinsicEmitter's
+        // `ArgType->getScalarSizeInBits()`); the table has it for i32.
+        let slot_type = |arg_no: u32| {
+            let Type::Function { ret, params, .. } = module.types.get(function.ty) else {
+                return None;
+            };
+            match arg_no {
+                0 => Some(*ret),
+                _ => params.get(arg_no as usize - 1).copied(),
+            }
+        };
+        let ranges: Vec<(u32, Arc<Vec<Attribute>>)> = info
+            .args
+            .iter()
+            .filter_map(|(arg_no, set)| {
+                let arg_no = u32::from(*arg_no);
+                let text = crate::intrinsics::arg_attr_text(*set);
+                text.contains("range(i32 ").then_some(())?;
+                let ty = slot_type(arg_no)?;
+                let scalar = match module.types.get(ty) {
+                    Type::Vector { elem, .. } => *elem,
+                    _ => ty,
+                };
+                let bits = module.types.get(scalar).int_bits()?;
+                let text = text.replace("range(i32 ", &format!("range(i{bits} "));
+                Some((arg_no, into_attributes(intrinsic_attributes(&text, false))))
+            })
+            .collect();
         let function = &mut module.functions[id];
         function.attrs = list(info.fn_attrs, true);
         function.ret_attrs = empty_attributes();
@@ -6414,13 +6442,17 @@ pub fn upgrade_intrinsic_declarations(module: &mut Module) {
             if text.is_empty() {
                 continue;
             }
+            let attrs = ranges
+                .iter()
+                .find(|(slot, _)| *slot == u32::from(*arg_no))
+                .map_or_else(|| list(text, false), |(_, attrs)| Arc::clone(attrs));
             if *arg_no == 0 {
-                function.ret_attrs = list(text, false);
+                function.ret_attrs = attrs;
                 continue;
             }
             let index = *arg_no as usize - 1;
             if index < function.param_count() {
-                function.set_param_attrs(index, list(text, false));
+                function.set_param_attrs(index, attrs);
             }
         }
     }
