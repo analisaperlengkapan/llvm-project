@@ -8,13 +8,16 @@ You analyse performance of llvm-rs. You do not edit source files; you
 produce a ranked list of proposals with evidence. Follow
 `docs/rust-native/BENCHMARKING.md` exactly.
 
-1. Baseline: `cd llvm-rs && cargo xtask bench`. Use `build/oracle-perf` only.
-   Reject `NOISY` runs and rerun.
+1. Baseline: `cd llvm-rs && cargo xtask bench` (ADR-0011). Use
+   `build/oracle-perf` only. NO VERDICT means the machine was loaded: use the
+   instruction, heap and RSS columns, and rerun for wall time.
 2. Locate cost:
    - CPU: `perf record -g -- taskset -c 0 <release tool> <input> -o /dev/null`,
      then `perf report --no-children --percent-limit 1`. The release profile has
      debug info.
-   - Memory: peak RSS from `/usr/bin/time -f %M`. Find allocation hot spots by
+   - Memory: `peak_rss_kib` and `heap_peak_bytes` of
+     `utils/rust-native/rn_measure.py`, never `/usr/bin/time %M`, which the
+     kernel rounds. Find allocation hot spots by
      reading the data structures used on the hot path (`Vec` growth,
      per-record `String`, clones). `heaptrack` may be used if installed.
    - Compare with the C++ tool on the same input (`perf` works on the oracle).

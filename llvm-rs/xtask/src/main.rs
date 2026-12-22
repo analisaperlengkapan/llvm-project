@@ -27,9 +27,9 @@ usage: cargo xtask <command> [args]
                   utils/rust-native/bench-inputs, the working tree and each
                   REV built with its `dist` profile; --update writes
                   docs/rust-native/status/perf-baseline.{json,md}
-  perf-guard <rev> [--report DIR]  rule R2 (ADR-0011): instructions and peak
-                  RSS of the guard inputs, tools at <rev> vs the working
-                  tree, both built with its `dist` profile (rn_perf_guard.py;
+  perf-guard <rev> [--report DIR]  rule R2 (ADR-0011): instructions, peak
+                  heap and peak RSS of the guard inputs, tools at <rev> vs the
+                  working tree, both built with its `dist` profile (rn_perf_guard.py;
                   needs valgrind and build/oracle-assert); DIR gets the JSON
                   and Markdown reports
   scale [--cxx] [args]  every tool linear in its input: each of ~60 shapes at N and
@@ -379,8 +379,6 @@ fn scale(args: &[OsString]) -> Result {
     python("rn_scale.py", &all)
 }
 
-/// Rule R2 perf guard: build the tools at `<rev>` in a scratch worktree and
-/// compare instructions and peak RSS with the working tree's tools.
 /// The cargo profile every compared build uses (ADR-0011): the
 /// release-candidate profile (fat LTO, one codegen unit), so a comparison
 /// measures the binary that would ship, not the daily thin-LTO build.
@@ -415,9 +413,10 @@ fn with_profiles_of(base: &str, head: &str) -> String {
 
 /// Builds the tools at `rev` with the working tree's profiles (ADR-0011:
 /// base and head built alike, or a profile change is measured as a code
-/// change). Returns a short label for the revision and the directory of
-/// its tools. The target directory is kept between runs, so measuring the
-/// same revision again rebuilds little.
+/// change). Returns a short label for the revision and the directory of its
+/// tools, `build/rev-tools/<label>`. Every revision builds in one target
+/// directory: only the dependencies of a changed crate would be reused
+/// anyway, since the scratch worktree is new each time.
 fn build_revision(rev: &str) -> Result<(String, PathBuf)> {
     let root = repo_root();
     let output = Command::new("git")
@@ -448,7 +447,7 @@ fn build_revision(rev: &str) -> Result<(String, PathBuf)> {
         .map_err(|error| format!("{}: {error}", base_manifest.display()))?;
     fs::write(&base_manifest, with_profiles_of(&base_text, &head_manifest))
         .map_err(|error| format!("{}: {error}", base_manifest.display()))?;
-    let target = root.join(format!("build/llvm-rs-target-rev-{label}"));
+    let target = root.join("build/llvm-rs-target-rev");
     let built = run(cargo()
         .current_dir(worktree.join("llvm-rs"))
         .env("CARGO_TARGET_DIR", &target)
@@ -458,9 +457,18 @@ fn build_revision(rev: &str) -> Result<(String, PathBuf)> {
         .args(["worktree", "remove", "--force"])
         .arg(&worktree))?;
     built?;
-    Ok((label, target.join(DIST_PROFILE)))
+    // The next revision overwrites the target directory's tools.
+    let tools = root.join("build/rev-tools").join(&label);
+    fs::create_dir_all(&tools).map_err(|error| format!("{}: {error}", tools.display()))?;
+    for tool in ["llvm-as-rust", "llvm-dis-rust"] {
+        fs::copy(target.join(DIST_PROFILE).join(tool), tools.join(tool))
+            .map_err(|error| format!("{tool} of {label}: {error}"))?;
+    }
+    Ok((label, tools))
 }
 
+/// Rule R2 perf guard (ADR-0011): the tools at `<rev>` against the working
+/// tree's.
 fn perf_guard(args: &[OsString]) -> Result {
     let (rev, report) = match args {
         [rev] => (rev, None),
@@ -473,8 +481,10 @@ fn perf_guard(args: &[OsString]) -> Result {
     };
     let llvm_as = oracle_bin("assert")?.join("llvm-as");
     run(cargo().args(["build", "--profile", DIST_PROFILE, "-p", "llvm-rust-tools"]))?;
-    let (_, base_bin) = build_revision(&rev.to_string_lossy())?;
+    let (label, base_bin) = build_revision(&rev.to_string_lossy())?;
     let mut all = vec![
+        "--base-revision".into(),
+        label.into(),
         "--base-bin".into(),
         base_bin.into_os_string(),
         "--head-bin".into(),

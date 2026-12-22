@@ -42,6 +42,7 @@ from pathlib import Path
 import rn_measure as m
 
 TOOLS = ("llvm-as-rust", "llvm-dis-rust")
+RSS = "peak RSS KiB"
 
 
 def main() -> int:
@@ -63,6 +64,7 @@ def main() -> int:
                         help="for peak RSS (default 3%%)")
     parser.add_argument("--max-spread", type=float, default=0.005,
                         help="largest relative spread of a gated metric's repeats (default 0.5%%)")
+    parser.add_argument("--base-revision", default="", help="the base's commit, for the report")
     parser.add_argument("--json", type=Path, help="write the full report, with every sample, here")
     parser.add_argument("--markdown", type=Path, help="write a summary table here (appended)")
     args = parser.parse_args()
@@ -74,9 +76,14 @@ def main() -> int:
         names = args.inputs or [entry["name"] for entry in m.load_manifest() if entry.get("guard")]
         inputs = m.materialize(names, args.inputs_dir)
         report = guard(args, inputs)
-    except m.MeasurementError as error:
+    except (m.MeasurementError, OSError) as error:
         return m.fail("rn_perf_guard", error)
 
+    # A manifest without its marks must not turn the guard into a no-op.
+    for metric in ("instructions", "peak heap bytes", RSS):
+        if not args.inputs and not any(c["gated"] and c["metric"] == metric for c in report["cases"]):
+            return m.fail("rn_perf_guard", m.MeasurementError(
+                f"no input gates {metric}: check `guard` and `rss_gate` in {m.MANIFEST.name}"))
     regressions = [case for case in report["cases"] if case["regression"]]
     invalid = [case for case in report["cases"] if case["invalid"]]
     print_table(report)
@@ -108,6 +115,7 @@ def guard(args, inputs: dict[str, dict]) -> dict:
         "schema": 2,
         "generated_by": "utils/rust-native/rn_perf_guard.py",
         "method": "docs/rust-native/adr/0011-performance-evidence.md",
+        "revision": {**m.revision(), "base": args.base_revision},
         "environment": m.environment(args.valgrind),
         "settings": {"runs": args.runs, "heap_runs": args.heap_runs, "rss_runs": args.rss_runs,
                      "tolerance": args.tolerance, "rss_tolerance": args.rss_tolerance,
@@ -150,7 +158,7 @@ def guard(args, inputs: dict[str, dict]) -> dict:
                      statistics.median, args.tolerance),
                     ("peak heap bytes", lambda c: m.heap_peak_bytes(args.valgrind, c), args.heap_runs,
                      statistics.median, args.tolerance),
-                    ("peak RSS KiB", m.peak_rss_kib, args.rss_runs, min, args.rss_tolerance),
+                    (RSS, m.peak_rss_kib, args.rss_runs, min, args.rss_tolerance),
                 ):
                     samples = {"base": [], "head": []}
                     for _ in range(runs):
@@ -160,7 +168,7 @@ def guard(args, inputs: dict[str, dict]) -> dict:
                     base, head = summarize(samples["base"]), summarize(samples["head"])
                     change = head / base - 1
                     base_spread, head_spread = m.spread(samples["base"]), m.spread(samples["head"])
-                    gated = metric != "peak RSS KiB" or bool(inputs[name].get("rss_gate"))
+                    gated = metric != RSS or bool(inputs[name].get("rss_gate"))
                     report["cases"].append({
                         "input": name, "tool": tool, "metric": metric,
                         "base": base, "head": head, "change": change,
@@ -194,6 +202,10 @@ def print_table(report: dict) -> None:
 def markdown(report: dict) -> str:
     lines = [
         "## Perf guard (ADR-0011)",
+        "",
+        f"Base `{report['revision']['base'] or '?'}`, head `{report['revision']['head'][:12]}`"
+        f"{' (with uncommitted changes)' if report['revision']['dirty'] else ''}, upstream "
+        f"`{report['revision']['upstream_base'][:12] or '?'}`.",
         "",
         f"**{report.get('verdict', '?')}**. Instructions (median of {report['settings']['runs']} "
         f"cachegrind runs) and peak heap (median of {report['settings']['heap_runs']} DHAT runs) fail "

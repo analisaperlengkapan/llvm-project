@@ -23,8 +23,8 @@ in reports.
    `libLLVM.so` adds dynamic-loading cost that inflates the speedup (Track B
    measured 3.3–3.7x against the LLVM 23 distro tools; against the same-revision
    static build it is about 2x, see `status/perf-baseline.json`).
-2. **llvm-rs**, `cargo --release` for daily runs, `--profile dist` for
-   milestone gates.
+2. **llvm-rs**, always the `dist` profile (fat LTO, one codegen unit), which
+   ships. `cargo --release` is for daily work and is never measured.
 3. **Cranelift** (`rustc_codegen_cranelift`) for O0 backend time from M4 on.
    It is the existing pure-Rust rustc backend, so it is the bar to beat or
    justify against.
@@ -111,7 +111,7 @@ with `cargo xtask bench` numbers.
 
 ## Scaling probe (rule R2)
 
-The perf guard measures one fixed corpus, so a tool that is quadratic in
+The perf guard measures three fixed inputs, so a tool that is quadratic in
 some construct passes it as long as the corpus has few of them; a fuzzer
 then finds it as a timeout. `cargo xtask scale --check`
 (`utils/rust-native/rn_scale.py`) writes each of about 60 shapes (blocks,
@@ -134,7 +134,6 @@ C++ cannot parse (an input only the Rust parser accepts, to reach a reader
 path) is marked Rust-only.
 
 Wall time and RSS against C++ LLVM (`cargo xtask bench`, recorded in
-`status/perf-baseline.json` with `--update`) are measured on a quiet,
-dedicated machine, never on a hosted runner. `bench --check` compares with
-that recorded baseline and is only meaningful on the machine that recorded
-it.
+`status/perf-baseline.{json,md}` with `--update`) are measured on a quiet,
+dedicated machine, never on a hosted runner. `--update` refuses a run that
+ADR-0011 does not allow to be quoted.

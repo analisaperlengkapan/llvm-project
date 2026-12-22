@@ -87,7 +87,8 @@ peak.
 - **Byte-identical on every machine.** Each generator writes the same bytes
   everywhere. `rustc-debug` uses the rustc pinned in
   `llvm-rs/rust-toolchain.toml` (its LLVM decides the IR), and remaps its
-  source and working directories to fixed names.
+  source, working and `rust-src` directories to fixed names. The manifest
+  records its SHA-256, and another result is an error.
 - **What each input covers:**
   - `mixed-1000`: the M1 gate corpus, no metadata;
   - `rustc-debug`: real rustc output with full debug info;
@@ -110,7 +111,8 @@ A Rust number only counts when the Rust tool did the same work as C++.
   dropped.
 
 A row that fails is marked INVALID, and none of its numbers enter a
-verdict. The perf guard also reports, without gating, whether base and head
+verdict. So is a row whose tool fails, as an older revision may on an input
+it cannot read; the other rows are still measured. The perf guard also reports, without gating, whether base and head
 wrote the same output, so a reviewer sees when a performance change comes
 with an output change.
 
@@ -138,7 +140,8 @@ in the same job, interleaved (base, head, base, head, ...).
   0.5% ((max − min) / min). Then the guard exits 2 instead of judging
   noise. A deterministic metric that does not repeat means the environment
   is wrong.
-- **Exit status:** 0 pass, 1 regression, 2 invalid or not measurable.
+- **Exit status:** 0 pass, 1 regression, 2 invalid or not measurable. That
+  includes a manifest in which no input gates one of the three metrics.
 - **What is reported but not gated:** peak RSS of the inputs without
   `rss_gate`, `.text` bytes, every sample, the spreads, and whether base
   and head wrote the same output.
@@ -172,8 +175,10 @@ every input and both tools, after the validity check.
   - speed **INCONCLUSIVE** otherwise;
   - peak RSS **PASS** when Rust/C++ is at most 0.5. It is deterministic,
     so it gets no interval.
-- **No wall-time verdict** when the 1-minute load average went above 1.0
-  during the run, or more than 10% of samples waited (wall above 1.5x CPU).
+- **No wall-time verdict** when other programs' 1-minute load average went
+  above 0.5, or more than 10% of samples waited (wall above 1.5x CPU). The
+  load is read before the first run and after every row. After the first run
+  1.0 is taken off it: the benchmark itself keeps one CPU busy.
   The report says which of the two applied. The deterministic metrics stay
   valid.
 - **Stages.** `--revision REV` (repeatable) builds older revisions with the
@@ -181,11 +186,21 @@ every input and both tools, after the validity check.
   work under one method.
 - **Output.**
   - JSON with every sample, and Markdown for review.
-  - `--update` writes `docs/rust-native/status/perf-baseline.{json,md}`.
+  - `--update` writes `docs/rust-native/status/perf-baseline.{json,md}`, and
+    refuses a run that must not be quoted: uncommitted changes, changed
+    settings, missing inputs, an INVALID row, or no wall-time verdict.
   - Rule R4: a performance claim in the docs quotes those files and nothing
     else.
 
-### 7. Changing this method
+### 7. What this method does not cover
+
+- **The scaling probe** (`cargo xtask scale`, BENCHMARKING.md) compares a
+  tool with itself on N and 8N copies of a construct. Its CPU time ratios
+  decide whether a tool is linear and are never quoted as performance.
+- **Numbers in this ADR** are dated evidence for the method, not
+  performance claims about llvm-rs (rule R4).
+
+### 8. Changing this method
 
 - **Changes go through this ADR.** A change to a metric, an input, a
   threshold or the build rules supersedes this ADR or amends it in the same

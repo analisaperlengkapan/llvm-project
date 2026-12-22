@@ -306,23 +306,27 @@ def trace_peak(pid: int) -> tuple[int, int]:
 
 def time_sample(command: list[str]) -> tuple[float, float]:
     """Wall and CPU (user + system) milliseconds of one run, pinned to CPU 0."""
-    start = time.perf_counter()
-    process = subprocess.Popen(["taskset", "-c", "0", *command],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-    _, status, usage = os.wait4(process.pid, 0)
-    wall = (time.perf_counter() - start) * 1e3
-    stderr = process.stderr.read().decode(errors="replace") if process.stderr else ""
-    if process.stderr:
-        process.stderr.close()
-    if os.waitstatus_to_exitcode(status) != 0:
-        raise MeasurementError(f"command failed: {' '.join(command)}\n{stderr[-2000:]}")
+    # A file, not a pipe: a tool that fills a pipe nobody reads never exits.
+    with tempfile.TemporaryFile() as errors:
+        start = time.perf_counter()
+        process = subprocess.Popen(["taskset", "-c", "0", *command],
+                                   stdout=subprocess.DEVNULL, stderr=errors)
+        _, status, usage = os.wait4(process.pid, 0)
+        wall = (time.perf_counter() - start) * 1e3
+        process.returncode = os.waitstatus_to_exitcode(status)
+        if process.returncode != 0:
+            errors.seek(0)
+            stderr = errors.read().decode(errors="replace")
+            raise MeasurementError(f"command failed: {' '.join(command)}\n{stderr[-2000:]}")
     return wall, (usage.ru_utime + usage.ru_stime) * 1e3
 
 
 def spread(values: list[float]) -> float:
     """(max - min) / min, the relative spread of repeated measurements."""
     low = min(values)
-    return (max(values) - low) / low if low else 0.0
+    if low <= 0:
+        raise MeasurementError(f"a measurement of {low} is not one: {values}")
+    return (max(values) - low) / low
 
 
 def median_ratio_ci(numerator: list[float], denominator: list[float], seed: int,
@@ -422,12 +426,22 @@ def materialize(names: list[str] | None, out_dir: Path) -> dict[str, dict]:
             if not wanted:
                 raise MeasurementError("no channel in llvm-rs/rust-toolchain.toml")
             env["RUSTUP_TOOLCHAIN"] = wanted.group(1)
-            version = subprocess.run(["rustc", "--version"], stdout=subprocess.PIPE, text=True,
-                                     env=env).stdout.strip()
+            def rustc(*args: str) -> str:
+                return subprocess.run(["rustc", *args], stdout=subprocess.PIPE, text=True,
+                                      env=env).stdout.strip()
+
+            version = rustc("--version", "--verbose")
             if not version.startswith(f"rustc {wanted.group(1)} "):
                 raise MeasurementError(
                     f"input {entry['name']} needs rustc {wanted.group(1)} "
-                    f"(llvm-rs/rust-toolchain.toml), found `{version}`")
+                    f"(llvm-rs/rust-toolchain.toml), found `{version.splitlines()[:1]}`")
+            # With the rust-src component rustc writes the local path of the
+            # standard library's sources; without it, /rustc/<commit>.
+            commit = re.search(r"^commit-hash: (\w+)$", version, re.MULTILINE)
+            if not commit:
+                raise MeasurementError(f"no commit-hash in `rustc -vV`: {version}")
+            command = [part.replace("{rust_src}", f"{rustc('--print', 'sysroot')}/lib/rustlib/src/rust")
+                       .replace("{rustc_commit}", commit.group(1)) for part in command]
         with tempfile.TemporaryDirectory(prefix="rn-input-") as scratch:
             # {scratch} is the working directory of a rustc run: rustc records
             # it as the compile unit's directory, so the manifest remaps it
@@ -436,10 +450,16 @@ def materialize(names: list[str] | None, out_dir: Path) -> dict[str, dict]:
             run_checked(command, cwd=scratch if entry.get("requires_rustc") else REPO_ROOT, env=env)
         if not path.exists():
             raise MeasurementError(f"generator for {entry['name']} wrote nothing: {' '.join(command)}")
+        digest = sha256(path)
+        if entry.get("sha256", digest) != digest:
+            raise MeasurementError(
+                f"input {entry['name']} has SHA-256 {digest}, not {entry['sha256']} as {MANIFEST.name} "
+                "says: this machine generates another input, or its generator or toolchain changed "
+                "(then update the manifest)")
         inputs[entry["name"]] = {
             "path": path,
             "bytes": path.stat().st_size,
-            "sha256": sha256(path),
+            "sha256": digest,
             "generator": " ".join(entry["generate"]),
             "toolchain": env.get("RUSTUP_TOOLCHAIN") if entry.get("requires_rustc") else None,
             "about": entry["about"],
@@ -467,6 +487,16 @@ def which(name: str) -> str | None:
     return shutil.which(name)
 
 
-def fail(prefix: str, error: MeasurementError) -> int:
+def revision() -> dict:
+    """The measured tree: its commit, whether it has changes, its upstream base."""
+    upstream = ""
+    for branch in ("main", "origin/main"):
+        upstream = upstream or git("merge-base", "HEAD", branch)
+    return {"head": git("rev-parse", "HEAD"),
+            "dirty": bool(git("status", "--porcelain", "--untracked-files=no")),
+            "upstream_base": upstream}
+
+
+def fail(prefix: str, error: Exception) -> int:
     print(f"{prefix}: error: {error}", file=sys.stderr)
     return 2

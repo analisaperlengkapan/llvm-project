@@ -14,17 +14,22 @@ on the bitcode C++ llvm-as writes), C++ and every --rust build:
  2. wall and CPU time: --warmup, then --rounds rounds that run every side
     once in a seeded random order, pinned to CPU 0; median, min, max; the
     speedup is C++'s median over Rust's, with a 95% bootstrap interval;
- 3. peak RSS: fresh copies, ASLR off, minimum of --rss-runs (deterministic);
+ 3. peak RSS: fresh copies, ASLR off, counted from the page tables, minimum
+    of --rss-runs (deterministic);
  4. instructions (cachegrind) and peak heap (DHAT t-gmax), deterministic.
 
 The ADR-0007 gate (mixed-1000: at least 2.0x faster, at most 0.5x the RSS)
 is judged on the conservative end of the interval: PASS when its lower
 bound reaches 2.0, FAIL when its upper bound is below, INCONCLUSIVE between.
-A run on a loaded machine, or with more than 10% of samples that waited
-(wall above 1.5x CPU), gives no wall-time verdict.
+A run on a machine that other programs loaded, or with more than 10% of
+samples that waited (wall above 1.5x CPU), gives no wall-time verdict. A
+build that fails on an input is INVALID there; the rest is still measured.
 
 --json writes every sample; --markdown a report for review; --update writes
-both to docs/rust-native/status/perf-baseline.{json,md}.
+both to docs/rust-native/status/perf-baseline.{json,md}, and refuses a run
+that must not be quoted: changed files, settings or inputs, an INVALID row, or
+no wall-time verdict. Exit status: 0 measured (whatever the verdict), 2 not
+measurable as ADR-0011 requires, or --update refused.
 """
 
 from __future__ import annotations
@@ -61,12 +66,14 @@ def main() -> int:
     parser.add_argument("--seed", type=int, default=20261216)
     parser.add_argument("--valgrind", default=os.environ.get("VALGRIND", "valgrind"))
     parser.add_argument("--no-valgrind", action="store_true", help="skip instructions and heap")
-    parser.add_argument("--max-load", type=float, default=1.0,
-                        help="largest 1-minute load average for a wall-time verdict")
+    parser.add_argument("--max-load", type=float, default=0.5,
+                        help="largest 1-minute load average from other programs for a wall-time "
+                             "verdict; the benchmark itself adds 1")
     parser.add_argument("--json", type=Path)
     parser.add_argument("--markdown", type=Path)
     parser.add_argument("--update", action="store_true",
                         help="write docs/rust-native/status/perf-baseline.{json,md}")
+    defaults = parser.parse_args(["--rust", "head=."])
     args = parser.parse_args()
     if args.rounds < 5 or args.rss_runs < 1:
         parser.error("--rounds must be at least 5 and --rss-runs at least 1")
@@ -81,13 +88,14 @@ def main() -> int:
         m.aslr_off_prefix()
         inputs = m.materialize(args.inputs, args.inputs_dir)
         report = bench(args, builds, inputs)
-    except m.MeasurementError as error:
+    except (m.MeasurementError, OSError) as error:
         return m.fail("rn_bench", error)
 
     text = markdown(report)
     print(text)
     outputs = []
-    if args.update:
+    refused = not_quotable(args, defaults, report) if args.update else []
+    if args.update and not refused:
         outputs += [(STATUS / "perf-baseline.json", None), (STATUS / "perf-baseline.md", text)]
     if args.json:
         outputs.append((args.json, None))
@@ -97,7 +105,35 @@ def main() -> int:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content if content is not None else json.dumps(report, indent=1, default=str) + "\n")
         print(f"rn_bench: wrote {path}")
+    if refused:
+        print("rn_bench: --update refused, status/ is unchanged:", file=sys.stderr)
+        for reason in refused:
+            print(f"  {reason}", file=sys.stderr)
+        return 2
     return 0
+
+
+def not_quotable(args, defaults, report: dict) -> list[str]:
+    """Why this run may not become status/perf-baseline.*, the one source
+    documents quote (rule R4)."""
+    reasons = []
+    if report["revision"]["dirty"]:
+        reasons.append("the tree has uncommitted changes")
+    if args.inputs:
+        reasons.append("--input: not every input was measured")
+    for name in ("rounds", "warmup", "rss_runs", "seed", "no_valgrind", "max_load"):
+        if getattr(args, name) != getattr(defaults, name):
+            reasons.append(f"--{name.replace('_', '-')} is not the default")
+    judged = [label for label in report["builds"] if label != "C++"][-1]
+    for row in report["rows"]:
+        if not row["sides"][judged]["valid"]:
+            reasons.append(f"{row['input']} {row['task']} is INVALID for {judged}")
+    if not report["adr_0007"]["verdicts"]:
+        reasons.append("no input was judged against ADR-0007")
+    for verdict in report["adr_0007"]["verdicts"]:
+        if verdict["speed_verdict"].startswith("NO VERDICT"):
+            reasons.append(f"{verdict['input']} {verdict['task']}: {verdict['speed_verdict']}")
+    return reasons
 
 
 def oracle_settings(build: Path) -> dict:
@@ -118,15 +154,15 @@ def oracle_settings(build: Path) -> dict:
 
 def bench(args, builds: list[tuple[str, Path]], inputs: dict[str, dict]) -> dict:
     rng = random.Random(args.seed)
-    load_start = os.getloadavg()[0]
-    head = m.git("rev-parse", "HEAD")
+    # Before the first run the benchmark adds nothing; later it keeps one
+    # CPU busy, which is a load of 1 by itself.
+    foreign_load = os.getloadavg()[0]
     report = {
         "schema": 2,
         "generated_by": "utils/rust-native/rn_bench.py",
         "method": "docs/rust-native/adr/0011-performance-evidence.md",
         "date_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"),
-        "revision": {"head": head, "dirty": bool(m.git("status", "--porcelain", "--untracked-files=no")),
-                     "upstream_base": m.git("merge-base", "HEAD", "main")},
+        "revision": m.revision(),
         "environment": m.environment(None if args.no_valgrind else args.valgrind),
         "settings": {"rounds": args.rounds, "warmup": args.warmup, "rss_runs": args.rss_runs,
                      "seed": args.seed, "pin": "taskset -c 0", "aslr": " ".join(m.aslr_off_prefix()),
@@ -162,13 +198,21 @@ def bench(args, builds: list[tuple[str, Path]], inputs: dict[str, dict]) -> dict
                     commands[label] = [str(tool), str(input_path), "-o"]
                 row = {"input": name, "task": task, "sides": {}}
                 for label in sides:
-                    row["sides"][label] = {"valid": label == "C++" or valid(
-                        task, commands[label], reference[task], args.oracle_bin, work)}
+                    side = row["sides"][label] = {"valid": True}
+                    if label == "C++":
+                        continue
+                    try:
+                        side["valid"] = valid(task, commands[label], reference[task], args.oracle_bin, work)
+                    except m.MeasurementError as error:
+                        # An older revision may not read every input: its
+                        # row is INVALID, the others are still measured.
+                        side.update(valid=False, error=str(error))
+                        del commands[label]
                 measure_row(args, rng, commands, row)
                 report["rows"].append(row)
+                foreign_load = max(foreign_load, os.getloadavg()[0] - 1.0)
                 print(f"rn_bench: {name} {task} done", file=sys.stderr)
-    report["environment"]["loadavg_1m_at_end"] = round(os.getloadavg()[0], 2)
-    report["environment"]["loadavg_1m_max_seen"] = round(max(load_start, os.getloadavg()[0]), 2)
+    report["environment"]["foreign_load_max"] = round(foreign_load, 2)
     judge(report, builds[-1][0], args.max_load)
     return report
 
@@ -235,12 +279,16 @@ def summary(values: list[float]) -> dict:
 def judge(report: dict, label: str, max_load: float) -> None:
     """The ADR-0007 gate, judged as ADR-0011 says, for the judged build."""
     gates = [name for name, info in report["inputs"].items() if info.get("adr_0007_gate")]
-    loaded = report["environment"]["loadavg_1m_max_seen"] > max_load
+    loaded = report["environment"]["foreign_load_max"] > max_load
     verdicts = []
     for row in report["rows"]:
         if row["input"] not in gates:
             continue
         side, cpp = row["sides"][label], row["sides"]["C++"]
+        if "error" in side:
+            verdicts.append({"input": row["input"], "task": row["task"], "build": label,
+                             "speed_verdict": "INVALID (the tool failed)", "rss_verdict": "INVALID"})
+            continue
         waited = (side["waited_samples"] + cpp["waited_samples"]) / (2 * len(side["wall_ms_samples"]))
         low, high = side["speedup"]["ci95"]
         if not side["valid"]:
@@ -248,7 +296,8 @@ def judge(report: dict, label: str, max_load: float) -> None:
         else:
             reasons = []
             if loaded:
-                reasons.append(f"load average {report['environment']['loadavg_1m_max_seen']} > {max_load}")
+                reasons.append(f"other programs' load average {report['environment']['foreign_load_max']}"
+                               f" > {max_load}")
             if waited > 0.10:
                 reasons.append(f"{100 * waited:.0f}% of samples waited on something other than the CPU")
             if reasons:
@@ -287,6 +336,10 @@ def markdown(report: dict) -> str:
         "| --- | --- | ---: | --- | ---: | --- |",
     ]
     for v in report["adr_0007"]["verdicts"]:
+        if "speedup" not in v:
+            out.append(f"| {v['input']} | {v['task']} | - | **{v['speed_verdict']}** | - | "
+                       f"**{v['rss_verdict']}** |")
+            continue
         low, high = v["speedup"]["ci95"]
         out.append(f"| {v['input']} | {v['task']} | {v['speedup']['median']:.2f}x ({low:.2f}-{high:.2f}) | "
                    f"**{v['speed_verdict']}** | {v['rss_ratio']:.2f} | **{v['rss_verdict']}** |")
@@ -304,6 +357,9 @@ def markdown(report: dict) -> str:
         line = f"| {row['input']} | {row['task']} | {cpp['wall_ms']['median']:.1f} |"
         for label in labels:
             side = row["sides"][label]
+            if "error" in side:
+                line += " - | - | - | - | - | **NO** (the tool failed) |"
+                continue
             low, high = side["speedup"]["ci95"]
             instr = f"{side['instructions_ratio']:.2f}" if "instructions_ratio" in side else "-"
             heap = f"{side['heap_ratio']:.2f}" if "heap_ratio" in side else "-"
@@ -316,6 +372,8 @@ def markdown(report: dict) -> str:
             "peak heap bytes |", "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |"]
     for row in report["rows"]:
         for label, side in row["sides"].items():
+            if "error" in side:
+                continue
             w = side["wall_ms"]
             out.append(f"| {row['input']} | {row['task']} | {label} | {w['median']:.1f} "
                        f"({w['min']:.1f}-{w['max']:.1f}) | {side['cpu_ms']['median']:.1f} | "

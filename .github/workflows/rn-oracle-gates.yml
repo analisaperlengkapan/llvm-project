@@ -8,8 +8,9 @@
 # cache on every other run (.github/actions/rn-oracle).
 #
 # The perf guard compares the base and head revisions in this job by
-# instructions executed (cachegrind) and peak RSS with ASLR off (ADR-0011),
-# not wall time: wall time on a shared VM varies by more than the thresholds. It never skips, because
+# instructions executed (cachegrind), peak heap (DHAT) and peak RSS
+# (ADR-0011), not wall time: wall time on a shared VM varies by more than the
+# thresholds. It never skips, because
 # the rust-native ruleset requires this job before a merge: a dispatch without
 # the `base` input compares with the first parent on rust-native, and with the
 # merge base with rust-native on any other branch. Wall-time comparisons with
