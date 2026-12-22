@@ -20,6 +20,8 @@ produce a ranked list of proposals with evidence. Follow
      kernel rounds. Find allocation hot spots by
      reading the data structures used on the hot path (`Vec` growth,
      per-record `String`, clones). `heaptrack` may be used if installed.
+   - Mapped code is memory too: `cargo xtask dist` prints how many KiB of
+     functions a run enters. Compare it with the resident `r-xp` pages.
    - Compare with the C++ tool on the same input (`perf` works on the oracle).
    - Where `perf` is not permitted (`perf_event_paranoid` above 2), use
      `valgrind --tool=callgrind` on a build with

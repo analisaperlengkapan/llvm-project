@@ -213,8 +213,8 @@ def libc() -> ctypes.CDLL:
 def ptrace(request: int, pid: int, data: int = 0) -> None:
     if libc().ptrace(request, pid, None, data) < 0:
         error = ctypes.get_errno()
-        raise MeasurementError(f"ptrace({request:#x}) of the measured tool failed: {os.strerror(error)}. "
-                               "Peak RSS needs to trace its own child process (ADR-0011).")
+        raise MeasurementError(f"ptrace({request:#x}) of the tool failed: {os.strerror(error)}. "
+                               "ADR-0011 needs to trace its own child process.")
 
 
 def resident_kib(pid: int) -> int:
@@ -246,6 +246,20 @@ def peak_rss_kib(command: list[str]) -> int:
     pressure a resident set shrinks only in a system call (munmap, madvise,
     brk, exit), so the reading before each one includes the peak.
     """
+    peak, status, stderr = run_traced(command, trace_peak)
+    if status != 0:
+        raise MeasurementError(f"command failed (exit {status}): {' '.join(command)}\n{stderr[-2000:]}")
+    if peak == 0:
+        raise MeasurementError(f"no resident set read for {' '.join(command)}")
+    return peak
+
+
+def run_traced(command: list[str], trace) -> tuple:
+    """Run `command` under ptrace, pinned to CPU 0, ASLR off.
+
+    `trace(pid)` runs the tracee to its end and returns (a result, the exit
+    status). Returns (the result, the exit status, what it wrote to stderr).
+    """
     command = ["taskset", "-c", "0", *aslr_off_prefix(), *command]
     affinity = os.sched_getaffinity(0)
     with tempfile.TemporaryFile() as errors:
@@ -263,28 +277,27 @@ def peak_rss_kib(command: list[str]) -> int:
             # On the tool's own CPU: none of its other threads runs, and so
             # changes the resident set, while it is being read.
             os.sched_setaffinity(0, {0})
-            peak, status = trace_peak(pid)
+            result, status = trace(pid)
         except OSError as error:
             raise MeasurementError(f"cannot trace {' '.join(command)}: {error}") from error
         finally:
             os.sched_setaffinity(0, affinity)
         errors.seek(0)
         stderr = errors.read().decode(errors="replace").strip()
-    if status != 0:
-        raise MeasurementError(f"command failed (exit {status}): {' '.join(command)}\n{stderr[-2000:]}")
-    if peak == 0:
-        raise MeasurementError(f"no resident set read for {' '.join(command)}")
-    return peak
+    return result, status, stderr
+
+
+def start_tracee(pid: int, options: int = 0) -> None:
+    """Wait until the child of `run_traced` stops itself, and set its options."""
+    _, status = os.waitpid(pid, WALL)
+    if not os.WIFSTOPPED(status):
+        raise MeasurementError("the tool cannot be traced: PTRACE_TRACEME was refused (ADR-0011 needs ptrace)")
+    ptrace(PTRACE_SETOPTIONS, pid, PTRACE_O_TRACECLONE | PTRACE_O_TRACEEXEC | PTRACE_O_EXITKILL | options)
 
 
 def trace_peak(pid: int) -> tuple[int, int]:
     """Run the stopped tracee `pid` to its end; (peak resident KiB, exit status)."""
-    _, status = os.waitpid(pid, WALL)
-    if not os.WIFSTOPPED(status):
-        raise MeasurementError("the measured tool cannot be traced: PTRACE_TRACEME was refused. "
-                               "Peak RSS needs ptrace (ADR-0011).")
-    ptrace(PTRACE_SETOPTIONS, pid, PTRACE_O_TRACESYSGOOD | PTRACE_O_TRACECLONE | PTRACE_O_TRACEEXEC
-           | PTRACE_O_EXITKILL)
+    start_tracee(pid, PTRACE_O_TRACESYSGOOD)
     ptrace(PTRACE_SYSCALL, pid)
     peak = 0
     while True:
@@ -395,12 +408,13 @@ def environment(valgrind: str | None = None) -> dict:
     return env
 
 
-def load_manifest() -> list[dict]:
-    return json.loads(MANIFEST.read_text())["inputs"]
+def load_manifest(kind: str = "inputs") -> list[dict]:
+    """The measured `inputs`, or the `layout_training` inputs of rn_layout.py."""
+    return json.loads(MANIFEST.read_text())[kind]
 
 
-def materialize(names: list[str] | None, out_dir: Path) -> dict[str, dict]:
-    """Generate the named inputs (all if None) into `out_dir`.
+def materialize(names: list[str] | None, out_dir: Path, kind: str = "inputs") -> dict[str, dict]:
+    """Generate the named inputs of `kind` (all if None) into `out_dir`.
 
     Each generator in the manifest is a command run from the repository root,
     with `{out}` replaced by the output path and `{src}` by the directory of
@@ -410,7 +424,7 @@ def materialize(names: list[str] | None, out_dir: Path) -> dict[str, dict]:
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     inputs = {}
-    for entry in load_manifest():
+    for entry in load_manifest(kind):
         if names is not None and entry["name"] not in names:
             continue
         path = out_dir / f"{entry['name']}.ll"

@@ -66,20 +66,37 @@ peak.
 
 ### 2. Builds
 
-- **Rust: the `dist` profile** (fat LTO, one codegen unit) for both sides
-  of every comparison. The base is built with the head's `[profile.*]`
-  tables, so a profile change is never measured as a code change. A
-  profile change is evaluated on its own, with `cargo xtask bench` before
-  and after.
-- **C++: `build/oracle-perf`** (Release, no assertions, static), at the
-  upstream commit the branch is based on (ADR-0003). Its CMake settings and
-  compiler version are recorded in the report.
+- **Rust: `cargo xtask dist`**, for both sides of every comparison: the
+  `dist` profile (fat LTO, one codegen unit) and the layout step below. The
+  base is built with the head's `[profile.*]` tables and layout step, so a
+  change to either is never measured as a code change. Such a change is
+  evaluated on its own, before and after.
+- **C++: `build/oracle-perf`** (Release, no assertions, LLVM's libraries
+  linked statically), at the upstream commit the branch is based on
+  (ADR-0003), with its `llvm-as` and `llvm-dis` linked again by the layout
+  step. Its CMake settings and compiler version are recorded in the report.
+- **The layout step** (`rn_layout.py`, added 2026-12-22) places the functions
+  a tool runs next to each other. The kernel maps code in blocks of 64 KiB
+  around each page a run touches, so a tool whose used functions are
+  scattered holds most of its `.text` in memory. The step runs the linked
+  tool on training inputs, records each function it enters, and links again
+  with that list as lld's `--symbol-ordering-file`. It changes no code. The
+  list is made anew for every build and never stored, because names change
+  with the code. A binary that does not follow its list is an error.
+- **Both sides get what one side gets.** A build or link option that is not
+  part of LLVM's or llvm-rs's code (layout, PGO, BOLT, static linking) goes
+  to both sides of a comparison, or to neither.
 - **Identity.** Every report records each binary's SHA-256 and `.text`
   size, the head commit, whether the tree had uncommitted changes, and the
   upstream base.
 
 ### 3. Inputs
 
+- **Training inputs are not measured.** The manifest lists the layout step's
+  inputs apart, as `layout_training`: one Rust program, compiled at
+  opt-level 0 with debug info and at opt-level 3. No measured input comes
+  from that program, so a layout is always judged on inputs it was not made
+  from.
 - **Named and reproducible.** Inputs are listed in
   `utils/rust-native/bench-inputs/manifest.json`. Each has a generator
   command run from this repository, and a report records each input's size
@@ -188,7 +205,8 @@ every input and both tools, after the validity check.
   - JSON with every sample, and Markdown for review.
   - `--update` writes `docs/rust-native/status/perf-baseline.{json,md}`, and
     refuses a run that must not be quoted: uncommitted changes, changed
-    settings, missing inputs, an INVALID row, or no wall-time verdict.
+    settings, missing inputs, tools without the layout step, an INVALID row,
+    or no wall-time verdict.
   - Rule R4: a performance claim in the docs quotes those files and nothing
     else.
 
@@ -229,11 +247,21 @@ every input and both tools, after the validity check.
   baseline, and no machine identity to trust.
 - **Comparing against a distro LLVM.** Ruled out by ADR-0003: a
   dynamically linked libLLVM inflates the speedup.
+- **Linking glibc into the Rust tools only.** It was proposed on 2026-12-22
+  to lower peak RSS. It lowers it for any program, C++ LLVM's tools more
+  than ours: with both sides linked that way the ratio did not move
+  (`llvm-as` on `mixed-1000`: 0.513 before, 0.514 after). It would have
+  passed the gate through an unequal comparison. DHAT also sees no
+  allocation in a static binary, so the heap metric would read zero.
+- **Storing the function order in the repository.** Names change with the
+  code and with the compiler, and the linker skips a name it does not find:
+  a stored list decays without a sign.
 
 ## Consequences
 
 - **More time per PR.** The perf guard runs three inputs, adding a few
-  minutes to `rn-oracle-gates`. `rustc-debug` needs the pinned toolchain,
+  minutes to `rn-oracle-gates`, and the layout step links each tool twice,
+  with fat LTO each time. `rustc-debug` needs the pinned toolchain,
   which CI installs anyway.
 - **A stricter guard.** It covers metadata and debug-info paths that the
   old guard never measured, so a change can now fail the guard where it

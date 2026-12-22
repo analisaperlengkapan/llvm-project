@@ -43,6 +43,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+import rn_layout
 import rn_measure as m
 
 TOOLS = {"assemble": ("llvm-as", "llvm-as-rust"), "disassemble": ("llvm-dis", "llvm-dis-rust")}
@@ -52,7 +53,8 @@ GATE_SPEEDUP, GATE_RSS = 2.0, 0.5
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--oracle-bin", type=Path, default=m.REPO_ROOT / "build/oracle-perf/bin")
+    parser.add_argument("--oracle-bin", type=Path, default=m.REPO_ROOT / "build/oracle-perf-layout",
+                        help="llvm-as and llvm-dis of build/oracle-perf, laid out by rn_layout.py")
     parser.add_argument("--oracle-build", type=Path, default=m.REPO_ROOT / "build/oracle-perf",
                         help="the oracle's build directory, for its CMake settings")
     parser.add_argument("--rust", action="append", metavar="LABEL=DIR", required=True,
@@ -124,6 +126,9 @@ def not_quotable(args, defaults, report: dict) -> list[str]:
     for name in ("rounds", "warmup", "rss_runs", "seed", "no_valgrind", "max_load"):
         if getattr(args, name) != getattr(defaults, name):
             reasons.append(f"--{name.replace('_', '-')} is not the default")
+    for label, build in report["builds"].items():
+        if not build["laid_out"]:
+            reasons.append(f"the {label} tools are not laid out as they ship (rn_layout.py)")
     judged = [label for label in report["builds"] if label != "C++"][-1]
     for row in report["rows"]:
         if not row["sides"][judged]["valid"]:
@@ -167,7 +172,8 @@ def bench(args, builds: list[tuple[str, Path]], inputs: dict[str, dict]) -> dict
         "settings": {"rounds": args.rounds, "warmup": args.warmup, "rss_runs": args.rss_runs,
                      "seed": args.seed, "pin": "taskset -c 0", "aslr": " ".join(m.aslr_off_prefix()),
                      "interval": "95% percentile bootstrap, 4000 resamples, of median(C++)/median(Rust)"},
-        "builds": {"C++": {"dir": str(args.oracle_bin), "cmake": oracle_settings(args.oracle_build)}},
+        "builds": {"C++": {"dir": str(args.oracle_bin), "cmake": oracle_settings(args.oracle_build),
+                           "laid_out": rn_layout.is_laid_out(args.oracle_bin, rn_layout.CXX_TOOLS)}},
         "inputs": {name: {k: (str(v) if k == "path" else v) for k, v in info.items()}
                    for name, info in inputs.items()},
         "rows": [],
@@ -178,7 +184,8 @@ def bench(args, builds: list[tuple[str, Path]], inputs: dict[str, dict]) -> dict
         sides = {"C++": m.copy_tools(args.oracle_bin, work / "cpp", ("llvm-as", "llvm-dis"))}
         for label, directory in builds:
             sides[label] = m.copy_tools(directory, work / f"rust-{label}", ("llvm-as-rust", "llvm-dis-rust"))
-            report["builds"][label] = {"dir": str(directory), "profile": args.rust_profile}
+            report["builds"][label] = {"dir": str(directory), "profile": args.rust_profile,
+                                       "laid_out": rn_layout.is_laid_out(directory, rn_layout.RUST_TOOLS)}
         for label, tools in sides.items():
             report["builds"][label]["binaries"] = {
                 tool: {"sha256": m.sha256(path), "text_bytes": m.text_bytes(path)} for tool, path in tools.items()}
@@ -389,7 +396,10 @@ def markdown(report: dict) -> str:
             out.append(f"| {label} | {tool} | `{binary['sha256'][:16]}` | {binary['text_bytes']:,} |")
     cmake = report["builds"]["C++"].get("cmake", {})
     out += ["", f"C++: {', '.join(f'{k}={v}' for k, v in sorted(cmake.items()))}.",
-            f"Rust profile: `{report['builds'][labels[-1]].get('profile', '?')}`.", "",
+            f"Rust profile: `{report['builds'][labels[-1]].get('profile', '?')}`.",
+            "Laid out by `rn_layout.py`: " + ", ".join(
+                f"{label} {'yes' if build['laid_out'] else '**no**'}"
+                for label, build in report["builds"].items()) + ".", "",
             "## Environment", ""]
     for key, value in env.items():
         out.append(f"- {key}: {value}")

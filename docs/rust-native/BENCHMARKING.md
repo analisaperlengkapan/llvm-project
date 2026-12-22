@@ -22,15 +22,20 @@ in reports.
    assertions, statically linked, same host compiler. Never a distro LLVM:
    `libLLVM.so` adds dynamic-loading cost that inflates the speedup (Track B
    measured 3.3–3.7x against the LLVM 23 distro tools; against the same-revision
-   static build it is about 2x, see `status/perf-baseline.json`).
-2. **llvm-rs**, always the `dist` profile (fat LTO, one codegen unit), which
-   ships. `cargo --release` is for daily work and is never measured.
+   static build it is about 2x, see `status/perf-baseline.json`). Its
+   `llvm-as` and `llvm-dis` get the same layout step as the Rust tools.
+2. **llvm-rs**, always as `cargo xtask dist` builds it, which ships: the
+   `dist` profile (fat LTO, one codegen unit) and the layout step.
+   `cargo --release` is for daily work and is never measured.
 3. **Cranelift** (`rustc_codegen_cranelift`) for O0 backend time from M4 on.
    It is the existing pure-Rust rustc backend, so it is the bar to beat or
    justify against.
 
-Optimisation parity: compare PGO with PGO, LTO with LTO, and BOLT with BOLT.
-If llvm-rs uses PGO in a gate, build the C++ oracle with PGO too.
+Optimisation parity: compare PGO with PGO, LTO with LTO, BOLT with BOLT, and
+layout with layout. If llvm-rs uses PGO in a gate, build the C++ oracle with
+PGO too. The same holds for link options: before proposing one, measure C++
+with it as well. An option that helps every program says nothing about
+llvm-rs.
 
 ## Protocol
 
@@ -52,13 +57,17 @@ build rule, validity check and verdict. In short:
 - **Inputs** are named in `utils/rust-native/bench-inputs/manifest.json`,
   generated from this repository, and identified by SHA-256 in every
   report.
-- **Builds:** every Rust side uses the `dist` profile; an older revision is
-  built with the working tree's profiles.
+- **Builds:** every Rust side is built as `cargo xtask dist` builds it; an
+  older revision with the working tree's profiles and layout step. The
+  layout step (`rn_layout.py`) puts the functions a tool runs next to each
+  other, so that a run does not map the rest. It learns them from inputs
+  that are never measured.
 
 ## Tools
 
 ```sh
 cd llvm-rs
+cargo xtask dist                           # the tools as they ship: what every command below measures
 cargo xtask bench                          # full benchmark, every input, vs build/oracle-perf
 cargo xtask bench --revision <rev> ...     # add older revisions as columns (same profile)
 cargo xtask bench --update                 # write status/perf-baseline.{json,md}
@@ -88,7 +97,7 @@ next to end-to-end build time.
 ## Perf guard (rule R2)
 
 `cargo xtask perf-guard <base-rev>` builds the tools at `<base-rev>` (with
-the working tree's `dist` profile) and compares them with the working
+the working tree's `dist` profile and layout step) and compares them with the working
 tree's, in the same job, interleaved. It covers each `guard` input of the
 manifest (`mixed-1000`, `rustc-debug`, `metadata-4000`) and both tools.
 
