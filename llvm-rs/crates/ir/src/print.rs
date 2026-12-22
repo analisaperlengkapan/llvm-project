@@ -4241,10 +4241,18 @@ fn print_function(
                 out.push('\n');
             }
             let line_start = out.len();
-            write_instruction_line(
+            out.push_str("  ");
+            if let Some(result) = function.inst_result(inst_id) {
+                out.push('%');
+                write_local_name(out, module, function, result);
+                out.push_str(" = ");
+            }
+            write_instruction(
                 module,
                 function,
                 inst_id,
+                inst,
+                function.inst_result(inst_id),
                 &block_positions,
                 group_map,
                 cache,
@@ -4269,25 +4277,7 @@ fn print_function(
                             .is_some_and(|capture| capture.wanted_args.contains(&key));
                         if wanted {
                             let mut text = String::new();
-                            // VerifierSupport::Write: an instruction in
-                            // full, any other value as an operand.
-                            let def = match arg.kind() {
-                                OperandKind::Local(local) => function.local(local).def(),
-                                _ => None,
-                            };
-                            match def {
-                                Some(def) => write_instruction_line(
-                                    module,
-                                    function,
-                                    def,
-                                    &block_positions,
-                                    group_map,
-                                    cache,
-                                    program_addrspace,
-                                    &mut text,
-                                ),
-                                None => write_operand(module, function, *arg, cache, &mut text),
-                            }
+                            write_operand(module, function, *arg, cache, &mut text);
                             if let Some(capture) = cache.capture.as_deref_mut() {
                                 capture.arg_texts.insert(key, text);
                             }
@@ -4531,40 +4521,6 @@ fn block_predecessors(
         }
     }
     (predecessors, statepoints)
-}
-
-/// An instruction's whole line, without the line break: two spaces, its
-/// result and the rest.
-#[allow(clippy::too_many_arguments)]
-fn write_instruction_line(
-    module: &Module,
-    function: &Function,
-    inst_id: InstId,
-    positions: &[Option<usize>],
-    group_map: &FastHashMap<u32, u32>,
-    cache: &mut PrintCache,
-    program_addrspace: u32,
-    out: &mut String,
-) {
-    let result = function.inst_result(inst_id);
-    out.push_str("  ");
-    if let Some(result) = result {
-        out.push('%');
-        write_local_name(out, module, function, result);
-        out.push_str(" = ");
-    }
-    write_instruction(
-        module,
-        function,
-        inst_id,
-        &function.insts[inst_id],
-        result,
-        positions,
-        group_map,
-        cache,
-        program_addrspace,
-        out,
-    );
 }
 
 #[allow(clippy::too_many_arguments)]

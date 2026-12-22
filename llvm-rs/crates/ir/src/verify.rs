@@ -410,7 +410,28 @@ fn with_arg_dump(mut error: VerifyError, index: usize) -> VerifyError {
     error
 }
 
-fn mark_instruction_dump(error: &mut VerifyError, func_id: FuncId, inst_id: InstId) {
+/// The instruction that defines argument `index` of the call `inst_id`.
+fn argument_definition(function: &Function, inst_id: InstId, index: usize) -> Option<InstId> {
+    let (InstKind::Call { data, .. }
+    | InstKind::Invoke { data, .. }
+    | InstKind::CallBr { data, .. }) = &function.insts[inst_id].kind
+    else {
+        return None;
+    };
+    match data.args.get(index)?.kind() {
+        OperandKind::Local(local) if (local as usize) < function.locals.len() => {
+            function.local(local).def()
+        }
+        _ => None,
+    }
+}
+
+fn mark_instruction_dump(
+    error: &mut VerifyError,
+    func_id: FuncId,
+    function: &Function,
+    inst_id: InstId,
+) {
     if error
         .notes
         .iter()
@@ -422,11 +443,24 @@ fn mark_instruction_dump(error: &mut VerifyError, func_id: FuncId, inst_id: Inst
         .notes
         .iter()
         .position(|note| note.starts_with(ARG_MARK))
-        .map(|at| error.notes.remove(at)[ARG_MARK.len_utf8()..].to_string());
-    error.notes.push(match arg {
-        Some(index) => format!("{DUMP_MARK}{} {} {index}", func_id.raw(), inst_id.raw()),
-        None => format!("{DUMP_MARK}{} {}", func_id.raw(), inst_id.raw()),
-    });
+        .and_then(|at| {
+            error.notes.remove(at)[ARG_MARK.len_utf8()..]
+                .parse::<u32>()
+                .ok()
+        });
+    // VerifierSupport::Write prints an instruction in full, and any other
+    // value as an operand.
+    let definition = arg.and_then(|index| argument_definition(function, inst_id, index as usize));
+    if let Some(definition) = definition {
+        let note = format!("{DUMP_MARK}{} {}", func_id.raw(), definition.raw());
+        error.notes.push(note);
+    }
+    error
+        .notes
+        .push(match arg.filter(|_| definition.is_none()) {
+            Some(index) => format!("{DUMP_MARK}{} {} {index}", func_id.raw(), inst_id.raw()),
+            None => format!("{DUMP_MARK}{} {}", func_id.raw(), inst_id.raw()),
+        });
 }
 
 /// Replaces every dump note with the marked instruction's text (and its
@@ -3524,7 +3558,7 @@ fn verify_function(
             );
             limit_instruction_errors(errors, before, &inst.kind);
             for error in &mut errors[before..] {
-                mark_instruction_dump(error, func_id, inst_id);
+                mark_instruction_dump(error, func_id, function, inst_id);
             }
             if let InstKind::Phi { incoming, .. } = &inst.kind {
                 verify_phi_predecessors(
