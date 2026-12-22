@@ -938,6 +938,8 @@ pub struct Module {
     /// [`Module::set_data_layout`]: the setter bumps `layout_generation`, which
     /// keys every cache that depends on the layout.
     data_layout: Option<String>,
+    /// The layout's `A<n>`: every alloca asks for it.
+    alloca_addrspace: u32,
     layout_generation: u64,
     pub module_asm: Vec<ModuleAsm>,
     pub metadata: Arena<Metadata>,
@@ -11595,6 +11597,16 @@ impl Module {
 
     /// Replaces the data layout and invalidates every layout-keyed cache.
     pub fn set_data_layout(&mut self, layout: Option<String>) {
+        self.alloca_addrspace = layout
+            .as_deref()
+            .and_then(|layout| {
+                layout
+                    .split('-')
+                    .rev()
+                    .find_map(|part| part.strip_prefix('A'))
+                    .and_then(|value| value.parse().ok())
+            })
+            .unwrap_or(0);
         self.data_layout = layout;
         self.layout_generation = self.layout_generation.wrapping_add(1);
     }
@@ -11615,16 +11627,7 @@ impl Module {
 
     /// Returns the data layout's default alloca address space.
     pub fn alloca_address_space(&self) -> u32 {
-        self.data_layout
-            .as_deref()
-            .and_then(|layout| {
-                layout
-                    .split('-')
-                    .rev()
-                    .find_map(|part| part.strip_prefix('A'))
-                    .and_then(|value| value.parse().ok())
-            })
-            .unwrap_or(0)
+        self.alloca_addrspace
     }
 
     /// Returns the ABI alignment of a type from the module data layout.
@@ -12489,6 +12492,13 @@ fn normalize_layout_key(name: &str) -> Option<(u8, u32)> {
 /// [`validate_pointer_spec`] checks it.
 fn parse_pointer_addrspace(name: &str) -> Option<u32> {
     let rest = name.strip_prefix('p')?;
+    // Almost every one is `p` or `p<number>`, and each pointer type asks.
+    if rest.is_empty() {
+        return Some(0);
+    }
+    if let Some(addrspace) = layout_integer(rest) {
+        return Some(addrspace);
+    }
     let rest = rest.trim_start_matches(['e', 'u', 'z', 'o']);
     if rest.is_empty() {
         return Some(0);
