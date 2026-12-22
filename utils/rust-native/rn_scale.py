@@ -783,6 +783,22 @@ def dbg_addr_wide_expression(n):
 
 
 @shape(4000)
+def debug_fragments_behind_typedefs(n):
+    # Records with a fragment of one variable, whose type is n typedefs away
+    # from the one with a size: the chain is walked once, not per record.
+    s = "define void @f(ptr %p) !dbg !4 {\n"
+    s += "  #dbg_value(ptr %p, !8, !DIExpression(DW_OP_LLVM_fragment, 0, 8), !9)\n" * n
+    s += "  ret void\n}\n" + DEBUG_HEAD
+    s += '!8 = !DILocalVariable(name: "a", arg: 1, scope: !4, file: !1, line: 1, type: !10)\n'
+    s += "!9 = !DILocation(line: 1, column: 1, scope: !4)\n"
+    s += "".join(
+        f'!{k + 10} = !DIDerivedType(tag: DW_TAG_typedef, name: "t{k}", baseType: !{k + 11})\n'
+        for k in range(n)
+    )
+    return s + f'!{n + 10} = !DIBasicType(name: "x", size: 64)\n'
+
+
+@shape(4000)
 def swiftasync_entry_value_records(n):
     # A wide parameter attribute list and one entry-value debug record per
     # attribute: deciding whether the record may target the parameter must not
