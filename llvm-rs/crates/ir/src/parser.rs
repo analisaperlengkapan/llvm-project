@@ -10654,6 +10654,17 @@ impl<'a> Parser<'a> {
         }
         let ret_span = self.peek().span;
         let ret_ty = self.parse_type()?;
+        let linkage_error = match linkage {
+            Linkage::External => None,
+            Linkage::ExternWeak => {
+                (!is_declaration).then_some("invalid linkage for function definition")
+            }
+            Linkage::Appending | Linkage::Common => Some("invalid function linkage type"),
+            _ => is_declaration.then_some("invalid linkage for function declaration"),
+        };
+        if let Some(message) = linkage_error {
+            return Err(Error::parse_at(message, linkage_loc));
+        }
         check_local_linkage(linkage, visibility, dll_storage, linkage_loc)?;
         let (name, span, quoted) = self.expect_global()?;
         let symbol = self.definition_symbol(&name, quoted, "function", span)?;
@@ -10755,7 +10766,14 @@ impl<'a> Parser<'a> {
         }
         function.ty = self.module.types.function(ret_ty, param_types, varargs);
         let mut function_attrs = Vec::new();
-        self.parse_trailing_attrs(&mut function, &mut function_attrs, !is_declaration)?;
+        let builtin =
+            self.parse_trailing_attrs(&mut function, &mut function_attrs, !is_declaration)?;
+        if let Some(span) = builtin {
+            return Err(Error::parse_at(
+                "'builtin' attribute not valid on function",
+                span,
+            ));
+        }
         self.record_function_header_uses(&function)?;
         if let Some(index) = function_attrs
             .iter()
@@ -10871,15 +10889,18 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// parseFnAttributeValuePairs and the clauses after it. Returns where a
+    /// `builtin` was written (C++'s BuiltinLoc).
     fn parse_trailing_attrs(
         &mut self,
         function: &mut Function,
         attrs: &mut Vec<Attribute>,
         stop_at_brace: bool,
-    ) -> Result<()> {
+    ) -> Result<Option<Span>> {
         // parseFnAttributeValuePairs reports a misplaced attribute when its
         // list ends, at the first token that is not an attribute.
         let mut misplaced = None;
+        let mut builtin = None;
         loop {
             let in_list = match self.peek_kind() {
                 TokenKind::AttrGroup(_) | TokenKind::Str(_) | TokenKind::Eol => true,
@@ -10890,10 +10911,10 @@ impl<'a> Parser<'a> {
                 return Err(error);
             }
             if stop_at_brace && self.at_punct('{') {
-                return Ok(());
+                return Ok(builtin);
             }
             if self.at_eof() {
-                return Ok(());
+                return Ok(builtin);
             }
             if self.at_eol() {
                 self.advance();
@@ -10916,7 +10937,7 @@ impl<'a> Parser<'a> {
                                     | "local_unnamed_addr"
                                     | "comdat"
                             ) => {}
-                        _ => return misplaced.map_or(Ok(()), Err),
+                        _ => return misplaced.map_or(Ok(builtin), Err),
                     }
                 }
                 continue;
@@ -10929,6 +10950,9 @@ impl<'a> Parser<'a> {
                 TokenKind::Str(_) => attrs.push(self.parse_attribute_token()?),
                 TokenKind::Ident(text) => {
                     if crate::attrs::is_attribute_keyword(&text) {
+                        if &*text == "builtin" {
+                            builtin = Some(self.peek().span);
+                        }
                         attrs.push(
                             self.parse_placed_attribute(AttrPlace::Function, &mut misplaced)?,
                         );

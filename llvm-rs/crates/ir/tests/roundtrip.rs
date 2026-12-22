@@ -2103,6 +2103,54 @@ fn an_intrinsic_declaration_keeps_only_the_intrinsics_attributes() {
     }
 }
 
+/// LLParser::parseFunctionHeader checks the linkage at the header's first
+/// token before anything after the return type, and `builtin` at the
+/// attribute before `sret`.
+#[test]
+fn function_headers_fail_like_parse_function_header() {
+    for (source, message, start) in [
+        (
+            "declare private i32 @g(ptr sret(i32))\n",
+            "invalid linkage for function declaration",
+            8,
+        ),
+        (
+            "declare available_externally hidden void @g()\n",
+            "invalid linkage for function declaration",
+            8,
+        ),
+        (
+            "define extern_weak void @g() {\n  ret void\n}\n",
+            "invalid linkage for function definition",
+            7,
+        ),
+        (
+            "define common void @g() {\n  ret void\n}\n",
+            "invalid function linkage type",
+            7,
+        ),
+        (
+            "declare appending void @g()\n",
+            "invalid function linkage type",
+            8,
+        ),
+        (
+            "declare i32 @g(ptr sret(i32)) builtin\n",
+            "'builtin' attribute not valid on function",
+            30,
+        ),
+    ] {
+        let error = parse_module(source).expect_err(message);
+        assert_eq!(error.message, message, "{source}");
+        assert_eq!(
+            error.span.expect("a located error").start,
+            start,
+            "{source}"
+        );
+    }
+    roundtrip("declare extern_weak void @g()\n");
+}
+
 /// ConstantStruct, ConstantArray and ConstantVector::get turn an aggregate
 /// of only undef or only poison elements into undef or poison.
 #[test]
