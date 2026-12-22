@@ -11,11 +11,12 @@ Rule R2 forbids regressions; ADR-0011 defines the guard:
     on the bitcode C++ llvm-as writes):
       - instructions executed (cachegrind I refs), median of --runs, +1%;
       - peak heap (DHAT t-gmax), median of --heap-runs, +1%;
-      - peak RSS (fresh copy on a tmpfs, ASLR off, one CPU), minimum of
-        --rss-runs, +3%, on the inputs the manifest marks `rss_gate`: the
-        binary's mapped code is part of it, and moving code moves that part
-        by whole fault-around blocks (384 to 788 KiB measured), which is
-        under 2% of the large rustc input but 5 to 10% of the small ones;
+      - peak RSS (counted from the page tables of a fresh copy on a tmpfs,
+        ASLR off, one CPU), minimum of --rss-runs, +3%, on the inputs the
+        manifest marks `rss_gate`: the binary's mapped code is part of it,
+        and moving code changes how many fault-around blocks a run needs,
+        which is small next to the large rustc input but not next to the
+        small ones (ADR-0011 has the numbers);
   * reported, not gated: peak RSS of the other inputs, each tool's .text
     bytes, the spread of the repeated measurements, and whether base and
     head wrote the same output;
@@ -54,7 +55,7 @@ def main() -> int:
                         help="an input of the manifest (repeatable); default: every `guard` input")
     parser.add_argument("--valgrind", default=os.environ.get("VALGRIND", "valgrind"))
     parser.add_argument("--runs", type=int, default=3, help="cachegrind runs per side and case")
-    parser.add_argument("--rss-runs", type=int, default=11, help="peak RSS runs per side and case")
+    parser.add_argument("--rss-runs", type=int, default=3, help="peak RSS runs per side and case")
     parser.add_argument("--heap-runs", type=int, default=2, help="DHAT runs per side and case")
     parser.add_argument("--tolerance", type=float, default=0.01,
                         help="for instructions and peak heap (default 1%%)")

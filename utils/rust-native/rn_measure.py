@@ -9,9 +9,9 @@ ADR-0011 defines every metric measured here. In short:
   * instructions: valgrind cachegrind `I refs` of one run, pinned to one CPU
     (deterministic: the same binary and input give the same count);
   * peak heap: valgrind DHAT `t-gmax` bytes (deterministic);
-  * peak RSS: `/usr/bin/time %M` of a fresh copy of the binary on a tmpfs,
-    pinned to one CPU, with ASLR off (deterministic to the KiB; see
-    `fresh_copy` and `tool_directory`);
+  * peak RSS: the largest resident set of a fresh copy of the binary on a
+    tmpfs, pinned to one CPU, with ASLR off, counted from its page tables
+    (see `peak_rss_kib`: `/usr/bin/time %M` is not exact);
   * wall and CPU time: `perf_counter` around fork/exec/wait and the child's
     `ru_utime + ru_stime`, pinned to one CPU (noisy: never gated per PR);
   * .text bytes: from the ELF section headers (exact).
@@ -23,6 +23,7 @@ was measured.
 
 from __future__ import annotations
 
+import ctypes
 import functools
 import hashlib
 import json
@@ -31,6 +32,7 @@ import platform
 import random
 import re
 import shutil
+import signal
 import statistics
 import struct
 import subprocess
@@ -41,7 +43,6 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MANIFEST = Path(__file__).resolve().parent / "bench-inputs" / "manifest.json"
-TIME = "/usr/bin/time"
 I_REFS = re.compile(r"I\s+refs:\s+([\d,]+)")
 T_GMAX = re.compile(r"At t-gmax:\s+([\d,]+) bytes")
 
@@ -99,9 +100,9 @@ def tmpfs_root() -> Path:
     Peak RSS counts the binary's own file pages that page faults map, and on a
     disk file system that depends on how the page cache holds the file at the
     time: on 2026-12-20, eleven runs of one fresh copy of llvm-as-rust on ext4
-    spread by 0.9% and 1.5% in two of three trials (rustc-debug, ASLR off),
-    and by at most 0.03% in every trial on tmpfs, whose pages stay in memory
-    as written. A directory that is not a tmpfs is an error, not a fallback.
+    spread by 0.9% and 1.5% in two of three trials (`ru_maxrss`, rustc-debug,
+    ASLR off), and by at most 0.03% in every trial on tmpfs, whose pages stay
+    in memory as written. A directory that is not a tmpfs is an error, not a fallback.
     """
     root = Path(os.environ.get("RN_MEASURE_TMPFS", "/dev/shm")).resolve()
     # The deepest mount point that contains the root decides.
@@ -141,9 +142,10 @@ def fresh_copy(binary: Path, directory: Path) -> Path:
 def aslr_off_prefix() -> tuple[str, ...]:
     """`setarch <arch> -R`, which turns ASLR off for the command it runs.
 
-    Under ASLR the same binary's peak RSS is bimodal, 3-4% apart: the whole
-    perf-guard tolerance. ASLR off is therefore a precondition of a peak RSS
-    number, not an option. It needs the personality syscall, which some
+    Under ASLR the same binary's peak RSS varies from run to run: by 2.1% on
+    mixed-1000 counted from the page tables, and by 3-4% as `ru_maxrss` rounds
+    it, the whole perf-guard tolerance. ASLR off is therefore a precondition
+    of a peak RSS number, not an option. It needs the personality syscall, which some
     container seccomp profiles (Docker's default) deny: then this raises,
     with the reason, instead of measuring something else.
     """
@@ -192,12 +194,114 @@ def heap_peak_bytes(valgrind: str, command: list[str]) -> int:
     return int(peaks[-1].replace(",", ""))
 
 
+# <sys/ptrace.h> and <sys/wait.h>.
+PTRACE_TRACEME, PTRACE_SYSCALL, PTRACE_SETOPTIONS = 0, 24, 0x4200
+PTRACE_O_TRACESYSGOOD, PTRACE_O_TRACECLONE, PTRACE_O_TRACEEXEC = 0x1, 0x8, 0x10
+PTRACE_O_EXITKILL = 0x100000
+PTRACE_EVENT_EXEC = 4
+WALL = 0x40000000
+
+
+@functools.cache
+def libc() -> ctypes.CDLL:
+    library = ctypes.CDLL(None, use_errno=True)
+    library.ptrace.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p]
+    library.ptrace.restype = ctypes.c_long
+    return library
+
+
+def ptrace(request: int, pid: int, data: int = 0) -> None:
+    if libc().ptrace(request, pid, None, data) < 0:
+        error = ctypes.get_errno()
+        raise MeasurementError(f"ptrace({request:#x}) of the measured tool failed: {os.strerror(error)}. "
+                               "Peak RSS needs to trace its own child process (ADR-0011).")
+
+
+def resident_kib(pid: int) -> int:
+    """Resident KiB of `pid` now, counted by walking its page tables."""
+    path = f"/proc/{pid}/smaps_rollup"
+    try:
+        with open(path) as rollup:
+            for line in rollup:
+                if line.startswith("Rss:"):
+                    return int(line.split()[1])
+    except OSError as error:
+        raise MeasurementError(f"cannot read {path}: {error}") from error
+    raise MeasurementError(f"no Rss line in {path}")
+
+
 def peak_rss_kib(command: list[str]) -> int:
-    """`/usr/bin/time %M` of one run, pinned to CPU 0, ASLR off."""
-    with tempfile.NamedTemporaryFile("r", suffix=".time") as report:
-        run_checked([TIME, "-f", "%M", "-o", report.name, "taskset", "-c", "0",
-                     *aslr_off_prefix(), *command])
-        return int(report.read().strip().splitlines()[-1])
+    """The largest resident set of one run, pinned to CPU 0, ASLR off.
+
+    `/usr/bin/time %M` (`ru_maxrss`) is not this number. Since Linux 6.2 the
+    kernel counts a process's pages per CPU, and folds a CPU's count into the
+    total it reports only once it reaches max(32, 2 x CPUs) pages. `ru_maxrss`
+    reads that total: on a 48-CPU machine it moves in steps of 384 KiB and
+    misses up to one step for each kind of page. A program that touches 48 KiB
+    more at a time showed it on 2026-12-22: the page tables grew by 48 KiB
+    each time, `ru_maxrss` by 0 or 384.
+
+    So the run is traced, and its resident set is read from its page tables
+    (`smaps_rollup`) each time it enters a system call. Without memory
+    pressure a resident set shrinks only in a system call (munmap, madvise,
+    brk, exit), so the reading before each one includes the peak.
+    """
+    command = ["taskset", "-c", "0", *aslr_off_prefix(), *command]
+    affinity = os.sched_getaffinity(0)
+    with tempfile.TemporaryFile() as errors:
+        pid = os.fork()
+        if pid == 0:
+            try:
+                os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+                os.dup2(errors.fileno(), 2)
+                if libc().ptrace(PTRACE_TRACEME, 0, None, None) == 0:
+                    os.kill(os.getpid(), signal.SIGSTOP)
+                    os.execvp(command[0], command)
+            finally:
+                os._exit(127)
+        try:
+            # On the tool's own CPU: none of its other threads runs, and so
+            # changes the resident set, while it is being read.
+            os.sched_setaffinity(0, {0})
+            peak, status = trace_peak(pid)
+        except OSError as error:
+            raise MeasurementError(f"cannot trace {' '.join(command)}: {error}") from error
+        finally:
+            os.sched_setaffinity(0, affinity)
+        errors.seek(0)
+        stderr = errors.read().decode(errors="replace").strip()
+    if status != 0:
+        raise MeasurementError(f"command failed (exit {status}): {' '.join(command)}\n{stderr[-2000:]}")
+    if peak == 0:
+        raise MeasurementError(f"no resident set read for {' '.join(command)}")
+    return peak
+
+
+def trace_peak(pid: int) -> tuple[int, int]:
+    """Run the stopped tracee `pid` to its end; (peak resident KiB, exit status)."""
+    _, status = os.waitpid(pid, WALL)
+    if not os.WIFSTOPPED(status):
+        raise MeasurementError("the measured tool cannot be traced: PTRACE_TRACEME was refused. "
+                               "Peak RSS needs ptrace (ADR-0011).")
+    ptrace(PTRACE_SETOPTIONS, pid, PTRACE_O_TRACESYSGOOD | PTRACE_O_TRACECLONE | PTRACE_O_TRACEEXEC
+           | PTRACE_O_EXITKILL)
+    ptrace(PTRACE_SYSCALL, pid)
+    peak = 0
+    while True:
+        thread, status = os.waitpid(-1, WALL)
+        if not os.WIFSTOPPED(status):
+            if thread == pid:
+                return peak, os.waitstatus_to_exitcode(status)
+            continue
+        stop, event, deliver = os.WSTOPSIG(status), status >> 16, 0
+        if stop == signal.SIGTRAP | 0x80:
+            peak = max(peak, resident_kib(thread))
+        elif event == PTRACE_EVENT_EXEC:
+            # taskset and setarch run before the tool, in the same process.
+            peak = 0
+        elif event == 0 and stop not in (signal.SIGSTOP, signal.SIGTRAP):
+            deliver = stop
+        ptrace(PTRACE_SYSCALL, thread, deliver)
 
 
 def time_sample(command: list[str]) -> tuple[float, float]:

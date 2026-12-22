@@ -37,10 +37,12 @@ If llvm-rs uses PGO in a gate, build the C++ oracle with PGO too.
 ADR-0011 (`adr/0011-performance-evidence.md`) defines every metric, input,
 build rule, validity check and verdict. In short:
 
-- **Deterministic metrics** decide per-PR gates: instructions (cachegrind)
-  and peak RSS (a fresh copy of the binary on a tmpfs, `taskset -c 0`, ASLR
-  off with `setarch -R`). Peak RSS with ASLR on is not a measurement: the tools stop
-  with an error instead.
+- **Deterministic metrics** decide per-PR gates: instructions (cachegrind),
+  peak heap (DHAT) and peak RSS (counted from the page tables of a fresh copy of the binary
+  on a tmpfs, `taskset -c 0`, ASLR off with `setarch -R`). `/usr/bin/time %M`
+  is not exact: the kernel rounds it to a step that grows with the CPU count.
+  Peak RSS with ASLR on is not a measurement: the tools stop with an error
+  instead.
 - **Equal work first.** A Rust number counts only when its output equals
   C++'s on that input. A row that differs is INVALID.
 - **Wall time** is measured only by the full benchmark: seeded interleaved
@@ -92,9 +94,9 @@ manifest (`mixed-1000`, `rustc-debug`, `metadata-4000`) and both tools.
 
 - **Gated:** instructions (median of 3) and peak heap (DHAT `t-gmax`,
   median of 2) fail above +1% on every guard input; peak RSS (minimum of
-  11) fails above +3% on `rustc-debug`, the input marked `rss_gate`. On the
-  small inputs a code layout change alone moves peak RSS by 5 to 10%, so
-  there it is reported only (ADR-0011). A failure exits with status 1.
+  3) fails above +3% on `rustc-debug`, the input marked `rss_gate`. On the
+  small inputs a code layout change alone moves peak RSS, so there it is
+  reported only (ADR-0011). A failure exits with status 1.
 - **Invalid measurement:** a gated value whose repeats spread by more than
   0.5% is not a measurement. The guard exits 2 rather than judge noise.
 - **Reported, not gated:** `.text` bytes, every sample, and whether base

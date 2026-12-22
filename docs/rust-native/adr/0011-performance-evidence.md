@@ -40,7 +40,7 @@ paraphrase of it.
 | Metric | Definition | Deterministic | Gated per PR |
 | --- | --- | --- | --- |
 | **instructions** | valgrind cachegrind `I refs` of one run, under `taskset -c 0` | yes | yes |
-| **peak RSS** | `/usr/bin/time %M` of one run of a fresh copy of the binary (written in one `write` to a tmpfs), under `taskset -c 0` and `setarch <arch> -R` (ASLR off) | yes: repeats to the KiB | yes |
+| **peak RSS** | the largest resident set of one run, counted from its page tables (`smaps_rollup`) each time it enters a system call, of a fresh copy of the binary (written in one `write` to a tmpfs), under `taskset -c 0` and `setarch <arch> -R` (ASLR off) | yes: repeats to a few pages | yes |
 | **peak heap** | valgrind DHAT `t-gmax` bytes, under `taskset -c 0` | yes: repeats to the byte | yes |
 | **wall time** | `perf_counter` around fork, exec and wait, under `taskset -c 0` | no | never |
 | **CPU time** | `ru_utime + ru_stime` of the child | no | never |
@@ -51,6 +51,18 @@ the affinity mask. Peak RSS without ASLR off is **not a measurement**. If
 `setarch -R` is denied, for example by Docker's default seccomp profile,
 the tools stop with an error saying how to allow it. They never fall back
 to a noisier number.
+
+**`/usr/bin/time %M` is not peak RSS.** It reports `ru_maxrss`, and since
+Linux 6.2 the kernel counts a process's pages per CPU and adds a CPU's
+count to the reported total only once it reaches max(32, 2 × CPUs) pages.
+On the 48-CPU development machine `ru_maxrss` therefore moves in steps of
+384 KiB and misses up to one step for each kind of page; on a 4-CPU runner
+the step is 128 KiB. On 2026-12-22 a program that touched 48 KiB more on
+each run showed it: its page tables grew by 48 KiB each time, `ru_maxrss`
+by 0 or 384 KiB. The tools trace the measured run instead (`ptrace`, needs
+no privilege for one's own child). Without memory pressure a resident set
+shrinks only in a system call, so a reading before each call includes the
+peak.
 
 ### 2. Builds
 
@@ -110,19 +122,16 @@ in the same job, interleaved (base, head, base, head, ...).
 - **What is gated**, for both tools:
   - instructions (median of 3) and peak heap (median of 2), on every guard
     input: a regression is head/base − 1 > **1%**;
-  - peak RSS (minimum of 11), on the guard inputs the manifest marks
+  - peak RSS (minimum of 3), on the guard inputs the manifest marks
     `rss_gate` (`rustc-debug`): a regression is head/base − 1 > **3%**.
 - **Why RSS gets 3%, and only on the large input.** The binary's mapped
   code is part of peak RSS, and the kernel maps it in fault-around blocks
-  around the pages the run touches. The RSS of a given binary is
-  deterministic, but moving code moves that part by whole blocks: on
-  2026-12-20, a change that only shrank `.text` by 23 KiB moved peak RSS
-  by +384 KiB on `mixed-1000` (+4.6%) and −384 KiB on `rustc-debug`
-  (−0.9%), and builds before and after PR #25 differed by 788 KiB on
-  `mixed-1000` (−8.7%). Such steps are 5 to 10% of the small inputs'
-  7 to 9 MiB, more than any useful tolerance, and under 2% of
-  `rustc-debug`'s 41 MiB. So peak RSS is gated where a layout step stays
-  well under the tolerance, and reported for the other inputs. Real
+  of 64 KiB around the pages the run touches, so moving code changes how
+  many blocks a run needs. On the small inputs the tool's own pages are
+  about a third of the total: a change that only shrank `.text` by 23 KiB
+  moved peak RSS by +168 KiB on `mixed-1000` (+1.9%) and by −32 KiB on
+  `rustc-debug` (−0.1%). So peak RSS is gated where such a step stays well
+  under the tolerance, and reported, exactly, for the other inputs. Real
   allocation growth is caught on every input by the peak heap, which has
   no such step and gets the tighter limit, like instructions.
 - **Invalid measurement:** the repeats of a gated value spread by more than
@@ -194,11 +203,10 @@ every input and both tools, after the validity check.
   how the linker wrote the file.
 - **Dropping peak RSS from the guard, gating only instructions and heap
   at 1%.** That was proposed when RSS, measured with ASLR on, moved by
-  2.7% between runs of the same revision. With ASLR off on fresh copies
-  it repeats to within 0.04%, as long as the copies are on a tmpfs: on a
-  disk file system the page cache can map a different number of the
-  binary's pages from run to run (see `rn_measure.tmpfs_root`). And it is
-  the metric ADR-0007 sets a gate on, so it stays guarded.
+  2.7% between runs of the same revision. Most of that was `ru_maxrss`
+  rounding (section 1). Counted from the page tables, with ASLR off on
+  fresh copies on a tmpfs, it repeats to a few pages. And it is the metric
+  ADR-0007 sets a gate on, so it stays guarded.
 - **Gating `.text` bytes.** Code size is real memory, but peak RSS already
   includes the pages that are actually mapped. Gating both would count it
   twice.

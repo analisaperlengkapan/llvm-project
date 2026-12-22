@@ -6,6 +6,7 @@
 
 import json
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -45,6 +46,43 @@ class Measure(unittest.TestCase):
         with tempfile.TemporaryDirectory() as out:
             with self.assertRaises(m.MeasurementError):
                 m.materialize(["no-such-input"], Path(out))
+
+
+def touch(pages: int, then: str = "") -> list[str]:
+    """A program whose resident set grows by exactly `pages` pages."""
+    return [sys.executable, "-I", "-S", "-c",
+            f"import mmap\nm = mmap.mmap(-1, {pages} * 4096)\n"
+            f"for i in range({pages}): m[i * 4096] = 1\n{then}"]
+
+
+class PeakRss(unittest.TestCase):
+    def test_a_few_pages_more_are_seen(self):
+        # `ru_maxrss` moves in steps of 128 KiB or more; 12 pages are 48 KiB.
+        # The interpreter's own pages may differ by a few between two runs.
+        peaks = [m.peak_rss_kib(touch(pages)) for pages in (2000, 2012, 2024, 2036)]
+        for before, after in zip(peaks, peaks[1:]):
+            self.assertAlmostEqual(after - before, 48, delta=32, msg=str(peaks))
+        self.assertAlmostEqual(peaks[-1] - peaks[0], 144, delta=32, msg=str(peaks))
+
+    def test_memory_freed_before_the_exit_is_counted(self):
+        kept, freed = m.peak_rss_kib(touch(4000)), m.peak_rss_kib(touch(4000, "m.close()"))
+        self.assertAlmostEqual(kept, freed, delta=64)
+
+    def test_the_programs_that_start_the_tool_are_not_counted(self):
+        # taskset and setarch run first, in the same process; the interpreter
+        # that forks it holds far more than /bin/true ever does.
+        self.assertLess(m.peak_rss_kib(["true"]), 4096)
+
+    def test_a_failing_tool_is_an_error_with_its_message(self):
+        with self.assertRaisesRegex(m.MeasurementError, "exit 3.*\n.*bad"):
+            m.peak_rss_kib(["sh", "-c", "echo bad >&2; exit 3"])
+        with self.assertRaisesRegex(m.MeasurementError, "exit -11"):
+            m.peak_rss_kib(["sh", "-c", "kill -SEGV $$"])
+
+    def test_the_tracer_keeps_its_own_cpus(self):
+        before = os.sched_getaffinity(0)
+        m.peak_rss_kib(["true"])
+        self.assertEqual(os.sched_getaffinity(0), before)
 
 
 class Tmpfs(unittest.TestCase):
