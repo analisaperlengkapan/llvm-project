@@ -5161,6 +5161,10 @@ fn debug_node_fields_keep_their_values_like_llvm() {
             "!DISubrange(count: i32 7, lowerBound: i8 -3)",
             "!DISubrange(count: 7, lowerBound: -3)",
         ),
+        (
+            "!DIBasicType(name: \"a\", size: 18446744073709551615)",
+            "!DIBasicType(name: \"a\", size: 18446744073709551615)",
+        ),
         // Without a key there is no PtrAuthData, and UINT32_MAX is no
         // address space.
         (
@@ -5198,6 +5202,12 @@ fn debug_node_fields_keep_their_values_like_llvm() {
 "#,
     );
     assert!(printed.contains("thisAdjustment: -4,"), "{printed}");
+    // A subrange's bounds compare by value.
+    let printed = roundtrip(
+        "!n = !{!0, !1, !2}\n!0 = !DISubrange(count: 16, stride: -2)\n\
+         !1 = !DISubrange(count: i16 16, stride: i64 -2)\n!2 = !DISubrange(count: i64 16, stride: i8 -2)\n",
+    );
+    assert!(printed.contains("!n = !{!0, !0, !0}\n"), "{printed}");
     // `size: 0` is a constant and no size is null: two nodes, printed
     // alike, so the text does not read back as two.
     let module = parse_module(

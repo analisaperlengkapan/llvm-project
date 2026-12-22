@@ -1512,10 +1512,14 @@ fn write_debug_int_or_meta(
     ids: &FastHashMap<MetadataId, u32>,
     out: &mut String,
 ) {
+    // The reader keeps a negative constant sign-extended past its width.
     let constant = value.and_then(|id| match *module.metadata(id) {
         Metadata::Value { ty, value } => match (module.types.get(ty), &module.constant(value).kind)
         {
-            (Type::Int(_), ConstKind::Int(number)) => u64::try_from(*number).ok(),
+            (Type::Int(width), ConstKind::Int(number)) => {
+                let shift = 128u32.checked_sub(*width).filter(|shift| *shift < 128)?;
+                u64::try_from((number << shift) >> shift).ok()
+            }
             _ => None,
         },
         _ => None,

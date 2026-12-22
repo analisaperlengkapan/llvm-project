@@ -9021,10 +9021,10 @@ impl<'a> Parser<'a> {
                 }
             }
             "DISubrange" => DebugKind::Subrange {
-                count: self.debug_meta_or_constant(fields, "count"),
-                lower_bound: self.debug_meta_or_constant(fields, "lowerBound"),
-                upper_bound: self.debug_meta_or_constant(fields, "upperBound"),
-                stride: self.debug_meta_or_constant(fields, "stride"),
+                count: self.debug_subrange_bound(fields, "count"),
+                lower_bound: self.debug_subrange_bound(fields, "lowerBound"),
+                upper_bound: self.debug_subrange_bound(fields, "upperBound"),
+                stride: self.debug_subrange_bound(fields, "stride"),
             },
             "DIGenericSubrange" => DebugKind::GenericSubrange {
                 count: self.debug_generic_bound(fields, "count"),
@@ -9339,6 +9339,31 @@ impl<'a> Parser<'a> {
             })))
     }
 
+    /// A bound of a DISubrange. C++ takes two bounds for equal when their
+    /// `getSExtValue` is (MDNodeKeyImpl<DISubrange>), whatever their types,
+    /// so a narrower constant is widened to i64 here.
+    fn debug_subrange_bound(
+        &mut self,
+        fields: &[(&str, DebugFieldValue)],
+        name: &str,
+    ) -> Option<MetadataId> {
+        let id = self.debug_meta_or_constant(fields, name)?;
+        let Metadata::Value { ty, value } = *self.module.metadata(id) else {
+            return Some(id);
+        };
+        let &Type::Int(width @ 1..64) = self.module.types.get(ty) else {
+            return Some(id);
+        };
+        let crate::constant::ConstKind::Int(value) = self.module.constant(value).kind else {
+            return Some(id);
+        };
+        let shift = 128 - width;
+        let value = ((value << shift) as i128 >> shift) as u64;
+        let ty = self.module.types.int(64);
+        let constant = self.module.const_int(ty, u128::from(value));
+        Some(self.module.add_metadata_value(ty, constant))
+    }
+
     /// `MDSignedOrMDField` and `MDUnsignedOrMDField`'s metadata: the node
     /// as it is written, or an `i64` constant for an integer.
     fn debug_meta_or_constant(
@@ -9355,7 +9380,7 @@ impl<'a> Parser<'a> {
             }
             DebugFieldValue::Signed(value) => {
                 let ty = self.module.types.int(64);
-                let constant = self.module.const_int(ty, *value as u128);
+                let constant = self.module.const_int(ty, u128::from(*value as u64));
                 Some(self.module.add_metadata_value(ty, constant))
             }
             DebugFieldValue::WideInt(value) => {
