@@ -6953,7 +6953,7 @@ enum DebugFieldValue {
     },
     Signed(i64),
     WideSigned(i128),
-    MetaList(Vec<MetadataId>),
+    MetaList(Vec<Option<MetadataId>>),
 }
 
 fn debug_field<'a>(
@@ -8394,7 +8394,7 @@ impl<'a> Parser<'a> {
                 let value = self.parse_debug_field(field)?;
                 values.push((field.name, value));
                 self.skip_eol();
-                if !self.eat_punct(',') {
+                if !self.eat_metadata_comma() {
                     break;
                 }
                 self.skip_eol();
@@ -8513,12 +8513,23 @@ impl<'a> Parser<'a> {
                     _ => None,
                 };
                 let Some(kind) = kind else {
+                    // LLParser prints the lexer's last string value: that of
+                    // this token if it has one, or else the field's label.
                     let text = match self.peek_kind() {
                         TokenKind::Str(bytes) => String::from_utf8_lossy(bytes).into_owned(),
-                        _ => {
-                            let span = self.peek().span;
-                            self.lexer.source[span.start as usize..span.end as usize].to_string()
+                        TokenKind::Float(text) => text.to_string(),
+                        TokenKind::Ident(text)
+                            if ["CSK_", "DW_", "DIFlag", "DISPFlag"]
+                                .iter()
+                                .any(|prefix| text.starts_with(prefix))
+                                || debug::parse_emission_kind(text).is_some()
+                                || debug::parse_name_table_kind(text).is_some()
+                                || debug::parse_fixed_point_kind(text).is_some()
+                                || matches!(self.peek_kind_at(1), TokenKind::Punct(':')) =>
+                        {
+                            text.to_string()
                         }
+                        _ => name.to_string(),
                     };
                     return Err(self.error(format!("invalid checksum kind '{text}'")));
                 };
@@ -8666,18 +8677,16 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `MDFieldList`.
+    /// `MDFieldList`: parseMDNodeVector.
     fn parse_debug_node_list(&mut self) -> Result<DebugFieldValue> {
         self.expect_debug_punct('{')?;
         let mut values = Vec::new();
         self.skip_eol();
         if !self.at_punct('}') {
             loop {
-                match self.parse_metadata_operand(None)? {
-                    MetadataOperand::Null => {
-                        return Err(self.error("metadata list cannot contain null"));
-                    }
-                    MetadataOperand::Inline(id) | MetadataOperand::Node(id) => values.push(id),
+                match self.parse_debug_node_field("operands", true)? {
+                    DebugFieldValue::Meta(id) => values.push(Some(id)),
+                    _ => values.push(None),
                 }
                 self.skip_eol();
                 if !self.eat_metadata_comma() {
@@ -8686,7 +8695,9 @@ impl<'a> Parser<'a> {
                 self.skip_eol();
             }
         }
-        self.expect_punct('}')?;
+        if !self.eat_punct('}') {
+            return Err(self.error("expected end of metadata node"));
+        }
         Ok(DebugFieldValue::MetaList(values))
     }
 
@@ -8737,9 +8748,11 @@ impl<'a> Parser<'a> {
                 }
             }
             self.advance();
+            self.skip_eol();
             if !self.eat_punct('|') {
                 return Ok(DebugFieldValue::Int(flags));
             }
+            self.skip_eol();
         }
     }
 
@@ -8773,7 +8786,7 @@ impl<'a> Parser<'a> {
                 elements.push(value);
                 self.advance();
                 self.skip_eol();
-                if !self.eat_punct(',') {
+                if !self.eat_metadata_comma() {
                     break;
                 }
                 self.skip_eol();
@@ -8826,11 +8839,7 @@ impl<'a> Parser<'a> {
                 scope: self.debug_meta(fields, "scope"),
                 file: self.debug_meta(fields, "file"),
                 line: debug_int(fields, "line").unwrap_or(0) as u32,
-                size: if debug_field(fields, "name").is_some() {
-                    self.debug_size_or_int(fields, "size")
-                } else {
-                    self.debug_meta_or_int(fields, "size")
-                },
+                size: self.debug_meta_or_constant(fields, "size"),
                 align: debug_int(fields, "align").unwrap_or(0) as u32,
                 data_size: debug_int(fields, "dataSize").unwrap_or(0) as u32,
                 encoding: debug_int(fields, "encoding").unwrap_or(0) as u32,
@@ -8843,7 +8852,7 @@ impl<'a> Parser<'a> {
                 string_length: self.debug_meta(fields, "stringLength"),
                 string_length_exp: self.debug_meta(fields, "stringLengthExpression"),
                 string_location_exp: self.debug_meta(fields, "stringLocationExpression"),
-                size: self.debug_size_or_int(fields, "size"),
+                size: self.debug_meta_or_constant(fields, "size"),
                 align: debug_int(fields, "align").unwrap_or(0) as u32,
                 encoding: debug_int(fields, "encoding").unwrap_or(0) as u32,
                 char_type: self.debug_meta(fields, "charType"),
@@ -8915,6 +8924,8 @@ impl<'a> Parser<'a> {
                     | (u64::from(
                         debug_bool(fields, "ptrAuthAuthenticatesNullValues").unwrap_or(false),
                     ) << 22);
+                // Without a key there is no PtrAuthData, whatever else is set.
+                let ptr_auth = if ptr_auth_key == 0 { 0 } else { ptr_auth };
                 DebugKind::DerivedType {
                     tag: debug_int(fields, "tag").unwrap_or(0) as u32,
                     name: self.debug_string(fields, "name"),
@@ -8922,12 +8933,15 @@ impl<'a> Parser<'a> {
                     file: self.debug_meta(fields, "file"),
                     line: debug_int(fields, "line").unwrap_or(0) as u32,
                     base_type: self.debug_meta(fields, "baseType"),
-                    size: self.debug_size_or_int(fields, "size"),
+                    size: self.debug_meta_or_constant(fields, "size"),
                     align: debug_int(fields, "align").unwrap_or(0) as u32,
-                    offset: self.debug_meta_or_int(fields, "offset"),
+                    offset: self.debug_meta_or_constant(fields, "offset"),
                     flags: debug_int(fields, "flags").unwrap_or(0) as u32,
                     extra_data: self.debug_meta(fields, "extraData"),
-                    address_space: debug_int(fields, "dwarfAddressSpace").map(|value| value as u32),
+                    // UINT32_MAX is the field's default: no address space.
+                    address_space: debug_int(fields, "dwarfAddressSpace")
+                        .map(|value| value as u32)
+                        .filter(|&value| value != u32::MAX),
                     annotations: self.debug_meta(fields, "annotations"),
                     ptr_auth,
                 }
@@ -8975,10 +8989,10 @@ impl<'a> Parser<'a> {
                 }
             }
             "DISubrange" => DebugKind::Subrange {
-                count: self.debug_meta_or_int(fields, "count"),
-                lower_bound: self.debug_meta_or_int(fields, "lowerBound"),
-                upper_bound: self.debug_meta_or_int(fields, "upperBound"),
-                stride: self.debug_meta_or_int(fields, "stride"),
+                count: self.debug_meta_or_constant(fields, "count"),
+                lower_bound: self.debug_meta_or_constant(fields, "lowerBound"),
+                upper_bound: self.debug_meta_or_constant(fields, "upperBound"),
+                stride: self.debug_meta_or_constant(fields, "stride"),
             },
             "DIGenericSubrange" => DebugKind::GenericSubrange {
                 count: self.debug_generic_bound(fields, "count"),
@@ -8992,7 +9006,7 @@ impl<'a> Parser<'a> {
                 scope: self.debug_meta(fields, "scope"),
                 file: self.debug_meta(fields, "file"),
                 line: debug_int(fields, "line").unwrap_or(0) as u32,
-                size: self.debug_size_or_int(fields, "size"),
+                size: self.debug_meta_or_constant(fields, "size"),
                 align: debug_int(fields, "align").unwrap_or(0) as u32,
                 encoding: debug_int(fields, "encoding").unwrap_or(0) as u32,
                 flags: debug_int(fields, "flags").unwrap_or(0) as u32,
@@ -9006,14 +9020,14 @@ impl<'a> Parser<'a> {
                 scope: self.debug_meta(fields, "scope"),
                 file: self.debug_meta(fields, "file"),
                 line: debug_int(fields, "line").unwrap_or(0) as u32,
-                size: self.debug_size_or_int(fields, "size"),
+                size: self.debug_meta_or_constant(fields, "size"),
                 align: debug_int(fields, "align").unwrap_or(0) as u32,
                 flags: debug_int(fields, "flags").unwrap_or(0) as u32,
                 base_type: self.debug_meta(fields, "baseType"),
-                lower_bound: self.debug_meta(fields, "lowerBound"),
-                upper_bound: self.debug_meta(fields, "upperBound"),
-                stride: self.debug_meta(fields, "stride"),
-                bias: self.debug_meta(fields, "bias"),
+                lower_bound: self.debug_meta_or_constant(fields, "lowerBound"),
+                upper_bound: self.debug_meta_or_constant(fields, "upperBound"),
+                stride: self.debug_meta_or_constant(fields, "stride"),
+                bias: self.debug_meta_or_constant(fields, "bias"),
             },
             "DICompositeType" => DebugKind::CompositeType {
                 tag: debug_int(fields, "tag").unwrap_or(0) as u32,
@@ -9022,9 +9036,9 @@ impl<'a> Parser<'a> {
                 file: self.debug_meta(fields, "file"),
                 line: debug_int(fields, "line").unwrap_or(0) as u32,
                 base_type: self.debug_meta(fields, "baseType"),
-                size: self.debug_size_or_int(fields, "size"),
+                size: self.debug_meta_or_constant(fields, "size"),
                 align: debug_int(fields, "align").unwrap_or(0) as u32,
-                offset: self.debug_meta_or_int(fields, "offset"),
+                offset: self.debug_meta_or_constant(fields, "offset"),
                 flags: debug_int(fields, "flags").unwrap_or(0) as u32,
                 elements: self.debug_meta(fields, "elements"),
                 runtime_lang: debug_int(fields, "runtimeLang").unwrap_or(0) as u32,
@@ -9035,7 +9049,7 @@ impl<'a> Parser<'a> {
                 data_location: self.debug_meta(fields, "dataLocation"),
                 associated: self.debug_meta(fields, "associated"),
                 allocated: self.debug_meta(fields, "allocated"),
-                rank: self.debug_meta_or_int(fields, "rank"),
+                rank: self.debug_meta_or_constant(fields, "rank"),
                 annotations: self.debug_meta(fields, "annotations"),
                 specification: self.debug_meta(fields, "specification"),
                 num_extra_inhabitants: debug_int(fields, "num_extra_inhabitants").unwrap_or(0)
@@ -9233,7 +9247,7 @@ impl<'a> Parser<'a> {
         &self,
         fields: &[(&str, DebugFieldValue)],
         name: &str,
-    ) -> Option<Vec<MetadataId>> {
+    ) -> Option<Vec<Option<MetadataId>>> {
         match debug_field(fields, name)? {
             DebugFieldValue::MetaList(values) => Some(values.clone()),
             _ => None,
@@ -9293,30 +9307,15 @@ impl<'a> Parser<'a> {
             })))
     }
 
-    fn debug_meta_or_int(
+    /// `MDSignedOrMDField` and `MDUnsignedOrMDField`'s metadata: the node
+    /// as it is written, or an `i64` constant for an integer.
+    fn debug_meta_or_constant(
         &mut self,
         fields: &[(&str, DebugFieldValue)],
         name: &str,
     ) -> Option<MetadataId> {
         match debug_field(fields, name)? {
-            DebugFieldValue::Meta(id) => {
-                if let Metadata::Value { ty, value } = self.module.metadata(*id)
-                    && let Type::Int(width) = self.module.types.get(*ty)
-                    && *width <= 64
-                    && *width != 64
-                    && let crate::constant::ConstKind::Int(value) =
-                        self.module.constant(*value).kind
-                {
-                    // C++ reads the bound with `getSExtValue`: widen with
-                    // the sign, so `i32 -5` stays -5.
-                    let shift = 128 - (*width).max(1);
-                    let value = ((((value << shift) as i128) >> shift) as u64) as u128;
-                    let ty = self.module.types.int(64);
-                    let constant = self.module.const_int(ty, value);
-                    return Some(self.module.add_metadata_value(ty, constant));
-                }
-                Some(*id)
-            }
+            DebugFieldValue::Meta(id) => Some(*id),
             DebugFieldValue::Int(value) => {
                 let ty = self.module.types.int(64);
                 let constant = self.module.const_int(ty, u128::from(*value));
@@ -9341,29 +9340,15 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn debug_size_or_int(
-        &mut self,
-        fields: &[(&str, DebugFieldValue)],
-        name: &str,
-    ) -> Option<MetadataId> {
-        let id = self.debug_meta_or_int(fields, name)?;
-        if let Metadata::Value { ty, value } = self.module.metadata(id)
-            && matches!(self.module.types.get(*ty), Type::Int(_))
-            && matches!(
-                self.module.constant(*value).kind,
-                crate::constant::ConstKind::Int(0)
-            )
-        {
-            return None;
-        }
-        Some(id)
-    }
-
     fn parse_metadata_node_with_resolution(&mut self, distinct: bool) -> Result<(Metadata, bool)> {
         if let TokenKind::Meta(name) = self.peek_kind()
             && !self.peek().numeric
             && debug::is_tag(name)
         {
+            // Not a node of its own: parseSpecializedMDNode does not know it.
+            if name == "DIArgList" {
+                return Err(self.error("expected metadata type"));
+            }
             let tag = name.to_string();
             let tag_span = self.peek().span;
             self.advance();
@@ -15272,6 +15257,14 @@ impl<'a> Parser<'a> {
             self.advance();
             indices.push(index);
             self.skip_eol();
+        }
+        // `!name` is one token to LLLexer, and `!0` is a `!`.
+        if self.at_punct(',')
+            && matches!(self.peek_kind_at(1), TokenKind::Meta(_))
+            && self.tokens.get(1).numeric
+        {
+            self.advance();
+            return Err(self.error("expected integer"));
         }
         if indices.is_empty() {
             self.advance();

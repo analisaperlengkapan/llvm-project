@@ -348,7 +348,7 @@ pub enum DebugKind {
     Generic {
         tag: u32,
         header: Option<MetadataId>,
-        operands: Vec<MetadataId>,
+        operands: Vec<Option<MetadataId>>,
     },
     AssignId,
 }
@@ -813,7 +813,7 @@ impl DebugKind {
                 header, operands, ..
             } => {
                 remap!(header);
-                for id in operands {
+                for id in operands.iter_mut().flatten() {
                     *id = f(*id);
                 }
             }
@@ -1233,7 +1233,7 @@ impl DebugNode {
                 header, operands, ..
             } => {
                 push(*header);
-                out.extend(operands.iter().copied());
+                out.extend(operands.iter().copied().flatten());
             }
         }
     }

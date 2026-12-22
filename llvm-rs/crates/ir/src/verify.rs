@@ -917,7 +917,10 @@ fn metadata_operands(module: &Module, id: MetadataId) -> Option<Vec<MetadataOper
 }
 
 /// A `GenericDINode` operand as `metadata_operands` lists it.
-fn generic_node_operand(module: &Module, id: MetadataId) -> MetadataOperand {
+fn generic_node_operand(module: &Module, operand: Option<MetadataId>) -> MetadataOperand {
+    let Some(id) = operand else {
+        return MetadataOperand::Null;
+    };
     if matches!(
         module.metadata(id),
         Metadata::Node { .. } | Metadata::Debug(_) | Metadata::Location { .. }

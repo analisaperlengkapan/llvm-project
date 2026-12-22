@@ -4982,6 +4982,32 @@ fn debug_node_fields_are_checked_like_parse_md_field() {
         ),
         ("!DILocation(line: 1,)", "expected field label here", ")"),
         (
+            "!DILocation(line: 1, !9)",
+            "expected field label here",
+            "!9",
+        ),
+        (
+            "!DIExpression(DW_OP_constu, !2)",
+            "expected unsigned integer",
+            "!2",
+        ),
+        (
+            "!GenericDINode(tag: 5, operands: {null,})",
+            "expected metadata operand",
+            "}",
+        ),
+        (
+            "!GenericDINode(tag: 5, operands: {null !1})",
+            "expected end of metadata node",
+            "!1",
+        ),
+        (
+            "!DIFile(filename: \"a\", directory: \"b\", checksumkind: null)",
+            "invalid checksum kind 'checksumkind'",
+            "null",
+        ),
+        ("!DIArgList()", "expected metadata type", "!DIArgList"),
+        (
             "!DILocation(line: 1 scope: !1)",
             "expected ')' here",
             "scope",
@@ -5109,6 +5135,91 @@ fn small_function_does_not_keep_a_large_body_arena() {
         small.insts.capacity() < 64,
         "small function retained {} instruction slots",
         small.insts.capacity()
+    );
+}
+
+/// The values LLParser stores for debug-info fields, and how AsmWriter
+/// prints them.
+#[test]
+fn debug_node_fields_keep_their_values_like_llvm() {
+    for (node, printed_as) in [
+        // An integer bound is an i64 constant; a written type stays.
+        (
+            r#"!DISubrangeType(name: "r", lowerBound: 1, upperBound: i32 10, stride: -2)"#,
+            r#"!DISubrangeType(name: "r", baseType: null, lowerBound: i64 1, upperBound: i32 10, stride: i64 -2)"#,
+        ),
+        (
+            "!DISubrange(count: i32 7, lowerBound: i8 -3)",
+            "!DISubrange(count: 7, lowerBound: -3)",
+        ),
+        // Without a key there is no PtrAuthData, and UINT32_MAX is no
+        // address space.
+        (
+            "!DIDerivedType(tag: DW_TAG_pointer_type, baseType: null, align: 32, ptrAuthIsAddressDiscriminated: true)",
+            "!DIDerivedType(tag: DW_TAG_pointer_type, baseType: null, align: 32)",
+        ),
+        (
+            "!DIDerivedType(tag: DW_TAG_LLVM_ptrauth_type, baseType: null, ptrAuthKey: 2)",
+            "!DIDerivedType(tag: DW_TAG_LLVM_ptrauth_type, baseType: null, ptrAuthKey: 2, ptrAuthIsAddressDiscriminated: false, ptrAuthIsaPointer: false, ptrAuthAuthenticatesNullValues: false)",
+        ),
+        (
+            "!DIDerivedType(tag: DW_TAG_pointer_type, baseType: null, dwarfAddressSpace: 4294967295)",
+            "!DIDerivedType(tag: DW_TAG_pointer_type, baseType: null)",
+        ),
+        // The packed flags print as one name each.
+        (
+            "!DIDerivedType(tag: DW_TAG_inheritance, baseType: null, flags: DIFlagIndirectVirtualBase |\nDIFlagVirtualInheritance\n| DIFlagPublic)",
+            "!DIDerivedType(tag: DW_TAG_inheritance, baseType: null, flags: DIFlagPublic | DIFlagVirtualInheritance | DIFlagIndirectVirtualBase)",
+        ),
+        (
+            "!GenericDINode(tag: DW_TAG_label, operands: {null, !DIExpression()})",
+            "!GenericDINode(tag: DW_TAG_label, operands: {null, !DIExpression()})",
+        ),
+    ] {
+        let printed = roundtrip(&format!("!n = !{{!0}}\n!0 = {node}\n"));
+        assert!(
+            printed.contains(&format!("!0 = {printed_as}\n")),
+            "{node}:\n{printed}"
+        );
+    }
+    let printed = roundtrip(
+        r#"!n = !{!0}
+!0 = distinct !DISubprogram(name: "f", type: !1, thisAdjustment: -4, spFlags: 0, unit: null)
+!1 = !DISubroutineType(types: null)
+"#,
+    );
+    assert!(printed.contains("thisAdjustment: -4,"), "{printed}");
+    // `size: 0` is a constant and no size is null: two nodes, printed
+    // alike, so the text does not read back as two.
+    let module = parse_module(
+        "!n = !{!0, !1}\n!0 = !DIBasicType(name: \"a\", size: 0)\n!1 = !DIBasicType(name: \"a\")\n",
+    )
+    .expect("parse sizes");
+    let printed = print_module(&module);
+    assert!(printed.contains("!n = !{!0, !1}\n"), "{printed}");
+    assert!(
+        printed.contains("!1 = !DIBasicType(name: \"a\")\n"),
+        "{printed}"
+    );
+}
+
+/// divergence D-0021: C++ fails an assertion on these field values, or
+/// crashes on the last. Rust reads them as C++ without assertions does.
+#[test]
+fn debug_field_values_that_only_an_assertion_rejects_are_accepted() {
+    for node in [
+        "!DIBasicType(name: \"a\", flags: 2147483648)",
+        "!DIStringType(name: \"a\", stringLength: !{})",
+    ] {
+        let printed = roundtrip(&format!("!n = !{{!0}}\n!0 = {node}\n"));
+        assert!(printed.contains("!0 = !DI"), "{printed}");
+    }
+    let printed = roundtrip(
+        "!n = !{!0}\n!0 = !DIFile(filename: \"a\", directory: \"b\", checksumkind: CSK_MD5, checksum: \"\")\n",
+    );
+    assert!(
+        printed.contains("!0 = !DIFile(filename: \"a\", directory: \"b\")\n"),
+        "{printed}"
     );
 }
 
