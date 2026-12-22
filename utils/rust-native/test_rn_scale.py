@@ -192,16 +192,18 @@ class ScalingProbe(unittest.TestCase):
         self.assertEqual(code, 1, output)
         self.assertIn("functions: rust as executes", output)
 
-    def test_a_quadratic_tool_fails_on_instructions(self):
+    def test_time_far_over_the_limit_fails_whatever_the_instructions(self):
+        # Work the kernel does for the tool, such as zeroing fresh pages, is
+        # not in the instruction count.
         def best_of(command, count, timeout, reject=False):
-            return source_size(command) ** 2 * 1e-10, ""
+            return source_size(command) ** 1.3 * 1e-7, ""
 
         def instruction_count(valgrind, command, reject=False, *, timeout):
-            return source_size(command) ** 2, ""
+            self.fail(f"counted a tool over the time ceiling: {command}")
 
         code, output = self.probe(best_of, instruction_count=instruction_count)
         self.assertEqual(code, 1, output)
-        self.assertIn("functions: rust as executes", output)
+        self.assertIn("functions: rust as grows", output)
 
     def test_without_valgrind_the_time_verdict_stands(self):
         def best_of(command, count, timeout, reject=False):

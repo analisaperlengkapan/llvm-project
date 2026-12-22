@@ -122,13 +122,14 @@ times fails (`--max-growth`: the ideal ratio; n log n reaches 10.4 at N=1,000
 and n^1.5 22.6, so both fail), when the larger module takes at least 25 ms (below that,
 process start-up dominates), and only if a second measurement with 9 runs
 agrees: on a loaded machine one measurement of a linear shape reached 17
-times. Time is the screen and instructions decide: a tool still over the
-limit has the instructions it executes at N and 8N counted by valgrind's
-cachegrind, on one CPU, and the same limit applies to that count. The count
-does not change from run to run, so a linear tool whose time grows past 8x
-because more of the larger module misses the cache passes, and a quadratic
-one, at about 64 times the instructions, fails. Without valgrind the time
-verdict stands. Ratios of CPU time on the same machine in the same run do not depend
+times. A tool still over the limit then fails at once when it is over 1.25
+times the limit (`--time-ceiling`). Between the two, instructions decide:
+valgrind's cachegrind counts what the tool executes at N and 8N, on one CPU,
+and the same limit applies to that count. The count does not change from run
+to run, so a linear tool whose time grows a little past 8x because more of
+the larger module misses the cache passes. The count leaves out what the
+kernel does for the tool, such as zeroing fresh pages; the ceiling is there
+for that. Without valgrind the time verdict stands. Ratios of CPU time on the same machine in the same run do not depend
 on its speed, so `rn-oracle-gates` runs the probe on every push and PR.
 `--cxx` adds C++ `llvm-as` and `llvm-dis` columns from `build/oracle-perf`
 for comparison.

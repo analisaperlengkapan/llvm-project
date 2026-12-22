@@ -47,14 +47,16 @@ keeps a noisy machine from failing the first kind. The limit of 8 is the
 ideal ratio for an 8x input; n log n (10.4 at N=1,000) and n^1.5 (22.6) both
 fail, and the worst measured shape is about 7.9x.
 
-Time is the screen; instructions decide. A tool still over the limit after
-the second measurement has the instructions it executes at N and at 8N
-counted by valgrind's cachegrind (--valgrind), on one CPU, and the same
-limit is applied to that count. The count is the same on every run, so it
-is the work the tool does, not the machine: a linear tool can take more than
-8 times as long on the larger module because more of it misses the cache,
-while a quadratic one executes about 64 times the instructions and still
-fails. When valgrind cannot run, the time verdict stands.
+A tool still over the limit after the second measurement fails at once when
+it is over --time-ceiling times the limit. In the narrow band below that,
+instructions decide: valgrind's cachegrind (--valgrind) counts what the tool
+executes at N and at 8N, on one CPU, and the same limit is applied to that
+count. The count is the same on every run, so a linear tool that takes
+somewhat more than 8 times as long because more of the larger module misses
+the cache passes. The count leaves out the kernel's work for the tool (page
+faults, zeroing fresh pages, reading files), which a tool can make quadratic
+with a linear count of its own instructions: that is what the ceiling is
+for. When valgrind cannot run, the time verdict stands.
 """
 
 from __future__ import annotations
@@ -1434,6 +1436,12 @@ def main() -> int:
         help="time per input byte: 8 allows none (default), 10 allows 25%%",
     )
     parser.add_argument(
+        "--time-ceiling",
+        type=float,
+        default=1.25,
+        help="over this many times the limit, time fails a tool whatever its instructions (default 1.25)",
+    )
+    parser.add_argument(
         "--min-ms", type=float, default=25.0, help="skip shapes faster than this at 8N"
     )
     parser.add_argument("--check", action="store_true", help="exit 1 on a failure or super-linear growth")
@@ -1470,11 +1478,11 @@ def main() -> int:
             large_size = large_bytes.get(key, 0)
             return large_size / small_size if small_size and large_size else 1.0
 
-        def over_limit(key: str, small_cost: float, large_cost: float) -> bool:
+        def over_limit(key: str, small_cost: float, large_cost: float, times: float = 1.0) -> bool:
             # Compare cost and bytes by cross multiplication: a linear tool
             # has large_cost/small_cost <= large_bytes/small_bytes, and
             # --max-growth 8 means no growth per byte.
-            return large_cost * small_bytes[key] > small_cost * large_bytes[key] * args.max_growth / 8.0 * (
+            return large_cost * small_bytes[key] > times * small_cost * large_bytes[key] * args.max_growth / 8.0 * (
                 1.0 + 1e-9
             )
 
@@ -1510,11 +1518,14 @@ def main() -> int:
             for key in small:
                 if again_small.get(key) is not None and again_large.get(key) is not None:
                     small[key], large[key] = again_small[key], again_large[key]
-        # Tools still over the time limit: their instruction counts decide.
+        # Tools still over the time limit, but not far: their instruction
+        # counts decide.
         counts: dict[str, tuple[int, int]] = {}
         uncounted: dict[str, str] = {}
         if not small_errors and not large_errors:
             for key in too_fast_growing():
+                if over_limit(key, small[key], large[key], args.time_ceiling):
+                    continue
                 small_count, small_error = instruction_count(
                     args.valgrind, *small_commands[key], timeout=args.timeout
                 )
