@@ -2124,6 +2124,15 @@ fn an_intrinsic_declaration_keeps_only_the_intrinsics_attributes() {
             "declare ptr @llvm.returnaddress.p0(i32) allocsize(4) vscale_range(0,3)",
             "declare ptr @llvm.returnaddress.p0(i32 immarg) #0",
         ),
+        // The range is as wide as the type it is on, written or not.
+        (
+            "declare range(i8 -1, 2) i8 @llvm.ucmp.i8.i64(i64, i64)",
+            "declare range(i8 -1, 2) i8 @llvm.ucmp.i8.i64(i64, i64) #0",
+        ),
+        (
+            "declare <2 x i16> @llvm.scmp.v2i16.v2i64(<2 x i64>, <2 x i64>)",
+            "declare range(i16 -1, 2) <2 x i16> @llvm.scmp.v2i16.v2i64(<2 x i64>, <2 x i64>) #0",
+        ),
     ] {
         let printed = roundtrip(&format!("{written}\n"));
         assert!(printed.contains(kept), "{written}:\n{printed}");
