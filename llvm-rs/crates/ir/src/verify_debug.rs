@@ -18,7 +18,7 @@ use llvm_rust_support::{ClearForReuse, Error, FastHashMap, FastHashSet};
 use crate::constant::ConstKind;
 use crate::debug::{DebugKind, DebugLocation, DebugRecord, DebugRecordKind};
 use crate::function::{BlockId, FuncId, Function};
-use crate::inst::{InstId, InstKind, MetadataAttachment, metadata_kind_rank};
+use crate::inst::{Attribute, InstId, InstKind, MetadataAttachment, metadata_kind_rank};
 use crate::module::{GlobalKind, Metadata, MetadataId, MetadataOperand, Module};
 use crate::ty::Type;
 use crate::value::OperandKind;
@@ -134,6 +134,10 @@ impl RecordSite {
     }
 }
 
+/// Up to this length, reading a list again costs less than looking up what
+/// it said.
+const SHORT: usize = 16;
+
 struct DebugVerifier<'m> {
     module: &'m Module,
     errors: Vec<VerifyError>,
@@ -163,12 +167,22 @@ struct DebugVerifier<'m> {
     block_subprograms: FastHashMap<MetadataId, Option<MetadataId>>,
     /// The outermost scope of each inlined location asked about so far.
     inlined_at_scopes: FastHashMap<MetadataId, Option<MetadataId>>,
+    /// Answers that take a scan of something many records or calls share:
+    /// long expressions, long parameter attribute lists (by the address of
+    /// the module's list: is `swiftasync` in it?), and callees with many
+    /// attachments. Short ones are read again, which costs less.
+    expressions: FastHashMap<MetadataId, ExpressionFacts>,
+    swiftasync_lists: FastHashMap<*const Attribute, bool>,
+    subprograms: FastHashMap<FuncId, Option<MetadataId>>,
+    /// The size of each type on a long chain of types without one.
+    type_sizes: FastHashMap<MetadataId, Option<u64>>,
     /// Buffers kept between walks.
     queue: VecDeque<MetadataId>,
     operands: Vec<MetadataId>,
     scope_chain: Vec<MetadataId>,
     block_chain: Vec<MetadataId>,
     location_chain: Vec<MetadataId>,
+    type_chain: Vec<MetadataId>,
 }
 
 impl<'m> DebugVerifier<'m> {
@@ -196,6 +210,11 @@ impl<'m> DebugVerifier<'m> {
             location_chain: Vec::new(),
             block_subprograms: FastHashMap::default(),
             inlined_at_scopes: FastHashMap::default(),
+            expressions: FastHashMap::default(),
+            swiftasync_lists: FastHashMap::default(),
+            subprograms: FastHashMap::default(),
+            type_sizes: FastHashMap::default(),
+            type_chain: Vec::new(),
         }
     }
 
@@ -583,32 +602,45 @@ impl<'m> DebugVerifier<'m> {
     }
 
     /// `DIVariable::getSizeInBits`.
-    fn variable_size(&self, variable: MetadataId) -> Option<u64> {
+    fn variable_size(&mut self, variable: MetadataId) -> Option<u64> {
         let mut ty = match self.kind(variable)? {
             DebugKind::LocalVariable { ty, .. } | DebugKind::GlobalVariable { ty, .. } => *ty,
             _ => return None,
         };
-        let mut steps = 0usize;
-        while let Some(id) = ty {
-            let kind = self.kind(id)?;
+        // A long chain of types without a size is walked once: every type on
+        // it has the size found at its end.
+        let mut chain = std::mem::take(&mut self.type_chain);
+        chain.clear();
+        let size = loop {
+            let Some(id) = ty else { break None };
+            if let Some(&size) = self.type_sizes.get(&id) {
+                break size;
+            }
+            let Some(kind) = self.kind(id) else {
+                break None;
+            };
             if kind.is_type() {
                 let size = type_size(kind)
                     .and_then(|size| self.constant_unsigned(size))
                     .unwrap_or(0) as u64;
                 if size != 0 {
-                    return Some(size);
+                    break Some(size);
                 }
             }
             let DebugKind::DerivedType { base_type, .. } = kind else {
-                return None;
+                break None;
             };
+            chain.push(id);
             ty = *base_type;
-            steps += 1;
-            if steps > self.module.metadata.len() {
-                return None;
+            if chain.len() > self.module.metadata.len() {
+                break None;
             }
+        };
+        if chain.len() > SHORT {
+            self.type_sizes.extend(chain.iter().map(|&id| (id, size)));
         }
-        None
+        self.type_chain = chain;
+        size
     }
 
     // ---- The walk ------------------------------------------------------
@@ -707,6 +739,43 @@ impl<'m> DebugVerifier<'m> {
             .find(|attachment| attachment.kind == "dbg")
             .map(|attachment| attachment.node)
             .filter(|&id| self.is_subprogram(id))
+    }
+
+    /// `function_subprogram` of a callee, which any number of calls may name.
+    fn callee_subprogram(&mut self, id: FuncId, callee: &Function) -> Option<MetadataId> {
+        if callee.metadata().len() <= SHORT {
+            return self.function_subprogram(callee);
+        }
+        if let Some(&subprogram) = self.subprograms.get(&id) {
+            return subprogram;
+        }
+        let subprogram = self.function_subprogram(callee);
+        self.subprograms.insert(id, subprogram);
+        subprogram
+    }
+
+    /// The facts of the expression `id`, whose elements are `elements`.
+    fn expression_facts(&mut self, id: MetadataId, elements: &[u64]) -> ExpressionFacts {
+        if elements.len() <= SHORT {
+            return ExpressionFacts::new(elements);
+        }
+        *self
+            .expressions
+            .entry(id)
+            .or_insert_with(|| ExpressionFacts::new(elements))
+    }
+
+    /// Whether parameter `index` of `function` is `swiftasync`.
+    fn is_swiftasync(&mut self, function: &Function, index: usize) -> bool {
+        let attrs = function.param_attrs(index);
+        let scan = || attrs.iter().any(|attr| attr.0.trim() == "swiftasync");
+        if attrs.len() <= SHORT {
+            return scan();
+        }
+        *self
+            .swiftasync_lists
+            .entry(attrs.as_ptr())
+            .or_insert_with(scan)
     }
 
     /// The debug-info half of `Verifier::visitFunction`.
@@ -928,8 +997,8 @@ impl<'m> DebugVerifier<'m> {
                         && callee.ty == data.fn_ty
                         && !module.function_is_interposable(callee, self.semantic_interposition)
                         && !callee.is_declaration
-                        && self.function_subprogram(callee).is_some()
                         && metadata.debug_loc.is_none()
+                        && self.callee_subprogram(callee_id, callee).is_some()
                     {
                         self.fail(
                             "inlinable function call in a function with debug info must have a !dbg location",
@@ -1245,7 +1314,7 @@ impl<'m> DebugVerifier<'m> {
                 }
             }
             DebugKind::Expression { elements } => {
-                if !crate::verify::valid_di_expression(elements) {
+                if !self.expression_facts(id, elements).valid {
                     self.fail("invalid expression", [node(id)]);
                 }
             }
@@ -2365,10 +2434,11 @@ impl<'m> DebugVerifier<'m> {
         {
             // `visitDIExpression` returns on its own failure; the fragment
             // is still checked.
-            if !crate::verify::valid_di_expression(elements) {
+            let facts = self.expression_facts(expression, elements);
+            if !facts.valid {
                 self.fail("invalid expression", [node(expression)]);
             }
-            if let Some(fragment) = fragment_info(elements) {
+            if let Some(fragment) = facts.fragment {
                 self.verify_fragment(variable, fragment, node(id));
             }
         }
@@ -2541,32 +2611,26 @@ impl<'m> DebugVerifier<'m> {
             }
         };
         self.visit_md_node(expression, false);
-        if crate::verify::valid_di_expression(elements) && (is_value || arg_list.is_some()) {
+        let facts = self.expression_facts(expression, elements);
+        if facts.valid && (is_value || arg_list.is_some()) {
             let location_ops = arg_list.map_or(1, Vec::len);
             let values: Vec<MetadataId> = match arg_list {
                 Some(values) => values.clone(),
                 None => location.into_iter().collect(),
             };
-            let kill = (location_ops == 0 && !expression_is_complex(elements))
+            let kill = (location_ops == 0 && !facts.complex)
                 || values.iter().any(|&value| self.is_undef_value(value));
-            if !kill {
-                for (op, args) in expression_ops(elements) {
-                    if op != OP_LLVM_ARG {
-                        continue;
-                    }
-                    if args.first().is_none_or(|&arg| arg >= location_ops as u64) {
-                        self.fail(
-                            "#dbg record expression references nonexistent location operand",
-                            [
-                                site.record(),
-                                node(expression),
-                                site.block(),
-                                site.function(),
-                            ],
-                        );
-                        return;
-                    }
-                }
+            if !kill && facts.location_ops > location_ops as u64 {
+                self.fail(
+                    "#dbg record expression references nonexistent location operand",
+                    [
+                        site.record(),
+                        node(expression),
+                        site.block(),
+                        site.function(),
+                    ],
+                );
+                return;
             }
         }
         if record.kind == DebugRecordKind::Assign {
@@ -2720,15 +2784,10 @@ impl<'m> DebugVerifier<'m> {
         else {
             return;
         };
-        let Some(DebugKind::Expression { elements }) =
-            record.expression.and_then(|id| self.kind(id))
-        else {
+        let Some(facts) = self.record_expression_facts(record) else {
             return;
         };
-        if !crate::verify::valid_di_expression(elements) {
-            return;
-        }
-        let Some(fragment) = fragment_info(elements) else {
+        let Some(fragment) = facts.fragment.filter(|_| facts.valid) else {
             return;
         };
         if matches!(
@@ -2747,12 +2806,10 @@ impl<'m> DebugVerifier<'m> {
         function: &Function,
         record: &DebugRecord,
     ) {
-        let Some(DebugKind::Expression { elements }) =
-            record.expression.and_then(|id| self.kind(id))
-        else {
-            return;
-        };
-        if !crate::verify::valid_di_expression(elements) {
+        let entry_value = self
+            .record_expression_facts(record)
+            .is_some_and(|facts| facts.valid && facts.entry_value);
+        if !entry_value {
             return;
         }
         if let Some(location) = record.location {
@@ -2760,24 +2817,26 @@ impl<'m> DebugVerifier<'m> {
                 Some(Metadata::Value { .. }) if self.is_undef_value(location) => return,
                 Some(Metadata::LocalValue { local, .. }) => {
                     let index = *local as usize;
-                    if index < function.param_count()
-                        && function
-                            .param_attrs(index)
-                            .iter()
-                            .any(|attr| attr.0.trim() == "swiftasync")
-                    {
+                    if index < function.param_count() && self.is_swiftasync(function, index) {
                         return;
                     }
                 }
                 _ => {}
             }
         }
-        if expression_is_entry_value(elements) {
-            self.fail(
-                "Entry values are only allowed in MIR unless they target a swiftasync Argument",
-                [site.record()],
-            );
-        }
+        self.fail(
+            "Entry values are only allowed in MIR unless they target a swiftasync Argument",
+            [site.record()],
+        );
+    }
+
+    /// The facts of a record's expression, if it has one.
+    fn record_expression_facts(&mut self, record: &DebugRecord) -> Option<ExpressionFacts> {
+        let id = record.expression?;
+        let DebugKind::Expression { elements } = self.kind(id)? else {
+            return None;
+        };
+        Some(self.expression_facts(id, elements))
     }
 
     fn is_undef_value(&self, id: MetadataId) -> bool {
@@ -2862,34 +2921,56 @@ fn expression_ops(elements: &[u64]) -> impl Iterator<Item = (u64, &[u64])> {
     })
 }
 
-/// `DIExpression::getFragmentInfo`: the offset and size of the first
-/// `DW_OP_LLVM_fragment`, which a valid expression has last.
-fn fragment_info(elements: &[u64]) -> Option<(u64, u64)> {
-    expression_ops(elements)
-        .find(|(op, args)| *op == OP_LLVM_FRAGMENT && args.len() == 2)
-        .map(|(_, args)| (args[0], args[1]))
+/// What the checks ask about a `DIExpression`, read in one pass.
+#[derive(Clone, Copy)]
+struct ExpressionFacts {
+    /// `isValid`. The other facts are only meaningful when it holds, except
+    /// `fragment`, which C++ also asks of an invalid expression.
+    valid: bool,
+    /// `getFragmentInfo`: the offset and size of the first
+    /// `DW_OP_LLVM_fragment`, which a valid expression has last.
+    fragment: Option<(u64, u64)>,
+    /// `isComplex`.
+    complex: bool,
+    /// `isEntryValue`: a single-location expression whose first operation,
+    /// after a leading `DW_OP_LLVM_arg 0`, is an entry value.
+    entry_value: bool,
+    /// How many location operands its `DW_OP_LLVM_arg`s need.
+    location_ops: u64,
 }
 
-/// `DIExpression::isComplex`.
-fn expression_is_complex(elements: &[u64]) -> bool {
-    expression_ops(elements)
-        .any(|(op, _)| !matches!(op, OP_LLVM_FRAGMENT | OP_LLVM_ARG | OP_LLVM_TAG_OFFSET))
-}
-
-/// `DIExpression::isEntryValue`: a single-location expression whose first
-/// operation, after a leading `DW_OP_LLVM_arg 0`, is an entry value.
-fn expression_is_entry_value(elements: &[u64]) -> bool {
-    let mut ops = expression_ops(elements).peekable();
-    if let Some(&(OP_LLVM_ARG, args)) = ops.peek() {
-        if args.first() != Some(&0) {
-            return false;
+impl ExpressionFacts {
+    fn new(elements: &[u64]) -> Self {
+        let mut facts = Self {
+            valid: crate::verify::valid_di_expression(elements),
+            fragment: None,
+            complex: false,
+            entry_value: false,
+            location_ops: 0,
+        };
+        // The first operation after a leading `DW_OP_LLVM_arg 0`, and
+        // whether an argument is anywhere else.
+        let mut first = None;
+        let mut other_arg = false;
+        for (index, (op, args)) in expression_ops(elements).enumerate() {
+            match op {
+                OP_LLVM_FRAGMENT if facts.fragment.is_none() && args.len() == 2 => {
+                    facts.fragment = Some((args[0], args[1]));
+                }
+                OP_LLVM_ARG => {
+                    let arg = args.first().copied();
+                    let needed = arg.map_or(u64::MAX, |arg| arg.saturating_add(1));
+                    facts.location_ops = facts.location_ops.max(needed);
+                    other_arg |= index != 0 || arg != Some(0);
+                }
+                _ => {}
+            }
+            facts.complex |= !matches!(op, OP_LLVM_FRAGMENT | OP_LLVM_ARG | OP_LLVM_TAG_OFFSET);
+            if first.is_none() && (index != 0 || op != OP_LLVM_ARG) {
+                first = Some(op);
+            }
         }
-        ops.next();
+        facts.entry_value = !other_arg && first == Some(OP_LLVM_ENTRY_VALUE);
+        facts
     }
-    let rest: Vec<(u64, &[u64])> = ops.collect();
-    if rest.iter().any(|(op, _)| *op == OP_LLVM_ARG) {
-        return false;
-    }
-    rest.first()
-        .is_some_and(|(op, _)| *op == OP_LLVM_ENTRY_VALUE)
 }
