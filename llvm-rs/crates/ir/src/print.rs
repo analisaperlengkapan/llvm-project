@@ -4657,7 +4657,7 @@ fn write_instruction(
                 out.push_str(", align ");
                 write_i128(out, i128::from(align.get()));
             }
-            if *addrspace != 0 || module.alloca_address_space() != 0 {
+            if *addrspace != 0 {
                 out.push_str(", addrspace(");
                 write_i128(out, i128::from(*addrspace));
                 out.push(')');

@@ -1810,7 +1810,8 @@ entry:
         let error = parse_module(source).expect_err("mistyped operand must fail");
         assert!(
             error.message.contains("defined with type")
-                || error.message.contains("type does not match"),
+                || error.message.contains("type does not match")
+                || error.message.contains("disagree in type"),
             "unexpected error: {error}"
         );
     }
@@ -7312,19 +7313,17 @@ b:
     assert!(printed.contains("!\"expected\""), "{printed}");
 }
 
+/// parseAlloc starts from address space 0, whatever the data layout says,
+/// and the printer names any other one.
 #[test]
-fn prints_alloca_address_space_from_data_layout() {
-    let source = r#"
-target datalayout = "A5"
-define void @f() {
-  %p = alloca i32
-  ret void
-}
-"#;
-    let module = parse_module(source).expect("alloca address space layout");
-    let printed = print_module(&module);
+fn an_alloca_without_an_address_space_is_in_address_space_zero() {
+    let printed = roundtrip(
+        "target datalayout = \"A5\"\ndefine void @f() {\n  %p = alloca i32\n  \
+         %q = alloca i32, addrspace(5)\n  ret void\n}\n",
+    );
+    assert!(printed.contains("%p = alloca i32, align 4\n"), "{printed}");
     assert!(
-        printed.contains("alloca i32, align 4, addrspace(5)"),
+        printed.contains("%q = alloca i32, align 4, addrspace(5)\n"),
         "{printed}"
     );
 }
@@ -7348,6 +7347,77 @@ fn an_attribute_groups_allockind_overrides_a_direct_one() {
             .starts_with("'allockind(\"free\")' requires a void or integer return type"),
         "{errors:?}"
     );
+}
+
+/// The errors and positions of LLParser's switch, extractvalue, insertvalue,
+/// alloca and redefinition checks.
+#[test]
+fn parse_errors_point_where_llparser_points() {
+    let body = |text: &str| {
+        format!("define void @f(i32 %x, ptr %p, {{ i32, i32 }} %a) {{\n  {text}\n  ret void\n}}\n")
+    };
+    for (text, message, at) in [
+        (
+            "switch i32 %x, label %b [ i32 1, label %b i32 1, label %b ]",
+            "duplicate case value in switch",
+            "i32 1, label %b ]",
+        ),
+        (
+            "switch i32 %x, label %b [ i32 undef, label %b ]",
+            "case value is not a constant integer",
+            "i32 undef",
+        ),
+        (
+            "switch ptr %p, label %b [ ptr null, label %b ]",
+            "switch condition must have integer type",
+            "ptr %p, label",
+        ),
+        (
+            "%r = extractvalue i32 %x, 0",
+            "extractvalue operand must be aggregate type",
+            "i32 %x, 0",
+        ),
+        (
+            "%r = extractvalue { i32, i32 } %a, 5",
+            "invalid indices for extractvalue",
+            "{ i32, i32 } %a, 5",
+        ),
+        (
+            "%r = insertvalue { i32, i32 } %a, i64 0, 1",
+            "insertvalue operand and field disagree in type: 'i64' instead of 'i32'",
+            "i64 0, 1",
+        ),
+        ("%r = alloca foo", "expected type", "foo"),
+        (
+            "%r = alloca void",
+            "void type only allowed for function results",
+            "void\n  ret",
+        ),
+        (
+            "%r = alloca i32, float 4.0",
+            "element count must have integer type",
+            "float 4.0",
+        ),
+        (
+            "%r = add i32 1, 2\n  %r = add i32 3, 4",
+            "multiple definition of local value named 'r'",
+            "%r = add i32 3",
+        ),
+    ] {
+        let source = body(text);
+        let error = parse_module(&source).expect_err(message);
+        assert_eq!(error.message, message, "{source}");
+        let start = error.span.expect("a located error").start as usize;
+        assert!(
+            source[start..].starts_with(at),
+            "{message}: {}",
+            &source[start..]
+        );
+    }
+    let source = "@a = global i32 0\n@a = global i32 0\n@b = global i32 0\n";
+    let error = parse_module(source).expect_err("redefinition");
+    assert_eq!(error.message, "redefinition of global '@a'");
+    assert_eq!(error.span.expect("a located error").start, 18);
 }
 
 /// A value of an instruction is printed after a message as the whole

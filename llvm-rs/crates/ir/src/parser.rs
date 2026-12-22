@@ -1647,18 +1647,6 @@ fn is_float_literal(text: &str) -> bool {
     text.bytes().any(|byte| matches!(byte, b'.' | b'e' | b'E'))
 }
 
-fn alloca_address_space(module: &Module) -> u32 {
-    module
-        .data_layout()
-        .and_then(|layout| {
-            layout
-                .split('-')
-                .find_map(|part| part.strip_prefix('A'))
-                .and_then(|value| value.parse().ok())
-        })
-        .unwrap_or(0)
-}
-
 fn canonical_range_bound(bitwidth: u32, value: i128) -> Option<i128> {
     if bitwidth == 0 {
         return None;
@@ -10519,7 +10507,10 @@ impl<'a> Parser<'a> {
         if let Some(id) = self.module.global_named(symbol)
             && self.module.globals[id].ty != INVALID_TYPE
         {
-            return Err(self.error(format!("redefinition of global '@{name}'")));
+            return Err(Error::parse_at(
+                format!("redefinition of global '@{name}'"),
+                span,
+            ));
         }
         let id = self.module.define_global_or_insert(global);
         if unnamed {
@@ -12008,10 +11999,13 @@ impl<'a> Parser<'a> {
                 let local = if !self.saw_forward_local {
                     let local = function.add_local(Some(symbol), ty, inst_id);
                     if self.local_bind(name, numeric, local).is_some() {
-                        return Err(self.error(format!(
-                            "multiple definition of local value named '{}'",
-                            self.module.name(symbol)
-                        )));
+                        return Err(Error::parse_at(
+                            format!(
+                                "multiple definition of local value named '{}'",
+                                self.module.name(symbol)
+                            ),
+                            name_loc,
+                        ));
                     }
                     local
                 } else {
@@ -12031,10 +12025,13 @@ impl<'a> Parser<'a> {
                             existing
                         }
                         Some(_) => {
-                            return Err(self.error(format!(
-                                "multiple definition of local value named '{}'",
-                                self.module.name(symbol)
-                            )));
+                            return Err(Error::parse_at(
+                                format!(
+                                    "multiple definition of local value named '{}'",
+                                    self.module.name(symbol)
+                                ),
+                                name_loc,
+                            ));
                         }
                         None => {
                             let local = function.add_local(Some(symbol), ty, inst_id);
@@ -12231,7 +12228,7 @@ impl<'a> Parser<'a> {
                             _ => return Err(self.error(format!("invalid byte type `{other}`"))),
                         }
                     } else {
-                        return Err(self.error("expected type"));
+                        return Err(Error::parse_at("expected type", span));
                     }
                 }
             },
@@ -13517,6 +13514,14 @@ impl<'a> Parser<'a> {
         )))
     }
 
+    /// `Type::isAggregateType`.
+    fn is_aggregate_type(&self, ty: TypeId) -> bool {
+        matches!(
+            self.module.types.get(ty),
+            Type::Struct { .. } | Type::Array { .. }
+        )
+    }
+
     fn check_cast(&self, op: CastOp, from: TypeId, to: TypeId, span: Span) -> Result<()> {
         if crate::verify::cast_is_valid(&self.module, op, from, to) {
             return Ok(());
@@ -14403,15 +14408,23 @@ impl<'a> Parser<'a> {
                 // when no alignment is given, both reported at the type.
                 let ty_span = self.peek().span;
                 let elem_ty = self.parse_type()?;
+                if self.module.types.get(elem_ty).is_void() {
+                    return Err(Error::parse_at(
+                        "void type only allowed for function results",
+                        ty_span,
+                    ));
+                }
                 if matches!(
                     self.module.types.get(elem_ty),
-                    Type::Void | Type::Label | Type::Metadata | Type::Token | Type::Function { .. }
+                    Type::Label | Type::Metadata | Type::Token | Type::Function { .. }
                 ) {
                     return Err(Error::parse_at("invalid type for alloca", ty_span));
                 }
-                let mut count = None;
+                let mut count: Option<Operand> = None;
+                let mut count_span = ty_span;
                 let mut align = None;
-                let mut addrspace = alloca_address_space(&self.module);
+                // Not the data layout's: parseAlloc starts from zero.
+                let mut addrspace = 0;
                 let mut saw_addrspace = false;
                 while self.eat_punct(',') {
                     if matches!(self.peek_kind(), TokenKind::Meta(_)) {
@@ -14432,9 +14445,18 @@ impl<'a> Parser<'a> {
                         self.expect_punct(')')?;
                         saw_addrspace = true;
                     } else {
+                        count_span = self.peek().span;
                         let count_ty = self.parse_type()?;
                         count = Some(self.parse_value_forward(function, count_ty)?);
                     }
+                }
+                if count
+                    .is_some_and(|count| !matches!(self.module.types.get(count.ty), Type::Int(_)))
+                {
+                    return Err(Error::parse_at(
+                        "element count must have integer type",
+                        count_span,
+                    ));
                 }
                 if align.is_none() {
                     if !self.module.is_sized_type(elem_ty) {
@@ -14782,20 +14804,42 @@ impl<'a> Parser<'a> {
             }
             "switch" => {
                 self.advance();
+                let condition_loc = self.peek().span;
                 let ty = self.parse_type()?;
                 let value = self.parse_value_forward(function, ty)?;
                 self.expect_punct(',')?;
                 let default = self.parse_block_ref(function)?;
                 self.expect_punct('[')?;
+                if !matches!(self.module.types.get(ty), Type::Int(_)) {
+                    return Err(Error::parse_at(
+                        "switch condition must have integer type",
+                        condition_loc,
+                    ));
+                }
                 let mut cases = Vec::new();
+                let mut seen = FastHashSet::default();
                 self.skip_eol();
                 if !self.eat_punct(']') {
                     loop {
                         self.skip_eol();
+                        let case_loc = self.peek().span;
                         let case_ty = self.parse_type()?;
                         let case_value = self.parse_constant(case_ty)?;
                         self.expect_punct(',')?;
                         let block = self.parse_block_ref(function)?;
+                        let Some(key) = crate::verify::switch_case_key(&self.module, case_value)
+                        else {
+                            return Err(Error::parse_at(
+                                "case value is not a constant integer",
+                                case_loc,
+                            ));
+                        };
+                        if !seen.insert((case_ty, key)) {
+                            return Err(Error::parse_at(
+                                "duplicate case value in switch",
+                                case_loc,
+                            ));
+                        }
                         cases.push((case_value, block));
                         self.skip_eol();
                         if self.at_punct(']') {
@@ -14815,16 +14859,25 @@ impl<'a> Parser<'a> {
             }
             "extractvalue" => {
                 self.advance();
+                let aggregate_loc = self.peek().span;
                 let aggregate_ty = self.parse_type()?;
                 let aggregate = self.parse_value_forward(function, aggregate_ty)?;
                 let aggregate_ty =
                     self.require_operand_type(aggregate, aggregate_ty, "extractvalue aggregate")?;
                 let indices = self.parse_aggregate_indices()?;
+                if !self.is_aggregate_type(aggregate_ty) {
+                    return Err(Error::parse_at(
+                        "extractvalue operand must be aggregate type",
+                        aggregate_loc,
+                    ));
+                }
                 let result_ty = self
                     .module
                     .types
                     .aggregate_indexed(aggregate_ty, &indices)
-                    .ok_or_else(|| self.error("invalid indices for extractvalue"))?;
+                    .ok_or_else(|| {
+                        Error::parse_at("invalid indices for extractvalue", aggregate_loc)
+                    })?;
                 Ok((
                     InstKind::ExtractValue {
                         aggregate,
@@ -14835,22 +14888,39 @@ impl<'a> Parser<'a> {
             }
             "insertvalue" => {
                 self.advance();
+                let aggregate_loc = self.peek().span;
                 let aggregate_ty = self.parse_type()?;
                 let aggregate = self.parse_value_forward(function, aggregate_ty)?;
                 let aggregate_ty =
                     self.require_operand_type(aggregate, aggregate_ty, "insertvalue aggregate")?;
                 self.expect_punct(',')?;
+                let value_loc = self.peek().span;
                 let value_ty = self.parse_type()?;
                 let value = self.parse_value_forward(function, value_ty)?;
                 let value_ty = self.require_operand_type(value, value_ty, "insertvalue value")?;
                 let indices = self.parse_aggregate_indices()?;
+                if !self.is_aggregate_type(aggregate_ty) {
+                    return Err(Error::parse_at(
+                        "insertvalue operand must be aggregate type",
+                        aggregate_loc,
+                    ));
+                }
                 let expected = self
                     .module
                     .types
                     .aggregate_indexed(aggregate_ty, &indices)
-                    .ok_or_else(|| self.error("invalid indices for insertvalue"))?;
+                    .ok_or_else(|| {
+                        Error::parse_at("invalid indices for insertvalue", aggregate_loc)
+                    })?;
                 if expected != value_ty {
-                    return Err(self.error("insertvalue element type does not match the index"));
+                    return Err(Error::parse_at(
+                        format!(
+                            "insertvalue operand and field disagree in type: '{}' instead of '{}'",
+                            self.module.types.display_bounded(value_ty, 512),
+                            self.module.types.display_bounded(expected, 512)
+                        ),
+                        value_loc,
+                    ));
                 }
                 Ok((
                     InstKind::InsertValue {
